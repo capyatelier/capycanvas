@@ -1181,7 +1181,12 @@ pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer
     let sections = key.model(snap, previous)
         .map(|model| menu_sections(&model, snap.settings.platform, &snap.settings.localization));
     let anchor = state.popups.root_menu().map(|root| placed_anchor(snap, key, root.anchor_rect, state.layout.viewport));
-    state.popups.refresh_menu(sections, anchor, &style)
+    let refreshed = state.popups.refresh_menu(sections, anchor, &style);
+    if refreshed {
+        let HostState { shell, brush_settings, .. } = state;
+        shell.popups.fill_pictures(|key| brush_settings.form.image(key));
+    }
+    refreshed
 }
 
 pub(crate) fn open_menu(
@@ -1203,6 +1208,8 @@ pub(crate) fn open_menu(
         anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
     if opened {
+        let HostState { shell, brush_settings, .. } = &mut *state;
+        shell.popups.fill_pictures(|key| brush_settings.form.image(key));
         let reduced = state.motion.reduced_motion();
         if state.phone.dismiss_slider_preview_at(input_ns, reduced) || state.panels.dismiss_all_toolbar_previews() {
             out.needs_rebuild = true;

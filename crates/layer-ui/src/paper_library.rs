@@ -393,6 +393,7 @@ pub(crate) struct PaperLibrary {
     latest_tip_import: BTreeMap<(u32, crate::TipTarget), u32>,
     pending_texture_imports: BTreeMap<u32, u32>,
     latest_texture_import: BTreeMap<u32, u32>,
+    recent_choices: BTreeMap<BrushAssetKind, Vec<String>>,
 }
 impl PaperLibrary {
     pub(crate) fn clear_active_assets(&mut self) {
@@ -458,6 +459,7 @@ impl PaperLibrary {
         self.latest_tip_import.clone_from(&previous.latest_tip_import);
         self.pending_texture_imports.clone_from(&previous.pending_texture_imports);
         self.latest_texture_import.clone_from(&previous.latest_texture_import);
+        self.recent_choices.clone_from(&previous.recent_choices);
     }
     pub fn merge_entry(&mut self, entry: PaperEntry) {
         let entries = self.entries.get_or_insert_with(Vec::new);
@@ -504,6 +506,15 @@ impl PaperLibrary {
         for entry in incoming {
             self.merge_tip_entry(entry);
         }
+    }
+    pub fn note_choice(&mut self, kind: BrushAssetKind, picture: &str) {
+        let recent = self.recent_choices.entry(kind).or_default();
+        recent.retain(|id| id != picture);
+        recent.insert(0, picture.into());
+        recent.truncate(crate::brush_pictures::RECENT_PICTURES);
+    }
+    pub fn recent_choices(&self, kind: BrushAssetKind) -> &[String] {
+        self.recent_choices.get(&kind).map_or(&[], Vec::as_slice)
     }
     pub fn record_tip_import(&mut self, request: u32, brush: u32, target: crate::TipTarget, replace_first: bool) {
         self.pending_tip_imports.insert(request, (brush, target, replace_first));

@@ -408,6 +408,7 @@ fn embedded_pixels(images: &[(&str, &[u8])], asset: &str) -> Option<(u32, u32, V
 }
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
+const STROKE_TEXTURE_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/texture_previews.gray");
 
 pub fn is_builtin_tip(asset: &str) -> bool {
     BUILTIN_TIPS.contains(&asset)
@@ -451,9 +452,16 @@ pub fn builtin_picture_png(asset: &str) -> Option<std::borrow::Cow<'static, [u8]
 }
 
 pub fn builtin_tip_preview(asset: &str) -> Option<&'static [u8]> {
-    let index = BUILTIN_TIPS.iter().position(|&id| id == asset)?;
+    atlas_preview(BUILTIN_TIP_PREVIEWS, BUILTIN_TIPS.iter().position(|&id| id == asset)?)
+}
+
+pub fn builtin_stroke_texture_preview(asset: &str) -> Option<&'static [u8]> {
+    atlas_preview(STROKE_TEXTURE_PREVIEWS, STROKE_TEXTURES.iter().position(|(id, _)| *id == asset)?)
+}
+
+fn atlas_preview(atlas: &'static [u8], index: usize) -> Option<&'static [u8]> {
     let stride = (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize;
-    BUILTIN_TIP_PREVIEWS.get(index * stride..(index + 1) * stride)
+    atlas.get(index * stride..(index + 1) * stride)
 }
 
 pub fn tip_preview_pixels(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
@@ -964,7 +972,16 @@ mod tests {
             let (w, h, pixels) = builtin_stroke_texture_pixels(asset).expect("stroke texture pixels");
             assert_eq!(pixels.len(), (w * h) as usize, "{asset}");
             assert!(hashes.insert(tip_identity(w, h, &pixels)), "{asset} is distinct");
+            assert_eq!(builtin_stroke_texture_preview(asset), Some(&*middle_square_preview(w, h, &pixels)), "{asset} preview matches assets/brushes/texture_previews.gray");
         }
+        assert_eq!(STROKE_TEXTURE_PREVIEWS.len(), STROKE_TEXTURES.len() * (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
+    }
+
+    fn middle_square_preview(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let [w, h, side] = [width, height, width.min(height)].map(|length| length as usize);
+        let [left, top] = [(w - side) / 2, (h - side) / 2];
+        let square: Vec<u8> = (top..top + side).flat_map(|y| &pixels[y * w + left..y * w + left + side]).copied().collect();
+        tip_preview_pixels(side as u32, side as u32, &square)
     }
 
     #[test]
@@ -1013,15 +1030,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes assets/brushes/tip_previews.gray"]
-    fn write_builtin_tip_previews() {
-        let mut atlas = Vec::with_capacity(BUILTIN_TIPS.len() * (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
-        for asset in BUILTIN_TIPS {
+    #[ignore = "writes assets/brushes/tip_previews.gray and texture_previews.gray"]
+    fn write_builtin_previews() {
+        let tips = BUILTIN_TIPS.iter().flat_map(|asset| {
             let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in pixels");
-            atlas.extend_from_slice(&tip_preview_pixels(w, h, &pixels));
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes/tip_previews.gray");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, atlas).unwrap();
+            tip_preview_pixels(w, h, &pixels)
+        }).collect::<Vec<_>>();
+        let textures = builtin_stroke_textures().flat_map(|asset| {
+            let (w, h, pixels) = builtin_stroke_texture_pixels(asset).expect("stroke texture pixels");
+            middle_square_preview(w, h, &pixels)
+        }).collect::<Vec<_>>();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes");
+        std::fs::write(folder.join("tip_previews.gray"), tips).unwrap();
+        std::fs::write(folder.join("texture_previews.gray"), textures).unwrap();
     }
 }

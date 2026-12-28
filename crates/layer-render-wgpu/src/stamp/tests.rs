@@ -3867,61 +3867,6 @@ fn oracle_adjust_grain(raw: f64, brightness: f64, contrast: f64, invert: bool) -
     ((inv - 0.5) * c + 0.5 + brightness).clamp(0.0, 1.0)
 }
 
-fn oracle_apply_grain(tip: f64, g: f64, depth: f64, mode: GrainBlendMode) -> f64 {
-    if tip <= 0.0 {
-        return 0.0;
-    }
-    let d = depth.clamp(0.0, 1.0);
-    if d <= 0.0 {
-        return tip;
-    }
-    let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
-    match mode {
-        GrainBlendMode::Multiply => tip * mix(1.0, g, d),
-        GrainBlendMode::Subtract => (tip - (1.0 - g) * d).clamp(0.0, 1.0),
-        GrainBlendMode::Height => (tip * (1.0 + 4.0 * d) - (1.0 - g) * (4.0 * d)).clamp(0.0, 1.0),
-        GrainBlendMode::LinearHeight => (tip * (1.0 + 2.0 * d) - (1.0 - g) * d).clamp(0.0, 1.0),
-        GrainBlendMode::Outline => {
-            let edge = (1.0 - (2.0 * tip - 1.0).abs()).clamp(0.0, 1.0);
-            mix(tip, tip * g, d * edge).clamp(0.0, 1.0)
-        }
-        GrainBlendMode::Burn => {
-            let inv = 1.0 - tip;
-            let burned = if tip >= 1.0 {
-                1.0
-            } else if g > inv {
-                1.0 - inv / g
-            } else {
-                0.0
-            };
-            mix(tip, burned, d).clamp(0.0, 1.0)
-        }
-        GrainBlendMode::Dodge => {
-            let inv_g = 1.0 - g;
-            let dodged = if inv_g > tip { tip / inv_g } else { 1.0 };
-            mix(tip, dodged, d).clamp(0.0, 1.0)
-        }
-        GrainBlendMode::Overlay => {
-            let ov = if tip < 0.5 {
-                2.0 * tip * g
-            } else {
-                1.0 - 2.0 * (1.0 - tip) * (1.0 - g)
-            };
-            mix(tip, ov, d).clamp(0.0, 1.0)
-        }
-        GrainBlendMode::Darken => mix(tip, tip.min(g), d).clamp(0.0, 1.0),
-        GrainBlendMode::HardMix => {
-            let hm = if tip + g >= 1.0 { 1.0 } else { 0.0 };
-            mix(tip, hm, d).clamp(0.0, 1.0)
-        }
-        GrainBlendMode::Compare => {
-            let th = (1.0 - g) * d;
-            if tip >= th { tip } else { tip * (1.0 - d) }
-        }
-        _ => tip * mix(1.0, g, d),
-    }
-}
-
 fn oracle_bitmap_tip(world: [f64; 2], dab: &Dab, bytes: &[u8], side: u32) -> f64 {
     let rx = f64::from(dab.radii[0].max(0.005));
     let ry = f64::from(dab.radii[1].max(0.005));
@@ -4112,7 +4057,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
                 for dab in &dabs {
                     let tip = oracle_analytic_mask(world, dab, false);
                     let m = if placement == GrainPlacement::CanvasFixed {
-                        oracle_apply_grain(tip, g, 0.7, mode)
+                        mode.apply(tip, g, 0.7)
                     } else {
                         tip
                     };
@@ -4120,7 +4065,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
                     a = a + (1.0 - a) * w;
                 }
                 if placement == GrainPlacement::PerStroke && a > 0.0 {
-                    a = oracle_apply_grain(a, g, 0.7, mode);
+                    a = mode.apply(a, g, 0.7);
                 }
                 let expected_a = (a * 0.9).clamp(0.0, 1.0);
                 let got = pixel_at(&merged, 128, x, y);
@@ -4198,7 +4143,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
             let v = dp[0] * f64::from(xf[2]) + dp[1] * f64::from(xf[3]);
             let raw_g = oracle_sample_r8(&grain_bytes, gside, gside, u, v, true);
             let g = oracle_adjust_grain(raw_g, 0.05, 0.2, false);
-            let m = oracle_apply_grain(tip, g, 0.75, GrainBlendMode::Multiply);
+            let m = GrainBlendMode::Multiply.apply(tip, g, 0.75);
             let rgb = [
                 f64::from(dab.color_rgba_linear[0]),
                 f64::from(dab.color_rgba_linear[1]),
@@ -4939,7 +4884,7 @@ fn m2_tip_reduced_qualification_parity_and_canonical_promotion() {
             }
             let m = match style.grain.as_ref() {
                 Some(gr) if gr.placement == GrainPlacement::CanvasFixed => {
-                    oracle_apply_grain(tip, g, f64::from(dab.material[0]), gr.mode)
+                    gr.mode.apply(tip, g, f64::from(dab.material[0]))
                 }
                 _ => tip,
             };
@@ -4959,7 +4904,7 @@ fn m2_tip_reduced_qualification_parity_and_canonical_promotion() {
             && gr.placement == GrainPlacement::PerStroke
             && s > 0.0
         {
-            s = oracle_apply_grain(s, g, f64::from(gr.depth), gr.mode);
+            s = gr.mode.apply(s, g, f64::from(gr.depth));
         }
         (s * f64::from(style.opacity)).clamp(0.0, 1.0)
     };

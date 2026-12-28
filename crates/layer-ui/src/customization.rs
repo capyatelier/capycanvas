@@ -724,7 +724,9 @@ pub enum CustomizationAction {
 pub struct ContextMenuItem {
     pub page: Option<crate::MenuPageId>,
     pub icon: Option<std::sync::Arc<str>>,
+    pub picture: Option<crate::BrushModePicture>,
     pub label: String,
+    pub detail: Option<std::sync::Arc<str>>,
     pub tooltip: Option<std::sync::Arc<str>>,
     pub selected: Option<bool>,
     pub exclusive: bool,
@@ -737,10 +739,12 @@ pub struct ContextMenuItem {
 impl Serialize for ContextMenuItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()))?;
+        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()) + usize::from(self.picture.is_some()) + usize::from(self.detail.is_some()))?;
         if let Some(page) = &self.page { fields.serialize_field("page", page)?; }
         if let Some(icon) = &self.icon { fields.serialize_field("icon", icon)?; }
+        if let Some(picture) = &self.picture { fields.serialize_field("picture", picture)?; }
         fields.serialize_field("label", &self.label)?;
+        if let Some(detail) = &self.detail { fields.serialize_field("detail", detail)?; }
         if let Some(tooltip) = &self.tooltip { fields.serialize_field("tooltip", tooltip)?; }
         fields.serialize_field("selected", &self.selected)?;
         if self.exclusive { fields.serialize_field("exclusive", &true)?; }
@@ -807,14 +811,19 @@ impl ContextMenuItem {
         self.action.as_ref().is_some_and(menu_keeps_open)
     }
     pub fn command(label: impl Into<String>, action: UiAction) -> Self {
+        Self { action: Some(action), ..Self::plain(label) }
+    }
+    pub(crate) fn plain(label: impl Into<String>) -> Self {
         Self {
             page: None,
+            picture: None,
             label: label.into(),
+            detail: None,
             icon: None,
             tooltip: None,
             selected: None,
             exclusive: false,
-            action: Some(action),
+            action: None,
             enabled: true,
             hint: String::new(),
             bindings: Vec::new(),
@@ -834,26 +843,14 @@ impl ContextMenuItem {
         Self::command(label, UiAction::Customize { action })
     }
     pub(crate) fn heading(label: &str) -> Self {
-        Self { enabled: true, ..Self::submenu(label, Vec::new()) }
+        Self::plain(label)
     }
     pub fn is_heading(&self) -> bool {
         self.action.is_none() && self.enabled && self.sections.is_empty()
     }
     pub fn submenu(label: &str, sections: Vec<Vec<Self>>) -> Self {
         let sections: Vec<_> = sections.into_iter().filter(|s| !s.is_empty()).collect();
-        Self {
-            page: None,
-            label: label.into(),
-            icon: None,
-            tooltip: None,
-            selected: None,
-            exclusive: false,
-            action: None,
-            enabled: !sections.is_empty(),
-            hint: String::new(),
-            bindings: Vec::new(),
-            sections,
-        }
+        Self { enabled: !sections.is_empty(), sections, ..Self::plain(label) }
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

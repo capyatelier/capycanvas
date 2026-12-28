@@ -4,6 +4,8 @@ use layer_ui::{CommandId, ContextMenuItem, Localizer, Platform, ZoomMenu};
 
 use crate::{CapyMenu, CapyTheme};
 
+pub const MODE_PICTURE_SIZES: [[f32; 2]; 2] = [[84.0, 42.0], [112.0, 40.0]];
+
 pub fn menu_sections<A>(
     sections: &[Vec<ContextMenuItem>], platform: Platform, loc: &Localizer,
     bind: impl Fn(&ContextMenuItem) -> Option<A> + Copy,
@@ -15,7 +17,7 @@ pub fn menu_sections<A>(
             .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone()));
         let tooltip = item.tooltip.as_deref().filter(|s| !s.is_empty()).map(|text| ctk::TooltipContent::titled(item.label.as_str(), text));
         PopupItemSpec {
-            label: item.label.clone(), icon: item.icon.as_deref().filter(|s| !s.is_empty()).map(IconId::intern),
+            label: item.label.clone(), detail: item.detail.as_deref().map(str::to_owned), picture: None, icon: item.icon.as_deref().filter(|s| !s.is_empty()).map(IconId::intern),
             shortcut, tooltip, enabled: item.enabled, selected: item.selected.map(if item.exclusive { ChoiceIndicator::Radio } else { ChoiceIndicator::Check }),
             heading: false, keep_open: item.keep_open(),
             has_submenu: !submenu.is_empty(), submenu, action: bind(item),
@@ -135,10 +137,7 @@ mod tests {
 
             let mut checked = PopupItemSpec::command("Checked", Some(0usize));
             checked.selected = Some(ChoiceIndicator::Check(true));
-            let disabled = PopupItemSpec {
-                label: "Disabled".into(), icon: None, shortcut: None, tooltip: None, enabled: false, selected: None,
-                heading: false, keep_open: false, has_submenu: false, submenu: Vec::new(), action: None,
-            };
+            let disabled = PopupItemSpec { enabled: false, ..PopupItemSpec::command("Disabled", None) };
             let second = PopupItemSpec::command("Second", Some(1usize));
             let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
             stack.set_viewport(Rect::new(0., 0., 400., 300.));

@@ -318,17 +318,13 @@ fn page_rows(view: &PhoneMenuView, page: &PhoneMenuPageView) -> (Vec<Vec<PopupIt
         for (i, row) in section.iter().enumerate().filter(|(_, row)| !row.label.is_empty()) {
             let detail = if row.count.is_empty() { row.hint.clone() } else { row.count.clone() };
             rows.push(PopupItemSpec {
-                label: row.label.clone(),
                 icon: row.icon.as_deref().filter(|icon| !icon.is_empty()).map(IconId::intern),
                 shortcut: (!detail.is_empty()).then_some(detail),
-                tooltip: None,
                 enabled: row.enabled,
                 selected: row.selected.map(ChoiceIndicator::Check),
                 heading: row.is_heading,
-                keep_open: false,
                 has_submenu: row.target.is_some(),
-                submenu: Vec::new(),
-                action: None,
+                ..PopupItemSpec::command(row.label.clone(), None)
             });
             parts.push(PhoneMenuPart::Row([s, i]));
         }
@@ -877,19 +873,7 @@ mod tests {
             &root_route,
             "Layers",
             Some("layers"),
-            vec![ContextMenuItem {
-                page: None,
-                icon: Some(Arc::from("settings")),
-                label: "Settings".to_owned(),
-                tooltip: None,
-                selected: None,
-                exclusive: false,
-                action: None,
-                enabled: true,
-                hint: String::new(),
-                bindings: Vec::new(),
-                sections: Vec::new(),
-            }],
+            vec![ContextMenuItem { icon: Some(Arc::from("settings")), action: None, ..ContextMenuItem::command("Settings", layer_ui::UiAction::Invoke { command: CommandId::Fullscreen }) }],
             40.0,
         );
         let filter_bar = CanvasBarView {
@@ -1014,17 +998,9 @@ mod tests {
                 "View",
                 None,
                 vec![ContextMenuItem {
-                    page: None,
                     icon: Some(Arc::from(icon)),
-                    label: "Full Screen".to_owned(),
-                    tooltip: Some(Arc::from("Full Screen")),
                     selected: Some(checked),
-                    exclusive: false,
-                    action: Some(layer_ui::UiAction::Invoke { command: CommandId::Fullscreen }),
-                    enabled: true,
-                    hint: String::new(),
-                    bindings: Vec::new(),
-                    sections: Vec::new(),
+                    ..ContextMenuItem::command("Full Screen", layer_ui::UiAction::Invoke { command: CommandId::Fullscreen }).with_tooltip("Full Screen")
                 }],
                 34.0,
             );

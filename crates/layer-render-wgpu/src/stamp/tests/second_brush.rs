@@ -212,49 +212,6 @@ fn run_grouped(
     canonical_pixels(eng.backend_mut())
 }
 
-fn join_expected(join: SecondBrushJoin, m: f32, s: f32, k: f32) -> f32 {
-    if k <= 0.0 {
-        return m;
-    }
-    if join == SecondBrushJoin::Normal {
-        return (m + k * s * (1.0 - m)).clamp(0.0, 1.0);
-    }
-    if m <= 0.0 {
-        return 0.0;
-    }
-    let damp = |j: f32| m.min(j) + (m / (4.0 / 255.0)).clamp(0.0, 1.0) * (j - m).max(0.0);
-    let raw = match join {
-        SecondBrushJoin::Multiply => m * s,
-        SecondBrushJoin::Wash => m.min(s).min((3.0 * m + s - 1.0).clamp(0.0, 1.0)),
-        SecondBrushJoin::Darken => m.min(s),
-        SecondBrushJoin::Lighten => damp(m.max(s)),
-        SecondBrushJoin::LinearBurn => (m + s - 1.0).max(0.0),
-        SecondBrushJoin::ColorBurn => {
-            if m >= 1.0 {
-                1.0
-            } else if s <= 0.0 {
-                0.0
-            } else {
-                (1.0 - (1.0 - m) / s).max(0.0)
-            }
-        }
-        SecondBrushJoin::ColorDodge => {
-            let j = if s >= 1.0 { 1.0 } else { (m / (1.0 - s)).min(1.0) };
-            damp(j)
-        }
-        SecondBrushJoin::Overlay => {
-            if m < 0.5 { 2.0 * m * s } else { 1.0 - 2.0 * (1.0 - m) * (1.0 - s) }
-        }
-        SecondBrushJoin::HardMix => damp(if m + s >= 1.0 { 1.0 } else { 0.0 }),
-        SecondBrushJoin::Difference => damp((m - s).abs()),
-        SecondBrushJoin::Divide => damp((m / s.max(1.0 / 16384.0)).min(1.0)),
-        SecondBrushJoin::LinearHeight => (m * (2.0 - s)).min(1.0),
-        SecondBrushJoin::LinearLight => damp((m + 2.0 * s - 1.0).clamp(0.0, 1.0)),
-        SecondBrushJoin::Off | SecondBrushJoin::Normal => m,
-    };
-    m + (raw - m) * k
-}
-
 #[test]
 fn second_brush_frame_grouping_matches_across_joins_and_engines() {
     let extent = [256, 128];
@@ -739,7 +696,7 @@ fn second_brush_mirror_symmetry_and_selection_run_once_after_accumulation() {
         let evs = make_pen_stroke(1, &[([248.0, 128.0], 1.0, 10_000_000), ([248.0, 128.0], 1.0, 20_000_000)]);
         draw(&mut eng, &mut input, &evs, 1);
         let px = canonical_pixels(eng.backend_mut());
-        let expected = join_expected(join, 0.5, 0.5, 1.0);
+        let expected = join.combine(0.5, 0.5, 1.0);
         let on_axis = pixel_at(&px, extent[0], 256, 128)[3];
         assert!(
             (on_axis - expected).abs() < 3e-3,
@@ -811,7 +768,7 @@ fn second_brush_every_join_finish_second_and_two_colors() {
     for join in SecondBrushJoin::ACTIVE {
         for (m, s, k) in [(0.6, 0.4, 1.0), (0.3, 0.75, 0.7)] {
             let got = eval_gpu(join, m, s, k);
-            let exp = join_expected(join, m, s, k);
+            let exp = join.combine(m, s, k);
             assert!((got - exp).abs() < 3e-3, "{join:?} m={m} s={s} k={k}: got {got} expected {exp}");
         }
     }
@@ -854,7 +811,7 @@ fn second_brush_every_join_finish_second_and_two_colors() {
     let faint_m = 2.0 / 255.0;
     for starred in [Lighten, ColorDodge, HardMix, Difference, Divide, LinearLight] {
         let got_inc = eval_gpu(starred, faint_m, 1.0, 1.0);
-        let exp_inc = join_expected(starred, faint_m, 1.0, 1.0);
+        let exp_inc = starred.combine(faint_m, 1.0, 1.0);
         assert!((got_inc - exp_inc).abs() < 2e-3, "starred {starred:?} damped increase: got {got_inc} expected {exp_inc}");
     }
     let got_dec = eval_gpu(HardMix, faint_m, 0.0, 1.0);

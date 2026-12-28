@@ -511,7 +511,7 @@ brush-settings-type-about-watercolor = Симуляция жидкости в р
 brush-settings-type-about-blender = Размазывает цвет, уже лежащий на слое, не добавляя нового. Каждая точка под кистью берёт цвет оттуда, откуда кисть только что пришла, поэтому цвета тянутся вдоль штриха и смешиваются с фоном.
 brush-settings-type-about-liquify = Искажает изображение вместо рисования по нему. Каждый штрих меняет карту смещения, хранящую сдвиг каждой точки. Картинка всегда перерисовывается с оригинала по этой карте, поэтому многократные проходы по одному месту не размывают её.
 brush-settings-texture-image = Изображение
-brush-settings-texture-canvas-paper = Бумага холста
+brush-settings-texture-canvas-paper = Бумага этого рисунка
 brush-settings-texture-import = Импортировать изображение текстуры
 tool-setting-about-size = Ширина каждого штриха в пикселях.
 tool-setting-about-flow = Сколько краски кладёт кисть.
@@ -1047,6 +1047,43 @@ brush-settings-works-when-above = Работает, когда «{ $setting }» 
 brush-settings-works-when-below = Работает, когда «{ $setting }» меньше { $value }
 brush-settings-works-when-either = Работает, когда «{ $first }» или «{ $second }» больше 0 %
 brush-settings-works-with-texture = Работает, когда у кисти есть текстура
+brush-settings-works-without-mixing = Работает, когда кисть не смешивает цвета
+brush-settings-works-with-pressure-size = Работает, когда при более сильном нажатии кисть становится больше
 brush-settings-works-with-second-tip = Работает, когда у кисти есть второй наконечник
 tool-setting-about-grain-paper-tooth = Насколько сильно зерно бумаги рисунка прерывает штрих.
 tool-setting-about-grain-paper-tooth-fallback = Использует «{ $fallback }», когда у рисунка нет текстуры бумаги.
+brush-settings-all-tips = Все кончики
+brush-settings-all-textures = Все текстуры
+brush-settings-close-library = Закрыть библиотеку
+brush-settings-pictures-all = Все
+brush-settings-pictures-sponge = Губка
+brush-settings-pictures-cloth = Ткань
+brush-settings-pictures-wall = Стена
+brush-settings-pictures-plants = Растения
+brush-settings-pictures-imported = Импорт
+brush-settings-pictures-own = Своё у этой кисти
+brush-settings-pictures-limit = до { $count }
+brush-settings-pictures-full = Можно не больше { $count } изображений. Сначала уберите одно.
+brush-settings-pictures-with = С настройками: { $mode }, { $placement }
+brush-settings-pictures-brings = { $name }. Вместе с ней включаются { $mode } и { $placement }.
+brush-settings-pictures-count = { $count ->
+    [one] { $count } изображение
+    [few] { $count } изображения
+    [many] { $count } изображений
+   *[other] { $count } изображения
+}
+brush-settings-about-join-mask = Краска остаётся только там, где сходятся оба кончика
+brush-settings-about-join-wash = Оставляет более слабый из двух и разрывает самую слабую краску
+brush-settings-about-join-normal = Добавляет свою краску к краске первого кончика
+brush-settings-about-join-darken = Оставляет более слабый из двух
+brush-settings-about-join-lighten = Оставляет более плотный из двух
+brush-settings-about-join-linear-burn = Съедает слабые места
+brush-settings-about-join-color-burn = Съедает слабые места, плотная краска остаётся
+brush-settings-about-join-color-dodge = Делает краску плотнее там, где касается
+brush-settings-about-join-overlay = Слабое становится слабее, плотное плотнее
+brush-settings-about-join-hard-mix = Полная краска или никакой, без середины
+brush-settings-about-join-difference = Там, где кончики перекрываются, равное количество краски взаимно убирается
+brush-settings-about-join-divide = Плотнее там, где второй кончик слабый
+brush-settings-about-join-linear-height = До двух раз плотнее там, где второй кончик слабый
+brush-settings-about-join-linear-light = Слабый второй кончик убирает краску, плотный добавляет
+brush-settings-about-join-two-colors = Подмешивает второй цвет в свежую краску

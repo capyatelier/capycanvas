@@ -1833,7 +1833,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         let before = self.tools.values(preset);
-        self.try_mutate_session(|m| m.tools.set_texture(preset, crate::SavedBrushTexture::Image { asset }))?;
+        self.papers.note_choice(crate::paper_library::BrushAssetKind::Texture, &asset);
+        self.reorder_pictures(crate::BrushPictureLibrary::Texture);
+        self.try_mutate_session(|m| m.tools.choose_texture(preset, crate::SavedBrushTexture::Image { asset }, m.localization))?;
         let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_TEXTURE, preset);
         self.record_brush_values_edit(preset, before, label);
         if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {

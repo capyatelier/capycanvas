@@ -16,7 +16,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_settings_action(&mut self, action: BrushSettingsAction) -> GateResult<UiChange> {
         use BrushSettingsAction::{BeginRename, CancelRename, Close, More, Open, OpenPenInput, Search, Section, TogglePenInput};
         let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. } | TogglePenInput { .. }
-            | BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew);
+            | BrushSettingsAction::Pictures { .. } | BrushSettingsAction::PictureGroup { .. } | BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew);
         let touches_panel = !matches!(
             action,
             Close
@@ -102,7 +102,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             BrushSettingsAction::Search { query } => {
-                self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.query = query;
+                let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                if session.pictures.open.is_some() { session.pictures = Default::default(); }
+                session.query = query;
             }
             BrushSettingsAction::PadSize { size, scale, text } => {
                 if !size.into_iter().chain([scale]).all(|value| value.is_finite() && value > 0.) || !text.as_flattened().iter().all(|value| value.is_finite()) {
@@ -271,6 +273,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let redo = matches!(action, BrushSettingsAction::Redo);
                 extra_regions |= self.apply_brush_window_step(redo)? | crate::regions::COMMANDS | crate::regions::HOST;
+                if let Some(session) = self.brush_settings.as_mut() { session.pictures.lead.clear(); }
             }
             BrushSettingsAction::ShowInToolPanel { setting } => {
                 let preset = self.state.brush.preset;
@@ -508,9 +511,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                 };
+                self.reorder_pictures(target.into());
                 self.set_brush_tip(preset, target, next)?;
             }
             BrushSettingsAction::SelectTipImage { target, asset } => {
+                self.note_picture_choice(target.into(), &asset);
                 let preset = self.state.brush.preset;
                 let next = if self.one_tip_image(preset, target) {
                     self.tools.tip_of(preset, target)?.with_first_image(asset)
@@ -520,6 +525,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.set_brush_tip(preset, target, next)?;
             }
             BrushSettingsAction::ToggleTipImage { target, asset } => {
+                self.note_picture_choice(target.into(), &asset);
                 let preset = self.state.brush.preset;
                 let current = self.tools.tip_of(preset, target)?;
                 let mut assets = current.assets().to_vec();
@@ -559,11 +565,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                     BrushSettingsAction::SelectTextureImage { asset } => brush_settings::SavedBrushTexture::from_asset(asset),
                     _ => brush_settings::SavedBrushTexture::Off,
                 };
-                self.try_mutate_session(|m| m.tools.set_texture(preset, texture))?;
+                self.note_picture_choice(BrushPictureLibrary::Texture, texture.tile_id());
+                let brought = self.try_mutate_session(|m| m.tools.choose_texture(preset, texture, m.localization))?;
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
                 self.select_brush_preserving_use(preset)?;
                 self.on_live_brush_texture_edited();
+                self.on_live_brush_settings_edited(brought, None);
+            }
+            BrushSettingsAction::Pictures { library } => {
+                let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                if !session.query.is_empty() {
+                    session.query.clear();
+                    session.section = library.section();
+                }
+                session.pictures.toggle(library);
+            }
+            BrushSettingsAction::PictureGroup { group } => {
+                self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.pictures.group = group;
             }
             BrushSettingsAction::ImportTexture => {
                 let preset = self.state.brush.preset;
@@ -709,6 +728,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(paper_id) = document_paper {
             return self.papers.preview(&paper_id).or_else(|| self.papers.preview(layer_core::paper::DEFAULT_PAPER));
         }
+        if let Some(preview) = layer_core::tip_masks::builtin_stroke_texture_preview(id) { return Some(preview.into()); }
         let raw = layer_core::paper::paper_id_from_asset(id).unwrap_or(id);
         self.papers.preview(raw)
     }
@@ -1028,12 +1048,47 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn set_brush_tip(&mut self, preset: u32, target: brush_settings::TipTarget, tip: brush_settings::SavedBrushTip) -> GateResult<()> {
-        self.try_mutate_session(|m| m.tools.set_tip(preset, target, tip))?;
+        let waking = self.second_tip_waking(target);
+        self.try_mutate_session(|m| {
+            m.tools.set_tip(preset, target, tip)?;
+            waking.iter().try_for_each(|(id, value)| m.tools.set_override(preset, id, *value, m.localization))
+        })?;
         self.brush_history.break_coalescing();
         self.observe_brush_values(preset);
         self.select_brush_preserving_use(preset)?;
+        self.on_live_brush_settings_edited(waking, None);
         self.on_live_brush_tip_edited(target);
         Ok(())
+    }
+
+    fn second_tip_waking(&self, target: brush_settings::TipTarget) -> Vec<(String, f32)> {
+        let (base, brush, stroke) = (self.state.brush.base, self.engine.configured_brush(), self.stroke_use(self.state.brush.tool, &self.state.colors));
+        let off = target == brush_settings::TipTarget::Second && tool_settings::shown_second_mode(base, brush, stroke) == tool_settings::SECOND_MODE_OFF;
+        off.then(|| tool_settings::waking_second_mode(base, brush, stroke)).flatten()
+            .map(|mode| ("second_mode".to_owned(), f32::from(mode))).into_iter().collect()
+    }
+
+    fn settle_pictures(&mut self, preset: u32) {
+        let picture = |texture: brush_settings::SavedBrushTexture| vec![texture.tile_id().to_owned()];
+        let pictures = |tip: Result<brush_settings::SavedBrushTip, String>| tip.map(|tip| tip.assets().to_vec()).unwrap_or_default();
+        let Some(session) = self.brush_settings.as_mut() else { return };
+        let own = self.tools.type_defaults(preset).map(|brush| brush_settings::SavedBrushTexture::from_grain(brush.grain.as_ref())).unwrap_or_default();
+        let current = self.tools.textures.get(&preset).unwrap_or(&own).clone();
+        session.pictures.settle(BrushPictureLibrary::Texture, &picture(current), &picture(own), self.papers.recent_choices(crate::paper_library::BrushAssetKind::Texture));
+        for target in [TipTarget::Primary, TipTarget::Second] {
+            session.pictures.settle(target.into(), &pictures(self.tools.tip_of(preset, target)), &pictures(self.tools.type_tip(preset, target)),
+                self.papers.recent_choices(crate::paper_library::BrushAssetKind::Tip));
+        }
+    }
+
+    pub(super) fn reorder_pictures(&mut self, library: BrushPictureLibrary) {
+        if let Some(session) = self.brush_settings.as_mut() { session.pictures.lead.remove(&library); }
+    }
+
+    fn note_picture_choice(&mut self, library: BrushPictureLibrary, picture: &str) {
+        if self.brush_settings.as_ref().is_some_and(|session| session.pictures.open == Some(library)) {
+            self.papers.note_choice(library.kind(), picture);
+        }
     }
 
     pub(super) fn apply_imported_tip_to_brush(&mut self, preset: u32, target: brush_settings::TipTarget, asset: String, replace_first: bool) -> GateResult<()> {
@@ -1041,6 +1096,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         let current = self.tools.tip_of(preset, target)?;
+        let picture = asset.clone();
         let next = match current {
             current if replace_first => current.with_first_image(asset),
             brush_settings::SavedBrushTip::Images { mut assets, order } => {
@@ -1052,6 +1108,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => brush_settings::SavedBrushTip::Image { asset },
         };
         let before = self.tools.values(preset);
+        self.papers.note_choice(crate::paper_library::BrushAssetKind::Tip, &picture);
+        self.reorder_pictures(target.into());
         self.try_mutate_session(|m| m.tools.set_tip(preset, target, next))?;
         let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_TIP, preset);
         self.record_brush_values_edit(preset, before, label);
@@ -1453,6 +1511,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         (placed, narrow, false)
     }
 
+    pub(super) fn taper_choice(&self) -> Option<ToolOption> {
+        let items = tool_settings::TAPER_COMMANDS.into_iter().map(|command| {
+            let state = self.command(command);
+            state.choice_item(state.label.clone())
+        }).collect();
+        tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
+            true, &self.state.tool_settings, items, &self.state.localization)
+    }
+
     pub(super) fn color_mixing_choice(&self) -> ToolOption {
         let items = tool_settings::COLOR_MIXING_COMMANDS.into_iter().map(|command| {
             let state = self.command(command);
@@ -1583,7 +1650,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if session.settled.as_ref().is_none_or(|(settled, _)| *settled != preset) {
             session.settled = Some((preset, tool_settings::in_use(self.engine.configured_brush())));
+            session.pictures = Default::default();
         }
+        self.settle_pictures(preset);
         let Some(session) = self.brush_settings.as_ref() else { return };
         let space = self.engine.document().composition().color.space;
         let Ok(base_defaults) = self.tools.defaults_in(preset, space) else {
@@ -1610,16 +1679,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
             .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
-        let choices_for = |brush: &layer_core::BrushSnapshot, defaults: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
+        let choices_for = |brush: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
                 && self.keeps_offering(choice.id, brush)
                 && (!tool_settings::is_color_setting(choice.id)
                     || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))
                 && tool_settings::second_tip_shows(self.state.brush.base, choice.id, brush)
                 && self.second_tip_setting_applies(choice.id)
-                && (choice.id != "squash_direction"
-                    || (brush.aspect - 1.0).abs() > 1e-6
-                    || (defaults.aspect - 1.0).abs() > 1e-6)
+                && (choice.id != "squash_direction" || ["roundness", "thickness"].iter().any(|id| tool_settings::supports(brush, id)))
         }).map(|choice| {
             let second_mode = choice.id == "second_mode";
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
@@ -1638,7 +1705,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }).collect())
             }
         }).collect::<Vec<_>>();
-        choices.extend(choices_for(brush, &defaults));
+        choices.extend(tool_settings::taper_blocked(brush).and_then(|_| self.taper_choice()));
+        choices.extend(choices_for(brush));
         if tool_settings::color_mixing_in_settings_for(self.state.brush.base, brush) {
             choices.push(self.color_mixing_choice());
         }
@@ -1722,7 +1790,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !self.state.tool_settings.iter().any(|live| live.id == control.id))
                 .map(|control| control.with_details(probe, Some(probe_defaults), localization))
                 .collect::<Vec<_>>(),
-            choices_for(probe, probe_defaults).into_iter()
+            choices_for(probe).into_iter()
                 .filter(|option| option_id(option).is_some_and(|id| dormant_page(id, "") && !choices.iter().any(|live| option_id(live) == Some(id))))
                 .collect::<Vec<_>>(),
         ));
@@ -1778,6 +1846,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         view.tile_scale = tile_scale;
         if session.library_sheet.is_some() {
             view.library = Some(Arc::new(self.build_brush_library_view(session)));
+        }
+        if let Some(session) = self.brush_settings.as_mut()
+            && session.pictures.open.is_some_and(|library| view.pictures(library).is_none())
+        {
+            session.pictures.open = None;
         }
         if self.state.command_available(CommandId::EditLastStroke) {
             view.edit_last_stroke = Some(self.edit_last_stroke_bar());

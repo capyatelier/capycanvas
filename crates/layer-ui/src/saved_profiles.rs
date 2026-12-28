@@ -92,8 +92,7 @@ pub struct ProfileManagerView {
 }
 
 fn item(label: String, action: UiAction) -> ContextMenuItem {
-    ContextMenuItem { page: None, icon: None, label, selected: None, exclusive: false, action: Some(action), enabled: true, hint: String::new(),
-        tooltip: None, bindings: Vec::new(), sections: Vec::new() }
+    ContextMenuItem::command(label, action)
 }
 
 pub fn library_sections(purpose: &ProfilePickerPurpose, document: Option<&ColorProfile>, saved: &[SavedProfile], target: ProfileTarget, localizer: &Localizer,

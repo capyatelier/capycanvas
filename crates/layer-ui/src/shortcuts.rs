@@ -1728,32 +1728,10 @@ mod tests {
         settings
             .shortcuts
             .insert("size.1.5".into(), vec![key("i", true, true)]);
-        let item = ContextMenuItem {
-            page: None,
-            label: "Translated size".into(),
-            icon: None,
-            hint: "Default icon".into(),
-            tooltip: None,
-            bindings: Vec::new(),
-            selected: Some(false), exclusive: true,
-            enabled: true,
-            action: Some(action),
-            sections: Vec::new(),
-        };
+        let item = ContextMenuItem { hint: "Default icon".into(), ..ContextMenuItem::command("Translated size", action).radio(false) };
         let menu = ContextMenu {
             title: "Context".into(),
-            sections: vec![vec![ContextMenuItem {
-                page: None,
-                label: "Submenu".into(),
-                icon: None,
-                bindings: Vec::new(),
-                hint: String::new(),
-                tooltip: None,
-                selected: None, exclusive: false,
-                enabled: true,
-                action: None,
-                sections: vec![vec![item]],
-            }]],
+            sections: vec![vec![ContextMenuItem::submenu("Submenu", vec![vec![item]])]],
         }
         .with_shortcuts(&settings, Platform::Android);
         let wire = serde_json::to_value(&menu).unwrap();

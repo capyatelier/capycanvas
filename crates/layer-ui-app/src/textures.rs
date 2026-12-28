@@ -23,6 +23,7 @@ pub enum TileImage {
     Paper,
     BrushTip,
     BrushTexture,
+    BrushModes,
 }
 
 impl TileImage {
@@ -59,7 +60,7 @@ mod tests {
 
     #[test]
     fn tile_images_of_different_kinds_never_share_a_key() {
-        let kinds = [TileImage::Paper, TileImage::BrushTip, TileImage::BrushTexture];
+        let kinds = [TileImage::Paper, TileImage::BrushTip, TileImage::BrushTexture, TileImage::BrushModes];
         for (index, kind) in kinds.into_iter().enumerate() {
             assert!(kinds[index + 1..].iter().all(|other| other.key("paper:cold-press") != kind.key("paper:cold-press")));
         }

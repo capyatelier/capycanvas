@@ -3,7 +3,7 @@
 
 Pass tip names to redraw only those. Needs NumPy and Pillow. After a change,
 refresh the chooser pictures with the ignored layer-core test
-write_builtin_tip_previews.
+write_builtin_previews.
 """
 import sys
 from pathlib import Path

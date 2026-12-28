@@ -577,6 +577,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub tools: Vec<PageButton<'a, I>>,
     pub tool_rule_before: Option<usize>,
     pub side: Option<PanelRail<'a, I>>,
+    pub form_head: Option<Form<'a, I>>,
     pub form: Form<'a, I>,
     pub form_style: FormStyle,
     pub scroll: &'a ScrollView,
@@ -744,10 +745,13 @@ pub struct PanelRail<'a, I> {
     pub footer: Option<BrushTypeFooter<'a, I>>,
 }
 
+const PINNED_HEAD_ROOM: f32 = 120.0;
+
 struct PaneForms<'p, 'a, I, K> {
     side: Option<&'p Form<'a, I>>,
     rail: Option<f32>,
     rail_footer: Option<&'p BrushTypeFooter<'a, I>>,
+    form_head: Option<&'p Form<'a, I>>,
     form: &'p Form<'a, I>,
     scroll: &'p ScrollView,
     pool: &'p StableTransformPool<K>,
@@ -768,7 +772,7 @@ struct PaneForms<'p, 'a, I, K> {
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
-        Self { side: page.side.as_ref().map(|side| &side.form), rail: None, rail_footer: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
+        Self { side: page.side.as_ref().map(|side| &side.form), rail: None, rail_footer: None, form_head: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
             slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None, end_inset: 0.0 }
     }
 }
@@ -1135,6 +1139,13 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         [0.0; 3]
     };
     let form_width = (content.width - 2.0 * col_pad_x).max(0.0);
+    let form_head = page.form_head.map(|form| (form, col_pad_top + form.height(ctx, theme, form_width, form_style)));
+    let pinned_form_head = form_head.filter(|(_, height)| content.height >= height + PINNED_HEAD_ROOM);
+    let form_head_at = |x: f32, y: f32, height: f32| Rect::new(x + col_pad_x, y + col_pad_top, form_width, height - col_pad_top);
+    let (content, form_head_rect) = match pinned_form_head {
+        Some((_, height)) => (Rect::new(content.x, content.y + height, content.width, content.height - height), Some(form_head_at(content.x, content.y, height))),
+        None => (content, None),
+    };
     let leading = if pinned_head.is_none() {
         page.side.filter(|_| page.stacked).map(|side| {
             let w = if brush_panel { (content.width - 2.0 * chip_inset).max(0.0) } else { form_width };
@@ -1145,7 +1156,8 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     };
     let bar_h = floating_toggle_bar_height(theme);
     let toggle_h = page.toggle_bar.as_ref().map_or(0.0, |_| bar_h + 1.0);
-    let lead = toggle_h + leading.map_or(0.0, |(_, height)| height + if brush_panel { 16.0 } else { gap });
+    let above_head = toggle_h + leading.map_or(0.0, |(_, height)| height + if brush_panel { 16.0 } else { gap });
+    let lead = above_head + form_head.filter(|_| pinned_form_head.is_none()).map_or(0.0, |(_, height)| height);
     let height = lead + col_pad_top + page.form.height(ctx, theme, form_width, form_style) + col_pad_bottom + page.end_inset;
     let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
     let rail_target = page.rail_scroll.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
@@ -1211,6 +1223,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         let strip_scroll: Option<&mut StripScroll<'_, O>> = strip.map(|_| &mut begin_strip as &mut StripScroll<'_, O>);
         side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images), top_fade: false });
     }
+    if let (Some((form, _)), Some(rect)) = (form_head, form_head_rect) {
+        form.paint(ctx, theme, rect, form_style, &mut FormBinding { owner, parent: page.parent, clip: rect, bind: &mut bind, thumb: &mut thumb, rows: rows("head"), strip: None, loc, missing_images: Some(missing_images), top_fade: false });
+    }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
@@ -1232,6 +1247,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             };
             let strip_scroll: Option<&mut StripScroll<'_, O>> = (brush_panel && strip.is_some()).then_some(&mut begin_strip as &mut StripScroll<'_, O>);
             side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images), top_fade: brush_panel });
+        }
+        if let (Some((form, height)), None) = (form_head, form_head_rect) {
+            form.paint(ctx, theme, form_head_at(rect.x, rect.y + above_head, height), form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("head"), strip: None, loc, missing_images: Some(missing_images), top_fade: brush_panel });
         }
         let rest = Rect::new(rect.x + col_pad_x, rect.y + lead + col_pad_top, (rect.width - 2.0 * col_pad_x).max(0.0), (rect.height - lead - col_pad_top - col_pad_bottom).max(0.0));
         page.form.paint(ctx, theme, rest, form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None, loc, missing_images: Some(missing_images), top_fade: brush_panel });
@@ -1573,7 +1591,7 @@ pub fn mount_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         PanelHost::Embedded { parent, .. } => parent,
     };
     let m = &theme.metrics;
-    let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), rail_footer: panel.side.as_ref().and_then(|rail| rail.footer.as_ref()), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
+    let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), rail_footer: panel.side.as_ref().and_then(|rail| rail.footer.as_ref()), form_head: panel.form_head.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, form_style: panel.form_style,
         page: Some(panel.page), rows: Some(m.motion.list()),
         rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
@@ -3152,7 +3170,7 @@ mod tests {
                             tool_rule_before: None,
                             side: None,
                             form: Form { blocks: Vec::new() },
-                            form_style: FormStyle::Panel,
+                            form_head: None, form_style: FormStyle::Panel,
                             scroll: &scroll,
                             rail_scroll: None,
                             strip: None,
@@ -3387,7 +3405,7 @@ mod tests {
                     tool_rule_before: None,
                     side: None,
                     form: Form { blocks: Vec::new() },
-                    form_style: FormStyle::Panel,
+                    form_head: None, form_style: FormStyle::Panel,
                     scroll: &scroll,
                     rail_scroll: None,
                     strip: None,

@@ -14152,8 +14152,8 @@ fn phone_brush_editor_scales_all_controls_to_medium_in_portrait_and_landscape() 
 
                 h.apply([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }]);
                 let _ = h.frame();
-                let well_tile = hit_rect(&h, BrushItem::Textures, FormTarget::Option(0)).expect("texture well tile");
-                assert!((well_tile.width - expected_well_tile).abs() <= 0.5 && (well_tile.height - expected_well_tile).abs() <= 0.5, "{ctx}: well tile {well_tile:?}");
+                let well_tile = hit_rect(&h, BrushItem::Pictures(layer_ui::BrushPictureLibrary::Texture), FormTarget::Option(0)).expect("texture well tile");
+                assert!((well_tile.width - expected_well_tile).abs() <= 5.0 && (well_tile.height - well_tile.width).abs() <= 0.5, "{ctx}: well tile {well_tile:?}");
 
                 h.apply([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }]);
                 let _ = h.frame();

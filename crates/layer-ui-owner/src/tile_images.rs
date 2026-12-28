@@ -30,6 +30,11 @@ impl TileImages {
         for req in requests {
             let key = req.key();
             let preview = match req.kind {
+                TileImage::BrushModes => {
+                    let owner = self.owner.clone();
+                    self.worker.run(move || send(&owner, &req, &layer_ui::BrushModePicture::draw_sheet(&req.id)));
+                    continue;
+                }
                 TileImage::Paper => session.paper_preview(&req.id).map(TilePixels::Shared),
                 TileImage::BrushTip => session.tip_preview(&req.id),
                 TileImage::BrushTexture => session.texture_preview(&req.id).map(TilePixels::Shared),
@@ -40,15 +45,15 @@ impl TileImages {
                 continue;
             };
             let owner = self.owner.clone();
-            let kind = req.kind;
-            let side = req.side;
-            self.worker.run(move || {
-                let rgba = preview.iter().flat_map(|&value| match kind {
-                    TileImage::BrushTip => [value; 4],
-                    TileImage::Paper | TileImage::BrushTexture => [value, value, value, 255],
-                }).collect();
-                owner.send(OwnerMsg::TileImageReady(CompMsg::UploadTexture { key: tile_image_key(key), pool: tile_image_pool(), width: side, height: side, rgba }));
-            });
+            self.worker.run(move || send(&owner, &req, &preview));
         }
     }
+}
+
+fn send(owner: &OwnerSender, req: &TileImageRequest, preview: &[u8]) {
+    let rgba = preview.iter().flat_map(|&value| match req.kind {
+        TileImage::BrushTip | TileImage::BrushModes => [value; 4],
+        TileImage::Paper | TileImage::BrushTexture => [value, value, value, 255],
+    }).collect();
+    owner.send(OwnerMsg::TileImageReady(CompMsg::UploadTexture { key: tile_image_key(req.key()), pool: tile_image_pool(), width: req.side, height: req.side, rgba }));
 }

@@ -4,7 +4,7 @@ use crate::interaction::Interaction;
 use crate::overlay::popup_scene;
 use crate::overlay::stack::{PopoverSurface, PopupItemLayout, PopupModel};
 use crate::paint::PaintCtx;
-use crate::style::{FocusRing, MenuCatalog, MenuStyle, TypeStyle};
+use crate::style::{Border, FocusRing, MenuCatalog, MenuStyle, TypeStyle};
 
 pub struct MenuPopup<'a, C, M, A> {
     pub class: C,
@@ -109,6 +109,32 @@ pub(super) fn resolve_menu_item_state<A>(
         .with(Interaction::DISABLED, !item.enabled && !item.heading)
 }
 
+fn paint_picture_item<A, T, O>(ctx: &mut PaintCtx<'_, T, O>, item: &PopupItemLayout<A>, picture: super::PopupPicture, rect: Rect, state: Interaction, style: &MenuStyle) {
+    let chosen = state.contains(Interaction::SELECTED);
+    let focus_ring = state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing { color: style.check_color, width: 2.0, offset: -2.0 });
+    let border = if chosen { Border { width: 2.0, color: style.check_color } } else { Border::NONE };
+    ctx.declare(rect).radii(Radii::uniform(style.item_radius)).fill(style.item_fill).border(border).focus_ring(focus_ring).finish();
+    let detail_height = |ctx: &mut PaintCtx<'_, T, O>, width: f32| item.detail.as_ref().map_or(0.0, |detail| ctx.measure_text(detail, style.shortcut_text, Some(width)).height);
+    let [width, height] = picture.size;
+    let label = style.text.line_height;
+    let (image, text) = if picture.above {
+        let image = Rect::new(rect.x + style.item_pad_x, rect.y + ((rect.height - height - label) * 0.5).round(), width, height);
+        (image, Rect::new(image.x, image.max_y(), rect.width - 2.0 * style.item_pad_x, label))
+    } else {
+        let image = Rect::new(rect.x + style.item_pad_x, rect.y + ((rect.height - height) * 0.5).round(), width, height);
+        let x = image.max_x() + style.shortcut_gap;
+        let room = (rect.max_x() - style.item_pad_x - x).max(0.0);
+        let text = label + detail_height(ctx, room);
+        (image, Rect::new(x, rect.y + ((rect.height - text) * 0.5).round(), room, text))
+    };
+    if let Some(texture) = picture.texture { ctx.declare(image).image(texture, picture.uv, style.text_color).finish(); }
+    ctx.declare(Rect { height: label, ..text }).text(item.label.as_str(), style.text, style.text_color, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    if let Some(detail) = &item.detail {
+        ctx.declare(Rect::new(text.x, text.y + label, text.width, text.height - label)).text(detail.as_str(), style.shortcut_text, style.text_color, TextAlign::Start).max_lines(None).finish();
+    }
+}
+
 pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     ctx: &mut PaintCtx<'_, T, O>,
     class: C,
@@ -142,6 +168,10 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     }
     if let Some(row) = style.check_row.filter(|_| item.is_check_row()) {
         paint_check_row(ctx, item, item_rect, &style, &row);
+        return;
+    }
+    if let Some(picture) = item.picture {
+        paint_picture_item(ctx, item, picture, item_rect, state, &style);
         return;
     }
     let focus_ring = (style.item_focus_ring && state.contains(Interaction::FOCUS_VISIBLE)).then_some(FocusRing {

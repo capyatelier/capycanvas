@@ -933,7 +933,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         for (tip_target, well) in [(crate::brush_settings::TipTarget::Primary, &view.tip_well), (crate::brush_settings::TipTarget::Second, &view.second_tip_well)] {
             let Some(well) = well else { continue };
             builder.push_action(target, reset(tip_target.setting_id()));
-            for a in well.shape_options.iter().filter(|o| o.enabled).map(|o| &o.action).chain(well.tiles.iter().map(|t| &t.action)).chain(well.import.iter().map(|i| &i.action)) {
+            for a in well.shape_options.iter().filter(|o| o.enabled).map(|o| &o.action) {
                 builder.push_action(target, a.clone());
             }
             if let Some(order) = &well.order { builder.push_brush_choice(target, order); }
@@ -941,8 +941,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
         if let Some(tex) = &view.texture_well {
             builder.push_action(target, reset("texture"));
-            for a in tex.tiles.iter().map(|t| &t.action).chain(tex.import.iter().map(|i| &i.action)) { builder.push_action(target, a.clone()); }
             builder.push_brush_menu(target, &tex.menu);
+        }
+        for pictures in [BrushPictureLibrary::Tip, BrushPictureLibrary::SecondTip, BrushPictureLibrary::Texture].into_iter().filter_map(|library| view.pictures(library)) {
+            for action in pictures.tiles.iter().map(|tile| &tile.action).chain(pictures.groups.iter().map(|group| &group.action)).chain([&pictures.toggle, &pictures.import.action]) {
+                builder.push_action(target, action.clone());
+            }
         }
         for input in &view.pen.active {
             builder.push_action(target, brush(BrushSettingsAction::TogglePenInput { input: input.input }));

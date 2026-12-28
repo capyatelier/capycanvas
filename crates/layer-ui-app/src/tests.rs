@@ -12930,7 +12930,7 @@ fn mounted_g_pen_taper_segments_follow_all_four_modes_in_both_themes() {
 }
 
 #[test]
-fn brush_editor_hides_taper_controls_for_wet_stamp_brushes_in_both_themes() {
+fn brush_editor_dims_taper_for_wet_stamp_brushes_in_both_themes() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
     use layer_core::DefaultBrushPreset;
@@ -12971,15 +12971,15 @@ fn brush_editor_hides_taper_controls_for_wet_stamp_brushes_in_both_themes() {
                 let _ = host.build_scene(vp, 1.0, Some(dark), t);
                 tick += 1;
                 let view = session.state().brush_settings.as_ref().unwrap();
-                assert!(view.choice_or_order("taper").is_none(), "{preset:?} dark={dark}: taper choice must be absent");
+                assert!(view.choice_or_order("taper").is_some_and(|taper| !taper.enabled && !taper.basic), "{preset:?} dark={dark}: taper waits under More");
                 assert!(
                     !view.shown.iter().flat_map(|g| &g.rows).any(|r| r.setting.id.starts_with("taper_")),
                     "{preset:?} dark={dark}: taper sliders must be absent"
                 );
                 let tree = host.build_accessibility_tree();
                 assert!(
-                    !tree.nodes.iter().any(|(id, _)| *id == taper_eye),
-                    "{preset:?} dark={dark}: mounted taper eye must be absent"
+                    tree.nodes.iter().filter(|(id, _)| *id == taper_eye).all(|(_, eye)| eye.is_disabled()),
+                    "{preset:?} dark={dark}: a dimmed taper can't go to the tool panel"
                 );
             }
             assert!(
@@ -14110,7 +14110,8 @@ fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
         session.dispatch(UiAction::BrushSettings { action }).unwrap();
     }
     let well = session.state().brush_settings.as_ref().unwrap().second_tip_well.clone().unwrap();
-    assert!(well.shape_changed && well.shape_options.iter().all(|option| !option.enabled), "{:?}", well.shape_options);
+    let usable = well.shape_options.iter().map(|option| (option.shape, option.enabled)).collect::<Vec<_>>();
+    assert!(well.shape_changed && usable == [(BrushTipShape::Round, false), (BrushTipShape::Image, true), (BrushTipShape::Images, false)], "{usable:?}");
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let mut snap = snap_from(&mut session, None, 1);
@@ -14127,7 +14128,7 @@ fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
         Some(host.build_accessibility_tree())
     })).take(40).find(|tree| tree.nodes.iter().any(|(id, _)| *id == node(T::Option(0)))).expect("scrolling reaches the second tip shapes");
     let disabled = |target| tree.nodes.iter().find(|(id, _)| *id == node(target)).map(|(_, n)| n.is_disabled());
-    assert_eq!(disabled(T::Option(0)), Some(true), "the one fixed Image shape can't be tapped");
+    assert_eq!(disabled(T::Option(0)), Some(true), "Two colors takes an image, never the round tip");
     assert_eq!(disabled(T::Reset), Some(false), "its reset dot still can");
 }
 
@@ -16003,8 +16004,8 @@ fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_
     let mut host = WorkspaceHost::new();
     let mut snap = snap_from(&mut session, None, 1);
     let view = snap.brush_settings.clone().unwrap();
-    let tip = view.tip_well.as_ref().unwrap().tiles[0].id.clone();
-    let texture = view.texture_well.as_ref().unwrap().tiles.iter().find(|tile| tile.icon.is_none()).unwrap().preview_key.clone();
+    let tip = view.pictures(layer_ui::BrushPictureLibrary::Tip).unwrap().shown_tile(0).unwrap().id.clone();
+    let texture = view.pictures(layer_ui::BrushPictureLibrary::Texture).unwrap().shown_tile(1).unwrap().preview_key.clone();
     let (tip_texture, paper_texture) = (crate::TextureNamespace::TileImage.texture(3), crate::TextureNamespace::TileImage.texture(4));
     host.set_tile_image(crate::TileImage::BrushTip.key(&tip), tip_texture);
     host.set_tile_image(crate::TileImage::BrushTexture.key(&texture), paper_texture);
@@ -18902,11 +18903,11 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     assert!(tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Import tip image")));
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
-    let tex_asset = session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.iter().filter(|tile| tile.icon.is_none()).nth(1).unwrap().id.to_string();
+    let tex_asset = session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().pictures.tiles.iter().filter(|tile| tile.icon.is_none()).nth(1).unwrap().id.to_string();
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: Some(tex_asset) } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, hold_due + 200_000);
     assert!(session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().changed);
-    click_dialog(&mut host, &mut session, node(B::Textures, T::Reset), &mut snap, hold_due + 300_000);
+    click_dialog(&mut host, &mut session, node(B::Pictures(layer_ui::BrushPictureLibrary::Texture), T::Reset), &mut snap, hold_due + 300_000);
     assert!(!session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().changed);
     assert!(session.state().brush_settings.as_ref().unwrap().name_check.is_none());
 
@@ -19196,7 +19197,7 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
     host.record_submitted_scene(3);
     host.ack_scene_presented(3);
-    let tip_import = a11y_click(&mut host, node(B::TipImages(layer_ui::TipTarget::Primary), T::Option(0)), 4_100_000);
+    let tip_import = a11y_click(&mut host, node(B::PictureImport(layer_ui::BrushPictureLibrary::Tip), T::Activate), 4_100_000);
     let tip_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } });
     assert!(tip_import.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == tip_ref)));
 
@@ -19204,8 +19205,7 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_200_000);
     host.record_submitted_scene(4);
     host.ack_scene_presented(4);
-    let tex_import_idx = snap.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.len();
-    let tex_import = a11y_click(&mut host, node(B::Textures, T::Option(tex_import_idx)), 4_300_000);
+    let tex_import = a11y_click(&mut host, node(B::PictureImport(layer_ui::BrushPictureLibrary::Texture), T::Activate), 4_300_000);
     let tex_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture });
     assert!(tex_import.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == tex_ref)));
 
@@ -19661,6 +19661,44 @@ fn a_dimmed_brush_setting_says_why_to_a_mouse_a_pen_and_a_held_finger() {
         let up = h.host.touch_event(1, ContactPhase::Up, at, viewport, t);
         assert!(up.ui_actions().next().is_none(), "{item:?} stays as it is");
     }
+}
+
+#[test]
+fn a_value_that_the_pen_sets_keeps_its_name_and_its_pen_button() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut h = A11yHarness::windows();
+    h.viewport = [1200.0, 900.0];
+    h.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::HogFlat as u32 }).unwrap();
+    for action in [BrushSettingsAction::Open, BrushSettingsAction::Section { section: BrushSettingsSection::Texture }] {
+        h.session.dispatch(UiAction::BrushSettings { action }).unwrap();
+    }
+    h.sync(vec![]);
+    h.time_ns += dialog_spring_ns(true);
+    h.sync(vec![]);
+    let view = h.snap.brush_settings.clone().unwrap();
+    let ink = |h: &mut A11yHarness, id: &str| {
+        let (label, t) = (view.row(id).unwrap().setting.label.clone(), h.tick());
+        h.host.build_scene(h.host.latest_layout().viewport, 1.0, Some(true), t).scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if *run.text == *label => Some(run.color),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{id} has a name"))
+    };
+    let set_by_pen = view.row("grain_interior_streaks").unwrap();
+    assert!(!set_by_pen.enabled && set_by_pen.pen_sets);
+    let working = view.shown[0].rows.iter().find(|row| row.enabled).unwrap();
+    assert_eq!(ink(&mut h, "grain_interior_streaks"), ink(&mut h, working.setting.id));
+    let node = |target| dialog_node(DialogItem::Brush(B::Setting("grain_interior_streaks")), target);
+    let before = h.session.state().brush_settings.as_ref().unwrap().row("grain_interior_streaks").unwrap().setting.value;
+    let t = h.tick();
+    click_dialog(&mut h.host, &mut h.session, node(T::Pen), &mut h.snap, t);
+    let t = h.tick();
+    h.host.build_scene(h.host.latest_layout().viewport, 1.0, Some(true), t);
+    let expanded = h.host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node(T::Pen)).and_then(|(_, pen)| pen.is_expanded());
+    assert_eq!(expanded, Some(true), "the pen button opens the pen settings");
+    assert_eq!(h.session.state().brush_settings.as_ref().unwrap().row("grain_interior_streaks").unwrap().setting.value, before);
 }
 
 #[test]
@@ -28229,7 +28267,7 @@ fn desktop_and_tablet_brush_editor_keep_36px_sliders_and_44x26_switches() {
         let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
         host.update_snapshot(snap, 300_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 320_000_000);
-        let well_tile = hit_rect(&host, BrushItem::Textures, FormTarget::Option(0)).expect("texture well tile");
+        let well_tile = hit_rect(&host, BrushItem::Pictures(layer_ui::BrushPictureLibrary::Texture), FormTarget::Option(0)).expect("texture well tile");
         assert!((well_tile.width - 42.0).abs() <= 0.5 && (well_tile.height - 42.0).abs() <= 0.5, "{label}: well tile stays 42px, got {well_tile:?}");
         let _ = built;
     }

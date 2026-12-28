@@ -775,6 +775,26 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_slider_or_switch_fades_as_a_whole_in_the_brush_editor_only() {
+        use ctk::{SliderCatalog, ToggleCatalog};
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let fade = theme.metrics.form.disabled_opacity;
+            let slider = |class, state| { let s = theme.slider_style(class, SurfaceTone::Glass, state); [s.track_fill.0, s.track_filled.0] };
+            let faded = |color: [f32; 4]| [color[0], color[1], color[2], color[3] * fade];
+            assert_eq!(slider(CapySlider::Editor, Interaction::NONE), slider(CapySlider::BrushSettings, Interaction::NONE));
+            assert_eq!(slider(CapySlider::Editor, Interaction::DISABLED), slider(CapySlider::Editor, Interaction::NONE).map(faded));
+            assert_eq!(slider(CapySlider::BrushSettings, Interaction::DISABLED), slider(CapySlider::BrushSettings, Interaction::NONE));
+            for on in [Interaction::NONE, Interaction::SELECTED] {
+                let toggle = |class, state| theme.toggle_style(class, SurfaceTone::Glass, state);
+                assert_eq!(toggle(CapyToggle::Editor, on), toggle(CapyToggle::Panel, on));
+                let colors = |style: ctk::ToggleStyle| [style.track_fill.0, style.knob_fill.0, style.knob_shadow.color.0];
+                assert_eq!(colors(toggle(CapyToggle::Editor, on | Interaction::DISABLED)), colors(toggle(CapyToggle::Editor, on)).map(faded));
+                assert_ne!(toggle(CapyToggle::Panel, on | Interaction::DISABLED), toggle(CapyToggle::Editor, on | Interaction::DISABLED));
+            }
+        }
+    }
+
+    #[test]
     fn focused_entries_ring_at_half_accent_without_an_accent_border() {
         let f = layer_ui::FIELD_METRICS;
         let theme = CapyTheme::light_default();

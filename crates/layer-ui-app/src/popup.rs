@@ -106,7 +106,15 @@ pub fn active_document_id_str(snap: &UiSnapshot) -> Option<&str> {
 }
 
 pub fn menu_sections(model: &ContextMenu, platform: Platform, localization: &Localizer) -> Vec<Vec<PopupItemSpec<UiAction>>> {
-    layer_ui_kit::components::menu::menu_sections(&model.sections, platform, localization, |item| item.action.clone())
+    let mut sections = layer_ui_kit::components::menu::menu_sections(&model.sections, platform, localization, |item| item.action.clone());
+    for (row, item) in sections.iter_mut().flatten().zip(model.sections.iter().flatten()) { row.picture = item.picture.map(menu_picture); }
+    sections
+}
+
+fn menu_picture(picture: layer_ui::BrushModePicture) -> ctk::PopupPicture {
+    let above = picture.about().is_none();
+    let size = layer_ui_kit::components::menu::MODE_PICTURE_SIZES[usize::from(above)];
+    ctk::PopupPicture { key: crate::TileImage::BrushModes.key(picture.sheet), texture: None, uv: picture.uv(size), size, above }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,55 +242,17 @@ mod tests {
     #[test]
     fn menu_sections_preserves_headings_icons_keep_open_checks_and_recursive_submenus() {
         let leaf = ContextMenuItem {
-            page: None,
-            label: "Gaussian Blur".into(),
-            hint: "Ctrl+B".into(),
-            tooltip: None,
-            icon: Some(std::sync::Arc::from("blur")),
-            enabled: true,
-            selected: Some(true), exclusive: false,
-            action: Some(UiAction::Invoke { command: CommandId::Settings }),
-            bindings: Vec::new(),
-            sections: Vec::new(),
+            hint: "Ctrl+B".into(), icon: Some(std::sync::Arc::from("blur")), selected: Some(true),
+            ..ContextMenuItem::command("Gaussian Blur", UiAction::Invoke { command: CommandId::Settings })
         };
-        let heading = ContextMenuItem {
-            page: None,
-            label: "Filters".into(),
-            hint: String::new(),
-            tooltip: None,
-            icon: None,
-            enabled: true,
-            selected: None, exclusive: false,
-            action: None,
-            bindings: Vec::new(),
-            sections: Vec::new(),
-        };
+        let heading = ContextMenuItem { enabled: true, ..ContextMenuItem::submenu("Filters", Vec::new()) };
         let keep_open_item = ContextMenuItem {
-            page: None,
-            label: "Show in Switcher".into(),
-            hint: String::new(),
-            tooltip: None,
-            icon: None,
-            enabled: true,
-            selected: Some(true), exclusive: false,
-            action: Some(UiAction::WorkspaceManager {
+            selected: Some(true),
+            ..ContextMenuItem::command("Show in Switcher", UiAction::WorkspaceManager {
                 command: WorkspaceCommand::ShowInSwitcher { id: "painter".into(), visible: true },
-            }),
-            bindings: Vec::new(),
-            sections: Vec::new(),
+            })
         };
-        let parent = ContextMenuItem {
-            page: None,
-            label: "Blur".into(),
-            hint: String::new(),
-            tooltip: None,
-            icon: None,
-            enabled: true,
-            selected: None, exclusive: false,
-            action: None,
-            bindings: Vec::new(),
-            sections: vec![vec![leaf]],
-        };
+        let parent = ContextMenuItem::submenu("Blur", vec![vec![leaf]]);
         let model = ContextMenu {
             title: "Filter".into(),
             sections: vec![vec![heading, keep_open_item, parent]],

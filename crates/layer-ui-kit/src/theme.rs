@@ -1615,13 +1615,14 @@ pub enum CapySlider {
     Dialog,
     Preference,
     BrushSettings,
+    Editor,
     Compact,
     AxisVertical,
     AxisHorizontal,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyToggle { #[default] Panel, Row }
+pub enum CapyToggle { #[default] Panel, Row, Editor }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapySegmented { #[default] Linked, Flat, Well }
@@ -2342,7 +2343,7 @@ impl SliderCatalog for CapyTheme {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;
         let base_class = match class {
-            CapySlider::Labeled | CapySlider::Dialog | CapySlider::Preference | CapySlider::BrushSettings => DefaultSliderClass::Labeled,
+            CapySlider::Labeled | CapySlider::Dialog | CapySlider::Preference | CapySlider::BrushSettings | CapySlider::Editor => DefaultSliderClass::Labeled,
             CapySlider::Compact => DefaultSliderClass::Compact,
             CapySlider::AxisVertical => DefaultSliderClass::AxisVertical,
             CapySlider::AxisHorizontal => DefaultSliderClass::AxisHorizontal,
@@ -2353,7 +2354,7 @@ impl SliderCatalog for CapyTheme {
         s.bg_fill = Color::TRANSPARENT;
         s.bg_border = Border::NONE;
         match class {
-            CapySlider::Labeled | CapySlider::Dialog | CapySlider::Preference | CapySlider::BrushSettings | CapySlider::Compact => {
+            CapySlider::Labeled | CapySlider::Dialog | CapySlider::Preference | CapySlider::BrushSettings | CapySlider::Editor | CapySlider::Compact => {
                 if matches!(class, CapySlider::Compact) {
                     s.bg_fill = self.state_tint(c.control_fill, state, 0.08, 0.16);
                 }
@@ -2367,9 +2368,10 @@ impl SliderCatalog for CapyTheme {
                 match class {
                     CapySlider::Dialog => s.track_fill = c.panel_opaque,
                     CapySlider::Preference => s.track_fill = c.preference_trough,
-                    CapySlider::BrushSettings => {
-                        s.track_fill = c.text.with_alpha(c.text.0[3] * BRUSH_SETTINGS_TROUGH_ALPHA);
-                        s.track_filled = c.text.with_alpha(c.text.0[3] * BRUSH_SETTINGS_HIGHLIGHT_ALPHA);
+                    CapySlider::BrushSettings | CapySlider::Editor => {
+                        let fade = if class == CapySlider::Editor && state.contains(Interaction::DISABLED) { m.form.disabled_opacity } else { 1.0 };
+                        s.track_fill = c.text.with_alpha(c.text.0[3] * BRUSH_SETTINGS_TROUGH_ALPHA * fade);
+                        s.track_filled = c.text.with_alpha(c.text.0[3] * BRUSH_SETTINGS_HIGHLIGHT_ALPHA * fade);
                     }
                     _ => {}
                 }
@@ -2400,6 +2402,8 @@ impl ToggleCatalog for CapyTheme {
     type Class = CapyToggle;
 
     fn toggle_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ToggleStyle {
+        let dimmed = class == CapyToggle::Editor && state.contains(Interaction::DISABLED);
+        let state = if dimmed { state & Interaction::SELECTED } else { state };
         let mut s = self.ctk_base().toggle_style(DefaultClass, tone, state);
         let c = &self.palette;
         if state.contains(Interaction::SELECTED) {
@@ -2422,6 +2426,11 @@ impl ToggleCatalog for CapyTheme {
             [s.width, s.height] = f.switch_size;
             s.knob_diameter = f.switch_knob;
             return s;
+        }
+        if dimmed {
+            for color in [&mut s.track_fill, &mut s.knob_fill, &mut s.knob_shadow.color] {
+                color.0[3] *= self.metrics.form.disabled_opacity;
+            }
         }
         s.knob_diameter = self.metrics.prop_toggle_knob_diameter;
         s.width = self.metrics.prop_toggle_width;

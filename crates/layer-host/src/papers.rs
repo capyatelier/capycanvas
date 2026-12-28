@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(tips[0].name, "Square Stamp");
         let expected_asset = layer_core::tip_masks::tip_asset_id(&tips[0].id);
         let well = host.session.state().brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
-        let tile = well.tiles.iter().find(|t| t.id.as_ref() == expected_asset).expect("imported tile in tip well");
+        let tile = well.pictures.as_ref().unwrap().tiles.iter().find(|t| t.id.as_ref() == expected_asset).expect("imported tile in tip well");
         assert!(tile.imported && tile.selected);
         assert_eq!(host.session.tip_preview(&tile.id).unwrap().len(), 64 * 64);
         assert_eq!(

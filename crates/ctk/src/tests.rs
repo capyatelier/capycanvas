@@ -1735,6 +1735,8 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         vec![
             vec![crate::PopupItemSpec {
                 label: "Copy".into(),
+                detail: None,
+                picture: None,
                 icon: None,
                 shortcut: Some("Ctrl+C".into()),
                 tooltip: None,
@@ -1749,6 +1751,8 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
             vec![
                 crate::PopupItemSpec {
                     label: "Transform".into(),
+                    detail: None,
+                    picture: None,
                     icon: None,
                     shortcut: None,
                     tooltip: None,
@@ -1762,6 +1766,8 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                 },
                 crate::PopupItemSpec {
                     label: "Paste".into(),
+                    detail: None,
+                    picture: None,
                     icon: None,
                     shortcut: None,
                     tooltip: None,

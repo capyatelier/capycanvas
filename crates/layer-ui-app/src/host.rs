@@ -1689,6 +1689,7 @@ impl WorkspaceHost {
     pub fn set_tile_image(&mut self, key: u64, tex: u64) {
         self.state.dialogs.set_image(key, tex);
         self.state.brush_settings.form.set_image(key, tex);
+        self.state.popups.fill_pictures(|picture| (picture == key).then_some(tex));
     }
 
     pub fn release_gallery_thumb(&mut self, texture: u64) {

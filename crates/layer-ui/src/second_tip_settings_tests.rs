@@ -304,16 +304,17 @@ fn turning_the_second_tip_off_in_the_editor_dims_its_controls_and_keeps_them() {
     let view = |s: &UiSession<Recorder>| s.state.brush_settings.clone().unwrap();
     let row = |view: &crate::BrushSettingsView, id: &str| view.row(id).map(|row| (row.enabled, row.setting.value));
     let start = view(&s);
+    let tiles = |view: &crate::BrushSettingsView| view.pictures(crate::BrushPictureLibrary::SecondTip).unwrap().shown.clone();
     assert!(start.choice("second_mode").is_some_and(|choice| choice.enabled), "the mode stays usable while Off");
     assert_eq!(row(&start, "second_size").map(|(enabled, _)| enabled), Some(false), "Off dims the second tip rows");
-    assert!(start.second_tip_well.as_ref().is_some_and(|well| !well.enabled), "Off dims the second tip image");
+    assert!(start.second_tip_well.as_ref().is_some_and(|well| !well.on), "Off dims the second tip image");
     set_second(&mut s, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_WASH));
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
     set_second(&mut s, "second_size", 0.5);
     set_second(&mut s, "second_count", 3.);
     let shown = view(&s);
     assert!(shown.choice("second_follow").is_some_and(|choice| choice.enabled) && row(&shown, "second_strength").is_some_and(|(enabled, _)| enabled));
-    assert!(shown.second_tip_well.as_ref().is_some_and(|well| well.enabled));
+    assert!(shown.second_tip_well.as_ref().is_some_and(|well| well.on));
     assert_eq!(s.engine.configured_brush().second_brush.as_ref().map(|second| (second.join, second.size_ratio, second.brush.shape.count, second.brush.tip.clone())),
         Some((layer_core::SecondBrushJoin::Wash, 0.5, 3, leaf_tip().to_brush_tip())));
     set_second(&mut s, "second_mode", 0.);
@@ -321,13 +322,15 @@ fn turning_the_second_tip_off_in_the_editor_dims_its_controls_and_keeps_them() {
     assert_eq!((row(&off, "second_size"), row(&off, "second_count")), (Some((false, 0.5)), Some((false, 3.))), "Off dims the rows and shows their values");
     assert!(row(&off, "second_strength").is_some_and(|(enabled, _)| !enabled) && off.choice("second_follow").is_some_and(|choice| !choice.enabled));
     let well = off.second_tip_well.unwrap();
-    assert!(!well.enabled && well.tiles.iter().any(|tile| tile.selected && &*tile.id == layer_core::LEAF_TIP_ASSET));
+    let pictures = well.pictures.unwrap();
+    assert!(!well.on && pictures.tiles[0].selected && pictures.tiles.iter().filter(|tile| tile.selected).count() == 1, "Off chooses None");
+    assert_eq!(pictures.shown, tiles(&start), "the images stay in their places");
     assert_eq!(s.tools.second_tips.get(&id), Some(&leaf_tip()), "Off keeps the image");
     assert_eq!((s.tools.overrides[&id].get("second_size"), s.tools.overrides[&id].get("second_count")), (Some(&0.5), Some(&3.)), "Off keeps the values");
     set_second(&mut s, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK));
     let back = view(&s);
     assert_eq!(row(&back, "second_size"), Some((true, 0.5)));
-    assert!(back.second_tip_well.unwrap().tiles.iter().any(|tile| tile.selected && &*tile.id == layer_core::LEAF_TIP_ASSET));
+    assert!(back.second_tip_well.unwrap().pictures.unwrap().tiles.iter().any(|tile| tile.selected && &*tile.id == layer_core::LEAF_TIP_ASSET));
 }
 
 #[test]
@@ -344,7 +347,7 @@ fn two_colors_on_a_wet_brush_borrow_the_tip_image_and_fold_placement() {
     assert!(["second_size", "second_spacing", "second_scatter_across", "second_scatter_along", "second_angle", "second_count", "second_roundness", "second_rotation_jitter"]
         .iter().all(|id| view.row(id).is_some_and(|row| !row.enabled && row.setting.details.description.as_ref() == "Works when Mode isn't Two colors")));
     let well = view.second_tip_well.expect("Two colors shows the second tip image");
-    assert!(well.shape_options.iter().all(|option| option.shape != crate::BrushTipShape::Round), "a mode that needs an image offers no round tip");
+    assert!(well.shape_options.iter().all(|option| option.enabled == (option.shape == crate::BrushTipShape::Image)), "a mode that needs an image offers no round tip");
 }
 
 #[test]
@@ -356,7 +359,7 @@ fn a_dry_brush_saved_with_two_colors_shows_off_and_keeps_the_saved_mode() {
     });
     let id = s.state.brush.preset;
     assert_eq!(second_mode_items(&s).unwrap().into_iter().find(|(_, selected)| *selected).map(|(label, _)| label).as_deref(), Some("Off"));
-    assert!(s.state.brush_settings.as_ref().unwrap().second_tip_well.as_ref().is_some_and(|well| !well.enabled));
+    assert!(s.state.brush_settings.as_ref().unwrap().second_tip_well.as_ref().is_some_and(|well| !well.on));
     assert_eq!(s.tools.overrides[&id]["second_mode"], color);
 }
 
@@ -854,13 +857,15 @@ fn two_colors_shows_one_image_and_replaces_only_the_first_slice() {
     });
     let id = s.state.brush.preset;
     let well = s.state.brush_settings.as_ref().unwrap().well(crate::TipTarget::Second).unwrap().clone();
-    assert_eq!(well.shape_options.iter().map(|option| option.shape).collect::<Vec<_>>(), [crate::BrushTipShape::Image]);
+    assert_eq!(well.shape_options.iter().filter(|option| option.enabled).map(|option| option.shape).collect::<Vec<_>>(), [crate::BrushTipShape::Image]);
+    assert!(well.shape_options.iter().filter(|option| !option.enabled).all(|option| &*option.tooltip == "Works when Mode isn't Two colors"));
     assert!(well.order.is_none());
     let view = s.state.brush_settings.as_ref().unwrap();
     assert!(view.choice("second_mode").unwrap().description.contains("second color in Color") && view.choice("secondary_color_source").is_some(), "Two colors points to the second color it paints");
     assert!(view.color("secondary_color").is_none());
-    assert_eq!(well.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.id.to_string()).collect::<Vec<_>>(), [leaf.as_str()]);
-    let other = well.tiles.iter().find(|tile| *tile.id != *leaf && *tile.id != *splatter).unwrap();
+    let pictures = well.pictures.unwrap();
+    assert_eq!(pictures.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.id.to_string()).collect::<Vec<_>>(), [leaf.as_str()]);
+    let other = pictures.tiles.iter().find(|tile| tile.group.is_some() && *tile.id != *leaf && *tile.id != *splatter).unwrap();
     s.dispatch(other.action.clone()).unwrap();
     let images = |first: &str| crate::SavedBrushTip::Images { assets: vec![first.to_string(), splatter.clone()], order: layer_core::BrushTipOrder::Random };
     assert_eq!(s.tools.second_tips[&id], images(&other.id), "the dry slices and order stay for later");
@@ -882,8 +887,8 @@ fn two_colors_keeps_an_untouched_image_set_when_its_fixed_image_shape_is_tapped(
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
     let well = s.state.brush_settings.as_ref().unwrap().well(crate::TipTarget::Second).unwrap().clone();
     assert!(!well.shape_changed, "the saved image set is the default");
-    let [image] = well.shape_options.as_slice() else { panic!("{:?}", well.shape_options) };
-    assert!(image.selected && !image.enabled, "the fixed Image shape is inert");
+    let image = well.shape_options.iter().find(|option| option.enabled).unwrap();
+    assert!(image.selected && well.shape_options.iter().filter(|option| option.enabled).count() == 1);
     s.dispatch(image.action.clone()).unwrap();
     assert!(!s.tools.has_changes(own), "tapping the fixed shape keeps both images and their order");
 }
@@ -1026,7 +1031,7 @@ fn mask_and_wash_saved_as_own_brush_keep_controls_undo_and_edit_last_stroke() {
             assert!((actual - expected).abs() < 1e-4, "{label} {id}: got {actual}, expected {expected}");
         }
         let well = view.second_tip_well.as_ref().unwrap();
-        assert!(well.enabled && well.tiles.iter().any(|t| t.selected && &*t.id == layer_core::LEAF_TIP_ASSET), "{label}");
+        assert!(well.on && well.pictures.as_ref().unwrap().tiles.iter().any(|t| t.selected && &*t.id == layer_core::LEAF_TIP_ASSET), "{label}");
         assert_eq!(reopened.engine.configured_brush().active_second_brush().map(|sb| sb.join), Some(expected_join));
 
         set_second(&mut reopened, "second_spacing", 0.8);
@@ -1113,7 +1118,7 @@ fn imported_linear_burn_pair_shows_its_join_toggles_off_and_back_and_size_change
     assert!(view.row("second_strength").is_some_and(|r| r.enabled));
     assert!(view.row("second_size").is_some_and(|r| r.enabled));
     assert!(view.row("second_spacing").is_some_and(|r| r.enabled));
-    assert!(view.second_tip_well.as_ref().is_some_and(|w| w.enabled));
+    assert!(view.second_tip_well.as_ref().is_some_and(|w| w.on));
 
     let before = s.engine.configured_brush().clone();
     assert_eq!(before.active_second_brush().map(|sb| sb.join), Some(layer_core::SecondBrushJoin::LinearBurn));
@@ -1328,4 +1333,26 @@ fn strength_scales_normal_second_tip_flow_across_slider_eraser_preview_live_edit
     let (mul_half_main, mul_half_sec) = emitted_flows(s.engine.configured_brush());
     assert!((mul_half_main - mul_main * 0.5).abs() < 1e-4);
     assert_eq!(mul_half_sec, mul_sec, "Multiply join must leave second tip flow unchanged");
+}
+
+#[test]
+fn a_second_tip_picture_turns_the_second_tip_on_and_none_turns_it_off() {
+    use crate::{BrushPictureLibrary::SecondTip, BrushSettingsAction as A};
+    let mut s = open_brush_settings(layer_core::DefaultBrushPreset::Sketcher);
+    assert!(s.engine.configured_brush().active_second_brush().is_none());
+    let before = s.engine.configured_brush().clone();
+    let well = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().pictures(SecondTip).unwrap().clone();
+    let start = well(&s);
+    assert!(start.shown_tile(0).unwrap().selected && &*start.name == "None");
+    let tile = start.shown_tile(1).unwrap().clone();
+    s.dispatch(tile.action).unwrap();
+    let second = s.engine.configured_brush().active_second_brush().expect("the second tip paints").clone();
+    assert_eq!(second.brush.tip.assets().first().map(|asset| asset.0.to_string()), Some(tile.id.to_string()));
+    assert_eq!(second.join, layer_core::SecondBrushJoin::Multiply);
+    s.dispatch(UiAction::BrushSettings { action: A::Undo }).unwrap();
+    assert_eq!(*s.engine.configured_brush(), before, "one step undoes the picture and the mode");
+    s.dispatch(UiAction::BrushSettings { action: A::Redo }).unwrap();
+    s.dispatch(well(&s).shown_tile(0).unwrap().action.clone()).unwrap();
+    assert!(s.engine.configured_brush().active_second_brush().is_none());
+    assert_eq!(well(&s).shown_tile(1).unwrap().id, tile.id, "the picture stays at hand");
 }

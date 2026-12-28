@@ -631,6 +631,9 @@ const RETOUCHING: [(DefaultBrushPreset, Tool); 3] = [
 fn brush_choice(preset: DefaultBrushPreset, label: MessageId, group: ToolGroup, localizer: &Localizer) -> BrushChoice {
     BrushChoice { id: preset as u32, label: localizer.text(label), category: group.localized_label(localizer), group, icon: icon(preset as u32) }
 }
+pub(crate) fn stamp_brushes() -> impl Iterator<Item = (BrushSnapshot, MessageId)> {
+    active_presets().map(|&(preset, label, _)| (layer_core::default_brush(preset), label)).filter(|(brush, _)| brush.is_stamp())
+}
 fn active_presets() -> impl Iterator<Item = &'static (DefaultBrushPreset, MessageId, ToolGroup)> {
     PRESETS.iter().filter(|preset| !is_retired_preset(preset.0))
 }
@@ -1717,6 +1720,33 @@ impl ToolMemory {
         }
         if self.textures.get(&id) != before.as_ref() { self.bump_brush_generation(id); }
         Ok(())
+    }
+    pub(crate) fn choose_texture(&mut self, id: u32, texture: crate::SavedBrushTexture, localizer: &Localizer) -> Result<Vec<(String, f32)>, String> {
+        use crate::SavedBrushTexture as Texture;
+        let own = Texture::from_grain(self.type_defaults(id)?.grain.as_ref());
+        let current = self.textures.get(&id).unwrap_or(&own).clone();
+        if texture == current { return Ok(Vec::new()); }
+        let menus = crate::brush_pictures::OwnTexture::menus();
+        let made_for_a_brush = |texture: &Texture| texture.asset().and_then(crate::brush_pictures::own_texture);
+        let brings = |texture: &Texture| made_for_a_brush(texture).filter(|_| *texture != own).map(|own| own.menu_values);
+        let before = self.brush(id)?;
+        let kept = brings(&current).is_some_and(|brought| brought == menus.map(|menu| menu.value(&before)));
+        let returns = texture == own && current != Texture::Off && made_for_a_brush(&own).is_some();
+        let off = texture == Texture::Off;
+        if !off { self.set_texture(id, texture.clone())?; }
+        let mut edits = Vec::new();
+        if kept || returns || brings(&texture).is_some() {
+            let defaults = self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)?;
+            let wanted = brings(&texture).unwrap_or_else(|| menus.map(|menu| menu.value(&defaults)));
+            for (menu, value) in menus.into_iter().zip(wanted) {
+                if menu.applies(&defaults) && menu.options_for(&defaults).iter().any(|(option, _)| *option == value) {
+                    self.set_override(id, menu.id, f32::from(value), localizer)?;
+                    edits.push((menu.id.to_owned(), f32::from(value)));
+                }
+            }
+        }
+        if off { self.set_texture(id, texture)?; edits.clear(); }
+        Ok(edits)
     }
     pub(crate) fn reset_texture(&mut self, id: u32) -> bool {
         let had = self.textures.remove(&id).is_some();

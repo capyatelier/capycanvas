@@ -474,11 +474,7 @@ impl WorkspaceView {
             title: visibility_label.clone(),
             sections: vec![choices.clone(), vec![manage.clone()]],
         };
-        let submenu = ContextMenuItem {
-            page: None,
-            label: visibility_label, icon: None, selected: None, exclusive: false, action: None, enabled: true,
-            hint: String::new(), tooltip: None, bindings: Vec::new(), sections: vec![choices],
-        };
+        let submenu = ContextMenuItem { sections: vec![choices], ..ContextMenuItem::plain(visibility_label) };
         self.switcher_menu = ContextMenu {
             title: localization.text(MessageId::WORKSPACE_WORKSPACES).to_string(),
             sections: vec![self.switcher_display.iter().map(|row| {

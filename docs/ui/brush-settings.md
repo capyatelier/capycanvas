@@ -110,14 +110,27 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   counted and listed once; searching for taper still finds the taper controls on
   the Smoothing and taper page. Search also finds rows by other apps' words
   (jitter, dual brush, wet edges, build-up, fall off, streamline, dry brush and
-  more; `aliases` in `brush_settings.rs`).
-- **Tip, Texture, Color and Dynamics.** Tip starts with Shape
-  (Round, Image, Several images), the image well (`tip_well`) whose + imports an
-  image, and the order for several images. Texture, on every stamp brush and
-  wherever another brush reads one, starts with the same kind of well
-  (`texture_well`): None (stamps only, saved as `SavedBrushTexture::Off`),
-  Canvas paper, the built-in papers and imported images. Color rows include a
-  colour button for the second colour.
+  more; `aliases` in `brush_settings.rs`), and lists the rows of a page above its
+  pictures, whose names it leaves out.
+- **Picture libraries.** Tip starts with Shape (Round, Image, Several images),
+  the tip library and the order for several images; Round has no library. Second
+  tip has the same library with None, which turns it off. Texture, on every stamp brush and
+  wherever another brush reads one, starts with the texture library: None
+  (stamps only, saved as `SavedBrushTexture::Off`), Paper in this drawing, the
+  built-in papers, imported images and the textures of the built-in brushes. A
+  brush's texture brings its Placement and Texture mode along
+  (`ToolMemory::choose_texture`). A closed library (`brush_pictures.rs`) shows
+  two rows, one on phones, led by the chosen pictures, the brush's own, Paper in
+  this drawing, the recent ones and the most used; the order stays while pictures
+  are chosen. **All tips** or **All textures** opens the library in place of the
+  page, sorted by group and with a group filter, and + imports an image. At most `MAX_BRUSH_TIP_IMAGES` images
+  make a tip.
+- **Mode pictures.** The Mode menus of Texture and Second tip show what each mode
+  paints (`BrushModePicture`), drawn once on the owner's worker with the formulas
+  the renderer's tests hold the shaders to (`GrainBlendMode::apply`,
+  `SecondBrushJoin::combine`). Contact and Two colors are approximations.
+- **Color and Dynamics.** Color rows include a colour button for the second
+  colour.
   The Dynamics page (`pen`) lists each input in use as a collapsible heading
   (`BrushSettingsAction::TogglePenInput`): inputs in use start folded with a
   muted summary of what they drive (such as "Brush size 99 %") and a chevron at

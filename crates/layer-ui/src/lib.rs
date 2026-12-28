@@ -142,17 +142,20 @@ pub use brush_pack::{
     BrushLibraryHostRequest, ImportPackFilePlan, PackWorkspaceTiles, RestoreBackupMode,
     StagedBrushBackup,
 };
+mod brush_mode_pictures;
+mod brush_pictures;
 mod brush_settings;
 mod brush_previews;
+pub use brush_mode_pictures::BrushModePicture;
+pub use brush_pictures::{BrushPictureGroup, BrushPictureGroupView, BrushPictureImport, BrushPictureLibrary, BrushPictureTile, BrushPicturesView};
 pub use brush_previews::{BrushPreview, PreviewSample, PREVIEW_CANVAS, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_SIZE, PREVIEW_TILT_ANGLE, PREVIEW_WET_MIX, PROCREATE_PREVIEW_CANVAS, TOOL_PREVIEW_FIRST, bundled_brush_preview, tool_preview_id, tool_preview_ids};
 pub use brush_settings::{
     tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
     BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsFold, BrushSettingsGroup, BrushSettingsItem, BrushSettingsMore,
     BrushSettingsToolAction,
-    BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
-    BrushTextureWellView, BrushTipImportAction, BrushTipShape,
-    BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
+    BrushSettingsSection, BrushSettingsView, BrushTextureWellView, BrushTipShape,
+    BrushTipShapeOption, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
     BrushTypeView, BrushValues, CurveChoice, CurveOverrides, PenInput, same_curve_points, SavedBrushImages, SavedBrushTexture, SavedBrushTip,
     BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
     BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
@@ -2400,7 +2403,7 @@ impl UiAction {
                 | B::UseSharedCurve { .. } | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. }
                 | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. }
-                | B::SelectTextureImage { .. } | B::ClearTexture | B::ImportTexture | B::SetType { .. } | B::Menu { .. } => self == offered,
+                | B::SelectTextureImage { .. } | B::ClearTexture | B::ImportTexture | B::Pictures { .. } | B::PictureGroup { .. } | B::SetType { .. } | B::Menu { .. } => self == offered,
             },
             Self::Effect { action } => {
                 let inner = match action { E::Gesture { action, .. } => action.as_ref(), other => other };
@@ -2522,7 +2525,7 @@ impl UiAction {
             },
             Self::BrushSettings { action } => match action {
                 B::Open | B::Close | B::Section { .. } | B::More { .. } | B::Search { .. } | B::PadSize { .. } | B::Drag { .. } | B::Measure { .. }
-                | B::Focus { .. } | B::CancelRename | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::Menu { .. } => true,
+                | B::Focus { .. } | B::CancelRename | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::Menu { .. } => true,
                 B::ResetSetting { .. } | B::Undo | B::Redo | B::ResetAll | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename
                 | B::Rename { .. } | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                 | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetTipShape { .. }

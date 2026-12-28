@@ -590,7 +590,7 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     let localization = s.state.localization.clone();
     let more = s.state.brush_settings.as_ref().unwrap().more.clone();
     assert_eq!((more[0].label.as_ref(), more[0].tooltip.as_ref(), more[0].open, &more[0].action),
-        ("More settings (2)", "Tilt gradation, Hardness", false, &A::More { section: S::Tip, fold: F::More }),
+        ("More settings (3)", "Tilt gradation, Hardness, Squash direction", false, &A::More { section: S::Tip, fold: F::More }),
         "the row counts the hidden rows and names them, the ones that work first");
     s.dispatch(UiAction::BrushSettings { action: more[0].action.clone() }).unwrap();
     let fewer = s.state.brush_settings.as_ref().unwrap().more.clone();
@@ -1019,21 +1019,20 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     let pb = DefaultBrushPreset::Paintbrush as u32;
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().expect("stamp brush has tip well");
     assert_eq!(tip.shape, BrushTipShape::Round);
-    assert_eq!(tip.tiles.len(), layer_core::tip_masks::BUILTIN_TIPS.len());
-    assert!(tip.order.is_none());
-    assert!(tip.import.is_some());
-    assert!(!tip.changed);
-    for tile in &tip.tiles {
-        let preview = s.tip_preview(&tile.id).expect("built-in preview");
-        assert_eq!(preview.len(), (tip.preview_size * tip.preview_size) as usize);
-        assert!(std::ptr::eq(&*preview, layer_core::tip_masks::builtin_tip_preview(&tile.id).unwrap()), "{} is lent, not copied", tile.id);
-    }
+    assert!(tip.pictures.is_none() && tip.order.is_none() && !tip.changed);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: BrushTipShape::Image } }).unwrap();
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
     assert_eq!(tip.shape, BrushTipShape::Image);
     assert!(tip.changed);
     assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Tip).unwrap().changed);
+    let tiles = &tip.pictures.as_ref().unwrap().tiles;
+    assert_eq!(tiles.len(), layer_core::tip_masks::BUILTIN_TIPS.len());
+    for tile in tiles {
+        let preview = s.tip_preview(&tile.id).expect("built-in preview");
+        assert_eq!(preview.len(), (tile.preview_side * tile.preview_side) as usize);
+        assert!(std::ptr::eq(&*preview, layer_core::tip_masks::builtin_tip_preview(&tile.id).unwrap()), "{} is lent, not copied", tile.id);
+    }
     assert_eq!(s.engine.configured_brush().tip, layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET)));
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Primary, asset: layer_core::SPLATTER_TIP_ASSET.into() } }).unwrap();
@@ -1045,8 +1044,9 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
     assert_eq!(tip.shape, BrushTipShape::Images);
     assert!(tip.order.as_ref().is_some_and(|o| o.changed));
-    let splatter = tip.tiles.iter().find(|t| t.id.as_ref() == layer_core::SPLATTER_TIP_ASSET).unwrap();
-    let leaf = tip.tiles.iter().find(|t| t.id.as_ref() == layer_core::LEAF_TIP_ASSET).unwrap();
+    let tiles = &tip.pictures.as_ref().unwrap().tiles;
+    let splatter = tiles.iter().find(|t| t.id.as_ref() == layer_core::SPLATTER_TIP_ASSET).unwrap();
+    let leaf = tiles.iter().find(|t| t.id.as_ref() == layer_core::LEAF_TIP_ASSET).unwrap();
     assert_eq!(splatter.order_index, Some(0));
     assert_eq!(leaf.order_index, Some(1));
     assert_eq!(
@@ -1079,7 +1079,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     s.dispatch(UiAction::CompleteRequest { id: tip_req, error: None }).unwrap();
     let custom_asset = layer_core::tip_masks::tip_asset_id(&custom_id);
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
-    let imported_tile = tip.tiles.iter().find(|t| t.id.as_ref() == custom_asset).expect("imported tile in well");
+    let imported_tile = tip.pictures.as_ref().unwrap().tiles.iter().find(|t| t.id.as_ref() == custom_asset).expect("imported tile in well");
     assert!(imported_tile.imported && imported_tile.selected);
     assert_eq!(imported_tile.order_index, Some(2));
     assert_eq!(s.tip_preview(&imported_tile.id).unwrap().len(), 64 * 64);
@@ -1914,14 +1914,14 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
         .iter()
         .filter(|paper| paper.texture.is_some())
         .count();
-    assert_eq!(well.tiles.len(), 2 + built_in_count);
-    assert_eq!((well.tiles[0].id.as_ref(), well.tiles[1].id.as_ref()), (crate::brush_settings::NO_TEXTURE, DOCUMENT_PAPER_TEXTURE));
-    assert!(well.tiles[1].selected);
+    let tiles = &well.pictures.tiles;
+    assert_eq!(tiles.len(), 2 + built_in_count + crate::brush_pictures::own_textures().len());
+    assert_eq!((tiles[0].id.as_ref(), tiles[1].id.as_ref()), (crate::brush_settings::NO_TEXTURE, DOCUMENT_PAPER_TEXTURE));
+    assert!(tiles[1].selected);
     assert!(!well.changed);
-    assert_eq!(well.preview_size, layer_core::paper::PREVIEW_SIZE as u32);
-    for tile in well.tiles.iter().filter(|tile| tile.icon.is_none()) {
+    for tile in tiles.iter().filter(|tile| tile.icon.is_none()) {
         let preview = s.texture_preview(&tile.id).expect("texture tile preview");
-        assert_eq!(preview.len(), (well.preview_size * well.preview_size) as usize, "{}", tile.id);
+        assert_eq!(preview.len(), (tile.preview_side * tile.preview_side) as usize, "{}", tile.id);
     }
 
     let canvas_asset = layer_core::paper::paper_asset_id("canvas");
@@ -1937,8 +1937,8 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
     let well = view.texture_well.as_ref().unwrap();
     assert!(well.changed && view.changes == 1);
     assert!(view.group(BrushSettingsSection::Texture).unwrap().changed);
-    assert!(well.tiles.iter().any(|t| t.id.as_ref() == canvas_asset && t.selected));
-    assert!(!well.tiles[1].selected);
+    assert!(well.pictures.tiles.iter().any(|t| t.id.as_ref() == canvas_asset && t.selected));
+    assert!(!well.pictures.tiles[1].selected);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
     assert!(s.engine.configured_brush().grain.as_ref().unwrap().texture.is_none());
@@ -2009,7 +2009,7 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
         Some(custom_asset.as_str())
     );
     let well = s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap();
-    assert!(well.tiles.iter().any(|t| t.id.as_ref() == custom_asset && t.imported && t.selected));
+    assert!(well.pictures.tiles.iter().any(|t| t.id.as_ref() == custom_asset && t.imported && t.selected));
     assert!(s.texture_preview(&custom_asset).is_some());
 
     let mut cold = session(Platform::Gtk);
@@ -2054,7 +2054,7 @@ fn a_stamp_without_a_texture_dims_its_texture_rows_and_keeps_their_values_throug
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
     let view = |s: &UiSession<Recorder>| s.state.brush_settings.clone().unwrap();
     let depth = |view: &crate::BrushSettingsView| view.row("grain_depth").map(|row| (row.enabled, row.setting.value));
-    let selected = |view: &crate::BrushSettingsView| view.texture_well.as_ref().and_then(|well| well.tiles.iter().find(|tile| tile.selected)).map(|tile| tile.id.to_string());
+    let selected = |view: &crate::BrushSettingsView| view.texture_well.as_ref().and_then(|well| well.pictures.tiles.iter().find(|tile| tile.selected)).map(|tile| tile.id.to_string());
     let start = view(&s);
     assert_eq!(selected(&start).as_deref(), Some(crate::brush_settings::NO_TEXTURE), "a brush without a texture opens at None");
     assert_eq!(depth(&start).map(|(enabled, _)| enabled), Some(false), "None dims the texture rows");
@@ -2625,7 +2625,7 @@ fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
     assert_eq!(fresh.alpha, vec![144; 4]);
 
     let tile_key = |s: &UiSession<StampRecorder>| {
-        s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.iter().find(|tile| tile.id.as_ref() == crate::DOCUMENT_PAPER_TEXTURE).unwrap().preview_key.clone()
+        s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().pictures.tiles.iter().find(|tile| tile.id.as_ref() == crate::DOCUMENT_PAPER_TEXTURE).unwrap().preview_key.clone()
     };
     let key_before = tile_key(&s);
     let preview_before = s.texture_preview(&key_before).unwrap();
@@ -2647,7 +2647,7 @@ fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
 #[test]
 fn a_canvas_paper_tile_key_shows_the_paper_it_names_after_the_drawing_paper_changes() {
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    let tile_key = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.iter().find(|tile| tile.id.as_ref() == crate::DOCUMENT_PAPER_TEXTURE).unwrap().preview_key.clone();
+    let tile_key = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().pictures.tiles.iter().find(|tile| tile.id.as_ref() == crate::DOCUMENT_PAPER_TEXTURE).unwrap().preview_key.clone();
     let earlier = tile_key(&s);
     let earlier_pixels = s.texture_preview(&earlier).unwrap();
     let paper = crate::occurrence_token(s.engine.document().bottom_paper().unwrap());
@@ -3116,7 +3116,7 @@ fn brush_settings_search_empty_state_reports_no_match_and_covers_wells_and_pen()
     let view = s.state.brush_settings.as_ref().unwrap();
     assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Tip && g.show_well));
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "canvas paper".into() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "texture".into() } }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
     assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Texture && g.show_well));
 
@@ -3226,7 +3226,7 @@ fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero
     let sync = result.sync_payload(Some(&PaperRequest::ImportTip));
     let _ = tab_b.apply_parked_paper_sync(sync);
     assert_eq!(uploads.load(Ordering::Relaxed), 0, "parked sync with warm caches must do zero GPU re-uploads");
-    let tiles = &tab_b.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().tiles;
+    let tiles = &tab_b.state.brush_settings.as_ref().unwrap().pictures(crate::BrushPictureLibrary::SecondTip).unwrap().tiles;
     assert!(tiles.iter().any(|t| t.label.as_ref() == "Sparkle"));
     assert!(tiles.iter().any(|t| t.label.as_ref() == "NewerActiveTip"), "parked sync must not clobber newer active entries");
 
@@ -4225,6 +4225,14 @@ fn a_dimmed_setting_names_its_cause_and_the_way_out() {
         ("scatter_bias", &scattered, None),
         ("charge_depletion", &plain, Some("Works when Color pickup or Dilution is above 0 %")),
         ("charge_depletion", &mixing, None),
+        ("wet_transparency", &plain, Some("Works when Color pickup or Dilution is above 0 %")),
+        ("wet_transparency", &mixing, None),
+        ("squash_direction", &paint(&|brush| brush.aspect = 1.0), Some("Works when Roundness is below 100 %")),
+        ("squash_direction", &paint(&|brush| brush.aspect = 0.5), None),
+        ("taper", &plain, None),
+        ("taper", &mixing, Some("Works when the brush doesn't mix colors")),
+        ("taper", &paint(&|brush| brush.rendering.blend_mode = layer_core::BrushBlendMode::Multiply), Some("Works when Blend mode is Normal")),
+        ("taper", &paint(&|brush| brush.mappings = Default::default()), Some("Works when pressing harder makes the brush larger")),
         ("grain_depth", &contact, Some("Works when Texture mode isn't Contact")),
         ("grain_contact_gain", &flat, Some("Works when Texture mode is Contact")),
         ("grain_contact_gain", &contact, None),
@@ -4239,6 +4247,49 @@ fn a_dimmed_setting_names_its_cause_and_the_way_out() {
         sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Aspect, combine: BrushCombine::Replace, ..BrushMapping::pressure_size()
     }].into());
     assert_eq!(reason("roundness", &tilted).as_deref(), Some("Tilt sets this. Remove it in Pen dynamics to set it by hand."));
+}
+
+#[test]
+fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_missing() {
+    use std::collections::{BTreeMap, BTreeSet};
+    type Page = (DefaultBrushPreset, layer_core::BrushSnapshot, BTreeSet<&'static str>);
+    let mut kinds: BTreeMap<String, Vec<Page>> = BTreeMap::new();
+    for preset in DefaultBrushPreset::ALL {
+        let s = open_brush_settings(preset);
+        let brush = s.engine.configured_brush().clone();
+        let ids = s.state.brush_settings.as_ref().unwrap().sections.iter().flat_map(shown_ids).collect();
+        let work = match brush.execution {
+            layer_core::BrushExecution::Smudge => format!("{:?}", brush.blender.kind),
+            layer_core::BrushExecution::Liquify => format!("{:?}", brush.deform.mode),
+            other => format!("{other:?} {:?}", s.state.brush.tool),
+        };
+        let kind = format!("{:?} {work}", crate::BrushType::of(&brush));
+        kinds.entry(kind).or_default().push((preset, brush, ids));
+    }
+    let mut lost = BTreeMap::<String, Vec<DefaultBrushPreset>>::new();
+    for (kind, brushes) in &kinds {
+        let every: BTreeSet<_> = brushes.iter().flat_map(|(_, _, ids)| ids.iter().copied()).collect();
+        for (preset, brush, ids) in brushes {
+            for id in every.difference(ids) {
+                let missing_for_good = match *id {
+                    "taper" => *preset == DefaultBrushPreset::LeanOilWash,
+                    "fade_steps" => !brush.senses(layer_core::BrushSensor::FadeSteps),
+                    "pull" => ids.contains("persistence"),
+                    "persistence" => ids.contains("pull"),
+                    "roundness" => ids.contains("thickness"),
+                    "thickness" => ids.contains("roundness"),
+                    "hardness" => brush.tip != layer_core::BrushTip::AnalyticEllipse,
+                    "corner_sharpness" => !layer_engine::can_sharpen(brush),
+                    "edge_roughness" | "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
+                    "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),
+                    "angle" => brush.execution == layer_core::BrushExecution::Watercolor && !tool_settings::chisel(brush),
+                    id => !tool_settings::paints_color(brush) && (tool_settings::is_color_setting(id) || id == "watercolor_strength"),
+                };
+                if !missing_for_good { lost.entry(format!("{kind}: {id}")).or_default().push(*preset); }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
 }
 
 #[test]
@@ -4413,6 +4464,170 @@ fn a_pen_curve_names_the_range_it_covers() {
     assert_eq!(ends(DefaultBrushPreset::Scumble, P::Tilt), range("0°", "57°"));
     let icons: std::collections::BTreeSet<_> = P::ALL.iter().map(|input| input.icon()).collect();
     assert_eq!(icons.len(), P::ALL.len(), "every input has its own icon");
+}
+
+fn pictures(s: &UiSession<Recorder>, library: crate::BrushPictureLibrary) -> crate::BrushPicturesView {
+    s.state.brush_settings.as_ref().unwrap().pictures(library).unwrap().clone()
+}
+
+fn first_pictures(view: &crate::BrushPicturesView, count: usize) -> Vec<String> {
+    (0..count).filter_map(|position| view.shown_tile(position)).map(|tile| tile.id.to_string()).collect()
+}
+
+fn edit_brush(s: &mut UiSession<Recorder>, action: crate::BrushSettingsAction) {
+    s.dispatch(UiAction::BrushSettings { action }).unwrap();
+}
+
+#[test]
+fn a_closed_library_starts_with_the_chosen_the_own_and_the_recent_pictures() {
+    use crate::{BrushPictureLibrary::Texture, BrushSettingsAction as A};
+    let mut s = open_brush_settings(DefaultBrushPreset::Sumi);
+    let own = s.engine.configured_brush().grain.as_ref().unwrap().texture.as_ref().unwrap().0.to_string();
+    let view = pictures(&s, Texture);
+    assert_eq!(first_pictures(&view, 3), [crate::brush_settings::NO_TEXTURE, own.as_str(), crate::DOCUMENT_PAPER_TEXTURE]);
+    assert!(view.shown_tile(1).unwrap().selected && view.groups.is_empty() && !view.open);
+    assert_eq!((&*view.note, view.shown.len()), ("This brush's own", view.tiles.len()));
+
+    let linen = layer_core::paper::paper_asset_id("linen");
+    let order = view.shown.clone();
+    edit_brush(&mut s, A::SelectTextureImage { asset: Some(linen.clone()) });
+    let view = pictures(&s, Texture);
+    assert_eq!((&view.shown, view.name.is_empty()), (&order, false), "tiles stay where they are while one is chosen");
+    assert!(view.tiles.iter().any(|tile| *tile.id == *linen && tile.selected));
+
+    edit_brush(&mut s, A::Pictures { library: Texture });
+    assert_eq!(first_pictures(&pictures(&s, Texture), 4), [crate::brush_settings::NO_TEXTURE, linen.as_str(), own.as_str(), crate::DOCUMENT_PAPER_TEXTURE]);
+    let burlap = layer_core::paper::paper_asset_id("burlap");
+    edit_brush(&mut s, A::SelectTextureImage { asset: Some(burlap.clone()) });
+    edit_brush(&mut s, A::Pictures { library: Texture });
+    assert_eq!(first_pictures(&pictures(&s, Texture), 3), [crate::brush_settings::NO_TEXTURE, burlap.as_str(), own.as_str()], "closing the library puts the chosen picture first");
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Sketcher as u32 }).unwrap();
+    let grain = s.engine.configured_brush().grain.as_ref().unwrap().texture.as_ref().map_or(crate::DOCUMENT_PAPER_TEXTURE.to_owned(), |asset| asset.0.to_string());
+    let mut first = vec![crate::brush_settings::NO_TEXTURE.to_owned(), grain, crate::DOCUMENT_PAPER_TEXTURE.to_owned(), burlap];
+    first.dedup();
+    assert_eq!(first_pictures(&pictures(&s, Texture), first.len()), first, "a picture chosen in the library is at hand on the next brush");
+}
+
+#[test]
+fn the_first_picture_is_the_chosen_one_as_soon_as_the_shape_changes() {
+    use crate::{BrushPictureLibrary::Tip, BrushSettingsAction as A, BrushTipShape, TipTarget::Primary};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let leads = |s: &UiSession<Recorder>| pictures(s, Tip).shown_tile(0).unwrap().selected;
+    edit_brush(&mut s, A::SetTipShape { target: Primary, shape: BrushTipShape::Images });
+    assert!(leads(&s));
+    edit_brush(&mut s, A::SetTipShape { target: Primary, shape: BrushTipShape::Image });
+    let other = pictures(&s, Tip).shown_tile(5).unwrap().action.clone();
+    s.dispatch(other).unwrap();
+    assert!(!leads(&s));
+    edit_brush(&mut s, A::Undo);
+    assert!(leads(&s));
+}
+
+#[test]
+fn a_round_tip_has_no_pictures_and_closes_its_library() {
+    use crate::{BrushPictureLibrary::{SecondTip, Tip}, BrushSettingsAction as A, BrushTipShape, TipTarget::Primary};
+    let mut s = open_brush_settings(DefaultBrushPreset::Halftone);
+    let has = |s: &UiSession<Recorder>, library| s.state.brush_settings.as_ref().unwrap().pictures(library).is_some();
+    let second = s.state.brush_settings.as_ref().unwrap().second_tip_well.clone().unwrap();
+    assert!(!has(&s, Tip) && !second.on && second.pictures.unwrap().tiles[0].selected && has(&s, SecondTip));
+    for shape in [BrushTipShape::Image, BrushTipShape::Images] {
+        edit_brush(&mut s, A::SetTipShape { target: Primary, shape });
+        assert!(has(&s, Tip));
+        edit_brush(&mut s, A::Pictures { library: Tip });
+        assert!(pictures(&s, Tip).open);
+        edit_brush(&mut s, A::SetTipShape { target: Primary, shape: BrushTipShape::Round });
+        assert!(!has(&s, Tip));
+    }
+    edit_brush(&mut s, A::SetTipShape { target: Primary, shape: BrushTipShape::Image });
+    assert!(!pictures(&s, Tip).open);
+}
+
+#[test]
+fn an_open_library_lists_every_picture_by_group_and_search_leaves_it() {
+    use crate::{BrushPictureGroup, BrushPictureLibrary::{Texture, Tip}, BrushSettingsAction as A};
+    let mut s = open_brush_settings(DefaultBrushPreset::Sumi);
+    for library in [Tip, Texture] {
+        edit_brush(&mut s, A::Pictures { library });
+        let view = pictures(&s, library);
+        assert!(view.open && view.groups[0].selected && view.shown.len() == view.tiles.len());
+        let front = view.tiles.iter().filter(|tile| tile.group.is_none() || tile.selected || *tile.id == *crate::DOCUMENT_PAPER_TEXTURE).count();
+        let rest: Vec<_> = view.shown[front..].iter().map(|&index| (view.tiles[index].group, index)).collect();
+        assert!(rest.is_sorted() && view.shown[..front].iter().all(|&index| view.tiles[index].group.is_none() || view.tiles[index].selected || *view.tiles[index].id == *crate::DOCUMENT_PAPER_TEXTURE),
+            "the chosen pictures and the drawing's paper come first, the others by group");
+        let mut counted = 0;
+        for group in &view.groups[1..] {
+            s.dispatch(group.action.clone()).unwrap();
+            let shown = pictures(&s, library);
+            assert!(shown.groups.iter().filter(|g| g.selected).map(|g| &g.label).eq([&group.label]));
+            let tiles: Vec<_> = shown.shown.iter().map(|&index| &shown.tiles[index]).filter(|tile| tile.group.is_some()).collect();
+            assert!(!tiles.is_empty() && tiles.iter().all(|tile| tile.group == tiles[0].group), "{}", group.label);
+            counted += tiles.len();
+        }
+        assert_eq!(counted, view.tiles.iter().filter(|tile| tile.group.is_some()).count(), "every picture has one group");
+    }
+    assert!(!pictures(&s, Tip).open, "one library is open at a time");
+    edit_brush(&mut s, A::PictureGroup { group: Some(BrushPictureGroup::Cloth) });
+    edit_brush(&mut s, A::Search { query: "linen".into() });
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.is_empty(), "the names of pictures are no settings");
+    assert!(!view.pictures(Texture).unwrap().open);
+    edit_brush(&mut s, A::Search { query: "grain".into() });
+    let found = s.state.brush_settings.as_ref().unwrap().shown.iter().find(|group| group.section == crate::BrushSettingsSection::Texture).unwrap();
+    assert!(found.show_well && found.rows.iter().any(|row| row.setting.id == "grain_depth"));
+    edit_brush(&mut s, A::Pictures { library: Texture });
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.query.is_empty() && view.section == crate::BrushSettingsSection::Texture && view.pictures(Texture).unwrap().open);
+}
+
+#[test]
+fn a_texture_from_another_brush_brings_its_two_menus_and_undoes_in_one_step() {
+    use crate::{BrushPictureGroup, BrushPictureLibrary::Texture, BrushSettingsAction as A};
+    let mut s = open_brush_settings(DefaultBrushPreset::Sketcher);
+    let preset = s.state.brush.preset;
+    let menus = |s: &UiSession<Recorder>| crate::brush_pictures::OwnTexture::menus().map(|menu| menu.value(s.engine.configured_brush()));
+    let before = (s.engine.configured_brush().clone(), menus(&s));
+    let texture = crate::brush_pictures::own_textures().iter().find(|texture| texture.menu_values.iter().zip(before.1).all(|(new, old)| *new != old)).unwrap();
+    let tile = pictures(&s, Texture).tiles.into_iter().find(|tile| *tile.id == *texture.asset).unwrap();
+    assert_eq!(tile.group, Some(BrushPictureGroup::Brushes));
+    assert!(tile.tooltip.starts_with(&*tile.label) && tile.tooltip.len() > tile.label.len(), "the tooltip names the menus it sets");
+    s.dispatch(tile.action.clone()).unwrap();
+    assert_eq!(menus(&s), texture.menu_values);
+    assert!(!pictures(&s, Texture).note.is_empty());
+    edit_brush(&mut s, A::Undo);
+    assert_eq!(*s.engine.configured_brush(), before.0);
+    assert!(s.tools.overrides.get(&preset).is_none_or(|values| values.is_empty()));
+
+    let paper = layer_core::paper::paper_asset_id("linen");
+    edit_brush(&mut s, A::SelectTextureImage { asset: Some(paper) });
+    assert_eq!(menus(&s), before.1, "a paper leaves the menus alone");
+
+    let chosen_by_hand = f32::from(texture.menu_values[1]);
+    s.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: chosen_by_hand }).unwrap();
+    for asset in [None, Some(layer_core::paper::paper_asset_id("canvas")), None] {
+        edit_brush(&mut s, A::SelectTextureImage { asset });
+        assert_eq!(menus(&s)[1], texture.menu_values[1], "another paper keeps the mode that was chosen by hand");
+        edit_brush(&mut s, A::ClearTexture);
+    }
+}
+
+#[test]
+fn a_full_list_of_tip_images_takes_no_more_and_says_why() {
+    use crate::{BrushPictureLibrary::Tip, BrushSettingsAction as A, BrushTipShape, TipTarget::Primary};
+    let mut s = open_brush_settings(DefaultBrushPreset::Sumi);
+    edit_brush(&mut s, A::SetTipShape { target: Primary, shape: BrushTipShape::Images });
+    while let Some(tile) = pictures(&s, Tip).tiles.iter().find(|tile| !tile.selected && tile.enabled) {
+        s.dispatch(tile.action.clone()).unwrap();
+    }
+    let view = pictures(&s, Tip);
+    let chosen: Vec<_> = view.tiles.iter().filter(|tile| tile.selected).collect();
+    assert_eq!(chosen.len(), layer_core::MAX_BRUSH_TIP_IMAGES);
+    assert!(chosen.iter().all(|tile| tile.enabled));
+    let left = view.tiles.iter().find(|tile| !tile.selected).unwrap();
+    assert!(!left.enabled && left.tooltip.contains(&layer_core::MAX_BRUSH_TIP_IMAGES.to_string()));
+    let remove = chosen[0].action.clone();
+    s.dispatch(remove).unwrap();
+    assert!(pictures(&s, Tip).tiles.iter().all(|tile| tile.enabled));
 }
 
 fn old_brush_file(base: DefaultBrushPreset, version: u32, brush: serde_json::Value) -> Result<crate::brush_pack::BrushArchiveManifest, crate::brush_pack::ManifestError> {

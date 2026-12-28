@@ -8,11 +8,11 @@ use ctk_scene::Rect;
 use layer_ui::{
     BrushLibraryAction, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
     BrushSettingsFold, BrushSettingsItem, BrushSettingsSection, BrushSettingsView, ContactId, ContactPhase, ContextMenu, ContextMenuItem,
-    ControlInput, ControlSurface, BrushTipWellView, CurveEditorAction,
+    ControlInput, ControlSurface, BrushPictureLibrary, BrushPicturesView, BrushTipWellView, CurveEditorAction,
     LibraryPage, PenInput, TipTarget, ToolOption, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    BrushTypeFooter, Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
+    BrushTypeFooter, Form, FormBlock, FormLibrary, FormPicture, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
@@ -34,7 +34,8 @@ use crate::property_nodes::PropertyTarget;
 pub enum BrushItem {
     Grip, Name, Undo, Redo, Add, SearchToggle, ResetAll, Menu, Close, Type, Search, Sections, More(BrushSettingsFold),
     Section(BrushSettingsSection), PenHeading(PenInput),
-    Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
+    Setting(&'static str), Choice(&'static str), TipShape(TipTarget),
+    Pictures(BrushPictureLibrary), PictureLibrary(BrushPictureLibrary), PictureImport(BrushPictureLibrary), PictureGroups(BrushPictureLibrary),
     ToolAction(layer_ui::CommandId),
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
     PenCurve(PenInput), PenSharedCurve(PenInput),
@@ -42,6 +43,7 @@ pub enum BrushItem {
     Library(LibraryItem),
 }
 
+const PICTURE_LIBRARIES: [BrushPictureLibrary; 3] = [BrushPictureLibrary::Tip, BrushPictureLibrary::SecondTip, BrushPictureLibrary::Texture];
 const PEN_POPOVER: &str = "brush-settings-pen-popover";
 
 #[derive(Default)]
@@ -218,8 +220,9 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     state.brush_settings.library.sync(current, focused, font_size, scale);
     let values = current.filter(|v| v.page == LibraryPage::Brush).map(field_values).unwrap_or_default();
     let page = current.filter(|v| v.page == LibraryPage::Brush).map_or(0, |v| {
-        ctk::hash_key(("brush-settings", v.preset, std::mem::discriminant(&v.section), v.query.is_empty()))
+        ctk::hash_key(("brush-settings", v.preset, std::mem::discriminant(&v.section), v.query.is_empty(), open_pictures(v).is_some()))
     });
+    let depth = u8::from(current.is_some_and(|v| v.page == LibraryPage::Brush && open_pictures(v).is_some()));
     let rail_page = current.filter(|v| v.page == LibraryPage::Brush).map_or(0, |view| ctk::hash_key(("brush-settings-rail", view.preset)));
     let section = current.filter(|v| v.page == LibraryPage::Brush).map(|v| (v.preset, v.section, v.narrow || v.phone));
     if section != state.brush_settings.last_section {
@@ -227,7 +230,7 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         state.brush_settings.section_reveal.request((), ctk::widget::RevealAlign::Nearest);
     }
     let form = &mut state.brush_settings.form;
-    form.sync_with_rail((page, 0), rail_page, values, focused, font_size);
+    form.sync_with_rail((page, depth), rail_page, values, focused, font_size);
     let acked = snap.map_or(0, |snap| snap.acked_action_seq);
     form.acknowledge(acked);
     ctk::DirectDrag::reconcile_slot(&mut state.brush_settings.drag, 0, acked);
@@ -256,10 +259,26 @@ fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> For
         trailing: None,
         editor: host.numeric.editing_field(&brush_item),
         enabled: row.enabled,
+        pen_sets: row.pen_sets,
     })
 }
 
-fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>> {
+fn mode_picture(item: &layer_ui::ToolSetItem) -> Option<layer_ui::BrushModePicture> {
+    let UiAction::SetToolSetting { id, value } = &item.action else { return None };
+    layer_ui::BrushModePicture::new(id, *value as u8)
+}
+
+fn choice_menu<'a>(host: &BrushSettingsHost, id: &str, option: &'a ToolOption) -> FormControl<'a, DialogItem> {
+    let items = choice_items(option);
+    let chosen = items.iter().find(|item| item.selected);
+    let label = chosen.map_or("", |item| &*item.label);
+    if !items.iter().any(|item| mode_picture(item).is_some()) { return FormControl::Menu(label); }
+    let key = crate::TileImage::BrushModes.key(id);
+    let uv = chosen.and_then(mode_picture).map(|picture| picture.uv(FormPicture::SIZE));
+    FormControl::PictureMenu(label, FormPicture { key, texture: host.form.image(key), uv })
+}
+
+fn choice_row<'a>(host: &BrushSettingsHost, choice: &'a BrushSettingsChoice) -> Option<FormBlock<'a, DialogItem>> {
     let id = choice.id()?;
     let control = match &choice.option {
         ToolOption::Checklist { items, .. } => FormControl::Switch(items.first().is_some_and(|item| item.selected)),
@@ -271,7 +290,7 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
                 enabled: choice.enabled,
             }).collect(),
         ),
-        option => FormControl::Menu(choice_items(option).iter().find(|item| item.selected).map_or("", |item| &item.label)),
+        option => choice_menu(host, id, option),
     };
     Some(FormBlock::Setting(FormSetting {
         row: FormRow { id: item(BrushItem::Choice(id)), label: choice.name().unwrap_or(""), description: &choice.description, control, enabled: choice.enabled },
@@ -285,8 +304,8 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
     }))
 }
 
-fn push_choice<'a>(choice: &'a BrushSettingsChoice, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
-    if let Some(block) = choice_row(choice) {
+fn push_choice<'a>(host: &BrushSettingsHost, choice: &'a BrushSettingsChoice, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    if let Some(block) = choice_row(host, choice) {
         blocks.push(block);
         if !choice.note.is_empty() {
             blocks.push(FormBlock::Note(&choice.note));
@@ -315,35 +334,79 @@ fn rail<'a>(view: &'a BrushSettingsView) -> Form<'a, DialogItem> {
     Form { blocks: vec![if compact { FormBlock::Strip { id, entries } } else { FormBlock::List { id, entries } }] }
 }
 
-fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, target: TipTarget, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+fn library_block(pictures: &BrushPicturesView, phone: bool) -> FormBlock<'_, DialogItem> {
+    FormBlock::Library(FormLibrary {
+        id: item(BrushItem::PictureLibrary(pictures.library)),
+        name: &pictures.name,
+        note: &pictures.note,
+        toggle: &pictures.toggle_label,
+        open: pictures.open,
+        wide: phone,
+        import: (item(BrushItem::PictureImport(pictures.library)), &pictures.import.label),
+    })
+}
+
+fn tile_image(library: BrushPictureLibrary) -> crate::TileImage {
+    if library == BrushPictureLibrary::Texture { crate::TileImage::BrushTexture } else { crate::TileImage::BrushTip }
+}
+
+fn tiles_block<'a>(host: &'a BrushSettingsHost, pictures: &'a BrushPicturesView, numbered: bool, phone: bool) -> FormBlock<'a, DialogItem> {
+    let kind = tile_image(pictures.library);
+    let (entries, orders) = pictures.shown.iter().filter_map(|&index| pictures.tiles.get(index)).map(|tile| {
+        let image_key = tile.icon.is_none().then(|| kind.key(&tile.preview_key));
+        (FormEntry {
+            icon: tile.icon.or(tile.badge), image: image_key.and_then(|key| host.form.image(key)), image_key, mask: kind == crate::TileImage::BrushTip,
+            selected: tile.selected, enabled: tile.enabled, ..entry(&tile.label)
+        }, tile.order_index)
+    }).unzip();
+    FormBlock::Well { id: item(BrushItem::Pictures(pictures.library)), entries, orders, multi_select: numbered, rows: (!pictures.open).then_some(if phone { 1 } else { 2 }), wide: phone, more: &pictures.toggle_label }
+}
+
+fn open_pictures(view: &BrushSettingsView) -> Option<&BrushPicturesView> {
+    let library = match view.section {
+        BrushSettingsSection::Tip => BrushPictureLibrary::Tip,
+        BrushSettingsSection::SecondTip => BrushPictureLibrary::SecondTip,
+        BrushSettingsSection::Texture => BrushPictureLibrary::Texture,
+        _ => return None,
+    };
+    view.pictures(library).filter(|pictures| pictures.open)
+}
+
+fn library_head(view: &BrushSettingsView) -> Option<Form<'_, DialogItem>> {
+    let pictures = open_pictures(view)?;
+    let groups = pictures.groups.iter().map(|group| FormEntry { selected: group.selected, ..entry(&group.label) }).collect();
+    Some(Form { blocks: vec![library_block(pictures, view.phone), FormBlock::Chips { id: item(BrushItem::PictureGroups(pictures.library)), entries: groups }] })
+}
+
+fn well_blocks<'a>(host: &'a BrushSettingsHost, view: &'a BrushSettingsView, section: BrushSettingsSection, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    match section {
+        BrushSettingsSection::Tip => if let Some(tip) = &view.tip_well { tip_well_blocks(host, tip, TipTarget::Primary, view.phone, blocks); },
+        BrushSettingsSection::SecondTip => if let Some(tip) = &view.second_tip_well { tip_well_blocks(host, tip, TipTarget::Second, view.phone, blocks); },
+        BrushSettingsSection::Texture => if let Some(texture) = &view.texture_well {
+            blocks.extend([library_block(&texture.pictures, view.phone), tiles_block(host, &texture.pictures, false, view.phone)]);
+        },
+        _ => {}
+    }
+}
+
+fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, target: TipTarget, phone: bool, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
     let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, face: OptionFace::Label, selected: option.selected, enabled: option.enabled }).collect();
     blocks.push(FormBlock::Setting(FormSetting {
-        row: FormRow { id: item(BrushItem::TipShape(target)), label: &tip.shape_label, description: &tip.shape_description, control: FormControl::Options(shapes), enabled: tip.enabled },
+        row: FormRow { id: item(BrushItem::TipShape(target)), label: &tip.shape_label, description: &tip.shape_description, control: FormControl::Options(shapes), enabled: true },
         eye: None, reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
     }));
-    if tip.shape != layer_ui::BrushTipShape::Round {
-        let import = tip.import.iter().map(|import| (FormEntry { icon: Some("list-add-symbolic"), enabled: tip.enabled, action: true, ..entry(&import.label) }, None));
-        let (entries, orders) = import.chain(tip.tiles.iter().map(|tile| {
-            let image_key = crate::TileImage::BrushTip.key(&tile.id);
-            (FormEntry {
-                selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), mask: true, enabled: tip.enabled, ..entry(&tile.label)
-            }, tile.order_index)
-        })).unzip();
-        blocks.push(FormBlock::Well {
-            id: item(BrushItem::TipImages(target)),
-            entries,
-            orders,
-            multi_select: tip.shape == layer_ui::BrushTipShape::Images,
-        });
+    let numbered = tip.on && tip.shape == layer_ui::BrushTipShape::Images;
+    if let Some(pictures) = &tip.pictures {
+        blocks.extend([library_block(pictures, phone), tiles_block(host, pictures, numbered, phone)]);
     }
-    blocks.extend(tip.order.as_ref().and_then(choice_row));
+    blocks.extend(tip.order.as_ref().and_then(|order| choice_row(host, order)));
 }
 
 fn push_items<'a>(host: &'a BrushSettingsHost, items: &[BrushSettingsItem<'a>], blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
     for entry in items {
         match *entry {
             BrushSettingsItem::Row(row) => blocks.push(setting_row(host, row)),
-            BrushSettingsItem::Choice(choice) => push_choice(choice, blocks),
+            BrushSettingsItem::Choice(choice) => push_choice(host, choice, blocks),
             BrushSettingsItem::Color(color) => blocks.push(FormBlock::Setting(FormSetting {
                 row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
                     control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
@@ -357,11 +420,15 @@ fn push_items<'a>(host: &'a BrushSettingsHost, items: &[BrushSettingsItem<'a>], 
 
 fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a, DialogItem> {
     let form = &host.form;
+    if let Some(pictures) = open_pictures(view) {
+        let numbered = pictures.tiles.iter().any(|tile| tile.order_index.is_some());
+        return Form { blocks: vec![tiles_block(host, pictures, numbered, view.phone)] };
+    }
     let mut blocks = Vec::new();
     for group in &view.shown {
         let (heading_item, heading_reset) = if group.section == BrushSettingsSection::Texture && group.show_well {
             (
-                BrushItem::Textures,
+                BrushItem::Pictures(BrushPictureLibrary::Texture),
                 view.texture_well.as_ref().filter(|texture| texture.changed).map(|texture| &*texture.default_tooltip),
             )
         } else {
@@ -375,34 +442,12 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             reset: heading_reset,
             collapse: None,
         });
-        if group.section == BrushSettingsSection::Tip && group.show_well && let Some(tip) = &view.tip_well {
-            tip_well_blocks(host, tip, TipTarget::Primary, &mut blocks);
-        }
-        if group.section == BrushSettingsSection::Texture && group.show_well && let Some(texture) = &view.texture_well {
-            let mut entries: Vec<_> = texture.tiles.iter().map(|tile| match tile.icon {
-                Some(icon) => FormEntry { selected: tile.selected, icon: Some(icon), ..entry(&tile.label) },
-                None => {
-                    let image_key = crate::TileImage::BrushTexture.key(&tile.preview_key);
-                    FormEntry { selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), ..entry(&tile.label) }
-                }
-            }).collect();
-            if let Some(import) = &texture.import {
-                entries.push(FormEntry { icon: Some("list-add-symbolic"), action: true, ..entry(&import.label) });
-            }
-            blocks.push(FormBlock::Well {
-                id: item(BrushItem::Textures),
-                entries,
-                orders: Vec::new(),
-                multi_select: false,
-            });
-        }
-        let second_tip = view.second_tip_well.as_ref().filter(|_| group.section == BrushSettingsSection::SecondTip && group.show_well);
         let items = group.items();
         let fade = group.section == BrushSettingsSection::Pen && group.show_well;
-        let mode = items.iter().take(usize::from(second_tip.is_some())).filter(|item| matches!(item, BrushSettingsItem::Choice(_))).count();
-        push_items(host, &items[..mode], &mut blocks);
-        if let Some(tip) = second_tip { tip_well_blocks(host, tip, TipTarget::Second, &mut blocks); }
-        push_items(host, if fade { &[] } else { &items[mode..] }, &mut blocks);
+        let searching = !view.query.is_empty();
+        if searching && !fade { push_items(host, &items, &mut blocks); }
+        if group.show_well { well_blocks(host, view, group.section, &mut blocks); }
+        if !searching && !fade { push_items(host, &items, &mut blocks); }
         for more in view.more.iter().filter(|more| more.page.section == group.section) {
             blocks.push(FormBlock::More { id: item(BrushItem::More(more.fold)), label: &more.label, set: &more.set, open: more.open, tooltip: &more.tooltip });
             if more.open {
@@ -495,6 +540,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         trailing: Some(FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true, ink: ToggleInk::Input }),
                         editor: host.numeric.editing_field(&brush_item),
                         enabled: true,
+                        pen_sets: false,
                     }));
                 }
                 if !input.addable.is_empty() {
@@ -708,6 +754,7 @@ fn paint_panel(
             tools,
             tool_rule_before: None,
             side: None,
+            form_head: None,
             form: Form { blocks: Vec::new() },
             form_style: FormStyle::BrushColumn,
             scroll: form.scroll(),
@@ -795,6 +842,7 @@ fn paint_panel(
             form: rail(view),
             footer: (!(view.narrow || view.phone)).then(|| type_footer(view)).flatten(),
         }),
+        form_head: library_head(view).filter(|_| view.available),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         form_style: FormStyle::BrushColumn,
         scroll: form.scroll(),
@@ -843,12 +891,10 @@ fn paint_panel(
                 tile_requests.push(crate::TileImageRequest { kind, id: id.clone(), side });
             }
         };
-        for well in [&view.tip_well, &view.second_tip_well].into_iter().flatten() {
-            for tile in &well.tiles { push(crate::TileImage::BrushTip, &tile.id, well.preview_size); }
+        for pictures in PICTURE_LIBRARIES.into_iter().filter_map(|library| view.pictures(library)) {
+            for tile in pictures.tiles.iter().filter(|tile| tile.icon.is_none()) { push(tile_image(pictures.library), &tile.preview_key, tile.preview_side); }
         }
-        if let Some(well) = &view.texture_well {
-            for tile in well.tiles.iter().filter(|tile| tile.icon.is_none()) { push(crate::TileImage::BrushTexture, &tile.preview_key, well.preview_size); }
-        }
+        for sheet in ["grain_mode", "second_mode"] { push(crate::TileImage::BrushModes, &sheet.into(), layer_ui::BrushModePicture::SHEET_SIDE); }
     }
     Some((parts, tile_requests))
 }
@@ -893,6 +939,7 @@ fn scope_brush_action(snap: &UiSnapshot, action: UiAction, enabled: bool) -> UiA
                     | BrushSettingsAction::Search { .. } | BrushSettingsAction::CancelRename
                     | BrushSettingsAction::Drag { .. } | BrushSettingsAction::Focus { .. }
                     | BrushSettingsAction::PadSize { .. } | BrushSettingsAction::More { .. }
+                    | BrushSettingsAction::Pictures { .. } | BrushSettingsAction::PictureGroup { .. }
             }
     ) {
         return action;
@@ -966,6 +1013,8 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
             match &choice.option {
                 ToolOption::Checklist { items, .. } => edit(&items.first()?.action),
                 option => Some(menu(choice.name().unwrap_or(""), choice_items(option).iter().map(|item| ContextMenuItem {
+                    picture: mode_picture(item),
+                    detail: mode_picture(item).and_then(layer_ui::BrushModePicture::about).map(|about| snap.settings.localization.text(about)),
                     enabled: item.enabled,
                     hint: item.disabled_reason.as_deref().unwrap_or_default().to_owned(),
                     ..ContextMenuItem::command(item.label.to_string(), scope_brush_action(snap, item.action.clone(), item.enabled)).radio(item.selected)
@@ -976,22 +1025,11 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Color(id), _) => edit(&UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::OpenBrush { id: id.into() } }),
         (B::TipShape(target), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: target.setting_id().into() }),
         (B::TipShape(target), T::Option(index)) => edit(&view.well(target)?.shape_options.get(index).filter(|option| option.enabled)?.action),
-        (B::TipImages(target), T::Option(index)) => {
-            let tip = view.well(target)?;
-            match index.checked_sub(usize::from(tip.import.is_some())) {
-                Some(tile) => edit(&tip.tiles.get(tile)?.action),
-                None => edit(&tip.import.as_ref()?.action),
-            }
-        }
-        (B::Textures, T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "texture".into() }),
-        (B::Textures, T::Option(index)) => {
-            let texture = view.texture_well.as_ref()?;
-            if index == texture.tiles.len() {
-                edit(&texture.import.as_ref()?.action)
-            } else {
-                edit(&texture.tiles.get(index)?.action)
-            }
-        }
+        (B::Pictures(BrushPictureLibrary::Texture), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "texture".into() }),
+        (B::Pictures(library), T::Option(index)) => edit(&view.pictures(library)?.shown_tile(index)?.action),
+        (B::Pictures(library) | B::PictureLibrary(library), T::Activate) => edit(&view.pictures(library)?.toggle),
+        (B::PictureGroups(library), T::Option(index)) => edit(&view.pictures(library)?.groups.get(index)?.action),
+        (B::PictureImport(library), T::Activate) => edit(&view.pictures(library)?.import.action),
         (B::PenHeading(pen), T::Activate) => scoped(BrushSettingsAction::TogglePenInput { input: pen }),
         (B::PenAmount(id), T::Toggle(_)) => edit(&view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.remove),
         (B::PenAdd(pen), _) => {
@@ -1065,20 +1103,14 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::TipShape(target), T::Reset) => &view.well(target)?.shape_default_tooltip,
         (B::TipShape(target), T::Option(index)) => &view.well(target)?.shape_options.get(index)?.tooltip,
         (B::TipShape(target), _) => &view.well(target)?.shape_description,
-        (B::TipImages(target), T::Option(index)) => {
-            let tip = view.well(target)?;
-            match index.checked_sub(usize::from(tip.import.is_some())) {
-                Some(tile) => &tip.tiles.get(tile)?.label,
-                None => &tip.import.as_ref()?.label,
-            }
-        }
-        (B::TipImages(target), _) => &view.well(target)?.images_description,
-        (B::Textures, T::Reset) => &view.texture_well.as_ref()?.default_tooltip,
-        (B::Textures, T::Option(index)) => {
-            let texture = view.texture_well.as_ref()?;
-            if index == texture.tiles.len() { &texture.import.as_ref()?.label } else { &texture.tiles.get(index)?.label }
-        }
-        (B::Textures, _) => &view.texture_well.as_ref()?.description,
+        (B::Pictures(BrushPictureLibrary::Texture), T::Reset) => &view.texture_well.as_ref()?.default_tooltip,
+        (B::Pictures(library), T::Option(index)) => &view.pictures(library)?.shown_tile(index)?.tooltip,
+        (B::PictureImport(library), _) => &view.pictures(library)?.import.label,
+        (B::Pictures(library) | B::PictureLibrary(library), _) => match library {
+            BrushPictureLibrary::Tip => &view.tip_well.as_ref()?.images_description,
+            BrushPictureLibrary::SecondTip => &view.second_tip_well.as_ref()?.images_description,
+            BrushPictureLibrary::Texture => &view.texture_well.as_ref()?.description,
+        },
         (B::PenAmount(id), T::Toggle(_)) => &view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.remove_tooltip,
         (B::PenAmount(id), _) => &view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.amount.details.description,
         (B::PenUnused, T::Option(index)) => &view.pen.unused.get(index)?.description,
@@ -1107,8 +1139,12 @@ fn row_menu(view: &BrushSettingsView, brush_item: BrushItem) -> Option<ContextMe
         BrushItem::Setting(id) => (&view.row(id)?.menu, Some(id)),
         BrushItem::Choice(id) => (&view.choice_or_order(id)?.menu, None),
         BrushItem::Color(id) => (&view.color(id)?.menu, None),
-        BrushItem::TipShape(target) | BrushItem::TipImages(target) => (&view.well(target)?.menu, None),
-        BrushItem::Textures => (&view.texture_well.as_ref()?.menu, None),
+        BrushItem::TipShape(target) => (&view.well(target)?.menu, None),
+        BrushItem::Pictures(library) | BrushItem::PictureLibrary(library) => (match library {
+            BrushPictureLibrary::Tip => &view.tip_well.as_ref()?.menu,
+            BrushPictureLibrary::SecondTip => &view.second_tip_well.as_ref()?.menu,
+            BrushPictureLibrary::Texture => &view.texture_well.as_ref()?.menu,
+        }, None),
         BrushItem::Type => (&view.brush_type.as_ref()?.menu, None),
         _ => return None,
     };

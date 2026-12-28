@@ -2,7 +2,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
-use ctk_scene::{IconId, PopupOutline, PopupPointer, Rect, SceneTransaction, Size};
+use ctk_scene::{IconId, PopupOutline, PopupPointer, Rect, SceneTransaction, Size, TextMeasureRequest, TextStyle};
 
 use crate::{PointerPhase, PointerSource, ScrollExtent};
 use contact_gestures::{Axis, Contacts, ControlMotion, Intent, Phase, Policy};
@@ -23,6 +23,7 @@ use crate::update::Update;
 
 pub const TOOLTIP_DELAY_NS: u64 = 500_000_000;
 pub const TOOLTIP_ANCHOR_GAP: f32 = 4.0;
+const PICTURE_ROW_PAD: f32 = 6.0;
 
 #[derive(Clone, Debug)]
 pub enum PopupKind<M> {
@@ -37,9 +38,14 @@ impl ChoiceIndicator {
     pub fn active(self) -> bool { match self { Self::Check(active) | Self::Radio(active) => active } }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupPicture { pub key: u64, pub texture: Option<u64>, pub uv: [f32; 4], pub size: [f32; 2], pub above: bool }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupItemSpec<A> {
     pub label: String,
+    pub detail: Option<String>,
+    pub picture: Option<PopupPicture>,
     pub icon: Option<IconId>,
     pub shortcut: Option<String>,
     pub tooltip: Option<TooltipContent>,
@@ -58,6 +64,8 @@ impl<A> PopupItemSpec<A> {
     pub fn command(label: impl Into<String>, action: Option<A>) -> Self {
         Self {
             label: label.into(),
+            detail: None,
+            picture: None,
             icon: None,
             shortcut: None,
             tooltip: None,
@@ -72,19 +80,7 @@ impl<A> PopupItemSpec<A> {
     }
 
     pub fn heading(label: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            icon: None,
-            shortcut: None,
-            tooltip: None,
-            enabled: false,
-            selected: None,
-            heading: true,
-            keep_open: false,
-            has_submenu: false,
-            submenu: Vec::new(),
-            action: None,
-        }
+        Self { enabled: false, heading: true, ..Self::command(label, None) }
     }
 
     pub fn is_interactive(&self) -> bool {
@@ -258,55 +254,20 @@ impl<M, A> PopupModel<M, A> {
         style: &MenuStyle,
         measure: &mut BuildMeasureCtx<'_>,
     ) -> Self {
-        Self::from_sections_with(
-            id,
-            menu,
-            title,
-            sections,
-            anchor_rect,
-            style,
-            |label, sc, heading, gutter_slots, sub| {
-                let lw = if heading {
-                    measure.measure(label, style.shortcut_text.size, 600.0, None).width
-                } else {
-                    measure.measure(label, style.text.size, style.text.weight, None).width
-                };
-                let sw = sc.map_or(0.0, |s| {
-                    let st = style.shortcut_text;
-                    measure.measure(s, st.size, st.weight, None).width + style.shortcut_gap
-                });
-                let trail = if sub { style.icon_size + 6. } else { sw };
-                lw + style.label_offset(gutter_slots) + trail + style.item_pad_x
-            },
-        )
-    }
+        let mut item_width = |label: &str, sc: Option<&str>, heading: bool, gutter_slots: u8, sub: bool| {
+            let lw = if heading {
+                measure.measure(label, style.shortcut_text.size, 600.0, None).width
+            } else {
+                measure.measure(label, style.text.size, style.text.weight, None).width
+            };
+            let sw = sc.map_or(0.0, |s| {
+                let st = style.shortcut_text;
+                measure.measure(s, st.size, st.weight, None).width + style.shortcut_gap
+            });
+            let trail = if sub { style.icon_size + 6. } else { sw };
+            lw + style.label_offset(gutter_slots) + trail + style.item_pad_x
+        };
 
-    pub fn from_sections(
-        id: u64,
-        menu: M,
-        title: String,
-        sections: Vec<Vec<PopupItemSpec<A>>>,
-        anchor_rect: Rect,
-        style: &MenuStyle,
-        opened_input_ns: u64,
-    ) -> Self {
-        let mut model = with_shared_measurer(|cached| {
-            let mut bctx = cached.as_ctx();
-            Self::from_sections_measured(id, menu, title, sections, anchor_rect, style, &mut bctx)
-        });
-        model.opened_input_ns = opened_input_ns;
-        model
-    }
-
-    fn from_sections_with(
-        id: u64,
-        menu: M,
-        title: String,
-        sections: Vec<Vec<PopupItemSpec<A>>>,
-        anchor_rect: Rect,
-        style: &MenuStyle,
-        mut item_width: impl FnMut(&str, Option<&str>, bool, u8, bool) -> f32,
-    ) -> Self {
         let flat: Vec<Vec<_>> = sections
             .into_iter()
             .map(|s| s.into_iter().filter(|i| !i.label.is_empty()).collect::<Vec<_>>())
@@ -319,28 +280,47 @@ impl<M, A> PopupModel<M, A> {
         for item in flat.iter().flatten() {
             let sub = item.has_submenu || !item.submenu.is_empty();
             let slots = if item.heading { 0 } else { u8::from(has_leading_gutter) + u8::from(inline_icon(item).is_some()) };
-            max_text_w = max_text_w.max(item_width(&item.label, item.shortcut.as_deref(), item.heading, slots, sub));
+            let picture = item.picture.filter(|_| !item.heading);
+            let slots = if picture.is_some() { 0 } else { slots };
+            let text = item_width(&item.label, item.shortcut.as_deref(), item.heading, slots, sub)
+                .max(item.detail.as_ref().map_or(0.0, |detail| item_width(detail, None, false, slots, false)));
+            max_text_w = max_text_w.max(match picture {
+                Some(picture) if picture.above => 2.0 * (picture.size[0] + 2.0 * style.item_pad_x),
+                Some(picture) => text + picture.size[0] + style.shortcut_gap,
+                None => text,
+            });
         }
         let min_width = if style.label_list { style.min_width.max(anchor_rect.width) } else { style.min_width };
         let width = (max_text_w + style.pad_x * 2.0).clamp(min_width, style.max_width.max(min_width));
         let row_w = (width - style.pad_x * 2.0).max(32.0);
         let (mut y, mut items, mut separator_ys) = (style.pad_y, Vec::new(), Vec::new());
+        let mut detail_height = |detail: &str, width: f32| {
+            measure.measure_styled(TextMeasureRequest::new(detail, TextStyle::from(style.shortcut_text)).with_max_width(Some(width))).height
+        };
         for (s_idx, section) in flat.into_iter().enumerate() {
             if s_idx > 0 {
                 separator_ys.push(y + style.separator_height * 0.5);
                 y += style.separator_height;
             }
-            for item in section {
-                let row_h = if item.heading { (style.row_height * 0.8).max(20.0) } else { check_row(&item).map_or(style.row_height, |row| row.height) };
+            let columns = 1 + usize::from(section.iter().any(|item| item.picture.is_some_and(|picture| picture.above)));
+            let (cell_w, count) = (row_w / columns as f32, section.len());
+            for (position, item) in section.into_iter().enumerate() {
+                let row_h = match item.picture {
+                    _ if item.heading => (style.row_height * 0.8).max(20.0),
+                    Some(picture) if picture.above => picture.size[1] + style.text.line_height + style.item_pad_x,
+                    Some(picture) => picture.size[1].max(style.text.line_height + item.detail.as_ref().map_or(0.0, |detail|
+                        detail_height(detail, cell_w - style.label_offset(0) - picture.size[0] - style.shortcut_gap - style.item_pad_x))) + PICTURE_ROW_PAD,
+                    None => check_row(&item).map_or(style.row_height, |row| row.height),
+                };
                 let has_submenu = item.has_submenu || !item.submenu.is_empty();
                 items.push(PopupItemLayout {
                     index: items.len(),
-                    rect: Rect::new(style.pad_x, y, row_w, row_h),
+                    rect: Rect::new(style.pad_x + (position % columns) as f32 * cell_w, y, cell_w, row_h),
                     section: s_idx, icon: inline_icon(&item),
                     indicator_gutter: has_leading_gutter && !item.heading && check_row(&item).is_none(),
                     spec: PopupItemSpec { enabled: item.enabled && !item.heading, has_submenu, ..item },
                 });
-                y += row_h;
+                if (position + 1) % columns == 0 || position + 1 == count { y += row_h; }
             }
         }
         let height = (y + style.pad_y).max(style.row_height + style.pad_y * 2.0);
@@ -363,6 +343,23 @@ impl<M, A> PopupModel<M, A> {
             separator_ys,
             opened_input_ns: 0,
         }
+    }
+
+    pub fn from_sections(
+        id: u64,
+        menu: M,
+        title: String,
+        sections: Vec<Vec<PopupItemSpec<A>>>,
+        anchor_rect: Rect,
+        style: &MenuStyle,
+        opened_input_ns: u64,
+    ) -> Self {
+        let mut model = with_shared_measurer(|cached| {
+            let mut bctx = cached.as_ctx();
+            Self::from_sections_measured(id, menu, title, sections, anchor_rect, style, &mut bctx)
+        });
+        model.opened_input_ns = opened_input_ns;
+        model
     }
 
     pub fn tooltip(
@@ -416,8 +413,12 @@ impl<M, A> PopupModel<M, A> {
         let width = self.natural_size[0].min(viewport.width.floor().max(1.0) as u32);
         let height = self.natural_size[1].min(available_height.floor().max(1.0) as u32);
         if self.logical_size == [width, height] { return false; }
-        self.logical_size = [width, height];
-        for item in &mut self.items { item.rect.width = (width as f32 - item.rect.x * 2.0).max(0.0); }
+        let before = std::mem::replace(&mut self.logical_size, [width, height])[0];
+        if let Some(pad) = self.items.first().map(|item| item.rect.x) {
+            let row = |width: f32| (width - pad * 2.0).max(0.0);
+            let squeeze = row(width as f32) / row(before as f32).max(1.0);
+            for item in &mut self.items { (item.rect.x, item.rect.width) = (pad + (item.rect.x - pad) * squeeze, item.rect.width * squeeze); }
+        }
         self.scroll_to(self.scroll_y);
         true
     }
@@ -488,12 +489,22 @@ impl<M, A> PopupModel<M, A> {
     }
 
     pub fn step_interactive(&self, current: Option<usize>, forward: bool) -> Option<usize> {
-        let enabled = || self.items.iter().filter(|item| item.is_interactive()).map(|i| i.index);
+        let column = current.and_then(|index| self.items.get(index)).map(|item| item.rect.x);
+        let enabled = || self.items.iter().filter(|item| item.is_interactive() && column.is_none_or(|x| item.rect.x == x)).map(|i| i.index);
         if forward {
             enabled().find(|&idx| current.is_none_or(|c| idx > c)).or_else(|| enabled().next())
         } else {
             enabled().rev().find(|&idx| current.is_none_or(|c| idx < c)).or_else(|| enabled().next_back())
         }
+    }
+}
+
+impl<M, A> PopupModel<M, A> {
+    fn beside(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let index = current?;
+        let next = if forward { index + 1 } else { index.checked_sub(1)? };
+        let row = self.items.get(index)?.rect.y;
+        self.items.get(next).filter(|item| item.rect.y == row && item.is_interactive()).map(|item| item.index)
     }
 }
 
@@ -1512,6 +1523,18 @@ impl<M, A> PopupStack<M, A> {
         (self.close_menu(), self.close_tooltip())
     }
 
+    pub fn fill_pictures(&mut self, texture: impl Fn(u64) -> Option<u64>) {
+        for picture in self.menus.iter_mut().flat_map(|menu| &mut menu.items).filter_map(|item| item.spec.picture.as_mut()) {
+            picture.texture = texture(picture.key).or(picture.texture);
+        }
+    }
+
+    fn move_beside(&mut self, current: Option<usize>, forward: bool) -> MenuKeyOutcome<A> {
+        let next = self.menus.last().and_then(|menu| menu.beside(current, forward));
+        if next.is_some() { self.set_highlighted_with_mode(next, true); }
+        MenuKeyOutcome::Moved(next.or(current))
+    }
+
     pub fn handle_menu_key(
         &mut self,
         key: &KeyPress,
@@ -1572,14 +1595,14 @@ impl<M, A> PopupStack<M, A> {
                 {
                     MenuKeyOutcome::OpenedSubmenu
                 } else {
-                    MenuKeyOutcome::Moved(cur)
+                    self.move_beside(cur, true)
                 }
             }
             KEYSYM_LEFT => {
                 if self.close_submenu() {
                     MenuKeyOutcome::ClosedSubmenu
                 } else {
-                    MenuKeyOutcome::Moved(cur)
+                    self.move_beside(cur, false)
                 }
             }
             KEYSYM_ESCAPE => {
@@ -1879,6 +1902,7 @@ impl PopupA11yIds {
             let mut node = Node::new(role);
             node.set_author_id(item_author_id(item));
             node.set_label(item.label.as_str());
+            if let Some(detail) = &item.detail { node.set_description(detail.as_str()); }
             let bounds = item.rect.translate(frame.placed.x, frame.placed.y - popup.scroll_y).intersect(view);
             if !bounds.is_empty() {
                 node.set_bounds(ak_rect(bounds.scale(frame.scale).translate(frame.translation[0], frame.translation[1])));
@@ -2982,5 +3006,48 @@ mod tests {
         assert!(child_node.supports_action(Action::Click));
         let sub_act = ids.handle_action(&mut cascade, child_id, Action::Click, |a| a).unwrap();
         assert_eq!(sub_act.intents_iter().copied().collect::<Vec<_>>(), vec![99]);
+    }
+
+    fn picture_menu(above: bool, width: f32) -> (PopupStack<(), u32>, MenuStyle) {
+        let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let items = (0..5).map(|n| PopupItemSpec {
+            detail: (!above).then(|| if n == 0 { "Short".into() } else { "Keeps paint only where both tips touch the paper ".repeat(4) }),
+            picture: Some(PopupPicture { key: u64::from(n), texture: None, uv: [0., 0., 1., 1.], size: [84., 42.], above }),
+            ..PopupItemSpec::command(format!("Mode {n}"), Some(n))
+        }).collect();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
+        stack.set_viewport(Rect::new(0., 0., width, 900.));
+        stack.open_menu((), "Mode".into(), vec![items], Rect::new(0., 0., 20., 20.), &style, 1);
+        (stack, style)
+    }
+
+    #[test]
+    fn pictures_above_their_names_make_a_two_column_menu_that_all_arrow_keys_walk() {
+        for width in [600., 150.] {
+            let (mut stack, style) = picture_menu(true, width);
+            let menu = stack.root_menu().unwrap();
+            let rects: Vec<_> = menu.items.iter().map(|item| item.rect).collect();
+            assert!(rects[0].y == rects[1].y && rects[1].x >= rects[0].max_x() && rects[2].x == rects[0].x && rects[2].y >= rects[0].max_y());
+            assert!(rects.iter().all(|rect| rect.max_x() <= menu.logical_size[0] as f32 && rect.width > 0.));
+            let mut press = |keysym, now| {
+                stack.handle_menu_key(&KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() }, &style, Rect::new(0., 0., width, 900.), now);
+                stack.highlighted_item()
+            };
+            let walked: Vec<_> = [KEYSYM_DOWN, KEYSYM_RIGHT, KEYSYM_RIGHT, KEYSYM_DOWN, KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_DOWN, KEYSYM_DOWN, KEYSYM_RIGHT, KEYSYM_UP]
+                .into_iter().enumerate().map(|(n, key)| press(key, n as u64 + 2)).collect();
+            assert_eq!(walked, [0, 1, 1, 3, 1, 0, 2, 4, 4, 2].map(Some));
+        }
+    }
+
+    #[test]
+    fn a_picture_row_is_as_tall_as_its_text_and_takes_its_image_when_it_loads() {
+        let (mut stack, _) = picture_menu(false, 300.);
+        let heights: Vec<_> = stack.root_menu().unwrap().items.iter().map(|item| item.rect.height).collect();
+        assert_eq!(heights[0], 42. + PICTURE_ROW_PAD);
+        assert!(heights[1] > heights[0] && heights[2] == heights[1]);
+        stack.fill_pictures(|key| (key == 2).then_some(77));
+        stack.fill_pictures(|_| None);
+        let textures: Vec<_> = stack.root_menu().unwrap().items.iter().map(|item| item.picture.unwrap().texture).collect();
+        assert_eq!(textures, [None, None, Some(77), None, None]);
     }
 }

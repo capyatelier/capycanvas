@@ -568,6 +568,49 @@ pub enum SecondBrushJoin {
 }
 
 impl SecondBrushJoin {
+    pub fn combine(self, m: f32, s: f32, k: f32) -> f32 {
+        if k <= 0.0 {
+            return m;
+        }
+        if self == Self::Normal {
+            return (m + k * s * (1.0 - m)).clamp(0.0, 1.0);
+        }
+        if m <= 0.0 {
+            return 0.0;
+        }
+        let damp = |j: f32| m.min(j) + (m / (4.0 / 255.0)).clamp(0.0, 1.0) * (j - m).max(0.0);
+        let raw = match self {
+            Self::Multiply => m * s,
+            Self::Wash => m.min(s).min((3.0 * m + s - 1.0).clamp(0.0, 1.0)),
+            Self::Darken => m.min(s),
+            Self::Lighten => damp(m.max(s)),
+            Self::LinearBurn => (m + s - 1.0).max(0.0),
+            Self::ColorBurn => {
+                if m >= 1.0 {
+                    1.0
+                } else if s <= 0.0 {
+                    0.0
+                } else {
+                    (1.0 - (1.0 - m) / s).max(0.0)
+                }
+            }
+            Self::ColorDodge => {
+                let j = if s >= 1.0 { 1.0 } else { (m / (1.0 - s)).min(1.0) };
+                damp(j)
+            }
+            Self::Overlay => {
+                if m < 0.5 { 2.0 * m * s } else { 1.0 - 2.0 * (1.0 - m) * (1.0 - s) }
+            }
+            Self::HardMix => damp(if m + s >= 1.0 { 1.0 } else { 0.0 }),
+            Self::Difference => damp((m - s).abs()),
+            Self::Divide => damp((m / s.max(1.0 / 16384.0)).min(1.0)),
+            Self::LinearHeight => (m * (2.0 - s)).min(1.0),
+            Self::LinearLight => damp((m + 2.0 * s - 1.0).clamp(0.0, 1.0)),
+            Self::Off | Self::Normal => m,
+        };
+        m + (raw - m) * k
+    }
+
     pub const ALL: [Self; 15] = [
         Self::Off,
         Self::Multiply,
@@ -915,6 +958,61 @@ pub enum GrainBlendMode {
     Contact = 25,
 }
 impl GrainBlendMode {
+    pub fn apply(self, tip: f64, g: f64, depth: f64) -> f64 {
+        if tip <= 0.0 {
+            return 0.0;
+        }
+        let d = depth.clamp(0.0, 1.0);
+        if d <= 0.0 {
+            return tip;
+        }
+        let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        match self {
+            Self::Multiply => tip * mix(1.0, g, d),
+            Self::Subtract => (tip - (1.0 - g) * d).clamp(0.0, 1.0),
+            Self::Height => (tip * (1.0 + 4.0 * d) - (1.0 - g) * (4.0 * d)).clamp(0.0, 1.0),
+            Self::LinearHeight => (tip * (1.0 + 2.0 * d) - (1.0 - g) * d).clamp(0.0, 1.0),
+            Self::Outline => {
+                let edge = (1.0 - (2.0 * tip - 1.0).abs()).clamp(0.0, 1.0);
+                mix(tip, tip * g, d * edge).clamp(0.0, 1.0)
+            }
+            Self::Burn => {
+                let inv = 1.0 - tip;
+                let burned = if tip >= 1.0 {
+                    1.0
+                } else if g > inv {
+                    1.0 - inv / g
+                } else {
+                    0.0
+                };
+                mix(tip, burned, d).clamp(0.0, 1.0)
+            }
+            Self::Dodge => {
+                let inv_g = 1.0 - g;
+                let dodged = if inv_g > tip { tip / inv_g } else { 1.0 };
+                mix(tip, dodged, d).clamp(0.0, 1.0)
+            }
+            Self::Overlay => {
+                let ov = if tip < 0.5 {
+                    2.0 * tip * g
+                } else {
+                    1.0 - 2.0 * (1.0 - tip) * (1.0 - g)
+                };
+                mix(tip, ov, d).clamp(0.0, 1.0)
+            }
+            Self::Darken => mix(tip, tip.min(g), d).clamp(0.0, 1.0),
+            Self::HardMix => {
+                let hm = if tip + g >= 1.0 { 1.0 } else { 0.0 };
+                mix(tip, hm, d).clamp(0.0, 1.0)
+            }
+            Self::Compare => {
+                let th = (1.0 - g) * d;
+                if tip >= th { tip } else { tip * (1.0 - d) }
+            }
+            _ => tip * mix(1.0, g, d),
+        }
+    }
+
     pub fn from_u8(v: u8) -> Option<Self> {
         [
             Self::Multiply, Self::Subtract, Self::Height, Self::LinearHeight, Self::Outline, Self::Burn, Self::Dodge,

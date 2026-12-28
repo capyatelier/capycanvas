@@ -5162,7 +5162,7 @@ mod tests {
         }
 
         let evicted = visible[0].key();
-        let offscreen_id = &snap.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().tiles.last().unwrap().id;
+        let offscreen_id = &snap.brush_settings.as_ref().unwrap().pictures(layer_ui::BrushPictureLibrary::Tip).unwrap().tiles.last().unwrap().id;
         let offscreen_key = layer_ui_app::TileImage::BrushTip.key(offscreen_id);
         let _ = app.notify(AppEvent::TextureReady {
             key: TextureKey { namespace: TextureNamespace::TileImage.id(), id: offscreen_key, sub_id: 0, revision: 0 },

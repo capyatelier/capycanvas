@@ -9267,16 +9267,17 @@ mod tests {
         session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
         session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
         let view = session.state().brush_settings.clone().expect("Brush Settings is open");
-        let tip = view.tip_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.id.clone(), well.preview_size))).expect("the brush shows tips");
-        let texture = view.texture_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.preview_key.clone(), well.preview_size))).expect("the brush shows textures");
+        let tip = view.pictures(layer_ui::BrushPictureLibrary::Tip).and_then(|pictures| pictures.shown_tile(0)).map(|tile| (tile.id.clone(), tile.preview_side)).expect("the brush shows tips");
+        let texture = view.pictures(layer_ui::BrushPictureLibrary::Texture).and_then(|pictures| pictures.shown_tile(1)).map(|tile| (tile.preview_key.clone(), tile.preview_side)).expect("the brush shows textures");
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
         let mut images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
         let requests = vec![
             layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: tip.0.clone(), side: tip.1 },
             layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTexture, id: texture.0.clone(), side: texture.1 },
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushModes, id: "second_mode".into(), side: layer_ui::BrushModePicture::SHEET_SIDE },
         ];
         images.request(&session, requests);
-        let uploads: Vec<_> = (0..2).map(|_| {
+        let uploads: Vec<_> = (0..3).map(|_| {
             let OwnerMsg::TileImageReady(upload) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("a finished tile upload") };
             upload
         }).collect();
@@ -9290,6 +9291,9 @@ mod tests {
         let (side, gray) = upload(layer_ui_app::TileImage::BrushTexture.key(&texture.0)).expect("the texture preview is uploaded");
         assert_eq!(side, texture.1);
         assert!(gray.chunks(4).all(|px| px[3] == 255 && px[0] == px[1] && px[1] == px[2]));
+        let (side, modes) = upload(layer_ui_app::TileImage::BrushModes.key("second_mode")).expect("the pictures of the modes are uploaded");
+        assert_eq!(side, layer_ui::BrushModePicture::SHEET_SIDE);
+        assert!(modes.chunks(4).all(|px| px.iter().all(|v| *v == px[3])));
         assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "only requested tiles upload");
     }
 

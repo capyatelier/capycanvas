@@ -4875,7 +4875,8 @@ fn second_tip_block(view: &layer_ui::BrushSettingsView) -> Option<SecondTipBlock
         modes: modes.iter().map(|item| (item.label.to_string(), item.selected)).collect(),
         offered: modes.iter().filter(|item| item.disabled_reason.is_none()).map(|item| item.label.to_string()).collect(),
         well: view.second_tip_well.as_ref().filter(|_| page.show_well).map(|well| {
-            (well.enabled, well.tiles.len(), well.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.label.to_string()).collect())
+            let tiles = well.pictures.as_ref().map_or(&[][..], |pictures| &pictures.tiles);
+            (well.on, tiles.len(), tiles.iter().filter(|tile| tile.selected).map(|tile| tile.label.to_string()).collect())
         }),
     })
 }

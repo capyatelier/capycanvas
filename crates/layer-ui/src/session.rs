@@ -9379,9 +9379,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.operation.transforming() {self.state.tool_extra.extend(self.gradient_tool_options());}
         self.state.tool_extra.extend(self.region_controls());
         if self.brush_editable() && layer_engine::can_taper(self.engine.configured_brush()) {
-            let items = tool_settings::TAPER_COMMANDS.into_iter().map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect();
-            self.state.tool_extra.extend(tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
-                true, &self.state.tool_settings, items, &self.state.localization));
+            self.state.tool_extra.extend(self.taper_choice());
         }
         if self.brush_editable()
             && let Some(choice) = tool_settings::choice("watercolor_tip")

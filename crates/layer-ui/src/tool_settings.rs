@@ -1311,7 +1311,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         label: MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY,
         group: MessageId::TOOL_SETTING_GROUP_MIXING,
         toggle: false,
-        applicable: BrushSnapshot::mixes_stamp_paint,
+        applicable: BrushSnapshot::is_stamp,
         options: || WET_TRANSPARENCIES.iter().map(|(mode, label)| (*mode as u8, *label)).collect(),
         get: |b| b.wet_mix.transparency as u8,
         set: |b, v| WET_TRANSPARENCIES.iter().find(|(mode, _)| *mode as u8 == v).map(|(mode, _)| b.wet_mix.transparency = *mode).is_some(),
@@ -1638,6 +1638,8 @@ fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> Option<crate::PenInput> {
         .map(|m| crate::PenInput::of(m.sensor))
 }
 
+fn is_round(brush: &BrushSnapshot) -> bool { (brush.aspect - 1.0).abs() <= 1e-6 }
+
 pub(crate) fn set_by_pen(id: &str, brush: &BrushSnapshot) -> bool { replaced_by_pen(id, brush).is_some() }
 
 fn senses(id: &str, brush: &BrushSnapshot) -> bool { !crate::brush_settings::pen_inputs(brush, id).is_empty() }
@@ -1645,6 +1647,8 @@ fn senses(id: &str, brush: &BrushSnapshot) -> bool { !crate::brush_settings::pen
 pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     use Blocked::*;
     if let Some(input) = replaced_by_pen(id, brush) { return Some(SetBy(input)); }
+    if id == "squash_direction" { return is_round(brush).then(|| Below(if is_rectangular(brush) { MessageId::BRUSH_SETTINGS_THICKNESS } else { MessageId::BRUSH_SETTINGS_ROUNDNESS }, "100 %")); }
+    if id == TAPER { return taper_blocked(brush); }
     if !brush.is_stamp() { return blocked_texture(id, brush); }
     let zero = |id: &str| value(brush, id).is_none_or(|value| value <= 0.0) && !senses(id, brush);
     match id {
@@ -1662,6 +1666,16 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
             if !brush.mixes_stamp_paint() => Some(EitherAbove(MessageId::TOOL_SETTING_PULL, MessageId::TOOL_SETTING_DILUTION)),
         _ => blocked_texture(id, brush),
     }
+}
+
+pub(crate) fn taper_blocked(brush: &BrushSnapshot) -> Option<Blocked> {
+    if can_taper(brush) || brush.execution != BrushExecution::Dry || imported_stamp(brush) { return None; }
+    if brush.mixes_stamp_paint() { return Some(Blocked::Says(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_MIXING)); }
+    if brush.is_stamp() && brush.rendering.blend_mode != BrushBlendMode::Normal {
+        return Some(Blocked::Is(MessageId::RESOURCES_BLEND_MODE, MessageId::RESOURCES_BLEND_NORMAL));
+    }
+    can_taper(&BrushSnapshot { mappings: [BrushMapping::pressure_size()].into(), ..brush.clone() })
+        .then_some(Blocked::Says(MessageId::BRUSH_SETTINGS_WORKS_WITH_PRESSURE_SIZE))
 }
 
 fn blocked_texture(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
