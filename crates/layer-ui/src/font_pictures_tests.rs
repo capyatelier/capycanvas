@@ -52,6 +52,22 @@ fn a_picture_waits_for_its_own_font_only() {
 }
 
 #[test]
+fn a_font_whose_letters_are_pictures_shows_them_in_shades() {
+    let fonts = LibraryFonts::new(MENU_FONT_FILE);
+    let font = fonts.add(include_bytes!("../../layer-text/tests/fonts/bitmap-emoji.ttf")[..].into(), [7; 32]).unwrap();
+    let mut shelf = FontShelf::default();
+    shelf.know(&fonts.known());
+    shelf.open(FontWords { text: "😀😀".into(), typed: true, ..FontWords::default() });
+    let story = shelf.sample(&FontPick::plain(font)).unwrap();
+    let natural = draw(&story, 300., &fonts);
+    let yellow = 1. - (1. - LIGHTEST_SHADE) * (0.299 + 0.587 * 220. / 255.);
+    assert_eq!(natural.alpha.iter().max(), Some(&((yellow * 255.).round() as u8)));
+    assert!(ink_width(&natural) + 2 >= natural.extent[0] as usize && ink_width(&natural) > 90, "{:?}", natural.extent);
+    let shrunk = draw(&story, natural.extent[0] as f32 / FONT_PICTURE_SCALE * 0.8, &fonts);
+    assert!((ink_width(&shrunk) as f32 / ink_width(&natural) as f32 - 0.8).abs() < 0.03);
+}
+
+#[test]
 #[ignore = "writes assets/font-previews"]
 fn write_ready_made_font_pictures() {
     let fonts = LibraryFonts::new(MENU_FONT_FILE);
