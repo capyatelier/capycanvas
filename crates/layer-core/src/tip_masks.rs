@@ -15,7 +15,7 @@ pub const TIP_ASSET_PREFIX: &str = "tip://";
 macro_rules! image_tips {
     ($($asset:ident = $name:literal;)+) => {
         $(pub const $asset: &str = concat!("builtin:brush-tip/", $name, "-v1");)+
-        const IMAGE_TIPS: &[(&str, &[u8])] =
+        static IMAGE_TIPS: &[(&str, &[u8])] =
             &[$(($asset, include_bytes!(concat!("../../../assets/brushes/tips/", $name, ".png")))),+];
         pub const BUILTIN_TIPS: &[&str] = &[
             ROUGH_BLOB_TIP_ASSET,
@@ -329,7 +329,7 @@ image_tips! {
 macro_rules! stroke_textures {
     ($($asset:ident = $name:literal;)+) => {
         $(pub const $asset: &str = concat!("builtin:stroke-texture/", $name, "-v1");)+
-        const STROKE_TEXTURES: &[(&str, &[u8])] =
+        static STROKE_TEXTURES: &[(&str, &[u8])] =
             &[$(($asset, include_bytes!(concat!("../../../assets/brushes/textures/", $name, ".png")))),+];
     };
 }
@@ -408,8 +408,8 @@ fn embedded_pixels(images: &[(&str, &[u8])], asset: &str) -> Option<(u32, u32, V
     Some(decode_gray_png(png, u32::MAX).expect("built-in image"))
 }
 
-const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
-const STROKE_TEXTURE_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/texture_previews.gray");
+static BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
+static STROKE_TEXTURE_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/texture_previews.gray");
 
 pub fn is_builtin_tip(asset: &str) -> bool {
     BUILTIN_TIPS.contains(&asset)
@@ -1028,6 +1028,12 @@ mod tests {
         let png = encode_tip_png(w2, h2, &pixels2).unwrap();
         let (dw, dh, decoded) = decode_tip_png(&png).unwrap();
         assert_eq!((dw, dh, decoded), (w2, h2, pixels2));
+    }
+
+    #[test]
+    fn embedded_pictures_are_statics_so_every_crate_shares_one_copy() {
+        let copied = include_str!("tip_masks.rs").lines().map(str::trim_start).filter(|line| line.starts_with("const ") && line.contains("[u8]"));
+        assert_eq!(copied.collect::<Vec<_>>(), Vec::<&str>::new());
     }
 
     #[test]
