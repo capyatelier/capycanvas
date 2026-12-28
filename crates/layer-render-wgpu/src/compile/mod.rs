@@ -355,6 +355,10 @@ impl Needs {
     pub fn ready(&self) -> bool {
         self.render.iter().all(Deferred::ready) && self.compute.iter().all(Deferred::ready)
     }
+    pub fn progress(&self) -> (u16, u16) {
+        let done = self.render.iter().filter(|recipe| recipe.ready()).count() + self.compute.iter().filter(|recipe| recipe.ready()).count();
+        (done as u16, (self.render.len() + self.compute.len()) as u16)
+    }
     pub fn failed(&self) -> bool {
         self.error().is_some()
     }

@@ -1358,6 +1358,40 @@ mod painted_selection_checks {
     }
 
     #[test]
+    fn a_waiting_snap_stroke_shows_that_snap_is_loading_and_a_loaded_one_does_not() {
+        let mut s = session(Platform::Gtk);
+        s.engine.backend_mut().object_weights_loaded = Some(false);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        let load = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).unwrap();
+        s.engine.backend_mut().snap_loading = Some((1, 4));
+        s.frame(1, 1).unwrap();
+        assert_eq!(s.brush_loading(), None, "preparing without a stroke is silent");
+        send(&mut s, PenPhase::Down, 100.);
+        assert_eq!(s.brush_loading(), None);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(2, 2).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+
+        let loading = |progress| Some(crate::BrushLoadingView { label: MessageId::COMMON_LOADING_SNAP, progress });
+        s.engine.backend_mut().snap_loading = None;
+        s.frame(3, 3).unwrap();
+        assert_eq!(s.brush_loading(), loading(None));
+        s.complete_selection_model_load(load, Some(std::sync::Arc::from(&b"valid"[..]))).unwrap();
+        s.engine.backend_mut().snap_loading = Some((1, 4));
+        assert_eq!(s.brush_loading(), loading(Some(0.25)));
+        s.engine.backend_mut().snap_loading = None;
+        assert!(s.region_tools.snapping());
+        assert_eq!(s.brush_loading(), None, "a loaded Snap works without the notice");
+
+        s.engine.backend_mut().snap_loading = Some((2, 4));
+        invoke(&mut s, CommandId::Brush);
+        assert_eq!(s.brush_loading(), loading(Some(0.5)), "the next tool waits for the stroke");
+        escape(&mut s);
+        assert_eq!(s.brush_loading(), None);
+    }
+
+    #[test]
     fn snap_reads_only_while_paint_selection_with_snap_is_active() {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::SelectionBrush);

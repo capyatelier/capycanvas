@@ -5967,7 +5967,7 @@ mod tests {
         owner.app_mut().rt.receive_canvas_replies();
         assert_eq!(
             owner.runtime().snapshot.brush_loading,
-            Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) }),
+            Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(2.0 / 6.0) }),
         );
         assert_eq!(owner.frame_demand(), Demand::Wait);
         owner.settle(64);
@@ -5984,7 +5984,7 @@ mod tests {
         owner.settle(64);
         assert_eq!(
             owner.runtime().snapshot.brush_loading,
-            Some(layer_ui::BrushLoadingView { progress: Some(5.0 / 6.0) }),
+            Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(5.0 / 6.0) }),
         );
         assert_eq!(owner.frame_demand(), Demand::Wait);
         assert_eq!(owner.take_frames(), 0);

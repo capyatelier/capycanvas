@@ -65,6 +65,9 @@ impl CanvasRenderer for AttachedRenderer {
     fn object_weights_loaded(&self) -> bool {
         self.0.as_deref().is_some_and(|gpu| gpu.object_weights_loaded())
     }
+    fn snap_loading_progress(&self) -> Option<(u16, u16)> {
+        self.0.as_deref().and_then(CanvasRenderer::snap_loading_progress)
+    }
     fn load_object_weights(&mut self, bytes: std::sync::Arc<[u8]>) -> Result<(), Self::Error> {
         self.gpu()?.load_object_weights(bytes)
     }

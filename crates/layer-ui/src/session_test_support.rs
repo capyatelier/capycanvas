@@ -62,6 +62,7 @@ pub(crate) struct Recorder {
     pub(crate) strip_requests: Vec<layer_render::EdgeStripRequest>,
     pub(crate) refine_edge_requests: Vec<layer_render::RefineEdgeRequest>,
     pub(crate) snap_unavailable: bool,
+    pub(crate) snap_loading: Option<(u16, u16)>,
     pub(crate) object_weights_loaded: Option<bool>,
     pub(crate) object_weights_load_fails: bool,
     pub(crate) object_weights_failed: bool,
@@ -231,6 +232,7 @@ impl CanvasRenderer for Recorder {
     }
     fn supports_tiled_sources(&self) -> bool { self.tiled_sources }
     fn region_fits(&self, extent: [u32; 2]) -> bool { self.region_pixels.is_none_or(|limit| u64::from(extent[0]) * u64::from(extent[1]) <= limit) }
+    fn snap_loading_progress(&self) -> Option<(u16, u16)> { self.snap_loading }
     fn snap_selection_available(&self, extent: [u32; 2]) -> bool { !self.snap_unavailable && self.region_fits(extent) }
     fn preflight_image_object_affine(&self,_scene:layer_core::SceneView<'_>,object:layer_core::ImageObjectHandle,affine:layer_core::Affine64,view:layer_render::ViewState)->Result<(),Self::Error> {
         self.image_affine_requests.borrow_mut().push((object,affine,view));

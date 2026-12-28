@@ -94,10 +94,6 @@ impl AnswerJob {
         self.run.in_flight()
     }
 
-    pub(super) fn pipelines_ready(&self, compilation: &crate::compile::Scope) -> Result<bool, GpuRasterError> {
-        self.run.pipelines_ready(compilation, crate::compile::Class::Visible)
-    }
-
     fn finish(self) -> DecodedMasks {
         let mut iter = self.bufs.into_iter();
         let masks = iter.nth(D_MASKS_OUT).unwrap();

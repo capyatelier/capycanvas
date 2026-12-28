@@ -3114,30 +3114,30 @@ fn brush_loading_view_reports_real_progress_or_text_only_and_hides_when_ready_or
 
     s.renderer_mut().painting_unready = true;
     s.drawing_switch_pending = true;
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: None }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: None }));
     s.drawing_switch_pending = false;
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: None }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: None }));
 
     s.renderer_mut().brush_progress = Some((0, 1));
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: None }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: None }));
 
     s.renderer_mut().brush_progress = Some((2, 8));
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: Some(0.25) }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.25) }));
     s.renderer_mut().brush_progress = Some((5, 8));
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: Some(0.625) }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.625) }));
 
     s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
     assert!(!s.state().workspace.layout.tool_settings_bar);
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: Some(0.625) }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.625) }));
 
     s.set_viewport([390., 844.], [390, 844]).unwrap();
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: Some(0.625) }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.625) }));
     s.set_viewport([1440., 960.], [1440, 960]).unwrap();
 
     let mut paint = session(Platform::Gtk);
     paint.renderer_mut().painting_unready = true;
     paint.renderer_mut().brush_progress = Some((1, 4));
-    assert_eq!(paint.brush_loading(), Some(BrushLoadingView { progress: Some(0.25) }));
+    assert_eq!(paint.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.25) }));
 
     s.renderer_mut().brush_unavailable = true;
     assert_eq!(s.brush_loading(), None);
@@ -3146,7 +3146,7 @@ fn brush_loading_view_reports_real_progress_or_text_only_and_hides_when_ready_or
     s.dispatch(UiAction::Invoke { command: CommandId::Zoom }).unwrap();
     assert_eq!(s.brush_loading(), None);
     s.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: Some(0.625) }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.625) }));
 
     s.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
     assert_eq!(s.brush_loading(), None);
@@ -3156,7 +3156,7 @@ fn brush_loading_view_reports_real_progress_or_text_only_and_hides_when_ready_or
     assert_eq!(s.brush_loading(), None);
     let serial = s.filter_trial.as_ref().expect("filter trial").serial;
     s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
-    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: Some(0.625) }));
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { label: MessageId::COMMON_LOADING_BRUSH, progress: Some(0.625) }));
 
     s.renderer_mut().painting_unready = false;
     assert_eq!(s.brush_loading(), None);

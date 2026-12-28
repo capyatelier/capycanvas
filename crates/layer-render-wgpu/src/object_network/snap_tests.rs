@@ -4,6 +4,7 @@ use super::weights::small_shape;
 use crate::{
     WgpuRasterizer,
     analysis_compute::{Params, buffer},
+    compile::tests::{queued_recipes, requested},
     layer_tests::placement,
     submission::CommandEncoder,
     test_support,
@@ -910,6 +911,62 @@ fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
     assert!(dropped_band_pixels > 100_000, "comb must leave overflowed band tiles for fallback check");
 }
 
+fn snap_stroke(document: &Document, previous: Option<Arc<Selection>>) -> RegionTask {
+    RegionTask::Snap(Box::new(SnapSelectionRequest {
+        request_id: 1,
+        source: RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All },
+        strokes: Arc::from([SnapStroke { footprint: selection_from_u8_mask(64, 64, &[1; 64 * 64]), adding: true }]),
+        points: Arc::from([SnapPoint { x: 32., y: 32., adding: true }]),
+        previous,
+        antialias: true,
+    }))
+}
+
+#[test]
+fn choosing_snap_prepares_every_shader_a_stroke_uses() {
+    let extent = [64, 64];
+    let document = placement::paint_document(extent, "Prepared Snap");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r.load_object_weights(shipped_weights_bytes()).unwrap();
+    r.prepare_object_reading(Some(&RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All }));
+    test_support::wait_until("Snap's shaders are prepared", || {
+        test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+        let ready = r.regions.as_ref().and_then(|regions| regions.snap_recipes.as_ref()).is_some_and(|recipes| recipes.ready());
+        (ready && r.object_reading_info().is_some_and(|reading| reading.completed_passes == reading.encoder_passes)).then_some(()).ok_or(())
+    });
+    for previous in [None, Some(selection_from_u8_mask(64, 64, &[1; 64 * 64]))] {
+        assert!(r.request_region(snap_stroke(&document, previous)).unwrap());
+        test_support::wait_until("a stroke finishes", || {
+            test_support::complete(&r);
+            let region = r.take_region();
+            assert_eq!(queued_recipes(&r.compilation), 0, "a stroke after preparation builds no shader");
+            assert_eq!(r.snap_loading_progress(), None);
+            region.ok_or(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn a_stroke_before_preparation_requests_every_shader_at_once_and_counts_them() {
+    let extent = [64, 64];
+    let document = placement::paint_document(extent, "Unprepared Snap");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r.load_object_weights(shipped_weights_bytes()).unwrap();
+    test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+    assert_eq!(r.snap_loading_progress(), None);
+    assert!(r.request_region(snap_stroke(&document, None)).unwrap());
+    assert!(r.take_region().is_none());
+    let recipes = r.regions.as_ref().unwrap().snap_recipes.clone().unwrap();
+    assert!(recipes.compute.iter().all(|recipe| recipe.ready() || requested(&r.compilation, recipe, crate::startup::BRUSH)));
+    let (ready, total) = r.snap_loading_progress().expect("the first stroke waits for its shaders");
+    assert!(ready < total && usize::from(total) == recipes.compute.len());
+    test_support::wait_until("the first stroke finishes", || {
+        test_support::complete(&r);
+        r.take_region().ok_or(())
+    }).unwrap();
+    assert_eq!(r.snap_loading_progress(), None);
+}
+
 #[test]
 fn a_network_shader_that_fails_for_good_ends_the_stroke_and_refuses_snap() {
     let extent = [64, 64];
@@ -926,16 +983,7 @@ fn a_network_shader_that_fails_for_good_ends_the_stroke_and_refuses_snap() {
         assert!(r.snap_selection_available(extent));
         shader(&r).fail("refused by the driver");
         if stroke {
-            let footprint = selection_from_u8_mask(64, 64, &[1; 64 * 64]);
-            let request = SnapSelectionRequest {
-                request_id: 1,
-                source: source.clone(),
-                strokes: Arc::from([SnapStroke { footprint, adding: true }]),
-                points: Arc::from([SnapPoint { x: 32., y: 32., adding: true }]),
-                previous: None,
-                antialias: true,
-            };
-            assert!(r.request_region(RegionTask::Snap(Box::new(request))).unwrap());
+            assert!(r.request_region(snap_stroke(&document, None)).unwrap());
             let result = test_support::wait_until(name, || {
                 test_support::complete(&r);
                 r.take_region().ok_or(())

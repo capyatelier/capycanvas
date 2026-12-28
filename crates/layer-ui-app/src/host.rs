@@ -378,7 +378,7 @@ pub(crate) fn sync_brush_loading_notice_in(
     let was_shown = state.brush_loading_notice.shown().is_some();
     let uncovered = canvas_uncovered(state, snap, now_ns);
     let loading = snap.brush_loading.filter(|_| uncovered);
-    let complete = |loading: layer_ui::BrushLoadingView| layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0) };
+    let complete = |loading: layer_ui::BrushLoadingView| layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0), ..loading };
     let next = state.brush_loading_notice.step(brush_loading_key(snap), loading, complete, uncovered, due, now_ns);
     components.schedule(brush_loading_timer(), next.map(|at| (at, ctk::Update::intent(AppIntent::BrushLoadingDue))));
     let changed = was_shown != state.brush_loading_notice.shown().is_some();
@@ -434,7 +434,7 @@ impl<T: Clone, const SHOW_DELAY_NS: u64> LoadingNotice<T, SHOW_DELAY_NS> {
 
 pub(crate) enum SettingsBarFace {
     Settings { snapshot: Arc<UiSnapshot>, rect: Rect, fit: layer_ui::SettingsBarFit },
-    Loading { rect: Rect, progress: Option<f32> },
+    Loading { rect: Rect, loading: layer_ui::BrushLoadingView },
     WorkspaceName { rect: Rect, names: Vec<Arc<str>>, active: usize, landscape: bool },
 }
 

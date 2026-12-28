@@ -8531,34 +8531,26 @@ fn stale_startup_reply_is_ignored_and_presenter_replacement_bumps_generation() {
     assert!(detached_worker.glass_ready());
 }
 
-#[test]
-fn invalid_object_weights_reset_loaded_state_and_wake_waiting_snap_stroke() {
-    let mut harness = QuietWorker::start([64, 64], false);
-    let extent = harness.document.composition().size;
-    let source = layer_render::RegionSource::Scene {
-        snapshot: harness.document.snapshot(),
-        scope: layer_core::SceneScope::All,
-    };
-    let footprint = Arc::new(
-        layer_core::Selection::polygon(vec![
-            layer_core::Point { x: 8.0, y: 8.0 },
-            layer_core::Point { x: 24.0, y: 8.0 },
-            layer_core::Point { x: 24.0, y: 24.0 },
-            layer_core::Point { x: 8.0, y: 24.0 },
-        ])
-        .unwrap(),
-    );
-    let request = layer_render::RegionTask::Snap(Box::new(layer_render::SnapSelectionRequest {
+fn snap_stroke(document: &layer_core::Document) -> layer_render::RegionTask {
+    let corner = |x, y| layer_core::Point { x, y };
+    let footprint = layer_core::Selection::polygon(vec![corner(8., 8.), corner(24., 8.), corner(24., 24.), corner(8., 24.)]).unwrap();
+    layer_render::RegionTask::Snap(Box::new(layer_render::SnapSelectionRequest {
         request_id: 1,
-        source,
-        strokes: Arc::from([layer_render::SnapStroke { footprint, adding: true }]),
+        source: layer_render::RegionSource::Scene { snapshot: document.snapshot(), scope: layer_core::SceneScope::All },
+        strokes: Arc::from([layer_render::SnapStroke { footprint: Arc::new(footprint), adding: true }]),
         points: Arc::from([layer_render::SnapPoint { x: 16.0, y: 16.0, adding: true }]),
         previous: None,
         antialias: true,
-    }));
+    }))
+}
+
+#[test]
+fn a_waiting_snap_stroke_outlives_a_failed_load_and_counts_its_shaders_after_a_good_one() {
+    let mut harness = QuietWorker::start([64, 64], false);
+    let extent = harness.document.composition().size;
     assert!(harness.worker.snap_selection_available(extent));
     assert!(!harness.worker.object_weights_loaded());
-    assert!(harness.worker.request_region(request).unwrap());
+    assert!(harness.worker.request_region(snap_stroke(&harness.document)).unwrap());
     harness.worker.load_object_weights(Arc::from(&b"not a network"[..])).unwrap();
     assert!(harness.worker.object_weights_loaded());
 
@@ -8574,6 +8566,21 @@ fn invalid_object_weights_reset_loaded_state_and_wake_waiting_snap_stroke() {
     assert!(failed, "invalid selection model bytes must wake UI and report failure");
     assert!(!harness.worker.object_weights_loaded(), "failed load must reset object_weights_loaded");
     assert!(!harness.worker.take_object_weights_failure(), "failure flag clears once taken");
-    harness.worker.cancel_region();
+
+    let weights = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/selection.bin")).unwrap();
+    harness.worker.load_object_weights(weights.into()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut counts = Vec::new();
+    let region = loop {
+        assert!(std::time::Instant::now() < deadline, "the stroke never finished: {counts:?}");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
+        harness.worker.ready().unwrap();
+        counts.extend(harness.worker.snap_loading_progress());
+        if let Some(region) = harness.worker.take_region() { break region; }
+    };
+    region.unwrap();
+    assert!(counts.first().is_some_and(|(ready, total)| ready < total), "{counts:?}");
+    assert!(counts.is_sorted(), "{counts:?}");
+    assert_eq!(harness.worker.snap_loading_progress(), None);
     harness.stop();
 }

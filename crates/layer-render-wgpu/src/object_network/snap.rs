@@ -1,11 +1,12 @@
-use super::answer::{AnswerJob, AnswerStep, DecodeRequest, PreviousMask, PromptPoint, answer_working_bytes};
-use super::reading::{ReadingSizes, ReadingStatus};
+use super::answer::{AnswerJob, AnswerStep, DecodeRequest, PreviousMask, PromptPoint, answer_working_bytes, build_answer_steps};
+use super::reading::{self, ReadingSizes, ReadingStatus};
 use super::steps::{MAX_IN_FLIGHT, pipelines};
-use super::weights::{S4, small_shape};
+use super::weights::{S4, Weights, small_shape};
 use crate::{
     FramePacket, GpuRasterError, PAGE_SIZE, PipelineDevice, PixelRect, WgpuRasterizer,
     analysis_compute::{Params, buffer},
-    artwork, compile, flood, frame_demand,
+    artwork, compile, deferred::Deferred, flood, frame_demand,
+    region_requests::RegionRequests,
     selection_refine::{self, SelectionRefiner, Stage},
     startup,
     submission::CommandEncoder,
@@ -684,6 +685,23 @@ pub(super) struct EdgeInputs<'a> {
     pub(super) scope: Option<&'a layer_core::authored::SceneScope>,
 }
 
+pub(crate) fn snap_pipelines(device: &PipelineDevice, weights: &Weights) -> Result<Vec<Deferred<wgpu::ComputePipeline>>, GpuRasterError> {
+    let pipes = pipelines(device);
+    let elem_bytes = pipes.elem_bytes();
+    let reading = reading::pipeline_keys(weights, elem_bytes)?;
+    let mut answer = Vec::new();
+    for has_previous in [false, true] {
+        for step in build_answer_steps(&weights.tensors, 1, elem_bytes, has_previous, 0, true)? {
+            step.push_keys(&mut answer);
+        }
+    }
+    answer.retain(|key| !reading.contains(key));
+    let mut all = pipes.collect(device, reading);
+    all.extend(pipes.snap(device).all().iter().cloned());
+    all.extend(pipes.collect(device, answer));
+    Ok(all)
+}
+
 pub(crate) struct SnapRefineHandoff {
     pub(crate) request_id: u64,
     pub(crate) soft_change: wgpu::Buffer,
@@ -761,7 +779,6 @@ enum SnapStage {
         edge_masks: wgpu::Buffer,
         prev_buf: Option<wgpu::Buffer>,
     },
-    ReadyToRefine(Option<SnapRefineHandoff>),
 }
 
 pub(crate) struct SnapJob {
@@ -770,7 +787,7 @@ pub(crate) struct SnapJob {
     stage: SnapStage,
     in_flight: Arc<AtomicU32>,
     waiting_decode: bool,
-    waiting_compile: bool,
+    recipes: Option<Arc<compile::Needs>>,
 }
 
 impl SnapJob {
@@ -781,7 +798,7 @@ impl SnapJob {
             stage: SnapStage::WaitReading,
             in_flight: Arc::new(AtomicU32::new(0)),
             waiting_decode: false,
-            waiting_compile: false,
+            recipes: None,
         }
     }
 
@@ -789,12 +806,16 @@ impl SnapJob {
         self.request.strokes.last().is_some_and(|s| s.adding)
     }
 
+    pub(crate) fn loading_progress(&self) -> Option<(u16, u16)> {
+        self.recipes.as_deref().filter(|recipes| !recipes.ready()).map(compile::Needs::progress)
+    }
+
     pub(crate) fn prepare_refinement(
-        &mut self,
+        &self,
         r: &WgpuRasterizer,
         refiner: &mut SelectionRefiner,
         handoff: SnapRefineHandoff,
-    ) -> Result<Option<(CommandEncoder, selection_refine::Job, u64)>, GpuRasterError> {
+    ) -> Result<(CommandEncoder, selection_refine::Job, u64), GpuRasterError> {
         let options = layer_render::SelectionRefinement {
             resize: 0,
             mode: if handoff.adding { layer_core::SelectionMode::Add } else { layer_core::SelectionMode::Subtract },
@@ -807,13 +828,6 @@ impl SnapJob {
         let mut stage = Stage::refinement(&options);
         if handoff.previous.is_some() {
             stage.previous = Some(selection_refine::Input::External);
-        }
-        let mut needs = compile::Needs::default();
-        needs.compute.extend(refiner.stage_pipelines([&stage], false).cloned());
-        if !needs.admit(&r.compilation, startup::BRUSH)? {
-            self.waiting_compile = true;
-            self.stage = SnapStage::ReadyToRefine(Some(handoff));
-            return Ok(None);
         }
         let [w, h] = self.extent;
         let mut encoder = CommandEncoder::new(
@@ -830,7 +844,7 @@ impl SnapJob {
             handoff.previous,
             Vec::new(),
         )?;
-        Ok(Some((encoder, refine_job, handoff.request_id)))
+        Ok((encoder, refine_job, handoff.request_id))
     }
 
     pub(crate) fn storage_bytes(&self) -> u64 {
@@ -863,9 +877,6 @@ impl SnapJob {
             SnapStage::Touching { edge_masks, prev_buf, .. } => {
                 edge_masks.size() + prev_buf.as_ref().map_or(0, wgpu::Buffer::size)
             }
-            SnapStage::ReadyToRefine(h) => h.as_ref().map_or(0, |h| {
-                h.soft_change.size() + h.previous.as_ref().map_or(0, wgpu::Buffer::size)
-            }),
         }
     }
 
@@ -898,21 +909,12 @@ impl SnapJob {
                 Outstanding::Runnable
             });
         }
-        if self.waiting_compile {
-            return Some(if r.compilation.is_idle() {
-                Outstanding::Runnable
-            } else {
-                Outstanding::Blocked(Input::Compile)
-            });
-        }
         match &self.stage {
             SnapStage::WaitReading => r.snap_reading_demand(&self.request.source, self.extent),
-            SnapStage::Answer { job, .. } => {
-                if matches!(job.pipelines_ready(&r.compilation), Ok(false)) {
-                    return Some(Outstanding::Blocked(Input::Compile));
-                }
-                Some(gpu_wait(!job.saturated()))
+            SnapStage::PreparePrompts { .. } if !self.recipes.as_ref().is_some_and(|recipes| recipes.ready() || recipes.failed()) => {
+                Some(Outstanding::Blocked(Input::Compile))
             }
+            SnapStage::Answer { job, .. } => Some(gpu_wait(!job.saturated())),
             _ => Some(gpu_wait(self.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT)),
         }
     }
@@ -971,10 +973,14 @@ impl SnapJob {
         self.stage = SnapStage::Touching { marked: None, edge_masks: solve.edge_masks, prev_buf };
     }
 
-    pub(crate) fn advance(&mut self, r: &mut WgpuRasterizer, flood: &mut flood::Flood) -> Result<SnapAdvance, GpuRasterError> {
+    pub(crate) fn advance(&mut self, r: &mut WgpuRasterizer, regions: &mut RegionRequests) -> Result<SnapAdvance, GpuRasterError> {
         r.compilation.check()?;
         self.waiting_decode = false;
-        self.waiting_compile = false;
+        self.recipes = regions.snap_recipes(r)?;
+        let Some(recipes) = &self.recipes else {
+            return Ok(SnapAdvance::Pending);
+        };
+        let loaded = recipes.admit(&r.compilation, startup::BRUSH)?;
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             return Ok(SnapAdvance::Pending);
         }
@@ -989,7 +995,7 @@ impl SnapJob {
                             .snap_reading_small_rgb(&self.request.source, self.extent)
                             .ok_or(GpuRasterError::NotReady)?;
                         self.stage = SnapStage::PreparePrompts { small_rgb, small_extent };
-                        self.advance(r, flood)
+                        self.advance(r, regions)
                     }
                     ReadingStatus::Running | ReadingStatus::Empty => {
                         self.stage = SnapStage::WaitReading;
@@ -1002,12 +1008,7 @@ impl SnapJob {
                 }
             }
             SnapStage::PreparePrompts { small_rgb, small_extent } => {
-                let mut needs = compile::Needs::default();
-                needs.compute.extend(r.selection_clip.pipelines().into_iter().cloned());
-                needs.compute.extend(snap.all().iter().cloned());
-                needs.compute.extend(flood.marked_area_pipelines().cloned());
-                if !needs.admit(&r.compilation, startup::BRUSH)? {
-                    self.waiting_compile = true;
+                if !loaded {
                     self.stage = SnapStage::PreparePrompts { small_rgb, small_extent };
                     return Ok(SnapAdvance::Pending);
                 }
@@ -1329,7 +1330,7 @@ impl SnapJob {
                     &r.device,
                     &wgpu::CommandEncoderDescriptor { label: Some("snap touching") },
                 );
-                let done = flood.step_marked_areas(&r.device, &mut encoder, self.extent, &edge_masks, &mut marked)?;
+                let done = regions.flood.step_marked_areas(&r.device, &mut encoder, self.extent, &edge_masks, &mut marked)?;
                 if !done {
                     self.submit(r, encoder);
                     self.stage = SnapStage::Touching { marked, edge_masks, prev_buf };
@@ -1364,7 +1365,6 @@ impl SnapJob {
                     antialias: self.request.antialias,
                 }))
             }
-            SnapStage::ReadyToRefine(handoff) => Ok(SnapAdvance::Refine(handoff.unwrap())),
         }
     }
 }

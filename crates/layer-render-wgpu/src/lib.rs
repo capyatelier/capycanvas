@@ -4169,6 +4169,7 @@ impl CanvasRenderer for WgpuRasterizer {
     fn object_weights_loaded(&self) -> bool {
         self.factory.object_weights_loaded()
     }
+    fn snap_loading_progress(&self) -> Option<(u16, u16)> { self.snap_loading() }
     fn load_object_weights(&mut self, bytes: Arc<[u8]>) -> Result<(), Self::Error> {
         self.factory.load_object_weights(&bytes)?;
         if let Some(wake) = &self.preparation_wake {

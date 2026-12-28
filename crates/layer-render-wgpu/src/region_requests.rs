@@ -69,6 +69,7 @@ pub(super) struct RegionRequests {
     submitted: u64,
     areas: Option<areas::AreasJob>,
     snap: Option<object_network::SnapJob>,
+    pub(super) snap_recipes: Option<Arc<compile::Needs>>,
     strip: Option<strips::StripJob>,
     strip_pipelines: Option<Arc<crate::analysis_compute::Pipelines>>,
     refine: Option<refine_edge::RefineJob>,
@@ -144,6 +145,7 @@ impl RegionRequests {
             footprint: 0,
             areas: None,
             snap: None,
+            snap_recipes: None,
             strip: None,
             strip_pipelines: None,
             refine: None,
@@ -180,6 +182,15 @@ impl RegionRequests {
     }
     fn active(&self) -> bool {
         self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() || self.snap.is_some() || self.strip.is_some() || self.refine.is_some()
+    }
+    pub(super) fn snap_recipes(&mut self, r: &WgpuRasterizer) -> Result<Option<Arc<compile::Needs>>, GpuRasterError> {
+        if self.snap_recipes.is_none() && let Some(weights) = r.factory.object_weights() {
+            let mut recipes = compile::Needs { compute: object_network::snap_pipelines(&r.device, &weights)?, ..Default::default() };
+            recipes.compute.extend(r.selection_clip.pipelines().into_iter().chain(self.flood.marked_area_pipelines()).cloned());
+            recipes.compute.extend(self.refiner(r).stage_pipelines([], false).cloned());
+            self.snap_recipes = Some(Arc::new(recipes));
+        }
+        Ok(self.snap_recipes.clone())
     }
     fn refiner(&mut self, r: &WgpuRasterizer) -> &mut selection_refine::SelectionRefiner {
         self.refiner.get_or_insert_with(|| selection_refine::SelectionRefiner::new(&r.device, &r.queue))
@@ -1110,6 +1121,16 @@ impl WgpuRasterizer {
             .as_ref()
             .is_some_and(|regions| regions.active())
     }
+    pub(super) fn prepare_snap(&mut self) -> Result<(), GpuRasterError> {
+        let mut regions = self.regions.take().unwrap_or_else(|| RegionRequests::new(self));
+        let recipes = regions.snap_recipes(self);
+        self.keep_regions(regions);
+        if let Some(recipes) = recipes? { recipes.require(&self.compilation, startup::OTHER); }
+        Ok(())
+    }
+    pub(super) fn snap_loading(&self) -> Option<(u16, u16)> {
+        self.regions.as_ref()?.snap.as_ref()?.loading_progress()
+    }
     pub(super) fn cancel_region(&mut self) {
         if let Some(mut regions) = self.regions.take() {
             regions.cancel();
@@ -1206,18 +1227,14 @@ impl WgpuRasterizer {
         if self.regions.as_ref()?.snap.is_some() {
             let mut regions = self.regions.take().unwrap();
             let mut job = regions.snap.take().unwrap();
-            let res: Result<(), GpuRasterError> = match job.advance(self, &mut regions.flood) {
+            let res: Result<(), GpuRasterError> = match job.advance(self, &mut regions) {
                 Ok(object_network::SnapAdvance::Pending) => {
                     regions.snap = Some(job);
                     Ok(())
                 }
                 Ok(object_network::SnapAdvance::Refine(handoff)) => {
                     match job.prepare_refinement(self, regions.refiner(self), handoff) {
-                        Ok(None) => {
-                            regions.snap = Some(job);
-                            Ok(())
-                        }
-                        Ok(Some((encoder, refine_job, request_id))) => {
+                        Ok((encoder, refine_job, request_id)) => {
                             let running = Running {
                                 flood: flood::Chunks::default(),
                                 then: Then::Refine(refine_job),

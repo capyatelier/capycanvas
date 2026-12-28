@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 pub const BRUSH_LOADING_SHOW_DELAY_NS: u64 = 400_000_000;
 pub const LOADING_MIN_SHOWN_NS: u64 = 500_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushLoadingView {
+    pub label: MessageId,
     pub progress: Option<f32>,
 }
 
@@ -1758,11 +1759,16 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn brush_loading_when(&self, canvas_ready: bool) -> Option<BrushLoadingView> {
         let paint_ready = self.paint_ready();
-        if (paint_ready && canvas_ready)
-            || self.brush_unavailable()
+        let backend = self.engine.backend();
+        let snap_loading = self.region_tools.snapping()
+            .then(|| backend.snap_loading_progress())
+            .filter(|progress| progress.is_some() || !backend.object_weights_loaded());
+        let brush_loading = !(paint_ready && canvas_ready)
+            && !self.brush_unavailable()
+            && self.state.layer_tools.tool == LayerCanvasTool::Paint;
+        if snap_loading.is_none() && !brush_loading
             || self.rendering_suspended
             || self.workspace_read_only()
-            || self.state.layer_tools.tool != LayerCanvasTool::Paint
             || self.state.workspace.zen_mode
             || self.state.phone.hidden
             || self.filter_trial.is_some()
@@ -1779,20 +1785,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return None;
         }
-        let assets_pending = self.brush_assets_pending(self.paints_second_tip(self.selected_stroke_tool()));
-        let progress = (!paint_ready && !assets_pending)
-            .then(|| {
-                let engine = &self.engine;
-                engine.backend().brush_loading_progress(
-                    engine.document(),
-                    engine.brush(),
-                    engine.transform_preview().is_some(),
-                )
-            })
-            .flatten()
+        let (label, progress) = if let Some(progress) = snap_loading {
+            (MessageId::COMMON_LOADING_SNAP, progress)
+        } else {
+            let assets_pending = self.brush_assets_pending(self.paints_second_tip(self.selected_stroke_tool()));
+            let progress = (!paint_ready && !assets_pending)
+                .then(|| backend.brush_loading_progress(self.engine.document(), self.engine.brush(), self.engine.transform_preview().is_some()))
+                .flatten();
+            (MessageId::COMMON_LOADING_BRUSH, progress)
+        };
+        let progress = progress
             .filter(|&(_, total)| total >= 2)
             .map(|(done, total)| (f32::from(done) / f32::from(total)).clamp(0.0, 1.0));
-        Some(BrushLoadingView { progress })
+        Some(BrushLoadingView { label, progress })
     }
 
     pub(super) fn inherit_canvas_bar_generations(&mut self, previous: &Self) {

@@ -6211,6 +6211,30 @@ mod tests {
     }
 
     #[test]
+    fn a_loading_snap_shows_its_own_name_in_the_loading_bar() {
+        for (vp, dark) in [([1400.0, 900.0], false), ([1400.0, 900.0], true), ([390.0, 844.0], true)] {
+            let mut rig = BarRig::new(vp, true, layer_ui::SettingsBarPosition::BottomCenter, dark, true);
+            let label = layer_ui::MessageId::COMMON_LOADING_SNAP;
+            rig.loading_text = rig.snap.settings.localization.text(label).to_string();
+            let mut snap = (*rig.snap).clone();
+            snap.brush_loading = Some(layer_ui::BrushLoadingView { label, progress: Some(0.5) });
+            let start = 1_000_000_000;
+            rig.host.update_snapshot(Arc::new(snap), start);
+            let waiting = rig.build(start);
+            assert_eq!(rig.loading_texts(&waiting), 0);
+            let due = rig.host.next_timer_ns().unwrap();
+            assert!(rig.host.tick_timers(due).needs_rebuild);
+            let shown = rig.build(due);
+            assert_eq!(rig.loading_texts(&shown), 1);
+        }
+        for language in UiLanguage::ALL {
+            let text = Localizer::shared(language).text(layer_ui::MessageId::COMMON_LOADING_SNAP);
+            let [width, _] = layer_ui_kit::components::header::brush_loading_bar_size(&text, &layer_ui_kit::CapyTheme::dark_default(), true);
+            assert!(width <= 344.0, "{language:?} is {width} px wide on a 360 px phone");
+        }
+    }
+
+    #[test]
     fn brush_loading_bar_waits_for_launch_fade_and_open_flight_and_resets_on_switches() {
         let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
         let launch_fade = layer_ui::LAUNCH_REVEAL_MS * 1_000_000;
@@ -6255,7 +6279,7 @@ mod tests {
             let mut s = (*base).clone();
             s.launch = layer_ui::LaunchView::SETTLED;
             s.glass_prepared = true;
-            s.brush_loading = Some(layer_ui::BrushLoadingView { progress: Some(0.5) });
+            s.brush_loading = Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(0.5) });
             s.gallery = Arc::new(layer_ui::gallery::GalleryView { screen, flight, ..(*s.gallery).clone() });
             Arc::new(s)
         };
@@ -6384,7 +6408,7 @@ mod tests {
                 snap_with(
                     layer_ui::gallery::ScreenMode::Canvas,
                     Some(make_flight(1, false)),
-                    Some(layer_ui::BrushLoadingView { progress: Some(0.25) }),
+                    Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(0.25) }),
                     1.0,
                 ),
                 t_open,
@@ -6412,7 +6436,7 @@ mod tests {
                 snap_with(
                     layer_ui::gallery::ScreenMode::Canvas,
                     Some(make_flight(1, false)),
-                    Some(layer_ui::BrushLoadingView { progress: Some(0.5) }),
+                    Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(0.5) }),
                     1.05,
                 ),
                 retarget_t,
@@ -6430,7 +6454,7 @@ mod tests {
                 snap_with(
                     layer_ui::gallery::ScreenMode::Canvas,
                     Some(make_flight(1, false)),
-                    Some(layer_ui::BrushLoadingView { progress: None }),
+                    Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: None }),
                     1.1,
                 ),
                 retarget_shown,
@@ -6457,7 +6481,7 @@ mod tests {
                 snap_with(
                     layer_ui::gallery::ScreenMode::Canvas,
                     Some(make_flight(2, false)),
-                    Some(layer_ui::BrushLoadingView { progress: None }),
+                    Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: None }),
                     1.0,
                 ),
                 t_fast,

@@ -648,8 +648,8 @@ impl Component for CapyComponent {
                             let names_hash = names.iter().fold(0u64, |h, n| hash_key((h, n.as_ref())));
                             (1u8, rect.to_array().map(f32::to_bits), names_hash, (*active as u64) << 1 | u64::from(*landscape))
                         }
-                        Some(crate::host::SettingsBarFace::Loading { rect, progress }) => {
-                            (2u8, rect.to_array().map(f32::to_bits), progress.map_or(0, |p| u64::from(p.to_bits()) | (1 << 32)), 0)
+                        Some(crate::host::SettingsBarFace::Loading { rect, loading }) => {
+                            (2u8, rect.to_array().map(f32::to_bits), loading.progress.map_or(0, |p| u64::from(p.to_bits()) | (1 << 32)), hash_key(loading.label))
                         }
                         Some(crate::host::SettingsBarFace::Settings { rect, .. }) => {
                             (3u8, rect.to_array().map(f32::to_bits), 0, 0)
@@ -1731,10 +1731,10 @@ pub(crate) fn build_scene_inner(
         .zip(state.brush_loading_notice.shown())
         .zip(resolved_owned.as_deref())
         .map(|((snap, loading), resolved)| {
-            let text = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
+            let text = snap.settings.localization.text(loading.label);
             let size = layer_ui_kit::components::header::brush_loading_bar_size(&text, &theme, loading.progress.is_some());
             let rect = layer_ui_kit::bounds_to_rect(layer_ui::place_settings_bar_box(size, resolved));
-            (rect, loading.progress)
+            (rect, loading)
         });
     let settings_bar = if brush_loading_bar.is_some() {
         None
@@ -1802,7 +1802,7 @@ pub(crate) fn build_scene_inner(
         .zip(resolved_owned.as_deref().and_then(|r| r.phone.as_ref()))
         .and_then(|(snap, phone)| state.phone.workspace_name_bar_face(snap, phone, &theme));
     let live_face = workspace_name_face
-        .or_else(|| brush_loading_bar.map(|(rect, progress)| crate::host::SettingsBarFace::Loading { rect, progress }))
+        .or_else(|| brush_loading_bar.map(|(rect, loading)| crate::host::SettingsBarFace::Loading { rect, loading }))
         .or_else(|| snapshot.clone().zip(settings_bar).map(|(snapshot, (rect, fit))| crate::host::SettingsBarFace::Settings { snapshot, rect, fit: fit.clone() }));
     state.settings_bar_morph.sync(live_face, layer_ui_kit::CAPY_METRICS.motion.popup(), reduced, now_ns);
     let settings_bar_rect = state.settings_bar_morph.bounds();
@@ -2501,9 +2501,9 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
         block,
         |out, rect, radius| layer_ui_kit::components::header::paint_canvas_bar_surface_with_radius(out, &f.theme, rect, radius),
         |out, face| match face {
-            crate::host::SettingsBarFace::Loading { rect, progress } => {
-                let label = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
-                layer_ui_kit::components::header::paint_brush_loading_content(out, &f.theme, *rect, &label, *progress);
+            crate::host::SettingsBarFace::Loading { rect, loading } => {
+                let label = snap.settings.localization.text(loading.label);
+                layer_ui_kit::components::header::paint_brush_loading_content(out, &f.theme, *rect, &label, loading.progress);
                 out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
                     ctk::a11y::labeled_node(accesskit::Role::Status, "brush-loading-bar", label.as_ref(), Some(*rect))
                 });

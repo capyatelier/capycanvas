@@ -198,6 +198,9 @@ network's weights, the scripts that train it and its scores.
   at most 1,024 px on the long side, in small steps between frames, while Paint
   selection with Snap is the tool in hand. `answer.rs` answers each lifted stroke from
   that reading, all earlier strokes and the current selection.
+- `RegionRequests::snap_recipes` lists every shader a stroke uses. They build while the
+  tool is in hand; a stroke that comes first asks for all of them at once, and the
+  settings bar's loading notice counts them. A new Snap step adds its shaders there.
 - `snap.rs` moves the answer's outline onto the picture's edges at full size, and
   changes only what the stroke's own answer reaches. The result goes through the same
   commit as any painted selection: one edit, one undo step.

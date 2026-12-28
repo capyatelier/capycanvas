@@ -2518,6 +2518,9 @@ pub trait CanvasRenderer {
     fn object_weights_loaded(&self) -> bool {
         false
     }
+    fn snap_loading_progress(&self) -> Option<(u16, u16)> {
+        None
+    }
     fn load_object_weights(&mut self, _bytes: std::sync::Arc<[u8]>) -> Result<(), Self::Error> {
         Ok(())
     }

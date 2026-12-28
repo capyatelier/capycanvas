@@ -12515,7 +12515,7 @@ mod tests {
 
         assert_eq!(
             owner.runtime().snapshot.brush_loading,
-            Some(layer_ui::BrushLoadingView { progress: None }),
+            Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: None }),
             "opened drawing whose first frame is still pending must keep brush_loading active until ink can appear"
         );
 
@@ -12529,13 +12529,13 @@ mod tests {
         });
         assert!(
             settle_until(&mut owner, |owner| {
-                owner.runtime().snapshot.brush_loading == Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) })
+                owner.runtime().snapshot.brush_loading == Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(2.0 / 6.0) })
             }),
             "brush loading progress must publish while first frame is pending, got {:?}",
             owner.runtime().snapshot.brush_loading
         );
         let published_progress = owner.ui_messages().into_iter().any(|msg| match msg {
-            UiMsg::Snapshot(snap) => snap.brush_loading == Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) }),
+            UiMsg::Snapshot(snap) => snap.brush_loading == Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: Some(2.0 / 6.0) }),
             _ => false,
         });
         assert!(published_progress, "brush loading progress snapshot must reach the UI while awaiting_document_frame");
@@ -12555,7 +12555,7 @@ mod tests {
         owner.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         assert!(
             settle_until(&mut owner, |owner| {
-                owner.runtime().snapshot.brush_loading == Some(layer_ui::BrushLoadingView { progress: None })
+                owner.runtime().snapshot.brush_loading == Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: None })
             }),
             "brush_loading stays active after brush_ready while first frame is still held, got {:?}",
             owner.runtime().snapshot.brush_loading
@@ -12566,7 +12566,7 @@ mod tests {
         assert!(owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.ready));
         assert_eq!(
             owner.runtime().snapshot.brush_loading,
-            Some(layer_ui::BrushLoadingView { progress: None }),
+            Some(layer_ui::BrushLoadingView { label: layer_ui::MessageId::COMMON_LOADING_BRUSH, progress: None }),
             "brush_loading stays active while visible tiles are still completing"
         );
 

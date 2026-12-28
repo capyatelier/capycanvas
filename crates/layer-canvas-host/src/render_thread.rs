@@ -1401,6 +1401,7 @@ enum Reply {
     ColorAdopted(u64, HashMap<AssetId, BrushSource>, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
     Initialized(crate::display_color::ViewColor, HashMap<AssetId, BrushSource>, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
     Startup(u64, layer_render_wgpu::StartupProgress),
+    SnapLoading(Option<(u16, u16)>),
     BrushSources(Vec<BrushSourceDelta>),
     Region(u64, Result<layer_render::RegionOutput, String>),
     SelectionPaintAck(u64, Result<bool, String>),
@@ -1505,6 +1506,7 @@ pub struct RenderWorker {
     settling_view: Option<Presentation>,
     memory_refusals: u64,
     pub startup: layer_render_wgpu::StartupProgress,
+    snap_loading: Option<(u16, u16)>,
     startup_generation: u64,
     startup_key: Option<(layer_render_wgpu::ShaderDocument, layer_render_wgpu::ShaderBrushKey, bool)>,
     region: Option<Result<layer_render::RegionOutput, String>>,
@@ -1912,6 +1914,7 @@ impl RenderWorker {
             settling_view: None,
             memory_refusals: 0,
             startup: Default::default(),
+            snap_loading: None,
             startup_generation: 0,
             startup_key: None,
             region: None,
@@ -2066,6 +2069,7 @@ impl RenderWorker {
                     }
                     Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
                     Reply::Screen(color) => self.screen_color = color,
+                    Reply::SnapLoading(progress) => self.snap_loading = progress,
                     Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
                     Reply::ObjectWeightsFailed => {
                         self.object_weights_sent = false;
@@ -2091,6 +2095,7 @@ impl RenderWorker {
                         self.startup = progress;
                     }
                 }
+                Reply::SnapLoading(progress) => self.snap_loading = progress,
                 Reply::BrushSources(deltas) => {
                     for delta in deltas {
                         match delta {
@@ -2306,6 +2311,7 @@ impl CanvasRenderer for RenderWorker {
         self.object_weights_sent
             || self.snapshot_gpu.as_ref().is_some_and(|gpu| gpu.object_weights_loaded())
     }
+    fn snap_loading_progress(&self) -> Option<(u16, u16)> { self.snap_loading }
     fn load_object_weights(&mut self, bytes: Arc<[u8]>) -> Result<(), Self::Error> {
         self.send(Command::LoadObjectWeights(bytes))?;
         self.object_weights_sent = true;
@@ -3218,6 +3224,7 @@ impl Worker {
         let mut telemetry_enabled = false;
         let mut startup_input = None;
         let mut startup_progress = layer_render_wgpu::StartupProgress::default();
+        let mut snap_loading = None;
         let mut document_capture_warmed = false;
         let mut pending_frames: VecDeque<Box<Frame>> = VecDeque::new();
         let mut context_capture: Option<ContextRequest> = None;
@@ -3424,6 +3431,11 @@ impl Worker {
                 if let Some(result) = self.renderer.take_effect_validation() {
                     reply.send(Reply::EffectValidation(result)).map_err(error)?;
                 }
+            }
+            let progress = self.renderer.snap_loading_progress();
+            if progress != snap_loading {
+                snap_loading = progress;
+                reply.send(Reply::SnapLoading(progress)).map_err(error)?;
             }
             // A small preview can wait through continuous drawing/navigation.
             // Batching bounds interruption when input resumes during idle work;

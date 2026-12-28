@@ -1086,14 +1086,21 @@ impl WgpuRasterizer {
         if !self.factory.snap_selection_available(self.document_extent) {
             return Ok(());
         }
-        match self.ensure_snap_reading_started(&prepared, self.document_extent) {
-            Ok(true) => match self.step_object_reading_with(startup::OTHER) {
-                Err(_) if self.refuse_failed_object_network() => Ok(()),
-                result => result.map(|_| ()),
-            },
-            Ok(false) => Ok(()),
+        let result = self.prepare_snap()
+            .and_then(|()| self.ensure_snap_reading_started(&prepared, self.document_extent))
+            .and_then(|started| if started { self.step_object_reading_with(startup::OTHER).map(|_| ()) } else { Ok(()) });
+        match result {
             Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished | GpuRasterError::ExtentUnsupported) => Ok(()),
-            Err(err) => Err(err),
+            Err(_) if self.refuse_failed_object_network() => Ok(()),
+            result => result,
         }
     }
+}
+
+pub(super) fn pipeline_keys(weights: &Weights, elem_bytes: u64) -> Result<Vec<PipeKey>, GpuRasterError> {
+    let mut steps = VecDeque::new();
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, elem_bytes))?;
+    let mut keys = vec![PipeKey::PreprocessTile, PipeKey::FinalizeImage];
+    steps.iter().for_each(|step| step.push_keys(&mut keys));
+    Ok(keys)
 }
