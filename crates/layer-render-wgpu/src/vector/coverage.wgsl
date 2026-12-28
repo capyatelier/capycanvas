@@ -220,11 +220,15 @@ fn to_perceptual(premul: vec4<f32>) -> vec4<f32> {
     return to_perceptual_space(premul, 0u);
 }
 
-fn sample_gradient_pixel(desc_idx: u32, sample_xy: vec2<f32>) -> vec4<f32> {
-    let g0 = commands[desc_idx];
-    let g1 = commands[desc_idx + 1u];
-    let g2 = commands[desc_idx + 2u];
-    let g3 = commands[desc_idx + 3u];
+fn gradient_records(desc_idx: u32) -> array<Command, 4> {
+    return array<Command, 4>(commands[desc_idx], commands[desc_idx + 1u], commands[desc_idx + 2u], commands[desc_idx + 3u]);
+}
+
+fn sample_gradient_pixel(desc_idx: u32, records: array<Command, 4>, sample_xy: vec2<f32>) -> vec4<f32> {
+    let g0 = records[0];
+    let g1 = records[1];
+    let g2 = records[2];
+    let g3 = records[3];
     let inv_a = bitcast<f32>(g0.header);
     let inv_b = bitcast<f32>(g0.start);
     let inv_c = bitcast<f32>(u32(g0.backdrop));
@@ -366,7 +370,7 @@ fn sample_gradient_pixel(desc_idx: u32, sample_xy: vec2<f32>) -> vec4<f32> {
 }
 
 fn sample_paint(command: Command, sample_xy: vec2<f32>) -> vec4<f32> {
-    if (command.header & 128u) != 0u { return sample_gradient_pixel(command.color, sample_xy); }
+    if (command.header & 128u) != 0u { return sample_gradient_pixel(command.color, gradient_records(command.color), sample_xy); }
     return rich_color(command.color);
 }
 
@@ -393,10 +397,14 @@ fn fetch_source_texel(tx: i32, ty: i32, pages_x: u32, pages_y: u32, table_idx: u
     return textureLoad(sources, vec2<i32>(tx & 255, ty & 255), i32(slice), 0);
 }
 
-fn sample_image_pixel(desc_idx: u32, sample_xy: vec2<f32>) -> vec4<f32> {
-    let d0 = commands[desc_idx];
-    let d1 = commands[desc_idx + 1u];
-    let d2 = commands[desc_idx + 2u];
+fn image_records(desc_idx: u32) -> array<Command, 3> {
+    return array<Command, 3>(commands[desc_idx], commands[desc_idx + 1u], commands[desc_idx + 2u]);
+}
+
+fn sample_image_pixel(records: array<Command, 3>, sample_xy: vec2<f32>) -> vec4<f32> {
+    let d0 = records[0];
+    let d1 = records[1];
+    let d2 = records[2];
     let inv_a = bitcast<f32>(d0.header);
     let inv_b = bitcast<f32>(d0.start);
     let inv_c = bitcast<f32>(u32(d0.backdrop));
@@ -492,7 +500,7 @@ fn replay_cut_pixel(
                     let cm = (cmd.header >> 5u) & 3u;
                     let inside_img = cm == 0u || point_inside(cmd, cnt, false, sub_local);
                     if inside_img {
-                        cur = over(cur, sample_image_pixel(cmd.color, sub_texel), 1.0);
+                        cur = over(cur, sample_image_pixel(image_records(cmd.color), sub_texel), 1.0);
                     }
                 } else if kind == 3u {
                     scov = stroke_point(cmd, cnt, sub_world, scov);
@@ -500,18 +508,11 @@ fn replay_cut_pixel(
                         continue;
                     }
                     if scov > 0.0 {
-                        let pcol = sample_paint(cmd, sub_texel);
-                        cur = over(cur, pcol, scov);
+                        cur = over(cur, sample_paint(cmd, sub_texel), scov);
                     }
                     scov = 0.0;
-                } else if kind == 0u {
-                    let pcol = sample_paint(cmd, sub_texel);
-                    cur = over(cur, pcol, 1.0);
-                } else if kind == 1u || kind == 2u {
-                    if point_inside(cmd, cnt, kind == 2u, sub_local) {
-                        let pcol = sample_paint(cmd, sub_texel);
-                        cur = over(cur, pcol, 1.0);
-                    }
+                } else if kind == 0u || point_inside(cmd, cnt, kind == 2u, sub_local) {
+                    cur = over(cur, sample_paint(cmd, sub_texel), 1.0);
                 }
             }
             accum += cur;
@@ -658,26 +659,17 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
                 p3 = spill[sbase + 3u];
             }
             if cut_mode != 0u && count > 0u {
-                let cut_eo = cut_mode == 2u;
-                if cut_cov.x > 0.0 && cut_cov.x < 1.0 && c0.a > 0.0 {
-                    c0 = replay_cut_pixel(begin_cmd, i, command, count, cut_eo, xy, texel_f, world_origin);
-                } else {
-                    c0 *= cut_cov.x;
-                }
-                if cut_cov.y > 0.0 && cut_cov.y < 1.0 && c1.a > 0.0 {
-                    c1 = replay_cut_pixel(begin_cmd, i, command, count, cut_eo, xy + vec2<f32>(1.0, 0.0), texel_f + vec2<f32>(1.0, 0.0), world_origin + vec2<f32>(1.0, 0.0));
-                } else {
-                    c1 *= cut_cov.y;
-                }
-                if cut_cov.z > 0.0 && cut_cov.z < 1.0 && c2.a > 0.0 {
-                    c2 = replay_cut_pixel(begin_cmd, i, command, count, cut_eo, xy + vec2<f32>(2.0, 0.0), texel_f + vec2<f32>(2.0, 0.0), world_origin + vec2<f32>(2.0, 0.0));
-                } else {
-                    c2 *= cut_cov.z;
-                }
-                if cut_cov.w > 0.0 && cut_cov.w < 1.0 && c3.a > 0.0 {
-                    c3 = replay_cut_pixel(begin_cmd, i, command, count, cut_eo, xy + vec2<f32>(3.0, 0.0), texel_f + vec2<f32>(3.0, 0.0), world_origin + vec2<f32>(3.0, 0.0));
-                } else {
-                    c3 *= cut_cov.w;
+                for (var lane = 0u; lane < 4u; lane++) {
+                    let at = vec2<f32>(f32(lane), 0.0);
+                    var pixel = c0 * cut_cov.x;
+                    if cut_cov.x > 0.0 && cut_cov.x < 1.0 && c0.a > 0.0 {
+                        pixel = replay_cut_pixel(begin_cmd, i, command, count, cut_mode == 2u, xy + at, texel_f + at, world_origin + at);
+                    }
+                    c0 = c1;
+                    c1 = c2;
+                    c2 = c3;
+                    c3 = pixel;
+                    cut_cov = cut_cov.yzwx;
                 }
             } else {
                 c0 *= cut_cov.x;
@@ -699,17 +691,17 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
                 icov = area(command, count, false, xy);
                 icov *= step(vec4<f32>(GRID_STEP), icov);
             }
-            if icov.x > 0.0 {
-                c0 = over(c0, sample_image_pixel(command.color, texel_f + 0.5), icov.x);
-            }
-            if icov.y > 0.0 {
-                c1 = over(c1, sample_image_pixel(command.color, texel_f + vec2<f32>(1.5, 0.5)), icov.y);
-            }
-            if icov.z > 0.0 {
-                c2 = over(c2, sample_image_pixel(command.color, texel_f + vec2<f32>(2.5, 0.5)), icov.z);
-            }
-            if icov.w > 0.0 {
-                c3 = over(c3, sample_image_pixel(command.color, texel_f + vec2<f32>(3.5, 0.5)), icov.w);
+            let records = image_records(command.color);
+            for (var lane = 0u; lane < 4u; lane++) {
+                var pixel = c0;
+                if icov.x > 0.0 {
+                    pixel = over(c0, sample_image_pixel(records, texel_f + vec2<f32>(f32(lane) + 0.5, 0.5)), icov.x);
+                }
+                c0 = c1;
+                c1 = c2;
+                c2 = c3;
+                c3 = pixel;
+                icov = icov.yzwx;
             }
             coverage = vec4<f32>(0.0);
             continue;
@@ -724,17 +716,17 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
         }
         coverage *= step(vec4<f32>(GRID_STEP), coverage);
         if (command.header & 128u) != 0u {
-            if coverage.x > 0.0 {
-                c0 = over(c0, sample_gradient_pixel(command.color, texel_f + 0.5), coverage.x);
-            }
-            if coverage.y > 0.0 {
-                c1 = over(c1, sample_gradient_pixel(command.color, texel_f + vec2<f32>(1.5, 0.5)), coverage.y);
-            }
-            if coverage.z > 0.0 {
-                c2 = over(c2, sample_gradient_pixel(command.color, texel_f + vec2<f32>(2.5, 0.5)), coverage.z);
-            }
-            if coverage.w > 0.0 {
-                c3 = over(c3, sample_gradient_pixel(command.color, texel_f + vec2<f32>(3.5, 0.5)), coverage.w);
+            let records = gradient_records(command.color);
+            for (var lane = 0u; lane < 4u; lane++) {
+                var pixel = c0;
+                if coverage.x > 0.0 {
+                    pixel = over(c0, sample_gradient_pixel(command.color, records, texel_f + vec2<f32>(f32(lane) + 0.5, 0.5)), coverage.x);
+                }
+                c0 = c1;
+                c1 = c2;
+                c2 = c3;
+                c3 = pixel;
+                coverage = coverage.yzwx;
             }
         } else {
             let paint = rich_color(command.color);
