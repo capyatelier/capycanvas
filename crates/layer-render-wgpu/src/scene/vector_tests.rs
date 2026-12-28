@@ -4281,6 +4281,102 @@ fn gradients_boxes_hard_stops_spreads_radial_roots_and_wide_gamut() {
 }
 
 #[test]
+fn bent_gradients_keep_the_colors_of_the_straight_shapes() {
+    use layer_core::authored::text::*;
+    use std::collections::BTreeSet;
+
+    const CELL: [f64; 2] = [300., 300.];
+    let gradient = |kind, colors: [[f32; 4]; 2]| Paint::Gradient {
+        gradient: Arc::new(Gradient {
+            kind,
+            box_mode: GradientBox::Absolute,
+            spread: GradientSpread::Pad,
+            mix: GradientMix::Linear,
+            transform: Affine64::default(),
+            stops: [0., 1.].into_iter().zip(colors.map(|rgba| RgbColor::new(Default::default(), rgba).unwrap())).collect(),
+        }),
+        unknown: None,
+    };
+    let bend = |style, vertical, bend| move |rect| StepOp::Bend { style, vertical, bend, hd: 0., vd: 0., rect };
+    let mut ops: Vec<Box<dyn Fn([f64; 4]) -> StepOp>> = Vec::new();
+    for style in 1..=BEND_STYLES {
+        ops.push(Box::new(bend(style, false, 0.3)));
+    }
+    ops.push(Box::new(bend(1, true, 0.3)));
+    ops.push(Box::new(|[x, y, w, h]| StepOp::Perspective { rect: [x, y, w, h], corners: [[x + 20., y - 30.], [x + w, y], [x + w, y + h], [x - 20., y + h + 30.]] }));
+    ops.push(Box::new(|[x, y, w, h]| StepOp::Grid {
+        rect: [x, y, w, h],
+        u: vec![0., 0.5, 1.].into(),
+        v: vec![0., 1.].into(),
+        controls: (0..4).flat_map(|j| [0., -9., -9., 0., 9., 9., 0.].into_iter().enumerate().map(move |(i, by)| [x + w * i as f64 / 6., y + h * f64::from(j) / 3. + by])).collect(),
+    }));
+
+    let (mut records, mut cases) = (Vec::new(), Vec::new());
+    for (index, op) in ops.iter().enumerate() {
+        let corner = [(index % 5) as f64 * CELL[0] + 30., (index / 5) as f64 * CELL[1] + 50.];
+        let at = |x: f64, y: f64| [corner[0] + x, corner[1] + y];
+        let style = Arc::new(Style::new(vec![
+            PaintEntry::Fill(Fill { paint: gradient(GradientKind::Linear { start: at(40., 60.), end: at(200., 140.) }, [[1., 0., 0., 1.], [0., 0., 1., 1.]]), unknown: None }),
+            PaintEntry::Stroke(Stroke::new(gradient(GradientKind::Radial { center0: at(120., 100.), radius0: 0., center1: at(120., 100.), radius1: 110. }, [[0., 1., 0., 1.], [0.2, 0., 0.2, 1.]]), 9.)),
+        ]));
+        let ids = [index as u64 * 2 + 1, index as u64 * 2 + 2].map(ItemId);
+        let block = |id, [x0, y0, x1, y1]: [f64; 4]| {
+            let outline = Subpath::new(&[at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)].map(Anchor::corner), true);
+            Record::Path(PathItem::new(id, Arc::new(PathGeometry::new(vec![outline]).unwrap()), style.clone()))
+        };
+        records.extend([block(ids[0], [45., 65., 110., 135.]), block(ids[1], [125., 65., 195., 135.])]);
+        let cut = PathGeometry::new(vec![Subpath::new(&[at(30., 50.), at(100., 50.), at(70., 150.), at(30., 150.)].map(Anchor::corner), true)]).unwrap();
+        cases.push((corner, ids, cut, op([corner[0] + 40., corner[1] + 60., 160., 80.])));
+    }
+    let straight = cases.iter().fold(VectorObject::from_records(records), |object, (_, ids, cut, _)| {
+        object.set_item_clip(ids[0], Some(Arc::new((cut.clone(), FillRule::NonZero)))).unwrap()
+    });
+    let bent = cases.iter().fold(straight.clone(), |object, (_, ids, _, op)| {
+        let (object, group) = object.group_items(&BTreeSet::from(*ids)).unwrap();
+        let steps = StepList::new(vec![StepEntry::Map { op: Arc::new(op.clone()), unknown: None }, StepEntry::Contents { unknown: None }]);
+        object.set_item_steps(group, Some(Arc::new(steps))).unwrap()
+    });
+
+    let extent = [(CELL[0] * 5.) as u32, (CELL[1] * 4.) as u32];
+    let draw = |object| {
+        let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        let (_, edit) = editor.document().create_vector_layer_edit("Bends", object, None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready_images(&mut r, packet(editor.document().scene(), extent));
+        native(&mut r, editor.document())
+    };
+    let (straight, bent) = (draw(straight), draw(bent));
+    let pixel = |picture: &[[f32; 4]], x: usize, y: usize| picture[y * extent[0] as usize + x];
+    for (corner, _, _, op) in cases {
+        let map = map::PlaneMap::new(&op).unwrap();
+        let (mut compared, mut worst) = (0, 0f32);
+        for y in 52..148 {
+            for x in 32..208 {
+                let (x, y) = (corner[0] as usize + x, corner[1] as usize + y);
+                let expected = pixel(&straight, x, y);
+                let even = (y - 2..=y + 2).flat_map(|v| (x - 2..=x + 2).map(move |u| (u, v))).all(|(u, v)| (0..4).all(|i| (pixel(&straight, u, v)[i] - expected[i]).abs() < 0.06));
+                if !even || expected[3] < 1. {
+                    continue;
+                }
+                let [u, v] = map.map([x as f64 + 0.5, y as f64 + 0.5]).unwrap().map(|v| v - 0.5);
+                let (left, top) = (u.floor() as usize, v.floor() as usize);
+                let (across, down) = ((u - u.floor()) as f32, (v - v.floor()) as f32);
+                let mix = |i: usize| {
+                    let row = |y| pixel(&bent, left, y)[i] * (1. - across) + pixel(&bent, left + 1, y)[i] * across;
+                    row(top) * (1. - down) + row(top + 1) * down
+                };
+                compared += 1;
+                worst = (0..4).map(|i| (mix(i) - expected[i]).abs()).fold(worst, f32::max);
+            }
+        }
+        assert!(compared > 3000, "{op:?} compared only {compared} pixels");
+        assert!(worst < 0.012, "{op:?} moves a gradient by {worst}");
+    }
+}
+
+#[test]
 fn mapped_contours_15_bends_strokes_folds_horizon_overhang_and_child_cut() {
     use layer_core::authored::text::*;
 

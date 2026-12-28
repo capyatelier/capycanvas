@@ -240,15 +240,16 @@ fn sample_gradient_pixel(desc_idx: u32, records: array<Command, 4>, sample_xy: v
     let r0 = bitcast<f32>(u32(g2.backdrop));
     let s = bitcast<f32>(g2.color);
     let flags = g3.header;
-    let stop_count = g3.start;
+    let stop_count = flags >> 8u;
     let stop_base = u32(g3.backdrop);
-    let space_code = g3.color;
+    let space_code = (flags >> 6u) & 3u;
+    let twist = vec2<f32>(bitcast<f32>(g3.start), bitcast<f32>(g3.color));
     if stop_count == 0u {
         return vec4<f32>(0.0);
     }
     let p = vec2<f32>(
-        inv_a * sample_xy.x + inv_c * sample_xy.y + inv_tx,
-        inv_b * sample_xy.x + inv_d * sample_xy.y + inv_ty,
+        (inv_a + twist.x * sample_xy.y) * sample_xy.x + inv_c * sample_xy.y + inv_tx,
+        (inv_b + twist.y * sample_xy.y) * sample_xy.x + inv_d * sample_xy.y + inv_ty,
     );
     var t = 0.0;
     if (flags & 1u) == 0u {

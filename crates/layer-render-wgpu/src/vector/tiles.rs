@@ -1,3 +1,4 @@
+use super::bent_gradient::BendField;
 use super::material::{self, PlannedGradient};
 use layer_core::authored::{
     Affine64, Image,
@@ -117,7 +118,7 @@ pub(crate) fn derive_into(path: &PathItem, frame: &Frame, out: &mut LevelGeometr
                     continue;
                 };
                 let idx = out.gradients.len() as u32;
-                out.gradients.push(PlannedGradient { gradient: gradient.clone(), inverse: inv });
+                out.gradients.push(PlannedGradient { gradient: gradient.clone(), inverse: inv, twist: [0.; 2] });
                 out.has_rich = true;
                 (idx, true)
             }
@@ -346,6 +347,9 @@ fn mask_local_bounds(
     if let Mask::Path { geometry, .. } = plan.mask(box_mask) {
         return geometry_local_bounds(geometry, tolerance);
     }
+    if let Some(rings) = cache.get(&(box_mask, tolerance.to_bits())) {
+        return rings_bounds_opt(rings);
+    }
     let rings = resolve_mask_rings(plan, box_mask, tolerance, next_edge, cache, budget);
     rings_bounds_opt(&rings)
 }
@@ -438,6 +442,7 @@ fn derive_plan_range_inner(
     let mut scopes: Vec<PlanScope> = Vec::new();
     let mut seq = 0u32;
     let mut temp = LevelGeometry::default();
+    let mut bend_fields = std::collections::HashMap::new();
 
     for op in ops {
         match op {
@@ -456,68 +461,76 @@ fn derive_plan_range_inner(
                 let cur_seq = seq;
                 seq = seq.saturating_add(1);
                 let opaque_direct = matches!(paint, Paint::Color { color, .. } if color.rgba[3] >= 1.0);
+                let mut bent = None;
                 let (tile_entry, grad_flag) = match paint {
                     Paint::Gradient { gradient, .. } => {
-                        let Some(aff) = plan.suffix_affine(*suffix) else {
-                            continue;
-                        };
-                        let op_frame = Frame { transform: frame.transform.compose(aff), ..*frame };
+                        let affine = plan.suffix_affine(*suffix);
+                        let op_frame = Frame { transform: frame.transform.compose(affine.unwrap_or_default()), ..*frame };
                         let local_tol = TOLERANCE / op_frame.max_scale().max(1e-6);
                         let bounds = if gradient.box_mode == GradientBox::Absolute {
                             None
                         } else {
                             mask_local_bounds(plan, *box_mask, local_tol, &mut next_edge, &mut mask_cache, &mut budget)
                         };
-                        let Some(inv) = material::gradient_inverse(frame_affine(&op_frame), gradient, bounds) else {
+                        let plane = affine.map_or_else(Affine64::default, |_| frame_affine(&op_frame));
+                        let Some(inv) = material::gradient_inverse(plane, gradient, bounds) else {
                             continue;
                         };
-                        let idx = out.gradients.len() as u32;
-                        out.gradients.push(PlannedGradient { gradient: gradient.clone(), inverse: inv });
                         out.has_rich = true;
+                        let idx = out.gradients.len() as u32;
+                        if affine.is_some() {
+                            out.gradients.push(PlannedGradient { gradient: gradient.clone(), inverse: inv, twist: [0.; 2] });
+                        } else {
+                            bent = Some((gradient, inv));
+                        }
                         (idx, GRADIENT_PAINT)
                     }
                     _ => (cur_entry, 0),
                 };
-                if paint_stroke.is_none() && let Some(reused) = bin_cache.get(&(*mask, *suffix, opaque_direct)) {
-                    for tile in reused {
-                        if let Some(scope) = scopes.last_mut() {
-                            scope.tiles.insert(tile.tile);
-                        }
-                        emitted.push((cur_seq, ItemTile { entry: tile_entry, kind: tile.kind | grad_flag, ..*tile }));
+                let reused = paint_stroke.is_none().then(|| bin_cache.get(&(*mask, *suffix, opaque_direct))).flatten();
+                let mut tiles = if let Some(reused) = reused {
+                    reused.iter().map(|tile| ItemTile { entry: tile_entry, ..*tile }).collect()
+                } else {
+                    temp.tiles.clear();
+                    temp.words.clear();
+                    emit_plan_paint(&mut temp, plan, tile_entry, *mask, paint_stroke.as_ref(), opaque_direct, *suffix, frame, &mut scratch, &mut next_edge, &mut mask_cache, &mut budget);
+                    if step_only && budget.incomplete {
+                        out.incomplete_outline = true;
+                        return out;
                     }
-                    continue;
-                }
-                temp.tiles.clear();
-                temp.words.clear();
-                emit_plan_paint(&mut temp, plan, tile_entry, *mask, paint_stroke.as_ref(), opaque_direct, *suffix, frame, &mut scratch, &mut next_edge, &mut mask_cache, &mut budget);
-                if step_only && budget.incomplete {
-                    out.incomplete_outline = true;
-                    return out;
-                }
-                if temp.tiles.is_empty() {
+                    let word_base = out.words.len() as u32;
+                    out.words.extend_from_slice(&temp.words);
+                    let tiles: Vec<ItemTile> = temp.tiles.iter().map(|tile| ItemTile { start: if tile.count > 0 { tile.start + word_base } else { tile.start }, ..*tile }).collect();
                     if paint_stroke.is_none() {
-                        bin_cache.insert((*mask, *suffix, opaque_direct), Vec::new());
+                        bin_cache.insert((*mask, *suffix, opaque_direct), tiles.clone());
                     }
-                    continue;
+                    tiles
+                };
+                if let Some((gradient, inverse)) = bent {
+                    let field = bend_fields.entry(*suffix).or_insert_with(|| {
+                        let maps = plan.suffix_maps(*suffix)?;
+                        let tolerance = TOLERANCE / frame.max_scale().max(1e-6);
+                        let painted = ops
+                            .iter()
+                            .filter_map(|op| match op {
+                                PlanOp::Paint { mask, paint: Paint::Gradient { .. }, suffix: same, .. } if same == suffix => {
+                                    mask_local_bounds(plan, *mask, tolerance, &mut next_edge, &mut mask_cache, &mut budget)
+                                }
+                                _ => None,
+                            })
+                            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+                        BendField::new(painted, frame.clip, &|p| maps.iter().try_fold(p, |p, map| map.map(p)).map(|p| frame.map(p)))
+                    });
+                    let Some(field) = field else {
+                        continue;
+                    };
+                    field.paint(&mut tiles, gradient, inverse, &mut out.gradients);
                 }
-                let word_base = out.words.len() as u32;
-                out.words.extend_from_slice(&temp.words);
-                let mut cached_tiles = Vec::new();
-                for mut tile in temp.tiles.drain(..) {
-                    if tile.count > 0 {
-                        tile.start += word_base;
-                    }
-                    if paint_stroke.is_none() {
-                        cached_tiles.push(tile);
-                    }
-                    tile.kind |= grad_flag;
+                for tile in tiles {
                     if let Some(scope) = scopes.last_mut() {
                         scope.tiles.insert(tile.tile);
                     }
-                    emitted.push((cur_seq, tile));
-                }
-                if paint_stroke.is_none() {
-                    bin_cache.insert((*mask, *suffix, opaque_direct), cached_tiles);
+                    emitted.push((cur_seq, ItemTile { kind: tile.kind | grad_flag, ..tile }));
                 }
             }
             PlanOp::Image { binding, suffix, .. } => {

@@ -3,12 +3,13 @@ use layer_core::authored::{
     text::{Gradient, GradientBox, GradientKind, GradientMix, GradientSpread},
 };
 use layer_core::color::RgbSpace;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlannedGradient {
     pub gradient: Arc<Gradient>,
     pub inverse: Affine64,
+    pub twist: [f64; 2],
 }
 
 pub(crate) fn box_affine(box_mode: GradientBox, bounds: Option<[f64; 4]>) -> Affine64 {
@@ -45,6 +46,7 @@ pub(crate) fn build_gradient_records(
 ) -> (Vec<[u32; 4]>, Vec<u32>) {
     let mut records: Vec<[u32; 4]> = Vec::new();
     let mut offsets: Vec<u32> = Vec::with_capacity(gradients.len());
+    let mut written_stops: HashMap<*const Gradient, u32> = HashMap::new();
     let ox = origin[0] as f64;
     let oy = origin[1] as f64;
     let space_code = space.shader_code();
@@ -55,8 +57,10 @@ pub(crate) fn build_gradient_records(
         offsets.push(start);
         let grad = &pg.gradient;
         let [a, b, c, d, tx, ty] = pg.inverse.0;
-        let rebased_tx = a * ox + c * oy + tx;
-        let rebased_ty = b * ox + d * oy + ty;
+        let [twist_x, twist_y] = pg.twist;
+        let rebased_tx = a * ox + c * oy + tx + twist_x * ox * oy;
+        let rebased_ty = b * ox + d * oy + ty + twist_y * ox * oy;
+        let (a, b, c, d) = (a + twist_x * oy, b + twist_y * oy, c + twist_x * ox, d + twist_y * ox);
         let (is_radial, p0, p1, r0, s) = match grad.kind {
             GradientKind::Linear { start: st, end } => {
                 let dx = end[0] - st[0];
@@ -81,7 +85,8 @@ pub(crate) fn build_gradient_records(
         };
         let srgb_mix = grad.mix == GradientMix::Srgb;
         let has_mat = srgb_mix && srgb_to_work.is_some();
-        let mut flags = u32::from(is_radial) | (spread_bits << 1);
+        let stop_count = grad.stops.len() as u32;
+        let mut flags = u32::from(is_radial) | (spread_bits << 1) | (space_code << 6) | (stop_count << 8);
         if srgb_mix {
             flags |= 8;
         }
@@ -91,8 +96,8 @@ pub(crate) fn build_gradient_records(
         if has_mat {
             flags |= 32;
         }
-        let stop_base_rel = start + 4 + if has_mat { 3 } else { 0 };
-        let stop_count = grad.stops.len() as u32;
+        let own_stops = start + 4 + if has_mat { 3 } else { 0 };
+        let stop_base_rel = *written_stops.entry(Arc::as_ptr(grad)).or_insert(own_stops);
 
         records.push([
             (a as f32).to_bits(),
@@ -112,7 +117,7 @@ pub(crate) fn build_gradient_records(
             (r0 as f32).to_bits(),
             (s as f32).to_bits(),
         ]);
-        records.push([flags, stop_count, stop_base_rel, space_code]);
+        records.push([flags, (twist_x as f32).to_bits(), stop_base_rel, (twist_y as f32).to_bits()]);
 
         if let Some(mat) = srgb_to_work.filter(|_| has_mat) {
             for row in mat {
@@ -125,6 +130,9 @@ pub(crate) fn build_gradient_records(
             }
         }
 
+        if stop_base_rel != own_stops {
+            continue;
+        }
         for &(offset, color) in grad.stops.iter() {
             let [r, g, b, alpha] = if srgb_mix {
                 color.encoded_in(RgbSpace::Srgb).unwrap_or([0.0; 4])

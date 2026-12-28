@@ -13,8 +13,8 @@ use layer_core::authored::{
     },
     vector::{
         DrawPlan, FillRule, ItemId, Mask, MaskCache, MaskId, OutlineBudget, Paint, PaintEntry,
-        PathGeometry, PlanOp, Record, Slot, Stroke, SuffixId, VectorObject, chain_stretch,
-        map_rings_through_chain, region, resolve_mask_rings, rings_bounds_opt,
+        PathGeometry, PlanOp, Record, Slot, Stroke, SuffixId, TextPlane, VectorObject, chain_stretch,
+        map::PlaneMap, map_rings_through_chain, region, resolve_mask_rings, rings_bounds_opt,
     },
 };
 use layer_render_wgpu::snapshot::CaptureControl;
@@ -2089,8 +2089,11 @@ fn emit_plan_paint(
     let paint_ref = match paint {
         Paint::Color { color, .. } => srgb_hex_alpha(*color),
         Paint::Gradient { gradient, .. } => {
-            let bounds = rings_bounds_opt(&mapped);
-            let gid = emit_gradient_def(out, gradient, bounds, Affine64::default(), ids)?;
+            let bounds = (gradient.box_mode != GradientBox::Absolute)
+                .then(|| rings_bounds_opt(&resolve_mask_rings(plan, box_mask, tol, next_edge, mask_cache, &mut budget)))
+                .flatten();
+            let placed = rings_bounds_opt(&base_rings).and_then(|painted| affine_at_middle(maps, painted));
+            let gid = emit_gradient_def(out, gradient, bounds, placed.unwrap_or_default(), ids)?;
             Some((format!("url(#{gid})"), 1.0))
         }
         Paint::Opaque(_) => None,
@@ -2104,6 +2107,14 @@ fn emit_plan_paint(
     }
     elem.push_str(" fill-rule=\"nonzero\" stroke=\"none\"/>\n");
     out.push_str(&elem)
+}
+
+fn affine_at_middle(maps: Vec<PlaneMap>, painted: [f64; 4]) -> Option<Affine64> {
+    let middle = [(painted[0] + painted[2]) * 0.5, (painted[1] + painted[3]) * 0.5];
+    let plane = TextPlane::new(maps, painted, Affine64::default());
+    let (turned, at) = (plane.derivative(middle)?, plane.map(middle)?);
+    let from = turned.map(middle);
+    Some(Affine64([1., 0., 0., 1., at[0] - from[0], at[1] - from[1]]).compose(turned))
 }
 
 fn text_accessible_words(text: &TextItem) -> Option<String> {

@@ -1,3 +1,4 @@
+mod bent_gradient;
 pub(crate) mod material;
 pub(crate) mod tiles;
 #[cfg(test)]
@@ -182,10 +183,9 @@ impl Batch {
         for layer in layers {
             let palette = self.colors.len() as u32;
             let image_base = self.images.len() as u32;
-            let grad_base = self.gradients.len() as u32;
             let mut used = false;
             let mut used_images = false;
-            let mut used_gradients = false;
+            let mut used_gradients: HashMap<u32, u32> = HashMap::new();
             for tile in layer.geometry.tile_range(t0[1]..t1[1], t0[0]..t1[0]) {
                 reference += 1;
                 let s = slot(tile.tile);
@@ -194,15 +194,22 @@ impl Batch {
                 }
                 let at = self.starts[s] as usize;
                 self.starts[s] += 1;
-                self.commands[at] = command(tile, layer.base, palette, image_base, grad_base);
                 let kind = tile.kind & 15;
-                if kind == IMAGE {
+                let color = if kind == IMAGE {
                     used_images = true;
+                    image_base + tile.entry
                 } else if kind <= STROKE && (tile.kind & GRADIENT_PAINT) != 0 {
-                    used_gradients = true;
+                    *used_gradients.entry(tile.entry).or_insert_with(|| {
+                        self.gradients.push(layer.geometry.gradients[tile.entry as usize].clone());
+                        self.gradients.len() as u32 - 1
+                    })
+                } else if kind == BEGIN || kind == END {
+                    tile.entry
                 } else {
                     used = true;
-                }
+                    palette + tile.entry
+                };
+                self.commands[at] = command(tile, layer.base, color);
             }
             if used {
                 self.colors.extend_from_slice(layer.colors);
@@ -215,9 +222,6 @@ impl Batch {
                         inverse: img.inverse,
                     });
                 }
-            }
-            if used_gradients {
-                self.gradients.extend(layer.geometry.gradients.iter().cloned());
             }
         }
         let mut start = 0u32;
@@ -235,24 +239,13 @@ impl Batch {
         }
     }
 }
-fn command(tile: &ItemTile, base: u32, palette: u32, image_base: u32, grad_base: u32) -> [u32; 4] {
+fn command(tile: &ItemTile, base: u32, color: u32) -> [u32; 4] {
     let kind = tile.kind & 15;
     if kind == BEGIN {
         return [BEGIN, 0, 0, 0];
     }
-    if kind == END {
-        let start = if tile.count > 0 { base + tile.start } else { 0 };
-        return [tile.kind | (tile.count << 8), start, tile.backdrop as u32, tile.entry];
-    }
-    if kind == IMAGE {
-        let start = if tile.count > 0 { base + tile.start } else { 0 };
-        return [tile.kind | (tile.count << 8), start, tile.backdrop as u32, image_base + tile.entry];
-    }
     let start = if tile.count > 0 { base + tile.start } else { 0 };
-    if (tile.kind & GRADIENT_PAINT) != 0 {
-        return [tile.kind | (tile.count << 8), start, tile.backdrop as u32, grad_base + tile.entry];
-    }
-    [tile.kind | (tile.count << 8), start, tile.backdrop as u32, palette + tile.entry]
+    [tile.kind | (tile.count << 8), start, tile.backdrop as u32, color]
 }
 
 /// Geometry for every layer's derived paths, uploaded from the encoder's

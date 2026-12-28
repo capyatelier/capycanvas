@@ -16,7 +16,7 @@ use layer_core::authored::{
     },
     vector::{
         Anchor, Fill, FillRule, ItemId, Join, Paint, PaintEntry, PathGeometry, PathItem, Record,
-        Stroke, Style, Subpath, VectorObject,
+        Stroke, Style, Subpath, VectorObject, map::PlaneMap,
     },
 };
 use layer_core::color::{RgbColor, RgbSpace, source::rgba8_source};
@@ -1638,4 +1638,56 @@ fn svg_text_real_layouts_with_library_fonts_and_optional_contact_dump() {
             || fb_svg.contains("font-family=\"&apos;Arimo&apos;, &apos;Capy Serif CJK ExtraLight&apos;, sans-serif\""),
         "fallback cluster must name chosen font first, then drawn face, then generic:\n{fb_svg}"
     );
+}
+
+#[test]
+fn bent_emoji_keeps_its_gradients_on_the_canvas_and_in_svg() {
+    let mut fonts = layer_text::MemoryFontSource::new();
+    let (_, bytes, _) = described_library_face("noto-color-emoji", 0);
+    let key = fonts.add_font_bytes(Arc::from(bytes.as_slice()), 0, Some("noto-color-emoji"), layer_text::FontOrigin::Library, false).unwrap();
+    let font = fonts.candidates_slice().iter().find(|face| face.key == key).unwrap().descriptor.clone();
+    let style = CharStyle { size: Some(96.0), ..CharStyle::new(0) };
+    let story = Story::plain("😀🚀🎨", font, style, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+    let (straight, id) = compose_real_text(&fonts, story, Frame::point(), tx(24.0, 150.0));
+    let [x0, y0, x1, y1] = straight.draw_plan().bounds.unwrap();
+    let bend = StepOp::Bend { style: 1, vertical: false, bend: 0.3, hd: 0.0, vd: 0.0, rect: [x0 - 24.0, y0 - 150.0, x1 - x0, y1 - y0] };
+    let bent = straight
+        .set_item_steps(
+            id,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: Arc::new(bend.clone()), unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let extent = [440, 220];
+    let picture = |object| export_doc_svg_and_png(doc_with_vector(extent, "Emoji", object), SvgTextMode::KeepText);
+    let (_, _, straight_png) = picture(straight);
+    let (bent_svg, _, bent_png) = picture(bent);
+    let decode = |png: &[u8]| resvg::tiny_skia::Pixmap::decode_png(png).unwrap();
+    let (straight, canvas, svg) = (decode(&straight_png), decode(&bent_png), render_usvg_pixmap(&bent_svg, extent[0], extent[1]));
+    let pixel = |picture: &resvg::tiny_skia::Pixmap, x: i64, y: i64| {
+        let color = picture.pixel(x as u32, y as u32).unwrap();
+        [color.red(), color.green(), color.blue(), color.alpha()]
+    };
+    let apart = |a: [u8; 4], b: [u8; 4]| (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap();
+    let map = PlaneMap::new(&bend).unwrap();
+    let (mut compared, mut canvas_misses, mut svg_misses) = (0, 0, 0);
+    for y in 3..i64::from(extent[1]) - 3 {
+        for x in 3..i64::from(extent[0]) - 3 {
+            let expected = pixel(&straight, x, y);
+            let even = (-2..=2).flat_map(|v| (-2..=2).map(move |u| (u, v))).all(|(u, v)| apart(pixel(&straight, x + u, y + v), expected) < 24);
+            if !even || expected == [255; 4] {
+                continue;
+            }
+            let [u, v] = map.map([x as f64 + 0.5 - 24.0, y as f64 + 0.5 - 150.0]).unwrap();
+            let at = [(u + 24.0).floor() as i64, (v + 150.0).floor() as i64];
+            compared += 1;
+            canvas_misses += usize::from(apart(pixel(&canvas, at[0], at[1]), expected) > 16);
+            svg_misses += usize::from(apart(pixel(&svg, at[0], at[1]), expected) > 48);
+        }
+    }
+    assert!(compared > 8000, "only {compared} pixels compared");
+    assert!(canvas_misses * 100 < compared, "{canvas_misses} of {compared} pixels lose their color on the canvas");
+    assert!(svg_misses * 100 < compared, "{svg_misses} of {compared} pixels lose their color in the SVG");
 }
