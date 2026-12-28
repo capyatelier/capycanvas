@@ -212,6 +212,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.typing.press = Some(select);
             return Ok(());
         }
+        self.finish_open_word(true);
         if taps == 1 && self.grab_text_grip(point) { return Ok(()); }
         if let Some((end, foot)) = self.text_bracket_at(point) {
             self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false });

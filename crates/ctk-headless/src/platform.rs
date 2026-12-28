@@ -168,6 +168,7 @@ fn to_widget_ime(ime: HeadlessImeEvent) -> WidgetImeEvent {
         commit: ime.commit,
         preedit: ime.preedit,
         preedit_cursor: ime.preedit_cursor,
+        dropped: false,
     }
 }
 

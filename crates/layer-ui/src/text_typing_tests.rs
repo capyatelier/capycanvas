@@ -1830,3 +1830,139 @@ fn readings_work_inside_speech_balloons_and_text_along_a_path() {
     assert_eq!(frame_kind_of(&sp, path_texts[0].0, path_texts[0].1), FrameKind::Path);
     assert!(path_texts[0].3.clusters.iter().any(|c| c.source.aux.is_some()));
 }
+
+#[test]
+fn clicking_elsewhere_in_text_finishes_open_word_and_moves_caret_on_first_click() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    write(&mut s, "한글 ");
+    let preedit = |words: &str| TextWrite { preedit: Some(words.into()), preedit_cursor: Some([words.len() as u32; 2]), ..TextWrite::default() };
+    text(&mut s, TextAction::Write { write: preedit("한") });
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(view.composing && view.reset_seq == 0);
+    let [x0, y0, _, y1] = s.typed_bounds().unwrap().map(f64::from);
+    click_text(&mut s, 40, [x0 + 1., (y0 + y1) * 0.5]);
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(!view.composing && view.reset_seq == 1, "first click finishes the open syllable and requests an IME reset");
+    assert_eq!(typed(&s).0, "한글 한");
+    assert_eq!(typed(&s).1, [0, 0], "caret moves to the clicked start on the very first click");
+    write(&mut s, "!");
+    assert_eq!(typed(&s).0, "!한글 한");
+}
+
+#[test]
+fn open_word_survives_click_outside_tool_switch_font_drawer_and_platform_drop_but_not_escape() {
+    let preedit = |words: &str| TextWrite { preedit: Some(words.into()), preedit_cursor: Some([0, words.len() as u32]), ..TextWrite::default() };
+    let empty_drop = TextWrite::default();
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    text(&mut s, TextAction::Write { write: preedit("日本語") });
+    s.dispatch(UiAction::Text { action: TextAction::Write { write: empty_drop.clone() } }).unwrap();
+    click_text(&mut s, 40, [TEXT_AT[0] + 400., TEXT_AT[1] + 400.]);
+    assert!(s.state.text_typing.is_none());
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語", "click outside keeps a word the platform just dropped before the press");
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    text(&mut s, TextAction::Write { write: preedit("日本語") });
+    s.dispatch(UiAction::Text { action: TextAction::Write { write: empty_drop.clone() } }).unwrap();
+    text(&mut s, TextAction::FinishMarked);
+    invoke(&mut s, CommandId::Pencil);
+    assert!(s.state.text_typing.is_none());
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語", "tool click keeps the word");
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    text(&mut s, TextAction::Write { write: preedit("日本語") });
+    s.dispatch(UiAction::Text { action: TextAction::Write { write: empty_drop.clone() } }).unwrap();
+    s.dispatch(UiAction::Text { action: TextAction::Fonts { beside: None, layer: None } }).unwrap();
+    lay_out(&mut s);
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(!view.composing && view.reset_seq == 1);
+    assert_eq!(typed(&s).0, "日本語", "opening the font drawer keeps the open word");
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    write(&mut s, "花");
+    text(&mut s, TextAction::Write { write: preedit("桜") });
+    text(&mut s, TextAction::Write { write: empty_drop });
+    text(&mut s, TextAction::Done);
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "花", "Escape canceling a preedit followed by Done does not resurrect the canceled word");
+}
+
+#[test]
+fn undo_while_composing_drops_only_the_open_word_and_next_undo_undoes_previous_word() {
+    let preedit = |words: &str| TextWrite { preedit: Some(words.into()), preedit_cursor: Some([words.len() as u32; 2]), ..TextWrite::default() };
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    text(&mut s, TextAction::Write { write: preedit("にほんご") });
+    text(&mut s, TextAction::Write { write: TextWrite::text("日本語") });
+    text(&mut s, TextAction::Write { write: preedit("かく") });
+    assert_eq!(typed(&s).0, "日本語かく");
+    let before_reset = s.state.text_typing.as_ref().unwrap().reset_seq;
+
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(!view.composing && view.reset_seq == before_reset + 1);
+    assert_eq!(typed(&s).0, "日本語", "first Ctrl+Z removes only the open word");
+    assert!(!s.command(CommandId::Redo).enabled, "canceled preedit is not pushed to redo");
+
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    assert_eq!(typed(&s).0, "", "second Ctrl+Z undoes the accepted word before it");
+
+    text(&mut s, TextAction::Write { write: preedit("ん") });
+    assert_eq!(typed(&s).0, "ん");
+
+    let mut s_fast = typing_session();
+    invoke(&mut s_fast, CommandId::Text);
+    click_text(&mut s_fast, 10, TEXT_AT);
+    text(&mut s_fast, TextAction::Write { write: TextWrite::text("日本語") });
+    s_fast.dispatch(UiAction::Text { action: TextAction::Write { write: preedit("かく") } }).unwrap();
+    invoke(&mut s_fast, CommandId::Undo);
+    lay_out(&mut s_fast);
+    assert_eq!(typed(&s_fast).0, "日本語", "Ctrl+Z before layout completes also drops only the open word");
+}
+
+#[test]
+fn window_blur_background_and_save_finish_open_word_as_ordinary_text() {
+    let preedit = |words: &str| TextWrite { preedit: Some(words.into()), preedit_cursor: Some([words.len() as u32; 2]), ..TextWrite::default() };
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    text(&mut s, TextAction::Write { write: preedit("にほんご") });
+    text(&mut s, TextAction::Write { write: TextWrite::text("日本語") });
+    s.dispatch(UiAction::Text { action: TextAction::Write { write: preedit("かく") } }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(!view.composing && view.reset_seq == 1);
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かく", "Ctrl+S saves with the open word finished in the drawing");
+
+    s.dispatch(UiAction::Text { action: TextAction::Write { write: preedit("よむ") } }).unwrap();
+    let _ = s.keep_typed_words();
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(!view.composing && view.reset_seq == 2);
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かくよむ", "backgrounding finishes and settles the open word");
+
+    text(&mut s, TextAction::Write { write: preedit("みる") });
+    text(&mut s, TextAction::FinishMarked);
+    let view = s.state.text_typing.as_ref().unwrap();
+    assert!(!view.composing && view.reset_seq == 3);
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かくよむみる");
+    let noop = s.dispatch(UiAction::Text { action: TextAction::FinishMarked }).unwrap();
+    assert_eq!(noop, UiChange::default(), "FinishMarked with nothing to finish changes no region and wakes nothing");
+    assert_eq!(s.state.text_typing.as_ref().unwrap().reset_seq, 3);
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    assert_eq!(typed(&s).0, "日本語かくよむ", "finished word is one undo step");
+}

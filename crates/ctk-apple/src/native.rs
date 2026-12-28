@@ -30,7 +30,7 @@ pub(crate) trait NativeWindow {
     fn set_titlebar_band(&self, band: f32);
     fn start_move(&self);
     fn close(&self);
-    fn text_input_changed(&self, keyboard: Option<ctk_runtime::ime::KeyboardRequest>);
+    fn text_input_changed(&self, keyboard: Option<ctk_runtime::ime::KeyboardRequest>, reset: bool);
     fn accessibility_view(&self) -> *mut std::ffi::c_void;
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>);
     #[cfg(target_os = "ios")]

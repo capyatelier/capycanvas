@@ -164,6 +164,8 @@ struct WebShell {
     control_click: bool,
     text: web_sys::HtmlTextAreaElement,
     ime: ImeComposer,
+    composing_dom: bool,
+    suppressing_composition: bool,
     services: Arc<crate::services::WebServices>,
     drag: Option<DragSession>,
     gesture_rotation: f32,
@@ -260,6 +262,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             _listeners: listen(&root, &document, &text),
             text,
             ime: ImeComposer::default(),
+            composing_dom: false,
+            suppressing_composition: false,
             _resize: resize,
             leave_guard: None,
             back_history: crate::back_history::WebBackHistory::from_existing_entry(has_back_marker()),
@@ -413,7 +417,7 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         on(root, name, WebShell::surface_event);
     }
     on(document, "selectstart", WebShell::surface_event);
-    for name in ["compositionupdate", "compositionend"] {
+    for name in ["compositionstart", "compositionupdate", "compositionend"] {
         on(text, name, WebShell::composition);
     }
     on(text, "beforeinput", WebShell::before_input);
@@ -993,9 +997,24 @@ impl WebShell {
     }
 
     fn composition(&mut self, event: web_sys::Event) {
+        if self.suppressing_composition {
+            return;
+        }
         let Ok(event) = event.dyn_into::<web_sys::CompositionEvent>() else { return };
+        let kind = event.type_();
+        if kind == "compositionstart" {
+            self.composing_dom = true;
+            return;
+        }
+        let ended = kind == "compositionend";
+        if ended {
+            if !std::mem::replace(&mut self.composing_dom, false) {
+                return;
+            }
+        } else {
+            self.composing_dom = true;
+        }
         let data = event.data().unwrap_or_default();
-        let ended = event.type_() == "compositionend";
         let dom = if ended { DomText::CompositionEnd(&data) } else { DomText::CompositionUpdate(&data) };
         self.text_input(dom.convert(), event.time_stamp());
         if ended {
@@ -1056,7 +1075,8 @@ impl WebShell {
         for (name, value) in keyboard_attributes(state.purpose) {
             let _ = self.text.set_attribute(name, value);
         }
-        match self.ime.set_state(state) {
+        let sync = self.ime.set_state(state);
+        match sync.keyboard {
             Some(KeyboardRequest::Show) => {
                 let canvas_bottom = self.root.get_bounding_client_rect().bottom();
                 if opens_a_virtual_keyboard(self.pointer_down_kind) && visible_bottom(canvas_bottom, visual_viewport()) >= canvas_bottom - 0.5 {
@@ -1072,10 +1092,21 @@ impl WebShell {
                 let _ = self.text.focus_with_options(&options);
             }
             Some(KeyboardRequest::Hide) => {
+                self.composing_dom = false;
                 self.schedule_layout_sample();
                 let _ = self.text.blur();
                 self.text.set_value("");
                 apply_non_text_surface(&self.text.style());
+            }
+            None if sync.reset && self.ime.enabled() => {
+                self.suppressing_composition = true;
+                self.composing_dom = false;
+                let _ = self.text.blur();
+                self.text.set_value("");
+                let options = web_sys::FocusOptions::new();
+                options.set_prevent_scroll(true);
+                let _ = self.text.focus_with_options(&options);
+                self.suppressing_composition = false;
             }
             None => {}
         }

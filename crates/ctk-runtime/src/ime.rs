@@ -18,6 +18,12 @@ pub enum KeyboardRequest {
     Hide,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImeSync {
+    pub keyboard: Option<KeyboardRequest>,
+    pub reset: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ComposedKeys {
     owned: HashSet<u32>,
@@ -46,21 +52,23 @@ impl ImeComposer {
     pub fn enabled(&self) -> bool { self.state.enabled }
     pub fn preedit(&self) -> &str { &self.preedit }
 
-    pub fn set_state(&mut self, state: ImeCursorState) -> Option<KeyboardRequest> {
-        let request = match (self.state.enabled, state.enabled) {
+    pub fn set_state(&mut self, state: ImeCursorState) -> ImeSync {
+        let keyboard = match (self.state.enabled, state.enabled) {
             (true, false) => Some(KeyboardRequest::Hide),
             (shown, true) if !shown || self.state.keyboard_request != state.keyboard_request => Some(KeyboardRequest::Show),
             _ => None,
         };
-        if !state.enabled {
+        let reset = state.reset_seq != self.state.reset_seq;
+        if !state.enabled || reset {
             self.clear_preedit();
+            self.composed_again = None;
         }
         let document = |state: &ImeCursorState| (state.enabled, state.cursor_byte, state.anchor_byte);
         if document(&self.state) != document(&state) || self.state.surrounding_text != state.surrounding_text {
             self.composed_again = None;
         }
         self.state = state;
-        request
+        ImeSync { keyboard, reset }
     }
 
     pub fn edit(&mut self, edit: ImeEdit) -> Option<ImeEvent> {
@@ -261,7 +269,7 @@ mod tests {
     #[test]
     fn ime_model_turns_utf16_edits_into_byte_transactions() {
         let mut composer = ImeComposer::default();
-        assert_eq!(composer.set_state(focused("日本x", 6)), Some(KeyboardRequest::Show));
+        assert_eq!(composer.set_state(focused("日本x", 6)), ImeSync { keyboard: Some(KeyboardRequest::Show), reset: false });
         let preedit = composer.edit(ImeEdit::Preedit { text: "😀か".into(), cursor: Some(2..2) }).unwrap();
         assert_eq!((preedit.preedit.as_deref(), preedit.preedit_cursor), (Some("😀か"), Some((4, 4))));
         assert_eq!(composer.marked_range_utf16(), Some(2..5));
@@ -277,7 +285,15 @@ mod tests {
         assert_eq!(composer.selected_range_utf16(), 4..4);
         let cleared = composer.edit(ImeEdit::Preedit { text: String::new(), cursor: None }).unwrap();
         assert_eq!(cleared, ImeEvent::default());
-        assert_eq!(composer.set_state(ImeCursorState::default()), Some(KeyboardRequest::Hide));
+        assert_eq!(composer.set_state(ImeCursorState::default()), ImeSync { keyboard: Some(KeyboardRequest::Hide), reset: false });
+
+        composer.set_state(focused("ab", 2));
+        composer.edit(ImeEdit::Preedit { text: "か".into(), cursor: None });
+        assert_eq!(composer.preedit(), "か");
+        let synced = composer.set_state(ImeCursorState { reset_seq: 1, ..focused("abか", 5) });
+        assert_eq!(synced, ImeSync { keyboard: None, reset: true });
+        assert_eq!(composer.preedit(), "");
+        assert_eq!(composer.marked_range_utf16(), None);
     }
 
     #[test]
@@ -293,7 +309,7 @@ mod tests {
             (ImeCursorState::default(), Some(KeyboardRequest::Hide), "the field closes"),
             (field(3, 0), Some(KeyboardRequest::Show), "the field comes back"),
         ] {
-            assert_eq!(composer.set_state(state), request, "{why}");
+            assert_eq!(composer.set_state(state).keyboard, request, "{why}");
         }
     }
 
@@ -362,6 +378,8 @@ mod tests {
         let caret = field.ime_state().unwrap().cursor_byte;
         assert_eq!((field.text(), caret), ("abx日ご", 2));
         assert_eq!((composer.marked_range_utf16(), composer.document_text(0..5)), (Some(2..3), "abx日ご".into()));
+        let _ = field.ime(&ImeEvent { dropped: true, ..ImeEvent::default() });
+        assert_eq!((field.value(), field.is_composing()), ("abx日ご".into(), false));
     }
 
     #[test]

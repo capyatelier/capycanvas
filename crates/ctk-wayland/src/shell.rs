@@ -1790,6 +1790,9 @@ struct ShellState {
     ime_enabled_sent: bool,
     ime_show_pending: bool,
     ime: ImeComposer,
+    ime_commit_serial: u32,
+    ime_ignore_before: u32,
+    ime_reset_sent: u64,
     pending_ime: PendingImeBuffer,
     serials: InputSerials,
     desired_cursor: ctk::CursorDecision,
@@ -2220,39 +2223,61 @@ impl ShellState {
         );
     }
 
+    fn ime_commit(&mut self, ti: &ZwpTextInputV3) {
+        ti.commit();
+        self.ime_commit_serial = self.ime_commit_serial.wrapping_add(1);
+    }
+
     fn sync_text_input(&mut self, conn: &Connection) {
         if !self.ime_entered {
             return;
         }
-        let Some(ti) = &self.text_input else {
+        let Some(ti) = self.text_input.clone() else {
             return;
         };
-        let desired = self.ime.state();
-        if desired.enabled {
+        let enabled = self.ime.state().enabled;
+        let reset_seq = self.ime.state().reset_seq;
+        if enabled {
+            let reset = reset_seq != self.ime_reset_sent;
+            if reset {
+                self.ime_reset_sent = reset_seq;
+                if self.ime_enabled_sent {
+                    ti.disable();
+                    self.ime_commit(&ti);
+                    self.ime_enabled_sent = false;
+                }
+            }
             let need_enable = !self.ime_enabled_sent;
             let show = std::mem::take(&mut self.ime_show_pending);
+            let desired = self.ime.state();
             let (hint, purpose) = crate::text_input::content_type(desired.purpose);
             let (text, cursor, anchor) = crate::text_input::surrounding_window(&desired.surrounding_text, desired.cursor_byte as usize, desired.anchor_byte as usize);
+            let text = text.to_owned();
             let r = desired.cursor_rect;
             for _ in 0..if need_enable && show { 2 } else { 1 } {
                 if need_enable || show {
                     ti.enable();
                 }
                 ti.set_content_type(hint, purpose);
-                ti.set_surrounding_text(text.to_owned(), cursor, anchor);
+                ti.set_surrounding_text(text.clone(), cursor, anchor);
                 ti.set_cursor_rectangle(
                     r.x.round() as i32,
                     r.y.round() as i32,
                     r.width.round().max(1.0) as i32,
                     r.height.round().max(1.0) as i32,
                 );
-                ti.commit();
+                self.ime_commit(&ti);
             }
             self.ime_enabled_sent = true;
+            if reset {
+                self.ime_ignore_before = self.ime_commit_serial;
+            }
             let _ = conn.flush();
         } else if self.ime_enabled_sent {
+            self.ime_reset_sent = reset_seq;
             ti.disable();
-            ti.commit();
+            self.ime_commit(&ti);
+            self.ime_ignore_before = self.ime_commit_serial;
             self.ime_enabled_sent = false;
             let _ = conn.flush();
         }
@@ -2351,7 +2376,7 @@ impl ShellState {
                 self.close_popup_if_generation(slot, Some(generation), conn, false);
             }
             ShellCmd::SetImeState(ime) => {
-                match self.ime.set_state(ime) {
+                match self.ime.set_state(ime).keyboard {
                     Some(KeyboardRequest::Show) => self.ime_show_pending = true,
                     Some(KeyboardRequest::Hide) => self.ime_show_pending = false,
                     None => {}
@@ -2599,6 +2624,9 @@ fn run_shell(
         ime_enabled_sent: false,
         ime_show_pending: false,
         ime: ImeComposer::default(),
+        ime_commit_serial: 0,
+        ime_ignore_before: 0,
+        ime_reset_sent: 0,
         pending_ime: PendingImeBuffer::default(),
         serials: InputSerials::default(),
         desired_cursor: ctk::CursorDecision::uniform(CursorIcon::Default),
@@ -3658,6 +3686,16 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
                 state.ime_enabled_sent = false;
                 state.ime_show_pending = false;
                 state.pending_ime = PendingImeBuffer::default();
+                state.ime_ignore_before = state.ime_commit_serial;
+                if state.ime.state().enabled {
+                    state.route_input(
+                        RouterInput::Ime {
+                            ime: ImeEvent { dropped: true, ..ImeEvent::default() },
+                            time_ns: monotonic_ns(),
+                        },
+                        conn,
+                    );
+                }
             }
             zwp_text_input_v3::Event::PreeditString {
                 text,
@@ -3677,8 +3715,11 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
                 state.pending_ime.delete_before = before_length;
                 state.pending_ime.delete_after = after_length;
             }
-            zwp_text_input_v3::Event::Done { .. } => {
+            zwp_text_input_v3::Event::Done { serial } => {
                 let pending = std::mem::take(&mut state.pending_ime);
+                if !state.ime_enabled_sent || !crate::text_input::done_after_fence(serial, state.ime_ignore_before) {
+                    return;
+                }
                 state.route_input(
                     RouterInput::Ime {
                         ime: ImeEvent {
@@ -3687,6 +3728,7 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
                             commit: pending.commit,
                             preedit: pending.preedit,
                             preedit_cursor: pending.preedit_cursor,
+                            dropped: false,
                         },
                         time_ns: monotonic_ns(),
                     },

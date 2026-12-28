@@ -324,6 +324,7 @@ pub struct ImeEvent {
     pub commit: Option<String>,
     pub preedit: Option<String>,
     pub preedit_cursor: Option<(i32, i32)>,
+    pub dropped: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -334,6 +335,7 @@ pub struct ImeCursorState {
     pub cursor_byte: u32,
     pub anchor_byte: u32,
     pub composing: bool,
+    pub reset_seq: u64,
     pub purpose: crate::TextFieldKind,
     pub keyboard_request: u64,
 }
@@ -627,6 +629,17 @@ impl InlineTextEditor {
     }
 
     pub fn apply_ime(&mut self, ime: &ImeEvent) {
+        if ime.dropped {
+            let Some(range) = self.editor.raw_compose().clone() else { return };
+            let text = self.editor.raw_text()[range].to_owned();
+            let before = self.snapshot();
+            let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+            drv.clear_compose();
+            drv.insert_or_replace_selection(&text);
+            self.record(before, false);
+            self.refresh_fonts_for_text();
+            return;
+        }
         let before = self.snapshot();
         let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
         drv.clear_compose();
@@ -736,6 +749,7 @@ impl InlineTextEditor {
             cursor_byte,
             anchor_byte,
             composing: self.editor.is_composing(),
+            reset_seq: 0,
             purpose: crate::TextFieldKind::Text,
             keyboard_request: 0,
         }

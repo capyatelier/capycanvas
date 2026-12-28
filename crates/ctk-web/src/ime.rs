@@ -38,7 +38,7 @@ impl DomText<'_> {
                 "deleteWordForward" => press(KEYSYM_DELETE, KeyModifiers::press_word(primary_modifier)),
                 _ => None,
             },
-            Self::Key { composing: true, .. } => None,
+            Self::Key { composing: true, modifiers, .. } if !modifiers.shortcut() => None,
             Self::Key { key: "Shift" | "Control" | "Alt" | "Meta" | "AltGraph", modifiers, .. } => {
                 Some(WebTextInput::Key(KeyEvent::Modifiers(modifiers)))
             }
@@ -47,7 +47,10 @@ impl DomText<'_> {
                 let (keysym, utf8) = match named_keysym(key, modifiers) {
                     Some(keysym) => (keysym, String::new()),
                     None => {
-                        let physical = (modifiers.alt && modifiers.primary_modifier == PrimaryModifier::Command).then(|| physical_char(code)).flatten();
+                        let physical = (modifiers.alt && modifiers.primary_modifier == PrimaryModifier::Command
+                            || shortcut && key == "Process")
+                            .then(|| physical_char(code))
+                            .flatten();
                         let mut chars = key.chars();
                         let ch = match (physical, chars.next(), chars.next()) {
                             (Some(physical), _, _) => physical,
@@ -183,6 +186,9 @@ mod tests {
             assert_eq!(key(name, pressed, true, held), Some(WebTextInput::Key(KeyEvent::Modifiers(held))), "{name} {pressed}");
         }
         assert_eq!(DomText::Key { key: "Escape", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: plain }.convert(), None);
+        assert_eq!(DomText::Key { key: "s", code: "KeyS", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b's'), "", ctrl));
+        assert_eq!(DomText::Key { key: "Process", code: "KeyS", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b's'), "", ctrl));
+        assert_eq!(DomText::Key { key: "Process", code: "KeyZ", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b'z'), "", ctrl));
         assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: false, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
         assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: true, primary_modifier: PrimaryModifier::Control }.convert(), None);
     }

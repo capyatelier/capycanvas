@@ -1408,6 +1408,7 @@ impl WorkspaceHost {
             || self.dialog_field().is_some_and(TextField::is_composing)
             || self.focused_panel_editor().is_some_and(TextField::is_composing)
             || self.state.gallery_rename.is_composing()
+            || (self.typing_on_canvas() && self.canvas_text.is_composing())
     }
     fn sync_ime_composing(&mut self) {
         let composing = self.has_ime_preedit();
@@ -1448,8 +1449,15 @@ impl WorkspaceHost {
             && !self.state.snapshot.as_deref().is_some_and(|snap| snap.command_search.is_some() || crate::overlays::modal_open(snap))
     }
     fn send_canvas_text(&mut self, action: layer_ui::TextAction, now_ns: u64) -> UiEventOutcome {
+        let had_composing = self.canvas_text.is_composing();
+        let finish_only = matches!(action, layer_ui::TextAction::FinishMarked) && !had_composing;
         self.canvas_text.send(&action, self.peek_action_seq());
-        self.dispatch_menu_action(UiAction::Text { action }, now_ns)
+        let mut out = self.dispatch_menu_action(UiAction::Text { action }, now_ns);
+        out.ime_changed = !finish_only;
+        out
+    }
+    pub fn finish_canvas_text_word(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
+        (self.typing_on_canvas() && self.canvas_text.has_open_word()).then(|| self.send_canvas_text(layer_ui::TextAction::FinishMarked, now_ns))
     }
     fn canvas_text_key(&mut self, key: &KeyPress, now_ns: u64) -> Option<UiEventOutcome> {
         if key.keysym == KEYSYM_ESCAPE || self.popup_takes_keys() || !self.typing_on_canvas() { return None; }
@@ -3017,7 +3025,16 @@ impl WorkspaceHost {
     }
 
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
-        if self.typing_on_canvas() { return self.send_canvas_text(layer_ui::TextAction::Write { write: ime_write(ime) }, now_ns); }
+        if self.typing_on_canvas() {
+            if ime.dropped {
+                return if self.canvas_text.has_open_word() {
+                    self.send_canvas_text(layer_ui::TextAction::FinishMarked, now_ns)
+                } else {
+                    UiEventOutcome::default()
+                };
+            }
+            return self.send_canvas_text(layer_ui::TextAction::Write { write: ime_write(ime) }, now_ns);
+        }
         if !self.text_input_active() { return UiEventOutcome::default(); }
         let Some(owner) = self.focused_input_owner() else { return UiEventOutcome::default() };
         let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
@@ -3438,6 +3455,14 @@ impl WorkspaceHost {
         if win.has_intents() { win.needs_rebuild = true; }
         self.begin_chrome_contact(contact.as_ref());
         let mut out = self.finish_outcome(win, now_ns);
+        if down && !background_touch && event_source.is_primary() && out.consumed && self.typing_on_canvas() && self.canvas_text.has_open_word() {
+            let had_composing = self.canvas_text.is_composing();
+            self.canvas_text.send(&layer_ui::TextAction::FinishMarked, self.peek_action_seq());
+            out.ops.insert(0, AppOutputOp::Action(SessionCommand::Ui(UiAction::Text {
+                action: layer_ui::TextAction::FinishMarked,
+            })));
+            out.ime_changed |= had_composing;
+        }
         if out.contact_dismissed {
             out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::QuickMenu {
                 action: layer_ui::QuickMenuAction::Close,

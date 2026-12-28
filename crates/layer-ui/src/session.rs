@@ -4583,9 +4583,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     beside.map_or_else(|| self.beside_text(), |bounds| DrawerAnchor::Button { bounds })
                 };
                 let open = self.state.customization.drawer.as_ref().is_some_and(|drawer| drawer.picker == Some(DrawerPicker::Fonts));
-                if !open { self.choose_fonts_for(layer); }
+                if !open {
+                    self.finish_open_word(true);
+                    self.choose_fonts_for(layer);
+                }
                 self.state.customization.drawer = (!open).then(|| ContentDrawer::for_picker(DrawerPicker::Fonts, anchor));
-                (CUSTOMIZATION | LAYOUT | closed, true)
+                (CUSTOMIZATION | LAYOUT | closed | if self.typing.open() { DOCUMENT } else { 0 }, true)
             }
             UiAction::Text { action: TextAction::FavoriteFont { pick, favorite } } => {
                 self.state.settings.fonts.set_favorite(pick, favorite);
@@ -7686,14 +7689,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | HOST | opening.regions, opening.canvas_wake))
             }
             CommandId::SaveDocument if self.state.document_file.origin.is_gallery() => {
+                let kept = self.finish_open_word(false);
+                if self.typing.open() { self.settle_text()?; }
                 self.request(HostRequestKind::Gallery { action: GalleryAction::SaveActive, dispatch_seq: self.active_dispatch_seq })?;
-                Ok((HOST, false))
+                Ok((HOST | if kept { DOCUMENT } else { 0 }, kept))
             }
             CommandId::SaveDocument | CommandId::SaveDocumentAs => {
+                let kept = self.finish_open_word(false);
+                if self.typing.open() { self.settle_text()?; }
                 self.request_save(command == CommandId::SaveDocumentAs)?;
-                Ok((DOCUMENT | HOST, false))
+                Ok((DOCUMENT | HOST, kept))
             }
             CommandId::ExportDocument | CommandId::ExportAgain => {
+                let kept = self.finish_open_word(false);
+                if self.typing.open() { self.settle_text()?; }
                 let repeat = (command == CommandId::ExportAgain).then(|| self.files.last_export.clone()).flatten();
                 self.request_document(DocumentRequest::Export {
                     name: repeat.as_ref().map_or_else(|| self.document_filename("png"), |last| last.location.name.clone()),
@@ -7702,7 +7711,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     repeat,
                     initial_format: None,
                 })?;
-                Ok((DOCUMENT | HOST, false))
+                Ok((DOCUMENT | HOST, kept))
             }
             CommandId::CloseDocument => {
                 let closing = self.request_document_close()?;

@@ -92,9 +92,10 @@ use crate::clock::{
 };
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::ime::{
-    CompositionMessage, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW, WM_CHAR,
-    WM_DEADCHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_SYSCHAR,
-    WM_SYSDEADCHAR, end_composition, ime_allowed, ime_owns, translated_text,
+    CompositionMessage, CompositionState, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
+    ISC_SHOWUICOMPOSITIONWINDOW, WM_CHAR, WM_DEADCHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_SYSCHAR, WM_SYSDEADCHAR, ime_allowed, ime_owns,
+    translated_text,
 };
 use crate::keys::make_key_press;
 use crate::protocol::{
@@ -127,6 +128,7 @@ unsafe extern "system" {
     fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, flags: u32) -> i32;
     fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
     fn ImmGetCompositionStringW(himc: *mut c_void, index: u32, buf: *mut c_void, len: u32) -> i32;
+    fn ImmNotifyIME(himc: *mut c_void, action: u32, index: u32, value: u32) -> i32;
     fn ImmReleaseContext(hwnd: *mut c_void, himc: *mut c_void) -> i32;
     fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
     fn ImmSetCandidateWindow(himc: *mut c_void, form: *const CandidateForm) -> i32;
@@ -853,6 +855,7 @@ struct ShellState {
     applied_cursor: Option<CursorIcon>,
     cached_modifiers: KeyModifiers,
     ime: ImeComposer,
+    ime_composition: CompositionState,
     composing_keys: ComposedKeys,
     ime_enabled_applied: Option<bool>,
     shared: Arc<RuntimeCore>,
@@ -991,7 +994,10 @@ impl ShellState {
         mods
     }
 
-    fn apply_ime_state(&mut self) {
+    fn apply_ime_state(&mut self, reset: bool) -> Option<HWND> {
+        if reset {
+            self.ime_composition.reset();
+        }
         let enabled = ime_allowed(self.ime.enabled(), self.ime.state().purpose);
         if self.ime_enabled_applied != Some(enabled) {
             let flags = if enabled { IACE_DEFAULT } else { 0 };
@@ -1001,11 +1007,11 @@ impl ShellState {
             self.ime_enabled_applied = Some(enabled);
         }
         if !enabled {
-            return;
+            return None;
         }
         let himc = unsafe { ImmGetContext(self.hwnd.0) };
         if himc.is_null() {
-            return;
+            return None;
         }
         let rect = ime_cursor_rect_physical(
             self.ime.state().cursor_rect,
@@ -1034,6 +1040,7 @@ impl ShellState {
             ImmSetCandidateWindow(himc, &cand);
             ImmReleaseContext(self.hwnd.0, himc);
         }
+        reset.then_some(self.hwnd)
     }
 
     fn sync_content_sink(&mut self) {
@@ -1352,9 +1359,14 @@ impl ShellState {
                     cell.borrow_mut().close_popup_if_generation(slot, Some(generation), false);
                 }
                 ShellCmd::SetImeState(ime) => {
-                    let mut state = cell.borrow_mut();
-                    state.ime.set_state(ime);
-                    state.apply_ime_state();
+                    let cancel_hwnd = {
+                        let mut state = cell.borrow_mut();
+                        let sync = state.ime.set_state(ime);
+                        state.apply_ime_state(sync.reset)
+                    };
+                    if let Some(hwnd) = cancel_hwnd {
+                        cancel_ime_composition(hwnd);
+                    }
                 }
                 ShellCmd::RequestClose => {
                     let mut state = cell.borrow_mut();
@@ -2004,7 +2016,7 @@ unsafe extern "system" fn wnd_proc(
             {
                 let mut state = cell.borrow_mut();
                 if serial == state.configure_serial { state.publish_layout(qpc_now_ns()); }
-                if state.ime.enabled() { state.apply_ime_state(); }
+                if state.ime.enabled() { state.apply_ime_state(false); }
             }
             for batch in events { batch.raise(); }
             return LRESULT(0);
@@ -2207,20 +2219,23 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_IME_STARTCOMPOSITION => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.apply_ime_state();
+                state.ime_composition.start();
+                state.apply_ime_state(false);
             }
             return LRESULT(0);
         }
         WM_IME_COMPOSITION => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                let edits = state.composition_message(lparam.0 as u32).edits();
+                let message = state.composition_message(lparam.0 as u32);
+                let edits = state.ime_composition.composition(&message);
                 state.route_ime(edits);
             }
             return LRESULT(0);
         }
         WM_IME_ENDCOMPOSITION => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.route_ime(vec![end_composition()]);
+                let edits = state.ime_composition.end();
+                state.route_ime(edits);
             }
             return LRESULT(0);
         }
@@ -2409,6 +2424,7 @@ fn spawn_win32_shell_thread(
                     applied_cursor: None,
                     cached_modifiers: KeyModifiers::default(),
                     ime: ImeComposer::default(),
+                    ime_composition: CompositionState::default(),
                     composing_keys: ComposedKeys::default(),
                     ime_enabled_applied: None,
                     shared,
@@ -2503,6 +2519,16 @@ fn spawn_win32_shell_thread(
         .recv()
         .map_err(|_| "ctk-win32-shell exited before initialization".to_string())??;
     Ok((ready, content_bind_tx, Box::new(thread)))
+}
+
+fn cancel_ime_composition(hwnd: HWND) {
+    let himc = unsafe { ImmGetContext(hwnd.0) };
+    if !himc.is_null() {
+        unsafe {
+            ImmNotifyIME(himc, crate::ime::NI_COMPOSITIONSTR, crate::ime::CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd.0, himc);
+        }
+    }
 }
 
 mod drop_target;

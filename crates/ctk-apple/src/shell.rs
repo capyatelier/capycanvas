@@ -329,13 +329,13 @@ fn drain_commands() {
             ShellCmd::SetImeState(ime) => {
                 let changed = with_state(|state| {
                     let before = state.ime.clone();
-                    let keyboard = state.ime.set_state(ime);
-                    (Rc::clone(&state.native), keyboard, !before.same_document(&state.ime))
+                    let sync = state.ime.set_state(ime);
+                    (Rc::clone(&state.native), sync, !before.same_document(&state.ime))
                 });
-                if let Some((native, keyboard, moved)) = changed
-                    && (keyboard.is_some() || moved)
+                if let Some((native, sync, moved)) = changed
+                    && (sync.keyboard.is_some() || sync.reset || moved)
                 {
-                    native.text_input_changed(keyboard);
+                    native.text_input_changed(sync.keyboard, sync.reset);
                 }
             }
             command => {

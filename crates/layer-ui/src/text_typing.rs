@@ -15,6 +15,7 @@ mod reading;
 pub use reading::ReadingFieldView;
 
 const PAUSE: Duration = Duration::from_secs(1);
+const DROP_RECOVERY: Duration = Duration::from_millis(200);
 const LIFTED_GAP: f32 = 12.;
 const SELECTION_TINT: [u8; 3] = [53, 132, 228];
 const SELECTION_OPACITY: f32 = 0.38;
@@ -47,6 +48,7 @@ pub enum TextAction {
     SelectAll,
     Copy,
     Cut,
+    FinishMarked,
     Done,
     OpenReading,
     SetReadingInput { text: String },
@@ -91,6 +93,8 @@ pub struct TextTypingView {
     pub caret: u32,
     pub caret_rect: [f32; 4],
     pub composing: bool,
+    #[serde(default)]
+    pub reset_seq: u64,
     pub bold: bool,
     pub italic: bool,
     pub taps: u64,
@@ -312,6 +316,8 @@ enum EditKind { Type, Erase, Style, Font, Whole }
 
 struct Burst { kind: EditKind, at: Instant, caret: SelectionRange }
 
+struct DroppedWord { words: Words, at: Instant }
+
 struct Visit {
     place: Option<Place>,
     path: Option<Place>,
@@ -336,6 +342,8 @@ struct Visit {
     asked: u64,
     pending_kern: Option<PendingAutoKern>,
     keep_steps: bool,
+    ime_reset: u64,
+    dropped: Option<DroppedWord>,
 }
 
 impl Visit {
@@ -357,14 +365,44 @@ impl Visit {
         let caret = before.selection.ordered().0 as usize;
         let starts_word = before.text()[..caret].ends_with(char::is_whitespace)
             && self.words.text().get(caret..).is_some_and(|typed| !typed.starts_with(char::is_whitespace));
-        let joins = before.marked.is_some() || kind != EditKind::Whole && !(kind == EditKind::Type && starts_word)
-            && self.burst.as_ref().is_some_and(|burst| burst.kind == kind && burst.caret == before.selection
-                && (trying_fonts && matches!(kind, EditKind::Font | EditKind::Style) || now - burst.at < PAUSE));
+        let starting_composition = before.marked.is_none() && self.words.marked.is_some();
+        let finishing_composition = before.marked.is_some() && self.words.marked.is_none();
+        let joins = before.marked.is_some()
+            || !starting_composition && kind != EditKind::Whole && !(kind == EditKind::Type && starts_word)
+                && self.burst.as_ref().is_some_and(|burst| burst.kind == kind && burst.caret == before.selection
+                    && (trying_fonts && matches!(kind, EditKind::Font | EditKind::Style) || now - burst.at < PAUSE));
         if !joins { self.step += 1; }
         self.revision += 1;
         self.redo.clear();
         self.pending_kern = None;
-        self.burst = Some(Burst { kind, at: now, caret: self.words.selection });
+        self.burst = (!finishing_composition).then_some(Burst { kind, at: now, caret: self.words.selection });
+    }
+    fn finish_open_word(&mut self, restore_recent_drop: bool) -> bool {
+        if self.words.finish_marked() {
+            self.dropped = None;
+            self.burst = None;
+            self.ime_reset += 1;
+            if let Some(shown) = self.shown.as_mut().filter(|shown| shown.revision == self.revision) {
+                shown.selection = self.words.selection;
+            }
+            return true;
+        }
+        if restore_recent_drop
+            && let Some(dropped) = self.dropped.take().filter(|dropped| dropped.at.elapsed() <= DROP_RECOVERY)
+        {
+            self.words = dropped.words;
+            self.words.finish_marked();
+            self.burst = None;
+            self.ime_reset += 1;
+            self.revision += 1;
+            if let Some(shown) = self.shown.as_mut().filter(|shown| shown.laid.words.story == self.words.story && !shown.laid.waits()) {
+                shown.revision = self.revision;
+                shown.selection = self.words.selection;
+                self.asked = self.revision;
+            }
+            return true;
+        }
+        false
     }
     fn absorb_foreign(&mut self, undo_len: usize) {
         if undo_len <= self.history { return; }
@@ -553,7 +591,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.visit = Some(Visit {
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
-            pending_kern: None, keep_steps: false,
+            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None,
         });
         self.layer_interaction.changed = true;
         if self.layer_interaction.tool != LayerCanvasTool::Text { self.object_tool(LayerCanvasTool::Text)?; }
@@ -780,6 +818,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             TextAction::AcceptReading => self.accept_reading()?,
             TextAction::CancelReading => self.cancel_reading(),
             TextAction::RemoveReading => self.remove_reading()?,
+            TextAction::FinishMarked => {
+                if !self.finish_open_word(true) {
+                    return Ok(UiChange::default());
+                }
+                self.run_text()?;
+            }
             TextAction::Properties => return self.reveal_panel(crate::Panel::Properties),
             TextAction::Font { pick, group } if self.typing.fonts_for.is_some() => self.dress_selected_text(pick, group)?,
             action => {
@@ -822,14 +866,32 @@ impl<R: CanvasRenderer> UiSession<R> {
         let kind = match &action { TextAction::Write { .. } => EditKind::Type, TextAction::Erase { .. } => EditKind::Erase,
             TextAction::Font { .. } => EditKind::Font, TextAction::Look { look: TextLook::Size(_) } => EditKind::Style, _ => EditKind::Whole };
         match action {
-            TextAction::Write { write } => visit.words.write(&write, app_lang)?,
-            TextAction::Paste { text } => match clip.filter(|clip| *clip.story.text == *layer_core::authored::text_edits::normalize_story_input(&text)) {
-                Some(clip) => visit.words.paste(&clip)?,
-                None => visit.words.write(&TextWrite::text(text), app_lang)?,
-            },
-            TextAction::Step { to, span, extend } => visit.words.step(&map, to, span, extend),
-            TextAction::Erase { forward, span } => visit.words.erase(&map, forward, span)?,
+            TextAction::Write { write } => {
+                let empty_drop = before.marked.is_some()
+                    && write.commit.is_none()
+                    && write.preedit.as_deref().is_none_or(str::is_empty)
+                    && write.delete_before == 0
+                    && write.delete_after == 0;
+                visit.dropped = empty_drop.then(|| DroppedWord { words: before.clone(), at: Instant::now() });
+                visit.words.write(&write, app_lang)?;
+            }
+            TextAction::Paste { text } => {
+                visit.dropped = None;
+                match clip.filter(|clip| *clip.story.text == *layer_core::authored::text_edits::normalize_story_input(&text)) {
+                    Some(clip) => visit.words.paste(&clip)?,
+                    None => visit.words.write(&TextWrite::text(text), app_lang)?,
+                }
+            }
+            TextAction::Step { to, span, extend } => {
+                visit.finish_open_word(false);
+                visit.words.step(&map, to, span, extend);
+            }
+            TextAction::Erase { forward, span } => {
+                visit.dropped = None;
+                visit.words.erase(&map, forward, span)?;
+            }
             TextAction::Reach { reach, .. } => {
+                visit.finish_open_word(false);
                 let Some(spot) = reached else { return Ok(()) };
                 let pos = map.hit_test(spot).pos;
                 let range = match reach {
@@ -842,15 +904,28 @@ impl<R: CanvasRenderer> UiSession<R> {
                     None => visit.words.select(if reach == TextReach::Extend { visit.words.selection.anchor } else { pos.offset }, pos),
                 }
             }
-            TextAction::Look { look } => look.apply(&mut visit.words, &self.typing.shelf)?,
-            TextAction::Font { pick, .. } => visit.words.restyle_words(|chars, fonts| self.typing.shelf.dress(&pick, chars, fonts))?,
-            TextAction::SelectAll => visit.words.select_all(),
-            TextAction::Copy | TextAction::Cut => if let Some(clip) = visit.words.copy()? {
-                if action == TextAction::Cut { visit.words.write(&TextWrite::text(""), app_lang)?; }
-                self.typing.copied = Some(clip.story.text.clone());
-                self.typing.clip = Some(clip);
-            },
+            TextAction::Look { look } => {
+                visit.finish_open_word(false);
+                look.apply(&mut visit.words, &self.typing.shelf)?;
+            }
+            TextAction::Font { pick, .. } => {
+                visit.finish_open_word(false);
+                visit.words.restyle_words(|chars, fonts| self.typing.shelf.dress(&pick, chars, fonts))?;
+            }
+            TextAction::SelectAll => {
+                visit.finish_open_word(false);
+                visit.words.select_all();
+            }
+            TextAction::Copy | TextAction::Cut => {
+                visit.finish_open_word(false);
+                if let Some(clip) = visit.words.copy()? {
+                    if action == TextAction::Cut { visit.words.write(&TextWrite::text(""), app_lang)?; }
+                    self.typing.copied = Some(clip.story.text.clone());
+                    self.typing.clip = Some(clip);
+                }
+            }
             TextAction::Kern { to, big } => {
+                visit.finish_open_word(false);
                 let Some((left_start, seam_abs, right_end, explicit_em, is_rtl, writing)) = Self::visit_pair_kern_info(visit) else {
                     return Ok(());
                 };
@@ -886,6 +961,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             TextAction::SetKern { em } => {
+                visit.finish_open_word(false);
                 let Some((left_start, seam_abs, right_end, _, _, _)) = Self::visit_pair_kern_info(visit) else {
                     return Ok(());
                 };
@@ -895,7 +971,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.pending_kern = None;
                 }
             }
-            TextAction::New | TextAction::Edit | TextAction::AdjustLetters | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
+            TextAction::New | TextAction::Edit | TextAction::AdjustLetters | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
         }
         visit.note(&before, kind, self.typing.trial.is_some());
         Ok(())
@@ -1310,13 +1386,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_edit(edit.map_err(error)?)
     }
 
+    pub(super) fn finish_open_word(&mut self, restore_recent_drop: bool) -> bool {
+        let Some(visit) = self.typing.visit.as_mut() else { return false };
+        if !visit.finish_open_word(restore_recent_drop) { return false; }
+        self.layer_interaction.changed = true;
+        self.state.text_typing = self.text_typing_view();
+        true
+    }
+
     pub(super) fn text_history_ready(&self, redo: bool) -> Option<bool> {
         let visit = self.typing.visit.as_ref()?;
         let undo_len = self.engine.undo_len();
         Some(if redo {
             !visit.redo.is_empty() && undo_len == visit.history
         } else {
-            self.typing.reading.is_some() || !visit.undo.is_empty() || !visit.settled() || (undo_len > visit.history && visit.shown.is_some())
+            self.typing.reading.is_some() || visit.words.marked.is_some() || !visit.undo.is_empty() || !visit.settled() || (undo_len > visit.history && visit.shown.is_some())
         })
     }
     pub(super) fn text_history(&mut self, redo: bool) -> Result<bool, String> {
@@ -1327,6 +1411,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if redo && self.typing.reading.is_some() {
             self.cancel_reading();
+        }
+        if !redo && self.typing.visit.as_ref().is_some_and(|visit| visit.words.marked.is_some()) {
+            let undo_len = self.engine.undo_len();
+            let Some(visit) = self.typing.visit.as_mut() else { return Ok(true) };
+            visit.dropped = None;
+            visit.ime_reset += 1;
+            if visit.committed == Some(visit.step) && undo_len == visit.history && let Some(target) = visit.undo.pop() {
+                self.engine.undo().map_err(error)?;
+                visit.history = self.engine.undo_len();
+                visit.return_to(Shown { foreign: false, ..target });
+            } else {
+                visit.words.drop_marked()?;
+                visit.burst = None;
+                visit.revision += 1;
+                if let Some(shown) = visit.shown.as_mut().filter(|shown| shown.laid.words.story == visit.words.story && !shown.laid.waits()) {
+                    shown.revision = visit.revision;
+                    shown.selection = visit.words.selection;
+                    visit.asked = visit.revision;
+                }
+            }
+            self.layer_interaction.changed = true;
+            return Ok(true);
         }
         self.settle_text()?;
         let undo_len = self.engine.undo_len();
@@ -1347,7 +1453,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn keep_typed_words(&mut self) -> UiChange {
-        if self.typing.visit.as_ref().is_none_or(Visit::settled) { return UiChange::default(); }
+        let finished = self.finish_open_word(true);
+        if !finished && self.typing.visit.as_ref().is_none_or(Visit::settled) { return UiChange::default(); }
         if let Err(error) = self.settle_text() { self.notify(error); }
         self.refresh_document();
         self.changed(regions::DOCUMENT, true)
@@ -1355,6 +1462,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn close_text(&mut self) -> Result<(Option<Place>, Option<super::text_balloon::BalloonVisit>), String> {
         self.commit_or_drop_reading()?;
+        self.finish_open_word(false);
         self.settle_text()?;
         let Some(visit) = self.typing.visit.take() else { return Ok((None, None)) };
         (self.typing.press, self.layer_interaction.changed) = (None, true);
@@ -1566,6 +1674,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame, preview: bool) {
         let Some(visit) = self.typing.visit.as_mut() else { return };
+        visit.finish_open_word(false);
         let before = visit.words.clone();
         let frame_changed = *visit.frame != next_frame;
         visit.words.story = Arc::new(next_story);
@@ -1597,7 +1706,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(TextTypingView {
             words, anchor: selection.anchor as u32, caret: selection.focus as u32,
             caret_rect: [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)],
-            composing: visit.words.marked.is_some(), bold: emphasis.bold, italic: emphasis.italic,
+            composing: visit.words.marked.is_some(), reset_seq: visit.ime_reset, bold: emphasis.bold, italic: emphasis.italic,
             taps: self.typing.tapped,
             reading: self.reading_field_view(),
         })

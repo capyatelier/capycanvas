@@ -4,17 +4,27 @@ use ctk_scene::Rect;
 use layer_ui::{TextAction, TextLook, TextMove, TextSpan, TextTypingView, TextWrite, UiSnapshot};
 
 #[derive(Default)]
-pub(crate) struct CanvasText { view: Option<TextTypingView>, sent: Option<u64>, keyboard_request: u64 }
+pub(crate) struct CanvasText {
+    view: Option<TextTypingView>,
+    sent: Option<u64>,
+    keyboard_request: u64,
+    dropped_open_word: bool,
+}
 
 pub(crate) enum CanvasTextKey { Action(TextAction), Paste }
 
 impl CanvasText {
     pub(crate) fn is_open(&self) -> bool { self.view.is_some() }
+    pub(crate) fn is_composing(&self) -> bool { self.view.as_ref().is_some_and(|view| view.composing) }
+    pub(crate) fn has_open_word(&self) -> bool { self.view.as_ref().is_some_and(|view| view.composing || self.dropped_open_word) }
 
     pub(crate) fn sync(&mut self, next: &UiSnapshot) {
         let shown = Option::as_ref(&next.text_typing);
         if shown.is_some_and(|shown| self.view.as_ref().is_none_or(|view| view.taps != shown.taps)) { self.keyboard_request = text_edit::next_keyboard_request(); }
-        if let (Some(local), Some(shown), Some(sent)) = (&mut self.view, shown, self.sent) && next.acked_action_seq < sent {
+        if let (Some(local), Some(shown), Some(sent)) = (&mut self.view, shown, self.sent)
+            && next.acked_action_seq < sent
+            && shown.reset_seq <= local.reset_seq
+        {
             (local.caret_rect, local.taps) = (shown.caret_rect, shown.taps);
             return;
         }
@@ -23,9 +33,18 @@ impl CanvasText {
 
     pub(crate) fn send(&mut self, action: &TextAction, seq: u64) {
         let Some(view) = &mut self.view else { return };
+        let open = view.composing || self.dropped_open_word;
+        self.dropped_open_word = open && matches!(action, TextAction::Write { write } if is_empty_write(write));
+        if matches!(action, TextAction::FinishMarked) && !view.composing {
+            return;
+        }
         self.sent = Some(seq);
         match action {
             TextAction::Write { write } => apply(view, write),
+            TextAction::FinishMarked => {
+                view.composing = false;
+                view.reset_seq += 1;
+            }
             TextAction::Paste { text } => apply(view, &TextWrite::text(text.clone())),
             TextAction::Cut => apply(view, &TextWrite::text("")),
             TextAction::SelectAll => (view.anchor, view.caret) = (0, view.words.len() as u32),
@@ -102,6 +121,7 @@ impl CanvasText {
             cursor_byte: view.caret,
             anchor_byte: view.anchor,
             composing: view.composing,
+            reset_seq: view.reset_seq,
             purpose: TextFieldKind::Multiline,
             keyboard_request: self.keyboard_request,
         })
@@ -116,6 +136,14 @@ pub(crate) fn ime_write(ime: &ImeEvent) -> TextWrite {
         preedit: ime.preedit.clone(),
         preedit_cursor: ime.preedit_cursor.map(|(from, to)| [from, to].map(|at| at.max(0) as u32)),
     }
+}
+
+fn is_empty_write(write: &TextWrite) -> bool {
+    write.commit.is_none()
+        && write.preedit.as_deref().is_none_or(str::is_empty)
+        && write.delete_before == 0
+        && write.delete_after == 0
+        && write.selection.is_none()
 }
 
 fn boundary(text: &str, at: usize) -> usize {
@@ -152,7 +180,7 @@ pub(crate) mod tests {
 
     pub(crate) fn typing(snapshot: &mut Arc<UiSnapshot>, words: &str, caret: u32) {
         Arc::make_mut(snapshot).text_typing = Arc::new(Some(TextTypingView {
-            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, bold: false, italic: false, taps: 0, reading: None,
+            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, reset_seq: 0, bold: false, italic: false, taps: 0, reading: None,
         }));
     }
 
@@ -164,6 +192,7 @@ pub(crate) mod tests {
                 caret,
                 caret_rect: [0.0; 4],
                 composing: false,
+                reset_seq: 0,
                 bold: false,
                 italic: false,
                 taps: 0,
@@ -171,6 +200,7 @@ pub(crate) mod tests {
             }),
             sent: None,
             keyboard_request: 0,
+            dropped_open_word: false,
         }
     }
 
@@ -300,7 +330,7 @@ pub(crate) mod tests {
         let mut r1 = shown.clone();
         Arc::make_mut(&mut r1).text_typing = Arc::new(Some(TextTypingView {
             words: "東京 台灣".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
-            composing: false, bold: false, italic: false, taps: 0,
+            composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
             reading: Some(make_reading("東京", "", 1, [300., 300., 80., 32.], false, false, true)),
         }));
         host.update_snapshot(r1.clone(), 10);
@@ -376,7 +406,7 @@ pub(crate) mod tests {
         let mut r2 = shown.clone();
         Arc::make_mut(&mut r2).text_typing = Arc::new(Some(TextTypingView {
             words: "東京 台灣".into(), anchor: 7, caret: 13, caret_rect: [420., 300., 2., 24.],
-            composing: false, bold: false, italic: false, taps: 0,
+            composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
             reading: Some(make_reading("台灣", "", 2, [420., 300., 32., 80.], true, true, false)),
         }));
         host.update_snapshot(r2.clone(), 31);
@@ -424,7 +454,7 @@ pub(crate) mod tests {
             let mut s = snap.clone();
             Arc::make_mut(&mut s).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
-                composing: false, bold: false, italic: false, taps: 0,
+                composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
                 reading: Some(ReadingFieldView {
                     base: "東京".into(),
                     value: "とう きょ う".into(),
@@ -464,7 +494,7 @@ pub(crate) mod tests {
             let mut p_snap = snap_from(&mut ps, None, 0);
             Arc::make_mut(&mut p_snap).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京 今日".into(), anchor: 0, caret: 6, caret_rect: [120., 180., 2., 24.],
-                composing: false, bold: false, italic: false, taps: 0,
+                composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
                 reading: Some(ReadingFieldView {
                     base: "東京".into(),
                     value: "とう きょう".into(),
@@ -536,5 +566,43 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn platform_drop_and_window_blur_finish_the_open_canvas_word_and_request_ime_reset() {
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Illustrator);
+        let mut host = crate::WorkspaceHost::with_platform(Platform::Gtk);
+        let mut shown = snap_from(&mut session, None, 0);
+        typing(&mut shown, "ab", 2);
+        host.update_snapshot(shown.clone(), 0);
+        let _ = host.build_scene([1400., 900.], 1., Some(false), 1);
+
+        let sent = |out: crate::host::UiEventOutcome| out.into_ui_actions().filter_map(|action| match action {
+            UiAction::Text { action } => Some(action),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(host.finish_canvas_text_word(1).is_none());
+        let _ = host.ime_event(&ImeEvent { preedit: Some("かく".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 2);
+        assert!(host.ime_state().composing);
+        let dropped = host.ime_event(&ImeEvent { dropped: true, ..Default::default() }, 3);
+        assert_eq!(sent(dropped), [TextAction::FinishMarked]);
+        assert!(!host.ime_state().composing);
+        assert_eq!(host.ime_state().reset_seq, 1);
+
+        let _ = host.ime_event(&ImeEvent { preedit: Some("みる".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 4);
+        assert!(host.ime_state().composing);
+        let blur = host.finish_canvas_text_word(5).expect("blur finishes open word");
+        assert_eq!(sent(blur), [TextAction::FinishMarked]);
+        assert!(!host.ime_state().composing);
+        assert_eq!(host.ime_state().reset_seq, 2);
+
+        let _ = host.ime_event(&ImeEvent { preedit: Some("よむ".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 10_000_000);
+        let _ = host.ime_event(&ImeEvent::default(), 15_000_000);
+        let press_after_drop = host.finish_canvas_text_word(25_000_000).expect("recent empty drop lets the session recover the word once");
+        assert_eq!(sent(press_after_drop), [TextAction::FinishMarked]);
+        assert_eq!(host.ime_state().reset_seq, 2, "no-op FinishMarked leaves reset_seq to the session snapshot");
+        assert!(host.finish_canvas_text_word(26_000_000).is_none());
+        let _ = host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 30_000_000);
+        assert!(host.finish_canvas_text_word(35_000_000).is_none());
     }
 }

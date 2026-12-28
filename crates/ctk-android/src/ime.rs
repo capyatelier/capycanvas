@@ -100,10 +100,11 @@ pub(crate) struct EditorState {
     pub(crate) text: String,
     pub(crate) selection: [i32; 2],
     pub(crate) composing: [i32; 2],
+    pub(crate) reset: bool,
 }
 
 impl EditorState {
-    pub(crate) fn of(composer: &ImeComposer) -> Self {
+    pub(crate) fn of(composer: &ImeComposer, reset: bool) -> Self {
         let (input_type, action) = match composer.state().purpose {
             TextFieldKind::Text => (TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS, IME_ACTION_DONE),
             TextFieldKind::Multiline => (TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_MULTI_LINE | TYPE_TEXT_FLAG_CAP_SENTENCES, IME_ACTION_NONE),
@@ -119,6 +120,7 @@ impl EditorState {
             text: composer.document_text(0..composer.document_utf16_len()),
             selection: [selection.start as i32, selection.end as i32],
             composing,
+            reset,
         }
     }
 }
@@ -146,7 +148,7 @@ mod tests {
         let mut states = Vec::new();
         let stream: Vec<_> = calls.into_iter().filter_map(|(kind, text, before, after)| {
             let ime = composer.edit(connection_edit(kind, text.into(), before, after)?);
-            states.push(EditorState::of(&composer));
+            states.push(EditorState::of(&composer, false));
             ime
         }).collect();
         let shape: Vec<_> = stream.iter().map(|ime| (ime.delete_before, ime.commit.as_deref(), ime.preedit.as_deref())).collect();
@@ -193,12 +195,12 @@ mod tests {
     fn t14_android_fields_ask_for_the_keyboard_that_fits_their_purpose() {
         let mut composer = ImeComposer::default();
         composer.set_state(ctk::ImeCursorState { enabled: true, purpose: TextFieldKind::Number, ..Default::default() });
-        let number = EditorState::of(&composer);
+        let number = EditorState::of(&composer, false);
         assert_eq!(number.input_type & 0xf, TYPE_CLASS_NUMBER);
         composer.set_state(ctk::ImeCursorState { enabled: true, purpose: TextFieldKind::Search, ..Default::default() });
-        assert_eq!(EditorState::of(&composer).ime_options & 0xff, IME_ACTION_SEARCH);
+        assert_eq!(EditorState::of(&composer, false).ime_options & 0xff, IME_ACTION_SEARCH);
         composer.set_state(ctk::ImeCursorState { enabled: true, purpose: TextFieldKind::Multiline, ..Default::default() });
-        let paragraphs = EditorState::of(&composer);
+        let paragraphs = EditorState::of(&composer, false);
         assert_eq!(paragraphs.ime_options & 0xff, IME_ACTION_NONE);
         assert_ne!(paragraphs.input_type & TYPE_TEXT_FLAG_MULTI_LINE, 0);
     }

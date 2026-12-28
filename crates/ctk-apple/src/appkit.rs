@@ -838,9 +838,9 @@ impl NativeWindow for AppKitWindow {
         self.window.close();
     }
 
-    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>) {
+    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>, reset: bool) {
         let Some(context) = self.view.inputContext() else { return };
-        if keyboard == Some(KeyboardRequest::Hide) {
+        if keyboard == Some(KeyboardRequest::Hide) || reset {
             context.discardMarkedText();
         }
         context.invalidateCharacterCoordinates();

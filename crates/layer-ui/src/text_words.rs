@@ -97,7 +97,13 @@ impl Words {
         Ok(self.replace(start + front, end - back, &text[front..text.len() - back], app_lang)? + back)
     }
 
-    fn drop_marked(&mut self) -> Result<(), String> {
+    pub(super) fn finish_marked(&mut self) -> bool {
+        let Some((_, end)) = self.marked.take() else { return false };
+        self.put_caret(end as usize);
+        true
+    }
+
+    pub(super) fn drop_marked(&mut self) -> Result<(), String> {
         let Some((start, end)) = self.marked.take() else { return Ok(()) };
         let caret = self.replace(start as usize, end as usize, "", "")?;
         self.put_caret(caret);

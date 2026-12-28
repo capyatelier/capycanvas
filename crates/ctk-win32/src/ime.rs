@@ -13,7 +13,48 @@ pub(crate) const GCS_COMPSTR: u32 = 0x0008;
 pub(crate) const GCS_CURSORPOS: u32 = 0x0080;
 pub(crate) const GCS_RESULTSTR: u32 = 0x0800;
 pub(crate) const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x8000_0000;
+pub(crate) const NI_COMPOSITIONSTR: u32 = 0x0015;
+pub(crate) const CPS_CANCEL: u32 = 0x0004;
 pub(crate) const VK_PROCESSKEY: u16 = 0xE5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompositionState {
+    #[default]
+    Idle,
+    Open,
+    Cancelled,
+}
+
+impl CompositionState {
+    pub(crate) fn start(&mut self) {
+        *self = Self::Open;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        if *self == Self::Open {
+            *self = Self::Cancelled;
+        }
+    }
+
+    pub(crate) fn composition(&mut self, message: &CompositionMessage) -> Vec<ImeEdit> {
+        if *self == Self::Cancelled {
+            return Vec::new();
+        }
+        if *self == Self::Idle && message.flags & GCS_COMPSTR != 0 && !message.composition.is_empty() {
+            *self = Self::Open;
+        }
+        message.edits()
+    }
+
+    pub(crate) fn end(&mut self) -> Vec<ImeEdit> {
+        let prev = std::mem::replace(self, Self::Idle);
+        if prev == Self::Cancelled {
+            Vec::new()
+        } else {
+            vec![end_composition()]
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CompositionMessage {
@@ -104,5 +145,144 @@ mod tests {
         assert_eq!(translated_text(&[(WM_CHAR, 0xD83D), (WM_CHAR, 0xDE00)]), "😀");
         assert_eq!(translated_text(&[(WM_SYSCHAR, u16::from(b'f'))]), "f");
         assert_eq!(translated_text(&[]), "");
+    }
+
+    #[test]
+    fn reset_drops_late_result_of_open_composition_and_preserves_subsequent_input() {
+        let mut state = CompositionState::default();
+        let mut composer = ctk_runtime::ime::ImeComposer::default();
+        let sync_state = |composer: &mut ctk_runtime::ime::ImeComposer, state: &mut CompositionState, text: &str, reset_seq: u64| {
+            let sync = composer.set_state(ctk::ImeCursorState {
+                enabled: true,
+                surrounding_text: text.into(),
+                cursor_byte: text.len() as u32,
+                anchor_byte: text.len() as u32,
+                reset_seq,
+                ..Default::default()
+            });
+            if sync.reset {
+                state.reset();
+            }
+        };
+        let send = |composer: &mut ctk_runtime::ime::ImeComposer, edits: Vec<ImeEdit>| -> Vec<ctk::ImeEvent> {
+            edits.into_iter().filter_map(|edit| composer.edit(edit)).collect()
+        };
+
+        sync_state(&mut composer, &mut state, "日本語", 0);
+        state.start();
+        let pre = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_COMPSTR | GCS_CURSORPOS,
+            composition: utf16("かく"),
+            cursor: Some(2),
+            ..Default::default()
+        }));
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0].preedit.as_deref(), Some("かく"));
+
+        sync_state(&mut composer, &mut state, "日本語かく", 1);
+        let late_result = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("かく"),
+            ..Default::default()
+        }));
+        assert!(late_result.is_empty(), "late RESULTSTR after reset must not double the kept word");
+        assert!(send(&mut composer, state.end()).is_empty(), "ENDCOMPOSITION of cancelled composition emits nothing");
+        assert_eq!(composer.state().surrounding_text, "日本語かく");
+
+        state.start();
+        let returned_pre = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_COMPSTR | GCS_CURSORPOS,
+            composition: utf16("の"),
+            cursor: Some(1),
+            ..Default::default()
+        }));
+        assert_eq!(returned_pre[0].preedit.as_deref(), Some("の"));
+        let returned_commit = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("の"),
+            ..Default::default()
+        }));
+        assert_eq!(returned_commit[0].commit.as_deref(), Some("の"));
+        assert_eq!(returned_commit[0].reset_seq, Some(1));
+        let _ = send(&mut composer, state.end());
+
+        state.start();
+        let _ = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_COMPSTR,
+            composition: utf16("本"),
+            ..Default::default()
+        }));
+        let before_reset = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("本"),
+            ..Default::default()
+        }));
+        assert_eq!(before_reset[0].commit.as_deref(), Some("本"));
+        assert_eq!(before_reset[0].reset_seq, Some(1));
+        sync_state(&mut composer, &mut state, "日本語かくの本", 2);
+        let trailing = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("本"),
+            ..Default::default()
+        }));
+        assert!(trailing.is_empty(), "reset between RESULTSTR and ENDCOMPOSITION drops any further messages");
+        assert!(send(&mut composer, state.end()).is_empty());
+
+        state.start();
+        let _ = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_COMPSTR,
+            composition: utf16("い"),
+            ..Default::default()
+        }));
+        sync_state(&mut composer, &mut state, "日本語かくの本い", 3);
+        state.start();
+        let restarted = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("う"),
+            ..Default::default()
+        }));
+        assert_eq!(restarted[0].commit.as_deref(), Some("う"));
+        let _ = send(&mut composer, state.end());
+
+        sync_state(&mut composer, &mut state, "日本語かくの本いう", 4);
+        let after_idle_reset = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("え"),
+            ..Default::default()
+        }));
+        assert_eq!(after_idle_reset[0].commit.as_deref(), Some("え"), "reset while idle must not drop the next letter");
+
+        state.start();
+        let single_msg = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("お"),
+            ..Default::default()
+        }));
+        assert_eq!(single_msg[0].commit.as_deref(), Some("お"));
+        let single_end = send(&mut composer, state.end());
+        assert_eq!(single_end, [ctk::ImeEvent { reset_seq: Some(4), ..ctk::ImeEvent::default() }]);
+        sync_state(&mut composer, &mut state, "日本語かくの本いうえお", 5);
+        let after_single_idle_reset = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("か"),
+            ..Default::default()
+        }));
+        assert_eq!(after_single_idle_reset[0].commit.as_deref(), Some("か"));
+
+        state.start();
+        sync_state(&mut composer, &mut state, "日本語かくの本いうえおか", 6);
+        let dropped_single = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("き"),
+            ..Default::default()
+        }));
+        assert!(dropped_single.is_empty());
+        assert!(send(&mut composer, state.end()).is_empty());
+        let after_single_end = send(&mut composer, state.composition(&CompositionMessage {
+            flags: GCS_RESULTSTR,
+            result: utf16("く"),
+            ..Default::default()
+        }));
+        assert_eq!(after_single_end[0].commit.as_deref(), Some("く"));
     }
 }

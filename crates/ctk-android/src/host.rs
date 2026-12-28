@@ -483,7 +483,7 @@ impl Host {
             let _ = env.exception_clear();
             return;
         };
-        self.call_static("setTextInput", "(ZIILjava/lang/String;IIIIZZ)V", &[
+        self.call_static("setTextInput", "(ZIILjava/lang/String;IIIIZZZ)V", &[
             JValue::Bool(editor.enabled.into()),
             JValue::Int(editor.input_type),
             JValue::Int(editor.ime_options),
@@ -494,6 +494,7 @@ impl Host {
             JValue::Int(editor.composing[1]),
             JValue::Bool((keyboard == Some(KeyboardRequest::Show)).into()),
             JValue::Bool((keyboard == Some(KeyboardRequest::Hide)).into()),
+            JValue::Bool(editor.reset.into()),
         ]);
     }
 

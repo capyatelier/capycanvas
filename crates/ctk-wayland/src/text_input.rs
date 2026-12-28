@@ -4,6 +4,10 @@ use xkbcommon::xkb;
 
 const SURROUNDING_LIMIT: usize = 3800;
 
+pub(crate) fn done_after_fence(serial: u32, fence: u32) -> bool {
+    serial.wrapping_sub(fence) < 0x8000_0000
+}
+
 pub(crate) fn content_type(purpose: TextFieldKind) -> (ContentHint, ContentPurpose) {
     match purpose {
         TextFieldKind::Text | TextFieldKind::Search => (ContentHint::None, ContentPurpose::Normal),
@@ -107,5 +111,15 @@ mod tests {
         assert_eq!(content_type(TextFieldKind::Number).1, ContentPurpose::Number);
         assert_eq!(content_type(TextFieldKind::Search).1, ContentPurpose::Normal);
         assert_eq!(content_type(TextFieldKind::Multiline), (ContentHint::Multiline, ContentPurpose::Normal));
+    }
+
+    #[test]
+    fn wayland_done_serial_fence_drops_pre_reset_events_and_handles_wrap() {
+        assert!(!done_after_fence(4, 5));
+        assert!(done_after_fence(5, 5));
+        assert!(done_after_fence(6, 5));
+        assert!(!done_after_fence(u32::MAX, 0));
+        assert!(done_after_fence(0, 0));
+        assert!(done_after_fence(1, u32::MAX));
     }
 }

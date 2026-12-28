@@ -625,9 +625,13 @@ impl TextInputView {
         });
     }
 
-    fn notify_text_changed(&self) {
+    fn notify_text_changed(&self, reset: bool) {
         let Some(delegate) = self.ivars().input_delegate.borrow().as_ref().and_then(Weak::load) else { return };
         let input = ProtocolObject::<dyn UITextInput>::from_ref(self);
+        if reset {
+            delegate.textWillChange(Some(input));
+            delegate.textDidChange(Some(input));
+        }
         delegate.selectionWillChange(Some(input));
         delegate.selectionDidChange(Some(input));
     }
@@ -1233,8 +1237,8 @@ struct NativeInput {
 }
 
 impl NativeInput {
-    fn request(&self, keyboard: Option<KeyboardRequest>) {
-        if keyboard != Some(KeyboardRequest::Hide) && self.text.isFirstResponder() { self.text.notify_text_changed(); }
+    fn request(&self, keyboard: Option<KeyboardRequest>, reset: bool) {
+        if keyboard != Some(KeyboardRequest::Hide) && self.text.isFirstResponder() { self.text.notify_text_changed(reset); }
         if let Some(request) = keyboard {
             let editing = request == KeyboardRequest::Show;
             self.text.set_editing(editing);
@@ -1431,8 +1435,8 @@ impl NativeWindow for UIKitWindow {
         self.window.setRootViewController(None);
     }
 
-    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>) {
-        self.input.request(keyboard);
+    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>, reset: bool) {
+        self.input.request(keyboard, reset);
     }
 
     fn display_sample(&self) -> crate::display::DisplaySample {

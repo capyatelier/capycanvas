@@ -1357,6 +1357,22 @@ fn text_input_v3_requests_follow_keyboard_requests_across_enter_and_leave() {
     server.event(ti, zwp_text_input_v3::EVT_ENTER_OPCODE, &[server.surface]);
     assert_eq!(roundtrip_ti(&mut server, 40), [enable_commit, enable_commit].concat(), "field opened before Enter commits enable twice at Enter");
 
+    let mut reset_only = field(5, ctk::TextFieldKind::Text, "open", 4);
+    reset_only.reset_seq = 1;
+    assert_eq!(
+        send_ime(&mut server, reset_only),
+        [&["disable", "commit"][..], &enable_commit[..]].concat(),
+        "reset without a waiting Show disables then enables once",
+    );
+
+    let mut reset_with_show = field(6, ctk::TextFieldKind::Text, "open", 4);
+    reset_with_show.reset_seq = 2;
+    assert_eq!(
+        send_ime(&mut server, reset_with_show),
+        [&["disable", "commit"][..], &enable_commit[..], &enable_commit[..]].concat(),
+        "reset with a waiting Show disables then commits enable twice",
+    );
+
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
 }
