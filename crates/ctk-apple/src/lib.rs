@@ -21,7 +21,7 @@ mod menu_bar;
 mod menu_role;
 #[cfg(target_vendor = "apple")]
 mod native;
-#[cfg(target_vendor = "apple")]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod pasteboard;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod fingers;

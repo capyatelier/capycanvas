@@ -32,7 +32,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use block2::RcBlock;
-use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, PhotoRepresentationPicker, ServiceError};
+use ctk_runtime::services::{Completion, DataKinds, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, PhotoRepresentationPicker, ServiceError};
 use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
     UIDevice, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
@@ -246,6 +246,21 @@ define_class!(
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
             self.ivars().permitted.get()
+        }
+
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            if action == sel!(paste:) {
+                crate::pasteboard::can_paste(DataKinds::TEXT, crate::services::current_app_type())
+            } else {
+                unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
+            }
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            crate::pasteboard::begin_system_paste(DataKinds::TEXT, crate::services::current_app_type());
+            route_paste_keys();
         }
 
         #[unsafe(method(pointInside:withEvent:))]
@@ -609,21 +624,51 @@ fn press_key(mtm: MainThreadMarker, press: &UIPress, pressed: bool) -> bool {
     with_state(|state| state.key(code, &text, &base, modifiers, pressed, false)).unwrap_or(false)
 }
 
+fn canvas_paste_kinds() -> DataKinds {
+    DataKinds::APP | DataKinds::PNG | DataKinds::SVG | DataKinds::FILES | DataKinds::TEXT
+}
+
+fn route_paste_keys() {
+    let time_ns = uptime_ns();
+    with_state(|state| {
+        for key in text_input::paste_key_events() {
+            state.route(RouterInput::Key { key, time_ns });
+        }
+    });
+}
+
+fn system_paste_press(mtm: MainThreadMarker, press: &UIPress, pressed: bool, accept: DataKinds) -> bool {
+    if !pressed {
+        return false;
+    }
+    press.key(mtm).is_some_and(|key| {
+        let code = KeyCode::Hid(key.keyCode().0 as i64);
+        let base = key.charactersIgnoringModifiers().to_string();
+        text_input::is_system_paste_key(code, &base, key_modifiers(key.modifierFlags()))
+            && crate::pasteboard::can_paste(accept, crate::services::current_app_type())
+            && with_state(|state| state.own_key(code)).is_some()
+    })
+}
+
 fn route_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool) -> bool {
     if editing() {
         return true;
     }
-    presses.iter().fold(false, |unhandled, press| !press_key(mtm, &press, pressed) | unhandled)
+    presses.iter().fold(false, |unhandled, press| {
+        let system_paste = system_paste_press(mtm, &press, pressed, canvas_paste_kinds());
+        unhandled | system_paste | (!system_paste && !press_key(mtm, &press, pressed))
+    })
 }
 
 fn edit_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool) -> bool {
     let composing = with_state(|state| state.ime().marked_range_utf16().is_some()).unwrap_or(false);
     presses.iter().fold(false, |unhandled, press| {
-        let text_system = press.key(mtm).is_some_and(|key| {
-            let code = KeyCode::Hid(key.keyCode().0 as i64);
-            pressed && text_input::editing_key_goes_to_text_system(code, key_modifiers(key.modifierFlags()), composing)
-                && with_state(|state| state.own_key(code)).is_some()
-        });
+        let text_system = system_paste_press(mtm, &press, pressed, DataKinds::TEXT)
+            || press.key(mtm).is_some_and(|key| {
+                let code = KeyCode::Hid(key.keyCode().0 as i64);
+                pressed && text_input::editing_key_goes_to_text_system(code, key_modifiers(key.modifierFlags()), composing)
+                    && with_state(|state| state.own_key(code)).is_some()
+            });
         unhandled | text_system | (!text_system && !press_key(mtm, &press, pressed))
     })
 }
@@ -1196,6 +1241,21 @@ define_class!(
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            if action == sel!(paste:) {
+                crate::pasteboard::can_paste(canvas_paste_kinds(), crate::services::current_app_type())
+            } else {
+                unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
+            }
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            crate::pasteboard::begin_system_paste(canvas_paste_kinds(), crate::services::current_app_type());
+            route_paste_keys();
         }
 
         #[unsafe(method(pressesBegan:withEvent:))]

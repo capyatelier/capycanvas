@@ -103,6 +103,7 @@ impl Drop for PickedPhoto {
     }
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) fn pasteboard_kinds<S: AsRef<str>>(types: &[S], app: Option<&str>) -> DataKinds {
     types.iter().fold(DataKinds::empty(), |kinds, offered| kinds | match offered.as_ref() {
         TEXT_TYPE => DataKinds::TEXT,
@@ -181,7 +182,7 @@ pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::{AppleServices, content_types, file_url, preferred_languages};
 #[cfg(target_os = "ios")]
-pub(crate) use apple::{accessed_url, folder_content_types, item_representations, system_changed};
+pub(crate) use apple::{accessed_url, current_app_type, folder_content_types, item_representations, system_changed};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
@@ -201,21 +202,24 @@ mod apple {
     use objc2_foundation::NSItemProvider;
     use std::sync::{Arc, Mutex};
 
+    static APP_CLIP_TYPE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+    pub(crate) fn current_app_type() -> Option<&'static str> {
+        *APP_CLIP_TYPE.lock().unwrap()
+    }
+
     pub(crate) fn preferred_languages() -> Vec<String> {
         NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()).collect()
     }
 
     pub(crate) struct AppleServices {
-        app: Mutex<Option<&'static str>>,
         settings: SystemSettingsSource,
     }
 
     impl AppleServices {
         pub(crate) fn new(languages: Vec<String>) -> Self {
-            Self { app: Mutex::default(), settings: SystemSettingsSource::new(SystemSettings { languages, ..SystemSettings::default() }) }
+            Self { settings: SystemSettingsSource::new(SystemSettings { languages, ..SystemSettings::default() }) }
         }
-
-        fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
 
         fn republish(&self) {
             let next = super::with_languages(&self.settings.current(), preferred_languages());
@@ -350,14 +354,20 @@ mod apple {
 
         fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
             match source {
-                ClipboardSource::Clipboard => super::pasteboard_kinds(&crate::pasteboard::types(), self.app_type()),
+                #[cfg(target_os = "ios")]
+                ClipboardSource::Clipboard => crate::pasteboard::kinds(current_app_type()),
+                #[cfg(not(target_os = "ios"))]
+                ClipboardSource::Clipboard => super::pasteboard_kinds(&crate::pasteboard::types(), current_app_type()),
                 ClipboardSource::Primary => DataKinds::empty(),
             }
         }
 
         fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
-            let app = self.app_type();
+            let app = current_app_type();
             match source {
+                #[cfg(target_os = "ios")]
+                ClipboardSource::Clipboard => crate::pasteboard::read_async(accept, app, done),
+                #[cfg(not(target_os = "ios"))]
                 ClipboardSource::Clipboard => complete_on_worker(done, move || Ok(crate::pasteboard::read(accept, app))),
                 ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
             }
@@ -370,7 +380,7 @@ mod apple {
                 return;
             }
             if let Some(app) = &payload.app {
-                *self.app.lock().unwrap() = Some(app.media_type);
+                *APP_CLIP_TYPE.lock().unwrap() = Some(app.media_type);
             }
             complete_on_worker(done, move || crate::pasteboard::write(&payload));
         }

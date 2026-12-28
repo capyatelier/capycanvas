@@ -527,6 +527,9 @@ impl ShellState {
         self.display.observe(self.native.display_sample());
         let previous = std::mem::replace(&mut self.lifecycle, lifecycle);
         if previous != lifecycle {
+            if lifecycle != Lifecycle::Active {
+                clear_staged_paste();
+            }
             let time = InputTimestamp::same(uptime_ns());
             let scale = self.scale();
             self.route(RouterInput::Lifecycle { state: lifecycle, scale, time });
@@ -554,6 +557,7 @@ impl ShellState {
 
     pub(crate) fn text_input(&mut self, inputs: impl IntoIterator<Item = TextInput>) {
         if !self.ime.enabled() { return; }
+        clear_staged_paste();
         for input in inputs {
             let routed = match input {
                 TextInput::Edit(edit) => self.ime.edit(edit).map(|ime| RouterInput::Ime { ime, time_ns: uptime_ns() }),
@@ -570,6 +574,9 @@ impl ShellState {
     }
 
     pub(crate) fn key(&mut self, code: KeyCode, text: &str, base: &str, modifiers: ctk::KeyModifiers, pressed: bool, repeat: bool) -> bool {
+        if pressed {
+            clear_staged_paste();
+        }
         if !pressed && !self.composed_keys.release_reaches_app(code.code()) {
             return true;
         }
@@ -689,6 +696,7 @@ impl ShellState {
         let time = InputTimestamp::new(time_ns, uptime_ns());
         let mut press_grant = None;
         if pressed {
+            clear_staged_paste();
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_add(1);
             if button == ctk::MouseButton::Primary {
                 press_grant = Some(self.press(MOUSE_CONTACT));
@@ -722,6 +730,9 @@ impl ShellState {
     }
 
     pub(crate) fn contact(&mut self, batch: ContentBatch) {
+        if batch.samples().iter().any(|sample| sample.phase == content_input::PenPhase::Down) {
+            clear_staged_paste();
+        }
         let scale = self.scale();
         self.route(RouterInput::Contact(ContactInput { batch, scale, modifiers: crate::text_input::no_modifiers(), press_grant: None }));
     }
@@ -729,6 +740,9 @@ impl ShellState {
 
 impl ShellState {
     pub(crate) fn touches(&mut self, samples: Vec<(i32, ctk::PointerPhase, [f32; 2], u64)>) {
+        if samples.iter().any(|&(_, phase, _, _)| phase == ctk::PointerPhase::Down) {
+            clear_staged_paste();
+        }
         let contacts = samples.into_iter().map(|(slot, phase, position, time_ns)| self.touch(slot, phase, position, time_ns)).collect();
         if let Some(frame) = RouterInput::touch_frame(self.scale(), contacts) {
             self.route(frame);
@@ -743,4 +757,9 @@ impl ShellState {
         let press_grant = (phase == ctk::PointerPhase::Down).then(|| self.press(contact));
         ctk_runtime::router::TouchInput { slot, phase, position_logical: Some(position), press_grant, time: InputTimestamp::new(time_ns, uptime_ns()) }
     }
+}
+
+fn clear_staged_paste() {
+    #[cfg(target_os = "ios")]
+    crate::pasteboard::clear_system_paste();
 }

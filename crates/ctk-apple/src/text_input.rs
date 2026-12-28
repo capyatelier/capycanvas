@@ -293,6 +293,21 @@ pub(crate) fn editing_key_goes_to_text_system(code: KeyCode, modifiers: KeyModif
     !modifiers.shortcut() && code.named(modifiers).is_none_or(|keysym| matches!(keysym, KEYSYM_RETURN | KEYSYM_BACKSPACE))
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn is_system_paste_key(code: KeyCode, base: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.primary_chord() && !modifiers.shift && (base.eq_ignore_ascii_case("v") || code.physical() == Some('v'))
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn paste_key_events() -> [KeyEvent; 2] {
+    let modifiers = KeyModifiers::press_primary(PrimaryModifier::Command);
+    let keysym = u32::from(b'v');
+    [
+        KeyPress { keysym, utf8: String::new(), modifiers }.into(),
+        KeyEvent::End(KeyEnd::Released(keysym)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +641,25 @@ mod tests {
 
         let mut slide = CaretSlide::new([0.0, 0.0]);
         assert!(slide.moved([12.0, 0.0]).iter().all(|input| matches!(input, TextInput::Key(_))));
+    }
+
+    #[test]
+    fn ipad_system_paste_key_matches_cmd_v_across_keyboard_layouts_and_produces_paste_events() {
+        let plain = no_modifiers();
+        let command = KeyModifiers::press_primary(PrimaryModifier::Command);
+        let cmd_shift = KeyModifiers { shift: true, ..command };
+        let ctrl = KeyModifiers { ctrl: true, ..plain };
+        assert!(is_system_paste_key(KeyCode::Hid(0x19), "v", command));
+        assert!(is_system_paste_key(KeyCode::Hid(0x19), "V", command));
+        assert!(is_system_paste_key(KeyCode::Hid(0x19), "ㅍ", command));
+        assert!(!is_system_paste_key(KeyCode::Hid(0x19), "v", cmd_shift));
+        assert!(!is_system_paste_key(KeyCode::Hid(0x19), "v", ctrl));
+        assert!(!is_system_paste_key(KeyCode::Hid(0x19), "v", plain));
+        assert!(!is_system_paste_key(KeyCode::Hid(0x06), "c", command));
+
+        let [down, up] = paste_key_events();
+        let KeyEvent::Press { key, .. } = down else { panic!("expected key press") };
+        assert_eq!(ctk::text_edit::clipboard_command(&key), Some(ctk::text_edit::ClipboardCommand::Paste));
+        assert_eq!(up, KeyEvent::End(KeyEnd::Released(u32::from(b'v'))));
     }
 }
