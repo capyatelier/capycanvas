@@ -1,7 +1,7 @@
 use super::tiles::{self, Frame, LevelGeometry, capsule, capsule_distance};
 use super::{Arena, Batch, Kernel, Layer, Pool};
 use layer_core::authored::vector::*;
-use layer_core::color::RgbColor;
+use layer_core::color::{RgbColor, RgbSpace};
 use std::sync::Arc;
 
 const SIZE: u32 = 256;
@@ -802,6 +802,68 @@ fn rich_isolation_aa_cuts_deep_spill_and_split_dispatches_match_exact() {
     let px_full = run_gpu(&[(&geo_slab, &[premul([0.2, 0.8, 0.4, 1.])])], None);
     let px_slab = run_gpu(&[(&geo_slab, &[premul([0.2, 0.8, 0.4, 1.])])], Some((4096, 2048)));
     assert!(crate::test_support::max_error(&px_full, &px_slab) < 1e-5, "forced spill slab splitting must match unsplit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn plain_colors_inside_a_cut_finish_beside_negative_colors_and_gradient_records() {
+    use layer_core::authored::text::*;
+    use std::time::{Duration, Instant};
+    const CHILD: &str = "CAPY_CUT_COLOR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vector::tests::plain_colors_inside_a_cut_finish_beside_negative_colors_and_gradient_records", "--test-threads=1"])
+            .envs([(CHILD, "1"), ("LAYER_TEST_SOFTWARE_GPU", "1"), ("WGPU_ADAPTER_NAME", "llvmpipe")])
+            .env_remove("LAYER_GPU_INDEX").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let limit = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > limit {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("a plain color inside a cut kept the shader running");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    assert_eq!(r.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(true)])).unwrap();
+    let rect = |x1: f64| PathGeometry::new(vec![Subpath::new(&[[0., 8.], [x1, 8.], [x1, 40.], [0., 40.]].map(Anchor::corner), true)]).unwrap();
+    let fill = |paint: Paint| PaintEntry::Fill(Fill { paint, unknown: None });
+    let plain = |space, rgba| Paint::color(RgbColor::new(space, rgba).unwrap());
+    let white = || fill(plain(RgbSpace::Srgb, [1.; 4]));
+    let stops = [0., 1.].map(|at| (at, RgbColor::new(RgbSpace::Srgb, [at as f32, 0., 0., 1.]).unwrap()));
+    let gradient = Gradient { kind: GradientKind::Linear { start: [0.; 2], end: [1., 0.] }, box_mode: GradientBox::Item, spread: GradientSpread::Pad,
+        mix: GradientMix::Linear, transform: Default::default(), stops: stops.into() };
+    for (case, below) in [
+        ("gradient", vec![fill(Paint::Gradient { gradient: Arc::new(gradient), unknown: None })]),
+        ("wide color", vec![white(), white(), fill(plain(RgbSpace::DisplayP3, [1., 0., 0., 1.]))]),
+    ] {
+        let mut item = PathItem::new(ItemId(1), Arc::new(rect(32.)), Arc::new(Style::new([vec![white()], below].concat())));
+        item.clip = Some(Arc::new((rect(24.5), FillRule::NonZero)));
+        let colors: Vec<_> = item.style.entries.iter().map(|entry| match entry {
+            PaintEntry::Fill(fill) => fill.paint.rgb().map_or([0.; 4], |color| color.linear_in(RgbSpace::Srgb).unwrap()),
+            _ => unreachable!(),
+        }).collect();
+        let plan = VectorObject::from_records(vec![Record::Path(item)]).draw_plan();
+        let geometry = Arc::new(tiles::derive_plan_range(&plan, plan.item(ItemId(1)).unwrap().op_range.clone(), &tiles::Frame { clip: [0, 0, 4, 4], ..frame(0) }));
+        let mut pool = Pool::new(1 << 20);
+        let base = pool.allocate(&geometry).unwrap();
+        let mut batch = Batch::default();
+        batch.build(&[Layer { geometry: &geometry, base, colors: &colors }], [0, 0], [64, 64]);
+        let (output, view) = crate::create_color_target(&r.device, [64, 64], "cut colors");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        kernel.encode(&r.device, &mut encoder, &mut uploads, &mut Arena::default(), &batch, &buffer, &view).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        let pixels = crate::test_support::float_pixels(&r, &output);
+        assert!((pixels[36 * 64 + 24][3] - 0.5).abs() < 0.02, "{case}: {:?}", pixels[36 * 64 + 24]);
+    }
 }
 
 #[test]

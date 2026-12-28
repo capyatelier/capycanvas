@@ -318,8 +318,8 @@ fn sample_gradient_pixel(desc_idx: u32, sample_xy: vec2<f32>) -> vec4<f32> {
     } else {
         var lo = 0u;
         var hi = stop_count;
-        while lo < hi {
-            let mid = (lo + hi) >> 1u;
+        for (var halving = 0u; halving < 32u && lo < hi; halving++) {
+            let mid = lo + ((hi - lo) >> 1u);
             let moff = bitcast<f32>(commands[stop_base + mid * 2u].header);
             if moff <= t {
                 lo = mid + 1u;
@@ -363,6 +363,11 @@ fn sample_gradient_pixel(desc_idx: u32, sample_xy: vec2<f32>) -> vec4<f32> {
         return to_perceptual_space(premul, space_code);
     }
     return premul;
+}
+
+fn sample_paint(command: Command, sample_xy: vec2<f32>) -> vec4<f32> {
+    if (command.header & 128u) != 0u { return sample_gradient_pixel(command.color, sample_xy); }
+    return rich_color(command.color);
 }
 
 fn fetch_source_texel(tx: i32, ty: i32, pages_x: u32, pages_y: u32, table_idx: u32) -> vec4<f32> {
@@ -495,16 +500,16 @@ fn replay_cut_pixel(
                         continue;
                     }
                     if scov > 0.0 {
-                        let pcol = select(rich_color(cmd.color), sample_gradient_pixel(cmd.color, sub_texel), (cmd.header & 128u) != 0u);
+                        let pcol = sample_paint(cmd, sub_texel);
                         cur = over(cur, pcol, scov);
                     }
                     scov = 0.0;
                 } else if kind == 0u {
-                    let pcol = select(rich_color(cmd.color), sample_gradient_pixel(cmd.color, sub_texel), (cmd.header & 128u) != 0u);
+                    let pcol = sample_paint(cmd, sub_texel);
                     cur = over(cur, pcol, 1.0);
                 } else if kind == 1u || kind == 2u {
                     if point_inside(cmd, cnt, kind == 2u, sub_local) {
-                        let pcol = select(rich_color(cmd.color), sample_gradient_pixel(cmd.color, sub_texel), (cmd.header & 128u) != 0u);
+                        let pcol = sample_paint(cmd, sub_texel);
                         cur = over(cur, pcol, 1.0);
                     }
                 }
