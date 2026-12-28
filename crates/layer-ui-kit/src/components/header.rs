@@ -859,7 +859,7 @@ impl<'a> CanvasBarControlSpec<'a> {
                         target: CanvasBarTarget::Segment { group: id, index, last: index + 1 == items.len(), choice },
                         disabled_reason: choice.disabled_reason.as_deref(), name: &choice.label, label: &choice.label, checked: Some(choice.selected),
                         icon: (!choice.icon.is_empty()).then_some(choice.icon), icon_only: false,
-                        enabled: choice.enabled, separated: index == 0 && item.separated, accent: false,
+                        enabled: choice.enabled, separated: index == 0 && item.separated, accent: item.accent && items.len() == 1,
                     });
                 }
             }
@@ -868,7 +868,7 @@ impl<'a> CanvasBarControlSpec<'a> {
     }
 
     fn text_padding(&self) -> f32 {
-        if matches!(self.target, CanvasBarTarget::Segment { .. }) { 8.0 } else { CANVAS_BAR_TEXT_PAD_X }
+        if matches!(self.target, CanvasBarTarget::Segment { .. }) && !self.accent { 8.0 } else { CANVAS_BAR_TEXT_PAD_X }
     }
 
     fn measured_width(&self, theme: &CapyTheme) -> f32 {

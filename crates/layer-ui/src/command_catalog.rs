@@ -1444,7 +1444,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 super::notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l)
             }
             C::BringToFront | C::BringForward | C::SendBackward | C::SendToBack | C::JoinPaths | C::ClosePath | C::SplitPath | C::ReversePath
-            | C::MakeCompoundPath | C::ReleaseCompoundPath => l.text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER),
+            | C::MakeCompoundPath | C::ReleaseCompoundPath | C::GroupObjects | C::UngroupObjects => l.text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER),
             C::FinishPath | C::CancelPath => l.text(MessageId::COMMANDS_DRAW_PATHS_ON_A_VECTOR_LAYER),
             C::RaiseLayer | C::LowerLayer => match self.layer_step_edit(command == C::RaiseLayer).err() {
                 Some(layer_core::DocumentError::InvalidLayerOperation("Invalid layer position")) => l.text(if command == C::RaiseLayer {

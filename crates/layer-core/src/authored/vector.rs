@@ -1,6 +1,6 @@
 use super::{Affine64, Resource};
 use crate::color::RgbColor;
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, hash::{BuildHasherDefault, Hasher}, sync::{Arc, OnceLock}};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, hash::{BuildHasherDefault, Hasher}, sync::{Arc, Mutex, OnceLock}};
 
 mod balloon;
 mod erase;
@@ -32,6 +32,8 @@ pub use shape::{BEND_STYLES, TextPlane, origin_shift};
 pub use index::VectorIndex;
 pub use trace::{ContourTrace, contour_owners};
 pub use tree::{AreaCut, LinkedAreaShape, ResolvedAreaContext, TreeTarget};
+#[cfg(any(test, feature = "test-support"))]
+pub use tree::{count_tree_builds, count_tree_work};
 
 pub const ANCHOR_RUN: usize = 256;
 pub const CHUNK_RECORDS: usize = 64;
@@ -1430,6 +1432,29 @@ fn splice_fallback_effect(old: Option<&Record>, replacement: &[Record]) -> Fallb
 }
 
 #[derive(Debug)]
+struct CachedTable<T>(Mutex<Option<Arc<T>>>);
+impl<T> Default for CachedTable<T> {
+    fn default() -> Self { Self(Mutex::new(None)) }
+}
+impl<T> CachedTable<T> {
+    fn get(&self) -> Option<Arc<T>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    fn get_or_init(&self, build: impl FnOnce() -> T) -> Arc<T> {
+        if let Some(table) = self.get() { return table; }
+        let built = Arc::new(build());
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(built).clone()
+    }
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn is_loaded(&self) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+}
+
+#[derive(Debug)]
 struct Root {
     chunks: Box<[Resource<VectorChunk>]>,
     slots: Arc<[Slot]>,
@@ -1441,7 +1466,8 @@ struct Root {
     anchor_unknown: Unknown,
     anchor_resource: Option<Resource<[u8]>>,
     valid: OnceLock<Result<(), VectorValidateError>>,
-    plan: OnceLock<Arc<DrawPlan>>,
+    plan: CachedTable<DrawPlan>,
+    tree: CachedTable<tree::TreeMap>,
     content: crate::raster::ContentName,
 }
 impl Default for Root {
@@ -1457,7 +1483,8 @@ impl Default for Root {
             anchor_unknown: None,
             anchor_resource: None,
             valid: OnceLock::new(),
-            plan: OnceLock::new(),
+            plan: CachedTable::default(),
+            tree: CachedTable::default(),
             content: crate::raster::ContentName::fresh(),
         }
     }
@@ -1483,7 +1510,15 @@ impl PartialEq for VectorObject {
 impl VectorObject {
     pub fn content_version(&self) -> crate::raster::ContentVersion { self.root.content.into() }
     pub fn draw_plan(&self) -> Arc<DrawPlan> {
-        self.root.plan.get_or_init(|| Arc::new(plan::build_draw_plan(self))).clone()
+        self.root.plan.get_or_init(|| plan::build_draw_plan(self))
+    }
+    pub(crate) fn release_caches(&self) {
+        self.root.plan.clear();
+        self.root.tree.clear();
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cached_tables(&self) -> (bool, bool) {
+        (self.root.plan.is_loaded(), self.root.tree.is_loaded())
     }
     pub fn transform(&self) -> Affine64 { self.root.transform }
     pub fn inverse_transform(&self) -> Affine64 { self.root.inverse }
@@ -1519,7 +1554,8 @@ impl VectorObject {
             anchor_unknown: self.root.anchor_unknown.clone(),
             anchor_resource: self.root.anchor_resource.clone(),
             valid: OnceLock::new(),
-            plan: OnceLock::new(),
+            plan: CachedTable::default(),
+            tree: CachedTable::default(),
             content: if fresh_content { crate::raster::ContentName::fresh() } else { self.root.content },
         };
         edit(&mut root);
@@ -1657,7 +1693,7 @@ impl VectorObject {
         if let Some(valid) = self.root.valid.get().copied() { let _ = next.root.valid.set(valid); }
         next
     }
-    pub(crate) fn resolve_texts(&self) -> Result<Self, &'static str> {
+    pub fn resolve_texts(&self) -> Result<Self, &'static str> {
         self.resolve_texts_with_frame(None)
     }
     pub(crate) fn resolve_texts_with_frame(&self, pre_frame: Option<crate::package::text_frame::PreFrame>) -> Result<Self, &'static str> {
@@ -1961,11 +1997,28 @@ impl VectorObject {
         if collides { return Err(VectorValidateError::Invalid(DUPLICATE)); }
         self.validate_text_links_with(|id| self.contains(id)).map_err(VectorValidateError::Invalid)
     }
+    pub(crate) fn tree_map(&self) -> Arc<tree::TreeMap> {
+        self.root.tree.get_or_init(|| tree::TreeMap::build(self))
+    }
+    pub(crate) fn records_range(&self, start: Position, end: Position) -> impl Iterator<Item = (Position, &Record)> {
+        let chunks = self.chunks();
+        let (first, last) = ((start.chunk as usize).min(chunks.len()), (end.chunk as usize).min(chunks.len().saturating_sub(1)));
+        chunks.get(first..=last).into_iter().flatten().enumerate().flat_map(move |(off, c)| {
+            let (ci, recs) = (first + off, c.records());
+            let from = if ci == start.chunk as usize { start.index as usize } else { 0 };
+            let to = if ci == end.chunk as usize { (end.index as usize + 1).min(recs.len()) } else { recs.len() };
+            recs.get(from..to).into_iter().flatten().enumerate().map(move |(i, r)| (Position { chunk: ci as u32, index: (from + i) as u32 }, r))
+        })
+    }
     pub fn contains(&self, id: ItemId) -> bool { self.chunks().iter().any(|chunk| chunk.contains(id)) }
     pub fn find(&self, id: ItemId) -> Option<Position> {
+        if let Some(tree) = self.root.tree.get() { return tree.nodes.get(&id).map(|n| n.start); }
         self.chunks().iter().enumerate().find_map(|(chunk, records)| Some(Position { chunk: chunk as u32, index: records.index_of(id)? as u32 }))
     }
     fn located(&self, ids: &BTreeSet<ItemId>) -> Vec<Position> {
+        if let Some(tree) = self.root.tree.get() {
+            return ids.iter().filter_map(|id| tree.nodes.get(id).map(|n| n.start)).collect();
+        }
         if ids.len().saturating_mul(self.chunks().len()) <= self.record_count() {
             ids.iter().filter_map(|&id| self.find(id)).collect()
         } else {
@@ -2003,9 +2056,27 @@ impl VectorObject {
     }
     pub fn transform_items(&self, ids: &BTreeSet<ItemId>, affine: Affine64, scale_widths: bool) -> Result<Self, &'static str> {
         if self.has_tree_or_text() {
-            return self.transform_tree_items(ids, affine, scale_widths);
+            crate::package::text_frame::valid_affine(affine).ok_or("Invalid transform")?;
         }
-        self.transform_paths(&self.selected_paths(ids).into_iter().map(|(position, _)| position).collect::<Vec<_>>(), affine, scale_widths)
+        self.transform_each_item(ids.iter().copied().map(|id| (id, affine)), scale_widths)
+    }
+    pub fn transform_each_item(&self, moves: impl IntoIterator<Item = (ItemId, Affine64)>, scale_widths: bool) -> Result<Self, &'static str> {
+        if self.has_tree_or_text() {
+            return self.transform_each_tree_item(moves, scale_widths);
+        }
+        let mut by_id: HashMap<ItemId, Affine64, IdBuild> = HashMap::with_hasher(IdBuild::default());
+        for (id, affine) in moves {
+            by_id.insert(id, affine);
+        }
+        if by_id.is_empty() { return Ok(self.clone()); }
+        let ids: BTreeSet<ItemId> = by_id.keys().copied().collect();
+        let paths = self.selected_paths(&ids).into_iter()
+            .filter_map(|(position, path)| {
+                let affine = by_id[&path.id];
+                (!affine.is_identity()).then(|| path.transformed(affine, scale_widths).map(|path| (position, path)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.with_paths(paths)
     }
     pub fn transform_paths(&self, positions: &[Position], affine: Affine64, scale_widths: bool) -> Result<Self, &'static str> {
         let paths = positions.iter().filter_map(|&position| Some((position, self.record(position)?.path()?)))
@@ -2087,7 +2158,8 @@ impl VectorObject {
     }
     pub fn items_bounds(&self, ids: &BTreeSet<ItemId>) -> Option<[f64; 4]> {
         if self.has_tree_or_text() {
-            return self.topmost_items(ids).into_iter().filter_map(|id| self.item_bounds(id)).fold(None, |a, b| Some(union(a, b)));
+            let tree = self.tree_map();
+            return self.topmost_items(ids).into_iter().filter_map(|id| self.item_bounds_in(&tree, id)).fold(None, |a, b| Some(union(a, b)));
         }
         let w = self.root.transform;
         self.located(ids).into_iter()

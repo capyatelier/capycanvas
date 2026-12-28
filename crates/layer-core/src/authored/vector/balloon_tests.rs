@@ -496,3 +496,59 @@ fn joining_front_balloon_onto_back_balloon_lifts_rebound_text_above_joined_path(
     let pos_t_back = order.iter().position(|&id| id == t_back).unwrap();
     assert!(pos_t_front < pos_path && pos_t_back < pos_path, "both linked texts must paint above joined balloon: {order:?}");
 }
+
+#[test]
+fn words_linked_to_balloon_in_turned_and_scaled_group_resolve_as_outside() {
+    let base = BalloonRecipe::single(BalloonBodyKind::Cloud { reps: 10, depth: 0.9, phase: 0.0 }, [20.0, 30.0, 180.0, 110.0], 0.0, None).unwrap();
+    let (recipe, _) = base.add_tail(1, 0.5, open_line([110.0, 140.0], [140.0, 210.0]), 22.0, BalloonTailKind::Bubbles { count: 3, last_fraction: 0.4 }).unwrap();
+    let frame = area_frame(1, Some(FrameFit { mode: FitMode::Grow, min_ratio: 1.0, max_ratio: 8.0 }));
+    let story = make_story("Words inside a turned group");
+    let result = make_result("Words inside a turned group", 1.0);
+    let (outside, bid, tid) = VectorObject::default()
+        .with_balloon_and_text(recipe, balloon_style(), &story, &frame, &result, &[], Affine64::default())
+        .unwrap();
+
+    let (grouped, gid) = outside.group_items(&BTreeSet::from([bid, tid])).unwrap();
+    let (sin, cos) = 0.45_f64.sin_cos();
+    let s = 1.75;
+    let turned_scaled = Affine64([s * cos, s * sin, -s * sin, s * cos, 140.0, 90.0]);
+    let inside = grouped.place_item(gid, turned_scaled).unwrap();
+    assert!(!inside.text_item(tid).unwrap().state().is_settled());
+
+    let t_out = outside.text_item(tid).unwrap();
+    let t_in = inside.text_item(tid).unwrap();
+    let ctx_out = outside.resolve_area_context(tid, &frame, t_out.placement, &t_out.links).unwrap();
+    let ctx_in = inside.resolve_area_context(tid, &frame, t_in.placement, &t_in.links).unwrap();
+    assert_eq!(ctx_in, ctx_out, "linked balloon context in turned and scaled group must match outside");
+
+    let (_, repeat_builds) = crate::authored::vector::count_tree_builds(|| {
+        let again = inside.resolve_area_context(tid, &frame, t_in.placement, &t_in.links).unwrap();
+        assert_eq!(again, ctx_out);
+    });
+    assert_eq!(repeat_builds, 0, "resolve_area_context must reuse cached TreeMap");
+
+    let pending_ctx = inside.resolve_area_context(ItemId(999), &frame, turned_scaled, &[bid]).unwrap();
+    let sh_out = &ctx_out.linked[&(0, 1)];
+    let sh_pend = &pending_ctx.linked[&(0, 1)];
+    assert_eq!(sh_pend.geometry, sh_out.geometry);
+    assert_eq!(sh_pend.rule, sh_out.rule);
+    assert_eq!(sh_pend.body, sh_out.body);
+    for (a, b) in sh_pend.transform.0.iter().zip(sh_out.transform.0.iter()) {
+        assert!((a - b).abs() < 1e-12, "pending link transform drifted: {:?} vs {:?}", sh_pend.transform, sh_out.transform);
+    }
+
+    let (ungrouped, _) = inside.ungroup_item(gid).unwrap();
+    let t_un = ungrouped.text_item(tid).unwrap();
+    assert!(!t_un.state().is_settled(), "ungroup keeps linked text editable");
+    assert_eq!(t_un.links.as_ref(), &[bid], "ungroup keeps balloon link");
+    let ctx_un = ungrouped.resolve_area_context(tid, &frame, t_un.placement, &t_un.links).unwrap();
+    let sh_un = &ctx_un.linked[&(0, 1)];
+    let inv = turned_scaled.inverse().unwrap();
+    for (a, b) in sh_un.transform.0.iter().zip(inv.0.iter()) {
+        assert!((a - b).abs() < 1e-12, "ungrouped link transform must invert group placement: {:?} vs {:?}", sh_un.transform, inv);
+    }
+    let un_in_text = sh_un.geometry.transformed(|p| sh_un.transform.map(p)).unwrap();
+    for (a, b) in un_in_text.hull().iter().zip(sh_out.geometry.hull().iter()) {
+        assert!((a - b).abs() < 1e-6, "ungrouped text-space hull drifted: {:?} vs {:?}", un_in_text.hull(), sh_out.geometry.hull());
+    }
+}

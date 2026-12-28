@@ -371,7 +371,8 @@ impl ClipboardCapture {
                 && let Some(handle) = roots.first().and_then(|&root| document.scene().vector_handle(root))
                 && let Some(copied) = document.artwork.vectors.get_mut(handle)
             {
-                *copied = layer_core::authored::vector::VectorObject::with_slots(copied.chunks().to_vec(), original.slots().clone());
+                let rebuilt = layer_core::authored::vector::VectorObject::with_slots(copied.chunks().to_vec(), original.slots().clone());
+                *copied = rebuilt.resolve_texts().unwrap_or(rebuilt);
             }
             *layers = LayerClip { scene: document.snapshot(), roots, paths: layers.paths };
         }
@@ -926,13 +927,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         let delta = [f64::from(position.x) - origin[0] as f64 + sx - tx, f64::from(position.y) - origin[1] as f64 + sy - ty];
         let local_delta = object.inverse_transform().map_vector(delta);
         let shift = layer_core::authored::Affine64([1., 0., 0., 1., local_delta[0], local_delta[1]]);
-        let (edit, ids) = if source.records().all(|(_, r)| r.path().is_some()) {
+        let target_parent = self.vector_group_scope(target).last().copied();
+        let (edit, ids) = if target_parent.is_none() && source.records().all(|(_, r)| r.path().is_some()) {
             let (ids, recs) = source.copies(&source.paths().map(|(_, p)| p.id).collect(), object)?;
             let recs = recs.into_iter().map(|r| match r { layer_core::authored::vector::Record::Path(p) => p.transformed(shift, false).map(layer_core::authored::vector::Record::Path), other => Ok(other) }).collect::<Result<Vec<_>, _>>().map_err(str::to_string)?;
             (document.vector_object_edit(target, object.insert_front(recs)).map_err(error)?, ids)
         } else {
             let all = source.records().filter_map(|(_, r)| r.id()).collect();
-            self.engine.paste_vector_items_edit(source, &all, target, Some(shift.compose(object.inverse_transform()).compose(source.transform()))).map_err(error)?
+            let (mut edit, ids) = self.engine.paste_vector_items_edit(source, &all, target, Some(shift.compose(object.inverse_transform()).compose(source.transform()))).map_err(error)?;
+            if let Some(group) = target_parent
+                && let Edit::Vector(ref mut change) = edit
+                && let Some(pasted) = change.value.as_ref()
+            {
+                change.value = Some(pasted.move_items(&ids, layer_core::authored::vector::TreeTarget::InsideGroup { group, index: 0 }).map_err(str::to_string)?);
+            }
+            (edit, ids)
         };
         self.layer_edit(edit)?;
         let select = match self.engine.document().scene().vector_layer(target) {

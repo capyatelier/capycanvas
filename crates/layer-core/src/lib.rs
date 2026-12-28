@@ -4049,7 +4049,19 @@ impl HistoryEntry {
         }
     }
     fn linked(self, document: &Document) -> Self {
+        release_inactive_vector_caches(&self.edit, document);
         Self { vectors: history_budget::VectorLink::of(&self.edit, document), ..self }
+    }
+}
+fn release_inactive_vector_caches(edit: &Edit, document: &Document) {
+    match edit {
+        Edit::Vector(change) => if let Some(object) = &change.value
+            && !document.artwork.vectors.iter().any(|(_, _, live)| live.same_root(object))
+        {
+            object.release_caches();
+        },
+        Edit::Batch(edits) => for edit in edits { release_inactive_vector_caches(edit, document); },
+        _ => {}
     }
 }
 fn edit_metadata(edit: &Edit) -> usize {
@@ -4654,6 +4666,7 @@ impl Editor {
             entry.edit
         }else {self.document.apply(edit)?};
         if self.amends.last().is_some_and(|amend| amend.to != self.checkpoint) { self.amends.clear(); }
+        release_inactive_vector_caches(&inverse, &self.document);
         self.amends.push(Amend { inverse, from: self.checkpoint, to: self.next_checkpoint });
         self.checkpoint = self.next_checkpoint;
         self.next_checkpoint = next;

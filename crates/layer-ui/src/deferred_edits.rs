@@ -191,7 +191,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | LayerAction::Clip { .. } | LayerAction::ToggleActiveClip | LayerAction::SelectAdjacent { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }
                 | LayerAction::Reference { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::EnableMask { .. }
                 | LayerAction::LinkMask { .. } | LayerAction::ShowMask { .. } | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. }
-                | LayerAction::Tool { .. } | LayerAction::MoveLayer { .. } | LayerAction::Deselect | LayerAction::InvertSelection
+                | LayerAction::Tool { .. } | LayerAction::LeaveVectorGroup | LayerAction::MoveLayer { .. } | LayerAction::Deselect | LayerAction::InvertSelection
                 | LayerAction::Collapse { .. } | LayerAction::Reparent { .. } | LayerAction::Drop { .. } => None,
         },
         UiAction::Effect { action } => match action {

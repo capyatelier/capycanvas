@@ -595,6 +595,7 @@ pub(super) struct CanvasBarKey {
     flags: Vec<(CommandId, bool, bool, Option<std::sync::Arc<str>>)>,
     edits_text: Option<bool>,
     balloon: Option<(super::text_balloon::BalloonFitChoice, u32, u32, bool, bool)>,
+    in_vector_group: bool,
     letters: Option<super::text_letters::LettersBarKey>,
 }
 
@@ -809,6 +810,7 @@ enum PlanItem {
     BalloonMargin,
     LetterBar(super::text_letters::LetterBarAction),
     FinishLetters,
+    LeaveVectorGroup,
     Divider,
 }
 impl PlanItem {
@@ -817,7 +819,7 @@ impl PlanItem {
         let (primary, shown) = match self {
             Self::Command(id) | Self::Button(id, _) => (Some(id), &[][..]),
             Self::Menu(menu) => (menu.primary(), menu.shown()),
-            Self::RulerToggle(..) | Self::Divider | Self::EditText | Self::BalloonAddTail | Self::BalloonFit | Self::BalloonMargin | Self::LetterBar(_) | Self::FinishLetters => (None, &[][..]),
+            Self::RulerToggle(..) | Self::Divider | Self::EditText | Self::BalloonAddTail | Self::BalloonFit | Self::BalloonMargin | Self::LetterBar(_) | Self::FinishLetters | Self::LeaveVectorGroup => (None, &[][..]),
         };
         primary.into_iter().chain(shown.iter().copied())
     }
@@ -973,7 +975,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn vector_plan(&self) -> Option<Plan> {
-        self.editing_vector_layer()?;
+        let layer = self.editing_vector_layer()?;
         let placement = self.phone_layout().is_some().then_some(CanvasBarPlacement::BottomEdge);
         if self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.active_recent_snap()?;
@@ -985,47 +987,54 @@ impl<R: CanvasRenderer> UiSession<R> {
                 placement,
             });
         }
-        let selection = self.selected_vector_items()?;
+        let in_group = !self.vector_group_scope(layer).is_empty();
+        let selection = self.selected_vector_items();
+        if selection.is_none() && !(self.layer_interaction.tool == LayerCanvasTool::Move && in_group) {
+            return None;
+        }
         match self.layer_interaction.tool {
             LayerCanvasTool::Move => {
                 let mut items = Vec::new();
-                if self.active_recent_snap().is_some_and(|snap| *selection.items == snap.items) {
-                    items.push(PlanItem::Menu(CanvasBarMenu::EditShape));
-                    items.push(PlanItem::Divider);
-                }
-                if self.selected_single_balloon().is_some() {
-                    items.extend([
-                        PlanItem::EditText,
-                        PlanItem::BalloonAddTail,
-                        PlanItem::BalloonFit,
-                        PlanItem::BalloonMargin,
-                        PlanItem::Command(CommandId::EditPoints),
-                    ]);
-                } else if self.only_texts_selected() {
-                    if self.selected_text().is_some() {
-                        items.push(PlanItem::EditText);
-                        let shapes: &[CommandId] = if self.selected_text_on_path() { &[CommandId::EditPoints, CommandId::FlipTextSide, CommandId::DistortText] } else { &[CommandId::BendText, CommandId::DistortText] };
-                        items.extend(shapes.iter().copied().map(PlanItem::Command));
+                if let Some(selection) = selection {
+                    if self.active_recent_snap().is_some_and(|snap| *selection.items == snap.items) {
+                        items.push(PlanItem::Menu(CanvasBarMenu::EditShape));
+                        items.push(PlanItem::Divider);
                     }
-                    items.extend([
-                        PlanItem::Divider,
-                        PlanItem::Command(CommandId::DuplicateVectorPaths),
-                        PlanItem::Command(CommandId::ClearSelected),
-                    ]);
-                } else {
-                    items.extend([
-                        PlanItem::Command(CommandId::EditPoints),
-                        PlanItem::Divider,
-                        PlanItem::Command(CommandId::TransformFlipHorizontal),
-                        PlanItem::Command(CommandId::DuplicateVectorPaths),
-                        PlanItem::Command(CommandId::ClearSelected),
-                    ]);
+                    if self.selected_single_balloon().is_some() {
+                        items.extend([
+                            PlanItem::EditText,
+                            PlanItem::BalloonAddTail,
+                            PlanItem::BalloonFit,
+                            PlanItem::BalloonMargin,
+                            PlanItem::Command(CommandId::EditPoints),
+                        ]);
+                    } else if self.only_texts_selected() {
+                        if self.selected_text().is_some() {
+                            items.push(PlanItem::EditText);
+                            let shapes: &[CommandId] = if self.selected_text_on_path() { &[CommandId::EditPoints, CommandId::FlipTextSide, CommandId::DistortText] } else { &[CommandId::BendText, CommandId::DistortText] };
+                            items.extend(shapes.iter().copied().map(PlanItem::Command));
+                        }
+                        items.extend([
+                            PlanItem::Divider,
+                            PlanItem::Command(CommandId::DuplicateVectorPaths),
+                            PlanItem::Command(CommandId::ClearSelected),
+                        ]);
+                    } else {
+                        items.extend([
+                            PlanItem::Command(CommandId::EditPoints),
+                            PlanItem::Divider,
+                            PlanItem::Command(CommandId::TransformFlipHorizontal),
+                            PlanItem::Command(CommandId::DuplicateVectorPaths),
+                            PlanItem::Command(CommandId::ClearSelected),
+                        ]);
+                    }
                 }
+                let label = (in_group && items.is_empty()).then_some(CanvasBarCaption::Message(MessageId::RESOURCES_LAYER_TYPE_GROUP));
                 Some(Plan {
                     kind: CanvasBarKind::VectorPaths,
-                    label: None,
+                    label,
                     items,
-                    completion: Vec::new(),
+                    completion: if in_group { vec![PlanItem::LeaveVectorGroup] } else { Vec::new() },
                     placement,
                 })
             }
@@ -1307,6 +1316,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 vec![self.clone_actions().iter().map(|a| a.command).filter(|id| CLONE_MORE.contains(id)).map(|id| self.bar_command_item(id)).collect()]
             }
             CanvasBarKind::VectorPaths => {
+                if self.selected_vector_items().is_none() {
+                    return Vec::new();
+                }
                 let arrange = [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]
                     .iter().map(item).collect();
                 let mut sections = vec![
@@ -1315,6 +1327,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ContextMenuItem::submenu(self.localization().text(MessageId::MENU_ARRANGE).as_ref(), vec![arrange]),
                         self.align_submenu(false),
                     ],
+                    [CommandId::GroupObjects, CommandId::UngroupObjects].iter().map(item).collect(),
                 ];
                 let mut balloon_items = Vec::new();
                 if let Some((flow, link, sep, crop, remove_crop)) = self.balloon_more_state() {
@@ -1477,7 +1490,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::Settings => None,
             CanvasBarKind::Selection => self.canvas_bar.selection.as_ref().and_then(|s| s.1),
             CanvasBarKind::CloneSource => self.clone_disc_bounds(),
-            CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => self.selected_vector_bounds(),
+            CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => self.selected_vector_bounds().or_else(|| self.vector_group_scope_bounds()),
             CanvasBarKind::TextLetters => self.letters_bar_bounds(),
             CanvasBarKind::VectorSnap => self.recent_snap_bounds(),
         }
@@ -1594,6 +1607,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect(),
             edits_text: plan.items.contains(&PlanItem::EditText).then(|| self.vector_paths_editable()),
             balloon: self.selected_balloon_bar_values().map(|(fit, m, em, sep, clip)| (fit, m.round().max(0.0) as u32, em.round().max(0.0) as u32, sep, clip)),
+            in_vector_group: plan.completion.contains(&PlanItem::LeaveVectorGroup),
             letters: self.letters_bar_key().filter(|_| plan.kind == CanvasBarKind::TextLetters),
         };
         if self.canvas_bar.key.as_ref() == Some(&key) {
@@ -1627,7 +1641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     continue;
                 }
                 PlanItem::Command(id) => id,
-                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) | PlanItem::EditText | PlanItem::BalloonAddTail | PlanItem::BalloonFit | PlanItem::BalloonMargin | PlanItem::LetterBar(_) | PlanItem::FinishLetters => {
+                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) | PlanItem::EditText | PlanItem::BalloonAddTail | PlanItem::BalloonFit | PlanItem::BalloonMargin | PlanItem::LetterBar(_) | PlanItem::FinishLetters | PlanItem::LeaveVectorGroup => {
                     items.push(CanvasBarItem { separated: std::mem::take(&mut separated), ..self.canvas_bar_item(entry) });
                     continue;
                 }
@@ -2078,6 +2092,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 return CanvasBarItem::from_item("text-letters-done", done, false, true);
             }
+            PlanItem::LeaveVectorGroup => {
+                let done = ToolSetItem {
+                    enabled: true, disabled_reason: None, tooltip: None, label: self.localization().text(MessageId::COMMON_DONE), icon: "",
+                    action: UiAction::Layer { action: LayerAction::LeaveVectorGroup }, tap_action: None, selected: false, preview: None, changed: false,
+                };
+                return CanvasBarItem::from_item("vector-group-done", done, false, true);
+            }
             PlanItem::Divider => unreachable!("dividers mark the next item"),
         };
         let mut state = self.published_command(id).into_owned();
@@ -2420,7 +2441,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     CanvasBarKind::CloneSource => match self.clone_disc_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                     CanvasBarKind::VectorSnap => match self.recent_snap_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                     CanvasBarKind::TextLetters => match self.letters_bar_bounds() { Some(bounds) => bounds, None => return Vec::new() },
-                    _ => match self.selected_vector_bounds() { Some(bounds) => bounds, None => return Vec::new() },
+                    _ => match self.selected_vector_bounds().or_else(|| self.vector_group_scope_bounds()) { Some(bounds) => bounds, None => return Vec::new() },
                 };
                 let to_logical = self.document_to_logical();
                 [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| to_logical(Point { x, y })).to_vec()

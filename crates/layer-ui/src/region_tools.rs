@@ -479,7 +479,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(|(_,position,path)|(position,path))
     }
     fn fill_vector_layer(&mut self, layer: OccurrenceHandle, point: Point, source: layer_render::RegionSource, lines_from: RegionSource) -> Result<(), String> {
-        use layer_core::authored::vector::{PaintEntry, Record, Style};
+        use layer_core::authored::vector::{PaintEntry, Style};
         let doc = self.engine.document();
         if doc.is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
         let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
@@ -496,7 +496,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .filter_map(|entry|match entry {PaintEntry::Fill(fill)=>Some(&fill.paint),_=>None}).eq(paints.iter().copied())).filter_map(|(at,candidate)| {
                 let mut entries:Vec<_>=candidate.style.entries.iter().filter(|entry|!matches!(entry,PaintEntry::Fill(_))).cloned().collect();
                 if let Some(fill)=fill.clone() {entries.insert(0,fill);}
-                (*candidate.style.entries!=entries[..]).then(||(at,(!entries.is_empty()).then(||Record::Path(candidate.with_style(std::sync::Arc::new(Style::new(entries)))))))
+                (*candidate.style.entries!=entries[..]).then(||(at,(!entries.is_empty()).then(||candidate.with_style(std::sync::Arc::new(Style::new(entries))))))
             }));
         }
         if self.state.colors.transparent() { open.clear(); }
@@ -505,7 +505,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let found:Vec<_>=open.iter().map(|point|layer_core::authored::vector::vector_face(&lines,*point,reach,&[])).collect();
         let faces=self.distinct_faces(&open,found.clone());
         let points:Vec<_>=open.into_iter().zip(found).filter(|(_,face)|raster && face.is_none()).map(|(point,_)|point).collect();
-        let filled=(!changes.is_empty() || !faces.is_empty()).then(||self.vector_fill_object(layer,object.replace(changes),faces.into_iter().map(|(_,face)|face.geometry).collect(),std::sync::Arc::new(Style::new(fill.into_iter().collect())),false)).transpose()?;
+        let replaced = object.edit_paths_tree(changes).map_err(str::to_string)?;
+        let filled=(!replaced.same_root(object) || !faces.is_empty()).then(||self.vector_fill_object(layer,replaced,faces.into_iter().map(|(_,face)|face.geometry).collect(),std::sync::Arc::new(Style::new(fill.into_iter().collect())),false)).transpose()?;
         let Some(&[x,y])=points.first() else {return self.insert_vector_fills(layer,filled,Vec::new(),Default::default(),false);};
         if !self.engine.backend().region_fits(doc.composition().size) { return Err(crate::DRAWING_MEMORY_EXCEEDED.into()); }
         self.request_region_at(Point {x:x as f32,y:y as f32}, None, Some(VectorTrace {source,points,filled}), None);

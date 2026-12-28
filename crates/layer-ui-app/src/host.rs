@@ -2064,6 +2064,7 @@ impl WorkspaceHost {
             || self.popup_takes_keys()
             || self.text_input_active()
             || self.typing_on_canvas()
+            || self.canvas_bar_back_action().is_some()
             || self.phone_sheet_blocks_gallery_back()
             || self.has_mounted_transient();
         let hero_doc_aspect = crate::scene::active_document_size(&self.state, self.state.snapshot.as_deref())
@@ -2750,8 +2751,27 @@ impl WorkspaceHost {
             if self.typing_on_canvas() && !session_closes_more && phase != ctk::KeyPhase::Repeat {
                 return Some(self.send_canvas_text(layer_ui::TextAction::Done, now_ns));
             }
+            if !is_escape && let Some(action) = self.canvas_bar_back_action() {
+                return Some(UiEventOutcome {
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(action))],
+                    consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                });
+            }
         }
         None
+    }
+
+    fn canvas_bar_back_action(&self) -> Option<UiAction> {
+        let bar = self.state.snapshot.as_deref()?.canvas_bar.as_ref().as_ref()?;
+        if !matches!(bar.context.kind, layer_ui::CanvasBarKind::VectorPaths | layer_ui::CanvasBarKind::VectorPoints) {
+            return None;
+        }
+        let done = bar.completion.first()?;
+        match &done.option {
+            layer_ui::ToolOption::Action { state, .. } => Some(UiAction::Invoke { command: state.id }),
+            layer_ui::ToolOption::Choice { items, .. } => items.first().map(|item| item.action.clone()),
+            _ => None,
+        }
     }
 
     fn step_quick_menu_arrow(&mut self, direction: ctk::focus::FocusDirection, now_ns: u64) -> Option<UiEventOutcome> {

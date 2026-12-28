@@ -24,6 +24,9 @@ impl VectorPoints {
 }
 
 fn path_of(object: &VectorObject, id: ItemId) -> Option<&PathItem> { object.record(object.find(id)?)?.path() }
+fn path_plane(object: &VectorObject, id: ItemId) -> layer_core::authored::Affine64 {
+    if object.has_tree_or_text() { object.outer_placement(id).unwrap_or_else(|| object.transform()) } else { object.transform() }
+}
 fn anchor_of(object: &VectorObject, r: PointRef) -> Option<Anchor> {
     let subpath = path_of(object, r.path)?.geometry.subpaths().get(r.at.subpath as usize)?;
     ((r.at.anchor as usize) < subpath.len()).then(|| *subpath.anchor(r.at.anchor as usize))
@@ -79,9 +82,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn vector_points_hit_data(&self, object: &VectorObject) -> (Vec<[f64; 2]>, Vec<PathItem>) {
         let handles = self.vector_points.selected.iter()
-            .filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r))
-            .flat_map(|a| [(a.incoming(), a.in_handle()), (a.outgoing(), a.out_handle())])
-            .filter(|(_, offset)| *offset != [0.; 2]).map(|(at, _)| object.map_local(at)).collect();
+            .filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r).map(|a| (r.path, a)))
+            .flat_map(|(path, a)| [(path, a.incoming(), a.in_handle()), (path, a.outgoing(), a.out_handle())])
+            .filter(|(_, _, offset)| *offset != [0.; 2]).map(|(path, at, _)| path_plane(object, path).map(at)).collect();
         (handles, self.edited_paths(object).into_iter().cloned().collect())
     }
     fn edited_paths<'a>(&'a self, object: &'a VectorObject) -> Vec<&'a PathItem> {
@@ -107,19 +110,25 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn point_part(&self, object: &VectorObject, point: [f64; 2], reach: f64) -> Option<Part> {
         let handles = self.vector_points.selected.iter().filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r).map(|a| (*r, a)))
-            .flat_map(|(r, a)| [(Part::Handle(r, false), a.incoming(), a.in_handle()), (Part::Handle(r, true), a.outgoing(), a.out_handle())])
-            .filter(|(_, _, offset)| *offset != [0.; 2]).map(|(part, at, _)| (part, object.map_local(at)));
+            .flat_map(|(r, a)| [(Part::Handle(r, false), a.incoming(), a.in_handle(), r.path), (Part::Handle(r, true), a.outgoing(), a.out_handle(), r.path)])
+            .filter(|(_, _, offset, _)| *offset != [0.; 2]).map(|(part, at, _, pid)| (part, path_plane(object, pid).map(at)));
         let paths = self.edited_paths(object);
-        let anchors = paths.iter().flat_map(|path| path.geometry.subpaths().iter().enumerate().flat_map(move |(s, subpath)| subpath.anchors().enumerate()
-            .map(move |(i, a)| (Part::Anchor(PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }), object.map_local(a.point())))));
-        let local = object.unmap_layer(point);
-        let local_tol = (reach * 0.1 * object.inverse_transform().max_scale()).max(1e-6);
+        let anchors = paths.iter().flat_map(|path| {
+            let plane = path_plane(object, path.id);
+            path.geometry.subpaths().iter().enumerate().flat_map(move |(s, subpath)| subpath.anchors().enumerate()
+                .map(move |(i, a)| (Part::Anchor(PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }), plane.map(a.point()))))
+        });
         handles.chain(anchors).map(|(part, at)| (distance(at, point), part)).filter(|(d, _)| *d <= reach)
             .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| part)
-            .or_else(|| paths.iter().filter_map(|path| path.nearest_segment(local, local_tol).map(|hit| {
-                let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
-                (path.id, distance(object.map_local(at), point), hit)
-            }))
+            .or_else(|| paths.iter().filter_map(|path| {
+                let plane = path_plane(object, path.id);
+                let inv = plane.inverse()?;
+                let local_tol = (reach * 0.1 * inv.max_scale()).max(1e-6);
+                path.nearest_segment(inv.map(point), local_tol).map(|hit| {
+                    let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
+                    (path.id, distance(plane.map(at), point), hit)
+                })
+            })
                 .filter(|(_, d, _)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _, hit)| Part::Segment(id, hit)))
     }
     pub(super) fn remember_vector_points_after_commit(&mut self, layer: OccurrenceHandle) {
@@ -220,7 +229,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             let curve = original.with_paths(edited.clone())?;
             return self.reshape_balloon_body(&curve, TextEditMode::Preview);
         }
-        let shown = original.selected_paths(&items).into_iter().map(|(position, path)| edited.get(&position).unwrap_or(path).clone()).collect();
+        let shown: Arc<[PathItem]> = original.selected_paths(&items).into_iter().map(|(position, path)| {
+            let shown = edited.get(&position).unwrap_or(path);
+            if original.has_tree_or_text() {
+                let rel = original.inverse_transform().compose(path_plane(original, shown.id));
+                if !rel.is_identity() && let Ok(baked) = shown.transformed(rel, true) { return baked; }
+            }
+            shown.clone()
+        }).collect();
         let layer = *layer;
         self.preview_vector_paths(layer, items, shown);
         Ok(())
@@ -239,18 +255,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             delta = [f64::from(end.x), f64::from(end.y)];
         }
         if delta == [0.; 2] { *edited = Some(BTreeMap::new()); return Ok(true); }
-        let local_delta = original.inverse_transform().map_vector(delta);
         let mut changes: BTreeMap<ItemId, Vec<(AnchorRef, Anchor)>> = BTreeMap::new();
         match *part {
             Part::Anchor(_) => for r in &selected {
                 let Some(a) = anchor_of(original, *r) else { continue };
+                let Some(inv) = path_plane(original, r.path).inverse() else { continue };
+                let local_delta = inv.map_vector(delta);
                 let p = a.point();
                 changes.entry(r.path).or_default().push((r.at, Anchor::new([p[0] + local_delta[0], p[1] + local_delta[1]], a.in_handle(), a.out_handle(), a.kind)));
             },
             Part::Handle(r, outgoing) => {
                 let a = anchor_of(original, r).ok_or("The anchor was removed")?;
+                let inv = path_plane(original, r.path).inverse().ok_or("Singular group placement")?;
                 let p = a.point();
-                let local_point = original.unmap_layer(point);
+                let local_point = inv.map(point);
                 let handle = [local_point[0] - p[0], local_point[1] - p[1]];
                 let other = if outgoing { a.in_handle() } else { a.out_handle() };
                 let length = other[0].hypot(other[1]);
@@ -265,6 +283,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             Part::Segment(id, hit) => {
                 let path = path_of(original, id).ok_or("The path was removed")?;
+                let inv = path_plane(original, id).inverse().ok_or("Singular group placement")?;
+                let local_delta = inv.map_vector(delta);
                 let subpath = &path.geometry.subpaths()[hit.subpath as usize];
                 let (a, b) = (hit.segment as usize, (hit.segment as usize + 1) % subpath.len());
                 let t = hit.t.clamp(0.1, 0.9);
@@ -289,7 +309,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn commit_vector_points(&mut self, layer: OccurrenceHandle, original: VectorObject, edited: BTreeMap<Position, PathItem>) -> Result<(), String> {
         if edited.iter().all(|(position, path)| original.record(*position).and_then(Record::path) == Some(path)) { self.end_points_preview(); return Ok(()); }
         self.end_path_preview();
-        self.put_points(layer, original.with_paths(edited).map_err(str::to_string)?)?;
+        let updated = original.edit_paths_tree(edited.into_iter().map(|(pos, path)| (pos, Some(path))).collect()).map_err(str::to_string)?;
+        self.put_points(layer, updated)?;
         self.remember_vector_points(layer);
         Ok(())
     }
@@ -304,7 +325,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.vector_taps.clear_sequence();
                 let path = path_of(&original, id).ok_or("The path was removed")?.with_anchor_inserted(hit.subpath, hit.segment, hit.t).map_err(str::to_string)?;
                 let position = original.find(id).ok_or("The path was removed")?;
-                self.put_points(layer, original.replace([(position, Some(Record::Path(path)))]))?;
+                self.put_points(layer, original.edit_paths_tree(BTreeMap::from([(position, Some(path))])).map_err(str::to_string)?)?;
                 self.vector_points.selected = [PointRef { path: id, at: AnchorRef { subpath: hit.subpath, anchor: hit.segment + 1 } }].into();
                 self.remember_vector_points(layer);
                 Ok(())
@@ -332,8 +353,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let inside = |p: [f64; 2]| p[0] >= area[0] && p[0] <= area[2] && p[1] >= area[1] && p[1] <= area[3];
                 let mut found = Vec::new();
                 for path in self.edited_paths(&object) {
+                    let plane = path_plane(&object, path.id);
                     for (s, subpath) in path.geometry.subpaths().iter().enumerate() {
-                        found.extend(subpath.anchors().enumerate().filter(|(_, a)| inside(object.map_local(a.point()))).map(|(i, _)| PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }));
+                        found.extend(subpath.anchors().enumerate().filter(|(_, a)| inside(plane.map(a.point()))).map(|(i, _)| PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }));
                     }
                 }
                 if !adding { self.vector_points.selected.clear(); }
@@ -350,7 +372,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if path.geometry == original.geometry { return Ok(()); }
         let position = object.find(r.path).ok_or("The path was removed")?;
         self.end_path_preview();
-        let updated = object.replace([(position, Some(Record::Path(path)))]);
+        let updated = object.edit_paths_tree(BTreeMap::from([(position, Some(path))])).map_err(str::to_string)?;
         if self.text_curve(layer).is_some() {
             self.reshape_text_curve(&updated, TextEditMode::Commit)?;
             self.remember_vector_points(layer);
@@ -416,16 +438,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let grouped = self.selected_points();
         let Some(layer) = self.points_layer().filter(|_| !grouped.is_empty()) else { return Ok(()) };
         let object = self.points_object(layer).ok_or("The vector layer was removed")?;
-        let mut changes = Vec::new();
+        let mut changes = BTreeMap::new();
         for (id, anchors) in grouped {
             let (Some(position), Some(path)) = (object.find(id), path_of(&object, id)) else { continue };
             let updated = path.with_anchor_kind(anchors, smooth).map_err(str::to_string)?;
             if updated != *path {
-                changes.push((position, Some(Record::Path(updated))));
+                changes.insert(position, Some(updated));
             }
         }
         if changes.is_empty() { return Ok(()); }
-        let updated = object.replace(changes);
+        let updated = object.edit_paths_tree(changes).map_err(str::to_string)?;
         self.put_points(layer, updated)?;
         self.remember_vector_points(layer);
         Ok(())
@@ -440,12 +462,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.points_layer().is_some() && grouped.is_empty() && !self.vector_points.selected.is_empty() { self.vector_points.selected.clear(); return Ok(true); }
         let Some(layer) = self.points_layer().filter(|_| !grouped.is_empty()) else { return Ok(false) };
         let object = self.points_object(layer).ok_or("The vector layer was removed")?;
-        let mut changes = Vec::new();
+        let mut changes = BTreeMap::new();
         for (id, anchors) in grouped {
             let (Some(position), Some(path)) = (object.find(id), path_of(&object, id)) else { continue };
-            changes.push((position, path.without_anchors(&anchors).map_err(str::to_string)?.map(Record::Path)));
+            changes.insert(position, path.without_anchors(&anchors).map_err(str::to_string)?);
         }
-        let updated = object.replace(changes);
+        let updated = object.edit_paths_tree(changes).map_err(str::to_string)?;
         self.vector_points.selected.clear();
         self.put_points(layer, updated)?;
         Ok(true)
@@ -460,11 +482,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let map = self.document_to_logical();
         let [ox, oy] = doc.scene().occurrence_offset64(layer);
         let layer_point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });
-        let point = |p: [f64; 2]| layer_point(object.map_local(p));
         let half = super::operation::HANDLE_HALF_SIZE;
         let mut handles = Vec::new();
         for path in self.edited_paths(&object) {
             let id = path.id;
+            let plane = path_plane(&object, id);
+            let point = |p: [f64; 2]| layer_point(plane.map(p));
             let simplified = self.vector_simplify.as_ref().and_then(|draft| draft.simplified(id));
             let path = simplified.unwrap_or(path);
             for (s, subpath) in path.geometry.subpaths().iter().enumerate() {
@@ -472,11 +495,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let r = PointRef { path: id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } };
                     let selected = simplified.is_none() && self.point_selected(&object, r);
                     super::filter_handles::append_square_handle(segments, point(anchor.point()), half, selected);
-                    if selected { handles.push(*anchor); }
+                    if selected { handles.push((plane, *anchor)); }
                 }
             }
         }
-        for anchor in handles {
+        for (plane, anchor) in handles {
+            let point = |p: [f64; 2]| layer_point(plane.map(p));
             for (handle, offset) in [(anchor.incoming(), anchor.in_handle()), (anchor.outgoing(), anchor.out_handle())] {
                 if offset == [0.; 2] { continue; }
                 segments.push(CursorSegment { from: point(anchor.point()), to: point(handle), distance: 0., marker: 1., scale: 1. });

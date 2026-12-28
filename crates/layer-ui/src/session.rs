@@ -3721,7 +3721,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::FinishPath | CommandId::CancelPath => self.vector_paths.drafting(),
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
-            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath
+            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath | CommandId::GroupObjects | CommandId::UngroupObjects
             | CommandId::SimplifyPaths | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints
             | CommandId::BendText | CommandId::DistortText | CommandId::TextOnPath | CommandId::FlipTextSide
             | CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => false,
@@ -8218,7 +8218,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((0, true))
             }
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
-            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath | CommandId::SimplifyPaths
+            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath | CommandId::GroupObjects | CommandId::UngroupObjects | CommandId::SimplifyPaths
             | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => {
                 Err(self.localization().text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER).to_string().into())
             }
@@ -11242,6 +11242,7 @@ mod tests {
     include!("painted_selection_tests.rs");
     include!("snapped_line_tests.rs");
     include!("vector_line_tests.rs");
+    include!("vector_group_tests.rs");
     include!("vector_edge_tests.rs");
     include!("text_typing_tests.rs");
     include!("text_waiting_tests.rs");

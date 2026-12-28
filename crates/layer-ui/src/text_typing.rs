@@ -410,6 +410,7 @@ pub(super) struct TextTyping {
 }
 impl TextTyping {
     pub(super) fn open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn editing_placed(&self) -> bool { self.visit.as_ref().is_some_and(|v| v.place.is_some() || v.balloon.is_some_and(|b| !b.created_path)) }
     pub(super) fn preview_replaced(&mut self) { self.over_picture = None; }
 }
 
@@ -512,14 +513,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let followed = self.show_caret();
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
     }
-    fn open_text(&mut self, place: Option<Place>, outer: Affine64, words: Words, frame: Arc<Frame>, placement: Affine64, result: Option<Arc<TextResult>>) -> Result<(), String> {
+    fn open_text(&mut self, (place, balloon): (Option<Place>, Option<super::text_balloon::BalloonVisit>), outer: Affine64, words: Words, frame: Arc<Frame>, placement: Affine64, result: Option<Arc<TextResult>>) -> Result<(), String> {
         let (token, revision) = (Arc::new(()), 1);
         let (map, laid_out) = result.as_ref().map_or_else(|| (EditMap::empty(words.story.writing.unwrap_or(WritingMode::HorizontalTb)), 0),
             |result| (EditMap::from_result_for_frame(&words.story, &frame, result), revision));
         let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
         let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
-            place, path: None, balloon: None, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
+            place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
             pending_kern: None,
         });
@@ -552,7 +553,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let words = self.fresh_words()?;
         let frame = size.map_or_else(Frame::point, text_box);
         let placement = translation([at[0] - origin[0], at[1] - origin[1]]);
-        self.open_text(None, translation(origin), words, Arc::new(frame), placement, None)
+        self.open_text((None, None), translation(origin), words, Arc::new(frame), placement, None)
     }
     fn fresh_words(&mut self) -> Result<Words, String> {
         let paint = Arc::new(self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?);
@@ -565,7 +566,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.settle_pending_text_edit()?;
         self.finish_text()?;
         let words = self.fresh_words()?;
-        self.open_text(None, outer, words, frame, Affine64::default(), None)?;
+        self.open_text((None, None), outer, words, frame, Affine64::default(), None)?;
         if let Some(visit) = &mut self.typing.visit { visit.path = Some(Place { layer, item }); }
         Ok(())
     }
@@ -601,11 +602,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             p.breaks = para.breaks;
         })?;
         let frame = self.balloon_area_frame(body_key, is_balloon, is_cloud);
-        self.open_text(None, outer, words, frame, Affine64::default(), None)?;
-        if let Some(visit) = &mut self.typing.visit {
-            visit.balloon = Some(super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path, created_layer });
-        }
-        Ok(())
+        let balloon = Some(super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path, created_layer });
+        self.open_text((None, balloon), outer, words, frame, Affine64::default(), None)
     }
     pub(super) fn typing_path(&self) -> Option<(Arc<Frame>, TextPlane, bool)> {
         let visit = self.typing.visit.as_ref().filter(|visit| visit.on_path())?;
@@ -688,12 +686,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let outer = translation(scene.occurrence_offset64(layer)).compose(outer);
         let balloon_link = scene.vector_layer(layer).and_then(|object| super::text_balloon::balloon_for_text(object, item));
         let caret = story.text.len() as u64;
-        self.open_text(Some(Place { layer, item }), outer, Words::new(story, caret), frame, placement, result)?;
-        if let Some((path_id, body_key)) = balloon_link
-            && let Some(visit) = &mut self.typing.visit
-        {
-            visit.balloon = Some(super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path: false, created_layer: false });
-        }
+        let balloon = balloon_link.map(|(path_id, body_key)| super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path: false, created_layer: false });
+        self.open_text((Some(Place { layer, item }), balloon), outer, Words::new(story, caret), frame, placement, result)?;
         if let Some(point) = at { self.text_reach(point, TextReach::Caret)?; }
         Ok(())
     }
@@ -1355,13 +1349,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         let scene = document.scene();
         let object = scene.vector_layer(layer).filter(|_| scene.visible(layer) && !document.is_locked(layer))?;
         let [ox, oy] = scene.occurrence_offset64(layer);
-        self.vector_moves.index.borrow_mut().hit(object, [point[0] - ox, point[1] - oy], reach).map(|item| (layer, item))
+        let raw = self.vector_moves.index.borrow_mut().hit(object, [point[0] - ox, point[1] - oy], reach)?;
+        let item = if Some(layer) == self.engine.document().working.occurrence {
+            object.direct_child_in_scope(raw, &self.vector_group_scope(layer))?
+        } else {
+            object.direct_child_in_scope(raw, &[])?
+        };
+        Some((layer, item))
     }
     pub(super) fn text_under(&self, point: [f64; 2], reach: f64) -> Option<(OccurrenceHandle, ItemId)> {
         let document = self.engine.document();
         let text = |found: &(OccurrenceHandle, ItemId)| self.is_text(found.0, found.1);
-        document.working.occurrence.and_then(|layer| self.vector_item_under(layer, point, reach)).filter(text)
-            .or_else(|| document.scene().order().iter().find_map(|layer| self.vector_item_under(*layer, point, reach)).filter(text))
+        let active = document.working.occurrence;
+        active.and_then(|layer| self.vector_item_under(layer, point, reach)).filter(text)
+            .or_else(|| document.scene().order().iter().copied().filter(|&layer| Some(layer) != active).find_map(|layer| self.vector_item_under(layer, point, reach)).filter(text))
     }
     pub(super) fn text_double_click(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
         if !matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints) { return Ok(false); }
@@ -1371,8 +1372,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 let (reach, spec, modifiers) = (self.vector_pick_reach(event.tool), self.vector_tap_spec(event.tool), self.interaction.modifiers);
                 let active = self.engine.document().working.occurrence;
+                let active_scope = active.map(|l| self.vector_group_scope(l)).unwrap_or_default();
+                let in_scope = |layer: OccurrenceHandle, item: ItemId| {
+                    let s: &[ItemId] = if Some(layer) == active { &active_scope } else { &[] };
+                    self.engine.document().scene().vector_layer(layer)
+                        .is_some_and(|o| o.direct_child_in_scope(item, s) == Some(item))
+                };
                 let under = self.text_under(point, reach)
-                    .or_else(|| self.balloon_body_under(point).map(|(l, p, _)| (l, p)))
+                    .or_else(|| self.balloon_body_under(point).filter(|&(l, p, _)| in_scope(l, p)).map(|(l, p, _)| (l, p)))
                     .filter(|(layer, _)| !modifiers.shift && !modifiers.alt && !self.choosing_text_path() && !self.choosing_balloon_target()
                         && (Some(*layer) == active || active.and_then(|active| self.vector_item_under(active, point, reach)).is_none()));
                 if under.is_none() { self.typing.taps.clear(); }

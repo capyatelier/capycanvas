@@ -1572,11 +1572,11 @@ mod tests {
         let anchor = Rect::new(96.0, 11.0, 40.0, 26.0);
         assert!(host.open_menu_popup(ApplicationMenu::Edit, anchor, 1_000));
         let popup = host.active_menu_popup().unwrap();
-        assert_eq!(popup.items.len(), 21);
+        assert_eq!(popup.items.len(), 23);
         assert_eq!(popup.separator_ys.len(), 4);
         assert_eq!(popup.items.iter().find(|row| row.label == "Copy").unwrap().shortcut.as_deref(), Some("Ctrl+C"));
         assert_eq!(popup.items.iter().find(|row| row.label == "Clear Selected Pixels").unwrap().shortcut.as_deref(), Some("Delete"));
-        assert_eq!(popup.logical_size[1], 738);
+        assert_eq!(popup.logical_size[1], 802);
         let placed = popup.placed_rect(Rect::new(0.0, 0.0, 1440.0, 900.0));
         assert_eq!(placed.y, anchor.max_y() + popup.placement_gap);
         assert_eq!(placed.x, (anchor.x + (anchor.width - placed.width) * 0.5).max(0.0));
@@ -2420,5 +2420,110 @@ mod tests {
         let _ = sheet_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, sheet_pt, phone_vp, 501_000_000));
         let sheet_up = sheet_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, sheet_pt, phone_vp, 502_000_000));
         assert!(sheet_up.ui_actions().any(|a| matches!(a, UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) } if *id == sheet_notice_id)));
+    }
+
+    #[test]
+    fn vector_group_canvas_bar_more_menu_and_back_gesture_cover_wide_and_phone() {
+        use layer_core::authored::{text::GroupItem, vector::*};
+
+        let make_path = |id: u64, x: f64| {
+            let geo = PathGeometry::new(vec![Subpath::new(&[[x, 120.], [x + 80., 120.], [x + 80., 200.], [x, 200.]].map(Anchor::corner), true)]).unwrap();
+            let style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })]));
+            Record::Path(PathItem::new(ItemId(id), Arc::new(geo), style))
+        };
+        let make_doc_session = |viewport: [u32; 2], records: Vec<Record>| {
+            let mut base = test_session_for_viewport(Platform::Gtk, viewport);
+            base.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+            let layer = base.engine().document().working.occurrence.unwrap();
+            let mut doc = base.engine().document().clone();
+            let edit = doc.vector_object_edit(layer, VectorObject::from_records(records)).unwrap();
+            doc.apply(edit).unwrap();
+            let mut session = UiSession::from_project_localized(
+                DummyRenderer::default(), doc, None, viewport, Platform::Gtk, base.localization().clone(),
+            ).unwrap();
+            let _ = session.inherit_window_state(&base);
+            session.set_viewport([viewport[0] as f32, viewport[1] as f32], viewport).unwrap();
+            session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+            session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+            session
+        };
+        let settle_bar = |session: &mut UiSession<DummyRenderer>, host: &mut WorkspaceHost, viewport: [f32; 2], dark: bool, mut now: u64| {
+            for _ in 0..4 {
+                host.update_snapshot(Arc::new(snapshot_of(session)), now);
+                let built = host.build_scene(viewport, 1.0, Some(dark), now);
+                let measures: Vec<_> = built.actions.iter().filter(|a| matches!(a, UiAction::MeasureCanvasBar { .. })).cloned().collect();
+                if !measures.is_empty() {
+                    for m in measures { session.dispatch(m).unwrap(); }
+                    now += 1_000;
+                    continue;
+                }
+                if session.canvas_bar_presentation().is_some_and(|p| p.layout.is_none())
+                    && let Some(due) = host.next_timer_ns()
+                {
+                    now = due.max(now + 1_000);
+                    for a in host.tick_timers(now).into_ui_actions() { session.dispatch(a).unwrap(); }
+                    continue;
+                }
+                return (built, now);
+            }
+            host.update_snapshot(Arc::new(snapshot_of(session)), now);
+            (host.build_scene(viewport, 1.0, Some(dark), now), now)
+        };
+
+        for (viewport, dark) in [([1280.0_f32, 800.0], false), ([1280.0, 800.0], true), ([390.0, 844.0], false), ([390.0, 844.0], true)] {
+            let mut session = make_doc_session([viewport[0] as u32, viewport[1] as u32], vec![make_path(1, 100.), make_path(2, 240.)]);
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            let (_, now) = settle_bar(&mut session, &mut host, viewport, dark, BAR_READY_NS);
+            let tree = host.build_accessibility_tree();
+            let more_b = tree.nodes.iter()
+                .find(|(_, n)| n.author_id() == Some("canvas-bar-more"))
+                .and_then(|(_, n)| n.bounds())
+                .expect("canvas-bar-more bounds");
+            let more_pt = [(more_b.x0 + more_b.x1) as f32 * 0.5, (more_b.y0 + more_b.y1) as f32 * 0.5];
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, more_pt, viewport, now + 1_000));
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, more_pt, viewport, now + 2_000));
+            let built = host.build_scene(viewport, 1.0, Some(dark), now + 3_000);
+            let texts: Vec<&str> = built.scene.display_list.commands.iter().filter_map(|c| match c {
+                DrawCmd::TextRun(run) => Some(run.text.as_ref()),
+                _ => None,
+            }).collect();
+            assert!(texts.contains(&"Group") && texts.contains(&"Ungroup"), "vp={viewport:?} dark={dark}: {texts:?}");
+
+            let nested = vec![
+                Record::Group(GroupItem::new(ItemId(10))),
+                Record::Group(GroupItem::new(ItemId(11))),
+                make_path(1, 120.),
+                Record::End,
+                Record::End,
+            ];
+            let mut nested_session = make_doc_session([viewport[0] as u32, viewport[1] as u32], nested);
+            for _ in 0..3 {
+                nested_session.dispatch(UiAction::Invoke { command: CommandId::EditPoints }).unwrap();
+            }
+            let mut host = WorkspaceHost::new();
+            let (built, mut now) = settle_bar(&mut nested_session, &mut host, viewport, dark, BAR_READY_NS);
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Done")));
+            assert!(!host.handle_back_gesture(crate::BackGesture::Started, now + 1_000).consumed, "EditPoints blocks gallery back scrub");
+            for (step, expect_move) in [(1u64, true), (2, false), (3, false)] {
+                now += 100_000;
+                let out = host.handle_back_gesture(crate::BackGesture::Committed, now);
+                assert!(out.consumed, "step {step} back gesture consumed");
+                let actions: Vec<_> = out.into_ui_actions().collect();
+                if expect_move {
+                    assert!(actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::Move })), "{actions:?}");
+                } else {
+                    assert!(actions.iter().any(|a| matches!(a, UiAction::Layer { action: layer_ui::LayerAction::LeaveVectorGroup })), "{actions:?}");
+                }
+                for a in actions { nested_session.dispatch(a).unwrap(); }
+                let (_, next_now) = settle_bar(&mut nested_session, &mut host, viewport, dark, now + 1_000);
+                now = next_now;
+                if step < 3 {
+                    assert!(!host.handle_back_gesture(crate::BackGesture::Started, now + 1_000).consumed, "group scope step {step} blocks gallery scrub");
+                }
+            }
+            assert!(nested_session.state().canvas_bar.as_ref().is_some_and(|b| b.completion.is_empty()), "back at root clears Done button");
+            assert!(host.handle_back_gesture(crate::BackGesture::Started, now + 100_000).consumed, "gallery scrub resumes at root");
+        }
     }
 }

@@ -492,43 +492,115 @@ pub(super) fn linked_text_for_body(object: &VectorObject, path_id: ItemId, body_
 }
 
 fn only_item_beside_linked_texts(object: &VectorObject, items: &BTreeSet<ItemId>) -> Option<ItemId> {
+    if !object.has_links() { return (items.len() == 1).then(|| *items.first().unwrap()); }
     let mut unlinked = items
         .iter()
         .copied()
-        .filter(|&id| !balloon_for_text(object, id).is_some_and(|(bid, _)| items.contains(&bid)));
+        .filter(|&id| !balloon_for_text(object, id).is_some_and(|(bid, _)| items.contains(&bid) && object.same_parent(id, bid)));
     unlinked.next().filter(|_| unlinked.next().is_none())
 }
 
-fn linked_texts_for_items(object: &VectorObject, items: &BTreeSet<ItemId>) -> Vec<ItemId> {
-    let balloons: BTreeSet<ItemId> = object.selected_paths(items).into_iter().filter(|(_, p)| p.balloon.is_some()).map(|(_, p)| p.id).collect();
+fn linked_texts_for_balloons(object: &VectorObject, balloons: &BTreeSet<ItemId>, same_parent: bool) -> Vec<ItemId> {
     if balloons.is_empty() { return Vec::new(); }
     object.records().filter_map(|(_, rec)| {
         let Record::Text(text) = rec else { return None };
         if !text.links.iter().any(|id| balloons.contains(id)) { return None; }
         let TextState::Editable { frame, .. } = text.state() else { return None };
         frame.linked_operands().any(|(link, _, in_reg)| {
-            in_reg && usize::try_from(link).ok().and_then(|i| text.links.get(i)).is_some_and(|id| balloons.contains(id))
+            in_reg && usize::try_from(link).ok().and_then(|i| text.links.get(i))
+                .is_some_and(|id| balloons.contains(id) && (!same_parent || object.same_parent(text.id, *id)))
         }).then_some(text.id)
     }).collect()
 }
 
+fn linked_texts_for_items(object: &VectorObject, items: &BTreeSet<ItemId>) -> Vec<ItemId> {
+    if !object.has_links() { return Vec::new(); }
+    let balloons: BTreeSet<ItemId> = object
+        .selected_paths(items)
+        .into_iter()
+        .filter(|(_, p)| p.balloon.is_some())
+        .map(|(_, p)| p.id)
+        .collect();
+    linked_texts_for_balloons(object, &balloons, false)
+}
+
 pub(super) fn motion_items_with_balloon_texts(object: &VectorObject, items: &Arc<BTreeSet<ItemId>>) -> Arc<BTreeSet<ItemId>> {
-    let extra = linked_texts_for_items(object, items);
-    if extra.is_empty() { return items.clone(); }
+    if !object.has_links() { return items.clone(); }
+    let balloons = object.subtree_balloon_ids(items);
+    let extra = linked_texts_for_balloons(object, &balloons, false);
+    if extra.iter().all(|id| items.contains(id)) { return items.clone(); }
     let mut out = (**items).clone();
     out.extend(extra);
     Arc::new(out)
 }
 
 pub(super) fn with_linked_balloon_texts(object: &VectorObject, items: &BTreeSet<ItemId>) -> BTreeSet<ItemId> {
+    if !object.has_links() { return items.clone(); }
+    let (mut all_balloons, mut selected_balloons, mut texts) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    for (_, rec) in object.records() {
+        match rec {
+            Record::Path(p) if p.balloon.is_some() => {
+                all_balloons.insert(p.id);
+                if items.contains(&p.id) { selected_balloons.insert(p.id); }
+            }
+            Record::Text(t) if !t.links.is_empty() => texts.push(t),
+            _ => {}
+        }
+    }
     let mut out = items.clone();
-    out.extend(linked_texts_for_items(object, items));
+    for t in &texts {
+        if !items.contains(&t.id) { continue; }
+        let TextState::Editable { frame, .. } = t.state() else { continue };
+        for (link, _, in_reg) in frame.linked_operands() {
+            if in_reg
+                && let Some(&bid) = usize::try_from(link).ok().and_then(|i| t.links.get(i))
+                && all_balloons.contains(&bid)
+                && object.same_parent(t.id, bid)
+            {
+                out.insert(bid);
+                selected_balloons.insert(bid);
+            }
+        }
+    }
+    if !selected_balloons.is_empty() {
+        for t in &texts {
+            let TextState::Editable { frame, .. } = t.state() else { continue };
+            if frame.linked_operands().any(|(link, _, in_reg)| {
+                in_reg && usize::try_from(link).ok().and_then(|i| t.links.get(i))
+                    .is_some_and(|id| selected_balloons.contains(id) && object.same_parent(t.id, *id))
+            }) {
+                out.insert(t.id);
+            }
+        }
+    }
     out
 }
 
 pub(super) fn without_linked_balloon_texts(object: &VectorObject, mut items: BTreeSet<ItemId>) -> BTreeSet<ItemId> {
     for tid in linked_texts_for_items(object, &items) { items.remove(&tid); }
     items
+}
+
+pub(super) fn can_group_selection(object: &VectorObject, items: &BTreeSet<ItemId>) -> bool {
+    if items.len() < 2 { return false; }
+    if !object.has_links() {
+        return !object.has_groups() || object.topmost_items(items).len() >= 2;
+    }
+    let mut first = None;
+    let take = |id: ItemId| {
+        let canon = balloon_for_text(object, id)
+            .filter(|&(bid, _)| object.same_parent(id, bid))
+            .map_or(id, |(bid, _)| bid);
+        match first {
+            None => { first = Some(canon); false }
+            Some(prev) => prev != canon,
+        }
+    };
+    if !object.has_groups() {
+        items.iter().copied().any(take)
+    } else {
+        object.topmost_items(items).into_iter().any(take)
+    }
 }
 
 #[cfg(test)]
@@ -1323,10 +1395,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let src_id = only_item_beside_linked_texts(moved, items)?;
         let src_path = moved.path_item(src_id)?;
         if src_path.balloon.is_none() || src_path.locked { return None; }
+        let src_parent = moved.parent_of(src_id)?;
         let (src_bounds, src_rings) = path_rings_in_layer(moved, src_id, src_path)?;
         for (_, rec) in moved.records() {
             let Record::Path(dst_path) = rec else { continue };
             if dst_path.id == src_id || dst_path.balloon.is_none() || dst_path.hidden || dst_path.locked {
+                continue;
+            }
+            if moved.parent_of(dst_path.id) != Some(src_parent) {
                 continue;
             }
             let Some((dst_bounds, dst_rings)) = path_rings_in_layer(moved, dst_path.id, dst_path) else {
@@ -1391,8 +1467,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn pick_candidate_under(&self, mode: BalloonPickMode, point: [f64; 2], reach: f64) -> Option<(ItemId, Affine64)> {
+        let object = self.engine.document().scene().vector_layer(mode.layer())?;
+        let anchor_parent = match mode {
+            BalloonPickMode::FlowAround { text_id, source_path, .. } => object.parent_of(source_path.unwrap_or(text_id))?,
+            BalloonPickMode::Link { path_id, .. } | BalloonPickMode::CropPanel { path_id, .. } => object.parent_of(path_id)?,
+        };
         self.shape_under([mode.layer()], point, reach, |path| {
-            if path.hidden || path.locked { return false; }
+            if path.hidden || path.locked || object.parent_of(path.id) != Some(anchor_parent) { return false; }
             match mode {
                 BalloonPickMode::FlowAround { source_path, .. } => {
                     Some(path.id) != source_path && path.geometry.subpaths().iter().any(|s| s.closed)
@@ -1476,9 +1557,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn selected_two_balloons(&self) -> Option<(OccurrenceHandle, ItemId, ItemId)> {
-        let (layer, _, balloons, _) = self.selected_balloons_and_closed_shapes()?;
+        let (layer, object, balloons, _) = self.selected_balloons_and_closed_shapes()?;
         let [a, b] = balloons[..] else { return None };
-        Some((layer, a, b))
+        object.same_parent(a, b).then_some((layer, a, b))
     }
 
     pub(super) fn balloon_more_state(&self) -> Option<(bool, bool, bool, bool, bool)> {
@@ -1489,11 +1570,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let (_, object, balloons, shapes) = self.selected_balloons_and_closed_shapes()?;
         match balloons[..] {
-            [_, _] => return Some((false, true, false, false, false)),
-            [bid] if !shapes.is_empty() => {
-                let has_text = !linked_texts_for_balloon(object, bid).is_empty();
-                let has_clip = object.path_item(bid).is_some_and(|p| p.clip.is_some());
-                return Some((has_text, false, false, shapes.len() == 1, has_clip));
+            [a, b] if object.same_parent(a, b) => return Some((false, true, false, false, false)),
+            [bid] => {
+                let count = if !object.has_groups() {
+                    shapes.len()
+                } else {
+                    shapes.iter().filter(|&&id| object.same_parent(bid, id)).take(2).count()
+                };
+                if count > 0 {
+                    let has_text = !linked_texts_for_balloon(object, bid).is_empty();
+                    let has_clip = object.path_item(bid).is_some_and(|p| p.clip.is_some());
+                    return Some((has_text, false, false, count == 1, has_clip));
+                }
             }
             _ => {}
         }
@@ -1708,12 +1796,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn start_flow_around(&mut self) -> Result<(), String> {
         if let Some((layer, object, balloons, shapes)) = self.selected_balloons_and_closed_shapes()
             && let [bid] = balloons[..]
-            && !shapes.is_empty()
         {
-            let recipe = object.path_item(bid).and_then(|p| p.balloon.as_deref());
-            let bkey = recipe.map_or(1, |r| self.active_balloon_body_key(layer, bid, r));
-            if let Some(tid) = linked_text_for_body(object, bid, bkey).or_else(|| linked_texts_for_balloon(object, bid).first().map(|t| t.0)) {
-                return self.add_flow_around_shapes(layer, tid, &shapes);
+            let shapes: Vec<ItemId> = if !object.has_groups() {
+                shapes
+            } else {
+                shapes.into_iter().filter(|&id| object.same_parent(bid, id)).collect()
+            };
+            if !shapes.is_empty() {
+                let recipe = object.path_item(bid).and_then(|p| p.balloon.as_deref());
+                let bkey = recipe.map_or(1, |r| self.active_balloon_body_key(layer, bid, r));
+                if let Some(tid) = linked_text_for_body(object, bid, bkey).or_else(|| linked_texts_for_balloon(object, bid).first().map(|t| t.0)) {
+                    return self.add_flow_around_shapes(layer, tid, &shapes);
+                }
             }
         }
         let Some((layer, tid, link)) = self.selected_balloon_text() else { return Ok(()) };
@@ -1737,11 +1831,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(ed) = self.editable_text_with_transforms(layer, tid) else { return Ok(()) };
         let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
         let text = object.text_item(tid).ok_or("The text was removed")?;
+        let text_parent = object.parent_of(tid);
         let distance = default_flow_px(story_em(&ed.story));
         let mut links: Vec<ItemId> = text.links.to_vec();
         let mut exclusions: Vec<Exclusion> = ed.frame.exclusions.as_deref().map(<[Exclusion]>::to_vec).unwrap_or_default();
         let mut changed = false;
         for &shape_id in shapes {
+            if object.parent_of(shape_id) != text_parent { continue; }
             let link_idx = if let Some(pos) = links.iter().position(|&id| id == shape_id) {
                 pos as u64
             } else {
@@ -1828,6 +1924,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string());
         }
         let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        if object.parent_of(dst_id) != object.parent_of(src_id) {
+            return Ok(());
+        }
         let dst_path = object.path_item(dst_id).ok_or("Balloon missing")?;
         let src_path = object.path_item(src_id).ok_or("Balloon missing")?;
         let dst_recipe = dst_path.balloon.as_deref().ok_or("Not a balloon")?;
@@ -1875,10 +1974,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn start_crop_at_panel(&mut self) -> Result<(), String> {
-        if let Some((layer, _, balloons, shapes)) = self.selected_balloons_and_closed_shapes()
-            && let ([bid], [pid]) = (&balloons[..], &shapes[..])
+        if let Some((layer, object, balloons, shapes)) = self.selected_balloons_and_closed_shapes()
+            && let [bid] = balloons[..]
         {
-            return self.crop_balloon_to_panel(layer, *bid, *pid);
+            let same: Vec<ItemId> = if !object.has_groups() {
+                shapes
+            } else {
+                shapes.into_iter().filter(|&id| object.same_parent(bid, id)).take(2).collect()
+            };
+            if let [pid] = same[..] {
+                return self.crop_balloon_to_panel(layer, bid, pid);
+            }
         }
         let Some((layer, path_id, _, _)) = self.selected_single_balloon() else { return Ok(()) };
         if self.engine.document().is_locked(layer) {
@@ -1894,6 +2000,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string());
         }
         let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        if object.parent_of(balloon_id) != object.parent_of(panel_id) {
+            return Ok(());
+        }
         let panel = object.path_item(panel_id).ok_or("Panel path missing")?;
         let panel_to_layer = object.outer_placement(panel_id).ok_or("Panel placement missing")?;
         let balloon_to_layer = object.outer_placement(balloon_id).ok_or("Balloon placement missing")?;
@@ -2189,38 +2298,33 @@ impl<R: CanvasRenderer> UiSession<R> {
 
         let Some(sel) = self.selected_vector_items() else { return };
         let Some(object) = scene.vector_layer(sel.layer) else { return };
+        if !object.has_links() { return; }
         let mut shown = BTreeSet::new();
-        for &id in sel.items.iter() {
-            if let Some(path) = object.path_item(id) {
-                let keys: Vec<u64> = if let Some(recipe) = path.balloon.as_deref() {
-                    recipe.bodies.iter().map(|b| b.key).collect()
-                } else {
-                    vec![0]
-                };
-                for key in keys {
-                    let Some(tid) = linked_text_for_body(object, id, key) else { continue };
-                    let Some(text) = object.text_item(tid) else { continue };
-                    let TextState::Editable { story, frame, result: Some(result) } = text.state() else { continue };
-                    if frame.kind == FrameKind::Area
-                        && super::text_path::cut_off(result, &story.text)
-                        && shown.insert((id, key))
-                    {
-                        let vertical = story.writing.unwrap_or(layer_core::authored::text::WritingMode::HorizontalTb)
-                            != layer_core::authored::text::WritingMode::HorizontalTb;
-                        draw_for(sel.layer, id, key, vertical);
+        for (_, rec) in object.records() {
+            let Record::Text(text) = rec else { continue };
+            let TextState::Editable { story, frame, result: Some(result) } = text.state() else { continue };
+            if frame.kind != FrameKind::Area || !super::text_path::cut_off(result, &story.text) {
+                continue;
+            }
+            let vertical = story.writing.unwrap_or(layer_core::authored::text::WritingMode::HorizontalTb)
+                != layer_core::authored::text::WritingMode::HorizontalTb;
+            let mut drew_for_selected_path = false;
+            for (link, key, in_reg) in frame.linked_operands() {
+                if !in_reg { continue; }
+                let Some(&pid) = usize::try_from(link).ok().and_then(|i| text.links.get(i)) else { continue };
+                if sel.items.contains(&pid) {
+                    drew_for_selected_path = true;
+                    if shown.insert((pid, key)) {
+                        draw_for(sel.layer, pid, key, vertical);
                     }
                 }
-            } else if let Some(text) = object.text_item(id) {
-                let TextState::Editable { story, frame, result: Some(result) } = text.state() else { continue };
-                if frame.kind == FrameKind::Area
-                    && super::text_path::cut_off(result, &story.text)
-                    && let Some((pid, key)) = last_linked_shape(text, frame)
-                    && shown.insert((pid, key))
-                {
-                    let vertical = story.writing.unwrap_or(layer_core::authored::text::WritingMode::HorizontalTb)
-                        != layer_core::authored::text::WritingMode::HorizontalTb;
-                    draw_for(sel.layer, pid, key, vertical);
-                }
+            }
+            if !drew_for_selected_path
+                && sel.items.contains(&text.id)
+                && let Some((pid, key)) = last_linked_shape(text, frame)
+                && shown.insert((pid, key))
+            {
+                draw_for(sel.layer, pid, key, vertical);
             }
         }
     }

@@ -91,7 +91,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let selection = doc.working.vector_items.as_ref().filter(|s| s.layer == active && !s.items.is_empty())?;
         let object = doc.scene().vector_layer(active)?;
-        object.selected_paths(&selection.items).iter().any(|(_, path)| !path.hidden).then_some(active)
+        let any = if object.has_tree_or_text() {
+            object.topmost_items(&selection.items).into_iter().any(|id| object.item_bounds(id).is_some())
+        } else {
+            object.selected_paths(&selection.items).iter().any(|(_, path)| !path.hidden)
+        };
+        any.then_some(active)
     }
 
     fn selected_visible_shapes(&self, layer: OccurrenceHandle) -> Vec<(Position, PathItem)> {
@@ -222,7 +227,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             if doc.is_position_locked(layer) {
                 return AlignAvailability::Refused(AlignRefusal::Locked(layer));
             }
-            let count = self.selected_visible_shapes(layer).len();
+            let count = if let Some(object) = doc.scene().vector_layer(layer)
+                && let Some(selection) = doc.working.vector_items.as_ref().filter(|s| s.layer == layer)
+            {
+                if object.has_tree_or_text() {
+                    object.topmost_items(&selection.items).into_iter().filter(|&id| object.item_bounds(id).is_some()).take(3).count()
+                } else {
+                    object.selected_paths(&selection.items).into_iter().filter(|(_, p)| !p.hidden).take(3).count()
+                }
+            } else { 0 };
             return if count == 0 {
                 AlignAvailability::Refused(AlignRefusal::Message(MessageId::COMMANDS_ALIGN_NOTHING_TO_MOVE))
             } else {
@@ -454,6 +467,28 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn align_shapes(&mut self, layer: OccurrenceHandle, op: AlignOp) -> Result<(), String> {
+        let doc = self.engine.document();
+        let [ox, oy] = doc.scene().occurrence_offset64(layer);
+        let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        if object.has_tree_or_text() {
+            let selection = doc.working.vector_items.as_ref().filter(|s| s.layer == layer).ok_or("Select paths first")?;
+            let aligned_ids = super::text_balloon::without_linked_balloon_texts(object, (*selection.items).clone());
+            let items: Vec<_> = object.topmost_items(&aligned_ids).into_iter().filter_map(|id| {
+                let [x0, y0, x1, y1] = object.item_bounds(id)?;
+                Some((id, [x0 + ox, y0 + oy, x1 + ox, y1 + oy]))
+            }).collect();
+            if items.is_empty() { return Err(self.localization().text(MessageId::COMMANDS_ALIGN_NOTHING_TO_MOVE).to_string()); }
+            let boxes: Vec<_> = items.iter().map(|(_, b)| *b).collect();
+            let deltas = align_boxes(&boxes, op, self.align_reference(boxes.len(), self.align.to_canvas), AlignRounding::VectorGrid)
+                .map_err(|err| self.localization().text(align_error_message(err)).to_string())?;
+            if deltas.iter().all(|&d| d == [0.; 2]) { return Ok(()); }
+            let moves: Vec<_> = items.into_iter().zip(deltas)
+                .filter(|(_, d)| *d != [0.; 2])
+                .map(|((id, _), delta)| (id, object.layer_to_local_delta(Affine64([1., 0., 0., 1., delta[0], delta[1]]))))
+                .collect();
+            let updated = object.transform_each_item(moves, false).map_err(str::to_string)?;
+            return if updated == *object { Ok(()) } else { self.layer_edit(doc.vector_object_edit(layer, updated).map_err(error)?) };
+        }
         let paths = self.selected_visible_shapes(layer);
         if paths.is_empty() {
             return Err(self.localization().text(MessageId::COMMANDS_ALIGN_NOTHING_TO_MOVE).to_string());

@@ -18,6 +18,8 @@ pub struct VectorIndex {
     large: Vec<Entry>,
     retired: HashMap<usize, Resource<VectorChunk>, IdBuild>,
     tree_entries: Vec<TreeEntry>,
+    tree_cells: HashMap<[i32; 2], Vec<u32>, IdBuild>,
+    tree_large: Vec<u32>,
     outlines: Vec<Vec<[f64; 2]>>,
     tree_mode: bool,
 }
@@ -30,25 +32,46 @@ fn span(bounds: [f64; 4]) -> [i32; 4] {
 fn spread([x0, y0, x1, y1]: [i32; 4]) -> i64 { (i64::from(x1) - i64::from(x0) + 1).saturating_mul(i64::from(y1) - i64::from(y0) + 1) }
 fn meets(a: [f64; 4], b: [f64; 4]) -> bool { a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] }
 
+fn grid_insert<T: Copy>(cells: &mut HashMap<[i32; 2], Vec<T>, IdBuild>, large: &mut Vec<T>, bounds: [f64; 4], item: T) {
+    let s = span(bounds);
+    if spread(s) > SPREAD { large.push(item); return; }
+    for y in s[1]..=s[3] { for x in s[0]..=s[2] { cells.entry([x, y]).or_default().push(item); } }
+}
+fn grid_query<T>(cells: &HashMap<[i32; 2], Vec<T>, IdBuild>, large: &[T], area: [f64; 4], mut take: impl FnMut(&[T])) {
+    let s = span(area);
+    if spread(s) > cells.len() as i64 {
+        for (cell, items) in cells { if (s[0]..=s[2]).contains(&cell[0]) && (s[1]..=s[3]).contains(&cell[1]) { take(items); } }
+    } else {
+        for y in s[1]..=s[3] { for x in s[0]..=s[2] { if let Some(items) = cells.get(&[x, y]) { take(items); } } }
+    }
+    take(large);
+}
+
 impl VectorIndex {
     fn update(&mut self, object: &VectorObject) {
         if self.root.as_ref().is_some_and(|root| root.same_root(object)) { return; }
         if object.has_tree_or_text() {
             self.tree_mode = true;
             self.tree_entries.clear();
+            self.tree_cells.clear();
+            self.tree_large.clear();
             self.outlines.clear();
             let mut stack: Vec<(bool, bool, Option<Affine64>)> = Vec::new();
             for (pos, rec) in object.records() {
                 let (hid, lck, cur_m) = stack.last().copied().unwrap_or((false, false, Some(Affine64::default())));
+                let mut push_entry = |entry: TreeEntry| {
+                    grid_insert(&mut self.tree_cells, &mut self.tree_large, entry.bounds, self.tree_entries.len() as u32);
+                    self.tree_entries.push(entry);
+                };
                 match rec {
                     Record::Path(p) if !hid && !lck && p.pickable() => if let Some(m) = cur_m && let Some(inv) = m.inverse() {
                         let pb = p.bounds();
-                        self.tree_entries.push(TreeEntry { pos, id: p.id, transform: m, inverse: inv, bounds: m.map_bounds(pb), local_bounds: pb, outline: None, is_stroke: p.style.strokes().next().is_some() });
+                        push_entry(TreeEntry { pos, id: p.id, transform: m, inverse: inv, bounds: m.map_bounds(pb), local_bounds: pb, outline: None, is_stroke: p.style.strokes().next().is_some() });
                     },
                     Record::Text(t) if !hid && !lck && !t.hidden && !t.locked => if let Some(m) = cur_m.and_then(|pm| crate::package::text_frame::valid_affine(pm.compose(t.placement))) && let Some(inv) = m.inverse() && let Some(tb) = text_unplaced_bounds(t, object.slots()) {
                         let outline = t.outline(tb);
                         let room = outline.as_ref().and_then(|outline| around(outline.iter().copied())).unwrap_or(tb);
-                        self.tree_entries.push(TreeEntry { pos, id: t.id, transform: m, inverse: inv, bounds: m.map_bounds(room), local_bounds: room, outline: outline.as_ref().map(|_| self.outlines.len() as u32), is_stroke: true });
+                        push_entry(TreeEntry { pos, id: t.id, transform: m, inverse: inv, bounds: m.map_bounds(room), local_bounds: room, outline: outline.as_ref().map(|_| self.outlines.len() as u32), is_stroke: true });
                         self.outlines.extend(outline);
                     },
                     Record::Group(g) => stack.push((hid || g.hidden, lck || g.locked, cur_m.and_then(|m| crate::package::text_frame::valid_affine(m.compose(g.placement).compose(g.steps.as_ref().map_or(Some(Affine64::default()), |s| s.linear_step())?))))),
@@ -63,6 +86,8 @@ impl VectorIndex {
         if self.tree_mode {
             self.tree_mode = false;
             self.tree_entries.clear();
+            self.tree_cells.clear();
+            self.tree_large.clear();
             self.order.clear(); self.cells.clear(); self.large.clear(); self.retired.clear(); self.root = None;
         }
         let order: HashMap<usize, u32, IdBuild> = object.chunks().iter().enumerate().map(|(i, chunk)| (key(chunk), i as u32)).collect();
@@ -87,29 +112,27 @@ impl VectorIndex {
     fn insert(&mut self, chunk: &Resource<VectorChunk>) {
         let chunk_key = key(chunk);
         for (index, bounds) in Self::visible(chunk) {
-            let entry = Entry { chunk: chunk_key, index, bounds };
-            let s = span(bounds);
-            if spread(s) > SPREAD { self.large.push(entry); continue; }
-            for y in s[1]..=s[3] { for x in s[0]..=s[2] { self.cells.entry([x, y]).or_default().push(entry); } }
+            grid_insert(&mut self.cells, &mut self.large, bounds, Entry { chunk: chunk_key, index, bounds });
         }
     }
     fn candidates(&self, area: [f64; 4]) -> Vec<(u32, u32)> {
-        let s = span(area);
         let mut found: Vec<(u32, u32)> = Vec::new();
-        let mut take = |entries: &[Entry]| {
+        grid_query(&self.cells, &self.large, area, |entries| {
             let mut chunk = None;
             for entry in entries {
                 if chunk.is_none_or(|(key, _)| key != entry.chunk) { chunk = Some((entry.chunk, self.order.get(&entry.chunk).copied())); }
-                if let Some((_, Some(order))) = chunk
-                    && meets(entry.bounds, area) { found.push((order, entry.index)); }
+                if let Some((_, Some(order))) = chunk && meets(entry.bounds, area) { found.push((order, entry.index)); }
             }
-        };
-        if spread(s) > self.cells.len() as i64 {
-            for (cell, entries) in &self.cells { if (s[0]..=s[2]).contains(&cell[0]) && (s[1]..=s[3]).contains(&cell[1]) { take(entries); } }
-        } else {
-            for y in s[1]..=s[3] { for x in s[0]..=s[2] { if let Some(entries) = self.cells.get(&[x, y]) { take(entries); } } }
-        }
-        take(&self.large);
+        });
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+    fn tree_candidates(&self, area: [f64; 4]) -> Vec<u32> {
+        let mut found = Vec::new();
+        grid_query(&self.tree_cells, &self.tree_large, area, |indices| {
+            found.extend(indices.iter().copied().filter(|&idx| meets(self.tree_entries[idx as usize].bounds, area)));
+        });
         found.sort_unstable();
         found.dedup();
         found
@@ -122,8 +145,10 @@ impl VectorIndex {
         let (w, inv) = (object.transform(), object.inverse_transform());
         if self.tree_mode {
             let query = inv.map_bounds([point[0] - slop, point[1] - slop, point[0] + slop, point[1] + slop]);
-            let pick = |stroked| self.tree_entries.iter().find(|e| {
-                e.is_stroke == stroked && meets(e.bounds, query) && match object.record(e.pos) {
+            let candidates = self.tree_candidates(query);
+            let pick = |stroked| candidates.iter().copied().find_map(|idx| {
+                let e = &self.tree_entries[idx as usize];
+                (e.is_stroke == stroked && match object.record(e.pos) {
                     Some(Record::Path(p)) => p.hit_transformed(w.compose(e.transform), e.inverse.compose(inv), point, slop),
                     Some(Record::Text(_)) => {
                         let local_inv = e.inverse.compose(inv);
@@ -133,8 +158,8 @@ impl VectorIndex {
                             && e.outline.is_none_or(|at| outline_near(&self.outlines[at as usize], local_pt, local_slop))
                     }
                     _ => false,
-                }
-            }).map(|e| e.pos);
+                }).then_some(e.pos)
+            });
             return pick(true).or_else(|| pick(false));
         }
         let candidates = self.candidates(inv.map_bounds([point[0] - slop, point[1] - slop, point[0] + slop, point[1] + slop]));
@@ -152,7 +177,7 @@ impl VectorIndex {
         let (w, inv) = (object.transform(), object.inverse_transform());
         let query = inv.map_bounds([point[0] - reach, point[1] - reach, point[0] + reach, point[1] + reach]);
         let near: Vec<(Position, Affine64)> = if self.tree_mode {
-            self.tree_entries.iter().filter(|e| meets(e.bounds, query)).map(|e| (e.pos, w.compose(e.transform))).collect()
+            self.tree_candidates(query).into_iter().map(|idx| { let e = &self.tree_entries[idx as usize]; (e.pos, w.compose(e.transform)) }).collect()
         } else {
             self.candidates(query).into_iter().map(|(chunk, index)| (Position { chunk, index }, w)).collect()
         };
@@ -168,7 +193,7 @@ impl VectorIndex {
     pub fn near(&mut self, object: &VectorObject, area: [f64; 4]) -> Vec<Position> {
         self.update(object);
         if self.tree_mode {
-            return self.tree_entries.iter().filter(|e| meets(e.bounds, area)).map(|e| e.pos).collect();
+            return self.tree_candidates(area).into_iter().map(|idx| self.tree_entries[idx as usize].pos).collect();
         }
         self.candidates(area).into_iter().map(|(chunk, index)| Position { chunk, index }).collect()
     }
@@ -178,11 +203,18 @@ impl VectorIndex {
         let query = inv.map_bounds(area);
         let inside = |b: [f64; 4]| b[0] >= area[0] && b[1] >= area[1] && b[2] <= area[2] && b[3] <= area[3];
         if self.tree_mode {
-            return self.tree_entries.iter().filter(|e| meets(e.bounds, query) && match object.record(e.pos) {
+            let matches_entry = |e: &TreeEntry| meets(e.bounds, query) && match object.record(e.pos) {
                 Some(Record::Path(p)) => inside(p.visual_bounds_transformed(w.compose(e.transform))),
                 Some(Record::Text(_)) => inside(w.map_bounds(e.bounds)),
                 _ => false,
-            }).map(|e| e.id).collect();
+            };
+            if spread(span(query)) > self.tree_cells.len() as i64 {
+                return self.tree_entries.iter().filter(|e| matches_entry(e)).map(|e| e.id).collect();
+            }
+            return self.tree_candidates(query).into_iter().filter_map(|idx| {
+                let e = &self.tree_entries[idx as usize];
+                matches_entry(e).then_some(e.id)
+            }).collect();
         }
         self.candidates(query).into_iter().filter_map(|at| self.path(at))
             .filter(|path| path.pickable() && inside(path.visual_bounds_transformed(w)))

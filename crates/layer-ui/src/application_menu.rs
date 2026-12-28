@@ -234,6 +234,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                             [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),
                         ]),
                         self.align_submenu(false),
+                        command(CommandId::GroupObjects),
+                        command(CommandId::UngroupObjects),
                     ]);
                     transform_section
                 },
@@ -450,7 +452,7 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Ios, Platform::Mac, Platform::Windows] {
             let session = session(platform);
             let edit = session.application_menu(ApplicationMenu::Edit);
-            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 21);
+            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 23);
             assert_eq!(edit.sections[0].iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
                 [CommandId::Undo, CommandId::Redo].map(|command| Some(UiAction::Invoke { command })));
             let mut commands = Vec::new();
@@ -462,7 +464,7 @@ mod tests {
             }
             assert!([CommandId::SimplifyPaths, CommandId::BendText, CommandId::DistortText, CommandId::TextOnPath, CommandId::FlipTextSide].iter().chain(&CONVERSIONS).all(|id| commands.contains(id)));
             check(&session, &session.application_menu(ApplicationMenu::Image).sections, &mut commands);
-            assert_eq!(commands.len(), 64, "{platform:?}: all remaining Edit/Image commands survive exactly once");
+            assert_eq!(commands.len(), 66, "{platform:?}: all remaining Edit/Image commands survive exactly once");
         }
     }
 

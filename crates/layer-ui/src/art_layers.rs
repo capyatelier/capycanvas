@@ -364,6 +364,7 @@ pub enum LayerAction {
     Ungroup {
         id: u64,
     },
+    LeaveVectorGroup,
     /// Flatten Image without asking, as accepted from its notice.
     Flatten,
     DeleteSelected,
@@ -653,7 +654,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn wrap_layer_action(&self, action: LayerAction) -> UiAction {
         match action {
-            LayerAction::CloseOpacity { .. } | LayerAction::Tool { .. } => UiAction::Layer { action },
+            LayerAction::CloseOpacity { .. } | LayerAction::Tool { .. } | LayerAction::LeaveVectorGroup => UiAction::Layer { action },
             LayerAction::DeleteSelected
             | LayerAction::Delete { id: 0 }
             | LayerAction::DuplicateSelected
@@ -1390,6 +1391,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let edit = doc.ungroup_layer_edit(id).map_err(error)?;
                 self.layer_edit(edit)?;
                 self.layer_interaction.collapsed.remove(&id);
+            }
+            LayerAction::LeaveVectorGroup => {
+                self.leave_vector_group()?;
             }
             LayerAction::Flatten => self.bake(layer_core::MergeKind::Flatten)?,
             LayerAction::DeleteSelected => {

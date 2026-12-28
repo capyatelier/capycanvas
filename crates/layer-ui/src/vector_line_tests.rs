@@ -5260,4 +5260,33 @@ fn large_flat_selection_with_own_styles_refreshes_linearly() {
     s.update_canvas_bar(None);
     let elapsed = start.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(5), "60,000 own-style paths refresh took {elapsed:?}");
+
+    let (balloon_rec, text_rec, slots) = balloon_and_text_records(60_001, 60_002, 200., 200.);
+    let mut mixed_recs = Vec::with_capacity(60_002);
+    mixed_recs.push(text_rec);
+    mixed_recs.push(balloon_rec);
+    mixed_recs.extend(paths.into_iter().map(Record::Path));
+    let mixed = VectorObject::with_slots(
+        VectorObject::from_records(mixed_recs).chunks().to_vec(),
+        Arc::from(slots),
+    ).resolve_texts().unwrap();
+    s.layer_edit(s.engine.document().vector_object_edit(layer, mixed).unwrap()).unwrap();
+    let all_with_bubble: std::collections::BTreeSet<ItemId> = (1..=60_002u64).map(ItemId).collect();
+
+    let start_mixed = std::time::Instant::now();
+    s.select_vector_items(layer, all_with_bubble).unwrap();
+    s.refresh_commands();
+    s.update_canvas_bar(None);
+    let mut segs = Vec::new();
+    s.append_balloon_overlay(&mut segs);
+    drag_canvas_at_once(&mut s, 100, [200., 200.], [240., 220.]);
+    let elapsed_mixed = start_mixed.elapsed();
+    let after = s.engine.document().scene().vector_layer(layer).unwrap();
+    let after_balloon = after.item_bounds(ItemId(60_001)).unwrap();
+    let after_p1 = after.item_bounds(ItemId(1)).unwrap();
+    let after_t = after.text_item(ItemId(60_002)).unwrap().placement;
+    assert!((after_balloon[0] - 179.).abs() < 4.0 && (after_balloon[1] - 184.).abs() < 4.0, "balloon moved: {after_balloon:?}");
+    assert!((after_p1[0] - 40.).abs() < 2.0 && (after_p1[1] - 20.).abs() < 2.0, "path 1 moved: {after_p1:?}");
+    assert!((after_t.0[4] - 200.).abs() < 2.0 && (after_t.0[5] - 200.).abs() < 2.0, "balloon words moved: {after_t:?}");
+    assert!(elapsed_mixed < std::time::Duration::from_secs(5), "60,000 paths + worded bubble refresh and drag took {elapsed_mixed:?}");
 }

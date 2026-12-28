@@ -343,7 +343,7 @@ impl VectorObject {
     }
     pub fn join_paths(&self, ids: &BTreeSet<ItemId>, tolerance: f64) -> Result<Option<(Self, ItemId)>, &'static str> {
         let found = self.selected_paths(ids);
-        if self.has_tree_or_text() && let [(_, a), (_, b)] = found[..] && { let t = ItemTree::from_chunks(self.chunks()); t.parents.get(&a.id) != t.parents.get(&b.id) } {
+        if self.has_tree_or_text() && let [(_, a), (_, b)] = found[..] && self.parent_of(a.id) != self.parent_of(b.id) {
             return Err("Join paths in the same group");
         }
         let (path, positions, touched) = match found[..] {
@@ -366,8 +366,8 @@ impl VectorObject {
         let found = self.selected_paths(ids);
         if found.len() < 2 { return Ok(None); }
         if self.has_tree_or_text() {
-            let t = ItemTree::from_chunks(self.chunks());
-            if found.iter().any(|(_, p)| t.parents.get(&p.id) != t.parents.get(&found[0].1.id)) { return Err("Combine paths in the same group"); }
+            let p0 = self.parent_of(found[0].1.id);
+            if found.iter().any(|(_, p)| self.parent_of(p.id) != p0) { return Err("Combine paths in the same group"); }
         }
         let combined = PathItem::compound(&found.iter().rev().map(|(_, p)| (*p).clone()).collect::<Vec<_>>())?;
         let id = combined.id;

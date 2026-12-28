@@ -1,5 +1,5 @@
 use super::{
-    Affine64, Anchor, AnchorKind, FillRule, ItemId, ItemTree, PathGeometry, PathItem, Record,
+    Affine64, Anchor, AnchorKind, FillRule, ItemId, PathGeometry, PathItem, Record,
     Resource, Segment, Slot, Style, Subpath, VectorObject,
     outline::{add, arc, cross, dot, left_of, sub, unit},
     points::closest_segment,
@@ -9,13 +9,13 @@ use super::{
     },
     retained,
     tree::{
-        FlatTree, apply_text_slot_update, close_geometry, drop_slots, finalize_tree,
-        slot_referenced_elsewhere,
+        FlatTree, TreeMap, apply_text_slot_update, close_geometry, drop_slots, finalize_tree,
+        group_at, link_chain_in, slot_referenced_elsewhere,
     },
 };
 use crate::authored::{Image, text::*};
 use crate::package::{
-    text_frame::{has_nonconstant_segment, link_chain, valid_affine},
+    text_frame::{has_nonconstant_segment, valid_affine},
     text_result::encode_result,
     vector_records::MAX_PATH_ANCHORS,
 };
@@ -920,7 +920,7 @@ pub(super) struct LinkRewrite {
 
 pub(super) fn rewrite_text_links(
     src: &VectorObject,
-    tree: &ItemTree,
+    tree: &TreeMap,
     text: &mut TextItem,
     slots: &mut Vec<Slot>,
     opts: LinkRewrite,
@@ -946,8 +946,8 @@ pub(super) fn rewrite_text_links(
             }
             LinkAction::Detach => {
                 let path = src.path_item(pid).ok_or("Linked target is not a path")?;
-                let (rel, _, pa_b, _) = link_chain(tree, text.id, orig_place, pid).ok_or("Cannot detach link across nonlinear group steps")?;
-                if !allow_clip_detach && (path.clip.is_some() || pa_b.iter().any(|&gi| tree.groups[gi as usize].clip.is_some())) {
+                let (rel, _, pa_b, _) = link_chain_in(src, tree, text.id, orig_place, pid).ok_or("Cannot detach link across nonlinear group steps")?;
+                if !allow_clip_detach && (path.clip.is_some() || pa_b.iter().any(|&gid| group_at(src, tree, gid).is_some_and(|g| g.clip.is_some()))) {
                     return Err("Cannot detach a clipped linked region without recomposing");
                 }
                 let (geo, rule) = if part_key == 0 { (close_geometry(&path.geometry)?, path.fill_rule) } else {
@@ -1042,13 +1042,14 @@ fn commit_with_updates(
 
 fn rewrite_linked_records(
     src: &VectorObject,
+    tree: &TreeMap,
     records: &mut [Record],
     slots: &mut Vec<Slot>,
     watch_id: ItemId,
     updates: &[TextUpdate],
     mut action: impl FnMut(bool, ItemId, u64) -> Result<LinkAction, &'static str>,
 ) -> Result<(), &'static str> {
-    let (tree, updated_ids) = (ItemTree::from_chunks(src.chunks()), updates.iter().map(|u| u.id).collect::<HashSet<_>>());
+    let updated_ids = updates.iter().map(|u| u.id).collect::<HashSet<_>>();
     for i in 0..records.len() {
         let (has_upd, old_r) = match &records[i] {
             Record::Text(text) if text.links.contains(&watch_id) => (updated_ids.contains(&text.id), text.result_slot),
@@ -1057,7 +1058,7 @@ fn rewrite_linked_records(
         let sole = !slot_referenced_elsewhere(records, i, src.anchor_unknown(), old_r);
         let before_slots = slots.len();
         let Record::Text(text) = &mut records[i] else { unreachable!() };
-        rewrite_text_links(src, &tree, text, slots, LinkRewrite { refresh_result: !has_upd, allow_clip_detach: has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key))?;
+        rewrite_text_links(src, tree, text, slots, LinkRewrite { refresh_result: !has_upd, allow_clip_detach: has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key))?;
         if sole && text.result_slot == before_slots && slots.len() == before_slots + 1 {
             slots[old_r] = slots.pop().unwrap();
             text.result_slot = old_r;
@@ -1067,8 +1068,8 @@ fn rewrite_linked_records(
 }
 
 fn editable_path(flat: &FlatTree, id: ItemId) -> Result<(usize, PathItem), &'static str> {
-    if flat.opaque_contained.contains(&id) { return Err("Cannot edit a balloon inside an opaque container"); }
-    let idx = flat.spans.get(&id).ok_or("Balloon path not found")?.0;
+    if flat.opaque_contained(id) { return Err("Cannot edit a balloon inside an opaque container"); }
+    let idx = flat.span(id).ok_or("Balloon path not found")?.0;
     let Record::Path(path) = &flat.records[idx] else { return Err("Item is not a path"); };
     Ok((idx, path.clone()))
 }
@@ -1092,7 +1093,7 @@ fn apply_grow_scales(flat: &mut FlatTree, frame: &Frame, links: &[ItemId], fit: 
 
 fn apply_updates_grow_scales(flat: &mut FlatTree, updates: &[TextUpdate]) -> Result<(), &'static str> {
     for upd in updates {
-        let Some(&(idx, _)) = flat.spans.get(&upd.id) else { continue };
+        let Some((idx, _)) = flat.span(upd.id) else { continue };
         let Record::Text(t) = &flat.records[idx] else { continue };
         let links = t.links.clone();
         let owned;
@@ -1116,8 +1117,8 @@ impl VectorObject {
         let at = match parent {
             None => 0,
             Some(gid) => {
-                if flat.opaque_contained.contains(&gid) { return Err("Cannot insert into an opaque container"); }
-                let &(s, _) = flat.spans.get(&gid).ok_or("Parent group not found")?;
+                if flat.opaque_contained(gid) { return Err("Cannot insert into an opaque container"); }
+                let (s, _) = flat.span(gid).ok_or("Parent group not found")?;
                 if !matches!(flat.records[s], Record::Group(_)) { return Err("Parent is not a group"); }
                 s + 1
             }
@@ -1161,8 +1162,8 @@ impl VectorObject {
         let placement = valid_affine(text_placement).ok_or("Invalid text placement")?;
         if self.next_item() == u64::MAX { return Err("No vector item identities remain"); }
         let mut flat = FlatTree::from_object(self);
-        if flat.opaque_contained.contains(&insert_before) { return Err("Cannot insert text inside an opaque container"); }
-        let at = flat.spans.get(&insert_before).ok_or("Linked path not found")?.0;
+        if flat.opaque_contained(insert_before) { return Err("Cannot insert text inside an opaque container"); }
+        let at = flat.span(insert_before).ok_or("Linked path not found")?.0;
         let tid = self.allocate_id();
         let (sb, fb, rb) = (story.canonical_encode()?, frame.canonical_encode()?, encode_result(result));
         if rb.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
@@ -1195,8 +1196,8 @@ impl VectorObject {
         result: &TextResult, media: &[Image], placement: Affine64,
     ) -> Result<Self, &'static str> {
         let mut flat = FlatTree::from_object(self);
-        if flat.opaque_contained.contains(&text_id) { return Err("Cannot edit text inside an opaque container"); }
-        let idx = flat.spans.get(&text_id).ok_or("Text item not found")?.0;
+        if flat.opaque_contained(text_id) { return Err("Cannot edit text inside an opaque container"); }
+        let idx = flat.span(text_id).ok_or("Text item not found")?.0;
         if let Record::Text(t) = &mut flat.records[idx] {
             t.links = links.into();
         } else {
@@ -1216,8 +1217,8 @@ impl VectorObject {
         media: &[Image], placement: Affine64, extra_updates: &[TextUpdate],
     ) -> Result<Self, &'static str> {
         let mut flat = FlatTree::from_object(self);
-        if flat.opaque_contained.contains(&text_id) { return Err("Cannot edit text inside an opaque container"); }
-        let idx = flat.spans.get(&text_id).ok_or("Text item not found")?.0;
+        if flat.opaque_contained(text_id) { return Err("Cannot edit text inside an opaque container"); }
+        let idx = flat.span(text_id).ok_or("Text item not found")?.0;
         let Record::Text(t) = &flat.records[idx] else { return Err("Item is not a text"); };
         let links = t.links.clone();
         apply_grow_scales(&mut flat, frame, &links, result.fit)?;
@@ -1235,9 +1236,11 @@ impl VectorObject {
         if target_id == source_id { return Err("Cannot join a balloon with itself"); }
         let mut flat = FlatTree::from_object(self);
         let ((t_idx, target_path), (s_idx, source_path)) = (editable_path(&flat, target_id)?, editable_path(&flat, source_id)?);
+        let target_parent = flat.parent(target_id).ok_or("Balloon path not found")?;
+        let source_parent = flat.parent(source_id).ok_or("Balloon path not found")?;
         let delta = valid_affine(
-            flat.parent_affine(flat.parents[&target_id]).and_then(Affine64::inverse).ok_or("Cannot join across nonlinear group steps")?
-                .compose(flat.parent_affine(flat.parents[&source_id]).ok_or("Cannot join across nonlinear group steps")?),
+            flat.parent_affine(target_parent).and_then(Affine64::inverse).ok_or("Cannot join across nonlinear group steps")?
+                .compose(flat.parent_affine(source_parent).ok_or("Cannot join across nonlinear group steps")?),
         ).ok_or("Invalid relative placement")?;
         let clips_ok = match (&target_path.clip, &source_path.clip) {
             (None, None) => true,
@@ -1251,7 +1254,7 @@ impl VectorObject {
         let source_recipe = if delta.is_identity() { raw_source } else { raw_source.transformed(delta).ok_or("Cannot join across a non-similarity group transform")? };
         let (merged, key_map, link_key) = target_recipe.merge(&source_recipe, link)?;
         let mut slots = self.slots().to_vec();
-        rewrite_linked_records(self, &mut flat.records, &mut slots, source_id, text_updates, |has_upd, pid, key| {
+        rewrite_linked_records(self, &flat.tree, &mut flat.records, &mut slots, source_id, text_updates, |has_upd, pid, key| {
             if pid != source_id { return Ok(LinkAction::Keep); }
             if key > 0 { Ok(LinkAction::Rebind(target_id, *key_map.get(&key).ok_or("Linked source balloon body missing")?)) }
             else if let Some(only_k) = single_key { Ok(LinkAction::Rebind(target_id, key_map[&only_k])) }
@@ -1259,10 +1262,9 @@ impl VectorObject {
             else { Err("Joining a tailed balloon referenced as a whole requires recomposing its text") }
         })?;
         flat.records[t_idx] = Record::Path(target_path.with_balloon(merged)?);
-        let target_parent = flat.parents[&target_id];
         let lift: Vec<usize> = flat.records.iter().enumerate().skip(t_idx + 1).filter_map(|(i, rec)| {
             let Record::Text(t) = rec else { return None };
-            (flat.parents.get(&t.id) == Some(&target_parent) && t.links.contains(&target_id)).then_some(i)
+            (flat.parent(t.id) == Some(target_parent) && t.links.contains(&target_id)).then_some(i)
         }).collect();
         let mut out = Vec::with_capacity(flat.records.len().saturating_sub(1));
         for (i, rec) in flat.records.iter().enumerate() {
@@ -1282,7 +1284,7 @@ impl VectorObject {
         let new_id = self.allocate_id();
         let new_path = PathItem { clip: path.clip.clone(), hidden: path.hidden, locked: path.locked, ..PathItem::new_balloon(new_id, extracted, path.style.clone())? };
         let mut slots = self.slots().to_vec();
-        rewrite_linked_records(self, &mut flat.records, &mut slots, path_id, text_updates, |_, pid, key| {
+        rewrite_linked_records(self, &flat.tree, &mut flat.records, &mut slots, path_id, text_updates, |_, pid, key| {
             Ok(if pid == path_id && extracted_bodies.contains(&key) { LinkAction::Rebind(new_id, key) } else { LinkAction::Keep })
         })?;
         flat.records[idx] = Record::Path(path.with_balloon(remaining)?);
@@ -1297,7 +1299,7 @@ impl VectorObject {
         let (idx, path) = editable_path(&flat, path_id)?;
         let (remaining, removed_tails) = path.balloon.as_ref().ok_or("Path has no balloon recipe")?.remove_body(body_key)?;
         let mut slots = self.slots().to_vec();
-        rewrite_linked_records(self, &mut flat.records, &mut slots, path_id, text_updates, |_, pid, key| {
+        rewrite_linked_records(self, &flat.tree, &mut flat.records, &mut slots, path_id, text_updates, |_, pid, key| {
             Ok(if pid == path_id && key == body_key { if remove_regions { LinkAction::Drop } else { LinkAction::Detach } } else { LinkAction::Keep })
         })?;
         flat.records[idx] = Record::Path(path.with_balloon(remaining)?);
@@ -1320,12 +1322,12 @@ impl VectorObject {
             let (_, extracted, _) = recipe.partition(body_keys)?;
             let ext_id = self.allocate_id();
             let ext_path = PathItem { clip: path.clip.clone(), hidden: path.hidden, locked: path.locked, ..PathItem::new_balloon(ext_id, extracted, path.style.clone())? };
-            let (tree, mut slots) = (ItemTree::from_chunks(self.chunks()), self.slots().to_vec());
+            let mut slots = self.slots().to_vec();
             for &tid in text_ids {
-                if flat.opaque_contained.contains(&tid) { return Err("Copy the whole layer to include settled or opaque items"); }
-                let t_idx = flat.spans.get(&tid).ok_or("Text item not found")?.0;
+                if flat.opaque_contained(tid) { return Err("Copy the whole layer to include settled or opaque items"); }
+                let t_idx = flat.span(tid).ok_or("Text item not found")?.0;
                 let Record::Text(text) = &mut flat.records[t_idx] else { return Err("Item is not a text"); };
-                rewrite_text_links(self, &tree, text, &mut slots, LinkRewrite { refresh_result: true, allow_clip_detach: false, drop_links: true }, |id| id == path_id, |pid, key| {
+                rewrite_text_links(self, &flat.tree, text, &mut slots, LinkRewrite { refresh_result: true, allow_clip_detach: false, drop_links: true }, |id| id == path_id, |pid, key| {
                     Ok(if pid == path_id && key > 0 && body_keys.contains(&key) { LinkAction::Rebind(ext_id, key) } else { LinkAction::Keep })
                 })?;
             }
