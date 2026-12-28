@@ -57,10 +57,33 @@ impl PenEvent {
 }
 
 const TILTING_PENS: usize = 16;
+const LEAN_SETTLE_SECONDS: f32 = 0.04;
+const STEADY_LEAN: f32 = std::f32::consts::PI / 12.;
+
+struct TiltingPen { device_id: u64, toward: [f32; 2], timestamp_ns: u64 }
+
+impl TiltingPen {
+    fn steady(&mut self, tilt_radians: [f32; 2], timestamp_ns: Option<u64>) -> [f32; 2] {
+        let tilt = radial_tilt(tilt_radians);
+        let lean = tilt[0].hypot(tilt[1]);
+        if lean == 0. { return tilt_radians; }
+        let along = tilt.map(|axis| axis / lean);
+        if let Some(now) = timestamp_ns.filter(|now| *now > self.timestamp_ns) {
+            let seconds = (now - self.timestamp_ns) as f32 * 1e-9;
+            let follow = 1. - (-seconds * (lean / STEADY_LEAN).min(1.) / LEAN_SETTLE_SECONDS).exp();
+            self.toward = std::array::from_fn(|axis| self.toward[axis] + follow * (along[axis] - self.toward[axis]));
+            self.timestamp_ns = now;
+        }
+        let length = self.toward[0].hypot(self.toward[1]);
+        if self.toward == along || length == 0. { return tilt_radians; }
+        let (side, up) = lean.sin_cos();
+        self.toward.map(|axis| (side * axis / length).atan2(up))
+    }
+}
 
 pub struct PenInput {
     contacts: Box<[Option<PenEvent>]>,
-    tilting: std::collections::VecDeque<u64>,
+    tilting: std::collections::VecDeque<TiltingPen>,
 }
 impl Default for PenInput {
     fn default()->Self {Self {contacts:vec![None;16].into_boxed_slice(),tilting:Default::default()}}
@@ -85,11 +108,14 @@ impl PenInput {
                 timestamp_ns:event.timestamp_ns.max(previous.timestamp_ns),..previous};
         }
         if event.tool.is_pen() {
-            if event.tilt_radians!=[0.;2] && !self.tilting.contains(&event.device_id) {
+            if event.tilt_radians!=[0.;2] && !self.tilting.iter().any(|pen|pen.device_id==event.device_id) {
                 if self.tilting.len()==TILTING_PENS {self.tilting.pop_front();}
-                self.tilting.push_back(event.device_id);
+                self.tilting.push_back(TiltingPen {device_id:event.device_id,toward:[0.;2],timestamp_ns:0});
             }
-            if self.tilting.contains(&event.device_id) {event.flags.0|=SampleFlags::MEASURED_TILT.0;}
+            if let Some(pen)=self.tilting.iter_mut().find(|pen|pen.device_id==event.device_id) {
+                event.flags.0|=SampleFlags::MEASURED_TILT.0;
+                event.tilt_radians=pen.steady(event.tilt_radians,real.then_some(event.timestamp_ns));
+            }
         }
         if real {
             match event.phase {
@@ -579,6 +605,69 @@ mod tests {
                 SampleFlags::NONE
             },
             ..crate::test_support::event(sequence, PenPhase::Move, sequence as f32)
+        }
+    }
+
+    fn leaning(sequence: u64, phase: PenPhase, lean: f32, toward: f32) -> PenEvent {
+        let (lean, toward) = (lean.to_radians(), toward.to_radians());
+        let whole_degrees = |along: f32| (lean.sin() * along).atan2(lean.cos()).to_degrees().round().to_radians();
+        PenEvent {
+            tool: ToolKind::Pen, timestamp_ns: 1_000_000_000 + sequence * 4_000_000,
+            tilt_radians: [toward.cos(), toward.sin()].map(whole_degrees),
+            ..crate::test_support::event(sequence, phase, sequence as f32)
+        }
+    }
+
+    fn lean_and_direction(event: PenEvent) -> [f32; 2] {
+        let [x, y] = radial_tilt(event.tilt_radians);
+        [x.hypot(y), y.atan2(x)].map(f32::to_degrees)
+    }
+
+    #[test]
+    fn the_direction_a_pen_leans_to_is_steady_and_follows_the_wrist() {
+        for (lean, most_noise, most_delay) in [(6., 1.2, 17.), (10., 0.8, 11.), (15., 0.6, 8.), (20., 0.6, 8.), (45., 0.5, 8.)] {
+            let mut input = PenInput::default();
+            let mut before: Option<f32> = None;
+            for i in 0..200u64 {
+                let shake = [0.35f32, -0.45, 0.1, 0.45, -0.2, -0.4, 0.3][i as usize % 7];
+                let phase = match i { 0..50 => PenPhase::Hover, 50 => PenPhase::Down, _ => PenPhase::Move };
+                let raw = leaning(i, phase, lean, 33. + (shake / lean.to_radians().sin()));
+                let steady = input.filter(raw).unwrap();
+                assert!((lean_and_direction(steady)[0] - lean_and_direction(raw)[0]).abs() < 0.001, "the filter leaves the lean alone");
+                let toward = lean_and_direction(steady)[1];
+                if i > 20 { assert!((toward - before.unwrap()).abs() < most_noise, "{lean} degrees, sample {i}: the direction jumps from {before:?} to {toward}"); }
+                before = Some(toward);
+                assert!((lean_and_direction(input.filter(steady).unwrap())[1] - toward).abs() < 0.001, "a sample that is seen twice stays as it is");
+                let predicted = PenEvent { flags: SampleFlags::PREDICTED, ..leaning(i + 1, PenPhase::Move, lean, 80.) };
+                if i > 50 { assert!((lean_and_direction(input.filter(predicted).unwrap())[1] - toward).abs() < 0.001, "a guess can't turn the pen"); }
+            }
+            for i in 200..325u64 {
+                let wrist = 33. + (i - 200) as f32 * 0.72;
+                let toward = lean_and_direction(input.filter(leaning(i, PenPhase::Move, lean, wrist)).unwrap())[1];
+                let behind = (wrist - toward + 180.).rem_euclid(360.) - 180.;
+                assert!((-3. ..most_delay + 3.).contains(&behind), "{lean} degrees, sample {i}: {behind} degrees behind the wrist");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pen_flicked_over_to_its_other_side_turns_the_tip_at_once() {
+        for (lean, flick) in [(20f32, 15u64), (30., 15), (30., 30), (45., 20), (45., 50)] {
+            let mut input = PenInput::default();
+            let (mut toward, mut turned, mut arrived) = (33f32, 0., None);
+            for i in 0..flick + 100 {
+                let across = lean * (1. - 2. * (i.saturating_sub(50) as f32 / flick as f32).min(1.));
+                let pen = leaning(i, PenPhase::Move, across.hypot(1.), 33. + 1f32.atan2(across).to_degrees());
+                let raw = lean_and_direction(pen);
+                let now = lean_and_direction(input.filter(pen).unwrap())[1];
+                if across < 0. && raw[0] >= 15. { arrived.get_or_insert(i + 10); }
+                if arrived.is_some_and(|arrived| i >= arrived) {
+                    assert!(((now - raw[1] + 180.).rem_euclid(360.) - 180.).abs() < 30., "{lean} degrees in {flick} samples: 40 ms after the flick the tip points to {now}, the pen to {}", raw[1]);
+                }
+                turned += ((now - toward + 180.).rem_euclid(360.) - 180.).abs();
+                toward = now;
+            }
+            assert!(turned < 200., "{lean} degrees in {flick} samples: the tip turns {turned} degrees to reach the other side");
         }
     }
 

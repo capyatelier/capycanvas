@@ -47,6 +47,7 @@ pub(crate) struct RawWebPointerSample {
     pub(crate) buttons: u16,
     pub(crate) pressure: f32,
     pub(crate) tilt_deg: [i32; 2],
+    pub(crate) altitude_azimuth: [f64; 2],
     pub(crate) twist_deg: i32,
     pub(crate) time_stamp_ms: f64,
 }
@@ -149,6 +150,13 @@ fn pen_touches(sample: &RawWebPointerSample) -> bool {
     sample.buttons & 1 != 0 || sample.pressure.is_finite() && sample.pressure > 0.0
 }
 
+fn pen_tilt(tilt_deg: [i32; 2], [altitude, azimuth]: [f64; 2]) -> [f32; 2] {
+    let fine = [azimuth.cos(), azimuth.sin()].map(|along| (altitude.cos() * along).atan2(altitude.sin()));
+    let whole = tilt_deg.map(|deg| f64::from(deg).to_radians());
+    let agree = fine.iter().zip(whole).all(|(fine, whole)| (fine - whole).abs() < 1.01f64.to_radians());
+    if agree { fine } else { whole }.map(|angle| angle as f32)
+}
+
 fn build_pen_sample(
     raw: &RawWebPointerSample,
     phase: PenPhase,
@@ -160,7 +168,7 @@ fn build_pen_sample(
     Some(Sample {
         position,
         pressure: raw.pressure,
-        tilt: [(raw.tilt_deg[0] as f32).to_radians(), (raw.tilt_deg[1] as f32).to_radians()],
+        tilt: pen_tilt(raw.tilt_deg, raw.altitude_azimuth),
         twist: (raw.twist_deg as f32).to_radians(),
         distance: 0.0,
         time_ns,
@@ -559,9 +567,20 @@ mod tests {
             buttons,
             pressure,
             tilt_deg: [12, -8],
+            altitude_azimuth: [f64::NAN; 2],
             twist_deg: 0,
             time_stamp_ms,
         }
+    }
+
+    #[test]
+    fn a_pen_leans_by_fractions_of_a_degree_where_the_browser_gives_them() {
+        let close = |tilt: [f32; 2], expected: [f32; 2]| tilt.iter().zip(expected).all(|(tilt, expected)| (tilt.to_degrees() - expected).abs() < 0.01);
+        let chrome = [85.898f64.to_radians(), 34.06f64.to_radians()];
+        assert!(close(pen_tilt([3, 2], chrome), [3.4, 2.3]));
+        assert!(close(pen_tilt([3, 2], [f64::NAN; 2]), [3., 2.]), "a browser without the angles");
+        assert!(close(pen_tilt([30, -20], [std::f64::consts::FRAC_PI_2, 0.]), [30., -20.]), "a browser that leaves the angles at their defaults");
+        assert!(close(pen_tilt([0, 0], [std::f64::consts::FRAC_PI_2, 0.]), [0., 0.]));
     }
 
     #[test]

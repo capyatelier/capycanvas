@@ -54,6 +54,10 @@ extern "C" {
     fn coalesced_events(this: &PrecisePointerEvent) -> js_sys::Array;
     #[wasm_bindgen(method, js_name = getPredictedEvents)]
     fn predicted_events(this: &PrecisePointerEvent) -> js_sys::Array;
+    #[wasm_bindgen(method, getter, js_name = altitudeAngle)]
+    fn altitude_angle(this: &PrecisePointerEvent) -> f64;
+    #[wasm_bindgen(method, getter, js_name = azimuthAngle)]
+    fn azimuth_angle(this: &PrecisePointerEvent) -> f64;
 
     #[wasm_bindgen(extends = web_sys::InputEvent)]
     type RichInputEvent;
@@ -1542,6 +1546,7 @@ impl LoopBody for ShellCommands {
 fn raw_pointer_sample(event: &web_sys::PointerEvent) -> RawWebPointerSample {
     let mouse: &web_sys::MouseEvent = event.as_ref();
     let precise: &PreciseMouseEvent = mouse.unchecked_ref();
+    let pen: &PrecisePointerEvent = event.unchecked_ref();
     RawWebPointerSample {
         pointer_id: event.pointer_id(),
         pointer_type: event.pointer_type(),
@@ -1550,6 +1555,7 @@ fn raw_pointer_sample(event: &web_sys::PointerEvent) -> RawWebPointerSample {
         buttons: event.buttons(),
         pressure: event.pressure(),
         tilt_deg: [event.tilt_x(), event.tilt_y()],
+        altitude_azimuth: [pen.altitude_angle(), pen.azimuth_angle()],
         twist_deg: event.twist(),
         time_stamp_ms: event.time_stamp(),
     }
