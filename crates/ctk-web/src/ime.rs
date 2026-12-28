@@ -7,14 +7,31 @@ use ctk::text_edit::{
 use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, PrimaryModifier, TextFieldKind};
 use ctk_scene::Rect;
 
+use ctk_runtime::ime::{ImeEdit, utf16_len, utf16_to_byte};
+
 const KEYSYM_F1: u32 = 0xffbe;
-use ctk_runtime::ime::ImeEdit;
+const WINDOW_HALF_CHARS: usize = 256;
+const MAX_SELECTION_CHARS: usize = 512;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FieldWindow {
+    pub(crate) text: String,
+    pub(crate) selection: Range<usize>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DomText<'a> {
     CompositionUpdate { data: &'a str, cursor: Option<Range<usize>> },
     CompositionEnd(&'a str),
-    BeforeInput { input_type: &'a str, data: Option<&'a str>, composing: bool, primary_modifier: PrimaryModifier },
+    BeforeInput {
+        input_type: &'a str,
+        data: Option<&'a str>,
+        target_range: Option<Range<usize>>,
+        selection: Range<usize>,
+        composing: bool,
+        cancelable: bool,
+        primary_modifier: PrimaryModifier,
+    },
     Key { key: &'a str, code: &'a str, pressed: bool, repeat: bool, composing: bool, editing: bool, modifiers: KeyModifiers },
 }
 
@@ -35,10 +52,91 @@ pub(crate) struct TextareaBox {
 }
 
 pub(crate) fn composition_cursor(origin_utf16: usize, preedit: &str, sel_start: usize, sel_end: usize) -> Range<usize> {
-    let len = ctk_runtime::ime::utf16_len(preedit);
+    let len = utf16_len(preedit);
     let start = sel_start.saturating_sub(origin_utf16).min(len);
     let end = sel_end.saturating_sub(origin_utf16).min(len).max(start);
     start..end
+}
+
+fn floor_boundary(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
+}
+
+pub(crate) fn paragraph_window(surrounding: &str, cursor_byte: u32, anchor_byte: u32) -> FieldWindow {
+    let cursor = floor_boundary(surrounding, cursor_byte as usize);
+    let anchor = floor_boundary(surrounding, anchor_byte as usize);
+    let (sel_start, sel_end) = (cursor.min(anchor), cursor.max(anchor));
+    let is_break = |ch: char| matches!(ch, '\n' | '\u{2028}');
+    let para_start = surrounding[..sel_start]
+        .rfind(is_break)
+        .map_or(0, |at| at + surrounding[at..].chars().next().map_or(0, char::len_utf8));
+    let para_end = surrounding[sel_end..].find(is_break).map_or(surrounding.len(), |at| sel_end + at);
+    let para = &surrounding[para_start..para_end];
+    let (s, e) = (sel_start - para_start, sel_end - para_start);
+    let win_start = para[..s].char_indices().rev().nth(WINDOW_HALF_CHARS - 1).map_or(0, |(at, _)| at);
+    let (sel_end_byte, win_end) = match para[s..e].char_indices().nth(MAX_SELECTION_CHARS) {
+        Some((cut, _)) => (s + cut, s + cut),
+        None => (e, para[e..].char_indices().nth(WINDOW_HALF_CHARS).map_or(para.len(), |(at, _)| e + at)),
+    };
+    let start_u16 = utf16_len(&para[win_start..s]);
+    let end_u16 = utf16_len(&para[win_start..sel_end_byte]);
+    FieldWindow { text: para[win_start..win_end].to_owned(), selection: start_u16..end_u16 }
+}
+
+pub(crate) fn replacement_edits(selection: Range<usize>, target: Option<Range<usize>>, text: &str) -> Vec<ImeEdit> {
+    let mut edits = Vec::new();
+    if let Some(range) = target {
+        let before = selection.start.saturating_sub(range.start);
+        let after = range.end.saturating_sub(selection.end);
+        if before + after > 0 {
+            edits.push(ImeEdit::DeleteSurrounding { before, after });
+        }
+    }
+    edits.push(ImeEdit::Commit(text.into()));
+    edits
+}
+
+pub(crate) fn diff_field_edit(before: &FieldWindow, after_text: &str, after_selection: Range<usize>) -> Vec<WebTextInput> {
+    if before.text == after_text {
+        return Vec::new();
+    }
+    let sel_start = utf16_to_byte(&before.text, before.selection.start);
+    let sel_end = utf16_to_byte(&before.text, before.selection.end).max(sel_start);
+    let after_sel_start = utf16_to_byte(after_text, after_selection.start);
+    let after_sel_end = utf16_to_byte(after_text, after_selection.end).max(after_sel_start);
+    let prefix: usize = before.text[..sel_start]
+        .chars()
+        .zip(after_text[..after_sel_start].chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    let suffix: usize = before.text[sel_end..]
+        .chars()
+        .rev()
+        .zip(after_text[after_sel_end..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    let del_start = prefix;
+    let del_end = before.text.len() - suffix;
+    let delete_before = utf16_len(&before.text[del_start..sel_start]);
+    let delete_after = utf16_len(&before.text[sel_end..del_end]);
+    let inserted = &after_text[prefix..after_text.len() - suffix];
+    if delete_before == 0 && delete_after == 0 && matches!(inserted, "\n" | "\r") {
+        return vec![WebTextInput::Key(KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }.into())];
+    }
+    let mut edits = Vec::new();
+    if delete_before + delete_after > 0 {
+        edits.push(WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: delete_before, after: delete_after }));
+    }
+    if !inserted.is_empty() || (sel_start < sel_end && delete_before == 0 && delete_after == 0) {
+        edits.push(WebTextInput::Edit(ImeEdit::Commit(inserted.into())));
+    }
+    edits
 }
 
 pub(crate) fn textarea_layout(rect: Rect, vertical: bool, viewport: [f32; 2]) -> TextareaBox {
@@ -60,25 +158,28 @@ pub(crate) fn textarea_layout(rect: Rect, vertical: bool, viewport: [f32; 2]) ->
 }
 
 impl DomText<'_> {
-    pub(crate) fn convert(&self) -> Option<WebTextInput> {
-        let press = |keysym, modifiers| Some(WebTextInput::Key(KeyPress { keysym, utf8: String::new(), modifiers }.into()));
+    pub(crate) fn convert(&self) -> Vec<WebTextInput> {
+        let press = |keysym, modifiers| vec![WebTextInput::Key(KeyPress { keysym, utf8: String::new(), modifiers }.into())];
         match self {
-            Self::CompositionUpdate { data, cursor } => Some(WebTextInput::Edit(ImeEdit::Preedit { text: (*data).into(), cursor: cursor.clone() })),
-            Self::CompositionEnd("") => Some(WebTextInput::Edit(ImeEdit::Preedit { text: String::new(), cursor: None })),
-            Self::CompositionEnd(data) => Some(WebTextInput::Edit(ImeEdit::Commit((*data).into()))),
-            Self::BeforeInput { composing: true, .. } => None,
-            Self::BeforeInput { input_type, data, primary_modifier, .. } => match *input_type {
-                "insertText" => data.map(|text| WebTextInput::Edit(ImeEdit::Commit(text.into()))),
+            Self::CompositionUpdate { data, cursor } => vec![WebTextInput::Edit(ImeEdit::Preedit { text: (*data).into(), cursor: cursor.clone() })],
+            Self::CompositionEnd("") => vec![WebTextInput::Edit(ImeEdit::Preedit { text: String::new(), cursor: None })],
+            Self::CompositionEnd(data) => vec![WebTextInput::Edit(ImeEdit::Commit((*data).into()))],
+            Self::BeforeInput { composing: true, .. } => Vec::new(),
+            Self::BeforeInput { input_type, data, target_range, selection, cancelable, primary_modifier, .. } => match *input_type {
+                "insertText" if *cancelable => data.map(|text| WebTextInput::Edit(ImeEdit::Commit(text.into()))).into_iter().collect(),
+                "insertReplacementText" if *cancelable && (target_range.is_some() || !selection.is_empty()) => data
+                    .map(|text| replacement_edits(selection.clone(), target_range.clone(), text).into_iter().map(WebTextInput::Edit).collect())
+                    .unwrap_or_default(),
                 "insertLineBreak" | "insertParagraph" => press(KEYSYM_RETURN, KeyModifiers::default()),
-                "deleteContentBackward" => press(KEYSYM_BACKSPACE, KeyModifiers::default()),
-                "deleteContentForward" => press(KEYSYM_DELETE, KeyModifiers::default()),
+                "deleteContentBackward" if *cancelable => press(KEYSYM_BACKSPACE, KeyModifiers::default()),
+                "deleteContentForward" if *cancelable => press(KEYSYM_DELETE, KeyModifiers::default()),
                 "deleteWordBackward" => press(KEYSYM_BACKSPACE, KeyModifiers::press_word(*primary_modifier)),
                 "deleteWordForward" => press(KEYSYM_DELETE, KeyModifiers::press_word(*primary_modifier)),
-                _ => None,
+                _ => Vec::new(),
             },
-            Self::Key { composing: true, modifiers, .. } if !modifiers.shortcut() => None,
+            Self::Key { composing: true, modifiers, .. } if !modifiers.shortcut() => Vec::new(),
             Self::Key { key: "Shift" | "Control" | "Alt" | "Meta" | "AltGraph", modifiers, .. } => {
-                Some(WebTextInput::Key(KeyEvent::Modifiers(*modifiers)))
+                vec![WebTextInput::Key(KeyEvent::Modifiers(*modifiers))]
             }
             Self::Key { key, code, pressed, repeat, editing, modifiers, .. } => {
                 let (key, code, pressed, repeat, editing, modifiers) = (*key, *code, *pressed, *repeat, *editing, *modifiers);
@@ -94,10 +195,10 @@ impl DomText<'_> {
                         let ch = match (physical, chars.next(), chars.next()) {
                             (Some(physical), _, _) => physical,
                             (None, Some(ch), None) => ch,
-                            _ => return None,
+                            _ => return Vec::new(),
                         };
                         if editing && !shortcut {
-                            return None;
+                            return Vec::new();
                         }
                         let keysym = if u32::from(ch) < 0x100 { u32::from(ch) } else { 0x0100_0000 | u32::from(ch) };
                         (keysym, if shortcut || modifiers.alt { String::new() } else { key.into() })
@@ -108,7 +209,7 @@ impl DomText<'_> {
                     (true, true) => KeyEvent::Press { key: KeyPress { keysym, utf8, modifiers }, phase: KeyPhase::Repeat },
                     (true, false) => KeyPress { keysym, utf8, modifiers }.into(),
                 };
-                Some(WebTextInput::Key(event))
+                vec![WebTextInput::Key(event)]
             }
         }
     }
@@ -184,15 +285,15 @@ mod tests {
         let events = [
             DomText::Key { key: "Process", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
             DomText::CompositionUpdate { data: "ㅎ", cursor: None },
-            DomText::BeforeInput { input_type: "insertCompositionText", data: Some("하"), composing: true, primary_modifier: PrimaryModifier::Control },
+            DomText::BeforeInput { input_type: "insertCompositionText", data: Some("하"), target_range: None, selection: 1..1, composing: true, cancelable: false, primary_modifier: PrimaryModifier::Control },
             DomText::CompositionUpdate { data: "한", cursor: None },
             DomText::Key { key: "Enter", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
             DomText::CompositionEnd("한"),
-            DomText::BeforeInput { input_type: "insertText", data: Some("!"), composing: false, primary_modifier: PrimaryModifier::Control },
+            DomText::BeforeInput { input_type: "insertText", data: Some("!"), target_range: None, selection: 2..2, composing: false, cancelable: true, primary_modifier: PrimaryModifier::Control },
             DomText::CompositionUpdate { data: "´", cursor: None },
             DomText::CompositionEnd(""),
         ];
-        let stream: Vec<_> = events.iter().filter_map(DomText::convert).filter_map(|input| match input {
+        let stream: Vec<_> = events.iter().flat_map(DomText::convert).filter_map(|input| match input {
             WebTextInput::Edit(edit) => composer.edit(edit),
             WebTextInput::Key(_) => None,
         }).collect();
@@ -209,36 +310,36 @@ mod tests {
     fn ime_k_web_keys_reach_the_app_and_editing_keys_stay_out_of_compositions() {
         let plain = KeyModifiers::default();
         let key = |key, pressed, editing, modifiers| DomText::Key { key, code: "", pressed, repeat: false, composing: false, editing, modifiers }.convert();
-        let press = |keysym, utf8: &str, modifiers| Some(WebTextInput::Key(KeyPress { keysym, utf8: utf8.into(), modifiers }.into()));
+        let press = |keysym, utf8: &str, modifiers| vec![WebTextInput::Key(KeyPress { keysym, utf8: utf8.into(), modifiers }.into())];
         assert_eq!(key("Enter", true, true, plain), press(KEYSYM_RETURN, "", plain));
         assert_eq!(key("b", true, false, plain), press(u32::from(b'b'), "b", plain));
-        assert_eq!(key("b", false, false, plain), Some(WebTextInput::Key(KeyEvent::End(KeyEnd::Released(u32::from(b'b'))))));
+        assert_eq!(key("b", false, false, plain), vec![WebTextInput::Key(KeyEvent::End(KeyEnd::Released(u32::from(b'b'))))]);
         assert_eq!(key("ж", true, false, plain), press(0x0100_0436, "ж", plain));
-        assert_eq!(key("b", true, true, plain), None);
+        assert!(key("b", true, true, plain).is_empty());
         let ctrl = KeyModifiers { ctrl: true, ..plain };
         assert_eq!(key("z", true, true, ctrl), press(u32::from(b'z'), "", ctrl));
         assert_eq!(key("F10", true, false, plain), press(0xffc7, "", plain));
         let shift = KeyModifiers { shift: true, ..plain };
-        assert_eq!(key("Shift", true, false, shift), Some(WebTextInput::Key(KeyEvent::Modifiers(shift))));
+        assert_eq!(key("Shift", true, false, shift), vec![WebTextInput::Key(KeyEvent::Modifiers(shift))]);
         let alt = KeyModifiers { alt: true, ..plain };
         for (name, pressed, held) in [("Alt", true, alt), ("Alt", false, plain), ("AltGraph", true, KeyModifiers { ctrl: true, ..alt }), ("Meta", false, plain)] {
-            assert_eq!(key(name, pressed, true, held), Some(WebTextInput::Key(KeyEvent::Modifiers(held))), "{name} {pressed}");
+            assert_eq!(key(name, pressed, true, held), vec![WebTextInput::Key(KeyEvent::Modifiers(held))], "{name} {pressed}");
         }
-        assert_eq!(DomText::Key { key: "Escape", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: plain }.convert(), None);
+        assert!(DomText::Key { key: "Escape", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: plain }.convert().is_empty());
         assert_eq!(DomText::Key { key: "s", code: "KeyS", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b's'), "", ctrl));
         assert_eq!(DomText::Key { key: "Process", code: "KeyS", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b's'), "", ctrl));
         assert_eq!(DomText::Key { key: "Process", code: "KeyZ", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b'z'), "", ctrl));
-        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: false, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
-        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: true, primary_modifier: PrimaryModifier::Control }.convert(), None);
+        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, target_range: None, selection: 0..0, composing: false, cancelable: true, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
+        assert!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, target_range: None, selection: 0..0, composing: true, cancelable: true, primary_modifier: PrimaryModifier::Control }.convert().is_empty());
     }
 
     #[test]
     fn web_word_deletes_use_the_word_modifier_of_the_keyboard() {
-        let press = |keysym, modifiers| Some(WebTextInput::Key(KeyPress { keysym, utf8: String::new(), modifiers }.into()));
+        let press = |keysym, modifiers| vec![WebTextInput::Key(KeyPress { keysym, utf8: String::new(), modifiers }.into())];
         for (primary_modifier, word) in [(PrimaryModifier::Control, KeyModifiers { ctrl: true, ..KeyModifiers::default() }),
             (PrimaryModifier::Command, KeyModifiers { alt: true, ..KeyModifiers::default() })] {
             let word = KeyModifiers { primary_modifier, ..word };
-            let delete = |input_type| DomText::BeforeInput { input_type, data: None, composing: false, primary_modifier }.convert();
+            let delete = |input_type| DomText::BeforeInput { input_type, data: None, target_range: None, selection: 0..0, composing: false, cancelable: true, primary_modifier }.convert();
             assert_eq!(delete("deleteWordBackward"), press(KEYSYM_BACKSPACE, word), "{primary_modifier:?}");
             assert_eq!(delete("deleteWordForward"), press(KEYSYM_DELETE, word), "{primary_modifier:?}");
             assert!(word.word() && !KeyModifiers { primary_modifier, ..KeyModifiers::default() }.word());
@@ -251,17 +352,17 @@ mod tests {
         let option = apple(KeyModifiers { alt: true, ..KeyModifiers::default() });
         let command_option = apple(KeyModifiers { alt: true, logo: true, ..KeyModifiers::default() });
         let key = |key, code, editing, modifiers| DomText::Key { key, code, pressed: true, repeat: false, composing: false, editing, modifiers }.convert();
-        let press = |keysym: char, modifiers| Some(WebTextInput::Key(KeyPress { keysym: u32::from(keysym), utf8: String::new(), modifiers }.into()));
+        let press = |keysym: char, modifiers| vec![WebTextInput::Key(KeyPress { keysym: u32::from(keysym), utf8: String::new(), modifiers }.into())];
         assert_eq!(key("π", "KeyP", false, option), press('p', option));
         assert_eq!(key("π", "KeyP", false, command_option), press('p', command_option));
         assert_eq!(key("\u{a0}", "Space", false, option), press(' ', option));
         assert_eq!(key("™", "Digit2", false, option), press('2', option));
         assert_eq!(key("Dead", "KeyE", false, option), press('e', option));
-        assert_eq!(key("π", "KeyP", true, option), None);
+        assert!(key("π", "KeyP", true, option).is_empty());
         assert_eq!(key("π", "KeyP", true, command_option), press('p', command_option));
         let other = KeyModifiers { alt: true, ..KeyModifiers::default() };
         assert_eq!(key("p", "KeyP", false, other), press('p', other));
-        assert_eq!(key("Dead", "KeyE", false, other), None);
+        assert!(key("Dead", "KeyE", false, other).is_empty());
     }
 
     #[test]
@@ -280,9 +381,9 @@ mod tests {
         assert_eq!(composition_cursor(5, "私は学校に行きます", 7, 14), 2..9);
         let mut composer = ImeComposer::default();
         composer.set_state(ctk::ImeCursorState { enabled: true, ..Default::default() });
-        let clause = DomText::CompositionUpdate { data: "私は学校に行きます", cursor: Some(2..9) }.convert().unwrap();
-        let WebTextInput::Edit(edit) = clause else { panic!("expected edit") };
-        let event = composer.edit(edit).unwrap();
+        let clause = DomText::CompositionUpdate { data: "私は学校に行きます", cursor: Some(2..9) }.convert();
+        let [WebTextInput::Edit(edit)] = clause.as_slice() else { panic!("expected edit: {clause:?}") };
+        let event = composer.edit(edit.clone()).unwrap();
         assert_eq!(event.preedit_cursor, Some((6, 27)));
 
         let horiz = textarea_layout(Rect::new(100.0, 200.0, 120.0, 48.0), false, [1200.0, 800.0]);
@@ -291,5 +392,116 @@ mod tests {
         assert_eq!((vert.width, vert.height, vert.font_size, vert.writing_mode), (52.0, 180.0, 52.0, "vertical-rl"));
         let zoomed = textarea_layout(Rect::new(900.0, 500.0, 600.0, 400.0), false, [1200.0, 800.0]);
         assert_eq!((zoomed.left, zoomed.top, zoomed.width, zoomed.height, zoomed.font_size), (900.0, 500.0, 300.0, 300.0, 240.0));
+    }
+
+    #[test]
+    fn hidden_field_window_keeps_surrounding_paragraph_with_utf16_selection_bounded() {
+        let text = "First line.\nSecond 😀 line\u{2028}Third";
+        let at_line2 = "First line.\nSecond 😀 ".len() as u32;
+        let win = paragraph_window(text, at_line2, at_line2);
+        assert_eq!(win, FieldWindow { text: "Second 😀 line".into(), selection: 10..10 });
+
+        let at_start = "First line.\n".len() as u32;
+        assert_eq!(paragraph_window(text, at_start, at_start), FieldWindow { text: "Second 😀 line".into(), selection: 0..0 });
+
+        let long = format!("{}X{}", "a".repeat(600), "b".repeat(600));
+        let mid = 600u32;
+        let bounded = paragraph_window(&long, mid, mid + 1);
+        assert_eq!(bounded.text.len(), 256 + 1 + 256);
+        assert_eq!(bounded.selection, 256..257);
+        assert_eq!(&bounded.text[256..257], "X");
+
+        let huge_sel = "z".repeat(2000);
+        let capped = paragraph_window(&huge_sel, 0, 2000);
+        assert_eq!(capped.text.len(), 512);
+        assert_eq!(capped.selection, 0..512);
+    }
+
+    #[test]
+    fn insert_replacement_text_and_direct_input_diffs_become_delete_and_commit() {
+        let mut composer = ImeComposer::default();
+        composer.set_state(ctk::ImeCursorState { enabled: true, surrounding_text: "café e".into(), cursor_byte: 7, anchor_byte: 7, ..Default::default() });
+        let with_range = DomText::BeforeInput {
+            input_type: "insertReplacementText",
+            data: Some("é"),
+            target_range: Some(5..6),
+            selection: 6..6,
+            composing: false,
+            cancelable: true,
+            primary_modifier: PrimaryModifier::Control,
+        }
+        .convert();
+        assert_eq!(with_range, [
+            WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: 1, after: 0 }),
+            WebTextInput::Edit(ImeEdit::Commit("é".into())),
+        ]);
+        for input in with_range {
+            if let WebTextInput::Edit(edit) = input {
+                composer.edit(edit);
+            }
+        }
+        assert_eq!(composer.state().surrounding_text, "café é");
+
+        let over_selection = DomText::BeforeInput {
+            input_type: "insertReplacementText",
+            data: Some("the"),
+            target_range: None,
+            selection: 0..3,
+            composing: false,
+            cancelable: true,
+            primary_modifier: PrimaryModifier::Control,
+        }
+        .convert();
+        assert_eq!(over_selection, [WebTextInput::Edit(ImeEdit::Commit("the".into()))]);
+
+        let no_range_empty_sel = DomText::BeforeInput {
+            input_type: "insertReplacementText",
+            data: Some("the"),
+            target_range: None,
+            selection: 3..3,
+            composing: false,
+            cancelable: true,
+            primary_modifier: PrimaryModifier::Control,
+        }
+        .convert();
+        assert!(no_range_empty_sel.is_empty());
+
+        let before = FieldWindow { text: "café e".into(), selection: 6..6 };
+        assert_eq!(diff_field_edit(&before, "café é", 6..6), [
+            WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: 1, after: 0 }),
+            WebTextInput::Edit(ImeEdit::Commit("é".into())),
+        ]);
+        assert_eq!(diff_field_edit(&FieldWindow { text: "aa".into(), selection: 1..1 }, "a", 0..0), [
+            WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: 1, after: 0 }),
+        ]);
+        assert_eq!(diff_field_edit(&FieldWindow { text: "aa".into(), selection: 1..1 }, "a", 1..1), [
+            WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: 0, after: 1 }),
+        ]);
+        assert_eq!(diff_field_edit(&FieldWindow { text: "a😀".into(), selection: 3..3 }, "a", 1..1), [
+            WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: 2, after: 0 }),
+        ]);
+        assert_eq!(diff_field_edit(&FieldWindow { text: "teh".into(), selection: 3..3 }, "the", 3..3), [
+            WebTextInput::Edit(ImeEdit::DeleteSurrounding { before: 2, after: 0 }),
+            WebTextInput::Edit(ImeEdit::Commit("he".into())),
+        ]);
+        assert_eq!(diff_field_edit(&FieldWindow { text: "hello".into(), selection: 1..4 }, "ho", 1..1), [
+            WebTextInput::Edit(ImeEdit::Commit(String::new())),
+        ]);
+        assert_eq!(diff_field_edit(&FieldWindow { text: "ab".into(), selection: 2..2 }, "ab\n", 3..3), [
+            WebTextInput::Key(KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }.into()),
+        ]);
+        assert!(diff_field_edit(&before, "café e", 6..6).is_empty());
+
+        assert!(DomText::BeforeInput {
+            input_type: "deleteContentBackward",
+            data: None,
+            target_range: None,
+            selection: 3..3,
+            composing: false,
+            cancelable: false,
+            primary_modifier: PrimaryModifier::Control,
+        }
+        .convert()
+        .is_empty());
     }
 }

@@ -16,7 +16,10 @@ use crate::wheel_pinch::{PinchStep, RawWheelPinchEvent, WebWheelPinch, WheelDeci
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
-use crate::ime::{DomText, WebTextInput, composition_cursor, keyboard_attributes, textarea_layout};
+use crate::ime::{
+    DomText, FieldWindow, TextareaBox, WebTextInput, composition_cursor, diff_field_edit, keyboard_attributes, paragraph_window,
+    textarea_layout,
+};
 use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
@@ -51,6 +54,11 @@ extern "C" {
     fn coalesced_events(this: &PrecisePointerEvent) -> js_sys::Array;
     #[wasm_bindgen(method, js_name = getPredictedEvents)]
     fn predicted_events(this: &PrecisePointerEvent) -> js_sys::Array;
+
+    #[wasm_bindgen(extends = web_sys::InputEvent)]
+    type RichInputEvent;
+    #[wasm_bindgen(method, js_name = getTargetRanges)]
+    fn target_ranges(this: &RichInputEvent) -> js_sys::Array;
 }
 
 const LAYERS: [&str; 2] = ["content", "tooltip"];
@@ -169,6 +177,10 @@ struct WebShell {
     composition_origin: usize,
     composition_data: String,
     composition_cursor: Option<std::ops::Range<usize>>,
+    synced_field: FieldWindow,
+    synced_textarea_box: Option<TextareaBox>,
+    synced_purpose: Option<ctk::TextFieldKind>,
+    handled_before_input: bool,
     services: Arc<crate::services::WebServices>,
     drag: Option<DragSession>,
     gesture_rotation: f32,
@@ -270,6 +282,10 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             composition_origin: 0,
             composition_data: String::new(),
             composition_cursor: None,
+            synced_field: FieldWindow::default(),
+            synced_textarea_box: None,
+            synced_purpose: None,
+            handled_before_input: false,
             _resize: resize,
             leave_guard: None,
             back_history: crate::back_history::WebBackHistory::from_existing_entry(has_back_marker()),
@@ -428,14 +444,7 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         on(text, name, WebShell::composition);
     }
     on(text, "beforeinput", WebShell::before_input);
-    on(text, "input", |shell, event| {
-        let composing = event.dyn_ref::<web_sys::InputEvent>().is_some_and(web_sys::InputEvent::is_composing);
-        if composing {
-            shell.sync_composition_selection(event.time_stamp());
-        } else {
-            shell.text.set_value("");
-        }
-    });
+    on(text, "input", WebShell::on_input);
     on(document, "selectionchange", |shell, event| {
         if shell.composing_dom {
             shell.sync_composition_selection(event.time_stamp());
@@ -1011,6 +1020,31 @@ impl WebShell {
         self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
     }
 
+    fn sync_textarea(&mut self, window: FieldWindow) {
+        if self.text.value() != window.text {
+            self.text.set_value(&window.text);
+        }
+        let start = window.selection.start as u32;
+        let end = window.selection.end as u32;
+        if self.text.selection_start().ok().flatten() != Some(start)
+            || self.text.selection_end().ok().flatten() != Some(end)
+        {
+            let _ = self.text.set_selection_range(start, end);
+        }
+        self.synced_field = window;
+    }
+
+    fn sync_textarea_from_ime(&mut self) {
+        if !self.ime.enabled() || self.composing_dom || self.ime.state().composing {
+            return;
+        }
+        let state = self.ime.state();
+        let window = paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte);
+        if window != self.synced_field {
+            self.sync_textarea(window);
+        }
+    }
+
     fn sync_composition_selection(&mut self, time_stamp: f64) {
         if !self.composing_dom || self.suppressing_composition || self.composition_data.is_empty() {
             return;
@@ -1021,7 +1055,7 @@ impl WebShell {
         if cursor != self.composition_cursor {
             self.composition_cursor = cursor.clone();
             let data = self.composition_data.clone();
-            self.text_input(DomText::CompositionUpdate { data: &data, cursor }.convert(), time_stamp);
+            self.text_inputs(DomText::CompositionUpdate { data: &data, cursor }.convert(), time_stamp);
         }
     }
 
@@ -1033,6 +1067,7 @@ impl WebShell {
         let kind = event.type_();
         if kind == "compositionstart" {
             self.composing_dom = true;
+            self.handled_before_input = false;
             self.composition_origin = self.text.selection_start().ok().flatten().unwrap_or(0) as usize;
             self.composition_data.clear();
             self.composition_cursor = None;
@@ -1058,20 +1093,67 @@ impl WebShell {
         } else {
             DomText::CompositionUpdate { data: &data, cursor: None }
         };
-        self.text_input(dom.convert(), event.time_stamp());
+        self.text_inputs(dom.convert(), event.time_stamp());
         if ended {
-            self.text.set_value("");
+            let state = self.ime.state();
+            let window = paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte);
+            self.sync_textarea(window);
         }
     }
 
     fn before_input(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::InputEvent>() else { return };
-        let data = event.data();
-        let converted = DomText::BeforeInput { input_type: &event.input_type(), data: data.as_deref(), composing: event.is_composing(), primary_modifier: self.keyboard.primary_modifier() }.convert();
-        if converted.is_some() {
-            event.prevent_default();
+        self.handled_before_input = false;
+        let input_type = event.input_type();
+        let data = event.data().or_else(|| {
+            event.data_transfer().and_then(|dt| dt.get_data("text/plain").ok()).filter(|s| !s.is_empty())
+        });
+        let target_range = input_target_range(&event, ctk_runtime::ime::utf16_len(&self.synced_field.text));
+        let cancelable = event.cancelable();
+        let edits = DomText::BeforeInput {
+            input_type: &input_type,
+            data: data.as_deref(),
+            target_range,
+            selection: self.synced_field.selection.clone(),
+            composing: event.is_composing(),
+            cancelable,
+            primary_modifier: self.keyboard.primary_modifier(),
         }
-        self.text_input(converted, event.time_stamp());
+        .convert();
+        if !edits.is_empty() {
+            if cancelable {
+                event.prevent_default();
+            } else {
+                self.handled_before_input = true;
+            }
+            self.text_inputs(edits, event.time_stamp());
+            self.sync_textarea_from_ime();
+        }
+    }
+
+    fn on_input(&mut self, event: web_sys::Event) {
+        if self.suppressing_composition {
+            return;
+        }
+        let composing = event.dyn_ref::<web_sys::InputEvent>().is_some_and(web_sys::InputEvent::is_composing) || self.composing_dom;
+        if composing {
+            self.sync_composition_selection(event.time_stamp());
+            return;
+        }
+        if std::mem::take(&mut self.handled_before_input) {
+            let state = self.ime.state();
+            let window = paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte);
+            self.sync_textarea(window);
+            return;
+        }
+        let after_text = self.text.value();
+        let start = self.text.selection_start().ok().flatten().unwrap_or(0) as usize;
+        let end = self.text.selection_end().ok().flatten().unwrap_or(start as u32) as usize;
+        let edits = diff_field_edit(&self.synced_field, &after_text, start..end);
+        self.text_inputs(edits, event.time_stamp());
+        let state = self.ime.state();
+        let window = paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte);
+        self.sync_textarea(window);
     }
 
     fn key(&mut self, event: web_sys::Event, pressed: bool) -> bool {
@@ -1091,40 +1173,49 @@ impl WebShell {
             modifiers,
         }
         .convert();
-        let press = matches!(converted, Some(WebTextInput::Key(ctk::KeyEvent::Press { .. })));
-        self.text_input(converted, event.time_stamp());
+        let press = converted.iter().any(|input| matches!(input, WebTextInput::Key(ctk::KeyEvent::Press { .. })));
+        self.text_inputs(converted, event.time_stamp());
         press
     }
 
-    fn text_input(&mut self, input: Option<WebTextInput>, time_stamp: f64) {
+    fn text_inputs(&mut self, inputs: impl IntoIterator<Item = WebTextInput>, time_stamp: f64) {
         let time_ns = event_ns(time_stamp);
-        let routed = match input {
-            Some(WebTextInput::Edit(edit)) => self.ime.edit(edit).map(|ime| RouterInput::Ime { ime, time_ns }),
-            Some(WebTextInput::Key(key)) => Some(RouterInput::Key { key, time_ns }),
-            None => None,
-        };
-        if let Some(input) = routed {
-            self.input.route(input);
+        for input in inputs {
+            let routed = match input {
+                WebTextInput::Edit(edit) => self.ime.edit(edit).map(|ime| RouterInput::Ime { ime, time_ns }),
+                WebTextInput::Key(key) => Some(RouterInput::Key { key, time_ns }),
+            };
+            if let Some(input) = routed {
+                self.input.route(input);
+            }
         }
     }
 
     fn set_ime(&mut self, state: ctk::ImeCursorState) {
         let layout = textarea_layout(state.cursor_rect, state.vertical, [self.css_size[0] as f32, self.css_size[1] as f32]);
-        let style = self.text.style();
-        for (property, value) in [
-            ("left", format!("{}px", layout.left)),
-            ("top", format!("{}px", layout.top)),
-            ("width", format!("{}px", layout.width)),
-            ("height", format!("{}px", layout.height)),
-            ("font-size", format!("{}px", layout.font_size)),
-            ("line-height", format!("{}px", layout.font_size)),
-            ("writing-mode", layout.writing_mode.to_owned()),
-        ] {
-            let _ = style.set_property(property, &value);
+        if self.synced_textarea_box != Some(layout) {
+            let style = self.text.style();
+            for (property, value) in [
+                ("left", format!("{}px", layout.left)),
+                ("top", format!("{}px", layout.top)),
+                ("width", format!("{}px", layout.width)),
+                ("height", format!("{}px", layout.height)),
+                ("font-size", format!("{}px", layout.font_size)),
+                ("line-height", format!("{}px", layout.font_size)),
+                ("writing-mode", layout.writing_mode.to_owned()),
+            ] {
+                let _ = style.set_property(property, &value);
+            }
+            self.synced_textarea_box = Some(layout);
         }
-        for (name, value) in keyboard_attributes(state.purpose) {
-            let _ = self.text.set_attribute(name, value);
+        if self.synced_purpose != Some(state.purpose) {
+            for (name, value) in keyboard_attributes(state.purpose) {
+                let _ = self.text.set_attribute(name, value);
+            }
+            self.synced_purpose = Some(state.purpose);
         }
+        let window = (state.enabled && !state.composing)
+            .then(|| paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte));
         let sync = self.ime.set_state(state);
         match sync.keyboard {
             Some(KeyboardRequest::Show) => {
@@ -1136,29 +1227,42 @@ impl WebShell {
                     let _ = self.root.style().set_property("height", &format!("{}px", root.height()));
                     if self.ime.preedit().is_empty() { let _ = self.text.blur(); }
                 }
+                self.handled_before_input = false;
                 apply_editable_text_surface(&self.text.style());
+                if let Some(window) = window {
+                    self.sync_textarea(window);
+                }
                 let options = web_sys::FocusOptions::new();
                 options.set_prevent_scroll(true);
                 let _ = self.text.focus_with_options(&options);
             }
             Some(KeyboardRequest::Hide) => {
                 self.composing_dom = false;
+                self.handled_before_input = false;
                 self.schedule_layout_sample();
                 let _ = self.text.blur();
-                self.text.set_value("");
+                self.sync_textarea(FieldWindow::default());
                 apply_non_text_surface(&self.text.style());
             }
             None if sync.reset && self.ime.enabled() => {
                 self.suppressing_composition = true;
                 self.composing_dom = false;
+                self.handled_before_input = false;
                 let _ = self.text.blur();
-                self.text.set_value("");
+                self.sync_textarea(window.unwrap_or_default());
                 let options = web_sys::FocusOptions::new();
                 options.set_prevent_scroll(true);
                 let _ = self.text.focus_with_options(&options);
                 self.suppressing_composition = false;
             }
-            None => {}
+            None => {
+                if self.ime.enabled() && !self.composing_dom
+                    && let Some(window) = window
+                    && window != self.synced_field
+                {
+                    self.sync_textarea(window);
+                }
+            }
         }
     }
 
@@ -1432,4 +1536,27 @@ impl CompositorPlatform for WebCompositor {
     }
 
     fn flush(&self) {}
+}
+
+fn input_target_range(event: &web_sys::InputEvent, field_utf16_len: usize) -> Option<std::ops::Range<usize>> {
+    if !js_sys::Reflect::get(event, &"getTargetRanges".into()).ok().is_some_and(|v| v.is_function()) {
+        return None;
+    }
+    let ranges = event.unchecked_ref::<RichInputEvent>().target_ranges();
+    if ranges.length() != 1 {
+        return None;
+    }
+    let range = ranges.get(0);
+    let start_node = js_sys::Reflect::get(&range, &"startContainer".into()).ok()?;
+    let end_node = js_sys::Reflect::get(&range, &"endContainer".into()).ok()?;
+    if start_node != end_node {
+        return None;
+    }
+    let node_type = js_sys::Reflect::get(&start_node, &"nodeType".into()).ok()?.as_f64()?;
+    if node_type as u16 != 3 {
+        return None;
+    }
+    let start = js_sys::Reflect::get(&range, &"startOffset".into()).ok()?.as_f64()? as usize;
+    let end = js_sys::Reflect::get(&range, &"endOffset".into()).ok()?.as_f64()? as usize;
+    (start <= end && end <= field_utf16_len).then_some(start..end)
 }
