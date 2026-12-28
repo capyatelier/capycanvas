@@ -64,6 +64,32 @@ fn selection_history_charges_shared_coverage_once_and_rejects_oversized_edits() 
     assert!(!editor.can_undo());
 }
 #[test]
+fn a_finished_stroke_larger_than_the_history_budget_stays_and_can_be_undone() {
+    use raster::*;
+    const BUDGET: usize = 4096;
+    let mut editor = Editor::new(document([512; 2]));
+    let target = editor.document.working.target.unwrap();
+    let descriptor = RasterPlane::Color.descriptor(editor.document.composition().color);
+    let size = descriptor.byte_len([TILE_SIZE; 2]).unwrap() as u64;
+    let stroke = |seed: u64| {
+        let bytes: Vec<u8> = (0..size).map(|i| ((i + seed).wrapping_mul(2654435761) >> 13) as u8).collect();
+        let tile = RasterTile::backed(TileBlob::encode(descriptor, &bytes).unwrap());
+        RasterRevision::backed(RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile)].into(), watercolor: None })
+    };
+    let strokes = [1, 2, 3].map(stroke);
+    assert!(strokes[0].try_data().unwrap().unwrap().resident_bytes() > BUDGET);
+    for revision in &strokes {
+        editor.perform_with_history_budget(Edit::SetRaster { target, revision: revision.clone() }, BUDGET).unwrap();
+        assert_eq!(editor.document.target_raster(target), Some(revision));
+    }
+    assert_eq!(editor.undo.len(), 1, "older steps make room for the newest");
+    assert!(editor.undo().unwrap());
+    assert_eq!(editor.document.target_raster(target), Some(&strokes[1]));
+    editor.trim_history(BUDGET);
+    assert!(editor.redo().unwrap());
+    assert_eq!(editor.document.target_raster(target), Some(&strokes[2]));
+}
+#[test]
 fn retained_selection_inventory_counts_binary_ownership_across_history_and_saved_selections() {
     let extent = [9504, 6336];
     let bytes = extent[0] as usize * extent[1] as usize;

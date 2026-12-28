@@ -4292,6 +4292,7 @@ impl Editor {
         let added_assets=!incoming.retained_assets(&retained);
         edit.roots(&mut retained);
         retained.validate_added(&resources).map_err(DocumentError::InvalidArtwork)?;
+        let already_stored = matches!(&edit, Edit::SetRaster { revision, .. } if revision.host_backed());
         let mut candidate = self.document.clone();
         let inverse = HistoryEntry::new(candidate.apply(edit)?, self.checkpoint);
         candidate.admit_saved_tiles(self.document.saved_tiles())?;
@@ -4306,7 +4307,7 @@ impl Editor {
             }
             Some(prospective)
         }else{None};
-        if self.admission_charge(&self.document, &forward) > budget || self.admission_charge(&candidate, &inverse) > budget {
+        if !already_stored && (self.admission_charge(&self.document, &forward) > budget || self.admission_charge(&candidate, &inverse) > budget) {
             return Err(DocumentError::MemoryBudgetExceeded);
         }
         if let Some(inventory)=inventory {candidate.memory.cache_preview(inventory);}
@@ -4406,7 +4407,7 @@ impl Editor {
             let mut keep = 0;
             for entry in history.iter().rev().take(history_budget::ENTRY_BUDGET) {
                 bytes = bytes.saturating_add(accounting.charge(entry));
-                if bytes > budget {
+                if keep != 0 && bytes > budget {
                     break;
                 }
                 keep += 1;
