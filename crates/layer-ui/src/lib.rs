@@ -1272,7 +1272,7 @@ impl CommandId {
             Self::NewDodgeBurnLayer => "dodge-burn",
             Self::FrequencySeparation => "frequency-separation",
             Self::EditLastStroke => "brush-stroke",
-            Self::RefineEdge => "edge-detect",
+            Self::RefineEdge => "refine-edge",
             Self::EdgeRefine => "selection-brush",
             Self::EdgeKeep => "selection-add",
             Self::EdgeRemove => "selection-subtract",

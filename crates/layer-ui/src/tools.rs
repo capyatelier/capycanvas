@@ -1077,7 +1077,7 @@ pub(crate) fn view_in(
             LayerCanvasTool::RotateView => (MessageId::COMMAND_ROTATE_VIEW, "rotate-right"),
             LayerCanvasTool::Crop => (MessageId::TOOL_MODE_CROP, "crop"),
             LayerCanvasTool::Text => (MessageId::COMMAND_TEXT, "text"),
-            LayerCanvasTool::RefineEdge => (MessageId::TOOLBAR_REFINE_EDGE, "edge-detect"),
+            LayerCanvasTool::RefineEdge => (MessageId::TOOLBAR_REFINE_EDGE, "refine-edge"),
             _ => return ToolSetView::default(),
         };
         let item = ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,

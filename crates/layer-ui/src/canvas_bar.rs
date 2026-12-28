@@ -493,6 +493,7 @@ pub(crate) fn short_label(command: CommandId, localizer: &Localizer) -> std::syn
         | CommandId::ClearSelected
         | CommandId::InvertSelection
         | CommandId::Deselect
+        | CommandId::RefineEdge
         | CommandId::FillSelectionMask
         | CommandId::ClearSelectionMask
         | CommandId::SaveSelectionLayer
@@ -531,7 +532,6 @@ pub(crate) fn short_label(command: CommandId, localizer: &Localizer) -> std::syn
         CommandId::CropSwapOrientation => return "".into(),
         CommandId::CropFitContent => MessageId::TOOLBAR_FIT_CONTENT,
         CommandId::StraightenToGuide => MessageId::TOOLBAR_STRAIGHTEN,
-        CommandId::RefineEdge => MessageId::TOOLBAR_REFINE_EDGE,
         CommandId::EdgeRefine => MessageId::TOOLBAR_EDGE_REFINE,
         CommandId::EdgeKeep => MessageId::TOOLBAR_EDGE_KEEP,
         CommandId::EdgeRemove => MessageId::TOOLBAR_EDGE_REMOVE,

@@ -586,7 +586,7 @@ fn selection_bar_follows_selection_tools_commands_and_history() {
         [
             (Some(CommandId::ScaleRotate), "", None, true, false),
             (Some(CommandId::CopySelectionToLayer), "Copy", Some(CanvasBarMenu::Copy), true, false),
-            (Some(CommandId::RefineEdge), "Refine Edge", None, false, false),
+            (Some(CommandId::RefineEdge), "", None, true, false),
             (Some(CommandId::FillSelection), "", None, true, false),
             (Some(CommandId::ClearSelected), "", None, true, false),
             (None, "Adjust", Some(CanvasBarMenu::Adjust), true, false),
@@ -1228,7 +1228,7 @@ fn quick_mask_bar_offers_its_actions_and_exit_under_painting_tools() {
     assert_eq!(
         bar_items(&bar.items),
         [
-            (CommandId::RefineEdge, "Refine Edge", false),
+            (CommandId::RefineEdge, "", false),
             (CommandId::InvertSelection, "", false),
             (CommandId::FillSelectionMask, "", false),
             (CommandId::ClearSelectionMask, "", false),
@@ -1303,7 +1303,7 @@ fn selection_layer_bar_inverts_loads_and_returns_to_artwork() {
     assert_eq!(renamed.context, bar.context);
     assert_eq!(
         bar_items(&bar.items),
-        [(CommandId::RefineEdge, "Refine Edge", false), (CommandId::LoadSelectionLayer, "Load", false), (CommandId::InvertSelectionLayer, "", false)]
+        [(CommandId::RefineEdge, "", false), (CommandId::LoadSelectionLayer, "Load", false), (CommandId::InvertSelectionLayer, "", false)]
     );
     assert_eq!(bar_items(&bar.completion), [(CommandId::ReturnToArtwork, "Return to Artwork", false)]);
     let menu = s.layer_menu(occurrence_token(id), false).unwrap();

@@ -1017,9 +1017,9 @@ mod refine_edge_checks {
     }
 
     #[test]
-    fn bars_name_refine_edge_and_its_outcome_at_every_width() {
-        for (language, names) in [(UiLanguage::English, ["Refine Edge", "Apply", "Masked Copy", "Make Masked Copy"]),
-            (UiLanguage::German, ["Kante verfeinern", "Anwenden", "Maskierte Kopie", "Maskierte Kopie erstellen"])] {
+    fn bars_offer_refine_edge_as_an_icon_and_name_its_outcome_at_every_width() {
+        for (language, names) in [(UiLanguage::English, ["Apply", "Masked Copy", "Make Masked Copy"]),
+            (UiLanguage::German, ["Anwenden", "Maskierte Kopie", "Maskierte Kopie erstellen"])] {
             for width in [1000_u32, 500, 360] {
                 let mut mode = Mode::new();
                 mode.s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
@@ -1031,7 +1031,7 @@ mod refine_edge_checks {
                 let bar = mode.s.state.canvas_bar.clone().unwrap();
                 assert_eq!(bar.items[1].menu, Some(CanvasBarMenu::Copy));
                 let button = &bar_items(&bar.items)[2];
-                assert_eq!((button.0, button.1, bar.items[2].icon_only), (CommandId::RefineEdge, names[0], false), "{language:?} {width}");
+                assert_eq!((button.0, button.1, bar.items[2].icon_only), (CommandId::RefineEdge, "", true), "{language:?} {width}");
                 invoke(&mut mode.s, CommandId::RefineEdge);
                 for fringe in [false, true] {
                     if fringe { invoke(&mut mode.s, CommandId::EdgeRemoveFringe); }
@@ -1049,7 +1049,7 @@ mod refine_edge_checks {
                         assert_eq!(menu_labels(&brushes), [["Refine", "Keep", "Remove"]]);
                     }
                     let outcome = bar.completion.last().unwrap();
-                    assert_eq!(outcome.label.as_ref(), names[if !fringe { 1 } else if narrow { 2 } else { 3 }], "{language:?} {width}");
+                    assert_eq!(outcome.label.as_ref(), names[if !fringe { 0 } else if narrow { 1 } else { 2 }], "{language:?} {width}");
                     assert!(!outcome.icon_only);
                 }
             }

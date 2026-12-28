@@ -1656,10 +1656,10 @@ mod tests {
         let tree = host.build_accessibility_tree();
         let node = |author: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).unwrap();
         let toolbar = node("canvas-action-bar").1.bounds().unwrap();
-        assert_eq!(toolbar.x1 - toolbar.x0, 537.0);
+        assert_eq!(toolbar.x1 - toolbar.x0, 436.0);
         let (id, adjust) = node("canvas-bar-menu-adjust");
         let r = adjust.bounds().unwrap();
-        assert_eq!([r.x0 - toolbar.x0, r.x1 - r.x0, r.y1 - r.y0], [291.0, 36.0, 36.0]);
+        assert_eq!([r.x0 - toolbar.x0, r.x1 - r.x0, r.y1 - r.y0], [190.0, 36.0, 36.0]);
         let pt = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 2_000));
         let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 3_000));
@@ -1679,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn refine_edge_is_on_the_bar_by_name_and_its_outcome_always_fits() {
+    fn refine_edge_is_on_the_bar_as_an_icon_and_its_outcome_always_fits() {
         use layer_ui::{CanvasBarMenu, ToolOption, UiLanguage};
         let theme = layer_ui_kit::CapyTheme::light_default();
         let mut crowded = Vec::new();
@@ -1705,7 +1705,7 @@ mod tests {
                     session.dispatch(UiAction::Invoke { command }).unwrap();
                     let shown = fit(&mut session);
                     let bar = session.state().canvas_bar.as_ref().unwrap();
-                    assert!(matches!(&bar.items[0].option, ToolOption::Action { state, .. } if state.id == CommandId::RefineEdge) && !bar.items[0].icon_only);
+                    assert!(matches!(&bar.items[0].option, ToolOption::Action { state, .. } if state.id == CommandId::RefineEdge) && bar.items[0].icon_only);
                     if shown == 0 { crowded.push(format!("{language:?} {width} {command:?}")); }
                     session.dispatch(UiAction::Invoke { command: CommandId::ReturnToArtwork }).unwrap();
                 }
@@ -1714,7 +1714,7 @@ mod tests {
                 let shown = fit(&mut session);
                 let bar = session.state().canvas_bar.as_ref().unwrap();
                 let at = bar.items.iter().position(|item| matches!(&item.option, ToolOption::Action { state, .. } if state.id == CommandId::RefineEdge)).unwrap();
-                assert!(at == 2 && !bar.items[at].icon_only);
+                assert!(at == 2 && bar.items[at].icon_only);
                 if shown <= at { crowded.push(format!("{language:?} {width} selection shows {shown}")); }
                 session.dispatch(UiAction::Invoke { command: CommandId::RefineEdge }).unwrap();
                 for fringe in [false, true] {
