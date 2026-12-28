@@ -259,7 +259,14 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
     smoke.app.dispatch(UiAction::SetZoom { zoom: smoke.query().camera_zoom * 4. }).unwrap();
     smoke.settle();
     let before = smoke.query();
-    let painted = smoke.app.readback_canvas().unwrap();
+    let shown = |smoke: &Smoke| {
+        let image = smoke.app.readback_canvas().unwrap();
+        let scale = image.width as f64 / smoke.app.layout().logical_size()[0] as f64;
+        let [left, top, width, height] = area.map(|side| (side * scale) as usize);
+        image.bytes.chunks_exact(image.stride as usize).skip(top).take(height)
+            .flat_map(|row| &row[left * 4..(left + width) * 4]).copied().collect::<Vec<_>>()
+    };
+    let painted = shown(&smoke);
     for (from, to, angle) in [(100., 50., std::f32::consts::FRAC_PI_2), (50., 100., 1.1)] {
         smoke.input.perform(json!([
             { "touch": "down", "slot": 0, "point": [x - from, y] },
@@ -274,8 +281,8 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
         if to > from {
             assert_eq!(after.camera_zoom, before.camera_zoom);
             assert_eq!(after.camera_translation, before.camera_translation);
-            assert!(smoke.app.readback_canvas().unwrap().bytes == painted.bytes, "the returned canvas must match the painted view");
         }
+        assert_eq!(shown(&smoke) == painted, to > from, "the first quick pinch leaves the painted view and the second returns to it");
     }
 
     let zoom = smoke.query().camera_zoom;
@@ -317,8 +324,9 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
     assert_eq!(smoke.query().bubble_count, 1, "a color bubble for the bubble menu and drag checks");
     smoke.settle();
     let id = smoke.bubbles()[0]["id"].as_u64().unwrap() as u32;
-    smoke.hold(smoke.target(TargetQuery::Bubble(id)), 900);
-    smoke.lands("holding the bubble opens its menu", GpuApp::menu_popup_mapped);
+    let [left, top, _, height] = smoke.app.target_rect(TargetQuery::Bubble(id)).expect("the color bubble is on screen").map(f64::from);
+    smoke.hold([left + 3.0, top + height * 0.5], 900);
+    smoke.lands("holding the bubble's rim opens its menu", GpuApp::menu_popup_mapped);
     smoke.settle();
     smoke.tap(smoke.target(TargetQuery::PopupRow("Palette")));
     smoke.lands("the bubble menu's Palette row turns on the palette, not the row pressed before", |app|
