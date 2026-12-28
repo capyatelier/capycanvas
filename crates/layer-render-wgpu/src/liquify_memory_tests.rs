@@ -66,7 +66,8 @@ impl Canvas {
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
-        let presenter = ViewportPresenter::for_surface(engine.backend(), format, SdrSurfaceColor::Srgb).unwrap();
+        let mut presenter = ViewportPresenter::for_surface(engine.backend(), format, SdrSurfaceColor::Srgb).unwrap();
+        pollster::block_on(presenter.prepare(engine.backend())).unwrap();
         let mut canvas = Self { engine, input, target, presenter, shown, clock: 1_000_000_000, sequence: 0, refused: Vec::new(), peak: 0 };
         assert!(canvas.settle(), "the photo must open");
         canvas
