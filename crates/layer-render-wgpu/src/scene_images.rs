@@ -137,6 +137,7 @@ pub(super) fn capture_window_cached(scene:SceneView<'_>,region:PixelRect,objects
 
 fn content_support(scene: SceneView<'_>, handle: OccurrenceHandle, level:u32, objects:&mut object_spatial::SpatialIndex) -> DocRect {
     if !scene.visible(handle) { return DocRect::default(); }
+    if scene.vector_layer(handle).is_some() { return vectors::Vectors::bounds(scene, handle); }
     scene.source_target(handle).map_or_else(|| objects.content(scene,handle).map_or_else(DocRect::default,|content|content.bounds_at(level)), |target|
         DocRect::from(PixelRect::full(scene.target_extent(target))).translated(scene.target_offset(target)))
 }

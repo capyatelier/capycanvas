@@ -1402,6 +1402,63 @@ fn masks_hide_vector_layers_on_screen_and_once_rasterized_or_merged() {
     }
 }
 
+struct Filtered { engine: layer_engine::CanvasEngine<WgpuRasterizer>, application: layer_core::authored::EffectHandle }
+impl Filtered {
+    fn new(doc: &layer_core::Document, layer: OccurrenceHandle, filter: &str) -> Self {
+        use layer_core::{Attachment, Occurrence, OccurrenceContent, PortableId};
+        let mut artwork = doc.artwork.clone();
+        let application = artwork.effects.insert(PortableId::random(), Self::application(doc, filter)).unwrap();
+        let mut effect = Occurrence::new(OccurrenceContent::Effect(application), "Filter");
+        effect.attachment = Attachment::Effect;
+        let effect = artwork.occurrences.insert(PortableId::random(), effect).unwrap();
+        let entries = &mut artwork.stacks.get_mut(doc.composition().result).unwrap().entries;
+        entries.insert(entries.iter().position(|entry| *entry == layer).unwrap(), effect);
+        let mut engine = engine_for(layer_core::Document::from_artwork(artwork).unwrap());
+        settle(&mut engine);
+        Self { engine, application }
+    }
+    fn application(doc: &layer_core::Document, filter: &str) -> layer_core::EffectApplication {
+        let instance = layer_core::EffectInstance::new(crate::tests::fixture(filter).program());
+        layer_core::EffectApplication::new(instance.program, instance.values, doc.composition().size)
+    }
+    fn change_filter(&mut self, filter: &str) {
+        let doc = self.engine.document();
+        let change = layer_core::RecordChange::replace(&doc.artwork.effects, self.application, Some(Self::application(doc, filter))).unwrap();
+        self.engine.apply_edit(layer_core::Edit::Effect(change)).unwrap();
+        settle(&mut self.engine);
+    }
+    fn exact(&mut self) -> Vec<[f32; 4]> {
+        let doc = self.engine.document().clone();
+        native(self.engine.backend_mut(), &doc)
+    }
+    fn saved_picture(&self) -> Vec<[f32; 4]> {
+        let doc = self.engine.document();
+        let checkpoint = layer_core::authored::CaptureCheckpoint { document: doc.artwork.id, owner: doc.owner, session_generation: 0, artwork_generation: 0, working_generation: 0, edit_checkpoint: 0 };
+        let picture = self.engine.backend().snapshot_gpu().package_preview(&doc.artwork.capture(checkpoint).unwrap(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        picture.preview.pixels().as_chunks::<4>().0.iter().map(|pixel| pixel.map(|v| f32::from(v) / 255.)).collect()
+    }
+}
+
+#[test]
+fn filters_on_vector_layers_read_past_tile_borders_like_on_painted_ink() {
+    let (editor, layer) = document([600; 2], vec![shape(1, [160., 180., 420., 330.], [0.1, 0.1, 0.4, 1.])]);
+    let mut baked = engine_for(editor.document().clone());
+    settle(&mut baked);
+    let plan = baked.document().rasterize_plan(layer, false).unwrap();
+    baked.insert_with_operations(plan.edits, vec![(plan.target, plan.operation)], None).unwrap();
+    settle(&mut baked);
+    let filters = ["swirl", "unsharp_mask", "bloom", "gaussian_blur"];
+    let [mut vector, mut painted] = [editor.document(), baked.document()].map(|doc| Filtered::new(doc, layer, filters[0]));
+    let mut errors = Vec::new();
+    for filter in filters {
+        for filtered in [&mut vector, &mut painted] { filtered.change_filter(filter); }
+        errors.push((filter, "on screen", max_error(&display(vector.engine.backend()), &display(painted.engine.backend()))));
+        errors.push((filter, "exact", max_error(&vector.exact(), &painted.exact())));
+    }
+    errors.push(("gaussian_blur", "saved picture", max_error(&vector.saved_picture(), &painted.saved_picture())));
+    assert!(errors.iter().all(|(.., error)| *error < 2. / 255.), "{errors:?}");
+}
+
 fn crowded(extent: [u32; 2], count: u64) -> (layer_core::Editor, OccurrenceHandle) {
     let records: Vec<Record> = crate::vector::bench::scene_b(extent.map(f64::from), count).into_iter().map(Record::Path).collect();
     let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
