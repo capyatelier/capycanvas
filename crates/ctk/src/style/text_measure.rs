@@ -282,7 +282,14 @@ fn push_unique(target: &mut Vec<FamilyId>, ids: &[FamilyId]) -> bool {
     changed
 }
 
+struct ExpectedFont {
+    languages: &'static [&'static str],
+    ask: Arc<dyn Fn() + Send + Sync>,
+    asked: bool,
+}
+
 struct StoreState {
+    expected: Option<ExpectedFont>,
     collection: Collection,
     blob_families: HashMap<u64, Vec<FamilyId>>,
     primary_families: [Vec<FamilyId>; 4],
@@ -305,6 +312,7 @@ impl StoreState {
             script_fallbacks: HashMap::new(),
             requested_fallbacks: HashSet::new(),
             bundled_sans: None,
+            expected: None,
             locale: None,
         }
     }
@@ -606,7 +614,37 @@ impl ResidentFontStore {
             self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.shared.notify_change(epoch);
+        if self.locale_awaits_font() { self.ask_for_font(); }
         true
+    }
+
+    pub fn expect_font(&self, languages: &'static [&'static str], ask: Arc<dyn Fn() + Send + Sync>) {
+        self.shared.state.lock().unwrap().expected = Some(ExpectedFont { languages, ask, asked: false });
+        self.shared.notify_change(self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1);
+        if self.locale_awaits_font() { self.ask_for_font(); }
+    }
+
+    pub fn awaits_font(&self) -> bool { self.shared.state.lock().unwrap().expected.is_some() }
+
+    pub fn asked_for_font(&self) -> bool { self.shared.state.lock().unwrap().expected.as_ref().is_some_and(|font| font.asked) }
+
+    pub fn locale_awaits_font(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.expected.as_ref().zip(state.locale.as_ref()).is_some_and(|(font, locale)| font.languages.contains(&locale.language()))
+    }
+
+    fn ask_for_font(&self) {
+        let ask = self.shared.state.lock().unwrap().expected.as_mut().filter(|font| !font.asked).map(|font| {
+            font.asked = true;
+            font.ask.clone()
+        });
+        if let Some(ask) = ask { ask(); }
+    }
+
+    pub fn expected_font_arrived(&self, bytes: Arc<[u8]>, letter: char) {
+        self.shared.state.lock().unwrap().expected = None;
+        let package = FontPackage { blobs: vec![Blob::new(Arc::new(bytes))], role: FontRole::Fallback(Some(letter)) };
+        self.shared.publish_packages(vec![package], false, false);
     }
 
     pub fn primary_epoch(&self) -> u64 {
@@ -630,7 +668,10 @@ impl ResidentFontStore {
     }
 
     pub fn request_fallback(&self, query: FallbackQuery) -> bool {
-        let Some(loader) = &self.loader else { return false };
+        let Some(loader) = &self.loader else {
+            self.ask_for_font();
+            return false;
+        };
         {
             let mut state = self.shared.state.lock().unwrap();
             if !state.requested_fallbacks.insert(query) {
@@ -1564,6 +1605,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_font_that_comes_later_is_asked_for_once_and_measures_ahead_of_the_fallbacks() {
+        let latin = build_synthetic_ttf("TestSans", "Regular", 400, 500, &[('A', 400)], &[]);
+        let thai = build_synthetic_ttf("Thai fallback", "Regular", 400, 500, &[('ก', 500)], &[]);
+        let han = build_synthetic_ttf("Han fallback", "Regular", 400, 500, &[('中', 1000), ('ก', 1000)], &[]);
+        let store = ResidentFontStore::from_packages(vec![
+            FontPackage::generic(GenericFamily::SansSerif, vec![latin]), FontPackage::fallback(vec![thai]),
+        ]);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        store.set_locale("en");
+        store.expect_font(&["ja", "zh"], Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
+        let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
+        assert_eq!(measurer.measure("ก", 20.0, 400.0, None).width, 10.);
+        assert!(!store.asked_for_font() && !measurer.has_unresolved(), "letters that are here ask for nothing");
+        measurer.measure("中", 20.0, 400.0, None);
+        assert!(store.asked_for_font() && !store.locale_awaits_font() && measurer.has_unresolved());
+        store.set_locale("zh-Hans");
+        assert!(store.locale_awaits_font());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        let epoch = store.epoch();
+        store.expected_font_arrived(han.data().to_vec().into(), '中');
+        assert!(!store.awaits_font() && store.epoch() > epoch);
+        let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
+        assert_eq!([measurer.measure("中", 20.0, 400.0, None).width, measurer.measure("ก", 20.0, 400.0, None).width], [20., 20.]);
+
+        let eastern = ResidentFontStore::from_packages(Vec::new());
+        let count = asked.clone();
+        eastern.set_locale("ja");
+        eastern.expect_font(&["ja", "zh"], Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "an East Asian interface asks before anything is measured");
     }
 
     #[test]

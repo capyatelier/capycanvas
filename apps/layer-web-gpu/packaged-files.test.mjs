@@ -218,3 +218,50 @@ test("background prefetch does not start without Cache Storage and stops at firs
   assert.equal(payloadFetches.length, 1, "background prefetch must stop after the first failed cache.put");
   assert.deepEqual(Buffer.from(await quotaClient.read("c.woff2")), files["c.woff2"]);
 });
+
+test("the files named first are fetched first, and a broken line is tried again more and more slowly until it is back", async () => {
+  const names = ["brushes/tips/a.png", "brushes/tips/b.png", "fonts/c.woff2"];
+  const data = Object.fromEntries(names.map((name) => [name, Buffer.from(name)]));
+  const manifest = { schema: 1, files: Object.fromEntries(names.map((name) => [name, { path: name, size: data[name].length, sha256: sha(data[name]) }])) };
+  const baseUrl = "https://example.test/app/";
+  const fetched = [], delays = [], cutOff = new Set(["brushes/tips/a.png"]);
+  let online = true, retry, timer;
+  const client = createPackagedFilesClient({
+    baseUrl,
+    cachesApi: memoryCaches(),
+    fetchFn: async (url) => {
+      const name = String(url).slice(baseUrl.length);
+      if (!online) throw new Error("offline");
+      if (name === "packaged-files.json") return new Response(JSON.stringify(manifest));
+      if (cutOff.delete(name)) return new Response(data[name].subarray(3));
+      fetched.push(name);
+      return new Response(data[name]);
+    },
+    digestHex: async (bytes) => sha(bytes),
+    concurrency: 1,
+    scheduleBackground: (fn) => setTimeout(fn, 0),
+    schedule: (fn, ms) => { delays.push(ms); timer = fn; return fn; },
+    cancel: () => { timer = null; },
+    watchConnection: (fn) => { retry = fn; },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+  online = false;
+  client.startBackground(["brushes/tips/b.png", "unknown.png", "brushes/tips/a.png"]);
+  for (let i = 0; i < 7; i++) { await settle(); timer(); }
+  await settle();
+  assert.deepEqual(delays, [2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]);
+  online = true;
+  retry();
+  await settle();
+  assert.equal(delays.length, 9, "a file that was cut off is tried again too");
+  retry();
+  await client.whenBackgroundIdle();
+  assert.deepEqual(fetched, ["brushes/tips/b.png", "brushes/tips/a.png", "fonts/c.woff2"]);
+  assert.equal(timer, null);
+  online = false;
+  const first = client.waitBeforeRetry();
+  assert.equal(client.waitBeforeRetry(), first);
+  assert.equal(delays.at(-1), 2000);
+  client.retryNow();
+  await first;
+});

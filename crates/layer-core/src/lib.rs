@@ -35,6 +35,7 @@ mod stamp_presets;
 mod effect_catalog;
 mod effects;
 pub mod paper;
+pub mod brush_pictures;
 pub mod tip_masks;
 mod gradient;
 pub mod lut3d;

@@ -530,7 +530,7 @@ impl Startup {
     pub fn new(compiler: crate::compile::Scope) -> Result<Self, GpuRasterError> {
         Ok(Self {
             compiler,
-            masks: builtin_masks::Masks::new(),
+            masks: builtin_masks::Masks::default(),
             document_key: None,
             brush: None,
             brush_generation: 0,
@@ -922,7 +922,7 @@ impl WgpuRasterizer {
             && self.paper_lighting.is_none()
             && !self.papers.has_pending()
             && self.scene.is_some()
-            && startup.masks.ready()
+            && startup.masks.idle()
             && startup.compiler.pending() == 0
             && !self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.ready())
             && !self.source_results.iter().any(|(_, prepared, _)| matches!(prepared, object_image_mips::PreparedImageWork::Paper { .. }))
@@ -935,7 +935,7 @@ impl WgpuRasterizer {
             for (binding, id) in &mut startup.papers {
                 *id = self.papers.require_with_generation(&self.device, Some(&startup.compiler), binding, STARTUP_BRUSH, Some(brush_generation))?;
             }
-            let masks = startup.masks.take_ready()?;
+            let masks = startup.masks.take_ready(&startup.compiler)?;
             for (id, mask) in masks {
                 self.upload_prepared_mask(&id, mask)?;
             }

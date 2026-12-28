@@ -1753,9 +1753,11 @@ pub static UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::te
     name: layer_ui::ColorArcCaption::FONT_FAMILY,
     faces: &[
         include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Regular.ttf"),
+        #[cfg(not(target_arch = "wasm32"))]
         include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Italic.ttf"),
     ],
     fallbacks: &[
+        #[cfg(not(target_arch = "wasm32"))]
         include_bytes!("../fonts/noto-sans-cjk/NotoSansCJK-VF-Subset.otf"),
         include_bytes!("../fonts/noto-sans-thai/NotoSansThai-VF.ttf"),
         include_bytes!("../fonts/noto-sans-math/NotoSansMath-Subset.ttf"),

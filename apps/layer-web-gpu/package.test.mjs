@@ -163,7 +163,7 @@ function workerFixture(t) {
   const dir = fixture(t), {version} = writeWorker(dir);
   const scope = "https://example.test/draw/", prefix = `capycanvas:${scope}:`, current = prefix + version;
   const stores = new Map(), handlers = {}, deleted = [], requests = [], installed = [];
-  const state = {clients: [], skipped: false, claimed: false, failInstall: false,
+  const state = {launching: null, clients: [], skipped: false, claimed: false, failInstall: false,
     network: async () => new Response("fresh HTML", {headers: {"Content-Type": "text/html"}})};
   const put = (key, path, body) => {
     if (!stores.has(key)) stores.set(key, new Map());
@@ -171,6 +171,7 @@ function workerFixture(t) {
   };
   runInNewContext(readFileSync(join(dir, "sw.js"), "utf8"), {
     URL, Request, Response, AbortController, setTimeout, clearTimeout,
+    navigator: {locks: {request: async (name, run) => { assert.equal(name, `capycanvas-launch:${scope}`); await state.launching; return run(); }}},
     fetch: async (request, options) => { requests.push({request, options}); return state.network(request, options); },
     self: {registration: {scope}, addEventListener: (name, fn) => {handlers[name] = fn;},
       skipWaiting: async () => {state.skipped = true;},
@@ -221,6 +222,18 @@ test("complete installation activates automatically without deleting open tabs' 
   assert.ok(w.state.skipped && w.state.claimed);
   assert.deepEqual(w.deleted, []);
   assert.ok(w.installed.every(r => r.url.startsWith(w.scope) && r.cache === "no-cache" && r.integrity));
+});
+
+test("installation leaves the line to a page that is still launching", async t => {
+  const w = workerFixture(t);
+  let launched;
+  w.state.launching = new Promise(resolve => { launched = resolve; });
+  const install = w.lifetime("install");
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(w.installed.length, 0);
+  launched();
+  await install;
+  assert.ok(w.installed.length > 0 && w.state.skipped);
 });
 
 test("startup and refresh revalidate HTML without replacing the complete offline fallback", async t => {

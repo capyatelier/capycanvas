@@ -940,7 +940,7 @@ pub fn export_abr(
             } else {
                 let (w, h, pixels) = if let Some(raw) = layer_core::tip_masks::builtin_tip_pixels(asset) {
                     raw
-                } else if let Some(id) = tip_id_from_asset(asset) {
+                } else if let Some(id) = tip_id_from_asset(asset).or_else(|| layer_core::recipe::built_in_picture_name(asset)) {
                     let png = load_asset_png(BrushAssetKind::Tip, id)?;
                     let picture = layer_core::tip_masks::decode_tip_picture_png(&png).map_err(|_| BrushImportRefusal::InvalidImage)?;
                     (picture.width, picture.height, picture.alpha_mask())

@@ -9907,6 +9907,24 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.preparation_context = Some(context);
         }
     }
+    pub fn brush_pictures_by_need(&self) -> Vec<&'static str> {
+        fn collect(style: &layer_render::DabStyle, found: &mut Vec<layer_core::AssetId>) {
+            found.extend(style.tip.assets().iter().chain(style.second_color_tip.iter().flat_map(|color| color.tip.assets())).cloned());
+            found.extend(style.grain.as_ref().and_then(|grain| grain.texture.clone()));
+            if let Some(second) = &style.second_brush { collect(&second.style, found); }
+        }
+        let library = &self.state.library_faces.resolved;
+        let space = self.engine.document().composition().color.space;
+        let open_set = library.set_of(self.state.brush.preset).map_or(&[][..], |set| library.brushes_of(set));
+        let open_set: Vec<_> = open_set.iter().filter_map(|&id| self.tools.brush_in(id, space).ok()).collect();
+        let mut needed = Vec::new();
+        for brush in self.toolbar_brushes.iter().chain(&open_set) {
+            collect(&layer_render::DabStyle::for_brush(brush, layer_core::StrokeTool::Brush), &mut needed);
+        }
+        let mut pictures: Vec<_> = layer_core::tip_masks::picture_files().collect();
+        pictures.sort_by_key(|&picture| needed.iter().position(|asset| *asset.0 == *picture).unwrap_or(usize::MAX));
+        pictures
+    }
     fn visible_toolbar_brushes(&self) -> Vec<layer_core::BrushSnapshot> {
         let mut controls = Vec::new();
         if self.phone_layout().is_some() {

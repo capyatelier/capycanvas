@@ -212,3 +212,30 @@ fn preparation_context_follows_tool_and_selection() {
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+#[test]
+fn brush_pictures_come_for_the_toolbar_first_then_for_the_open_set_and_then_all_others() {
+    let mut s = preparation_fixture(Platform::Web);
+    let space = s.engine.document().composition().color.space;
+    let library = s.state.library_faces.resolved.clone();
+    let picture = |s: &UiSession<Recorder>, id| {
+        let style = layer_render::DabStyle::for_brush(&s.tools.brush_in(id, space).unwrap(), layer_core::StrokeTool::Brush);
+        layer_core::tip_masks::picture_files().find(|asset| style.tip.primary_asset().is_some_and(|tip| *tip.0 == **asset))
+    };
+    let mut brushes: Vec<(u32, &str)> = Vec::new();
+    for &set in library.all_sets() {
+        let found = library.brushes_of(set).iter().find_map(|&id| picture(&s, id).filter(|tip| brushes.iter().all(|(_, seen)| seen != tip)).map(|tip| (id, tip)));
+        brushes.extend(found);
+    }
+    let [(shown, first), (selected, second), ..] = brushes[..] else { panic!("two sets with pictures of their own") };
+    s.dispatch(UiAction::SelectBrush { id: selected }).unwrap();
+    s.try_mutate_session(|m| m.workspace.layout.add_toolbar(None, "Shown", &[ToolbarControl::Brush { id: shown }])).unwrap();
+    s.changed(regions::LAYOUT, false);
+    let mut pictures = s.brush_pictures_by_need();
+    let at = |asset| pictures.iter().position(|picture| *picture == asset).unwrap();
+    assert!(at(first) < at(second) && at(second) < pictures.len() / 2);
+    pictures.sort();
+    let mut all: Vec<_> = layer_core::tip_masks::picture_files().collect();
+    all.sort();
+    assert_eq!(pictures, all);
+}

@@ -1047,6 +1047,7 @@ fn open_ui_renderer<App: CtkApp>(
         let (font_cx, epoch, _) = resident_fonts.snapshot_font_context();
         renderer.set_font_context(font_cx);
         renderer.set_text_locale(resident_fonts.locale());
+        renderer.set_awaits_font(resident_fonts.awaits_font());
         font_epoch = epoch;
     }
     let app_textures = App::register_render_nodes(device, queue, &mut renderer, ui_tx);
@@ -1588,6 +1589,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             let (font_cx, ep, _) = self.resident_fonts.snapshot_font_context();
             gpu.driver.renderer.set_font_context(font_cx);
             gpu.driver.renderer.set_text_locale(self.resident_fonts.locale());
+            gpu.driver.renderer.set_awaits_font(self.resident_fonts.awaits_font());
             gpu.font_epoch = ep;
             self.pending_damage.mark_full();
             self.dirty = true;

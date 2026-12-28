@@ -80,6 +80,9 @@ try {
     else if (performance.now() - start > 90000) reject(Error('the UI never mounted its accessibility tree')); else setTimeout(poll, 50); })(); })`);
   await sleep(2000);
   await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus()`);
+  await press('button', 'New drawing');
+  await press('button', 'Create');
+  while (!await cdp.evaluate(`!!document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]:not([aria-busy="true"])')`)) await sleep(50);
   await press('button', 'Settings');
   await shown('dialog', message('en', 'settings-title'));
   await press('combobox', message('en', 'settings-language'));

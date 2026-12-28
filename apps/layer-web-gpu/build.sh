@@ -10,3 +10,4 @@ mkdir -p "$site"
 "${LAYER_WASM_BINDGEN:-wasm-bindgen}" --target web --no-typescript --out-dir "$site/pkg" \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/$directory/layer_web_gpu.wasm"
 cp apps/layer-web-gpu/{index.html,manifest.webmanifest,start.js,workspace-worker.js,workspace-store.js,gpu.js,store-worker.js,store-worker-client.js,store-sources.js,legacy-restart-store.js,file-handles.js,launch-progress.js,packaged-files.js} "$site/"
+node tools/build/packaged-files.mjs --browser "$site"

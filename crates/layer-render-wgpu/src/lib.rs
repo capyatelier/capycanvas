@@ -2515,7 +2515,7 @@ impl WgpuRasterizer {
         }
         let ready = if let Some(startup) = &mut self.startup {
             startup.masks.style(&startup.compiler, style, startup::BRUSH, None);
-            startup.masks.take_ready().ok().unwrap_or_default()
+            startup.masks.take_ready(&startup.compiler).ok().unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -3801,6 +3801,7 @@ impl WgpuRasterizer {
     pub fn set_tab_switch_fading(&mut self, fading: bool) { self.tab_switch_fading = fading; }
     pub fn set_preparation_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.compilation.set_wake(wake.clone());
+        if let Some(startup) = &self.startup {startup.masks.set_wake(&wake);}
         #[cfg(not(target_arch = "wasm32"))]
         self.device.retirement_handle().on_retired(wake.clone());
         if let Some(job)=&self.analysis_job {job.set_wake(wake.clone());}

@@ -19,25 +19,31 @@ const workspaces = createWorkspaceClient(new URL("./workspace-worker.js", import
 const packagedFiles = createPackagedFilesClient({
   manifestUrl: new URL("./packaged-files.json", import.meta.url).href,
 });
+packagedFiles.readManifestBytes().catch(() => {});
 const sessions = createStoreWorker(() => {});
-const wasm = await fetch(new URL("./pkg/layer_web_gpu_bg.wasm", import.meta.url));
-if (!wasm.ok) throw new Error(`failed to fetch Wasm: ${wasm.status} ${wasm.statusText}`);
-const total = wasmTotal(wasm, Number(launch.dataset.wasmBytes) || 0);
-const progress = createLaunchProgress({
-  element: launch,
-  segments: launchSegments(getComputedStyle(document.documentElement)),
-  estimateMs: Math.max(total / 1e6, 1) * COMPILE_MS_PER_MB,
-});
-await init({module_or_path: countedWasm(wasm, (bytes) => progress.received(bytes, total), () => progress.compiling())});
-configure_store_transport(sessions, () => {});
-try {
-  await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces, packagedFiles);
-  await new Promise(requestAnimationFrame);
-  progress.finish();
-  launch.remove();
-  packagedFiles.startBackground();
-} catch (error) {
-  console.warn(error);
-  launch.dataset.failed = "";
-  document.getElementById("launch-notice").textContent = unsupportedNotice();
+const launching = launchApp();
+navigator.locks?.request(`capycanvas-launch:${new URL("./", document.baseURI)}`, {mode: "shared"}, () => launching.catch(() => {}));
+await launching;
+
+async function launchApp() {
+  const wasm = await fetch(new URL("./pkg/layer_web_gpu_bg.wasm", import.meta.url));
+  if (!wasm.ok) throw new Error(`failed to fetch Wasm: ${wasm.status} ${wasm.statusText}`);
+  const total = wasmTotal(wasm, Number(launch.dataset.wasmBytes) || 0);
+  const progress = createLaunchProgress({
+    element: launch,
+    segments: launchSegments(getComputedStyle(document.documentElement)),
+    estimateMs: Math.max(total / 1e6, 1) * COMPILE_MS_PER_MB,
+  });
+  await init({module_or_path: countedWasm(wasm, (bytes) => progress.received(bytes, total), () => progress.compiling())});
+  configure_store_transport(sessions, () => {});
+  try {
+    await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces, packagedFiles);
+    await new Promise(requestAnimationFrame);
+    progress.finish();
+    launch.remove();
+  } catch (error) {
+    console.warn(error);
+    launch.dataset.failed = "";
+    document.getElementById("launch-notice").textContent = unsupportedNotice();
+  }
 }

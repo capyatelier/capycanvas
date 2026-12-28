@@ -805,6 +805,10 @@ impl UiRenderer {
         self.glyph_atlas.set_text_locale(locale);
     }
 
+    pub fn set_awaits_font(&mut self, awaits_font: bool) {
+        self.glyph_atlas.set_awaits_font(awaits_font);
+    }
+
     pub fn set_clips_window(&mut self, clips: bool) {
         self.clips_window = clips;
     }

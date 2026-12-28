@@ -8,6 +8,7 @@ use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, LazyLock, Mutex
 
 const HELD_BYTES: usize = 64 << 20;
 const MENU_FONT: &str = "noto-sans-cjk";
+pub const EAST_ASIAN_FONT_FILE: &str = "interface/NotoSansCJK-VF-Subset.otf";
 const HELPERS: [&str; 17] = [
     MENU_FONT, "open-sans", "arimo", "noto-kufi-arabic", "sarabun", "shippori-antique", "zen-old-mincho", "mantou-sans",
     "lxgw-wenkai-gb-lite", "lxgw-marker-gothic", "noto-sans-symbols", "noto-sans-symbols-2", "noto-sans-runic", "noto-color-emoji",
@@ -44,8 +45,11 @@ pub struct FontFile { key: FaceKey, pub place: FontPlace }
 
 pub struct FontData { bytes: Arc<[u8]>, face: u32, digest: Option<[u8; 32]>, letters: Option<Letters> }
 
+impl From<Arc<[u8]>> for FontData {
+    fn from(bytes: Arc<[u8]>) -> Self { Self { bytes, face: 0, digest: None, letters: None } }
+}
 impl From<Vec<u8>> for FontData {
-    fn from(bytes: Vec<u8>) -> Self { Self { bytes: bytes.into(), face: 0, digest: None, letters: None } }
+    fn from(bytes: Vec<u8>) -> Self { Arc::<[u8]>::from(bytes).into() }
 }
 
 impl FontData {
@@ -98,10 +102,11 @@ impl Shelf {
 
 struct LastResort { file: &'static [u8], candidate: Candidate, letters: Letters }
 
-pub struct LibraryFonts { menu: &'static [u8], last_resort: Option<LastResort>, shelf: Mutex<Shelf> }
+pub struct LibraryFonts { menu: Option<&'static [u8]>, last_resort: Option<LastResort>, shelf: Mutex<Shelf> }
 
 impl LibraryFonts {
-    pub fn new(menu: &'static [u8]) -> Self { Self { menu, last_resort: None, shelf: Mutex::default() } }
+    pub fn new(menu: &'static [u8]) -> Self { Self { menu: Some(menu), ..Self::with_packaged_menu_font() } }
+    pub fn with_packaged_menu_font() -> Self { Self { menu: None, last_resort: None, shelf: Mutex::default() } }
     pub fn with_last_resort(self, file: &'static [u8]) -> Self {
         let read = describe_font(file, 0, None, None, FontOrigin::Library).zip(Letters::of(file, 0));
         Self { last_resort: read.map(|(candidate, letters)| LastResort { file, candidate: Candidate { key: LAST_RESORT, ..candidate }, letters }), ..self }
@@ -129,7 +134,7 @@ impl LibraryFonts {
         } else if let Some(own) = shelf.own(key) {
             FontPlace::Own(own.descriptor.digest?)
         } else {
-            FontPlace::Packaged(format!("fonts/{}", LISTED[key.0 as usize - 1].packed?.file))
+            FontPlace::Packaged(LISTED[key.0 as usize - 1].packed.map_or_else(|| EAST_ASIAN_FONT_FILE.into(), |packed| format!("fonts/{}", packed.file)))
         };
         shelf.fetching = Some(key);
         Some(FontFile { key, place })
@@ -242,7 +247,7 @@ impl LibraryFonts {
         let listed = LISTED.get(key.0 as usize - 1);
         let known = listed.map(|listed| &listed.candidate).or_else(|| shelf.own(key)).or_else(|| shelf.device.face(key).map(|(font, _)| font));
         let Some(digest) = known.map(|known| known.descriptor.digest) else { return Load::Unavailable };
-        if listed.is_some_and(|listed| listed.packed.is_none()) && !shelf.held.contains_key(&key) { shelf.hold(key, self.menu.to_vec().into()); }
+        if let Some(menu) = self.menu.filter(|_| listed.is_some_and(|listed| listed.packed.is_none()) && !shelf.held.contains_key(&key)) { shelf.hold(key, menu.to_vec().into()); }
         shelf.clock += 1;
         let now = shelf.clock;
         if let Some((font, used)) = shelf.held.get_mut(&key) {

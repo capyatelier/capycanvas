@@ -869,6 +869,7 @@ impl BrushPack {
         for brush in self.brushes.iter().filter_map(|brush| brush.painted().ok()) {
             let (tip, texture) = (SavedBrushTip::from_tip(&brush.tip), SavedBrushTexture::from_grain(brush.grain.as_ref()));
             collect_assets(SavedBrushImages { tip: Some(&tip), second_tip: None, texture: Some(&texture) }, &mut out);
+            out.extend(brush.tip.assets().iter().filter_map(|asset| layer_core::recipe::built_in_picture_name(&asset.0)).map(|name| (BrushAssetKind::Tip, name.to_owned())));
         }
         out
     }

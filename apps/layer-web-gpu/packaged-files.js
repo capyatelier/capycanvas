@@ -8,7 +8,19 @@ const CONTENT_TYPES = {
   ".ttf": "font/ttf",
   ".otf": "font/otf",
   ".ttc": "font/collection",
+  ".png": "image/png",
 };
+
+const FIRST_RETRY_MS = 2000;
+const LAST_RETRY_MS = 60000;
+
+function defaultWatchConnection(retry) {
+  if (typeof document === "undefined") return;
+  addEventListener("online", retry);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) retry();
+  });
+}
 
 function contentTypeFor(path) {
   const dot = path.lastIndexOf(".");
@@ -54,8 +66,11 @@ export function createPackagedFilesClient({
   fetchFn = (input, init) => fetch(input, init),
   cachesApi = typeof caches !== "undefined" ? caches : null,
   digestHex = (bytes) => defaultDigest(bytes, crypto.subtle),
-  concurrency = 2,
+  concurrency = 6,
   scheduleBackground = defaultScheduleBackground,
+  schedule = (fn, ms) => setTimeout(fn, ms),
+  cancel = (timer) => clearTimeout(timer),
+  watchConnection = defaultWatchConnection,
 } = {}) {
   let manifestPromise = null;
   let manifestBytesPromise = null;
@@ -68,6 +83,33 @@ export function createPackagedFilesClient({
   let activeBackground = 0;
   let backgroundWaiters = [];
   const inFlight = new Map();
+  let retryDelay = FIRST_RETRY_MS;
+  let retry = null;
+
+  function waitBeforeRetry() {
+    if (!retry) {
+      const waiting = {};
+      waiting.over = new Promise((resolve) => { waiting.resolve = resolve; });
+      waiting.timer = schedule(() => endRetryWait(), retryDelay);
+      retryDelay = Math.min(retryDelay * 2, LAST_RETRY_MS);
+      retry = waiting;
+    }
+    return retry.over;
+  }
+
+  function endRetryWait() {
+    const waiting = retry;
+    retry = null;
+    waiting?.resolve();
+  }
+
+  function retryNow() {
+    retryDelay = FIRST_RETRY_MS;
+    if (retry) cancel(retry.timer);
+    endRetryWait();
+  }
+
+  watchConnection(retryNow);
 
   async function openCache() {
     if (!cachesApi) return null;
@@ -94,7 +136,12 @@ export function createPackagedFilesClient({
           manifestBytesPromise = null;
           throw packagedError("unavailable", `Packaged file manifest missing (${response?.status ?? 0})`);
         }
-        return new Uint8Array(await response.arrayBuffer());
+        try {
+          return new Uint8Array(await response.arrayBuffer());
+        } catch {
+          manifestBytesPromise = null;
+          throw packagedError("unavailable", "Packaged file manifest is incomplete");
+        }
       })();
     }
     return manifestBytesPromise;
@@ -146,10 +193,17 @@ export function createPackagedFilesClient({
       if (!response || !response.ok) {
         throw packagedError(response?.status === 404 ? "missing" : "unavailable", `Failed to fetch ${path}: ${response?.status ?? 0}`);
       }
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      let bytes;
+      try {
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } catch {
+        throw packagedError("unavailable", `Could not read all of ${path}`);
+      }
+      if (bytes.byteLength < expectedSize) throw packagedError("unavailable", `Could not read all of ${path}`);
       if (!(await verifyBytes(bytes, expectedSize, expectedSha256))) {
         throw packagedError("corrupt", `Packaged file verification failed for ${path}`);
       }
+      retryDelay = FIRST_RETRY_MS;
       const cache = cacheWritesFailed ? null : await openCache();
       if (cache) {
         try {
@@ -222,7 +276,11 @@ export function createPackagedFilesClient({
             return;
           }
           await fetchAndCache(entryUrl, entry.path, entry.size, entry.sha256, "low");
-        } catch {
+        } catch (error) {
+          if (error.code === "unavailable") {
+            backgroundQueue.unshift(entry);
+            await waitBeforeRetry();
+          }
         } finally {
           activeBackground -= 1;
           if (!cacheWritesFailed && backgroundQueue.length > 0 && activeDemand === 0) {
@@ -263,21 +321,28 @@ export function createPackagedFilesClient({
       return this.readPath(entry.path, entry.size, entry.sha256);
     },
 
-    startBackground() {
+    waitBeforeRetry,
+
+    retryNow,
+
+    startBackground(first = []) {
       if (backgroundStarted || !cachesApi || cacheWritesFailed) return;
       backgroundStarted = true;
       scheduleBackground(async () => {
         const cache = await openCache();
         if (!cache || cacheWritesFailed) return;
         let manifest;
-        try {
-          manifest = await loadManifest();
-        } catch {
-          return;
+        while (!manifest) {
+          try {
+            manifest = await loadManifest();
+          } catch (error) {
+            if (error.code !== "unavailable") return;
+            await waitBeforeRetry();
+          }
         }
-        const entries = Object.values(manifest.files);
-        if (entries.length === 0 || cacheWritesFailed) return;
-        backgroundQueue = entries.slice();
+        const entries = new Set([...first.map((name) => manifest.files[name]).filter(Boolean), ...Object.values(manifest.files)]);
+        if (entries.size === 0 || cacheWritesFailed) return;
+        backgroundQueue = [...entries];
         backgroundRunning = true;
         pumpBackground();
       });

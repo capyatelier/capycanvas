@@ -11,6 +11,7 @@ import {
   PACKAGED_MANIFEST_NAME,
   SELECTION_MODEL_FILE_NAME,
   SELECTION_MODEL_REPO_PATH,
+  browserFiles,
   buildCreditsDocument,
   bundledFonts,
   cleanNoticeMarkdown,
@@ -169,6 +170,21 @@ test("every font that comes with the app is packaged and credited with its versi
 
   const uncredited = { ...fonts, files: [...fonts.files, { name: "fonts/new-font.woff2" }] };
   assert.throws(() => buildCreditsDocument({ thirdPartyMarkdown: "", fonts: uncredited }), /Missing font notice for bundled font\(s\): fonts\/new-font\.woff2/);
+});
+
+test("only a browser package carries the brush pictures and the interface font beside the program", () => {
+  const files = browserFiles(root);
+  const names = files.map((file) => file.name);
+  assert.ok(names.includes("interface/NotoSansCJK-VF-Subset.otf"));
+  for (const folder of ["tips", "textures"])
+    assert.equal(names.filter((name) => name.startsWith(`brushes/${folder}/`)).length, readdirSync(join(root, "assets/brushes", folder)).filter((name) => name.endsWith(".png")).length);
+  const dir = makeTempDir("capy-browser-files-");
+  try {
+    const { manifest } = writePackagedFiles({ outputDir: dir, contentHashedPaths: true, files });
+    for (const { name } of files) assert.match(manifest.files[name].path, /^packaged\/[0-9a-f]{64}\.(png|otf)$/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("every notice text from THIRD_PARTY_NOTICES.md, dependencyNotices, and Rust COPYRIGHT-library.html appears verbatim in credits.json", () => {

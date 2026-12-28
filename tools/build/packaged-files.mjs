@@ -21,6 +21,16 @@ function defaultAssetFiles(root) {
   return [{ name: SELECTION_MODEL_FILE_NAME, sourcePath: modelPath }];
 }
 
+export function browserFiles(root = REPO_ROOT) {
+  const pictures = ["tips", "textures"].flatMap((folder) => {
+    const source = join(root, "assets/brushes", folder);
+    return listFilesRecursive(source).filter((file) => file.endsWith(".png"))
+      .map((file) => ({ name: `brushes/${folder}/${file}`, sourcePath: join(source, file) }));
+  });
+  const font = "NotoSansCJK-VF-Subset.otf";
+  return [...pictures, { name: `interface/${font}`, sourcePath: join(root, "crates/layer-ui-kit/fonts/noto-sans-cjk", font) }];
+}
+
 export function sha256Hex(data) {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -434,6 +444,7 @@ export function writeTargetPackagedFiles({
   rustNoticesPath = null,
   rustVersion = null,
   fonts = bundledFonts(),
+  extraFiles = [],
 }) {
   if (!licensing || !Array.isArray(licensing.licenses)) {
     throw new Error("Target dependency licensing data is required");
@@ -457,7 +468,7 @@ export function writeTargetPackagedFiles({
     outputDir,
     manifestDir,
     contentHashedPaths,
-    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...fonts.files, ...defaultAssetFiles(root)],
+    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...fonts.files, ...defaultAssetFiles(root), ...extraFiles],
   });
   return { credits, ...result };
 }
@@ -600,7 +611,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let outputDir = null;
   let rustVersion = null;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--from-windows-notices") noticesDir = args[++i];
+    if (args[i] === "--browser") {
+      writePackagedFiles({ outputDir: resolve(args[++i]), files: browserFiles() });
+      process.exit();
+    } else if (args[i] === "--from-windows-notices") noticesDir = args[++i];
     else if (args[i] === "--out") outputDir = args[++i];
     else if (args[i] === "--rust-version") rustVersion = args[++i] || null;
     else throw new Error(`Unknown argument: ${args[i]}`);

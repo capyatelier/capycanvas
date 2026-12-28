@@ -3,7 +3,7 @@ use ctk_runtime::{platform::{JobLane, Outcome, WorkerLane}, state::CompMsg};
 use layer_host::{DeviceFonts, DeviceList, FontStore, PackagedFiles};
 use layer_render::CanvasRenderer;
 use layer_ui_app::{FontPictureDemand, FontPictureShown};
-use layer_ui::{UiSession, font_files::{FontData, FontPlace, LibraryFonts, font_digest, unpack_font}, font_pictures::{FontPicture, FontPictureReply, draw_font_picture}, fonts::{FontPick, KnownFonts}};
+use layer_ui::{UiSession, font_files::{EAST_ASIAN_FONT_FILE, FontData, FontPlace, LibraryFonts, font_digest, unpack_font}, font_pictures::{FontPicture, FontPictureReply, draw_font_picture}, fonts::{FontPick, KnownFonts}};
 use std::{collections::HashSet, sync::Arc};
 
 const SETTLED_NS: u64 = 120_000_000;
@@ -34,7 +34,8 @@ pub(crate) struct FontShop { pub fonts: Arc<LibraryFonts>, pub store: Option<Fon
 
 impl FontShop {
     pub fn new(services: &dyn crate::HostServices, worker: Option<WorkerLane>) -> Self {
-        let fonts = Arc::new(LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]).with_last_resort(layer_ui_kit::UI_FONT.faces[0]));
+        let library = if cfg!(target_arch = "wasm32") { LibraryFonts::with_packaged_menu_font() } else { LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]) };
+        let fonts = Arc::new(library.with_last_resort(layer_ui_kit::UI_FONT.faces[0]));
         fonts.expect_fonts();
         Self { fonts, store: services.font_store().ok().flatten(), device: services.device_fonts(), worker, packaged: services.packaged_files() }
     }
@@ -45,6 +46,7 @@ impl FontShop {
 
     async fn read(&self, place: &FontPlace) -> Option<FontData> {
         match place {
+            FontPlace::Packaged(name) if name == EAST_ASIAN_FONT_FILE => self.packaged.as_ref()?.read(name).await.ok().map(FontData::from),
             FontPlace::Packaged(name) => {
                 let file = match &self.packaged { Some(packaged) => packaged.read(name).await.ok(), None => None };
                 self.call(unpack_font, file.map(|file| file.to_vec()).or_else(|| checked_in(name))?).await.map(FontData::from)

@@ -1,4 +1,5 @@
 use super::*;
+use layer_core::brush_pictures::{BrushPictures, LatePicture, brush_pictures};
 
 #[derive(Clone)]
 pub(super) struct PreparedMask {
@@ -10,30 +11,43 @@ pub(super) struct PreparedMask {
 type Generate = fn(&'static str) -> Result<PreparedMask, GpuRasterError>;
 
 type PreparedPixels = std::sync::Mutex<Option<Result<PreparedMask, GpuRasterError>>>;
+enum Pixels {
+    Here(Deferred<PreparedPixels>),
+    Later(&'static str, Option<std::sync::Arc<LatePicture>>),
+}
 struct Mask {
     id: AssetId,
-    pixels: Deferred<PreparedPixels>,
+    pixels: Pixels,
     requested: bool,
+    selected: bool,
     uploaded: bool,
 }
-pub(super) struct Masks(Vec<Mask>);
+pub(super) struct Masks {
+    pictures: &'static BrushPictures,
+    masks: Vec<Mask>,
+}
+impl Default for Masks {
+    fn default() -> Self { Self::new(brush_pictures()) }
+}
 impl Masks {
-    pub fn new() -> Self {
-        Self(
-            builtin_masks()
-                .filter(|(id, _)| *id != WHITE_MASK_ASSET)
-                .map(|(id, generate)| Mask {
-                    id: AssetId::from(id),
-                    pixels: Deferred::independent(move || std::sync::Mutex::new(Some(traced(id, generate)))),
-                    requested: false,
-                    uploaded: false,
-                })
-                .collect(),
-        )
+    pub fn new(pictures: &'static BrushPictures) -> Self {
+        let masks = builtin_masks()
+            .filter(|(id, _)| *id != WHITE_MASK_ASSET)
+            .map(|(id, generate)| Mask {
+                id: AssetId::from(id),
+                pixels: if pictures.comes_later(id) { Pixels::Later(id, None) } else { Pixels::Here(prepared(id, move || generate(id))) },
+                requested: false,
+                selected: false,
+                uploaded: false,
+            })
+            .collect();
+        Self { pictures, masks }
     }
+    pub fn set_wake(&self, wake: &std::sync::Arc<dyn Fn() + Send + Sync>) { self.pictures.wake_painter(wake); }
     pub fn reset_requests(&mut self) {
-        for mask in &mut self.0 {
+        for mask in &mut self.masks {
             mask.requested = false;
+            mask.selected = false;
         }
     }
     pub fn style(
@@ -52,26 +66,36 @@ impl Masks {
             .chain(crate::stamp::second_tip_assets(style))
             .chain([key.primary, key.grain])
         {
-            if let Some(mask) = self.0.iter_mut().find(|m| m.id == id) {
+            if let Some(mask) = self.masks.iter_mut().find(|m| m.id == id) {
                 mask.requested = true;
-                match generation {
-                    Some(generation) => { compiler.require_generation([&mask.pixels], priority, generation); }
-                    None => { compiler.require([&mask.pixels], priority); }
+                mask.selected |= generation.is_some();
+                match (&mut mask.pixels, generation) {
+                    (Pixels::Here(pixels), Some(generation)) => { compiler.require_generation([&*pixels], priority, generation); }
+                    (Pixels::Here(pixels), None) => { compiler.require([&*pixels], priority); }
+                    (Pixels::Later(_, Some(picture)), _) if picture.get().is_some() => {}
+                    (Pixels::Later(asset, picture), _) => *picture = Some(self.pictures.want(asset)),
                 }
             }
         }
     }
     pub fn generates(&self, id: &AssetId) -> bool {
-        self.0.iter().any(|mask| mask.id == *id)
+        self.masks.iter().any(|mask| mask.id == *id)
     }
-    pub fn ready(&self) -> bool { self.0.iter().all(|m| !m.requested || m.uploaded) }
-    pub fn remaining(&self) -> usize { self.0.iter().filter(|m| m.requested && !m.uploaded).count() }
-    pub fn take_ready(&mut self) -> Result<Vec<(AssetId, PreparedMask)>, GpuRasterError> {
+    pub fn idle(&self) -> bool { self.masks.iter().all(|m| !m.requested || m.uploaded) }
+    pub fn ready(&self) -> bool { self.remaining() == 0 }
+    pub fn remaining(&self) -> usize { self.masks.iter().filter(|m| m.selected && !m.uploaded).count() }
+    pub fn take_ready(&mut self, compiler: &compile::Scope) -> Result<Vec<(AssetId, PreparedMask)>, GpuRasterError> {
         let mut ready = Vec::new();
-        for mask in &mut self.0 {
+        for mask in &mut self.masks {
+            if let Pixels::Later(asset, Some(picture)) = &mask.pixels && let Some(png) = picture.get().cloned() {
+                let pixels = prepared(asset, move || decoded(&png));
+                compiler.require([&pixels], startup::BRUSH);
+                mask.pixels = Pixels::Here(pixels);
+            }
             if !mask.uploaded
-                && mask.pixels.ready()
-                && let Some(result) = mask.pixels.compile().lock().unwrap().take()
+                && let Pixels::Here(pixels) = &mask.pixels
+                && pixels.ready()
+                && let Some(result) = pixels.compile().lock().unwrap().take()
             {
                 ready.push((mask.id.clone(), result?));
                 mask.uploaded = true;
@@ -81,12 +105,18 @@ impl Masks {
     }
 }
 
-fn traced(id: &'static str, generate: Generate) -> Result<PreparedMask, GpuRasterError> {
-    let mut mask = generate(id)?;
-    if layer_core::tip_masks::BUILTIN_TIPS.contains(&id) {
-        mask.outline = Some(std::sync::Arc::new(layer_render::mask_outline(mask.width, mask.height, mask.width, &mask.pixels)));
-    }
-    Ok(mask)
+fn prepared(id: &'static str, make: impl FnOnce() -> Result<PreparedMask, GpuRasterError> + Send + 'static) -> Deferred<PreparedPixels> {
+    Deferred::independent(move || std::sync::Mutex::new(Some(make().map(|mut mask| {
+        if layer_core::tip_masks::BUILTIN_TIPS.contains(&id) {
+            mask.outline = Some(std::sync::Arc::new(layer_render::mask_outline(mask.width, mask.height, mask.width, &mask.pixels)));
+        }
+        mask
+    }))))
+}
+
+fn decoded(png: &[u8]) -> Result<PreparedMask, GpuRasterError> {
+    let (width, height, pixels) = layer_core::tip_masks::decode_builtin_picture(png).map_err(|_| GpuRasterError::InvalidImage)?;
+    Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -83,11 +83,21 @@ impl TipPicture {
     }
 }
 
+type Picture = (&'static str, Option<&'static [u8]>);
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! picture {
+    ($folder:literal, $name:literal) => { Some(include_bytes!(concat!("../../../assets/brushes/", $folder, "/", $name, ".png")) as &[u8]) };
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! picture {
+    ($folder:literal, $name:literal) => { None };
+}
+
 macro_rules! image_tips {
     ($($asset:ident = $name:literal;)+) => {
         $(pub const $asset: &str = concat!("builtin:brush-tip/", $name, "-v1");)+
-        static IMAGE_TIPS: &[(&str, &[u8])] =
-            &[$(($asset, include_bytes!(concat!("../../../assets/brushes/tips/", $name, ".png")))),+];
+        static IMAGE_TIPS: &[Picture] = &[$(($asset, picture!("tips", $name))),+];
         pub const BUILTIN_TIPS: &[&str] = &[
             ROUGH_BLOB_TIP_ASSET,
             SPLATTER_TIP_ASSET,
@@ -400,8 +410,7 @@ image_tips! {
 macro_rules! stroke_textures {
     ($($asset:ident = $name:literal;)+) => {
         $(pub const $asset: &str = concat!("builtin:stroke-texture/", $name, "-v1");)+
-        static STROKE_TEXTURES: &[(&str, &[u8])] =
-            &[$(($asset, include_bytes!(concat!("../../../assets/brushes/textures/", $name, ".png")))),+];
+        static STROKE_TEXTURES: &[Picture] = &[$(($asset, picture!("textures", $name))),+];
     };
 }
 
@@ -474,13 +483,39 @@ pub fn builtin_stroke_texture_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)>
     embedded_pixels(STROKE_TEXTURES, asset)
 }
 
-fn embedded_pixels(images: &[(&str, &[u8])], asset: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let (_, png) = images.iter().find(|(id, _)| *id == asset)?;
+#[cfg(not(target_arch = "wasm32"))]
+static ALWAYS_HERE: &[Picture] = &[];
+#[cfg(target_arch = "wasm32")]
+static ALWAYS_HERE: &[Picture] = &[(WORN_LINEN_STROKE_TEXTURE, Some(include_bytes!("../../../assets/brushes/textures/worn-linen.png")))];
+
+fn embedded_png(images: &[Picture], asset: &str) -> Option<&'static [u8]> {
+    images.iter().chain(ALWAYS_HERE).find(|(id, png)| *id == asset && png.is_some())?.1
+}
+
+fn embedded_pixels(images: &[Picture], asset: &str) -> Option<(u32, u32, Vec<u8>)> {
+    Some(decode_builtin_picture(embedded_png(images, asset)?).expect("built-in image"))
+}
+
+pub fn decode_builtin_picture(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let pic = decode_picture_png(png, PngLimits {
         allow_gray: true, allow_color: false, max_gray_side: u32::MAX, max_color_side: 0, max_texels: u64::MAX,
         bad_msg: "Not a stored tip image",
-    }).expect("built-in image");
-    Some((pic.width, pic.height, pic.pixels))
+    })?;
+    Ok((pic.width, pic.height, pic.pixels))
+}
+
+pub fn picture_files() -> impl Iterator<Item = &'static str> {
+    IMAGE_TIPS.iter().chain(STROKE_TEXTURES).map(|(id, _)| *id)
+}
+
+pub fn picture_file(asset: &str) -> Option<String> {
+    let (folder, name) = asset.strip_prefix("builtin:brush-tip/").map(|name| ("tips", name))
+        .or_else(|| Some(("textures", asset.strip_prefix("builtin:stroke-texture/")?)))?;
+    Some(format!("brushes/{folder}/{}.png", name.strip_suffix("-v1")?))
+}
+
+pub(crate) fn comes_later(asset: &str) -> bool {
+    embedded_png(IMAGE_TIPS, asset).or_else(|| embedded_png(STROKE_TEXTURES, asset)).is_none() && picture_files().any(|id| id == asset)
 }
 
 static BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
@@ -531,7 +566,7 @@ pub fn builtin_tip_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 pub fn builtin_picture_png(asset: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
-    if let Some((_, png)) = IMAGE_TIPS.iter().chain(STROKE_TEXTURES).find(|(id, _)| *id == asset) { return Some((*png).into()); }
+    if let Some(png) = embedded_png(IMAGE_TIPS, asset).or_else(|| embedded_png(STROKE_TEXTURES, asset)) { return Some(png.into()); }
     let (width, height, pixels) = builtin_tip_pixels(asset)?;
     encode_tip_png(width, height, &pixels).ok().map(Into::into)
 }
@@ -1516,6 +1551,16 @@ mod tests {
         let png = encode_tip_png(w2, h2, &pixels2).unwrap();
         let (dw, dh, decoded) = decode_tip_png(&png).unwrap();
         assert_eq!((dw, dh, decoded), (w2, h2, pixels2));
+    }
+
+    #[test]
+    fn every_picture_has_its_file_and_an_installed_app_carries_them_all() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for asset in picture_files() {
+            assert_eq!(std::fs::read(folder.join(picture_file(asset).unwrap())).unwrap(), *builtin_picture_png(asset).unwrap());
+            assert!(!comes_later(asset));
+        }
+        assert!(picture_files().count() > 100);
     }
 
     #[test]

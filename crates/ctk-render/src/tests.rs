@@ -1951,6 +1951,21 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
 }
 
 #[test]
+fn a_letter_without_a_font_leaves_its_place_empty_while_a_font_is_awaited() {
+    let (device, _) = headless_device();
+    let mut atlas = crate::text::GlyphAtlas::new(&device);
+    let run = TextRun::new("A\u{378}B", Rect::new(0.0, 0.0, 400.0, 40.0), 20.0, [1.0; 4], TransformId::ROOT, None, EffectId::ROOT);
+    let mut shape = |awaits_font| {
+        atlas.set_awaits_font(awaits_font);
+        atlas.shape_text_run(&run, 1.0).glyphs.iter().map(|glyph| (glyph.glyph_id == 0, glyph.x_px)).collect::<Vec<_>>()
+    };
+    let boxed = shape(false);
+    assert_eq!(boxed.iter().map(|(missing, _)| *missing).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!(shape(true), [boxed[0], boxed[2]]);
+    assert_eq!(shape(false), boxed);
+}
+
+#[test]
 fn glyph_atlas_makes_room_for_new_text_by_dropping_glyphs_earlier_frames_drew() {
     let (device, queue) = headless_device();
     let mut atlas = crate::text::GlyphAtlas::new(&device);

@@ -241,7 +241,9 @@ pub async fn start(glue: String, workspaces: JsValue, packaged_files: JsValue) -
     let bench_owner = app.owner.clone();
     let owner = app.owner.clone();
     ctk_web::on_launch_files(move |files| owner.send(OwnerMsg::OpenFiles(files)));
-    while app.ui_presents() == 0 {
+    let mut unreadable = 0;
+    while app.ui_presents() <= unreadable || app.awaits_font() {
+        if app.awaits_font() { unreadable = app.ui_presents(); }
         if let Some(failure) = app.startup_failure() {
             return Err(JsValue::from_str(&failure));
         }

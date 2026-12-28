@@ -68,15 +68,17 @@ const [, v2Path] = r2.relPaths;
 const creditsPath = r1.manifest.files['credits.json'].path;
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json',
-  '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.md': 'text/plain', '.bin': 'application/octet-stream'};
+  '.webmanifest': 'application/manifest+json', '.otf': 'font/otf', '.png': 'image/png', '.md': 'text/plain', '.bin': 'application/octet-stream'};
 const state = {online: true, site: release1, hits: new Map()};
 const server = createServer((request, response) => {
   if (!state.online) return request.socket.destroy();
   const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/$/, '/index.html');
-  state.hits.set(pathname, (state.hits.get(pathname) || 0) + 1);
   const path = join(state.site, pathname);
   try {
-    response.writeHead(200, {'content-type': types[extname(path)] || 'application/octet-stream', 'cache-control': 'no-cache'}).end(readFileSync(path));
+    const body = readFileSync(path), etag = `"${createHash('sha256').update(body).digest('hex')}"`;
+    if (request.headers['if-none-match'] === etag) return response.writeHead(304, {etag}).end();
+    state.hits.set(pathname, (state.hits.get(pathname) || 0) + 1);
+    response.writeHead(200, {'content-type': types[extname(path)] || 'application/octet-stream', 'cache-control': 'no-cache', etag}).end(body);
   } catch { response.writeHead(404).end(); }
 }).listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -99,6 +101,14 @@ const started = async step => {
     else setTimeout(poll, 50); })(); })`);
   return cdp.evaluate(`(async () => ({controlled: !!navigator.serviceWorker.controller, release: globalThis.capyTestRelease ?? 'released',
     caches: (await caches.keys()).filter(key => key.startsWith('capycanvas:')).length}))()`);
+};
+const settled = async (step, manifest) => {
+  const paths = JSON.stringify(Object.values(manifest.files).map(({path}) => '/' + path));
+  await until(`(async () => {
+    const key = (await caches.keys()).find(k => k.startsWith('capycanvas-packaged:'));
+    const have = new Set((key ? await (await caches.open(key)).keys() : []).map(req => new URL(req.url).pathname));
+    return ${paths}.every(path => have.has(path));
+  })()`, step);
 };
 const until = async (expression, step) => {
   for (let waited = 0; waited < 60000; waited += 250) {
@@ -124,21 +134,14 @@ try {
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   await until('navigator.serviceWorker.ready.then(() => true)', 'install');
-  let now = await started('first controlled launch');
-  assert.deepEqual(now, {controlled: true, release: 'released', caches: 1}, 'the package worker controls the app and precaches it');
-  await until(`(async () => {
-    const keys = (await caches.keys()).filter(k => k.startsWith('capycanvas-packaged:'));
-    if (!keys.length) return false;
-    const cache = await caches.open(keys[0]);
-    const paths = (await cache.keys()).map(req => new URL(req.url).pathname);
-    return paths.includes(${JSON.stringify('/' + creditsPath)})
-      && paths.includes(${JSON.stringify('/' + sharedPath)})
-      && paths.includes(${JSON.stringify('/' + v1Path)});
-  })()`, 'release 1 background packaged prefetch');
+  await settled('everything the package carries arrives after the first start', r1.manifest);
+  const program = '/assets/pkg/' + readdirSync(join(release1, 'assets/pkg')).find(name => name.endsWith('.wasm'));
+  assert.equal(state.hits.get(program), 1, 'the first visit loads the program once');
 
   state.online = false;
-  now = await started('offline launch');
-  assert.equal(now.release, 'released', 'the precached release starts offline');
+  let now = await started('offline launch after the first visit');
+  assert.deepEqual(now, {controlled: true, release: 'released', caches: 1}, 'the package worker controls the app and precaches it');
+
   assert.equal((await fetchText(sharedPath)).text, sharedBytes.toString('utf8'), 'shared packaged file serves offline in release 1');
   assert.equal((await fetchText(v1Path)).text, v1Bytes.toString('utf8'), 'release 1 packaged file serves offline');
   assert.ok(JSON.parse((await fetchText(creditsPath)).text).schema === 1, 'credits.json serves offline in release 1');
@@ -151,15 +154,8 @@ try {
   const version = readFileSync(join(release2, '.capy-package'), 'utf8').trim();
   await until(`(async () => (await caches.keys()).some(key => key.endsWith(':${version}'))
     && (({installing, waiting}) => !installing && !waiting)(await navigator.serviceWorker.getRegistration()))()`, 'update activation');
-  await until(`(async () => {
-    const keys = (await caches.keys()).filter(k => k.startsWith('capycanvas-packaged:'));
-    if (!keys.length) return false;
-    const cache = await caches.open(keys[0]);
-    const paths = (await cache.keys()).map(req => new URL(req.url).pathname);
-    return paths.includes(${JSON.stringify('/' + v2Path)});
-  })()`, 'release 2 background packaged prefetch');
-  assert.equal(state.hits.get('/' + sharedPath) || 0, 0, 'unchanged content-hashed packaged file must not be re-fetched on update');
-  assert.ok((state.hits.get('/' + v2Path) || 0) >= 1, 'new packaged file must be fetched on update');
+  await settled('everything the update carries arrives', r2.manifest);
+  assert.deepEqual([...state.hits.keys()].filter(path => path.startsWith('/packaged/')), ['/' + v2Path], 'an update loads only the packaged files that changed');
 
   state.online = false;
   await cdp.call('Page.navigate', {url: 'about:blank'});

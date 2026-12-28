@@ -7,6 +7,7 @@ pub mod owner_state;
 pub mod bench;
 mod filter_previews;
 mod fonts;
+mod late_files;
 mod tile_images;
 mod text_layout;
 mod waveform;

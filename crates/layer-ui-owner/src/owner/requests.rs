@@ -113,7 +113,13 @@ async fn admit_brush_assets(services: &dyn HostServices, pictures: BTreeMap<Stri
 async fn load_brush_pictures(services: &dyn HostServices, pictures: impl IntoIterator<Item = (BrushAssetKind, String)>) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut pngs = BTreeMap::new();
     for (kind, name) in pictures {
-        if layer_core::recipe::built_in_picture(&name).is_some() { continue; }
+        if let Some(asset) = layer_core::recipe::built_in_picture(&name) {
+            if layer_core::brush_pictures::brush_pictures().comes_later(asset) {
+                let (files, file) = services.packaged_files().zip(layer_core::tip_masks::picture_file(asset)).ok_or("Brush assets are unavailable")?;
+                pngs.insert(name, files.read(&file).await.map_err(|error| error.to_string())?.to_vec());
+            }
+            continue;
+        }
         let store = services.paper_store().ok().flatten().ok_or("Brush assets are unavailable")?;
         let png = store.read_asset_png(kind, &name).await?;
         pngs.insert(name, png);

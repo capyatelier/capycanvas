@@ -22,6 +22,7 @@ use crate::capy_app::{
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
 use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads, PreviewSource};
 use crate::filter_previews::FilterPreviewUpload;
+use crate::late_files::{LateFiles, PICTURES_AT_ONCE};
 use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure, PlatformEvent};
 use ctk_runtime::platform::JobLane;
 use crate::owner_state::{
@@ -789,6 +790,7 @@ struct OwnerRuntime {
     waveform: crate::waveform::WaveformUpload,
     text: crate::text_layout::TextWork,
     fonts: crate::fonts::FontWork,
+    late_files: Option<LateFiles>,
     navigator: NavigatorRequest,
     recording: crate::stroke_recording::RecordingWork,
     measurement_generation: u64,
@@ -3977,6 +3979,14 @@ impl OwnerRuntime {
             None
         };
         let live_edit_dabs = LiveEditDabWorker::new(live_edit_worker, owner_tx.clone());
+        let late_files = match init.services.packaged_files().filter(|_| cfg!(target_arch = "wasm32")) {
+            Some(files) => {
+                let lanes = (0..PICTURES_AT_ONCE).map(|_| init.loop_host.job_lane("capy-brush-pictures")).collect::<Result<_, _>>()?;
+                Some(LateFiles::new(files, owner_tx.clone(), signals.waker.clone(), layer_core::brush_pictures::brush_pictures(),
+                    ctk::style::text_measure::shared_resident_fonts().clone(), lanes, init.loop_host.job_lane("capy-interface-font")?))
+            }
+            None => None,
+        };
         let (order_services, order_owner) = (init.services.clone(), owner_tx.clone());
         status_lane.request(|| false, move || order_services.window_control_order(), move |order| {
             if let Outcome::Done(Some(order)) = order { order_owner.send(OwnerMsg::WindowControlOrder(order)); }
@@ -4041,6 +4051,7 @@ impl OwnerRuntime {
             brush_preview: BrushPreviewUpload::new(PreviewSource::Toolbar),
             brush_pad: BrushPreviewUpload::new(PreviewSource::Pad),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
+            late_files,
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             tile_images: crate::tile_images::TileImages::new(pixel_work.clone(), owner_tx.clone()),
             proof: crate::proof_work::ProofWork::new(proof_worker, owner_tx.clone(),
@@ -4602,6 +4613,8 @@ impl OwnerLoopState {
                 let now = self.rt.now_ns();
                 self.rt.fonts.file_arrived(&mut self.rt.session, now);
             }
+            OwnerMsg::LatePictureRead(lane) => if let Some(late) = &mut self.rt.late_files { late.picture_arrived(lane); },
+            OwnerMsg::LateFontRead(lane, font) => if let Some(late) = &mut self.rt.late_files { late.font_arrived(lane, font); },
             OwnerMsg::OwnFontsRead => {
                 self.rt.fonts.own_fonts_read();
                 self.rt.session.fonts_arrived();
@@ -5242,6 +5255,10 @@ impl ModelApp for OwnerLoopState {
         self.rt.sync_status_activity();
         self.rt.filter_previews.poll(&self.rt.session, now_wait);
         self.rt.fonts.poll(&mut self.rt.session, now_wait);
+        if let Some(late) = &mut self.rt.late_files {
+            let (session, startup) = (&self.rt.session, self.rt.session.engine().backend().startup);
+            late.poll(session.state().brush.preset, startup.brush_ready || startup.brush_total > 0, || session.brush_pictures_by_need());
+        }
         if self.rt.requests.adopting_color() { self.rt.poll_color_adoption(); }
         let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,

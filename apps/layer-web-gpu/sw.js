@@ -8,10 +8,11 @@ const PACKAGED_CACHE = `capycanvas-packaged:${BASE}`;
 const PACKAGED_PREFIX = new URL("packaged/", BASE).href;
 const INDEX = new URL("index.html", BASE).href;
 const ASSETS = new URL("assets/", BASE).href;
+const LAUNCH = `capycanvas-launch:${BASE}`;
 const urls = new Set(FILES.map((file) => new URL(file.path, BASE).href));
 
 self.addEventListener("install", (event) => {
-  event.waitUntil((async () => {
+  event.waitUntil(navigator.locks.request(LAUNCH, async () => {
     const existed = (await caches.keys()).includes(CACHE);
     const cache = await caches.open(CACHE);
     try {
@@ -27,7 +28,7 @@ self.addEventListener("install", (event) => {
     // Switching request handlers does not reload an open drawing. Old hashed
     // resources remain available below.
     await self.skipWaiting();
-  })());
+  }));
 });
 
 self.addEventListener("activate", (event) => {

@@ -184,11 +184,16 @@ pub struct TextShaper {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
     locale: Option<Language>,
+    awaits_font: bool,
 }
 
 impl TextShaper {
     pub fn set_font_context(&mut self, font_cx: FontContext) {
         self.font_cx = font_cx;
+    }
+
+    pub fn set_awaits_font(&mut self, awaits_font: bool) {
+        self.awaits_font = awaits_font;
     }
 
     pub fn set_locale(&mut self, locale: Option<Language>) {
@@ -348,6 +353,11 @@ impl GlyphAtlas {
         self.layouts.clear();
     }
 
+    pub fn set_awaits_font(&mut self, awaits_font: bool) {
+        self.shaper.set_awaits_font(awaits_font);
+        self.layouts.clear();
+    }
+
     pub fn set_text_locale(&mut self, locale: Option<Language>) {
         self.shaper.set_locale(locale);
         self.layouts.clear();
@@ -422,6 +432,7 @@ impl GlyphAtlas {
                 let size_px = glyph_run.run().font_size();
                 for glyph in glyph_run.positioned_glyphs() {
                     if glyph.id > u16::MAX as u32
+                        || self.shaper.awaits_font && glyph.id == 0
                         || max_width.is_some_and(|lx| glyph.x > lx)
                         || max_y.is_some_and(|ly| glyph.y > ly)
                     {

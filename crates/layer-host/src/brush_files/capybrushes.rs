@@ -38,12 +38,7 @@ pub fn write_capybrushes(
         let png = match loaded.entry(name.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let bytes = if let Some(asset) = built_in {
-                    builtin_picture_png(asset).ok_or(BrushImportRefusal::MissingAsset)?.into_owned()
-                } else {
-                    load(kind, &name)?
-                };
-                entry.insert(bytes)
+                entry.insert(match built_in.and_then(builtin_picture_png) { Some(png) => png.into_owned(), None => load(kind, &name)? })
             }
         };
         let checksum = sha256_hex(png);

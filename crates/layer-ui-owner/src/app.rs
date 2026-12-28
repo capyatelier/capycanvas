@@ -415,6 +415,10 @@ impl GpuApp {
         self.host.swapchain_reconfigures()
     }
 
+    pub fn awaits_font(&self) -> bool {
+        ctk::style::text_measure::shared_resident_fonts().locale_awaits_font()
+    }
+
     pub fn ui_presents(&self) -> u64 {
         self.host.ui_presents()
     }

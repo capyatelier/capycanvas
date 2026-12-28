@@ -2,6 +2,7 @@ pub use ctk_runtime::state::GesturePhase;
 use layer_engine::PenEvent;
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{ContactPhase, PenDeviceInfo, PointerButton, UiAction, UiSnapshot};
+use ctk_runtime::platform::JobLane;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -254,6 +255,8 @@ pub enum OwnerMsg {
     SetFontPictureDemand(layer_ui_app::FontPictureDemand),
     FontPicturesReady { sample: u64, pictures: Vec<(layer_ui::fonts::FontPick, layer_ui::font_pictures::FontPicture)>, waits: Option<u64> },
     FontFileArrived,
+    LatePictureRead(JobLane),
+    LateFontRead(JobLane, Option<Arc<[u8]>>),
     OwnFontsRead,
     DeviceFontsRead,
     WaveformPrepared { revision: u64, pixels: Option<([u32; 2], Vec<u8>)> },

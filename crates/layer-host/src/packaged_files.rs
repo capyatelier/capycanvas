@@ -206,6 +206,16 @@ mod web {
                 .await
         }
 
+        pub fn call(&self, method: &str, args: &js_sys::Array) -> Option<JsValue> {
+            let func: js_sys::Function = js_sys::Reflect::get(&self.0, &method.into()).and_then(JsCast::dyn_into).ok()?;
+            func.apply(&self.0, args).ok()
+        }
+
+        pub async fn wait_before_retry(&self) {
+            let Some(pause) = self.call("waitBeforeRetry", &js_sys::Array::new()).and_then(|pause| pause.dyn_into::<js_sys::Promise>().ok()) else { return };
+            let _ = wasm_bindgen_futures::JsFuture::from(pause).await;
+        }
+
         pub async fn read_path(
             &self,
             path: &str,
@@ -305,6 +315,26 @@ impl PackagedFiles {
             *guard = Some(manifest);
         }
     }
+
+    pub async fn read_late(&self, name: &str) -> Option<Arc<[u8]>> {
+        let read = self.read(name).await.ok();
+        #[cfg(target_arch = "wasm32")]
+        if read.is_none() { self.inner.source.wait_before_retry().await; }
+        read
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn retry_now(&self) { self.inner.source.call("retryNow", &js_sys::Array::new()); }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn retry_now(&self) {}
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_background(&self, first: Vec<String>) {
+        let first: js_sys::Array = first.into_iter().map(wasm_bindgen::JsValue::from).collect();
+        self.inner.source.call("startBackground", &js_sys::Array::of1(&first));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_background(&self, _first: Vec<String>) {}
 
     pub async fn read(&self, name: &str) -> Result<Arc<[u8]>, PackagedFileError> {
         validate_name(name)?;

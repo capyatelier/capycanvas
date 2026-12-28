@@ -6,7 +6,7 @@ import { basename, dirname, extname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { dependencyNotices } from "../../tools/build/dependency-notices.mjs";
-import { parseRustToolchainNotices, writeTargetPackagedFiles } from "../../tools/build/packaged-files.mjs";
+import { browserFiles, parseRustToolchainNotices, writeTargetPackagedFiles } from "../../tools/build/packaged-files.mjs";
 export { dependencyNotices };
 
 const web = dirname(fileURLToPath(import.meta.url));
@@ -164,6 +164,7 @@ export function packageWeb() {
       licensing,
       rustNoticesPath: rustNotices,
       rustVersion,
+      extraFiles: browserFiles(root),
     });
     const names = fingerprintAssets(runtime);
     const asset = (path) => {
