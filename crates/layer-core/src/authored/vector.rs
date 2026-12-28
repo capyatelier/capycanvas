@@ -28,7 +28,7 @@ pub use plan::{
     resolve_mask_rings, rings_bounds_opt,
 };
 pub use points::{AnchorRef, SegmentHit};
-pub use shape::{BEND_STYLES, TextPlane, origin_shift};
+pub use shape::{BEND_STYLES, TextPlane, affine_at_middle, origin_shift};
 pub use index::VectorIndex;
 pub use trace::{ContourTrace, contour_owners};
 pub use tree::{AreaCut, LinkedAreaShape, ResolvedAreaContext, TreeTarget};

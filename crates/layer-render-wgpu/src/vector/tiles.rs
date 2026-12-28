@@ -533,26 +533,22 @@ fn derive_plan_range_inner(
                     emitted.push((cur_seq, ItemTile { kind: tile.kind | grad_flag, ..tile }));
                 }
             }
-            PlanOp::Image { binding, suffix, .. } => {
+            PlanOp::Image { binding, placement, .. } => {
                 let cur_seq = seq;
                 seq = seq.saturating_add(1);
                 let Some(b) = plan.bindings.get(binding.0 as usize) else {
                     continue;
                 };
-                let Some(aff) = plan.suffix_affine(*suffix) else {
-                    continue;
-                };
-                let op_frame = Frame { transform: frame.transform.compose(aff), ..*frame };
-                let level_from_local = Affine64([
-                    op_frame.scale,
+                let fwd = Affine64([
+                    frame.scale,
                     0.0,
                     0.0,
-                    op_frame.scale,
-                    op_frame.origin[0] * op_frame.scale,
-                    op_frame.origin[1] * op_frame.scale,
+                    frame.scale,
+                    frame.origin[0] * frame.scale,
+                    frame.origin[1] * frame.scale,
                 ])
-                .compose(op_frame.transform);
-                let fwd = level_from_local.compose(b.transform);
+                .compose(frame.transform)
+                .compose(*placement);
                 let Some(inverse) = fwd.inverse() else {
                     continue;
                 };

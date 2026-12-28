@@ -13,8 +13,8 @@ use layer_core::authored::{
     },
     vector::{
         DrawPlan, FillRule, ItemId, Mask, MaskCache, MaskId, OutlineBudget, Paint, PaintEntry,
-        PathGeometry, PlanOp, Record, Slot, Stroke, SuffixId, TextPlane, VectorObject, chain_stretch,
-        map::PlaneMap, map_rings_through_chain, region, resolve_mask_rings, rings_bounds_opt,
+        PathGeometry, PlanOp, Record, Slot, Stroke, SuffixId, VectorObject, affine_at_middle, chain_stretch,
+        map_rings_through_chain, region, resolve_mask_rings, rings_bounds_opt,
     },
 };
 use layer_render_wgpu::snapshot::CaptureControl;
@@ -2202,14 +2202,6 @@ fn emit_plan_paint(
     out.push_str(&elem)
 }
 
-fn affine_at_middle(maps: Vec<PlaneMap>, painted: [f64; 4]) -> Option<Affine64> {
-    let middle = [(painted[0] + painted[2]) * 0.5, (painted[1] + painted[3]) * 0.5];
-    let plane = TextPlane::new(maps, painted, Affine64::default());
-    let (turned, at) = (plane.derivative(middle)?, plane.map(middle)?);
-    let from = turned.map(middle);
-    Some(Affine64([1., 0., 0., 1., at[0] - from[0], at[1] - from[1]]).compose(turned))
-}
-
 fn text_accessible_words(text: &TextItem) -> Option<String> {
     if let TextState::Editable { story, result, .. } = text.state() {
         let raw = if let Some(res) = result {
@@ -2350,15 +2342,12 @@ pub(crate) async fn emit_vector_plan<Y: AsyncFnMut()>(
                     &mut mask_cache,
                 )?;
             }
-            PlanOp::Image { binding, suffix, .. } => {
-                if let Some(b) = plan.bindings.get(binding.0 as usize)
-                    && let Some(aff) = plan.suffix_affine(*suffix)
-                {
+            PlanOp::Image { binding, placement, .. } => {
+                if let Some(b) = plan.bindings.get(binding.0 as usize) {
                     let b64 = encode_source_image_base64(&b.image)?;
-                    let img_tx = aff.compose(b.transform);
                     let [w, h] = b.image.extent;
                     let mut elem = format!("<image x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\"");
-                    write_matrix_attr(&mut elem, img_tx);
+                    write_matrix_attr(&mut elem, *placement);
                     elem.push_str(" preserveAspectRatio=\"none\" href=\"data:image/png;base64,");
                     out.push_str(&elem)?;
                     out.push_str(&b64)?;

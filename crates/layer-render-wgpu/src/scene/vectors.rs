@@ -1403,16 +1403,13 @@ impl Scene {
         let base_m = Affine64([scale, 0.0, 0.0, scale, offset[0] * scale, offset[1] * scale]).compose(object.transform());
         let mut seen = HashSet::new();
         for op in plan.ops.iter() {
-            let PlanOp::Image { binding, suffix, .. } = op else {
+            let PlanOp::Image { binding, placement, .. } = op else {
                 continue;
             };
             let Some(b) = plan.bindings.get(binding.0 as usize) else {
                 continue;
             };
-            let Some(aff) = plan.suffix_affine(*suffix) else {
-                continue;
-            };
-            let Some(inv) = base_m.compose(aff).compose(b.transform).inverse() else {
+            let Some(inv) = base_m.compose(*placement).inverse() else {
                 continue;
             };
             if vector_uses_moving_mip(r, &b.image, inv.0, b.sampling).is_some() {

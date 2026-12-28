@@ -1874,3 +1874,48 @@ fn text_outline_and_position_export_cleanly_to_svg() {
         .sum::<u64>() as f64 / (220.0 * 110.0);
     assert!(diff < 2.5, "set_text_outline SVG must match GPU renderer (mean diff {diff:.2})");
 }
+
+#[test]
+fn pictures_in_bent_text_turn_with_it_on_the_canvas_and_in_svg() {
+    let flag = Image::new(rgba8_source([8, 8], |_, y| if y < 4 { [230, 30, 30, 255] } else { [30, 30, 230, 255] }));
+    let spots = [32.0, 100.0, 168.0];
+    let (story, frame, result) = make_simple_text(
+        "abc",
+        "Inter",
+        FamilyClass::Sans,
+        CharStyle::new(0),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+        Frame::point(),
+        vec![plain_frag(0, 3, 20.0, 104.0, 0)],
+        spots.iter().enumerate().map(|(i, x)| plain_cluster(0, i as u64, 1, x - 12.0, 104.0, 24.0, 0)).collect(),
+        Vec::new(),
+        Vec::new(),
+        spots
+            .iter()
+            .map(|x| ResultDraw::Image {
+                media_key: 0,
+                transform: Affine64([3.0, 0.0, 0.0, 3.0, x - 12.0, 80.0]),
+                sampling: layer_core::authored::text::ImageSampling::Linear,
+                cluster: None,
+                glyph: None,
+            })
+            .collect(),
+    );
+    let bend = StepOp::Bend { style: 1, vertical: false, bend: 0.5, hd: 0.0, vd: 0.0, rect: [20.0, 80.0, 160.0, 24.0] };
+    let (object, id) = VectorObject::default().with_text(&story, &frame, &result, &[flag], Affine64::default()).unwrap();
+    let steps = StepList::new(vec![StepEntry::Map { op: Arc::new(bend.clone()), unknown: None }, StepEntry::Contents { unknown: None }]);
+    let object = object.set_item_steps(id, Some(Arc::new(steps))).unwrap();
+    let (svg, _, png) = export_doc_svg_and_png(doc_with_vector([200, 160], "Flags", object), SvgTextMode::KeepText);
+    let map = PlaneMap::new(&bend).unwrap();
+    for (place, picture) in [("canvas", resvg::tiny_skia::Pixmap::decode_png(&png).unwrap()), ("svg", render_usvg_pixmap(&svg, 200, 160))] {
+        for x in spots {
+            for (y, wanted) in [(86.0, [230, 30, 30]), (98.0, [30, 30, 230])] {
+                let [u, v] = map.map([x, y]).unwrap();
+                let seen = picture.pixel(u as u32, v as u32).unwrap();
+                let apart = [seen.red(), seen.green(), seen.blue()].iter().zip(wanted).map(|(a, b): (&u8, u8)| a.abs_diff(b)).max().unwrap();
+                assert!(apart < 40, "{place}: {seen:?} at {u}, {v}, wanted {wanted:?}");
+            }
+        }
+    }
+}

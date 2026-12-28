@@ -132,16 +132,14 @@ impl MovingProjection {
                 let offset = scene.occurrence_offset64(owner);
                 let layer_placement = Affine64([1., 0., 0., 1., offset[0], offset[1]]).compose(vector.transform());
                 for op in plan.ops.iter() {
-                    let layer_core::authored::vector::PlanOp::Image { binding, suffix, .. } = op else {
+                    let layer_core::authored::vector::PlanOp::Image { binding, placement, .. } = op else {
                         continue;
                     };
                     let Some(b) = plan.bindings.get(binding.0 as usize) else { continue; };
                     if b.sampling == layer_core::authored::text::ImageSampling::Nearest {
                         continue;
                     }
-                    let Some(aff) = plan.suffix_affine(*suffix) else { continue; };
-                    let placement = layer_placement.compose(aff).compose(b.transform);
-                    add_request(b.image.id(), b.image.storage(), placement, false, rank)?;
+                    add_request(b.image.id(), b.image.storage(), layer_placement.compose(*placement), false, rank)?;
                 }
             }
         }

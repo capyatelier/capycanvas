@@ -84,7 +84,7 @@ pub enum PlanOp {
         box_mask: MaskId,
         suffix: Option<SuffixId>,
     },
-    Image { owner: ItemId, ordinal: Option<u32>, binding: BindingId, suffix: Option<SuffixId> },
+    Image { owner: ItemId, ordinal: Option<u32>, binding: BindingId, suffix: Option<SuffixId>, placement: Affine64 },
     End { cut: Option<CutMask>, opacity: f64 },
 }
 
@@ -398,8 +398,10 @@ impl<'a> PlanBuilder<'a> {
                                 }
                             }
                         }
-                        ResultDraw::Image { .. } => if let Some(binding) = r8_images.get(cur_ord as usize).copied().flatten() {
-                            self.ops.push(PlanOp::Image { owner, ordinal: Some(cur_ord), binding, suffix });
+                        ResultDraw::Image { .. } => if let Some(binding) = r8_images.get(cur_ord as usize).copied().flatten()
+                            && let Some(placement) = self.image_placement(binding, suffix)
+                        {
+                            self.ops.push(PlanOp::Image { owner, ordinal: Some(cur_ord), binding, suffix, placement });
                         },
                         ResultDraw::Group { opacity, children } => {
                             let begin_idx = self.ops.len();
@@ -461,6 +463,13 @@ impl<'a> PlanBuilder<'a> {
             id = node.next;
         }
         Some(out)
+    }
+
+    fn image_placement(&self, binding: BindingId, suffix: Option<SuffixId>) -> Option<Affine64> {
+        let image = &self.bindings[binding.0 as usize];
+        let [min, max] = image.transform.bounds(image.image.extent);
+        let place = super::shape::affine_at_middle(self.suffix_maps(suffix)?, [min[0], min[1], max[0], max[1]])?;
+        Some(place.compose(image.transform))
     }
 
     fn map_bounds_through_suffix(&self, id: Option<SuffixId>, bounds: [f64; 4]) -> Option<[f64; 4]> {
@@ -722,7 +731,12 @@ pub(crate) fn build_draw_plan(object: &VectorObject) -> DrawPlan {
                     }
                 }
                 let padded = local_b.map(|[x0, y0, x1, y1]| [x0 - stroke_pad, y0 - stroke_pad, x1 + stroke_pad, y1 + stroke_pad]);
-                nodes[ni].bounds = padded.and_then(|b| builder.map_bounds_through_suffix(nodes[ni].pending_suffix, b));
+                let bent = padded.and_then(|b| builder.map_bounds_through_suffix(nodes[ni].pending_suffix, b));
+                nodes[ni].bounds = r8_imgs.iter().flatten().fold(bent, |bounds, &binding| {
+                    let Some(placement) = builder.image_placement(binding, nodes[ni].pending_suffix) else { return bounds; };
+                    let [min, max] = placement.bounds(builder.bindings[binding.0 as usize].image.extent);
+                    Some(union(bounds, [min[0], min[1], max[0], max[1]]))
+                });
                 nodes[ni].r8_images = r8_imgs;
                 nodes[ni].r9_mask = Some(r9);
                 nodes[ni].initial_mask = r9;
@@ -1327,6 +1341,38 @@ mod tests {
         assert_eq!(plan.suffix_steps(*k6_s).len(), 3);
         let Mask::ClosedStroke { mask: after_a, .. } = plan.mask(*k3_m) else { panic!("expected closed stroke") };
         assert!(matches!(plan.mask(*after_a), Mask::Map { .. }));
+    }
+
+    #[test]
+    fn a_picture_in_bent_text_lies_at_its_middle_and_inside_the_bounds() {
+        let transform = Affine64([10., 0., 0., 10., 0., 0.]);
+        let picture = ResultDraw::Image { media_key: 0, transform, sampling: ImageSampling::Linear, cluster: None, glyph: None };
+        let playback = make_playback(ResultMode::SourceOutlines, vec![picture], vec![]);
+        let bend = Arc::new(StepOp::Bend { style: 1, vertical: false, bend: 0.8, hd: 0., vd: 0., rect: [0., 0., 160., 40.] });
+        let mut text = TextItem::new(ItemId(1), 0, 1, Frame::box_frame(160., 40.).canonical_encode().unwrap().into());
+        text.media = Box::from([2]);
+        let planned = |text: TextItem| {
+            VectorObject::with_slots(
+                VectorObject::from_records(vec![Record::Text(Box::new(text))]).chunks().to_vec(),
+                Arc::from([Slot::TextStory(Resource::from(plain_story_bytes())), Slot::TextResult(Resource::from(playback.clone())), Slot::Image(test_img(7))]),
+            )
+            .resolve_texts()
+            .unwrap()
+            .draw_plan()
+        };
+        let placed = |plan: &DrawPlan| match plan.ops[0] {
+            PlanOp::Image { placement, .. } => placement,
+            ref other => panic!("expected a picture, got {other:?}"),
+        };
+        assert_eq!(placed(&planned(text.clone())), transform);
+
+        text.steps = Some(Arc::new(StepList::new(vec![StepEntry::Map { op: bend.clone(), unknown: None }, StepEntry::Contents { unknown: None }])));
+        let plan = planned(text);
+        let [at, wanted] = [placed(&plan).map([2., 2.]), super::super::map::PlaneMap::new(&bend).unwrap().map([20., 20.]).unwrap()];
+        assert!((at[0] - wanted[0]).hypot(at[1] - wanted[1]) < 1e-9, "{at:?} {wanted:?}");
+        let [min, max] = placed(&plan).bounds([4, 4]);
+        let [x0, y0, x1, y1] = plan.bounds.unwrap();
+        assert!(x0 <= min[0] && y0 <= min[1] && max[0] <= x1 && max[1] <= y1, "{min:?} {max:?} outside {:?}", plan.bounds);
     }
 
     #[test]

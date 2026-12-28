@@ -235,10 +235,9 @@ impl Scene {
                         [window.min[0] as f64, window.max[1] as f64],
                     ];
                     for op in plan.ops.iter() {
-                        let layer_core::authored::vector::PlanOp::Image { binding, suffix, .. } = op else { continue; };
+                        let layer_core::authored::vector::PlanOp::Image { binding, placement, .. } = op else { continue; };
                         let Some(b) = plan.bindings.get(binding.0 as usize) else { continue; };
-                        let Some(aff) = plan.suffix_affine(*suffix) else { continue; };
-                        let Some(inv) = base.compose(aff).compose(b.transform).inverse() else { continue; };
+                        let Some(inv) = base.compose(*placement).inverse() else { continue; };
                         let [w, h] = b.image.extent;
                         if w == 0 || h == 0 { continue; }
                         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);

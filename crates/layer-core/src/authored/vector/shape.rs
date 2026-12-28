@@ -148,6 +148,19 @@ impl TextPlane {
     }
 }
 
+pub fn affine_at_middle(maps: Vec<PlaneMap>, area: Bounds) -> Option<Affine64> {
+    match maps.as_slice() {
+        [] => return Some(Affine64::default()),
+        [PlaneMap::Affine(place)] => return Some(*place),
+        _ => {}
+    }
+    let middle = [(area[0] + area[2]) * 0.5, (area[1] + area[3]) * 0.5];
+    let plane = TextPlane::new(maps, area, Affine64::default());
+    let (turned, at) = (plane.derivative(middle)?, plane.map(middle)?);
+    let from = turned.map(middle);
+    Some(Affine64([1., 0., 0., 1., at[0] - from[0], at[1] - from[1]]).compose(turned))
+}
+
 fn is_bend(entry: &StepEntry) -> bool { matches!(entry, StepEntry::Map { op, .. } if matches!(**op, StepOp::Bend { .. })) }
 fn is_wall(entry: &StepEntry) -> bool { matches!(entry, StepEntry::Map { op, .. } if matches!(**op, StepOp::Perspective { .. })) }
 fn outline_index(entries: &[StepEntry]) -> Option<usize> {
