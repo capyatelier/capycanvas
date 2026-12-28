@@ -4715,6 +4715,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
             OwnerMsg::PenButton { held, origin } => self.rt.sync_pen_side_button(held, origin),
+            OwnerMsg::StylusAction(action) => self.rt.apply_input(layer_ui::UiInput::StylusAction { action }),
             OwnerMsg::ShowDrawings => {
                 self.rt.stop_pan_momentum();
                 let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender));
@@ -9577,6 +9578,24 @@ mod tests {
         assert!(!hover(content_input::PressButton::Primary, 1_000_000));
         assert!(hover(content_input::PressButton::Middle, 2_000_000), "holding the lower side button samples colour");
         assert!(!hover(content_input::PressButton::Primary, 3_000_000), "releasing it returns to the brush");
+    }
+
+    #[test]
+    fn a_pencil_double_tap_or_squeeze_switches_between_the_brush_and_the_eraser() {
+        use content_input::PenSwitch;
+        use ctk_runtime::router::{ContentEventSink, RoutedContentEvent};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        let sink = crate::capy_app::CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info));
+        let mut erases_after = |switch| {
+            sink.on_content_event(RoutedContentEvent::PenSwitch(switch));
+            owner.turn();
+            owner.session().command(layer_ui::CommandId::Eraser).selected
+        };
+        assert!(erases_after(PenSwitch::Eraser));
+        assert!(!erases_after(PenSwitch::Eraser), "a second one returns to the brush");
+        assert!(erases_after(PenSwitch::Previous), "the last used tool is the eraser");
+        assert!(!erases_after(PenSwitch::Previous));
     }
 
     #[test]

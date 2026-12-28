@@ -14,7 +14,7 @@ use ctk::{KeyModifiers, TextFieldKind};
 use ctk_runtime::ime::ImeFocus;
 use std::ops::Range;
 use crate::vsync::{Vsync, VsyncTarget};
-use content_input::PenPhase;
+use content_input::{PenPhase, PenSwitch};
 use ctk::{EdgeInsets, MouseButton, PointerPhase, WindowCapabilities};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
@@ -37,7 +37,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
     UIDevice, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
-    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRectEdge, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
+    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPencilInteraction, UIPencilInteractionDelegate, UIPencilInteractionPhase,
+    UIPencilInteractionSqueeze, UIPencilInteractionTap, UIPencilPreferredAction, UIPinchGestureRecognizer, UIRectEdge, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UIStatusBarAnimation, UIStatusBarStyle, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIUserInterfaceIdiom, UIView, UIViewAutoresizing,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     NSWritingDirection, UIKeyInput, UIKeyModifierFlags, UIKeyboardType, UIPress, UIPressesEvent, UIReturnKeyType,
@@ -69,6 +70,7 @@ pub(crate) struct ViewIvars {
     pencil: RefCell<PencilInput>,
     drops: RefCell<Option<Retained<DropTarget>>>,
     scribble: RefCell<Option<Retained<ScribbleGate>>>,
+    pencil_gestures: RefCell<Option<Retained<PencilGestures>>>,
     presentation: Rc<Cell<ResponderPresentation>>,
 }
 
@@ -652,6 +654,10 @@ impl CtkView {
         let interaction = UIScribbleInteraction::initWithDelegate(UIScribbleInteraction::alloc(mtm), ProtocolObject::from_ref(&*scribble));
         view.addInteraction(ProtocolObject::from_ref(&*interaction));
         view.ivars().scribble.replace(Some(scribble));
+        let gestures = PencilGestures::new(mtm);
+        let interaction = UIPencilInteraction::initWithDelegate(UIPencilInteraction::alloc(mtm), ProtocolObject::from_ref(&*gestures));
+        view.addInteraction(ProtocolObject::from_ref(&*interaction));
+        view.ivars().pencil_gestures.replace(Some(gestures));
         view.observe_keyboard();
         view
     }
@@ -869,6 +875,44 @@ impl ScribbleGate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
     }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkApplePencilGestures"]
+    struct PencilGestures;
+
+    unsafe impl NSObjectProtocol for PencilGestures {}
+
+    unsafe impl UIPencilInteractionDelegate for PencilGestures {
+        #[unsafe(method(pencilInteraction:didReceiveTap:))]
+        fn tapped(&self, _interaction: &UIPencilInteraction, _tap: &UIPencilInteractionTap) {
+            switch_pen(UIPencilInteraction::preferredTapAction(self.mtm()));
+        }
+
+        #[unsafe(method(pencilInteraction:didReceiveSqueeze:))]
+        fn squeezed(&self, _interaction: &UIPencilInteraction, squeeze: &UIPencilInteractionSqueeze) {
+            if squeeze.phase() == UIPencilInteractionPhase::Ended {
+                switch_pen(UIPencilInteraction::preferredSqueezeAction(self.mtm()));
+            }
+        }
+    }
+);
+
+impl PencilGestures {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+fn switch_pen(preferred: UIPencilPreferredAction) {
+    let switch = match preferred {
+        UIPencilPreferredAction::SwitchEraser => PenSwitch::Eraser,
+        UIPencilPreferredAction::SwitchPrevious => PenSwitch::Previous,
+        _ => return,
+    };
+    with_state(|state| state.pen_switch(switch));
 }
 
 define_class!(

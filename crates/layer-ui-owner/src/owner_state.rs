@@ -285,6 +285,7 @@ pub enum OwnerMsg {
     },
     ReleaseKeys,
     PenButton { held: Option<layer_ui::PenButton>, origin: Option<[f32; 2]> },
+    StylusAction(layer_ui::StylusAction),
     ShowDrawings,
     Blur,
     SelectDrawingTab(String),

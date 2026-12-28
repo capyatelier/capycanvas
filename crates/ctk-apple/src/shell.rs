@@ -501,6 +501,13 @@ impl ShellState {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    pub(crate) fn pen_switch(&self, switch: content_input::PenSwitch) {
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::PenSwitch(switch));
+        }
+    }
+
     fn bind_content_sink(&mut self, sink: Arc<dyn ContentEventSink>) {
         sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
         self.content_sink = Some(sink);

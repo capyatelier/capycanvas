@@ -127,6 +127,12 @@ impl PressButton {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenSwitch {
+    Eraser,
+    Previous,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleRun {
     samples: [ValidatedSample; Self::CAPACITY],
