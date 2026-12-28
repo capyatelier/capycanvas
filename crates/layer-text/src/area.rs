@@ -412,7 +412,7 @@ fn round_stroke(width: f64) -> Stroke {
 
 fn disk_erosion_cuts(rings: &[Ring], r: f64) -> Vec<Ring> {
     let mut out = Vec::new();
-    let eps = 0.02;
+    let eps = 0.02_f64.min(r * 0.5);
     for ring in rings {
         let pts = &ring.points;
         let n = pts.len();
@@ -442,10 +442,11 @@ fn disk_erosion_cuts(rings: &[Ring], r: f64) -> Vec<Ring> {
             if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-12 {
                 continue;
             }
+            let d = dirs[i];
             let nrm = inwards[i];
             out.push(Ring::simple(vec![
-                [a[0] - nrm[0] * eps, a[1] - nrm[1] * eps],
-                [b[0] - nrm[0] * eps, b[1] - nrm[1] * eps],
+                [a[0] - nrm[0] * eps - d[0] * eps, a[1] - nrm[1] * eps - d[1] * eps],
+                [b[0] - nrm[0] * eps + d[0] * eps, b[1] - nrm[1] * eps + d[1] * eps],
                 [b[0] + nrm[0] * r, b[1] + nrm[1] * r],
                 [a[0] + nrm[0] * r, a[1] + nrm[1] * r],
             ]));
@@ -1622,6 +1623,79 @@ fn occupied_span(axis: &BlockAxis, pass: &RegionFlowPass) -> Option<(f64, f64)> 
     }
 }
 
+fn center_err(axis: &BlockAxis, pass: &RegionFlowPass) -> f64 {
+    occupied_span(axis, pass).map_or(f64::INFINITY, |(t, b)| ((t + b) * 0.5 - axis.extent * 0.5).abs())
+}
+
+fn better_centered(axis: &BlockAxis, cand: &RegionFlowPass, best: &RegionFlowPass) -> bool {
+    if cand.lines.is_empty() {
+        return false;
+    }
+    let (ce, be) = (center_err(axis, cand), center_err(axis, best));
+    if (ce <= 0.5) != (be <= 0.5) {
+        return ce <= 0.5;
+    }
+    cand.consumed_end > best.consumed_end || (cand.consumed_end == best.consumed_end && ce + 1e-6 < be)
+}
+
+fn try_balance_extra_row(
+    target: &RegionTarget<'_>,
+    first_row_num: u64,
+    ctx: &FlowCtx<'_>,
+    pass: &RegionFlowPass,
+    avoid_single_letter: bool,
+    work: &mut Work<'_>,
+) -> Result<Option<RegionFlowPass>, ComposeError> {
+    let (Some(last), Some(meta), Some(&base), Some(&band)) =
+        (pass.lines.last(), pass.piece_meta.last(), pass.row_baselines.last(), pass.row_bands.last())
+    else {
+        return Ok(None);
+    };
+    let (para, sp) = (&ctx.paragraphs[last.para_index], &ctx.shaped[last.para_index]);
+    let style = &ctx.story.paragraphs[para.para_style];
+    if style.breaks.unwrap_or(LineBreaks::Ordinary) != LineBreaks::Even
+        || (last.unit_range.1 < sp.units.len() && !meta.ended_hard)
+    {
+        return Ok(None);
+    }
+    let gap = if band.over_lanes() + band.under_lanes() > 0.0 {
+        band.leading.max(target.axis.band_after(&band) + target.axis.band_before(&band))
+    } else {
+        band.leading
+    };
+    let next_base = base + gap;
+    if next_base + target.axis.band_after(&band) > target.axis.extent + EPS {
+        return Ok(None);
+    }
+    let [b0, b1] = target.axis.band_span(next_base, &band);
+    let intervals = ordered_intervals(&free_intervals_in_band(target.region, b0, b1, target.axis.writing), target.axis.writing, para.paragraph_level);
+    let (s_raw, e_raw) = paragraph_indents(style, sp.insertion_base_size, false);
+    let mut cand = pass.clone();
+    let (orig_len, slot, seg_end) = (cand.lines.len(), cand.row_baselines.len(), last.unit_range.1);
+    let prev_hard = std::mem::replace(&mut cand.piece_meta[orig_len - 1].ended_hard, false);
+    for (i, &iv) in intervals.iter().enumerate() {
+        let (iv_w, s_ind, e_ind) = (iv[1] - iv[0], if i == 0 { s_raw } else { 0.0 }, if i + 1 == intervals.len() { e_raw } else { 0.0 });
+        if iv_w - s_ind - e_ind <= EPS { continue; }
+        let mut line = last.clone();
+        (line.row, line.unit_range) = (first_row_num + slot as u64, (seg_end, seg_end));
+        line.visual_units.clear();
+        cand.lines.push(line);
+        cand.piece_meta.push(PieceMeta {
+            row_slot: slot, iv, indents: (s_ind, e_ind),
+            slot: EvenSlot { measure: iv_w - s_ind - e_ind, edge: Some(iv_w - s_ind) }, ended_hard: false,
+        });
+    }
+    if cand.lines.len() == orig_len {
+        return Ok(None);
+    }
+    cand.piece_meta.last_mut().unwrap().ended_hard = prev_hard;
+    cand.row_baselines.push(next_base);
+    cand.row_bands.push(band);
+    cand.stack_end = cand.stack_end.max(next_base + target.axis.band_after(&band));
+    balance_even_lines(target, ctx, &mut cand, avoid_single_letter, work)?;
+    Ok(cand.lines[orig_len..].iter().all(|l| l.unit_range.1 > l.unit_range.0).then_some(cand))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn align_and_refit_region(
     target: &RegionTarget<'_>,
@@ -1633,6 +1707,7 @@ fn align_and_refit_region(
     start_consumed: usize,
     initial: RegionFlowPass,
     allow_region_emergency: bool,
+    balance_even: bool,
     avoid_single_letter: bool,
     outline_cache: &mut OutlineCache,
     work: &mut Work<'_>,
@@ -1642,30 +1717,83 @@ fn align_and_refit_region(
     {
         return Ok(initial);
     }
-    let mut current = initial;
+    let current = initial;
     match block_align {
         BlockAlign::Start => Ok(current),
         BlockAlign::Center => {
-            for _ in 0..3 {
-                let Some((top, bottom)) = occupied_span(&target.axis, &current) else { break; };
+            let flow_at = |offset: f64, oc: &mut OutlineCache, w: &mut Work<'_>| {
+                flow_single_region(
+                    target, regions_after, first_row_num, ctx, start_cursor, start_consumed,
+                    offset, None, allow_region_emergency, avoid_single_letter, oc, w,
+                )
+            };
+            let mut best = current;
+            let mut span = occupied_span(&target.axis, &best);
+            let mut tried = Vec::with_capacity(4);
+            let mut short_pass: Option<RegionFlowPass> = None;
+            let mut narrow_drop: Option<(f64, f64)> = None;
+            for _ in 0..4 {
+                let Some((top, bottom)) = span else { break; };
                 let target_top = (target.axis.extent - (bottom - top).max(0.0)).max(0.0) * 0.5;
-                if (target_top - top).abs() < 0.5 {
+                if (target_top - top).abs() < 1e-3 || tried.iter().any(|&t: &f64| (t - target_top).abs() < 1e-3) {
                     break;
                 }
-                let cand = flow_single_region(
-                    target, regions_after, first_row_num, ctx, start_cursor, start_consumed,
-                    target_top, None, allow_region_emergency, avoid_single_letter, outline_cache, work,
-                )?;
+                tried.push(target_top);
+                let cand = flow_at(target_top, outline_cache, work)?;
                 if cand.lines.is_empty() {
                     break;
                 }
-                let (prev_span, next_span) = (occupied_span(&target.axis, &current), occupied_span(&target.axis, &cand));
-                current = cand;
-                if let (Some((t0, b0)), Some((t1, b1))) = (prev_span, next_span) && (t1 - t0).abs() < 0.5 && (b1 - b0).abs() < 0.5 {
+                if center_err(&target.axis, &cand) < 1e-3 && (cand.consumed_end >= best.consumed_end || center_err(&target.axis, &best) > 0.5) {
+                    best = cand;
                     break;
                 }
+                if cand.consumed_end < best.consumed_end && center_err(&target.axis, &best) <= 0.5
+                    && let Some((bt, _)) = occupied_span(&target.axis, &best)
+                {
+                    narrow_drop = Some((bt, target_top));
+                    break;
+                }
+                span = occupied_span(&target.axis, &cand);
+                if let Some((ct, cb)) = span && (ct + cb) * 0.5 < target.axis.extent * 0.5 - 0.5 {
+                    short_pass = Some(cand.clone());
+                }
+                if better_centered(&target.axis, &cand, &best) {
+                    best = cand;
+                }
             }
-            Ok(current)
+            if let Some((mut lo, mut hi)) = narrow_drop {
+                for _ in 0..4 {
+                    if (hi - lo).abs() <= 0.05 { break; }
+                    let mid = 0.5 * (lo + hi);
+                    let cand = flow_at(mid, outline_cache, work)?;
+                    if cand.consumed_end >= best.consumed_end && !cand.lines.is_empty() {
+                        lo = mid;
+                        if better_centered(&target.axis, &cand, &best) { best = cand; }
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            if best.end_cursor.para < ctx.paragraphs.len()
+                && let Some((top, bottom)) = occupied_span(&target.axis, &best)
+                && let Some(band) = best.row_bands.last()
+                && top >= band.leading * 0.5 - EPS
+                && bottom + band.leading * 0.5 <= target.axis.extent + EPS
+            {
+                let more = flow_at((top - band.leading * 0.5).max(0.0), outline_cache, work)?;
+                if better_centered(&target.axis, &more, &best) {
+                    best = more;
+                }
+            }
+            if balance_even
+                && let Some(ref sp) = short_pass
+                && (center_err(&target.axis, &best) > 0.5 || best.consumed_end < sp.consumed_end)
+                && let Some(ext) = try_balance_extra_row(target, first_row_num, ctx, sp, avoid_single_letter, work)?
+                && better_centered(&target.axis, &ext, &best)
+            {
+                best = ext;
+            }
+            Ok(best)
         }
         BlockAlign::End => {
             let Some((top, bottom)) = occupied_span(&target.axis, &current) else { return Ok(current); };
@@ -1786,7 +1914,7 @@ pub(crate) fn flow_area_or_excluded_box_opts(
         )?;
         let mut aligned = align_and_refit_region(
             &target, regions_after, next_row_num, block_align, &ctx, cursor, consumed_end,
-            initial, allow_emergency, avoid_single_letter, outline_cache, work,
+            initial, allow_emergency, balance_even, avoid_single_letter, outline_cache, work,
         )?;
         if balance_even || (avoid_single_letter && !is_box && lines_have_single_letter(&aligned.lines, &ctx)) {
             balance_even_lines(&target, &ctx, &mut aligned, avoid_single_letter, work)?;

@@ -2236,3 +2236,105 @@ fn shape_never_tears_word_that_fits_whole_and_breaks_overlong_to_next_row() {
         }
     }
 }
+
+#[test]
+fn balloons_keep_words_centered_without_jumps_across_half_pixel_sweeps() {
+    let fonts = test_fonts();
+    let story = |text: &str, fam: &str, lang: &str, size: f64, writing: WritingMode| {
+        let mut s = make_story(text, fam, lang, size, writing, None);
+        s.paragraphs[0].alignment = Some(TextAlign::Center);
+        s.paragraphs[0].breaks = Some(LineBreaks::Even);
+        Arc::new(s)
+    };
+    let h_short = story("Hello there my friend", "Adwaita Sans", "en", 68.0, WritingMode::HorizontalTb);
+    let h_small = story("Hello there my friend", "Adwaita Sans", "en", 28.0, WritingMode::HorizontalTb);
+    let h_long = story(
+        "Hello there my friend, how are you doing on this fine sunny afternoon?",
+        "Adwaita Sans",
+        "en",
+        24.0,
+        WritingMode::HorizontalTb,
+    );
+    let v_rl = story(
+        "こんにちは友達、今日はいい天気ですね。一緒に絵を描きましょう。",
+        "Capy Sans CJK",
+        "ja",
+        24.0,
+        WritingMode::VerticalRl,
+    );
+    let v_lr = story(
+        "こんにちは友達、今日はいい天気ですね。一緒に絵を描きましょう。",
+        "Capy Sans CJK",
+        "ja",
+        24.0,
+        WritingMode::VerticalLr,
+    );
+    let v_short = story("こんにちは友達！", "Capy Sans CJK", "ja", 28.0, WritingMode::VerticalRl);
+
+    let oval = |_: f64, _: f64| BalloonBodyKind::Ellipse;
+    let rounded = |w: f64, h: f64| BalloonBodyKind::RoundedRect([14.0_f64.min(w * 0.45).min(h * 0.45); 4]);
+    let cloud = |_: f64, _: f64| BalloonBodyKind::Cloud { reps: 10, depth: 0.9, phase: 0.0 };
+    let burst = |_: f64, _: f64| BalloonBodyKind::Burst { reps: 12, depth: 0.25, phase: 0.0 };
+
+    let mut seen_lines = std::collections::BTreeSet::new();
+    let mut sweep = |name: &str, st: &Arc<Story>, writing: WritingMode, kind: &dyn Fn(f64, f64) -> BalloonBodyKind, pad: f64, w0: f64, h0: f64, dw: f64, dh: f64| {
+        let mut comp = Composer::new();
+        let mut prev: Option<(Vec<(u64, u64)>, f64)> = None;
+        let step_blk = if writing == WritingMode::HorizontalTb { dh.abs() } else { dw.abs() };
+        for i in 0..=400 {
+            let (w, h) = (w0 + dw * i as f64, h0 + dh * i as f64);
+            let (geo, rule) = BalloonBody { key: 1, frame: [0.0, 0.0, w, h], rotation: 0.0, pin: [w * 0.5, h * 0.5], scale: 1.0, kind: kind(w, h) }.outline().unwrap();
+            let mut frame = Frame::area(vec![Region {
+                operands: vec![Operand::Owned { geometry: Arc::new(geo), rule, transform: Affine64::default() }].into(),
+                padding: Padding::Disk(pad),
+            }]);
+            frame.block_align = Some(BlockAlign::Center);
+            let Outcome::Ready(prop) = comp.compose(&ComposeInput::new(Arc::clone(st), Arc::new(frame)), &fonts, &mut Work::default()) else {
+                panic!("{name} failed at {w}x{h}");
+            };
+            let (Some(first), Some(last)) = (prop.result.fragments.first(), prop.result.fragments.last()) else {
+                prev = None;
+                continue;
+            };
+            let (lo, hi) = match writing {
+                WritingMode::HorizontalTb => (first.origin[1] - first.ascent, last.origin[1] + last.descent),
+                WritingMode::VerticalRl => (last.origin[0] - last.descent, first.origin[0] + first.ascent),
+                WritingMode::VerticalLr => (first.origin[0] - first.descent, last.origin[0] + last.ascent),
+            };
+            let shape_mid = if writing == WritingMode::HorizontalTb { h * 0.5 } else { w * 0.5 };
+            let mid = 0.5 * (lo + hi);
+            let sig: Vec<(u64, u64)> = prop.result.fragments.iter().map(|f| (f.source.base.start, f.source.base.len)).collect();
+            seen_lines.insert(sig.len());
+            assert!(
+                (mid - shape_mid).abs() <= 0.5,
+                "{name} at {w:.2}x{h:.2} ({} lines): mid={mid:.2} shape_mid={shape_mid:.2} err={:+.2}",
+                sig.len(), mid - shape_mid
+            );
+            if let Some((ref ps, pm)) = prev && *ps == sig {
+                assert!(
+                    (mid - pm).abs() <= step_blk + 1e-6,
+                    "{name} at {w:.2}x{h:.2} ({} lines): jumped {:.2} > {step_blk:.2}",
+                    sig.len(), (mid - pm).abs()
+                );
+            }
+            prev = Some((sig, mid));
+        }
+    };
+
+    let z = 1.0 / 0.45;
+    sweep("oval-bcorner", &h_short, WritingMode::HorizontalTb, &oval, 34.0, 240.0 * z, 170.0 * z, 0.5 * z, 0.5 * z);
+    sweep("oval-h-short", &h_small, WritingMode::HorizontalTb, &oval, 14.0, 150.0, 110.0, 0.5, 0.5);
+    sweep("oval-h-long", &h_long, WritingMode::HorizontalTb, &oval, 12.0, 160.0, 180.0, 0.5, 0.5);
+    sweep("rounded-h", &h_long, WritingMode::HorizontalTb, &rounded, 12.0, 160.0, 180.0, 0.5, 0.5);
+    sweep("cloud-h", &h_long, WritingMode::HorizontalTb, &cloud, 5.0, 200.0, 200.0, 0.5, 0.5);
+    sweep("burst-h", &h_long, WritingMode::HorizontalTb, &burst, 12.0, 200.0, 200.0, 0.5, 0.5);
+    sweep("oval-v-rl", &v_rl, WritingMode::VerticalRl, &oval, 12.0, 160.0, 240.0, 0.5, 0.5);
+    sweep("oval-v-lr", &v_lr, WritingMode::VerticalLr, &oval, 12.0, 160.0, 240.0, 0.5, 0.5);
+    sweep("oval-v-short", &v_short, WritingMode::VerticalRl, &oval, 14.0, 120.0, 160.0, 0.5, 0.5);
+    sweep("rounded-v", &v_rl, WritingMode::VerticalRl, &rounded, 12.0, 160.0, 240.0, 0.5, 0.5);
+    sweep("cloud-v", &v_rl, WritingMode::VerticalRl, &cloud, 5.0, 200.0, 240.0, 0.25, 0.5);
+    sweep("burst-v", &v_rl, WritingMode::VerticalRl, &burst, 12.0, 180.0, 260.0, 0.5, 0.5);
+    for lines in 1..=6 {
+        assert!(seen_lines.contains(&lines), "expected sweep to cover {lines} lines, saw {seen_lines:?}");
+    }
+}
