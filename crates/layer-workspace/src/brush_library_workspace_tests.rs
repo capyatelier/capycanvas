@@ -2241,7 +2241,7 @@ fn hand_pairs_and_beta_second_tips_survive_sqlite_and_browser_stores() {
 }
 
 fn run_colored_tips_and_strips_store<S: RawStoreInspect>(store: S, platform: Platform) {
-    use layer_core::{GrainPlacement, PictureColor};
+    use layer_core::{GrainPlacement, PictureColor, tip_masks::PictureKind};
     use layer_ui::{SavedBrushTexture, SavedBrushTip};
 
     let tip_a_id = "33".repeat(32);
@@ -2279,10 +2279,11 @@ fn run_colored_tips_and_strips_store<S: RawStoreInspect>(store: S, platform: Pla
     store.set_raw_editing_json(&raw.to_string());
 
     let pixels: std::sync::Arc<[u8]> = vec![200u8; 16 * 16].into();
+    let two_inks: std::sync::Arc<[u8]> = [200u8, 255].repeat(16 * 16).into();
     let mut win = ControllerWindow::open(store.clone(), platform, 2_000);
     win.host.session.tip_loaded(&tip_a_id, 16, 16, pixels.clone()).unwrap();
     win.host.session.tip_loaded(&tip_b_id, 16, 16, pixels.clone()).unwrap();
-    win.host.session.texture_loaded(&strip_id, 16, 16, pixels.clone()).unwrap();
+    win.host.session.texture_picture_loaded(&strip_id, PictureKind::GrayAlpha, 16, 16, two_inks.clone()).unwrap();
     win.dispatch(UiAction::SelectBrush { id: own });
     let own_brush = win.host.session.engine().configured_brush();
     assert_eq!(own_brush.tip_colors.as_ref(), &[Some(PictureColor::Picture), Some(PictureColor::SecondColor)]);
@@ -2298,8 +2299,8 @@ fn run_colored_tips_and_strips_store<S: RawStoreInspect>(store: S, platform: Pla
     assert_eq!(saved_own.tip_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["slot-1", "slot-2"]);
     assert_eq!(saved_own.tip.assets().iter().map(|a| a.0.as_ref()).collect::<Vec<_>>(), [tip_a.as_str(), tip_b.as_str()]);
     reopened.host.session.tip_loaded(&tip_a_id, 16, 16, pixels.clone()).unwrap();
-    reopened.host.session.tip_loaded(&tip_b_id, 16, 16, pixels.clone()).unwrap();
-    reopened.host.session.texture_loaded(&strip_id, 16, 16, pixels).unwrap();
+    reopened.host.session.tip_loaded(&tip_b_id, 16, 16, pixels).unwrap();
+    reopened.host.session.texture_picture_loaded(&strip_id, PictureKind::GrayAlpha, 16, 16, two_inks).unwrap();
     reopened.dispatch(UiAction::SelectBrush { id: own });
     assert_eq!(reopened.host.session.engine().configured_brush().tip_colors.as_ref(), &[Some(PictureColor::Picture), Some(PictureColor::SecondColor)]);
     reopened.dispatch(UiAction::SelectBrush { id: pb });

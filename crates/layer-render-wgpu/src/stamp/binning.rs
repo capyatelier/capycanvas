@@ -411,6 +411,7 @@ pub(crate) struct TipMetrics<'a> {
     pub coverage: &'a [f32],
     pub mean_pigment: &'a [[f32; 3]],
     pub slot_modes: u32,
+    pub strip_mode: u32,
     pub bounds: &'a [layer_render::TipBounds],
 }
 
@@ -986,24 +987,25 @@ pub(crate) fn style_storage(style: &DabStyle, is_mask: bool, space: RgbSpace, de
         StorageMode::ColorF32
     } else if !is_mask && style.stamp_wet_mix() {
         if depth != SampleDepth::U8 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 }
-    } else if !is_mask && style.has_active_tip_colors() {
+    } else if !is_mask && style.has_active_picture_colors() {
         if depth.is_float() {
             return StorageMode::ColorF32;
         }
         let mut range = ColorRange::default();
-        if style.has_active_two_ink_tip() {
+        if style.has_active_two_ink() {
             range.include(encode_dab_rgb(style.second_color, space, style.blend_space, style.mode));
             range.include(style.second_color);
         }
         if let Some(rgb) = style.stroke_color
-            && (style.has_active_two_ink_tip()
+            && (style.has_active_two_ink()
+                || style.active_ribbon_color().is_some()
                 || style.tip_colors.iter().any(|c| !matches!(c, Some(layer_core::PictureColor::Picture))))
         {
             range.include(encode_dab_rgb(rgb, space, style.blend_space, style.mode));
             range.include(rgb);
         }
         let mode = range.mode();
-        if style.has_active_picture_tip() && srgb_picture_exceeds_unit(space) {
+        if style.has_active_picture() && srgb_picture_exceeds_unit(space) {
             max_storage(mode, StorageMode::ColorHdr16)
         } else {
             mode
@@ -1033,7 +1035,7 @@ pub(crate) fn classify_storage_for(
     let rule = style.rendering.accumulation;
     let first_fed = dabs.iter().find(|d| dab_is_fed(rule, d));
     let Some(first_fed) = first_fed else {
-        return if !is_mask && (style.stamp_wet_mix() || style.has_active_tip_colors()) {
+        return if !is_mask && (style.stamp_wet_mix() || style.has_active_picture_colors()) {
             max_storage(floor, existing_mode)
         } else {
             existing_mode
@@ -1051,7 +1053,7 @@ pub(crate) fn classify_storage_for(
     if style.stamp_wet_mix() {
         return max_storage(floor, existing_mode);
     }
-    if style.has_active_tip_colors() || needs_per_dab_blend(style, is_mask) {
+    if style.has_active_picture_colors() || needs_per_dab_blend(style, is_mask) {
         let range = classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb));
         return max_storage(max_storage(range, floor), existing_mode);
     }
@@ -1161,7 +1163,8 @@ pub(crate) fn resolve_batch_grain(style: &DabStyle, dabs: &[Dab], relief: f32) -
         varies |= depth != base_depth;
         any_streaks |= d.material[3] > 0.0;
     }
-    let has_grain = eg.per_dab() && relief > 0.0 && (eg.contact || base_depth > 0.0 || any_depth);
+    let colored_strip = style.active_ribbon_color().is_some();
+    let has_grain = eg.per_dab() && relief > 0.0 && (eg.contact || base_depth > 0.0 || any_depth || colored_strip);
     let moving_grain = has_grain && eg.is_local();
     let fractional_ceiling = has_grain && eg.ceiling_rule && (eg.fractional_ceiling || (eg.contact && any_streaks));
     BatchGrain { eg, has_grain, moving_grain, fractional_ceiling, grain_varies: has_grain && (eg.contact || varies) }
@@ -1265,6 +1268,11 @@ pub(crate) fn bin_dabs_shifted(
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let grain_scale = stroke_scale.unwrap_or([inv_scale, inv_scale]);
     let colored_slots = tip.slot_modes != 0 && storage != StorageMode::Scalar && !analytic;
+    let strip_mode = if tip.strip_mode != 0 && storage != StorageMode::Scalar && tip.slot_modes == 0 {
+        tip.strip_mode
+    } else {
+        0
+    };
     let second_enc = if colored_slots {
         crate::dry_material::encode_perceptual_rgb(style.second_color, space)
     } else {
@@ -1292,12 +1300,12 @@ pub(crate) fn bin_dabs_shifted(
         let word7 = if has_extra {
             let dab_lin = [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]];
             let slot_mode = if colored_slots { tip.slot_mode_of(dab) } else { 0 };
-            let rgb = match slot_mode {
-                1 | 2 if lod < 0.0 => resolve_tiny_tip_rgb(
+            let rgb = match (slot_mode, strip_mode) {
+                (1 | 2, _) if lod < 0.0 => resolve_tiny_tip_rgb(
                     slot_mode, dab_lin, second_enc, tip.mean_pigment_of(dab), space, style.blend_space,
                 ),
-                1 => crate::dry_material::encode_perceptual_rgb(dab_lin, space),
-                2 => [0.0; 3],
+                (1, _) | (0, 1) => crate::dry_material::encode_perceptual_rgb(dab_lin, space),
+                (2, _) => [0.0; 3],
                 _ => encode_dab_rgb(dab_lin, space, style.blend_space, style.mode),
             };
             let (gd, grain_xform, goff, glod, softness, interior) = pack_dab_grain_frame(

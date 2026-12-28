@@ -650,3 +650,41 @@ fn colored_tips_and_strips_keep_choices_in_saved_state_color_panel_and_double_lo
     assert_eq!(dlaf_zero.second_color.as_ref().map(|s| s.strength), Some(0.0));
     assert!(!dlaf_zero.active_tip_colors() && !dlaf_zero.active_two_ink());
 }
+
+#[test]
+fn choosing_own_colored_texture_restores_color_and_leaves_unchanged_brush_intact() {
+    use crate::SavedBrushTexture;
+    use layer_core::{DefaultBrushPreset, GrainPlacement, PictureColor, paper::paper_asset_id};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let strip_asset = paper_asset_id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let other_asset = paper_asset_id("canvas");
+
+    let mut tools = ToolMemory::default();
+    let own = tools.duplicate(pb, &loc).unwrap();
+    tools.set_texture(own, SavedBrushTexture::Image {
+        asset: strip_asset.clone(),
+        color: Some(PictureColor::Picture),
+    }).unwrap();
+    tools.set_override(own, "grain_placement", f32::from(GrainPlacement::FollowsStroke as u8), &loc).unwrap();
+    tools.update_default(own, &loc).unwrap();
+
+    let gen_before = tools.brushes[&own].generation;
+    assert_eq!(tools.textures.get(&own), None);
+    assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
+
+    let edits = tools.choose_texture(own, SavedBrushTexture::image(strip_asset.clone()), &loc).unwrap();
+    assert!(edits.is_empty());
+    assert_eq!(tools.brushes[&own].generation, gen_before);
+    assert_eq!(tools.textures.get(&own), None);
+    assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
+
+    tools.choose_texture(own, SavedBrushTexture::image(other_asset.clone()), &loc).unwrap();
+    assert_eq!(tools.textures.get(&own), Some(&SavedBrushTexture::image(other_asset)));
+    assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), None);
+
+    tools.choose_texture(own, SavedBrushTexture::image(strip_asset), &loc).unwrap();
+    assert_eq!(tools.textures.get(&own), None);
+    assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
+}

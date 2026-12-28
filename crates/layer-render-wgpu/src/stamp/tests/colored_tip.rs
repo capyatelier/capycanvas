@@ -944,3 +944,562 @@ fn empty_colored_batch_promotes_lower_existing_storage_to_style_minimum() {
         StorageMode::ReducedSingle
     );
 }
+
+fn strip_brush(
+    tip_asset: AssetId,
+    strip_asset: AssetId,
+    color: Option<PictureColor>,
+    diameter: f32,
+    depth: f32,
+    repeat_length: f32,
+) -> BrushSnapshot {
+    let mut b = colored_brush(vec![tip_asset], vec![], diameter, BrushAccumulation::Max);
+    b.spacing = 0.05;
+    b.aspect = 0.25;
+    b.shape.follow_direction = 1.0;
+    b.grain = Some(layer_core::BrushGrain {
+        depth,
+        texture: Some(strip_asset),
+        placement: layer_core::GrainPlacement::FollowsStroke,
+        mode: layer_core::GrainBlendMode::Multiply,
+        repeat_length,
+        start_at_stroke_start: true,
+        color,
+        ..Default::default()
+    });
+    b
+}
+
+fn bent_stroke_points() -> Vec<layer_core::StrokePoint> {
+    (0..=36)
+        .map(|i| {
+            let t = i as f32 / 36.0;
+            let x = 24.0 + 208.0 * t;
+            let y = 96.0 + (t * std::f32::consts::PI * 1.5).sin() * 42.0;
+            layer_core::StrokePoint {
+                position: Point { x, y },
+                pressure: 1.0,
+                tilt: [0.0, 0.0],
+                twist: 0.0,
+                elapsed_micros: i as u32 * 5_000,
+            }
+        })
+        .collect()
+}
+
+fn generate_stroke_dabs(
+    doc: &Document,
+    brush: &BrushSnapshot,
+    tool: StrokeTool,
+    points: &[layer_core::StrokePoint],
+    id: u64,
+) -> Vec<Dab> {
+    let s = layer_core::Stroke::new(
+        layer_core::StrokeId(id),
+        target(doc),
+        tool,
+        brush.clone(),
+        Arc::<[layer_core::StrokePoint]>::from(points),
+    )
+    .unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&s, doc.composition().color.space, &mut dabs);
+    dabs
+}
+
+#[test]
+fn colored_strip_bent_bar_odd_repeat_depths_tiny_cone_split_swatch_and_live_final() {
+    let extent = [256u32, 192];
+    let doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let bar = upload_tip_picture(&mut r, "test:cs-bar", PixelFormat::R8Unorm, 64, 64, vec![255u8; 64 * 64]);
+    let mut odd_strip = vec![0u8; 27 * 19 * 4];
+    for y in 0..19 {
+        for x in 0..27 {
+            let px = if x < 13 { [255u8, 0, 0, 128] } else { [0u8, 0, 255, 0] };
+            let i = (y * 27 + x) * 4;
+            odd_strip[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    let strip = upload_tip_picture(&mut r, "test:cs-odd-rgba", PixelFormat::Rgba8Unorm, 27, 19, odd_strip.clone());
+    let pts = bent_stroke_points();
+
+    let mut b_full = strip_brush(bar.clone(), strip.clone(), Some(PictureColor::Picture), 32.0, 1.0, 2.0);
+    b_full.color_rgba_linear[3] = 0.0;
+    let dabs_full = generate_stroke_dabs(&doc, &b_full, StrokeTool::Brush, &pts, 1);
+    let mut style_full = DabStyle::for_brush(&b_full, StrokeTool::Brush);
+    style_full.blend_space = BlendSpace::Perceptual;
+    let px_full = paint_dabs(&mut r, &doc, style_full.clone(), &dabs_full, extent, 1, true);
+
+    let (mut red_px, mut max_blue_on_full, mut clear_gap_px) = (0usize, 0u8, 0usize);
+    for px in &px_full {
+        let u = linear_to_srgb_u8(*px);
+        if u[3] > 20 {
+            max_blue_on_full = max_blue_on_full.max(u[2]);
+            if u[0] > 235 && u[1] < 10 && u[2] < 5 && (118..=138).contains(&u[3]) {
+                red_px += 1;
+            }
+        }
+    }
+    assert!(red_px > 200, "half-alpha red band must cover bent bar across repeats: red_px={red_px}");
+    assert!(max_blue_on_full <= 2, "invisible blue must never bleed into half-alpha red: max_b={max_blue_on_full}");
+
+    let mut b_half = strip_brush(bar.clone(), strip.clone(), Some(PictureColor::Picture), 32.0, 0.5, 2.0);
+    b_half.color_rgba_linear = srgb_hex(0x20A040);
+    b_half.color_rgba_linear[3] = 0.0;
+    let dabs_half = generate_stroke_dabs(&doc, &b_half, StrokeTool::Brush, &pts, 2);
+    let mut style_half = DabStyle::for_brush(&b_half, StrokeTool::Brush);
+    style_half.blend_space = BlendSpace::Perceptual;
+    let px_half = paint_dabs(&mut r, &doc, style_half, &dabs_half, extent, 2, true);
+    for (p1, p05) in px_full.iter().zip(&px_half) {
+        let u1 = linear_to_srgb_u8(*p1);
+        let u05 = linear_to_srgb_u8(*p05);
+        if u1[3] == 0 && u05[3] > 100 {
+            assert!(
+                u05[0].abs_diff(0x20) <= 6 && u05[1].abs_diff(0xA0) <= 6 && u05[2].abs_diff(0x40) <= 6,
+                "half-depth clear texel must print main green: {u05:?}"
+            );
+            clear_gap_px += 1;
+        }
+    }
+    assert!(clear_gap_px > 200, "half-depth clear gaps must print main color: {clear_gap_px}");
+
+    let mut b_zero = strip_brush(bar.clone(), strip.clone(), Some(PictureColor::Picture), 32.0, 0.0, 2.0);
+    b_zero.color_rgba_linear = srgb_hex(0x20A040);
+    let dabs_zero = generate_stroke_dabs(&doc, &b_zero, StrokeTool::Brush, &pts, 3);
+    let mut style_zero = DabStyle::for_brush(&b_zero, StrokeTool::Brush);
+    style_zero.blend_space = BlendSpace::Perceptual;
+    assert!(binning::resolve_batch_grain(&style_zero, &dabs_zero, 1.0).has_grain);
+    let px_zero = paint_dabs(&mut r, &doc, style_zero, &dabs_zero, extent, 3, true);
+    let (mut zero_red, mut zero_green) = (0usize, 0usize);
+    for px in &px_zero {
+        let u = linear_to_srgb_u8(*px);
+        if u[3] > 240 {
+            if u[0] > 235 && u[1] < 10 && u[2] < 5 { zero_red += 1; }
+            if u[1] > 145 && u[0] < 45 { zero_green += 1; }
+        }
+    }
+    assert!(zero_red > 200 && zero_green > 200, "depth 0 colored strip must show red and main fallback: red={zero_red} green={zero_green}");
+
+    let plain_zero = strip_brush(bar.clone(), strip.clone(), None, 32.0, 0.0, 2.0);
+    let plain_zero_style = DabStyle::for_brush(&plain_zero, StrokeTool::Brush);
+    assert!(!binning::resolve_batch_grain(&plain_zero_style, &dabs_zero, 1.0).has_grain);
+
+    let b_tiny = strip_brush(bar.clone(), strip.clone(), Some(PictureColor::Picture), 2.5, 1.0, 4.0);
+    let dabs_tiny = generate_stroke_dabs(&doc, &b_tiny, StrokeTool::Brush, &pts, 4);
+    let mut style_tiny = DabStyle::for_brush(&b_tiny, StrokeTool::Brush);
+    style_tiny.blend_space = BlendSpace::Perceptual;
+    let px_tiny = paint_dabs(&mut r, &doc, style_tiny, &dabs_tiny, extent, 4, true);
+    assert!(
+        px_tiny.iter().any(|p| {
+            let u = linear_to_srgb_u8(*p);
+            u[3] > 30 && u[0] > 200 && u[2] < 20
+        }),
+        "tiny cone tip with colored strip must still paint strip red"
+    );
+
+    let mid = dabs_full.len() / 2;
+    let tid = target(&doc);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs_full[..mid],
+            dab_batches: &[make_batch(tid, 5, DabBatchKind::Persistent, true, false, 0, mid as u32, style_full.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: false,
+            dabs: &dabs_full[mid..],
+            dab_batches: &[make_batch(tid, 5, DabBatchKind::Persistent, false, true, 0, (dabs_full.len() - mid) as u32, style_full.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px_split = canonical_pixels(&mut r);
+    for (i, (a, b)) in px_full.iter().zip(&px_split).enumerate() {
+        for c in 0..4 {
+            assert!((a[c] - b[c]).abs() <= 2e-2, "split stroke mismatch at px {i} ch {c}: {a:?} vs {b:?}");
+        }
+    }
+
+    let swatch = stamp_preview_readback(
+        &mut r,
+        BrushStampRequest {
+            style: style_full.clone(),
+            dabs: dabs_full.clone(),
+            bounds: Rect::from_extent(extent),
+            shape_strength: None,
+            size: [192, 96],
+            colored_ground: None,
+        },
+        2001,
+    );
+    assert_eq!(swatch.stride, 192 * 4);
+    assert!(
+        swatch.bytes.as_chunks::<4>().0.iter().any(|p| p[3] > 60 && p[0] > 80 && p[2] < 8),
+        "colored strip swatch preview must carry strip red without blue"
+    );
+    let shape_swatch = stamp_preview_readback(
+        &mut r,
+        BrushStampRequest {
+            style: style_full,
+            dabs: dabs_full,
+            bounds: Rect::from_extent(extent),
+            shape_strength: Some(1.0),
+            size: [192, 96],
+            colored_ground: None,
+        },
+        2002,
+    );
+    assert_eq!(shape_swatch.stride, 192);
+
+    let live_doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    let live_b = strip_brush(
+        AssetId::from("test:cs-bar"),
+        AssetId::from("test:cs-odd-rgba"),
+        Some(PictureColor::Picture),
+        32.0,
+        1.0,
+        2.0,
+    );
+    let (mut pen, mut eng) = engine(live_doc, live_b.clone(), extent, false);
+    upload_tip_picture(eng.backend_mut(), "test:cs-bar", PixelFormat::R8Unorm, 64, 64, vec![255u8; 64 * 64]);
+    upload_tip_picture(eng.backend_mut(), "test:cs-odd-rgba", PixelFormat::Rgba8Unorm, 27, 19, odd_strip);
+    eng.set_brush(live_b).unwrap();
+    settle(&mut eng);
+    let evs = stroke(1, pts.len(), |t| {
+        let x = 24.0 + 208.0 * t;
+        let y = 96.0 + (t * std::f32::consts::PI * 1.5).sin() * 42.0;
+        ([x, y], 1.0)
+    });
+    for &ev in &evs[..evs.len() - 1] {
+        pen.push(ev).unwrap();
+    }
+    let mid_ts = evs[evs.len() - 2].timestamp_ns;
+    wait_until("live colored strip renders", || {
+        eng.backend_mut().poll_startup().unwrap();
+        eng.backend_mut().wait_idle().unwrap();
+        eng.render_frame_at(mid_ts).unwrap();
+        let terms = eng.backend().outstanding_terms();
+        let blocking = terms
+            .iter()
+            .any(|(term, _)| matches!(*term, "startup" | "stamp display" | "held frame" | "settling"));
+        if eng.has_pending_input() || eng.backend().has_pending_submission() || blocking {
+            Err((eng.has_pending_input(), eng.backend().has_pending_submission(), terms))
+        } else {
+            Ok(())
+        }
+    });
+    let live_px = canonical_pixels(eng.backend_mut());
+    let mut up = evs[evs.len() - 2];
+    up.phase = layer_engine::PenPhase::Up;
+    up.sequence += 1;
+    up.timestamp_ns += 4_000_000;
+    pen.push(up).unwrap();
+    wait_until("colored strip up processes", || {
+        eng.backend_mut().poll_startup().unwrap();
+        eng.backend_mut().wait_idle().unwrap();
+        eng.render_frame_at(up.timestamp_ns).unwrap();
+        if eng.has_pending_input() { Err(()) } else { Ok(()) }
+    });
+    settle(&mut eng);
+    let final_px = canonical_pixels(eng.backend_mut());
+    assert!(
+        live_px.iter().any(|p| {
+            let u = linear_to_srgb_u8(*p);
+            u[3] > 100 && u[0] > 235 && u[1] < 10 && u[2] < 5
+        }),
+        "live preview must show half-alpha red without blue"
+    );
+    assert_eq!(live_px, final_px, "live preview must match committed final stroke bit for bit");
+}
+
+#[test]
+fn colored_strip_ignores_rgb_on_erase_mask_selection_paint_mixing_and_second_tip_but_keeps_through_selection() {
+    let extent = [192u32, 128];
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let bar = upload_tip_picture(&mut r, "test:csi-bar", PixelFormat::R8Unorm, 32, 32, vec![255u8; 32 * 32]);
+    let strip_red = upload_tip_picture(&mut r, "test:csi-red", PixelFormat::Rgba8Unorm, 24, 16, [240u8, 20, 20, 200].repeat(24 * 16));
+    let strip_grn = upload_tip_picture(&mut r, "test:csi-grn", PixelFormat::Rgba8Unorm, 24, 16, [20u8, 220, 40, 200].repeat(24 * 16));
+    let pts: Vec<layer_core::StrokePoint> = (0..=16)
+        .map(|i| layer_core::StrokePoint {
+            position: Point { x: 24.0 + i as f32 * 9.0, y: 64.0 },
+            pressure: 1.0,
+            tilt: [0.0, 0.0],
+            twist: 0.0,
+            elapsed_micros: i as u32 * 5_000,
+        })
+        .collect();
+
+    let mut base_doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    paint_mut(&mut base_doc).base = Some(PaintBase::new(rgba8_source(extent, |_, _| [180, 180, 180, 255]).into()));
+
+    let run_pair = |r: &mut WgpuRasterizer, doc: &Document, build: &dyn Fn(AssetId) -> (BrushSnapshot, StrokeTool), is_mask: bool, seed_id: u64| {
+        let mut results = Vec::new();
+        for (k, strip) in [strip_red.clone(), strip_grn.clone()].into_iter().enumerate() {
+            let (b, tool) = build(strip);
+            let dabs = generate_stroke_dabs(doc, &b, tool, &pts, seed_id + k as u64);
+            let mut st = DabStyle::for_brush(&b, tool);
+            st.blend_space = if is_mask { BlendSpace::Linear } else { BlendSpace::Perceptual };
+            let px = paint_dabs(r, doc, st, &dabs, extent, seed_id + k as u64, true);
+            results.push(px);
+        }
+        (results.remove(0), results.remove(0))
+    };
+
+    let (e_red, e_grn) = run_pair(&mut r, &base_doc, &|s| {
+        (strip_brush(bar.clone(), s, Some(PictureColor::Picture), 28.0, 1.0, 2.0), StrokeTool::Eraser)
+    }, false, 10);
+    assert_eq!(e_red, e_grn, "erase must ignore strip RGB at fixed alpha");
+    assert!(pixel_at(&e_red, extent[0], 96, 64)[3] < 0.5);
+
+    let mut mask_doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    paint_mut(&mut mask_doc).base = Some(PaintBase::new(rgba8_source(extent, |_, _| [255, 255, 255, 255]).into()));
+    let mut mask = reveal_all(extent, [0; 2]);
+    mask.source.default_coverage = 0.0;
+    set_mask(&mut mask_doc, mask);
+    let mtid = SourceTarget::Coverage(mask_snapshot(&mask_doc).target);
+    for (label, seed_id) in [("mask", 20u64), ("selection_paint", 30u64)] {
+        let mut results = Vec::new();
+        for (k, strip) in [strip_red.clone(), strip_grn.clone()].into_iter().enumerate() {
+            let b = strip_brush(bar.clone(), strip, Some(PictureColor::Picture), 28.0, 1.0, 2.0).normalized_for_mask();
+            let dabs = generate_stroke_dabs(&mask_doc, &b, StrokeTool::Brush, &pts, seed_id + k as u64);
+            let st = DabStyle::for_brush(&b, StrokeTool::Brush);
+            assert!(!st.has_active_picture_colors());
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    reset_layers: true,
+                    dabs: &dabs,
+                    dab_batches: &[make_batch(mtid, seed_id + k as u64, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, st, extent)],
+                    ..packet(mask_doc.scene(), extent)
+                },
+            );
+            results.push(canonical_pixels(&mut r));
+        }
+        assert_eq!(results[0], results[1], "{label} must ignore strip RGB at fixed alpha");
+        assert!(pixel_at(&results[0], extent[0], 96, 64)[3] > 0.7, "{label} must keep strip alpha");
+    }
+
+    let (mix_red, mix_grn) = run_pair(&mut r, &base_doc, &|s| {
+        let mut b = strip_brush(bar.clone(), s, Some(PictureColor::Picture), 28.0, 1.0, 2.0);
+        b.wet_mix = BrushWetMix { pull: 0.4, ..Default::default() };
+        (b, StrokeTool::Brush)
+    }, false, 40);
+    assert_eq!(mix_red, mix_grn, "mixing must ignore strip RGB at fixed alpha");
+
+    let (rule_mix_red, rule_mix_grn) = run_pair(&mut r, &base_doc, &|s| {
+        let mut b = strip_brush(bar.clone(), s, Some(PictureColor::Picture), 28.0, 1.0, 2.0);
+        b.mappings = Arc::from([layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Pull,
+            combine: layer_core::BrushCombine::Replace,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.4,
+            output_bias: 0.1,
+            curve: layer_core::BrushCurve::LINEAR,
+            rule: None,
+        }]);
+        (b, StrokeTool::Brush)
+    }, false, 50);
+    assert_eq!(rule_mix_red, rule_mix_grn, "rule-driven mixing must ignore strip RGB at fixed alpha");
+
+    let clean_doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    let mut sec_res = Vec::new();
+    for (k, strip) in [strip_red.clone(), strip_grn.clone()].into_iter().enumerate() {
+        let mut main = colored_brush(vec![bar.clone()], vec![], 24.0, BrushAccumulation::Flow);
+        let mut sub = strip_brush(bar.clone(), strip.clone(), Some(PictureColor::Picture), 28.0, 1.0, 2.0);
+        let mut bad_main = main.clone();
+        bad_main.second_brush = Some(BrushSecond {
+            brush: Box::new(sub.clone()),
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: Some(1.0),
+        });
+        assert!(bad_main.validate().is_err());
+        let bad_style = DabStyle::for_brush(&bad_main, StrokeTool::Brush);
+        assert!(
+            layer_render::stamp_second_style(&bad_style, bad_style.second_brush.as_deref().unwrap())
+                .active_ribbon_color()
+                .is_none()
+        );
+        sub.grain.as_mut().unwrap().color = None;
+        main.second_brush = Some(BrushSecond {
+            brush: Box::new(sub),
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: Some(1.0),
+        });
+        let dabs = generate_stroke_dabs(&clean_doc, &main, StrokeTool::Brush, &pts, 60 + k as u64);
+        let mut st = DabStyle::for_brush(&main, StrokeTool::Brush);
+        st.blend_space = BlendSpace::Perceptual;
+        sec_res.push(paint_dabs(&mut r, &clean_doc, st, &dabs, extent, 60 + k as u64, true));
+    }
+    assert_eq!(sec_res[0], sec_res[1], "second tip must ignore strip RGB at fixed alpha");
+
+    let selection = Arc::new(
+        Selection::polygon(vec![
+            Point { x: 64.0, y: 0.0 },
+            Point { x: 128.0, y: 0.0 },
+            Point { x: 128.0, y: extent[1] as f32 },
+            Point { x: 64.0, y: extent[1] as f32 },
+        ])
+        .unwrap(),
+    );
+    let mut sel_res = Vec::new();
+    for (k, strip) in [strip_red.clone(), strip_grn.clone()].into_iter().enumerate() {
+        let b = strip_brush(bar.clone(), strip, Some(PictureColor::Picture), 28.0, 1.0, 2.0);
+        let dabs = generate_stroke_dabs(&clean_doc, &b, StrokeTool::Brush, &pts, 70 + k as u64);
+        let mut st = DabStyle::for_brush(&b, StrokeTool::Brush);
+        st.blend_space = BlendSpace::Perceptual;
+        st.selection = Some(selection.clone());
+        sel_res.push(paint_dabs(&mut r, &clean_doc, st, &dabs, extent, 70 + k as u64, true));
+    }
+    assert_eq!(pixel_at(&sel_res[0], extent[0], 32, 64)[3], 0.0);
+    let in_red = linear_to_srgb_u8(pixel_at(&sel_res[0], extent[0], 96, 64));
+    let in_grn = linear_to_srgb_u8(pixel_at(&sel_res[1], extent[0], 96, 64));
+    assert!(in_red[0] > 210 && in_red[1] < 50 && in_grn[1] > 190 && in_grn[0] < 50, "through selection retains strip color: red={in_red:?} grn={in_grn:?}");
+
+    for join in [SecondBrushJoin::Normal, SecondBrushJoin::Multiply, SecondBrushJoin::LinearHeight] {
+        let mut b = strip_brush(bar.clone(), strip_red.clone(), Some(PictureColor::Picture), 28.0, 1.0, 2.0);
+        b.color_rgba_linear = srgb_hex(0x2060C0);
+        let sub = colored_brush(vec![bar.clone()], vec![], 24.0, BrushAccumulation::Flow);
+        b.second_brush = Some(BrushSecond {
+            brush: Box::new(sub),
+            join,
+            strength: 1.0,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: Some(1.0),
+        });
+        let mut st = DabStyle::for_brush(&b, StrokeTool::Brush);
+        st.blend_space = BlendSpace::Perceptual;
+        let dabs = vec![
+            make_dab([48.0, 64.0], 14.0, b.color_rgba_linear, 1.0, 1.0),
+            make_dab([144.0, 64.0], 14.0, b.color_rgba_linear, 1.0, 1.0).as_second_tip(),
+        ];
+        let px = paint_dabs(&mut r, &clean_doc, st, &dabs, extent, 80 + join as u64, true);
+        let main_u = linear_to_srgb_u8(pixel_at(&px, extent[0], 48, 64));
+        let sec_u = linear_to_srgb_u8(pixel_at(&px, extent[0], 144, 64));
+        if join == SecondBrushJoin::Normal {
+            assert!(main_u[0] > 210 && main_u[2] < 50, "Normal main keeps strip red: {main_u:?}");
+            assert!(sec_u[3] > 240 && sec_u[2] > 170 && sec_u[0] < 50, "Normal second-only uses stroke blue: {sec_u:?}");
+        } else {
+            assert_eq!(sec_u[3], 0, "{join:?} must not fill second-only pixels: {sec_u:?}");
+        }
+    }
+}
+
+#[test]
+fn colored_strip_storage_empty_start_two_ink_midpoints_p3_u16_and_hdr_float() {
+    let extent = [128u32, 128];
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let bar = upload_tip_picture(&mut r, "test:css-bar", PixelFormat::R8Unorm, 32, 32, vec![255u8; 32 * 32]);
+    let p3_strip = upload_tip_picture(&mut r, "test:css-p3", PixelFormat::Rgba8Unorm, 32, 16, [255u8, 0, 0, 255].repeat(32 * 16));
+
+    let off_canvas = [make_dab([-400.0, -400.0], 4.0, [0.5, 0.5, 0.5, 1.0], 1.0, 1.0)];
+    let existing = Some((StorageMode::Scalar, [0.0; 3]));
+    let mut pic_b = strip_brush(bar.clone(), p3_strip.clone(), Some(PictureColor::Picture), 24.0, 1.0, 2.0);
+    let pic_s = DabStyle::for_brush(&pic_b, StrokeTool::Brush);
+    for (space, depth, expected) in [
+        (RgbSpace::Srgb, SampleDepth::U8, StorageMode::ColorSdr),
+        (RgbSpace::DisplayP3, SampleDepth::U16, StorageMode::ColorSdr),
+        (RgbSpace::Srgb, SampleDepth::F16, StorageMode::ColorF32),
+        (RgbSpace::Srgb, SampleDepth::F32, StorageMode::ColorF32),
+    ] {
+        let dec = binning::classify_batch_dabs(&pic_s, &off_canvas, extent, false, space, depth, existing);
+        assert_eq!(dec.storage, expected, "empty strip {space:?} {depth:?}");
+    }
+    pic_b.color_rgba_linear = [2.2, 0.2, 0.1, 1.0];
+    let pic_hdr_s = DabStyle::for_brush(&pic_b, StrokeTool::Brush);
+    assert_eq!(
+        binning::classify_batch_dabs(&pic_hdr_s, &off_canvas, extent, false, RgbSpace::Srgb, SampleDepth::U8, existing).storage,
+        StorageMode::ColorHdr16
+    );
+    let dormant_b = strip_brush(bar.clone(), p3_strip.clone(), Some(PictureColor::Main), 24.0, 1.0, 2.0);
+    let doc_key = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    assert!(crate::startup::ShaderBrushKey::new(&doc_key, &pic_b) != crate::startup::ShaderBrushKey::new(&doc_key, &dormant_b));
+
+    let main_lin = srgb_hex(0x2060C0);
+    let sec_lin = srgb_hex(0xF0B000);
+    let m_enc = [0, 1, 2].map(|c| RgbSpace::Srgb.encode(f64::from(main_lin[c])) as f32);
+    let s_enc = [0, 1, 2].map(|c| RgbSpace::Srgb.encode(f64::from(sec_lin[c])) as f32);
+    let g = 128.0 / 255.0_f32;
+    let mid_enc = [0, 1, 2].map(|c| m_enc[c] + (s_enc[c] - m_enc[c]) * g);
+    let mid_lin = mid_enc.map(|v| RgbSpace::Srgb.decode(f64::from(v)) as f32);
+
+    for blend in [BlendSpace::Perceptual, BlendSpace::Linear] {
+        let doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, blend);
+        let mut r_b = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let bar_b = upload_tip_picture(&mut r_b, "test:css-bar", PixelFormat::R8Unorm, 32, 32, vec![255u8; 32 * 32]);
+        let ga_solid = [128u8, 255].repeat(32 * 16);
+        let ga_b = upload_tip_picture(&mut r_b, "test:css-ga-mid", PixelFormat::GrayAlpha8, 32, 16, ga_solid);
+        let mut b = strip_brush(bar_b.clone(), ga_b, Some(PictureColor::SecondColor), 32.0, 1.0, 2.0);
+        b.color_rgba_linear = main_lin;
+        b.color_dynamics.secondary_color_rgba_linear = sec_lin;
+        let mut st = DabStyle::for_brush(&b, StrokeTool::Brush);
+        st.blend_space = blend;
+        let dabs = [make_dab([64.0, 64.0], 16.0, main_lin, 1.0, 1.0)];
+        let px = paint_dabs(&mut r_b, &doc, st, &dabs, extent, 1, true);
+        let got = pixel_at(&px, extent[0], 64, 64);
+        assert!((got[3] - 1.0).abs() < 0.02, "{blend:?} alpha: {got:?}");
+        for c in 0..3 {
+            let got_u8 = (RgbSpace::Srgb.encode(f64::from(got[c].clamp(0.0, 1.0))) * 255.0).round() as i32;
+            let exp_u8 = (RgbSpace::Srgb.encode(f64::from(mid_lin[c])) * 255.0).round() as i32;
+            assert!((got_u8 - exp_u8).abs() <= 1, "{blend:?} midpoint ch {c}: got={got_u8} exp={exp_u8}");
+        }
+
+        let ga_clear = upload_tip_picture(&mut r_b, "test:css-ga-clear", PixelFormat::GrayAlpha8, 32, 16, [255u8, 0].repeat(32 * 16));
+        let mut b_clear = strip_brush(bar_b, ga_clear, Some(PictureColor::SecondColor), 32.0, 0.5, 2.0);
+        b_clear.color_rgba_linear = main_lin;
+        b_clear.color_dynamics.secondary_color_rgba_linear = sec_lin;
+        let mut st_clear = DabStyle::for_brush(&b_clear, StrokeTool::Brush);
+        st_clear.blend_space = blend;
+        let px_clear = paint_dabs(&mut r_b, &doc, st_clear, &dabs, extent, 2, true);
+        let got_clear = linear_to_srgb_u8(pixel_at(&px_clear, extent[0], 64, 64));
+        assert!(
+            got_clear[3] > 115 && got_clear[0].abs_diff(0x20) <= 3 && got_clear[1].abs_diff(0x60) <= 3 && got_clear[2].abs_diff(0xC0) <= 3,
+            "{blend:?} two-ink zero-alpha fallback must paint main ink: {got_clear:?}"
+        );
+    }
+
+    for (space, depth, kind) in [
+        (RgbSpace::DisplayP3, SampleDepth::U16, PictureColor::Picture),
+        (RgbSpace::Srgb, SampleDepth::F16, PictureColor::SecondColor),
+        (RgbSpace::Srgb, SampleDepth::F32, PictureColor::SecondColor),
+    ] {
+        let doc = doc_color(extent, space, depth, BlendSpace::Linear);
+        let mut r_c = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let bar_c = upload_tip_picture(&mut r_c, "test:css-bar-c", PixelFormat::R8Unorm, 32, 32, vec![255u8; 32 * 32]);
+        let strip_c = match kind {
+            PictureColor::Picture => upload_tip_picture(&mut r_c, "test:css-p3-c", PixelFormat::Rgba8Unorm, 32, 16, [255u8, 0, 0, 255].repeat(32 * 16)),
+            _ => upload_tip_picture(&mut r_c, "test:css-hdr-c", PixelFormat::GrayAlpha8, 32, 16, [255u8, 255].repeat(32 * 16)),
+        };
+        let mut b = strip_brush(bar_c, strip_c, Some(kind), 32.0, 1.0, 2.0);
+        b.color_dynamics.secondary_color_rgba_linear = [2.4, 0.25, 0.1, 1.0];
+        let mut st = DabStyle::for_brush(&b, StrokeTool::Brush);
+        st.blend_space = BlendSpace::Linear;
+        let dabs = [make_dab([64.0, 64.0], 16.0, b.color_rgba_linear, 1.0, 1.0)];
+        let px = paint_dabs(&mut r_c, &doc, st, &dabs, extent, 1, true);
+        let got = pixel_at(&px, extent[0], 64, 64);
+        if kind == PictureColor::Picture {
+            let expected = layer_core::color::rgb::apply(RgbSpace::Srgb.linear_transform(RgbSpace::DisplayP3), [1.0, 0.0, 0.0]);
+            for c in 0..3 {
+                assert!((f64::from(got[c]) - expected[c]).abs() < 0.015, "P3 U16 ch {c}: got={got:?} exp={expected:?}");
+            }
+        } else {
+            assert!(got[0] > 2.2 && got[0] < 2.6, "{depth:?} HDR second ink must exceed 1.0: {got:?}");
+        }
+    }
+}

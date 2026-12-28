@@ -1531,6 +1531,13 @@ pub enum ResolvedGrainPlacement { #[default] None, CanvasFixed, Moving, FollowsS
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StampGrainRestriction { ContactNeedsDab, FollowsStrokeNeedsNative, ContactNeedsNative, OrderedModeNeedsNonFollows }
 
+pub fn is_file_texture_asset(id: &AssetId) -> bool {
+    id.0.as_ref() != crate::paper::DOCUMENT_PAPER_ASSET
+        && !crate::tip_masks::is_builtin_stroke_texture(&id.0)
+        && crate::paper::paper_id_from_asset(&id.0)
+            .is_none_or(|raw| crate::paper::built_in_paper(raw).is_none())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StampGrainEligibility {
     pub native: bool,
@@ -2236,6 +2243,9 @@ impl BrushSnapshot {
         self.is_stamp()
             && self.stabilization.filter != InputFilter::Ordered
             && !self.mixes_stamp_paint()
+            && ![BrushTarget::Pull, BrushTarget::Deposit, BrushTarget::Dilution]
+                .into_iter()
+                .any(|target| self.changes(target))
             && self.second_color.is_none()
     }
 
@@ -2245,14 +2255,21 @@ impl BrushSnapshot {
     }
 
     pub fn active_ribbon_color(&self) -> Option<PictureColor> {
-        if !self.allows_picture_color() || self.has_colored_tip() {
+        if !self.allows_picture_color()
+            || self.has_colored_tip()
+            || !self.stamp_grain_eligibility().follows_stroke()
+        {
             return None;
         }
         self.grain
             .as_ref()
-            .filter(|grain| grain.placement == GrainPlacement::FollowsStroke)
+            .filter(|grain| grain.texture.as_ref().is_some_and(is_file_texture_asset))
             .and_then(|grain| grain.color)
             .filter(|color| color.is_active())
+    }
+
+    pub fn active_picture_colors(&self) -> bool {
+        self.active_tip_colors() || self.active_ribbon_color().is_some()
     }
 
     pub fn active_two_ink(&self) -> bool {
@@ -2436,9 +2453,7 @@ impl BrushSnapshot {
                     && (!self.is_stamp()
                         || self.stabilization.filter == InputFilter::Ordered
                         || self.has_colored_tip()
-                        || g.texture.as_ref().is_none_or(|a| {
-                            paper::is_builtin_paper_asset(&a.0) || tip_masks::is_builtin_stroke_texture(&a.0)
-                        }))
+                        || g.texture.as_ref().is_none_or(|a| !is_file_texture_asset(a)))
             })
             || self.path.jitter_along > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.jitter_across > MAX_BRUSH_SCATTER_DIAMETERS

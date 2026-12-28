@@ -25,11 +25,16 @@ pub(crate) struct TipSource {
 
 impl TipSource {
     pub(crate) fn metrics(&self) -> TipMetrics<'_> {
+        self.metrics_with_strip(0)
+    }
+
+    pub(crate) fn metrics_with_strip(&self, strip_mode: u32) -> TipMetrics<'_> {
         TipMetrics {
             side: self.side,
             coverage: &self.coverage,
             mean_pigment: &self.mean_pigment,
             slot_modes: self.slot_modes,
+            strip_mode,
             bounds: &self.bounds,
         }
     }

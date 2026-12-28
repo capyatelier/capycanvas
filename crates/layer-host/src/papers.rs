@@ -60,7 +60,13 @@ fn load_stored_texture(id: &str, png: &[u8], retained: &[layer_core::authored::I
             Ok(PaperResult::Loaded(id.to_owned(), source, mask))
         }
         Err(error) => match layer_ui::paper_library::stored_strip_picture(id, png) {
-            Ok(picture) => Ok(PaperResult::TextureLoaded(id.to_owned(), picture.width, picture.height, picture.alpha_mask().into())),
+            Ok(picture) => Ok(PaperResult::TextureLoaded(
+                id.to_owned(),
+                picture.kind,
+                picture.width,
+                picture.height,
+                picture.pixels.into(),
+            )),
             Err(_) => Err(error),
         },
     }
@@ -1557,9 +1563,9 @@ mod tests {
         let task = PaperTask::capture(&host.session, Some(request), directory.clone()).unwrap();
         let result = task.work(None::<(std::io::Cursor<&[u8]>, &str)>, &std::sync::atomic::AtomicBool::new(false), crate::photo_reader::local).unwrap();
         match &result {
-            PaperResult::TextureLoaded(id, w, h, pixels) => {
-                assert_eq!((id.as_str(), *w, *h), (strip_sha.as_str(), 64, 8));
-                assert_eq!(pixels.as_ref(), strip_alpha.as_slice());
+            PaperResult::TextureLoaded(id, kind, w, h, pixels) => {
+                assert_eq!((id.as_str(), *kind, *w, *h), (strip_sha.as_str(), PictureKind::Rgba, 64, 8));
+                assert_eq!(pixels.as_ref(), strip_rgba.as_slice());
             }
             _ => panic!("expected PaperResult::TextureLoaded for colored strip"),
         }

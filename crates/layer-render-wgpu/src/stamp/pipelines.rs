@@ -538,12 +538,22 @@ fn sample_grain_at(uv: vec2<f32>, lod: f32, flags: u32) -> f32 {
 fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     return sample_grain_at(canvas_grain_uv(world, frame.grain_tile, frame.grain_axes), frame.grain_params.y, flags);
 }
-fn sample_grain_dab(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: f32, flags: u32) -> f32 {
+fn sample_grain_dab_texel(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: f32, flags: u32) -> vec4<f32> {
     let off = vec2<f32>(
         dot(frame.grain_axes.xz, frame.grain_tile.zw),
         dot(frame.grain_axes.yw, frame.grain_tile.zw),
     ) / frame.grain_tile.xy;
-    return sample_grain_at(dab_grain_uv(dp, xform, off, extra_off), lod, flags);
+    return sample_grain_texel(
+        dab_grain_uv(dp, xform, off, extra_off),
+        lod,
+        grain_sharp(flags),
+        frame.grain_sharp.xy,
+        frame.grain_sharp.z,
+    );
+}
+fn sample_grain_dab(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: f32, flags: u32) -> f32 {
+    let raw = sample_grain_dab_texel(dp, xform, extra_off, lod, flags).r;
+    return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
 }
 "#;
 

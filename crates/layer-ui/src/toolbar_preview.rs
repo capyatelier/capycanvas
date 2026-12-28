@@ -624,7 +624,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let shape_strength = shape_only(tool, &brush).then(|| if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
             else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) });
         let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
-        if style.has_active_tip_colors() {
+        if style.has_active_picture_colors() {
             style.blend_space = blend_space;
         }
         style.paper = paper.map(|surface| layer_core::paper::PaperBinding { surface, target_offset: [0; 2] });

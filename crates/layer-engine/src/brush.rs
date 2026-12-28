@@ -2749,14 +2749,30 @@ impl DabGenerator {
         } else {
             None
         };
-        dab.color_rgba_linear = match active_tip_color {
-            Some(layer_core::PictureColor::Picture) => [1.0, 1.0, 1.0, evaluated.values.opacity.clamp(0.0, 1.0)],
-            Some(layer_core::PictureColor::SecondColor) => {
+        let active_ribbon_color = if self.allow_tip_colors && active_tip_color.is_none() {
+            brush.active_ribbon_color()
+        } else {
+            None
+        };
+        dab.color_rgba_linear = match (active_tip_color, active_ribbon_color) {
+            (Some(layer_core::PictureColor::Picture), _) => {
+                [1.0, 1.0, 1.0, evaluated.values.opacity.clamp(0.0, 1.0)]
+            }
+            (Some(layer_core::PictureColor::SecondColor), _)
+            | (None, Some(layer_core::PictureColor::SecondColor)) => {
                 let mut color = resolve_color(
                     self.space, brush.color_rgba_linear, &evaluated.values, evaluated.values.opacity,
                     brush, variant, self.stroke_seed,
                 );
                 color[3] = brush.color_rgba_linear[3] * evaluated.values.opacity.clamp(0.0, 1.0);
+                color
+            }
+            (None, Some(layer_core::PictureColor::Picture)) => {
+                let mut color = resolve_color(
+                    self.space, brush.color_rgba_linear, &evaluated.values, evaluated.values.opacity,
+                    brush, variant, self.stroke_seed,
+                );
+                color[3] = evaluated.values.opacity.clamp(0.0, 1.0);
                 color
             }
             _ if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided => {

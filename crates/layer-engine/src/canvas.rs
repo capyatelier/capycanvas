@@ -5961,6 +5961,11 @@ pub(crate) fn prepare_stroke_style(
     if style.tip_colors.is_empty() {
         brush.tip_colors = Default::default();
     }
+    if style.active_ribbon_color().is_none()
+        && let Some(grain) = &mut brush.grain
+    {
+        grain.color = None;
+    }
     style
 }
 
@@ -6261,6 +6266,9 @@ impl<E: std::error::Error + 'static> std::error::Error for EngineError<E> {}
 impl<E> From<DocumentError> for EngineError<E> {
     fn from(error: DocumentError) -> Self { Self::Document(error) }
 }
+
+#[cfg(test)]
+pub(crate) use tests::RecordingRenderer;
 
 #[cfg(test)]
 mod tests {
@@ -7209,7 +7217,7 @@ mod tests {
     const MEMORY_REFUSED: &str = "stroke memory refused";
 
     #[derive(Default)]
-    struct RecordingRenderer {
+    pub(crate) struct RecordingRenderer {
         color: layer_core::color::DocumentColor,
         prepared_color: Option<layer_core::color::DocumentColor>,
         fail_color_adoption: bool,

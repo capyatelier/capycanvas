@@ -515,6 +515,38 @@ impl DabStyle {
             && self.tip_colors.contains(&Some(layer_core::PictureColor::Picture))
     }
 
+    pub fn active_ribbon_color(&self) -> Option<layer_core::PictureColor> {
+        if self.mode != DabMode::Paint
+            || !self.is_stamp()
+            || self.ordered_stamp
+            || self.stamp_wet_mix()
+            || self.second_color_tip.is_some()
+            || self.has_active_tip_colors()
+            || !self.grain_eligibility().follows_stroke()
+        {
+            return None;
+        }
+        self.grain
+            .as_ref()
+            .filter(|grain| grain.texture.as_ref().is_some_and(layer_core::is_file_texture_asset))
+            .and_then(|grain| grain.color)
+            .filter(|color| color.is_active())
+    }
+
+    pub fn has_active_picture_colors(&self) -> bool {
+        self.has_active_tip_colors() || self.active_ribbon_color().is_some()
+    }
+
+    pub fn has_active_two_ink(&self) -> bool {
+        self.has_active_two_ink_tip()
+            || self.active_ribbon_color() == Some(layer_core::PictureColor::SecondColor)
+    }
+
+    pub fn has_active_picture(&self) -> bool {
+        self.has_active_picture_tip()
+            || self.active_ribbon_color() == Some(layer_core::PictureColor::Picture)
+    }
+
     pub fn stamp_direct_feedback(&self, is_mask: bool) -> bool {
         !is_mask && self.is_stamp() && self.ordered_stamp && self.recursive_mixing
             && self.mode == DabMode::Paint && !self.stamp_wet_mix()
@@ -978,11 +1010,16 @@ pub struct StampStepPlan {
 }
 
 pub fn stamp_second_style(style: &DabStyle, second: &SecondBrushStyle) -> DabStyle {
+    let grain = second.style.grain.clone().map(|mut grain| {
+        grain.color = None;
+        grain
+    });
     DabStyle {
         mode: DabMode::Paint,
         blend_space: layer_core::BlendSpace::Linear,
         alpha_locked: false,
         tip_colors: Default::default(),
+        grain,
         wet_mix: BrushWetMix::default(),
         selection: None,
         second_brush: None,
@@ -1524,7 +1561,7 @@ pub fn stamp_reduced_plan_kind(
         || per_dab_blend
         || style.ordered_stamp
         || stamp_second_field(style, is_mask).is_some()
-        || (!is_mask && style.has_active_tip_colors())
+        || (!is_mask && style.has_active_picture_colors())
     {
         return None;
     }

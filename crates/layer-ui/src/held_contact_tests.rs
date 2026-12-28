@@ -1213,3 +1213,133 @@ fn held_contact_becoming_ready_during_render_stays_held_until_next_frame_renders
     assert!(s.deferred_edits.is_empty());
     assert_eq!(s.engine.checkpoint(), checkpoint);
 }
+
+#[test]
+fn held_colored_strip_swap_and_failure_preserve_pinning_phase_and_inks() {
+    use layer_core::tip_masks::PictureKind;
+
+    let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let brush_b = layer_core::DefaultBrushPreset::Airbrush as u32;
+    let loc = Localizer::shared(UiLanguage::English);
+    let strip_a: Arc<[u8]> = [240u8, 40, 20, 255].repeat(16 * 8).into();
+    let strip_b: Arc<[u8]> = [180u8, 255].repeat(16 * 8).into();
+    let id_a = layer_core::tip_masks::picture_identity(PictureKind::Rgba, 16, 8, &strip_a);
+    let id_b = layer_core::tip_masks::picture_identity(PictureKind::GrayAlpha, 16, 8, &strip_b);
+    let asset_a = layer_core::paper::paper_asset_id(&id_a);
+    let asset_b = layer_core::paper::paper_asset_id(&id_b);
+
+    let setup = || {
+        let mut s = session(Platform::Gtk);
+        s.frame(1_000_000, 1_000_000).unwrap();
+        s.try_mutate_session(|m| {
+            m.tools.textures.insert(pb, crate::SavedBrushTexture::Image {
+                asset: asset_a.clone(),
+                color: Some(layer_core::PictureColor::Picture),
+            });
+            m.tools.set_override(pb, "grain_placement", f32::from(layer_core::GrainPlacement::FollowsStroke as u8), &loc)?;
+            m.tools.set_override(pb, "grain_repeat_length", 3.0, &loc)?;
+            m.tools.set_override(pb, "grain_start_at_stroke_start", 1.0, &loc)?;
+            m.tools.textures.insert(brush_b, crate::SavedBrushTexture::Image {
+                asset: asset_b.clone(),
+                color: Some(layer_core::PictureColor::SecondColor),
+            });
+            m.tools.set_override(brush_b, "grain_placement", f32::from(layer_core::GrainPlacement::FollowsStroke as u8), &loc)?;
+            m.tools.set_override(brush_b, "grain_repeat_length", 7.0, &loc)?;
+            m.tools.set_override(brush_b, "grain_start_at_stroke_start", 0.0, &loc)?;
+            Ok(())
+        })
+        .unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.3, 0.9, 1.0] }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        s
+    };
+
+    let mut s = setup();
+    assert!(!s.paint_ready());
+    for (seq, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] {
+        s.pen(event(&s, seq, phase, 0.5));
+    }
+    assert!(s.holding_input());
+    assert!(s.papers.stroke_pinned_textures.contains(&id_a));
+
+    s.dispatch(UiAction::SelectBrush { id: brush_b }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: [0.1, 0.8, 0.2, 1.0] }).unwrap();
+    for (seq, phase) in [(4, PenPhase::Down), (5, PenPhase::Move), (6, PenPhase::Up)] {
+        s.pen(event(&s, seq, phase, 0.5));
+    }
+    assert_eq!(s.state.brush.preset, pb);
+    assert_eq!(s.engine.metrics().committed_strokes, 0);
+
+    s.texture_picture_loaded(&id_b, PictureKind::GrayAlpha, 16, 8, strip_b.clone()).unwrap();
+    assert!(s.papers.uploaded_textures.contains(&id_b));
+    for index in 0..5u8 {
+        let mut filler = vec![index.wrapping_add(1); 4096 * 4096];
+        filler[0] = index;
+        let filler_id = layer_core::tip_masks::tip_identity(4096, 4096, &filler);
+        s.tip_loaded(&filler_id, 4096, 4096, filler.into()).unwrap();
+    }
+    assert!(!s.papers.uploaded_textures.contains(&id_b));
+    assert!(s.renderer_mut().released_assets.contains(&layer_core::AssetId::from(asset_b.as_str())));
+    s.texture_picture_loaded(&id_a, PictureKind::Rgba, 16, 8, strip_a.clone()).unwrap();
+    for index in 5..10u8 {
+        let mut filler = vec![index.wrapping_add(1); 4096 * 4096];
+        filler[0] = index;
+        let filler_id = layer_core::tip_masks::tip_identity(4096, 4096, &filler);
+        s.tip_loaded(&filler_id, 4096, 4096, filler.into()).unwrap();
+    }
+    assert!(s.papers.uploaded_textures.contains(&id_a));
+    assert!(!s.renderer_mut().released_assets.contains(&layer_core::AssetId::from(asset_a.as_str())));
+
+    settle(&mut s);
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    assert_eq!(s.state.brush.preset, brush_b);
+    assert!(!s.paint_ready());
+    assert!(s.holding_input());
+    s.texture_picture_loaded(&id_b, PictureKind::GrayAlpha, 16, 8, strip_b.clone()).unwrap();
+    assert!(s.paint_ready());
+    settle(&mut s);
+    assert!(!s.holding_input() && s.deferred_edits.is_empty());
+    assert_eq!(s.engine.metrics().committed_strokes, 2);
+    let mut strokes: Vec<(layer_core::StrokeId, layer_render::DabStyle)> = Vec::new();
+    for (sid, style, _) in &s.renderer_mut().canvas_batches {
+        if strokes.last().is_none_or(|(prev, _)| prev != sid) {
+            strokes.push((*sid, style.clone()));
+        }
+    }
+    assert_eq!(strokes.len(), 2);
+    let ga = strokes[0].1.grain.as_ref().unwrap();
+    let gb = strokes[1].1.grain.as_ref().unwrap();
+    assert_eq!(ga.texture.as_ref().map(|a| a.0.as_ref()), Some(asset_a.as_str()));
+    assert_eq!(ga.color, Some(layer_core::PictureColor::Picture));
+    assert_eq!((ga.repeat_length, ga.start_at_stroke_start), (3.0, true));
+    assert!(strokes[0].1.stroke_color.unwrap()[2] > 0.7);
+    assert_eq!(gb.texture.as_ref().map(|a| a.0.as_ref()), Some(asset_b.as_str()));
+    assert_eq!(gb.color, Some(layer_core::PictureColor::SecondColor));
+    assert_eq!((gb.repeat_length, gb.start_at_stroke_start), (7.0, false));
+    assert!(strokes[1].1.stroke_color.unwrap()[1] > 0.5);
+
+    let mut failed = setup();
+    let req_a = failed.state.requests.iter().find_map(|r| matches!(
+        &r.kind,
+        HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Load { id } } if id == &id_a
+    ).then_some(r.id)).unwrap();
+    for (seq, phase) in [(1, PenPhase::Down), (2, PenPhase::Up)] {
+        failed.pen(event(&failed, seq, phase, 0.5));
+    }
+    failed.dispatch(UiAction::SelectBrush { id: brush_b }).unwrap();
+    failed.dispatch(UiAction::SetColor { rgba: [0.1, 0.8, 0.2, 1.0] }).unwrap();
+    for (seq, phase) in [(3, PenPhase::Down), (4, PenPhase::Up)] {
+        failed.pen(event(&failed, seq, phase, 0.5));
+    }
+    failed.texture_picture_loaded(&id_b, PictureKind::GrayAlpha, 16, 8, strip_b).unwrap();
+    failed.dispatch(UiAction::CompleteRequest { id: req_a, error: Some("missing".into()) }).unwrap();
+    assert_eq!(
+        notice_text(&failed),
+        Some(failed.localization().text(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED).as_ref())
+    );
+    settle(&mut failed);
+    assert_eq!(failed.engine.metrics().committed_strokes, 1);
+    assert!(failed.renderer_mut().canvas_batches.iter().all(|(_, st, _)| {
+        st.grain.as_ref().and_then(|g| g.texture.as_ref()).map(|a| a.0.as_ref()) == Some(asset_b.as_str())
+    }));
+}

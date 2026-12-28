@@ -246,7 +246,7 @@ pub fn texture_mask(image: &SourceImage) -> Option<TextureMask> {
 pub enum PaperResult {
     Entries(Vec<PaperEntry>),
     Loaded(String, SourceImage, Option<TextureMask>),
-    TextureLoaded(String, u32, u32, Arc<[u8]>),
+    TextureLoaded(String, layer_core::tip_masks::PictureKind, u32, u32, Arc<[u8]>),
     Imported(Option<u64>, String, SourceImage, Option<TextureMask>, Vec<PaperEntry>),
     TipEntries(Vec<PaperEntry>),
     TipLoaded(String, layer_core::tip_masks::PictureKind, u32, u32, Arc<[u8]>),
@@ -258,7 +258,7 @@ pub enum PaperSync {
     RenameEntry { id: String, entry: Option<PaperEntry> },
     DeleteEntry { id: String },
     PaperLoaded { id: String, image: SourceImage, mask: Option<TextureMask> },
-    TextureLoaded { id: String, width: u32, height: u32, pixels: Arc<[u8]> },
+    TextureLoaded { id: String, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]> },
     PaperImported { entry: Option<PaperEntry>, id: String, image: SourceImage, mask: Option<TextureMask> },
     MergeTipEntries(Vec<PaperEntry>),
     TipLoaded { id: String, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]> },
@@ -281,8 +281,9 @@ impl PaperResult {
                 image: image.clone(),
                 mask: mask.clone(),
             },
-            Self::TextureLoaded(id, width, height, pixels) => PaperSync::TextureLoaded {
+            Self::TextureLoaded(id, kind, width, height, pixels) => PaperSync::TextureLoaded {
                 id: id.clone(),
+                kind: *kind,
                 width: *width,
                 height: *height,
                 pixels: pixels.clone(),
@@ -351,7 +352,9 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             Ok(PaperResult::Entries(entries)) => self.set_paper_library(entries).map(Some),
             Ok(PaperResult::Loaded(id, image, mask)) if !cancelled => self.paper_loaded(&id, image, mask).map(Some),
             Ok(PaperResult::Loaded(..)) => Ok(None),
-            Ok(PaperResult::TextureLoaded(id, width, height, pixels)) if !cancelled => self.texture_loaded(&id, width, height, pixels).map(Some),
+            Ok(PaperResult::TextureLoaded(id, kind, width, height, pixels)) if !cancelled => {
+                self.texture_picture_loaded(&id, kind, width, height, pixels).map(Some)
+            }
             Ok(PaperResult::TextureLoaded(..)) => Ok(None),
             Ok(PaperResult::Imported(layer, id, image, mask, entries))
                 if current
@@ -418,7 +421,7 @@ pub(crate) struct PaperLibrary {
     pub prepared_default: Option<String>,
     pub tip_entries: Option<Vec<PaperEntry>>,
     tips: BTreeMap<String, TipMask>,
-    textures: BTreeMap<String, TextureMask>,
+    textures: BTreeMap<String, TipMask>,
     mask_lru: VecDeque<(BrushAssetKind, String)>,
     resident_mask_bytes: usize,
     pub uploaded_tips: BTreeSet<String>,
@@ -528,7 +531,7 @@ impl PaperLibrary {
             entries.retain(|entry| entry.id != id);
         }
         self.images.retain(|(existing, _)| existing != id);
-        if let Some((_, _, removed)) = self.textures.remove(id) {
+        if let Some((_, _, _, removed)) = self.textures.remove(id) {
             self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(removed.len());
             self.mask_lru.retain(|(kind, key)| !(*kind == BrushAssetKind::Texture && key == id));
             self.uploaded_textures.remove(id);
@@ -618,7 +621,7 @@ impl PaperLibrary {
         if !valid_paper_id(id) || width == 0 || height == 0 || pixels.len() != expected { return None; }
         let old = match asset {
             BrushAssetKind::Tip => self.tips.insert(id.to_string(), (kind, width, height, pixels.clone())).map(|t| t.3.len()),
-            BrushAssetKind::Texture => self.textures.insert(id.to_string(), (width, height, pixels.clone())).map(|t| t.2.len()),
+            BrushAssetKind::Texture => self.textures.insert(id.to_string(), (kind, width, height, pixels.clone())).map(|t| t.3.len()),
         };
         self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(old.unwrap_or(0)).saturating_add(pixels.len());
         self.requested_masks.remove(&(asset, id.to_string()));
@@ -630,6 +633,9 @@ impl PaperLibrary {
     }
     pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
         self.keep_mask_entry(BrushAssetKind::Tip, id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
+    }
+    pub fn keep_texture_picture(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
+        self.keep_mask_entry(BrushAssetKind::Texture, id, kind, width, height, pixels)
     }
     pub fn keep_texture(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
         self.keep_mask_entry(BrushAssetKind::Texture, id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
@@ -649,7 +655,7 @@ impl PaperLibrary {
                 }
                 BrushAssetKind::Texture => {
                     self.uploaded_textures.remove(&id);
-                    (self.textures.remove(&id).map(|(_, _, px)| px.len()), layer_core::paper::paper_asset_id(&id))
+                    (self.textures.remove(&id).map(|(_, _, _, px)| px.len()), layer_core::paper::paper_asset_id(&id))
                 }
             };
             if let Some(len) = removed_bytes { self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(len); }
@@ -658,7 +664,7 @@ impl PaperLibrary {
         evicted
     }
     pub fn tip_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.tips.get(id).cloned()?; self.touch_mask(BrushAssetKind::Tip, id); Some(m) }
-    pub fn texture_pixels(&mut self, id: &str) -> Option<TextureMask> { let m = self.textures.get(id).cloned()?; self.touch_mask(BrushAssetKind::Texture, id); Some(m) }
+    pub fn texture_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.textures.get(id).cloned()?; self.touch_mask(BrushAssetKind::Texture, id); Some(m) }
     #[cfg(test)]
     pub fn resident_mask_bytes(&self) -> usize { self.resident_mask_bytes }
     pub fn cached_tips(&self) -> Vec<(String, TipMask)> {
@@ -667,10 +673,10 @@ impl PaperLibrary {
             .map(|(id, tip)| (id.clone(), tip.clone()))
             .collect()
     }
-    pub fn cached_textures(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+    pub fn cached_textures(&self) -> Vec<(String, TipMask)> {
         self.textures
             .iter()
-            .map(|(id, (w, h, pixels))| (id.clone(), *w, *h, pixels.clone()))
+            .map(|(id, texture)| (id.clone(), texture.clone()))
             .collect()
     }
     pub fn tip_preview(&self, id: &str) -> Option<TilePixels> {

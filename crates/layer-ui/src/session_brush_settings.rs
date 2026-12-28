@@ -765,7 +765,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(crate::regions::BRUSH, false))
     }
 
-    fn try_upload_tip_mask(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> bool {
+    pub(super) fn try_upload_brush_mask(
+        &mut self,
+        asset_kind: BrushAssetKind,
+        id: &str,
+        kind: layer_core::tip_masks::PictureKind,
+        width: u32,
+        height: u32,
+        pixels: std::sync::Arc<[u8]>,
+    ) -> bool {
         let Ok(source) = layer_core::ProjectAsset::from_packed(
             [width, height],
             layer_core::ProjectAssetFormat::from_picture_kind(kind),
@@ -773,26 +781,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         ) else {
             return false;
         };
-        let asset = layer_core::AssetId::from(layer_core::tip_masks::tip_asset_id(id).as_str());
-        if self.engine.backend_mut().prepare_project_asset(&asset, source).is_ok() {
-            self.papers.uploaded_tips.insert(id.to_string());
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn try_upload_texture_mask(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> bool {
-        let Ok(source) = layer_core::ProjectAsset::from_packed(
-            [width, height],
-            layer_render::PixelFormat::R8Unorm,
-            pixels,
-        ) else {
-            return false;
+        let asset_name = match asset_kind {
+            BrushAssetKind::Tip => layer_core::tip_masks::tip_asset_id(id),
+            BrushAssetKind::Texture => layer_core::paper::paper_asset_id(id),
         };
-        let asset = layer_core::AssetId::from(layer_core::paper::paper_asset_id(id).as_str());
+        let asset = layer_core::AssetId::from(asset_name.as_str());
         if self.engine.backend_mut().prepare_project_asset(&asset, source).is_ok() {
-            self.papers.uploaded_textures.insert(id.to_string());
+            match asset_kind {
+                BrushAssetKind::Tip => { self.papers.uploaded_tips.insert(id.to_string()); }
+                BrushAssetKind::Texture => { self.papers.uploaded_textures.insert(id.to_string()); }
+            }
             true
         } else {
             false
@@ -842,9 +840,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.evict_excess_brush_masks();
         let (pinned_tips, pinned_textures) = self.pinned_brush_masks();
         self.papers.uploaded_tips.clear();
-        for (id, (kind, w, h, pixels)) in self.papers.cached_tips() { if pinned_tips.contains(&id) { self.try_upload_tip_mask(&id, kind, w, h, pixels); } }
+        for (id, (kind, w, h, pixels)) in self.papers.cached_tips() {
+            if pinned_tips.contains(&id) {
+                self.try_upload_brush_mask(BrushAssetKind::Tip, &id, kind, w, h, pixels);
+            }
+        }
         self.papers.uploaded_textures.clear();
-        for (id, w, h, pixels) in self.papers.cached_textures() { if pinned_textures.contains(&id) { self.try_upload_texture_mask(&id, w, h, pixels); } }
+        for (id, (kind, w, h, pixels)) in self.papers.cached_textures() {
+            if pinned_textures.contains(&id) {
+                self.try_upload_brush_mask(BrushAssetKind::Texture, &id, kind, w, h, pixels);
+            }
+        }
     }
 
     pub(super) fn prepare_brush_tips(&mut self, brush: &mut layer_core::BrushSnapshot, active_brush: bool) -> Result<(), String> {
@@ -892,7 +898,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         for asset in assets {
             if let Some(tip_id) = layer_core::tip_masks::tip_id_from_asset(&asset.0) {
                 if let Some((kind, w, h, pixels)) = self.papers.tip_pixels(tip_id) {
-                    if self.papers.uploaded_tips.contains(tip_id) || self.try_upload_tip_mask(tip_id, kind, w, h, pixels) || !backend_ready {
+                    if self.papers.uploaded_tips.contains(tip_id)
+                        || self.try_upload_brush_mask(BrushAssetKind::Tip, tip_id, kind, w, h, pixels)
+                        || !backend_ready
+                    {
                         ready_assets.push(asset);
                     } else {
                         any_missing = true;
@@ -920,8 +929,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn prepare_brush_texture(&mut self, brush: &mut layer_core::BrushSnapshot, active_brush: bool, backend_ready: bool) -> Result<(), String> {
         let Some(raw) = brush.grain.as_ref().and_then(|g| g.texture.as_ref()).and_then(|a| layer_core::paper::paper_id_from_asset(&a.0)).map(str::to_owned) else { return Ok(()); };
         if layer_core::paper::built_in_paper(&raw).is_some_and(|p| p.texture.is_some()) || !crate::paper_library::valid_paper_id(&raw) { return Ok(()); }
-        if let Some((w, h, pixels)) = self.papers.texture_pixels(&raw) {
-            if !self.papers.uploaded_textures.contains(&raw) && !self.try_upload_texture_mask(&raw, w, h, pixels) && backend_ready {
+        if let Some((kind, w, h, pixels)) = self.papers.texture_pixels(&raw) {
+            if let Some(g) = &mut brush.grain
+                && g.color.is_some()
+                && !kind.matches_color(g.color)
+            {
+                g.color = None;
+            }
+            if !self.papers.uploaded_textures.contains(&raw)
+                && !self.try_upload_brush_mask(BrushAssetKind::Texture, &raw, kind, w, h, pixels)
+                && backend_ready
+            {
                 if let Some(g) = &mut brush.grain { g.texture = None; g.color = None; }
                 if active_brush { self.papers.active_missing_textures.insert(raw); self.papers.active_asset_failed = true; }
             }
@@ -988,8 +1006,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_texture(&id);
             }
-            PaperSync::TextureLoaded { id, width, height, pixels } => {
-                let _ = self.papers.keep_texture(&id, width, height, pixels);
+            PaperSync::TextureLoaded { id, kind, width, height, pixels } => {
+                let _ = self.papers.keep_texture_picture(&id, kind, width, height, pixels);
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_texture(&id);
             }
             PaperSync::PaperImported { entry, id, image, mask } => {
@@ -1030,7 +1048,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn tip_picture_loaded(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
         let (kind, width, height, shared) = self.papers.keep_tip_picture(id, kind, width, height, pixels).ok_or("Invalid tip image")?;
-        let _ = self.try_upload_tip_mask(id, kind, width, height, shared);
+        let _ = self.try_upload_brush_mask(BrushAssetKind::Tip, id, kind, width, height, shared);
         self.evict_excess_brush_masks();
         if !self.selected_brush_uses_tip(id) {
             return Ok(self.changed(crate::regions::BRUSH, true));
@@ -1047,8 +1065,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn texture_loaded(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
-        let (width, height, shared) = self.papers.keep_texture(id, width, height, pixels).ok_or("Invalid texture image")?;
-        let _ = self.try_upload_texture_mask(id, width, height, shared);
+        self.texture_picture_loaded(id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
+    }
+
+    pub fn texture_picture_loaded(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
+        let (kind, width, height, shared) = self.papers.keep_texture_picture(id, kind, width, height, pixels).ok_or("Invalid texture image")?;
+        let _ = self.try_upload_brush_mask(BrushAssetKind::Texture, id, kind, width, height, shared);
         self.evict_excess_brush_masks();
         if !self.selected_brush_uses_texture(id) {
             return Ok(self.changed(crate::regions::BRUSH, true));
@@ -1075,7 +1097,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<UiChange, String> {
         self.papers.set_tip_entries(entries);
         let (kind, width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
-        let _ = self.try_upload_tip_mask(id, kind, width, height, shared);
+        let _ = self.try_upload_brush_mask(BrushAssetKind::Tip, id, kind, width, height, shared);
         self.evict_excess_brush_masks();
         self.brush_stamps.invalidate();
         let asset = layer_core::tip_masks::tip_asset_id(id);
@@ -1466,7 +1488,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool = self.tools.tool_of(id).ok_or("Unknown brush")?;
         self.papers.swatch_brush = Some(id);
         let mut brush = authored.clone();
-        if brush.active_tip_colors() {
+        if brush.active_picture_colors() {
             let _ = self.state.colors.load_paint(&mut brush, space);
         }
         self.prepare_brush_tips(&mut brush, false)?;
@@ -1899,7 +1921,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             document_paper_key,
             paper_tooth_fallback: self.engine.document().nearest_paper_binding(self.engine.document().working.target).is_none(),
             pad_in_color: !crate::toolbar_preview::shape_only(self.state.brush.tool, brush)
-                && (self.shown_brush().active_tip_colors()
+                && (self.shown_brush().active_picture_colors()
                     || (self.shown_brush().mixes_stamp_paint()
                         && !self.shown_brush().blends_wet_at_stroke())),
             pad_ground: self.tools.preview_of(self.state.brush.preset).is_ok_and(|preview| {

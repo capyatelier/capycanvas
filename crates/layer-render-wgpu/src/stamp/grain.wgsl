@@ -36,17 +36,21 @@ fn adjust_grain(raw: f32, brightness: f32, contrast: f32, invert: bool) -> f32 {
     return clamp((inv - 0.5) * c + 0.5 + brightness, 0.0, 1.0);
 }
 
-fn sample_grain_raw(uv: vec2<f32>, lod: f32, sharp: bool, base: vec2<u32>, max_lvl: u32) -> f32 {
-    if !sharp { return textureSampleLevel(grain_tex, grain_sampler, uv, lod).r; }
+fn sample_grain_texel(uv: vec2<f32>, lod: f32, sharp: bool, base: vec2<u32>, max_lvl: u32) -> vec4<f32> {
+    if !sharp { return textureSampleLevel(grain_tex, grain_sampler, uv, lod); }
     if base.x > 256u || base.y > 256u {
         let lvl = min(u32(max(lod, 0.0)), max_lvl);
         let dim = max(base >> vec2<u32>(lvl), vec2<u32>(1u));
         let p = clamp(vec2<i32>(trunc(fract(uv) * vec2<f32>(dim))), vec2<i32>(0), vec2<i32>(dim) - vec2<i32>(1));
-        return textureLoad(grain_tex, p, i32(lvl)).r;
+        return textureLoad(grain_tex, p, i32(lvl));
     }
-    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, 0.0).r;
+    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, 0.0);
     let n = fract(sin(dot(floor(1024.0 * uv), vec2<f32>(12.9898, 78.233))) * 43758.547) - 0.5;
-    return clamp(raw + 0.22 * n, 0.0, 1.0);
+    return vec4<f32>(clamp(raw.r + 0.22 * n, 0.0, 1.0), raw.gba);
+}
+
+fn sample_grain_raw(uv: vec2<f32>, lod: f32, sharp: bool, base: vec2<u32>, max_lvl: u32) -> f32 {
+    return sample_grain_texel(uv, lod, sharp, base, max_lvl).r;
 }
 
 fn grain_burn(a: f32, g: f32) -> f32 {

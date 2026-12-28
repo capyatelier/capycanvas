@@ -13,18 +13,26 @@ fn sample_color_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
 fn eval_color_grain(
     tip: f32, d: vec2<f32>, canvas_g: f32, paper_q: f32, extra: DabExtra,
     has_grain: bool, moving_grain: bool, flags: u32, grain_mode: u32,
+    color: ptr<function, vec3<f32>>,
 ) -> vec2<f32> {
     if ACCUM_FAST { return vec2<f32>(select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain), 1.0); }
     if tip <= 0.0 || !has_grain { return vec2<f32>(tip, 1.0); }
     var g = canvas_g;
+    var raw = vec4<f32>(0.0);
     if moving_grain {
         let goff = select(extra.post.xy, extra.fade_grain_lod.xy, ACCUM_ORDERED);
-        g = sample_grain_dab(d, extra.grain_xform, goff, extra.fade_grain_lod.z, flags);
+        raw = sample_grain_dab_texel(d, extra.grain_xform, goff, extra.fade_grain_lod.z, flags);
+        g = adjust_grain(raw.r, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
     }
-    return eval_grain_mode(
+    let gt = eval_grain_mode(
         tip, g, extra.params.z, extra.fade_grain_lod.w, extra.post.z,
         frame.contact_params, paper_q, grain_mode, ACCUM_ORDERED,
     );
+    let strip_mode = u32(frame.tip_second_color.w);
+    if moving_grain && strip_mode != 0u && gt.x > 0.0 {
+        *color = resolve_picture_pigment(strip_mode, raw, *color, flags);
+    }
+    return gt;
 }
 
 fn step_color(
@@ -102,22 +110,22 @@ struct LaidContact {
     claim: f32,
 }
 
-fn resolve_tip_color(raw: vec4<f32>, lod: f32, edge: f32, extra_rgb: vec3<f32>, flags: u32) -> vec3<f32> {
-    let modes = frame.blend_params.w;
-    if modes == 0u || lod < 0.0 || raw.r <= 0.0 {
-        return extra_rgb;
-    }
-    let layer = min(tip_layer(edge), 15u);
-    let mode = (modes >> (layer * 2u)) & 3u;
+fn resolve_picture_pigment(mode: u32, raw: vec4<f32>, extra_rgb: vec3<f32>, flags: u32) -> vec3<f32> {
     if mode == 0u {
         return extra_rgb;
     }
     let perceptual = (flags & FLAG_PERCEPTUAL) != 0u;
     if mode == 1u {
-        let g = clamp(raw.g / raw.r, 0.0, 1.0);
-        let c = working_mix(extra_rgb, frame.tip_second_color.rgb, g);
+        var c = extra_rgb;
+        if raw.r > 0.0 {
+            let g = clamp(raw.g / raw.r, 0.0, 1.0);
+            c = working_mix(extra_rgb, frame.tip_second_color.rgb, g);
+        }
         if perceptual { return c; }
         return sdr_decode(c, WORKING_SPACE);
+    }
+    if raw.r <= 0.0 {
+        return extra_rgb;
     }
     let srgb = clamp(raw.gba / raw.r, vec3<f32>(0.0), vec3<f32>(1.0));
     if WORKING_SPACE == 0u && perceptual {
@@ -126,6 +134,16 @@ fn resolve_tip_color(raw: vec4<f32>, lod: f32, edge: f32, extra_rgb: vec3<f32>, 
     let lin = working_from_srgb(sdr_decode(srgb, 0u));
     if perceptual { return sdr_encode(lin, WORKING_SPACE); }
     return lin;
+}
+
+fn resolve_tip_color(raw: vec4<f32>, lod: f32, edge: f32, extra_rgb: vec3<f32>, flags: u32) -> vec3<f32> {
+    let modes = frame.blend_params.w;
+    if modes == 0u || lod < 0.0 || raw.r <= 0.0 {
+        return extra_rgb;
+    }
+    let layer = min(tip_layer(edge), 15u);
+    let mode = (modes >> (layer * 2u)) & 3u;
+    return resolve_picture_pigment(mode, raw, extra_rgb, flags);
 }
 
 fn accum_hit_pixel(
@@ -154,7 +172,9 @@ fn accum_hit_pixel(
     }
     if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
-    let gt = eval_color_grain(tip, d, canvas_g, paper_q, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
+    let gt = eval_color_grain(
+        tip, d, canvas_g, paper_q, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode, &color,
+    );
     var m = gt.x;
     let top = gt.y;
     if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, extra.params.x, extra.fade_grain_lod.w, extra.post, direct); }

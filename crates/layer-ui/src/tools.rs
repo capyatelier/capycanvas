@@ -1748,6 +1748,11 @@ impl ToolMemory {
     pub(crate) fn choose_texture(&mut self, id: u32, texture: crate::SavedBrushTexture, localizer: &Localizer) -> Result<Vec<(String, f32)>, String> {
         use crate::SavedBrushTexture as Texture;
         let own = Texture::from_grain(self.type_defaults(id)?.grain.as_ref());
+        let texture = match (&texture, &own) {
+            (Texture::Image { asset, color: None }, Texture::Image { asset: own_asset, .. })
+                if asset == own_asset => own.clone(),
+            _ => texture,
+        };
         let current = self.textures.get(&id).unwrap_or(&own).clone();
         if texture == current { return Ok(Vec::new()); }
         let menus = crate::brush_pictures::OwnTexture::menus();

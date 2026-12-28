@@ -1191,6 +1191,7 @@ struct SwatchPassSources {
     grain: SwatchGrain,
     grain_extent: [u32; 2],
     relief: f32,
+    strip_mode: u32,
     paper_tooth: Option<(wgpu::TextureView, PaperToothUniform)>,
 }
 
@@ -1223,6 +1224,7 @@ pub(crate) struct SwatchPreview {
     paper_tooth: Option<(wgpu::TextureView, PaperToothUniform)>,
     tip: wgpu::TextureView,
     tip_slot_modes: u32,
+    strip_mode: u32,
     pool_buf: wgpu::Buffer,
     field_buf: Option<wgpu::Buffer>,
     transfer: wgpu::Buffer,
@@ -3534,7 +3536,7 @@ fn grain_paper_identity(id: &layer_core::AssetId) -> u64 {
     hash.max(1)
 }
 
-type GrainSource = (wgpu::TextureView, [u32; 2], paper::Grain, f32, u64, bool);
+type GrainSource = (wgpu::TextureView, [u32; 2], paper::Grain, f32, u64, bool, u32);
 type PaperToothSource = (wgpu::TextureView, [u32; 2], paper::Grain);
 
 fn resolve_paper_tooth_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<Option<PaperToothSource>, GpuRasterError> {
@@ -3557,9 +3559,17 @@ fn paper_tooth_binding<'a>(
     Some((view, paper_tooth_uniform(*grain, *texels, out_to_target, gaps)))
 }
 
+fn grain_strip_mode(style: &DabStyle, kind: layer_core::tip_masks::PictureKind) -> u32 {
+    match (style.active_ribbon_color(), kind) {
+        (Some(layer_core::PictureColor::SecondColor), layer_core::tip_masks::PictureKind::GrayAlpha) => 1,
+        (Some(layer_core::PictureColor::Picture), layer_core::tip_masks::PictureKind::Rgba) => 2,
+        _ => 0,
+    }
+}
+
 fn resolve_grain_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<GrainSource, GpuRasterError> {
     let Some(grain) = style.grain.as_ref() else {
-        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true));
+        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true, 0));
     };
     if let Some(binding) = WgpuRasterizer::grain_paper_binding(style) {
         if let Ok(tile) = paper::PaperTile::new(&binding.surface) {
@@ -3567,19 +3577,20 @@ fn resolve_grain_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<GrainSou
             if let Some(view) = r.papers.view(&id) {
                 let relief = r.papers.relief(&id).unwrap_or(1.0);
                 let identity = if grain.texture.is_some() { grain_paper_identity(&id) } else { 0 };
-                return Ok((view.clone(), tile.texels(), tile.grain(&binding), relief, identity, relief <= 0.0));
+                return Ok((view.clone(), tile.texels(), tile.grain(&binding), relief, identity, relief <= 0.0, 0));
             }
         }
-        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true));
+        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true, 0));
     }
     if let Some(asset_id) = &grain.texture {
         let mask = r.mask(asset_id)?;
+        let strip_mode = grain_strip_mode(style, mask.picture_kind());
         return Ok((
             mask.view.clone(), [mask.extent[0], mask.extent[1]], paper::Grain::FLAT,
-            1.0, mask.identity, mask.l_tip_euc == 0.0,
+            1.0, mask.identity, mask.l_tip_euc == 0.0 && strip_mode == 0, strip_mode,
         ));
     }
-    Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true))
+    Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true, 0))
 }
 
 fn tip_slot_mode(style: &DabStyle, index: usize, kind: layer_core::tip_masks::PictureKind) -> u32 {
@@ -4107,7 +4118,7 @@ impl WgpuRasterizer {
         grain_lod: f32,
         grain_view: &wgpu::TextureView,
         tip_view: &wgpu::TextureView,
-        tip_slot_modes: u32,
+        picture_modes: (u32, u32),
         pitch: u32,
         binned: &binning::BinnedBatch,
         slot_fresh: &IdMap<[u32; 2], (SlotRef, bool)>,
@@ -4157,14 +4168,18 @@ impl WgpuRasterizer {
             if style.stamp_direct_separate() { accum_flags |= FLAG_DIRECT_SEPARATE; }
             if style.alpha_locked { accum_flags |= FLAG_ALPHA_LOCKED; }
         }
-        let tip_modes = if !is_mask && !edge_depth && storage != StorageMode::Scalar {
-            tip_slot_modes
+        let (tip_modes, strip_mode) = if !is_mask && !edge_depth && storage != StorageMode::Scalar {
+            (picture_modes.0, if picture_modes.0 == 0 { picture_modes.1 } else { 0 })
         } else {
-            0
+            (0, 0)
         };
-        let tip_second_color = if tip_modes != 0 {
-            let s = crate::dry_material::encode_perceptual_rgb(style.second_color, self.device.working_space());
-            [s[0], s[1], s[2], 0.0]
+        let tip_second_color = if tip_modes != 0 || strip_mode != 0 {
+            let s = if tip_modes != 0 || strip_mode == 1 {
+                crate::dry_material::encode_perceptual_rgb(style.second_color, self.device.working_space())
+            } else {
+                [0.0; 3]
+            };
+            [s[0], s[1], s[2], strip_mode as f32]
         } else {
             [0.0; 4]
         };
@@ -4203,6 +4218,7 @@ impl WgpuRasterizer {
         );
         let use_fast_color = allow_fast_color
             && tip_modes == 0
+            && strip_mode == 0
             && paper_tooth.is_none()
             && storage == StorageMode::ColorSdr
             && !(style.ordered_stamp && style.selection.is_some())
@@ -4368,6 +4384,7 @@ impl WgpuRasterizer {
         grain_extent: [u32; 2],
         paper_grain: paper::Grain,
         relief: f32,
+        strip_mode: u32,
         tip: &TipSource,
     ) -> Result<PixelRect, GpuRasterError> {
         let space = self.device.working_space();
@@ -4396,7 +4413,7 @@ impl WgpuRasterizer {
             &batch.style,
             &hairlines(slice, &batch.style, display_shift),
             display_extent,
-            tip.metrics(),
+            tip.metrics_with_strip(strip_mode),
             space,
             storage,
             relief,
@@ -4466,7 +4483,7 @@ impl WgpuRasterizer {
         self.dispatch_slot_ops(encoder, storage, true, &clear_pairs);
         self.dispatch_binned_accum(
             encoder, storage, true, &batch.style, is_mask, display_extent, display_grain_tile,
-            grain_axes, grain_depth, display_grain_lod, &grain_view, &tip.view, tip.slot_modes, 0, &binned,
+            grain_axes, grain_depth, display_grain_lod, &grain_view, &tip.view, (tip.slot_modes, strip_mode), 0, &binned,
             &slot_fresh, pt, None, false,
         );
 
@@ -4566,7 +4583,7 @@ impl WgpuRasterizer {
             return StampPreviewPreflight::Deferred;
         };
         let _ = self.prepare_paper(&batch.style, crate::startup::BRUSH);
-        let Ok((_, _, _, relief, grain_identity, _)) = resolve_grain_source(self, &batch.style) else {
+        let Ok((_, _, _, relief, grain_identity, _, _)) = resolve_grain_source(self, &batch.style) else {
             return StampPreviewPreflight::Deferred;
         };
         if resolve_paper_tooth_source(self, &batch.style).is_err() {
@@ -4998,7 +5015,7 @@ impl WgpuRasterizer {
             Err(err) => return Err(err),
         };
         self.prepare_paper(&style, crate::startup::BRUSH)?;
-        let (grain_view, grain_extent, paper_grain, relief, grain_identity, grain_uniform) =
+        let (grain_view, grain_extent, paper_grain, relief, grain_identity, grain_uniform, strip_mode) =
             match resolve_grain_source(self, &style) {
                 Ok(grain) => grain,
                 Err(_) if preview => return Ok(PixelRect::EMPTY),
@@ -5235,6 +5252,7 @@ impl WgpuRasterizer {
                     grain_extent,
                     paper_grain,
                     relief,
+                    strip_mode,
                     &tip,
                 );
             }
@@ -5270,7 +5288,7 @@ impl WgpuRasterizer {
         for (chunk_idx, chunk) in chunks_src.chunks(max_dry_dabs).enumerate() {
             let first_hit = batch.first_stroke_dab.saturating_add((chunk_idx * max_dry_dabs) as u64);
             let binned = bin_dabs_shifted(
-                &style, chunk, extent, tip.metrics(), space, planned_storage,
+                &style, chunk, extent, tip.metrics_with_strip(strip_mode), space, planned_storage,
                 relief, grain_tile, grain_axes, grain_extent, reduced_pitch, 0, None, first_hit, tile_clip, edit_stream.as_deref(),
             );
             if binned.sub_tiles.is_empty() {
@@ -5427,7 +5445,7 @@ impl WgpuRasterizer {
             self.dispatch_binned_accum(
                 encoder, storage, preview, &style, active_is_mask, extent, active_grain_tile,
                 active_grain_axes, active_grain_depth, active_grain_lod, &grain_view, &tip.view,
-                tip.slot_modes, pitch, &binned, &slot_fresh, pt, None, false,
+                (tip.slot_modes, strip_mode), pitch, &binned, &slot_fresh, pt, None, false,
             );
         }
 
@@ -5501,7 +5519,7 @@ impl WgpuRasterizer {
             Err(err) => return Err(err),
         };
         self.prepare_paper(&style, crate::startup::BRUSH)?;
-        let (grain_view, grain_extent, paper_grain, relief, _, grain_uniform) =
+        let (grain_view, grain_extent, paper_grain, relief, _, grain_uniform, _) =
             match resolve_grain_source(self, &style) {
                 Ok(grain) => grain,
                 Err(_) if preview => return Ok(PixelRect::EMPTY),
@@ -5817,7 +5835,7 @@ impl WgpuRasterizer {
             self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &copy_pairs);
             self.dispatch_binned_accum(
                 encoder, StorageMode::Scalar, preview, style, false, extent, grain_tile, grain_axes,
-                grain_depth, grain_lod, grain_view, tip_view, 0, 0, &binned, &slot_fresh, tooth, None, field == EDGE_DEPTH,
+                grain_depth, grain_lod, grain_view, tip_view, (0, 0), 0, &binned, &slot_fresh, tooth, None, field == EDGE_DEPTH,
             );
         }
         Ok(Some(StampFieldTouched {
@@ -6973,14 +6991,14 @@ impl WgpuRasterizer {
     #[allow(clippy::type_complexity)]
     fn preview_sources(
         &mut self, style: &mut DabStyle,
-    ) -> Result<(TipSource, wgpu::TextureView, [u32; 2], f32, [f32; 4], [f32; 4], f32, f32), GpuRasterError> {
+    ) -> Result<(TipSource, wgpu::TextureView, [u32; 2], f32, [f32; 4], [f32; 4], f32, f32, u32), GpuRasterError> {
         let tip = resolve_tip_source(self, style)?;
-        let (grain_view, grain_extent, paper_grain, relief, _, grain_uniform) = resolve_grain_source(self, style)?;
+        let (grain_view, grain_extent, paper_grain, relief, _, grain_uniform, strip_mode) = resolve_grain_source(self, style)?;
         if grain_uniform && style.sharp_grain { style.sharp_grain = false; }
         let swatch_seed = style.grain_eligibility().follows_stroke().then_some(style.grain_seed.unwrap_or(1));
         let (grain_tile, grain_axes, grain_lod) = stroke_grain_transform(style, paper_grain, grain_extent, swatch_seed);
         let grain_depth = style.grain.as_ref().map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
-        Ok((tip, grain_view, grain_extent, relief, grain_tile, grain_axes, grain_lod, grain_depth))
+        Ok((tip, grain_view, grain_extent, relief, grain_tile, grain_axes, grain_lod, grain_depth, strip_mode))
     }
 
     fn submit_preview_readback(
@@ -7027,7 +7045,7 @@ impl WgpuRasterizer {
         }
         let [width, height] = request.size;
         let mut style = request.style.clone();
-        let (tip, grain_view, grain_extent, relief, mut grain_tile, mut grain_axes, _, grain_depth) =
+        let (tip, grain_view, grain_extent, relief, mut grain_tile, mut grain_axes, _, grain_depth, _) =
             self.preview_sources(&mut style)?;
         let paper_tooth_src = resolve_paper_tooth_source(self, &style)?;
         let second_view = wet_second_view(self, &style)?;
@@ -7148,7 +7166,7 @@ impl WgpuRasterizer {
         &mut self, style: &mut DabStyle, request: &BrushStampRequest,
         stroke_scale: Option<[f32; 2]>, use_paper: bool,
     ) -> Result<SwatchPassSources, GpuRasterError> {
-        let (tip, grain_view, grain_extent, relief, mut tile, mut axes, raw_lod, depth) = self.preview_sources(style)?;
+        let (tip, grain_view, grain_extent, relief, mut tile, mut axes, raw_lod, depth, strip_mode) = self.preview_sources(style)?;
         let lod = if let Some([sx, sy]) = stroke_scale {
             let out_lod = preview_grain_lod(tile, axes, grain_extent, request.bounds, request.size);
             let eg = style.grain_eligibility();
@@ -7168,7 +7186,7 @@ impl WgpuRasterizer {
         let [sx, sy] = stroke_scale.unwrap_or([1.0, 1.0]);
         let paper_tooth = paper_tooth_binding(&paper_src, style, [1.0 / sx, 1.0 / sy, request.bounds.min.x, request.bounds.min.y])
             .map(|(v, u)| (v.clone(), u));
-        Ok(SwatchPassSources { tip, grain: (grain_view, tile, axes, depth, lod), grain_extent, relief, paper_tooth })
+        Ok(SwatchPassSources { tip, grain: (grain_view, tile, axes, depth, lod), grain_extent, relief, strip_mode, paper_tooth })
     }
 
     fn request_swatch_preview(
@@ -7242,7 +7260,7 @@ impl WgpuRasterizer {
         {
             return Ok(None);
         }
-        let SwatchPassSources { tip, grain, grain_extent, relief, paper_tooth } =
+        let SwatchPassSources { tip, grain, grain_extent, relief, strip_mode, paper_tooth } =
             self.swatch_pass_sources(&mut style, request, stroke_scale, use_paper)?;
         let transfer = self.prepare_native_transfer(space)?.table;
         let (nx, ny) = (src_w.div_ceil(SLOT_SIDE), src_h.div_ceil(SLOT_SIDE));
@@ -7253,7 +7271,7 @@ impl WgpuRasterizer {
         let limit = layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION;
         let mut chunks = VecDeque::new();
         bin_dabs_bounded(
-            SwatchPass::Primary, &style, &primaries, src_extent, tip.metrics(), space, storage, relief,
+            SwatchPass::Primary, &style, &primaries, src_extent, tip.metrics_with_strip(strip_mode), space, storage, relief,
             grain.1, grain.2, grain_extent, stroke_scale, limit, &mut chunks,
         );
         let mut next_field_slot = 0u32;
@@ -7278,7 +7296,7 @@ impl WgpuRasterizer {
         let second = if let Some(sec) = second_cfg.as_ref() {
             let mut st = second_accum_style(&style, sec);
             let use_sec_paper = st.grain_eligibility().paper_tooth;
-            let SwatchPassSources { tip: stip, grain: sgrain, grain_extent: sgrain_extent, relief: srelief, paper_tooth: spt } =
+            let SwatchPassSources { tip: stip, grain: sgrain, grain_extent: sgrain_extent, relief: srelief, strip_mode: _, paper_tooth: spt } =
                 self.swatch_pass_sources(&mut st, request, stroke_scale, use_sec_paper)?;
             let hd: Vec<Dab> = raw_hits.iter().map(|d| scale_dab(second_hit_dab(d), &st)).collect();
             bin_dabs_bounded(
@@ -7307,7 +7325,7 @@ impl WgpuRasterizer {
             .unwrap_or([1.0; 3]);
         Ok(Some(self.step_stamp_preview(StampPreview::Swatch(Box::new(SwatchPreview {
             id, style, storage, extents: [src_extent, request.size], grain, paper_tooth,
-            tip: tip.view, tip_slot_modes: tip.slot_modes, pool_buf, field_buf, transfer,
+            tip: tip.view, tip_slot_modes: tip.slot_modes, strip_mode, pool_buf, field_buf, transfer,
             touched: vec![false; n_slots as usize], chunks, edge, second, rgb, force_rgba, space, step: None,
         })))))
     }
@@ -7336,7 +7354,7 @@ impl WgpuRasterizer {
                     let pt = sw.paper_tooth.as_ref().map(|(v, u)| (v, *u));
                     self.dispatch_binned_accum(
                         &mut encoder, sw.storage, false, &sw.style, false, [src_w, src_h], *grain_tile, *grain_axes,
-                        *grain_depth, *grain_lod, grain_view, &sw.tip, sw.tip_slot_modes, 1, &binned, &slot_fresh, pt,
+                        *grain_depth, *grain_lod, grain_view, &sw.tip, (sw.tip_slot_modes, sw.strip_mode), 1, &binned, &slot_fresh, pt,
                         Some((&sw.pool_buf, &self.target_bind_group)), false,
                     );
                 }
@@ -7346,7 +7364,7 @@ impl WgpuRasterizer {
                     let (grain_view, grain_tile, grain_axes, _, _) = &sw.grain;
                     self.dispatch_binned_accum(
                         &mut encoder, StorageMode::Scalar, false, &edge.style, false, [src_w, src_h],
-                        *grain_tile, *grain_axes, 0.0, 0.0, grain_view, &edge.tip, 0, 0, &binned, &slot_fresh,
+                        *grain_tile, *grain_axes, 0.0, 0.0, grain_view, &edge.tip, (0, 0), 0, &binned, &slot_fresh,
                         None, Some((field_buf, &self.target_bind_group)), true,
                     );
                 }
@@ -7357,7 +7375,7 @@ impl WgpuRasterizer {
                     let spt = sec.paper_tooth.as_ref().map(|(v, u)| (v, *u));
                     self.dispatch_binned_accum(
                         &mut encoder, StorageMode::Scalar, false, &sec.style, false, [src_w, src_h],
-                        *sgrain_tile, *sgrain_axes, *sgrain_depth, *sgrain_lod, sgrain_view, &sec.tip, 0, 0,
+                        *sgrain_tile, *sgrain_axes, *sgrain_depth, *sgrain_lod, sgrain_view, &sec.tip, (0, 0), 0,
                         &binned, &slot_fresh, spt, Some((field_buf, &self.target_bind_group)), false,
                     );
                 }
@@ -7549,7 +7567,7 @@ impl WgpuRasterizer {
             return self.request_wet_stamp_preview(id, request);
         }
         if request.is_ordered_swatch_preview()
-            || (request.style.has_active_tip_colors() && request.shape_strength.is_none())
+            || (request.style.has_active_picture_colors() && request.shape_strength.is_none())
         {
             return self.request_swatch_preview(id, request);
         }
@@ -7567,7 +7585,7 @@ impl WgpuRasterizer {
         }
         let [width, height] = request.size;
         let mut style = request.style.clone();
-        let (tip, grain_view, grain_extent, relief, grain_tile, grain_axes, _, grain_depth) =
+        let (tip, grain_view, grain_extent, relief, grain_tile, grain_axes, _, grain_depth, _) =
             self.preview_sources(&mut style)?;
         let bw = (request.bounds.max.x - request.bounds.min.x).abs();
         let bh = (request.bounds.max.y - request.bounds.min.y).abs();
@@ -7611,7 +7629,7 @@ impl WgpuRasterizer {
         let mut second_data = None;
         let second_pass = if let Some(sec) = second {
             let mut st = second_accum_style(&style, sec);
-            let (stip, sgrain_view, sgrain_extent, srelief, sgrain_tile, sgrain_axes, _, sgrain_depth) =
+            let (stip, sgrain_view, sgrain_extent, srelief, sgrain_tile, sgrain_axes, _, sgrain_depth, _) =
                 self.preview_sources(&mut st)?;
             let spt_src = if second_paper { resolve_paper_tooth_source(self, &st)? } else { None };
             let spt = paper_tooth_binding(&spt_src, &st, [
