@@ -8205,6 +8205,39 @@ mod tests {
     }
 
     #[test]
+    fn a_playing_filter_rests_behind_the_gallery_and_plays_on_after_it() {
+        use layer_render::FrameDemand;
+        let (dir, roots) = temp_roots("playing-filter");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        create_named_drawing(&mut owner, "Tape", None);
+        owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "vhs".into() } });
+        let play_ready = |owner: &mut OwnerFixture| {
+            owner.worker.show_drawing();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            for _ in 0..8 { owner.turn(); }
+        };
+        play_ready(&mut owner);
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Animate);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.is_gallery_screen() && !owner.runtime().gallery.state.drawings.is_empty()
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        play_ready(&mut owner);
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Wait, "nothing moves behind the gallery");
+        let rested = owner.session().engine().animation_time();
+        play_ready(&mut owner);
+        assert_eq!(owner.session().engine().animation_time(), rested);
+        let drawing = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: drawing } });
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().gallery.is_gallery_screen()));
+        play_ready(&mut owner);
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Animate, "the filter plays on");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn gallery_end_to_end_save_reopen_rename_stack_trash_restore_and_close_last_tab() {
         let (dir, roots) = temp_roots("lifecycle");
         let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
