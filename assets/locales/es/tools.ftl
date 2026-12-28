@@ -1203,3 +1203,27 @@ balloon-choose-link-balloon = Toca otro globo para unirlos
 balloon-choose-panel-shape = Toca una forma cerrada para recortar
 balloon-remove-tail = Quitar cola
 balloon-make-balloon = Convertir en globo
+text-reading-action = Lectura…
+text-reading-label = Lectura
+text-reading-previous = Anterior
+text-reading-next = Siguiente
+text-reading-remove-one = Quitar lectura
+text-reading-remove-many = Quitar lecturas
+text-reading-select-first = Selecciona primero las letras.
+text-reading-one-box = Elige un solo cuadro de texto.
+text-reading-error-line-break = Escribe una sola línea.
+text-reading-error-space = Pon un espacio entre las lecturas.
+text-reading-error-tone = Comprueba la marca de tono.
+text-reading-error-too-long = Esta lectura es demasiado larga.
+text-reading-error-count =
+    { $readings ->
+        [one] { $readings } lectura para { $chars ->
+            [one] { $chars } carácter.
+           *[other] { $chars } caracteres.
+        }
+       *[other] { $readings } lecturas para { $chars ->
+            [one] { $chars } carácter.
+           *[other] { $chars } caracteres.
+        }
+    }
+text-reading-error-layout = No se pudo componer la lectura.

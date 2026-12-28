@@ -2976,3 +2976,134 @@ fn zhuyin_clreq_size_tones_room_and_vertical_layout_table() {
         }
     }
 }
+
+#[test]
+fn readings_apart_together_wrap_long_overhang_emphasis_and_overflow() {
+    use layer_core::authored::text::ReadingOverhang;
+
+    let mut specs = Vec::new();
+    for ch in ['あ', '東', '京', '今', '日', 'と', 'う', 'き', 'ょ', 'お', 'な', '\u{2022}'] {
+        specs.push(SyntheticGlyphSpec { ch, h_adv: 1000, v_adv: 1000, rect: Some([100, 0, 900, 800]) });
+    }
+    let ttf = build_synthetic_ttf(
+        &SyntheticFontOpts { family: "RubyE".into(), include_vmtx: true, ..Default::default() },
+        &specs,
+    );
+    let mut fonts = MemoryFontSource::new();
+    fonts.add_font_bytes(ttf, 0, Some("rubye"), FontOrigin::Library, false);
+
+    let mut composer = Composer::new();
+    let mut work = Work::default();
+    let compose = |composer: &mut Composer, work: &mut Work<'_>, story: Story, frame: Frame| {
+        let Outcome::Ready(prop) = composer.compose(&ComposeInput::new(Arc::new(story), Arc::new(frame)), &fonts, work) else {
+            panic!("expected Ready");
+        };
+        prop.result
+    };
+    let make_story = |text: &str, base: CharStyle, pairs: &[(&str, u64)], range: TextRange, layout: ReadingLayout, overhang: Option<ReadingOverhang>| Story {
+        text: Arc::from(text),
+        fonts: vec![FontDescriptor::new(vec![Arc::from("RubyE")])].into(),
+        chars: vec![base].into(),
+        paragraphs: vec![ParagraphStyle::default()].into(),
+        runs: vec![(text.len() as u64, 0)].into(),
+        para_rows: vec![(0, 0)].into(),
+        spans: vec![Span {
+            mark: 1,
+            range,
+            body: SpanBody::Reading(ReadingSpan {
+                pairs: pairs.iter().map(|&(t, l)| ReadingPair { base_len: l, text: Arc::from(t) }).collect(),
+                layout: Some(layout),
+                style: None,
+                side: None,
+                overhang,
+            }),
+        }].into(),
+        writing: Some(WritingMode::HorizontalTb),
+        next_mark: Some(2),
+    };
+    let base = CharStyle { face: 0, size: Some(20.0), language: Some(Arc::from("ja")), ..CharStyle::default() };
+
+    let apart_wrap = compose(
+        &mut composer,
+        &mut work,
+        make_story("あ東京", base.clone(), &[("とう", 3), ("きょう", 3)], TextRange::new(3, 6), ReadingLayout::Apart, None),
+        Frame::box_frame(50.0, 120.0),
+    );
+    let apart_base_frags: Vec<_> = apart_wrap.fragments.iter().filter(|f| f.source.aux.is_none()).collect();
+    let apart_aux_frags: Vec<_> = apart_wrap.fragments.iter().filter(|f| f.source.aux.is_some()).collect();
+    assert_eq!(apart_base_frags.len(), 2);
+    assert_eq!(apart_aux_frags.len(), 2);
+    assert!(apart_aux_frags[1].origin[1] > apart_aux_frags[0].origin[1] + 10.0);
+
+    let together_line = compose(
+        &mut composer,
+        &mut work,
+        make_story("東京", base.clone(), &[("とう", 3), ("きょう", 3)], TextRange::new(0, 6), ReadingLayout::Together, None),
+        Frame::box_frame(200.0, 120.0),
+    );
+    let together_aux_frags: Vec<_> = together_line.fragments.iter().filter(|f| f.source.aux.is_some()).collect();
+    assert_eq!(together_aux_frags.len(), 1);
+    let together_wrap = compose(
+        &mut composer,
+        &mut work,
+        make_story("あ東京", base.clone(), &[("とう", 3), ("きょう", 3)], TextRange::new(3, 6), ReadingLayout::Together, None),
+        Frame::box_frame(50.0, 120.0),
+    );
+    let together_wrap_aux: Vec<_> = together_wrap.fragments.iter().filter(|f| f.source.aux.is_some()).collect();
+    assert_eq!(together_wrap_aux.len(), 2);
+    assert!(together_wrap_aux[1].origin[1] > together_wrap_aux[0].origin[1] + 10.0);
+
+    let group_wrap = compose(
+        &mut composer,
+        &mut work,
+        make_story("あ今日", base.clone(), &[("きょう", 6)], TextRange::new(3, 6), ReadingLayout::Apart, None),
+        Frame::box_frame(50.0, 120.0),
+    );
+    let group_kyou: Vec<_> = group_wrap.clusters.iter().filter(|c| c.source.aux.is_none() && c.source.base.start >= 3).collect();
+    assert_eq!(group_kyou.len(), 2);
+    assert_eq!(group_kyou[0].fragment, group_kyou[1].fragment);
+
+    let auto_overhang = compose(
+        &mut composer,
+        &mut work,
+        make_story("あ東あ", base.clone(), &[("とうきょう", 3)], TextRange::new(3, 3), ReadingLayout::Apart, Some(ReadingOverhang::Auto)),
+        Frame::point(),
+    );
+    let no_overhang = compose(
+        &mut composer,
+        &mut work,
+        make_story("あ東あ", base.clone(), &[("とうきょう", 3)], TextRange::new(3, 3), ReadingLayout::Apart, Some(ReadingOverhang::None)),
+        Frame::point(),
+    );
+    let auto_last_x = auto_overhang.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == 6).unwrap().origin[0];
+    let no_last_x = no_overhang.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == 6).unwrap().origin[0];
+    assert!(auto_last_x < no_last_x - 5.0);
+
+    let emph_base = CharStyle {
+        emphasis: Some(Emphasis { kind: EmphasisKind::Dot, side: EmphasisSide::Auto }),
+        ..base.clone()
+    };
+    let with_emph = compose(
+        &mut composer,
+        &mut work,
+        make_story("東", emph_base, &[("とう", 3)], TextRange::new(0, 3), ReadingLayout::Apart, None),
+        Frame::point(),
+    );
+    let plain_read = compose(
+        &mut composer,
+        &mut work,
+        make_story("東", base.clone(), &[("とう", 3)], TextRange::new(0, 3), ReadingLayout::Apart, None),
+        Frame::point(),
+    );
+    let emph_ruby_y = with_emph.fragments.iter().find(|f| f.source.aux.is_some()).unwrap().origin[1];
+    let plain_ruby_y = plain_read.fragments.iter().find(|f| f.source.aux.is_some()).unwrap().origin[1];
+    assert!(emph_ruby_y < plain_ruby_y - 1.0);
+
+    let overflowed = compose(
+        &mut composer,
+        &mut work,
+        make_story("東京今日", base, &[("とう", 3), ("きょう", 3), ("きょう", 6)], TextRange::new(0, 12), ReadingLayout::Apart, None),
+        Frame::box_frame(45.0, 26.0),
+    );
+    assert!(overflowed.consumed.len < "東京今日".len() as u64);
+}

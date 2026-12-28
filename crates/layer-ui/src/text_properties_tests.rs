@@ -1077,4 +1077,119 @@ mod text_properties_tests {
         let (story, _, _) = current_text(&s, layer, item);
         assert_eq!(crate::session::text_letters::char_style_at(&story, 6).size, Some(42.0));
     }
+
+    #[test]
+    fn readings_character_rows_gate_side_size_reset_zhuyin_and_scrub_undo() {
+        use layer_core::authored::text::{CaretAffinity, ReadingLayout, ReadingPair, ReadingSide, SpanBody};
+        use layer_text::SelectionRange;
+
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "Hello", 48.0, TextFlow::Horizontal);
+        assert!(ctrl(&s, "text_reading").is_none(), "Reading hidden on plain Western text");
+        assert!(ctrl(&s, "text_reading_side").is_none());
+        assert!(ctrl(&s, "text_reading_size").is_none());
+
+        let (story, frame, result) = current_text(&s, layer, item);
+        let with_empty = story.set_reading_range(0, 5, &[ReadingPair { base_len: 5, text: Arc::from("") }], ReadingLayout::Apart).unwrap();
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let updated = obj.replace_text(item, &with_empty, &frame, &result, &[], layer_core::Affine64::default()).unwrap();
+        let edit = s.engine.document().vector_object_edit(layer, updated).unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        s.refresh_document();
+        assert!(ctrl(&s, "text_emphasis_dots").is_none(), "dots stay hidden on plain Western text");
+        assert!(ctrl(&s, "text_reading").is_some(), "empty reading still reveals Reading row");
+        assert_eq!(ctrl(&s, "text_reading_size").unwrap().value, EffectValue::Number(24.0));
+
+        let mut s_ea = props_session();
+        let (layer, item) = create_point_text(&mut s_ea, "東京 台灣", 48.0, TextFlow::Horizontal);
+        let reading_idx = s_ea.state.layer_properties.controls.iter().position(|c| c.key == "text_reading").expect("Reading row on East Asian");
+        let dots_idx = s_ea.state.layer_properties.controls.iter().position(|c| c.key == "text_emphasis_dots").expect("Emphasis dots");
+        assert_eq!(reading_idx, dots_idx + 1, "Reading sits right beside Emphasis dots");
+        assert_eq!(ctrl(&s_ea, "text_reading").unwrap().label, "Reading…");
+        assert!(ctrl(&s_ea, "text_reading_side").is_none() && ctrl(&s_ea, "text_reading_size").is_none());
+
+        s_ea.set_localization(Localizer::shared(UiLanguage::Japanese));
+        assert_eq!(ctrl(&s_ea, "text_reading").unwrap().label, "ルビ…");
+        s_ea.set_localization(Localizer::shared(UiLanguage::TraditionalChinese));
+        assert_eq!(ctrl(&s_ea, "text_reading").unwrap().label, "注音…");
+        s_ea.set_localization(Localizer::shared(UiLanguage::English));
+
+        text(&mut s_ea, TextAction::OpenReading);
+        text(&mut s_ea, TextAction::SetReadingInput { text: "とう きょう".into() });
+        text(&mut s_ea, TextAction::ReadingNext);
+        text(&mut s_ea, TextAction::SetReadingInput { text: "ㄊㄞˊ ㄨㄢ".into() });
+        text(&mut s_ea, TextAction::AcceptReading);
+
+        s_ea.set_typing_selection(SelectionRange { anchor: 6, focus: 6, focus_affinity: CaretAffinity::Downstream });
+        s_ea.refresh_document();
+        assert!(ctrl(&s_ea, "text_reading_side").is_none() && ctrl(&s_ea, "text_reading_size").is_none(), "caret on bare space does not expand to story");
+
+        s_ea.set_typing_selection(SelectionRange { anchor: 0, focus: 3, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        let PropertyKind::Choice { options } = &ctrl(&s_ea, "text_reading_side").unwrap().kind else { panic!("choice") };
+        assert_eq!(options.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["Above", "Below"]);
+        assert_eq!(ctrl(&s_ea, "text_reading_side").unwrap().value, EffectValue::Choice(0));
+        assert!(ctrl(&s_ea, "text_reading_size").unwrap().reset.is_none());
+        set_prop(&mut s_ea, layer, "text_reading_side", EffectValue::Choice(1));
+
+        s_ea.set_typing_selection(SelectionRange { anchor: 0, focus: 6, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        assert!(ctrl(&s_ea, "text_reading_side").unwrap().label.contains("mixed"), "mixed reading side shows mixed");
+
+        s_ea.set_typing_selection(SelectionRange { anchor: 0, focus: 3, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        let steps_before_scrub = s_ea.engine.undo_len();
+        for (phase, px) in [(ContactPhase::Down, 28.0), (ContactPhase::Move, 32.0), (ContactPhase::Up, 36.0)] {
+            let action = Box::new(EffectAction::Set { layer: occurrence_token(layer), key: "text_reading_size".into(), value: EffectValue::Number(px) });
+            s_ea.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+            lay_out(&mut s_ea);
+        }
+        assert_eq!(ctrl(&s_ea, "text_reading_size").unwrap().value, EffectValue::Number(36.0));
+        assert!(ctrl(&s_ea, "text_reading_size").unwrap().reset.is_some(), "explicit reading size exposes reset to Auto");
+
+        s_ea.set_typing_selection(SelectionRange { anchor: 0, focus: 6, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        assert!(ctrl(&s_ea, "text_reading_size").unwrap().label.contains("mixed"), "mixed reading size shows mixed");
+
+        s_ea.set_typing_selection(SelectionRange { anchor: 0, focus: 3, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        reset_prop(&mut s_ea, layer, "text_reading_size");
+        assert_eq!(ctrl(&s_ea, "text_reading_size").unwrap().value, EffectValue::Number(24.0));
+        assert!(ctrl(&s_ea, "text_reading_size").unwrap().reset.is_none());
+
+        let tw_start = "東京 ".len();
+        s_ea.set_typing_selection(SelectionRange { anchor: tw_start as u64, focus: (tw_start + 6) as u64, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        assert!(ctrl(&s_ea, "text_reading_side").is_none(), "Zhuyin-only selection hides Reading side");
+        let EffectValue::Number(zh_sz) = ctrl(&s_ea, "text_reading_size").unwrap().value else { panic!("number") };
+        assert!((zh_sz - 14.4).abs() < 0.05, "auto Zhuyin size is 0.3 of 48 px = 14.4 px, got {zh_sz}");
+
+        set_prop(&mut s_ea, layer, "text_flow", EffectValue::Choice(1));
+        s_ea.set_typing_selection(SelectionRange { anchor: 0, focus: 3, focus_affinity: CaretAffinity::Upstream });
+        s_ea.refresh_document();
+        let PropertyKind::Choice { options } = &ctrl(&s_ea, "text_reading_side").unwrap().kind else { panic!("choice") };
+        assert_eq!(options.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["Right", "Left"], "vertical columns offer Right / Left");
+
+        text(&mut s_ea, TextAction::Done);
+        assert!(s_ea.engine.undo_len() >= steps_before_scrub);
+        let obj_steps = s_ea.engine.undo_len();
+        for (phase, px) in [(ContactPhase::Down, 26.0), (ContactPhase::Move, 30.0), (ContactPhase::Up, 34.0)] {
+            let action = Box::new(EffectAction::Set { layer: occurrence_token(layer), key: "text_reading_size".into(), value: EffectValue::Number(px) });
+            s_ea.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+            lay_out(&mut s_ea);
+        }
+        assert_eq!(s_ea.engine.undo_len(), obj_steps + 1, "one scrub outside typing is one undo step");
+        let (story, _, _) = current_text(&s_ea, layer, item);
+        assert!(story.spans.iter().filter_map(|sp| match &sp.body { SpanBody::Reading(r) => Some(r), _ => None }).all(|r| r.style.is_some()));
+        set_prop(&mut s_ea, layer, "text_reading_side", EffectValue::Choice(1));
+        let (story, _, _) = current_text(&s_ea, layer, item);
+        for sp in story.spans.iter() {
+            let SpanBody::Reading(r) = &sp.body else { continue };
+            if r.layout == Some(ReadingLayout::Zhuyin) {
+                assert_eq!(r.side, None, "Zhuyin skips side changes");
+            } else {
+                assert_eq!(r.side, Some(ReadingSide::Under));
+            }
+        }
+    }
 }

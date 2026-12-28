@@ -1113,6 +1113,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             layer_ui::PropertyKind::Toggle | layer_ui::PropertyKind::Color { .. } => spec.tile_size,
             layer_ui::PropertyKind::Gradient => (150.0 + clearance * 2.0).ceil(),
             layer_ui::PropertyKind::Curve => 240.0,
+            layer_ui::PropertyKind::Action { .. } => (text_w(&control.label) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
         },
         ToolOption::Levels { .. } => 300.0,
         ToolOption::Button { item, .. } => {

@@ -42,16 +42,29 @@ impl PanelTextInput {
     }
 
     pub fn paint(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, label: &str, placeholder: Option<&str>) -> bool {
+        self.paint_validated(ctx, rect, label, placeholder, false, None)
+    }
+
+    pub fn paint_validated(
+        &self,
+        ctx: &mut PanelContentContext<'_>,
+        rect: Rect,
+        label: &str,
+        placeholder: Option<&str>,
+        invalid: bool,
+        error: Option<&str>,
+    ) -> bool {
         let node = ctx.button_node(&PanelPartKey::Local(self.key)).unwrap();
         self.field.set_node(node);
         if !self.field.is_open() { return false; }
         let state = ctx.interaction_for_part(&PanelPartKey::Local(self.key), Some(node));
-        TextFieldView { class: CapyTextInput::Field, field: &self.field, rect, state, placeholder, invalid: false }
+        TextFieldView { class: CapyTextInput::Field, field: &self.field, rect, state, placeholder, invalid }
             .paint(&mut ctx.paint, ctx.theme);
         let part = PanelPart::Local { key: self.key };
         if let Some(world) = ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(node, CursorIcon::Text), None, |_, world| {
-            (crate::targets::A11yBinding::PanelTextInput(self.key),
-                self.field.accessibility(format!("panel-input-{}", self.key), label, world, false))
+            let mut a11y = self.field.accessibility(format!("panel-input-{}", self.key), label, world, invalid);
+            if let Some(error) = error { a11y.set_description(error); }
+            (crate::targets::A11yBinding::PanelTextInput(self.key), a11y)
         }) {
             self.field.place(Some(world));
             let bounds = world.intersect(ctx.visible_clip());

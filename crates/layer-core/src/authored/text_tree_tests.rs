@@ -458,6 +458,228 @@ fn story_tokyo_and_kyou_reading_examples() {
 }
 
 #[test]
+fn reading_input_parsing_and_story_range_edits() {
+    use crate::authored::text_reading::*;
+    use crate::authored::vector::{Fill, Paint, PaintEntry, Style};
+    use crate::color::RgbColor;
+
+    let tokyo_lens = base_grapheme_lens("東京");
+    assert_eq!(tokyo_lens, vec![3, 3]);
+    let ParsedReading::Pairs { pairs: tokyo_pairs, layout: tokyo_layout } =
+        parse_reading_input("  とう　きょう ", &tokyo_lens).unwrap()
+    else { panic!("expected pairs") };
+    assert_eq!(tokyo_layout, ReadingLayout::Apart);
+    assert_eq!(tokyo_pairs, vec![
+        ReadingPair { base_len: 3, text: Arc::from("とう") },
+        ReadingPair { base_len: 3, text: Arc::from("きょう") },
+    ]);
+
+    let ParsedReading::Pairs { pairs: kyou_pairs, layout: kyou_layout } =
+        parse_reading_input("きょう", &base_grapheme_lens("今日")).unwrap()
+    else { panic!("expected single pair") };
+    assert_eq!(kyou_layout, ReadingLayout::Apart);
+    assert_eq!(kyou_pairs, vec![ReadingPair { base_len: 6, text: Arc::from("きょう") }]);
+
+    let ParsedReading::Pairs { pairs: phrase_pairs, layout: phrase_layout } =
+        parse_reading_input("  New  York　", &base_grapheme_lens("新約")).unwrap()
+    else { panic!("expected phrase pair") };
+    assert_eq!(phrase_layout, ReadingLayout::Apart);
+    assert_eq!(phrase_pairs, vec![ReadingPair { base_len: 6, text: Arc::from("New  York") }]);
+
+    let ParsedReading::Pairs { pairs: mixed_pairs, layout: mixed_layout } =
+        parse_reading_input("とう ㄊㄞˊ", &tokyo_lens).unwrap()
+    else { panic!("expected ordinary pair for mixed scripts") };
+    assert_eq!(mixed_layout, ReadingLayout::Apart);
+    assert_eq!(mixed_pairs, vec![ReadingPair { base_len: 6, text: Arc::from("とう ㄊㄞˊ") }]);
+
+    assert_eq!(parse_reading_input(" 　 ", &tokyo_lens), Ok(ParsedReading::Empty));
+    assert_eq!(parse_reading_input("とう\nきょう", &tokyo_lens), Err(ReadingParseError::LineBreak));
+    assert_eq!(parse_reading_input("とう\rきょう", &tokyo_lens), Err(ReadingParseError::LineBreak));
+    assert_eq!(parse_reading_input("とう\u{2028}きょう", &tokyo_lens), Err(ReadingParseError::LineBreak));
+
+    let ivs = "葛\u{E0100}飾";
+    assert_eq!(base_grapheme_lens(ivs), vec![7, 3]);
+    let ParsedReading::Pairs { pairs: ivs_pairs, .. } =
+        parse_reading_input("かつ しか", &base_grapheme_lens(ivs)).unwrap()
+    else { panic!("expected IVS pairs") };
+    assert_eq!(ivs_pairs[0].base_len, 7);
+    assert_eq!(ivs_pairs[1].base_len, 3);
+
+    let comb = "か\u{3099}き";
+    assert_eq!(base_grapheme_lens(comb), vec![6, 3]);
+    let ParsedReading::Pairs { pairs: comb_pairs, .. } =
+        parse_reading_input("か\u{3099} き", &base_grapheme_lens(comb)).unwrap()
+    else { panic!("expected combining kana pairs") };
+    assert_eq!((comb_pairs[0].base_len, comb_pairs[0].text.as_ref()), (6, "か\u{3099}"));
+    assert_eq!((comb_pairs[1].base_len, comb_pairs[1].text.as_ref()), (3, "き"));
+
+    let extra = "とう きょう えき";
+    assert_eq!(
+        parse_reading_input(extra, &tokyo_lens),
+        Err(ReadingParseError::CountMismatch {
+            readings: 3,
+            chars: 2,
+            highlight: ReadingMismatchHighlight::InputRange(extra.find("えき").unwrap(), extra.len()),
+        })
+    );
+    assert_eq!(
+        parse_reading_input("とう きょう", &base_grapheme_lens("東京駅")),
+        Err(ReadingParseError::CountMismatch {
+            readings: 2,
+            chars: 3,
+            highlight: ReadingMismatchHighlight::BaseRange(6, 9),
+        })
+    );
+
+    let tw_lens = base_grapheme_lens("台灣");
+    let ParsedReading::Pairs { pairs: tw_pairs, layout: tw_layout } =
+        parse_reading_input("ˊㄊㄞ　ㄨㄢˉ", &tw_lens).unwrap()
+    else { panic!("expected Zhuyin pairs") };
+    assert_eq!(tw_layout, ReadingLayout::Zhuyin);
+    assert_eq!(tw_pairs, vec![
+        ReadingPair { base_len: 3, text: Arc::from("ㄊㄞˊ") },
+        ReadingPair { base_len: 3, text: Arc::from("ㄨㄢ") },
+    ]);
+    let ParsedReading::Pairs { pairs: neutral_pairs, layout: neutral_layout } =
+        parse_reading_input("ㄉㄜ˙", &base_grapheme_lens("的")).unwrap()
+    else { panic!("expected neutral tone Zhuyin") };
+    assert_eq!(neutral_layout, ReadingLayout::Zhuyin);
+    assert_eq!(neutral_pairs[0].text.as_ref(), "˙ㄉㄜ");
+    let ParsedReading::Pairs { pairs: ext_pairs, layout: ext_layout } =
+        parse_reading_input("\u{31A0}ㄚˋ", &base_grapheme_lens("肉")).unwrap()
+    else { panic!("expected extended Bopomofo") };
+    assert_eq!(ext_layout, ReadingLayout::Zhuyin);
+    assert_eq!(ext_pairs[0].text.as_ref(), "\u{31A0}ㄚˋ");
+
+    assert_eq!(parse_reading_input("ㄊㄞˊㄨㄢ", &tw_lens), Err(ReadingParseError::SpaceBetweenReadings));
+    assert_eq!(parse_reading_input("ㄊㄞˊ", &tw_lens), Err(ReadingParseError::SpaceBetweenReadings));
+    assert!(matches!(parse_reading_input("ˊ", &base_grapheme_lens("台")), Err(ReadingParseError::BadTone { .. })));
+    assert!(matches!(parse_reading_input("ㄊㄞˊˇ", &base_grapheme_lens("台")), Err(ReadingParseError::BadTone { .. })));
+    assert!(matches!(parse_reading_input("ㄊㄞˊˉ", &base_grapheme_lens("台")), Err(ReadingParseError::BadTone { .. })));
+
+    let base_story = Story::plain(
+        "東京駅\n台灣",
+        FontDescriptor::new(vec![Arc::from("Sans")]),
+        CharStyle { size: Some(24.0), decoration: Some(1), ..CharStyle::new(0) },
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    ).unwrap();
+    let with_kern = base_story.set_pair_kern(0, 3, 6, Some(Length::em(-0.05))).unwrap();
+    let s1 = with_kern.set_reading_range(0, 6, &tokyo_pairs, tokyo_layout).unwrap();
+    roundtrip_story(&s1);
+    assert_eq!(s1.pair_kern_at(3), Some(Length::em(-0.05)), "unrelated spans survive");
+    let r_span = s1.spans.iter().find(|sp| matches!(sp.body, SpanBody::Reading(_))).unwrap();
+    let mark1 = r_span.mark;
+    let SpanBody::Reading(r1) = &r_span.body else { unreachable!() };
+    assert_eq!((r1.layout, r1.style, r1.side, r1.overhang), (None, None, None, None));
+    assert_eq!(r1.pairs.len(), 2);
+
+    assert_eq!(s1.set_reading_range(0, 3, &[ReadingPair { base_len: 3, text: Arc::from("とう") }], ReadingLayout::Apart).unwrap(), s1);
+    assert!(s1.set_reading_range(6, 13, &[ReadingPair { base_len: 7, text: Arc::from("えき") }], ReadingLayout::Apart).is_err());
+
+    let mut together = s1.clone();
+    let mut spans = together.spans.to_vec();
+    for sp in &mut spans {
+        if let SpanBody::Reading(r) = &mut sp.body {
+            r.layout = Some(ReadingLayout::Together);
+            r.side = Some(ReadingSide::Under);
+            r.overhang = Some(ReadingOverhang::None);
+            let mut pairs = r.pairs.to_vec();
+            pairs.push(ReadingPair { base_len: 3, text: Arc::from("えき") });
+            r.pairs = pairs.into();
+            sp.range.len = 9;
+        }
+    }
+    together.spans = spans.into();
+    let edited_text = together.set_reading_range(3, 6, &[ReadingPair { base_len: 3, text: Arc::from("けい") }], ReadingLayout::Apart).unwrap();
+    roundtrip_story(&edited_text);
+    let r_ed = edited_text.spans.iter().find(|sp| matches!(sp.body, SpanBody::Reading(_))).unwrap();
+    assert_eq!(r_ed.mark, mark1, "text-only edit preserves mark");
+    let SpanBody::Reading(red) = &r_ed.body else { unreachable!() };
+    assert_eq!((red.layout, red.side, red.overhang), (Some(ReadingLayout::Together), Some(ReadingSide::Under), Some(ReadingOverhang::None)));
+    assert_eq!(red.pairs[1].text.as_ref(), "けい");
+
+    let switched_mid = edited_text.set_reading_range(3, 6, &[ReadingPair { base_len: 3, text: Arc::from("ㄐㄧㄥ") }], ReadingLayout::Zhuyin).unwrap();
+    roundtrip_story(&switched_mid);
+    let readings: Vec<_> = switched_mid.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).collect();
+    assert_eq!(readings.len(), 3, "switching middle pair to Zhuyin splits only that pair");
+    assert_eq!(readings[0].mark, mark1, "first surviving piece keeps original mark");
+    assert_ne!(readings[1].mark, mark1);
+    assert_ne!(readings[2].mark, mark1);
+    assert_ne!(readings[1].mark, readings[2].mark);
+    let SpanBody::Reading(rl) = &readings[0].body else { unreachable!() };
+    let SpanBody::Reading(rm) = &readings[1].body else { unreachable!() };
+    let SpanBody::Reading(rr) = &readings[2].body else { unreachable!() };
+    assert_eq!((rl.layout, rl.side, rl.overhang), (Some(ReadingLayout::Together), Some(ReadingSide::Under), Some(ReadingOverhang::None)));
+    assert_eq!((rm.layout, rm.side, rm.overhang), (Some(ReadingLayout::Zhuyin), None, Some(ReadingOverhang::None)));
+    assert_eq!((rr.layout, rr.side, rr.overhang), (Some(ReadingLayout::Together), Some(ReadingSide::Under), Some(ReadingOverhang::None)));
+
+    let removed_mid = edited_text.remove_readings_in_range(3, 6).unwrap();
+    roundtrip_story(&removed_mid);
+    let rem_spans: Vec<_> = removed_mid.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).collect();
+    assert_eq!(rem_spans.len(), 2);
+    assert_eq!((rem_spans[0].mark, rem_spans[0].range), (mark1, TextRange::new(0, 3)));
+    assert_eq!(rem_spans[1].range, TextRange::new(6, 3));
+    assert_ne!(rem_spans[1].mark, mark1);
+
+    let with_tw = edited_text.set_reading_range(10, 16, &tw_pairs, ReadingLayout::Zhuyin).unwrap();
+    roundtrip_story(&with_tw);
+    let side_changed = with_tw.set_reading_side(0, 16, ReadingSide::Over).unwrap();
+    roundtrip_story(&side_changed);
+    let sc_spans: Vec<_> = side_changed.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).collect();
+    let SpanBody::Reading(sc0) = &sc_spans[0].body else { unreachable!() };
+    let SpanBody::Reading(sc1) = &sc_spans[1].body else { unreachable!() };
+    assert_eq!(sc0.side, None, "Over stores canonical absent default");
+    assert_eq!(sc1.side, None, "Reading side skips Zhuyin");
+    let under_again = side_changed.set_reading_side(0, 16, ReadingSide::Under).unwrap();
+    let u_spans: Vec<_> = under_again.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).collect();
+    let SpanBody::Reading(u0) = &u_spans[0].body else { unreachable!() };
+    let SpanBody::Reading(u1) = &u_spans[1].body else { unreachable!() };
+    assert_eq!(u0.side, Some(ReadingSide::Under));
+    assert_eq!(u1.side, None, "Reading side Under also skips Zhuyin");
+
+    let red_paint = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::new(Default::default(), [1., 0., 0., 1.]).unwrap()), unknown: None })]));
+    let mixed_base = s1.restyle_chars(3, 6, |c, _| { c.paint = Some(red_paint.clone()); }).unwrap();
+    let sized = mixed_base.set_reading_size(0, 6, Some(14.0)).unwrap();
+    roundtrip_story(&sized);
+    let sz_spans: Vec<_> = sized.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).collect();
+    assert_eq!(sz_spans.len(), 2, "distinct base styles split reading span when fixing size");
+    let SpanBody::Reading(sz0) = &sz_spans[0].body else { unreachable!() };
+    let SpanBody::Reading(sz1) = &sz_spans[1].body else { unreachable!() };
+    assert_eq!(sized.chars[sz0.style.unwrap() as usize].size, Some(14.0));
+    assert_eq!(sized.chars[sz0.style.unwrap() as usize].decoration, None, "derived style clears decoration");
+    assert_eq!(sized.chars[sz1.style.unwrap() as usize].paint, Some(red_paint));
+
+    let resized_16 = sized.set_reading_size(0, 6, Some(16.0)).unwrap();
+    roundtrip_story(&resized_16);
+    let r16_0 = resized_16.spans.iter().find_map(|sp| match &sp.body { SpanBody::Reading(r) => Some(r), _ => None }).unwrap();
+    assert_eq!(resized_16.reading_pair_size_px(r16_0.style, ReadingLayout::Apart, 0), 16.0);
+    assert!((resized_16.reading_pair_size_px(None, ReadingLayout::Zhuyin, 0) - 7.2).abs() < 1e-9);
+    let auto_reset = resized_16.set_reading_size(0, 6, None).unwrap();
+    roundtrip_story(&auto_reset);
+    assert!(auto_reset.spans.iter().filter_map(|sp| match &sp.body { SpanBody::Reading(r) => Some(r), _ => None }).all(|r| r.style.is_none()));
+    assert_eq!(auto_reset.reading_pair_size_px(None, ReadingLayout::Apart, 0), 12.0);
+
+    let cleared_all = with_tw.remove_readings_in_range(3, 13).unwrap();
+    roundtrip_story(&cleared_all);
+    let ca: Vec<_> = cleared_all.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).collect();
+    assert_eq!(ca.len(), 2);
+    assert_eq!(ca[0].range, TextRange::new(0, 3));
+    assert_eq!(ca[1].range, TextRange::new(13, 3));
+
+    let clip = s1.copy_range(0, 6).unwrap();
+    let pasted = s1.paste_range(6, 6, &clip).unwrap();
+    roundtrip_story(&pasted);
+    let pasted_marks: Vec<u64> = pasted.spans.iter().filter(|sp| matches!(sp.body, SpanBody::Reading(_))).map(|sp| sp.mark).collect();
+    assert_eq!(pasted_marks.len(), 2);
+    assert_ne!(pasted_marks[0], pasted_marks[1], "pasting allocates fresh marks");
+
+    let huge = "あ".repeat(MAX_STORY_TEXT / 3 + 10);
+    let err = s1.set_reading_range(0, 3, &[ReadingPair { base_len: 3, text: Arc::from(huge) }], ReadingLayout::Apart).unwrap_err();
+    assert!(is_story_length_limit_error(err), "unexpected error: {err}");
+}
+
+#[test]
 fn story_span_rows_s7_0_through_s7_4_and_mark_counter() {
     let pair_zero = Length { unit: LengthUnit::Em, value: 0.0 };
     let s_pair = make_story(

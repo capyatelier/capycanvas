@@ -1203,3 +1203,27 @@ balloon-choose-link-balloon = Touchez une autre bulle à relier
 balloon-choose-panel-shape = Touchez une forme fermée pour rogner
 balloon-remove-tail = Supprimer la queue
 balloon-make-balloon = Convertir en bulle
+text-reading-action = Lecture…
+text-reading-label = Lecture
+text-reading-previous = Précédent
+text-reading-next = Suivant
+text-reading-remove-one = Supprimer la lecture
+text-reading-remove-many = Supprimer les lectures
+text-reading-select-first = Sélectionnez d’abord des lettres.
+text-reading-one-box = Choisissez une seule zone de texte.
+text-reading-error-line-break = Saisissez une seule ligne.
+text-reading-error-space = Mettez une espace entre les lectures.
+text-reading-error-tone = Vérifiez la marque de ton.
+text-reading-error-too-long = Cette lecture est trop longue.
+text-reading-error-count =
+    { $readings ->
+        [one] { $readings } lecture pour { $chars ->
+            [one] { $chars } caractère.
+           *[other] { $chars } caractères.
+        }
+       *[other] { $readings } lectures pour { $chars ->
+            [one] { $chars } caractère.
+           *[other] { $chars } caractères.
+        }
+    }
+text-reading-error-layout = Impossible de placer cette lecture.

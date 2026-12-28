@@ -708,9 +708,215 @@ impl Story {
         let mut spans = self.spans.to_vec();
         let Some(SpanBody::Reading(r)) = spans.iter_mut().find(|s| s.mark == mark).map(|s| &mut s.body) else { return Err("Reading mark not found"); };
         let mut pairs = r.pairs.to_vec();
-        pairs.get_mut(pair_index).ok_or("Reading pair index out of range")?.text = Arc::from(new_reading);
+        let target = pairs.get_mut(pair_index).ok_or("Reading pair index out of range")?;
+        if target.text.as_ref() == new_reading { return Ok(self.clone()); }
+        target.text = Arc::from(new_reading);
         r.pairs = pairs.into();
+        if story_total_text_bytes(&self.text, &spans) > MAX_STORY_TEXT {
+            return Err("Story text exceeds 4 MiB admission");
+        }
         Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, self.next_mark)?.0)
+    }
+
+    pub fn base_char_style_at(&self, byte_offset: usize) -> &CharStyle {
+        let at = byte_offset.min(self.text.len());
+        let mut pos = 0usize;
+        for &(len, ci) in self.runs.iter() {
+            let next = pos + len as usize;
+            if at < next { return &self.chars[ci as usize]; }
+            pos = next;
+        }
+        let p = para_of(&self.text, at).min(self.para_rows.len().saturating_sub(1));
+        &self.chars[self.para_rows[p].1 as usize]
+    }
+
+    pub fn reading_pair_size_px(&self, span_style: Option<u64>, layout: ReadingLayout, base_start: usize) -> f64 {
+        if let Some(ci) = span_style {
+            self.chars.get(ci as usize).and_then(|c| c.size).unwrap_or(16.0)
+        } else {
+            default_reading_size_px(self.base_char_style_at(base_start).size.unwrap_or(16.0), layout)
+        }
+    }
+
+    pub fn derived_reading_style(&self, base_start: usize, size_px: f64) -> CharStyle {
+        let mut inherited = self.base_char_style_at(base_start).clone();
+        inherited.size = Some(canon_f64(size_px));
+        inherited.decoration = None;
+        inherited.emphasis = None;
+        inherited.position = None;
+        inherited.leading = None;
+        inherited.baseline_shift = None;
+        inherited
+    }
+
+    pub fn set_reading_range(&self, start: usize, end: usize, new_pairs: &[ReadingPair], new_layout: ReadingLayout) -> Result<Story, &'static str> {
+        check_range(&self.text, start, end)?;
+        if start == end {
+            return if new_pairs.is_empty() { Ok(self.clone()) } else { Err("Reading range cannot be empty") };
+        }
+        let new_is_zhuyin = new_layout == ReadingLayout::Zhuyin;
+        if !new_pairs.is_empty() {
+            let slice = &self.text[start..end];
+            if has_hard_break(slice) { return Err("Reading cannot cross a hard break"); }
+            let mut sum = 0u64;
+            for pair in new_pairs {
+                if pair.base_len == 0 { return Err("Reading pair base cannot be empty"); }
+                sum = sum.checked_add(pair.base_len).filter(|&k| k <= slice.len() as u64).ok_or("Reading pairs exceed target range")?;
+                if !slice.is_char_boundary(sum as usize) { return Err("Reading pair splits UTF-8 scalar"); }
+            }
+            if sum != slice.len() as u64 { return Err("Reading pairs do not cover target range"); }
+        }
+
+        let mut overlapping = Vec::new();
+        for (idx, sp) in self.spans.iter().enumerate() {
+            let SpanBody::Reading(r) = &sp.body else { continue };
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            if e <= start || s >= end { continue; }
+            let mut cur = s;
+            for pair in r.pairs.iter() {
+                let nxt = cur + pair.base_len as usize;
+                if !new_pairs.is_empty() && ((cur < start && nxt > start) || (cur < end && nxt > end)) {
+                    return Err("Reading edit splits an existing pair");
+                }
+                cur = nxt;
+            }
+            overlapping.push((idx, s, e));
+        }
+
+        if !new_pairs.is_empty() && overlapping.len() == 1 {
+            let (idx, s, e) = overlapping[0];
+            if s <= start && end <= e {
+                let sp = &self.spans[idx];
+                let SpanBody::Reading(r) = &sp.body else { unreachable!() };
+                if (r.layout == Some(ReadingLayout::Zhuyin)) == new_is_zhuyin {
+                    let (mut cur, mut first_j, mut last_j) = (s, None, 0usize);
+                    for (j, pair) in r.pairs.iter().enumerate() {
+                        let nxt = cur + pair.base_len as usize;
+                        if cur == start { first_j = Some(j); }
+                        if nxt == end { last_j = j + 1; break; }
+                        cur = nxt;
+                    }
+                    if let Some(fj) = first_j && last_j > fj {
+                        if last_j - fj == 1 && new_pairs.len() == 1 { return self.edit_reading(sp.mark, fj, &new_pairs[0].text); }
+                        if &r.pairs[fj..last_j] == new_pairs { return Ok(self.clone()); }
+                        let mut spans = self.spans.to_vec();
+                        let SpanBody::Reading(nr) = &mut spans[idx].body else { unreachable!() };
+                        nr.pairs = r.pairs[..fj].iter().chain(new_pairs).chain(&r.pairs[last_j..]).cloned().collect();
+                        if story_total_text_bytes(&self.text, &spans) > MAX_STORY_TEXT { return Err("Story text exceeds 4 MiB admission"); }
+                        return Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, self.next_mark)?.0);
+                    }
+                }
+            }
+        }
+        if new_pairs.is_empty() && overlapping.is_empty() { return Ok(self.clone()); }
+
+        let mut next_mark = self.next_mark_seed();
+        let mut spans = Vec::with_capacity(self.spans.len() + 2);
+        let mut reusable_mark = None;
+        let inherited = (!new_pairs.is_empty() && overlapping.len() == 1).then(|| overlapping[0])
+            .filter(|&(_, s, e)| s <= start && end <= e)
+            .and_then(|(idx, _, _)| match &self.spans[idx].body {
+                SpanBody::Reading(r) => Some((r.style, if new_is_zhuyin { None } else { r.side }, r.overhang)),
+                _ => None,
+            });
+        for sp in self.spans.iter() {
+            let SpanBody::Reading(r) = &sp.body else { spans.push(sp.clone()); continue; };
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            if e <= start || s >= end { spans.push(sp.clone()); continue; }
+            let (mut cur, mut left, mut right, mut right_start) = (s, Vec::new(), Vec::new(), None);
+            for pair in r.pairs.iter() {
+                let nxt = cur + pair.base_len as usize;
+                if nxt <= start { left.push(pair.clone()); }
+                else if cur >= end { right_start.get_or_insert(cur); right.push(pair.clone()); }
+                cur = nxt;
+            }
+            let mut used = false;
+            for (ps, pairs) in [((!left.is_empty()).then_some(s), left), (right_start, right)] {
+                if let Some(ps) = ps {
+                    let len: u64 = pairs.iter().map(|p| p.base_len).sum();
+                    let mark = if used { alloc_mark(&mut next_mark)? } else { used = true; sp.mark };
+                    spans.push(Span { mark, range: TextRange::new(ps as u64, len), body: SpanBody::Reading(ReadingSpan { pairs: pairs.into(), ..*r }) });
+                }
+            }
+            if !used && reusable_mark.is_none() { reusable_mark = Some(sp.mark); }
+        }
+        if !new_pairs.is_empty() {
+            let mark = match reusable_mark { Some(m) => m, None => alloc_mark(&mut next_mark)? };
+            let (style, side, overhang) = inherited.unwrap_or((None, None, None));
+            let layout = (new_layout != ReadingLayout::Apart).then_some(new_layout);
+            spans.push(Span { mark, range: TextRange::new(start as u64, (end - start) as u64), body: SpanBody::Reading(ReadingSpan { pairs: new_pairs.to_vec().into(), layout, style, side, overhang }) });
+        }
+        if story_total_text_bytes(&self.text, &spans) > MAX_STORY_TEXT { return Err("Story text exceeds 4 MiB admission"); }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn remove_readings_in_range(&self, start: usize, end: usize) -> Result<Story, &'static str> {
+        self.set_reading_range(start, end, &[], ReadingLayout::Apart)
+    }
+
+    fn map_reading_pairs<K: PartialEq>(
+        &self,
+        start: usize,
+        end: usize,
+        skip_zhuyin: bool,
+        mut key_for: impl FnMut(&ReadingSpan, usize, bool) -> (K, bool),
+        mut apply: impl FnMut(&ReadingSpan, K, &mut Vec<CharStyle>) -> ReadingSpan,
+    ) -> Result<Story, &'static str> {
+        check_range(&self.text, start, end)?;
+        if start == end { return Ok(self.clone()); }
+        let (mut chars, mut next_mark, mut spans, mut changed) = (self.chars.to_vec(), self.next_mark_seed(), Vec::with_capacity(self.spans.len() + 2), false);
+        for sp in self.spans.iter() {
+            let SpanBody::Reading(r) = &sp.body else { spans.push(sp.clone()); continue; };
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            if (skip_zhuyin && r.layout == Some(ReadingLayout::Zhuyin)) || e <= start || s >= end { spans.push(sp.clone()); continue; }
+            let (mut groups, mut cur): (Vec<(usize, K, Vec<ReadingPair>)>, usize) = (Vec::new(), s);
+            for pair in r.pairs.iter() {
+                let nxt = cur + pair.base_len as usize;
+                let (key, hit) = key_for(r, cur, cur < end && nxt > start);
+                changed |= hit;
+                if let Some(last) = groups.last_mut() && last.1 == key { last.2.push(pair.clone()); }
+                else { groups.push((cur, key, vec![pair.clone()])); }
+                cur = nxt;
+            }
+            for (gi, (gs, key, gpairs)) in groups.into_iter().enumerate() {
+                let len: u64 = gpairs.iter().map(|p| p.base_len).sum();
+                let mark = if gi == 0 { sp.mark } else { alloc_mark(&mut next_mark)? };
+                let mut body = apply(r, key, &mut chars);
+                body.pairs = gpairs.into();
+                spans.push(Span { mark, range: TextRange::new(gs as u64, len), body: SpanBody::Reading(body) });
+            }
+        }
+        if !changed { return Ok(self.clone()); }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn set_reading_side(&self, start: usize, end: usize, side: ReadingSide) -> Result<Story, &'static str> {
+        let want_under = side == ReadingSide::Under;
+        let target = want_under.then_some(ReadingSide::Under);
+        self.map_reading_pairs(start, end, true,
+            |r, _, inside| if inside && (r.side == Some(ReadingSide::Under)) != want_under { (target, true) } else { (r.side, false) },
+            |r, side, _| ReadingSpan { pairs: Box::default(), side, ..*r })
+    }
+
+    pub fn set_reading_size(&self, start: usize, end: usize, size_px: Option<f64>) -> Result<Story, &'static str> {
+        if let Some(px) = size_px && (!px.is_finite() || px <= 0.0) { return Err("Invalid reading size"); }
+        self.map_reading_pairs(start, end, false,
+            |r, cur, inside| {
+                let orig = r.style.map(|ci| canonical_char(&self.chars[ci as usize]));
+                if !inside { return (orig, false); }
+                let target = size_px.map(|px| {
+                    let mut c = match r.style { Some(ci) => self.chars[ci as usize].clone(), None => self.derived_reading_style(cur, px) };
+                    c.size = Some(canon_f64(px));
+                    canonical_char(&c)
+                });
+                let diff = target != orig;
+                (target, diff)
+            },
+            |r, style, chars| ReadingSpan {
+                pairs: Box::default(),
+                style: style.map(|c| { let i = chars.len() as u64; chars.push(c); i }),
+                ..*r
+            })
     }
 
     pub fn pair_kern_at(&self, seam_abs: u64) -> Option<Length> {
@@ -827,6 +1033,13 @@ impl Story {
         }
         Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
     }
+}
+
+fn story_total_text_bytes(text: &str, spans: &[Span]) -> usize {
+    spans.iter().fold(text.len(), |acc, sp| match &sp.body {
+        SpanBody::Reading(r) => r.pairs.iter().fold(acc, |a, p| a.saturating_add(p.text.len())),
+        _ => acc,
+    })
 }
 
 fn treatment_has_effect(t: &TreatmentSpan) -> bool {

@@ -3468,6 +3468,7 @@ mod tests {
             default: layer_core::EffectValue::Gradient(layer_core::GradientDefinition::default()),
             modified: false,
             color_action: None,
+            reset: None,
             disabled: false,
         };
         let options = vec![

@@ -13,8 +13,8 @@ use layer_core::{
         text::{
             BlockAlign, BoxSizing, CharStyle, Emphasis as CharEmphasis, EmphasisKind, EmphasisSide,
             Frame as TextFrame, FrameKind, HangingStops, Length, LineBreaks, ParagraphStyle,
-            PunctuationWidth, Story, TextAlign, TextCase, TextDirection, TextItem, TextPosition,
-            TextState, WritingMode, canon_f64,
+            PunctuationWidth, ReadingLayout, ReadingSide, SpanBody, Story, TextAlign, TextCase,
+            TextDirection, TextItem, TextPosition, TextState, WritingMode, canon_f64,
         },
         vector::{Join, Paint, Stroke},
     },
@@ -51,6 +51,9 @@ const TEXT_UNDERLINE: &str = "text_underline";
 const TEXT_STRIKE: &str = "text_strike";
 const TEXT_LANGUAGE: &str = "text_language";
 const TEXT_EMPHASIS_DOTS: &str = "text_emphasis_dots";
+const TEXT_READING: &str = "text_reading";
+const TEXT_READING_SIDE: &str = "text_reading_side";
+const TEXT_READING_SIZE: &str = "text_reading_size";
 
 const TEXT_FLOW: &str = "text_flow";
 const TEXT_ALIGN: &str = "text_align";
@@ -121,6 +124,8 @@ pub(super) fn is_story_text_property(key: &str) -> bool {
             | TEXT_STRIKE
             | TEXT_LANGUAGE
             | TEXT_EMPHASIS_DOTS
+            | TEXT_READING_SIDE
+            | TEXT_READING_SIZE
             | TEXT_FLOW
             | TEXT_ALIGN
             | TEXT_LAST_LINE
@@ -149,6 +154,7 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) is_box: bool,
     pub(super) writing: Shown<WritingMode>,
     pub(super) needs_east_asian: bool,
+    pub(super) has_reading: bool,
     pub(super) needs_upright_digits: bool,
     pub(super) font: Shown<Arc<str>>,
     pub(super) missing_font: Option<MissingFont>,
@@ -174,6 +180,9 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) languages: Vec<(Option<Arc<str>>, Arc<str>)>,
     pub(super) language_idx: Shown<u32>,
     pub(super) emphasis_dots: Shown<u32>,
+    pub(super) reading_side: Option<Shown<u32>>,
+    pub(super) reading_size_px: Option<Shown<f64>>,
+    pub(super) reading_size_explicit: bool,
     pub(super) align: Shown<TextAlign>,
     pub(super) last_line: Shown<TextAlign>,
     pub(super) first_indent_px: Shown<f64>,
@@ -293,6 +302,7 @@ struct TextPart<'a> {
     frame: &'a TextFrame,
     range: (usize, usize),
     outline: Option<&'a Stroke>,
+    reading_range: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -411,6 +421,27 @@ fn build_snapshot(
     let gap_beside_latin_em = Shown::of_f64(&gap_values, 1e-5, |&v| v)
         .unwrap_or(Shown { value: 0.0, mixed: false });
 
+    let has_reading = texts.iter().any(|t| t.story.spans.iter().any(|sp| matches!(sp.body, SpanBody::Reading(_))));
+    let (mut side_vals, mut size_vals, mut reading_size_explicit) = (Vec::new(), Vec::new(), false);
+    for text in texts {
+        let Some((ra, rb)) = text.reading_range else { continue };
+        for sp in text.story.spans.iter() {
+            let SpanBody::Reading(r) = &sp.body else { continue };
+            let mut cur = sp.range.start as usize;
+            for pair in r.pairs.iter() {
+                let nxt = cur + pair.base_len as usize;
+                if cur < rb && nxt > ra {
+                    if r.layout != Some(ReadingLayout::Zhuyin) { side_vals.push(u32::from(r.side == Some(ReadingSide::Under))); }
+                    size_vals.push(text.story.reading_pair_size_px(r.style, r.layout.unwrap_or(ReadingLayout::Apart), cur));
+                    reading_size_explicit |= r.style.is_some();
+                }
+                cur = nxt;
+            }
+        }
+    }
+    let reading_side = Shown::of(&side_vals, |&v| v);
+    let reading_size_px = Shown::of_f64(&size_vals, 1e-4, |&v| v);
+
     let needs_east_asian = vertical
         || texts.iter().any(|text| text.story.text.chars().any(is_east_asian_char))
         || chars.iter().any(|c| is_east_asian_lang(c.style.language.as_ref()) || c.style.emphasis.is_some())
@@ -428,6 +459,7 @@ fn build_snapshot(
         is_box,
         writing,
         needs_east_asian,
+        has_reading,
         needs_upright_digits,
         font,
         missing_font,
@@ -453,6 +485,9 @@ fn build_snapshot(
         languages,
         language_idx,
         emphasis_dots,
+        reading_side,
+        reading_size_px,
+        reading_size_explicit,
         align,
         last_line,
         first_indent_px,
@@ -513,7 +548,7 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
     out.extend(make(&sec_char, TEXT_ITALIC, MessageId::TEXT_ITALIC, tp.italic.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.italic.switch_on()), EffectValue::Toggle(false), false));
 
     let size_control = NumericControl { min: 1.0, max: MAX_PIXEL_PROP, soft_min: 4.0, soft_max: 400.0, ..NumericControl::outline_width() };
-    out.extend(make(&sec_char, TEXT_SIZE, MessageId::TEXT_SIZE, tp.size.mixed, PropertyKind::Number { numeric: size_control }, EffectValue::Number(tp.size.value as f32), EffectValue::Number(tp.size.value as f32), false));
+    out.extend(make(&sec_char, TEXT_SIZE, MessageId::TEXT_SIZE, tp.size.mixed, PropertyKind::Number { numeric: size_control.clone() }, EffectValue::Number(tp.size.value as f32), EffectValue::Number(tp.size.value as f32), false));
     out.extend(make(&sec_char, TEXT_COLOR, MessageId::RESOURCES_TEXT_LETTER_COLOR, tp.color.mixed, PropertyKind::Color { opaque: false }, EffectValue::Color(tp.color.value), EffectValue::Color(tp.color.value), false));
     push_outline_controls(&mut out, tp.outline.as_ref().filter(|_| tp.outline_on.switch_on()), tp.outline_mixed, tp.outline_on.switch_on(), TEXT_OUTLINE_SPEC, Some((&sec_char, layer_token)), l);
 
@@ -581,6 +616,20 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
             .map(|id| l.text(id))
             .into();
         push(&sec_char, TEXT_EMPHASIS_DOTS, MessageId::RESOURCES_TEXT_EMPHASIS_DOTS, tp.emphasis_dots.mixed, PropertyKind::Choice { options: dot_opts }, EffectValue::Choice(tp.emphasis_dots.value), EffectValue::Choice(0), false);
+    }
+    if tp.needs_east_asian || tp.has_reading {
+        push(&sec_char, TEXT_READING, MessageId::TEXT_READING_ACTION, false, PropertyKind::Action { action: Box::new(UiAction::Text { action: TextAction::OpenReading }) }, EffectValue::Toggle(false), EffectValue::Toggle(false), false);
+    }
+    if let Some(side) = tp.reading_side {
+        let opts: Arc<[Arc<str>]> = if tp.writing.value != WritingMode::HorizontalTb {
+            [MessageId::RESOURCES_TEXT_READING_SIDE_RIGHT, MessageId::RESOURCES_TEXT_READING_SIDE_LEFT]
+        } else {
+            [MessageId::RESOURCES_TEXT_READING_SIDE_ABOVE, MessageId::RESOURCES_TEXT_READING_SIDE_BELOW]
+        }.map(|id| l.text(id)).into();
+        push(&sec_char, TEXT_READING_SIDE, MessageId::RESOURCES_TEXT_READING_SIDE, side.mixed, PropertyKind::Choice { options: opts }, EffectValue::Choice(side.value), EffectValue::Choice(0), false);
+    }
+    if let Some(rsize) = tp.reading_size_px {
+        push(&sec_char, TEXT_READING_SIZE, MessageId::RESOURCES_TEXT_READING_SIZE, rsize.mixed, PropertyKind::Number { numeric: size_control }, EffectValue::Number(rsize.value as f32), EffectValue::Number(rsize.value as f32), false);
     }
 
     let flow_opts: Arc<[Arc<str>]> = [MessageId::TEXT_FLOW_HORIZONTAL, MessageId::TEXT_FLOW_VERTICAL].map(|id| l.text(id)).into();
@@ -668,6 +717,13 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
         out.extend(super::text_balloon_properties::balloon_property_controls(bp, l));
     }
 
+    if tp.reading_size_explicit && let Some(c) = out.iter_mut().find(|c| c.key == TEXT_READING_SIZE) {
+        c.modified = true;
+        c.reset = Some(crate::ToolPanelReset {
+            tooltip: l.text(MessageId::RESOURCES_TEXT_READING_SIZE_AUTO),
+            action: UiAction::Effect { action: EffectAction::Reset { layer: layer_token, key: TEXT_READING_SIZE.into() } },
+        });
+    }
     out
 }
 
@@ -695,7 +751,7 @@ fn restyle_chars(
 fn mutate_story_and_frame(
     story: &Story,
     frame: &TextFrame,
-    range: (usize, usize),
+    (range, reading_range): ((usize, usize), Option<(usize, usize)>),
     key: &str,
     value: &EffectValue,
     languages: &[(Option<Arc<str>>, Arc<str>)],
@@ -780,6 +836,15 @@ fn mutate_story_and_frame(
                 _ => return None,
             };
             next_story = restyle_chars(story, range, |c, _| c.emphasis = em.clone())?;
+        }
+        (TEXT_READING_SIDE, EffectValue::Choice(idx)) => {
+            let (ra, rb) = reading_range?;
+            let side = match *idx { 0 => ReadingSide::Auto, 1 => ReadingSide::Under, _ => return None };
+            next_story = story.set_reading_side(ra, rb, side).ok()?;
+        }
+        (TEXT_READING_SIZE, EffectValue::Number(px)) if px.is_finite() && *px > 0.0 => {
+            let (ra, rb) = reading_range?;
+            next_story = story.set_reading_size(ra, rb, Some(canon_f64(f64::from(*px).clamp(1.0, MAX_PIXEL_PROP)))).ok()?;
         }
         (TEXT_FLOW, EffectValue::Choice(idx)) => {
             let writing = match *idx {
@@ -909,12 +974,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let object = self.engine.document().scene().vector_layer(active);
         let outline_of = |item| object.and_then(|obj| obj.text_item(item)).and_then(TextItem::outline_stroke);
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
-            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range, outline: typed.item.and_then(outline_of) }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
+            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range, outline: typed.item.and_then(outline_of), reading_range: typed.reading_range }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
             snap.balloon = self.balloon_properties_for_text(active, typed.item, &typed.story, &typed.frame);
             return Some(snap);
         }
         let texts = self.texts_for_properties(active);
-        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()), outline: outline_of(*item) }).collect();
+        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()), outline: outline_of(*item), reading_range: Some((0, text.story.text.len())) }).collect();
         let mut snap = build_snapshot(active, &parts, fonts, None, desktop)?;
         if texts.len() == 1 {
             snap.balloon = self.balloon_properties_for_text(active, Some(texts[0].0), &texts[0].1.story, &texts[0].1.frame);
@@ -964,15 +1029,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         layer: OccurrenceHandle,
         mode: TextEditMode,
-        change: impl Fn(&Self, &Story, &TextFrame, (usize, usize)) -> Option<(Story, TextFrame)>,
+        change: impl Fn(&Self, &Story, &TextFrame, (usize, usize), Option<(usize, usize)>) -> Option<(Story, TextFrame)>,
     ) -> Result<bool, String> {
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == layer) {
-            let Some((story, frame)) = change(self, &typed.story, &typed.frame, typed.range) else { return Ok(false) };
+            let Some((story, frame)) = change(self, &typed.story, &typed.frame, typed.range, typed.reading_range) else { return Ok(false) };
             self.apply_typing_property_edit(story, frame, mode == TextEditMode::Preview);
             return Ok(true);
         }
         let changes: Option<Vec<_>> = self.texts_for_properties(layer).into_iter().map(|(item, text)| {
-            let (story, frame) = change(self, &text.story, &text.frame, (0, text.story.text.len()))?;
+            let len = text.story.text.len();
+            let (story, frame) = change(self, &text.story, &text.frame, (0, len), Some((0, len)))?;
             Some(TextChange { item, story: Arc::new(story), frame: Arc::new(frame), placement: text.placement, first_baseline: None })
         }).collect();
         let Some(changes) = changes.filter(|changes| !changes.is_empty()) else { return Ok(false) };
@@ -990,7 +1056,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Vec::new()
         };
         let mode = if self.effect_gesture.is_some() { TextEditMode::Preview } else { TextEditMode::Commit };
-        let changed = self.change_texts(layer, mode, |session, story, frame, range| mutate_story_and_frame(story, frame, range, key, value, &languages, session.property_fonts()?))?;
+        let changed = self.change_texts(layer, mode, |session, story, frame, range, reading_range| mutate_story_and_frame(story, frame, (range, reading_range), key, value, &languages, session.property_fonts()?))?;
         changed.then_some(()).ok_or_else(|| self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string())
     }
 
@@ -1000,8 +1066,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.set_story_text_property(layer, TEXT_LEADING_AUTO, &EffectValue::Toggle(true))?;
                 Ok(true)
             }
-            TEXT_GAP_BESIDE_LATIN => self.change_texts(layer, TextEditMode::Commit, |_, story, frame, (from, to)| {
+            TEXT_GAP_BESIDE_LATIN => self.change_texts(layer, TextEditMode::Commit, |_, story, frame, (from, to), _| {
                 Some((story.restyle_paragraphs(from, to, |p| p.gap_beside_latin = None).ok()?, frame.clone()))
+            }),
+            TEXT_READING_SIZE => self.change_texts(layer, TextEditMode::Commit, |_, story, frame, _, reading_range| {
+                let (ra, rb) = reading_range?;
+                Some((story.set_reading_size(ra, rb, None).ok()?, frame.clone()))
             }),
             _ => Ok(false),
         }

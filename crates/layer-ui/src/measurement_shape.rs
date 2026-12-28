@@ -185,7 +185,7 @@ mod tests {
     fn property_section_identity_changes_height_key_even_with_equal_heading_text() {
         use layer_core::{EffectValue,ResourceLabel};
         let mut state=state();
-        let mut control=PropertyControl {curve:None,gradient:None,paper:None,font:None,page:None,plot:Vec::new(),key:"example".into(),label:"Visible".into(),section:None,section_id:None,kind:PropertyKind::Toggle,value:EffectValue::Toggle(false),default:EffectValue::Toggle(false),modified:false,color_action:None,disabled:false};
+        let mut control=PropertyControl {curve:None,gradient:None,paper:None,font:None,page:None,plot:Vec::new(),key:"example".into(),label:"Visible".into(),section:None,section_id:None,kind:PropertyKind::Toggle,value:EffectValue::Toggle(false),default:EffectValue::Toggle(false),modified:false,color_action:None,reset:None,disabled:false};
         control.section=Some("Same heading".into());control.section_id=Some(ResourceLabel::Literal("section-a".into()));
         state.layer_properties.controls=vec![control];let before=identity(&state,Panel::Properties);
         state.layer_properties.controls[0].section_id=Some(ResourceLabel::Literal("section-b".into()));

@@ -575,7 +575,7 @@ impl ToolSettingsPanel {
                                         super::PanelIcon::Standard("layer-reset-symbolic"),
                                     );
                                 }
-                                PropertyKind::Gradient => {}
+                                PropertyKind::Gradient | PropertyKind::Action { .. } => {}
                             }
                         }
                         ToolOption::Levels(model) => {
@@ -845,7 +845,7 @@ impl ToolSettingsPanel {
                         let node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-curve", *layer, control.key.as_str()))));
                         prop.paint_curve(ctx, slot_rect, *curve_white, node, format!("settings-bar-{entry_id}"));
                     }
-                    PropertyKind::Gradient => {}
+                    PropertyKind::Gradient | PropertyKind::Action { .. } => {}
                 }
             }
             (_, ToolOption::Levels(model)) => {

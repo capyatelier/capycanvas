@@ -17,6 +17,7 @@ pub(super) enum Press {
     Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool },
     Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool },
+    ReadingTap { start: [f64; 2], dragged: bool },
     Outside,
 }
 
@@ -197,6 +198,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn press_text(&mut self, point: [f64; 2], reach: f64, taps: u8) -> Result<(), String> {
+        if self.reading_open() {
+            self.typing.press = Some(Press::ReadingTap { start: point, dragged: false });
+            return Ok(());
+        }
         let select = Press::Select { start: point, grip: [0.; 2], dragged: false };
         if !self.typing.open() {
             let Some((layer, item)) = self.text_under(point, reach) else {
@@ -252,6 +257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.drag_edge(*edge, [*start, point], held, least);
                 }
             }
+            Some(Press::ReadingTap { start, dragged }) => *dragged |= far(*start, point) > threshold,
             Some(Press::Edge { .. } | Press::Slide { .. } | Press::Outside) | None => (),
         }
         Ok(())
@@ -271,6 +277,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.begin_text([start[0].min(point[0]), start[1].min(point[1])], Some(size.map(|side| side.max(least))))
             }
             Some(Press::Edge { tap, dragged: false, .. }) => self.text_reach(point, tap),
+            Some(Press::ReadingTap { dragged: false, .. }) => self.tap_during_reading(point, reach),
             Some(Press::Outside) => self.leave_text(),
             _ => Ok(()),
         }
@@ -331,12 +338,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let room = BAR_ROOM.min(area.height * 0.5);
         if resolved.phone.is_none() && resolved.settings_bar_position.is_top() { area.y += room; }
         area.height -= room;
+        if self.typing.reading.is_some() && (self.state.phone.keyboard > 0. || resolved.phone.is_some()) {
+            let dock = 148.0_f32.min(area.height * 0.5);
+            area.height -= dock;
+        }
         Some(area)
     }
     pub(super) fn show_caret(&mut self) -> u32 {
         if self.typing.press.is_some() || !self.typing.visit.as_ref().is_some_and(Visit::settled) { return 0; }
         let (Some(view), Some(area)) = (self.text_typing_view(), self.typing_area()) else { return 0 };
-        let [x, y, width, height] = view.caret_rect;
+        let [x, y, width, height] = view.reading.as_ref().map_or(view.caret_rect, |r| r.anchor_rect);
         let shift = [(x, width, area.x, area.width), (y, height, area.y, area.height)].map(|(at, size, start, extent)| {
             let (low, high) = (start, start + extent - size);
             let room = CARET_ROOM.min((high - low).max(0.) * 0.5);
@@ -382,22 +393,43 @@ impl<R: CanvasRenderer> UiSession<R> {
             outline(&TextPlane::new(Vec::new(), [0.; 4], Affine64::default()), [start[0], start[1], end[0], end[1]], segments);
         }
         let (Some(visit), Some(plane)) = (&self.typing.visit, self.typing_plane()) else { return };
+        let preview_map = self.typing.reading.as_ref().and_then(|d| d.preview_laid.as_ref()).map(|(_, l)| &l.map);
+        let active_map = preview_map.or_else(|| visit.map());
         if visit.wraps() {
-            let bounds = visit.outline(self.document_per_logical_point());
+            let gap = if visit.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * self.document_per_logical_point() / visit.to_canvas().max_scale().max(1e-9) };
+            let [x0, y0, x1, y1] = match (visit.frame.size, active_map.and_then(|m| m.text_bounds())) {
+                (Some([w, h]), _) => [0., 0., w, h],
+                (None, Some(b)) => b,
+                (None, None) => visit.bounds(),
+            };
+            let bounds = [x0 - gap, y0 - gap, x1 + gap, y1 + gap];
             outline(&plane, bounds, segments);
             for (middle, _) in visit.side_handles(bounds) {
                 if let Some(middle) = place(&plane, middle) { append_handle_marker(segments, middle, false); }
             }
         }
-        let (Some(edit), true) = (visit.map(), visit.settled()) else { return };
+        let (Some(edit), true) = (active_map, visit.settled()) else { return };
         let (start, end) = visit.words.selection.ordered();
         let strip = |[a, b, c, d]: [Spot; 4]| parts(&plane).filter_map(|t| Some([place(&plane, between(a, b, t))?, place(&plane, between(d, c, t))?])).collect::<Vec<_>>();
-        for quad in edit.selection_shapes(start, end) {
-            for pair in strip(quad.corners()).windows(2) {
-                let middle = |[p, q]: [[f32; 2]; 2]| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
-                let height = |[p, q]: [[f32; 2]; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
-                segments.push(CursorSegment::band(middle(pair[0]), middle(pair[1]), SELECTION_TINT, SELECTION_OPACITY, (height(pair[0]) + height(pair[1])) * 0.5));
+        let mut paint_band = |from: u64, to: u64, tint: [u8; 3], opacity: f32| {
+            for quad in edit.selection_shapes(from, to) {
+                for pair in strip(quad.corners()).windows(2) {
+                    let middle = |[p, q]: [[f32; 2]; 2]| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+                    let height = |[p, q]: [[f32; 2]; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+                    segments.push(CursorSegment::band(middle(pair[0]), middle(pair[1]), tint, opacity, (height(pair[0]) + height(pair[1])) * 0.5));
+                }
             }
+        };
+        if let Some(draft) = &self.typing.reading {
+            if let Some((ss, se)) = draft.scope_selection {
+                paint_band(ss as u64, se as u64, SELECTION_TINT, SELECTION_OPACITY * 0.45);
+            }
+            paint_band(draft.target.0 as u64, draft.target.1 as u64, SELECTION_TINT, (SELECTION_OPACITY * 1.15).min(0.6));
+            if let Some((es, ee)) = draft.base_error_range() {
+                paint_band(es as u64, ee as u64, self.state.palette.error.0, 0.45);
+            }
+        } else {
+            paint_band(start, end, SELECTION_TINT, SELECTION_OPACITY);
         }
         if let Some((from, to)) = visit.words.marked {
             for quad in edit.selection_shapes(from, to) {

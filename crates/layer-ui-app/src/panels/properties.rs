@@ -60,7 +60,7 @@ impl<'a> PropertyBinding<'a> {
             value,
             style,
             dynamics: None,
-            reset: None,
+            reset: self.control.reset.as_ref(),
             enabled: self.enabled,
         }
     }
@@ -442,6 +442,15 @@ impl PanelModule for PropertiesPanel {
                     }
                     PropertyKind::Gradient => {
                         self.gradient.paint(ctx, row, control, &self.numbers, row_enabled);
+                    }
+                    PropertyKind::Action { action } => {
+                        let key = hash_key(("property-action", layer_id, control.key.as_str()));
+                        let state = ctx.action_state(key, row_enabled);
+                        ctx.control_button(rects.primary, label, true, state);
+                        let author = ctx.declares_a11y().then(|| format!("property-{}", control.key));
+                        bind_panel_button(ctx, rects.primary, key, (**action).clone(), label, PanelButtonOptions {
+                            author_id: author.as_deref(), enabled: row_enabled, ..Default::default()
+                        });
                     }
                 }
             });

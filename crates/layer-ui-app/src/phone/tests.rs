@@ -23,8 +23,8 @@ use crate::tests::{
 const MS: u64 = 1_000_000;
 
 struct PhoneHarness {
-    session: UiSession<DummyRenderer>,
-    host: WorkspaceHost,
+    session: Box<UiSession<DummyRenderer>>,
+    host: Box<WorkspaceHost>,
     snap: Arc<UiSnapshot>,
     viewport: [f32; 2],
     scale: f32,
@@ -36,12 +36,12 @@ struct PhoneHarness {
 
 impl PhoneHarness {
     fn new(platform: Platform, viewport: [f32; 2], scale: f32, preset: WorkspacePreset) -> Self {
-        let mut session = test_session_with_preset(platform, viewport.map(|v| (v * scale) as u32), preset);
+        let mut session = Box::new(test_session_with_preset(platform, viewport.map(|v| (v * scale) as u32), preset));
         let mut ws = session.state().workspace.clone();
         ws.layout.phone_grid = Some(preset.phone_grid_from(1));
         let _ = session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
         let snap = apply_host_measurements(&mut session, viewport, scale, 1);
-        let mut host = WorkspaceHost::with_platform(platform);
+        let mut host = Box::new(WorkspaceHost::with_platform(platform));
         host.set_accessibility_active(true);
         host.set_reduced_motion(true);
         let chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());

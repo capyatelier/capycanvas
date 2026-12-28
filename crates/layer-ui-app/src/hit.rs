@@ -106,6 +106,7 @@ pub(crate) enum ComponentKey {
     Canvas,
     BrushSettings,
     Calibration,
+    Reading,
     Popups,
     Panel(PanelSlot, Panel),
     Gallery,

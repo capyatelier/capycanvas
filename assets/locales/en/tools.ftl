@@ -1204,3 +1204,27 @@ balloon-choose-link-balloon = Tap another balloon to link
 balloon-choose-panel-shape = Tap a closed shape to crop at
 balloon-remove-tail = Remove Tail
 balloon-make-balloon = Make Balloon
+text-reading-action = Reading…
+text-reading-label = Reading
+text-reading-previous = Previous
+text-reading-next = Next
+text-reading-remove-one = Remove reading
+text-reading-remove-many = Remove readings
+text-reading-select-first = Select the letters first.
+text-reading-one-box = Choose one text box.
+text-reading-error-line-break = Enter one line.
+text-reading-error-space = Put a space between readings.
+text-reading-error-tone = Check the tone mark.
+text-reading-error-too-long = This reading is too long.
+text-reading-error-count =
+    { $readings ->
+        [one] { $readings } reading for { $chars ->
+            [one] { $chars } character.
+           *[other] { $chars } characters.
+        }
+       *[other] { $readings } readings for { $chars ->
+            [one] { $chars } character.
+           *[other] { $chars } characters.
+        }
+    }
+text-reading-error-layout = Could not lay out reading.

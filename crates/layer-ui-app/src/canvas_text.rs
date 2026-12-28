@@ -1,4 +1,4 @@
-use ctk::text_edit::{self, ClipboardCommand, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP};
+use ctk::text_edit::{self, ClipboardCommand, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_F2, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP};
 use ctk::{ImeCursorState, ImeEvent, KeyPress, PrimaryModifier, TextFieldKind};
 use ctk_scene::Rect;
 use layer_ui::{TextAction, TextLook, TextMove, TextSpan, TextTypingView, TextWrite, UiSnapshot};
@@ -72,6 +72,7 @@ impl CanvasText {
         let look = |look| Some(Action(TextAction::Look { look }));
         let step = |to, span| Some(Action(TextAction::Step { to, span, extend }));
         match key.keysym {
+            KEYSYM_F2 if !modifiers.chorded() && !modifiers.shift && !self.view.as_ref().is_some_and(|v| v.composing) => Some(Action(TextAction::OpenReading)),
             KEYSYM_RETURN | KEYSYM_KP_ENTER if modifiers.primary_chord() => Some(Action(TextAction::Done)),
             KEYSYM_RETURN | KEYSYM_KP_ENTER if !modifiers.chorded() => write(if modifiers.shift { TextWrite::LINE_BREAK } else { "\n" }),
             KEYSYM_TAB if !modifiers.chorded() && !modifiers.shift => write("\t"),
@@ -151,7 +152,7 @@ pub(crate) mod tests {
 
     pub(crate) fn typing(snapshot: &mut Arc<UiSnapshot>, words: &str, caret: u32) {
         Arc::make_mut(snapshot).text_typing = Arc::new(Some(TextTypingView {
-            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, bold: false, italic: false, taps: 0,
+            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, bold: false, italic: false, taps: 0, reading: None,
         }));
     }
 
@@ -166,6 +167,7 @@ pub(crate) mod tests {
                 bold: false,
                 italic: false,
                 taps: 0,
+                reading: None,
             }),
             sent: None,
             keyboard_request: 0,
@@ -253,5 +255,276 @@ pub(crate) mod tests {
         assert!(!undo.consumed && undo.ops.is_empty(), "the session's own shortcuts still work: {:?}", undo.ops);
         assert_eq!(sent(host.key_event(&press(KEYSYM_ESCAPE, "", plain), 10)), [TextAction::Done]);
         assert!(!host.ime_state().enabled);
+    }
+
+    #[test]
+    fn reading_popover_routes_keys_ime_touch_pen_focus_phone_keyboard_delayed_paste_and_field_undo() {
+        use ctk::text_edit::KEYSYM_F2;
+        use layer_ui::{ContactPhase, ReadingFieldView};
+
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Illustrator);
+        let mut host = crate::WorkspaceHost::with_platform(Platform::Gtk);
+        let mut shown = snap_from(&mut session, None, 0);
+        typing(&mut shown, "東京 台灣", 0);
+        host.update_snapshot(shown.clone(), 0);
+        let _ = host.build_scene([1400., 900.], 1., Some(false), 1);
+
+        let press = |keysym, utf8: &str, modifiers| KeyPress { keysym, utf8: utf8.into(), modifiers };
+        let plain = ctk::KeyModifiers::default();
+        let ctrl = ctk::KeyModifiers { ctrl: true, ..plain };
+        let ctrl_shift = ctk::KeyModifiers { ctrl: true, shift: true, ..plain };
+        let sent = |out: crate::host::UiEventOutcome| out.into_ui_actions().filter_map(|a| match a {
+            UiAction::Text { action } => Some(action),
+            _ => None,
+        }).collect::<Vec<_>>();
+
+        assert_eq!(sent(host.key_event(&press(KEYSYM_F2, "", plain), 2)), [TextAction::OpenReading], "F2 opens reading in typing");
+
+        let make_reading = |base: &str, value: &str, rev: u64, anchor: [f32; 4], vertical: bool, can_prev: bool, can_next: bool| ReadingFieldView {
+            base: base.into(),
+            value: value.into(),
+            base_highlight: None,
+            input_highlight: None,
+            error: None,
+            invalid: false,
+            example: Some("とう きょう".into()),
+            can_prev,
+            can_next,
+            remove_count: usize::from(!value.is_empty()),
+            anchor_rect: anchor,
+            vertical,
+            reading_on_right: true,
+            field_revision: rev,
+        };
+
+        let mut r1 = shown.clone();
+        Arc::make_mut(&mut r1).text_typing = Arc::new(Some(TextTypingView {
+            words: "東京 台灣".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
+            composing: false, bold: false, italic: false, taps: 0,
+            reading: Some(make_reading("東京", "", 1, [300., 300., 80., 32.], false, false, true)),
+        }));
+        host.update_snapshot(r1.clone(), 10);
+        let _ = host.build_scene([1400., 900.], 1., Some(false), 11);
+
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_input_node_id()), "opening reading focuses its field immediately");
+        assert_eq!(host.ime_state().purpose, TextFieldKind::Text);
+        assert!(host.text_input_active());
+
+        assert!(sent(host.ime_event(&ImeEvent { preedit: Some("とう".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 12)).is_empty(), "preedit does not emit SetReadingInput or Write");
+        assert!(host.ime_state().composing);
+        for ks in [0x20, KEYSYM_RETURN, KEYSYM_TAB, KEYSYM_ESCAPE] {
+            let out = host.key_event(&press(ks, "", plain), 13);
+            assert!(out.consumed && sent(out).is_empty(), "composing swallows {ks:#x} without submitting or writing base");
+        }
+        assert_eq!(
+            sent(host.ime_event(&ImeEvent { commit: Some("とう きょう".into()), ..Default::default() }, 14)),
+            [TextAction::SetReadingInput { text: "とう きょう".into() }],
+            "commit updates reading input only and never submits or writes base"
+        );
+        assert!(!host.ime_state().composing);
+
+        assert_eq!(sent(host.key_event(&press(0x7a, "", ctrl), 15)), [TextAction::ReadingUndo]);
+        assert_eq!(sent(host.key_event(&press(0x7a, "", ctrl_shift), 16)), [TextAction::ReadingRedo]);
+
+        let _ = host.key_event(&press(KEYSYM_DOWN, "", plain), 17);
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_button_node_id(4)), "Down moves to first enabled button (Next)");
+        let _ = host.key_event(&press(KEYSYM_RIGHT, "", plain), 18);
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_button_node_id(5)), "Right moves to Done");
+        assert_eq!(sent(host.key_event(&press(KEYSYM_RETURN, "", plain), 19)), [TextAction::AcceptReading]);
+        let _ = host.key_event(&press(KEYSYM_UP, "", plain), 20);
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_input_node_id()), "Up returns focus to input");
+
+        let find_part = |host: &crate::WorkspaceHost, part_key: u64| -> Rect {
+            *host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (*owner == crate::hit::ComponentKey::Reading && hit.part_key == part_key).then_some(r)
+            }).expect("reading part mounted")
+        };
+        let next_rect = find_part(&host, 4);
+        let done_rect = find_part(&host, 5);
+        let tap = |host: &mut crate::WorkspaceHost, pen: bool, rect: Rect, t: u64| {
+            let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let (d, u) = if pen {
+                (host.pen_event_with_tool(1, ContactPhase::Down, pos, [1400., 900.], t),
+                 host.pen_event_with_tool(1, ContactPhase::Up, pos, [1400., 900.], t + 1))
+            } else {
+                (host.touch_event(1, ContactPhase::Down, pos, [1400., 900.], t),
+                 host.touch_event(1, ContactPhase::Up, pos, [1400., 900.], t + 1))
+            };
+            sent(d).into_iter().chain(sent(u)).collect::<Vec<_>>()
+        };
+        assert_eq!(tap(&mut host, true, next_rect, 21), [TextAction::ReadingNext]);
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_input_node_id()), "Next keeps input focused");
+        assert_eq!(tap(&mut host, false, done_rect, 25), [TextAction::AcceptReading]);
+
+        assert!(host.set_window_active(false), "host blur never applies or cancels");
+        assert!(host.text_input_active());
+        assert!(host.set_window_active(true));
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_input_node_id()), "return restores focus for same target");
+
+        let paste_req = host.key_event(&press(0x76, "", ctrl), 30);
+        assert!(paste_req.ops.iter().any(|op| matches!(op, crate::host::AppOutputOp::Effect(ctk::Effect::ReadClipboardText(n)) if *n == crate::a11y::reading_input_node_id())));
+        let mut r2 = shown.clone();
+        Arc::make_mut(&mut r2).text_typing = Arc::new(Some(TextTypingView {
+            words: "東京 台灣".into(), anchor: 7, caret: 13, caret_rect: [420., 300., 2., 24.],
+            composing: false, bold: false, italic: false, taps: 0,
+            reading: Some(make_reading("台灣", "", 2, [420., 300., 32., 80.], true, true, false)),
+        }));
+        host.update_snapshot(r2.clone(), 31);
+        let _ = host.build_scene([1400., 900.], 1., Some(false), 32);
+        assert!(sent(host.paste_text(crate::a11y::reading_input_node_id(), "stale".into(), 33)).is_empty(), "delayed paste from previous target is ignored");
+        let _ = host.key_event(&press(0x76, "", ctrl), 34);
+        assert_eq!(
+            sent(host.paste_text(crate::a11y::reading_input_node_id(), "ㄊㄞˊ ㄨㄢ".into(), 35)),
+            [TextAction::SetReadingInput { text: "ㄊㄞˊ ㄨㄢ".into() }],
+            "plain reading paste never replays stored base clip"
+        );
+        let vertical_card = find_part(&host, 1);
+        assert!(vertical_card.max_x() <= 420.0, "vertical popover sits left of anchor when reading is on the right: {vertical_card:?}");
+
+        let mut phone_host = crate::WorkspaceHost::with_platform(Platform::Android);
+        let mut chrome = ctk::WindowChromeState::default();
+        chrome.insets.keyboard.bottom = 300.0;
+        phone_host.set_window_chrome(chrome);
+        phone_host.update_snapshot(r2.clone(), 40);
+        let _ = phone_host.build_scene([390., 844.], 1., Some(false), 41);
+        let phone_card = find_part(&phone_host, 1);
+        assert!(phone_card.max_y() <= 844.0 - 300.0, "phone popover docks above keyboard: {phone_card:?}");
+        assert!(phone_host.latest_layout().hits.iter_entries().any(|(_, _, o, h)| *o == crate::hit::ComponentKey::Reading && h.part_key == 7), "phone popover exposes close cross");
+        assert_eq!(sent(phone_host.handle_back_gesture(crate::BackGesture::Committed, 42)), [TextAction::CancelReading], "Back cancels open reading");
+    }
+
+    #[test]
+    fn reading_popover_wraps_two_line_errors_and_fits_narrow_phone_in_german_and_russian() {
+        use ctk::{ButtonCatalog, Interaction, SurfaceTone};
+        use layer_ui::{Localizer, MessageId, ReadingFieldView, UiLanguage};
+        use layer_ui_kit::{CapyButton, CapyTheme};
+
+        let find_part = |host: &crate::WorkspaceHost, part_key: u64| -> Rect {
+            *host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (*owner == crate::hit::ComponentKey::Reading && hit.part_key == part_key).then_some(r)
+            }).expect("reading part mounted")
+        };
+
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Illustrator);
+        let mut host = crate::WorkspaceHost::with_platform(Platform::Gtk);
+        let mut base_snap = snap_from(&mut session, None, 0);
+        typing(&mut base_snap, "東京", 0);
+
+        let build_card = |host: &mut crate::WorkspaceHost, snap: &Arc<UiSnapshot>, err: Option<&str>, rev: u64, t: u64| -> Rect {
+            let mut s = snap.clone();
+            Arc::make_mut(&mut s).text_typing = Arc::new(Some(TextTypingView {
+                words: "東京".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
+                composing: false, bold: false, italic: false, taps: 0,
+                reading: Some(ReadingFieldView {
+                    base: "東京".into(),
+                    value: "とう きょ う".into(),
+                    base_highlight: None,
+                    input_highlight: Some((0, 1)),
+                    error: err.map(Arc::from),
+                    invalid: err.is_some(),
+                    example: None,
+                    can_prev: false,
+                    can_next: false,
+                    remove_count: 0,
+                    anchor_rect: [300., 300., 80., 32.],
+                    vertical: false,
+                    reading_on_right: true,
+                    field_revision: rev,
+                }),
+            }));
+            host.update_snapshot(s, t);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), t + 1);
+            find_part(host, 1)
+        };
+        let card_ok = build_card(&mut host, &base_snap, None, 1, 1);
+        let card_1l = build_card(&mut host, &base_snap, Some("Short error."), 2, 10);
+        let card_2l = build_card(
+            &mut host,
+            &base_snap,
+            Some("This localized validation message is long enough to wrap cleanly onto a second line inside the card."),
+            3,
+            20,
+        );
+        assert!(card_1l.height > card_ok.height, "1-line error grows card: {card_1l:?} vs {card_ok:?}");
+        assert!(card_2l.height > card_1l.height + 8.0, "2-line error grows card further: {card_2l:?} vs {card_1l:?}");
+
+        for lang in [UiLanguage::German, UiLanguage::Russian] {
+            let mut ps = test_session_with_preset(Platform::Android, [360, 800], WorkspacePreset::Illustrator);
+            ps.set_localization(Localizer::shared(lang));
+            let mut p_snap = snap_from(&mut ps, None, 0);
+            Arc::make_mut(&mut p_snap).text_typing = Arc::new(Some(TextTypingView {
+                words: "東京 今日".into(), anchor: 0, caret: 6, caret_rect: [120., 180., 2., 24.],
+                composing: false, bold: false, italic: false, taps: 0,
+                reading: Some(ReadingFieldView {
+                    base: "東京".into(),
+                    value: "とう きょう".into(),
+                    base_highlight: None,
+                    input_highlight: None,
+                    error: None,
+                    invalid: false,
+                    example: None,
+                    can_prev: true,
+                    can_next: true,
+                    remove_count: 2,
+                    anchor_rect: [120., 180., 80., 32.],
+                    vertical: false,
+                    reading_on_right: true,
+                    field_revision: 1,
+                }),
+            }));
+            let mut phone_host = crate::WorkspaceHost::with_platform(Platform::Android);
+            let mut chrome = ctk::WindowChromeState::default();
+            chrome.insets.keyboard.bottom = 260.0;
+            phone_host.set_window_chrome(chrome);
+            phone_host.update_snapshot(p_snap.clone(), 1);
+            let built = phone_host.build_scene([360., 800.], 1., Some(false), 2);
+            assert!(
+                built.scene.display_list.commands.iter().any(|c| matches!(
+                    c,
+                    ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "window-close-symbolic"
+                )),
+                "{lang:?} phone close button paints window-close-symbolic icon"
+            );
+            assert!(
+                !built.scene.display_list.commands.iter().any(|c| matches!(
+                    c,
+                    ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "×"
+                )),
+                "{lang:?} phone close button does not draw typed multiplication sign"
+            );
+            assert!(
+                !phone_host.latest_layout().hits.iter_entries().any(|(_, _, o, _)| {
+                    matches!(o, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, _))
+                }),
+                "{lang:?} phone hides bottom typing bar while reading popover is docked"
+            );
+            let card = find_part(&phone_host, 1);
+            assert!(card.x >= 0.0 && card.max_x() <= 360.0, "{lang:?} 360px card stays on screen: {card:?}");
+            assert!(card.max_y() <= 800.0 - 260.0, "{lang:?} card stays above keyboard: {card:?}");
+
+            let loc = &p_snap.settings.localization;
+            let theme = CapyTheme::light_default();
+            let btns = [
+                (3u64, CapyButton::PanelAction, loc.text(MessageId::TEXT_READING_PREVIOUS)),
+                (4, CapyButton::PanelAction, loc.text(MessageId::TEXT_READING_NEXT)),
+                (5, CapyButton::Accent, loc.text(MessageId::COMMON_DONE)),
+                (6, CapyButton::PanelAction, loc.text(MessageId::TEXT_READING_REMOVE_MANY)),
+            ];
+            let rects: Vec<Rect> = btns.iter().map(|(part, class, label)| {
+                let r = find_part(&phone_host, *part);
+                assert!(r.x >= card.x && r.max_x() <= card.max_x() + 0.5 && r.y >= card.y && r.max_y() <= card.max_y() + 0.5,
+                    "{lang:?} button {label} inside card: {r:?} in {card:?}");
+                let style = theme.button_style(*class, SurfaceTone::default(), Interaction::NONE);
+                let text_w = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(label, style.text.into()))).width;
+                assert!(r.width + 0.5 >= text_w + style.pad_x * 2.0,
+                    "{lang:?} button {label:?} fits without truncation: width={} need={}", r.width, text_w + style.pad_x * 2.0);
+                r
+            }).collect();
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    assert!(rects[i].intersect(rects[j]).is_empty(), "{lang:?} buttons {i} and {j} must not overlap: {:?} vs {:?}", rects[i], rects[j]);
+                }
+            }
+        }
     }
 }

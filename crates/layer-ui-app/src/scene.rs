@@ -41,7 +41,7 @@ pub(crate) enum CapyComponent {
     PhoneMenu(Box<crate::phone::PhoneMenuComponent>),
     PhoneScrim,
     Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
-    Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Popups,
+    Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Reading, Popups,
     Panel(PanelSlot, Panel), Gallery(Box<crate::gallery::GalleryScreenComponent>), TransitionHero, Launch, WindowOutline,
 }
 
@@ -70,7 +70,7 @@ impl CapyComponent {
             K::Group(id) => Self::Group(id, MountedDockSurface::default()),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
             K::Drawer(id) => Self::Drawer(id, MountedDockSurface::default()), K::Bubble(id) => Self::Bubble(BubbleComponent::new(id)),
-            K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Calibration => Self::Calibration, K::Popups => Self::Popups,
+            K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Calibration => Self::Calibration, K::Reading => Self::Reading, K::Popups => Self::Popups,
             K::Panel(slot, panel) => Self::Panel(slot, panel),
             K::Gallery => Self::Gallery(Box::default()),
             K::TransitionHero => Self::TransitionHero,
@@ -510,7 +510,7 @@ impl Component for CapyComponent {
             Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
-            Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Calibration => K::Calibration, Self::Popups => K::Popups,
+            Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Calibration => K::Calibration, Self::Reading => K::Reading, Self::Popups => K::Popups,
             Self::Panel(slot, p) => K::Panel(*slot, *p),
             Self::Gallery(_) => K::Gallery,
             Self::TransitionHero => K::TransitionHero,
@@ -547,6 +547,7 @@ impl Component for CapyComponent {
             Self::Canvas => chrome(canvas_overlay_visible(ctx)),
             Self::BrushSettings => chrome(crate::brush_settings::floating_visible(ctx)),
             Self::Calibration => chrome(crate::calibration::visible(ctx)),
+            Self::Reading => chrome(crate::reading_popover::visible(ctx)),
             Self::Popups => live(popups_overlay_visible(ctx)),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let has_popover = ctx.frame().snapshot.is_some_and(|snap| ctx.state().panels.bar_editor_target(snap).is_some());
@@ -629,6 +630,7 @@ impl Component for CapyComponent {
             Self::Canvas => with_chrome_effect(inputs, out, build_canvas_overlay),
             Self::BrushSettings => with_chrome_effect(inputs, out, crate::brush_settings::build),
             Self::Calibration => with_chrome_effect(inputs, out, crate::calibration::build),
+            Self::Reading => with_chrome_effect(inputs, out, crate::reading_popover::build),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let (effect, moving, tx) = inputs.read(|ctx| (
@@ -796,6 +798,7 @@ impl Component for CapyComponent {
             Self::Popups | Self::PhoneScrim => a11y::popups::action(ctx, req),
             Self::BrushSettings => crate::brush_settings::accessibility_action(ctx, req),
             Self::Calibration => crate::calibration::accessibility_action(ctx, req),
+            Self::Reading => crate::reading_popover::accessibility_action(ctx, req),
             Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
             Self::Gallery(g) => g.accessibility_action(ctx, req),
             _ => None,
@@ -866,6 +869,10 @@ impl CapyComponent {
             (Self::BrushSettings, I::FocusLost(node)) => crate::brush_settings::focus_lost(ctx, node),
             (Self::Calibration, I::Pointer(ev, _)) => crate::calibration::pointer(ctx, down_hit, ev),
             (Self::Calibration, I::Key(key, _)) => crate::calibration::key(ctx, key),
+            (Self::Reading, I::Pointer(ev, _)) => crate::reading_popover::pointer(ctx, hit_target, ev),
+            (Self::Reading, I::Key(key, _)) => crate::reading_popover::key(ctx, key),
+            (Self::Reading, I::Ime(ime)) => crate::reading_popover::ime(ctx, ime),
+            (Self::Reading, I::FocusLost(node)) => crate::reading_popover::focus_lost(ctx, node),
             (Self::Gallery(g), I::Pointer(ev, inter)) => g.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
             (Self::Gallery(g), I::SecondaryClick(ev)) => g.handle_context_menu(ctx, hit_target, hit_rect, Some(ev.pos)),
             (Self::Gallery(g), I::LongPress(ev)) => g.long_press(ctx, hit_target, hit_rect, ev.pos),
@@ -2474,7 +2481,7 @@ pub(crate) fn gallery_tile_paper_rect(
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
+    vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Reading, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
 fn settings_bar_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
@@ -2727,10 +2734,14 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(raised.map(ComponentKey::Group));
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.push(ComponentKey::Canvas);
-    keys.push(ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings));
+    let phone_reading_docked = state.reading.is_open()
+        && crate::reading_popover::is_phone_docked(res.phone.is_some(), state.layout.viewport);
+    if !phone_reading_docked {
+        keys.push(ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings));
+    }
     let phone_settings_sheet = res.phone.is_some()
         && state.phone.sheet.owns(|k| k == layer_ui::PhoneSheetKind::SettingsBar);
-    if !phone_settings_sheet && state.panels.bar_editor_target(snap).is_some() {
+    if !phone_reading_docked && !phone_settings_sheet && state.panels.bar_editor_target(snap).is_some() {
         keys.push(ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings));
     }
     let phone_drawer_owned = state.phone.sheet.owns(crate::phone::is_drawer_kind);
@@ -2754,7 +2765,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     }
     keys.extend(dragged.map(ComponentKey::Group));
     keys.extend(dragged_column.map(ComponentKey::CollapsedColumn));
-    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration]);
+    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Reading]);
     if phone_live_grid {
         keys.push(ComponentKey::Phone);
     }

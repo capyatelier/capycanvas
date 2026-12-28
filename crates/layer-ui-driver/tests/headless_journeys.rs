@@ -10071,3 +10071,446 @@ fn brush_settings_use_picture_colors_toggles_preview_strip_in_light_and_dark() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn readings_walk_all_seven_jobs_in_light_dark_vertical_and_phones() {
+    use ctk::{EdgeInsets, WindowInsets};
+    use ctk_runtime::platform::FormFactor;
+    use ctk_runtime::state::DisplayRotation;
+    use layer_ui::{
+        EffectAction, PreferenceAction, PreferenceId, PreferenceValue, TextAction,
+        TextFlow, TextLook, TextMove, TextSpan, UiLanguage,
+    };
+
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("readings"));
+    if let Some(shots) = &shots { std::fs::create_dir_all(shots).unwrap(); }
+
+    let pump = |headless: &HeadlessApp, frames: usize| {
+        let app = headless.app();
+        for _ in 0..frames {
+            headless.advance_ms(16);
+            app.query_owner().unwrap();
+            app.sync_ui();
+        }
+        headless.wait_settled(Duration::from_secs(20)).unwrap();
+    };
+    let wait_ink = |headless: &HeadlessApp, work: [f32; 4]| {
+        let app = headless.app();
+        assert!(headless.wait_until(Duration::from_secs(30), || {
+            headless.advance_ms(16);
+            let _ = app.query_owner();
+            app.sync_ui();
+            let ([w, h], px) = headless.readback_composed_bgra8().unwrap();
+            let scale = (w as f32 / (work[0] + work[2]).max(1.0)).max(1.0).round() as usize;
+            let x0 = ((work[0] + 40.0) as usize * scale).min(w as usize);
+            let x1 = ((work[0] + work[2] - 40.0) as usize * scale).min(w as usize);
+            let y0 = ((work[1] + 40.0) as usize * scale).min(h as usize);
+            let y1 = ((work[1] + work[3] - 40.0) as usize * scale).min(h as usize);
+            let mut dark = 0usize;
+            for y in (y0..y1).step_by(4) {
+                for x in (x0..x1).step_by(4) {
+                    let i = (y * w as usize + x) * 4;
+                    if px[i] < 120 && px[i + 1] < 120 && px[i + 2] < 120 {
+                        dark += 1;
+                    }
+                }
+            }
+            if dark > 20 { return true; }
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        }), "expected text ink drawn on canvas");
+    };
+    let save_shot = |headless: &HeadlessApp, name: &str| {
+        let app = headless.app();
+        for _ in 0..24 {
+            std::thread::sleep(Duration::from_millis(25));
+            headless.advance_ms(16);
+            app.query_owner().unwrap();
+            app.sync_ui();
+        }
+        headless.wait_settled(Duration::from_secs(20)).unwrap();
+        if let Some(shots) = &shots { write_window_png(headless, &shots.join(format!("{name}.png"))); }
+    };
+    let reading_view = |headless: &HeadlessApp| {
+        snapshot(headless).text_typing.as_ref().as_ref().and_then(|t| t.reading.clone())
+    };
+    let type_reading = |headless: &HeadlessApp, text: &str| {
+        headless.inject(HeadlessEvent::Ime { ime: ImeEvent { commit: Some(text.into()), ..Default::default() } });
+        pump(headless, 16);
+    };
+    let set_lang = |headless: &HeadlessApp, lang: UiLanguage| {
+        let at = UiLanguage::ALL.iter().position(|known| *known == lang).unwrap() as u32 + 1;
+        headless.app().dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(at) },
+        }).unwrap();
+    };
+    let clear_doc = |headless: &HeadlessApp| {
+        let app = headless.app();
+        let _ = app.dispatch(UiAction::Text { action: TextAction::Done });
+        let _ = app.dispatch(UiAction::Invoke { command: CommandId::DeleteLayer });
+        pump(headless, 8);
+    };
+    let start_point_text = |headless: &HeadlessApp, at: [f32; 2], flow: TextFlow, size: f32| {
+        let app = headless.app();
+        app.dispatch(UiAction::Invoke { command: CommandId::Text }).unwrap();
+        pump(headless, 4);
+        headless.pointer_click(at);
+        pump(headless, 10);
+        app.dispatch(UiAction::Text { action: TextAction::Look { look: TextLook::Flow(flow) } }).unwrap();
+        app.dispatch(UiAction::Text { action: TextAction::Look { look: TextLook::Size(size) } }).unwrap();
+        pump(headless, 6);
+    };
+
+    let desktop = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1280, 860])).unwrap();
+    desktop.wait_ready(Duration::from_secs(30)).unwrap();
+    let work = desktop.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+    let app = desktop.app();
+    app.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+    pump(&desktop, 8);
+    let center = rect_center(work);
+
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    start_point_text(&desktop, [center[0] + 80.0, work[1] + 90.0], TextFlow::Vertical, 96.0);
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "東京".into() } }).unwrap();
+    wait_ink(&desktop, work);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 12);
+    assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), "東京");
+    assert!(reading_view(&desktop).unwrap().vertical);
+    type_reading(&desktop, "とう きょう");
+    save_shot(&desktop, "01-vertical-tokyo-light");
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&desktop, "02-vertical-tokyo-dark");
+    app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    assert!(reading_view(&desktop).is_none());
+
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    clear_doc(&desktop);
+    start_point_text(&desktop, [center[0] + 100.0, work[1] + 70.0], TextFlow::Vertical, 88.0);
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "台灣\n一台轉的".into() } }).unwrap();
+    wait_ink(&desktop, work);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 10);
+    assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), "台灣");
+    type_reading(&desktop, "ㄊㄞˊ ㄨㄢ");
+    assert_eq!(reading_view(&desktop).unwrap().value.as_ref(), "ㄊㄞˊ ㄨㄢ", "first target must receive typed Zhuyin");
+    app.dispatch(UiAction::Text { action: TextAction::ReadingNext }).unwrap();
+    pump(&desktop, 10);
+    assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), "一台轉的");
+    type_reading(&desktop, "ㄧ ㄊㄞˊ ㄓㄨㄢˇ ˙ㄉㄜ");
+    assert_eq!(reading_view(&desktop).unwrap().value.as_ref(), "ㄧ ㄊㄞˊ ㄓㄨㄢˇ ˙ㄉㄜ", "second target must receive typed Zhuyin");
+    app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+    save_shot(&desktop, "03-vertical-zhuyin-light");
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&desktop, "04-vertical-zhuyin-dark");
+
+    {
+        use layer_core::authored::text::{
+            BalloonBody, BalloonBodyKind, BlockAlign, CharStyle, FontDescriptor, Frame, Operand,
+            Padding, ParagraphStyle, ReadingLayout, ReadingPair, ReadingSpan, Region, Span,
+            SpanBody, Story, TextRange, TextResult, WritingMode,
+        };
+        use layer_core::authored::vector::{
+            Cap, Fill, FillRule, Join, Paint, PaintEntry, PathItem, Record, Stroke, Style,
+            VectorObject,
+        };
+        use layer_core::authored::Affine64;
+        use layer_core::color::{RgbColor, RgbSpace};
+        use layer_core::{Artwork, Occurrence, OccurrenceContent, PortableId};
+        use std::sync::Arc;
+
+        let bubble_geom = Arc::new(
+            BalloonBody {
+                key: 1,
+                frame: [0.0, 0.0, 340.0, 440.0],
+                rotation: 0.0,
+                pin: [170.0, 220.0],
+                scale: 1.0,
+                kind: BalloonBodyKind::RoundedRect([100.0; 4]),
+            }
+            .outline()
+            .unwrap()
+            .0,
+        );
+        let white = RgbColor::new(RgbSpace::Srgb, [1.0, 1.0, 1.0, 1.0]).unwrap();
+        let black = RgbColor::new(RgbSpace::Srgb, [0.08, 0.08, 0.1, 1.0]).unwrap();
+        let bubble_style = Arc::new(Style::new(vec![
+            PaintEntry::Fill(Fill { paint: Paint::color(white), unknown: None }),
+            PaintEntry::Stroke(Stroke {
+                paint: Paint::color(black),
+                width: 4.0,
+                cap: Cap::Round,
+                join: Join::Round,
+                miter_limit: Stroke::DEFAULT_MITER_LIMIT,
+                profile: None,
+                unknown: None,
+            }),
+        ]));
+        let place = Affine64([1.0, 0.0, 0.0, 1.0, 630.0, 280.0]);
+        let obj = VectorObject::default();
+        let path_id = obj.allocate_id();
+        let placed_geom = Arc::new(bubble_geom.transformed(|[x, y]| [x + 630.0, y + 280.0]).unwrap());
+        let obj = obj.insert_front(vec![Record::Path(PathItem::new(path_id, placed_geom, bubble_style))]);
+        let text_str = "台灣\n一台轉的";
+        let story = Story {
+            text: Arc::from(text_str),
+            fonts: vec![FontDescriptor::new(vec![Arc::from("Capy Sans CJK")])].into(),
+            chars: vec![CharStyle {
+                face: 0,
+                size: Some(64.0),
+                language: Some(Arc::from("zh-Hant-TW")),
+                ..CharStyle::default()
+            }]
+            .into(),
+            paragraphs: vec![ParagraphStyle::default()].into(),
+            runs: vec![(text_str.len() as u64, 0)].into(),
+            para_rows: vec![(0, 0), (0, 0)].into(),
+            spans: vec![
+                Span {
+                    mark: 1,
+                    range: TextRange::new(0, 6),
+                    body: SpanBody::Reading(ReadingSpan {
+                        pairs: vec![
+                            ReadingPair { base_len: 3, text: Arc::from("ㄊㄞˊ") },
+                            ReadingPair { base_len: 3, text: Arc::from("ㄨㄢ") },
+                        ]
+                        .into(),
+                        layout: Some(ReadingLayout::Zhuyin),
+                        style: None,
+                        side: None,
+                        overhang: None,
+                    }),
+                },
+                Span {
+                    mark: 2,
+                    range: TextRange::new(7, 12),
+                    body: SpanBody::Reading(ReadingSpan {
+                        pairs: vec![
+                            ReadingPair { base_len: 3, text: Arc::from("ㄧ") },
+                            ReadingPair { base_len: 3, text: Arc::from("ㄊㄞˊ") },
+                            ReadingPair { base_len: 3, text: Arc::from("ㄓㄨㄢˇ") },
+                            ReadingPair { base_len: 3, text: Arc::from("˙ㄉㄜ") },
+                        ]
+                        .into(),
+                        layout: Some(ReadingLayout::Zhuyin),
+                        style: None,
+                        side: None,
+                        overhang: None,
+                    }),
+                },
+            ]
+            .into(),
+            writing: Some(WritingMode::VerticalRl),
+            next_mark: Some(3),
+        };
+        let mut frame = Frame::area(vec![Region {
+            operands: vec![Operand::Owned {
+                geometry: bubble_geom,
+                rule: FillRule::NonZero,
+                transform: Affine64::default(),
+            }]
+            .into(),
+            padding: Padding::Disk(34.0),
+        }]);
+        frame.block_align = Some(BlockAlign::Center);
+        let (obj, _) = obj.with_text(&story, &frame, &TextResult::waiting(TextRange::new(0, text_str.len() as u64)), &[], place).unwrap();
+
+        let mut art = Artwork::new([1600, 1000]).unwrap();
+        let vh = art.vectors.insert(PortableId::random(), obj).unwrap();
+        let occ = art.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Vector(vh), "Balloon")).unwrap();
+        let root = art.compositions.get(art.root).unwrap().result;
+        art.stacks.get_mut(root).unwrap().entries = vec![occ];
+        let balloon_doc = layer_core::Document::from_artwork(art).unwrap();
+
+        let balloon_app = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1280, 860])).unwrap();
+        balloon_app.wait_ready(Duration::from_secs(30)).unwrap();
+        let bwork = balloon_app.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+        let bapp = balloon_app.app();
+        bapp.open_project(balloon_doc).unwrap();
+        bapp.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+        bapp.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+        wait_ink(&balloon_app, bwork);
+        save_shot(&balloon_app, "04b-vertical-zhuyin-balloon-light");
+        bapp.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+        save_shot(&balloon_app, "04c-vertical-zhuyin-balloon-dark");
+        balloon_app.close();
+    }
+
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    clear_doc(&desktop);
+    start_point_text(&desktop, [work[0] + 110.0, center[1] - 20.0], TextFlow::Horizontal, 96.0);
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "台灣的".into() } }).unwrap();
+    wait_ink(&desktop, work);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 10);
+    type_reading(&desktop, "ㄊㄞˊ ㄨㄢ ˙ㄉㄜ");
+    app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+    save_shot(&desktop, "05-horizontal-zhuyin-light");
+
+    clear_doc(&desktop);
+    start_point_text(&desktop, [work[0] + 50.0, center[1] - 40.0], TextFlow::Horizontal, 56.0);
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "今日 宇宙 New York".into() } }).unwrap();
+    wait_ink(&desktop, work);
+    app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false } }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 10);
+    assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), "今日");
+    type_reading(&desktop, "きょう");
+    app.dispatch(UiAction::Text { action: TextAction::ReadingNext }).unwrap();
+    pump(&desktop, 10);
+    assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), "宇宙");
+    type_reading(&desktop, "そら");
+    app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Properties }).unwrap();
+    pump(&desktop, 16);
+    if let Some(layer) = snapshot(&desktop).document.layer_properties.layer {
+        dispatch_offered(app, UiAction::Effect {
+            action: EffectAction::Set { layer, key: "text_reading_size".into(), value: layer_core::EffectValue::Number(32.0) },
+        });
+    }
+    pump(&desktop, 12);
+    let prop_spot = [1100.0, 420.0];
+    for _ in 0..8 {
+        desktop.inject(HeadlessEvent::Scroll { position_logical: prop_spot, delta_logical: [0.0, 80.0] });
+        pump(&desktop, 4);
+    }
+    save_shot(&desktop, "06-jobs-2-3-5-properties-light");
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&desktop, "07-jobs-2-3-5-properties-dark");
+
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    clear_doc(&desktop);
+    start_point_text(&desktop, [work[0] + 120.0, center[1] - 40.0], TextFlow::Horizontal, 76.0);
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "東京都".into() } }).unwrap();
+    wait_ink(&desktop, work);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 10);
+    type_reading(&desktop, "とう きょう");
+    app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    pump(&desktop, 10);
+    assert!(reading_view(&desktop).unwrap().invalid);
+    save_shot(&desktop, "08-error-light");
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&desktop, "09-error-dark");
+    app.dispatch(UiAction::Text { action: TextAction::CancelReading }).unwrap();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    set_lang(&desktop, UiLanguage::German);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "台灣".into() } }).unwrap();
+    pump(&desktop, 20);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 10);
+    type_reading(&desktop, "ㄊㄞˊㄨㄢ");
+    app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    pump(&desktop, 10);
+    assert!(reading_view(&desktop).unwrap().invalid);
+    save_shot(&desktop, "08b-error-2line-de-light");
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&desktop, "09b-error-2line-de-dark");
+    app.dispatch(UiAction::Text { action: TextAction::CancelReading }).unwrap();
+    set_lang(&desktop, UiLanguage::English);
+
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    clear_doc(&desktop);
+    start_point_text(&desktop, [work[0] + 40.0, work[1] + 150.0], TextFlow::Horizontal, 42.0);
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "東京、大阪、京都、宇宙、強敵\n今日、大人、時間、世界、未来".into() } }).unwrap();
+    wait_ink(&desktop, work);
+    app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false } }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&desktop, 8);
+    let ten = [
+        ("東京", "とう きょう"), ("大阪", "おお さか"), ("京都", "きょう と"), ("宇宙", "そら"), ("強敵", "とも"),
+        ("今日", "きょう"), ("大人", "おとな"), ("時間", "じ かん"), ("世界", "せ かい"), ("未来", "み らい"),
+    ];
+    for (idx, (base, read)) in ten.iter().enumerate() {
+        assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), *base);
+        type_reading(&desktop, read);
+        if idx + 1 < ten.len() {
+            app.dispatch(UiAction::Text { action: TextAction::ReadingNext }).unwrap();
+            pump(&desktop, 8);
+        } else {
+            app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+            pump(&desktop, 8);
+        }
+    }
+    assert!(reading_view(&desktop).is_none());
+    app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+    save_shot(&desktop, "10-job-6-ten-words-light");
+    desktop.close();
+
+    let phone390 = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([390, 844])
+            .with_scale(2.0)
+            .with_form_factor(FormFactor::Phone),
+    ).unwrap();
+    phone390.wait_ready(Duration::from_secs(30)).unwrap();
+    let p390_work = phone390.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+    phone390.inject(HeadlessEvent::Insets {
+        insets: WindowInsets { keyboard: EdgeInsets { bottom: 260.0, ..Default::default() }, ..Default::default() },
+        rotation: DisplayRotation::R0,
+    });
+    let papp = phone390.app();
+    papp.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+    papp.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    start_point_text(&phone390, [p390_work[0] + 80.0, p390_work[1] + 150.0], TextFlow::Horizontal, 84.0);
+    papp.dispatch(UiAction::Text { action: TextAction::Paste { text: "今日".into() } }).unwrap();
+    wait_ink(&phone390, p390_work);
+    papp.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    papp.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&phone390, 10);
+    type_reading(&phone390, "きょう");
+    save_shot(&phone390, "11-phone-390-light");
+    papp.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&phone390, "12-phone-390-dark");
+    phone390.close();
+
+    let phone360 = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([360, 800])
+            .with_scale(2.0)
+            .with_form_factor(FormFactor::Phone),
+    ).unwrap();
+    phone360.wait_ready(Duration::from_secs(30)).unwrap();
+    let p360_work = phone360.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+    phone360.inject(HeadlessEvent::Insets {
+        insets: WindowInsets { keyboard: EdgeInsets { bottom: 240.0, ..Default::default() }, ..Default::default() },
+        rotation: DisplayRotation::R0,
+    });
+    let p360 = phone360.app();
+    p360.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+    p360.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    start_point_text(&phone360, [p360_work[0] + 40.0, p360_work[1] + 130.0], TextFlow::Horizontal, 64.0);
+    p360.dispatch(UiAction::Text { action: TextAction::Paste { text: "東京 今日".into() } }).unwrap();
+    wait_ink(&phone360, p360_work);
+    p360.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false } }).unwrap();
+    p360.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&phone360, 10);
+    type_reading(&phone360, "とう きょう");
+    p360.dispatch(UiAction::Text { action: TextAction::ReadingNext }).unwrap();
+    pump(&phone360, 10);
+    type_reading(&phone360, "きょう");
+    p360.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
+    pump(&phone360, 10);
+    p360.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    p360.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap();
+    pump(&phone360, 10);
+    assert!(reading_view(&phone360).unwrap().remove_count >= 2);
+    set_lang(&phone360, UiLanguage::German);
+    save_shot(&phone360, "13-phone-360-de-light");
+    p360.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&phone360, "14-phone-360-de-dark");
+    p360.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    set_lang(&phone360, UiLanguage::Russian);
+    save_shot(&phone360, "15-phone-360-ru-light");
+    p360.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    save_shot(&phone360, "16-phone-360-ru-dark");
+    phone360.close();
+}

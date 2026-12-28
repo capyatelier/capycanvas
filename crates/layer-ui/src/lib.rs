@@ -128,7 +128,7 @@ pub use layer_render::{BRUSH_THUMB_SHAPE, BrushThumbShape};
 mod navigator;
 pub use navigator::NavigatorGeometry;
 pub use session::tonal_selection::{TonalAction, TonalOptions};
-pub use session::{TextAction, TextLayout, TextLayoutJob, TextLayoutReply, TextFlow, TextLook, TextMove, TextReach, TextSide, TextSpan, TextTypingView, TextWrite, Typesetter};
+pub use session::{ReadingFieldView, TextAction, TextLayout, TextLayoutJob, TextLayoutReply, TextFlow, TextLook, TextMove, TextReach, TextSide, TextSpan, TextTypingView, TextWrite, Typesetter};
 pub use session::{CanvasNotice, LaunchMark, LaunchReadiness, LaunchView, LAUNCH_CAPTION_DELAY_MS, LAUNCH_REVEAL_MS,
     LAUNCH_MARK_SIZE, LAUNCH_MARK_MAX_FRACTION, LAUNCH_CAPTION_GAP, LAUNCH_CAPTION_SIZE, LAUNCH_CAPTION_COLOR_ROLE,
     LAUNCH_BAR_WIDTH_RATIO, LAUNCH_BAR_HEIGHT, LAUNCH_TRACK_ALPHA, LAUNCH_FILL_ALPHA, LAUNCH_DOWNLOAD_END, LAUNCH_WASM_END, LAUNCH_PROGRESS_CAP, launch_bar_fraction, launch_mark_size, ThumbnailRequests, occurrence_token, occurrence_handle, object_token, object_handle, SourceUse, FilterPreviewCache, FilterPreviewStatus, FilterPreviewUpdate};

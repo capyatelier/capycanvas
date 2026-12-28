@@ -33,6 +33,7 @@ pub use occurrence_edits::{OccurrenceDropPlan, OccurrenceDropPosition};
 
 pub mod text;
 pub mod text_edits;
+pub mod text_reading;
 #[cfg(test)]
 mod text_tree_tests;
 pub mod vector;

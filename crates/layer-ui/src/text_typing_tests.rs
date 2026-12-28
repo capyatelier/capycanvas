@@ -898,7 +898,14 @@ fn the_typing_bar_and_the_tool_offer_the_same_choices() {
     assert_eq!(ids(bar.items.iter().map(|item| &item.option).collect()), ["text-font", "text-style", "text-align"]);
     let align = bar.items.iter().find(|item| matches!(item.option, ToolOption::Choice { id: "text-align", .. })).unwrap();
     let menu = s.canvas_bar_item_menu(bar.context, align).unwrap();
-    assert_eq!(menu.sections.iter().map(|section| section.iter().filter(|item| item.selected == Some(true)).count()).collect::<Vec<_>>(), [1, 1], "sides and direction share the Align menu");
+    assert_eq!(menu.sections.iter().map(|section| section.iter().filter(|item| item.selected == Some(true)).count()).collect::<Vec<_>>(), [1, 1, 0], "sides, direction and Reading share the Align menu");
+    let reading_item = &menu.sections[2][0];
+    assert_eq!((reading_item.label.as_str(), reading_item.hint.as_str(), reading_item.enabled), ("Reading…", "F2", true));
+    assert!(matches!(
+        &reading_item.action,
+        Some(UiAction::Control { input: ControlInput::Activate { action, .. } })
+            if **action == UiAction::Text { action: TextAction::OpenReading }
+    ));
     assert!(bar.items.iter().any(|item| matches!(&item.option, ToolOption::Numeric(field) if field.id == "size")));
     let measure = CanvasBarMeasure { items: vec![110., 118., 72., 36.], completion: vec![36.; 2], more: 32., height: 36., gap: 4., ..measure(bar, 0.) };
     let shown = |width| fit_settings_bar_in(bar, &measure, width, true).items.into_iter().map(|item| item.id.to_string()).collect::<Vec<_>>();
@@ -914,8 +921,19 @@ fn the_typing_bar_and_the_tool_offer_the_same_choices() {
         bar.items.iter().find(|item| matches!(item.option, ToolOption::Choice { id: "text-style", .. })).unwrap().both_choices(&s.state.localization)
     });
     assert_eq!(both, [None, Some("Bold · Italic".into())]);
+    text(&mut s, TextAction::Write { write: TextWrite::text("東京") });
+    text(&mut s, TextAction::Write { write: TextWrite { preedit: Some("あ".into()), preedit_cursor: Some([0, 3]), ..Default::default() } });
+    let f2 = || UiInput::Key { key: "F2".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None };
+    let f2_composing = s.input(f2()).unwrap();
+    assert!(f2_composing.handled && s.state.text_typing.as_ref().unwrap().reading.is_none(), "F2 waits for composition to finish");
+    text(&mut s, TextAction::Write { write: TextWrite { preedit: Some(String::new()), ..Default::default() } });
+    let f2_open = s.input(f2()).unwrap();
+    assert!(f2_open.handled && s.state.text_typing.as_ref().unwrap().reading.as_ref().is_some_and(|r| r.base.as_ref() == "東京"), "F2 opens reading in typing outside composition");
+    text(&mut s, TextAction::CancelReading);
     text(&mut s, TextAction::Done);
     assert!(s.state.settings_bar.as_ref().is_none_or(|bar| !bar.is_trial()));
+    let f2_closed = s.input(f2()).unwrap();
+    assert!(!f2_closed.handled && s.state.text_typing.is_none(), "F2 does not open reading outside typing");
 }
 
 #[test]
@@ -1321,4 +1339,494 @@ fn steady_state_text_layout_matches_full_refresh_at_every_step() {
     s.frame(202 * 10_000_000, 202 * 10_000_000).unwrap();
     lay_out(&mut s);
     assert_matches_full(&mut s, "adjust_letters_commit");
+}
+
+#[test]
+fn readings_ten_word_journey_ten_undos_redo_cancel_and_saved_bytes() {
+    use layer_core::authored::text::{ReadingLayout, SpanBody};
+
+    let reading_view = |s: &UiSession<Recorder>| s.state.text_typing.as_ref().and_then(|v| v.reading.clone());
+    let reading_pairs = |s: &UiSession<Recorder>| -> Vec<(u64, u64, String, ReadingLayout)> {
+        let story = &saved_texts(s)[0].2;
+        story.spans.iter().flat_map(|sp| match &sp.body {
+            SpanBody::Reading(r) => {
+                let mut cur = sp.range.start;
+                let layout = r.layout.unwrap_or(ReadingLayout::Apart);
+                r.pairs.iter().map(move |p| {
+                    let out = (cur, p.base_len, p.text.to_string(), layout);
+                    cur += p.base_len;
+                    out
+                }).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        }).collect()
+    };
+
+    let mut s = typing_session();
+    start_text(&mut s);
+    let words_str = "東京、今日、宇宙、強敵、台灣、山川、日本、大人、新約、明日";
+    text(&mut s, TextAction::Write { write: TextWrite::text(words_str) });
+    text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+
+    let entries = [
+        ("東京", "とう きょう"),
+        ("今日", "きょう"),
+        ("宇宙", "そら"),
+        ("強敵", "とも"),
+        ("台灣", "ㄊㄞˊ ㄨㄢ"),
+        ("山川", "やま かわ"),
+        ("日本", "に ほん"),
+        ("大人", "おとな"),
+        ("新約", "New York"),
+        ("明日", "あした"),
+    ];
+
+    let base_undo = s.engine.undo_len();
+    text(&mut s, TextAction::OpenReading);
+    for (idx, (base, input)) in entries.iter().enumerate() {
+        let view = reading_view(&s).expect("reading field open");
+        assert_eq!(view.base.as_ref(), *base, "step {idx}");
+        assert_eq!(view.can_prev, idx > 0);
+        assert_eq!(view.can_next, idx + 1 < entries.len());
+        assert_eq!(view.example.as_deref(), Some("とう きょう"));
+        text(&mut s, TextAction::SetReadingInput { text: (*input).into() });
+        text(&mut s, TextAction::ReadingNext);
+    }
+    assert!(reading_view(&s).is_none(), "Tab at end finishes");
+    assert_eq!(s.engine.undo_len(), base_undo + 10, "each changed word gets one undo step");
+    let all_pairs = reading_pairs(&s);
+    assert_eq!(all_pairs.len(), 14, "4 split 2-char words + 6 whole words = 14 pairs");
+    assert_eq!(all_pairs[0], (0, 3, "とう".into(), ReadingLayout::Apart));
+    assert_eq!(all_pairs[1], (3, 3, "きょう".into(), ReadingLayout::Apart));
+    assert_eq!(all_pairs[2].1, 6);
+    assert_eq!(all_pairs[2].2, "きょう");
+    assert!(all_pairs.iter().any(|p| p.2 == "ㄊㄞˊ" && p.3 == ReadingLayout::Zhuyin));
+    assert!(all_pairs.iter().any(|p| p.2 == "ㄨㄢ" && p.3 == ReadingLayout::Zhuyin));
+    assert!(all_pairs.iter().any(|p| p.2 == "New York" && p.3 == ReadingLayout::Apart));
+
+    let reopened_s = reopened(&s);
+    assert_eq!(saved_texts(&reopened_s)[0].2.spans, saved_texts(&s)[0].2.spans, "saved bytes preserve all 10 readings");
+
+    for step in (0..10).rev() {
+        invoke(&mut s, CommandId::Undo);
+        let remaining = reading_pairs(&s).len();
+        if step == 0 {
+            assert_eq!(remaining, 0, "ten undos remove all ten words");
+        } else {
+            assert!(remaining < all_pairs.len(), "undo step {step}");
+        }
+    }
+    for _ in 0..9 {
+        invoke(&mut s, CommandId::Redo);
+    }
+    assert_eq!(s.engine.undo_len(), base_undo + 9);
+    let ninth_pairs = reading_pairs(&s);
+    assert!(!ninth_pairs.iter().any(|p| p.2 == "あした"));
+
+    let last_start = words_str.rfind("明日").unwrap();
+    text(&mut s, TextAction::Step { to: TextMove::End, span: TextSpan::All, extend: false });
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "明日");
+    text(&mut s, TextAction::SetReadingInput { text: "みょうにち".into() });
+    assert_eq!(reading_pairs(&s), ninth_pairs, "unaccepted draft never writes to document");
+    assert_eq!(saved_texts(&reopened(&s))[0].2.spans, saved_texts(&s)[0].2.spans, "save sees only accepted readings");
+    text(&mut s, TextAction::CancelReading);
+    assert!(reading_view(&s).is_none());
+    assert_eq!(s.engine.undo_len(), base_undo + 9, "cancelling 10th leaves 9");
+    assert_eq!(reading_pairs(&s), ninth_pairs);
+    let (_, [a, c]) = typed(&s);
+    assert!(a as usize == words_str.len() && c as usize == words_str.len(), "cancel restores opening selection, got {a}..{c} (last_start={last_start})");
+}
+
+#[test]
+fn readings_caret_affinities_soft_wrap_hard_breaks_partial_group_bulk_and_noop() {
+    use layer_core::authored::text::{CaretAffinity, SpanBody};
+    use layer_text::SelectionRange;
+
+    let reading_view = |s: &UiSession<Recorder>| s.state.text_typing.as_ref().and_then(|v| v.reading.clone());
+    let mut s = typing_session();
+    start_text(&mut s);
+    text(&mut s, TextAction::Write { write: TextWrite::text("東京 今日\n宇宙\u{2028}強敵") });
+
+    let select_range = |s: &mut UiSession<Recorder>, a: usize, f: usize, aff: CaretAffinity| {
+        s.set_typing_selection(SelectionRange { anchor: a as u64, focus: f as u64, focus_affinity: aff });
+        s.refresh_document();
+    };
+
+    select_range(&mut s, 0, 6, CaretAffinity::Upstream);
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "とう きょう".into() });
+    text(&mut s, TextAction::AcceptReading);
+
+    select_range(&mut s, 3, 3, CaretAffinity::Upstream);
+    text(&mut s, TextAction::OpenReading);
+    let up = reading_view(&s).unwrap();
+    assert_eq!((up.base.as_ref(), up.value.as_ref(), up.example.as_deref()), ("東", "とう", None));
+    text(&mut s, TextAction::CancelReading);
+
+    select_range(&mut s, 3, 3, CaretAffinity::Downstream);
+    text(&mut s, TextAction::OpenReading);
+    let down = reading_view(&s).unwrap();
+    assert_eq!((down.base.as_ref(), down.value.as_ref()), ("京", "きょう"));
+    let undo_before_noop = s.engine.undo_len();
+    let spans_before_noop = saved_texts(&s)[0].2.spans.clone();
+    text(&mut s, TextAction::AcceptReading);
+    assert_eq!(s.engine.undo_len(), undo_before_noop, "unchanged accept is no-op");
+    assert_eq!(saved_texts(&s)[0].2.spans, spans_before_noop);
+
+    let kyou_start = "東京 ".len();
+    select_range(&mut s, kyou_start, kyou_start + 6, CaretAffinity::Upstream);
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "きょう".into() });
+    text(&mut s, TextAction::AcceptReading);
+
+    select_range(&mut s, kyou_start, kyou_start + 3, CaretAffinity::Upstream);
+    text(&mut s, TextAction::OpenReading);
+    let partial = reading_view(&s).unwrap();
+    assert_eq!((partial.base.as_ref(), partial.value.as_ref(), partial.remove_count), ("今日", "きょう", 1), "partial hit expands to whole multi-letter pair");
+    text(&mut s, TextAction::SetReadingInput { text: "とう きょう えき".into() });
+    assert!(!reading_view(&s).unwrap().invalid, "count mismatch waits for acceptance to show error");
+    text(&mut s, TextAction::AcceptReading);
+    let inv = reading_view(&s).unwrap();
+    assert!(inv.invalid && inv.error.as_deref() == Some("3 readings for 2 characters."));
+    assert!(inv.input_highlight.is_some());
+    text(&mut s, TextAction::ReadingUndo);
+    assert_eq!(reading_view(&s).unwrap().value.as_ref(), "きょう");
+    text(&mut s, TextAction::ReadingRedo);
+    assert_eq!(reading_view(&s).unwrap().value.as_ref(), "とう きょう えき");
+    let undo_before_doc_undo = s.engine.undo_len();
+    invoke(&mut s, CommandId::Undo);
+    assert!(reading_view(&s).is_none(), "document Undo cancels open reading draft first");
+    assert_eq!(s.engine.undo_len(), undo_before_doc_undo);
+
+    select_range(&mut s, 0, kyou_start + 3, CaretAffinity::Upstream);
+    text(&mut s, TextAction::OpenReading);
+    let bulk = reading_view(&s).unwrap();
+    assert_eq!((bulk.base.as_ref(), bulk.remove_count), ("東", 3), "multi-pair selection exposes bulk removal count");
+    let undo_before_bulk = s.engine.undo_len();
+    text(&mut s, TextAction::RemoveReading);
+    assert!(reading_view(&s).is_none());
+    assert_eq!(s.engine.undo_len(), undo_before_bulk + 1, "bulk removal is one undo step");
+    assert!(saved_texts(&s)[0].2.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Reading(_))));
+    let (_, [sel_a, sel_c]) = typed(&s);
+    assert_eq!((sel_a as usize, sel_c as usize), (0, kyou_start + 6), "bulk removal keeps expanded selection");
+
+    let lf_start = "東京 今日\n".len();
+    let ls_start = "東京 今日\n宇宙\u{2028}".len();
+    select_range(&mut s, kyou_start, ls_start + 6, CaretAffinity::Upstream);
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "今日");
+    text(&mut s, TextAction::ReadingNext);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "宇宙", "steps across LF hard break");
+    assert_eq!(typed(&s).1, [lf_start as u32, (lf_start + 6) as u32]);
+    text(&mut s, TextAction::ReadingNext);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "強敵", "steps across U+2028 hard break");
+    text(&mut s, TextAction::ReadingPrevious);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "宇宙");
+    text(&mut s, TextAction::CancelReading);
+
+    select_range(&mut s, "東京".len(), "東京 ".len(), CaretAffinity::Upstream);
+    assert_eq!(s.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap_err(), "Select the letters first.");
+
+    let mut s_wrap = typing_session();
+    invoke(&mut s_wrap, CommandId::Text);
+    let p0 = surface_at(&s_wrap, [200., 200.]);
+    let p1 = surface_at(&s_wrap, [242., 280.]);
+    press(&mut s_wrap, 10, &[p0, p1]);
+    lay_out(&mut s_wrap);
+    text(&mut s_wrap, TextAction::Write { write: TextWrite::text("東京都心") });
+    text(&mut s_wrap, TextAction::SelectAll);
+    text(&mut s_wrap, TextAction::OpenReading);
+    assert_eq!(reading_view(&s_wrap).unwrap().base.as_ref(), "東京都心", "soft-wrapped selection stays one target");
+}
+
+#[test]
+fn readings_locked_target_stale_replies_preview_and_tap_across_balloons() {
+    use layer_core::authored::text::SpanBody;
+
+    let reading_view = |s: &UiSession<Recorder>| s.state.text_typing.as_ref().and_then(|v| v.reading.clone());
+    let mut s = typing_session();
+    start_text(&mut s);
+    text(&mut s, TextAction::Write { write: TextWrite::text("東京") });
+    text(&mut s, TextAction::Done);
+    let (layer1, item1, ..) = saved_texts(&s)[0].clone();
+
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 60, [TEXT_AT[0], TEXT_AT[1] + 180.]);
+    text(&mut s, TextAction::Write { write: TextWrite::text("台灣") });
+    text(&mut s, TextAction::Done);
+    let (layer2, item2, ..) = saved_texts(&s).into_iter().find(|(l, ..)| *l != layer1).unwrap();
+
+    s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer1) }).unwrap();
+    s.select_vector_items(layer1, [item1].into()).unwrap();
+    invoke(&mut s, CommandId::Move);
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "東京", "opening from selected text object enters typing at first Han run");
+
+    s.dispatch(UiAction::Text { action: TextAction::SetReadingInput { text: "とう".into() } }).unwrap();
+    let slow = s.take_text_layout().expect("preview job 1");
+    s.dispatch(UiAction::Text { action: TextAction::SetReadingInput { text: "とう きょう".into() } }).unwrap();
+    let fast = s.take_text_layout().expect("preview job 2");
+    s.finish_text_layout(fast.run()).unwrap();
+    s.finish_text_layout(slow.run()).unwrap();
+    assert_eq!(reading_view(&s).unwrap().value.as_ref(), "とう きょう");
+    assert!(s.scene_preview_owner.is_some(), "live preview claims OpenText scene preview");
+    assert!(saved_texts(&s).iter().find(|(l, ..)| *l == layer1).unwrap().2.spans.is_empty(), "live preview does not mutate saved document");
+
+    let b2 = s.engine.document().scene().vector_layer(layer2).unwrap().items_bounds(&[item2].into()).unwrap();
+    let off2 = s.engine.document().scene().occurrence_offset64(layer2);
+    let tap2 = surface_at(&s, [(b2[0] + b2[2]) * 0.5 + off2[0], (b2[1] + b2[3]) * 0.5 + off2[1]]);
+    press(&mut s, 200, &[tap2, tap2]);
+    lay_out(&mut s);
+    let story1 = saved_texts(&s).into_iter().find(|(l, ..)| *l == layer1).unwrap().2;
+    assert!(story1.spans.iter().any(|sp| matches!(sp.body, SpanBody::Reading(_))), "tapping another balloon accepts old reading first");
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "台灣", "tapping another balloon opens its word");
+
+    text(&mut s, TextAction::SetReadingInput { text: "ㄊㄞˊ ㄨㄢ".into() });
+    let blank_pt = surface_at(&s, [20., 20.]);
+    let layers_before_blank = layer_count(&s);
+    press(&mut s, 300, &[blank_pt, blank_pt]);
+    lay_out(&mut s);
+    assert!(reading_view(&s).is_none(), "tapping blank canvas finishes reading");
+    assert_eq!(layer_count(&s), layers_before_blank, "tapping blank canvas does not create a new text box");
+    let story2 = saved_texts(&s).into_iter().find(|(l, ..)| *l == layer2).unwrap().2;
+    assert!(story2.spans.iter().any(|sp| matches!(sp.body, SpanBody::Reading(_))), "tapping blank canvas keeps valid reading");
+
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "台");
+    text(&mut s, TextAction::ReadingPrevious);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "台", "Shift+Tab at start stays");
+    text(&mut s, TextAction::SetReadingInput { text: String::new() });
+    press(&mut s, 320, &[blank_pt, blank_pt]);
+    lay_out(&mut s);
+    assert!(reading_view(&s).is_none());
+    assert!(saved_texts(&s).iter().find(|(l, ..)| *l == layer2).unwrap().2.spans.iter().any(|sp| matches!(sp.body, SpanBody::Reading(_))), "tapping blank canvas cancels pending deletion");
+
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "台");
+    s.dispatch(UiAction::Text { action: TextAction::SetReadingInput { text: "ㄊㄞˋ".into() } }).unwrap();
+    let cancelled_job = s.take_text_layout().expect("preview job before cancel");
+    s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: occurrence_token(layer2), value: true } }).unwrap();
+    assert!(reading_view(&s).is_none(), "locking active layer cancels open reading");
+    s.finish_text_layout(cancelled_job.run()).unwrap();
+    assert!(reading_view(&s).is_none() && s.scene_preview_owner.is_none(), "stale reply after cancel is ignored");
+    assert!(s.dispatch(UiAction::Text { action: TextAction::OpenReading }).is_err(), "locked layer refuses opening reading");
+
+    s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer1) }).unwrap();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 360, [TEXT_AT[0] + 180., TEXT_AT[1]]);
+    text(&mut s, TextAction::Write { write: TextWrite::text("大阪") });
+    text(&mut s, TextAction::Done);
+    let same_layer_items: Vec<ItemId> = saved_texts(&s).into_iter().filter(|(l, ..)| *l == layer1).map(|(_, id, ..)| id).collect();
+    if same_layer_items.len() >= 2 {
+        s.select_vector_items(layer1, same_layer_items.into_iter().collect()).unwrap();
+        invoke(&mut s, CommandId::Move);
+        assert_eq!(s.dispatch(UiAction::Text { action: TextAction::OpenReading }).unwrap_err(), "Choose one text box.");
+    }
+}
+
+#[test]
+fn readings_leave_text_keeps_valid_draft_drops_invalid_and_gates_examples_and_theme_error() {
+    use layer_core::authored::text::SpanBody;
+
+    let reading_view = |s: &UiSession<Recorder>| s.state.text_typing.as_ref().and_then(|v| v.reading.clone());
+    let first_readings = |s: &UiSession<Recorder>| -> Vec<String> {
+        saved_texts(s)[0].2.spans.iter().filter_map(|sp| match &sp.body {
+            SpanBody::Reading(r) => Some(r.pairs.iter().map(|p| p.text.as_ref()).collect::<Vec<_>>().join(" ")),
+            _ => None,
+        }).collect()
+    };
+
+    let mut s = typing_session();
+    start_text(&mut s);
+    text(&mut s, TextAction::Write { write: TextWrite::text("東京") });
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "とう きょう".into() });
+    invoke(&mut s, CommandId::Pen);
+    lay_out(&mut s);
+    assert!(reading_view(&s).is_none());
+    assert_eq!(first_readings(&s), vec!["とう きょう"], "switching tool keeps a valid reading draft");
+
+    let (layer1, item1, ..) = saved_texts(&s)[0].clone();
+    s.edit_text(layer1, item1, None).unwrap();
+    lay_out(&mut s);
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "とう きょ う".into() });
+    invoke(&mut s, CommandId::Pen);
+    lay_out(&mut s);
+    assert_eq!(first_readings(&s), vec!["とう きょう"], "switching tool drops an invalid reading draft");
+
+    s.edit_text(layer1, item1, None).unwrap();
+    lay_out(&mut s);
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(reading_view(&s).unwrap().base.as_ref(), "京");
+    text(&mut s, TextAction::SetReadingInput { text: "みやこ".into() });
+    text(&mut s, TextAction::Done);
+    assert_eq!(first_readings(&s), vec!["とう みやこ"], "Done in text bar keeps a valid reading draft");
+
+    s.edit_text(layer1, item1, None).unwrap();
+    lay_out(&mut s);
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "けい".into() });
+    invoke(&mut s, CommandId::AddLayer);
+    lay_out(&mut s);
+    assert_eq!(first_readings(&s), vec!["とう けい"], "switching layers keeps a valid reading draft");
+
+    s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer1) }).unwrap();
+    s.edit_text(layer1, item1, None).unwrap();
+    lay_out(&mut s);
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "かえる".into() });
+    text(&mut s, TextAction::CancelReading);
+    text(&mut s, TextAction::Done);
+    assert_eq!(first_readings(&s), vec!["とう けい"], "CancelReading still cancels the draft");
+
+    s.edit_text(layer1, item1, None).unwrap();
+    lay_out(&mut s);
+    text(&mut s, TextAction::OpenReading);
+    text(&mut s, TextAction::SetReadingInput { text: "かえる".into() });
+    invoke(&mut s, CommandId::Undo);
+    text(&mut s, TextAction::Done);
+    assert_eq!(first_readings(&s), vec!["とう けい"], "Undo still cancels an open reading draft");
+
+    let mut ex = typing_session();
+    start_text(&mut ex);
+    text(&mut ex, TextAction::Write { write: TextWrite::text("東京") });
+    for (lang, expected) in [
+        (UiLanguage::English, Some("とう きょう")),
+        (UiLanguage::Japanese, Some("とう きょう")),
+        (UiLanguage::TraditionalChinese, Some("ㄊㄞˊ ㄨㄢ")),
+        (UiLanguage::SimplifiedChinese, None),
+        (UiLanguage::Korean, None),
+    ] {
+        ex.set_localization(Localizer::shared(lang));
+        text(&mut ex, TextAction::OpenReading);
+        assert_eq!(reading_view(&ex).unwrap().example.as_deref(), expected, "example text for UI language {lang:?}");
+        text(&mut ex, TextAction::CancelReading);
+    }
+    ex.set_localization(Localizer::shared(UiLanguage::English));
+    text(&mut ex, TextAction::SelectAll);
+    text(&mut ex, TextAction::Write { write: TextWrite::text("한국") });
+    text(&mut ex, TextAction::OpenReading);
+    assert_eq!(reading_view(&ex).unwrap().example.as_deref(), None, "Korean Hangul text shows no kana example even in English UI");
+    text(&mut ex, TextAction::CancelReading);
+
+    let mut err_s = typing_session();
+    start_text(&mut err_s);
+    text(&mut err_s, TextAction::Write { write: TextWrite::text("東京都") });
+    text(&mut err_s, TextAction::OpenReading);
+    text(&mut err_s, TextAction::SetReadingInput { text: "とう きょう".into() });
+    text(&mut err_s, TextAction::AcceptReading);
+    for theme in [Theme::Light, Theme::Dark] {
+        err_s.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let expected_rgb = err_s.state.palette.error.0;
+        let expected_packed = layer_render::CursorSegment::band([0.; 2], [0.; 2], expected_rgb, 0.45, 1.).distance;
+        let mut segs = Vec::new();
+        err_s.append_text_overlay(&mut segs);
+        assert!(
+            segs.iter().any(|seg| (seg.distance - expected_packed).abs() < 1e-3),
+            "{theme:?} error highlight must use theme palette.error {expected_rgb:?}"
+        );
+    }
+
+    let mut vert = typing_session();
+    start_text(&mut vert);
+    text(&mut vert, TextAction::Look { look: TextLook::Flow(TextFlow::Vertical) });
+    text(&mut vert, TextAction::Look { look: TextLook::Size(64.0) });
+    text(&mut vert, TextAction::Write { write: TextWrite::text("東京") });
+    text(&mut vert, TextAction::SelectAll);
+    text(&mut vert, TextAction::OpenReading);
+    let mut segs_before = Vec::new();
+    vert.append_text_overlay(&mut segs_before);
+    let max_y = |segs: &[layer_render::CursorSegment]| {
+        segs.iter().map(|s| s.from[1].max(s.to[1])).fold(f32::NEG_INFINITY, f32::max)
+    };
+    let before_bottom = max_y(&segs_before);
+    text(&mut vert, TextAction::SetReadingInput { text: "とう きょう".into() });
+    let mut segs_after = Vec::new();
+    vert.append_text_overlay(&mut segs_after);
+    let after_bottom = max_y(&segs_after);
+    assert!(
+        after_bottom > before_bottom + 4.0,
+        "vertical live reading preview expands selection highlight and dashed box to cover 京 ({before_bottom} -> {after_bottom})"
+    );
+}
+
+#[test]
+fn readings_work_inside_speech_balloons_and_text_along_a_path() {
+    use layer_core::authored::{
+        text::{FrameKind, ReadingLayout, SpanBody, TextState},
+        vector::{Anchor, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject},
+    };
+    use layer_core::color::RgbColor;
+
+    let frame_kind_of = |s: &UiSession<Recorder>, layer: OccurrenceHandle, item: ItemId| -> FrameKind {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let TextState::Editable { frame, .. } = obj.text_item(item).unwrap().state() else { panic!("editable") };
+        frame.kind
+    };
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    let mut t = 10u64;
+    for (phase, pos) in [(PenPhase::Down, [180.0, 140.0]), (PenPhase::Move, [360.0, 260.0]), (PenPhase::Up, [360.0, 260.0])] {
+        t += 1;
+        let mut e = event(&s, t, phase, 0.5);
+        e.surface_position = surface_at(&s, pos);
+        s.pen(e);
+        s.frame(t * 10_000_000, t * 10_000_000).unwrap();
+    }
+    lay_out(&mut s);
+    write(&mut s, "東京");
+    text(&mut s, TextAction::Done);
+    assert!(s.state.text_typing.is_none());
+    s.refresh_document();
+    assert!(s.state.layer_properties.controls.iter().any(|c| c.key == "text_reading"), "selected speech balloon exposes Reading in Properties");
+
+    text(&mut s, TextAction::OpenReading);
+    assert_eq!(s.state.text_typing.as_ref().and_then(|v| v.reading.as_ref()).map(|r| r.base.as_ref()), Some("東京"));
+    s.dispatch(UiAction::Text { action: TextAction::SetReadingInput { text: "とう きょう".into() } }).unwrap();
+    let preview_job = s.take_text_layout().expect("balloon reading preview job queued");
+    s.finish_text_layout(preview_job.run()).unwrap();
+    text(&mut s, TextAction::AcceptReading);
+    text(&mut s, TextAction::Done);
+    let balloon_texts = saved_texts(&s);
+    assert_eq!(balloon_texts.len(), 1);
+    assert_eq!(frame_kind_of(&s, balloon_texts[0].0, balloon_texts[0].1), FrameKind::Area);
+    assert!(balloon_texts[0].3.clusters.iter().any(|c| c.source.aux.is_some()));
+    let balloon_pairs: Vec<_> = balloon_texts[0].2.spans.iter().filter_map(|sp| match &sp.body {
+        SpanBody::Reading(r) => Some((r.pairs.len(), r.layout.unwrap_or(ReadingLayout::Apart))),
+        _ => None,
+    }).collect();
+    assert_eq!(balloon_pairs, [(2, ReadingLayout::Apart)]);
+
+    let mut sp = typing_session();
+    let line_path = PathItem::new(
+        ItemId(10),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([120.0, 260.0]), Anchor::corner([520.0, 260.0])], false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(RgbColor::BLACK), 4.0))])),
+    );
+    let obj = VectorObject::from_records(vec![Record::Path(line_path)]);
+    let _ = sp.new_vector_layer(obj, "Curve".to_string()).unwrap();
+    invoke(&mut sp, CommandId::Text);
+    for (idx, phase) in [PenPhase::Down, PenPhase::Up].into_iter().enumerate() {
+        let step = 20 + idx as u64;
+        let mut e = event(&sp, step, phase, 0.5);
+        e.surface_position = surface_at(&sp, [260.0, 260.0]);
+        sp.pen(e);
+        sp.frame(step * 10_000_000, step * 10_000_000).unwrap();
+    }
+    lay_out(&mut sp);
+    write(&mut sp, "東京");
+    text(&mut sp, TextAction::OpenReading);
+    assert_eq!(sp.state.text_typing.as_ref().and_then(|v| v.reading.as_ref()).map(|r| r.base.as_ref()), Some("東京"));
+    sp.dispatch(UiAction::Text { action: TextAction::SetReadingInput { text: "とう きょう".into() } }).unwrap();
+    let path_job = sp.take_text_layout().expect("path reading preview job queued");
+    sp.finish_text_layout(path_job.run()).unwrap();
+    text(&mut sp, TextAction::AcceptReading);
+    text(&mut sp, TextAction::Done);
+    let path_texts = saved_texts(&sp);
+    assert_eq!(path_texts.len(), 1);
+    assert_eq!(frame_kind_of(&sp, path_texts[0].0, path_texts[0].1), FrameKind::Path);
+    assert!(path_texts[0].3.clusters.iter().any(|c| c.source.aux.is_some()));
 }

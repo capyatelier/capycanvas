@@ -30,6 +30,11 @@ pub const COLUMN_ICON_BASE: u64 = 19_000; pub const PANEL_TAB_BASE: u64 = 20_000
 pub const SLIDER_BASE: u64 = 30_000; pub const SLIDER_INPUT_BASE: u64 = 35_000;
 pub const LAYERS_LIST_NODE_ID: NodeId = NodeId(40_000); pub const LAYER_ROW_BASE: u64 = 40_100;
 pub const LAYER_RENAME_NODE_ID: NodeId = NodeId(49_999);
+pub fn reading_popover_node_id() -> NodeId { keyed_node(WORKSPACE_CONTAINER_NODE_ID.0, ("reading", "popover")) }
+pub fn reading_input_node_id() -> NodeId { keyed_node(WORKSPACE_CONTAINER_NODE_ID.0, ("reading", "input")) }
+pub fn reading_base_node_id() -> NodeId { keyed_node(WORKSPACE_CONTAINER_NODE_ID.0, ("reading", "base")) }
+pub fn reading_error_node_id() -> NodeId { keyed_node(WORKSPACE_CONTAINER_NODE_ID.0, ("reading", "error")) }
+pub fn reading_button_node_id(part: u64) -> NodeId { keyed_node(WORKSPACE_CONTAINER_NODE_ID.0, ("reading", "button", part)) }
 pub const COLOR_WHEEL_NODE_ID: NodeId = NodeId(50_000); pub const HDR_ARC_NODE_ID: NodeId = NodeId(50_001);
 pub const CURVE_PLOT_BASE: u64 = 52_000; pub const TOOL_GROUP_BASE: u64 = 55_000;
 pub const BRUSHES_LIST_NODE_ID: NodeId = NodeId(60_000); pub const BRUSH_ROW_BASE: u64 = 60_100;

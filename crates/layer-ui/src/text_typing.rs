@@ -9,6 +9,10 @@ use web_time::Instant;
 
 #[path = "text_canvas.rs"]
 mod canvas;
+#[path = "text_reading.rs"]
+mod reading;
+
+pub use reading::ReadingFieldView;
 
 const PAUSE: Duration = Duration::from_secs(1);
 const LIFTED_GAP: f32 = 12.;
@@ -44,6 +48,15 @@ pub enum TextAction {
     Copy,
     Cut,
     Done,
+    OpenReading,
+    SetReadingInput { text: String },
+    ReadingUndo,
+    ReadingRedo,
+    ReadingNext,
+    ReadingPrevious,
+    AcceptReading,
+    CancelReading,
+    RemoveReading,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +69,7 @@ impl TextAction {
         let write = |text: &str| Some(Self::Write { write: TextWrite::text(text) });
         let step = |to| Some(Self::Step { to, span: TextSpan::Letter, extend: modifiers.shift });
         match key {
+            "F2" if !modifiers.shift => Some(Self::OpenReading),
             "Enter" => write(if modifiers.shift { TextWrite::LINE_BREAK } else { "\n" }),
             "Backspace" | "Delete" => Some(Self::Erase { forward: key == "Delete", span: TextSpan::Letter }),
             "ArrowLeft" => step(TextMove::Left),
@@ -80,6 +94,7 @@ pub struct TextTypingView {
     pub bold: bool,
     pub italic: bool,
     pub taps: u64,
+    pub reading: Option<ReadingFieldView>,
 }
 
 pub trait TextLayout: Send + Sync {
@@ -141,18 +156,19 @@ impl Laid {
     }
 }
 
-pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize) }
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)> }
 type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
 
 pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
-enum LayoutWork { Typed(Box<TypedText>), Edit(EditLayoutJob), Paths(PathsJob), Unset(Vec<UnsetLayer>) }
+enum LayoutWork { Typed(Box<TypedText>), ReadingPreview(Box<reading::ReadingPreviewJob>), Edit(EditLayoutJob), Paths(PathsJob), Unset(Vec<UnsetLayer>) }
 pub struct TextLayoutReply(LaidOut);
-enum LaidOut { Typed(Option<Box<Laid>>), Edit(EditLayoutReply), Paths(PathsReply), Unset(SetTexts) }
+enum LaidOut { Typed(Option<Box<Laid>>), ReadingPreview(reading::ReadingPreviewReply), Edit(EditLayoutReply), Paths(PathsReply), Unset(SetTexts) }
 #[cfg(test)]
 impl TextLayoutReply {
     pub fn waits_for_fonts(&self) -> bool {
         match &self.0 {
             LaidOut::Typed(laid) => laid.is_none(),
+            LaidOut::ReadingPreview(reply) => reply.laid.is_none(),
             LaidOut::Edit(edit) => edit.lacks_fonts(),
             LaidOut::Paths(_) => false,
             LaidOut::Unset(texts) => texts.lack_fonts(),
@@ -216,6 +232,7 @@ impl TextLayoutJob {
     pub fn run(self) -> TextLayoutReply {
         TextLayoutReply(match self.work {
             LayoutWork::Typed(text) => LaidOut::Typed(text.lay_out(&*self.layout).map(Box::new)),
+            LayoutWork::ReadingPreview(job) => LaidOut::ReadingPreview(job.run(&*self.layout)),
             LayoutWork::Edit(job) => LaidOut::Edit(job.run(&*self.layout)),
             LayoutWork::Paths(job) => LaidOut::Paths(job.run()),
             LayoutWork::Unset(layers) => LaidOut::Unset(set_texts(&*self.layout, layers)),
@@ -318,6 +335,7 @@ struct Visit {
     committed: Option<u64>,
     asked: u64,
     pending_kern: Option<PendingAutoKern>,
+    keep_steps: bool,
 }
 
 impl Visit {
@@ -341,7 +359,7 @@ impl Visit {
             && self.words.text().get(caret..).is_some_and(|typed| !typed.starts_with(char::is_whitespace));
         let joins = before.marked.is_some() || kind != EditKind::Whole && !(kind == EditKind::Type && starts_word)
             && self.burst.as_ref().is_some_and(|burst| burst.kind == kind && burst.caret == before.selection
-                && (trying_fonts && kind == EditKind::Font || now - burst.at < PAUSE));
+                && (trying_fonts && matches!(kind, EditKind::Font | EditKind::Style) || now - burst.at < PAUSE));
         if !joins { self.step += 1; }
         self.revision += 1;
         self.redo.clear();
@@ -372,7 +390,11 @@ impl Visit {
         self.shown = Some(Shown { revision: if laid_out { self.revision } else { 0 }, ..shown });
     }
     fn keep_shown_look(&mut self) -> bool {
-        let Some(shown) = self.shown.as_mut().filter(|shown| shown.laid.words.text() == self.words.text() && !shown.laid.waits()) else { return false };
+        let Some(shown) = self.shown.as_mut().filter(|shown| {
+            shown.laid.words.text() == self.words.text()
+                && shown.laid.words.story.spans == self.words.story.spans
+                && !shown.laid.waits()
+        }) else { return false };
         self.words = Words { selection: self.words.selection, marked: self.words.marked, ..shown.laid.words.clone() };
         (self.frame, self.links, self.placement, self.slip, self.first_baseline) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, None);
         shown.revision = self.revision;
@@ -388,6 +410,7 @@ struct FontTrial { before: Option<Words>, was: Option<Arc<str>>, undo: usize, pi
 #[derive(Default)]
 pub(super) struct TextTyping {
     visit: Option<Visit>,
+    reading: Option<reading::ReadingDraft>,
     layout: Option<Arc<dyn TextLayout>>,
     pub(super) shelf: FontShelf,
     trial: Option<FontTrial>,
@@ -410,6 +433,7 @@ pub(super) struct TextTyping {
 }
 impl TextTyping {
     pub(super) fn open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn reading_allowed(&self) -> bool { self.open() && self.trial.is_none() && self.fonts_for.is_none() }
     pub(super) fn editing_placed(&self) -> bool { self.visit.as_ref().is_some_and(|v| v.place.is_some() || v.balloon.is_some_and(|b| !b.created_path)) }
     pub(super) fn preview_replaced(&mut self) { self.over_picture = None; }
 }
@@ -445,6 +469,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.waiting.fonts_arrived();
         self.text_edits.fonts_arrived();
         if let Some(visit) = self.typing.visit.as_mut().filter(|visit| !visit.settled() || visit.waits()) { visit.asked = 0; }
+        if let Some(draft) = self.typing.reading.as_mut() { draft.asked_rev = 0; }
     }
 
     fn area_sources_for_visit(&self, visit: &Visit) -> Option<Arc<layer_text::AreaSources>> {
@@ -461,12 +486,13 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn take_text_layout(&mut self) -> Option<TextLayoutJob> {
         let layout = self.typing.layout.clone()?;
-        let area_sources = self.typing.visit.as_ref().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).and_then(|visit| self.area_sources_for_visit(visit));
+        let preview = self.take_reading_preview_job().map(|job| LayoutWork::ReadingPreview(Box::new(job)));
+        let area_sources = preview.is_none().then(|| self.typing.visit.as_ref().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).and_then(|visit| self.area_sources_for_visit(visit))).flatten();
         let typed = self.typing.visit.as_mut().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).map(|visit| {
             visit.asked = visit.revision;
             LayoutWork::Typed(Box::new(visit.typed_text(area_sources)))
         });
-        let work = typed.or_else(|| self.take_edit_layout_job().map(LayoutWork::Edit))
+        let work = preview.or(typed).or_else(|| self.take_edit_layout_job().map(LayoutWork::Edit))
             .or_else(|| self.take_paths_job().map(LayoutWork::Paths))
             .or_else(|| self.next_unset_layers().map(LayoutWork::Unset))?;
         Some(TextLayoutJob { layout, work })
@@ -475,6 +501,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let laid = match laid {
             LaidOut::Typed(Some(laid)) => *laid,
             LaidOut::Typed(None) => return Ok(UiChange::default()),
+            LaidOut::ReadingPreview(reply) => {
+                let shown = self.finish_reading_preview(reply);
+                if shown { self.refresh_document(); }
+                return Ok(if shown { self.changed(regions::DOCUMENT | regions::CANVAS_BAR, true) } else { UiChange::default() });
+            }
             LaidOut::Edit(reply) => return self.finish_edit_layout(reply),
             LaidOut::Paths(reply) => {
                 let shown = self.paths_arrived(reply)?;
@@ -522,7 +553,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.visit = Some(Visit {
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
-            pending_kern: None,
+            pending_kern: None, keep_steps: false,
         });
         self.layer_interaction.changed = true;
         if self.layer_interaction.tool != LayerCanvasTool::Text { self.object_tool(LayerCanvasTool::Text)?; }
@@ -738,7 +769,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             TextAction::BringLetterForward => self.step_picked_letter_order(1)?,
             TextAction::ResetLetter => self.reset_picked_letters()?,
             TextAction::Done if self.letters.open() => self.leave_letters()?,
+            TextAction::Done if self.reading_open() => self.accept_reading()?,
             TextAction::Done => self.leave_text()?,
+            TextAction::OpenReading => self.open_reading()?,
+            TextAction::SetReadingInput { text } => self.set_reading_input(text)?,
+            TextAction::ReadingUndo => self.reading_field_history(false),
+            TextAction::ReadingRedo => self.reading_field_history(true),
+            TextAction::ReadingNext => self.step_reading(true)?,
+            TextAction::ReadingPrevious => self.step_reading(false)?,
+            TextAction::AcceptReading => self.accept_reading()?,
+            TextAction::CancelReading => self.cancel_reading(),
+            TextAction::RemoveReading => self.remove_reading()?,
             TextAction::Properties => return self.reveal_panel(crate::Panel::Properties),
             TextAction::Font { pick, group } if self.typing.fonts_for.is_some() => self.dress_selected_text(pick, group)?,
             action => {
@@ -854,7 +895,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.pending_kern = None;
                 }
             }
-            TextAction::New | TextAction::Edit | TextAction::AdjustLetters | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont => (),
+            TextAction::New | TextAction::Edit | TextAction::AdjustLetters | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
         }
         visit.note(&before, kind, self.typing.trial.is_some());
         Ok(())
@@ -893,6 +934,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     #[cfg(test)]
     pub(super) fn typing_font(&self) -> Option<Arc<str>> { self.font_in_use() }
+    #[cfg(test)]
+    pub(super) fn set_typing_selection(&mut self, selection: SelectionRange) {
+        if let Some(visit) = &mut self.typing.visit { visit.words.selection = selection; }
+    }
     fn starting_font(&self) -> FontPick {
         self.typing.font.clone().unwrap_or_else(|| self.typing.shelf.starting(&self.state.settings.fonts, self.localization().language()))
     }
@@ -1208,7 +1253,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn words_over_picture(&self) -> Option<(Place, Arc<Laid>)> {
         let visit = self.typing.visit.as_ref()?;
-        let (place, shown) = visit.place.zip(visit.shown.as_ref().filter(|shown| shown.laid.result.is_some() && !shown.laid.waits()))?;
+        let place = visit.place?;
+        if let Some((_, laid)) = self.typing.reading.as_ref().and_then(|draft| draft.preview_laid.as_ref())
+            && self.scene_preview_owner.is_none_or(|owner| owner == ScenePreviewOwner::OpenText)
+        {
+            return Some((place, laid.clone()));
+        }
+        let shown = visit.shown.as_ref().filter(|shown| shown.laid.result.is_some() && !shown.laid.waits())?;
         let text = self.engine.document().scene().vector_layer(place.layer)?.text_item(place.item)?;
         let picture = matches!(text.state(), TextState::Editable { result: Some(result), .. } if result.mode() == ResultMode::SourcePixels);
         (picture && self.scene_preview_owner.is_none_or(|owner| owner == ScenePreviewOwner::OpenText)).then(|| (place, shown.laid.clone()))
@@ -1265,11 +1316,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(if redo {
             !visit.redo.is_empty() && undo_len == visit.history
         } else {
-            !visit.undo.is_empty() || !visit.settled() || (undo_len > visit.history && visit.shown.is_some())
+            self.typing.reading.is_some() || !visit.undo.is_empty() || !visit.settled() || (undo_len > visit.history && visit.shown.is_some())
         })
     }
     pub(super) fn text_history(&mut self, redo: bool) -> Result<bool, String> {
         if !self.typing.open() { return Ok(false); }
+        if !redo && self.typing.reading.is_some() {
+            self.cancel_reading();
+            return Ok(true);
+        }
+        if redo && self.typing.reading.is_some() {
+            self.cancel_reading();
+        }
         self.settle_text()?;
         let undo_len = self.engine.undo_len();
         let Some(visit) = self.typing.visit.as_mut() else { return Ok(true) };
@@ -1296,6 +1354,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn close_text(&mut self) -> Result<(Option<Place>, Option<super::text_balloon::BalloonVisit>), String> {
+        self.commit_or_drop_reading()?;
         self.settle_text()?;
         let Some(visit) = self.typing.visit.take() else { return Ok((None, None)) };
         (self.typing.press, self.layer_interaction.changed) = (None, true);
@@ -1305,6 +1364,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some((shown, place)) = visit.shown.and_then(|shown| shown.place.map(|place| (shown, place))) else { return Ok((None, balloon)) };
         let laid = &shown.laid;
         let blank = laid.words.blank();
+        if visit.keep_steps {
+            if blank { self.remove_text(place)?; }
+            return Ok(((!blank).then_some(place), balloon));
+        }
         let steps = if self.engine.undo_len() == visit.history && !visit.undo.iter().any(|shown| shown.foreign) { visit.undo.len() } else { 0 };
         if steps < 1 + usize::from(!blank && !created_balloon) {
             if blank { self.remove_text(place)?; }
@@ -1484,7 +1547,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (s, e) = visit.words.selection.ordered();
             (s as usize, e as usize)
         };
-        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), range })
+        let reading_range = reading::reading_target_range_at(&visit.words.story, visit.words.selection);
+        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), range, reading_range })
     }
 
     pub(super) fn typing_flow_target(&self, layer: OccurrenceHandle) -> Option<(Arc<Frame>, Box<[ItemId]>)> {
@@ -1500,7 +1564,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(story) = self.typing.visit.as_mut().map(|v| { v.links = Some(links); (*v.words.story).clone() }) else { return };
         self.apply_typing_property_edit(story, next_frame, false);
     }
-
     pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame, preview: bool) {
         let Some(visit) = self.typing.visit.as_mut() else { return };
         let before = visit.words.clone();
@@ -1509,7 +1572,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         visit.words.style = None;
         visit.frame = Arc::new(next_frame);
         if visit.words.story != before.story {
-            visit.note(&before, EditKind::Style, self.typing.trial.is_some());
+            visit.note(&before, EditKind::Style, self.typing.trial.is_some() || preview);
         } else if frame_changed {
             visit.step += 1;
             visit.reframed();
@@ -1518,6 +1581,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.offer_text_options();
             return;
         }
+        visit.burst = None;
         self.layer_interaction.changed = true;
         self.offer_text_options();
         self.refresh_document();
@@ -1535,6 +1599,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             caret_rect: [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)],
             composing: visit.words.marked.is_some(), bold: emphasis.bold, italic: emphasis.italic,
             taps: self.typing.tapped,
+            reading: self.reading_field_view(),
         })
     }
 }

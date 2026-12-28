@@ -402,6 +402,7 @@ impl PropertyControlRects {
                 (Rect::new(row.x, plot.max_y() + m.spacing.sm, row.width, m.typography.label.line_height), plot, None)
             }
             PropertyKind::Gradient => (Rect::ZERO, row, None),
+            PropertyKind::Action { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, m.control_height), None),
         };
         Self { label, primary, secondary }
     }
@@ -2716,7 +2717,7 @@ mod tests {
         let make = |section: Option<&str>, kind, value: layer_core::EffectValue| layer_ui::PropertyControl {
             curve: None, gradient: None, paper: None, font: None, page: None, plot: Vec::new(),
             key: String::new(), label: String::new(), section: section.map(str::to_owned),
-            section_id: None, kind, default: value.clone(), value, modified: false, color_action: None, disabled: false,
+            section_id: None, kind, default: value.clone(), value, modified: false, color_action: None, reset: None, disabled: false,
         };
         let props = LayerPropertiesView {
             controls: vec![
@@ -2753,7 +2754,7 @@ mod tests {
         let control = |key: &str, label: &str, kind, value: layer_core::EffectValue| layer_ui::PropertyControl {
             curve: None, gradient: None, paper: None, font: None, page: None, plot: Vec::new(),
             key: key.into(), label: label.into(), section: None, section_id: None,
-            kind, default: value.clone(), value, modified: false, color_action: None, disabled: false,
+            kind, default: value.clone(), value, modified: false, color_action: None, reset: None, disabled: false,
         };
         let props = LayerPropertiesView {
             title: "Layer 1".into(),
@@ -2845,7 +2846,7 @@ mod tests {
             key: key.into(), label: label.into(), section: None, section_id: None,
             kind: PropertyKind::Choice { options: vec!["Automatic".into()].into() },
             default: layer_core::EffectValue::Choice(0), value: layer_core::EffectValue::Choice(0),
-            modified: false, color_action: None, disabled: false,
+            modified: false, color_action: None, reset: None, disabled: false,
         };
         let props = LayerPropertiesView {
             controls: vec![

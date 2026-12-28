@@ -1204,3 +1204,27 @@ balloon-choose-link-balloon = Toque em outro balão para ligar
 balloon-choose-panel-shape = Toque em uma forma fechada para recortar
 balloon-remove-tail = Remover cauda
 balloon-make-balloon = Transformar em balão
+text-reading-action = Leitura…
+text-reading-label = Leitura
+text-reading-previous = Anterior
+text-reading-next = Próximo
+text-reading-remove-one = Remover leitura
+text-reading-remove-many = Remover leituras
+text-reading-select-first = Selecione as letras primeiro.
+text-reading-one-box = Escolha apenas uma caixa de texto.
+text-reading-error-line-break = Digite em uma única linha.
+text-reading-error-space = Coloque um espaço entre as leituras.
+text-reading-error-tone = Verifique a marca de tom.
+text-reading-error-too-long = Esta leitura é longa demais.
+text-reading-error-count =
+    { $readings ->
+        [one] { $readings } leitura para { $chars ->
+            [one] { $chars } caractere.
+           *[other] { $chars } caracteres.
+        }
+       *[other] { $readings } leituras para { $chars ->
+            [one] { $chars } caractere.
+           *[other] { $chars } caracteres.
+        }
+    }
+text-reading-error-layout = Não foi possível posicionar a leitura.

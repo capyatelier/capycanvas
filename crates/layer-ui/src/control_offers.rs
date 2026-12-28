@@ -444,6 +444,7 @@ impl OfferBuilder {
                 self.push_action(target, UiAction::Effect { action: EffectAction::Reset { layer, key: key.clone() } });
             }
             PropertyKind::Gradient => if let Some(g) = &control.gradient { self.push_action(target, UiAction::Effect { action: EffectAction::Gradient { target: g.destination.clone(), edit: GradientEdit::Reset } }); },
+            PropertyKind::Action { action } => self.push_action(target, (**action).clone()),
         }
     }
     fn push_panel_number(&mut self, target: u32, n: &crate::tool_panel::ToolPanelNumber) {
@@ -985,6 +986,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         for item in items {
             builder.push_option(target, &item.option);
             if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
+            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && !self.letters.open() && self.typing.reading_allowed() {
+                builder.push_action(target, UiAction::Text { action: TextAction::OpenReading });
+            }
         }
     }
 
@@ -1037,6 +1041,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 reset_slots.push((Arc::from(id), g, slot));
             }
             if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
+            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && !self.letters.open() && self.typing.reading_allowed() {
+                builder.push_action(target, UiAction::Text { action: TextAction::OpenReading });
+            }
         }
         self.push_bar_items(&mut builder, target, &bar.completion);
         for reset in bar.entries.iter().filter_map(|e| e.reset.as_ref()) { builder.push_action(target, reset.action.clone()); }

@@ -721,6 +721,7 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
                     PropertyKind::Color { opaque } => (2u8, opaque).hash(&mut hash),
                     PropertyKind::Gradient => 3u8.hash(&mut hash),
                     PropertyKind::Curve => 4u8.hash(&mut hash),
+                    PropertyKind::Action { .. } => 5u8.hash(&mut hash),
                 }
             }
             ToolOption::Levels(model) => {
@@ -2691,7 +2692,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     "text-bend-style" => self.text_bend_ways(),
                     _ => None,
                 };
-                Some(ContextMenu { title: label.to_string(), sections: [Some(items), ways.as_ref()].into_iter().flatten().map(|items| choice_items(items, true, &wrap)).collect() })
+                let mut sections: Vec<_> = [Some(items), ways.as_ref()].into_iter().flatten().map(|items| choice_items(items, true, &wrap)).collect();
+                if *id == "text-align" && self.typing.open() {
+                    let allowed = !self.letters.open() && self.typing.reading_allowed();
+                    let action = allowed.then(|| wrap(UiAction::Text { action: TextAction::OpenReading })).flatten();
+                    sections.push(vec![ContextMenuItem {
+                        enabled: action.is_some(),
+                        hint: "F2".into(),
+                        action,
+                        ..ContextMenuItem::submenu(self.localization().text(MessageId::TEXT_READING_ACTION).as_ref(), Vec::new())
+                    }]);
+                }
+                Some(ContextMenu { title: label.to_string(), sections })
             }
             ToolOption::Checklist { label, items, .. } => {
                 Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, false, &wrap)] })

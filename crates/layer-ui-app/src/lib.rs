@@ -21,6 +21,7 @@ mod panels;
 mod phone;
 mod popup;
 mod property_nodes;
+mod reading_popover;
 mod retained;
 mod scene;
 mod targets;

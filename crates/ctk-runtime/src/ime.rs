@@ -375,4 +375,35 @@ mod tests {
         number.begin_edit(2.0, Rect::new(0.0, 0.0, 60.0, 20.0), 13.0, 1.0, &ctk::LinearNumberPolicy::new(0.0, 10.0, 1.0, 0));
         assert_eq!(number.ime_state().unwrap().purpose, TextFieldKind::Number);
     }
+
+    #[test]
+    fn ime_reading_field_composition_reconversion_and_surrounding_delete() {
+        let mut field = TextField::new(TextFieldKind::Text);
+        field.open("とう きょう", 13.0, 1.0);
+        field.move_to_end();
+        let mut composer = ImeComposer::default();
+        composer.set_state(field.ime_state().unwrap());
+
+        let pre = composer.edit(ImeEdit::Preedit { text: "えき".into(), cursor: Some(2..2) }).unwrap();
+        let upd = field.ime(&pre);
+        assert!(field.is_composing());
+        assert!(upd.ops.iter().all(|op| !matches!(op, ctk::UpdateOp::Intent(ctk::TextFieldEvent::Edited(_)))), "preedit does not report Edited for TextFieldKind::Text");
+        composer.set_state(field.ime_state().unwrap());
+
+        let commit = composer.edit(ImeEdit::EndComposition).unwrap();
+        let upd = field.ime(&commit);
+        assert!(!field.is_composing());
+        assert!(upd.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Intent(ctk::TextFieldEvent::Edited(t)) if t == "とう きょうえき")));
+        composer.set_state(field.ime_state().unwrap());
+
+        let del = composer.edit(ImeEdit::DeleteSurrounding { before: 2, after: 0 }).unwrap();
+        let _ = field.ime(&del);
+        assert_eq!(field.value(), "とう きょう");
+        composer.set_state(field.ime_state().unwrap());
+
+        assert_eq!(composer.edit(ImeEdit::ComposeAgain(3..6)), None);
+        let repl = composer.edit(ImeEdit::Commit("みやこ".into())).unwrap();
+        let _ = field.ime(&repl);
+        assert_eq!(field.value(), "とう みやこ");
+    }
 }

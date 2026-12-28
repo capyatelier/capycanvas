@@ -554,6 +554,7 @@ pub(crate) struct HostState {
     pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
     pub(crate) brush_settings: crate::brush_settings::BrushSettingsHost,
     pub(crate) calibration: crate::calibration::CalibrationHost,
+    pub(crate) reading: crate::reading_popover::ReadingPopoverHost,
     pub(crate) phone: crate::phone::PhoneHostState,
     pub(crate) last_phone_settings_bar_opacity: f32,
     pub(crate) last_phone_sliders_opacity: f32,
@@ -673,6 +674,7 @@ impl HostState {
             dialogs: Default::default(),
             brush_settings: Default::default(),
             calibration: Default::default(),
+            reading: Default::default(),
             phone: crate::phone::PhoneHostState::new(),
             last_phone_settings_bar_opacity: 1.0,
             last_phone_sliders_opacity: 1.0,
@@ -1382,6 +1384,9 @@ impl WorkspaceHost {
         self.components.mounts().is_live(mount).then_some((mount, node))
     }
     fn focused_input_owner(&self) -> Option<ComponentKey> {
+        if self.components.focused_node().is_some_and(|n| self.state.reading.owns_node(n)) {
+            return Some(ComponentKey::Reading);
+        }
         if self.state.gallery_rename.is_open()
             && self.components.focused_node() == self.state.gallery_rename.node()
         {
@@ -1397,7 +1402,8 @@ impl WorkspaceHost {
         self.state.panels.active_editor(mount, node)
     }
     fn has_ime_preedit(&self) -> bool {
-        self.dialog_field().is_some_and(TextField::is_composing)
+        self.state.reading.is_composing()
+            || self.dialog_field().is_some_and(TextField::is_composing)
             || self.focused_panel_editor().is_some_and(TextField::is_composing)
             || self.state.gallery_rename.is_composing()
     }
@@ -1406,7 +1412,8 @@ impl WorkspaceHost {
         self.components.focus_mut().set_ime_composing(composing);
     }
     pub fn text_input_active(&self) -> bool {
-        self.dialog_field().is_some()
+        self.state.reading.is_open()
+            || self.dialog_field().is_some()
             || self.focused_panel_editor().is_some()
             || self.state.brush_settings.numeric.is_editing()
             || self.state.gallery_rename.is_open()
@@ -1458,6 +1465,7 @@ impl WorkspaceHost {
     }
     pub fn ime_state(&mut self) -> ImeCursorState {
         self.sync_ime_composing();
+        if let Some(state) = self.state.reading.ime_state() { return state; }
         let sheet_open = self.state.snapshot.as_deref().is_some_and(|snapshot| snapshot.active_phone_sheet.is_some());
         if !sheet_open && self.typing_on_canvas() && let Some(state) = self.canvas_text.ime_state() {
             let fonts_take_its_place = self.state.snapshot.as_deref().is_some_and(|snap| snap.brush_settings.as_deref().is_some_and(|view| view.phone) && crate::brush_library::trying_fonts(snap).is_some());
@@ -1500,7 +1508,17 @@ impl WorkspaceHost {
             self.state.pending_full_redraw = true;
         }
     }
-    pub fn set_window_active(&mut self, active: bool) -> bool { std::mem::replace(&mut self.state.window_active, active) != active }
+    pub fn set_window_active(&mut self, active: bool) -> bool {
+        let changed = std::mem::replace(&mut self.state.window_active, active) != active;
+        if changed {
+            if !active {
+                self.state.reading.host_blur();
+            } else if let Some(node) = self.state.reading.restore_focus_on_return() {
+                self.set_focused_a11y_node_keyboard(Some(node));
+            }
+        }
+        changed
+    }
     pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.shell.close_tooltip() }
     pub fn file_drag(&mut self, drag: FileDrag, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>,
@@ -2648,6 +2666,12 @@ impl WorkspaceHost {
         {
             return Some(out);
         }
+        if self.state.reading.is_open() {
+            return Some(UiEventOutcome {
+                ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Text { action: layer_ui::TextAction::CancelReading }))],
+                consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+            });
+        }
         if self.editing_title_bar() {
             return Some(UiEventOutcome {
                 ops: vec![AppOutputOp::Action(SessionCommand::Ui(layer_ui::HeaderAction::Cancel.action()))],
@@ -2978,6 +3002,12 @@ impl WorkspaceHost {
                 ops: vec![AppOutputOp::Action(SessionCommand::Ui(action))], consumed: true, needs_rebuild: true, ..Default::default()
             });
         }
+        if node == a11y::reading_input_node_id() {
+            if !self.state.reading.accepts_paste(node) || self.components.focused_node() != Some(node) {
+                return UiEventOutcome::default();
+            }
+            return self.ime_event(&ImeEvent { commit: Some(text), ..ImeEvent::default() }, now_ns);
+        }
         if node == a11y::DRAWING_CANVAS_NODE_ID && self.typing_on_canvas() { return self.send_canvas_text(layer_ui::TextAction::Paste { text }, now_ns); }
         if self.components.focused_node() != Some(node) { return UiEventOutcome::default(); }
         self.ime_event(&ImeEvent { commit: Some(text), ..ImeEvent::default() }, now_ns)
@@ -3120,6 +3150,18 @@ impl WorkspaceHost {
 
     fn present_snapshot(&mut self, mut next: Arc<UiSnapshot>, job_due: bool, now_ns: u64) -> bool {
         self.canvas_text.sync(&next);
+        let reading_scale = self.state.last_scale.max(0.5);
+        match self.state.reading.sync(&next, reading_scale) {
+            crate::reading_popover::ReadingSync::FocusField => {
+                self.set_focused_a11y_node_keyboard(Some(a11y::reading_input_node_id()));
+            }
+            crate::reading_popover::ReadingSync::Closed => {
+                if self.components.focused_node().is_some_and(crate::reading_popover::is_reading_node) {
+                    self.set_focused_a11y_node_keyboard(Some(a11y::DRAWING_CANVAS_NODE_ID));
+                }
+            }
+            crate::reading_popover::ReadingSync::Keep => {}
+        }
         let asks = crate::dialogs::OpenDialog::of(&next).is_some() || pending_close_confirm(&next.host.requests).is_some();
         let running = self.state.running_job.clone();
         let may_show = running.is_some() || !asks;

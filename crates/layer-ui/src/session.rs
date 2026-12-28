@@ -132,7 +132,7 @@ pub use text_words::{TextMove, TextSpan, TextWrite};
 #[path = "text_typing.rs"]
 mod text_typing;
 pub use text_look::{TextFlow, TextLook, TextSide};
-pub use text_typing::{TextAction, TextLayout, TextLayoutJob, TextLayoutReply, TextReach, TextTypingView, Typesetter};
+pub use text_typing::{ReadingFieldView, TextAction, TextLayout, TextLayoutJob, TextLayoutReply, TextReach, TextTypingView, Typesetter};
 #[path = "text_layout_queue.rs"]
 mod text_layout_queue;
 #[path = "text_letters.rs"]
@@ -2011,7 +2011,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.handled = true;
                     return Ok(reply);
                 }
-                if pressed && divider.is_none() && self.typing.open() && !self.shortcut_input_blocked(editing, false) {
+                if pressed && divider.is_none() && self.typing.open() && !self.reading_open() && !self.shortcut_input_blocked(editing, false) {
                     let action = TextAction::typed(&key, modifiers);
                     if action.is_some() || key == DEAD_KEY {
                         if let Some(action) = action { reply.change = reply.change.merged(self.dispatch(UiAction::Text { action })?); }

@@ -680,6 +680,7 @@ pub struct PropertyControl {
     pub modified: bool,
     /// Optional shortcut alongside a color editor, supplied by shared policy.
     pub color_action: Option<UiAction>,
+    pub reset: Option<crate::ToolPanelReset>,
     pub disabled: bool,
 }
 impl PropertyControl {
@@ -697,6 +698,7 @@ impl PropertyControl {
             value,
             default,
             color_action: None,
+            reset: None,
             disabled: false,
         }
     }
@@ -732,6 +734,7 @@ pub enum PropertyKind {
     Color { opaque: bool },
     Curve,
     Gradient,
+    Action { action: Box<UiAction> },
 }
 /// The number field for a numeric filter parameter.
 pub(crate) fn number_control(p: &layer_core::EffectParameter) -> Option<NumericControl> {

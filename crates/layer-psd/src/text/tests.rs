@@ -658,6 +658,35 @@ fn one_plain_outline_becomes_a_layer_stroke_over_pixels_without_it() {
 }
 
 #[test]
+fn readings_record_psd_loss_and_keep_baked_appearance_plan() {
+    use layer_core::authored::text::{ReadingLayout, ReadingPair, ReadingSpan, Span, SpanBody, TextRange};
+    let mut story = plain_story("東京", sized(), ParagraphStyle::default(), WritingMode::HorizontalTb);
+    story.spans = vec![Span {
+        mark: 1,
+        range: TextRange::new(0, 6),
+        body: SpanBody::Reading(ReadingSpan {
+            pairs: Box::from([
+                ReadingPair { base_len: 3, text: Arc::from("とう") },
+                ReadingPair { base_len: 3, text: Arc::from("きょう") },
+            ]),
+            layout: Some(ReadingLayout::Apart),
+            style: None,
+            side: None,
+            overhang: None,
+        }),
+    }].into();
+    story.next_mark = Some(2);
+    let (file, analysis) = exported(&vector_layer(text_object(&story, &Frame::point())));
+    assert_eq!(type_layers(&file).len(), 1, "PSD keeps live type layer");
+    assert_eq!(losses(&analysis), [ExportTextLoss::Readings], "PSD report records reading loss on edit");
+    assert!(!analysis.bakes.is_empty(), "PSD schedules baked appearance with readings");
+    let PsdBakeKind::VectorPart { content, .. } = &analysis.bakes[0].kind else { panic!("expected baked vector part") };
+    let drawn = content.records().find_map(|(_, record)| record.text()).unwrap();
+    let layer_core::authored::text::TextState::Editable { story: baked_story, .. } = drawn.state() else { panic!("editable") };
+    assert!(baked_story.spans.iter().any(|sp| matches!(sp.body, SpanBody::Reading(_))), "baked picture preserves readings");
+}
+
+#[test]
 fn shapes_around_the_words_become_their_own_layers_in_order() {
     let object = shout();
     let mut records: Vec<Record> = object.records().map(|(_, record)| record.clone()).collect();

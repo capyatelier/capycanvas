@@ -1203,3 +1203,21 @@ balloon-choose-link-balloon = Weitere Sprechblase zum Verbinden antippen
 balloon-choose-panel-shape = Geschlossene Form zum Zuschneiden antippen
 balloon-remove-tail = Spitze entfernen
 balloon-make-balloon = In Sprechblase umwandeln
+text-reading-action = Lesung…
+text-reading-label = Lesung
+text-reading-previous = Zurück
+text-reading-next = Weiter
+text-reading-remove-one = Lesung entfernen
+text-reading-remove-many = Lesungen entfernen
+text-reading-select-first = Wählen Sie zuerst Zeichen aus.
+text-reading-one-box = Wählen Sie ein einzelnes Textfeld aus.
+text-reading-error-line-break = Geben Sie eine einzelne Zeile ein.
+text-reading-error-space = Setzen Sie ein Leerzeichen zwischen die Lesungen.
+text-reading-error-tone = Prüfen Sie das Tonzeichen.
+text-reading-error-too-long = Diese Lesung ist zu lang.
+text-reading-error-count =
+    { $readings ->
+        [one] { $readings } Lesung für { $chars } Zeichen.
+       *[other] { $readings } Lesungen für { $chars } Zeichen.
+    }
+text-reading-error-layout = Die Lesung konnte nicht gesetzt werden.

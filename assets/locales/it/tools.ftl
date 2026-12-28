@@ -1203,3 +1203,27 @@ balloon-choose-link-balloon = Tocca un’altra nuvoletta da collegare
 balloon-choose-panel-shape = Tocca una forma chiusa per ritagliare
 balloon-remove-tail = Rimuovi coda
 balloon-make-balloon = Trasforma in nuvoletta
+text-reading-action = Lettura…
+text-reading-label = Lettura
+text-reading-previous = Precedente
+text-reading-next = Successivo
+text-reading-remove-one = Rimuovi lettura
+text-reading-remove-many = Rimuovi letture
+text-reading-select-first = Seleziona prima le lettere.
+text-reading-one-box = Scegli una sola casella di testo.
+text-reading-error-line-break = Inserisci una sola riga.
+text-reading-error-space = Inserisci uno spazio tra le letture.
+text-reading-error-tone = Controlla il segno di tono.
+text-reading-error-too-long = Questa lettura è troppo lunga.
+text-reading-error-count =
+    { $readings ->
+        [one] { $readings } lettura per { $chars ->
+            [one] { $chars } carattere.
+           *[other] { $chars } caratteri.
+        }
+       *[other] { $readings } letture per { $chars ->
+            [one] { $chars } carattere.
+           *[other] { $chars } caratteri.
+        }
+    }
+text-reading-error-layout = Impossibile impaginare la lettura.
