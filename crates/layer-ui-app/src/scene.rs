@@ -1318,6 +1318,7 @@ pub(crate) fn update_snapshot(
                     });
                     let chrome_ready = HostState::glass_prepared(&next);
                     state.screen_switch.begin_open(element, hero_pose, reduced_motion, chrome_ready, now_ns, motion);
+                    state.screen_switch_turns = source.applied_quarter_turns;
                 }
             } else {
                 scroll_if_first(state, hero_key);
@@ -1326,6 +1327,7 @@ pub(crate) fn update_snapshot(
                     if let Some((_, tile_rect)) = element { state.screen_switch.retarget(tile_rect, hero_pose, now_ns, motion, |p, _| p); }
                 } else {
                     state.screen_switch.begin_close(element, hero_pose, reduced_motion || prev.is_some_and(|p| cont && p.reduced), now_ns, motion);
+                    state.screen_switch_turns = source.applied_quarter_turns;
                     if capture_pending && presented.is_none() { state.screen_switch.await_close_hero(); }
                 }
             }
@@ -1444,19 +1446,17 @@ pub(crate) fn build_scene_inner(
     let flight_resolved = if repaint.is_some() { state.layout.resolved.as_deref() } else { pre_resolved.as_ref() };
     let gallery_phone = flight_resolved.is_some_and(|r| r.phone.is_some());
     let motion_tokens = CAPY_METRICS.motion.shared_element();
-    let snap_pair = state.layout.snapshot.as_deref().zip(snapshot.as_deref());
-    let turn_changed = snap_pair.is_some_and(|(p, n)| {
+    let turn_changed = state.layout.snapshot.as_deref().zip(snapshot.as_deref()).is_some_and(|(p, n)| {
         p.geometry_epoch != n.geometry_epoch || p.applied_quarter_turns != n.applied_quarter_turns
     });
-    let turn_quarters = snap_pair
-        .filter(|(p, n)| turn_changed && p.gallery.active_key() == n.gallery.active_key())
-        .map_or(0, |(p, n)| u32::from(n.applied_quarter_turns.wrapping_sub(p.applied_quarter_turns) % 4));
     let layout_changed = state.layout.resolved.as_deref().zip(flight_resolved).is_some_and(|(p, n)| {
         p.work_area != n.work_area || p.phone.as_ref().map(|x| x.landscape) != n.phone.as_ref().map(|x| x.landscape)
     });
     if (viewport != prev_viewport || scale != prev_scale || turn_changed || layout_changed)
         && state.screen_switch.is_animating()
     {
+        let next_turns = snapshot.as_deref().map(|s| s.applied_quarter_turns);
+        let turn_quarters = next_turns.map_or(0, |next| u32::from(next.wrapping_sub(state.screen_switch_turns) % 4));
         let hero_key = state.screen_switch.hero_key().unwrap_or(0);
         let use_live = snapshot.as_deref().is_some_and(|s| state.pending_open().is_none_or(|o| s.gallery.active_key() == o.key()));
         let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), flight_resolved, viewport, scale, use_live);
@@ -1495,9 +1495,12 @@ pub(crate) fn build_scene_inner(
                 } else {
                     pose
                 };
-                pose.turn_quarters(prev_viewport, turn_quarters)
+                pose.turn_quarters(prev_viewport, viewport, prev_scale / scale, turn_quarters)
             },
         );
+        if let Some(next) = next_turns {
+            state.screen_switch_turns = next;
+        }
     }
     let glass_prepared = !theme.uses_glass() || snapshot.as_deref().is_some_and(|s| s.glass_prepared);
     let switch_was_animating = state.screen_switch.is_animating();

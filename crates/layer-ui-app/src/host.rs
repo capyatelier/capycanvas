@@ -576,6 +576,7 @@ pub(crate) struct HostState {
     pub(crate) demand: RefCell<crate::panel_ctx::PanelRenderOutput>,
     pub(crate) retained_demand: RefCell<HashMap<ComponentKey, crate::panel_ctx::PanelRenderOutput>>,
     pub(crate) screen_switch: ctk::ScreenSwitch,
+    pub(crate) screen_switch_turns: u8,
     pub(crate) canvas_cursor: CursorIcon,
     pub(crate) gallery_screen_last: Option<layer_ui::gallery::ScreenMode>,
     pub(crate) gallery_last_ack: u64,
@@ -694,6 +695,7 @@ impl HostState {
             demand: RefCell::default(),
             retained_demand: RefCell::default(),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
+            screen_switch_turns: 0,
             canvas_cursor: CursorIcon::Default,
             gallery_screen_last: None,
             gallery_last_ack: 0,
@@ -2088,6 +2090,9 @@ impl WorkspaceHost {
                 }
                 let scrub_element = install_scrub_flight(&mut self.state);
                 self.state.screen_switch.scrub_close(scrub_element, bounds.hero_pose(has_presented), ctk::ScrubSample { progress, now_ns }, reduced, motion);
+                if let Some(snap) = self.state.snapshot.as_deref() {
+                    self.state.screen_switch_turns = snap.applied_quarter_turns;
+                }
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -2118,6 +2123,9 @@ impl WorkspaceHost {
                 } else {
                     let close_element = install_scrub_flight(&mut self.state);
                     self.state.screen_switch.begin_close(close_element, bounds.hero_pose(has_presented), reduced || immediate, now_ns, motion);
+                    if let Some(snap) = self.state.snapshot.as_deref() {
+                        self.state.screen_switch_turns = snap.applied_quarter_turns;
+                    }
                 }
                 let dispatch_seq = self.peek_action_seq();
                 let clean_fallback = self.state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);

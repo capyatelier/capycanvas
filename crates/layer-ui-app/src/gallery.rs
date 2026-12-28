@@ -490,6 +490,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     let reduced = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
     let chrome_ready = crate::host::HostState::glass_prepared(&snap);
     state.screen_switch.begin_open(Some((key.get(), tile_rect)), bounds.hero_pose(presented.is_some()), reduced, chrome_ready, now_ns, CAPY_METRICS.motion.shared_element());
+    state.screen_switch_turns = snap.applied_quarter_turns;
     state.pending_full_redraw = true;
 }
 
@@ -9155,5 +9156,247 @@ mod tests {
         let snap3 = host.snapshot().expect("resized departing snapshot");
         assert_eq!(snap3.camera.viewport, [800, 390]);
         assert!((snap3.camera.rotation - snap_rot).abs() < 1e-3, "90 deg gesture plus resize without turn must not invent a turn");
+    }
+
+    #[test]
+    fn turn_mid_flight_with_changed_footprint_scale_and_adoption_preserves_centred_physical_corners() {
+        use crate::tests::OutcomeActions;
+        use layer_ui::gallery::{GalleryFlight, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
+        let portrait = [411.0f32, 674.0];
+        let landscape = [786.0f32, 275.0];
+        let mut session = test_session_with_preset(Platform::Android, [411, 674], WorkspacePreset::Painter);
+        let _ = session.set_device_class(layer_ui::DeviceClass::Phone);
+        let base = apply_host_measurements(&mut session, portrait, 1.0, 1);
+        let k_a = DrawingKey::new(51).unwrap();
+        let k_b = DrawingKey::new(52).unwrap();
+        let ref_a = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("alpha.capy").unwrap() };
+        let ref_b = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("beta.capy").unwrap() };
+        let item_a = GalleryItem::Drawing(GalleryDrawing {
+            id: ref_a.clone(), name: "Alpha".into(), stack: None, canvas_size: Some([1200, 800]),
+            modified_ms: 1, bytes: 1, cloud: CloudState::Local, on_this_device: true, open_tab: Some(1),
+            deleted_ms: None, original_stack: None, has_import_report: false, has_import_notes: false, importing: false,
+        });
+        let item_b = GalleryItem::Drawing(GalleryDrawing {
+            id: ref_b.clone(), name: "Beta".into(), stack: None, canvas_size: Some([900, 1200]),
+            modified_ms: 2, bytes: 2, cloud: CloudState::Local, on_this_device: true, open_tab: None,
+            deleted_ms: None, original_stack: None, has_import_report: false, has_import_notes: false, importing: false,
+        });
+        let tex_a = 8101u64;
+        let tex_b = 8102u64;
+
+        let rect_corners = |rect: ctk_scene::Rect, rot: ctk_scene::Rotation| -> [[f32; 2]; 4] {
+            let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            [
+                [rect.x, rect.y],
+                [rect.x + rect.width, rect.y],
+                [rect.x + rect.width, rect.y + rect.height],
+                [rect.x, rect.y + rect.height],
+            ]
+            .map(|pt| rot.about(pt, center))
+        };
+        let centred_phys = |pt: [f32; 2], vp: [f32; 2], scale: f32| -> [f32; 2] {
+            [(pt[0] - vp[0] * 0.5) * scale, (pt[1] - vp[1] * 0.5) * scale]
+        };
+        let turn_phys = |[x, y]: [f32; 2], q: u32| -> [f32; 2] {
+            match q % 4 {
+                1 => [y, -x],
+                2 => [-x, -y],
+                3 => [-y, x],
+                _ => [x, y],
+            }
+        };
+        let find_tex = |scene: &ctk_scene::SceneTransaction, id: u64| -> Option<(ctk_scene::Rect, ctk_scene::Rotation)> {
+            scene.display_list.commands.iter().rev().find_map(|c| match *c {
+                ctk_scene::DrawCmd::Image { rect, rotation, texture_id, clip, .. } if texture_id == id => {
+                    let visible = if rotation == ctk_scene::Rotation::IDENTITY && let Some(c) = clip.and_then(|cid| scene.clips.get(cid)) {
+                        rect.intersect(c.rect)
+                    } else {
+                        rect
+                    };
+                    Some((visible, rotation))
+                }
+                _ => None,
+            })
+        };
+        let assert_corners_match = |label: &str, expected: [[f32; 2]; 4], got: [[f32; 2]; 4], tol: f32| {
+            for (corner, (e, g)) in expected.iter().zip(got.iter()).enumerate() {
+                let err = (e[0] - g[0]).hypot(e[1] - g[1]);
+                assert!(
+                    err <= tol,
+                    "{label}: corner {corner} jumped {err:.2}px > {tol:.2}px (expected={e:?}, got={g:?})",
+                );
+            }
+        };
+
+        let make_snap = |screen, active: Option<&GalleryRef>, doc_size: [u32; 2], flight: Option<GalleryFlight>, epoch: u64, ack: u64, vp: [f32; 2], scale: f32, next_vp: [f32; 2], next_scale: f32, turn_after: u32| {
+            let mut items = vec![item_a.clone(), item_b.clone()];
+            if active == Some(&ref_b) && let GalleryItem::Drawing(ref mut d) = items[1] {
+                d.open_tab = Some(2);
+            }
+            let view = GalleryView {
+                screen,
+                flight,
+                active_drawing: active.cloned(),
+                active_canvas_size: Some(doc_size),
+                items,
+                ref_keys: Arc::new([(ref_a.clone(), k_a), (ref_b.clone(), k_b)].into()),
+                ..GalleryView::default()
+            };
+            let mut s = (*gallery_snapshot(&base, view)).clone();
+            s.geometry_epoch = epoch;
+            s.acked_action_seq = ack;
+            s.launch = layer_ui::LaunchView::SETTLED;
+            let cam = Arc::make_mut(&mut s.camera);
+            cam.viewport = [(vp[0] * scale).round() as u32, (vp[1] * scale).round() as u32];
+            cam.work_area = [0.0, 0.0, cam.viewport[0] as f32, cam.viewport[1] as f32];
+            *cam = cam.opening(doc_size, s.layout_input.canvas_fit(vp));
+            if turn_after != 0 {
+                s.applied_quarter_turns = (turn_after % 4) as u8;
+                let next_phys = [(next_vp[0] * next_scale).round() as u32, (next_vp[1] * next_scale).round() as u32];
+                cam.resize_rotated(next_phys, turn_after);
+            }
+            Arc::new(s)
+        };
+
+        let cases = [
+            ("browser open q1", true, portrait, 1.0f32, landscape, 1.0f32, 1u32),
+            ("browser close q1", false, portrait, 1.0, landscape, 1.0, 1),
+            ("browser open q3", true, portrait, 1.0, landscape, 1.0, 3),
+            ("browser close q3", false, portrait, 1.0, landscape, 1.0, 3),
+            ("scale open q1", true, portrait, 2.0, landscape, 3.0, 1),
+            ("scale close q1", false, portrait, 2.0, landscape, 3.0, 1),
+            ("q2 resize open", true, portrait, 1.0, [520.0, 600.0], 1.0, 2),
+            ("q2 resize close", false, portrait, 1.0, [520.0, 600.0], 1.0, 2),
+        ];
+
+        let arrivals = ["size with turn", "size first", "turn first"];
+        for ((case, open, vp0, sc0, vp1, sc1, turns), arrival) in cases.into_iter().flat_map(|case| arrivals.map(|arrival| (case, arrival))) {
+            let label = &format!("{case}, {arrival}");
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            let mut now_ns = 1_000_000_000u64;
+            let start_screen = if open { ScreenMode::Gallery } else { ScreenMode::Canvas };
+            let start_snap = make_snap(start_screen, Some(&ref_a), [1200, 800], None, 1, 0, vp0, sc0, vp0, sc0, 0);
+            host.update_snapshot(start_snap, now_ns);
+            prepare_glass(&mut host, true, now_ns);
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp0, sc0, Some(true), now_ns);
+
+            let serial = next_test_serial();
+            let mut flight = GalleryFlight::new(serial, None, if open { Dir::Open } else { Dir::Close }, Target::Card(k_a), Phase::Adopted);
+            flight.whole = Some(tex_a);
+            flight.capture_pending = false;
+            let fly_screen = if open { ScreenMode::Canvas } else { ScreenMode::Gallery };
+            let fly_snap = make_snap(fly_screen, Some(&ref_a), [1200, 800], Some(flight.clone()), 1, 0, vp0, sc0, vp0, sc0, 0);
+            now_ns += 16_000_000;
+            host.update_snapshot(fly_snap, now_ns);
+            let mut pre_built = host.build_scene(vp0, sc0, Some(true), now_ns);
+            for _ in 0..80 {
+                let p = switch_sample(&host, now_ns).hero_progress;
+                if (open && p <= 0.45) || (!open && p >= 0.45) { break; }
+                now_ns += 8_000_000;
+                pre_built = host.build_scene(vp0, sc0, Some(true), now_ns);
+            }
+            assert!(host.screen_switch().is_animating(), "{label}: must still animate before turn");
+            let (pre_rect, pre_rot) = find_tex(&pre_built.scene, tex_a).unwrap_or_else(|| panic!("{label}: missing pre-turn hero"));
+            let expected = rect_corners(pre_rect, pre_rot)
+                .map(|pt| turn_phys(centred_phys(pt, vp0, sc0), turns));
+
+            let turned_snap = make_snap(fly_screen, Some(&ref_a), [1200, 800], Some(flight.clone()), 2, 0, vp0, sc0, vp1, sc1, turns);
+            if arrival == "size first" {
+                let _ = host.build_scene(vp1, sc1, Some(true), now_ns);
+            }
+            host.update_snapshot(turned_snap, now_ns);
+            if arrival == "turn first" {
+                let _ = host.build_scene(vp0, sc0, Some(true), now_ns);
+            }
+            let post_built = host.build_scene(vp1, sc1, Some(true), now_ns);
+            let (post_rect, post_rot) = find_tex(&post_built.scene, tex_a).unwrap_or_else(|| panic!("{label}: missing post-turn hero"));
+            let got = rect_corners(post_rect, post_rot).map(|pt| centred_phys(pt, vp1, sc1));
+            assert_corners_match(label, expected, got, 1.5 * sc1);
+
+            if open {
+                let mut ready_flight = flight;
+                ready_flight.ready = true;
+                let ready_snap = make_snap(fly_screen, Some(&ref_a), [1200, 800], Some(ready_flight), 2, 0, vp0, sc0, vp1, sc1, turns);
+                host.update_snapshot(ready_snap, now_ns + 500_000_000);
+            }
+            let _ = host.build_scene(vp1, sc1, Some(true), now_ns + 2_000_000_000);
+            let settled = host.build_scene(vp1, sc1, Some(true), now_ns + 3_000_000_000);
+            assert!(!host.screen_switch().is_animating(), "{label}: must settle after turn");
+            let want_target = if open { ctk::ScreenTarget::Primary } else { ctk::ScreenTarget::Secondary };
+            assert_eq!(host.screen_switch().target(), want_target, "{label}: settled target");
+            assert_eq!(settled.hides_live_canvas, !open, "{label}: settled live canvas visibility");
+        }
+
+        let mut adopt_host = WorkspaceHost::with_platform(Platform::Android);
+        let mut now_ns = 1_000_000_000u64;
+        let gallery_snap = make_snap(ScreenMode::Gallery, Some(&ref_a), [1200, 800], None, 1, 0, portrait, 1.0, portrait, 1.0, 0);
+        adopt_host.update_snapshot(gallery_snap, now_ns);
+        adopt_host.set_gallery_thumb(super::gallery_thumb_key(&ref_b), ctk::hash_key((2u64, 2u64)), tex_b, [900, 1200]);
+        prepare_glass(&mut adopt_host, true, now_ns);
+        now_ns += 16_000_000;
+        let _ = adopt_host.build_scene(portrait, 1.0, Some(true), now_ns);
+
+        let tile_b = gallery_part_rect(&adopt_host, item_part(&adopt_host, 1));
+        now_ns += 16_000_000;
+        let click_out = adopt_host.pointer_click(rect_center(tile_b), portrait, now_ns);
+        let open_action = click_out.ui_actions().find(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenDrawing { .. } })).cloned().expect("click emits OpenDrawing");
+        let dispatch_seq = adopt_host.next_action_seq();
+        adopt_host.bind_gallery_dispatch_seq(&open_action, dispatch_seq);
+        assert_eq!(adopt_host.screen_switch().hero_key(), Some(k_b.get()), "pending flight started for B");
+
+        now_ns += 48_000_000;
+        let pre_adopt = adopt_host.build_scene(portrait, 1.0, Some(true), now_ns);
+        assert!(adopt_host.screen_switch().is_animating(), "pending B flight must animate");
+        let (pre_b_rect, pre_b_rot) = find_tex(&pre_adopt.scene, tex_b).expect("pending B hero texture");
+        let expected_b = rect_corners(pre_b_rect, pre_b_rot)
+            .map(|pt| turn_phys(centred_phys(pt, portrait, 1.0), 1));
+
+        let serial_b = next_test_serial();
+        let mut adopted_flight = GalleryFlight::new(serial_b, Some(dispatch_seq), Dir::Open, Target::Card(k_b), Phase::Adopted);
+        adopted_flight.whole = Some(tex_b);
+        let adopted_snap = make_snap(ScreenMode::Canvas, Some(&ref_b), [900, 1200], Some(adopted_flight.clone()), 2, dispatch_seq, portrait, 1.0, landscape, 1.0, 1);
+        adopt_host.update_snapshot(adopted_snap, now_ns);
+        let post_adopt = adopt_host.build_scene(landscape, 1.0, Some(true), now_ns);
+        let (post_b_rect, post_b_rot) = find_tex(&post_adopt.scene, tex_b).expect("adopted B hero texture after turn");
+        let got_b = rect_corners(post_b_rect, post_b_rot).map(|pt| centred_phys(pt, landscape, 1.0));
+        assert_corners_match("pending->adopted + q1", expected_b, got_b, 1.5);
+
+        adopted_flight.ready = true;
+        let settled_b_snap = make_snap(ScreenMode::Canvas, Some(&ref_b), [900, 1200], Some(adopted_flight), 2, dispatch_seq, portrait, 1.0, landscape, 1.0, 1);
+        adopt_host.update_snapshot(settled_b_snap, now_ns + 500_000_000);
+        let _ = adopt_host.build_scene(landscape, 1.0, Some(true), now_ns + 2_000_000_000);
+        let final_b = adopt_host.build_scene(landscape, 1.0, Some(true), now_ns + 3_000_000_000);
+        assert!(!adopt_host.screen_switch().is_animating(), "adopted B must settle");
+        assert_eq!(adopt_host.screen_switch().target(), ctk::ScreenTarget::Primary);
+        assert!(!final_b.hides_live_canvas);
+
+        let mut fresh_host = WorkspaceHost::with_platform(Platform::Android);
+        let t0 = 1_000_000_000u64;
+        let canvas_snap = make_snap(ScreenMode::Canvas, Some(&ref_a), [1200, 800], None, 1, 0, portrait, 1.0, portrait, 1.0, 0);
+        fresh_host.update_snapshot(canvas_snap, t0);
+        prepare_glass(&mut fresh_host, true, t0);
+        let _ = fresh_host.build_scene(portrait, 1.0, Some(true), t0 + 16_000_000);
+        let fresh_seq = fresh_host.next_action_seq();
+        let mut fresh_close = GalleryFlight::new(next_test_serial(), Some(fresh_seq), Dir::Close, Target::Card(k_a), Phase::Adopted);
+        fresh_close.whole = Some(tex_a);
+        let fresh_snap = make_snap(ScreenMode::Gallery, None, [1200, 800], Some(fresh_close), 2, fresh_seq, portrait, 1.0, landscape, 1.0, 1);
+        fresh_host.update_snapshot(Arc::clone(&fresh_snap), t0 + 32_000_000);
+        let fresh_built = fresh_host.build_scene(landscape, 1.0, Some(true), t0 + 32_000_000);
+        let (fresh_rect, fresh_rot) = find_tex(&fresh_built.scene, tex_a).expect("fresh coalesced close+turn hero");
+        let want_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
+            ctk_scene::Rect::from_size(landscape),
+            landscape,
+            1.0,
+            Some([1200, 800]),
+            Some(&fresh_snap.camera),
+        );
+        let (want_rect, want_deg) = want_bounds.rotated_paper.expect("turned landscape canvas bounds");
+        assert_corners_match(
+            "fresh close + q1 must not double-rotate",
+            rect_corners(want_rect, ctk_scene::Rotation::degrees(want_deg)),
+            rect_corners(fresh_rect, fresh_rot),
+            2.0,
+        );
     }
 }

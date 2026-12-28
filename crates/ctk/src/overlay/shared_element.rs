@@ -35,19 +35,30 @@ impl HeroPose {
         Self { rect, degrees }
     }
 
-    pub fn turn_quarters(self, [w, h]: [f32; 2], turns: u32) -> Self {
+    pub fn turn_quarters(
+        self,
+        [ow, oh]: [f32; 2],
+        [nw, nh]: [f32; 2],
+        scale_ratio: f32,
+        turns: u32,
+    ) -> Self {
         let q = turns % 4;
-        if q == 0 {
-            return self;
-        }
-        let (cx, cy) = (self.rect.x + self.rect.width * 0.5, self.rect.y + self.rect.height * 0.5);
-        let (nx, ny) = match q {
-            1 => (cy, w - cx),
-            2 => (w - cx, h - cy),
-            _ => (h - cy, cx),
+        let dx = self.rect.x + self.rect.width * 0.5 - ow * 0.5;
+        let dy = self.rect.y + self.rect.height * 0.5 - oh * 0.5;
+        let (rx, ry) = match q {
+            0 => (dx, dy),
+            1 => (dy, -dx),
+            2 => (-dx, -dy),
+            _ => (-dy, dx),
         };
-        let rect = Rect::new(nx - self.rect.width * 0.5, ny - self.rect.height * 0.5, self.rect.width, self.rect.height);
-        Self { rect, degrees: wrap_degrees(self.degrees - 90.0 * q as f32) }
+        let w = self.rect.width * scale_ratio;
+        let h = self.rect.height * scale_ratio;
+        let nx = nw * 0.5 + rx * scale_ratio;
+        let ny = nh * 0.5 + ry * scale_ratio;
+        Self {
+            rect: Rect::new(nx - w * 0.5, ny - h * 0.5, w, h),
+            degrees: wrap_degrees(self.degrees - 90.0 * q as f32),
+        }
     }
 }
 
@@ -1904,8 +1915,8 @@ mod tests {
     fn retarget_with_remaps_opening_closing_scrub_reverse_and_revealing_poses() {
         let motion = MotionTokens::DEFAULT.shared_element();
         let vp = [800.0f32, 800.0];
-        let flip180 = |p: HeroPose, _: f32| p.turn_quarters(vp, 2);
-        let rot90 = |p: HeroPose, _: f32| p.turn_quarters(vp, 1);
+        let flip180 = |p: HeroPose, _: f32| p.turn_quarters(vp, vp, 1.0, 2);
+        let rot90 = |p: HeroPose, _: f32| p.turn_quarters(vp, vp, 1.0, 1);
         let tile_a = Rect::new(40.0, 100.0, 200.0, 160.0);
         let canvas_a = Rect::new(0.0, 0.0, 800.0, 800.0);
         let tile_b = Rect::new(560.0, 540.0, 200.0, 160.0);
@@ -1967,5 +1978,24 @@ mod tests {
             }
             assert!(!revealing.is_animating(), "revealing reduced={reduced} must settle after retarget");
         }
+
+        let centered = HeroPose::new(Rect::new(105.5, 237.0, 200.0, 200.0), 15.0);
+        let browser_q1 = centered.turn_quarters([411.0, 674.0], [786.0, 275.0], 1.0, 1);
+        assert!(near(browser_q1, HeroPose::new(Rect::new(293.0, 37.5, 200.0, 200.0), -75.0)));
+
+        let offset = HeroPose::new(Rect::new(185.5, 277.0, 120.0, 80.0), 30.0);
+        let scaled_q1 = offset.turn_quarters([411.0, 674.0], [786.0, 275.0], 2.0 / 3.0, 1);
+        assert!(near(
+            scaled_q1,
+            HeroPose::new(Rect::new(393.0 - 40.0 / 3.0 - 40.0, 137.5 - 80.0 / 3.0 - 80.0 / 3.0, 80.0, 160.0 / 3.0), -60.0),
+        ));
+
+        let sized = offset.turn_quarters([411.0, 674.0], [786.0, 275.0], 2.0 / 3.0, 0);
+        assert!(near(sized.turn_quarters([786.0, 275.0], [786.0, 275.0], 1.0, 1), scaled_q1));
+        let turned = offset.turn_quarters([411.0, 674.0], [411.0, 674.0], 1.0, 1);
+        assert!(near(turned.turn_quarters([411.0, 674.0], [786.0, 275.0], 2.0 / 3.0, 0), scaled_q1));
+
+        let resized_q2 = offset.turn_quarters([411.0, 674.0], [520.0, 600.0], 1.0, 2);
+        assert!(near(resized_q2, HeroPose::new(Rect::new(260.0 - 40.0 - 60.0, 300.0 + 20.0 - 40.0, 120.0, 80.0), -150.0)));
     }
 }
