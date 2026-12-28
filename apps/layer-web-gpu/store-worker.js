@@ -28,7 +28,7 @@ function parts(name,empty=false) {
   return result;
 }
 async function directory(name,create=false) {
-  let current=await (root??=navigator.storage.getDirectory().then(root=>root.getDirectoryHandle('capy-session-store',{create:true})));
+  let current=await (root??=navigator.storage.getDirectory().then(root=>root.getDirectoryHandle('capy-session-store',{create:true})).catch(error=>{root=undefined;throw error;}));
   for(const part of parts(name,true))current=await current.getDirectoryHandle(part,{create});
   return current;
 }

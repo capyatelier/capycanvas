@@ -5,10 +5,11 @@ import {launchChrome} from '../../tools/cdp.mjs';
 
 const modules=new Map(await Promise.all(['store-worker-client.js','store-worker.js','store-sources.js','legacy-restart-store.js','file-handles.js']
   .map(async path=>['/'+path,await readFile(new URL(path,import.meta.url))])));
-const requests=[];
+const requests=[],refuseOnce=`{const storage=StorageManager.prototype,open=storage.getDirectory;storage.getDirectory=async()=>{storage.getDirectory=open;throw Error('Storage refused');};}`;
 const server=createServer((request,response)=>{
-  requests.push(request.url);const source=modules.get(request.url);
+  requests.push(request.url);const source=modules.get(request.url.replace(/^\/refused/,''));
   response.setHeader('Content-Type',source?'text/javascript':'text/html');
+  if(request.url==='/refused/store-worker.js')response.write(refuseOnce);
   response.end(source??'<!doctype html><link rel="icon" href="data:,"><title>Private storage worker test</title>');
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser;
@@ -40,6 +41,8 @@ try {
     await directory.getDirectoryHandle('empty',{create:true});const empty=await call('remove',{name:'scheduler/empty'});
     const remaining=await call('list',{name:'scheduler'});
     await call('release',{name:'scheduler'});
+    const refused=(await import('/refused/store-worker-client.js')).createStoreWorker(()=>{}),list=()=>refused({operation:'list',metadata:{name:'scheduler'},buffers:[]}).then(()=>'listed',error=>error.message);
+    const retried=[await list(),await list()];
     const thumbCount=66,thumbName=i=>i.toString(16).padStart(16,'0')+'_1000_256.thumb',thumbPayload=i=>{
       const bytes=new Uint8Array(64);
       bytes.set([67,84,72,50,64,0,0,0,48,0,0,0,0],0);
@@ -65,12 +68,13 @@ try {
       await call('thumb-write',{name:thumbName(i)},[thumbPayload(i)]);
     }
     const t600=performance.now(),listed600=await reloaded({operation:'thumb-list',metadata:{},buffers:[]}),thumb600Ms=performance.now()-t600;
-    return {reads:reads.length,bytes:reads.reduce((sum,result)=>sum+result.buffers[0].byteLength,0),elapsed_ms:elapsed,exact,mismatch,strict,corrupt,quota_epoch:facts.epoch,origin:location.origin,removals:[opened,closed,absent,empty],remaining,thumb_before_reload:beforeReload.entries.length,thumb_after_reload:afterReload.entries.length,thumb_600_count:listed600.entries.length,thumb_list_66_ms:+thumb66Ms.toFixed(2),thumb_list_600_ms:+thumb600Ms.toFixed(2),thumb_header_ok:listed600.entries.every(e=>e.header.length===13&&e.header[0]===67&&e.header[1]===84&&e.header[2]===72&&e.header[3]===50),thumb_first_byte_ok:firstRead.found&&firstRead.buffers[0].byteLength===64&&firstRead.buffers[0][13]===0,thumb_removed_missing:removedRead.found===false,thumb_orphan_cleaned:orphanGone};
+    return {reads:reads.length,bytes:reads.reduce((sum,result)=>sum+result.buffers[0].byteLength,0),elapsed_ms:elapsed,exact,retried,mismatch,strict,corrupt,quota_epoch:facts.epoch,origin:location.origin,removals:[opened,closed,absent,empty],remaining,thumb_before_reload:beforeReload.entries.length,thumb_after_reload:afterReload.entries.length,thumb_600_count:listed600.entries.length,thumb_list_66_ms:+thumb66Ms.toFixed(2),thumb_list_600_ms:+thumb600Ms.toFixed(2),thumb_header_ok:listed600.entries.every(e=>e.header.length===13&&e.header[0]===67&&e.header[1]===84&&e.header[2]===72&&e.header[3]===50),thumb_first_byte_ok:firstRead.found&&firstRead.buffers[0].byteLength===64&&firstRead.buffers[0][13]===0,thumb_removed_missing:removedRead.found===false,thumb_orphan_cleaned:orphanGone};
   })()`);
   assert.equal(result.reads,100);assert.equal(result.bytes,900);assert.equal(result.exact,true);
   assert.equal(result.mismatch,true,'A different CRC is rejected');assert.equal(result.strict,true,'CRC comparison cannot coerce an incorrect type');
   assert.equal(result.corrupt,true,'Changed file bytes fail the original CRC');
   assert.equal(result.quota_epoch,17);
+  assert.deepEqual(result.retried,['Storage refused','listed'],'A refused store opens on the next request');
   assert.deepEqual(result.removals.map(value=>value.scope),Array(4).fill(result.origin),'Removal evidence stays in the actual origin');
   assert.deepEqual(result.removals.map(value=>value.bytes),[9,3,0,0],'Open and closed files report actual bytes; absent files and empty directories report zero');
   assert.deepEqual(result.remaining,[],'Removal closes handles and deletes the actual OPFS entries');
