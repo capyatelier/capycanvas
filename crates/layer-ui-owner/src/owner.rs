@@ -7432,6 +7432,32 @@ mod tests {
     }
 
     #[test]
+    fn hiding_right_after_a_recovery_copy_copies_the_newest_change_too() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        let idle = |runtime: &OwnerRuntime| runtime.recovery.as_ref().is_some_and(|recovery| recovery.is_idle());
+        let copied = |runtime: &OwnerRuntime| runtime.recovery.as_ref()
+            .is_some_and(|recovery| recovery.is_idle() && recovery.is_current(runtime.drawing_tabs.selected(), &runtime.session.session_stamp()));
+        for copying in [false, true] {
+            let dir = std::env::temp_dir().join(format!("capy-owner-hide-copy-{}", layer_core::PortableId::random()));
+            let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&dir)));
+            let add_layer = |owner: &mut super::fixture::OwnerFixture| owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+            add_layer(&mut owner);
+            turn_until(&mut owner, "the first copy", &copied);
+            add_layer(&mut owner);
+            if copying {
+                turn_until(&mut owner, "a copy under way", &|runtime| !idle(runtime));
+                add_layer(&mut owner);
+            }
+            owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
+            owner.turn();
+            turn_until(&mut owner, "the background work", &|runtime| runtime.recovery.as_ref().unwrap().checkpointed(web_time::Instant::now()));
+            assert!(copied(owner.runtime()), "copying {copying}: the newest layer is in the recovery copy");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn words_whose_font_is_still_on_its_way_are_in_the_drawing_when_the_app_hides_or_closes() {
         use ctk_runtime::lifecycle::Lifecycle;
         use layer_core::authored::{text::TextState, vector::Record};

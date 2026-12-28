@@ -427,7 +427,7 @@ impl OwnerRuntime {
         Ok(live)
     }
 
-    fn recovery_captures(&mut self, force: bool) -> Result<(Vec<SessionDrawing>, u64, Vec<Capture>), String> {
+    fn recovery_captures(&mut self, clean_exit: bool) -> Result<(Vec<SessionDrawing>, u64, Vec<Capture>), String> {
         let placeholder = self.recovery_placeholder();
         let selected = self.drawing_tabs.selected();
         let order = self.drawing_tabs.order().to_vec();
@@ -444,8 +444,11 @@ impl OwnerRuntime {
             }
             let drawing = SessionDrawing { id, key: stores.bind(id, None)?.key().to_owned() };
             let stamp = session.session_stamp();
-            let due = stores.checkpoint_due(id, stamp.clone(), force)?;
-            if !session.recovery_document().busy && (due || (force && stores.is_current(id, &stamp))) {
+            let due = match stores.checkpoint_due(id, stamp.clone(), clean_exit || self.backgrounded) {
+                Err(_) if !clean_exit => false,
+                due => due?,
+            };
+            if !session.recovery_document().busy && (due || (clean_exit && stores.is_current(id, &stamp))) {
                 let captured = session.capture_session().and_then(|capture| {
                     let context = (due && id == selected).then(|| session.engine().backend().capture_context()).transpose()?;
                     Ok((capture, context))
@@ -467,7 +470,7 @@ impl OwnerRuntime {
         for held in recovery.held.values() {
             let drawing = SessionDrawing { id: held.id, key: held.key.clone() };
             let current = stores.is_current(held.id, &held.stamp);
-            if !current || force {
+            if !current || clean_exit {
                 captures.push(Capture {
                     drawing: drawing.clone(),
                     capture: held.capture.clone(),
