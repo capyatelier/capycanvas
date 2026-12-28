@@ -1486,11 +1486,16 @@ fn prepare_wet_microbatch(
             fresh: [r, g, b, factors.empty_alpha],
             load_axes: [cos / rx, sin / rx, -sin / side, cos / side],
         });
+        let [fx, fy] = if binned.tilt_fade {
+            [extra.fade_grain_lod[0], extra.fade_grain_lod[1]]
+        } else {
+            [0.0; 2]
+        };
         pickups[copy].push(WetPickupDab {
             center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
             rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
             fg_hold: [r, g, b, factors.hold],
-            tip_fade: [extra.params[0], extra.params[1], extra.fade_grain_lod[0], extra.fade_grain_lod[1]],
+            tip_fade: [extra.params[0], extra.params[1], fx, fy],
             evened: [evened[0], evened[1], x / rx, y / ry],
             load_pose: [cos, sin, rx, side],
         });

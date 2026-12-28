@@ -15953,9 +15953,9 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
             img.bytes[y * img.stride as usize + x]
         }
     };
-    assert!(pixel_at(&px_ph, 128, 56, 64)[3] > 0.8 && pixel_at(&px_ph, 128, 72, 64)[3] == 0.0, "ordered wet Multiply phase must use zero extra offset");
-    assert!(pixel_at(&px_phs, 128, 56, 64)[3] > 0.8 && pixel_at(&px_phs, 128, 72, 64)[3] == 0.0, "ordered wet split phase mismatch");
-    assert!(strip_alpha(&strip_ph, 56, 64) > 200 && strip_alpha(&strip_ph, 72, 64) == 0, "ordered wet strip phase mismatch");
+    assert!(pixel_at(&px_ph, 128, 56, 64)[3] == 0.0 && pixel_at(&px_ph, 128, 72, 64)[3] > 0.8, "ordered wet Multiply must keep fade.xy half-period offset");
+    assert!(pixel_at(&px_phs, 128, 56, 64)[3] == 0.0 && pixel_at(&px_phs, 128, 72, 64)[3] > 0.8, "ordered wet split phase mismatch");
+    assert!(strip_alpha(&strip_ph, 56, 64) == 0 && strip_alpha(&strip_ph, 72, 64) > 200, "ordered wet strip phase mismatch");
 
     let mut dry_phase_style = phase_style;
     dry_phase_style.wet_mix = Default::default();

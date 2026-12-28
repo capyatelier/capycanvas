@@ -861,7 +861,7 @@ fn wet_grain(
     let ordered_grain = (grain_mode & 32u) != 0u;
     var g = 1.0;
     if (flags & FLAG_MOVING_GRAIN) != 0u {
-        let goff = select(wet_dabs.plots[plot_idx].extra.post.xy, vec2<f32>(0.0), ordered_grain);
+        let goff = select(wet_dabs.plots[plot_idx].extra.post.xy, wet_dabs.plots[plot_idx].extra.fade_grain_lod.xy, ordered_grain);
         g = sample_grain_dab(d, wet_dabs.plots[plot_idx].extra.grain_xform, goff, wet_dabs.plots[plot_idx].extra.fade_grain_lod.z, flags);
     } else {
         if *canvas_g < 0.0 {
