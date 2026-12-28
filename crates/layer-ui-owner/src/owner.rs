@@ -803,6 +803,10 @@ struct OwnerRuntime {
     awaiting_document_frame: Option<u64>,
     withhold_document_snapshot: bool,
     non_canvas_focus: Arc<AtomicBool>,
+    content_focus_sent: u64,
+    content_focus_settled: u64,
+    defer_reading_until: Option<u64>,
+    deferred_reading_input: std::collections::VecDeque<OwnerMsg>,
     drawing_tabs: DrawingTabStore<RenderWorker>,
     recorder: Option<Arc<FrameRecorder>>,
     #[cfg(any(test, feature = "bench"))]
@@ -1964,10 +1968,40 @@ impl OwnerRuntime {
         }
     }
 
-    fn focus_canvas_if_needed(&self) {
-        if self.non_canvas_focus.swap(false, Ordering::AcqRel) {
-            let _ = self.ui_tx.send(UiMsg::ContentFocus);
+    fn focus_canvas_if_needed(&mut self) {
+        if self.non_canvas_focus.swap(false, Ordering::AcqRel)
+            && self.ui_tx.send(UiMsg::ContentFocus).is_ok()
+        {
+            self.content_focus_sent = self.content_focus_sent.max(self.content_focus_settled) + 1;
         }
+    }
+
+    fn reading_open(&self) -> bool {
+        self.session.state().text_typing.as_ref().is_some_and(|v| v.reading.is_some())
+    }
+
+    fn defer_reading_canvas_input(&mut self, msg: OwnerMsg) -> Option<OwnerMsg> {
+        let is_contact = matches!(
+            msg,
+            OwnerMsg::Pointer { .. }
+                | OwnerMsg::Touch(_)
+                | OwnerMsg::Contact { .. }
+                | OwnerMsg::PenSurfaceContact { .. }
+        );
+        if !is_contact {
+            return Some(msg);
+        }
+        if self.defer_reading_until.is_none() && self.reading_open() && msg.splits_input_boundary() {
+            self.focus_canvas_if_needed();
+            if self.content_focus_settled < self.content_focus_sent {
+                self.defer_reading_until = Some(self.content_focus_sent);
+            }
+        }
+        if self.defer_reading_until.is_some() {
+            self.deferred_reading_input.push_back(msg);
+            return None;
+        }
+        Some(msg)
     }
 
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
@@ -4090,6 +4124,10 @@ impl OwnerRuntime {
             awaiting_document_frame: None,
             withhold_document_snapshot: false,
             non_canvas_focus: init.non_canvas_focus,
+            content_focus_sent: 0,
+            content_focus_settled: 0,
+            defer_reading_until: None,
+            deferred_reading_input: std::collections::VecDeque::new(),
             chrome: init.chrome,
             status: crate::system_status::StatusSampler::new(status_lane, init.services.clone(), owner_tx.clone()),
             pending_system_status: None,
@@ -4965,6 +5003,18 @@ impl OwnerLoopState {
                 let _ = reply.send(self.rt.adopt_project(*project, None, false, SwapPublish::ShowOpened));
                 *immediate_expedite = true;
             }
+            OwnerMsg::ContentFocusSettled => {
+                self.rt.content_focus_settled += 1;
+                if self.rt.defer_reading_until.is_some_and(|target| self.rt.content_focus_settled >= target) {
+                    self.rt.defer_reading_until = None;
+                    let queued = std::mem::take(&mut self.rt.deferred_reading_input);
+                    let mut pen_down_arrived = false;
+                    for msg in queued {
+                        self.dispatch_canvas_input(msg, None, &mut pen_down_arrived, immediate_expedite);
+                    }
+                    *immediate_expedite = true;
+                }
+            }
             OwnerMsg::Contact { .. } | OwnerMsg::PenSurfaceContact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
         }
     }
@@ -5031,6 +5081,37 @@ impl OwnerLoopState {
         let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
         if self.pace.settle_for(self.rt.host_frame(), &self.rt.session.engine().backend().clock, post_demand, post_ctx, rendered) {
             self.rt.signals.waker.wake();
+        }
+    }
+
+    fn dispatch_canvas_input(
+        &mut self,
+        msg: OwnerMsg,
+        next: Option<&OwnerMsg>,
+        pen_down_arrived: &mut bool,
+        immediate_expedite: &mut bool,
+    ) {
+        match msg {
+            OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, pen_down_arrived, immediate_expedite),
+            OwnerMsg::PenSurfaceContact { batch, info } => {
+                if batch.samples().iter().any(|s| s.phase == PenPhase::Down) {
+                    self.rt.stop_pan_momentum();
+                }
+                pen_surface_contact(&mut self.rt.session, &mut self.rt.pen_sequence, &batch, &info);
+            }
+            OwnerMsg::Touch(contacts) => {
+                for contact in contacts {
+                    if !self.rt.workspace_admits(&contact.phase) { continue; }
+                    if contact.phase == ContactPhase::Down {
+                        self.rt.stop_pan_momentum();
+                        self.rt.focus_canvas_if_needed();
+                    }
+                    self.rt.handle_touch(contact);
+                }
+            }
+            OwnerMsg::StopScroll => self.rt.stop_pan_momentum(),
+            OwnerMsg::PointerHover(_) if matches!(next, Some(OwnerMsg::PointerHover(_))) => {}
+            msg => self.handle_other_msg(msg, immediate_expedite),
         }
     }
 
@@ -5119,28 +5200,8 @@ struct OwnerTurn<'a> {
 
 impl TurnHandler for OwnerTurn<'_> {
     fn input(&mut self, msg: OwnerMsg, next: Option<&OwnerMsg>) {
-        match msg {
-            OwnerMsg::Contact { batch, info } => self.state.handle_contact(batch, &info, &mut self.pen_down_arrived, &mut self.immediate_expedite),
-            OwnerMsg::PenSurfaceContact { batch, info } => {
-                if batch.samples().iter().any(|s| s.phase == PenPhase::Down) {
-                    self.state.rt.stop_pan_momentum();
-                }
-                pen_surface_contact(&mut self.state.rt.session, &mut self.state.rt.pen_sequence, &batch, &info);
-            }
-            OwnerMsg::Touch(contacts) => {
-                for contact in contacts {
-                    if !self.state.rt.workspace_admits(&contact.phase) { continue; }
-                    if contact.phase == ContactPhase::Down {
-                        self.state.rt.stop_pan_momentum();
-                        self.state.rt.focus_canvas_if_needed();
-                    }
-                    self.state.rt.handle_touch(contact);
-                }
-            }
-            OwnerMsg::StopScroll => self.state.rt.stop_pan_momentum(),
-            OwnerMsg::PointerHover(_) if matches!(next, Some(OwnerMsg::PointerHover(_))) => {}
-            msg => self.state.handle_other_msg(msg, &mut self.immediate_expedite),
-        }
+        let Some(msg) = self.state.rt.defer_reading_canvas_input(msg) else { return };
+        self.state.dispatch_canvas_input(msg, next, &mut self.pen_down_arrived, &mut self.immediate_expedite);
     }
 
     fn input_frame(&mut self, complete_until_ns: Option<u64>) {
@@ -17713,7 +17774,7 @@ mod tests {
             let (comp_tx, comp_rx) = mpsc::channel();
             let ui = ctk_runtime::ui::start_ui_loop(
                 ui_slot,
-                CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
+                CapyCtkApp::new(Arc::clone(&owner.runtime().non_canvas_focus), owner.sender(), Arc::new(CapyChrome::default())),
                 Arc::clone(&shared),
                 ui_tx.clone(),
                 ui_rx,
@@ -21026,5 +21087,148 @@ mod tests {
         h.ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&turned, 15, false, 250))).unwrap();
         h.owner.send(OwnerMsg::CanvasGeometry { layout: turned });
         assert_eq!(forward_owner_snaps(&mut h), 1, "turn below bound must force an owner snapshot");
+    }
+
+    #[test]
+    fn tapping_canvas_while_reading_field_has_open_word_keeps_the_word() {
+        use ctk::{ImeEvent, MouseButton, PointerPhase};
+        use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput};
+        use layer_core::authored::text::SpanBody;
+        use layer_ui::{CommandId, TextAction, TextWrite};
+
+        for kind in ["mouse", "touch_move", "touch_draw", "pen"] {
+            let mut h = PhoneRouterHarness::from_owner(false, [1200, 800], super::fixture::OwnerFixture::new([1200, 800]));
+            if kind == "touch_draw" {
+                h.set_finger_drawing(1);
+            }
+            h.owner.report_launch_presented();
+            h.settle();
+            h.owner.settle(32);
+            assert!(h.owner.runtime().query().paint_ready, "canvas must be paint-ready ({kind})");
+
+            h.owner.dispatch(UiAction::Invoke { command: CommandId::NewText });
+            h.settle();
+            h.owner.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text("東京") } });
+            h.owner.settle(32);
+            h.settle();
+            h.owner.dispatch(UiAction::Text { action: TextAction::SelectAll });
+            h.owner.dispatch(UiAction::Text { action: TextAction::OpenReading });
+            h.owner.settle(32);
+            h.settle();
+            assert!(
+                h.owner.session().state().text_typing.as_ref().and_then(|v| v.reading.as_ref()).is_some(),
+                "reading field opens ({kind})",
+            );
+            assert!(
+                h.owner.runtime().non_canvas_focus.load(Ordering::Acquire),
+                "reading field holds non-canvas focus ({kind})",
+            );
+
+            h.ui_tx.send(UiMsg::Ime {
+                ime: ImeEvent { commit: Some("とう".into()), ..ImeEvent::default() },
+                input_ns: 10,
+            }).unwrap();
+            h.settle();
+            h.ui_tx.send(UiMsg::Ime {
+                ime: ImeEvent { preedit: Some("きょう".into()), preedit_cursor: Some((9, 9)), ..ImeEvent::default() },
+                input_ns: 20,
+            }).unwrap();
+            h.settle();
+            assert_eq!(
+                h.owner.session().state().text_typing.as_ref().and_then(|v| v.reading.as_ref()).map(|r| r.value.as_ref()),
+                Some("とう"),
+                "preedit stays uncommitted before outside tap ({kind})",
+            );
+            h.owner.report_launch_presented();
+            h.owner.settle(32);
+            h.settle();
+            assert!(h.owner.session().paint_ready(), "canvas must be paint-ready before outside tap ({kind})");
+            let _ = h.take_owner_events();
+
+            let [left, top, width, height] = h.owner.session().state().camera.work_area;
+            let anchor = h.owner.session().state().text_typing.as_ref().and_then(|v| v.reading.as_ref()).unwrap().anchor_rect;
+            let hits = h.shared.ui.presented_hits();
+            let empty = [
+                [left + width * 0.2, top + height * 0.2],
+                [left + width * 0.8, top + height * 0.2],
+                [left + width * 0.2, top + height * 0.75],
+                [left + width * 0.8, top + height * 0.75],
+                [left + width * 0.5, top + height * 0.2],
+                [left + width * 0.5, top + height * 0.8],
+            ]
+            .into_iter()
+            .find(|&p| {
+                hits.opaque_hit_at(p, true).is_none()
+                    && (p[0] < anchor[0] - 20.0 || p[0] > anchor[0] + anchor[2] + 20.0
+                        || p[1] < anchor[1] - 20.0 || p[1] > anchor[1] + anchor[3] + 20.0)
+            })
+            .expect("empty canvas spot outside UI and reading anchor");
+            h.owner.clock.advance_ms(20);
+            let down_ns = h.owner.clock.now_ns();
+            let up_ns = down_ns + 10_000_000;
+            match kind {
+                "touch_move" | "touch_draw" => {
+                    h.send_touch_at(&[(1, PointerPhase::Down, empty)], down_ns, false);
+                    h.send_touch_at(&[(1, PointerPhase::Up, empty)], up_ns, false);
+                }
+                "pen" => {
+                    for (phase, time_ns, pressure) in [(PenPhase::Down, down_ns, 0.7), (PenPhase::Up, up_ns, 0.0)] {
+                        let sample = content_input::Sample { position: empty, pressure, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns, phase, estimate: None };
+                        let meta = content_input::BatchMeta::new(Arc::clone(&h.pen_device), 99, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, time_ns);
+                        for batch in h.pen_norm.normalize_real(meta, &[sample]) {
+                            h.route(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }));
+                        }
+                    }
+                }
+                _ => {
+                    h.route(RouterInput::PointerMove {
+                        buttons: None, position_logical: empty, scale: 1.0,
+                        modifiers: Default::default(), time: InputTimestamp::same(down_ns),
+                    });
+                    h.route(RouterInput::PointerButton {
+                        button: MouseButton::Primary, pressed: true, scale: 1.0,
+                        modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(down_ns),
+                    });
+                    h.route(RouterInput::PointerButton {
+                        button: MouseButton::Primary, pressed: false, scale: 1.0,
+                        modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(up_ns),
+                    });
+                }
+            }
+            let routed = h.take_owner_events();
+            let expected = match kind { "touch_move" | "touch_draw" => "touch_up", "pen" => "contact", _ => "pointer" };
+            assert!(routed.contains(&expected), "outside tap at {empty:?} must route {expected} to canvas: {routed:?}");
+
+            h.owner.turn();
+            assert!(
+                h.owner.session().state().text_typing.as_ref().and_then(|v| v.reading.as_ref()).is_some(),
+                "canvas tap waits for ContentFocus before closing reading ({kind})",
+            );
+            h.settle();
+            h.owner.settle(32);
+            h.settle();
+
+            assert!(
+                h.owner.session().state().text_typing.as_ref().and_then(|v| v.reading.as_ref()).is_none(),
+                "outside tap at {empty:?} closes reading field ({kind}): reading={:?}",
+                h.owner.session().state().text_typing.as_ref().and_then(|v| v.reading.as_ref()),
+            );
+            let doc = h.owner.session().engine().document();
+            let layer = doc.working.occurrence.expect("active text layer");
+            let reading: String = doc.scene().vector_layer(layer).expect("vector layer")
+                .records()
+                .filter_map(|(_, record)| record.text())
+                .filter_map(|text| match text.state() {
+                    layer_core::authored::text::TextState::Editable { story, .. } => Some(story.as_ref()),
+                    _ => None,
+                })
+                .flat_map(|story| story.spans.iter())
+                .filter_map(|span| match &span.body {
+                    SpanBody::Reading(reading) => Some(reading.pairs.iter().map(|p| p.text.as_ref()).collect::<String>()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reading, "とうきょう", "outside tap keeps open word in reading field ({kind})");
+        }
     }
 }

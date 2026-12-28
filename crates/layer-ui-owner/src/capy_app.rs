@@ -1602,7 +1602,9 @@ impl CtkApp for CapyCtkApp {
             }
             AppInput::ContentFocus { now_ns } => {
                 let out = self.host.focus_canvas(now_ns);
-                self.convert_outcome(out, now_ns)
+                let mut outcome = self.convert_outcome(out, now_ns);
+                outcome.push_action(CapyAction(OwnerMsg::ContentFocusSettled));
+                outcome
             }
             AppInput::WindowFocus { focused, now_ns } => {
                 let mut out = if focused { UiEventOutcome::default() } else { self.host.end_key(ctk::KeyEnd::Cancel, now_ns) };
@@ -1666,6 +1668,7 @@ impl CtkApp for CapyCtkApp {
                 let was_editing = self.host.text_input_active();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
                 self.sync_pad_preset();
+                self.sync_content_focus();
                 let ime = self.host.text_input_active() != was_editing;
                 if status_changed { self.sync_status_subscription(); }
                 AppDirty { rebuild, a11y: rebuild || ime }.into()
@@ -4772,7 +4775,8 @@ mod tests {
             UiAction::SetToolSetting { id, value } if id == "size" && *value == 38.0
         ))));
         assert!(!app.ime_state().enabled && !focus.load(Ordering::Acquire));
-        assert!(app.handle_input(AppInput::ContentFocus { now_ns: 6 }).ops.is_empty());
+        let second = app.handle_input(AppInput::ContentFocus { now_ns: 6 });
+        assert!(matches!(second.ops.as_slice(), [OutcomeOp::Action(CapyAction(OwnerMsg::ContentFocusSettled))]));
     }
 
     #[test]

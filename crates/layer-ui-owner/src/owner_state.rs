@@ -208,6 +208,7 @@ pub enum OwnerMsg {
     },
     Scroll(ctk_runtime::router::ContentScroll),
     StopScroll,
+    ContentFocusSettled,
     CanvasGeometry { layout: Arc<ctk_runtime::state::ShellLayout> },
     Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
     DispatchAsync {
