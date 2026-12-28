@@ -200,14 +200,16 @@ pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
 }
 pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
     let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
-    let rules: Vec<_> = rule_shapes(recipe).collect();
+    let rules = rule_shapes(recipe);
     for input in PenInput::ALL {
         let rules = || rules.iter().filter(|rule| PenInput::of(rule.sensor) == input);
         let as_many = |rule: &&RuleShape| (rules().filter(|other| (&other.points, other.drawn) == (&rule.points, rule.drawn)).count(), !rule.drawn);
         let Some(shared) = rules().rev().max_by_key(as_many) else { continue };
-        for rule in rules().filter(|rule| rule.drawn || shared.drawn) {
-            let follows = (&rule.points, rule.drawn) == (&shared.points, shared.drawn);
-            let key = if follows { Some(BrushCurveKey::Input(input)) } else { dynamic_for(rule.target, rule.sensor).map(BrushCurveKey::Setting) };
+        let own = |rule: &RuleShape| (&rule.points, rule.drawn) != (&shared.points, shared.drawn);
+        for rule in rules() {
+            let beside_own = rules().any(|first| (first.target, first.sensor, first.place) == (rule.target, rule.sensor, 0) && own(first));
+            if !(rule.drawn || shared.drawn || beside_own) { continue; }
+            let key = if own(rule) || beside_own { dynamic_for(rule.target, rule.sensor, rule.place).map(BrushCurveKey::Setting) } else { Some(BrushCurveKey::Input(input)) };
             curves.extend(key.map(|key| (key, CurveChoice::Points(rule.points.clone()))));
         }
     }

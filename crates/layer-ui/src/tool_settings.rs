@@ -319,6 +319,8 @@ impl Definition {
             "wet_edge" | "burnt_edge" => imported_stamp(brush),
             "size_jitter" | "rotation_jitter" => supports_tip_variation(brush),
             "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
+            "follow_tilt" => turns_by_amounts(brush) && brush.contact.is_none_or(|contact| contact.dry.is_none()),
+            "follow_twist" => turns_by_amounts(brush),
             "paint" | "dilution" => brush.execution != BrushExecution::Smudge,
             "pull" => brush.execution != BrushExecution::Smudge || !matches!(brush.blender.kind,
                 BlenderKind::Blur | BlenderKind::Sharpen | BlenderKind::Crystal | BlenderKind::Comb | BlenderKind::Dither),
@@ -336,8 +338,8 @@ impl Definition {
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
         let mut numeric = (self.numeric)();
-        if let Some((_, _, _, sensor)) = dynamic(self.id) {
-            return dynamic_numeric(brush, sensor);
+        if let Some(entry) = dynamic(self.id) {
+            return dynamic_numeric(brush, &entry);
         }
         if self.id == "grain_depth" && brush.contact.is_some_and(|c| c.dry.is_some()) {
             numeric = texture_strength_control();
@@ -373,25 +375,31 @@ fn blender_cell_size() -> NumericControl {
     }
 }
 
+const RULE_PLACES: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dynamic {
+    pub id: &'static str,
+    pub setting: &'static str,
+    pub target: BrushTarget,
+    pub sensor: BrushSensor,
+    pub place: usize,
+}
+
+type DynamicRow = (&'static str, BrushTarget, &'static [(BrushSensor, [&'static str; RULE_PLACES])]);
+
 macro_rules! dynamics_table {
     ($(($setting:literal, $target:ident)),+ $(,)?) => {
-        &[
-            $(
-                (concat!($setting, "@pressure"), $setting, BrushTarget::$target, BrushSensor::Pressure),
-                (concat!($setting, "@tilt"), $setting, BrushTarget::$target, BrushSensor::TiltMagnitude),
-                (concat!($setting, "@twist"), $setting, BrushTarget::$target, BrushSensor::Twist),
-                (concat!($setting, "@speed"), $setting, BrushTarget::$target, BrushSensor::Speed),
-                (concat!($setting, "@direction"), $setting, BrushTarget::$target, BrushSensor::Direction),
-                (concat!($setting, "@random"), $setting, BrushTarget::$target, BrushSensor::Random),
-                (concat!($setting, "@fade"), $setting, BrushTarget::$target, BrushSensor::FadeSteps),
-                (concat!($setting, "@stroke_random"), $setting, BrushTarget::$target, BrushSensor::StrokeRandom),
-                (concat!($setting, "@distance"), $setting, BrushTarget::$target, BrushSensor::StrokeDiameters),
-            )+
-        ]
+        &[$(dynamics_table!(@row $setting, $target, "@pressure" Pressure, "@tilt" TiltMagnitude, "@twist" Twist, "@speed" Speed,
+            "@direction" Direction, "@random" Random, "@fade" FadeSteps, "@stroke_random" StrokeRandom, "@distance" StrokeDiameters)),+]
+    };
+    (@row $setting:literal, $target:ident, $($key:literal $sensor:ident),+) => {
+        ($setting, BrushTarget::$target, &[$((BrushSensor::$sensor,
+            [concat!($setting, $key), concat!($setting, $key, "#2"), concat!($setting, $key, "#3"), concat!($setting, $key, "#4")])),+])
     };
 }
 
-const DYNAMICS: &[(&str, &str, BrushTarget, BrushSensor)] = dynamics_table![
+const DYNAMICS: &[DynamicRow] = dynamics_table![
     ("size", Diameter),
     ("flow", Flow),
     ("opacity", Opacity),
@@ -415,25 +423,56 @@ const DYNAMICS: &[(&str, &str, BrushTarget, BrushSensor)] = dynamics_table![
     ("strength", DeformStrength),
 ];
 
-pub(crate) fn dynamic(id: &str) -> Option<(&'static str, &'static str, BrushTarget, BrushSensor)> {
-    DYNAMICS.iter().find(|entry| entry.0 == id).copied()
+fn dynamics() -> impl Iterator<Item = Dynamic> {
+    DYNAMICS.iter().flat_map(row_dynamics)
 }
 
-pub(crate) fn dynamic_for(target: BrushTarget, sensor: BrushSensor) -> Option<&'static str> {
-    DYNAMICS.iter().find(|entry| entry.2 == target && entry.3 == sensor).map(|entry| entry.0)
+fn row_dynamics(&(setting, target, inputs): &'static DynamicRow) -> impl Iterator<Item = Dynamic> {
+    inputs.iter().flat_map(move |&(sensor, ids)| ids.into_iter().enumerate().map(move |(place, id)| Dynamic { id, setting, target, sensor, place }))
 }
 
-pub(crate) fn dynamic_id_for(setting: &str, input: crate::PenInput) -> Option<&'static str> {
+pub(crate) fn dynamic(id: &str) -> Option<Dynamic> {
+    dynamics_of(id.split_once('@')?.0).find(|entry| entry.id == id)
+}
+
+pub(crate) fn dynamics_of(setting: &str) -> impl Iterator<Item = Dynamic> {
+    DYNAMICS.iter().find(|row| row.0 == setting).into_iter().flat_map(row_dynamics)
+}
+
+pub(crate) fn dynamics_by(setting: &str, input: crate::PenInput) -> impl Iterator<Item = Dynamic> {
     let sensor = input.sensor();
-    DYNAMICS.iter().find(|entry| entry.1 == setting && entry.3 == sensor).map(|entry| entry.0)
+    dynamics_of(setting).filter(move |entry| entry.sensor == sensor)
 }
 
-pub(crate) fn dynamics_of(setting: &str) -> impl Iterator<Item = (&'static str, BrushSensor)> + '_ {
-    DYNAMICS.iter().filter(move |entry| entry.1 == setting).map(|entry| (entry.0, entry.3))
+pub(crate) fn response(setting: &str, input: crate::PenInput) -> Option<&'static str> {
+    let sensor = input.sensor();
+    dynamic(setting).filter(|entry| entry.sensor == sensor).or_else(|| dynamics_by(setting, input).next()).map(|entry| entry.id)
+}
+
+pub(crate) fn dynamic_for(target: BrushTarget, sensor: BrushSensor, place: usize) -> Option<&'static str> {
+    let (_, _, inputs) = DYNAMICS.iter().find(|row| row.1 == target)?;
+    inputs.iter().find(|input| input.0 == sensor)?.1.get(place).copied()
+}
+
+pub(crate) fn dynamic_of_rule(rules: &[BrushMapping], index: usize) -> Option<&'static str> {
+    let rule = rules.get(index)?;
+    dynamic_for(rule.target, rule.sensor, rules[..index].iter().filter(|other| is_dynamic(other, rule.target, rule.sensor)).count())
+}
+
+pub(crate) fn first_place(id: &'static str) -> &'static str {
+    id.split_once('#').map_or(id, |(first, _)| first)
+}
+
+pub(crate) fn later_places(brush: &BrushSnapshot, first: &'static str) -> impl Iterator<Item = &'static str> {
+    dynamics_of(base_setting(first)).filter(move |entry| entry.place > 0 && first_place(entry.id) == first && rule_of(brush, entry).is_some()).map(|entry| entry.id)
+}
+
+pub(crate) fn rule_of<'a>(brush: &'a BrushSnapshot, entry: &Dynamic) -> Option<&'a BrushMapping> {
+    brush.mappings.iter().filter(|rule| is_dynamic(rule, entry.target, entry.sensor)).nth(entry.place)
 }
 
 pub(crate) fn base_setting(id: &str) -> &str {
-    dynamic(id).map_or(id, |entry| entry.1)
+    dynamic(id).map_or(id, |entry| entry.setting)
 }
 
 fn additive_scale(target: BrushTarget) -> Option<f32> {
@@ -449,14 +488,13 @@ fn additive_scale(target: BrushTarget) -> Option<f32> {
     }
 }
 
-pub(crate) fn dynamic_numeric(brush: &BrushSnapshot, sensor: BrushSensor) -> NumericControl {
-    if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
-        || sensor == BrushSensor::StrokeDiameters
-    {
-        NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }
-    } else {
-        NumericControl::percent()
-    }
+pub(crate) fn dynamic_numeric(brush: &BrushSnapshot, entry: &Dynamic) -> NumericControl {
+    let from = if goes_below_zero(brush, entry) { -1. } else { 0. };
+    NumericControl { min: from, soft_min: from, ..NumericControl::percent() }
+}
+
+fn goes_below_zero(brush: &BrushSnapshot, entry: &Dynamic) -> bool {
+    entry.sensor != BrushSensor::Random || !has_variation_row(entry.setting) || brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
 }
 
 pub(crate) fn falls_off(rule: &BrushMapping) -> bool {
@@ -468,67 +506,54 @@ fn is_dynamic(rule: &BrushMapping, target: BrushTarget, sensor: BrushSensor) -> 
     (rule.target, rule.sensor) == (target, sensor) && !(falls_off(rule) && rule.input_max != sensor.natural_range().1)
 }
 
-fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
-    let signed = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
-        || sensor == BrushSensor::StrokeDiameters;
+pub(crate) fn dynamic_amount(brush: &BrushSnapshot, entry: &Dynamic) -> Option<f32> {
+    let Some(rule) = rule_of(brush, entry) else { return (entry.place == 0).then_some(0.) };
+    let signed = goes_below_zero(brush, entry);
     let lo = if signed { -1. } else { 0. };
-    brush.mappings.iter().find(|m| is_dynamic(m, target, sensor)).map_or(0., |m| {
-        if let Some(scale) = additive_scale(target) && m.combine == BrushCombine::Add {
-            let v = if signed { m.output_scale / scale } else { m.output_scale.abs() / scale };
-            return v.clamp(lo, 1.);
-        }
-        let peak = if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias };
-        if m.combine == BrushCombine::Multiply && peak > 0. {
-            (m.output_scale / peak).clamp(lo, 1.)
-        } else {
-            m.output_scale.abs().min(1.)
-        }
-    })
+    if let Some(scale) = additive_scale(entry.target) && rule.combine == BrushCombine::Add {
+        let share = rule.output_scale / scale;
+        return Some(if signed { share } else { share.abs() }.clamp(lo, 1.));
+    }
+    let peak = peak(rule);
+    Some(if rule.combine == BrushCombine::Multiply && peak > 0. { (rule.output_scale / peak).clamp(lo, 1.) } else { rule.output_scale.abs().min(1.) })
 }
 
-fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSensor, amount: f32) {
+fn peak(rule: &BrushMapping) -> f32 {
+    rule.output_bias + rule.output_scale.max(0.)
+}
+
+fn set_dynamic(brush: &mut BrushSnapshot, entry: &Dynamic, amount: f32) -> bool {
+    let &Dynamic { target, sensor, place, .. } = entry;
     let mut mappings = brush.mappings.to_vec();
-    let index = mappings.iter().position(|m| is_dynamic(m, target, sensor));
-    let existing = index.map(|index| &mappings[index]);
-    let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
-    let rule = existing.and_then(|m| m.rule.clone());
+    let places: Vec<_> = (0..mappings.len()).filter(|&index| is_dynamic(&mappings[index], target, sensor)).collect();
+    let index = places.get(place).copied();
+    if index.is_none() && place > 0 { return false; }
+    let existing = index.map(|index| mappings[index].clone());
     let natural = if sensor == BrushSensor::FadeSteps && counts_stamps(brush) { (0.0, fade_steps(brush).max(1.0)) } else { sensor.natural_range() };
-    let (input_min, input_max) = existing.map_or(natural, |m| (m.input_min, m.input_max));
-    let peak = existing
-        .filter(|m| m.combine == BrushCombine::Multiply)
-        .map_or(1., |m| if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias })
-        .max(f32::EPSILON);
-    let mapping = (amount != 0.).then(|| if let Some(scale) = additive_scale(target) {
-        BrushMapping {
-            sensor, target, combine: BrushCombine::Add, input_min, input_max,
-            output_scale: scale * amount, output_bias: 0., curve, rule,
-        }
-    } else {
-        BrushMapping {
-            sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
-            output_scale: peak * amount,
-            output_bias: if amount > 0. { peak * (1. - amount) } else { peak },
-            curve, rule,
-        }
-    });
-    match (index, mapping) {
-        (Some(index), Some(mapping)) => mappings[index] = mapping,
-        (Some(index), None) => { mappings.remove(index); }
-        (None, Some(mapping)) => mappings.push(mapping),
-        (None, None) => {}
+    let peak = existing.as_ref().filter(|rule| rule.combine == BrushCombine::Multiply && amount != 0.).map_or(1., peak).max(f32::EPSILON);
+    let (combine, output_scale, output_bias) = match additive_scale(target) {
+        Some(scale) => (BrushCombine::Add, scale * amount, 0.),
+        None => (BrushCombine::Multiply, peak * amount, peak * (1. - amount.max(0.))),
+    };
+    let blank = BrushMapping { sensor, target, input_min: natural.0, input_max: natural.1, curve: BrushCurve::LINEAR, rule: None, combine, output_scale, output_bias };
+    let mapping = existing.map_or_else(|| blank.clone(), |rule| BrushMapping { combine, output_scale, output_bias, ..rule });
+    match index {
+        Some(index) if amount == 0. && places.len() == 1 => { mappings.remove(index); }
+        Some(index) => mappings[index] = mapping,
+        None if amount != 0. => mappings.push(mapping),
+        None => {}
     }
     brush.mappings = mappings.into();
+    true
 }
 
 fn variation(brush: &BrushSnapshot, id: &str) -> Option<f32> {
-    let (_, base, target, sensor) = dynamic(id)?;
-    supports_dynamic(brush, base).then(|| dynamic_amount(brush, target, sensor))
+    let entry = dynamic(id)?;
+    supports_dynamic(brush, entry.setting).then(|| dynamic_amount(brush, &entry))?
 }
 
 fn set_variation(brush: &mut BrushSnapshot, id: &str, amount: f32) -> bool {
-    let Some((_, _, target, sensor)) = dynamic(id).filter(|entry| supports_dynamic(brush, entry.1)) else { return false };
-    set_dynamic(brush, target, sensor, amount);
-    true
+    dynamic(id).is_some_and(|entry| supports_dynamic(brush, entry.setting) && set_dynamic(brush, &entry, amount))
 }
 
 pub(crate) fn has_variation_row(base: &str) -> bool {
@@ -1077,16 +1102,43 @@ fn offers_stroke_start(brush: &BrushSnapshot) -> bool {
     brush.is_stamp() && brush.stabilization.filter != layer_core::InputFilter::Ordered
 }
 
+fn turns_by_amounts(brush: &BrushSnapshot) -> bool {
+    brush.shape.angle_law != layer_core::AngleLaw::Simultaneous
+}
+
 fn get_angle_follow(brush: &BrushSnapshot) -> u8 {
-    if brush.shape.follow_twist > 0.5 {
-        3
-    } else if brush.shape.follow_tilt > 0.5 {
-        2
-    } else if brush.shape.follow_direction > 0.5 {
-        if brush.shape.initial_direction && offers_stroke_start(brush) { STROKE_START } else { 1 }
-    } else {
-        0
+    let shape = &brush.shape;
+    match [shape.follow_direction, shape.follow_tilt, shape.follow_twist].map(|amount| amount != 0.0) {
+        [false, false, false] => 0,
+        [true, false, false] if shape.initial_direction && offers_stroke_start(brush) => STROKE_START,
+        [true, false, false] => 1,
+        [false, true, false] => 2,
+        [false, false, true] => 3,
+        _ => FOLLOWS_SEVERAL,
     }
+}
+
+pub(crate) fn follow_label(brush: &BrushSnapshot, localizer: &Localizer) -> Arc<str> {
+    use crate::PenInput::{Direction, Tilt, Twist};
+    let chosen = get_angle_follow(brush);
+    if let Some((_, label)) = ANGLE_FOLLOWS.iter().find(|(value, _)| *value == chosen) { return localizer.text(*label); }
+    let shape = &brush.shape;
+    [(shape.follow_direction, Direction), (shape.follow_tilt, Tilt), (shape.follow_twist, Twist)].iter().filter(|(amount, _)| *amount != 0.0)
+        .map(|(_, input)| localizer.text(input.label()).to_string()).collect::<Vec<_>>().join(", ").into()
+}
+
+pub(crate) fn follow_items(brush: &BrushSnapshot, localizer: &Localizer, item: impl Fn(u8, Arc<str>) -> crate::ToolSetItem) -> Vec<crate::ToolSetItem> {
+    let several = (get_angle_follow(brush) == FOLLOWS_SEVERAL).then(|| item(FOLLOWS_SEVERAL, follow_label(brush, localizer)));
+    let choices = choice(ANGLE_FOLLOW).into_iter().flat_map(|choice| choice.options_for(brush));
+    several.into_iter().chain(choices.map(|(value, label)| item(value, localizer.text(label)))).collect()
+}
+
+pub(crate) fn written(id: &str, value: f32, brush: &BrushSnapshot) -> Vec<(String, f32)> {
+    if id != ANGLE_FOLLOW { return vec![(id.to_owned(), value)]; }
+    let start = f32::from(STROKE_START);
+    let amounts = [value == 1.0 || value == start, value == 2.0, value == 3.0, value == start];
+    FOLLOWS.into_iter().zip(amounts).filter(|(id, _)| value != f32::from(FOLLOWS_SEVERAL) && self::value(brush, id).is_some())
+        .map(|(id, on)| (id.to_owned(), f32::from(u8::from(on)))).collect()
 }
 
 fn set_angle_follow(brush: &mut BrushSnapshot, value: u8) -> bool {
@@ -1094,7 +1146,9 @@ fn set_angle_follow(brush: &mut BrushSnapshot, value: u8) -> bool {
         return false;
     }
     let turner = |follow: u8| if follow == STROKE_START { 1 } else { follow };
-    if turner(value) != turner(get_angle_follow(brush)) {
+    let shape = &brush.shape;
+    let turned = [(shape.follow_twist, 3), (shape.follow_tilt, 2), (shape.follow_direction, 1)].iter().find(|(amount, _)| *amount > 0.5).map_or(0, |(_, turner)| *turner);
+    if turner(value) != turned {
         brush.shape.follow_direction = 0.0;
         brush.shape.follow_tilt = 0.0;
         brush.shape.follow_twist = 0.0;
@@ -1247,6 +1301,11 @@ const SQUASH_DIRECTIONS: [(u8, MessageId); 2] = [
     (0, MessageId::BRUSH_SETTINGS_SQUASH_ACROSS),
     (1, MessageId::BRUSH_SETTINGS_SQUASH_ALONG),
 ];
+
+pub(crate) const ANGLE_FOLLOW: &str = "angle_follow";
+pub(crate) const FOLLOW_START: &str = "follow_stroke_start";
+pub(crate) const FOLLOWS: [&str; 4] = ["follow_direction", "follow_tilt", "follow_twist", FOLLOW_START];
+const FOLLOWS_SEVERAL: u8 = 5;
 
 const ANGLE_FOLLOWS: [(u8, MessageId); 5] = [
     (0, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_FIXED),
@@ -1461,7 +1520,8 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
 const LAYOUT: &[(&str, bool)] = &[
     ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("count", false), ("count_jitter", false),
     ("scatter_bias", false), ("timed_emission", false), ("falloff_distance", false), ("scatter_radial", false),
-    ("watercolor_tip", true), ("angle_follow", true), ("hardness", true), ("roundness", true), ("squash_direction", false), ("angle", true),
+    ("watercolor_tip", true), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
+    ("hardness", true), ("roundness", true), ("squash_direction", false), ("angle", true),
     ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
     ("grain_placement", true), ("grain_mode", true), ("grain_depth", true), ("grain_fill_gaps", true), ("grain_interior_streaks", true),
     ("grain_edge_softness", true), ("grain_contact_rim_relief", true), ("grain_paper_tooth", true), ("grain_texture_width", true),
@@ -1558,6 +1618,7 @@ pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     let stored = stored(id, brush);
     let Some(definition) = DEFINITIONS.iter().find(|d| d.id == stored) else { return false };
     let Some(current) = definition.get(brush) else { return false };
+    if FOLLOWS.contains(&stored) && current == 1.0 && get_angle_follow(brush) != FOLLOWS_SEVERAL { return false; }
     match definition.neutral {
         Some(neutral) => (current - neutral).abs() > 1e-4,
         None => true,
@@ -1817,7 +1878,10 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "overlap" => MessageId::TOOL_SETTING_ABOUT_OVERLAP,
         "anti_aliasing" => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
         "squash_direction" => MessageId::TOOL_SETTING_ABOUT_SQUASH_DIRECTION,
-        "angle_follow" => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
+        ANGLE_FOLLOW | FOLLOW_START => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
+        "follow_direction" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_DIRECTION,
+        "follow_tilt" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_TILT,
+        "follow_twist" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_TWIST,
         "scatter_radial" => MessageId::TOOL_SETTING_ABOUT_SCATTER_RADIAL,
         "grain_placement" => MessageId::TOOL_SETTING_ABOUT_GRAIN_PLACEMENT,
         "grain_mode" => MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE,
@@ -1889,7 +1953,7 @@ pub(crate) fn is_stored_setting(id: &str) -> bool {
         || matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge")
 }
 pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
-    DEFINITIONS.iter().map(|d| d.id).chain(DYNAMICS.iter().map(|d| d.0)).chain(CHOICES.iter().map(|c| c.id)).chain([TAPER, COLOR_MIXING])
+    DEFINITIONS.iter().map(|d| d.id).chain(dynamics().map(|entry| entry.id)).chain(CHOICES.iter().map(|c| c.id)).chain([TAPER, COLOR_MIXING])
 }
 #[cfg(test)]
 pub(crate) fn every_saved_id() -> std::collections::BTreeSet<&'static str> {
@@ -2075,8 +2139,8 @@ pub(crate) fn supports(brush: &BrushSnapshot, id: &str) -> bool {
     if id == TAPER {
         return can_taper(brush);
     }
-    if let Some((_, base, _, _)) = dynamic(id) {
-        return supports_dynamic(brush, base);
+    if let Some(entry) = dynamic(id) {
+        return supports_dynamic(brush, entry.setting) && (entry.place == 0 || rule_of(brush, &entry).is_some());
     }
     if let Some(choice) = choice(id) {
         return choice.applies(brush);
@@ -2189,8 +2253,8 @@ pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
     if id == TAPER {
         return can_taper(brush).then_some(f32::from(brush.taper.mode as u8));
     }
-    if let Some((_, base, target, sensor)) = dynamic(id) {
-        return value(brush, base).map(|_| dynamic_amount(brush, target, sensor));
+    if let Some(entry) = dynamic(id) {
+        return value(brush, entry.setting).and_then(|_| dynamic_amount(brush, &entry));
     }
     if let Some(choice) = choice(id) {
         return choice.applies(brush).then(|| f32::from(choice.value(brush)));
@@ -2394,6 +2458,11 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("stroke_saturation_jitter", MessageId::BRUSH_SETTINGS_STROKE_SATURATION_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_saturation_jitter)).editor().neutral(0.0),
     Definition::field("stroke_lightness_jitter", MessageId::BRUSH_SETTINGS_STROKE_LIGHTNESS_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_lightness_jitter)).editor().neutral(0.0),
     Definition::field("stroke_secondary_jitter", MessageId::BRUSH_SETTINGS_STROKE_SECONDARY_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_secondary_jitter)).editor().neutral(0.0),
+    Definition::field("follow_direction", MessageId::TOOL_SETTING_FOLLOW_DIRECTION, Some(MessageId::TOOL_SETTING_GROUP_TIP), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| Some(&mut b.shape.follow_direction)).editor().neutral(0.0),
+    Definition::field("follow_tilt", MessageId::TOOL_SETTING_FOLLOW_TILT, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| Some(&mut b.shape.follow_tilt)).editor().neutral(0.0),
+    Definition::field("follow_twist", MessageId::TOOL_SETTING_FOLLOW_TWIST, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| Some(&mut b.shape.follow_twist)).editor().neutral(0.0),
+    Definition::custom(FOLLOW_START, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent,
+        |b| offers_stroke_start(b).then(|| f32::from(u8::from(b.shape.initial_direction))), |b, v| { b.shape.initial_direction = v > 0.5; true }).neutral(0.0),
     Definition::field("tilt_gradation", MessageId::BRUSH_SETTINGS_TILT_GRADATION, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation)).neutral(0.0),
     Definition::field("alpha_threshold", MessageId::BRUSH_SETTINGS_THRESHOLD, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold)).neutral(0.0),
     Definition::field("paint", MessageId::TOOL_SETTING_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (!b.is_stamp() && mixes_color(b)).then_some(&mut b.wet_mix.amount_of_paint)),
@@ -2595,7 +2664,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(matches!(d.id, "pull" | "persistence" | "average_pickup") && brush.moves_paint_only()) { return None; }
-            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) { return None; }
+            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) || d.id == FOLLOW_START { return None; }
             let value = d.get(brush)?;
             let rank = match d.id {
                 "size" => Some(0),
@@ -2673,11 +2742,11 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         validate_settled(&next)?;
         return Ok(next);
     }
-    if let Some((_, base, target, sensor)) = dynamic(id) {
-        self::value(brush, base).ok_or("This setting is not used by the selected tool")?;
-        dynamic_numeric(brush, sensor).validate(value, crate::brush_settings::PenInput::of(sensor).label())?;
+    if let Some(entry) = dynamic(id) {
+        self::value(brush, entry.setting).ok_or("This setting is not used by the selected tool")?;
+        dynamic_numeric(brush, &entry).validate(value, crate::brush_settings::PenInput::of(entry.sensor).label())?;
         let mut next = brush.clone();
-        set_dynamic(&mut next, target, sensor, value);
+        if !set_dynamic(&mut next, &entry, value) { return Err("The brush has no such pen response".into()); }
         validate_settled(&next)?;
         return Ok(next);
     }

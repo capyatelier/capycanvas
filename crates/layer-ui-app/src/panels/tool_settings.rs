@@ -996,7 +996,7 @@ impl PanelModule for ToolSettingsPanel {
             let generation = self.dynamics.generation(ctx.panel_mount);
             ctx.with_overlay(|ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
-                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting);
+                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting, None);
                 ctx.bind_popover(popup.outline, anchor, generation, DYNAMICS_SURFACE, false);
                 for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
                     let amount = &dynamic.setting;

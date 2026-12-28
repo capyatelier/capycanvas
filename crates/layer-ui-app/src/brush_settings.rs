@@ -37,7 +37,7 @@ pub enum BrushItem {
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget),
     Pictures(BrushPictureLibrary), PictureLibrary(BrushPictureLibrary), PictureImport(BrushPictureLibrary), PictureGroups(BrushPictureLibrary),
     ToolAction(layer_ui::CommandId),
-    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
+    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, PenCurveLink, Curve(PenInput),
     PenCurve(PenInput), PenSharedCurve(PenInput),
     EditLastStroke, About(usize),
     Library(LibraryItem),
@@ -56,6 +56,7 @@ pub(crate) struct BrushSettingsHost {
     mount: std::cell::Cell<Option<ctk::MountId>>,
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
+    touched_response: Option<&'static str>,
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
     last_section: Option<(u32, BrushSettingsSection, bool)>,
@@ -188,6 +189,7 @@ pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
     let host = &mut state.brush_settings;
     host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().presented_offset_y());
     host.dynamics.open(id);
+    host.touched_response = None;
     true
 }
 
@@ -1184,6 +1186,16 @@ fn brush_setting_contact(snap: &UiSnapshot, id: &'static str, phase: ContactPhas
     crate::panels::wrap_contact_action(ControlSurface::BrushSettings, Some(&snap.controls), snap.phone_turn_generation, phase, cid, action)
 }
 
+fn note_response(ctx: &mut CapyEventCtx<'_>, brush_item: BrushItem) {
+    if let BrushItem::Dynamic(id) = brush_item { ctx.state_mut().brush_settings.touched_response = Some(id); }
+}
+
+fn curve_response<'a>(state: &HostState, view: Option<&'a BrushSettingsView>) -> Option<&'a layer_ui::BrushSettingDynamic> {
+    let responses = &view?.row(state.brush_settings.dynamics.open_key()?)?.setting.details.dynamics;
+    let used = |response: &&layer_ui::BrushSettingDynamic| response.setting.value != 0.0;
+    responses.iter().filter(used).find(|response| Some(response.setting.id) == state.brush_settings.touched_response).or_else(|| responses.iter().find(used))
+}
+
 fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushItem>) -> Update<AppIntent> {
     let snap = ctx.snapshot_arc();
     upd.flat_map(|action| match action {
@@ -1199,6 +1211,7 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             None => Update::consumed(),
         },
         NumericControlAction::SetValue { id, value, phase, commit } => {
+            note_response(ctx, id);
             let contact = crate::panels::pointer_to_contact(phase);
             let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, contact) else { return Update::consumed(); };
             match (snap.as_deref(), setting_id(id)) {
@@ -1293,6 +1306,7 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
     let scoped_ui = |ui: UiAction| snap.as_deref().map(|snap| scope_brush_action(snap, ui, true));
     update.flat_map(|event| match event {
         FormEvent::Slide(DialogItem::Brush(brush_item), phase, value) => {
+            note_response(ctx, brush_item);
             let contact = crate::panels::pointer_to_contact(phase);
             let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &brush_item, contact) else { return Update::consumed(); };
             action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| brush_setting_contact(snap, id, contact, value, cid)))
@@ -1416,8 +1430,15 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
         let host = &mut ctx.state_mut().brush_settings;
         host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().presented_offset_y());
         host.dynamics.toggle(id);
+        host.touched_response = None;
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
+    }
+    if part.item == DialogItem::Brush(BrushItem::PenCurveLink) {
+        let action = curve_response(ctx.state(), view(ctx.snapshot())).map_or(BrushSettingsAction::Section { section: BrushSettingsSection::Pen },
+            |response| BrushSettingsAction::EditPenCurve { setting: response.setting.id.into() });
+        ctx.state_mut().brush_settings.dynamics.close();
+        return Update::intent(AppIntent::from(brush(action))).with_rebuild();
     }
     let Some(snap) = ctx.snapshot().cloned() else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
@@ -1754,8 +1775,17 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let host = &state.brush_settings;
     let row = view.row(host.dynamics.open_key()?)?;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
+    let loc = &frame.frame().snapshot?.settings.localization;
+    let link = match curve_response(state, Some(view)) {
+        Some(response) => {
+            let mut args = layer_ui::FluentArgs::new();
+            args.set("input", response.name.to_string());
+            loc.format(layer_ui::MessageId::BRUSH_SETTINGS_PEN_EDIT_CURVE, &args)
+        }
+        None => loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_OPEN_PAGE).to_string(),
+    };
     let scope = out.begin_overlay();
-    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting);
+    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting, Some(&link));
     let mut register = |out: &mut crate::retained::CapyPaintCtx<'_>, brush_item, target| {
         let overlay = OverlayPart::Form(part(brush_item, target));
         let node = overlay.node();
@@ -1764,7 +1794,6 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     };
     let (surface, ..) = register(out, BrushItem::PenPopover, FormTarget::Activate);
     popup.outline.input_rects(out.corner_curve(), |rect| { out.hit_unconditional(rect, surface); });
-    let loc = &frame.frame().snapshot?.settings.localization;
     let clip = popup.outline.rect;
     for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
         let rect = popup.row(index);
@@ -1802,6 +1831,10 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
             enabled: true,
             loc,
         }.mount(out, ComponentKey::BrushSettings, clip, |_, _, _| {});
+    }
+    let (link_hit, link_node, link_state) = register(out, BrushItem::PenCurveLink, FormTarget::Activate);
+    if let Some(node) = link_node {
+        popup.mount_link(out, theme, &link, (link_hit, node, link_state), (ComponentKey::BrushSettings, parent, clip));
     }
     let generation = host.dynamics.generation(PEN_POPOVER);
     out.stamp_owner(ComponentKey::BrushSettings);

@@ -91,7 +91,7 @@ impl BrushSettingsSection {
 
     pub(crate) fn of_setting(id: &str, group_id: &str) -> Self {
         match id {
-            "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow"
+            "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow" | "follow_direction" | "follow_tilt" | "follow_twist"
             | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "tilt_gradation" => return Self::Tip,
             "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission"
@@ -185,6 +185,7 @@ pub enum BrushSettingsAction {
     ChooseCurve { input: PenInput, key: BrushCurveKey },
     UseSharedCurve { key: BrushCurveKey },
     SetPenAmount { setting: String, input: PenInput, amount: f32 },
+    EditPenCurve { setting: String },
     AddPenBinding { setting: String, input: PenInput },
     RemovePenBinding { setting: String, input: PenInput },
     OpenPenInput { input: PenInput },
@@ -268,6 +269,7 @@ pub(crate) struct BrushSettingsSession {
     pub curve_epoch: u64,
     pub curve_selected: std::collections::BTreeMap<BrushCurveKey, usize>,
     pub curve_choice: std::collections::BTreeMap<PenInput, BrushCurveKey>,
+    pub held_responses: std::collections::BTreeSet<&'static str>,
     pub curve_drag: Option<BrushCurveDrag>,
     pub frame: crate::session::response_calibration::FloatingFrame,
     pub last_viewport: Option<[f32; 2]>,
@@ -294,12 +296,19 @@ pub enum BrushCurveKey {
 impl BrushCurveKey {
     pub fn parse(key: &str) -> Option<Self> {
         PenInput::ALL.into_iter().find(|input| input.key() == key).map(Self::Input)
-            .or_else(|| tool_settings::dynamic(key).map(|entry| Self::Setting(entry.0)))
+            .or_else(|| tool_settings::dynamic(key).map(|entry| Self::Setting(entry.id)))
             .or_else(|| layer_core::ResponseChannel::from_saved_key(key).map(Self::Channel))
     }
 
-    pub fn of_mapping(mapping: &layer_core::BrushMapping) -> Option<Self> {
-        tool_settings::dynamic_for(mapping.target, mapping.sensor).map(Self::Setting)
+    pub fn of_rule(rules: &[layer_core::BrushMapping], index: usize) -> Option<Self> {
+        tool_settings::dynamic_of_rule(rules, index).map(Self::Setting)
+    }
+
+    pub(crate) fn first(self) -> Self {
+        match self {
+            Self::Setting(key) => Self::Setting(tool_settings::first_place(key)),
+            key => key,
+        }
     }
 
     pub fn from_response_channel(channel: layer_core::ResponseChannel) -> Self {
@@ -321,7 +330,7 @@ impl BrushCurveKey {
     pub fn input(self) -> PenInput {
         match self {
             Self::Input(input) => input,
-            Self::Setting(key) => tool_settings::dynamic(key).map_or(PenInput::Pressure, |entry| PenInput::of(entry.3)),
+            Self::Setting(key) => tool_settings::dynamic(key).map_or(PenInput::Pressure, |entry| PenInput::of(entry.sensor)),
             Self::Channel(_) => PenInput::Pressure,
         }
     }
@@ -1380,8 +1389,8 @@ pub struct BrushPenInputView {
     pub add_tooltip: Arc<str>,
     pub icon: &'static str,
     pub expanded: bool,
-    #[serde(default, skip_serializing_if = "str::is_empty")]
-    pub summary: Arc<str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub summary: Vec<Arc<str>>,
     pub curve_target: crate::CurveEditorTarget,
     pub curve: crate::CurveEditorView,
     pub curve_changed: bool,
@@ -1395,6 +1404,7 @@ pub struct BrushPenInputView {
 pub struct BrushPenBindingView {
     pub setting_id: &'static str,
     pub dynamic_id: &'static str,
+    pub name: Arc<str>,
     pub label: Arc<str>,
     pub amount: ToolSetting,
     pub changed: bool,
@@ -1444,6 +1454,9 @@ pub enum BrushRowMenuItem {
 pub struct BrushSettingDynamic {
     pub input: PenInput,
     pub setting: ToolSetting,
+    pub name: Arc<str>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub range: Arc<str>,
     pub changed: bool,
 }
 
@@ -1585,11 +1598,32 @@ pub(crate) fn target_setting(target: BrushTarget) -> Option<&'static str> {
 }
 
 pub(crate) fn pen_inputs(brush: &BrushSnapshot, id: &str) -> Vec<PenInput> {
-    let mut inputs = brush.mappings.iter().filter(|mapping| target_setting(mapping.target) == Some(id))
+    let mut inputs = brush.mappings.iter().filter(|mapping| target_setting(mapping.target) == Some(id) && mapping.output_scale != 0.0)
         .map(|mapping| PenInput::of(mapping.sensor)).collect::<Vec<_>>();
     inputs.sort_unstable();
     inputs.dedup();
     inputs
+}
+
+fn responses(brush: &BrushSnapshot, defaults: &BrushSnapshot, setting: &str, input: PenInput, localizer: &Localizer) -> Vec<(tool_settings::Dynamic, Arc<str>)> {
+    let responds = |entry: &tool_settings::Dynamic| [brush, defaults].iter().any(|brush| tool_settings::dynamic_amount(brush, entry).is_some_and(|amount| amount != 0.0));
+    let exists = |entry: &tool_settings::Dynamic| entry.place == 0 || [brush, defaults].iter().any(|brush| tool_settings::rule_of(brush, entry).is_some());
+    let mut entries = tool_settings::dynamics_by(setting, input).take_while(exists).filter(responds).collect::<Vec<_>>();
+    if entries.is_empty() { entries.extend(tool_settings::dynamics_by(setting, input).next()); }
+    let range = |entry| tool_settings::rule_of(brush, entry).map_or_else(String::new, |rule|
+        dab_range(brush, rule, localizer).unwrap_or_else(|| range_text(brush, input, [rule.input_min, rule.input_max], localizer)));
+    let ranges = if entries.len() > 1 { entries.iter().map(range).collect() } else { vec![String::new()] };
+    let alike = |range: &String| ranges.len() > 1 && ranges.iter().filter(|other| *other == range).count() > 1;
+    entries.into_iter().zip(&ranges).enumerate()
+        .map(|(index, (entry, range))| (entry, if alike(range) { format!("{range}, {}", index + 1).into() } else { range.as_str().into() })).collect()
+}
+
+fn part_label(name: &Arc<str>, range: &Arc<str>, localizer: &Localizer) -> Arc<str> {
+    if range.is_empty() { return name.clone(); }
+    let mut args = FluentArgs::new();
+    args.set("name", name.to_string());
+    args.set("range", range.to_string());
+    localizer.format(MessageId::BRUSH_SETTINGS_PEN_PART, &args).into()
 }
 
 pub(crate) fn special_setting_default(id: &str) -> Option<f32> {
@@ -1611,20 +1645,24 @@ pub(crate) fn setting_details(
     let id = setting.id;
     let inputs = pen_inputs(brush, id);
     let dynamics = if tool_settings::supports_dynamic(brush, id) {
-        tool_settings::dynamics_of(id).filter_map(|(dynamic, sensor)| {
+        PenInput::ALL.into_iter().flat_map(|pen| responses(brush, defaults, id, pen, localizer)).filter_map(|(entry, range)| {
+            let (dynamic, sensor) = (entry.id, entry.sensor);
             let value = tool_settings::value(brush, dynamic)?;
             if sensor == BrushSensor::FadeSteps && !tool_settings::offers_fade(brush) { return None; }
             if sensor == BrushSensor::Random && (tool_settings::has_variation_row(id) || matches!(id, "size" | "angle" | "spacing") && value == 0.0) {
                 return None;
             }
             let pen = PenInput::of(sensor);
+            let name = localizer.text(pen.label());
             Some(BrushSettingDynamic {
                 input: pen,
-                setting: ToolSetting { preview: false, id: dynamic, label: localizer.text(pen.label()), label_id: pen.label(), group_id: "", group: Arc::from(""),
-                    numeric: tool_settings::dynamic_numeric(brush, sensor), value,
+                setting: ToolSetting { preview: false, id: dynamic, label: part_label(&name, &range, localizer), label_id: pen.label(), group_id: "", group: Arc::from(""),
+                    numeric: tool_settings::dynamic_numeric(brush, &entry), value,
                     details: crate::ToolSettingDetails {
                         description: localizer.text(pen.about()), ..Default::default()
                     } },
+                name,
+                range,
                 changed: value != tool_settings::value(defaults, dynamic).unwrap_or(0.),
             })
         }).collect::<Vec<_>>()
@@ -1689,6 +1727,8 @@ pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, default
     let (ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. }) = option else { return None };
     let changed = if tool_settings::is_second_tip_setting(id) {
         overrides.is_some_and(|values| values.contains_key(*id))
+    } else if *id == tool_settings::ANGLE_FOLLOW {
+        tool_settings::FOLLOWS.iter().any(|id| tool_settings::value(brush, id) != tool_settings::value(defaults, id))
     } else if *id == tool_settings::TAPER {
         brush.taper.mode != defaults.taper.mode
     } else {
@@ -1715,6 +1755,7 @@ pub(crate) fn default_item<'a>(option: &'a ToolOption, defaults: &BrushSnapshot)
 fn default_choice(option: &ToolOption, defaults: &BrushSnapshot, localizer: &Localizer) -> Option<Arc<str>> {
     match option {
         ToolOption::Checklist { id, .. } => Some(localizer.text(if tool_settings::switched_on(id, tool_settings::value(defaults, id)? == 1.) { MessageId::SETTINGS_ON } else { MessageId::SETTINGS_OFF })),
+        ToolOption::Choice { id: tool_settings::ANGLE_FOLLOW, .. } => Some(tool_settings::follow_label(defaults, localizer)),
         _ => default_item(option, defaults).map(|item| item.label.clone()),
     }
 }
@@ -1950,15 +1991,27 @@ pub(crate) fn curve_points_from_brush_curve(curve: layer_core::BrushCurve) -> Ve
         .collect()
 }
 
+pub(crate) fn curve_choice_in(curves: &CurveOverrides, key: BrushCurveKey) -> Option<&CurveChoice> {
+    curves.get(&key).or_else(|| curves.get(&key.first()))
+}
+
 pub(crate) fn curve_points_in(curves: &CurveOverrides, key: BrushCurveKey) -> Option<&[[f32; 2]]> {
-    curves.get(&key).and_then(CurveChoice::points)
+    curve_choice_in(curves, key).and_then(CurveChoice::points)
 }
 
 pub(crate) fn follows_shared_curve(live: Option<&CurveOverrides>, saved: Option<&CurveOverrides>, key: BrushCurveKey) -> bool {
-    match live.and_then(|live| live.get(&key)) {
+    match live.and_then(|live| curve_choice_in(live, key)) {
         Some(choice) => *choice == CurveChoice::Shared,
         None => saved.and_then(|saved| curve_points_in(saved, key)).is_none(),
     }
+}
+
+pub(crate) fn curve_edited(live: &CurveOverrides, saved: &CurveOverrides, key: BrushCurveKey) -> bool {
+    let saved = curve_points_in(saved, key);
+    live.get(&key).is_some_and(|choice| match choice {
+        CurveChoice::Points(points) => saved.is_none_or(|saved| !same_curve_points(points, saved)),
+        CurveChoice::Shared => saved.is_some(),
+    })
 }
 
 pub(crate) struct CurveSources<'a> {
@@ -1974,24 +2027,35 @@ impl CurveSources<'_> {
             return points.to_vec();
         }
         let input = key.input();
-        if key.is_setting() {
-            return self.default_points(BrushCurveKey::Input(input));
+        if let BrushCurveKey::Setting(id) = key {
+            let own = || tool_settings::dynamic(id).and_then(|entry| tool_settings::rule_of(self.defaults, &entry));
+            let shared = BrushCurveKey::Input(input);
+            return match own().filter(|_| curve_points_in(self.saved, shared).is_none()) {
+                Some(rule) => curve_points_from_brush_curve(rule.curve),
+                None => self.default_points(shared),
+            };
         }
         let native = || crate::tools::preset(self.base).map(crate::tools::defaults).ok()
             .and_then(|native| native.mappings.iter().find(|m| PenInput::of(m.sensor) == input).map(|m| m.curve));
-        self.defaults.mappings.iter()
-            .find(|m| PenInput::of(m.sensor) == input && BrushCurveKey::of_mapping(m).is_none_or(|own| curve_points_in(self.saved, own).is_none()))
-            .map(|m| m.curve)
+        let rules = &self.defaults.mappings;
+        (0..rules.len())
+            .find(|&index| PenInput::of(rules[index].sensor) == input && BrushCurveKey::of_rule(rules, index).is_none_or(|own| curve_points_in(self.saved, own).is_none()))
+            .map(|index| rules[index].curve)
             .or_else(native)
             .map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], curve_points_from_brush_curve)
     }
 
     pub(crate) fn points(&self, key: BrushCurveKey) -> Vec<[f32; 2]> {
-        match self.live.get(&key) {
+        let shared = BrushCurveKey::Input(key.input());
+        match curve_choice_in(self.live, key) {
             Some(CurveChoice::Points(points)) => points.clone(),
-            _ if key.is_setting() && self.follows_shared(key) => self.points(BrushCurveKey::Input(key.input())),
+            _ if key.is_setting() && self.follows_shared(key) && (self.live.contains_key(&shared) || curve_points_in(self.saved, key).is_some()) => self.points(shared),
             _ => self.default_points(key),
         }
+    }
+
+    pub(crate) fn edited(&self, key: BrushCurveKey) -> bool {
+        curve_edited(self.live, self.saved, key)
     }
 
     pub(crate) fn follows_shared(&self, key: BrushCurveKey) -> bool {
@@ -2016,57 +2080,69 @@ fn pen_input_summary(
     bindings: &[BrushPenBindingView],
     has_curve_edits: bool,
     localizer: &Localizer,
-) -> Arc<str> {
-    if !bindings.is_empty() {
-        if expanded {
-            return Arc::from("");
-        }
-        bindings
-            .iter()
-            .map(|binding| format!("{} {}", binding.amount.label, binding.amount.numeric.compact_text(f64::from(binding.amount.value))))
-            .collect::<Vec<_>>()
-            .join(", ")
-            .into()
-    } else if has_curve_edits {
-        if expanded {
-            Arc::from("")
-        } else {
-            localizer.text(MessageId::BRUSH_SETTINGS_PEN_CURVE)
-        }
-    } else {
-        localizer.text(MessageId::BRUSH_SETTINGS_PEN_NOT_USED)
-    }
+) -> Vec<Arc<str>> {
+    if bindings.is_empty() && !has_curve_edits { return vec![localizer.text(MessageId::BRUSH_SETTINGS_PEN_NOT_USED)]; }
+    if expanded { return Vec::new(); }
+    if bindings.is_empty() { return vec![localizer.text(MessageId::BRUSH_SETTINGS_PEN_CURVE)]; }
+    bindings.chunk_by(|a, b| a.setting_id == b.setting_id).map(|responses| {
+        let amounts = responses.iter().map(|binding| binding.amount.numeric.compact_text(f64::from(binding.amount.value))).collect::<Vec<_>>();
+        format!("{} {}", responses[0].amount.label, amounts.join(" / ")).into()
+    }).collect()
 }
 
 fn curve_range(brush: &BrushSnapshot, input: PenInput, key: BrushCurveKey, bound: &[BrushCurveKey], localizer: &Localizer) -> [String; 2] {
     let ranges = bound.iter().filter(|own| !key.is_setting() || **own == key).filter_map(|own| {
         let BrushCurveKey::Setting(id) = own else { return None };
-        let (_, _, target, sensor) = tool_settings::dynamic(id)?;
-        brush.mappings.iter().find(|rule| (rule.target, rule.sensor) == (target, sensor)).map(|rule| [rule.input_min, rule.input_max])
+        tool_settings::rule_of(brush, &tool_settings::dynamic(id)?).map(|rule| [rule.input_min, rule.input_max])
     }).collect::<Vec<_>>();
     let natural = input.sensor().natural_range();
     let range = ranges.first().copied().unwrap_or(natural.into());
     if ranges.iter().any(|other| *other != range) {
         return [0.0, 1.0].map(|end| crate::CurveDomain::Percent.axis_text(end));
     }
-    range.map(|end| {
-        let shown = |scale: f32, digits: usize| {
-            let text = format!("{:.digits$}", end * scale);
-            if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
-        };
-        match input {
-            PenInput::Pressure | PenInput::Random | PenInput::StrokeRandom => crate::CurveDomain::Percent.axis_text(end),
-            PenInput::Tilt => format!("{}°", shown(1f32.to_degrees(), 0)),
-            PenInput::Twist | PenInput::Direction => format!("{}°", shown(360.0, 0)),
-            PenInput::Speed => format!("{} px/s", shown(1.0, 0)),
-            PenInput::Fade => shown(brush.path.fade_steps.max(1) as f32, 0),
-            PenInput::Distance => {
-                let mut args = FluentArgs::new();
-                args.set("widths", shown(1.0, 2));
-                localizer.format(MessageId::BRUSH_SETTINGS_PEN_WIDTHS, &args)
-            }
+    let [from, to] = range.map(|end| range_text(brush, input, [end, end], localizer));
+    [if input == PenInput::Distance { short_number(range[0], 2) } else { from }, to]
+}
+
+fn dab_range(brush: &BrushSnapshot, rule: &layer_core::BrushMapping, localizer: &Localizer) -> Option<String> {
+    let [from, to] = rule.when().iter().find(|condition| condition.sensor == layer_core::BrushSensor::FadeSteps)?.range;
+    let (dab, from) = (|share: f32| short_number(share * brush.path.fade_steps.max(1) as f32 + 1.0, 0), from.unwrap_or(0.0));
+    let mut args = FluentArgs::new();
+    args.set("dabs", match to {
+        Some(to) if to == from => dab(from),
+        Some(to) => format!("{}–{}", dab(from), dab(to)),
+        None => format!("{}+", dab(from)),
+    });
+    Some(localizer.format(MessageId::BRUSH_SETTINGS_PEN_DABS, &args))
+}
+
+fn short_number(value: f32, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
+}
+
+fn range_text(brush: &BrushSnapshot, input: PenInput, [from, to]: [f32; 2], localizer: &Localizer) -> String {
+    let (scale, digits) = match input {
+        PenInput::Pressure | PenInput::Random | PenInput::StrokeRandom => (100.0, 0),
+        PenInput::Tilt => (1f32.to_degrees(), 0),
+        PenInput::Twist | PenInput::Direction => (360.0, 0),
+        PenInput::Speed => (1.0, 0),
+        PenInput::Fade => (brush.path.fade_steps.max(1) as f32, 0),
+        PenInput::Distance => (1.0, 2),
+    };
+    let shown = |end: f32| short_number(end * scale, digits);
+    let ends = if from == to { shown(from) } else { format!("{}–{}", shown(from), shown(to)) };
+    match input {
+        PenInput::Pressure | PenInput::Random | PenInput::StrokeRandom => format!("{ends}%"),
+        PenInput::Tilt | PenInput::Twist | PenInput::Direction => format!("{ends}°"),
+        PenInput::Speed => format!("{ends} px/s"),
+        PenInput::Fade => ends,
+        PenInput::Distance => {
+            let mut args = FluentArgs::new();
+            args.set("widths", ends);
+            localizer.format(MessageId::BRUSH_SETTINGS_PEN_WIDTHS, &args)
         }
-    })
+    }
 }
 
 fn brush_curve_view(
@@ -2588,7 +2664,7 @@ pub(crate) fn view(
         if pen_input == PenInput::Fade && !tool_settings::offers_fade(input.brush) { continue; }
         let shared_key = BrushCurveKey::Input(pen_input);
         let shared_changed = !same_curve_points(&sources.points(shared_key), &sources.default_points(shared_key));
-        let setting_edits = input.curves.keys().filter(|key| key.is_setting() && key.input() == pen_input).count();
+        let setting_edits = input.curves.keys().filter(|key| key.is_setting() && key.input() == pen_input && sources.edited(**key)).count();
         curve_changes += usize::from(shared_changed) + setting_edits;
         let mut bindings = Vec::new();
         let mut addable = Vec::new();
@@ -2597,22 +2673,29 @@ pub(crate) fn view(
             if !tool_settings::supports_dynamic(input.brush, setting.id) {
                 continue;
             }
-            let Some(dynamic_id) = tool_settings::dynamic_id_for(setting.id, pen_input) else { continue };
-            let current = tool_settings::value(input.brush, dynamic_id).unwrap_or(0.0);
-            let default = tool_settings::value(input.defaults, dynamic_id).unwrap_or(0.0);
-            if current != 0.0 {
+            let listed = bindings.len();
+            for (entry, range) in responses(input.brush, input.defaults, setting.id, pen_input, localizer) {
+                let dynamic_id = entry.id;
+                let current = tool_settings::value(input.brush, dynamic_id).unwrap_or(0.0);
+                let default = tool_settings::value(input.defaults, dynamic_id).unwrap_or(0.0);
+                if current == 0.0 && !session.held_responses.contains(dynamic_id) {
+                    any_default_removed |= default != 0.0;
+                    continue;
+                }
                 let binding_changed = (current - default).abs() > 1e-6;
+                let name = part_label(&setting.label, &range, localizer);
                 let mut args = FluentArgs::new();
                 args.set("input", localizer.text(pen_input.label()).to_string());
-                args.set("setting", setting.label.to_string());
+                args.set("setting", name.to_string());
                 let label = if sources.follows_shared(BrushCurveKey::Setting(dynamic_id)) {
-                    setting.label.clone()
+                    name.clone()
                 } else {
                     localizer.format(MessageId::BRUSH_SETTINGS_PEN_OWN_CURVE, &args).into()
                 };
                 bindings.push(BrushPenBindingView {
                     setting_id: setting.id,
                     dynamic_id,
+                    name,
                     label,
                     amount: ToolSetting {
                         preview: false,
@@ -2621,23 +2704,21 @@ pub(crate) fn view(
                         label_id: setting.label_id,
                         group_id: "",
                         group: Arc::from(""),
-                        numeric: crate::NumericControl::percent(),
+                        numeric: tool_settings::dynamic_numeric(input.brush, &entry),
                         value: current,
                         details: crate::ToolSettingDetails { description: localizer.format(MessageId::BRUSH_SETTINGS_PEN_AMOUNT, &args).into(), ..Default::default() },
                     },
                     changed: binding_changed,
                     remove: crate::UiAction::BrushSettings {
                         action: BrushSettingsAction::RemovePenBinding {
-                            setting: setting.id.into(),
+                            setting: dynamic_id.into(),
                             input: pen_input,
                         },
                     },
                     remove_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_PEN_REMOVE, &args).into(),
                 });
-            } else {
-                if default > 0.0 {
-                    any_default_removed = true;
-                }
+            }
+            if bindings.len() == listed && tool_settings::response(setting.id, pen_input).is_some() {
                 addable.push(BrushPenAddableSetting {
                     setting_id: setting.id,
                     label: setting.label.clone(),
@@ -2659,7 +2740,7 @@ pub(crate) fn view(
                 .filter(|key| *key == shared_key || own_keys.contains(key))
                 .unwrap_or(if all_own { own_keys[0] } else { shared_key });
             let current_pts = sources.points(selected);
-            let curve_changed = if selected.is_setting() { input.curves.contains_key(&selected) } else { shared_changed };
+            let curve_changed = if selected.is_setting() { sources.edited(selected) } else { shared_changed };
             let choose = |key, label: Arc<str>| BrushPenCurveChoice {
                 label,
                 selected: key == selected,
@@ -2667,10 +2748,7 @@ pub(crate) fn view(
             };
             let curve_menu = (!own_keys.is_empty()).then(|| {
                 let choices: Vec<_> = std::iter::once(choose(shared_key, localizer.text(MessageId::BRUSH_SETTINGS_PEN_SHARED_CURVE)))
-                    .chain(input.controls.iter().filter_map(|setting| {
-                        let key = BrushCurveKey::Setting(tool_settings::dynamic_id_for(setting.id, pen_input)?);
-                        own_keys.contains(&key).then(|| choose(key, setting.label.clone()))
-                    }))
+                    .chain(bindings.iter().zip(&own_keys).map(|(binding, &key)| choose(key, binding.name.clone())))
                     .collect();
                 BrushPenCurveMenu {
                     label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_CURVE),
@@ -3160,7 +3238,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "spacing_jitter" => &["jitter", "gap", "interval", "random spacing"],
         "roundness" => &["aspect", "thickness", "ratio", "flatness", "ellipse"],
         "squash_direction" => &["aspect", "vertical", "horizontal", "thickness"],
-        "angle_follow" => &["rotation", "direction", "azimuth", "tilt", "twist", "barrel"],
+        "angle_follow" | "follow_direction" | "follow_tilt" | "follow_twist" => &["rotation", "direction", "azimuth", "tilt", "twist", "barrel"],
         "watercolor_tip" => &["shape", "tip", "round", "flat", "mop", "rigger", "filbert", "watercolor"],
         "watercolor_character_scale" => &["character", "bristle", "blot", "texture", "ridge", "hair", "watercolor"],
         "watercolor_edge_softness" => &["edge", "softness", "hardness", "soft", "hard", "watercolor"],

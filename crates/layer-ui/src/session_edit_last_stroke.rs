@@ -9,11 +9,8 @@ use crate::brush_settings::{BrushSettingsAction, EditLastStrokeBar, TipTarget};
 const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
 
-type ResolvedMappingCurve = (
-    layer_core::BrushTarget,
-    layer_core::BrushSensor,
-    layer_core::BrushCurve,
-);
+type RulePlace = (layer_core::BrushTarget, layer_core::BrushSensor, usize);
+type ResolvedMappingCurve = (RulePlace, layer_core::BrushCurve);
 
 pub(crate) enum SettingEditKind {
     LiveBrush {
@@ -64,12 +61,13 @@ impl EditLastStrokeSession {
     }
 }
 
+fn rule_place(rules: &[layer_core::BrushMapping], index: usize) -> RulePlace {
+    let (target, sensor) = (rules[index].target, rules[index].sensor);
+    (target, sensor, rules[..index].iter().filter(|rule| (rule.target, rule.sensor) == (target, sensor)).count())
+}
+
 fn mapping_curves_from(brush: &BrushSnapshot) -> Vec<ResolvedMappingCurve> {
-    brush
-        .mappings
-        .iter()
-        .map(|m| (m.target, m.sensor, m.curve))
-        .collect()
+    brush.mappings.iter().enumerate().map(|(index, rule)| (rule_place(&brush.mappings, index), rule.curve)).collect()
 }
 
 fn apply_grain_texture(
@@ -94,8 +92,8 @@ fn apply_matching_curves(
         return;
     }
     let mut mappings = brush.mappings.to_vec();
-    for mapping in &mut mappings {
-        let own = crate::BrushCurveKey::of_mapping(mapping);
+    for (index, mapping) in mappings.iter_mut().enumerate() {
+        let own = crate::BrushCurveKey::of_rule(&brush.mappings, index);
         let matched = keys.iter().any(|&key| match key {
             crate::BrushCurveKey::Setting(_) => own == Some(key),
             crate::BrushCurveKey::Channel(_) => false,
@@ -105,9 +103,7 @@ fn apply_matching_curves(
             }
         });
         if matched
-            && let Some((_, _, curve)) = resolved_curves
-                .iter()
-                .find(|(t, s, _)| *t == mapping.target && *s == mapping.sensor)
+            && let Some((_, curve)) = resolved_curves.iter().find(|(place, _)| *place == rule_place(&brush.mappings, index))
         {
             mapping.curve = *curve;
         }
@@ -147,11 +143,9 @@ fn apply_setting_edits(
     if !resolved_curves.is_empty() && !settled.mappings.is_empty() {
         let mut mappings = settled.mappings.to_vec();
         let mut changed = false;
-        for mapping in &mut mappings {
+        for (index, mapping) in mappings.iter_mut().enumerate() {
             if !existed.contains(&(mapping.target, mapping.sensor))
-                && let Some((_, _, curve)) = resolved_curves
-                    .iter()
-                    .find(|(t, s, _)| *t == mapping.target && *s == mapping.sensor)
+                && let Some((_, curve)) = resolved_curves.iter().find(|(place, _)| *place == rule_place(&settled.mappings, index))
             {
                 mapping.curve = *curve;
                 changed = true;
@@ -333,7 +327,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .then_some(configured.color_dynamics.secondary_color_rgba_linear);
         let synced_second_main_flow = configured.second_brush.as_ref().and_then(|s| s.main_flow);
         let own_overrides = if reset_curve_keys.iter().any(|k| !k.is_setting()) {
-            self.tools.own_curve_override_keys(preset)
+            self.tools.own_curve_keys(preset, &configured.mappings)
         } else {
             std::collections::BTreeSet::new()
         };
@@ -387,7 +381,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         let own_overrides = match key {
-            crate::BrushCurveKey::Input(_) => self.tools.own_curve_override_keys(preset),
+            crate::BrushCurveKey::Input(_) => self.tools.own_curve_keys(preset, &self.engine.configured_brush().mappings),
             crate::BrushCurveKey::Setting(_) | crate::BrushCurveKey::Channel(_) => std::collections::BTreeSet::new(),
         };
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
@@ -395,8 +389,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             let compiled = crate::tools::preview_curve_edit(&mut next, key, &points);
             if !next.mappings.is_empty() {
                 let mut mappings = next.mappings.to_vec();
-                for mapping in &mut mappings {
-                    let own = crate::BrushCurveKey::of_mapping(mapping);
+                for (index, mapping) in mappings.iter_mut().enumerate() {
+                    let own = crate::BrushCurveKey::of_rule(&next.mappings, index);
                     let matched = match key {
                         crate::BrushCurveKey::Setting(_) => own == Some(key),
                         crate::BrushCurveKey::Channel(_) => false,
@@ -562,7 +556,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let synced_second_main_flow = configured.second_brush.as_ref().and_then(|s| s.main_flow);
         let resolved_curves = mapping_curves_from(configured);
         let own_overrides = if curve_keys.iter().any(|k| !k.is_setting()) {
-            self.tools.own_curve_override_keys(preset)
+            self.tools.own_curve_keys(preset, &configured.mappings)
         } else {
             std::collections::BTreeSet::new()
         };

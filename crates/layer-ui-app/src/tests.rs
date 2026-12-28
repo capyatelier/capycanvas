@@ -15028,6 +15028,20 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let _ = host.build_scene(viewport, 1.0, Some(true), 5_900_000);
     assert!(!host.build_accessibility_tree().nodes.iter().any(|(n, _)| *n == amount), "the pen pop-up closes on Escape");
 
+    let used = session.state().brush_settings.as_ref().unwrap().shown.iter().flat_map(|group| &group.rows)
+        .find_map(|row| Some((row.setting.id, row.setting.details.dynamics.iter().find(|dynamic| dynamic.setting.value != 0.0)?.setting.id))).expect("a row the pen drives");
+    click_dialog(&mut host, &mut session, node(B::Setting(used.0), T::Pen), &mut snap, 5_920_000);
+    let link = host.build_accessibility_tree().nodes.iter().find(|(n, _)| *n == node(B::PenCurveLink, T::Activate)).map(|(_, link)| link.supports_action(accesskit::Action::Click));
+    assert_eq!(link, Some(true), "a screen reader can follow the link");
+    click_dialog(&mut host, &mut session, node(B::PenCurveLink, T::Activate), &mut snap, 5_940_000);
+    let pen = session.state().brush_settings.clone().unwrap();
+    assert_eq!(pen.section, layer_ui::BrushSettingsSection::Pen);
+    assert!(pen.pen.active.iter().any(|input| input.expanded && matches!(input.curve_target,
+        layer_ui::CurveEditorTarget::BrushInput { key: layer_ui::BrushCurveKey::Setting(id) } if id == used.1)), "the link opens the curve behind the amount");
+    assert!(!host.build_accessibility_tree().nodes.iter().any(|(n, _)| *n == node(B::PenCurveLink, T::Activate)));
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: view.section } }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_960_000);
+
     let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 6_000_000);
     assert_eq!(session.state().brush_settings.as_ref().unwrap().section, view.sections[section].section);
@@ -19279,6 +19293,8 @@ fn brush_settings_rows_and_pen_popover_share_localized_numeric_control_and_touch
             if Some(*source) == size_p_ref && matches!(action.as_ref(), UiAction::SetToolSetting { value, .. } if (*value - 0.6).abs() < 0.01)
     )));
 
+    let _ = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 3_250_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 3_260_000);
     let readout_center = node_center(&mut host, node(B::Setting("hardness"), T::Readout));
     let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, readout_center, viewport, 3_300_000));
     let scrub = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [readout_center[0], readout_center[1] - 24.0], viewport, 3_350_000));

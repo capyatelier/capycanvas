@@ -570,6 +570,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.open_inputs = prev.open_inputs;
                     session.expanded_inputs = prev.expanded_inputs;
                     session.curve_choice = prev.curve_choice;
+                    session.held_responses = prev.held_responses;
                     session.curve_epoch = prev.curve_epoch;
                 }
                 self.brush_settings = Some(session);

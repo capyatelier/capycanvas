@@ -8674,8 +8674,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
             if !brush.mappings.is_empty() {
                 let mut mappings = brush.mappings.to_vec();
-                for mapping in &mut mappings {
-                    let own = crate::BrushCurveKey::of_mapping(mapping);
+                for (index, mapping) in mappings.iter_mut().enumerate() {
+                    let own = crate::BrushCurveKey::of_rule(&brush.mappings, index);
                     let previewed = match drag.key {
                         crate::BrushCurveKey::Setting(_) => own == Some(drag.key),
                         crate::BrushCurveKey::Channel(_) => false,
@@ -8977,6 +8977,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_ruler_control(&id, value, record_history)?;
             return Ok((BRUSH | DOCUMENT, true, false));
         }
+        if let Some(entry) = tool_settings::dynamic(&id).filter(|_| value == 0.0) && let Some(session) = self.brush_settings.as_mut() {
+            session.held_responses.insert(entry.id);
+        }
         self.edit_brush_inner([(id.as_str(), value)], Vec::new(), record_history)?;
         Ok((BRUSH, self.edit_last_stroke.enabled, false))
     }
@@ -9006,8 +9009,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let live_enabled = self.edit_last_stroke.enabled;
         let mut applied = Vec::new();
         let mut edited_any = false;
+        let edits: Vec<_> = edits.into_iter().flat_map(|(id, value)| tool_settings::written(id, value, self.engine.configured_brush())).collect();
         for (id, value) in edits {
-            let id = tool_settings::stored(id, self.engine.configured_brush()).to_owned();
+            let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
             self.try_mutate_session(|m| m.tools.set_override_for(preset, &id, value, erasing, m.localization))?;
             let mut brush = self.tools.brush_in_for(preset, space, erasing)?;
@@ -11421,6 +11425,7 @@ mod tests {
     include!("eraser_drawer_tests.rs");
     include!("second_tip_settings_tests.rs");
     include!("setting_curve_tests.rs");
+    include!("pen_response_tests.rs");
     include!("blending_tests.rs");
     include!("retouch_layer_tests.rs");
 

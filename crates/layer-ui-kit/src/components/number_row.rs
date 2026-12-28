@@ -487,17 +487,21 @@ impl PanelPopover {
 
 pub struct PenDynamicsPopover {
     pub outline: ctk_scene::PopupOutline,
+    footer: Rect,
     first: Rect,
     pitch: f32,
 }
 impl PenDynamicsPopover {
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect,
-        title: &str, setting: &layer_ui::ToolSetting) -> Self {
+        title: &str, setting: &layer_ui::ToolSetting, link: Option<&str>) -> Self {
         let m = &theme.metrics;
-        let pitch = m.control_height + m.spacing.sm;
-        let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md;
-        let height = 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + 12.;
-        let width = (280.0_f32 + 24.0).min((viewport.width - 2.0 * (m.spacing.panel_inset + 12.0)).max(220.0));
+        let two_lines = if setting.details.dynamics.iter().any(|d| !d.range.is_empty()) { m.typography.body.line_height + m.typography.caption.line_height } else { 0. };
+        let pitch = (m.control_height + m.spacing.sm).max(two_lines + m.spacing.md);
+        let lead = ((two_lines - m.control_height) * 0.5).max(0.);
+        let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md + lead;
+        let footer_height = if link.is_some() { pitch } else { 0. };
+        let height = 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + footer_height + 12.;
+        let width = (if link.is_some() { 346.0_f32 } else { 280.0 + 24.0 }).min((viewport.width - 2.0 * (m.spacing.panel_inset + 12.0)).max(220.0));
         let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, height);
         let content = surface.content;
         let line = |y, height| Rect::new(content.x + 12., y, (content.width - 24.).max(0.), height);
@@ -505,17 +509,42 @@ impl PenDynamicsPopover {
         let sub = line(heading.max_y() + m.spacing.sm, m.typography.caption.line_height);
         super::controls::paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
         super::controls::paint_text_styled(ctx, sub, &setting.label, m.typography.caption, theme.palette.secondary_text, TextAlign::Start, Some(1));
-        let first = line(sub.max_y() + m.spacing.md, m.control_height);
+        let first = line(sub.max_y() + m.spacing.md + lead, m.control_height);
         let max_label = ctx.measure_text("0", m.typography.body, None).width * 14.;
         let dynamics = &setting.details.dynamics;
-        let label_width = dynamics.iter().map(|d| ctx.measure_text(&d.setting.label, m.typography.body, None).width.ceil())
-            .fold(0., f32::max).min(max_label).min(first.width);
+        let label_width = dynamics.iter().flat_map(|d| [(&d.name, m.typography.body), (&d.range, m.typography.caption)])
+            .map(|(text, style)| ctx.measure_text(text, style, None).width.ceil()).fold(0., f32::max).min(max_label).min(first.width);
         for (i, d) in dynamics.iter().enumerate() {
             let label = Rect { width: label_width, ..first.translate(0., i as f32 * pitch) }.intersect(content);
-            paint_text_styled(ctx, label, &d.setting.label, m.typography.body, theme.palette.text, TextAlign::Start, Some(1));
+            let line = if d.range.is_empty() { label } else { Rect { y: label.y + (label.height - two_lines) * 0.5, height: m.typography.body.line_height, ..label } };
+            paint_text_styled(ctx, line, &d.name, m.typography.body, theme.palette.text, TextAlign::Start, Some(1));
+            if !d.range.is_empty() {
+                let range = Rect { y: line.max_y(), height: m.typography.caption.line_height, ..line };
+                paint_text_styled(ctx, range, &d.range, m.typography.caption, theme.palette.secondary_text, TextAlign::Start, Some(1));
+            }
         }
         let before = (label_width + m.spacing.md).min(first.width);
-        Self { outline: surface.outline, first: Rect { x: first.x + before, width: first.width - before, ..first }, pitch }
+        let footer_width = link.map_or(0., |link| ctx.measure_text(link, m.typography.body, None).width.ceil() + m.spacing.sm * 3. + m.icon.chevron);
+        let footer = Rect { width: footer_width, ..first.translate(-m.spacing.sm, dynamics.len() as f32 * pitch) }.intersect(content);
+        Self { outline: surface.outline, footer, first: Rect { x: first.x + before, width: first.width - before, ..first }, pitch }
+    }
+    pub fn mount_link<O: Copy + Eq + std::hash::Hash>(&self, ctx: &mut PaintCtx<'_, ctk::LocalHit, O>, theme: &CapyTheme, link: &str,
+        (hit, id, state): (ctk::LocalHit, accesskit::NodeId, Interaction), (owner, parent, clip): (O, accesskit::NodeId, Rect)) {
+        let m = &theme.metrics;
+        let border = if state.is_focus_visible() { Border::new(theme.palette.accent, m.border.selected) } else { Border::NONE };
+        ctx.declare(self.footer).radii(Radii::uniform(m.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).border(border).finish();
+        let icon = Rect::new(self.footer.max_x() - m.spacing.sm - m.icon.chevron, self.footer.y + (self.footer.height - m.icon.chevron) * 0.5, m.icon.chevron, m.icon.chevron);
+        let text = Rect { x: self.footer.x + m.spacing.sm, width: icon.x - self.footer.x - m.spacing.sm * 2., ..self.footer };
+        paint_text_styled(ctx, text, link, m.typography.body, theme.palette.secondary_text, TextAlign::Start, Some(1));
+        ctx.declare(icon).icon("go-next-symbolic", theme.palette.secondary_text, Some(m.icon.chevron)).finish();
+        MountedControl { hit, spec: MountedFocus::Button.control(id, CursorIcon::Default), shape: MountedHitShape::Rect }.bind(ctx, owner, self.footer, clip);
+        if ctx.declares_a11y() {
+            ctx.a11y_owned_scrolled(Some(parent), id, owner, self.footer, clip, || {
+                let mut node = ctk::a11y::labeled_node(accesskit::Role::Button, "", link, Some(self.footer));
+                ctk::a11y::set_click_enabled(&mut node, true);
+                node
+            });
+        }
     }
     pub fn row(&self, idx: usize) -> Rect { self.first.translate(0., idx as f32 * self.pitch).intersect(self.outline.rect) }
 }

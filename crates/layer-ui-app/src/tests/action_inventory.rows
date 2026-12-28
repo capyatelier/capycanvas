@@ -378,7 +378,7 @@ BSD-07|brush settings|Find shortcut (Ctrl+F)|key:Ctrl+F|focuses the search field
 BSD-08|brush settings|kind reset dot|tap|resets the brush type|brush_settings.rs:860|brushfull>tap@label:Engine>tap@id:menu-stamp|button:Default*Click to reset.|A:ResetSetting
 BSD-09|brush settings|setting reset dot|tap|resets that setting|brush_settings.rs:1403/1456/1469/1588/1632|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|button:Default*Click to reset.|A:ResetSetting & X:button:Default*Click to reset.
 BSD-10|brush settings|tip option toggle|tap|chooses the option|brush_settings.rs:1394|brushfull>tap@label:Tip>tap@label:Engine>tap@id:menu-stamp|label:Several images|A:SetTipShape
-BSD-11|brush settings|remove-input button|drag:-300,0|removes the pen dynamics input|brush_settings.rs:1532|brushfull>tap@label:Tip>tap@label:Pen dynamics@2>drag:30,0@slider:Tilt|slider:Tilt|A:"angle@tilt", phase: Up, value: Some(0.0)
+BSD-11|brush settings|remove-input button|tap|removes the pen dynamics input|brush_settings.rs:1532|brushfull>tap@label:Tip>tap@label:Pen dynamics@2>drag:30,0@slider:Tilt|slider:Tilt|A:"angle@tilt", phase: Up, value: Some(0.0)
 BSD-12|brush settings|add-input menu item|drag:30,0|adds a pen dynamics input|brush_settings.rs:1547|brushfull>tap@label:Tip>tap@label:Pen dynamics@2|label:Tilt|A:"angle@tilt"
 BSD-13|brush settings|unused input button|drag:30,0|adds that input|brush_settings.rs:1576|brushfull>tap@label:Tip>tap@label:Pen dynamics@2|label:Twist|A:"angle@twist"
 BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool panel|brush_settings.rs:1649/1654|brush|label:Always in the Tool panel|*

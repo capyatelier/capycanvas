@@ -128,7 +128,8 @@ fn paint_picture_item<A, T, O>(ctx: &mut PaintCtx<'_, T, O>, item: &PopupItemLay
         (image, Rect::new(x, rect.y + ((rect.height - text) * 0.5).round(), room, text))
     };
     if let Some(texture) = picture.texture { ctx.declare(image).image(texture, picture.uv, style.text_color).finish(); }
-    ctx.declare(Rect { height: label, ..text }).text(item.label.as_str(), style.text, style.text_color, TextAlign::Start)
+    let name = if item.detail.is_some() { TypeStyle { weight: 700.0, ..style.text } } else { style.text };
+    ctx.declare(Rect { height: label, ..text }).text(item.label.as_str(), name, style.text_color, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
     if let Some(detail) = &item.detail {
         ctx.declare(Rect::new(text.x, text.y + label, text.width, text.height - label)).text(detail.as_str(), style.shortcut_text, style.text_color, TextAlign::Start).max_lines(None).finish();

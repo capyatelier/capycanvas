@@ -133,17 +133,23 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   colour.
   The Dynamics page (`pen`) lists each input in use as a collapsible heading
   (`BrushSettingsAction::TogglePenInput`): inputs in use start folded with a
-  muted summary of what they drive (such as "Brush size 99 %") and a chevron at
-  the far right. Opening an input reveals its Curve menu (shared curve or one
-  setting's own curve, `curve_menu`), its 200 × 200 curve over the range the
-  brush reads (such as 250 to 1800 px/s, `curve_range`), Use shared curve
-  under a setting's own curve, an amount per setting it drives with its remove
+  muted summary of what they drive (such as "Brush size 99 %"), which ends after
+  a whole value and counts the others ("+2"), and a chevron at the far right.
+  Opening an input reveals its Curve menu (shared curve or one setting's own
+  curve, `curve_menu`), its 200 × 200 curve over the range the brush reads (such
+  as 250 to 1800 px/s, `curve_range`), Use shared curve under a setting's own
+  curve, an amount from −100 to 100 % per setting it drives with its remove
   button centred at the right edge on the slider line, and Add a setting. An
-  open input with no bindings or curve edits shows "Not used" in its heading,
-  and folding it returns it to More inputs. Active search unfolds matching
-  inputs without altering the user's fold state, which returns when search
-  clears. A setting with its own curve reads "(own curve)" after its name, and
-  resetting its amount resets its curve.
+  amount below zero drives the setting down; at zero its row stays until the
+  brush changes. A setting with several rules for one input has a row and a
+  curve for each, named by the range it covers, or by its dabs when it acts on
+  some dabs only. Their ids count the rules in the brush's order (`size@speed`,
+  `size@speed#2`, up to `RULE_PLACES`), and a saved edit of a place the brush no
+  longer has does nothing. An open input with no bindings or curve edits shows
+  "Not used" in its heading, and folding it returns it to More inputs. Active
+  search unfolds matching inputs without altering the user's fold state, which
+  returns when search clears. A setting with its own curve reads "(own curve)"
+  after its name, and resetting its amount resets its curve.
 - **Dimmed rows.** A row that can't work with the brush's other settings is
   dimmed and inert, keeps its value and moves to the end of its page's fold
   (`BrushSettingRow::enabled`). Its tooltip names the cause and the way out,
@@ -151,6 +157,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   mouse, a hovering pen and a held finger. Dropdowns stay above the fold, and so
   does a row that a pen input sets. It dims the same way in the Tool panel and
   on the settings bar (`ToolSettingDetails::disabled`).
+- **Angle follows.** The menu sets one of Stroke direction, Pen tilt and Pen twist
+  to 100 % and the others to 0 %. Their amounts stand under More unless they say
+  more than the menu, and a brush that
+  uses several reads "Direction, Tilt". The menu's older key `angle_follow` is
+  still read, and the first new amount replaces it with the four it stood for
+  (`spread_angle_follow`).
 - **Rows that come and go.** Fade steps shows once a setting follows Fade. Grows
   with brush size and Keep texture size when tilted show only on a brush that
   sets them (`tool_settings::offered`); the saved value works either way.
@@ -158,7 +170,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   variation edit the Random pen mapping of their setting (`flow@random`,
   `opacity@random`, `grain_depth@random`) in place, so other mappings, their
   order and curves stay. The pen pop-up drops Random for those settings, and
-  for Size, Tip angle and Spacing keeps it only while it is in use.
+  for Size, Tip angle and Spacing keeps it only while it is in use. It ends with
+  a link to the curve behind its amounts, or to the Dynamics page.
 - **More.** Each page lists its basic rows and every row in use, in the order
   of `tool_settings::LAYOUT`; a quiet "More settings (n)" row with a chevron at
   its end, starting at the label column, opens the rest in place on that page

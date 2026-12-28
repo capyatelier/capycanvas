@@ -14,8 +14,8 @@ fn floating_brush_settings_scale(narrow: bool, phone: bool, scale: DrawerScale) 
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_settings_action(&mut self, action: BrushSettingsAction) -> GateResult<UiChange> {
-        use BrushSettingsAction::{BeginRename, CancelRename, Close, More, Open, OpenPenInput, Search, Section, TogglePenInput};
-        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. } | TogglePenInput { .. }
+        use BrushSettingsAction::{BeginRename, CancelRename, Close, EditPenCurve, More, Open, OpenPenInput, Search, Section, TogglePenInput};
+        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. } | EditPenCurve { .. } | TogglePenInput { .. }
             | BrushSettingsAction::Pictures { .. } | BrushSettingsAction::PictureGroup { .. } | BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew);
         let touches_panel = !matches!(
             action,
@@ -233,7 +233,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let base = tool_settings::stored(raw_base, brush);
                     if !self.tool_setting_offered(base) && self.bound_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
                     let edits: Vec<_> = if raw_base != id {
-                        let dynamic = tool_settings::dynamics_of(base).map(|(dynamic, _)| dynamic)
+                        let dynamic = tool_settings::dynamics_of(base).map(|entry| entry.id)
                             .find(|&dynamic| dynamic == id)
                             .ok_or("This setting is not used by the selected tool")?;
                         tool_settings::value(&defaults, dynamic)
@@ -241,13 +241,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .map(|default| (dynamic, default))
                             .into_iter().collect()
                     } else {
-                        std::iter::once(base).chain(tool_settings::dynamics_of(base).map(|(dynamic, _)| dynamic))
+                        let own = if base == tool_settings::ANGLE_FOLLOW { &tool_settings::FOLLOWS[..] } else { std::slice::from_ref(&base) };
+                        own.iter().copied().chain(tool_settings::dynamics_of(base).map(|entry| entry.id))
                             .filter_map(|id| Some((id, tool_settings::value(&defaults, id)?)))
                             .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default)).collect()
                     };
                     let curve_keys: Vec<_> = tool_settings::dynamics_of(base)
-                        .filter(|&(dynamic, _)| raw_base == id || dynamic == id)
-                        .map(|(dynamic, _)| crate::BrushCurveKey::Setting(dynamic))
+                        .filter(|entry| raw_base == id || entry.id == id)
+                        .map(|entry| crate::BrushCurveKey::Setting(entry.id))
                         .collect();
                     let curves_reset = self.mutate_session(|m| curve_keys.iter().fold(false, |reset, &key| m.tools.reset_curve(preset, key) | reset))?;
                     if let Some(session) = self.brush_settings.as_mut()
@@ -388,20 +389,32 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.on_live_brush_curve_edited(key, next_points, false, 0);
             }
             BrushSettingsAction::SetPenAmount { setting, input, amount } => {
-                let id = tool_settings::dynamic_id_for(&setting, input)
+                let id = tool_settings::response(&setting, input)
                     .ok_or("This setting does not support that pen input")?;
                 let base = tool_settings::base_setting(id);
                 if !self.tool_setting_offered(base) || !tool_settings::supports_dynamic(self.engine.configured_brush(), base) {
                     return Err("This setting is not used by the selected tool".into());
                 }
-                if amount > 0.0 && let Some(session) = self.brush_settings.as_mut() {
+                if amount != 0.0 && let Some(session) = self.brush_settings.as_mut() {
                     session.open_inputs.insert(input);
                     session.expanded_inputs.insert(input);
                 }
                 self.edit_brush([(id, amount)])?;
             }
+            BrushSettingsAction::EditPenCurve { setting } => {
+                let entry = tool_settings::dynamic(&setting).ok_or("This setting does not support that pen input")?;
+                let input = crate::PenInput::of(entry.sensor);
+                self.cancel_active_live_curve();
+                let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                (session.section, session.settled) = (BrushSettingsSection::Pen, None);
+                session.query.clear();
+                session.open_inputs.insert(input);
+                session.expanded_inputs = [input].into();
+                session.curve_choice.insert(input, crate::BrushCurveKey::Setting(entry.id));
+                session.curve_epoch = session.curve_epoch.wrapping_add(1);
+            }
             BrushSettingsAction::AddPenBinding { setting, input } => {
-                let id = tool_settings::dynamic_id_for(&setting, input)
+                let id = tool_settings::response(&setting, input)
                     .ok_or("This setting does not support that pen input")?;
                 let base = tool_settings::base_setting(id);
                 if !self.tool_setting_offered(base) || !tool_settings::supports_dynamic(self.engine.configured_brush(), base) {
@@ -413,7 +426,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let mut edits: Vec<(&str, f32)> = Vec::new();
                 let current = tool_settings::value(self.engine.configured_brush(), id).unwrap_or(0.0);
-                if current <= 0.0 {
+                if current == 0.0 {
                     edits.push((id, 0.5));
                 }
                 if input == crate::PenInput::Fade && tool_settings::fade_steps(self.engine.configured_brush()) == 0.0 {
@@ -424,7 +437,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             BrushSettingsAction::RemovePenBinding { setting, input } => {
-                let id = tool_settings::dynamic_id_for(&setting, input)
+                let id = tool_settings::response(&setting, input)
                     .ok_or("This setting does not support that pen input")?;
                 let base = tool_settings::base_setting(id);
                 if !self.tool_setting_offered(base) || !tool_settings::supports_dynamic(self.engine.configured_brush(), base) {
@@ -433,6 +446,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.open_inputs.insert(input);
                     session.expanded_inputs.insert(input);
+                    session.held_responses.remove(id);
                 }
                 self.edit_brush([(id, 0.0)])?;
             }
@@ -1657,6 +1671,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if session.settled.as_ref().is_none_or(|(settled, _)| *settled != preset) {
             session.settled = Some((preset, tool_settings::in_use(self.engine.configured_brush())));
             session.pictures = Default::default();
+            session.held_responses.clear();
         }
         self.settle_pictures(preset);
         let Some(session) = self.brush_settings.as_ref() else { return };
@@ -1700,7 +1715,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             if choice.toggle {
                 ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), tool_settings::switched_on(choice.id, current == 1))] }
             } else {
-                dropdown(choice.id, localization.text(choice.label), segmented, choice.options_for(brush).into_iter()
+                let items = (choice.id == tool_settings::ANGLE_FOLLOW).then(|| tool_settings::follow_items(brush, localization, |value, label|
+                    crate::ToolSetItem { label, ..item(choice.id, choice.label, value, value == current) }));
+                dropdown(choice.id, localization.text(choice.label), segmented, items.unwrap_or_else(|| choice.options_for(brush).into_iter()
                     .map(|(value, label)| {
                         let usable = !second_mode || tool_settings::usable_second_modes(self.state.brush.base, brush, stroke).contains(&value);
                         crate::ToolSetItem {
@@ -1708,7 +1725,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             disabled_reason: (!usable).then(|| localization.text(MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE_UNUSABLE)),
                             ..item(choice.id, label, value, value == current)
                         }
-                    }).collect())
+                    }).collect()))
             }
         }).collect::<Vec<_>>();
         choices.extend(tool_settings::taper_blocked(brush).and_then(|_| self.taper_choice()));
@@ -1868,9 +1885,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush = self.engine.configured_brush();
         let has_binding = self.state.tool_settings.iter().any(|setting| {
             tool_settings::supports_dynamic(brush, setting.id)
-                && tool_settings::dynamic_id_for(setting.id, pen_input)
-                    .and_then(|id| tool_settings::value(brush, id))
-                    .is_some_and(|value| value > 0.0)
+                && tool_settings::dynamics_by(setting.id, pen_input).any(|entry| tool_settings::value(brush, entry.id).is_some_and(|value| value != 0.0))
         });
         if has_binding {
             return true;

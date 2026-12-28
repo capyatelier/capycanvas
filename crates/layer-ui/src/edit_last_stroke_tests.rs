@@ -1145,7 +1145,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
         .unwrap()
         .mappings
         .iter()
-        .find(|m| crate::BrushCurveKey::of_mapping(m) == Some(crate::BrushCurveKey::Setting("size@pressure")))
+        .find(|m| (m.target, m.sensor) == (layer_core::BrushTarget::Diameter, layer_core::BrushSensor::Pressure))
         .unwrap();
     assert_eq!(
         size_mapping.curve, own_curve,
@@ -1179,7 +1179,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
         .unwrap()
         .mappings
         .iter()
-        .find(|m| crate::BrushCurveKey::of_mapping(m) == Some(crate::BrushCurveKey::Setting("size@pressure")))
+        .find(|m| (m.target, m.sensor) == (layer_core::BrushTarget::Diameter, layer_core::BrushSensor::Pressure))
         .unwrap();
     assert_eq!(
         size_after_shared.curve, shared_b_curve,
@@ -1206,7 +1206,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
         .configured_brush()
         .mappings
         .iter()
-        .find(|m| crate::BrushCurveKey::of_mapping(m) == Some(crate::BrushCurveKey::Setting("opacity@pressure")))
+        .find(|m| (m.target, m.sensor) == (layer_core::BrushTarget::Opacity, layer_core::BrushSensor::Pressure))
         .unwrap();
     assert_eq!(
         preview_opacity.curve, shared_b_curve,
@@ -1229,7 +1229,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
         .unwrap()
         .mappings
         .iter()
-        .find(|m| crate::BrushCurveKey::of_mapping(m) == Some(crate::BrushCurveKey::Setting("opacity@pressure")))
+        .find(|m| (m.target, m.sensor) == (layer_core::BrushTarget::Opacity, layer_core::BrushSensor::Pressure))
         .unwrap();
     assert_eq!(settled_opacity.curve, shared_b_curve);
     assert_ne!(settled_opacity.curve, shared_a_curve);
@@ -1573,12 +1573,12 @@ fn edit_last_stroke_brush_undo_after_refusal_and_reset_setting_atomic_release() 
         .configured_brush()
         .mappings
         .iter()
-        .find(|m| crate::BrushCurveKey::of_mapping(m) == Some(crate::BrushCurveKey::Setting("size@pressure")))
+        .find(|m| (m.target, m.sensor) == (layer_core::BrushTarget::Diameter, layer_core::BrushSensor::Pressure))
         .map(|m| m.curve);
     let accepted_curve = accepted2
         .mappings
         .iter()
-        .find(|m| crate::BrushCurveKey::of_mapping(m) == Some(crate::BrushCurveKey::Setting("size@pressure")))
+        .find(|m| (m.target, m.sensor) == (layer_core::BrushTarget::Diameter, layer_core::BrushSensor::Pressure))
         .map(|m| m.curve);
     assert_eq!(accepted_curve, expected_curve);
 }

@@ -924,7 +924,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 builder.push_brush_setting(target, row.setting.id);
                 if row.in_tool_panel.is_some() { builder.push_action(target, brush(BrushSettingsAction::ShowInToolPanel { setting: row.setting.id.into() })); }
                 builder.push_brush_menu(target, &row.menu);
-                for d in &row.setting.details.dynamics { builder.push_brush_setting(target, d.setting.id); }
+                for d in &row.setting.details.dynamics {
+                    builder.push_brush_setting(target, d.setting.id);
+                    if d.setting.value != 0.0 { builder.push_action(target, brush(BrushSettingsAction::EditPenCurve { setting: d.setting.id.into() })); }
+                }
             }
             for choice in &group.choices { builder.push_brush_choice(target, choice); }
             for color in &group.colors {

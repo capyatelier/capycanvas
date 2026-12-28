@@ -758,6 +758,16 @@ fn tool_defaults(preset: DefaultBrushPreset, mut brush: BrushSnapshot) -> BrushS
 pub(crate) fn stamp_defaults(preset: DefaultBrushPreset) -> Option<BrushSnapshot> {
     layer_core::stamp_baseline(preset).map(|brush| tool_defaults(preset, brush))
 }
+fn spread_angle_follow(values: &mut BTreeMap<String, f32>, defaults: &BrushSnapshot) {
+    use crate::tool_settings::{ANGLE_FOLLOW, FOLLOWS, edit_value, value};
+    let Some(read) = values.remove(ANGLE_FOLLOW).and_then(|follow| edit_value(defaults, ANGLE_FOLLOW, follow).ok()) else { return };
+    for setting in FOLLOWS {
+        if let Some(amount) = value(&read, setting).filter(|&amount| value(defaults, setting) != Some(amount)) {
+            values.entry(setting.into()).or_insert(amount);
+        }
+    }
+}
+
 pub(crate) fn baseline<'a>(
     preset: DefaultBrushPreset,
     layers: impl IntoIterator<Item = (&'a BTreeMap<String, f32>, crate::SavedBrushImages<'a>, Option<crate::BrushType>)>,
@@ -1331,16 +1341,17 @@ fn resolve_curves(
     });
     if curves.is_none_or(BTreeMap::is_empty) { return; }
     let (mut native, mut mappings) = (None, brush.mappings.to_vec());
-    for mapping in mappings.iter_mut().filter(|mapping| !crate::tool_settings::falls_off(mapping)) {
+    for (index, mapping) in mappings.iter_mut().enumerate().filter(|(_, mapping)| !crate::tool_settings::falls_off(mapping)) {
         let (shared, own) = (
             crate::BrushCurveKey::Input(crate::PenInput::of(mapping.sensor)),
-            crate::BrushCurveKey::of_mapping(mapping),
+            crate::BrushCurveKey::of_rule(&brush.mappings, index),
         );
         let saved_points = |key| saved.and_then(|m| crate::brush_settings::curve_points_in(m, key));
         let live_shared = || curves.and_then(|m| crate::brush_settings::curve_points_in(m, shared));
-        let chosen = match own.and_then(|k| curves.and_then(|c| c.get(&k)).map(|choice| (k, choice))) {
+        let chosen = match own.and_then(|k| curves.and_then(|c| crate::brush_settings::curve_choice_in(c, k)).map(|choice| (k, choice))) {
             Some((k, crate::CurveChoice::Points(p))) => Some((k, p.as_slice())),
-            Some((_, crate::CurveChoice::Shared)) => live_shared().or_else(|| saved_points(shared)).map(|p| (shared, p)).or_else(|| {
+            Some((k, crate::CurveChoice::Shared)) => live_shared().or_else(|| saved_points(shared)).map(|p| (shared, p)).or_else(|| {
+                saved_points(k)?;
                 let n = native.get_or_insert_with(|| preset(base_id).map(defaults).ok());
                 mapping.curve = n.as_ref()
                     .and_then(|n| n.mappings.iter().find(|m| m.target == mapping.target && m.sensor == mapping.sensor))
@@ -1527,6 +1538,7 @@ impl ToolMemory {
         let before = (!use_eraser).then(|| self.overrides.get(&id).cloned());
         let map = if use_eraser { &mut self.eraser_values } else { &mut self.overrides };
         let values = map.entry(id).or_default();
+        if crate::tool_settings::FOLLOWS.contains(&setting) { spread_angle_follow(values, &defaults); }
         if !use_eraser && let Some(superseded) = crate::tool_settings::supersedes(setting) { values.remove(superseded); }
         if edited == defaults || value == default { values.remove(setting); } else { values.insert(setting.into(), value); }
         if values.is_empty() { map.remove(&id); }
@@ -1779,23 +1791,8 @@ impl ToolMemory {
     pub(crate) fn follows_shared_curve(&self, id: u32, key: crate::BrushCurveKey) -> bool {
         crate::brush_settings::follows_shared_curve(self.curves.get(&id), self.saved_curves(id), key)
     }
-    pub(crate) fn own_curve_override_keys(&self, id: u32) -> std::collections::BTreeSet<crate::BrushCurveKey> {
-        let mut keys = std::collections::BTreeSet::new();
-        if let Some(live) = self.curves.get(&id) {
-            for &key in live.keys() {
-                if key.is_setting() && !self.follows_shared_curve(id, key) {
-                    keys.insert(key);
-                }
-            }
-        }
-        if let Some(saved) = self.saved_curves(id) {
-            for &key in saved.keys() {
-                if key.is_setting() && !self.follows_shared_curve(id, key) {
-                    keys.insert(key);
-                }
-            }
-        }
-        keys
+    pub(crate) fn own_curve_keys(&self, id: u32, rules: &[layer_core::BrushMapping]) -> std::collections::BTreeSet<crate::BrushCurveKey> {
+        (0..rules.len()).filter_map(|index| crate::BrushCurveKey::of_rule(rules, index)).filter(|&key| !self.follows_shared_curve(id, key)).collect()
     }
     pub(crate) fn refresh_compiled_curves(&mut self, id: u32) {
         let compiled = self.curves.get(&id).filter(|_| self.uses_natural_curves(id)).map(|live| {
@@ -1815,7 +1812,20 @@ impl ToolMemory {
     pub(crate) fn apply_resolved_curves(&self, id: u32, brush: &mut BrushSnapshot) {
         resolve_curves(self.base_id(id), brush, self.curves.get(&id), self.saved_curves(id), self.compiled_curves.0.get(&id));
     }
+    fn part_from_first_curve(&mut self, id: u32, first: crate::BrushCurveKey) {
+        let crate::BrushCurveKey::Setting(setting) = first else { return };
+        let places: Vec<_> = self.type_defaults(id).into_iter()
+            .flat_map(|brush| crate::tool_settings::later_places(&brush, setting).collect::<Vec<_>>())
+            .map(crate::BrushCurveKey::Setting).filter(|&key| self.live_curve(id, key).is_none()).collect();
+        for key in places {
+            let choice = self.live_curve(id, first).cloned()
+                .or_else(|| self.saved_curve(id, key).map(|points| crate::CurveChoice::Points(points.to_vec())))
+                .unwrap_or(crate::CurveChoice::Shared);
+            self.curves.entry(id).or_default().insert(key, choice);
+        }
+    }
     fn update_curve_choice(&mut self, id: u32, key: crate::BrushCurveKey, next: Option<crate::CurveChoice>) -> bool {
+        if next.is_some() { self.part_from_first_curve(id, key); }
         let changed = match next {
             Some(choice) if self.live_curve(id, key) != Some(&choice) => {
                 self.curves.entry(id).or_default().insert(key, choice);
@@ -1861,7 +1871,17 @@ impl ToolMemory {
         Ok(self.update_curve_choice(id, key, self.saved_curve(id, key).map(|_| crate::CurveChoice::Shared)))
     }
     pub(crate) fn reset_curve(&mut self, id: u32, key: crate::BrushCurveKey) -> bool {
-        self.update_curve_choice(id, key, None)
+        let reset = self.update_curve_choice(id, key, None);
+        self.join_first_curve(id, key);
+        reset
+    }
+    fn join_first_curve(&mut self, id: u32, first: crate::BrushCurveKey) {
+        let saved = self.saved_curves(id).cloned().unwrap_or_default();
+        if let Some(live) = self.curves.get_mut(&id) {
+            let kept = live.clone();
+            live.retain(|&key, _| key == first || key.first() != first || crate::brush_settings::curve_edited(&kept, &saved, key));
+            if live.is_empty() { self.curves.remove(&id); }
+        }
     }
     pub(crate) fn set_color(&mut self, id: u32, setting: &str, color: layer_core::color::RgbColor) -> Result<(), String> {
         if setting != "secondary_color" {

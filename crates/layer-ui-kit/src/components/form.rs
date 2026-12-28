@@ -97,7 +97,7 @@ pub struct FormSetting<'a, I> {
 #[derive(Clone, Copy)]
 pub struct SectionCollapse<'a> {
     pub open: bool,
-    pub summary: &'a str,
+    pub summary: &'a [std::sync::Arc<str>],
 }
 
 pub struct FormNumberEye<'a> {
@@ -788,7 +788,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let picture = if matches!(&row.control, FormControl::PictureMenu(_, FormPicture { uv: Some(_), .. })) { FormPicture::SIZE[0] + FormPicture::GAP } else { 0.0 };
                 let natural = picture + theme.menu_button_natural_width(m.menu(), ctx.tone, false, m.control,
                     |style| ctx.measure_text(label, style, None).width.ceil());
-                natural.max((width * 0.54).floor()).min(width * 0.58)
+                let beside_label = width - text(row.label) - m.f.change_button - m.f.row_spacing;
+                natural.max((width * 0.54).floor()).min((width * 0.58).max(beside_label))
             }
             FormControl::Menu(label) | FormControl::PictureMenu(label, _) if !m.boxed => theme.menu_button_natural_width(m.menu(), ctx.tone, false, m.f.field_height,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
@@ -1265,7 +1266,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             let mut node = labeled_node(Role::Button, "", *text, Some(r));
                             node.set_expanded(collapse.open);
                             if !collapse.summary.is_empty() {
-                                node.set_description(collapse.summary);
+                                node.set_description(collapse.summary.join(", "));
                             }
                             node
                         });
@@ -1299,11 +1300,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         if !collapse.summary.is_empty() {
                             let sum_x = title_r.max_x() + m.gap;
                             let sum_w = (right_limit - sum_x).max(0.0);
-                            if sum_w > 8.0 {
+                            let fitting = (0..=collapse.summary.len()).rev().map(|count| summary_text(collapse.summary, count))
+                                .find(|text| ctx.measure_text(text, m.detail, None).width.ceil() <= sum_w);
+                            if let Some(summary) = fitting {
                                 let sum_r = Rect::new(sum_x, area.y + ((area.height - m.detail.line_height) * 0.5).round(), sum_w, m.detail.line_height);
                                 ctx.declare(sum_r)
-                                    .text(collapse.summary, m.detail, m.muted, TextAlign::End)
-                                    .text_truncate(TextTruncate::Ellipsis)
+                                    .text(summary, m.detail, m.muted, TextAlign::End)
                                     .max_lines(Some(1))
                                     .finish();
                             }
@@ -1732,8 +1734,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         Rect::new(plot.x, plot.max_y() + m.gap, plot.width, m.control)
                     };
                     let text = Rect::new(row.x, row.y + (row.height - m.detail.line_height) * 0.5, row.width, m.detail.line_height);
-                    for (label, align) in [(&axis.minimum, TextAlign::Start), (&axis.label, TextAlign::Center), (&axis.maximum, TextAlign::End)] {
-                        ctx.declare(text).text(label.as_str(), m.detail, m.muted, align).max_lines(Some(1)).finish();
+                    let [low, title, high] = [&axis.minimum, &axis.label, &axis.maximum].map(|label| ctx.measure_text(label, m.detail, None).width.ceil());
+                    let (first, last) = (text.x + low + m.gap, text.max_x() - high - m.gap - title);
+                    let centered = text.x + (text.width - title) * 0.5;
+                    let title = Rect { x: if (first..=last).contains(&centered) { centered } else { (first + last) * 0.5 }, width: if first <= last { title } else { 0. }, ..text };
+                    for (rect, label, align) in [(text, &axis.minimum, TextAlign::Start), (title, &axis.label, TextAlign::Center), (text, &axis.maximum, TextAlign::End)] {
+                        if rect.width > 0. { ctx.declare(rect).text(label.as_str(), m.detail, m.muted, align).max_lines(Some(1)).finish(); }
                     }
                     if curve.view.modified {
                         let size = m.f.circular_button;
@@ -2787,6 +2793,11 @@ fn paint_toggle<O: Copy + Eq + Hash, I>(
     ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
     let size = theme.metrics.icon.md;
     ctx.declare(Rect::new(rect.x + (rect.width - size) * 0.5, rect.y + (rect.height - size) * 0.5, size, size)).icon(toggle.icon, ink, Some(size)).finish();
+}
+
+fn summary_text(values: &[std::sync::Arc<str>], count: usize) -> String {
+    let more = (count < values.len()).then(|| format!("+{}", values.len() - count));
+    values[..count].iter().map(|value| value.to_string()).chain(more).collect::<Vec<_>>().join(", ")
 }
 
 fn check_node(entry: &FormEntry<'_>, rect: Rect) -> Node {

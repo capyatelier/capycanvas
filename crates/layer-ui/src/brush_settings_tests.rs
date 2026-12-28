@@ -590,7 +590,7 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     let localization = s.state.localization.clone();
     let more = s.state.brush_settings.as_ref().unwrap().more.clone();
     assert_eq!((more[0].label.as_ref(), more[0].tooltip.as_ref(), more[0].open, &more[0].action),
-        ("More settings (3)", "Tilt gradation, Hardness, Squash direction", false, &A::More { section: S::Tip, fold: F::More }),
+        ("More settings (6)", "Stroke direction, Pen tilt, Pen twist, Tilt gradation, Hardness, Squash direction", false, &A::More { section: S::Tip, fold: F::More }),
         "the row counts the hidden rows and names them, the ones that work first");
     s.dispatch(UiAction::BrushSettings { action: more[0].action.clone() }).unwrap();
     let fewer = s.state.brush_settings.as_ref().unwrap().more.clone();
@@ -3468,7 +3468,7 @@ fn dynamics_section_uses_pressure_icon_dynamics_label_and_folds_inputs_with_sear
     assert_eq!(group.icon, "layer-pen-pressure-symbolic");
     let pressure = view.pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
     assert!(!pressure.expanded, "inputs in use start folded");
-    assert!(pressure.summary.contains("Brush size") && pressure.summary.contains('%'), "folded summary: {}", pressure.summary);
+    assert!(pressure.summary.iter().any(|value| value.starts_with("Brush size") && value.ends_with('%')), "folded summary: {:?}", pressure.summary);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Pressure } }).unwrap();
     let pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
@@ -3478,12 +3478,12 @@ fn dynamics_section_uses_pressure_icon_dynamics_label_and_folds_inputs_with_sear
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Pressure } }).unwrap();
     let pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
     assert!(!pressure.expanded);
-    assert!(pressure.summary.contains("Brush size"));
+    assert!(pressure.summary.iter().any(|value| value.starts_with("Brush size")));
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Tilt } }).unwrap();
     let tilt = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Tilt).unwrap();
     assert!(tilt.expanded);
-    assert_eq!(tilt.summary.as_ref(), "Not used");
+    assert_eq!(tilt.summary, [Arc::from("Not used")]);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Tilt } }).unwrap();
     let pen = &s.state.brush_settings.as_ref().unwrap().pen;
@@ -3500,7 +3500,7 @@ fn dynamics_section_uses_pressure_icon_dynamics_label_and_folds_inputs_with_sear
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Tilt } }).unwrap();
     let tilt = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Tilt).unwrap();
     assert!(!tilt.expanded);
-    assert_eq!(tilt.summary.as_ref(), "Curve");
+    assert_eq!(tilt.summary, [Arc::from("Curve")]);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "Brush size".into() } }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
@@ -3512,7 +3512,7 @@ fn dynamics_section_uses_pressure_icon_dynamics_label_and_folds_inputs_with_sear
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
     let pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
     assert!(!pressure.expanded, "clearing search restores prior fold state");
-    assert!(pressure.summary.contains("Brush size"));
+    assert!(pressure.summary.iter().any(|value| value.starts_with("Brush size")));
 
     for query in ["dynamics", "pen"] {
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: query.into() } }).unwrap();
@@ -3652,7 +3652,7 @@ fn angle_follows_alone_decides_what_turns_the_tip() {
         if !follows.applies(&brush) { continue; }
         let offered = follows.options_for(&brush).iter().any(|(value, _)| *value == 4);
         assert_eq!(offered, brush.is_stamp(), "{preset:?}");
-        let turns_with_stroke = tool_settings::value(&brush, "angle_follow").is_some_and(|follow| follow == 1. || follow == 4.);
+        let turns_with_stroke = brush.shape.follow_direction > 0.5 && brush.shape.follow_tilt.max(brush.shape.follow_twist) <= 0.5;
         let direction = if turns_with_stroke { brush.shape.follow_direction } else { 1. };
         let edited = tool_settings::edit_value(&brush, "angle_follow", 4.).unwrap();
         assert_eq!((edited.shape.follow_direction, edited.shape.initial_direction), (direction, offered), "{preset:?}");
