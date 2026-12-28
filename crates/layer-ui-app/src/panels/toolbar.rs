@@ -2068,7 +2068,7 @@ mod tests {
         ];
 
         let setup_vertical = |vp: [f32; 2], density: DisplayDensity, transparency_choice: u32, high_contrast: bool| {
-            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Painter);
+            let mut session = Box::new(crate::tests::test_session_with_preset(Platform::Gtk, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Painter));
             session.dispatch(UiAction::Preferences {
                 action: PreferenceAction::Edit { id: PreferenceId::Transparency, value: PreferenceValue::Choice(transparency_choice) },
             }).unwrap();
@@ -2078,7 +2078,7 @@ mod tests {
                 let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
                 Arc::new(UiSnapshot::from_state(s.state(), all, 0).publish_session(s, all, 0))
             };
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            let mut host = Box::new(WorkspaceHost::with_platform(Platform::Gtk));
             host.set_reduced_motion(true);
             host.set_window_chrome(WindowChromeState::default().with_display_density(density));
             host.update_snapshot(snap_of(&mut session), 0);
