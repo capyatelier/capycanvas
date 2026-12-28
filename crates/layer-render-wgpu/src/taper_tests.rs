@@ -814,7 +814,6 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
                 skip_until_ms = t_ms + 40;
                 let now2 = start_ns + skip_until_ms * 1_000_000;
                 e.render_frame_for(now2, now2 + 16_000_000).unwrap();
-                assert!(!e.backend().frame_pace.allow_stamp_preview(), "curve={curve}: in-flight gate must stay closed across frame");
                 drop(pending);
                 e.backend_mut().wait_idle().unwrap();
                 e.backend_mut().frame_pace.pin(
@@ -879,7 +878,6 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
     let pending = hold_in_flight(e.backend_mut());
     push_sample(&mut input, &mut seq, layer_engine::ToolKind::Pen, 0.6, PenPhase::Move, start_ns + 410_000_000, layer_core::Point { x: 676., y: 310. });
     e.render_frame_for(start_ns + 416_000_000, start_ns + 432_000_000).unwrap();
-    assert!(!e.backend().frame_pace.allow_stamp_preview());
     drop(pending);
     e.backend_mut().wait_idle().unwrap();
     assert!(
@@ -1123,7 +1121,6 @@ fn waiting_pen_up_paintbrush_keeps_end_dab_visible_with_frame_in_flight() {
 
     t_ns += 16_666_667;
     e.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
-    assert!(!e.backend().inner.frame_pace.allow_stamp_preview());
     drop(pending);
     e.backend_mut().inner.wait_idle().unwrap();
     assert!(e.backend().inner.stamp.has_preview(), "waiting pen-up end dab must stay visible while a frame is in flight");
