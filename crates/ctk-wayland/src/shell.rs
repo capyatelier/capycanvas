@@ -1,13 +1,14 @@
 use crate::a11y::AccessibilityBridge;
 use crate::clock::WaylandEventClock;
 use crate::launch::{Activate, Launches};
+use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::linux::{monotonic_ns, thread_cpu_ms};
 use crate::tablet::{TabletRegistry, TabletSurface};
 use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use ctk::{
-    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource,
+    ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource,
     NativeSerial, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
@@ -1787,7 +1788,8 @@ struct ShellState {
     cached_modifiers: KeyModifiers,
     ime_entered: bool,
     ime_enabled_sent: bool,
-    ime_desired: ImeCursorState,
+    ime_show_pending: bool,
+    ime: ImeComposer,
     pending_ime: PendingImeBuffer,
     serials: InputSerials,
     desired_cursor: ctk::CursorDecision,
@@ -2225,24 +2227,28 @@ impl ShellState {
         let Some(ti) = &self.text_input else {
             return;
         };
-        if self.ime_desired.enabled {
-            if !self.ime_enabled_sent {
-                ti.enable();
-                self.ime_enabled_sent = true;
-            }
-            let (hint, purpose) = crate::text_input::content_type(self.ime_desired.purpose);
-            ti.set_content_type(hint, purpose);
-            let desired = &self.ime_desired;
+        let desired = self.ime.state();
+        if desired.enabled {
+            let need_enable = !self.ime_enabled_sent;
+            let show = std::mem::take(&mut self.ime_show_pending);
+            let (hint, purpose) = crate::text_input::content_type(desired.purpose);
             let (text, cursor, anchor) = crate::text_input::surrounding_window(&desired.surrounding_text, desired.cursor_byte as usize, desired.anchor_byte as usize);
-            ti.set_surrounding_text(text.to_owned(), cursor, anchor);
-            let r = self.ime_desired.cursor_rect;
-            ti.set_cursor_rectangle(
-                r.x.round() as i32,
-                r.y.round() as i32,
-                r.width.round().max(1.0) as i32,
-                r.height.round().max(1.0) as i32,
-            );
-            ti.commit();
+            let r = desired.cursor_rect;
+            for _ in 0..if need_enable && show { 2 } else { 1 } {
+                if need_enable || show {
+                    ti.enable();
+                }
+                ti.set_content_type(hint, purpose);
+                ti.set_surrounding_text(text.to_owned(), cursor, anchor);
+                ti.set_cursor_rectangle(
+                    r.x.round() as i32,
+                    r.y.round() as i32,
+                    r.width.round().max(1.0) as i32,
+                    r.height.round().max(1.0) as i32,
+                );
+                ti.commit();
+            }
+            self.ime_enabled_sent = true;
             let _ = conn.flush();
         } else if self.ime_enabled_sent {
             ti.disable();
@@ -2345,7 +2351,11 @@ impl ShellState {
                 self.close_popup_if_generation(slot, Some(generation), conn, false);
             }
             ShellCmd::SetImeState(ime) => {
-                self.ime_desired = ime;
+                match self.ime.set_state(ime) {
+                    Some(KeyboardRequest::Show) => self.ime_show_pending = true,
+                    Some(KeyboardRequest::Hide) => self.ime_show_pending = false,
+                    None => {}
+                }
                 self.sync_text_input(conn);
             }
             ShellCmd::RequestClose => {
@@ -2587,7 +2597,8 @@ fn run_shell(
         cached_modifiers: KeyModifiers::default(),
         ime_entered: false,
         ime_enabled_sent: false,
-        ime_desired: ImeCursorState::default(),
+        ime_show_pending: false,
+        ime: ImeComposer::default(),
         pending_ime: PendingImeBuffer::default(),
         serials: InputSerials::default(),
         desired_cursor: ctk::CursorDecision::uniform(CursorIcon::Default),
@@ -3645,6 +3656,7 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
             zwp_text_input_v3::Event::Leave { .. } => {
                 state.ime_entered = false;
                 state.ime_enabled_sent = false;
+                state.ime_show_pending = false;
                 state.pending_ime = PendingImeBuffer::default();
             }
             zwp_text_input_v3::Event::PreeditString {

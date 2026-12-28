@@ -11,6 +11,7 @@ const TABLET_GLOBAL: u32 = 9;
 const OUTPUT_GLOBALS: [(u32, &str, u32); 2] = [(10, "wl_output", 4), (11, "zxdg_output_manager_v1", 3)];
 const FRAME_GLOBALS: [(u32, &str, u32); 3] = [(12, "wl_subcompositor", 1), (13, "wp_viewporter", 1), (14, "wl_shm", 1)];
 const ACTIVATION_GLOBAL: u32 = 15;
+const TEXT_INPUT_GLOBAL: u32 = 16;
 
 struct SeatServer {
     socket: UnixStream,
@@ -20,6 +21,7 @@ struct SeatServer {
     color_version: Option<u32>,
     tablet_manager: Option<u32>,
     activation: Option<u32>,
+    text_input_manager: Option<u32>,
     output: Option<[u32; 2]>,
     output_id: u32,
     xdg_output_manager: u32,
@@ -35,7 +37,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, activation: None, output: None, output_id: 0, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, activation: None, text_input_manager: None, output: None, output_id: 0, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -54,9 +56,10 @@ impl SeatServer {
         let globals = GLOBALS.into_iter().zip(VERSIONS).chain(self.color_version.map(|v| ("wp_color_manager_v1", v)));
         let tablet = self.tablet_manager.map(|_| (TABLET_GLOBAL, "zwp_tablet_manager_v2", 1));
         let activation = self.activation.map(|_| (ACTIVATION_GLOBAL, "xdg_activation_v1", 1));
+        let text_input = self.text_input_manager.map(|_| (TEXT_INPUT_GLOBAL, "zwp_text_input_manager_v3", 1));
         let outputs = self.output.map(|_| OUTPUT_GLOBALS).into_iter().flatten();
         let frame = self.frame.then_some(FRAME_GLOBALS).into_iter().flatten();
-        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(activation).chain(outputs).chain(frame) {
+        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(activation).chain(text_input).chain(outputs).chain(frame) {
             let mut args = vec![name];
             args.extend(Self::string(interface));
             args.push(version);
@@ -93,6 +96,8 @@ impl SeatServer {
             self.tablet_manager = args.last().copied();
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == ACTIVATION_GLOBAL {
             self.activation = args.last().copied();
+        } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == TEXT_INPUT_GLOBAL {
+            self.text_input_manager = args.last().copied();
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && OUTPUT_GLOBALS.iter().any(|global| global.0 == args[0]) {
             if args[0] == OUTPUT_GLOBALS[0].0 { self.output_id = *args.last().unwrap(); }
             if args[0] == OUTPUT_GLOBALS[1].0 { self.xdg_output_manager = *args.last().unwrap(); }
@@ -1264,6 +1269,93 @@ fn wayland_scale_change_raises_bound_and_refresh_preserves_it() {
         shell.ui_rx.try_iter().all(|m| !matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
         "Down before new-scale hits accept must be refused on Wayland"
     );
+
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}
+
+#[test]
+fn text_input_v3_requests_follow_keyboard_requests_across_enter_and_leave() {
+    use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    server.text_input_manager = Some(0);
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(mpsc::channel().0, mpsc::channel().0)));
+    let (mut xdg, mut top, mut ti) = (0, 0, 0);
+    while top == 0 || ti == 0 || server.devices.contains(&0) {
+        let (object, opcode, args) = server.request();
+        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { xdg = args[0]; }
+        if object == xdg && opcode == xdg_surface::REQ_GET_TOPLEVEL_OPCODE { top = args[0]; }
+        if Some(object) == server.text_input_manager && opcode == zwp_text_input_manager_v3::REQ_GET_TEXT_INPUT_OPCODE { ti = args[0]; }
+    }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+
+    let decode = |opcode, args: &[u32]| match opcode {
+        zwp_text_input_v3::REQ_ENABLE_OPCODE => "enable",
+        zwp_text_input_v3::REQ_DISABLE_OPCODE => "disable",
+        zwp_text_input_v3::REQ_SET_CONTENT_TYPE_OPCODE if args.get(1) == Some(&(zwp_text_input_v3::ContentPurpose::Number as u32)) => "content_type:number",
+        zwp_text_input_v3::REQ_SET_CONTENT_TYPE_OPCODE => "content_type",
+        zwp_text_input_v3::REQ_SET_SURROUNDING_TEXT_OPCODE => "surrounding",
+        zwp_text_input_v3::REQ_SET_CURSOR_RECTANGLE_OPCODE => "cursor_rect",
+        zwp_text_input_v3::REQ_COMMIT_OPCODE => "commit",
+        other => panic!("unexpected zwp_text_input_v3 request {other}"),
+    };
+    let send_ime = |server: &mut SeatServer, state: ctk::ImeCursorState| {
+        ready.shell.send(ShellCmd::SetImeState(state));
+        ready.shell.send(ShellCmd::SetTitle("sync".into()));
+        let mut reqs = Vec::new();
+        loop {
+            let (object, opcode, args) = server.request();
+            if object == ti { reqs.push(decode(opcode, &args)); }
+            if object == top && opcode == xdg_toplevel::REQ_SET_TITLE_OPCODE { break reqs; }
+        }
+    };
+    let roundtrip_ti = |server: &mut SeatServer, serial: u32| {
+        server.event(server.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
+        let mut reqs = Vec::new();
+        loop {
+            let (object, opcode, args) = server.request();
+            if object == ti { reqs.push(decode(opcode, &args)); }
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
+                assert_eq!(args, [serial]);
+                break reqs;
+            }
+        }
+    };
+    let field = |request, purpose, text: &str, cursor| ctk::ImeCursorState {
+        enabled: true,
+        keyboard_request: request,
+        purpose,
+        cursor_rect: ctk_scene::Rect::new(10.0, 20.0, 2.0, 18.0),
+        surrounding_text: text.into(),
+        cursor_byte: cursor,
+        anchor_byte: cursor,
+        ..ctk::ImeCursorState::default()
+    };
+    let enable_commit = ["enable", "content_type", "surrounding", "cursor_rect", "commit"];
+    let number_state = ["content_type:number", "surrounding", "cursor_rect", "commit"];
+    let number_enable = ["enable", "content_type:number", "surrounding", "cursor_rect", "commit"];
+
+    assert_eq!(send_ime(&mut server, field(1, ctk::TextFieldKind::Text, "a", 1)), Vec::<&str>::new());
+    assert_eq!(send_ime(&mut server, ctk::ImeCursorState::default()), Vec::<&str>::new());
+    server.event(ti, zwp_text_input_v3::EVT_ENTER_OPCODE, &[server.surface]);
+    assert_eq!(roundtrip_ti(&mut server, 10), Vec::<&str>::new(), "Show waiting then closed before Enter sends nothing at Enter");
+
+    assert_eq!(send_ime(&mut server, field(2, ctk::TextFieldKind::Text, "hi", 2)), [enable_commit, enable_commit].concat(), "field opened after Enter commits enable twice");
+    assert_eq!(send_ime(&mut server, field(3, ctk::TextFieldKind::Text, "hi", 2)), enable_commit, "same field with new keyboard_request sends one enable");
+    assert_eq!(send_ime(&mut server, field(4, ctk::TextFieldKind::Number, "42", 2)), number_enable, "other field with new keyboard_request sends one enable");
+    assert_eq!(send_ime(&mut server, field(4, ctk::TextFieldKind::Number, "420", 1)), number_state, "caret or text only commits without enable");
+
+    server.event(ti, zwp_text_input_v3::EVT_LEAVE_OPCODE, &[server.surface]);
+    server.event(ti, zwp_text_input_v3::EVT_ENTER_OPCODE, &[server.surface]);
+    assert_eq!(roundtrip_ti(&mut server, 20), number_enable, "Leave then Enter without new request sends one enable");
+
+    assert_eq!(send_ime(&mut server, ctk::ImeCursorState::default()), ["disable", "commit"], "field closed after Enter disables and commits");
+    server.event(ti, zwp_text_input_v3::EVT_LEAVE_OPCODE, &[server.surface]);
+    assert_eq!(roundtrip_ti(&mut server, 30), Vec::<&str>::new());
+    assert_eq!(send_ime(&mut server, field(5, ctk::TextFieldKind::Text, "open", 4)), Vec::<&str>::new());
+    server.event(ti, zwp_text_input_v3::EVT_ENTER_OPCODE, &[server.surface]);
+    assert_eq!(roundtrip_ti(&mut server, 40), [enable_commit, enable_commit].concat(), "field opened before Enter commits enable twice at Enter");
 
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
