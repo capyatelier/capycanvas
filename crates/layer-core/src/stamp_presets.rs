@@ -2077,12 +2077,17 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             diameter: 90.,
             spacing: 0.045,
             angle_radians: -FRAC_PI_2,
-            shape: tufts(0.02, 0.03),
+            shape: tufts(0., 0.015),
             rendering: strongest_stamp(),
             grain: Some(BrushGrain {
                 edge_softness: 0.25, contact_gain: 1.6, contact_rim_relief: 1.1, contact_rim_fade: 0.3, ..pressed_picture(CHARCOAL_TOOTH_STROKE_TEXTURE, 0.35)
             }),
-            mappings: Arc::from([leaning(BrushTarget::Diameter, 1.35), fill(0.45, 1.3), leaning(BrushTarget::GrainFillGaps, 0.75)]),
+            mappings: Arc::from([leaning(BrushTarget::Diameter, 1.35), fill(0.45, 1.3), leaning(BrushTarget::GrainFillGaps, 0.75),
+                added(wandering(BrushTarget::Rotation, -2.5_f64.to_radians(), 2.5_f64.to_radians(), [
+                    0.5, 0.57, 0.7, 0.84, 0.93, 0.95, 0.87, 0.72, 0.54, 0.4, 0.33, 0.34, 0.4, 0.45, 0.43, 0.34, 0.21, 0.09, 0.03, 0.06, 0.19,
+                    0.38, 0.57, 0.7, 0.75, 0.72, 0.65, 0.6, 0.62, 0.71, 0.84, 0.95, 1., 0.95, 0.81, 0.62, 0.44, 0.31, 0.25, 0.24, 0.25, 0.23,
+                    0.17, 0.1, 0.06, 0.1, 0.22, 0.38, 0.5,
+                ]))]),
             ..full_flow()
         }, 0.)),
         P::PorousGouache => in_own_frame(|| {
