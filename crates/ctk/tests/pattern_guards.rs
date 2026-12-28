@@ -421,11 +421,13 @@ fn g13_optimistic_state_is_sequence_gated_through_ctk() {
 }
 
 #[test]
-fn g14_apple_immediate_presentation_is_scene_owned_not_responder_owned() {
-    let view_links = scan_in(&["ctk-apple"], |line| count(line, &["UIUpdateLink::updateLinkForView("]));
-    assert!(view_links.is_empty(), "G14 view-bound low-latency links: {view_links:?}");
-    let setters = scan_in(&["ctk-apple"], |line| count(line, &["setWantsLowLatencyEventDispatch(", "setWantsImmediatePresentation("]));
-    assert_eq!(setters, BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 4)]));
+fn g14_apple_presents_immediately_without_low_latency_events() {
+    let uses = |call| scan_in(&["ctk-apple"], move |line| count(line, &[call]));
+    let view_links = uses("UIUpdateLink::updateLinkForView(");
+    assert!(view_links.is_empty(), "G14 view-bound update links: {view_links:?}");
+    assert_eq!(uses("setWantsImmediatePresentation("), BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 1)]));
+    let low_latency = uses("setWantsLowLatencyEventDispatch(");
+    assert!(low_latency.is_empty(), "G14 low-latency events beside immediate presentation crash iPadOS when the screen keyboard opens: {low_latency:?}");
 }
 
 #[test]

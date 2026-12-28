@@ -1,6 +1,5 @@
 use crate::clock::uptime_ns;
 use crate::pacing::seconds_to_ns;
-use crate::responder::{ResponderPresentation, Transition};
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::fingers::FingerInput;
 use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
@@ -57,9 +56,7 @@ const DISPLAY_GAMUT_P3: isize = 1;
 const SCROLL_TYPES_DISCRETE: isize = 1 << 0;
 const SCROLL_TYPES_CONTINUOUS: isize = 1 << 1;
 const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
-const KEYBOARD_WILL_SHOW: &str = "UIKeyboardWillShowNotification";
 const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
-const KEYBOARD_DID_HIDE: &str = "UIKeyboardDidHideNotification";
 
 #[derive(Default)]
 pub(crate) struct ViewIvars {
@@ -71,7 +68,6 @@ pub(crate) struct ViewIvars {
     drops: RefCell<Option<Retained<DropTarget>>>,
     scribble: RefCell<Option<Retained<ScribbleGate>>>,
     pencil_gestures: RefCell<Option<Retained<PencilGestures>>>,
-    presentation: Rc<Cell<ResponderPresentation>>,
 }
 
 define_class!(
@@ -91,17 +87,7 @@ define_class!(
         #[unsafe(method(keyboardFrameChanged:))]
         fn keyboard_frame_changed(&self, notification: &AnyObject) {
             let name: Retained<NSString> = unsafe { msg_send![notification, name] };
-            let name = name.to_string();
-            let overlap = if matches!(name.as_str(), KEYBOARD_WILL_HIDE | KEYBOARD_DID_HIDE) { 0. } else { self.keyboard_overlap(notification) };
-            let presentation = &self.ivars().presentation;
-            let mut state = presentation.get();
-            match name.as_str() {
-                KEYBOARD_WILL_SHOW | KEYBOARD_WILL_HIDE => state.keyboard_attached(true),
-                KEYBOARD_DID_HIDE => state.keyboard_attached(false),
-                _ if overlap > 0. => state.keyboard_attached(true),
-                _ => {}
-            }
-            presentation.set(state);
+            let overlap = if name.to_string() == KEYBOARD_WILL_HIDE { 0. } else { self.keyboard_overlap(notification) };
             if self.ivars().keyboard.replace(overlap) != overlap {
                 shell::layout_changed();
             }
@@ -688,7 +674,7 @@ impl CtkView {
     fn observe_keyboard(&self) {
         let Some(center) = AnyClass::get(c"NSNotificationCenter") else { return };
         let center: Retained<AnyObject> = unsafe { msg_send![center, defaultCenter] };
-        for name in [KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_SHOW, KEYBOARD_WILL_HIDE, KEYBOARD_DID_HIDE] {
+        for name in [KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_HIDE] {
             let _: () = unsafe {
                 msg_send![&*center, addObserver: self, selector: sel!(keyboardFrameChanged:), name: &*NSString::from_str(name), object: Option::<&AnyObject>::None]
             };
@@ -1214,40 +1200,16 @@ fn refresh_window_scene_overlays(scene: &UIWindowScene) {
 struct NativeInput {
     controller: Retained<ImmersiveController>,
     text: Retained<TextInputView>,
-    presentation: Rc<Cell<ResponderPresentation>>,
 }
 
 impl NativeInput {
-    fn request(&self, focus: Option<ImeFocus>, immediate_updates: bool) {
+    fn request(&self, focus: Option<ImeFocus>) {
         if let Some(focus) = focus {
             let editing = focus == ImeFocus::Gained;
-            let mut state = self.presentation.get();
-            state.request_editing(editing);
-            self.presentation.set(state);
-            if !immediate_updates { self.set_editing(editing); }
+            self.text.set_editing(editing);
+            if !editing { self.controller.becomeFirstResponder(); }
         } else if self.text.isFirstResponder() {
             self.text.notify_text_changed();
-        }
-    }
-
-    fn set_editing(&self, editing: bool) {
-        self.text.set_editing(editing);
-        if !editing { self.controller.becomeFirstResponder(); }
-    }
-
-    fn complete_update(&self, link: &UIUpdateLink) {
-        let mut state = self.presentation.get();
-        if !state.needs_commit() { return; }
-        let Some(info) = link.currentUpdateInfo() else { return };
-        let transition = state.after_commit(info.isImmediatePresentationExpected());
-        self.presentation.set(state);
-        match transition {
-            Some(Transition::Immediate(enabled)) => {
-                link.setWantsLowLatencyEventDispatch(enabled);
-                link.setWantsImmediatePresentation(enabled);
-            }
-            Some(Transition::Responder(editing)) => self.set_editing(editing),
-            None => {}
         }
     }
 
@@ -1262,7 +1224,6 @@ impl NativeInput {
 struct UpdateIvars {
     vsync: Arc<Vsync>,
     refresh: RefCell<RefreshEstimate>,
-    input: Rc<NativeInput>,
 }
 
 define_class!(
@@ -1281,11 +1242,6 @@ define_class!(
             let deadline_ns = seconds_to_ns(info.completionDeadlineTime()).min(expected_present_ns);
             self.ivars().vsync.frame(FrameTarget { expected_present_ns, deadline_ns, period_ns });
         }
-
-        #[unsafe(method(completeUpdate:))]
-        fn complete_update(&self, link: &UIUpdateLink) {
-            self.ivars().input.complete_update(link);
-        }
     }
 );
 
@@ -1295,15 +1251,13 @@ struct ImmediateUpdates {
 }
 
 impl ImmediateUpdates {
-    fn start(mtm: MainThreadMarker, scene: &UIWindowScene, range: CAFrameRateRange, vsync: &Arc<Vsync>, input: Rc<NativeInput>) -> Self {
-        let target = UpdateTarget::alloc(mtm).set_ivars(UpdateIvars { vsync: Arc::clone(vsync), refresh: RefCell::default(), input });
+    fn start(mtm: MainThreadMarker, scene: &UIWindowScene, range: CAFrameRateRange, vsync: &Arc<Vsync>) -> Self {
+        let target = UpdateTarget::alloc(mtm).set_ivars(UpdateIvars { vsync: Arc::clone(vsync), refresh: RefCell::default() });
         let target: Retained<UpdateTarget> = unsafe { msg_send![super(target), init] };
         let link = UIUpdateLink::updateLinkForWindowScene(scene);
         link.setPreferredFrameRateRange(range);
-        unsafe {
-            link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterEventDispatch(mtm), &target, sel!(update:));
-            link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterUpdateComplete(mtm), &target, sel!(completeUpdate:));
-        }
+        link.setWantsImmediatePresentation(true);
+        unsafe { link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterEventDispatch(mtm), &target, sel!(update:)) };
         link.setRequiresContinuousUpdates(true);
         link.setEnabled(true);
         Self { link, _target: target }
@@ -1312,8 +1266,6 @@ impl ImmediateUpdates {
     fn stop(&self) {
         self.link.setEnabled(false);
         self.link.setRequiresContinuousUpdates(false);
-        self.link.setWantsLowLatencyEventDispatch(false);
-        self.link.setWantsImmediatePresentation(false);
     }
 }
 
@@ -1323,7 +1275,7 @@ impl Drop for ImmediateUpdates {
 
 struct UIKitWindow {
     updates: Option<ImmediateUpdates>,
-    input: Rc<NativeInput>,
+    input: NativeInput,
     layers: crate::layers::LayerTree,
     view: Retained<CtkView>,
     window: Retained<UIWindow>,
@@ -1457,7 +1409,7 @@ impl NativeWindow for UIKitWindow {
     }
 
     fn text_input_changed(&self, focus: Option<ImeFocus>) {
-        self.input.request(focus, self.updates.is_some());
+        self.input.request(focus);
     }
 
     fn display_sample(&self) -> crate::display::DisplaySample {
@@ -1706,7 +1658,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     window.setRootViewController(Some(&controller));
     let text = TextInputView::new(mtm, view.bounds());
     view.addSubview(&text);
-    let input = Rc::new(NativeInput { controller, text, presentation: Rc::clone(&view.ivars().presentation) });
+    let input = NativeInput { controller, text };
     let layers = crate::layers::LayerTree::new(mtm, &view.layer(), unsafe { view.traitCollection().displayScale() }.max(1.0));
     window.makeKeyAndVisible();
     input.controller.refresh_system_overlays();
@@ -1715,7 +1667,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     let maximum = screen.maximumFramesPerSecond() as f32;
     let range = CAFrameRateRange { minimum: maximum.min(60.0), maximum, preferred: maximum };
     let (link, updates) = if available!(ios = 18.0) {
-        (None, Some(ImmediateUpdates::start(mtm, &scene, range, vsync, Rc::clone(&input))))
+        (None, Some(ImmediateUpdates::start(mtm, &scene, range, vsync)))
     } else {
         let target = VsyncTarget::new(Arc::clone(vsync));
         let target: &AnyObject = &target;
