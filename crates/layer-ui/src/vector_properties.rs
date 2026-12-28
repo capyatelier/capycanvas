@@ -1,7 +1,7 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
 use layer_core::{EffectValue, authored::OccurrenceHandle, authored::vector::{Cap, Fill, FillRule, ItemId, Join, LiveShape, Paint, PaintEntry, PathItem, Position, ShapeKind, Stroke, Style, VectorObject}};
-use std::{collections::{BTreeSet, HashMap}, sync::Arc};
+use std::{collections::{BTreeSet, HashMap, HashSet}, sync::Arc};
 
 const FILL: &str = "path_fill";
 const FILL_COLOR: &str = "path_fill_color";
@@ -126,7 +126,7 @@ impl PathStyles {
         if let Some(ShapeKind::Rectangle { radii }) = shape {
             mixed[9] = radii.iter().any(|r| (*r - radii[0]).abs() > 1e-6);
         }
-        let mut seen: Vec<*const Style> = vec![Arc::as_ptr(&path.style)];
+        let mut seen = HashSet::from([Arc::as_ptr(&path.style)]);
         for other in paths {
             mixed[8] |= other.fill_rule != path.fill_rule;
             shape = match (shape, other.shape.as_deref().map(|s| s.kind)) {
@@ -148,8 +148,7 @@ impl PathStyles {
                 }
                 _ => None,
             };
-            if seen.contains(&Arc::as_ptr(&other.style)) { continue; }
-            if seen.len() < 64 { seen.push(Arc::as_ptr(&other.style)); }
+            if mixed[..8].iter().all(|&flag| flag) || !seen.insert(Arc::as_ptr(&other.style)) { continue; }
             for (flag, (a, b)) in mixed.iter_mut().zip(front.iter().zip(values(&other.style, other.fill_rule))).take(8) { *flag |= *a != b; }
         }
         Some(Self { style: path.style.clone(), fill_rule: path.fill_rule, shape, mixed })

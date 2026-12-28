@@ -5235,3 +5235,29 @@ fn pasting_slotted_vector_path_into_plain_layer_detaches_foreign_slots_and_reope
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn large_flat_selection_with_own_styles_refreshes_linearly() {
+    use layer_core::authored::vector::*;
+    let geo = Arc::new(PathGeometry::new(vec![Subpath::new(&[[0., 0.], [10., 0.], [10., 10.]].map(Anchor::corner), true)]).unwrap());
+    let paths: Vec<PathItem> = (1..=60_000u64).map(|i| {
+        let style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+            paint: Paint::color(layer_core::color::RgbColor::BLACK),
+            unknown: None,
+        })]));
+        PathItem::new(ItemId(i), geo.clone(), style)
+    }).collect();
+    let (mut s, layer) = vector_session();
+    let vo = VectorObject::from_records(paths.iter().cloned().map(Record::Path).collect());
+    s.layer_edit(s.engine.document().vector_object_edit(layer, vo).unwrap()).unwrap();
+    invoke(&mut s, CommandId::Move);
+    let all: std::collections::BTreeSet<ItemId> = (1..=60_000u64).map(ItemId).collect();
+
+    let start = std::time::Instant::now();
+    assert!(super::vector_properties::PathStyles::of(paths.iter()).is_some());
+    s.select_vector_items(layer, all).unwrap();
+    s.refresh_commands();
+    s.update_canvas_bar(None);
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(5), "60,000 own-style paths refresh took {elapsed:?}");
+}

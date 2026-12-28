@@ -193,6 +193,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let selection = self.selected_vector_items().ok_or(Some(MessageId::COMMANDS_SELECT_A_TEXT_OR_PATH))?;
         let document = self.engine.document();
         if document.is_locked(selection.layer) { return Err(Some(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED)); }
+        if selection.items.len() > 2 { return Err(Some(MessageId::COMMANDS_SELECT_A_TEXT_OR_PATH)); }
         let object = document.scene().vector_layer(selection.layer).ok_or(None)?;
         let (texts, others): (Vec<ItemId>, Vec<ItemId>) = selection.items.iter().partition(|item| object.text_item(**item).is_some());
         let at = |item: ItemId| (selection.layer, item);
