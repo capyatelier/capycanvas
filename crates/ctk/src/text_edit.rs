@@ -358,6 +358,7 @@ pub struct InlineEditorGeometry {
     pub preedit_underline: Option<Rect>,
     pub scroll_x: f32,
     pub text_width: f32,
+    pub is_rtl: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -807,6 +808,7 @@ impl InlineTextEditor {
             preedit_underline,
             scroll_x,
             text_width: self.text_width(),
+            is_rtl: self.editor.try_layout().is_some_and(|layout| layout.is_rtl()),
         }
     }
 }

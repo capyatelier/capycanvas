@@ -331,10 +331,12 @@ impl<C: Copy> TextFieldView<'_, C> {
             Some(hint) => (hint, style.placeholder_color),
             None => (geometry.display_text.as_str(), style.text_color),
         };
+        let start_margin = |width: f32| if geometry.is_rtl { width - geometry.text_width } else { 0.0 };
         if geometry.text_width <= line.width {
-            ctx.declare(line).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish();
+            ctx.declare(line.translate(-start_margin(line.width), 0.0)).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish();
         } else {
-            let run = Rect::new(line.x - geometry.scroll_x, line.y, geometry.text_width + line.width, line.height);
+            let width = geometry.text_width + line.width;
+            let run = Rect::new(line.x - geometry.scroll_x - start_margin(width), line.y, width, line.height);
             ctx.with_clip(line, Radii::ZERO, |ctx| ctx.declare(run).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish());
         }
         if let Some(underline) = geometry.preedit_underline {

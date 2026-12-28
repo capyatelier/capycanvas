@@ -2346,6 +2346,13 @@ fn t7_long_text_scrolls_to_reveal_the_caret_and_clips_to_the_field() {
     let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
     let (run, caret) = paint(&field);
     assert!(run.x > rect.x && run.x < caret.x + 1.0, "Home scrolls back to the start: {run:?} {caret:?}");
+
+    for name in ["سماء", "سماء الليل فوق البحر والمدينة القديمة"] {
+        field.open(name, 13.0, 1.0);
+        let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
+        let (run, caret) = paint(&field);
+        assert!((run.max_x() - caret.x).abs() < 3.0 && caret.max_x() <= rect.max_x(), "right-to-left words end at their caret: {run:?} {caret:?}");
+    }
 }
 
 #[test]
