@@ -5,6 +5,7 @@ members = [
     "crates/layer-color",
     "crates/psd-format",
     "crates/layer-psd",
+    "crates/layer-svg",
     "crates/layer-render",
     "crates/layer-engine",
     "crates/layer-render-wgpu",

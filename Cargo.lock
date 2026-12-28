@@ -2042,6 +2042,7 @@ dependencies = [
  "layer-psd",
  "layer-render",
  "layer-render-wgpu",
+ "layer-svg",
  "layer-text",
  "layer-ui",
  "layer-web-store",
@@ -2155,6 +2156,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-svg"
+version = "1.2.0"
+dependencies = [
+ "data-url",
+ "encoding_rs",
+ "flate2",
+ "font-library",
+ "kurbo",
+ "layer-color",
+ "layer-core",
+ "layer-text",
+ "resvg",
+ "roxmltree",
+ "sha2 0.11.0",
+ "simplecss",
+ "svgtypes",
+ "wuff",
+]
+
+[[package]]
 name = "layer-text"
 version = "1.2.0"
 dependencies = [
@@ -2187,6 +2208,7 @@ dependencies = [
  "layer-psd",
  "layer-render",
  "layer-render-wgpu",
+ "layer-svg",
  "layer-text",
  "pollster",
  "psd-format",
@@ -2294,6 +2316,7 @@ dependencies = [
  "layer-psd",
  "layer-render",
  "layer-render-wgpu",
+ "layer-svg",
  "layer-text",
  "layer-ui",
  "layer-ui-app",
@@ -3646,12 +3669,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c"
 dependencies = [
  "bytemuck",
+ "gif",
+ "image-webp",
  "log",
  "pico-args",
  "rgb",
  "svgtypes",
  "tiny-skia",
  "usvg",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]
@@ -4131,7 +4157,7 @@ dependencies = [
  "half",
  "quick-error",
  "weezl",
- "zune-jpeg",
+ "zune-jpeg 0.4.21",
 ]
 
 [[package]]
@@ -5038,6 +5064,7 @@ checksum = "f6a992b57b3d1ee972b2e3fd9225e44793104d49818836dd812d5459187712dd"
 dependencies = [
  "brotli-decompressor",
  "bytes",
+ "flate2",
 ]
 
 [[package]]
@@ -5339,6 +5366,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
 
 [[package]]
+name = "zune-core"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+
+[[package]]
 name = "zune-inflate"
 version = "0.2.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5353,7 +5386,16 @@ version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
 dependencies = [
- "zune-core",
+ "zune-core 0.4.12",
+]
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core 0.5.3",
 ]
 
 [[package]]
