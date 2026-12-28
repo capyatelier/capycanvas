@@ -950,6 +950,22 @@ fn whole_pixel_line(from: [f32; 2], to: [f32; 2], thickness: f32, scale: f32) ->
     [from, to]
 }
 
+fn scale_cursor_segment(s: &CursorSegment, scale: f32) -> CursorSegment {
+    let guide = s.marker < 0.;
+    let [from, to] = if guide && s.marker >= -CursorSegment::BAND {
+        whole_pixel_line(s.from, s.to, -s.marker, scale)
+    } else {
+        [s.from, s.to].map(|p| p.map(|v| v * scale))
+    };
+    CursorSegment {
+        from,
+        to,
+        distance: if guide { s.distance } else { s.distance * scale },
+        marker: s.marker,
+        scale: s.scale * scale,
+    }
+}
+
 impl ViewportPresenter {
     /// Bind an immutable guide built on this device without staging any image
     /// pixels through the host. The previous buffer remains valid until here.
@@ -2150,11 +2166,7 @@ impl ViewportPresenter {
 
     pub fn set_cursor(&mut self, device: &wgpu::Device, segments: &[CursorSegment], output_scale: crate::OutputScale) {
         let scale = output_scale.factor();
-        let vertices = segments.iter().map(|s| {
-            let guide = s.marker < 0.;
-            let [from, to] = if guide && s.marker >= -CursorSegment::BAND { whole_pixel_line(s.from, s.to, -s.marker, scale) } else { [s.from, s.to].map(|p| p.map(|v| v * scale)) };
-            CursorSegment { from, to, distance: if guide { s.distance } else { s.distance * scale }, marker: s.marker, scale }
-        });
+        let vertices = segments.iter().map(|s| scale_cursor_segment(s, scale));
         if self.cursor_vertices.iter().copied().eq(vertices.clone()) { return; }
         self.overlays_changed = true;
         self.cursor_vertices.clear();
@@ -5864,5 +5876,15 @@ mod tests {
         assert!(presenter.camera_data.is_none());
         assert!(presenter.fill_before.is_none());
         assert!(presenter.sharp_rail.is_none());
+    }
+
+    #[test]
+    fn cursor_segment_scaling_preserves_segment_thickness() {
+        let thin = CursorSegment { from: [10., 20.], to: [30., 20.], distance: 4., marker: 1., scale: 1. };
+        let thick = CursorSegment { scale: 2.5, ..thin };
+        assert_eq!(scale_cursor_segment(&thin, 1.).scale, 1.);
+        assert_eq!(scale_cursor_segment(&thick, 1.).scale, 2.5);
+        assert_eq!(scale_cursor_segment(&thin, 2.).scale, 2.);
+        assert_eq!(scale_cursor_segment(&thick, 2.).scale, 5.);
     }
 }
