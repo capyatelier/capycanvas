@@ -46,3 +46,6 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+image = { version = "=0.25.9", default-features = false, features = ["bmp"] }

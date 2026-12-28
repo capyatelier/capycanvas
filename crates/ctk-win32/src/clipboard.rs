@@ -23,13 +23,13 @@ fn failed(error: windows::core::Error) -> ServiceError { ServiceError::Failed(er
 
 fn registered(name: &str) -> u16 { unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) as u16 } }
 
-fn formats(app: Option<&'static str>) -> [(DataKinds, Option<u16>); 5] {
+fn formats(app: Option<&'static str>) -> [(DataKinds, [Option<u16>; 2]); 5] {
     [
-        (DataKinds::TEXT, Some(CF_UNICODETEXT.0)),
-        (DataKinds::PNG, Some(registered("PNG"))),
-        (DataKinds::SVG, Some(registered("image/svg+xml"))),
-        (DataKinds::FILES, Some(CF_HDROP.0)),
-        (DataKinds::APP, app.map(registered)),
+        (DataKinds::TEXT, [Some(CF_UNICODETEXT.0), None]),
+        (DataKinds::PNG, [Some(registered("PNG")), Some(CF_DIB.0)]),
+        (DataKinds::SVG, [Some(registered("image/svg+xml")), None]),
+        (DataKinds::FILES, [Some(CF_HDROP.0), None]),
+        (DataKinds::APP, [app.map(registered), None]),
     ]
 }
 
@@ -37,41 +37,47 @@ fn request(format: u16) -> FORMATETC {
     FORMATETC { cfFormat: format, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
 }
 
-fn bytes(data: &IDataObject, format: u16) -> Option<Vec<u8>> {
+fn read_data<T>(data: &IDataObject, format: u16, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     unsafe {
         let mut medium = data.GetData(&request(format)).ok()?;
         let global = medium.u.hGlobal;
         let locked = GlobalLock(global);
-        let copied = (!locked.is_null()).then(|| std::slice::from_raw_parts(locked.cast::<u8>(), GlobalSize(global)).to_vec());
+        let value = (!locked.is_null())
+            .then(|| read(std::slice::from_raw_parts(locked.cast::<u8>(), GlobalSize(global))))
+            .flatten();
         let _ = GlobalUnlock(global);
         ReleaseStgMedium(&mut medium);
-        copied
+        value
     }
 }
 
 pub(crate) fn available(app: Option<&'static str>) -> DataKinds {
     formats(app).into_iter()
-        .filter(|(_, format)| format.is_some_and(|format| unsafe { IsClipboardFormatAvailable(u32::from(format)) }.is_ok()))
+        .filter(|(_, choices)| choices.iter().flatten().any(|&format| unsafe { IsClipboardFormatAvailable(u32::from(format)) }.is_ok()))
         .fold(DataKinds::empty(), |kinds, (kind, _)| kinds | kind)
 }
 
 pub(crate) fn kinds(data: &IDataObject, app: Option<&'static str>) -> DataKinds {
     formats(app).into_iter()
-        .filter(|(_, format)| format.is_some_and(|format| unsafe { data.QueryGetData(&request(format)) } == S_OK))
+        .filter(|(_, choices)| choices.iter().flatten().any(|&format| unsafe { data.QueryGetData(&request(format)) } == S_OK))
         .fold(DataKinds::empty(), |kinds, (kind, _)| kinds | kind)
 }
 
 pub(crate) fn payload(data: &IDataObject, accept: DataKinds, app: Option<&'static str>) -> Option<DataPayload> {
     let mut payload = DataPayload::default();
-    for (kind, format) in formats(app) {
-        let Some(bytes) = format.filter(|_| accept.contains(kind)).and_then(|format| bytes(data, format)) else { continue };
+    for (kind, choices) in formats(app) {
+        if !accept.contains(kind) { continue; }
+        let read_raw = || choices.into_iter().flatten().find_map(|format| read_data(data, format, |bytes| Some(bytes.to_vec())));
         match kind {
-            DataKinds::TEXT => payload.text = Some(transfer::text(&bytes)),
-            DataKinds::PNG => payload.png = Some(bytes.into()),
-            DataKinds::SVG => payload.svg = Some(bytes.into()),
-            DataKinds::FILES => payload.files = transfer::dropped_paths(&bytes).into_iter()
-                .map(|path| FileHandle::local(OsString::from_wide(&path))).collect(),
-            _ => payload.app = app.map(|media_type| AppData { media_type, bytes: bytes.into() }),
+            DataKinds::TEXT => payload.text = choices.into_iter().flatten().find_map(|format| read_data(data, format, |bytes| Some(transfer::text(bytes)))),
+            DataKinds::PNG => payload.png = choices.into_iter().flatten().find_map(|format| {
+                read_data(data, format, |bytes| if format == CF_DIB.0 { transfer::dib_to_bmp(bytes) } else { Some(bytes.to_vec()) })
+            }).map(Into::into),
+            DataKinds::SVG => payload.svg = read_raw().map(Into::into),
+            DataKinds::FILES => if let Some(paths) = choices.into_iter().flatten().find_map(|format| read_data(data, format, |bytes| Some(transfer::dropped_paths(bytes)))) {
+                payload.files = paths.into_iter().map(|path| FileHandle::local(OsString::from_wide(&path))).collect();
+            },
+            _ => payload.app = app.and_then(|media_type| Some(AppData { media_type, bytes: read_raw()?.into() })),
         }
     }
     Some(payload).filter(|payload| !payload.kinds().is_empty())

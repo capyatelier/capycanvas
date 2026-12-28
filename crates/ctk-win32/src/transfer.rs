@@ -33,6 +33,59 @@ pub(crate) fn bottom_up_dib(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
     dib
 }
 
+pub(crate) fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    const FILE_HEADER: usize = 14;
+    const BI_BITFIELDS: u32 = 3;
+    let u16_at = |offset: usize| dib.get(offset..offset + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+    let u32_at = |offset: usize| dib.get(offset..offset + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let i32_at = |offset: usize| dib.get(offset..offset + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+
+    let header_size = u32_at(0)? as usize;
+    if !matches!(header_size, 12 | 40 | 52 | 56 | 64 | 108 | 124) || dib.len() < header_size {
+        return None;
+    }
+    let (bits, masks, palette_bytes) = if header_size == 12 {
+        let (width, height, planes, bits) = (u16_at(4)?, u16_at(6)?, u16_at(8)?, u16_at(10)?);
+        if width == 0 || height == 0 || planes != 1 {
+            return None;
+        }
+        let colors = if matches!(bits, 1 | 4 | 8) { 1usize << bits } else { 0 };
+        (bits, 0usize, colors.checked_mul(3)?)
+    } else {
+        let (width, height, planes, bits) = (i32_at(4)?, i32_at(8)?, u16_at(12)?, u16_at(14)?);
+        if width <= 0 || height == 0 || height == i32::MIN || planes != 1 {
+            return None;
+        }
+        let compression = u32_at(16)?;
+        let clr_used = u32_at(32)? as usize;
+        let colors = if clr_used != 0 {
+            clr_used
+        } else if matches!(bits, 1 | 4 | 8) {
+            1usize << bits
+        } else {
+            0
+        };
+        let masks = if header_size == 40 && compression == BI_BITFIELDS { 12 } else { 0 };
+        (bits, masks, colors.checked_mul(4)?)
+    };
+    if !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    let dib_pixels = header_size.checked_add(masks)?.checked_add(palette_bytes)?;
+    if dib_pixels >= dib.len() {
+        return None;
+    }
+    let file_size = u32::try_from(FILE_HEADER.checked_add(dib.len())?).ok()?;
+    let pixel_offset = u32::try_from(FILE_HEADER.checked_add(dib_pixels)?).ok()?;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
 pub(crate) fn dropped_paths(dropfiles: &[u8]) -> Vec<Vec<u16>> {
     let field = |offset: usize| dropfiles.get(offset..offset + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
     let (Some(start), Some(1..)) = (field(0), field(DROPFILES_WIDE_OFFSET)) else { return Vec::new() };
@@ -98,5 +151,111 @@ mod tests {
         let mut narrow = dropfiles_for(&["C:\\one.capy"]);
         narrow[16] = 0;
         assert!(dropped_paths(&narrow).is_empty());
+    }
+
+    fn info_header(size: u32, width: i32, height: i32, bits: u16, compression: u32, clr_used: u32) -> Vec<u8> {
+        let mut dib = vec![0u8; size as usize];
+        dib[0..4].copy_from_slice(&size.to_le_bytes());
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&bits.to_le_bytes());
+        dib[16..20].copy_from_slice(&compression.to_le_bytes());
+        dib[32..36].copy_from_slice(&clr_used.to_le_bytes());
+        dib
+    }
+
+    fn decode_bmp(bmp: &[u8]) -> ((u32, u32), image::ColorType, Vec<u8>) {
+        use image::{ImageDecoder, codecs::bmp::BmpDecoder};
+        let decoder = BmpDecoder::new(std::io::Cursor::new(bmp)).unwrap();
+        let dims = decoder.dimensions();
+        let color = decoder.color_type();
+        let mut pixels = vec![0u8; decoder.total_bytes() as usize];
+        decoder.read_image(&mut pixels).unwrap();
+        (dims, color, pixels)
+    }
+
+    #[test]
+    fn dib_to_bmp_wraps_supported_bitmaps_and_rejects_damaged_headers() {
+        let bgra = [
+            30, 20, 10, 0,   60, 50, 40, 128,
+            90, 80, 70, 255, 120, 110, 100, 17,
+        ];
+        let expected_rgb = [
+            10, 20, 30, 40, 50, 60,
+            70, 80, 90, 100, 110, 120,
+        ];
+
+        let round_trip = dib_to_bmp(&bottom_up_dib(2, 2, &bgra)).unwrap();
+        assert_eq!(decode_bmp(&round_trip), ((2, 2), image::ColorType::Rgb8, expected_rgb.to_vec()));
+
+        let mut top_down = info_header(40, 2, -2, 32, 0, 0);
+        top_down.extend_from_slice(&bgra);
+        assert_eq!(decode_bmp(&dib_to_bmp(&top_down).unwrap()), ((2, 2), image::ColorType::Rgb8, expected_rgb.to_vec()));
+
+        let mut rgb24 = info_header(40, 3, 2, 24, 0, 0);
+        rgb24.extend_from_slice(&[
+            6, 5, 4, 9, 8, 7, 12, 11, 10, 0xaa, 0xbb, 0xcc,
+            3, 2, 1, 6, 5, 4, 9, 8, 7, 0xdd, 0xee, 0xff,
+        ]);
+        assert_eq!(
+            decode_bmp(&dib_to_bmp(&rgb24).unwrap()),
+            ((3, 2), image::ColorType::Rgb8, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        );
+
+        let mut pal8 = info_header(40, 2, 2, 8, 0, 2);
+        pal8.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        pal8.extend_from_slice(&[1, 0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(
+            decode_bmp(&dib_to_bmp(&pal8).unwrap()),
+            ((2, 2), image::ColorType::Rgb8, vec![255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0])
+        );
+
+        let mut pal8_default = info_header(40, 1, 1, 8, 0, 0);
+        pal8_default.resize(40 + 256 * 4, 0);
+        pal8_default[40..44].copy_from_slice(&[10, 200, 30, 0]);
+        pal8_default.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            decode_bmp(&dib_to_bmp(&pal8_default).unwrap()),
+            ((1, 1), image::ColorType::Rgb8, vec![30, 200, 10])
+        );
+
+        let mut rgb565 = info_header(40, 2, 1, 16, 3, 0);
+        for mask in [0x0000_F800u32, 0x0000_07E0, 0x0000_001F] {
+            rgb565.extend_from_slice(&mask.to_le_bytes());
+        }
+        rgb565.extend_from_slice(&0xF800u16.to_le_bytes());
+        rgb565.extend_from_slice(&0x07E0u16.to_le_bytes());
+        assert_eq!(
+            decode_bmp(&dib_to_bmp(&rgb565).unwrap()),
+            ((2, 1), image::ColorType::Rgb8, vec![255, 0, 0, 0, 255, 0])
+        );
+
+        let mut v5 = info_header(124, 2, 2, 32, 0, 0);
+        v5[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes());
+        v5.extend_from_slice(&bottom_up_dib(2, 2, &bgra)[40..]);
+        assert_eq!(decode_bmp(&dib_to_bmp(&v5).unwrap()), ((2, 2), image::ColorType::Rgb8, expected_rgb.to_vec()));
+
+        let mut v5_bf = info_header(124, 2, 1, 32, 3, 0);
+        for (at, mask) in [(40, 0x00FF_0000u32), (44, 0x0000_FF00), (48, 0x0000_00FF), (52, 0xFF00_0000)] {
+            v5_bf[at..at + 4].copy_from_slice(&mask.to_le_bytes());
+        }
+        v5_bf[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes());
+        v5_bf.extend_from_slice(&[30, 20, 10, 128, 90, 80, 70, 0]);
+        let v5_bf_bmp = dib_to_bmp(&v5_bf).unwrap();
+        assert_eq!(u32::from_le_bytes(v5_bf_bmp[10..14].try_into().unwrap()), 138);
+        assert_eq!(
+            decode_bmp(&v5_bf_bmp),
+            ((2, 1), image::ColorType::Rgba8, vec![10, 20, 30, 128, 70, 80, 90, 0])
+        );
+
+        assert!(dib_to_bmp(&[]).is_none());
+        assert!(dib_to_bmp(&info_header(40, 2, 2, 32, 0, 0)[..20]).is_none());
+        assert!(dib_to_bmp(&info_header(124, 2, 2, 32, 0, 0)[..80]).is_none());
+        assert!(dib_to_bmp(&info_header(40, 2, 2, 8, 0, 256)).is_none());
+        assert!(dib_to_bmp(&info_header(40, 2, 2, 8, 0, u32::MAX)).is_none());
+        assert!(dib_to_bmp(&info_header(40, 2, 2, 16, 3, 0)).is_none());
+        assert!(dib_to_bmp(&info_header(40, 0, 2, 32, 0, 0)).is_none());
+        assert!(dib_to_bmp(&info_header(40, 2, i32::MIN, 32, 0, 0)).is_none());
     }
 }
