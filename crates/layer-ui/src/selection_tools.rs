@@ -520,7 +520,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.finish_polygon_selection()?;
                     } else if placed == 0 || !self.near_polygon_point(placed - 1, p) {
                         let distance = self.lasso_snap_distance();
-                        self.region_tools.lines.add_point(&self.layer_interaction.path, p, distance, aimed);
+                        self.region_tools.lines.add_point(&self.layer_interaction.path, p, distance, aimed, self.engine.document().composition().size);
                         self.layer_interaction.path.push(p);
                         self.selection_tools.hover = Some(p);
                     }

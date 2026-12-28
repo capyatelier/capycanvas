@@ -26,13 +26,13 @@ enum Part { Corner(usize), Piece(usize), Hover }
 
 enum Piece { Straight, Unsolved { distance: f32, shown: Vec<Point> }, Traced(EdgeTrace) }
 impl Piece {
-    fn trace(&mut self, from: Point, to: Point) -> Option<&mut EdgeTrace> {
+    fn trace(&mut self, from: Point, to: Point, extent: [u32; 2]) -> Option<&mut EdgeTrace> {
         if let Self::Unsolved { distance, shown } = self {
-            *self = Self::Traced(EdgeTrace::side(from, to, *distance, std::mem::take(shown)));
+            *self = Self::Traced(EdgeTrace::side(from, to, *distance, extent, std::mem::take(shown)));
         }
         if let Self::Traced(trace) = self { Some(trace) } else { None }
     }
-    fn strip(&mut self, from: Point, to: Point) -> Option<EdgeStrip> { self.trace(from, to)?.strip() }
+    fn strip(&mut self, from: Point, to: Point, extent: [u32; 2]) -> Option<EdgeStrip> { self.trace(from, to, extent)?.strip() }
     fn is_settled(&self) -> bool {
         match self { Self::Straight => true, Self::Unsolved { .. } => false, Self::Traced(trace) => trace.is_settled() }
     }
@@ -55,10 +55,10 @@ struct Aim { from: Point, to: Point, distance: f32 }
 #[derive(Default)]
 struct Hover { trace: Option<(Aim, EdgeTrace)>, shown: Option<(Aim, Vec<Point>)> }
 impl Hover {
-    fn strip(&mut self, aim: Aim) -> Option<EdgeStrip> {
+    fn strip(&mut self, aim: Aim, extent: [u32; 2]) -> Option<EdgeStrip> {
         if self.shown.as_ref().is_some_and(|(shown, _)| *shown == aim) { return None; }
         if self.trace.as_ref().is_none_or(|(traced, _)| *traced != aim) {
-            self.trace = Some((aim, EdgeTrace::preview(aim.from, aim.to, aim.distance)));
+            self.trace = Some((aim, EdgeTrace::preview(aim.from, aim.to, aim.distance, extent)));
         }
         let strip = self.trace.as_ref()?.1.strip();
         self.show();
@@ -83,6 +83,7 @@ pub(super) struct Ended { pub owner: u64, pub mode: SelectionMode, pub feather: 
 
 pub(super) struct SnappedLine {
     id: u64,
+    extent: [u32; 2],
     places: Vec<Place>,
     followed: usize,
     hover: Hover,
@@ -116,22 +117,22 @@ impl SnappedLine {
         for index in 0..self.places.len() {
             let from = self.places[index.saturating_sub(1)].point;
             let to = self.places[index].point;
-            if let Some(strip) = self.places[index].piece.strip(from, to) { return Some((Part::Piece(index), strip)); }
+            if let Some(strip) = self.places[index].piece.strip(from, to, self.extent) { return Some((Part::Piece(index), strip)); }
         }
         if self.ended.is_some() {
             if self.closing.is_settled() { return None; }
             let (first, last) = self.ends()?;
-            return self.closing.strip(last, first).map(|strip| (Part::Piece(self.places.len()), strip));
+            return self.closing.strip(last, first, self.extent).map(|strip| (Part::Piece(self.places.len()), strip));
         }
         let (to, distance) = pointer.filter(|_| !self.plain)?;
         let from = self.places.last()?.point;
-        self.hover.strip(Aim { from, to, distance }).map(|strip| (Part::Hover, strip))
+        self.hover.strip(Aim { from, to, distance }, self.extent).map(|strip| (Part::Hover, strip))
     }
     fn answer(&mut self, part: Part, strip: &EdgeStrip, colors: &[[f32; 4]]) {
         match part {
             Part::Corner(index) => {
                 if let Some(place) = self.places.get_mut(index).filter(|place| place.corner.as_ref() == Some(strip)) {
-                    place.point = snapped_corner(strip, colors);
+                    place.point = snapped_corner(strip, colors, self.extent);
                     place.corner = None;
                     for next in index + 1..self.places.len() {
                         let Some(aimed) = self.places[next].aimed else { break; };
@@ -188,22 +189,22 @@ impl SnappedLine {
 #[derive(Default)]
 pub(super) struct SnappedLines { lines: VecDeque<SnappedLine>, made: u64, stirred: bool }
 impl SnappedLines {
-    fn begin(&mut self) -> &mut SnappedLine {
+    fn begin(&mut self, extent: [u32; 2]) -> &mut SnappedLine {
         self.drop_open();
         self.made += 1;
         self.stirred = true;
         self.lines.push_back(SnappedLine {
-            id: self.made, places: Vec::new(), followed: 0, hover: Hover::default(), closing: Piece::Straight, ended: None, plain: false, landing: None,
+            id: self.made, extent, places: Vec::new(), followed: 0, hover: Hover::default(), closing: Piece::Straight, ended: None, plain: false, landing: None,
         });
         self.lines.back_mut().unwrap()
     }
-    pub fn begin_hand(&mut self, start: Point, distance: f32) {
-        self.begin().places.push(Place { tapped: start, aimed: None, point: start, corner: None, piece: Piece::Traced(EdgeTrace::hand(distance)) });
+    pub fn begin_hand(&mut self, start: Point, distance: f32, extent: [u32; 2]) {
+        self.begin(extent).places.push(Place { tapped: start, aimed: None, point: start, corner: None, piece: Piece::Traced(EdgeTrace::hand(distance, extent)) });
     }
-    pub fn add_point(&mut self, path: &[Point], point: Point, distance: Option<f32>, aimed: Option<Point>) {
+    pub fn add_point(&mut self, path: &[Point], point: Point, distance: Option<f32>, aimed: Option<Point>, extent: [u32; 2]) {
         if self.open().is_none() {
             if distance.is_none() { return; }
-            let line = self.begin();
+            let line = self.begin(extent);
             for &before in path { line.add(before, None, None); }
         }
         self.stirred = true;
@@ -234,7 +235,7 @@ impl SnappedLines {
         if let Some(line) = self.open_mut() {
             line.end(ended, closing);
         } else if self.waiting() {
-            let line = self.begin();
+            let line = self.begin([0, 0]);
             for &point in points { line.add(point, None, None); }
             line.end(ended, None);
         } else {

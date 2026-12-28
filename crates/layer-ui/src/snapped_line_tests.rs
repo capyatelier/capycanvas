@@ -1096,4 +1096,27 @@ mod snapped_line_checks {
             }
         }
     }
+
+    #[test]
+    fn corners_and_lines_near_the_page_border_follow_it() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        let [w, h] = s.engine.document().composition().size;
+        let plain_answer = |s: &mut UiSession<Recorder>| {
+            while let Some(request) = std::mem::take(&mut s.engine.backend_mut().strip_requests).pop() {
+                let cells = request.strip.rows.len() * request.strip.columns() as usize;
+                s.engine.backend_mut().region_output = Some(layer_render::RegionOutput::EdgeStrip {
+                    request_id: request.request_id,
+                    colors: vec![[50., 0., 0., 100.]; cells],
+                });
+                frame(s);
+            }
+        };
+        click(&mut s, [4., 120.]);
+        click(&mut s, [w as f32 - 4., h as f32 - 120.]);
+        plain_answer(&mut s);
+        assert!(s.layer_interaction.path[0].x.abs() < 0.01, "{:?}", s.layer_interaction.path[0]);
+        assert!((s.layer_interaction.path[1].x - w as f32).abs() < 0.01, "{:?}", s.layer_interaction.path[1]);
+    }
 }
