@@ -734,21 +734,19 @@ impl GlyphAtlas {
 
     fn allocate(&mut self, color: bool, width: u32, height: u32) -> Option<Allocation> {
         let size = size2((width + GLYPH_PADDING * 2) as i32, (height + GLYPH_PADDING * 2) as i32);
+        let allocator = if color { &mut self.color_allocator } else { &mut self.alpha_allocator };
         loop {
-            let allocator = if color { &mut self.color_allocator } else { &mut self.alpha_allocator };
             if let Some(alloc) = allocator.allocate(size) {
                 return Some(alloc);
             }
-            let stale = self.glyphs.iter()
-                .filter(|(_, slot)| slot.used < self.frame && slot.glyph.is_some_and(|glyph| glyph.is_color == color))
-                .min_by_key(|(_, slot)| slot.used)
-                .map(|(&key, _)| key);
-            let Some(glyph) = stale.and_then(|key| self.glyphs.remove(&key)).and_then(|slot| slot.glyph) else {
+            let stored = |slot: &GlyphSlot| slot.glyph.filter(|glyph| glyph.is_color == color);
+            let Some(oldest) = self.glyphs.values().filter(|slot| stored(slot).is_some()).map(|slot| slot.used).min().filter(|used| *used < self.frame) else {
                 self.out_of_room = true;
                 return None;
             };
-            let allocator = if color { &mut self.color_allocator } else { &mut self.alpha_allocator };
-            allocator.deallocate(glyph.alloc);
+            for (_, slot) in self.glyphs.extract_if(|_, slot| slot.used == oldest && stored(slot).is_some()) {
+                allocator.deallocate(slot.glyph.unwrap().alloc);
+            }
         }
     }
 }
