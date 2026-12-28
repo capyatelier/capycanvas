@@ -12247,6 +12247,7 @@ mod tests {
         );
         assert!(!owner.runtime().snapshot.launch.finished);
         assert!(!owner.runtime().is_canvas_idle());
+        assert!(!owner.runtime().launch_settled());
 
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
@@ -12261,6 +12262,8 @@ mod tests {
         assert_eq!(owner.runtime().snapshot.gallery.screen, ScreenMode::Gallery);
         assert!(owner.runtime().is_canvas_idle());
         assert_eq!(owner.frame_demand(), ctk_runtime::model::Demand::Wait);
+        owner.worker.settle_merge(true);
+        assert!(owner.runtime().launch_settled(), "a canvas parked behind the gallery with work left counts as launched");
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

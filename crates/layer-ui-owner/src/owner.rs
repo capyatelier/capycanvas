@@ -1882,24 +1882,23 @@ impl OwnerRuntime {
             )
     }
 
+    fn launch_settled(&self) -> bool {
+        let engine = self.session.engine();
+        let backend = engine.backend();
+        backend.startup.canvas_ready
+            && self.session_paint_ready()
+            && (self.is_canvas_idle() || engine.metrics().frames != 0 && backend.frames_idle())
+    }
+
     fn maybe_emit_launch_probe(&mut self) {
         if self.launch_probe_emitted
             || !self.configured_geometry
             || !self.services.wants_launch_probe()
+            || !self.launch_settled()
         {
             return;
         }
-        let paint_ready = self.session_paint_ready();
-        let engine = self.session.engine();
-        let backend = engine.backend();
-        if !backend.startup.canvas_ready
-            || !paint_ready
-            || engine.metrics().frames == 0
-            || !backend.frames_idle()
-        {
-            return;
-        }
-        let Some(surface) = backend.surface_probe_info() else {
+        let Some(surface) = self.session.engine().backend().surface_probe_info() else {
             return;
         };
         let probe = LaunchProbeInfo {
