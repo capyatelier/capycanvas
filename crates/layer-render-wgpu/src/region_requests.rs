@@ -185,8 +185,10 @@ impl RegionRequests {
     }
     pub(super) fn snap_recipes(&mut self, r: &WgpuRasterizer) -> Result<Option<Arc<compile::Needs>>, GpuRasterError> {
         if self.snap_recipes.is_none() && let Some(weights) = r.factory.object_weights() {
-            let mut recipes = compile::Needs { compute: object_network::snap_pipelines(&r.device, &weights)?, ..Default::default() };
-            recipes.compute.extend(r.selection_clip.pipelines().into_iter().chain(self.flood.marked_area_pipelines()).cloned());
+            let mut recipes = compile::Needs::default();
+            recipes.selection_paint(r);
+            recipes.compute.extend(object_network::snap_pipelines(&r.device, &weights)?);
+            recipes.compute.extend(self.flood.marked_area_pipelines().cloned());
             recipes.compute.extend(self.refiner(r).stage_pipelines([], false).cloned());
             self.snap_recipes = Some(Arc::new(recipes));
         }

@@ -4,7 +4,7 @@ use super::weights::small_shape;
 use crate::{
     WgpuRasterizer,
     analysis_compute::{Params, buffer},
-    compile::tests::{queued_recipes, requested},
+    compile::tests::{ordered_demands, queued_recipes, requested},
     layer_tests::placement,
     submission::CommandEncoder,
     test_support,
@@ -944,6 +944,24 @@ fn choosing_snap_prepares_every_shader_a_stroke_uses() {
             region.ok_or(())
         }).unwrap();
     }
+}
+
+#[test]
+fn the_marks_of_a_stroke_are_prepared_before_the_rest_of_snap() {
+    let extent = [64, 64];
+    let document = placement::paint_document(extent, "Snap marks first");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r.load_object_weights(shipped_weights_bytes()).unwrap();
+    test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+    let mut marks = crate::compile::Needs::default();
+    marks.selection_paint(&r);
+    let marks: Vec<_> = marks.compute.iter().filter(|recipe| !recipe.ready()).map(|recipe| recipe.identity()).collect();
+    assert!(!marks.is_empty());
+    let _held = r.compilation.batch();
+    r.prepare_snap().unwrap();
+    let queued = ordered_demands(&r.compilation, crate::startup::OTHER);
+    assert!(queued.len() > marks.len());
+    assert_eq!(queued[..marks.len()], marks);
 }
 
 #[test]
