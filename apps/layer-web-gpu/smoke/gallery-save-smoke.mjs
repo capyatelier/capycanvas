@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {gallerySettled, guarded} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -54,7 +55,6 @@ const press = async ([x, y]) => {
   await new Promise(resolve => setTimeout(resolve, 60));
   await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
 };
-const guarded = `(() => { const event = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(event); return event.defaultPrevented; })()`;
 const starters = ['Architectonic.capy', 'Still life.capy', 'Suspension bridge.capy'];
 const drawings = `(async () => {
   const gallery = await (await navigator.storage.getDirectory()).getDirectoryHandle('capy-gallery');
@@ -78,7 +78,7 @@ try {
   await until(`${drawings}.then(names => names.length === ${starters.length})`, 'a fresh gallery fills with the starter drawings');
   assert.deepEqual(await cdp.evaluate(drawings), starters, 'the starter drawings keep their names');
   const newDrawing = await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
-  await new Promise(resolve => setTimeout(resolve, 2000));
+  await until(gallerySettled, 'the gallery reveal settles');
   await cdp.settle();
   await press(newDrawing);
   await press(await until(control(/^Create$/, false), 'New opens the New drawing dialog'));

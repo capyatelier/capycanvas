@@ -48,7 +48,7 @@ const scenarios = [
     message: 'Capy Canvas couldn’t open. Reload the page, and update your browser if it happens again.', uncaught: 'Out of memory compiling the app'},
   {name: 'an insecure address', userAgent: linuxChrome, platform: 'Linux x86_64', script: '', url: insecure, message: 'Open Capy Canvas from a secure https:// link.'},
 ];
-const themes = {dark: {background: 'rgb(51, 51, 51)', mark: 'rgb(250, 250, 251)'}, light: {background: 'rgb(184, 184, 184)', mark: 'rgb(46, 46, 50)'}};
+const themes = {dark: {background: 'rgb(54, 54, 54)', mark: 'rgb(250, 250, 251)'}, light: {background: 'rgb(233, 233, 233)', mark: 'rgb(46, 46, 50)'}};
 
 const cdp = await launchChrome([
   ...(process.argv.includes('--headless') ? ['--headless=new', '--ozone-platform=headless'] : ['--ozone-platform=wayland']),

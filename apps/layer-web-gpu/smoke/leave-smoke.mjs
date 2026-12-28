@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {gallerySettled, guarded} from './page.mjs';
 import {installSessionStoreFixture} from './session-store-fixture.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
@@ -49,7 +50,6 @@ const navigate = async path => {
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}${path}`});
   await loaded;
 };
-const guarded = `(() => { const event = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(event); return event.defaultPrevented; })()`;
 const mouse = params => cdp.call('Input.dispatchMouseEvent', params);
 const control = pattern => `(() => {
   const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => ${pattern}.test(element.getAttribute('aria-label')));
@@ -79,7 +79,7 @@ try {
   await until(`!!document.querySelector('.ctk-a11y [role=button]')`, 'the UI publishes its controls');
   await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
   await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
-  await new Promise(resolve => setTimeout(resolve, 2000));
+  await until(gallerySettled, 'the gallery reveal settles');
   await cdp.settle();
   await press(/^New(?: drawing)?$/, 'the gallery still offers New');
   await press(/^Create$/, 'New opens the New drawing dialog');

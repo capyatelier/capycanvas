@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {gallerySettled, guarded} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -67,7 +68,6 @@ const labels = `[...document.querySelectorAll('.ctk-a11y [aria-label]')].map(ele
 const canvasShown = `${labels}.includes('Drawing canvas')`;
 const launchRevealed = `!document.getElementById('launch') && Boolean(document.querySelector('.ctk-a11y [aria-label="Drawing workspace"]:not([aria-busy="true"])'))`;
 const canvasPaintReady = `Boolean(document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]:not([aria-busy="true"])'))`;
-const gallerySettled = `!document.getElementById('launch') && Boolean(document.querySelector('.ctk-a11y [role="region"]:not([aria-busy="true"])'))`;
 const drawingName = `document.title.split(/ [—–-] /)[0].replace(/^[*•] ?/, '')`;
 const lastView = `(() => { const saved = localStorage.getItem('layer.preferences.v1'); return saved === null ? null : JSON.parse(saved).last_view?.screen ?? 'gallery'; })()`;
 const sampler = `(() => {
@@ -118,6 +118,7 @@ try {
     return [box.x + box.width / 2, box.y + box.height / 2];
   })()`;
   await until(tile, `the gallery keeps ${name}`);
+  await until(`!${guarded}`, `${name} is saved before the first reload`);
 
   const reloaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.reload', {ignoreCache: false});
@@ -135,7 +136,12 @@ try {
   await until(canvasPaintReady, `${name} is paint-ready after opening`);
   await paint([700, 450]);
   await until(`/^[*•]/.test(document.title)`, `${name} records the stroke`);
-  await until(`!/^[*•]/.test(document.title)`, `${name} autosaves before reload`);
+  await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas still offers Gallery'));
+  await until(`!${guarded}`, `leaving for the gallery saves ${name}`);
+  await press(await until(tile, `the gallery still keeps ${name}`));
+  await until(`${canvasShown} && ${lastView} === 'canvas'`, `${name} opens again`);
+  await until(canvasPaintReady, `${name} is paint-ready again`);
+  assert.doesNotMatch(await cdp.evaluate('document.title'), /^[*•]/, `${name} opens as saved`);
 
   const restored = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.reload', {ignoreCache: false});

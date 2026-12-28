@@ -15,7 +15,7 @@ const out = prebuilt || join(target, 'launch-progress-smoke');
 if (!prebuilt) execFileSync('bash', ['apps/layer-web-gpu/build.sh', out, 'dev-perf'], {cwd: root, stdio: 'inherit'});
 
 const html = await readFile(join(out, 'index.html'), 'utf8');
-const theme = name => html.match(new RegExp(`:root\\[data-theme="dark"\\] \\{[^}]*--launch-${name}: #(\\w{6})`))[1].match(/../g).map(pair => parseInt(pair, 16));
+const theme = name => html.match(new RegExp(`:root\\[data-theme="dark"\\]\\[data-launch-view="gallery"\\] \\{[^}]*--launch-${name}: #(\\w{6})`))[1].match(/../g).map(pair => parseInt(pair, 16));
 const [background, track, fill] = ['background', 'track', 'fill'].map(theme);
 const downloadEnd = Number(html.match(/--launch-download-end: ([\d.]+)/)[1]);
 const wasmEnd = Number(html.match(/--launch-wasm-end: ([\d.]+)/)[1]);
@@ -46,7 +46,8 @@ const cdp = await launchChrome([
     cdp.report(event.params.args.map(arg => arg.value || arg.description).join(' '));
 }});
 
-const probe = `window.launchTrace = [];
+const probe = `localStorage.clear();
+  window.launchTrace = [];
   window.presents = 0;
   const current = GPUCanvasContext.prototype.getCurrentTexture;
   GPUCanvasContext.prototype.getCurrentTexture = function () { window.presents++; return current.call(this); };
