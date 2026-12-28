@@ -1272,6 +1272,8 @@ pub struct DockLayout {
     upgrades: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_presentation: Option<SettingsPresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_canvas_upright: Option<bool>,
     #[serde(default)]
     pub header: crate::HeaderLayout,
     #[serde(default)]
@@ -1332,6 +1334,8 @@ struct DecodedDockLayout {
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
     settings_presentation: Option<SettingsPresentation>,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    keep_canvas_upright: Option<bool>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
     header: crate::HeaderLayout,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
     canvas_info: crate::CanvasInfoLayout,
@@ -1372,6 +1376,7 @@ impl From<DecodedDockLayout> for DockLayout {
             gallery_placed: raw.gallery_placed,
             upgrades: raw.upgrades,
             settings_presentation: raw.settings_presentation,
+            keep_canvas_upright: raw.keep_canvas_upright,
             header: raw.header,
             canvas_info: raw.canvas_info,
             canvas_bar: raw.canvas_bar,
@@ -2320,6 +2325,7 @@ impl Default for DockLayout {
             gallery_placed: true,
             upgrades: upgrades::CURRENT,
             settings_presentation: None,
+            keep_canvas_upright: None,
             header: Default::default(),
             canvas_info: Default::default(),
             canvas_bar: true,
@@ -2383,7 +2389,9 @@ impl DockLayout {
     pub fn starting_layout_candidate(&self, starting: &Self, phone: bool) -> Result<Self, String> {
         let mut candidate = if phone { self.clone() } else { starting.clone() };
         candidate.phone_grid = if phone { starting.phone_grid.clone() } else { self.phone_grid.clone() };
-        if !phone {
+        if phone {
+            candidate.keep_canvas_upright = starting.keep_canvas_upright;
+        } else {
             candidate.phone = self.phone.clone();
         }
         let desktop: std::collections::BTreeSet<_> = candidate.panels.iter().flat_map(|p| p.tiles()).map(|t| t.id).collect();
@@ -2438,6 +2446,7 @@ impl DockLayout {
         normalized.gallery_placed = false;
         normalized.upgrades = 0;
         normalized.settings_presentation = Some(normalized.settings_presentation());
+        normalized.keep_canvas_upright = Some(normalized.keep_canvas_upright());
         normalized
     }
     fn renumber_groups(&mut self) {
@@ -2475,10 +2484,14 @@ impl DockLayout {
     pub(crate) fn canonical_for_desktop_equality(layout: &Self) -> Self {
         let mut normalized = Self::canonical_for_equality(layout);
         normalized.phone_grid = None;
+        normalized.keep_canvas_upright = None;
         normalized
     }
     pub fn settings_presentation(&self) -> SettingsPresentation {
         self.settings_presentation.unwrap_or(SettingsPresentation::Panels)
+    }
+    pub fn keep_canvas_upright(&self) -> bool {
+        self.keep_canvas_upright.unwrap_or(false)
     }
     pub fn fixed_settings(&self) -> bool {
         self.settings_presentation() == SettingsPresentation::FixedBar
@@ -2495,6 +2508,9 @@ impl DockLayout {
     pub fn resolve_settings_defaults(&mut self, preset: crate::WorkspacePreset) {
         if self.settings_presentation.is_none() {
             self.settings_presentation = Some(preset.settings_presentation());
+        }
+        if self.keep_canvas_upright.is_none() {
+            self.keep_canvas_upright = Some(preset.keep_canvas_upright());
         }
     }
     pub fn effective_phone_grid(&self, preset: crate::WorkspacePreset) -> std::borrow::Cow<'_, crate::PhoneGridLayout> {

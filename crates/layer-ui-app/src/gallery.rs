@@ -9043,13 +9043,16 @@ mod tests {
             ]
             .map(|pt| rot.about(pt, center))
         };
-        let turn_pt = |[x, y]: [f32; 2], [w, h]: [f32; 2], q: u32| -> [f32; 2] {
-            match q % 4 {
-                1 => [y, w - x],
-                2 => [w - x, h - y],
-                3 => [h - y, x],
-                _ => [x, y],
-            }
+        let turn_pt = |[x, y]: [f32; 2], [ow, oh]: [f32; 2], [nw, nh]: [f32; 2], q: u32| -> [f32; 2] {
+            let dx = x - ow * 0.5;
+            let dy = y - oh * 0.5;
+            let (rx, ry) = match q % 4 {
+                1 => (dy, -dx),
+                2 => (-dx, -dy),
+                3 => (-dy, dx),
+                _ => (dx, dy),
+            };
+            [nw * 0.5 + rx, nh * 0.5 + ry]
         };
         let find_tex = |scene: &ctk_scene::SceneTransaction, id: u64| -> Option<(ctk_scene::Rect, ctk_scene::Rotation)> {
             scene.display_list.commands.iter().rev().find_map(|c| match *c {
@@ -9064,7 +9067,7 @@ mod tests {
                 _ => None,
             })
         };
-        let make_snap = |screen, flight: Option<GalleryFlight>, epoch, vp: [u32; 2], view_deg: f32, turn_after: u32, reduced: bool, has_tab: bool| {
+        let make_snap = |screen, flight: Option<GalleryFlight>, epoch, vp: [u32; 2], view_deg: f32, turn_after: u32, keep_upright: bool, reduced: bool, has_tab: bool| {
             let mut item = item.clone();
             if has_tab && let GalleryItem::Drawing(ref mut d) = item {
                 d.open_tab = Some(1);
@@ -9082,97 +9085,140 @@ mod tests {
             s.geometry_epoch = epoch;
             s.launch = layer_ui::LaunchView::SETTLED;
             Arc::make_mut(&mut s.settings).reduced_motion = reduced;
-            let cam = Arc::make_mut(&mut s.camera);
-            *cam = cam.opening([1200, 800], s.layout_input.canvas_fit([portrait[0], portrait[1]]));
-            if view_deg != 0.0 {
-                let c = [portrait[0] * 0.5, portrait[1] * 0.5];
-                let _ = cam.gesture(c, c, 1.0, view_deg.to_radians());
-            }
-            if turn_after != 0 {
-                s.applied_quarter_turns = (turn_after % 4) as u8;
-                cam.resize_rotated(vp, turn_after);
+            if turn_after != 0 && keep_upright {
+                let mut turn_session = test_session_with_preset(Platform::Android, [portrait[0] as u32, portrait[1] as u32], WorkspacePreset::Painter);
+                let _ = turn_session.set_device_class(layer_ui::DeviceClass::Phone);
+                turn_session.set_viewport(portrait, [portrait[0] as u32, portrait[1] as u32]).unwrap();
+                let mut layout = turn_session.state().workspace.layout.clone();
+                layout.keep_canvas_upright = Some(true);
+                turn_session.restore_workspace_layout(&layout, layer_ui::LayoutChange::Starting).unwrap();
+                let mut start_cam = turn_session.state().camera.opening([1200, 800], s.layout_input.canvas_fit([portrait[0], portrait[1]]));
+                if view_deg != 0.0 {
+                    let c = [portrait[0] * 0.5, portrait[1] * 0.5];
+                    let _ = start_cam.gesture(c, c, 1.0, view_deg.to_radians());
+                }
+                let start_rot = start_cam.rotation;
+                *Arc::make_mut(&mut s.camera) = start_cam.clone();
+                let _ = turn_session.dispatch(layer_ui::UiAction::SetRotation { rotation: start_rot });
+                let (_, view_turns) = turn_session.set_viewport_rotated([vp[0] as f32, vp[1] as f32], vp, turn_after).unwrap();
+                assert_eq!(view_turns, 0, "keep_upright session turn must report 0 view turns");
+                let delta = (turn_session.state().camera.rotation - start_rot).rem_euclid(std::f32::consts::TAU);
+                assert!(delta < 1e-3 || (std::f32::consts::TAU - delta) < 1e-3, "keep_upright session turn must preserve camera rotation");
+                let cam = Arc::make_mut(&mut s.camera);
+                *cam = start_cam;
+                cam.resize_rotated(vp, view_turns);
+                if view_deg == 0.0 && turn_after % 2 == 1 {
+                    cam.fit = s.layout_input.canvas_fit([vp[0] as f32, vp[1] as f32]);
+                    cam.fit([1200, 800]);
+                }
+                s.applied_quarter_turns = (view_turns % 4) as u8;
+            } else {
+                let cam = Arc::make_mut(&mut s.camera);
+                *cam = cam.opening([1200, 800], s.layout_input.canvas_fit([portrait[0], portrait[1]]));
+                if view_deg != 0.0 {
+                    let c = [portrait[0] * 0.5, portrait[1] * 0.5];
+                    let _ = cam.gesture(c, c, 1.0, view_deg.to_radians());
+                }
+                if turn_after != 0 {
+                    s.applied_quarter_turns = (turn_after % 4) as u8;
+                    cam.resize_rotated(vp, turn_after);
+                }
             }
             Arc::new(s)
         };
 
-        for open in [true, false] {
-            for turns in [1u32, 2, 3] {
-                for view_deg in [0.0f32, 90.0, 180.0, 30.0] {
-                    for use_presented in [false, true] {
-                        for target_progress in [0.3f32, 0.9] {
-                            let next_vp = if turns % 2 == 1 { [portrait[1], portrait[0]] } else { portrait };
-                            let next_vp_u = [next_vp[0] as u32, next_vp[1] as u32];
-                            let mut host = WorkspaceHost::with_platform(Platform::Android);
-                            let mut now_ns = 1_000_000_000u64;
-                            let start_screen = if open { ScreenMode::Gallery } else { ScreenMode::Canvas };
-                            let has_tab = open && view_deg != 0.0;
-                            let start_snap = make_snap(start_screen, None, 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, false, has_tab);
-                            host.update_snapshot(Arc::clone(&start_snap), now_ns);
-                            prepare_glass(&mut host, true, now_ns);
-                            now_ns += 16_000_000;
-                            let _ = host.build_scene(portrait, 1.0, Some(true), now_ns);
+        for keep_upright in [false, true] {
+            for open in [true, false] {
+                for turns in [1u32, 2, 3] {
+                    for view_deg in [0.0f32, 90.0, 180.0, 30.0] {
+                        for use_presented in [false, true] {
+                            for target_progress in [0.3f32, 0.9] {
+                                let next_vp = if turns % 2 == 1 { [portrait[1], portrait[0]] } else { portrait };
+                                let next_vp_u = [next_vp[0] as u32, next_vp[1] as u32];
+                                let mut host = WorkspaceHost::with_platform(Platform::Android);
+                                let mut now_ns = 1_000_000_000u64;
+                                let start_screen = if open { ScreenMode::Gallery } else { ScreenMode::Canvas };
+                                let has_tab = open && view_deg != 0.0;
+                                let start_snap = make_snap(start_screen, None, 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, keep_upright, false, has_tab);
+                                host.update_snapshot(Arc::clone(&start_snap), now_ns);
+                                prepare_glass(&mut host, true, now_ns);
+                                now_ns += 16_000_000;
+                                let _ = host.build_scene(portrait, 1.0, Some(true), now_ns);
 
-                            let serial = next_test_serial();
-                            let mut flight = GalleryFlight::new(serial, None, if open { Dir::Open } else { Dir::Close }, Target::Card(k1), Phase::Adopted);
-                            flight.whole = Some(whole_tex);
-                            flight.presented = use_presented.then_some((presented_tex, [0.0, 0.0, 1.0, 1.0]));
-                            flight.capture_pending = false;
-                            let fly_screen = if open { ScreenMode::Canvas } else { ScreenMode::Gallery };
-                            let fly_snap = make_snap(fly_screen, Some(flight.clone()), 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, false, has_tab);
-                            now_ns += 16_000_000;
-                            host.update_snapshot(Arc::clone(&fly_snap), now_ns);
-                            let mut pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
-                            for _ in 0..80 {
-                                let p = switch_sample(&host, now_ns).hero_progress;
-                                let reached = if open { p <= target_progress } else { p >= target_progress };
-                                if reached { break; }
-                                now_ns += 8_000_000;
-                                pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
-                            }
-                            assert!(host.screen_switch().is_animating(), "case open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}: must still be animating");
-                            let pre_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
-                                ctk_scene::Rect::from_size(portrait),
-                                portrait,
-                                1.0,
-                                Some([1200, 800]),
-                                Some(&fly_snap.camera),
-                            );
-                            let pre_corners = if let Some((pr, prot)) = find_tex(&pre_built.scene, presented_tex) {
-                                if let Some((rot_rect, rot_deg)) = pre_bounds.rotated_paper {
-                                    let clip = pre_bounds.clip_rect;
-                                    let sx = pr.width / clip.width;
-                                    let sy = pr.height / clip.height;
-                                    rect_corners(rot_rect, ctk_scene::Rotation::degrees(rot_deg)).map(|[x, y]| [pr.x + (x - clip.x) * sx, pr.y + (y - clip.y) * sy])
-                                } else {
-                                    rect_corners(pr, prot)
+                                let serial = next_test_serial();
+                                let mut flight = GalleryFlight::new(serial, None, if open { Dir::Open } else { Dir::Close }, Target::Card(k1), Phase::Adopted);
+                                flight.whole = Some(whole_tex);
+                                flight.presented = use_presented.then_some((presented_tex, [0.0, 0.0, 1.0, 1.0]));
+                                flight.capture_pending = false;
+                                let fly_screen = if open { ScreenMode::Canvas } else { ScreenMode::Gallery };
+                                let fly_snap = make_snap(fly_screen, Some(flight.clone()), 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, keep_upright, false, has_tab);
+                                now_ns += 16_000_000;
+                                host.update_snapshot(Arc::clone(&fly_snap), now_ns);
+                                let mut pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
+                                for _ in 0..80 {
+                                    let p = switch_sample(&host, now_ns).hero_progress;
+                                    let reached = if open { p <= target_progress } else { p >= target_progress };
+                                    if reached { break; }
+                                    now_ns += 8_000_000;
+                                    pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
                                 }
-                            } else {
-                                let (wr, wrot) = find_tex(&pre_built.scene, whole_tex)
-                                    .unwrap_or_else(|| panic!("missing pre-turn hero open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}"));
-                                rect_corners(wr, wrot)
-                            };
-                            let expected = pre_corners.map(|pt| turn_pt(pt, portrait, turns));
+                                assert!(host.screen_switch().is_animating(), "case keep={keep_upright} open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}: must still be animating");
+                                let pre_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
+                                    ctk_scene::Rect::from_size(portrait),
+                                    portrait,
+                                    1.0,
+                                    Some([1200, 800]),
+                                    Some(&fly_snap.camera),
+                                );
+                                let hero_corners = |scene: &ctk_scene::SceneTransaction, bounds: &layer_ui_kit::components::gallery::CanvasHeroBounds, label: &str| {
+                                    if let Some((pr, prot)) = find_tex(scene, presented_tex) {
+                                        if let Some((rot_rect, rot_deg)) = bounds.rotated_paper {
+                                            let clip = bounds.clip_rect;
+                                            let sx = pr.width / clip.width;
+                                            let sy = pr.height / clip.height;
+                                            rect_corners(rot_rect, ctk_scene::Rotation::degrees(rot_deg)).map(|[x, y]| [pr.x + (x - clip.x) * sx, pr.y + (y - clip.y) * sy])
+                                        } else {
+                                            rect_corners(pr, prot)
+                                        }
+                                    } else {
+                                        let (wr, wrot) = find_tex(scene, whole_tex)
+                                            .unwrap_or_else(|| panic!("missing {label} hero keep={keep_upright} open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}"));
+                                        rect_corners(wr, wrot)
+                                    }
+                                };
+                                let pre_corners = hero_corners(&pre_built.scene, &pre_bounds, "pre-turn");
+                                let view_turns = if keep_upright { 0 } else { turns };
+                                let expected = pre_corners.map(|pt| turn_pt(pt, portrait, next_vp, view_turns));
 
-                            let turned_snap = make_snap(fly_screen, Some(flight), 2, next_vp_u, view_deg, turns, false, has_tab);
-                            host.update_snapshot(turned_snap, now_ns);
-                            let post_built = host.build_scene(next_vp, 1.0, Some(true), now_ns);
-                            let (post_rect, post_rot) = find_tex(&post_built.scene, whole_tex)
-                                .unwrap_or_else(|| panic!("missing post-turn whole hero open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}"));
-                            let got = rect_corners(post_rect, post_rot);
-                            let d1 = (expected[2][0] - expected[0][0]).hypot(expected[2][1] - expected[0][1]);
-                            let d2 = (expected[3][0] - expected[1][0]).hypot(expected[3][1] - expected[1][1]);
-                            let shear_floor = (d2 - d1).abs() * 0.25;
-                            let limit = 1.0 + shear_floor;
-                            if !(use_presented && view_deg == 30.0) {
-                                assert!(shear_floor < 0.01, "expected rectangle for non-30-presented case");
+                                let turned_snap = make_snap(fly_screen, Some(flight), 2, next_vp_u, view_deg, turns, keep_upright, false, has_tab);
+                                host.update_snapshot(Arc::clone(&turned_snap), now_ns);
+                                let post_built = host.build_scene(next_vp, 1.0, Some(true), now_ns);
+                                if view_turns != 0 || next_vp != portrait {
+                                    assert!(find_tex(&post_built.scene, presented_tex).is_none(), "post-turn hero must drop presented crop when view turns or viewport changes");
+                                }
+                                let post_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
+                                    ctk_scene::Rect::from_size(next_vp),
+                                    next_vp,
+                                    1.0,
+                                    Some([1200, 800]),
+                                    Some(&turned_snap.camera),
+                                );
+                                let got = hero_corners(&post_built.scene, &post_bounds, "post-turn");
+                                let d1 = (expected[2][0] - expected[0][0]).hypot(expected[2][1] - expected[0][1]);
+                                let d2 = (expected[3][0] - expected[1][0]).hypot(expected[3][1] - expected[1][1]);
+                                let shear_floor = (d2 - d1).abs() * 0.25;
+                                let limit = 1.0 + shear_floor;
+                                if !(use_presented && view_deg == 30.0) {
+                                    assert!(shear_floor < 0.01, "expected rectangle for non-30-presented case");
+                                }
+                                let max_err = expected.iter().zip(got.iter())
+                                    .map(|(e, g)| (e[0] - g[0]).hypot(e[1] - g[1]))
+                                    .fold(0.0f32, f32::max);
+                                assert!(
+                                    max_err <= limit,
+                                    "keep={keep_upright} open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}: corner jump {max_err:.2}px > {limit:.2}px (expected={expected:?}, got={got:?})",
+                                );
                             }
-                            let max_err = expected.iter().zip(got.iter())
-                                .map(|(e, g)| (e[0] - g[0]).hypot(e[1] - g[1]))
-                                .fold(0.0f32, f32::max);
-                            assert!(
-                                max_err <= limit,
-                                "open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}: corner jump {max_err:.2}px > {limit:.2}px (expected={expected:?}, got={got:?}, post_rect={post_rect:?}, post_rot={post_rot:?})",
-                            );
                         }
                     }
                 }
@@ -9180,31 +9226,33 @@ mod tests {
         }
 
         let next_vp = [portrait[1], portrait[0]];
-        let mut rhost = WorkspaceHost::with_platform(Platform::Android);
-        let t0 = 1_000_000_000u64;
-        rhost.update_snapshot(make_snap(ScreenMode::Gallery, None, 1, [portrait[0] as u32, portrait[1] as u32], 30.0, 0, true, true), t0);
-        prepare_glass(&mut rhost, true, t0);
-        let _ = rhost.build_scene(portrait, 1.0, Some(true), t0 + 16_000_000);
-        let mut rf = GalleryFlight::new(next_test_serial(), None, Dir::Open, Target::Card(k1), Phase::Adopted);
-        rf.whole = Some(whole_tex);
-        rhost.update_snapshot(make_snap(ScreenMode::Canvas, Some(rf.clone()), 1, [portrait[0] as u32, portrait[1] as u32], 30.0, 0, true, true), t0 + 32_000_000);
-        let _ = rhost.build_scene(portrait, 1.0, Some(true), t0 + 64_000_000);
-        let r_turned = make_snap(ScreenMode::Canvas, Some(rf), 2, [next_vp[0] as u32, next_vp[1] as u32], 30.0, 1, true, true);
-        rhost.update_snapshot(Arc::clone(&r_turned), t0 + 80_000_000);
-        let r_built = rhost.build_scene(next_vp, 1.0, Some(true), t0 + 80_000_000);
-        let (r_rect, r_rot) = find_tex(&r_built.scene, whole_tex).expect("reduced motion hero");
-        let end_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
-            ctk_scene::Rect::from_size(next_vp),
-            next_vp,
-            1.0,
-            Some([1200, 800]),
-            Some(&r_turned.camera),
-        );
-        let (end_rect, end_deg) = end_bounds.rotated_paper.expect("turned 30 deg rotated_paper");
-        let got_r = rect_corners(r_rect, r_rot);
-        let want_r = rect_corners(end_rect, ctk_scene::Rotation::degrees(end_deg));
-        let r_err = want_r.iter().zip(got_r.iter()).map(|(e, g)| (e[0] - g[0]).hypot(e[1] - g[1])).fold(0.0f32, f32::max);
-        assert!(r_err <= 1.0, "reduced motion must jump straight to new end pose, err={r_err:.2}px");
+        for keep_upright in [false, true] {
+            let mut rhost = WorkspaceHost::with_platform(Platform::Android);
+            let t0 = 1_000_000_000u64;
+            rhost.update_snapshot(make_snap(ScreenMode::Gallery, None, 1, [portrait[0] as u32, portrait[1] as u32], 30.0, 0, keep_upright, true, true), t0);
+            prepare_glass(&mut rhost, true, t0);
+            let _ = rhost.build_scene(portrait, 1.0, Some(true), t0 + 16_000_000);
+            let mut rf = GalleryFlight::new(next_test_serial(), None, Dir::Open, Target::Card(k1), Phase::Adopted);
+            rf.whole = Some(whole_tex);
+            rhost.update_snapshot(make_snap(ScreenMode::Canvas, Some(rf.clone()), 1, [portrait[0] as u32, portrait[1] as u32], 30.0, 0, keep_upright, true, true), t0 + 32_000_000);
+            let _ = rhost.build_scene(portrait, 1.0, Some(true), t0 + 64_000_000);
+            let r_turned = make_snap(ScreenMode::Canvas, Some(rf), 2, [next_vp[0] as u32, next_vp[1] as u32], 30.0, 1, keep_upright, true, true);
+            rhost.update_snapshot(Arc::clone(&r_turned), t0 + 80_000_000);
+            let r_built = rhost.build_scene(next_vp, 1.0, Some(true), t0 + 80_000_000);
+            let (r_rect, r_rot) = find_tex(&r_built.scene, whole_tex).expect("reduced motion hero");
+            let end_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
+                ctk_scene::Rect::from_size(next_vp),
+                next_vp,
+                1.0,
+                Some([1200, 800]),
+                Some(&r_turned.camera),
+            );
+            let (end_rect, end_deg) = end_bounds.rotated_paper.expect("turned 30 deg rotated_paper");
+            let got_r = rect_corners(r_rect, r_rot);
+            let want_r = rect_corners(end_rect, ctk_scene::Rotation::degrees(end_deg));
+            let r_err = want_r.iter().zip(got_r.iter()).map(|(e, g)| (e[0] - g[0]).hypot(e[1] - g[1])).fold(0.0f32, f32::max);
+            assert!(r_err <= 1.0, "keep={keep_upright}: reduced motion must jump straight to new end pose, err={r_err:.2}px");
+        }
     }
 
     #[test]
@@ -9274,7 +9322,7 @@ mod tests {
             snap.camera.rotation
         };
 
-        let mut s3 = s2;
+        let mut s3 = s2.clone();
         s3.geometry_epoch = 3;
         let c3 = [landscape[0] * 0.5, landscape[1] * 0.5];
         let _ = Arc::make_mut(&mut s3.camera).gesture(c3, c3, 1.0, std::f32::consts::FRAC_PI_2);
@@ -9283,6 +9331,23 @@ mod tests {
         let snap3 = host.snapshot().expect("resized departing snapshot");
         assert_eq!(snap3.camera.viewport, [800, 390]);
         assert!((snap3.camera.rotation - snap_rot).abs() < 1e-3, "90 deg gesture plus resize without turn must not invent a turn");
+
+        let mut up_host = WorkspaceHost::with_platform(Platform::Android);
+        up_host.update_snapshot(Arc::new(s1.clone()), t0);
+        prepare_glass(&mut up_host, true, t0);
+        let _ = up_host.build_scene(portrait, 1.0, Some(true), t0 + 16_000_000);
+        let mut s2_up = s2;
+        s2_up.applied_quarter_turns = 0;
+        let mut s2_cam = s1.camera.as_ref().clone();
+        s2_cam.resize_rotated([844, 390], 0);
+        *Arc::make_mut(&mut s2_up.camera) = s2_cam;
+        up_host.update_snapshot(Arc::new(s2_up), t0 + 32_000_000);
+        let _ = up_host.build_scene(landscape, 1.0, Some(true), t0 + 32_000_000);
+        let snap_up = up_host.snapshot().expect("upright departing snapshot");
+        assert_eq!(snap_up.geometry_epoch, 2);
+        assert_eq!(snap_up.applied_quarter_turns, 0);
+        assert_eq!(snap_up.camera.viewport, [844, 390]);
+        assert!((snap_up.camera.rotation - pre_rot).abs() < 1e-3, "keep_canvas_upright coalesced close+turn must not rotate departing camera");
     }
 
     #[test]

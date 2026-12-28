@@ -18,6 +18,7 @@ workspace-history-canvas-info = Mengubah tampilan informasi kanvas
 
 workspace-history-canvas-bar = Mengubah bilah tindakan kanvas
 workspace-history-tool-settings-bar = Mengubah bilah pengaturan alat
+workspace-history-keep-canvas-upright = Mengubah cara kanvas berputar
 
 workspace-history-restored = Memulihkan tata letak awal
 

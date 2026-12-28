@@ -9,6 +9,7 @@ workspace-history-header-rearranged = Đã sắp xếp lại thanh tiêu đề
 workspace-history-canvas-info = Đã đổi cách hiển thị thông tin khung vẽ
 workspace-history-canvas-bar = Đã đổi thanh thao tác khung vẽ
 workspace-history-tool-settings-bar = Đã đổi thanh cài đặt công cụ
+workspace-history-keep-canvas-upright = Đã đổi cách xoay khung vẽ
 workspace-history-restored = Đã khôi phục bố cục ban đầu
 workspace-history-renamed = Đã đổi tên { $before } thành { $after }
 workspace-history-list-one = { $first }

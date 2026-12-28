@@ -297,10 +297,13 @@ moved or removed. Hold an editable tile for Remove Tool and Insert Tools…, or
 hold and drag to reorder across rows; hold ☰ or an empty cell for Insert
 Tools…. Each confirmed edit is one Undo Layout Change step.
 
-Restore Starting Layout restores only the phone grid (`phone_grid`) while the
-phone layout is active. On desktop it restores the desktop arrangement and
-keeps `phone_grid`. Both scopes preserve the other arrangement and support Undo
-and Redo.
+Restore Starting Layout restores the phone grid (`phone_grid`) and
+`keep_canvas_upright` (View → Keep canvas upright when device turns) while the
+phone layout is active. On desktop it restores the desktop arrangement
+(including `keep_canvas_upright`) and keeps `phone_grid`. Both scopes preserve
+the other arrangement and support Undo and Redo. Sketch defaults
+`keep_canvas_upright` off (the drawing stays fixed to the screen on device
+turns); Paint and Photo default it on.
 
 | Term | Meaning |
 | --- | --- |

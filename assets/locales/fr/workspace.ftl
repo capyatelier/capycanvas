@@ -9,6 +9,7 @@ workspace-history-header-rearranged = Barre de titre réorganisée
 workspace-history-canvas-info = Affichage des informations de la toile modifié
 workspace-history-canvas-bar = Barre d’actions de la toile modifiée
 workspace-history-tool-settings-bar = Barre de réglages d’outil modifiée
+workspace-history-keep-canvas-upright = Rotation de la toile avec l’appareil modifiée
 workspace-history-restored = Disposition initiale restaurée
 workspace-history-renamed = { $before } renommé en { $after }
 workspace-history-list-one = { $first }

@@ -3999,6 +3999,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::ZenMode && self.phone_layout().map_or(self.state.workspace.zen_mode, |_| self.state.phone.hidden))
             || (id == CommandId::ShowCanvasActionBar && self.state.workspace.layout.canvas_bar)
             || (id == CommandId::ShowToolSettingsBar && self.tool_settings_bar_shown())
+            || (id == CommandId::KeepCanvasUpright && self.state.workspace.layout.keep_canvas_upright())
             || (id == CommandId::Fullscreen && self.state.fullscreen)
             || (id == CommandId::PreviewSdr && self.state.preview_sdr)
             || (id == CommandId::SoftProof && (self.state.soft_proof || self.state.preview_sdr))
@@ -4533,7 +4534,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::ResetColumnWidth { .. }
                 | UiAction::NudgeDivider { .. }
                 | UiAction::Invoke {
-                    command: CommandId::ResetLayout | CommandId::ZenMode | CommandId::NewToolbar | CommandId::ShowCanvasActionBar | CommandId::ShowToolSettingsBar
+                    command: CommandId::ResetLayout | CommandId::ZenMode | CommandId::NewToolbar | CommandId::ShowCanvasActionBar | CommandId::ShowToolSettingsBar | CommandId::KeepCanvasUpright
                 }
         )
         .then(|| {
@@ -5779,6 +5780,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             | CommandId::NewToolbar
                             | CommandId::ShowCanvasActionBar
                             | CommandId::ShowToolSettingsBar
+                            | CommandId::KeepCanvasUpright
                             | CommandId::ZenMode
                             | CommandId::PutBackBubbles
                     )
@@ -7043,7 +7045,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         logical: [f32; 2],
         physical: [u32; 2],
     ) -> Result<UiChange, String> {
-        self.set_viewport_rotated(logical, physical, 0)
+        self.set_viewport_rotated(logical, physical, 0).map(|(change, _)| change)
     }
 
     pub fn set_viewport_rotated(
@@ -7051,7 +7053,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         logical: [f32; 2],
         physical: [u32; 2],
         delta_quarter_turns: u32,
-    ) -> Result<UiChange, String> {
+    ) -> Result<(UiChange, u32), String> {
         let navigation = self.camera_navigation_revision();
         valid_viewport(logical)?;
         if physical.contains(&0) {
@@ -7059,22 +7061,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let turns = delta_quarter_turns % 4;
         let rotated = turns != 0;
+        let view_turns = if self.state.workspace.layout.keep_canvas_upright() { 0 } else { turns };
         if self.logical_viewport == Some(logical)
             && self.state.camera.viewport == physical
             && !self.initial_fit
             && !rotated
         {
-            return Ok(self.changed(0, false));
+            return Ok((self.changed(0, false), 0));
         }
         let before = self.phone_layout().map(|p| p.landscape);
         let after = self.state.phone_presentation(logical).map(|p| p.landscape);
         let phone_transition = before != after || (rotated && (before.is_some() || after.is_some()));
         let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
-        let swap = turns % 2 == 1;
+        let swap = view_turns % 2 == 1;
         let expected_physical = if swap { [self.state.camera.viewport[1], self.state.camera.viewport[0]] } else { self.state.camera.viewport };
         let expected_logical = self.logical_viewport.map(|[w, h]| if swap { [h, w] } else { [w, h] });
-        let window_changed = !rotated || physical != expected_physical || expected_logical != Some(logical);
+        let window_changed = view_turns == 0 || physical != expected_physical || expected_logical != Some(logical);
+        let document = self.engine.document().composition().size;
+        let was_fitted = rotated && view_turns == 0 && !self.initial_fit && self.state.camera.fits(document);
         let resized = self.state.camera.viewport != physical;
         if resized {
             self.engine
@@ -7085,19 +7090,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         if rotated || phone_transition {
             transition |= self.quick_menu_cancel_interaction();
         }
+        let under_cursor = self.cursor.event.filter(|_| rotated)
+            .map(|event| self.state.camera.input_transform().map(event.surface_position));
         if resized || rotated {
             if rotated {
                 self.finish_fill_reveal();
             }
-            let under_cursor = self.cursor.event.filter(|_| rotated)
-                .map(|event| self.state.camera.input_transform().map(event.surface_position));
-            self.state.camera.resize_rotated(physical, turns);
-            if let (Some(event), Some(point)) = (self.cursor.event.as_mut(), under_cursor) {
-                let [x, y] = self.state.camera.document_to_surface64([point.x.into(), point.y.into()]);
-                event.surface_position = layer_core::Point { x: x as f32, y: y as f32 };
-            }
+            self.state.camera.resize_rotated(physical, view_turns);
             self.touch.clear();
             self.interaction.gesture_camera = None;
+            self.navigation.indirect_pinch = None;
             self.restored_view = None;
         }
         self.logical_viewport = Some(logical);
@@ -7109,13 +7111,22 @@ impl<R: CanvasRenderer> UiSession<R> {
             event.surface_position.x *= new_scale / old_scale;
             event.surface_position.y *= new_scale / old_scale;
         }
-        let (bounds_changed, followed) = self.sync_work_area_inner(window_changed);
-        let followed = (window_changed && self.keep_canvas_in_view()) || followed;
+        let (bounds_changed, mut followed) = self.sync_work_area_inner(!was_fitted && window_changed);
+        if was_fitted {
+            let fit = self.state.camera.fit;
+            self.state.camera.fit_document(document, fit);
+        } else if window_changed {
+            followed |= self.keep_canvas_in_view();
+        }
         let brush_resized = self.brush_settings.is_some();
         if brush_resized {
             self.refresh_brush_settings();
         }
         let fit = self.fit_initial_view();
+        if let (Some(event), Some(point)) = (self.cursor.event.as_mut(), under_cursor) {
+            let [x, y] = self.state.camera.document_to_surface64([point.x.into(), point.y.into()]);
+            event.surface_position = layer_core::Point { x: x as f32, y: y as f32 };
+        }
         if resized || rotated || fit {
             self.sync_camera();
         }
@@ -7125,12 +7136,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             .revision
             .checked_sub(navigation)
             .ok_or("Camera revision moved backwards")?;
-        Ok(self.changed(
-            (if resized || rotated || fit || bounds_changed { regions::CAMERA } else { 0 })
-                | if brush_resized { regions::BRUSH } else { 0 }
-                | if phone_transition { regions::COMMANDS } else { 0 }
-                | transition,
-            resized || rotated || fit || followed,
+        Ok((
+            self.changed(
+                (if resized || rotated || fit || bounds_changed { regions::CAMERA } else { 0 })
+                    | if brush_resized { regions::BRUSH } else { 0 }
+                    | if phone_transition { regions::COMMANDS } else { 0 }
+                    | transition,
+                resized || rotated || fit || followed,
+            ),
+            view_turns,
         ))
     }
 
@@ -8385,6 +8399,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ShowCanvasActionBar => {
                 self.mutate_session(|m| m.workspace.layout.canvas_bar ^= true)?;
+                Ok((LAYOUT | COMMANDS, false))
+            }
+            CommandId::KeepCanvasUpright => {
+                self.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(!m.workspace.layout.keep_canvas_upright()))?;
                 Ok((LAYOUT | COMMANDS, false))
             }
             CommandId::ShowToolSettingsBar => {
@@ -20976,7 +20994,7 @@ mod tests {
                 ["soft_proof_setup", "soft_proof", "gamut_warning", "sdr_rendition", "preview_sdr"],
                 ["zoom_in", "zoom_out", "fit_canvas", "actual_pixels"],
                 ["fit_width", "fill_view", "zoom_selection"],
-                ["rotate_left", "rotate_right", "reset_rotation"],
+                ["rotate_left", "rotate_right", "reset_rotation", "keep_canvas_upright"],
                 ["reset_view", "previous_view"],
                 ["flip_horizontal", "flip_vertical"],
                 ["show_rulers", "snap_rulers"],

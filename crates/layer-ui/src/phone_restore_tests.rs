@@ -196,4 +196,72 @@ mod phone_restore_tests {
             assert!(!s.workspace_history.can_redo());
         }
     }
+
+    #[test]
+    fn keep_canvas_upright_defaults_lenient_decode_restore_undo_redo_and_paint_columns() {
+        for platform in Platform::ALL {
+            assert!(!WorkspacePreset::Painter.layout(platform).keep_canvas_upright(), "{platform:?} Painter");
+            assert!(WorkspacePreset::Illustrator.layout(platform).keep_canvas_upright(), "{platform:?} Illustrator");
+            assert!(WorkspacePreset::Photographer.layout(platform).keep_canvas_upright(), "{platform:?} Photographer");
+        }
+
+        let mut none_layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        none_layout.keep_canvas_upright = None;
+        assert!(!none_layout.keep_canvas_upright(), "unresolved None means false");
+        let serialized = serde_json::to_value(&none_layout).unwrap();
+        assert!(serialized.get("keep_canvas_upright").is_none(), "None is omitted when serializing");
+
+        let mut explicit_false = WorkspacePreset::Illustrator.layout(Platform::Android);
+        explicit_false.keep_canvas_upright = Some(false);
+        explicit_false.resolve_settings_defaults(WorkspacePreset::Illustrator);
+        assert_eq!(explicit_false.keep_canvas_upright, Some(false), "explicit false on Paint wins");
+        let round_trip: DockLayout = serde_json::from_str(&serde_json::to_string(&explicit_false).unwrap()).unwrap();
+        assert_eq!(round_trip.keep_canvas_upright, Some(false));
+
+        let mut bad = serde_json::to_value(WorkspacePreset::Illustrator.layout(Platform::Android)).unwrap();
+        bad["keep_canvas_upright"] = serde_json::json!("sideways");
+        let mut decoded: DockLayout = serde_json::from_value(bad).expect("unreadable keep_canvas_upright decodes leniently");
+        assert_eq!(decoded.keep_canvas_upright, None);
+        decoded.resolve_settings_defaults(WorkspacePreset::Illustrator);
+        assert_eq!(decoded.keep_canvas_upright, Some(true));
+
+        let mut paint_false = WorkspacePreset::Illustrator.layout(Platform::Android);
+        paint_false.keep_canvas_upright = Some(false);
+        paint_false.open_default_columns(Platform::Android);
+        assert!(
+            paint_false.column_stacks.iter().any(|stack| stack.open_column.is_some()),
+            "keep_canvas_upright must not affect Paint's open_default_columns",
+        );
+
+        let starting = WorkspacePreset::Illustrator.layout(Platform::Android);
+        for phone in [false, true] {
+            let mut current = starting.clone();
+            current.keep_canvas_upright = Some(false);
+            assert!(current.starting_layout_available(&starting, phone), "phone={phone}: offered when only keep_canvas_upright differs");
+            let restored = current.starting_layout_candidate(&starting, phone).unwrap();
+            assert_eq!(restored.keep_canvas_upright, Some(true), "phone={phone}: restores keep_canvas_upright");
+            assert!(!restored.starting_layout_available(&starting, phone), "phone={phone}: nothing left to restore");
+        }
+
+        let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+        assert!(s.command(CommandId::KeepCanvasUpright).selected);
+        let cam_before = s.state.camera.clone();
+        invoke(&mut s, CommandId::KeepCanvasUpright);
+        assert!(!s.command(CommandId::KeepCanvasUpright).selected);
+        assert_eq!(s.state.workspace.layout.keep_canvas_upright, Some(false));
+        assert_eq!(s.state.camera, cam_before);
+        let latest = s.workspace_history.snapshot().capture(&s.state.workspace).head.current.description;
+        assert_eq!(latest, crate::LayoutChange::KeepCanvasUpright);
+        assert_eq!(latest.display(s.localization()), "Changed how the canvas turns");
+
+        invoke(&mut s, CommandId::UndoWorkspace);
+        assert!(s.command(CommandId::KeepCanvasUpright).selected);
+        assert_eq!(s.state.workspace.layout.keep_canvas_upright, Some(true));
+        assert_eq!(s.state.camera, cam_before);
+
+        invoke(&mut s, CommandId::RedoWorkspace);
+        assert!(!s.command(CommandId::KeepCanvasUpright).selected);
+        assert_eq!(s.state.workspace.layout.keep_canvas_upright, Some(false));
+        assert_eq!(s.state.camera, cam_before);
+    }
 }

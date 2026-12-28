@@ -295,11 +295,11 @@ menus, dialogs or the gallery are open), iPhone runs two-edge `EdgeBackTrack`
 in the editor, and `ctk-web` maps History API `popstate` to shared Back on
 every web layout when Back is navigable (never pushing in the gallery root).
 Screen rotation on Android, iOS, Windows tablets and browsers reports
-`DisplayRotation` with the new size in `SurfaceConfigure`; `Camera::resize_rotated`
-turns the camera by −Δ quarter-turns around screen center with zoom and
-`flipped` unchanged so controls re-layout while the artwork stays locked to the
-glass (unaffected by canvas rotation lock; plain window resizes keep
-`Camera::resize`).
+`DisplayRotation` with the new size in `SurfaceConfigure`.
+`set_viewport_rotated` decides once from `keep_canvas_upright`: off turns the
+camera against the device (`Camera::resize_rotated`, unaffected by canvas
+rotation lock); on keeps its angle to the controls and refits a drawing that
+was fitted (plain window resizes keep `Camera::resize`).
 Edge slider previews anchor beside the thumb toward the center of the screen.
 
 Dialog bodies choose their pane layout before measuring height at the

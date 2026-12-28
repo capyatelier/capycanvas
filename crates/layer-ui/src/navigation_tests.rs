@@ -1855,4 +1855,221 @@ mod navigation_controls {
                 serde_json::json!([{"key":"z","command":true,"shift":false,"alt":false}]));
         }
     }
+
+    #[test]
+    fn keep_canvas_upright_turn_table_and_far_off_centre_clamping() {
+        let angle_close = |a: f32, b: f32| {
+            let d = a - b;
+            (d.cos() - 1.0).abs() < 1e-4 && d.sin().abs() < 1e-4
+        };
+        let doc_size = [1200u32, 800];
+        let portrait = [400u32, 800];
+        let landscape = [800u32, 400];
+        let make = |keep_upright: bool| {
+            let mut s = UiSession::new(
+                Recorder::default(),
+                Document::new(
+                    layer_core::PortableId::random(),
+                    doc_size[0],
+                    doc_size[1],
+                    layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+                ),
+                portrait,
+                Platform::Android,
+            )
+            .unwrap();
+            s = launched(s);
+            let _ = s.set_device_class(crate::DeviceClass::Phone);
+            s.set_viewport([portrait[0] as f32, portrait[1] as f32], portrait).unwrap();
+            s.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(keep_upright)).unwrap();
+            s
+        };
+
+        for keep_upright in [false, true] {
+            for turns in [1u32, 2, 3] {
+                let back = (4 - turns) % 4;
+                let turned_vp = if turns % 2 == 1 { landscape } else { portrait };
+                for case in ["fitted", "zoomed_moved", "turned_30", "flipped_fitted", "flipped_moved", "both_locks_fitted", "both_locks_moved"] {
+                    let mut s = make(keep_upright);
+                    let expect_refit = matches!(case, "fitted" | "flipped_fitted" | "both_locks_fitted");
+                    match case {
+                        "fitted" => {}
+                        "zoomed_moved" => {
+                            s.dispatch(UiAction::SetZoom { zoom: 1.8 }).unwrap();
+                            s.gesture([200., 400.], [245., 370.], 1., 0.).unwrap();
+                        }
+                        "turned_30" => {
+                            s.dispatch(UiAction::SetRotation { rotation: 30_f32.to_radians() }).unwrap();
+                        }
+                        "flipped_fitted" => {
+                            invoke(&mut s, CommandId::FlipHorizontal);
+                        }
+                        "flipped_moved" => {
+                            s.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
+                            s.gesture([200., 400.], [230., 360.], 1., 0.).unwrap();
+                            invoke(&mut s, CommandId::FlipHorizontal);
+                            invoke(&mut s, CommandId::FlipVertical);
+                        }
+                        "both_locks_fitted" => {
+                            s.dispatch(UiAction::SetZoomLocked { locked: true }).unwrap();
+                            s.dispatch(UiAction::SetRotationLocked { locked: true }).unwrap();
+                        }
+                        "both_locks_moved" => {
+                            s.dispatch(UiAction::SetZoom { zoom: 1.6 }).unwrap();
+                            s.dispatch(UiAction::SetRotation { rotation: 20_f32.to_radians() }).unwrap();
+                            s.gesture([200., 400.], [235., 380.], 1., 0.).unwrap();
+                            s.dispatch(UiAction::SetZoomLocked { locked: true }).unwrap();
+                            s.dispatch(UiAction::SetRotationLocked { locked: true }).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    let cam0 = s.state.camera.clone();
+                    let c0 = cam0.surface_to_document64([portrait[0] as f64 * 0.5, portrait[1] as f64 * 0.5]);
+
+                    s.set_viewport_rotated([turned_vp[0] as f32, turned_vp[1] as f32], turned_vp, turns).unwrap();
+                    let cam1 = s.state.camera.clone();
+                    let c1 = cam1.surface_to_document64([turned_vp[0] as f64 * 0.5, turned_vp[1] as f64 * 0.5]);
+                    assert!(!s.animating_view(), "keep={keep_upright} turns={turns} {case}: instant");
+                    assert_eq!(cam1.flipped, cam0.flipped, "keep={keep_upright} turns={turns} {case}: flips");
+                    assert_eq!((cam1.zoom_locked, cam1.rotation_locked), (cam0.zoom_locked, cam0.rotation_locked));
+                    if keep_upright {
+                        assert!(angle_close(cam1.rotation, cam0.rotation), "keep=true turns={turns} {case}: rotation {} vs {}", cam1.rotation, cam0.rotation);
+                        if expect_refit && turns % 2 == 1 {
+                            let mut want = cam1.clone();
+                            want.fit_document(doc_size, want.fit);
+                            assert!((cam1.zoom - want.zoom).abs() < 1e-4, "keep=true turns={turns} {case}: fitted zoom {} vs {}", cam1.zoom, want.zoom);
+                            assert!((cam1.translation[0] - want.translation[0]).abs() < 0.05 && (cam1.translation[1] - want.translation[1]).abs() < 0.05);
+                        } else {
+                            assert!((cam1.zoom - cam0.zoom).abs() < 1e-5, "keep=true turns={turns} {case}: zoom {} vs {}", cam1.zoom, cam0.zoom);
+                            assert!((c1[0] - c0[0]).abs() < 0.1 && (c1[1] - c0[1]).abs() < 0.1, "keep=true turns={turns} {case}: centre {c0:?} -> {c1:?}");
+                        }
+                    } else {
+                        let want_rot = cam0.rotation - (turns as f32) * std::f32::consts::FRAC_PI_2;
+                        assert!(angle_close(cam1.rotation, want_rot), "keep=false turns={turns} {case}: rotation {} vs {want_rot}", cam1.rotation);
+                        assert!((cam1.zoom - cam0.zoom).abs() < 1e-5, "keep=false turns={turns} {case}: zoom");
+                        assert!((c1[0] - c0[0]).abs() < 0.1 && (c1[1] - c0[1]).abs() < 0.1, "keep=false turns={turns} {case}: centre {c0:?} -> {c1:?}");
+                    }
+
+                    s.set_viewport_rotated([portrait[0] as f32, portrait[1] as f32], portrait, back).unwrap();
+                    let cam2 = s.state.camera.clone();
+                    let c2 = cam2.surface_to_document64([portrait[0] as f64 * 0.5, portrait[1] as f64 * 0.5]);
+                    assert!(angle_close(cam2.rotation, cam0.rotation), "return keep={keep_upright} turns={turns} {case}");
+                    assert_eq!(cam2.flipped, cam0.flipped);
+                    assert!((cam2.zoom - cam0.zoom).abs() < 1e-5, "return zoom keep={keep_upright} turns={turns} {case}");
+                    if expect_refit {
+                        assert!((cam2.translation[0] - cam0.translation[0]).abs() < 0.05 && (cam2.translation[1] - cam0.translation[1]).abs() < 0.05,
+                            "exact return keep={keep_upright} turns={turns} {case}: {:?} vs {:?}", cam2.translation, cam0.translation);
+                    } else {
+                        assert!((c2[0] - c0[0]).abs() < 0.1 && (c2[1] - c0[1]).abs() < 0.1, "return centre keep={keep_upright} turns={turns} {case}");
+                    }
+                }
+            }
+        }
+
+        let mut far = UiSession::new(
+            Recorder::default(),
+            Document::new(
+                layer_core::PortableId::random(),
+                100,
+                100,
+                layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+            ),
+            portrait,
+            Platform::Android,
+        )
+        .unwrap();
+        far = launched(far);
+        let _ = far.set_device_class(crate::DeviceClass::Phone);
+        far.set_viewport([400., 800.], [400, 800]).unwrap();
+        far.dispatch(UiAction::Phone { action: crate::PhoneAction::Capy }).unwrap();
+        far.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(true)).unwrap();
+        far.dispatch(UiAction::SetZoom { zoom: 1.0 }).unwrap();
+        let before = layer_core::Affine64(far.state.camera.document_to_surface().map(f64::from)).map([50., 50.]);
+        far.gesture([before[0] as f32, before[1] as f32], [200., 700.], 1., 0.).unwrap();
+        far.set_viewport_rotated([800., 400.], [800, 400], 1).unwrap();
+        assert!(angle_close(far.state.camera.rotation, 0.0), "keep_canvas_upright keeps angle on far off-centre turn");
+        assert!((far.state.camera.zoom - 1.0).abs() < 1e-5);
+        assert_canvas_shown(&far, "far off-centre canvas stays in view with keep_canvas_upright");
+
+        let mut asym = UiSession::new(
+            Recorder::default(),
+            Document::new(
+                layer_core::PortableId::random(),
+                doc_size[0],
+                doc_size[1],
+                layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+            ),
+            [1000, 600],
+            Platform::Android,
+        )
+        .unwrap();
+        asym = launched(asym);
+        let _ = asym.set_device_class(crate::DeviceClass::Tablet);
+        let paint = WorkspacePreset::Illustrator.layout(Platform::Android);
+        asym.restore_workspace_layout(&paint, crate::LayoutChange::Starting).unwrap();
+        asym.set_viewport([1000., 600.], [1000, 600]).unwrap();
+        assert!(asym.state.workspace.layout.keep_canvas_upright());
+        let wa0 = asym.state.camera.work_area;
+        assert!(
+            (wa0[0] - (1000.0 - wa0[0] - wa0[2])).abs() > 20.0
+                && (wa0[1] - (600.0 - wa0[1] - wa0[3])).abs() > 50.0,
+            "Paint work_area is asymmetric: {wa0:?}",
+        );
+        assert!(asym.state.camera.fits(doc_size));
+        let cam_asym0 = asym.state.camera.clone();
+        asym.mutate_session(|m| m.workspace.layout.bottom_inset = 80.0).unwrap();
+        asym.set_viewport_rotated([1000., 600.], [1000, 600], 2).unwrap();
+        assert_ne!(asym.state.camera.work_area, wa0);
+        assert!(angle_close(asym.state.camera.rotation, cam_asym0.rotation));
+        assert!(asym.state.camera.fits(doc_size), "same-size 180 turn with shifted asymmetric work_area refits a fitted drawing");
+        assert!((asym.state.camera.translation[1] - cam_asym0.translation[1]).abs() > 1.0);
+        asym.mutate_session(|m| m.workspace.layout.bottom_inset = 0.0).unwrap();
+        asym.set_viewport_rotated([1000., 600.], [1000, 600], 2).unwrap();
+        assert!((asym.state.camera.zoom - cam_asym0.zoom).abs() < 1e-5);
+        assert!(
+            (asym.state.camera.translation[0] - cam_asym0.translation[0]).abs() < 0.05
+                && (asym.state.camera.translation[1] - cam_asym0.translation[1]).abs() < 0.05,
+        );
+
+        let mut toggle = make(false);
+        toggle.set_viewport_rotated([800., 400.], [800, 400], 1).unwrap();
+        let sideways = toggle.state.camera.clone();
+        invoke(&mut toggle, CommandId::KeepCanvasUpright);
+        assert_eq!(toggle.state.camera, sideways, "toggling KeepCanvasUpright changes nothing on screen");
+        toggle.set_viewport_rotated([400., 800.], [400, 800], 3).unwrap();
+        assert!(angle_close(toggle.state.camera.rotation, sideways.rotation), "next turn follows new KeepCanvasUpright value");
+    }
+
+    #[test]
+    fn half_turn_with_keep_canvas_upright_cancels_sheet_and_late_trackpad_pinch() {
+        let mut s = session(Platform::Android);
+        let _ = s.set_device_class(crate::DeviceClass::Phone);
+        s.set_viewport([390., 844.], [390, 844]).unwrap();
+        s.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(true)).unwrap();
+        s.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
+
+        s.dispatch(UiAction::Phone { action: crate::PhoneAction::Panel { panel: Panel::Layers } }).unwrap();
+        assert!(s.state.customization.drawer.is_some());
+        let turn_gen = s.state.phone.turn_generation;
+        let rot_before = s.state.camera.rotation;
+        s.set_viewport_rotated([390., 844.], [390, 844], 2).unwrap();
+        assert!(s.state.customization.drawer.is_none(), "180 turn with switch on closes phone sheet");
+        assert_eq!(s.state.phone.turn_generation, turn_gen + 1);
+        assert!((s.state.camera.rotation - rot_before).abs() < 1e-5, "180 turn with switch on keeps angle");
+
+        let mut hover = event(&s, 5, PenPhase::Hover, 0.);
+        hover.surface_position = Point { x: 240., y: 310. };
+        s.cursor_input(Some(hover));
+        s.begin_indirect_pinch(5, true);
+        s.update_indirect_pinch([195., 422.], [195., 422.], 0.7, 0.7, 0., 6).unwrap();
+        assert!(s.navigation.indirect_pinch.is_some());
+        let doc_under = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
+        s.set_viewport_rotated([390., 844.], [390, 844], 2).unwrap();
+        assert!((s.state.camera.rotation - rot_before).abs() < 1e-5, "180 turn with switch on keeps angle during pinch");
+        let after_under = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
+        assert!((doc_under.x - after_under.x).hypot(doc_under.y - after_under.y) < 0.1);
+        assert!(s.navigation.indirect_pinch.is_none(), "180 turn with switch on clears indirect pinch");
+        assert!(s.finish_indirect_pinch(7, 7, false).is_none(), "late pinch end after 180 turn must be ignored");
+        assert!(!s.animating_view());
+    }
 }

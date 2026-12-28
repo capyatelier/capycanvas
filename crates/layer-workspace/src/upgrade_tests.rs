@@ -300,3 +300,58 @@ fn damaged_layouts_still_open_as_they_were() {
         assert_eq!(released.reopened(false, &later), filled, "{}: a later build's count is kept", released.name());
     }
 }
+
+#[test]
+fn keep_canvas_upright_upgrades_presets_custom_workspaces_explicit_false_and_package_round_trip() {
+    use WorkspacePreset::{Illustrator as Paint, Painter as Sketch, Photographer as Photo};
+    for released in every_released() {
+        let expected = match released.preset {
+            Sketch => false,
+            Paint | Photo => true,
+        };
+        for custom in [false, true] {
+            let mut entity = released.entity.clone();
+            if custom {
+                entity.id = new_id();
+            }
+            entity.upgrade(released.platform);
+            let upgraded = layout(&entity);
+            assert_eq!(
+                upgraded.keep_canvas_upright,
+                Some(expected),
+                "{} custom={custom}",
+                released.name(),
+            );
+            assert_eq!(upgraded.keep_canvas_upright(), expected);
+        }
+    }
+
+    let paint = released("1.1.0", Paint, Platform::Android);
+    let kept_false = paint.upgraded(false, |l| l.keep_canvas_upright = Some(false));
+    assert_eq!(kept_false.keep_canvas_upright, Some(false), "explicit false on Paint survives upgrade");
+    let custom_false = paint.upgraded(true, |l| l.keep_canvas_upright = Some(false));
+    assert_eq!(custom_false.keep_canvas_upright, Some(false), "explicit false on custom Paint survives upgrade");
+
+    let mut bad_json = serde_json::to_value(layout(&paint.entity)).unwrap();
+    bad_json["keep_canvas_upright"] = json!("not-a-bool");
+    let decoded: DockLayout = serde_json::from_value(bad_json).unwrap();
+    assert_eq!(decoded.keep_canvas_upright, None);
+    let repaired = paint.reopened(false, &decoded);
+    assert_eq!(repaired.keep_canvas_upright, Some(true));
+
+    let mut entity = paint.entity.clone();
+    entity.upgrade(Platform::Android);
+    let ItemContent::Workspace { history, baseline } = &mut entity.content else { panic!() };
+    let mut edit = layer_ui::LayoutEdit::starting(history.layout());
+    let mut toggled = history.layout().clone();
+    toggled.keep_canvas_upright = Some(false);
+    edit.append(&toggled, layer_ui::LayoutChange::KeepCanvasUpright);
+    *history = edit.into_history();
+    **baseline = Paint.layout(Platform::Android);
+    let exported = export_package(&entity).unwrap();
+    let imported = import_package(&exported, PackageKind::WorkspaceBackup, 100).unwrap();
+    assert_eq!(layout(&imported).keep_canvas_upright, Some(false));
+    let ItemContent::Workspace { history: imp_hist, baseline: imp_base } = &imported.content else { panic!() };
+    assert_eq!(imp_hist.head().current.description, layer_ui::LayoutChange::KeepCanvasUpright);
+    assert_eq!(imp_base.keep_canvas_upright, Some(true));
+}

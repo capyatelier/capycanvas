@@ -300,6 +300,9 @@ fn entry(
             command: CommandId::FitCanvas,
         } => Some(MessageId::COMMANDS_ALIAS_FIT_CANVAS),
         UiAction::Invoke {
+            command: CommandId::KeepCanvasUpright,
+        } => Some(MessageId::COMMANDS_ALIAS_KEEP_CANVAS_UPRIGHT),
+        UiAction::Invoke {
             command: CommandId::Deselect,
         } => Some(MessageId::COMMANDS_ALIAS_DESELECT),
         UiAction::Invoke {
@@ -477,6 +480,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             ZenMode => l.text(MessageId::COMMANDS_HELP_ZEN_MODE).to_string(),
             ShowCanvasActionBar => l.text(MessageId::COMMANDS_HELP_SHOW_CANVAS_ACTION_BAR).to_string(),
             ShowToolSettingsBar => l.text(MessageId::COMMANDS_HELP_SHOW_TOOL_SETTINGS_BAR).to_string(),
+            KeepCanvasUpright => l.text(MessageId::COMMANDS_HELP_KEEP_CANVAS_UPRIGHT).to_string(),
             TransformFlipHorizontal | TransformFlipVertical => l.text(MessageId::COMMANDS_HELP_TRANSFORM_FLIP_HORIZONTAL).to_string(),
             TransformRotateLeft | TransformRotateRight => l.text(MessageId::COMMANDS_HELP_TRANSFORM_ROTATE_LEFT).to_string(),
             ResetTransform => l.text(MessageId::COMMANDS_HELP_RESET_TRANSFORM).to_string(),

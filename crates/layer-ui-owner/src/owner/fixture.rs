@@ -479,6 +479,12 @@ impl OwnerFixture {
         Self::start_with(initial_logical, None, platform, None, None, StartOptions { unconfigured: true, ..Default::default() })
     }
 
+    pub(super) fn unconfigured_platform(initial_logical: [u32; 2], host_platform: layer_ui::Platform) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        Self::start_with(initial_logical, None, platform, Some(host_platform), None, StartOptions { unconfigured: true, ..Default::default() })
+    }
+
     pub(super) fn with_storage(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>) -> Self {
         Self::launch(initial_logical, storage, SystemSettings::default())
     }

@@ -9,6 +9,7 @@ workspace-history-header-rearranged = Элементы заголовка пер
 workspace-history-canvas-info = Отображение сведений о холсте изменено
 workspace-history-canvas-bar = Панель действий холста изменена
 workspace-history-tool-settings-bar = Панель настроек инструмента изменена
+workspace-history-keep-canvas-upright = Изменён способ поворота холста
 workspace-history-restored = Начальное расположение восстановлено
 workspace-history-renamed = Переименовано: «{ $before }» → «{ $after }»
 workspace-history-list-one = { $first }

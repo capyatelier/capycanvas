@@ -896,7 +896,7 @@ pub(crate) fn command_section(command: CommandId) -> ShortcutSection {
         | C::UseReferenceBelow | C::CopySelectionToLayer | C::CutSelectionToLayer | C::DiscardPaintEdits | C::InvertLayerMask
         | C::LayerMaskEnabled | C::ApplyLayerMask | C::EditLayerMask | C::EditLayerContent | C::MergeDown | C::MergeGroup
         | C::MergeVisible | C::FlattenImage | C::StampVisible | C::NewDodgeBurnLayer | C::FrequencySeparation => ShortcutSection::Layer,
-        C::FitWidth | C::FillView | C::ZoomSelection | C::ResetRotation | C::ResetView | C::PreviousView | C::SaveView | C::RestoreView | C::FitCanvas | C::ActualPixels | C::ZoomIn | C::ZoomOut | C::RotateLeft | C::RotateRight | C::FlipHorizontal | C::FlipVertical
+        C::FitWidth | C::FillView | C::ZoomSelection | C::ResetRotation | C::KeepCanvasUpright | C::ResetView | C::PreviousView | C::SaveView | C::RestoreView | C::FitCanvas | C::ActualPixels | C::ZoomIn | C::ZoomOut | C::RotateLeft | C::RotateRight | C::FlipHorizontal | C::FlipVertical
         | C::ZenMode | C::OneFingerDrag | C::Fullscreen | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::NewSymmetryRuler | C::NewPerspectiveRuler | C::DeleteRuler | C::ShowCanvasActionBar | C::ShowToolSettingsBar
         | C::ToggleTheme => ShortcutSection::View,
         C::SdrRendition | C::PreviewSdr | C::SoftProofSetup | C::SoftProof | C::GamutWarning | C::Histogram

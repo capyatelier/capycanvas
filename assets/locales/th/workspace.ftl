@@ -9,6 +9,7 @@ workspace-history-header-rearranged = จัดแถบชื่อเรื่
 workspace-history-canvas-info = เปลี่ยนการแสดงข้อมูลผืนผ้าใบ
 workspace-history-canvas-bar = เปลี่ยนแถบการกระทำผืนผ้าใบ
 workspace-history-tool-settings-bar = เปลี่ยนแถบตั้งค่าเครื่องมือ
+workspace-history-keep-canvas-upright = เปลี่ยนวิธีหมุนผืนผ้าใบ
 workspace-history-restored = คืนค่าผังเริ่มต้น
 workspace-history-renamed = เปลี่ยนชื่อ { $before } เป็น { $after }
 workspace-history-list-one = { $first }

@@ -9,6 +9,7 @@ workspace-history-header-rearranged = Rearranged title bar
 workspace-history-canvas-info = Changed canvas information display
 workspace-history-canvas-bar = Changed canvas action bar
 workspace-history-tool-settings-bar = Changed tool settings bar
+workspace-history-keep-canvas-upright = Changed how the canvas turns
 workspace-history-restored = Restored starting layout
 workspace-history-renamed = Renamed { $before } to { $after }
 workspace-history-list-one = { $first }

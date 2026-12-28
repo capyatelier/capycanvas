@@ -9,6 +9,7 @@ workspace-history-header-rearranged = Başlık çubuğu yeniden düzenlendi
 workspace-history-canvas-info = Tuval bilgisi gösterimi değiştirildi
 workspace-history-canvas-bar = Tuval eylem çubuğu değiştirildi
 workspace-history-tool-settings-bar = Araç ayarları çubuğu değiştirildi
+workspace-history-keep-canvas-upright = Tuvalin dönme biçimi değiştirildi
 workspace-history-restored = Başlangıç düzeni geri yüklendi
 workspace-history-renamed = { $before } adı { $after } olarak değiştirildi
 workspace-history-list-one = { $first }

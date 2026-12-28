@@ -585,6 +585,7 @@ commands-help-actual-pixels = Zum ke 100% sehingga setiap piksel gambar menutupi
 commands-help-flip-horizontal = Cerminkan tampilan tanpa mengubah karya.
 
 commands-help-rotate-left = Putar tampilan tanpa mengubah karya.
+commands-help-keep-canvas-upright = Putar kanvas bersama menu alih-alih membiarkannya tetap pada layar. Disimpan bersama ruang kerja ini.
 
 commands-help-undo-workspace = Pulihkan tata letak bilah alat, panel, atau ruang kerja sebelumnya.
 
@@ -1001,6 +1002,7 @@ commands-alias-eyedropper = warna pemilih pipet sampel
 commands-alias-move = pindahkan objek lapisan
 
 commands-alias-scale-rotate = transformasi ubah ukuran skala putar
+commands-alias-keep-canvas-upright = putar rotasi orientasi tegak potret lanskap tablet
 
 commands-alias-fit-canvas = sesuaikan kanvas zum gambar halaman
 
@@ -1294,6 +1296,7 @@ command-fit-width = Sesuaikan lebar
 command-fill-view = Penuhi tampilan
 command-zoom-selection = Perbesar ke seleksi
 command-reset-rotation = Atur ulang rotasi
+command-keep-canvas-upright = Kanvas tetap tegak saat perangkat diputar
 command-reset-view = Atur ulang tampilan
 command-previous-view = Tampilan sebelumnya
 command-save-view = Simpan tampilan

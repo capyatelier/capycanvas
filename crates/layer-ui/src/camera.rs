@@ -66,6 +66,14 @@ impl Camera {
         self.fit_bounds(document, [0., 0., document[0] as f32, document[1] as f32], fit);
     }
 
+    pub(crate) fn fits(&self, document: [u32; 2]) -> bool {
+        let mut fitted = self.clone();
+        fitted.fit_document(document, fitted.fit);
+        (fitted.zoom - self.zoom).abs() <= 1e-5 * self.zoom.max(1.0)
+            && (fitted.translation[0] - self.translation[0]).abs() <= 0.05
+            && (fitted.translation[1] - self.translation[1]).abs() <= 0.05
+    }
+
     pub fn opening(&self, document: [u32; 2], fit: Fit) -> Self {
         let mut camera = Self { rotation: 0.0, flipped: [false; 2], fit, ..self.clone() };
         camera.fit_document(document, fit);

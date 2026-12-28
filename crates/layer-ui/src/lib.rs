@@ -449,7 +449,7 @@ pub const VIEW_MENU: MenuSpec = MenuSpec {
         &[CommandId::SoftProofSetup, CommandId::SoftProof, CommandId::GamutWarning, CommandId::SdrRendition, CommandId::PreviewSdr],
         &[CommandId::ZoomIn, CommandId::ZoomOut, CommandId::FitCanvas, CommandId::ActualPixels],
         &[CommandId::FitWidth, CommandId::FillView, CommandId::ZoomSelection],
-        &[CommandId::RotateLeft, CommandId::RotateRight, CommandId::ResetRotation],
+        &[CommandId::RotateLeft, CommandId::RotateRight, CommandId::ResetRotation, CommandId::KeepCanvasUpright],
         &[CommandId::ResetView, CommandId::PreviousView],
         &[CommandId::FlipHorizontal, CommandId::FlipVertical],
         &[CommandId::ShowRulers, CommandId::SnapRulers],
@@ -712,6 +712,7 @@ command_ids! {
     FillView,
     ZoomSelection,
     ResetRotation,
+    KeepCanvasUpright,
     ResetView,
     PreviousView,
     SaveView,
@@ -939,6 +940,7 @@ impl CommandId {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Mac | Platform::Windows) || platform.web(),
             Self::NewWindow | Self::CloseWindow => platform.native_windows(),
             Self::OneFingerDrag => platform.touch_gestures(),
+            Self::KeepCanvasUpright => platform.touch_primary() || platform.web() || platform == Platform::Windows,
             _ => true,
         }
     }
@@ -970,6 +972,7 @@ impl CommandId {
                 | Self::ZenMode
                 | Self::ShowCanvasActionBar
                 | Self::ShowToolSettingsBar
+                | Self::KeepCanvasUpright
                 | Self::Fullscreen
                 | Self::ToggleTheme
                 | Self::FlipHorizontal
@@ -1100,7 +1103,7 @@ impl CommandId {
             Self::SaveView => "fit",
             Self::PreviousView => "undo",
             Self::ResetView => "fit",
-            Self::ResetRotation => "rotate-left",
+            Self::ResetRotation | Self::KeepCanvasUpright => "rotate-left",
             Self::ZoomSelection => "search",
             Self::FillView => "fit",
             Self::FitWidth => "fit",
@@ -1467,6 +1470,7 @@ impl CommandId {
             Self::PreviousView => MessageId::COMMAND_PREVIOUS_VIEW,
             Self::ResetView => MessageId::COMMAND_RESET_VIEW,
             Self::ResetRotation => MessageId::COMMAND_RESET_ROTATION,
+            Self::KeepCanvasUpright => MessageId::COMMAND_KEEP_CANVAS_UPRIGHT,
             Self::ZoomSelection => MessageId::COMMAND_ZOOM_SELECTION,
             Self::FillView => MessageId::COMMAND_FILL_VIEW,
             Self::FitWidth => MessageId::COMMAND_FIT_WIDTH,

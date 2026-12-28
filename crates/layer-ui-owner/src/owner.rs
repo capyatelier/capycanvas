@@ -2058,7 +2058,7 @@ impl OwnerRuntime {
         }
     }
 
-    fn publish_geometry_change(&mut self, regions: u32, camera_changed: bool, delta_turns: u32) {
+    fn publish_geometry_change(&mut self, regions: u32, camera_changed: bool, view_turns: u32) {
         let turn_pending = self.shown_snapshot.geometry_epoch < self.applied_geometry.turned_at;
         if regions == 0 && !turn_pending {
             return;
@@ -2081,7 +2081,7 @@ impl OwnerRuntime {
         shown.geometry_epoch = epoch;
         shown.applied_quarter_turns = self.applied_quarter_turns;
         if camera_changed {
-            Arc::make_mut(&mut shown.camera).resize_rotated(self.physical_extent(), delta_turns);
+            Arc::make_mut(&mut shown.camera).resize_rotated(self.physical_extent(), view_turns);
             let turn_gen = self.session.state().phone.turn_generation;
             if shown.phone_turn_generation != turn_gen {
                 shown.phone_turn_generation = turn_gen;
@@ -4442,13 +4442,13 @@ impl OwnerLoopState {
                 let mut regions = sync_shell_fullscreen(&mut self.rt.session, &layout)
                     .map_or(0, |change| change.regions);
                 self.rt.pending_regions |= regions;
+                let mut view_turns = 0u32;
                 if size_or_scale_changed || rotation_changed {
-                    let Ok(resized) = self.rt.session.set_viewport_rotated(logical, physical, delta_turns) else {
+                    let Ok((resized, turns)) = self.rt.session.set_viewport_rotated(logical, physical, delta_turns) else {
                         return;
                     };
-                    if delta_turns != 0 {
-                        self.rt.applied_quarter_turns = (self.rt.applied_quarter_turns + delta_turns as u8) % 4;
-                    }
+                    view_turns = turns;
+                    self.rt.applied_quarter_turns = (self.rt.applied_quarter_turns + view_turns as u8) % 4;
                     if prev_scale != scale {
                         let _ = self.rt.session.set_touch_policy(session_touch_policy(&self.rt.system, scale.factor()));
                     }
@@ -4469,7 +4469,7 @@ impl OwnerLoopState {
                 }
                 self.rt.needs_present = true;
                 *immediate_expedite = true;
-                self.rt.publish_geometry_change(regions, size_or_scale_changed || rotation_changed, delta_turns);
+                self.rt.publish_geometry_change(regions, size_or_scale_changed || rotation_changed, view_turns);
             }
             OwnerMsg::Dispatch(action, reply) if !self.rt.workspace_admits(&action) => {
                 let _ = reply.send(Ok(()));
@@ -14760,7 +14760,7 @@ mod tests {
     #[test]
     fn display_rotation_delivery_sequence_tracks_per_display_baseline_and_same_size_flips() {
         let size = [844u32, 390];
-        let mut owner = super::fixture::OwnerFixture::unconfigured(size);
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform(size, layer_ui::Platform::Android);
         let configure = |geometry_epoch, display_id, rotation, logical: [u32; 2], configured| {
             OwnerMsg::CanvasGeometry {
                 layout: Arc::new(ctk_runtime::state::ShellLayout {
@@ -14902,7 +14902,7 @@ mod tests {
 
     fn assert_owner_turn_walk(label: &str, center_in_viewport: bool, steps: &[(DisplayRotation, [u32; 2], f64)]) {
         let (first_rot, first_logical, first_scale) = steps[0];
-        let mut owner = super::fixture::OwnerFixture::unconfigured(first_logical);
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform(first_logical, layer_ui::Platform::Android);
         let send_step = |owner: &mut super::fixture::OwnerFixture, epoch: u64, rot: DisplayRotation, logical: [u32; 2], scale: f64| {
             owner.send(OwnerMsg::CanvasGeometry {
                 layout: Arc::new(ctk_runtime::state::ShellLayout {
@@ -15033,7 +15033,7 @@ mod tests {
     #[test]
     fn staged_and_combined_turns_preserve_mirrored_angled_panned_view_and_recover_from_failure_and_unknown() {
         use DisplayRotation::*;
-        let mut owner = super::fixture::OwnerFixture::unconfigured([411, 674]);
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform([411, 674], layer_ui::Platform::Android);
         let send_cfg = |owner: &mut super::fixture::OwnerFixture, epoch: u64, rot: Option<DisplayRotation>, size: SurfaceSize, scale: f64| {
             owner.send(OwnerMsg::CanvasGeometry {
                 layout: Arc::new(ctk_runtime::state::ShellLayout {
@@ -20541,7 +20541,7 @@ mod tests {
         router.store_layout(l1.clone(), 1, |_| {});
         let mut active_snap = make_snap(1);
 
-        let mut owner = super::fixture::OwnerFixture::unconfigured(portrait);
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform(portrait, layer_ui::Platform::Android);
         owner.worker.publish_backing();
         owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l1) });
         owner.turn();
@@ -20780,7 +20780,7 @@ mod tests {
         router.store_layout(l1.clone(), 1, |_| {});
         let mut active_snap = make_snap(1);
 
-        let mut owner = super::fixture::OwnerFixture::unconfigured(portrait);
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform(portrait, layer_ui::Platform::Android);
         owner.worker.publish_backing();
         owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l1) });
         owner.turn();
@@ -20936,7 +20936,7 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let mut owner = super::fixture::OwnerFixture::unconfigured(portrait);
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform(portrait, layer_ui::Platform::Android);
         owner.send(cfg(1, DisplayRotation::R0, portrait));
         owner.turn();
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
@@ -21230,5 +21230,85 @@ mod tests {
                 .collect();
             assert_eq!(reading, "とうきょう", "outside tap keeps open word in reading field ({kind})");
         }
+    }
+
+    #[test]
+    fn keep_canvas_upright_owner_withheld_turn_toggle_between_turns_and_refused_geometry() {
+        let portrait = [411u32, 674];
+        let landscape = [786u32, 275];
+        let cfg = |epoch, rot, size: SurfaceSize, configured| OwnerMsg::CanvasGeometry {
+            layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch: epoch,
+                display_id: 1,
+                rotation: Some(rot),
+                size,
+                scale: 1.0,
+                configured,
+                ..Default::default()
+            }),
+        };
+        let angle_close = |a: f32, b: f32| {
+            let d = a - b;
+            (d.cos() - 1.0).abs() < 1e-3 && d.sin().abs() < 1e-3
+        };
+
+        let mut owner = super::fixture::OwnerFixture::unconfigured_platform(portrait, layer_ui::Platform::Android);
+        owner.send(cfg(1, DisplayRotation::R0, SurfaceSize::Logical(portrait), true));
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(32);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::KeepCanvasUpright });
+        owner.settle(16);
+        assert!(owner.state().workspace.layout.keep_canvas_upright(), "switch toggled on");
+        let _ = owner.ui_messages();
+
+        let shown_a = Arc::clone(&owner.runtime().shown_snapshot);
+        let a_rot = shown_a.camera.rotation;
+        let a_doc_id = shown_a.document_id;
+        owner.app_mut().rt.set_awaiting_document_frame(Some(u64::MAX));
+        owner.dispatch(UiAction::SetZoom { zoom: 3.5 });
+        owner.turn();
+
+        owner.send(cfg(2, DisplayRotation::R90, SurfaceSize::Logical(landscape), true));
+        owner.deliver();
+        assert!(owner.runtime().withhold_document_snapshot);
+        let projected = Arc::clone(&owner.runtime().shown_snapshot);
+        assert_eq!(projected.geometry_epoch, 2);
+        assert_eq!(projected.applied_quarter_turns, 0, "withheld turn with switch on must not advance applied_quarter_turns");
+        assert_eq!(projected.document_id, a_doc_id);
+        assert_eq!(projected.camera.viewport, landscape);
+        assert_eq!(projected.camera.zoom, shown_a.camera.zoom);
+        assert!(angle_close(projected.camera.rotation, a_rot), "withheld shown A must stay upright");
+
+        let ready_baseline = owner.session().engine().metrics().frames.saturating_sub(1);
+        owner.app_mut().rt.set_awaiting_document_frame(Some(ready_baseline));
+        owner.worker.show_drawing();
+        owner.settle(32);
+        assert!(!owner.runtime().withhold_document_snapshot);
+        let released = Arc::clone(&owner.runtime().shown_snapshot);
+        assert_eq!(released.applied_quarter_turns, 0);
+        assert!(angle_close(released.camera.rotation, a_rot));
+        assert!((released.camera.zoom - 3.5).abs() < 1e-3);
+
+        let before_toggle = owner.state().camera.clone();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::KeepCanvasUpright });
+        owner.settle(16);
+        assert!(!owner.state().workspace.layout.keep_canvas_upright());
+        assert_eq!(owner.state().camera, before_toggle, "flipping switch changes nothing on screen");
+
+        owner.send(cfg(3, DisplayRotation::R180, SurfaceSize::Logical(portrait), true));
+        owner.deliver();
+        assert_eq!(owner.runtime().applied_quarter_turns, 1, "two +1 turns with switch flipped in between advance count by one");
+        assert!(angle_close(owner.state().camera.rotation, a_rot - std::f32::consts::FRAC_PI_2));
+
+        let locked_cam = owner.state().camera.clone();
+        owner.send(cfg(4, DisplayRotation::R270, SurfaceSize::Logical(landscape), false));
+        owner.send(cfg(3, DisplayRotation::R270, SurfaceSize::Logical(landscape), true));
+        owner.send(cfg(2, DisplayRotation::R270, SurfaceSize::Logical(landscape), true));
+        owner.deliver();
+        assert_eq!(owner.runtime().applied_quarter_turns, 1, "refused geometry moves nothing");
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 3);
+        assert_eq!(owner.state().camera, locked_cam);
     }
 }

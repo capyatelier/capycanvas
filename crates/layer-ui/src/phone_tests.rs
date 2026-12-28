@@ -810,33 +810,36 @@ fn set_viewport_rotated_handles_delivery_sequence_same_size_flips_and_duplicates
         d
     };
 
-    let c0 = s.set_viewport_rotated([844., 390.], [844, 390], 0).unwrap();
-    assert_eq!(c0.regions, 0);
+    let (c0, v0) = s.set_viewport_rotated([844., 390.], [844, 390], 0).unwrap();
+    assert_eq!((c0.regions, v0), (0, 0));
     assert!(!c0.canvas_wake);
     let r90_angle = s.state.camera.rotation;
 
-    let c1 = s.set_viewport_rotated([844., 390.], [844, 390], 0).unwrap();
-    assert_eq!(c1.regions, 0);
+    let (c1, v1) = s.set_viewport_rotated([844., 390.], [844, 390], 0).unwrap();
+    assert_eq!((c1.regions, v1), (0, 0));
     assert!(!c1.canvas_wake);
     assert_eq!(s.state.camera.rotation, r90_angle);
 
-    let c2 = s.set_viewport_rotated([844., 390.], [844, 390], 2).unwrap();
+    let (c2, v2) = s.set_viewport_rotated([844., 390.], [844, 390], 2).unwrap();
+    assert_eq!(v2, 2);
     assert_ne!(c2.regions & regions::CAMERA, 0);
     assert!(c2.canvas_wake);
     let r270_angle = s.state.camera.rotation;
     assert!((angle_delta(r270_angle, r90_angle).abs() - std::f32::consts::PI).abs() < 1e-4);
 
-    let c3 = s.set_viewport_rotated([844., 390.], [844, 390], 0).unwrap();
-    assert_eq!(c3.regions, 0);
+    let (c3, v3) = s.set_viewport_rotated([844., 390.], [844, 390], 0).unwrap();
+    assert_eq!((c3.regions, v3), (0, 0));
     assert!(!c3.canvas_wake);
     assert_eq!(s.state.camera.rotation, r270_angle);
 
-    let c4 = s.set_viewport_rotated([844., 390.], [844, 390], 2).unwrap();
+    let (c4, v4) = s.set_viewport_rotated([844., 390.], [844, 390], 2).unwrap();
+    assert_eq!(v4, 2);
     assert_ne!(c4.regions & regions::CAMERA, 0);
     assert!(c4.canvas_wake);
     assert!(angle_delta(s.state.camera.rotation, r90_angle).abs() < 1e-4);
 
-    let c5 = s.set_viewport_rotated([390., 844.], [390, 844], 1).unwrap();
+    let (c5, v5) = s.set_viewport_rotated([390., 844.], [390, 844], 1).unwrap();
+    assert_eq!(v5, 1);
     assert_ne!(c5.regions & regions::CAMERA, 0);
     assert!(c5.canvas_wake);
     assert!((angle_delta(s.state.camera.rotation, r90_angle) + std::f32::consts::FRAC_PI_2).abs() < 1e-4);

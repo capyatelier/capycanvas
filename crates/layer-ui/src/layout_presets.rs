@@ -146,6 +146,10 @@ impl WorkspacePreset {
         }
     }
 
+    pub const fn keep_canvas_upright(self) -> bool {
+        matches!(self, Self::Illustrator | Self::Photographer)
+    }
+
     pub fn layout(self, platform: crate::Platform) -> DockLayout {
         let mut layout = match self {
             Self::Painter => {

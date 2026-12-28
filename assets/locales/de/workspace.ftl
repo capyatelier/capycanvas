@@ -9,6 +9,7 @@ workspace-history-header-rearranged = Titelleiste neu angeordnet
 workspace-history-canvas-info = Leinwandinformationsanzeige geändert
 workspace-history-canvas-bar = Leinwandaktionsleiste geändert
 workspace-history-tool-settings-bar = Werkzeugeinstellungsleiste geändert
+workspace-history-keep-canvas-upright = Drehen der Leinwand geändert
 workspace-history-restored = Ausgangslayout wiederhergestellt
 workspace-history-renamed = { $before } in { $after } umbenannt
 workspace-history-list-one = { $first }

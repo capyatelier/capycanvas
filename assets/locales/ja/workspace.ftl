@@ -9,6 +9,7 @@ workspace-history-header-rearranged = タイトルバーを並べ替え
 workspace-history-canvas-info = キャンバス情報の表示を変更
 workspace-history-canvas-bar = キャンバス操作バーを変更
 workspace-history-tool-settings-bar = ツール設定バーを変更
+workspace-history-keep-canvas-upright = キャンバスの回転動作を変更
 workspace-history-restored = 開始時のレイアウトに復元
 workspace-history-renamed = { $before }を{ $after }に改名
 workspace-history-list-one = { $first }

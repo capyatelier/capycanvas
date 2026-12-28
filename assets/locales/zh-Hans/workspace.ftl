@@ -9,6 +9,7 @@ workspace-history-header-rearranged = 重新排列标题栏
 workspace-history-canvas-info = 更改画布信息显示
 workspace-history-canvas-bar = 更改画布操作栏
 workspace-history-tool-settings-bar = 更改工具设置栏
+workspace-history-keep-canvas-upright = 更改了画布旋转方式
 workspace-history-restored = 恢复初始布局
 workspace-history-renamed = 将{ $before }重命名为{ $after }
 workspace-history-list-one = { $first }

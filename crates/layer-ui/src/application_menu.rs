@@ -479,4 +479,72 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn keep_canvas_upright_menu_position_platform_availability_and_search() {
+        let action = Some(UiAction::Invoke { command: CommandId::KeepCanvasUpright });
+        let reset = Some(UiAction::Invoke { command: CommandId::ResetRotation });
+        let has_cmd = |sections: &[Vec<ContextMenuItem>]| {
+            fn walk(sections: &[Vec<ContextMenuItem>], target: &Option<UiAction>) -> bool {
+                sections.iter().flatten().any(|item| &item.action == target || walk(&item.sections, target))
+            }
+            walk(sections, &action)
+        };
+
+        assert!(CommandId::KeepCanvasUpright.is_toggle());
+        assert_eq!(serde_json::to_value(CommandId::KeepCanvasUpright).unwrap(), serde_json::json!("keep_canvas_upright"));
+
+        for platform in [Platform::Android, Platform::Ios, Platform::Web, Platform::WebApple, Platform::Windows] {
+            assert!(CommandId::KeepCanvasUpright.available_on(platform), "{platform:?}");
+            let mut s = session(platform);
+            let view = s.application_menu(ApplicationMenu::View);
+            let group = view
+                .sections
+                .iter()
+                .find(|section| section.iter().any(|item| item.action == reset))
+                .expect("View rotation section");
+            let expected_actions = [
+                CommandId::RotateLeft,
+                CommandId::RotateRight,
+                CommandId::ResetRotation,
+                CommandId::KeepCanvasUpright,
+            ]
+            .map(|c| Some(UiAction::Invoke { command: c }));
+            assert_eq!(
+                group.iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
+                expected_actions,
+                "{platform:?}: KeepCanvasUpright must be last in the rotation section",
+            );
+            let item = group.last().unwrap();
+            assert_eq!(item.label, "Keep canvas upright when device turns");
+            assert_eq!(item.selected, Some(s.state.workspace.layout.keep_canvas_upright()));
+            assert!(!has_cmd(&s.zoom_menu().menu.sections), "{platform:?}: absent from zoom menu");
+            for other in ApplicationMenu::ALL.into_iter().filter(|m| *m != ApplicationMenu::View) {
+                assert!(!has_cmd(&s.application_menu(other).sections), "{platform:?}: absent from {other:?}");
+            }
+
+            let expected_help = "Turn the canvas with the menus instead of leaving it fixed to the screen. Saved with this workspace.";
+            let entry = s.command_catalog().into_iter().find(|d| d.id == "command.keep_canvas_upright").expect("in catalog");
+            assert_eq!(entry.description, expected_help);
+            let choice = crate::customization::canonical_tool_choice(ToolbarControl::Command { command: CommandId::KeepCanvasUpright });
+            assert_eq!(choice.description, expected_help);
+
+            s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+            for query in ["rotate", "rotation", "turn", "orientation", "upright", "portrait", "landscape", "tablet"] {
+                s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: query.into() } }).unwrap();
+                let results = &s.state.command_search.as_ref().unwrap().results;
+                assert!(
+                    results.iter().any(|r| r.id == "command.keep_canvas_upright"),
+                    "{platform:?}: query {query:?} must find keep_canvas_upright",
+                );
+            }
+        }
+
+        for platform in [Platform::Gtk, Platform::Mac] {
+            assert!(!CommandId::KeepCanvasUpright.available_on(platform), "{platform:?}");
+            let s = session(platform);
+            assert!(!has_cmd(&s.application_menu(ApplicationMenu::View).sections), "{platform:?}: absent from View");
+            assert!(!s.command_catalog().iter().any(|d| d.id == "command.keep_canvas_upright"), "{platform:?}: absent from catalog");
+        }
+    }
 }

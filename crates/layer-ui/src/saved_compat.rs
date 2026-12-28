@@ -650,13 +650,13 @@ fn saved_names(english:&Localizer)->Value {
     assert_eq!(sources.iter().map(source_kind).collect::<std::collections::BTreeSet<_>>(),(0..=1).collect());
     let name=|panel,custom_name:Option<&str>|LayoutPanelName{panel,custom_name:custom_name.map(Into::into)};
     let changes=[LayoutChange::Starting,LayoutChange::HeaderSize{size:HeaderSize::Large},LayoutChange::HeaderAdded{item:HeaderItem::Clock},
-        LayoutChange::HeaderRemoved{item:HeaderItem::Clock},LayoutChange::HeaderRearranged,LayoutChange::CanvasInfo,LayoutChange::CanvasBar,LayoutChange::ToolSettingsBar,LayoutChange::Restored,
+        LayoutChange::HeaderRemoved{item:HeaderItem::Clock},LayoutChange::HeaderRearranged,LayoutChange::CanvasInfo,LayoutChange::CanvasBar,LayoutChange::ToolSettingsBar,LayoutChange::KeepCanvasUpright,LayoutChange::Restored,
         LayoutChange::RestoredEarlier,LayoutChange::panels(LayoutPanelAction::Moved,vec![name(Panel::Layers,None)]),
         LayoutChange::Renamed{before:name(Panel::Toolbar,None),after:name(Panel::Toolbar,Some("Tools"))},LayoutChange::Bubble{action:LayoutPanelAction::Added,source:sources[0]}];
     let change_kind=|change:&LayoutChange|match change {LayoutChange::Automatic=>usize::MAX,LayoutChange::Starting=>0,LayoutChange::HeaderSize{..}=>1,LayoutChange::HeaderAdded{..}=>2,
-        LayoutChange::HeaderRemoved{..}=>3,LayoutChange::HeaderRearranged=>4,LayoutChange::CanvasInfo=>5,LayoutChange::CanvasBar=>6,LayoutChange::ToolSettingsBar=>7,LayoutChange::Restored=>8,
-        LayoutChange::RestoredEarlier=>9,LayoutChange::Panels{..}=>10,LayoutChange::Renamed{..}=>11,LayoutChange::Bubble{..}=>12};
-    assert_eq!(changes.iter().map(change_kind).collect::<std::collections::BTreeSet<_>>(),(0..=12).collect());
+        LayoutChange::HeaderRemoved{..}=>3,LayoutChange::HeaderRearranged=>4,LayoutChange::CanvasInfo=>5,LayoutChange::CanvasBar=>6,LayoutChange::ToolSettingsBar=>7,LayoutChange::KeepCanvasUpright=>8,LayoutChange::Restored=>9,
+        LayoutChange::RestoredEarlier=>10,LayoutChange::Panels{..}=>11,LayoutChange::Renamed{..}=>12,LayoutChange::Bubble{..}=>13};
+    assert_eq!(changes.iter().map(change_kind).collect::<std::collections::BTreeSet<_>>(),(0..=13).collect());
     let mut panels=Panel::ALL.to_vec();panels.push(Panel::CustomToolbar(1));
     json!({
         "command":CommandId::ALL.to_vec(),"tool_slot":ToolSlotId::ALL.to_vec(),"tool_group":ToolGroup::ALL.to_vec(),"panel":panels,"panel_control":crate::PanelControl::ALL.to_vec(),
@@ -735,6 +735,7 @@ fn complete_layout(english:&Localizer)->DockLayout {
     layout["bubbles"]=json!({"show_sliders":false,"bubbles":bubbles,"rings":rings,"kept":[]});
     layout["brush_settings_position"]=json!([280.,72.]);
     layout["settings_presentation"]=json!("fixed_bar");
+    layout["keep_canvas_upright"]=json!(true);
     layout["bar_settings"]=json!({"fill":[{"id":"tolerance","visible":true}]});
     layout["settings_bar_position"]=json!("top_left");
     layout["next_id"]=json!(next);layout["next_tile_id"]=json!(tile);

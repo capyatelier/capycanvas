@@ -9,6 +9,7 @@ workspace-history-header-rearranged = 제목 표시줄 순서 변경
 workspace-history-canvas-info = 캔버스 정보 표시 변경
 workspace-history-canvas-bar = 캔버스 작업 표시줄 변경
 workspace-history-tool-settings-bar = 도구 설정 표시줄 변경
+workspace-history-keep-canvas-upright = 캔버스 회전 방식 변경
 workspace-history-restored = 시작 레이아웃 복원
 workspace-history-renamed = { $before } 이름을 { $after } 이름으로 변경
 workspace-history-list-one = { $first }

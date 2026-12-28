@@ -1618,6 +1618,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::Gallery => localization.text(MessageId::GALLERY_DESCRIPTION).to_string(),
                 CommandId::ShowCanvasActionBar => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SHOW_CANVAS_ACTION_BAR).to_string(),
                 CommandId::ShowToolSettingsBar => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SHOW_TOOL_SETTINGS_BAR).to_string(),
+                CommandId::KeepCanvasUpright => localization.text(MessageId::COMMANDS_HELP_KEEP_CANVAS_UPRIGHT).to_string(),
                 CommandId::TransformFlipHorizontal => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_FLIP_HORIZONTAL).to_string(),
                 CommandId::TransformFlipVertical => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_FLIP_VERTICAL).to_string(),
                 CommandId::TransformRotateLeft => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_ROTATE_LEFT).to_string(),
@@ -3868,7 +3869,11 @@ mod tests {
         let native = tool_catalog(Platform::Gtk);
         let web = tool_catalog(Platform::Web);
         assert_eq!(
-            native.len(),
+            native.len()
+                + CommandId::ALL
+                    .iter()
+                    .filter(|id| !id.available_on(Platform::Gtk) && id.available_on(Platform::Web))
+                    .count(),
             web.len()
                 + CommandId::ALL
                     .iter()
