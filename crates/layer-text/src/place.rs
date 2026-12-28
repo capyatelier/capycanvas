@@ -1,4 +1,4 @@
-use crate::analyze::Paragraph;
+use crate::analyze::{Boundaries, Paragraph};
 use crate::annotations::{
     ShapedReadingPair, is_zhuyin_neutral_tone, is_zhuyin_side_tone, unit_eligible_for_emphasis,
 };
@@ -2199,37 +2199,16 @@ pub(crate) fn assemble_proposal(
         unknown_ignorable: Vec::new().into(),
     };
 
-    let push_uniq = |v: &mut Vec<u64>, x: u64| {
-        if v.last().copied() != Some(x) { v.push(x); }
-    };
-    let mut paragraph_ranges = Vec::with_capacity(paragraphs.len());
-    let mut grapheme_boundaries = Vec::with_capacity(story.text.len() + 2);
-    let mut word_boundaries = Vec::with_capacity(story.text.len() / 4 + 4);
-    grapheme_boundaries.push(0);
-    word_boundaries.push(0);
-    for p in paragraphs {
-        paragraph_ranges.push(TextRange::new(p.story_start as u64, (p.story_end - p.story_start) as u64));
-        push_uniq(&mut grapheme_boundaries, p.story_start as u64);
-        push_uniq(&mut word_boundaries, p.story_start as u64);
-        for s in &p.scalars {
-            if s.is_grapheme_start { push_uniq(&mut grapheme_boundaries, s.story_start as u64); }
-            if s.is_word_boundary { push_uniq(&mut word_boundaries, s.story_start as u64); }
-        }
-        push_uniq(&mut grapheme_boundaries, p.story_end as u64);
-        push_uniq(&mut word_boundaries, p.story_end as u64);
-    }
-    push_uniq(&mut grapheme_boundaries, story_len);
-    push_uniq(&mut word_boundaries, story_len);
-
+    let found = Boundaries::of(paragraphs, story_len);
     let edit_map = EditMap {
         writing,
         story_len,
         consumed,
         overset,
         lines: edit_lines,
-        paragraph_ranges,
-        word_boundaries,
-        grapheme_boundaries,
+        paragraph_ranges: found.paragraphs,
+        word_boundaries: found.words,
+        grapheme_boundaries: found.graphemes,
     };
 
     Ok(Proposal {

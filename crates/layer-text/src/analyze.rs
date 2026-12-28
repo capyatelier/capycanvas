@@ -4,7 +4,7 @@ use icu_properties::{
     props::{BidiClass, BidiMirroringGlyph, BidiPairedBracketType, GeneralCategory, Script},
 };
 use layer_core::authored::text::{
-    BreakRules, KoreanBreaks, ParagraphStyle, Span, SpanBody, Story, Tag4, TextDirection,
+    BreakRules, KoreanBreaks, ParagraphStyle, Span, SpanBody, Story, Tag4, TextDirection, TextRange,
 };
 use parlance::{BaseDirection, Language, LineBreak, WordBreak};
 use parley_engine::{Analysis, AnalysisDataSources, AnalysisOptions, Analyzer, LineBreakConfig};
@@ -74,9 +74,29 @@ pub struct Paragraph {
     pub readings: Vec<SpanEvent>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AnalyzedStory {
     pub paragraphs: Vec<Paragraph>,
+}
+
+pub(crate) struct Boundaries { pub paragraphs: Vec<TextRange>, pub words: Vec<u64>, pub graphemes: Vec<u64> }
+impl Boundaries {
+    pub fn of(paragraphs: &[Paragraph], story_len: u64) -> Self {
+        let mut found = Self { paragraphs: Vec::with_capacity(paragraphs.len()), words: vec![0], graphemes: vec![0] };
+        let push_uniq = |v: &mut Vec<u64>, x: u64| if v.last() != Some(&x) { v.push(x); };
+        for p in paragraphs {
+            found.paragraphs.push(TextRange::new(p.story_start as u64, (p.story_end - p.story_start) as u64));
+            for s in &p.scalars {
+                if s.is_grapheme_start { push_uniq(&mut found.graphemes, s.story_start as u64); }
+                if s.is_word_boundary { push_uniq(&mut found.words, s.story_start as u64); }
+            }
+            push_uniq(&mut found.graphemes, p.story_end as u64);
+            push_uniq(&mut found.words, p.story_end as u64);
+        }
+        push_uniq(&mut found.graphemes, story_len);
+        push_uniq(&mut found.words, story_len);
+        found
+    }
 }
 
 pub fn script_to_tag4(script: Script) -> Tag4 {

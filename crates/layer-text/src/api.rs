@@ -1,3 +1,4 @@
+use crate::analyze::{Boundaries, analyze_story};
 use layer_core::authored::{
     Affine64,
     text::{
@@ -5,6 +6,7 @@ use layer_core::authored::{
         ResultRef, Story, Tag4, TextRange, TextResult, WritingMode,
     },
 };
+use parley_engine::{Analysis, Analyzer};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -1302,25 +1304,8 @@ impl EditMap {
         let consumed_end = result.consumed.end().unwrap_or(0).min(story_len);
         let overset = TextRange::new(consumed_end, story_len.saturating_sub(consumed_end));
 
-        let mut paragraph_ranges = Vec::new();
-        let mut p_start = 0u64;
-        for (idx, b) in story.text.bytes().enumerate() {
-            if b == b'\n' {
-                let end = (idx + 1) as u64;
-                paragraph_ranges.push(TextRange::new(p_start, end - p_start));
-                p_start = end;
-            }
-        }
-        paragraph_ranges.push(TextRange::new(p_start, story_len.saturating_sub(p_start)));
-
-        let mut grapheme_boundaries = Vec::new();
-        let mut word_boundaries = Vec::new();
-        for (idx, _) in story.text.char_indices() {
-            grapheme_boundaries.push(idx as u64);
-            word_boundaries.push(idx as u64);
-        }
-        grapheme_boundaries.push(story_len);
-        word_boundaries.push(story_len);
+        let analyzed = analyze_story(story, &mut Analyzer::new(), &mut Analysis::new()).unwrap_or_default();
+        let Boundaries { paragraphs: paragraph_ranges, words: word_boundaries, graphemes: grapheme_boundaries } = Boundaries::of(&analyzed.paragraphs, story_len);
 
         let mut lines: Vec<LineEditInfo> = Vec::new();
         for (frag_idx, frag) in result.fragments.iter().enumerate() {

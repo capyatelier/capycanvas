@@ -243,6 +243,20 @@ fn a_double_click_opens_a_text_where_it_lands_and_never_reshapes_it() {
 }
 
 #[test]
+fn a_double_click_with_the_text_tool_opens_a_finished_text_and_selects_the_word() {
+    for tool in CLICKERS {
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "Hello Capy");
+        text(&mut s, TextAction::Done);
+        let [x0, y0, x1, y1] = s.selected_vector_bounds().unwrap().map(f64::from);
+        invoke(&mut s, CommandId::Text);
+        click_with(&mut s, tool, 200, 2, [x0 + (x1 - x0) * 0.8, (y0 + y1) * 0.5]);
+        assert_eq!(typed(&s), ("Hello Capy".into(), [6, 10]), "{tool:?}");
+    }
+}
+
+#[test]
 fn a_double_click_with_move_opens_a_text_on_any_visible_layer() {
     for tool in CLICKERS {
         for command in [None, Some(CommandId::AddLayer), Some(CommandId::NewVectorLayer)] {

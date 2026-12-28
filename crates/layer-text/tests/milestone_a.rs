@@ -524,6 +524,20 @@ fn the_first_line_of_a_box_stands_at_the_height_of_its_tallest_d() {
 }
 
 #[test]
+fn a_reopened_text_keeps_the_words_and_letters_of_a_fresh_one() {
+    let (fonts, frame) = (make_kit_source(), Arc::new(Frame::point()));
+    for words in ["Hello Capy, cafe\u{301} bar.\nSecond line\u{2028}third", "e\u{301}", ""] {
+        let story = Arc::new(plain_story(words, "Adwaita Sans", 24.0, "en"));
+        let Outcome::Ready(fresh) = Composer::new().compose(&ComposeInput::new(story.clone(), frame.clone()), &fonts, &mut Work::default()) else { panic!("laid out") };
+        let reopened = EditMap::from_result_for_frame(&story, &frame, &fresh.result);
+        assert_eq!(reopened.word_boundaries, fresh.edit_map.word_boundaries);
+        assert_eq!(reopened.grapheme_boundaries, fresh.edit_map.grapheme_boundaries);
+        assert_eq!(reopened.paragraph_ranges, fresh.edit_map.paragraph_ranges);
+        if words.len() > 10 { assert_eq!([0, 1, 14].map(|at| reopened.word_range_at(at)), [TextRange::new(0, 5), TextRange::new(0, 5), TextRange::new(12, 6)]); }
+    }
+}
+
+#[test]
 fn raised_and_shifted_letters_stay_on_their_straight_line() {
     let changes: [&dyn Fn(&mut CharStyle); 4] = [
         &|_| {},
