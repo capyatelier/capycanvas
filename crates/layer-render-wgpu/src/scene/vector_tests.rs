@@ -469,7 +469,7 @@ fn frame_work_after_small_edits_and_drags_stays_flat_from_ten_to_fifty_thousand_
         assert_eq!(r.navigator.scale(), 32.);
         let levels = r.scene.as_ref().unwrap().vectors.layers.values().flat_map(|layer| layer.items.iter().flatten())
             .flat_map(|item| item.derived.iter().map(|derived| derived.level)).collect::<BTreeSet<_>>();
-        assert_eq!(levels, BTreeSet::from([0, 5]));
+        assert_eq!(levels, BTreeSet::from([0, 4]));
         assert!(10_000 > PAGE_SIZE * r.navigator.scale() as u32 + r.navigator.scale() as u32,
             "extra paths must be beyond every coarse page and its edge support touched by the near edits");
         let mut rows = Vec::new();

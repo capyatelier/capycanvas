@@ -213,12 +213,13 @@ fn far_off_canvas_images_rasterize_into_their_own_pages() {
     let (mut shown, _input) = engine(reference);
     let expected = image(&mut shown, 0);
     let mut doc = named_document(&["Ink"], SIZE, BlendSpace::Linear);
-    let layer = near(&mut doc, 40_100.25);
+    let far = i64::from(MAX_EXTENT) + 40_000;
+    let layer = near(&mut doc, far as f64 + 100.25);
     let (mut engine, _input) = engine(doc);
     rasterize(&mut engine, layer, false);
     let domain = paint(engine.document(), layer).domain;
     assert!(domain[0] < 512, "only the image's pages: {domain:?}");
-    let edit = occurrence_edit(engine.document(), layer, |o| o.offset = [o.offset[0] - 40_000, o.offset[1]]);
+    let edit = occurrence_edit(engine.document(), layer, |o| o.offset = [o.offset[0] - far, o.offset[1]]);
     engine.apply_edit(edit).unwrap();
     image(&mut engine, 1).assert_near(&expected, TOLERANCE, "moved back into view");
 }
