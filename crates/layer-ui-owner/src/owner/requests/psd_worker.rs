@@ -2040,7 +2040,7 @@ pub(super) mod tests {
         let open = |name: &str, bytes: Vec<u8>, lane: Option<WorkerLane>| {
             let (file, _) = BytesFile::new(name, bytes);
             pollster::block_on(crate::owner::requests::open_file_async(FileHandle::new(file), layer_host::photo_reader::local_layers,
-                layer_ui::PhotoOpenPolicy::default(), &loc, CaptureControl::default(), false, lane, false, TurnYielder::immediate())).err()
+                layer_ui::PhotoOpenPolicy::default(), &loc, CaptureControl::default(), false, lane, false, TurnYielder::immediate(), None)).err()
         };
         let (sut_file, _) = BytesFile::new("real.sut", b"SQLite format 3\0".to_vec());
         assert!(!pollster::block_on(is_psd_file_async(&FileHandle::new(sut_file), Some(&lane))).unwrap());
@@ -2135,6 +2135,7 @@ pub(super) mod tests {
                 None,
                 true,
                 TurnYielder::immediate(),
+                None,
             )) {
                 Err(err) => err,
                 Ok(_) => panic!("{name}: expected worker-unavailable refusal on Web Open"),
@@ -2222,6 +2223,7 @@ pub(super) mod tests {
                 lane_opt.clone(),
                 false,
                 TurnYielder::immediate(),
+                None,
             ))
             .unwrap();
             let Opened::Drawing(drawing) = opened else {
@@ -2242,6 +2244,7 @@ pub(super) mod tests {
                 lane_opt.clone(),
                 false,
                 TurnYielder::immediate(),
+                None,
             ))
             .unwrap();
             let Opened::Drawing(flat) = fallback else {
@@ -2519,5 +2522,60 @@ pub(super) mod tests {
         assert_eq!(tight_worker, tight_direct);
         assert!(tight_worker_res[0].1.is_ok());
         assert_eq!(tight_worker_res[1].1, Err(BrushImportRefusal::MemoryBudget));
+    }
+
+    #[test]
+    fn open_file_async_lays_out_svg_text_with_app_fonts_and_non_empty_saved_picture() {
+        use layer_core::authored::text::{ResultMode, TextState};
+        use layer_core::authored::vector::Record;
+
+        let dir = std::env::temp_dir().join(format!(
+            "capy-svg-open-fonts-{}",
+            layer_core::PortableId::random()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg_path = dir.join("astra02.svg");
+        std::fs::write(
+            &svg_path,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text x="10" y="35" font-family="Arimo" textLength="120">ABC</text></svg>"#,
+        )
+        .unwrap();
+
+        let shop = crate::fonts::FontShop::for_tests();
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let opened = pollster::block_on(crate::owner::requests::open_file_async(
+            FileHandle::local(&svg_path),
+            layer_host::photo_reader::local_layers,
+            layer_ui::PhotoOpenPolicy::default(),
+            &loc,
+            Default::default(),
+            false,
+            None,
+            false,
+            TurnYielder::immediate(),
+            Some(&shop),
+        ))
+        .expect("SVG open with FontShop must succeed");
+        let Opened::Drawing(drawing) = opened else {
+            panic!("expected editable drawing");
+        };
+        let mut found = false;
+        for (_, _, vo) in drawing.project.artwork.vectors.iter() {
+            for (_, rec) in vo.records() {
+                if let Record::Text(ti) = rec {
+                    let TextState::Editable { story, result, .. } = ti.state() else {
+                        panic!("expected editable text");
+                    };
+                    assert_eq!(story.text.as_ref(), "ABC");
+                    let res = result.as_ref().expect("composed result must be present");
+                    assert_eq!(res.mode(), ResultMode::SourceOutlines);
+                    assert!(!res.playback.ink.is_empty(), "saved picture ink must not be empty");
+                    assert!(!res.playback.outlines.is_empty(), "saved picture outlines must not be empty");
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "expected live TextItem from open_file_async");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

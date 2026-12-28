@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 pub(crate) const TEXT_TYPE: &str = "public.utf8-plain-text";
 pub(crate) const PNG_TYPE: &str = "public.png";
+pub(crate) const SVG_TYPE: &str = "public.svg-image";
+pub(crate) const SVG_MIME_TYPE: &str = "image/svg+xml";
 pub(crate) const FILE_URL_TYPE: &str = "public.file-url";
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const IMAGE_TYPE: &str = "public.image";
@@ -105,6 +107,7 @@ pub(crate) fn pasteboard_kinds<S: AsRef<str>>(types: &[S], app: Option<&str>) ->
     types.iter().fold(DataKinds::empty(), |kinds, offered| kinds | match offered.as_ref() {
         TEXT_TYPE => DataKinds::TEXT,
         PNG_TYPE => DataKinds::PNG,
+        SVG_TYPE | SVG_MIME_TYPE => DataKinds::SVG,
         FILE_URL_TYPE => DataKinds::FILES,
         other if Some(other) == app => DataKinds::APP,
         _ => DataKinds::empty(),

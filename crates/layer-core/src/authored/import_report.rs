@@ -275,6 +275,10 @@ pub enum ImportReportKind {
     AnimationTimingNotKept,
     OnlyFirstFrameImported,
     OnlyPrimaryImageImported,
+    StandInFont {
+        wanted: String,
+        used: String,
+    },
 }
 
 impl ImportReportKind {
@@ -355,7 +359,8 @@ impl ImportReportKind {
             | Self::DamagedLayersSalvaged
             | Self::EffectAsLayer { .. }
             | Self::BorderAsLayer
-            | Self::TextSettingNotKept { .. } => ImportReportGroup::Converted,
+            | Self::TextSettingNotKept { .. }
+            | Self::StandInFont { .. } => ImportReportGroup::Converted,
         }
     }
 
@@ -415,6 +420,10 @@ impl ImportReportKind {
             Self::AdjustmentRangeClamped { adjustment } => Self::AdjustmentRangeClamped {
                 adjustment: bound_report_string(&adjustment),
             },
+            Self::StandInFont { wanted, used } => Self::StandInFont {
+                wanted: bound_report_string(&wanted),
+                used: bound_report_string(&used),
+            },
             other => other,
         }
     }
@@ -452,6 +461,10 @@ impl ImportReportKind {
             Self::FlattenedColorMode { mode } => check(mode, "Import report color mode"),
             Self::AdjustmentRangeClamped { adjustment } => {
                 check(adjustment, "Import report adjustment")
+            }
+            Self::StandInFont { wanted, used } => {
+                check(wanted, "Import report wanted font")?;
+                check(used, "Import report stand-in font")
             }
             _ => Ok(()),
         }
@@ -711,6 +724,11 @@ impl ImportReportKind {
             Self::OnlyPrimaryImageImported => {
                 map.insert("kind".into(), "only_primary_image_imported".into());
             }
+            Self::StandInFont { wanted, used } => {
+                map.insert("kind".into(), "stand_in_font".into());
+                map.insert("wanted".into(), wanted.clone().into());
+                map.insert("used".into(), used.clone().into());
+            }
         }
     }
 
@@ -852,6 +870,10 @@ impl ImportReportKind {
             "animation_timing_not_kept" => Self::AnimationTimingNotKept,
             "only_first_frame_imported" => Self::OnlyFirstFrameImported,
             "only_primary_image_imported" => Self::OnlyPrimaryImageImported,
+            "stand_in_font" => Self::StandInFont {
+                wanted: req_str("wanted")?,
+                used: req_str("used")?,
+            },
             _ => return Ok(None),
         }))
     }
@@ -1991,6 +2013,13 @@ mod tests {
                     to: "ProPhoto".into(),
                 },
                 "assumed_color_converted",
+            ),
+            (
+                ImportReportKind::StandInFont {
+                    wanted: "Brandon".into(),
+                    used: "Oswald".into(),
+                },
+                "stand_in_font",
             ),
         ] {
             let mut map = Map::new();

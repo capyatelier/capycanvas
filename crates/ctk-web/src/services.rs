@@ -76,12 +76,14 @@ async fn read(accept: DataKinds, app_types: Vec<&'static str>) -> Result<Option<
         for kind in types.iter().filter_map(|kind| kind.as_string()) {
             let app = app_media_type(&kind, &app_types).filter(|_| accept.contains(DataKinds::APP) && payload.app.is_none());
             let png = accept.contains(DataKinds::PNG) && kind == "image/png" && payload.png.is_none();
+            let svg = accept.contains(DataKinds::SVG) && kind == "image/svg+xml" && payload.svg.is_none();
             let text = accept.contains(DataKinds::TEXT) && kind == "text/plain" && payload.text.is_none();
-            if app.is_none() && !png && !text { continue; }
+            if app.is_none() && !png && !svg && !text { continue; }
             let bytes = blob_bytes(promised(&item, "getType", &[&JsValue::from_str(&kind)]).await.map_err(failed)?).await.map_err(failed)?;
             match app {
                 Some(media_type) => payload.app = Some(AppData { media_type, bytes: bytes.into() }),
                 None if png => payload.png = Some(bytes.into()),
+                None if svg => payload.svg = Some(bytes.into()),
                 None => payload.text = String::from_utf8(bytes).ok(),
             }
         }
@@ -122,7 +124,7 @@ impl PlatformServices for WebServices {
 
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
         match source {
-            ClipboardSource::Clipboard => DataKinds::PNG | DataKinds::TEXT | DataKinds::APP,
+            ClipboardSource::Clipboard => DataKinds::PNG | DataKinds::SVG | DataKinds::TEXT | DataKinds::APP,
             ClipboardSource::Primary => DataKinds::empty(),
         }
     }

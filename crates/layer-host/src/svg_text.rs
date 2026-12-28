@@ -358,8 +358,13 @@ fn write_char_style_attrs(
         LengthUnit::Px => tr.value,
         LengthUnit::Em | LengthUnit::Fraction => tr.value * base_size,
     });
-    if (synth & 1) != 0 && !is_joined_script(words) {
-        letter_spacing += layer_text::bold::ADVANCE_EM * font_size;
+    if (synth & 1) != 0 {
+        if !is_joined_script(words) {
+            letter_spacing += layer_text::bold::ADVANCE_EM * font_size;
+            out.push_str(" data-capy-bold=\"wide\"");
+        } else {
+            out.push_str(" data-capy-bold=\"1\"");
+        }
     }
     if letter_spacing.abs() > 1e-4 {
         let _ = write!(out, " letter-spacing=\"{}\"", fmt_num(letter_spacing));
@@ -1158,21 +1163,47 @@ fn emit_live_text(
 ) -> Result<(), ColorFeatureError> {
     let total_tx = suffix_affine;
     let emoji_clusters = emoji_cluster_set(result);
-    let mut emoji_image_draws: Vec<(u64, Affine64)> = Vec::new();
-    let mut emoji_shape_draws: Vec<(&[CoverageRef], &[PaintEntry])> = Vec::new();
+    struct EmojiGroupEmit<'a> {
+        cluster: Option<usize>,
+        shapes: Vec<(&'a [CoverageRef], &'a [PaintEntry])>,
+        images: Vec<(u64, Affine64)>,
+    }
+    let mut emoji_groups: Vec<EmojiGroupEmit<'_>> = Vec::new();
+    let push_emoji_group = |groups: &mut Vec<EmojiGroupEmit<'_>>, cl: Option<usize>| -> usize {
+        if let Some(pos) = groups.iter().position(|g| g.cluster == cl) {
+            pos
+        } else {
+            let pos = groups.len();
+            groups.push(EmojiGroupEmit { cluster: cl, shapes: Vec::new(), images: Vec::new() });
+            pos
+        }
+    };
     for draw in result.playback.ink.iter() {
         match draw {
-            ResultDraw::Image { media_key, transform, .. } => {
-                emoji_image_draws.push((*media_key, *transform));
+            ResultDraw::Image { media_key, transform, cluster, .. } => {
+                let idx = push_emoji_group(&mut emoji_groups, cluster.map(|c| c as usize));
+                emoji_groups[idx].images.push((*media_key, *transform));
             }
             ResultDraw::Shape { coverage, paints }
                 if draw_is_emoji_only(result, coverage, &emoji_clusters) =>
             {
-                emoji_shape_draws.push((coverage.as_ref(), paints.entries.as_ref()));
+                let cl = coverage.iter().find_map(|cov| match cov {
+                    CoverageRef::Instance(ii) => {
+                        result.playback.instances.get(*ii as usize)?.cluster.map(|c| c as usize)
+                    }
+                    CoverageRef::Image(_) => None,
+                });
+                let idx = push_emoji_group(&mut emoji_groups, cl);
+                emoji_groups[idx].shapes.push((coverage.as_ref(), paints.entries.as_ref()));
             }
             ResultDraw::Shape { .. } | ResultDraw::Group { .. } => {}
         }
     }
+    emoji_groups.sort_by_key(|g| {
+        g.cluster
+            .and_then(|ci| result.clusters.get(ci))
+            .map_or(u64::MAX, |c| c.source.base.start)
+    });
     let fallback_paints = result.playback.ink.iter().find_map(|draw| match draw {
         ResultDraw::Shape { coverage, paints }
             if !draw_is_emoji_only(result, coverage, &emoji_clusters) =>
@@ -1311,7 +1342,7 @@ fn emit_live_text(
         }
     }
 
-    let wrap_group = !combined_cells.is_empty();
+    let wrap_group = !combined_cells.is_empty() || !emoji_groups.is_empty();
     if wrap_group {
         let mut g_open = String::from("<g");
         write_matrix_attr(&mut g_open, total_tx);
@@ -1337,17 +1368,51 @@ fn emit_live_text(
             styles.push("writing-mode:vertical-lr".into());
         }
     }
-    if root_rtl && path_id.is_some() {
+    let all_rtl = {
+        let bounds = layer_text::analyze::story_paragraph_bounds(text_str);
+        !bounds.is_empty() && bounds.iter().all(|&(s, _)| paragraph_is_rtl(story, s))
+    };
+    if all_rtl || (root_rtl && path_id.is_some()) {
         open.push_str(" direction=\"rtl\" unicode-bidi=\"embed\"");
     }
-    if let Some(align) = story.paragraphs.first().and_then(|p| p.alignment) {
-        let anchor = match align {
-            TextAlign::Center => Some("middle"),
-            TextAlign::End | TextAlign::Right => Some("end"),
-            _ => None,
-        };
-        if let Some(anchor) = anchor && path_id.is_some() {
-            let _ = write!(open, " text-anchor=\"{anchor}\"");
+    if let Some(para) = story.paragraphs.first() {
+        if let Some(align) = para.alignment {
+            let anchor = match align {
+                TextAlign::Center => Some("middle"),
+                TextAlign::End | TextAlign::Right => Some("end"),
+                _ => None,
+            };
+            if let Some(anchor) = anchor && path_id.is_some() {
+                let _ = write!(open, " text-anchor=\"{anchor}\"");
+            }
+            if frame_attr.is_some() {
+                let css_align = match align {
+                    TextAlign::Start => None,
+                    TextAlign::End => Some("end"),
+                    TextAlign::Left => Some("left"),
+                    TextAlign::Right => Some("right"),
+                    TextAlign::Center => Some("center"),
+                    TextAlign::Justify => Some("justify"),
+                };
+                if let Some(css_align) = css_align {
+                    styles.push(format!("text-align:{css_align}"));
+                }
+            }
+        }
+        if frame_attr.is_some()
+            && let Some(last) = para.last_line
+        {
+            let css_last = match last {
+                TextAlign::Start => Some("start"),
+                TextAlign::End => Some("end"),
+                TextAlign::Left => Some("left"),
+                TextAlign::Right => Some("right"),
+                TextAlign::Center => Some("center"),
+                TextAlign::Justify => Some("justify"),
+            };
+            if let Some(css_last) = css_last {
+                styles.push(format!("text-align-last:{css_last}"));
+            }
         }
     }
     open.push_str(" xml:space=\"preserve\"");
@@ -1702,10 +1767,12 @@ fn emit_live_text(
                 }
                 out.push_str("</tspan>")?;
             } else {
+                let mut emit_end = f_end;
                 let mut trim_end = f_end;
-                if let Some(slice) = text_str.get(f_start..trim_end) {
+                if let Some(slice) = text_str.get(f_start..f_end) {
                     let trimmed = slice.trim_end_matches(['\n', '\r']);
-                    trim_end = f_start + trimmed.len();
+                    emit_end = f_start + trimmed.len();
+                    trim_end = emit_end;
                     if f_end < text_str.len() && !slice.ends_with('\n') && !slice.ends_with('\r') {
                         trim_end = f_start + trimmed.trim_end_matches(' ').len();
                     }
@@ -1734,7 +1801,7 @@ fn emit_live_text(
                     fmt_num(line_start[1]),
                 );
                 out.push_str(&line)?;
-                emit_styled_range(out, story, result, f_start, trim_end, writing, true, None, fallback_paints, "")?;
+                emit_styled_range(out, story, result, f_start, emit_end, writing, true, None, fallback_paints, "")?;
                 out.push_str("</tspan>")?;
             }
         }
@@ -1761,65 +1828,91 @@ fn emit_live_text(
                 fmt_num(cell.y_base),
             );
         }
+        if let Some(digits) = text_str.get(cell.lo..cell.hi) {
+            let offset = cell.lo.saturating_sub(consumed_start);
+            let _ = write!(cell_open, " data-capy-upright=\"{offset}:");
+            escape_xml_attr(&mut cell_open, digits);
+            cell_open.push('"');
+        }
         cell_open.push_str(" text-anchor=\"middle\" xml:space=\"preserve\">");
         out.push_str(&cell_open)?;
         emit_styled_range(out, story, result, cell.lo, cell.hi, WritingMode::HorizontalTb, false, None, fallback_paints, "")?;
         out.push_str("</text>\n")?;
     }
 
-    if wrap_group {
-        out.push_str("</g>\n")?;
-    }
-
-    for (coverage, paints) in emoji_shape_draws {
-        let mut d = String::new();
-        let mut rule = FillRule::NonZero;
-        for cov in coverage {
-            if let CoverageRef::Instance(ii) = cov
-                && let Some(inst) = result.playback.instances.get(*ii as usize)
-                && let Some(outline) = result.playback.outlines.get(inst.outline as usize)
-            {
-                rule = outline.rule;
-                outline_d_sync(&mut d, outline, total_tx.compose(inst.transform));
+    let emoji_tx = if wrap_group { Affine64::default() } else { total_tx };
+    for eg in emoji_groups {
+        let mark_attr = eg
+            .cluster
+            .and_then(|ci| result.clusters.get(ci))
+            .and_then(|cl| {
+                let s = (cl.source.base.start as usize).min(text_str.len());
+                let e = cl.source.base.end()?.min(text_str.len() as u64) as usize;
+                let grapheme = text_str.get(s..e).filter(|g| !g.is_empty())?;
+                Some((s.saturating_sub(consumed_start), grapheme))
+            });
+        if let Some((offset, grapheme)) = mark_attr {
+            let mut g_open = format!("<g data-capy-emoji=\"{offset}:");
+            escape_xml_attr(&mut g_open, grapheme);
+            g_open.push_str("\">\n");
+            out.push_str(&g_open)?;
+        }
+        for (coverage, paints) in eg.shapes {
+            let mut d = String::new();
+            let mut rule = FillRule::NonZero;
+            for cov in coverage {
+                if let CoverageRef::Instance(ii) = cov
+                    && let Some(inst) = result.playback.instances.get(*ii as usize)
+                    && let Some(outline) = result.playback.outlines.get(inst.outline as usize)
+                {
+                    rule = outline.rule;
+                    outline_d_sync(&mut d, outline, emoji_tx.compose(inst.transform));
+                }
             }
-        }
-        if d.is_empty() {
-            continue;
-        }
-        for entry in paints {
-            if let PaintEntry::Fill(fill) = entry {
-                let paint_ref = match &fill.paint {
-                    Paint::Color { color, .. } => srgb_hex_alpha(*color),
-                    Paint::Gradient { gradient, .. } => {
-                        let gid = emit_gradient_def(out, gradient, None, total_tx, ids)?;
-                        Some((format!("url(#{gid})"), 1.0))
+            if d.is_empty() {
+                continue;
+            }
+            for entry in paints {
+                if let PaintEntry::Fill(fill) = entry {
+                    let paint_ref = match &fill.paint {
+                        Paint::Color { color, .. } => srgb_hex_alpha(*color),
+                        Paint::Gradient { gradient, .. } => {
+                            let gid = emit_gradient_def(out, gradient, None, emoji_tx, ids)?;
+                            Some((format!("url(#{gid})"), 1.0))
+                        }
+                        Paint::Opaque(_) => None,
+                    };
+                    if let Some((paint_val, alpha)) = paint_ref {
+                        let mut elem = format!("<path d=\"{d}\" fill=\"{paint_val}\"");
+                        if alpha < 0.9999 {
+                            let _ = write!(elem, " fill-opacity=\"{}\"", fmt_opacity(alpha));
+                        }
+                        let _ = writeln!(elem, " fill-rule=\"{}\" stroke=\"none\"/>", fill_rule_attr(rule));
+                        out.push_str(&elem)?;
                     }
-                    Paint::Opaque(_) => None,
-                };
-                if let Some((paint_val, alpha)) = paint_ref {
-                    let mut elem = format!("<path d=\"{d}\" fill=\"{paint_val}\"");
-                    if alpha < 0.9999 {
-                        let _ = write!(elem, " fill-opacity=\"{}\"", fmt_opacity(alpha));
-                    }
-                    let _ = writeln!(elem, " fill-rule=\"{}\" stroke=\"none\"/>", fill_rule_attr(rule));
-                    out.push_str(&elem)?;
                 }
             }
         }
+        for (media_key, transform) in eg.images {
+            let Some(&slot) = text.media.get(media_key as usize) else { continue };
+            let Some(Slot::Image(img)) = object.slots().get(slot) else { continue };
+            let b64 = encode_source_image_base64(img)?;
+            let img_tx = emoji_tx.compose(transform);
+            let [w, h] = img.extent;
+            let mut elem = format!("<image x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\"");
+            write_matrix_attr(&mut elem, img_tx);
+            elem.push_str(" preserveAspectRatio=\"none\" href=\"data:image/png;base64,");
+            out.push_str(&elem)?;
+            out.push_str(&b64)?;
+            out.push_str("\"/>\n")?;
+        }
+        if mark_attr.is_some() {
+            out.push_str("</g>\n")?;
+        }
     }
 
-    for (media_key, transform) in emoji_image_draws {
-        let Some(&slot) = text.media.get(media_key as usize) else { continue };
-        let Some(Slot::Image(img)) = object.slots().get(slot) else { continue };
-        let b64 = encode_source_image_base64(img)?;
-        let img_tx = total_tx.compose(transform);
-        let [w, h] = img.extent;
-        let mut elem = format!("<image x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\"");
-        write_matrix_attr(&mut elem, img_tx);
-        elem.push_str(" preserveAspectRatio=\"none\" href=\"data:image/png;base64,");
-        out.push_str(&elem)?;
-        out.push_str(&b64)?;
-        out.push_str("\"/>\n")?;
+    if wrap_group {
+        out.push_str("</g>\n")?;
     }
     Ok(())
 }

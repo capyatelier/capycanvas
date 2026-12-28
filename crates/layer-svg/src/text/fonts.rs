@@ -776,8 +776,10 @@ pub fn build_requested_descriptor(
     if fams.is_empty() {
         fams.push(Arc::from("sans-serif"));
     }
-    let postscript = (fams.len() == 1 && looks_like_postscript(&fams[0]))
-        .then(|| Arc::clone(&fams[0]));
+    let postscript = (fams.len() == 1
+        && !is_generic_family(&fams[0])
+        && looks_like_postscript(&fams[0]))
+    .then(|| Arc::clone(&fams[0]));
     let mut eff_weight = weight_explicit
         .then_some(weight)
         .or_else(|| ((weight - 400.0).abs() > 0.5).then_some(weight));

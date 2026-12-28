@@ -11,6 +11,7 @@ libjpeg-turbo-rs = { version = "=0.10.2", default-features = false, features = [
 layer-core = { path = "../layer-core" }
 layer-engine = { path = "../layer-engine" }
 layer-psd = { path = "../layer-psd" }
+layer-svg = { path = "../layer-svg" }
 layer-render = { path = "../layer-render" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }
 layer-text = { path = "../layer-text" }

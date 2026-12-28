@@ -233,7 +233,7 @@ mod clipboard;
 mod object_editing;
 pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
-pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
+pub use clipboard::{clipboard_document, clipboard_placed_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip, PlacedItem};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use rulers::{GuideLook, RulerAction};
 pub(crate) use canvas_bar::brush_bar_key_id;

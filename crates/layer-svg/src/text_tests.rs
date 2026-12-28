@@ -1509,6 +1509,74 @@ fn hostile_nested_and_cyclic_use_in_filtered_text_and_markers_finish_fast() {
     assert!(chart_rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 128 && px[0] > 150), "12k symbol uses must draw");
 }
 
+#[test]
+fn missing_font_emits_stand_in_report_while_bundled_and_generic_stay_clean() {
+    let cancel = AtomicBool::new(false);
+    let limits = SvgImportLimits::default();
+
+    let clean_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80">
+      <text x="10" y="30" font-family="Arimo" font-size="18">Bundled</text>
+      <text x="10" y="60" font-family="sans-serif" font-size="18">Generic</text>
+    </svg>"##;
+    let clean = import_svg_bytes_with_fonts(clean_svg, "clean.svg", &limits, &cancel, Some(test_fonts())).unwrap();
+    assert!(clean.report.is_clean(), "bundled and generic families stay clean: {:?}", clean.report.items);
+
+    let missing_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="260" height="120">
+      <g inkscape:groupmode="layer" inkscape:label="Headline"><text x="10" y="35" font-family="Helvetica, sans-serif" font-size="20">Headline</text></g>
+      <g inkscape:groupmode="layer" inkscape:label="Subhead"><text x="10" y="80" font-family="Helvetica" font-size="20">Subhead</text></g>
+    </svg>"##;
+    let missing = import_svg_bytes_with_fonts(missing_svg, "missing.svg", &limits, &cancel, Some(test_fonts())).unwrap();
+    let expected = ImportReportKind::StandInFont {
+        wanted: "Helvetica".into(),
+        used: "Arimo".into(),
+    };
+    assert_eq!(missing.report.items.len(), 2, "{:?}", missing.report.items);
+    assert!(missing.report.items.iter().all(|i| i.kind == expected), "{:?}", missing.report.items);
+    let layer_names: Vec<Option<&str>> = missing.report.items.iter().map(|i| i.layer_name.as_deref()).collect();
+    assert_eq!(layer_names, vec![Some("Subhead"), Some("Headline")]);
+}
+
+#[test]
+fn multiple_text_paths_in_one_text_stay_grouped() {
+    let cancel = AtomicBool::new(false);
+    let limits = SvgImportLimits::default();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="140">
+      <defs>
+        <path id="p1" d="M 20 50 L 140 50"/>
+        <path id="p2" d="M 180 90 L 300 90"/>
+      </defs>
+      <text id="dual-arc" font-family="Arimo" font-size="20" fill="#111111">
+        <textPath href="#p1">First arc</textPath>
+        <textPath href="#p2">Second arc</textPath>
+      </text>
+    </svg>"##;
+    let out = import_svg_bytes_with_fonts(svg, "dual.svg", &limits, &cancel, Some(test_fonts())).unwrap();
+    assert!(out.report.is_clean(), "{:?}", out.report.items);
+    let vec_obj = out.document.artwork.vectors.iter().next().unwrap().2;
+    let mut group_name = None;
+    let mut depth = 0usize;
+    let mut texts_in_group = 0usize;
+    for (_, rec) in vec_obj.records() {
+        match rec {
+            layer_core::authored::vector::Record::Group(g) => {
+                if depth == 0 {
+                    group_name = g.name.as_deref().map(str::to_owned);
+                }
+                depth += 1;
+            }
+            layer_core::authored::vector::Record::End => {
+                depth = depth.saturating_sub(1);
+            }
+            layer_core::authored::vector::Record::Text(_) if depth == 1 => {
+                texts_in_group += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(group_name.as_deref(), Some("dual-arc"));
+    assert_eq!(texts_in_group, 2, "both textPaths from one <text> must sit inside one group");
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

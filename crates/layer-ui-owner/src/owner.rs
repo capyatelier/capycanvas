@@ -2766,11 +2766,12 @@ impl OwnerRuntime {
         };
         let kinds: Vec<_> = files
             .iter()
-            .map(|(file, class, _)| match class {
+            .map(|(file, class, gallery_kind)| match class {
                 PrefixClass::Drawing | PrefixClass::LayeredDrawing => DropFileKind::Drawing,
                 PrefixClass::Image => DropFileKind::Image,
                 PrefixClass::BrushArchive => DropFileKind::Brush,
                 PrefixClass::WorkspacePackage(_) => DropFileKind::Workspace,
+                PrefixClass::Other if *gallery_kind == layer_ui::GalleryImportFileKind::Svg => DropFileKind::Drawing,
                 PrefixClass::Other => DropFileKind::from_path(std::path::Path::new(file.name())),
             })
             .collect();
@@ -4802,7 +4803,9 @@ impl OwnerLoopState {
                         let stem = psd.source_name.rsplit_once('.').map_or(psd.source_name.as_str(), |(stem, _)| stem);
                         self.rt.session.name_new_drawing(stem);
                         if self.rt.gallery.is_enabled() {
-                            self.rt.on_pending_import_adopted_gallery(Some(psd.source_name.clone()));
+                            let psd_first_save = (source == Some(layer_ui::ImportSource::Psd))
+                                .then(|| psd.source_name.clone());
+                            self.rt.on_pending_import_adopted_gallery(psd_first_save);
                         }
                         psd_change = Some(self.rt.session.finish_psd_open(psd.source_name, psd.saved_composite));
                     } else {
@@ -7567,6 +7570,8 @@ mod tests {
                     let mut kinds = DataKinds::default();
                     if !payload.files.is_empty() { kinds = kinds | DataKinds::FILES; }
                     if payload.png.is_some() { kinds = kinds | DataKinds::PNG; }
+                    if payload.svg.is_some() { kinds = kinds | DataKinds::SVG; }
+                    if payload.text.is_some() { kinds = kinds | DataKinds::TEXT; }
                     kinds
                 }
                 None => self.inner.clipboard_kinds(source),
@@ -12412,6 +12417,7 @@ mod tests {
                 layer_host::photo_reader::local_preview,
                 layer_ui::photo_decode_limits(),
                 &AtomicBool::new(false),
+                None,
             )
             .unwrap_err(),
             layer_color::photo::CAMERA_RAW_UNSUPPORTED
@@ -13174,6 +13180,147 @@ mod tests {
             settle_until(&mut owner, |o| o.runtime().gallery.state.drawings.iter().any(|d| d.name == "sprite")),
             "TGA gallery import: {:?}", owner.host_error()
         );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_paste_as_new_image_keeps_all_files_and_stays_live_with_active_layer_mask() {
+        use ctk_runtime::services::DataPayload;
+        use layer_core::authored::text::SpanBody;
+        use layer_ui::{CommandId, LayerAction, UiAction};
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-svg-paste-new-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+
+        let svg_a = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+            <g id="AlphaSvg"><rect x="10" y="10" width="40" height="40" fill="#aa2233"/></g>
+        </svg>"##;
+        let svg_b = br##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="90">
+            <g id="BetaSvg"><circle cx="60" cy="45" r="25" fill="#2244aa"/></g>
+        </svg>"##;
+        let svg_fit = br##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="100">
+            <text x="20" y="60" font-size="24" textLength="160">ABC</text>
+        </svg>"##;
+        let png_src = layer_core::color::source::rgba8_source([20, 16], |_, _| [20, 160, 80, 255]);
+        let mut png_bytes = Vec::new();
+        layer_color::photo::write_png(&mut png_bytes, &png_src).unwrap();
+
+        let path_a = dir.join("01_alpha.svg");
+        let path_b = dir.join("02_beta.svg");
+        let path_png = dir.join("03_photo.png");
+        let path_fit = dir.join("04_fit.svg");
+        std::fs::write(&path_a, svg_a).unwrap();
+        std::fs::write(&path_b, svg_b).unwrap();
+        std::fs::write(&path_png, &png_bytes).unwrap();
+        std::fs::write(&path_fit, svg_fit).unwrap();
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            layer_host::photo_reader::local,
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+
+        let layer_names = |owner: &super::fixture::OwnerFixture| -> Vec<String> {
+            let doc = owner.session().engine().document();
+            doc.scene()
+                .order()
+                .iter()
+                .filter_map(|&h| doc.scene().occurrence(h).map(|occ| occ.name.to_string()))
+                .collect()
+        };
+
+        let startup_id = owner.session().engine().document().artwork.id;
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            files: vec![FileHandle::local(path_a.clone()), FileHandle::local(path_b.clone())],
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().engine().document().artwork.id != startup_id),
+            "startup plain Paste opens a new drawing with all SVG files: {:?}", owner.host_error()
+        );
+        assert_eq!(layer_names(&owner), vec!["01_alpha", "02_beta"]);
+
+        let multi_id = owner.session().engine().document().artwork.id;
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            files: vec![
+                FileHandle::local(path_a.clone()),
+                FileHandle::local(path_png.clone()),
+                FileHandle::local(path_b.clone()),
+            ],
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteAsNewImage });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().engine().document().artwork.id != multi_id),
+            "PasteAsNewImage opens one drawing with mixed SVG and PNG files: {:?}", owner.host_error()
+        );
+        assert_eq!(layer_names(&owner), vec!["01_alpha", "03_photo", "02_beta"]);
+
+        let working_id = layer_ui::occurrence_token(owner.session().engine().document().working.occurrence.unwrap());
+        owner.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: working_id, replace: false } });
+        assert!(
+            settle_until(&mut owner, |o| matches!(
+                o.session().engine().document().working.target,
+                Some(layer_core::authored::SourceTarget::Coverage(_))
+            )),
+            "active target switches to layer mask"
+        );
+
+        let before_mask_paste_id = owner.session().engine().document().artwork.id;
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            files: vec![FileHandle::local(path_fit)],
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteAsNewImage });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().engine().document().artwork.id != before_mask_paste_id),
+            "PasteAsNewImage with active layer mask opens live SVG: {:?}", owner.host_error()
+        );
+        let has_live_fit_abc = |doc: &layer_core::Document| -> bool {
+            doc.artwork.vectors.iter().any(|(_, _, vl)| {
+                vl.records().any(|(_, rec)| {
+                    rec.text().is_some_and(|ti| match ti.state() {
+                        layer_core::authored::text::TextState::Editable { story, .. } => {
+                            story.text.as_ref() == "ABC"
+                                && story.spans.iter().any(|sp| matches!(sp.body, SpanBody::Fit(_)))
+                        }
+                        _ => false,
+                    })
+                })
+            })
+        };
+        let doc = owner.session().engine().document();
+        assert_eq!(doc.artwork.objects.iter().count(), 0, "SVG must stay live, not flattened to raster");
+        assert!(has_live_fit_abc(doc), "PasteAsNewImage with active mask must keep live textLength ABC");
+
+        let before_raw_svg_id = owner.session().engine().document().artwork.id;
+        let working_id = layer_ui::occurrence_token(owner.session().engine().document().working.occurrence.unwrap());
+        owner.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: working_id, replace: false } });
+        assert!(
+            settle_until(&mut owner, |o| matches!(
+                o.session().engine().document().working.target,
+                Some(layer_core::authored::SourceTarget::Coverage(_))
+            )),
+            "active target switches to layer mask for raw SVG paste"
+        );
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            svg: Some(svg_fit.to_vec().into()),
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteAsNewImage });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().engine().document().artwork.id != before_raw_svg_id),
+            "PasteAsNewImage of raw clipboard SVG with active mask opens live SVG: {:?}", owner.host_error()
+        );
+        let doc = owner.session().engine().document();
+        assert_eq!(doc.artwork.objects.iter().count(), 0, "raw clipboard SVG must stay live");
+        assert!(has_live_fit_abc(doc), "raw clipboard SVG with active mask must keep live textLength ABC");
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

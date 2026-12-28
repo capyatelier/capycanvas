@@ -125,6 +125,7 @@ pub(crate) fn clip_kinds<S: AsRef<str>>(mime_types: &[S], app: bool) -> DataKind
 fn mime_kind(mime: &str) -> DataKinds {
     match mime {
         "image/png" => DataKinds::PNG,
+        "image/svg+xml" => DataKinds::SVG,
         mime if mime.starts_with("text/") && mime != "text/uri-list" => DataKinds::TEXT,
         _ => DataKinds::FILES,
     }
@@ -133,12 +134,13 @@ fn mime_kind(mime: &str) -> DataKinds {
 pub(crate) struct ClipPlan {
     pub(crate) text: Option<String>,
     pub(crate) png_uri: Option<String>,
+    pub(crate) svg_uri: Option<String>,
     pub(crate) files: Vec<(String, String)>,
     pub(crate) app: Option<AppData>,
 }
 
 pub(crate) fn plan_clip_read(contents: ClipContents, accept: DataKinds, known_app: Option<&'static str>) -> ClipPlan {
-    let mut plan = ClipPlan { text: None, png_uri: None, files: Vec::new(), app: None };
+    let mut plan = ClipPlan { text: None, png_uri: None, svg_uri: None, files: Vec::new(), app: None };
     plan.app = contents.app.and_then(|(kind, bytes)| known_app.filter(|known| *known == kind).map(|media_type| AppData { media_type, bytes: bytes.into() }))
         .filter(|_| accept.contains(DataKinds::APP));
     for entry in contents.entries {
@@ -146,6 +148,7 @@ pub(crate) fn plan_clip_read(contents: ClipContents, accept: DataKinds, known_ap
         match (entry.text, entry.uri) {
             (Some(text), None) if accept.contains(DataKinds::TEXT) => { plan.text.get_or_insert(text); }
             (_, Some(uri)) if kind == DataKinds::PNG && accept.contains(DataKinds::PNG) && plan.png_uri.is_none() => plan.png_uri = Some(uri),
+            (_, Some(uri)) if kind == DataKinds::SVG && accept.contains(DataKinds::SVG) && plan.svg_uri.is_none() => plan.svg_uri = Some(uri),
             (_, Some(uri)) if accept.contains(DataKinds::FILES) && kind != DataKinds::TEXT => plan.files.push((uri, entry.name)),
             _ => {}
         }
@@ -280,8 +283,16 @@ mod platform {
             }
             None => None,
         };
+        let svg = match plan.svg_uri {
+            Some(uri) => {
+                let mut bytes = Vec::new();
+                host.open_content(&uri, "r").and_then(|mut file| file.read_to_end(&mut bytes)).map_err(|error| ServiceError::Failed(error.to_string()))?;
+                Some(bytes.into())
+            }
+            None => None,
+        };
         let files = plan.files.into_iter().map(|(uri, name)| crate::host::content_file(uri, name)).collect();
-        Ok(DataPayload { text: plan.text, png, files, app: plan.app }.accepted(accept))
+        Ok(DataPayload { text: plan.text, png, svg, files, app: plan.app }.accepted(accept))
     }
 
     impl PlatformServices for AndroidServices {

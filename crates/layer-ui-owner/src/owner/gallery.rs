@@ -131,8 +131,9 @@ pub(crate) struct LoadedThumb {
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn image_thumbnail_worker_job(mut input: impl layer_host::photo_reader::Input, bound: u32) -> Result<Vec<u8>, String> {
+    let fonts = layer_ui::font_files::LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]);
     let preview = layer_host::photo_reader::thumbnail(
-        &mut input, layer_host::photo_reader::local_preview, layer_ui::photo_decode_limits(), &AtomicBool::new(false),
+        &mut input, layer_host::photo_reader::local_preview, layer_ui::photo_decode_limits(), &AtomicBool::new(false), Some(&fonts.loaded_only()),
     )?;
     let GalleryDecodedThumb { mut rgba, width, height } = fit_thumb(decoded_thumb_from_preview(&preview), bound).ok_or("Invalid thumbnail")?;
     rgba.extend_from_slice(preview.encoded());
@@ -1435,7 +1436,7 @@ fn gallery_file_location(path: &std::path::Path, entry: &GalleryRef) -> Document
 }
 
 pub(super) fn gallery_import_chooser(localization: &Localizer) -> FileChooserRequest {
-    let mut extensions = vec!["capy", "psd", "psb", "clip", "procreate"];
+    let mut extensions = vec!["capy", "psd", "psb", "clip", "procreate", "svg", "svgz"];
     extensions.extend(layer_color::photo::extensions());
     let title = localization.text(MessageId::GALLERY_IMPORT);
     FileChooserRequest {
@@ -3451,10 +3452,11 @@ impl OwnerRuntime {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(lane) = &self.gallery.import_lane {
             let decode = self.services.photo_preview_decoder();
+            let fonts = self.fonts.shop().fonts;
             lane.request(
                 || false,
                 move || {
-                    let preview = source.decode(decode)?;
+                    let preview = source.decode(decode, Some(&fonts.loaded_only()))?;
                     let pixels = if job.upload { Some(fit_thumb(decoded_thumb_from_preview(&preview), bound)?) } else { None };
                     Some(LoadedThumb { pixels, cache: Some(ThumbImage::compact(&preview)), size: Some(preview.size()) })
                 },
@@ -3938,6 +3940,7 @@ impl OwnerRuntime {
         let device_name = self.gallery.device_name.clone();
         let gpu = self.gallery.snapshot_gpu.clone();
         let import_worker = self.gallery.import_worker.clone();
+        let fonts = self.fonts.shop();
         let yielder = lane.turn_yielder();
 
         let batch_id = self.gallery.next_import_batch_id;
@@ -3973,6 +3976,7 @@ impl OwnerRuntime {
                         worker: import_worker.as_ref(),
                         yielder,
                         memory_budget: &memory_budget,
+                        fonts: Some(&fonts),
                     };
                     import_single_gallery_file_classified(
                         backend.as_ref(),
@@ -4022,6 +4026,7 @@ impl OwnerRuntime {
                     worker: import_worker.as_ref(),
                     yielder,
                     memory_budget: &memory_budget,
+                    fonts: Some(&fonts),
                 };
                 let mut outcomes = Vec::with_capacity(total);
                 let mut was_cancelled = false;
@@ -5884,6 +5889,7 @@ struct GalleryImportRuntime<'a> {
     worker: Option<&'a WorkerLane>,
     yielder: TurnYielder,
     memory_budget: &'a layer_core::MemoryBudget,
+    fonts: Option<&'a crate::fonts::FontShop>,
 }
 
 struct WebStageBudget {
@@ -5977,7 +5983,7 @@ fn map_worker_stage_error(
 
 type PrefetchedReader = (Vec<u8>, Box<dyn ctk_runtime::services::ReadSeek>);
 
-const IMPORT_SNIFF_PREFIX_BYTES: usize = 256;
+const IMPORT_SNIFF_PREFIX_BYTES: usize = 4096;
 
 pub(super) fn gallery_import_kind(class: layer_host::brush_files::PrefixClass, file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
     match class {
@@ -6199,14 +6205,12 @@ fn map_capy_spool_error<E>(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct PrefixedReader {
     prefix: Vec<u8>,
     pos: usize,
     inner: Box<dyn ctk_runtime::services::ReadSeek>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Read for PrefixedReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pos < self.prefix.len() {
@@ -6616,8 +6620,9 @@ async fn import_single_gallery_file_classified(
             }
         },
     };
-    if kind == GalleryImportFileKind::Psd {
-        match import_psd_as_capy_with_prefetched(
+    if matches!(kind, GalleryImportFileKind::Psd | GalleryImportFileKind::Svg) {
+        match import_layered_as_capy_with_prefetched(
+            kind,
             backend,
             file,
             prefetched,
@@ -6670,7 +6675,7 @@ async fn import_single_gallery_file_classified(
         }
     }
     match kind {
-        GalleryImportFileKind::Unsupported | GalleryImportFileKind::Psd => SingleGalleryImportResult::Failed {
+        GalleryImportFileKind::Unsupported | GalleryImportFileKind::Psd | GalleryImportFileKind::Svg => SingleGalleryImportResult::Failed {
             reason: localization
                 .text(MessageId::GALLERY_IMPORT_REASON_UNSUPPORTED)
                 .to_string(),
@@ -6815,8 +6820,9 @@ async fn import_batch_gallery_file_classified(
             Err(ImportFileError::Storage { reason, access }) => return BatchFileStep::StopBatch { file_name, reason, access },
         },
     };
-    if kind == GalleryImportFileKind::Psd {
-        match import_psd_as_capy_with_prefetched(
+    if matches!(kind, GalleryImportFileKind::Psd | GalleryImportFileKind::Svg) {
+        match import_layered_as_capy_with_prefetched(
+            kind,
             backend,
             file,
             prefetched,
@@ -6879,7 +6885,7 @@ async fn import_batch_gallery_file_classified(
         }
     }
     match kind {
-        GalleryImportFileKind::Unsupported | GalleryImportFileKind::Psd => BatchFileStep::Done {
+        GalleryImportFileKind::Unsupported | GalleryImportFileKind::Psd | GalleryImportFileKind::Svg => BatchFileStep::Done {
             outcome: GalleryImportFileOutcome::Unsupported { file_name },
             drawing: None,
             preview_thumb: None,
@@ -6993,6 +6999,7 @@ fn import_capy_file(
         worker: None,
         yielder: TurnYielder::immediate(),
         memory_budget: &memory_budget,
+        fonts: None,
     };
     pollster::block_on(import_capy_file_with_prefetched(
         backend,
@@ -7373,6 +7380,7 @@ fn import_psd_as_capy(
         worker: None,
         yielder: TurnYielder::immediate(),
         memory_budget: &memory_budget,
+        fonts: None,
     };
     let cancel_arc = Arc::new(AtomicBool::new(cancelled.load(Ordering::Acquire)));
     match pollster::block_on(import_psd_as_capy_with_prefetched(
@@ -7642,7 +7650,149 @@ async fn import_psd_as_capy_with_prefetched(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+async fn import_layered_as_capy_with_prefetched(
+    kind: GalleryImportFileKind,
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    prefetched: Option<PrefetchedReader>,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    need_document: bool,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<PsdGalleryImport, ImportFileError> {
+    if kind == GalleryImportFileKind::Svg {
+        import_svg_as_capy_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            desired_name,
+            gpu,
+            runtime,
+            need_document,
+            localization,
+            cancelled,
+        )
+        .await
+        .map(PsdGalleryImport::Imported)
+    } else {
+        import_psd_as_capy_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            desired_name,
+            gpu,
+            runtime,
+            need_document,
+            localization,
+            cancelled,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_svg_as_capy_with_prefetched(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    prefetched: Option<PrefetchedReader>,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    need_document: bool,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Box<ImportedGalleryPsd>, ImportFileError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let source_name = file.name().to_owned();
+    let project_limits = layer_core::ProjectLimits::for_import();
+    let svg_limits = layer_svg::SvgImportLimits::from_app_limits(
+        project_limits,
+        layer_ui::photo_decode_limits(),
+    )
+    .with_language(localization.language().tag());
+    let map_svg_err = |err: layer_svg::SvgImportError| {
+        if matches!(err, layer_svg::SvgImportError::Cancelled) || cancelled.load(Ordering::Acquire) {
+            ImportFileError::Cancelled
+        } else {
+            let encoded = layer_ui::encode_svg_import_error(&err);
+            ImportFileError::File(layer_ui::localize_psd_error(encoded, localization))
+        }
+    };
+    let bytes = match prefetched {
+        Some((prefix, mut reader)) => {
+            if reader.seek(SeekFrom::Start(0)).is_ok() {
+                layer_svg::read_bounded(&mut reader, &svg_limits, cancelled.as_ref())
+            } else {
+                layer_svg::read_bounded(
+                    PrefixedReader {
+                        prefix,
+                        pos: 0,
+                        inner: reader,
+                    },
+                    &svg_limits,
+                    cancelled.as_ref(),
+                )
+            }
+        }
+        None => {
+            let _ = file.ensure_readable().await;
+            let reader = file
+                .read()
+                .map_err(|err| ImportFileError::File(err.to_string()))?;
+            layer_svg::read_bounded(reader, &svg_limits, cancelled.as_ref())
+        }
+    }
+    .map_err(map_svg_err)?;
+    let outcome = match runtime.fonts {
+        Some(fonts) => {
+            fonts
+                .import_svg_bytes(&bytes, &source_name, &svg_limits, cancelled.as_ref())
+                .await
+        }
+        None => layer_svg::import_svg_bytes(&bytes, &source_name, &svg_limits, cancelled.as_ref()),
+    }
+    .map_err(map_svg_err)?;
+    let document = outcome.document;
+    document
+        .admit(project_limits)
+        .and_then(|()| layer_color::validate_document_color(&document))
+        .map_err(|err| {
+            if cancelled.load(Ordering::Acquire) {
+                ImportFileError::Cancelled
+            } else {
+                ImportFileError::File(layer_ui::localize_psd_error(err, localization))
+            }
+        })?;
+    publish_imported_psd_document(
+        backend,
+        folder,
+        stack,
+        desired_name,
+        source_name,
+        document,
+        None,
+        gpu,
+        runtime,
+        need_document,
+        localization,
+        cancelled,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_imported_psd_document(
     backend: &dyn GalleryBackend,
@@ -7679,11 +7829,15 @@ async fn publish_imported_psd_document(
         })
         .map_err(|err| ImportFileError::File(err.to_string()))?;
     if let Some(gpu) = gpu.as_ref()
-        && gpu.capture_vector_fallbacks(&mut capture, cancelled.as_ref()) == VectorFallbackCapture::Cancelled
+        && gpu.capture_vector_fallbacks_async(&mut capture, cancelled.as_ref()).await == VectorFallbackCapture::Cancelled
     {
         return Err(ImportFileError::Cancelled);
     }
-    let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref())).or_else(|| {
+    let preview = match gpu {
+        Some(gpu) => gpu.package_preview_async(&capture, cancelled.as_ref()).await,
+        None => None,
+    }
+    .or_else(|| {
         saved_composite.as_ref().and_then(|composite| psd_worker::source_preview(&capture, &composite.image, cancelled.as_ref()))
     });
     if cancelled.load(Ordering::Acquire) {
@@ -17146,6 +17300,7 @@ mod tests {
             worker: None,
             yielder: TurnYielder::immediate(),
             memory_budget: &memory_budget,
+            fonts: None,
         };
         let cancel_capy = Arc::new(AtomicBool::new(false));
         let capy_result = pollster::block_on(import_single_gallery_file(
@@ -18412,7 +18567,7 @@ mod tests {
         let file = FileHandle::new(MemoryGalleryFile { name: "Sky.png".into(), uri: "opfs://capy-gallery/Sky.png".into(), bytes: Arc::from(png) });
         let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
         let memory_budget = layer_core::MemoryBudget::process();
-        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget, fonts: None };
         let en = Localizer::shared(layer_ui::UiLanguage::English);
         let result = pollster::block_on(import_single_gallery_file(
             &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
@@ -18432,7 +18587,7 @@ mod tests {
         let file = FileHandle::new(MemoryGalleryFile { name: "Sky.png".into(), uri: "opfs://capy-gallery/Sky.png".into(), bytes: Arc::from(png) });
         let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
         let memory_budget = layer_core::MemoryBudget::process();
-        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget, fonts: None };
         let en = Localizer::shared(layer_ui::UiLanguage::English);
         let result = pollster::block_on(import_single_gallery_file(
             &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
@@ -18463,7 +18618,7 @@ mod tests {
         let (import, import_m) = GuardedWebFile::handle("Sky.png", GuardedWebSource::Bytes(Arc::clone(&png)), Some(png.len() as u64), frame, None);
         let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
         let memory_budget = layer_core::MemoryBudget::process();
-        let runtime = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let runtime = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &memory_budget, fonts: None };
         let SingleGalleryImportResult::Drawing { drawing, preview_thumb: Some(thumb) } = run_web_single(&backend, &import, &runtime, &en) else {
             panic!("the picture imports with a tile thumbnail");
         };
@@ -18476,7 +18631,7 @@ mod tests {
         let (open, open_m) = GuardedWebFile::handle("Sky.png", GuardedWebSource::Bytes(untagged), None, frame, None);
         let ask = layer_ui::PhotoOpenPolicy { missing_profile: layer_ui::MissingProfilePolicy::Ask, ..Default::default() };
         let opened = pollster::block_on(super::super::requests::open_file_async(
-            open, layer_host::photo_reader::local_layers, ask, &en, Default::default(), true, Some(worker), true, TurnYielder::immediate(),
+            open, layer_host::photo_reader::local_layers, ask, &en, Default::default(), true, Some(worker), true, TurnYielder::immediate(), None,
         ));
         let Ok(super::super::requests::Opened::Interpret(imported, None)) = opened else {
             panic!("Open… of a picture without a profile asks how to read it");
@@ -18566,7 +18721,7 @@ mod tests {
         let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
         let worker = ThreadLoopHost::default().worker_lane("test-web-gallery-psd").unwrap();
         let memory_budget = layer_core::MemoryBudget::process();
-        let runtime = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let runtime = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &memory_budget, fonts: None };
         let en = Localizer::shared(layer_ui::UiLanguage::English);
 
         assert!(matches!(run_web_single(&backend, &misnamed_png, &runtime, &en), SingleGalleryImportResult::Psd { .. }));
@@ -18673,7 +18828,7 @@ mod tests {
         let worker = ThreadLoopHost::default().worker_lane("test-web-gallery-capy").unwrap();
         let total_len = 4 * 1024 * 1024usize;
         let process_budget = layer_core::MemoryBudget::process();
-        let worker_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &process_budget };
+        let worker_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &process_budget, fonts: None };
 
         let (sized, sized_m) = GuardedWebFile::handle("Huge.capy", GuardedWebSource::SyntheticZip(total_len), Some(total_len as u64), None, None);
         let tight_backend = MockWebOpfsBackend::new(Some(web_storage_estimate(128 * 1024)));
@@ -18684,12 +18839,12 @@ mod tests {
         let no_est = MockWebOpfsBackend::new(None);
         let tight_mem = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts::default());
         let _hold = tight_mem.admit_import(tight_mem.import_headroom_bytes().saturating_sub(256 * 1024)).unwrap();
-        let tight_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &tight_mem };
+        let tight_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &tight_mem, fonts: None };
         assert!(matches!(run_web_single(&no_est, &mem_file, &tight_rt, &en), SingleGalleryImportResult::Failed { ref reason, .. } if reason == en.text(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE).as_ref()));
         assert_eq!((mem_m.bytes_read.load(Ordering::Relaxed), mem_m.ensure_calls.load(Ordering::Relaxed)), (0, 0));
 
         let (stream_file, stream_m) = GuardedWebFile::handle("UnsizedHuge.capy", GuardedWebSource::SyntheticZip(total_len), None, None, None);
-        let stream_rt = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &process_budget };
+        let stream_rt = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &process_budget, fonts: None };
         assert!(matches!(run_web_single(&tight_backend, &stream_file, &stream_rt, &en), SingleGalleryImportResult::Failed { ref reason, .. } if reason == layer_core::package::storage_budget::STORAGE_UNAVAILABLE));
         assert!(!stream_m.hit_eof.load(Ordering::Relaxed));
         assert!(stream_m.bytes_read.load(Ordering::Relaxed) < 512 * 1024);
@@ -18710,7 +18865,7 @@ mod tests {
             Some(Arc::new(move || { observed_hook.store(headroom_before.saturating_sub(budget_hook.import_headroom_bytes()), Ordering::Relaxed); })),
         );
         let roomy = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
-        let local_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &local_budget };
+        let local_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &local_budget, fonts: None };
         assert!(matches!(run_web_single(&roomy, &valid_handle, &local_rt, &en), SingleGalleryImportResult::Drawing { ref drawing, .. } if drawing.name == "ValidWeb" && drawing.canvas_size == Some([64, 48])));
         assert!(observed_reserved.load(Ordering::Relaxed) >= valid_bytes.len() as u64);
         assert_eq!(valid_m.ensure_calls.load(Ordering::Relaxed), 0);
@@ -18838,6 +18993,7 @@ mod tests {
             worker: None,
             yielder: TurnYielder::immediate(),
             memory_budget: &tight_mem,
+            fonts: None,
         };
         let opens = Arc::new(AtomicUsize::new(0));
         let pipe = FileHandle::new(OneShotPipeFile {
@@ -20383,6 +20539,7 @@ mod tests {
                 worker,
                 yielder: TurnYielder::immediate(),
                 memory_budget: &budget,
+                fonts: None,
             };
             let single_layered = pollster::block_on(import_single_gallery_file(
                 backend.as_ref(),
@@ -20528,6 +20685,7 @@ mod tests {
             worker: None,
             yielder: TurnYielder::immediate(),
             memory_budget: &budget,
+            fonts: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -26874,7 +27032,7 @@ mod tests {
         }
 
         let memory_budget = layer_core::MemoryBudget::process();
-        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget, fonts: None };
         let psd_no_gpu = pollster::block_on(publish_imported_psd_document(
             backend.as_ref(), &FolderId::primary(), None, "PsdAnchoredNoGpu", "PsdAnchoredNoGpu.psd".into(),
             anchored_doc(), None, None, &runtime, false, &en, &cancel,

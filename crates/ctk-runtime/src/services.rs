@@ -418,6 +418,8 @@ pub const IMAGE_TYPES: [&str; 15] = [
     "image/x-tga", "image/tga", "image/x-targa",
 ];
 
+pub const SVG_TYPE: &str = "image/svg+xml";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DataKinds(u8);
 
@@ -426,6 +428,7 @@ impl DataKinds {
     pub const PNG: Self = Self(2);
     pub const FILES: Self = Self(4);
     pub const APP: Self = Self(8);
+    pub const SVG: Self = Self(16);
 
     pub const fn empty() -> Self { Self(0) }
     pub const fn is_empty(self) -> bool { self.0 == 0 }
@@ -448,6 +451,7 @@ pub struct AppData {
 pub struct DataPayload {
     pub text: Option<String>,
     pub png: Option<Arc<[u8]>>,
+    pub svg: Option<Arc<[u8]>>,
     pub files: Vec<FileHandle>,
     pub app: Option<AppData>,
 }
@@ -459,6 +463,7 @@ impl DataPayload {
         [
             (self.text.is_some(), DataKinds::TEXT),
             (self.png.is_some(), DataKinds::PNG),
+            (self.svg.is_some(), DataKinds::SVG),
             (!self.files.is_empty(), DataKinds::FILES),
             (self.app.is_some(), DataKinds::APP),
         ].into_iter().filter(|(present, _)| *present).fold(DataKinds::empty(), |kinds, (_, kind)| kinds | kind)
@@ -468,6 +473,7 @@ impl DataPayload {
         let payload = Self {
             text: self.text.filter(|_| accept.contains(DataKinds::TEXT)),
             png: self.png.filter(|_| accept.contains(DataKinds::PNG)),
+            svg: self.svg.filter(|_| accept.contains(DataKinds::SVG)),
             files: if accept.contains(DataKinds::FILES) { self.files } else { Vec::new() },
             app: self.app.filter(|_| accept.contains(DataKinds::APP)),
         };

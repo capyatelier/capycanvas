@@ -23,10 +23,11 @@ fn failed(error: windows::core::Error) -> ServiceError { ServiceError::Failed(er
 
 fn registered(name: &str) -> u16 { unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) as u16 } }
 
-fn formats(app: Option<&'static str>) -> [(DataKinds, Option<u16>); 4] {
+fn formats(app: Option<&'static str>) -> [(DataKinds, Option<u16>); 5] {
     [
         (DataKinds::TEXT, Some(CF_UNICODETEXT.0)),
         (DataKinds::PNG, Some(registered("PNG"))),
+        (DataKinds::SVG, Some(registered("image/svg+xml"))),
         (DataKinds::FILES, Some(CF_HDROP.0)),
         (DataKinds::APP, app.map(registered)),
     ]
@@ -67,6 +68,7 @@ pub(crate) fn payload(data: &IDataObject, accept: DataKinds, app: Option<&'stati
         match kind {
             DataKinds::TEXT => payload.text = Some(transfer::text(&bytes)),
             DataKinds::PNG => payload.png = Some(bytes.into()),
+            DataKinds::SVG => payload.svg = Some(bytes.into()),
             DataKinds::FILES => payload.files = transfer::dropped_paths(&bytes).into_iter()
                 .map(|path| FileHandle::local(OsString::from_wide(&path))).collect(),
             _ => payload.app = app.map(|media_type| AppData { media_type, bytes: bytes.into() }),

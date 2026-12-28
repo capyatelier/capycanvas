@@ -1203,11 +1203,28 @@ fn svg_text_real_layouts_with_library_fonts_and_optional_contact_dump() {
     let mut font_source = layer_text::MemoryFontSource::new();
     let mut unpacked_fonts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut load_font = |id: &str, face_idx: usize| -> FontDescriptor {
-        let (_desc, bytes, out_name) = described_library_face(id, face_idx);
+        let (desc, bytes, out_name) = described_library_face(id, face_idx);
         let arc_bytes: Arc<[u8]> = Arc::from(bytes.as_slice());
-        let key = font_source
-            .add_font_bytes(arc_bytes, 0, Some(id), layer_text::FontOrigin::Library, false)
-            .unwrap_or_else(|| panic!("failed to load font {id}"));
+        let mut cand = layer_text::describe_font(
+            Arc::clone(&arc_bytes),
+            0,
+            desc.digest,
+            Some(id),
+            layer_text::FontOrigin::Library,
+        )
+        .unwrap_or_else(|| panic!("failed to load font {id}"));
+        let key = layer_text::FaceKey((font_source.candidates_slice().len() as u64) + 1);
+        cand.key = key;
+        cand.catalog_order = key.0 as u32;
+        font_source.add_candidate(
+            cand,
+            layer_text::FontDataSource::WholeFile {
+                bytes: arc_bytes,
+                face_index: 0,
+                digest: desc.digest,
+                digest_checked: true,
+            },
+        );
         unpacked_fonts.push((out_name, bytes));
         font_source
             .candidates_slice()
@@ -1534,6 +1551,9 @@ fn svg_text_real_layouts_with_library_fonts_and_optional_contact_dump() {
     }
 
     let dump_dir = std::env::var_os("CAPY_SVG_CONTACT_DIR").map(std::path::PathBuf::from);
+    let reopen_snap = WgpuRasterizer::new_native_headless(layer_core::color::DocumentColor::default())
+        .unwrap()
+        .snapshot_gpu();
     if let Some(dir) = &dump_dir {
         let fonts_dir = dir.join("fonts");
         std::fs::create_dir_all(&fonts_dir).unwrap();
@@ -1545,7 +1565,7 @@ fn svg_text_real_layouts_with_library_fonts_and_optional_contact_dump() {
     for (name, extent, obj, expected_reason) in cases {
         let doc = doc_with_vector(extent, name, obj);
         let (svg_text, rep_text, png_ref) = export_doc_svg_and_png(doc.clone(), SvgTextMode::KeepText);
-        let (svg_shapes, rep_shapes, _) = export_doc_svg_and_png(doc, SvgTextMode::AsShapes);
+        let (svg_shapes, rep_shapes, _) = export_doc_svg_and_png(doc.clone(), SvgTextMode::AsShapes);
         parse_usvg(&svg_text);
         parse_usvg(&svg_shapes);
 
@@ -1619,6 +1639,144 @@ fn svg_text_real_layouts_with_library_fonts_and_optional_contact_dump() {
             std::fs::write(dir.join(format!("{name}.ref.png")), &png_ref).unwrap();
             std::fs::write(dir.join(format!("{name}.text.svg")), &svg_text).unwrap();
             std::fs::write(dir.join(format!("{name}.shapes.svg")), &svg_shapes).unwrap();
+        }
+
+        if expected_reason.is_none() {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let reopened = layer_svg::import_svg_bytes_with_fonts(
+                svg_text.as_bytes(),
+                &format!("{name}.svg"),
+                &layer_svg::SvgImportLimits::default(),
+                &cancel,
+                Some(&font_source),
+            )
+            .unwrap_or_else(|e| panic!("{name} re-import failed: {e}"));
+            let orig_text = doc
+                .artwork
+                .vectors
+                .iter()
+                .next()
+                .unwrap()
+                .2
+                .records()
+                .find_map(|(_, r)| r.text())
+                .unwrap();
+            let TextState::Editable {
+                story: orig_story,
+                frame: orig_frame,
+                ..
+            } = orig_text.state()
+            else {
+                panic!("{name} original not editable");
+            };
+            let imported_text = reopened
+                .document
+                .artwork
+                .vectors
+                .iter()
+                .flat_map(|(_, _, v)| v.records())
+                .find_map(|(_, r)| r.text())
+                .unwrap_or_else(|| panic!("{name} re-import lost live TextItem:\n{svg_text}"));
+            let TextState::Editable {
+                story: imp_story,
+                frame: imp_frame,
+                result: imp_result,
+            } = imported_text.state()
+            else {
+                panic!("{name} re-imported text not editable");
+            };
+            assert_eq!(imp_frame.kind, orig_frame.kind, "{name} frame kind mismatch");
+            assert_eq!(
+                imp_story.writing.unwrap_or(WritingMode::HorizontalTb),
+                orig_story.writing.unwrap_or(WritingMode::HorizontalTb),
+                "{name} writing mode mismatch"
+            );
+            assert_eq!(
+                imp_story.text.as_ref(),
+                orig_story.text.as_ref(),
+                "{name} story text mismatch\nsvg:\n{svg_text}"
+            );
+            if orig_frame.kind == FrameKind::Box {
+                let [ow, oh] = orig_frame.size.unwrap();
+                let [iw, ih] = imp_frame.size.unwrap();
+                assert!(
+                    (ow - iw).abs() < 0.5 && (oh - ih).abs() < 0.5,
+                    "{name} box size mismatch: orig=[{ow},{oh}] imp=[{iw},{ih}]"
+                );
+            }
+            let res = imp_result.as_ref().expect("re-imported text composed");
+            for k in 0..6 {
+                assert!(
+                    (orig_text.placement.0[k] - imported_text.placement.0[k]).abs() < 1.0,
+                    "{name} placement mismatch: orig={:?} imp={:?}\nsvg:\n{svg_text}",
+                    orig_text.placement.0,
+                    imported_text.placement.0
+                );
+            }
+            assert!(
+                !res.playback.ink.is_empty(),
+                "{name} re-imported text has empty ink"
+            );
+            if name == "04_arabic_with_emoji" {
+                assert_eq!(
+                    res.mode(),
+                    ResultMode::Native,
+                    "04_arabic_with_emoji must reopen as live editable Native text with emoji restored"
+                );
+                assert!(
+                    imp_story.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Pen(_))),
+                    "04_arabic_with_emoji should not retain split PenSpans: {:?}",
+                    imp_story.spans
+                );
+                assert!(
+                    reopened.report.items.is_empty(),
+                    "04_arabic_with_emoji should reopen cleanly without report notes: {:?}",
+                    reopened.report.items
+                );
+                assert!(
+                    svg_text.contains("data-capy-emoji="),
+                    "04_arabic_with_emoji must emit data-capy-emoji mark:\n{svg_text}"
+                );
+                let total_paths: usize = reopened
+                    .document
+                    .artwork
+                    .vectors
+                    .iter()
+                    .map(|(_, _, vo)| vo.paths().count())
+                    .sum();
+                assert_eq!(
+                    total_paths, 1,
+                    "04_arabic_with_emoji must keep only the paper rect and drop all emoji fallback paths:\n{svg_text}"
+                );
+                assert_eq!(
+                    reopened.document.artwork.objects.iter().count(),
+                    0,
+                    "04_arabic_with_emoji must not emit fallback image layers"
+                );
+            }
+            if dump_dir.is_some() || name == "04_arabic_with_emoji" {
+                let (_, reopened_png) =
+                    crate::svg_import_proof_tests::render_doc_rgba_and_png(&reopen_snap, &reopened.document);
+                if name == "04_arabic_with_emoji" {
+                    let re_pix = resvg::tiny_skia::Pixmap::decode_png(&reopened_png).unwrap();
+                    let re_diff = re_pix
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(ref_pix.data().as_chunks::<4>().0)
+                        .map(|(a, b)| u64::from((0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap()))
+                        .sum::<u64>() as f64
+                        / (f64::from(extent[0]) * f64::from(extent[1]));
+                    assert!(
+                        re_diff < 1.5,
+                        "04_arabic_with_emoji reopened render diverged from original (mean diff {re_diff:.2})"
+                    );
+                }
+                if let Some(dir) = &dump_dir {
+                    std::fs::write(dir.join(format!("{name}.reopened.png")), &reopened_png).unwrap();
+                }
+            }
         }
     }
 

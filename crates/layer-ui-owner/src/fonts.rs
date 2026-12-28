@@ -33,6 +33,13 @@ fn digest_of(id: &str) -> Option<[u8; 32]> {
 pub(crate) struct FontShop { pub fonts: Arc<LibraryFonts>, pub store: Option<FontStore>, device: Option<DeviceFonts>, worker: Option<WorkerLane>, packaged: Option<PackagedFiles> }
 
 impl FontShop {
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        let fonts = Arc::new(LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]));
+        fonts.expect_fonts();
+        Self { fonts, store: None, device: None, worker: None, packaged: None }
+    }
+
     pub fn new(services: &dyn crate::HostServices, worker: Option<WorkerLane>) -> Self {
         let library = if cfg!(target_arch = "wasm32") { LibraryFonts::with_packaged_menu_font() } else { LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]) };
         let fonts = Arc::new(library.with_last_resort(layer_ui_kit::UI_FONT.faces[0]));
@@ -41,7 +48,68 @@ impl FontShop {
     }
 
     async fn call(&self, job: fn(Vec<u8>) -> Result<Vec<u8>, String>, input: Vec<u8>) -> Option<Vec<u8>> {
-        match self.worker.as_ref()?.call(job, input).await { Outcome::Done(output) => Some(output), Outcome::Cancelled | Outcome::Failed(_) => None }
+        match self.worker.as_ref() {
+            Some(worker) => match worker.call(job, input).await {
+                Outcome::Done(output) => Some(output),
+                Outcome::Cancelled | Outcome::Failed(_) => None,
+            },
+            None => job(input).ok(),
+        }
+    }
+
+    pub async fn load_wanted_fonts(&self) -> bool {
+        let mut loaded = false;
+        if self.fonts.is_unread() {
+            self.read_own().await;
+            self.list_device(false).await;
+            self.fonts.all_known();
+            loaded = true;
+        }
+        let files = self.fonts.take_wanted_files();
+        for file in files {
+            let data = self.read(&file.place).await;
+            self.fonts.install_file(file, data);
+            loaded = true;
+        }
+        loaded
+    }
+
+    async fn with_svg_fonts<T>(
+        &self,
+        mut work: impl FnMut(&LibraryFonts) -> Result<T, layer_svg::SvgImportError>,
+    ) -> Result<T, layer_svg::SvgImportError> {
+        for _ in 0..16 {
+            match work(self.fonts.as_ref()) {
+                Err(layer_svg::SvgImportError::PendingFonts) if self.load_wanted_fonts().await => {}
+                other => return other,
+            }
+        }
+        work(self.fonts.as_ref())
+    }
+
+    pub async fn import_svg_bytes(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        limits: &layer_svg::SvgImportLimits,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<layer_svg::SvgImportOutcome, layer_svg::SvgImportError> {
+        self.with_svg_fonts(|fonts| {
+            layer_svg::import_svg_bytes_with_fonts(bytes, name, limits, cancelled, Some(fonts))
+        })
+        .await
+    }
+
+    pub async fn render_svg_source_image(
+        &self,
+        bytes: &[u8],
+        limits: &layer_svg::SvgImportLimits,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Arc<layer_core::color::source::SourceImage>, layer_svg::SvgImportError> {
+        self.with_svg_fonts(|fonts| {
+            layer_svg::render_svg_source_image(bytes, limits, cancelled, Some(fonts))
+        })
+        .await
     }
 
     async fn read(&self, place: &FontPlace) -> Option<FontData> {
@@ -116,6 +184,7 @@ impl FontWork {
         Self { owner, files, lists, pixels, shop, own: Own::Unread, device_known: false, fetching: false, drawing: false, demand: FontPictureDemand::default(), sent: HashSet::new(), waiting: HashSet::new(), settled: 0, due: None }
     }
     pub fn own_fonts_known(&self) -> bool { self.own == Own::Known }
+    pub fn shop(&self) -> FontShop { self.shop.clone() }
     pub fn deadline(&self) -> Option<u64> { self.due }
 
     pub fn set_demand(&mut self, demand: FontPictureDemand, now: u64) {

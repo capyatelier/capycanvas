@@ -1144,6 +1144,36 @@ fn compose_walked_text(
         .iter()
         .map(|&setting| ImportReportKind::TextSettingNotKept { setting })
         .collect();
+    for &(_, style_idx) in walked.story.runs.iter() {
+        if let Some(cs) = walked.story.chars.get(style_idx as usize)
+            && let Some(si) = cs.stand_in.as_deref()
+            && si.face != cs.face
+            && let Some(asked) = walked.story.fonts.get(cs.face as usize)
+            && let Some(drawn) = walked.story.fonts.get(si.face as usize)
+            && let Some(wanted) = asked
+                .families
+                .iter()
+                .find(|f| !fonts::is_generic_family(f))
+                .or_else(|| asked.postscript.as_ref().filter(|p| !fonts::is_generic_family(p)))
+            && let Some(used) = drawn.families.first()
+            && !wanted.eq_ignore_ascii_case(used)
+        {
+            let renamed = font_library::library()
+                .find(wanted, font_library::Stated::default())
+                .is_some_and(|f| {
+                    f.stand_in.is_none() && drawn.catalog.as_deref() == Some(f.font.id.as_str())
+                });
+            if !renamed {
+                let note = ImportReportKind::StandInFont {
+                    wanted: wanted.to_string(),
+                    used: used.to_string(),
+                };
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+    }
 
     let ComposedLetters { mut result, media, letters_box: outlined_box } = match check_supported(&walked.story, &frame) {
         Ok(()) => {

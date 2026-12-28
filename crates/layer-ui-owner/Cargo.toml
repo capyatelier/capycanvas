@@ -17,6 +17,7 @@ layer-engine = { path = "../layer-engine" }
 layer-build-info = { path = "../layer-build-info" }
 layer-host = { path = "../layer-host" }
 layer-psd = { path = "../layer-psd" }
+layer-svg = { path = "../layer-svg" }
 layer-canvas-host = { path = "../layer-canvas-host" }
 layer-text = { path = "../layer-text" }
 layer-ui = { path = "../layer-ui" }

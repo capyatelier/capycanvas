@@ -27,6 +27,11 @@ pub enum PasteMode {
     NewImage,
 }
 
+pub enum PlacedItem {
+    Svg(Box<layer_core::Document>),
+    Image(String, SourceImage),
+}
+
 /// Pixels and editable content retained while the system clipboard identifies them.
 #[derive(Clone)]
 pub struct PixelClip {
@@ -124,6 +129,99 @@ pub fn clipboard_document(sources: impl Into<crate::PreparedImages>, policy: Pho
     if let Some(binding)=writer.and_then(|writer|writer.binding()) {document.memory().bind_storage(binding)?;}
     document.reserve_import()?;
     Ok(document)
+}
+
+pub fn clipboard_placed_document(
+    items: Vec<PlacedItem>,
+    policy: PhotoOpenPolicy,
+    localization: &Localizer,
+) -> Result<layer_core::Document, String> {
+    if items.is_empty() {
+        return Err("Copy an image to paste".into());
+    }
+    if items.len() == 1 {
+        return match items.into_iter().next().unwrap() {
+            PlacedItem::Svg(doc) => Ok(*doc),
+            PlacedItem::Image(name, source) => {
+                clipboard_document(vec![(name, source)], policy, localization)
+            }
+        };
+    }
+    if items.iter().all(|item| matches!(item, PlacedItem::Image(..))) {
+        let sources: Vec<(String, SourceImage)> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                PlacedItem::Image(name, source) => Some((name, source)),
+                PlacedItem::Svg(_) => None,
+            })
+            .collect();
+        return clipboard_document(sources, policy, localization);
+    }
+
+    let extent = items.iter().fold([1u32, 1u32], |acc, item| {
+        let size = match item {
+            PlacedItem::Svg(doc) => doc.composition().size,
+            PlacedItem::Image(_, source) => source.extent,
+        };
+        [acc[0].max(size[0]), acc[1].max(size[1])]
+    });
+    let artwork = layer_core::Artwork::new(extent).map_err(error)?;
+    let mut combined = layer_core::Document::from_artwork(artwork).map_err(error)?;
+    let mut combined_len = 0usize;
+    let mut all_roots = Vec::new();
+
+    for item in items {
+        match item {
+            PlacedItem::Svg(imported) => {
+                let roots = imported
+                    .artwork
+                    .stacks
+                    .get(imported.composition().result)
+                    .map(|stack| stack.entries.clone())
+                    .unwrap_or_default();
+                if roots.is_empty() {
+                    continue;
+                }
+                let size = imported.composition().size;
+                let delta = [
+                    ((extent[0].saturating_sub(size[0])) / 2) as i64,
+                    ((extent[1].saturating_sub(size[1])) / 2) as i64,
+                ];
+                let scene = imported.snapshot();
+                let (edit, added) = combined
+                    .import_layers_edit(&scene, &roots, None, combined_len, delta)
+                    .map_err(error)?;
+                combined.apply(edit).map_err(error)?;
+                combined_len += added.len();
+                all_roots.extend(added);
+            }
+            PlacedItem::Image(name, source) => {
+                source.validate()?;
+                let layer_name = photo_name(&name, localization);
+                let at = [
+                    f64::from(extent[0].saturating_sub(source.extent[0]) / 2),
+                    f64::from(extent[1].saturating_sub(source.extent[1]) / 2),
+                ];
+                let mut obj = layer_core::ImageObject::new(layer_core::Image::new(Arc::new(source)));
+                obj.affine = layer_core::authored::Affine64([1., 0., 0., 1., at[0], at[1]]);
+                let (added, edit) = combined
+                    .import_object_layers_edit(vec![(layer_name, obj)], None, combined_len)
+                    .map_err(error)?;
+                combined.apply(edit).map_err(error)?;
+                combined_len += added.len();
+                all_roots.extend(added);
+            }
+        }
+    }
+
+    combined.working.occurrence = all_roots.first().copied();
+    combined.working.target = None;
+    combined.working.layer_anchor = combined.working.occurrence;
+    combined.working.layer_selection = all_roots.into_iter().collect();
+    combined.validate(Default::default())?;
+    combined.admit(layer_core::ProjectLimits::for_import()).map_err(error)?;
+    layer_color::validate_document_color(&combined)?;
+    Ok(combined)
 }
 
 fn clipboard_objects(document: &mut layer_core::Document, objects: Vec<(Arc<str>, layer_core::ImageObject)>) -> Result<(), String> {
@@ -842,6 +940,115 @@ impl<R: CanvasRenderer> UiSession<R> {
             None => ids,
         };
         self.select_vector_items(target, select)?;
+        self.refresh_commands();
+        Ok(())
+    }
+    pub fn paste_placed_items(
+        &mut self,
+        items: Vec<PlacedItem>,
+        mode: PasteMode,
+        context: &ImagePlacementContext,
+        fit_images: bool,
+    ) -> Result<(), String> {
+        if mode == PasteMode::NewImage {
+            return Err("Open the clipboard as a new drawing".into());
+        }
+        self.validate_image_placement(context)?;
+        self.require_painting()?;
+        self.require_document_idle()?;
+        refused(self.paste_refusal())?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let target_doc = self.engine.document();
+        let target_size = target_doc.composition().size;
+        let target_color = target_doc.composition().color;
+        let center = context
+            .center
+            .map(|p| [f64::from(p.x), f64::from(p.y)])
+            .unwrap_or_else(|| self.pending_paste_center(mode));
+        if !center.iter().all(|v| v.is_finite()) {
+            return Err("Invalid drop position".into());
+        }
+
+        let mut combined_artwork = layer_core::Artwork::new(target_size).map_err(error)?;
+        combined_artwork
+            .compositions
+            .get_mut(combined_artwork.root)
+            .unwrap()
+            .color = target_color;
+        let mut combined = layer_core::Document::from_artwork(combined_artwork).map_err(error)?;
+        let mut combined_len = 0usize;
+
+        for item in items {
+            match item {
+                PlacedItem::Svg(imported) => {
+                    let roots = imported
+                        .artwork
+                        .stacks
+                        .get(imported.composition().result)
+                        .map(|stack| stack.entries.clone())
+                        .unwrap_or_default();
+                    if roots.is_empty() {
+                        continue;
+                    }
+                    let extent = imported.composition().size;
+                    let delta = if mode == PasteMode::InPlace {
+                        [0i64; 2]
+                    } else {
+                        [
+                            (center[0] - f64::from(extent[0]) * 0.5).round() as i64,
+                            (center[1] - f64::from(extent[1]) * 0.5).round() as i64,
+                        ]
+                    };
+                    let scene = imported.snapshot();
+                    let (edit, added) = combined
+                        .import_layers_edit(&scene, &roots, None, combined_len, delta)
+                        .map_err(error)?;
+                    combined.apply(edit).map_err(error)?;
+                    combined_len += added.len();
+                }
+                PlacedItem::Image(name, source) => {
+                    source.validate()?;
+                    let clean_name = layer_core::bounded_name(&name);
+                    let layer_name = if clean_name.is_empty() {
+                        Arc::from("Image")
+                    } else {
+                        clean_name
+                    };
+                    let mut obj = layer_core::ImageObject::new(layer_core::Image::new(Arc::new(source)));
+                    obj.affine = if mode == PasteMode::InPlace {
+                        layer_core::authored::Affine64::default()
+                    } else {
+                        self.fitted_affine(obj.image.extent, center, fit_images)
+                    };
+                    let (added, edit) = combined
+                        .import_object_layers_edit(vec![(layer_name, obj)], None, combined_len)
+                        .map_err(error)?;
+                    combined.apply(edit).map_err(error)?;
+                    combined_len += added.len();
+                }
+            }
+        }
+
+        let all_roots = combined
+            .artwork
+            .stacks
+            .get(combined.composition().result)
+            .map(|stack| stack.entries.clone())
+            .unwrap_or_default();
+        if all_roots.is_empty() {
+            return Ok(());
+        }
+        let scene = combined.snapshot();
+        let (index, parent) = self.image_layer_destination(context.destination)?;
+        let (edit, _) = self
+            .engine
+            .import_layers_edit(&scene, &all_roots, parent, index, [0, 0])
+            .map_err(error)?;
+        self.source_edit_candidates(&edit, Default::default())?;
+        self.layer_edit(edit)?;
+        self.refresh_document();
         self.refresh_commands();
         Ok(())
     }

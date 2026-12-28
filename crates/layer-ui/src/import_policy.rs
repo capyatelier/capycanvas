@@ -154,6 +154,8 @@ impl ImportIntent {
                 || extension.eq_ignore_ascii_case("psb")
                 || extension.eq_ignore_ascii_case("clip")
                 || extension.eq_ignore_ascii_case("procreate")
+                || extension.eq_ignore_ascii_case("svg")
+                || extension.eq_ignore_ascii_case("svgz")
         })
     }
     pub fn is_brush_path(path: &std::path::Path) -> bool {
@@ -193,11 +195,12 @@ pub enum ImportSource {
     Master,
     Photo,
     Psd,
+    Svg,
 }
 impl ImportSource {
     pub fn input_bytes_limit(self, project: ProjectLimits, photo: layer_color::photo::DecodeLimits) -> u64 {
         match self {
-            Self::Master | Self::Psd => project.metadata_bytes.saturating_add(project.asset_bytes).saturating_add(project.raster_bytes),
+            Self::Master | Self::Psd | Self::Svg => project.metadata_bytes.saturating_add(project.asset_bytes).saturating_add(project.raster_bytes),
             Self::Photo => photo.codec_bytes as u64,
         }
     }
@@ -206,7 +209,7 @@ impl ImportSource {
         Err(match self {
             Self::Master => "Package stream exceeds admission limit",
             Self::Photo => layer_core::DRAWING_MEMORY_EXCEEDED,
-            Self::Psd => crate::import_report::PSD_ERROR_TOO_LARGE,
+            Self::Psd | Self::Svg => crate::import_report::PSD_ERROR_TOO_LARGE,
         }.into())
     }
     pub fn identify(prefix: &[u8], procreate: bool, intent: ImportIntent) -> Result<Self, String> {
@@ -214,6 +217,8 @@ impl ImportSource {
             Self::Psd
         } else if prefix.starts_with(b"PK\x03\x04") {
             Self::Master
+        } else if layer_svg::sniff_svg(prefix) {
+            Self::Svg
         } else {
             Self::Photo
         };
@@ -226,7 +231,7 @@ impl ImportSource {
     pub fn adoption_location(self, selected: Option<DocumentLocation>) -> Option<DocumentLocation> {
         match self {
             Self::Master => selected,
-            Self::Photo | Self::Psd => None,
+            Self::Photo | Self::Psd | Self::Svg => None,
         }
     }
 }
@@ -418,7 +423,20 @@ pub fn read_import(
     photo_limits: layer_color::photo::DecodeLimits,
     cancelled: &AtomicBool,
 ) -> Result<ImportOutcome, String> {
-    read_import_with_decoder(input,intent,policy,name,project_limits,photo_limits,cancelled,read_photo_reserved)
+    read_import_with_decoder_and_fonts(input,intent,policy,name,None,project_limits,photo_limits,cancelled,None,read_photo_reserved)
+}
+#[expect(clippy::too_many_arguments,reason="Fonts are threaded alongside transport while import policy stays shared")]
+pub fn read_import_with_fonts(
+    input: impl Read + Seek,
+    intent: ImportIntent,
+    policy: PhotoOpenPolicy,
+    name: Arc<str>,
+    project_limits: ProjectLimits,
+    photo_limits: layer_color::photo::DecodeLimits,
+    cancelled: &AtomicBool,
+    fonts: Option<&dyn layer_text::FontSource>,
+) -> Result<ImportOutcome, String> {
+    read_import_with_decoder_and_fonts(input,intent,policy,name,None,project_limits,photo_limits,cancelled,fonts,read_photo_reserved)
 }
 #[expect(clippy::too_many_arguments,reason="The decoder supplies transport while import policy stays shared")]
 pub fn read_import_with_decoder<R:Read+Seek>(
@@ -426,15 +444,25 @@ pub fn read_import_with_decoder<R:Read+Seek>(
     photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
     decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
 )->Result<ImportOutcome,String> {
+    read_import_with_decoder_and_fonts(input,intent,policy,name,None,project_limits,photo_limits,cancelled,None,decode)
+}
+#[expect(clippy::too_many_arguments,reason="The decoder, localization and fonts supply transport while import policy stays shared")]
+pub fn read_import_with_decoder_and_fonts<R:Read+Seek>(
+    input:R,intent:ImportIntent,policy:PhotoOpenPolicy,name:Arc<str>,localization:Option<&crate::Localizer>,project_limits:ProjectLimits,
+    photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
+    fonts:Option<&dyn layer_text::FontSource>,
+    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+)->Result<ImportOutcome,String> {
     read_import_input(
         ImportInput {reader:input,backing:None},
         intent,
         policy,
         name,
-        None,
+        localization,
         project_limits,
         photo_limits,
         cancelled,
+        fonts,
         move |r, l, c| decode(r, l, c).map(PhotoDecoded::Single),
         package_backing,
         |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
@@ -446,6 +474,15 @@ pub fn read_import_with_layered_decoder<R:Read+Seek>(
     photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
     decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedLayeredPhoto,String>,
 )->Result<ImportOutcome,String> {
+    read_import_with_layered_decoder_and_fonts(input,intent,policy,name,localization,project_limits,photo_limits,cancelled,None,decode)
+}
+#[expect(clippy::too_many_arguments,reason="The decoder and fonts supply transport while import policy stays shared")]
+pub fn read_import_with_layered_decoder_and_fonts<R:Read+Seek>(
+    input:R,intent:ImportIntent,policy:PhotoOpenPolicy,name:Arc<str>,localization:&crate::Localizer,project_limits:ProjectLimits,
+    photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
+    fonts:Option<&dyn layer_text::FontSource>,
+    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedLayeredPhoto,String>,
+)->Result<ImportOutcome,String> {
     read_import_input(
         ImportInput {reader:input,backing:None},
         intent,
@@ -455,6 +492,7 @@ pub fn read_import_with_layered_decoder<R:Read+Seek>(
         project_limits,
         photo_limits,
         cancelled,
+        fonts,
         move |r, l, c| decode(r, l, c).map(PhotoDecoded::Layered),
         package_backing,
         |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
@@ -480,6 +518,7 @@ pub fn read_import_backing(
         project_limits,
         photo_limits,
         cancelled,
+        None,
         |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
         package_backing,
         move |_reader, psd_name, psd_limits, cancel| {
@@ -553,6 +592,19 @@ impl<R:Read> SniffedReader<R> {
             }
         }
         head.truncate(filled);
+        if layer_svg::maybe_svg_prefix(&head) {
+            let target = 4096;
+            head.resize(target, 0);
+            while filled < target {
+                match inner.read(&mut head[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            head.truncate(filled);
+        }
         Ok(Self {head,at:0,inner})
     }
 }
@@ -589,6 +641,7 @@ fn read_import_input<R:Read+Seek>(
     project_limits: ProjectLimits,
     photo_limits: layer_color::photo::DecodeLimits,
     cancelled:&AtomicBool,
+    fonts: Option<&dyn layer_text::FontSource>,
     decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<PhotoDecoded,String>,
     spool_master:impl FnOnce(&mut BufReader<SniffedReader<R>>,u64,&AtomicBool)->Result<layer_core::package::ImmutableBacking,String>,
     open_psd:impl FnOnce(&mut BufReader<SniffedReader<R>>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
@@ -706,6 +759,16 @@ fn read_import_input<R:Read+Seek>(
                 outcome.document
             }
         }
+        ImportSource::Svg => {
+            let mut svg_limits = layer_svg::SvgImportLimits::from_app_limits(project_limits, photo_limits);
+            if let Some(loc) = localization {
+                svg_limits.language = Some(loc.language().tag().to_owned());
+            }
+            let outcome = layer_svg::import_svg_reader_with_fonts(&mut reader, name.as_ref(), &svg_limits, cancelled, fonts)
+                .map_err(|err| crate::import_report::encode_svg_import_error(&err))?;
+            psd_source_name = Some(name.to_string());
+            outcome.document
+        }
     };
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("Image import cancelled".into());
@@ -791,6 +854,8 @@ pub struct ImageImportBatch {
     writer:Option<AssetWriter>,
     write:Option<AssetWrite>,
     written_sources:usize,
+    fonts:Option<Arc<dyn layer_text::FontSource + Send + Sync>>,
+    language: Option<String>,
 }
 impl ImageImportBatch {
     pub fn new(
@@ -812,8 +877,14 @@ impl ImageImportBatch {
             finished: false,
             budget,
             reservation,
-            writer:None,write:None,written_sources:0,
+            writer:None,write:None,written_sources:0,fonts:None,language:None,
         }
+    }
+    pub fn with_fonts(mut self, fonts: Arc<dyn layer_text::FontSource + Send + Sync>) -> Self { self.fonts = Some(fonts); self }
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        let tag = language.into();
+        self.language = (!tag.trim().is_empty()).then_some(tag);
+        self
     }
     pub fn with_writer(mut self,writer:AssetWriter)->Self {self.writer=Some(writer);self}
     pub fn writer(&self)->Option<&AssetWriter> {self.writer.as_ref()}
@@ -948,6 +1019,20 @@ impl ImageImportBatch {
             return self.append(
                 name.to_string(),
                 (*composite.image).clone(),
+                cancelled.load(std::sync::atomic::Ordering::Acquire),
+            );
+        }
+        if layer_svg::sniff_svg(&prefix) {
+            let mut svg_limits = layer_svg::SvgImportLimits::from_app_limits(ProjectLimits::for_import(), limits);
+            svg_limits.language = self.language.clone();
+            let bytes = layer_svg::read_bounded(&mut reader, &svg_limits, cancelled)
+                .map_err(|err| crate::import_report::encode_svg_import_error(&err))?;
+            let fonts = self.fonts.as_ref().map(|f| f.as_ref() as &dyn layer_text::FontSource);
+            let source = layer_svg::render_svg_source_image(&bytes, &svg_limits, cancelled, fonts)
+                .map_err(|err| crate::import_report::encode_svg_import_error(&err))?;
+            return self.append(
+                name.to_string(),
+                (*source).clone(),
                 cancelled.load(std::sync::atomic::Ordering::Acquire),
             );
         }
@@ -1986,6 +2071,7 @@ mod tests {
             ProjectLimits::default(),
             photo_limits(),
             &AtomicBool::new(false),
+            None,
             |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
             |reader, limit, cancel| {
                 package_spool_in(
@@ -2035,6 +2121,7 @@ mod tests {
             ProjectLimits::default(),
             photo_limits(),
             &AtomicBool::new(false),
+            None,
             |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
             |reader, limit, cancel| {
                 let file = package_spool_in(
@@ -2663,5 +2750,107 @@ mod tests {
             assert_eq!(imported.project.composition().size, [256, 256], "{name}");
             assert_eq!(imported.project.scene().order().len(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn svg_open_drop_gallery_report_and_paste_follow_shared_import_policy() {
+        use std::io::Write;
+        let cancel = AtomicBool::new(false);
+        let svg = br##"<?xml version="1.0" encoding="UTF-8"?>
+        <svg xmlns="http://www.w3.org/2000/svg" width="240" height="160">
+          <defs>
+            <filter id="blur"><feGaussianBlur stdDeviation="2"/></filter>
+          </defs>
+          <rect id="card" x="10" y="10" width="120" height="80" fill="#336699"/>
+          <circle id="glow" cx="180" cy="80" r="30" fill="#ff5500" filter="url(#blur)"/>
+        </svg>"##;
+
+        let opened = read_import(
+            std::io::Cursor::new(svg.as_slice()),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("poster.svg"),
+            ProjectLimits::for_import(),
+            photo_limits(),
+            &cancel,
+        )
+        .unwrap();
+        let ImportOutcome::Editable(imported) = opened else {
+            panic!("expected editable SVG drawing");
+        };
+        assert_eq!(imported.source, ImportSource::Svg);
+        assert_eq!(imported.psd_source_name.as_deref(), Some("poster.svg"));
+        assert_eq!(imported.source.adoption_location(Some(DocumentLocation { uri: "file:///a.svg".into(), name: "a.svg".into() })), None);
+        assert_eq!(imported.project.composition().size, [240, 160]);
+        assert!(imported.project.artwork.vectors.iter().count() >= 1);
+        assert_eq!(imported.project.artwork.objects.iter().count(), 1);
+        let report = imported.project.import_report().expect("filter produces report");
+        for lang in [crate::UiLanguage::English, crate::UiLanguage::Japanese, crate::UiLanguage::German] {
+            let loc = crate::Localizer::shared(lang);
+            let view = crate::import_report::build_import_report_view(
+                &imported.project,
+                report,
+                &crate::import_report::ImportReportState::default(),
+                false,
+                &loc,
+            );
+            assert!(!view.sections.is_empty());
+            assert!(!view.has_saved_image_actions);
+            assert!(view.subtitle.contains("poster.svg"));
+        }
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(svg).unwrap();
+        let svgz = gz.finish().unwrap();
+        let opened_gz = read_import(
+            std::io::Cursor::new(&svgz),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("poster.svgz"),
+            ProjectLimits::for_import(),
+            photo_limits(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(matches!(opened_gz, ImportOutcome::Editable(d) if d.source == ImportSource::Svg));
+
+        assert!(ImportIntent::is_drawing_path(std::path::Path::new("art.svg")));
+        assert!(ImportIntent::is_drawing_path(std::path::Path::new("art.svgz")));
+        assert_eq!(
+            FileDropTarget::Canvas.intent(Some(&["art.svg"])),
+            Ok(ImportIntent::Open)
+        );
+        assert_eq!(
+            FileDropTarget::Gallery.intent(Some(&["a.svg", "b.svgz"])),
+            Ok(ImportIntent::Open)
+        );
+        assert_eq!(
+            crate::gallery::classify_import_file_kind("art.svg", b""),
+            crate::GalleryImportFileKind::Svg
+        );
+        assert_eq!(
+            crate::gallery::classify_import_file_kind("mystery", svg),
+            crate::GalleryImportFileKind::Svg
+        );
+        assert_eq!(
+            crate::gallery::listed_import_kind("art.svgz"),
+            Some(crate::GalleryImportFileKind::Svg)
+        );
+
+        let en = crate::Localizer::shared(crate::UiLanguage::English);
+        let bomb = br#"<!DOCTYPE svg [<!ENTITY a "xxxxxxxxxx"><!ENTITY b "&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg">&b;</svg>"#;
+        let err = read_import(
+            std::io::Cursor::new(bomb.as_slice()),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("bomb.svg"),
+            ProjectLimits::for_import(),
+            photo_limits(),
+            &cancel,
+        )
+        .err()
+        .expect("entity bomb must fail cleanly");
+        assert_eq!(err, crate::PSD_ERROR_TOO_LARGE);
+        assert!(!crate::localize_psd_error(err, &en).is_empty());
     }
 }

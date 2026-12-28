@@ -21,6 +21,7 @@ pub const PSD_ERROR_TOO_LARGE: &str = "capy:psd:too-large";
 pub const PSD_ERROR_DAMAGED: &str = "capy:psd:damaged";
 pub const PSD_ERROR_UNSUPPORTED_COLOR_PROFILE: &str = "capy:psd:unsupported-color-profile";
 pub const PSD_ERROR_WORKER_UNAVAILABLE: &str = "capy:psd:worker-unavailable";
+pub const SVG_ERROR_PENDING_FONTS: &str = "capy:svg:pending-fonts";
 
 pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> String {
     match err {
@@ -43,6 +44,23 @@ pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> 
         | layer_psd::PsdImportError::NoMergedImage
         | layer_psd::PsdImportError::DocumentValidation(_)
         | layer_psd::PsdImportError::Io(_) => PSD_ERROR_DAMAGED.into(),
+    }
+}
+
+pub fn encode_svg_import_error(err: &layer_svg::SvgImportError) -> String {
+    match err {
+        layer_svg::SvgImportError::Cancelled => "Image import cancelled".into(),
+        layer_svg::SvgImportError::PendingFonts => SVG_ERROR_PENDING_FONTS.into(),
+        layer_svg::SvgImportError::TooLarge(_)
+        | layer_svg::SvgImportError::EntityLimitExceeded
+        | layer_svg::SvgImportError::DepthLimitExceeded
+        | layer_svg::SvgImportError::ElementLimitExceeded
+        | layer_svg::SvgImportError::UseLimitExceeded
+        | layer_svg::SvgImportError::UnsupportedDimension { .. } => PSD_ERROR_TOO_LARGE.into(),
+        layer_svg::SvgImportError::NotSvg
+        | layer_svg::SvgImportError::InvalidXml(_)
+        | layer_svg::SvgImportError::InvalidSvg(_)
+        | layer_svg::SvgImportError::Io(_) => PSD_ERROR_DAMAGED.into(),
     }
 }
 
@@ -251,6 +269,35 @@ fn substituted_blend_label(original: ImportSubstitutedBlend, l: &Localizer) -> A
     })
 }
 
+fn is_svg_source_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+}
+
+fn svg_unrecognized_data_row(key: &str, l: &Localizer) -> Option<(String, String, String)> {
+    let (bucket, msg) = match key {
+        "SVG filter" => ("svg_filter", MessageId::DOCUMENTS_IMPORT_REPORT_SVG_FILTER),
+        "SVG mask" => ("svg_mask", MessageId::DOCUMENTS_IMPORT_REPORT_SVG_MASK),
+        "SVG pattern" => ("svg_pattern", MessageId::DOCUMENTS_IMPORT_REPORT_SVG_PATTERN),
+        "SVG mesh gradient" => (
+            "svg_mesh_gradient",
+            MessageId::DOCUMENTS_IMPORT_REPORT_SVG_MESH_GRADIENT,
+        ),
+        "SVG picture" => ("svg_picture", MessageId::DOCUMENTS_IMPORT_REPORT_SVG_PICTURE),
+        "SVG foreignObject" => (
+            "svg_foreign_object",
+            MessageId::DOCUMENTS_IMPORT_REPORT_SVG_FOREIGN_OBJECT,
+        ),
+        "External SVG link" => (
+            "svg_external_link",
+            MessageId::DOCUMENTS_IMPORT_REPORT_SVG_EXTERNAL_LINK,
+        ),
+        _ => return None,
+    };
+    Some((bucket.into(), l.text(msg).to_string(), String::new()))
+}
+
 fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, String, String) {
     let t = |id: MessageId| l.text(id).to_string();
     match kind {
@@ -352,11 +399,14 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
                 other => other.to_owned(),
             },
         ),
-        ImportReportKind::UnrecognizedLayerData { key } => (
-            "unrecognized_layer_data".into(),
-            t(MessageId::DOCUMENTS_IMPORT_REPORT_UNRECOGNIZED_DATA),
-            key.clone(),
-        ),
+        ImportReportKind::UnrecognizedLayerData { key } => svg_unrecognized_data_row(key, l)
+            .unwrap_or_else(|| {
+                (
+                    "unrecognized_layer_data".into(),
+                    t(MessageId::DOCUMENTS_IMPORT_REPORT_UNRECOGNIZED_DATA),
+                    key.clone(),
+                )
+            }),
         ImportReportKind::UnrecognizedLayerDataKeptPixels { key } => (
             "unrecognized_layer_data_kept_pixels".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_UNRECOGNIZED_DATA_KEPT),
@@ -677,6 +727,16 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_PRIMARY_IMAGE_ONLY),
             String::new(),
         ),
+        ImportReportKind::StandInFont { wanted, used } => {
+            let mut args = FluentArgs::new();
+            args.set("wanted", wanted.as_str());
+            args.set("used", used.as_str());
+            (
+                format!("stand_in_font:{wanted}:{used}"),
+                l.format(MessageId::DOCUMENTS_IMPORT_REPORT_STAND_IN_FONT, &args),
+                String::new(),
+            )
+        }
     }
 }
 
@@ -969,6 +1029,7 @@ pub(crate) fn build_import_report_view(
         l.format(MessageId::DOCUMENTS_IMPORT_REPORT_SUBTITLE, &subtitle_args)
     };
 
+    let from_svg = is_svg_source_name(&report.source_name);
     let not_imported_rows = build_rows(
         doc,
         report.items_in(ImportReportGroup::NotImported),
@@ -1031,7 +1092,7 @@ pub(crate) fn build_import_report_view(
         no_saved_image_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NO_SAVED_IMAGE),
         has_saved_image_actions: has_saved_composite_in_memory,
         file_had_saved_image: report.has_saved_composite,
-        saved_image_applicable: !photo_only,
+        saved_image_applicable: !photo_only && !from_svg,
         compare_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_COMPARE),
         use_flattened_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_USE_FLATTENED),
         sections,
@@ -1703,5 +1764,158 @@ mod tests {
                 assert!(!row.title.contains("uCMY"));
             }
         }
+    }
+
+    #[test]
+    fn stand_in_font_rows_group_by_name_pair_across_locales() {
+        let en = Localizer::shared(UiLanguage::English);
+        let doc = crate::new_drawing(16, 16, &en).unwrap();
+        let record = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "Pond Fair.svg".into(),
+            items: vec![
+                ImportReportItem {
+                    kind: ImportReportKind::StandInFont {
+                        wanted: "Brandon".into(),
+                        used: "Oswald".into(),
+                    },
+                    occurrence_id: None,
+                    layer_name: Some("Headline".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::StandInFont {
+                        wanted: "Brandon".into(),
+                        used: "Oswald".into(),
+                    },
+                    occurrence_id: None,
+                    layer_name: Some("Banner".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::StandInFont {
+                        wanted: "Helvetica".into(),
+                        used: "Arimo".into(),
+                    },
+                    occurrence_id: None,
+                    layer_name: Some("Caption".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+            ],
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        let view = build_import_report_view(&doc, &record, &ImportReportState::default(), false, &en);
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(view.sections[0].group, ImportReportGroup::Converted);
+        assert_eq!(view.sections[0].rows.len(), 2);
+        assert_eq!(view.sections[0].rows[0].title, "Stand-in font: Brandon, using Oswald");
+        assert_eq!(
+            view.sections[0].rows[0].layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            vec!["Headline", "Banner"]
+        );
+        assert_eq!(view.sections[0].rows[1].title, "Stand-in font: Helvetica, using Arimo");
+        assert_eq!(
+            view.sections[0].rows[1].layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            vec!["Caption"]
+        );
+        for language in UiLanguage::ALL {
+            let loc = Localizer::shared(language);
+            let localized = build_import_report_view(&doc, &record, &ImportReportState::default(), false, &loc);
+            assert_eq!(localized.sections[0].rows.len(), 2);
+            assert!(localized.sections[0].rows[0].title.contains("Brandon"));
+            assert!(localized.sections[0].rows[0].title.contains("Oswald"));
+        }
+    }
+
+    #[test]
+    fn svg_import_report_keys_use_plain_localized_words_without_photoshop() {
+        let en = Localizer::shared(UiLanguage::English);
+        let doc = crate::new_drawing(16, 16, &en).unwrap();
+        let layer_handle = doc.scene().order()[0];
+        let svg_keys = [
+            ("SVG filter", "Effect"),
+            ("SVG mask", "Mask"),
+            ("SVG pattern", "Pattern fill"),
+            ("SVG mesh gradient", "Mesh gradient"),
+            ("SVG picture", "Picture"),
+            ("SVG foreignObject", "Embedded web content"),
+            ("External SVG link", "Picture from another file"),
+        ];
+        let items: Vec<ImportReportItem> = svg_keys
+            .iter()
+            .enumerate()
+            .map(|(idx, (key, _))| ImportReportItem {
+                kind: ImportReportKind::UnrecognizedLayerData { key: (*key).into() },
+                occurrence_id: None,
+                layer_name: (idx < 6).then(|| format!("Layer {idx}")),
+                hidden: false,
+                fonts: Vec::new(),
+            })
+            .collect();
+        let report = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "Poster.svg".into(),
+            items,
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        let state = ImportReportState::default();
+        let en_view = build_import_report_view(&doc, &report, &state, false, &en);
+        assert!(!en_view.saved_image_applicable);
+        let en_titles: Vec<&str> = en_view.sections[0].rows.iter().map(|r| r.title.as_str()).collect();
+        for (_, expected) in svg_keys {
+            assert!(en_titles.contains(&expected), "missing {expected:?}: {en_titles:?}");
+        }
+        for language in UiLanguage::ALL {
+            let loc = Localizer::shared(language);
+            let view = build_import_report_view(&doc, &report, &state, false, &loc);
+            assert!(!view.saved_image_applicable);
+            assert_eq!(view.sections[0].rows.len(), svg_keys.len());
+            for row in &view.sections[0].rows {
+                assert!(!row.title.is_empty());
+                for bad in ["SVG", "Photoshop", "foreignObject"] {
+                    assert!(!row.title.contains(bad), "{language:?}: {}", row.title);
+                    assert!(row.layers.iter().all(|l| !l.detail.contains(bad)), "{language:?}: {:?}", row.layers);
+                }
+            }
+            for (key, _) in svg_keys {
+                let note = ImportNoteRecord {
+                    occurrence: layer_handle,
+                    items: vec![ImportReportKind::UnrecognizedLayerData { key: key.into() }],
+                };
+                let summary = format_layer_import_note(1, &note, &loc).unwrap().summary;
+                for bad in ["SVG", "Photoshop", "foreignObject"] {
+                    assert!(!summary.contains(bad), "{language:?} {key}: {summary}");
+                }
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let unnamed_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">
+            <defs><filter id="b"><feGaussianBlur stdDeviation="2"/></filter></defs>
+            <rect x="4" y="4" width="20" height="20" fill="#2244aa"/>
+            <rect x="30" y="30" width="20" height="20" fill="#aa2244" filter="url(#b)"/>
+            <rect id="HeroGlow" x="52" y="30" width="20" height="20" fill="#22aa44" filter="url(#b)"/>
+        </svg>"##;
+        let unnamed = layer_svg::import_svg_bytes(
+            unnamed_svg,
+            "layers.svg",
+            &layer_svg::SvgImportLimits::default(),
+            &cancel,
+        )
+        .unwrap();
+        let names: Vec<String> = unnamed
+            .document
+            .scene()
+            .order()
+            .iter()
+            .filter_map(|&h| unnamed.document.scene().occurrence(h).map(|occ| occ.name.to_string()))
+            .collect();
+        assert!(names.contains(&"Shapes".to_owned()) && names.contains(&"Picture".to_owned()) && names.contains(&"HeroGlow".to_owned()), "{names:?}");
+        assert!(names.iter().all(|n| n != "Rasterized SVG" && n != "Vectors"), "{names:?}");
     }
 }

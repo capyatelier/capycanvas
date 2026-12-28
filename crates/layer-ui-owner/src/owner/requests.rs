@@ -872,6 +872,7 @@ impl HostRequests {
         let psd_worker = if cfg!(target_arch = "wasm32") { self.psd_worker.clone() } else { None };
         let require_worker_for_layered = cfg!(target_arch = "wasm32");
         let yielder = self.worker.turn_yielder();
+        let fonts = self.fonts.clone();
         let cancel_check = control.clone();
         let opened = file.clone();
         let display_name = (!file.name().is_empty()).then(|| file.name().to_owned());
@@ -889,6 +890,7 @@ impl HostRequests {
                     psd_worker,
                     require_worker_for_layered,
                     yielder,
+                    Some(&fonts),
                 )
                 .await
             },
@@ -2544,6 +2546,7 @@ pub(super) async fn open_file_async(
     psd_worker: Option<WorkerLane>,
     require_worker_for_layered: bool,
     yielder: ctk_runtime::platform::TurnYielder,
+    fonts: Option<&crate::fonts::FontShop>,
 ) -> Result<Opened, String> {
     let (mut source, layered_tiff) = if require_worker_for_layered || psd_worker.is_some() {
         let prefix = file.read_prefix(layer_psd::procreate::SNIFF_PREFIX_BYTES).await.map_err(|e| e.to_string())?;
@@ -2598,7 +2601,31 @@ pub(super) async fn open_file_async(
         };
     }
     let _ = file.ensure_readable().await;
-    read_open(file, decoder, policy, localization, control.cancellation_flag(), ask)
+    let cancelled = control.cancellation_flag();
+    let Some(shop) = fonts else {
+        return read_open(file, decoder, policy, localization, cancelled, ask);
+    };
+    for attempt in 0..=16 {
+        let reader = file.read().map_err(|e| e.to_string())?;
+        match read_open_from_reader_with_limits_and_fonts(
+            file.clone(),
+            reader,
+            decoder,
+            policy,
+            layer_ui::photo_decode_limits(),
+            localization,
+            cancelled,
+            ask,
+            Some(shop.fonts.as_ref()),
+        ) {
+            Err(ref err)
+                if attempt < 16
+                    && err == layer_ui::SVG_ERROR_PENDING_FONTS
+                    && shop.load_wanted_fonts().await => {}
+            other => return other,
+        }
+    }
+    unreachable!()
 }
 
 pub(super) fn open_name(file: &FileHandle, localization: &Localizer) -> Arc<str> {
@@ -2623,15 +2650,40 @@ pub(super) fn read_open_from_reader_with_limits(
     cancelled: &AtomicBool,
     ask: bool,
 ) -> Result<Opened, String> {
+    read_open_from_reader_with_limits_and_fonts(
+        file,
+        reader,
+        decoder,
+        policy,
+        photo_limits,
+        localization,
+        cancelled,
+        ask,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_open_from_reader_with_limits_and_fonts(
+    file: FileHandle,
+    reader: Box<dyn ctk_runtime::services::ReadSeek>,
+    decoder: OpenPhotoDecoder,
+    policy: PhotoOpenPolicy,
+    photo_limits: layer_color::photo::DecodeLimits,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+    ask: bool,
+    fonts: Option<&dyn layer_text::FontSource>,
+) -> Result<Opened, String> {
     let name = open_name(&file, localization);
     #[cfg(target_arch = "wasm32")]
-    let outcome = layer_ui::read_import_with_decoder(
-        reader, layer_ui::ImportIntent::Open, policy, Arc::clone(&name), Default::default(), photo_limits, cancelled,
+    let outcome = layer_ui::read_import_with_decoder_and_fonts(
+        reader, layer_ui::ImportIntent::Open, policy, Arc::clone(&name), Some(localization), Default::default(), photo_limits, cancelled, fonts,
         |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
     )?;
     #[cfg(not(target_arch = "wasm32"))]
-    let outcome = layer_ui::read_import_with_layered_decoder(
-        reader, layer_ui::ImportIntent::Open, policy, Arc::clone(&name), localization, Default::default(), photo_limits, cancelled,
+    let outcome = layer_ui::read_import_with_layered_decoder_and_fonts(
+        reader, layer_ui::ImportIntent::Open, policy, Arc::clone(&name), localization, Default::default(), photo_limits, cancelled, fonts,
         |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
     )?;
     match outcome {
@@ -2643,7 +2695,7 @@ pub(super) fn read_open_from_reader_with_limits(
             let location = imported.source.adoption_location(file_location(&file, localization).ok());
             if ask && imported.interpretation_required(policy).is_some() { return Ok(Opened::Interpret(Box::new(imported), location)); }
             let fingerprint = imported.destination_fingerprint(cancelled)?;
-            let psd = (imported.source == layer_ui::ImportSource::Psd).then(|| OpenedPsd {
+            let psd = matches!(imported.source, layer_ui::ImportSource::Psd | layer_ui::ImportSource::Svg).then(|| OpenedPsd {
                 source_name: imported.psd_source_name.unwrap_or_else(|| name.to_string()),
                 saved_composite: imported.saved_composite,
             });

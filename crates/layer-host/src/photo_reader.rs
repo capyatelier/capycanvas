@@ -33,7 +33,13 @@ const THUMBNAIL_MAX_JPEG_WORKING_BYTES: usize = 768 << 20;
 const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
 const PREVIEW_BOUND: u32 = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
 
-pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
+pub fn thumbnail(
+    input: &mut dyn Input,
+    decode: PreviewDecoder,
+    import_limits: DecodeLimits,
+    cancelled: &AtomicBool,
+    fonts: Option<&dyn layer_text::FontSource>,
+) -> Result<layer_core::package::preview::Preview, String> {
     active(cancelled)?;
     let mut magic = [0; 8];
     input.read_exact(&mut magic).map_err(|e| e.to_string())?;
@@ -52,6 +58,33 @@ pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: D
     if magic.starts_with(b"PK\x03\x04") && layer_psd::is_procreate(&mut &mut *input) {
         let png = layer_psd::procreate::read_procreate_thumbnail(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
         return rgba(decode(&mut std::io::Cursor::new(png), limits, cancelled)?);
+    }
+    if layer_svg::maybe_svg_prefix(&magic) {
+        let mut sniff = vec![0u8; 4096];
+        let mut filled = 0usize;
+        while filled < sniff.len() {
+            match input.read(&mut sniff[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        sniff.truncate(filled);
+        input.rewind().map_err(|e| e.to_string())?;
+        if layer_svg::sniff_svg(&sniff) {
+            let svg_limits = layer_svg::SvgImportLimits::from_app_limits(
+                layer_core::ProjectLimits {
+                    dimension: limits.dimension,
+                    raster_bytes: limits.source_bytes as u64,
+                    ..layer_core::ProjectLimits::for_import()
+                },
+                limits,
+            );
+            let (extent, pixels) = layer_svg::render_svg_preview(&mut *input, PREVIEW_BOUND, &svg_limits, cancelled, fonts)
+                .map_err(|e| e.to_string())?;
+            return layer_core::package::preview::Preview::from_rgba(extent, pixels.into());
+        }
     }
     let psd = layer_psd::sniff_psd(&magic);
     let embedded = if jpeg {
@@ -323,7 +356,7 @@ mod tests {
         }
         let frame = b"\xff\xd8\xff\xc2\0\x11\x08\x15\x80\x20\x40\x03\x01\x22\0\x02\x11\x01\x03\x11\x01";
         let preview = |bytes| thumbnail(&mut std::io::Cursor::new(frame), admit,
-            DecodeLimits { source_bytes: bytes, codec_bytes: bytes, dimension: 16384 }, &AtomicBool::new(false));
+            DecodeLimits { source_bytes: bytes, codec_bytes: bytes, dimension: 16384 }, &AtomicBool::new(false), None);
         preview(640 << 20).unwrap();
         assert_eq!(preview(256 << 20).unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED);
     }
@@ -450,5 +483,15 @@ mod tests {
         assert_eq!(check_job(&active, future), Ok(()));
         assert_eq!(check_job(&active, expired).unwrap_err(), "Photo decoding timed out");
         assert_eq!(check_job(&cancelled, expired).unwrap_err(), "Image import cancelled");
+    }
+
+    #[test]
+    fn svg_renders_gallery_thumbnail() {
+        let svg = br##"<?xml version="1.0" encoding="UTF-8"?>
+        <svg xmlns="http://www.w3.org/2000/svg" width="160" height="80"><rect width="160" height="80" fill="#228844"/></svg>"##;
+        let limits = DecodeLimits { source_bytes: 16 << 20, codec_bytes: 16 << 20, dimension: 4096 };
+        let cancel = AtomicBool::new(false);
+        let thumb = thumbnail(&mut std::io::Cursor::new(svg.as_slice()), local_preview, limits, &cancel, None).unwrap();
+        assert_eq!(thumb.size(), [160, 80]);
     }
 }

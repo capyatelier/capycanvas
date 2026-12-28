@@ -100,7 +100,7 @@ pub use package_view::{PackageView, PackagePresentation, PackageViewSummary, Pac
 mod import_policy;
 mod asset_store;
 pub use asset_store::{AssetWriter,AssetStore,AssetResolver,AssetBinding,AssetResolveFn};
-pub use import_policy::{AssetWriteFuture,AssetWriteFn,DropFileKind,FileDropHint, FileDropRefusal, FileDropTarget, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import,read_import_backing,read_import_with_decoder,read_import_with_layered_decoder};
+pub use import_policy::{AssetWriteFuture,AssetWriteFn,DropFileKind,FileDropHint, FileDropRefusal, FileDropTarget, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import, read_import_backing, read_import_with_decoder, read_import_with_decoder_and_fonts, read_import_with_fonts, read_import_with_layered_decoder, read_import_with_layered_decoder_and_fonts};
 
 pub mod recovery;
 pub use session::layer_gestures::LayerGesture;
@@ -262,8 +262,8 @@ mod readout;
 pub use readout::{byte_share, byte_size, Chip, Meter, MeterRow, MeterSection, MeterSegment, MeterTone, Tip, TipLine};
 pub use session::{HistogramAction, HistogramMenuKind, HistogramToggleKind, HistogramView};
 pub use session::{
-    AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, ClipboardCapture, CloseDecision,
-    LARGE_CLIP_PIXELS, PasteMode, PixelClip, clipboard_color_changes,
+    AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, clipboard_placed_document, ClipboardCapture, CloseDecision,
+    LARGE_CLIP_PIXELS, PasteMode, PixelClip, PlacedItem, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
     ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, GallerySaveToken, pending_close_confirm,
     FilterPickerAction, FilterPickerState, FilterScope, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
@@ -2877,7 +2877,8 @@ pub use import_report::{
     IMPORT_REPORT_DIALOG_SIZE, ImportCompareBarView, ImportReportAction, ImportReportLayerEntry,
     ImportReportRowView, ImportReportSectionView, ImportReportView, LayerImportNoteView,
     PSD_ERROR_PLACE_NO_IMAGE, PSD_ERROR_TOO_LARGE, encode_psd_import_error,
-    format_import_report_short_summary, localize_psd_error, psd_import_error_message_id,
+    SVG_ERROR_PENDING_FONTS, encode_svg_import_error, format_import_report_short_summary, localize_psd_error,
+    psd_import_error_message_id,
 };
 pub use layer_color::{DocumentInfo, InspectedDocumentInfo};
 pub mod color_feature_error;

@@ -21,6 +21,7 @@ pub fn is_system_import_file(name: &str) -> bool {
 pub enum GalleryImportFileKind {
     Capy,
     Psd,
+    Svg,
     Image,
     Unsupported,
 }
@@ -35,6 +36,9 @@ pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImpor
     if layer_color::photo::has_photo_signature(prefix) {
         return GalleryImportFileKind::Image;
     }
+    if layer_svg::sniff_svg(prefix) {
+        return GalleryImportFileKind::Svg;
+    }
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let ext = base.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
     if ext.eq_ignore_ascii_case("capy") {
@@ -46,6 +50,9 @@ pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImpor
         || ext.eq_ignore_ascii_case("procreate")
     {
         return GalleryImportFileKind::Psd;
+    }
+    if ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz") {
+        return GalleryImportFileKind::Svg;
     }
     if !ext.is_empty()
         && layer_color::photo::extensions().any(|supported| ext.eq_ignore_ascii_case(supported))
@@ -63,7 +70,7 @@ pub fn listed_import_kind(file_name: &str) -> Option<GalleryImportFileKind> {
         return None;
     }
     match classify_import_file_kind(file_name, &[]) {
-        kind @ (GalleryImportFileKind::Psd | GalleryImportFileKind::Image) => Some(kind),
+        kind @ (GalleryImportFileKind::Psd | GalleryImportFileKind::Svg | GalleryImportFileKind::Image) => Some(kind),
         GalleryImportFileKind::Capy | GalleryImportFileKind::Unsupported => None,
     }
 }

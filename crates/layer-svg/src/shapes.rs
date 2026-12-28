@@ -672,7 +672,7 @@ impl<'a, 'input> ShapeBuilder<'a, 'input, '_> {
         let opacity = node.style.opacity.clamp(0.0, 1.0);
         let primary_clip = clips.pop();
         let extra_clips = clips;
-        let wrap = opacity < 0.9999 || primary_clip.is_some();
+        let wrap = opacity < 0.9999 || primary_clip.is_some() || items.len() > 1;
 
         for extra in &extra_clips {
             let mut cg = GroupItem::new(self.alloc_id());

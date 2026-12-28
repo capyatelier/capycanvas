@@ -23,10 +23,11 @@ use crate::services::DataRequest;
 
 const TEXT_TYPES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
 const PNG_TYPE: &str = "image/png";
+const SVG_TYPES: [&str; 2] = ["image/svg+xml", "image/x-inkscape-svg"];
 const URI_LIST_TYPE: &str = "text/uri-list";
 const TRANSFER_LIMIT: u64 = 512 << 20;
 
-fn drop_kinds() -> DataKinds { DataKinds::FILES | DataKinds::PNG | DataKinds::TEXT }
+fn drop_kinds() -> DataKinds { DataKinds::FILES | DataKinds::PNG | DataKinds::SVG | DataKinds::TEXT }
 
 #[derive(Default)]
 pub(super) struct OfferState {
@@ -41,13 +42,14 @@ fn offered(types: &[String], accept: DataKinds, app: Option<&'static str>) -> Ve
     [
         (DataKinds::TEXT, find(&TEXT_TYPES)),
         (DataKinds::PNG, find(&IMAGE_TYPES)),
+        (DataKinds::SVG, find(&SVG_TYPES)),
         (DataKinds::FILES, find(&[URI_LIST_TYPE])),
         (DataKinds::APP, app.and_then(|app| find(&[app]))),
     ].into_iter().filter(|(kind, _)| accept.contains(*kind)).filter_map(|(kind, media_type)| Some((kind, media_type?))).collect()
 }
 
 fn offered_kinds(types: &[String], app: Option<&'static str>) -> DataKinds {
-    offered(types, DataKinds::TEXT | DataKinds::PNG | DataKinds::FILES | DataKinds::APP, app).into_iter()
+    offered(types, DataKinds::TEXT | DataKinds::PNG | DataKinds::SVG | DataKinds::FILES | DataKinds::APP, app).into_iter()
         .fold(DataKinds::empty(), |kinds, (kind, _)| kinds | kind)
 }
 
@@ -73,6 +75,7 @@ fn read_payload(pipes: Vec<(DataKinds, PipeReader)>, app: Option<&'static str>) 
         match kind {
             DataKinds::TEXT => payload.text = Some(String::from_utf8_lossy(&bytes).into_owned()),
             DataKinds::PNG => payload.png = Some(bytes.into()),
+            DataKinds::SVG => payload.svg = Some(bytes.into()),
             DataKinds::FILES => payload.files = uri_list(&bytes),
             _ => payload.app = app.map(|media_type| AppData { media_type, bytes: bytes.into() }),
         }
@@ -427,5 +430,14 @@ mod tests {
         let types = source_types(&payload);
         assert_eq!(types.len(), TEXT_TYPES.len() + 1);
         assert!(types.iter().all(|(media_type, bytes)| (media_type == PNG_TYPE) == (**bytes == *b"png")));
+    }
+
+    #[test]
+    fn svg_clipboard_offers_map_to_svg_kind() {
+        let types = ["image/png", "image/svg+xml"].map(String::from);
+        assert_eq!(offered_kinds(&types, None), DataKinds::PNG | DataKinds::SVG);
+        assert_eq!(offered(&types, DataKinds::SVG, None), [(DataKinds::SVG, "image/svg+xml".to_owned())]);
+        let inkscape = ["image/x-inkscape-svg"].map(String::from);
+        assert_eq!(offered(&inkscape, DataKinds::SVG, None), [(DataKinds::SVG, "image/x-inkscape-svg".to_owned())]);
     }
 }

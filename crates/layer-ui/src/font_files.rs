@@ -114,6 +114,7 @@ impl LibraryFonts {
     fn shelf(&self) -> MutexGuard<'_, Shelf> { self.shelf.lock().unwrap_or_else(PoisonError::into_inner) }
 
     pub fn expect_fonts(&self) { self.shelf().unread = true; }
+    pub fn is_unread(&self) -> bool { self.shelf().unread }
     pub fn all_known(&self) { self.shelf().unread = false; }
     pub fn know_device(&self, faces: Vec<DeviceFace>) {
         let device = DeviceFonts::new(faces);
@@ -122,6 +123,21 @@ impl LibraryFonts {
     }
     pub fn offer_device(&self) { self.shelf().device_asks = true; }
     pub fn forget_rows(&self) { self.shelf().wanted_by_rows.clear(); }
+    fn file_for(shelf: &Shelf, key: FaceKey) -> Option<FontFile> {
+        let place = if let Some((font, file)) = shelf.device.face(key) {
+            FontPlace::Device { file: file.clone(), face: font.descriptor.face.map(|face| face as u32), postscript: font.descriptor.postscript.clone() }
+        } else if let Some(own) = shelf.own(key) {
+            FontPlace::Own(own.descriptor.digest?)
+        } else {
+            FontPlace::Packaged(
+                LISTED
+                    .get(key.0.checked_sub(1)? as usize)?
+                    .packed
+                    .map_or_else(|| EAST_ASIAN_FONT_FILE.into(), |packed| format!("fonts/{}", packed.file)),
+            )
+        };
+        Some(FontFile { key, place })
+    }
     pub fn next_file(&self) -> Option<FontFile> {
         let mut shelf = self.shelf();
         if shelf.fetching.is_some() { return None; }
@@ -129,19 +145,38 @@ impl LibraryFonts {
             let key = shelf.wanted.pop_front().or_else(|| shelf.wanted_by_rows.pop_front())?;
             if shelf.lacks(key) { break key; }
         };
-        let place = if let Some((font, file)) = shelf.device.face(key) {
-            FontPlace::Device { file: file.clone(), face: font.descriptor.face.map(|face| face as u32), postscript: font.descriptor.postscript.clone() }
-        } else if let Some(own) = shelf.own(key) {
-            FontPlace::Own(own.descriptor.digest?)
-        } else {
-            FontPlace::Packaged(LISTED[key.0 as usize - 1].packed.map_or_else(|| EAST_ASIAN_FONT_FILE.into(), |packed| format!("fonts/{}", packed.file)))
-        };
+        let file = Self::file_for(&shelf, key)?;
         shelf.fetching = Some(key);
-        Some(FontFile { key, place })
+        Some(file)
+    }
+    pub fn take_wanted_files(&self) -> Vec<FontFile> {
+        let mut shelf = self.shelf();
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(key) = shelf.wanted.pop_front() {
+            if !seen.insert(key) || shelf.held.contains_key(&key) || shelf.missing.contains(&key) {
+                continue;
+            }
+            match Self::file_for(&shelf, key) {
+                Some(file) => files.push(file),
+                None => { shelf.missing.insert(key); }
+            }
+        }
+        files
     }
     pub fn arrived(&self, file: FontFile, font: Option<FontData>) {
         let mut shelf = self.shelf();
         shelf.fetching = None;
+        Self::finish_file(&mut shelf, file, font);
+    }
+    pub fn install_file(&self, file: FontFile, font: Option<FontData>) {
+        let mut shelf = self.shelf();
+        if shelf.fetching == Some(file.key) {
+            shelf.fetching = None;
+        }
+        Self::finish_file(&mut shelf, file, font);
+    }
+    fn finish_file(shelf: &mut Shelf, file: FontFile, font: Option<FontData>) {
         match font {
             Some(mut font) => {
                 let letters = font.letters.take();
@@ -238,7 +273,23 @@ impl FontSource for LibraryFonts {
     }
 }
 
+pub struct LoadedFonts<'a>(&'a LibraryFonts);
+
+impl FontSource for LoadedFonts<'_> {
+    fn candidates(&self, query: &Query) -> Candidates {
+        Candidates { pending_index: None, ..self.0.candidates(query) }
+    }
+    fn load(&self, key: FaceKey) -> Load {
+        match self.0.load_or(key, |_| ()) {
+            Load::Pending(_) => Load::Unavailable,
+            other => other,
+        }
+    }
+    fn covers(&self, key: FaceKey, sequence: &str) -> Option<bool> { self.0.covers(key, sequence) }
+}
+
 impl LibraryFonts {
+    pub fn loaded_only(&self) -> LoadedFonts<'_> { LoadedFonts(self) }
     fn load_or(&self, key: FaceKey, ask: impl FnOnce(&mut Shelf)) -> Load {
         if let Some(last) = self.last_resort.as_ref().filter(|_| key == LAST_RESORT) {
             return Load::Ready(FontDataSource::WholeFile { bytes: last.file.into(), face_index: 0, digest: None, digest_checked: false });

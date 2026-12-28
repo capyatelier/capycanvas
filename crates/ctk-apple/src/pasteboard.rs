@@ -1,4 +1,4 @@
-use crate::services::{PNG_TYPE, TEXT_TYPE};
+use crate::services::{PNG_TYPE, SVG_MIME_TYPE, SVG_TYPE, TEXT_TYPE};
 use ctk_runtime::services::{AppData, DataKinds, DataPayload, ServiceError};
 use objc2::rc::Retained;
 use objc2_foundation::{NSData, NSString};
@@ -17,6 +17,7 @@ fn payload(accept: DataKinds, app: Option<&'static str>, read: impl Fn(&str) -> 
     let payload = DataPayload {
         text: wanted(DataKinds::TEXT).then(|| read(TEXT_TYPE)).flatten().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
         png: wanted(DataKinds::PNG).then(|| read(PNG_TYPE)).flatten().map(Into::into),
+        svg: wanted(DataKinds::SVG).then(|| read(SVG_TYPE).or_else(|| read(SVG_MIME_TYPE))).flatten().map(Into::into),
         files: if wanted(DataKinds::FILES) { file_urls().iter().filter_map(|url| crate::drop::file(url)).collect() } else { Vec::new() },
         app: app.filter(|_| wanted(DataKinds::APP)).and_then(|media_type| Some(AppData { media_type, bytes: read(media_type)?.into() })),
     };

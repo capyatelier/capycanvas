@@ -2472,6 +2472,16 @@ fn report_json_round_trips_and_groups_every_kind() {
                 hidden: true,
                 fonts: vec!["Helvetica".into()],
             },
+            crate::ReportItem {
+                kind: ReportKind::StandInFont {
+                    wanted: "Brandon".into(),
+                    used: "Oswald".into(),
+                },
+                occurrence_id: Some(layer_core::PortableId::random()),
+                layer_name: Some("Headline".into()),
+                hidden: false,
+                fonts: Vec::new(),
+            },
         ],
         extras: DocumentExtrasCounts {
             layer_comps: 1,
@@ -2480,7 +2490,7 @@ fn report_json_round_trips_and_groups_every_kind() {
         has_saved_composite: true,
     };
     assert_eq!(report.items_in(ReportGroup::NotImported).count(), 1);
-    assert_eq!(report.items_in(ReportGroup::Converted).count(), 1);
+    assert_eq!(report.items_in(ReportGroup::Converted).count(), 2);
     assert!(report.has_not_imported());
     assert!(!report.is_clean());
     assert_eq!(report.marked_occurrence_ids().len(), 1);

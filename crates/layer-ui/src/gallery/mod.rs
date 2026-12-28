@@ -582,7 +582,10 @@ impl GalleryImportable {
     }
 
     pub fn layered(&self) -> bool {
-        listed_import_kind(self.file_name()) == Some(GalleryImportFileKind::Psd)
+        matches!(
+            listed_import_kind(self.file_name()),
+            Some(GalleryImportFileKind::Psd | GalleryImportFileKind::Svg)
+        )
     }
 }
 

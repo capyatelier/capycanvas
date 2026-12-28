@@ -19,6 +19,7 @@ layer-text = { path = "../layer-text" }
 font-library = { path = "../font-library" }
 layer-engine = { path = "../layer-engine" }
 layer-psd = { path = "../layer-psd" }
+layer-svg = { path = "../layer-svg" }
 layer-render = { path = "../layer-render" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

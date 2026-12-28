@@ -2237,4 +2237,113 @@ mod clipboard_checks {
         invoke(&mut target, CommandId::Undo);
         assert_live_artwork_eq(target.engine.document(), &before_target);
     }
+
+    #[test]
+    fn pasting_multiple_svgs_and_mixed_images_keeps_order_in_one_undo_step() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let svg_a = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><title>AlphaSvg</title><rect x="5" y="5" width="80" height="40" fill="#336699"/></svg>"##;
+        let svg_b = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><title>BetaSvg</title><circle cx="50" cy="30" r="20" fill="#cc3344"/></svg>"##;
+        let doc_a = layer_svg::import_svg_bytes(svg_a, "a.svg", &layer_svg::SvgImportLimits::default(), &cancel).unwrap().document;
+        let doc_b = layer_svg::import_svg_bytes(svg_b, "b.svg", &layer_svg::SvgImportLimits::default(), &cancel).unwrap().document;
+
+        let mut s = clip_session();
+        let before = s.engine.document().scene().order().len();
+        let undo_before = s.engine.undo_len();
+        let ctx = s.image_placement_context(None, None).unwrap();
+        s.paste_placed_items(
+            vec![
+                PlacedItem::Svg(Box::new(doc_a.clone())),
+                PlacedItem::Svg(Box::new(doc_b.clone())),
+            ],
+            PasteMode::Paste,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.engine.document().scene().order().len(), before + 2);
+        assert_eq!(s.engine.undo_len(), undo_before + 1);
+        let names: Vec<String> = s
+            .engine
+            .document()
+            .scene()
+            .order()
+            .iter()
+            .take(2)
+            .map(|&h| s.engine.document().scene().occurrence(h).unwrap().name.to_string())
+            .collect();
+        assert_eq!(names, vec!["AlphaSvg", "BetaSvg"]);
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().scene().order().len(), before);
+
+        let pic_1 = Arc::unwrap_or_clone(rgba8_source([20, 20], |_, _| [10, 200, 30, 255]));
+        let pic_2 = Arc::unwrap_or_clone(rgba8_source([24, 16], |_, _| [200, 30, 10, 255]));
+        let ctx2 = s.image_placement_context(None, None).unwrap();
+        s.paste_placed_items(
+            vec![
+                PlacedItem::Image("FirstPhoto".into(), pic_1),
+                PlacedItem::Svg(Box::new(doc_a)),
+                PlacedItem::Image("SecondPhoto".into(), pic_2),
+            ],
+            PasteMode::Paste,
+            &ctx2,
+            true,
+        )
+        .unwrap();
+        assert_eq!(s.engine.document().scene().order().len(), before + 3);
+        assert_eq!(s.engine.undo_len(), undo_before + 1);
+        let mixed_names: Vec<String> = s
+            .engine
+            .document()
+            .scene()
+            .order()
+            .iter()
+            .take(3)
+            .map(|&h| s.engine.document().scene().occurrence(h).unwrap().name.to_string())
+            .collect();
+        assert_eq!(mixed_names, vec!["FirstPhoto", "AlphaSvg", "SecondPhoto"]);
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().scene().order().len(), before);
+
+        let loc = Localizer::shared(UiLanguage::English);
+        let new_svgs = clipboard_placed_document(
+            vec![
+                PlacedItem::Svg(Box::new(doc_b.clone())),
+                PlacedItem::Svg(Box::new(
+                    layer_svg::import_svg_bytes(svg_a, "a.svg", &layer_svg::SvgImportLimits::default(), &cancel)
+                        .unwrap()
+                        .document,
+                )),
+            ],
+            PhotoOpenPolicy::default(),
+            &loc,
+        )
+        .unwrap();
+        assert_eq!(new_svgs.composition().size, [120, 80]);
+        let new_names: Vec<String> = new_svgs
+            .scene()
+            .order()
+            .iter()
+            .map(|&h| new_svgs.scene().occurrence(h).unwrap().name.to_string())
+            .collect();
+        assert_eq!(new_names, vec!["BetaSvg", "AlphaSvg"]);
+
+        let pic = Arc::unwrap_or_clone(rgba8_source([20, 90], |_, _| [10, 200, 30, 255]));
+        let new_mixed = clipboard_placed_document(
+            vec![
+                PlacedItem::Image("PhotoOne".into(), pic),
+                PlacedItem::Svg(Box::new(doc_b)),
+            ],
+            PhotoOpenPolicy::default(),
+            &loc,
+        )
+        .unwrap();
+        assert_eq!(new_mixed.composition().size, [100, 90]);
+        let mixed_doc_names: Vec<String> = new_mixed
+            .scene()
+            .order()
+            .iter()
+            .map(|&h| new_mixed.scene().occurrence(h).unwrap().name.to_string())
+            .collect();
+        assert_eq!(mixed_doc_names, vec!["PhotoOne", "BetaSvg"]);
+    }
 }

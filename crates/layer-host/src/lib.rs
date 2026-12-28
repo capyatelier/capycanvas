@@ -13,6 +13,8 @@ pub mod psd_export;
 pub mod export_worker;
 pub mod svg_export;
 mod svg_text;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod svg_import_proof_tests;
 pub mod gallery;
 pub mod gpu;
 #[cfg(not(target_arch="wasm32"))]

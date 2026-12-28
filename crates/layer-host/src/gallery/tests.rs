@@ -1816,10 +1816,10 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
     assert_eq!(sky.preview_size, None);
 
     let source = |file: &GalleryImportable| block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap();
-    let preview = source(&sky).decode(crate::photo_reader::local_preview).unwrap();
+    let preview = source(&sky).decode(crate::photo_reader::local_preview, None).unwrap();
     assert_eq!(preview.size(), [512, 256]);
     assert!(preview.pixels()[1].abs_diff(90) <= 1 && preview.pixels()[3] == 255);
-    assert!(source(&broken).decode(crate::photo_reader::local_preview).is_none());
+    assert!(source(&broken).decode(crate::photo_reader::local_preview, None).is_none());
     assert_eq!(listed(&block(backend.list(2_000)).unwrap(), "Sky.png").preview_size, None);
 
     block(backend.put_thumbnail(&sky.id, sky.modified_ms, sky.bytes, ThumbMeta { canvas_size: Some(preview.size()), ..ThumbMeta::default() }, Some(ThumbImage::compact(&preview)), true));
@@ -1895,7 +1895,7 @@ fn every_openable_image_format_gets_a_tile_preview_even_past_the_thumbnail_pixel
     for (name, _, size) in files {
         let file = listing.importables.iter().find(|file| file.file_name() == name).unwrap_or_else(|| panic!("{name} is listed"));
         let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap()
-            .decode(crate::photo_reader::local_preview).unwrap_or_else(|| panic!("{name} has a tile preview"));
+            .decode(crate::photo_reader::local_preview, None).unwrap_or_else(|| panic!("{name} has a tile preview"));
         assert!(preview.size().iter().all(|side| (1..=512).contains(side)), "{name}: {:?}", preview.size());
         assert!(name != "Noise.png" || preview.size() == [512, 480]);
         if let Some(size) = size {
@@ -1936,7 +1936,7 @@ fn large_photos_use_embedded_jpegs_and_a_bad_preview_falls_back_to_the_original(
     assert_eq!(listing.importables.len(), 4);
     for file in listing.importables {
         let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap()
-            .decode(crate::photo_reader::local_preview).unwrap_or_else(|| panic!("{}", file.file_name()));
+            .decode(crate::photo_reader::local_preview, None).unwrap_or_else(|| panic!("{}", file.file_name()));
         let expected = match file.file_name() {
             "Big.jpg" => [8, 16],
             "Fallback.jpg" => [32, 48],
@@ -1968,7 +1968,7 @@ fn clip_thumbnails_come_from_the_embedded_preview_of_large_files_and_large_canva
     let listing = block(backend.list(1_000)).unwrap();
     for name in ["Big.clip", "Wide.clip"] {
         let file = listing.importables.iter().find(|file| file.file_name() == name).unwrap();
-        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap().decode(crate::photo_reader::local_preview).expect(name);
+        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap().decode(crate::photo_reader::local_preview, None).expect(name);
         assert_eq!(preview.size(), [16, 16], "{name}");
         assert!(preview.pixels()[..4].iter().zip([30, 140, 220, 255]).all(|(&got, want)| got.abs_diff(want) <= 1), "{name}: {:?}", &preview.pixels()[..4]);
     }
