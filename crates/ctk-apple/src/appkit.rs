@@ -270,8 +270,8 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let code = KeyCode::Mac(event.keyCode());
-            let editing = with_state(|state| state.ime().enabled()).unwrap_or(false);
-            if editing && text_input::editing_key_goes_to_text_system(code, modifiers(event)) {
+            let (editing, composing) = with_state(|state| (state.ime().enabled(), state.ime().marked_range_utf16().is_some())).unwrap_or((false, false));
+            if editing && text_input::editing_key_goes_to_text_system(code, modifiers(event), composing) {
                 self.ivars().key_down.replace(Some(event.retain()));
                 self.interpretKeyEvents(&NSArray::from_retained_slice(&[event.retain()]));
                 if self.ivars().key_down.take().is_some() {
@@ -345,9 +345,12 @@ define_class!(
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
-        fn set_marked_text(&self, string: &AnyObject, selected_range: NSRange, _replacement_range: NSRange) {
-            let input = text_input::marked_text(plain_text(string), selected_range.location..selected_range.end());
-            with_state(|state| state.text_input([input]));
+        fn set_marked_text(&self, string: &AnyObject, selected_range: NSRange, replacement_range: NSRange) {
+            let replacement = replacement_range.location..replacement_range.end();
+            with_state(|state| {
+                let inputs = text_input::marked_text(state.ime(), plain_text(string), selected_range.location..selected_range.end(), Some(replacement));
+                state.text_input(inputs);
+            });
         }
 
         #[unsafe(method(unmarkText))]
@@ -361,9 +364,12 @@ define_class!(
         }
 
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
-        fn attributed_substring_for_proposed_range(&self, range: NSRange, _actual_range: *mut NSRange) -> Option<Retained<NSAttributedString>> {
-            with_state(|state| state.ime().document_text(range.location..range.end()))
-                .map(|text| NSAttributedString::from_nsstring(&NSString::from_str(&text)))
+        fn attributed_substring_for_proposed_range(&self, range: NSRange, actual_range: *mut NSRange) -> Option<Retained<NSAttributedString>> {
+            let (text, actual) = with_state(|state| text_input::document_substring(state.ime(), range.location..range.end())).flatten()?;
+            if !actual_range.is_null() {
+                unsafe { *actual_range = ns_range(actual); }
+            }
+            Some(NSAttributedString::from_nsstring(&NSString::from_str(&text)))
         }
 
         #[unsafe(method(characterIndexForPoint:))]

@@ -363,8 +363,11 @@ define_class!(
 
         #[unsafe(method(setMarkedText:selectedRange:))]
         fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
-            let input = text_input::marked_text(text.map(NSString::to_string).unwrap_or_default(), selected.location..selected.end());
-            with_state(|state| state.text_input([input]));
+            let text = text.map(NSString::to_string).unwrap_or_default();
+            with_state(|state| {
+                let inputs = text_input::marked_text(state.ime(), text, selected.location..selected.end(), None);
+                state.text_input(inputs);
+            });
         }
 
         #[unsafe(method(unmarkText))]
@@ -579,10 +582,11 @@ fn route_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool)
 }
 
 fn edit_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool) -> bool {
+    let composing = with_state(|state| state.ime().marked_range_utf16().is_some()).unwrap_or(false);
     presses.iter().fold(false, |unhandled, press| {
         let text_system = press.key(mtm).is_some_and(|key| {
             let code = KeyCode::Hid(key.keyCode().0 as i64);
-            pressed && text_input::editing_key_goes_to_text_system(code, key_modifiers(key.modifierFlags()))
+            pressed && text_input::editing_key_goes_to_text_system(code, key_modifiers(key.modifierFlags()), composing)
                 && with_state(|state| state.own_key(code)).is_some()
         });
         unhandled | text_system | (!text_system && !press_key(mtm, &press, pressed))

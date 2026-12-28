@@ -18,10 +18,26 @@ pub(crate) enum TextInput {
     Key(KeyEvent),
 }
 
-pub(crate) fn marked_text(text: String, selected: Range<usize>) -> TextInput {
+pub(crate) fn marked_text(composer: &ImeComposer, text: String, selected: Range<usize>, replacement: Option<Range<usize>>) -> Vec<TextInput> {
+    let mut edits = Vec::new();
+    if let Some(range) = replacement.filter(|range| range.start != NOT_FOUND && range.start < range.end && composer.marked_range_utf16().is_none()) {
+        edits.push(TextInput::Edit(ImeEdit::ComposeAgain(range)));
+    }
     let len = ctk_runtime::ime::utf16_len(&text);
     let cursor = selected.start.min(len)..selected.end.min(len).max(selected.start.min(len));
-    TextInput::Edit(ImeEdit::Preedit { text, cursor: Some(cursor) })
+    edits.push(TextInput::Edit(ImeEdit::Preedit { text, cursor: Some(cursor) }));
+    edits
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn document_substring(composer: &ImeComposer, proposed: Range<usize>) -> Option<(String, Range<usize>)> {
+    if proposed.start == NOT_FOUND {
+        return None;
+    }
+    let len = composer.document_utf16_len();
+    let start = proposed.start.min(len);
+    let end = proposed.end.min(len).max(start);
+    Some((composer.document_text(start..end), start..end))
 }
 
 pub(crate) fn unmark_text() -> TextInput {
@@ -170,8 +186,14 @@ pub(crate) fn key_event(code: KeyCode, text: &str, base: &str, modifiers: KeyMod
     })
 }
 
-pub(crate) fn editing_key_goes_to_text_system(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    !modifiers.shortcut() && !code.modifier() && code.named(modifiers).is_none_or(|keysym| matches!(keysym, KEYSYM_RETURN | KEYSYM_BACKSPACE))
+pub(crate) fn editing_key_goes_to_text_system(code: KeyCode, modifiers: KeyModifiers, composing: bool) -> bool {
+    if code.modifier() {
+        return false;
+    }
+    if composing {
+        return !modifiers.primary();
+    }
+    !modifiers.shortcut() && code.named(modifiers).is_none_or(|keysym| matches!(keysym, KEYSYM_RETURN | KEYSYM_BACKSPACE))
 }
 
 #[cfg(test)]
@@ -198,9 +220,12 @@ mod tests {
         let replaced = routed(&mut composer, accent);
         assert_eq!(replaced[0].delete_before, 1);
         assert_eq!(composer.state().surrounding_text, "café é");
-        let marked = routed(&mut composer, vec![marked_text("にほ".into(), 2..2), marked_text("日本".into(), 0..2)]);
-        assert_eq!(marked[0].preedit_cursor, Some((6, 6)));
-        assert_eq!(marked[1].preedit_cursor, Some((0, 6)));
+        let marked_one = marked_text(&composer, "にほ".into(), 2..2, None);
+        let first = routed(&mut composer, marked_one);
+        let marked_two = marked_text(&composer, "日本".into(), 0..2, None);
+        let second = routed(&mut composer, marked_two);
+        assert_eq!(first[0].preedit_cursor, Some((6, 6)));
+        assert_eq!(second[0].preedit_cursor, Some((0, 6)));
         assert_eq!(composer.marked_range_utf16(), Some(6..8));
         assert_eq!(insert_text(&composer, "本".into(), Some(6..7)), [TextInput::Edit(ImeEdit::Commit("本".into()))]);
         let committed = routed(&mut composer, vec![unmark_text()]);
@@ -274,7 +299,7 @@ mod tests {
             for (text, modifiers) in [("™", option), ("2", plain)] {
                 assert_eq!(key_event(two, text, "2", modifiers, false, false), Some(KeyEvent::End(KeyEnd::Released(u32::from(b'2')))));
             }
-            assert!(editing_key_goes_to_text_system(two, option) && editing_key_goes_to_text_system(space, option));
+            assert!(editing_key_goes_to_text_system(two, option, false) && editing_key_goes_to_text_system(space, option, false));
         }
         let mut composer = ImeComposer::default();
         composer.set_state(ImeCursorState { enabled: true, ..Default::default() });
@@ -286,16 +311,72 @@ mod tests {
 
     #[test]
     fn t11_t12_apple_text_keys_go_to_the_text_system_while_editing() {
-        let plain = KeyModifiers::default();
-        assert!(editing_key_goes_to_text_system(KeyCode::Mac(0x0E), plain));
-        assert!(editing_key_goes_to_text_system(KeyCode::Mac(0x24), plain));
-        assert!(editing_key_goes_to_text_system(KeyCode::Hid(0x2A), plain));
-        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x35), plain));
-        assert!(!editing_key_goes_to_text_system(KeyCode::Hid(0x50), plain));
-        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x00), KeyModifiers { logo: true, ..plain }));
+        let plain = no_modifiers();
+        let command = KeyModifiers { logo: true, ..plain };
+        let ctrl = KeyModifiers { ctrl: true, ..plain };
+        let shift = KeyModifiers { shift: true, ..plain };
+        assert!(editing_key_goes_to_text_system(KeyCode::Mac(0x0E), plain, false));
+        assert!(editing_key_goes_to_text_system(KeyCode::Mac(0x24), plain, false));
+        assert!(editing_key_goes_to_text_system(KeyCode::Hid(0x2A), plain, false));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x35), plain, false));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Hid(0x50), plain, false));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x00), command, false));
+
+        for key in [
+            KeyCode::Mac(0x35), KeyCode::Mac(0x30), KeyCode::Mac(0x7B), KeyCode::Mac(0x7C),
+            KeyCode::Mac(0x7D), KeyCode::Mac(0x7E), KeyCode::Mac(0x74), KeyCode::Mac(0x79),
+            KeyCode::Mac(0x75), KeyCode::Mac(0x31),
+            KeyCode::Hid(0x29), KeyCode::Hid(0x2B), KeyCode::Hid(0x50), KeyCode::Hid(0x4F),
+            KeyCode::Hid(0x51), KeyCode::Hid(0x52), KeyCode::Hid(0x4B), KeyCode::Hid(0x4E),
+            KeyCode::Hid(0x4C), KeyCode::Hid(0x2C),
+        ] {
+            assert!(editing_key_goes_to_text_system(key, plain, true), "{key:?}");
+            assert!(editing_key_goes_to_text_system(key, shift, true), "shift {key:?}");
+        }
+        assert!(editing_key_goes_to_text_system(KeyCode::Mac(0x26), ctrl, true));
+        assert!(editing_key_goes_to_text_system(KeyCode::Hid(0x0D), ctrl, true));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x01), command, true));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x06), command, true));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Hid(0x16), command, true));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Hid(0x1D), command, true));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Mac(0x38), shift, true));
+        assert!(!editing_key_goes_to_text_system(KeyCode::Hid(0xE1), shift, true));
+
         let mut keys = ctk_runtime::ime::ComposedKeys::default();
         keys.own(KeyCode::Mac(0x0E).code());
         assert!(!keys.release_reaches_app(0x0E));
         assert!(keys.release_reaches_app(0x0E));
+    }
+
+    #[test]
+    fn mac_reconversion_replaces_the_target_range_instead_of_writing_twice() {
+        let mut composer = ImeComposer::default();
+        composer.set_state(ImeCursorState { enabled: true, surrounding_text: "日本です".into(), cursor_byte: 6, anchor_byte: 0, ..Default::default() });
+        assert_eq!(document_substring(&composer, 0..100), Some(("日本です".into(), 0..4)));
+        assert_eq!(document_substring(&composer, NOT_FOUND..NOT_FOUND), None);
+
+        let inputs = marked_text(&composer, "にほん".into(), 0..3, Some(0..2));
+        assert_eq!(inputs, [
+            TextInput::Edit(ImeEdit::ComposeAgain(0..2)),
+            TextInput::Edit(ImeEdit::Preedit { text: "にほん".into(), cursor: Some(0..3) }),
+        ]);
+        let events = routed(&mut composer, inputs);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].delete_before, events[0].delete_after, events[0].preedit.as_deref()), (0, 0, Some("にほん")));
+        assert_eq!(composer.document_text(0..5), "にほんです");
+        let updated = marked_text(&composer, "二本".into(), 0..2, Some(0..3));
+        assert_eq!(updated, [TextInput::Edit(ImeEdit::Preedit { text: "二本".into(), cursor: Some(0..2) })]);
+        let _ = routed(&mut composer, updated);
+        let committed = routed(&mut composer, vec![unmark_text()]);
+        assert_eq!(committed[0].commit.as_deref(), Some("二本"));
+        assert_eq!(composer.state().surrounding_text, "二本です");
+
+        composer.set_state(ImeCursorState { enabled: true, surrounding_text: "日本です".into(), cursor_byte: 6, anchor_byte: 6, ..Default::default() });
+        let adjacent = marked_text(&composer, "にほん".into(), 0..3, Some(0..2));
+        let events = routed(&mut composer, adjacent);
+        assert_eq!((events[0].delete_before, events[0].delete_after, events[0].preedit.as_deref()), (6, 0, Some("にほん")));
+        assert_eq!(composer.document_text(0..5), "にほんです");
+        let _ = routed(&mut composer, vec![unmark_text()]);
+        assert_eq!(composer.state().surrounding_text, "にほんです");
     }
 }
