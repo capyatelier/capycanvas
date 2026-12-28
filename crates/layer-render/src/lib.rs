@@ -585,10 +585,11 @@ impl DabStyle {
     }
 
     pub fn wet_substeps(&self) -> usize {
-        layer_core::BrushWetMix::substeps(self.spacing)
+        if self.wet_mix.mix_as_one { 1 } else { layer_core::BrushWetMix::substeps(self.spacing) }
     }
 
     pub fn wet_microbatch_k(&self) -> usize {
+        if self.wet_mix.mix_as_one { return 1; }
         let eff_spacing = self.spacing / self.wet_substeps() as f32;
         layer_core::BrushWetMix::stamps_at_once(eff_spacing).min(MAX_WET_STAMP_PLOTS / self.copies())
     }

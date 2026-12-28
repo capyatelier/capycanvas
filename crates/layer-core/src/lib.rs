@@ -1738,6 +1738,8 @@ pub struct BrushWetMix {
     pub transparency: WetTransparency,
     #[serde(default)]
     pub driven: bool,
+    #[serde(default)]
+    pub mix_as_one: bool,
 }
 
 impl BrushWetMix {
@@ -1755,6 +1757,7 @@ impl BrushWetMix {
             || self.attack < 1.0
             || self.over_paint != 0.0
             || self.driven
+            || self.mix_as_one
     }
 
     pub fn stamps_at_once(spacing: f32) -> usize {
@@ -1767,7 +1770,7 @@ impl BrushWetMix {
 
     pub fn lays_paint(&self) -> bool {
         self.transparency == WetTransparency::Fill
-            && (self.driven || self.charge > 0.0 && (self.dilution < 1.0 || self.wetness_jitter > 0.0))
+            && (self.driven || (self.charge > 0.0 || self.mix_as_one) && (self.dilution < 1.0 || self.wetness_jitter > 0.0))
     }
 
     pub fn blends_at_stroke(&self, blend_mode: BrushBlendMode) -> bool {
@@ -1793,6 +1796,7 @@ impl Default for BrushWetMix {
             over_paint: 0.0,
             transparency: WetTransparency::Fill,
             driven: false,
+            mix_as_one: false,
         }
     }
 }

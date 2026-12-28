@@ -17458,3 +17458,287 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
     }
     assert!(failures.is_empty(), "strip diverged from reduced canvas:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn mix_as_one_matches_measured_tablet_square_and_crossing() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::color::RgbSpace;
+    use layer_core::{AssetId, BrushTip, BrushWetMix, ColorMixSpace};
+
+    #[derive(Clone, Copy)]
+    enum Ground { White, Clear, HalfWhite }
+    #[derive(Clone, Copy)]
+    enum Metric { StraightR, Alpha, OverWhiteR, OverWhiteG }
+
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let sq_id = AssetId::from("test:mix-one-square");
+    r.upload_mask(&sq_id, 64, 64, 64, &vec![255u8; 64 * 64]).unwrap();
+
+    let srgb_lin = |rgb: [u8; 3]| [
+        RgbSpace::Srgb.decode(f64::from(rgb[0]) / 255.0) as f32,
+        RgbSpace::Srgb.decode(f64::from(rgb[1]) / 255.0) as f32,
+        RgbSpace::Srgb.decode(f64::from(rgb[2]) / 255.0) as f32,
+        1.0,
+    ];
+    let blue = srgb_lin([32, 96, 192]);
+    let pull_for = |stretch: f32| (20.0 * stretch) / (1.0 + 20.0 * stretch);
+
+    let run = |r: &mut WgpuRasterizer, extent: [u32; 2], base: Option<PaintBase>, style: DabStyle, dabs: &[Dab]| {
+        let mut doc = paint_document(extent, "mix-one-tablet");
+        paint_mut(&mut doc).base = base;
+        let tid = target(&doc);
+        submit_settled(r, FramePacket {
+            reset_layers: true,
+            dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        canonical_pixels(r)
+    };
+
+    let sample = |px: &[[f32; 4]], width: u32, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, metric: Metric| -> f64 {
+        let mut total = 0.0;
+        let mut count = 0u32;
+        for y in ys {
+            for x in xs.clone() {
+                let p = pixel_at(px, width, x, y);
+                let a = f64::from(p[3].clamp(0.0, 1.0));
+                let ch = |i: usize| if a > 1e-6 { RgbSpace::Srgb.encode((f64::from(p[i]) / a).clamp(0.0, 1.0)) } else { 0.0 };
+                total += 255.0 * match metric {
+                    Metric::StraightR => ch(0),
+                    Metric::Alpha => a,
+                    Metric::OverWhiteR => (1.0 - a) + ch(0) * a,
+                    Metric::OverWhiteG => (1.0 - a) + ch(1) * a,
+                };
+                count += 1;
+            }
+        }
+        total / f64::from(count)
+    };
+
+    let sq_extent = [1024u32, 192u32];
+    let k_10 = pull_for(0.1);
+    struct Case<'a>(&'a str, Ground, f32, f32, bool, &'a [(u32, Metric, f64, f64)]);
+    let square_cases = [
+        Case("50/50/10 tap white", Ground::White, 0.5, 0.5, false, &[(0, Metric::StraightR, 228.0, 2.0)]),
+        Case("50/50/10 tap clear", Ground::Clear, 0.5, 0.5, false, &[(0, Metric::Alpha, 128.0, 2.0)]),
+        Case("50/50/10 tap half-white", Ground::HalfWhite, 0.5, 0.5, false, &[(0, Metric::StraightR, 202.0, 2.0), (0, Metric::Alpha, 191.0, 2.0)]),
+        Case("50/50/10 line white", Ground::White, 0.5, 0.5, true, &[
+            (0, Metric::StraightR, 139.0, 3.0), (60, Metric::StraightR, 107.0, 3.0), (150, Metric::StraightR, 86.0, 3.0),
+            (300, Metric::StraightR, 78.0, 3.0), (500, Metric::StraightR, 76.0, 3.0), (740, Metric::StraightR, 76.0, 3.0),
+        ]),
+        Case("50/50/10 line clear", Ground::Clear, 0.5, 0.5, true, &[
+            (0, Metric::Alpha, 224.0, 3.0), (60, Metric::Alpha, 241.0, 3.0), (150, Metric::Alpha, 244.0, 3.0),
+            (300, Metric::Alpha, 245.0, 3.0), (500, Metric::Alpha, 245.0, 3.0), (740, Metric::Alpha, 245.0, 3.0),
+        ]),
+        Case("100/50/10 tap white", Ground::White, 1.0, 0.5, false, &[(0, Metric::StraightR, 144.0, 3.0)]),
+        Case("50/100/10 tap clear", Ground::Clear, 0.5, 1.0, false, &[(0, Metric::Alpha, 255.0, 3.0)]),
+        Case("50/100/10 line half-white start", Ground::HalfWhite, 0.5, 1.0, true, &[(0, Metric::StraightR, 120.0, 3.0)]),
+    ];
+
+    for Case(label, ground, amount, density, long_line, checks) in square_cases {
+        let charge = amount * amount;
+        let dilution = 1.0 - density;
+        let mut brush = wet_test_brush(
+            BrushWetMix { charge, dilution, pull: k_10, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default() },
+            BrushAccumulation::Flow,
+        );
+        brush.tip = BrushTip::Mask(sq_id.clone());
+        (brush.diameter, brush.spacing, brush.flow, brush.opacity, brush.color_rgba_linear) = (150.0, 0.04, 1.0, 1.0, blue);
+        let base = match ground {
+            Ground::White => Some(PaintBase::new(rgba8_source(sq_extent, |_, _| [255, 255, 255, 255]).into())),
+            Ground::Clear => None,
+            Ground::HalfWhite => Some(PaintBase::new(rgba8_source(sq_extent, |_, _| [255, 255, 255, 127]).into())),
+        };
+        let n = if long_line { 134usize } else { 1 };
+        let dabs: Vec<Dab> = (0..n).map(|i| Dab {
+            dilution,
+            contact: [1.0, 0.0, i as f32 * 0.04, 1.0],
+            material: [0.0, k_10, charge, 0.0],
+            ..make_dab([100.0 + i as f32 * 6.0, 96.0], 75.0, blue, 1.0, 1.0)
+        }).collect();
+        let px = run(&mut r, sq_extent, base, DabStyle::for_brush(&brush, StrokeTool::Brush), &dabs);
+        for &(offset, metric, expected, tol) in checks {
+            let cx = 100 + offset;
+            let got = sample(&px, sq_extent[0], (cx - 10)..(cx + 10), 86..106, metric);
+            assert!((got - expected).abs() <= tol, "measured tablet square {label} +{offset}: got {got:.2}, expected {expected:.2} ± {tol}");
+        }
+    }
+
+    let d05_extent = [1088u32, 96u32];
+    let k_50 = pull_for(0.5);
+    let mut d05_brush = wet_test_brush(
+        BrushWetMix { charge: 0.25, dilution: 0.5, pull: k_50, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default() },
+        BrushAccumulation::Flow,
+    );
+    (d05_brush.diameter, d05_brush.spacing, d05_brush.flow, d05_brush.opacity, d05_brush.color_rgba_linear) = (40.0, 0.4, 1.0, 1.0, [0.0, 0.0, 0.0, 1.0]);
+    let d05_base = PaintBase::new(rgba8_source(d05_extent, |x, _| if (781..900).contains(&x) { [255, 0, 0, 255] } else { [0, 0, 0, 0] }).into());
+    let d05_dabs: Vec<Dab> = (0..=53).map(|i| Dab {
+        dilution: 0.5,
+        contact: [1.0, 0.0, i as f32 * 0.4, 1.0],
+        material: [0.0, k_50, 0.25, 0.0],
+        ..make_dab([150.5 + i as f32 * 16.0, 48.0], 20.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0)
+    }).collect();
+    let d05_px = run(&mut r, d05_extent, Some(d05_base), DabStyle::for_brush(&d05_brush, StrokeTool::Brush), &d05_dabs);
+    for &(x, metric, expected, tol) in &[(890u32, Metric::OverWhiteG, 54.0, 4.0), (950u32, Metric::OverWhiteR, 110.0, 4.0)] {
+        let got = sample(&d05_px, d05_extent[0], x..(x + 1), 44..52, metric);
+        assert!((got - expected).abs() <= tol, "measured tablet D05 x{x}: got {got:.2}, expected {expected:.2} ± {tol}");
+    }
+}
+
+#[test]
+fn mix_as_one_supports_split_copies_selection_and_preview_strip() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{AssetId, BrushTip, BrushWetMix, ColorMixSpace};
+
+    let make_style = |tip: BrushTip, diam: f32, pull: f32| {
+        let mut brush = wet_test_brush(
+            BrushWetMix { charge: 0.25, dilution: 0.5, pull, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default() },
+            BrushAccumulation::Flow,
+        );
+        brush.tip = tip;
+        (brush.diameter, brush.spacing, brush.flow, brush.opacity) = (diam, 0.05, 1.0, 1.0);
+        DabStyle::for_brush(&brush, StrokeTool::Brush)
+    };
+    let make_wet_dab = |x: f32, y: f32, radius: f32, color: [f32; 4], pull: f32, dist: f32| Dab {
+        dilution: 0.5,
+        contact: [1.0, 0.0, dist, 1.0],
+        material: [0.0, pull, 0.25, 0.0],
+        ..make_dab([x, y], radius, color, 1.0, 1.0)
+    };
+    let max_diff = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        a.iter().zip(b).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0_f32, f32::max)
+    };
+
+    let sq_id = AssetId::from("test:mix-one-split-sq");
+    let sq_mask = vec![255u8; 64 * 64];
+    let split_ext = [256u32, 192u32];
+    let split_base = rgba8_source(split_ext, |x, _| if x < 128 { [220, 40, 30, 255] } else { [0, 0, 0, 0] });
+    let split_style = make_style(BrushTip::Mask(sq_id.clone()), 150.0, 0.75);
+    let split_dabs: Vec<Dab> = (0..12).map(|i| make_wet_dab(80.0 + i as f32 * 8.0, 96.0, 75.0, [0.0, 0.2, 0.8, 1.0], 0.75, i as f32 * 0.05)).collect();
+    let run_split = |splits: &[std::ops::Range<usize>]| {
+        let mut doc = paint_document(split_ext, "mix-one-split");
+        paint_mut(&mut doc).base = Some(PaintBase::new(split_base.clone().into()));
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.upload_mask(&sq_id, 64, 64, 64, &sq_mask).unwrap();
+        for (idx, range) in splits.iter().enumerate() {
+            submit_settled(&mut r, FramePacket {
+                reset_layers: idx == 0,
+                dabs: &split_dabs[range.clone()],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, idx == 0, idx + 1 == splits.len(), 0, range.len() as u32, split_style.clone(), split_ext)],
+                ..packet(doc.scene(), split_ext)
+            });
+        }
+        canonical_pixels(&mut r)
+    };
+    assert_eq!(max_diff(&run_split(std::slice::from_ref(&(0..12))), &run_split(&[0..4, 4..8, 8..12])), 0.0, "split batches must equal whole stroke");
+
+    let ext = [128u32, 64u32];
+    let sym_dabs: Vec<Dab> = (0..10).flat_map(|i| {
+        let a = make_wet_dab(20.0 + i as f32 * 3.0, 32.0, 12.0, [0.0, 0.0, 1.0, 1.0], 0.8, i as f32 * 0.1);
+        [a, Dab { center: Point { x: 128.0 - a.center.x, y: 32.0 }, ..a }]
+    }).collect();
+    let sym_style = DabStyle {
+        symmetry: Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry { center: Point { x: 64.0, y: 32.0 }, axis: Point { x: 0.0, y: 1.0 }, mode: layer_core::SymmetryMode::Mirror, sections: 2 },
+            placed: true,
+        }),
+        ..make_style(BrushTip::AnalyticEllipse, 24.0, 0.8)
+    };
+    let sym_px = wet_stamp_over_base(make_dab([64.0, 32.0], 96.0, [1.0; 4], 1.0, 1.0), sym_style, &sym_dabs);
+    let (yl, yr) = (pixel_at(&sym_px, ext[0], 34, 32), pixel_at(&sym_px, ext[0], 93, 32));
+    assert!((0..4).all(|c| (yl[c] - yr[c]).abs() < 5e-3) && yl[0] < 0.7 && yl[2] > 0.8, "symmetry copies: {yl:?} / {yr:?}");
+
+    let mut sel_doc = paint_document(ext, "mix-one-sel");
+    paint_mut(&mut sel_doc).base = Some(PaintBase::new(rgba8_source(ext, |x, _| if x < 64 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).into()));
+    let sel_tid = target(&sel_doc);
+    let right = [[64.0, 0.0], [128.0, 0.0], [128.0, 64.0], [64.0, 64.0]].map(|[x, y]| Point { x, y });
+    let sel_style = DabStyle { selection: Some(Arc::new(Selection::polygon(right.to_vec()).unwrap())), ..make_style(BrushTip::AnalyticEllipse, 24.0, 0.8) };
+    let sel_dabs: Vec<Dab> = (0..18).map(|i| make_wet_dab(40.0 + i as f32 * 3.0, 32.0, 12.0, [0.0, 0.0, 1.0, 1.0], 0.8, i as f32 * 0.1)).collect();
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &sel_dabs,
+        dab_batches: &[make_batch(sel_tid, 1, DabBatchKind::Persistent, true, true, 0, sel_dabs.len() as u32, sel_style, ext)],
+        ..packet(sel_doc.scene(), ext)
+    });
+    let sel_px = canonical_pixels(&mut r);
+    let (sl, sr) = (pixel_at(&sel_px, ext[0], 48, 32), pixel_at(&sel_px, ext[0], 72, 32));
+    assert!(sl[0] > 0.99 && sl[2] < 0.01 && sr[0] < 0.01 && sr[2] > 0.99, "selection must block deposit and pickup across boundary: {sl:?} / {sr:?}");
+
+    let preview_dabs: Vec<Dab> = (0..48).map(|i| make_wet_dab(16.0 + i as f32 * 2.0, 16.0, 10.0, [0.0, 0.0, 1.0, 1.0], 0.85, i as f32 * 0.1)).collect();
+    let strip = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: make_style(BrushTip::AnalyticEllipse, 20.0, 0.85),
+        dabs: preview_dabs,
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 32.0 } },
+        shape_strength: None,
+        size: [128, 32],
+        colored_ground: Some([1.0, 0.0, 0.0, 1.0]),
+        pad: false,
+    }, 901);
+    let px_at = |x: usize| { let o = (16 * strip.width as usize + x) * 4; [strip.bytes[o], strip.bytes[o + 1], strip.bytes[o + 2], strip.bytes[o + 3]] };
+    let (p_left, p_near, p_far) = (px_at(48), px_at(74), px_at(104));
+    assert!(p_left[0] > 80 && p_left[2] > 60 && p_near[0] > 30 && p_near[0] > p_far[0] && p_near[3] > 120,
+        "preview strip must carry mixed ground color across midpoint: left={p_left:?} near={p_near:?} far={p_far:?}");
+}
+
+#[test]
+fn mix_as_one_pickup_skips_narrow_tip_gaps_and_matches_full_picture_mean() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{AssetId, BrushTip, BrushWetMix, ColorMixSpace};
+
+    let extent = [128u32, 128u32];
+    let base = rgba8_source(extent, |x, _| if x < 64 { [255, 255, 255, 255] } else { [0, 0, 0, 0] });
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+
+    let cases: &[(&str, u32, f32, u32, u32, f32)] = &[
+        ("128_gap1", 128, 48.0, 2, 1, 1.0 / 3.0),
+        ("1024_gap2", 1024, 50.0, 4, 2, 1.0 / 3.0),
+        ("1024_thin2of16", 1024, 50.0, 16, 2, 1.0 / 9.0),
+    ];
+
+    for &(name, side, diam, period, solid_rows, expected) in cases {
+        let mut mask = vec![0u8; (side * side) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                if x >= side / 2 || (y % period) < solid_rows {
+                    mask[(y * side + x) as usize] = 255;
+                }
+            }
+        }
+        let tip_id = AssetId::from(format!("test:mix-one-gap-{name}").as_str());
+        r.upload_mask(&tip_id, side, side, side, &mask).unwrap();
+
+        let mut brush = wet_test_brush(
+            BrushWetMix { charge: 0.0, dilution: 1.0, pull: 0.0, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default() },
+            BrushAccumulation::Flow,
+        );
+        brush.tip = BrushTip::Mask(tip_id);
+        (brush.diameter, brush.spacing, brush.flow, brush.opacity, brush.color_rgba_linear) = (diam, 0.1, 1.0, 1.0, [1.0; 4]);
+        let dab = Dab {
+            dilution: 1.0,
+            contact: [1.0, 0.0, 0.0, 1.0],
+            material: [0.0; 4],
+            ..make_dab([64.0, 64.0], diam * 0.5, [1.0; 4], 1.0, 1.0)
+        };
+        let mut doc = paint_document(extent, name);
+        paint_mut(&mut doc).base = Some(PaintBase::new(base.clone().into()));
+        let tid = target(&doc);
+        submit_settled(&mut r, FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let px = canonical_pixels(&mut r);
+        let got = pixel_at(&px, extent[0], 76, 64)[3];
+        assert!(
+            (got - expected).abs() <= 0.01,
+            "{name} ({side}px tip at {diam}px): got mean alpha {got:.4}, expected {expected:.4} ± 0.01"
+        );
+    }
+}

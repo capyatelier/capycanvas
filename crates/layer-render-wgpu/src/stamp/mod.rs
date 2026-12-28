@@ -1342,9 +1342,10 @@ pub(crate) fn wet_variant(is_f32: bool, style: &DabStyle) -> usize {
 
 pub(crate) const LOAD_BLURRED: u8 = 1;
 pub(crate) const LOAD_AVERAGED: u8 = 2;
+const WET_MIX_AS_ONE_CODE: u32 = 3;
 
 pub(crate) fn load_spread(style: &DabStyle) -> u8 {
-    if style.wet_mix.average > 0.0 { LOAD_AVERAGED } else if style.wet_mix.blur > 0.0 { LOAD_BLURRED } else { 0 }
+    if style.wet_mix.average > 0.0 || style.wet_mix.mix_as_one { LOAD_AVERAGED } else if style.wet_mix.blur > 0.0 { LOAD_BLURRED } else { 0 }
 }
 
 pub(crate) fn wet_requirements(mode: StorageMode, style: &DabStyle) -> (usize, u8) {
@@ -1427,7 +1428,7 @@ fn prepare_wet_microbatch(
                 };
                 let factors = stamp_wet_dab_factors(style, dab, cursor.exchanged, travelled / layer_core::BrushWetMix::PULL_STEP_DIAMETERS);
                 unevened = wet_unevened(unevened, style.wet_mix.average, travelled);
-                let rounding_phase = if style.wet_mix.average > 0.0 { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
+                let rounding_phase = if style.wet_mix.average > 0.0 && !style.wet_mix.mix_as_one { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
                 *cursor = WetCursor { exchanged: cursor.exchanged.wrapping_add(1), distance: dab.contact[2] };
                 let step = (factors, [1.0 - unevened, rounding_phase]);
                 exchange = Some((contact, step));
@@ -1458,7 +1459,7 @@ fn prepare_wet_microbatch(
             fg_hold: [r, g, b, factors.hold],
             tip_fade: [extra.params[0], extra.params[1], fx, fy],
             evened: [evened[0], evened[1], x / rx, y / ry],
-            load_pose: [cos, sin, rx, side],
+            load_pose: if style.wet_mix.mix_as_one { [dab.rotation[0], dab.rotation[1], radii[0], radii[1]] } else { [cos, sin, rx, side] },
         });
     }
     if plots.is_empty() { return None; }
@@ -5875,7 +5876,7 @@ impl WgpuRasterizer {
         let base_wet_idx = wet_base_variant(is_f32, style);
         let (second_view, second_lod) = second.map_or((tip_view, 0.0), |(view, lod)| (view, *lod));
         let second_color = wet_second(style).map_or([0.0; 4], |(_, color)| color);
-        let (blur, spread) = (style.wet_mix.blur.clamp(0.0, 1.0), load_spread(style));
+        let (blur, spread, mix_as_one) = (style.wet_mix.blur.clamp(0.0, 1.0), load_spread(style), style.wet_mix.mix_as_one);
         let mix_space = style.wet_mix.mix_space as u32;
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let is_behind = style.mode == DabMode::Paint && style.rendering.blend_mode == BrushBlendMode::Behind;
@@ -5890,7 +5891,9 @@ impl WgpuRasterizer {
         let max_wg = limits.max_compute_workgroups_per_dimension.max(1);
         let rule = rule_code(style.rendering.accumulation);
         let no_aa_flag = u32::from(!style.rendering.anti_aliasing) << 9;
-        let transparency = if style.wet_mix.blends_at_stroke(style.rendering.blend_mode) {
+        let transparency = if mix_as_one {
+            WET_MIX_AS_ONE_CODE << 8
+        } else if style.wet_mix.blends_at_stroke(style.rendering.blend_mode) {
             0
         } else {
             (style.wet_mix.transparency as u32) << 8
@@ -5944,7 +5947,7 @@ impl WgpuRasterizer {
                             extent[0], extent[1], pickup.dabs.len() as u32,
                             mix_space | (u32::from(chunk.initialized) << 8) | no_aa_flag | (pickup.first_slot << 16),
                         ],
-                        wet_params: [blur * 4.5, second_lod, 0.0, 0.0],
+                        wet_params: [blur * 4.5, second_lod, f32::from(mix_as_one), 0.0],
                         dabs,
                         second: second_color,
                     };
@@ -6079,11 +6082,16 @@ impl WgpuRasterizer {
                         pass.set_pipeline(&along[base_wet_idx >> 2]);
                         pass.set_bind_group(0, &pickup_bg, &[]);
                         pass.set_bind_group(1, selection, &[0]);
-                        pass.dispatch_workgroups(8, 8, k);
-                        pass.set_pipeline(&self.pipelines.stamp.wet_blur_v[base_wet_idx >> 2]);
-                        pass.set_bind_group(0, &pickup_bg, &[]);
-                        pass.set_bind_group(1, selection, &[0]);
-                        pass.dispatch_workgroups(8, 8, k);
+                        if mix_as_one {
+                            pass.dispatch_workgroups(8, 8, 1);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        } else {
+                            pass.dispatch_workgroups(8, 8, k);
+                            pass.set_pipeline(&self.pipelines.stamp.wet_blur_v[base_wet_idx >> 2]);
+                            pass.set_bind_group(0, &pickup_bg, &[]);
+                            pass.set_bind_group(1, selection, &[0]);
+                            pass.dispatch_workgroups(8, 8, k);
+                        }
                     }
                 }
                 for (color_block, amount_block, jobs_slice, job_count) in job_groups {

@@ -1996,6 +1996,32 @@ mod tests {
     }
 
     #[test]
+    fn wet_pickup_main_uses_no_workgroup_memory() {
+        for read_io in [WET_WORK_HDR16_READ_IO, WET_WORK_F32_READ_IO, WET_WORK_GATHERED_READ_IO] {
+            for (two_color, pigment) in [(false, false), (true, false), (false, true), (true, true)] {
+                let src = wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, two_color, pigment, read_io);
+                let mut module = naga::front::wgsl::parse_str(&src).unwrap();
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .unwrap();
+                module.entry_points.retain(|ep| ep.name == "pickup_main");
+                naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+                for (_, g) in module.global_variables.iter() {
+                    assert_ne!(
+                        g.space,
+                        naga::AddressSpace::WorkGroup,
+                        "pickup_main must not allocate workgroup memory: {:?}",
+                        g.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plain_wgsl_omits_paper_tooth_resources() {
         let sampling = crate::pipeline_device::float_sampling_wgsl(true);
         let mut plain_sources = vec![
