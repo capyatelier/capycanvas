@@ -5235,7 +5235,7 @@ impl Worker {
     ) -> Result<(), String> {
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let present_mode = self.presentation.ui_mode(self.canvas_shown());
-        let Some(target) = self.acquire_target(view, drawable.quarter_turns, present_mode)? else { return Ok(()) };
+        let Some(target) = self.acquire_target(view, drawable, present_mode)? else { return Ok(()) };
         self.presenter.set_surface_rotation(drawable.quarter_turns);
         self.presenter.set_min_held_generation(frame.turned_at);
         let target_view = target.texture().create_view(&Default::default());
@@ -5295,11 +5295,11 @@ impl Worker {
         let present_mode = self.presentation.mode(self.presented_view, view, self.canvas_shown(), mode_changed);
         #[cfg(any(test, feature = "bench"))]
         let acquired = match timing.as_deref_mut() {
-            Some(timing) => timing.acquire(|| self.acquire_target(view, drawable.quarter_turns, present_mode))?,
-            None => self.acquire_target(view, drawable.quarter_turns, present_mode)?,
+            Some(timing) => timing.acquire(|| self.acquire_target(view, drawable, present_mode))?,
+            None => self.acquire_target(view, drawable, present_mode)?,
         };
         #[cfg(not(any(test, feature = "bench")))]
-        let acquired = self.acquire_target(view, drawable.quarter_turns, present_mode)?;
+        let acquired = self.acquire_target(view, drawable, present_mode)?;
         let Some(surface) = acquired else {
             self.pending_present = true;
             return Ok(false);
@@ -5331,13 +5331,13 @@ impl Worker {
     fn acquire_target(
         &mut self,
         view: ViewState,
-        quarter_turns: u32,
+        drawable: DrawableTarget,
         present_mode: wgpu::PresentMode,
     ) -> Result<Option<AcquiredCanvasTarget>, String> {
-        if self.drawable_target().is_none() {
+        if self.drawable_target() != Some(drawable) {
             return Ok(None);
         }
-        let expected = ViewportPresenter::buffer_extent(view, quarter_turns);
+        let expected = ViewportPresenter::buffer_extent(view, drawable.quarter_turns);
         let target_extent = self.target_extent(expected);
         let desired_usage = self.desired_usage(present_mode);
         if !self.surface_configured

@@ -8784,12 +8784,12 @@ fn rotation_route_selection_and_rejected_present_preserve_all_commit_invariants(
 
     has_vp.store(true, Ordering::Release);
     let padded_view = ViewState { width_px: 48, height_px: 48, document_to_surface: [1., 0., 0., 1., 0., 0.] };
-    assert!(worker.acquire_target(padded_view, 0, wgpu::PresentMode::Fifo).unwrap().is_some(), "padded allocation >= expected must be accepted");
+    assert!(worker.acquire_target(padded_view, DrawableTarget::default(), wgpu::PresentMode::Fifo).unwrap().is_some(), "padded allocation >= expected must be accepted");
     has_vp.store(false, Ordering::Release);
     worker.surface_configured = true;
     worker.config.width = 48;
     worker.config.height = 48;
-    assert!(worker.acquire_target(padded_view, 0, wgpu::PresentMode::Fifo).unwrap().is_none(), "exact-extent acquisition mismatch must be rejected");
+    assert!(worker.acquire_target(padded_view, DrawableTarget::default(), wgpu::PresentMode::Fifo).unwrap().is_none(), "exact-extent acquisition mismatch must be rejected");
     assert!(!worker.surface_configured, "mismatched acquisition must mark surface unconfigured");
 
     worker.set_view(view, geom(1)).unwrap();
@@ -8855,16 +8855,6 @@ fn android_placement_key_gating_and_pure_turn_buffer_reuse() {
         fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
         fn feedback(&mut self, _: u64, _: FrameFeedback) {}
         fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
-        fn present_if_permitted(
-            &mut self,
-            expected: DrawableTarget,
-            handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
-        ) -> Option<Result<bool, String>> {
-            if *self.target.lock().unwrap() != Some(expected) {
-                return Some(Ok(false));
-            }
-            Some(handoff(self).map(|()| true))
-        }
     }
 
     struct TargetParent {
@@ -8892,6 +8882,7 @@ fn android_placement_key_gating_and_pure_turn_buffer_reuse() {
     let wake_set = Arc::new(AtomicBool::new(false));
 
     let chrome = Arc::new(PublishedLayer::default());
+    let report = Arc::new(FrameReport::default());
     let mut worker = pollster::block_on(Worker::new(
         WorkerHost {
             platform: CanvasPlatform::test(),
@@ -8908,7 +8899,7 @@ fn android_placement_key_gating_and_pure_turn_buffer_reuse() {
         Arc::new(NoopWake),
         Arc::default(),
         Arc::new(ChromeStatus::new(0)),
-        WorkerSlots::default(),
+        WorkerSlots { report: Arc::clone(&report), ..WorkerSlots::default() },
         doc.composition().color,
         &layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
     )).unwrap();
@@ -8962,14 +8953,96 @@ fn android_placement_key_gating_and_pure_turn_buffer_reuse() {
         worker.renderer.wait_idle().unwrap();
     }
     let before_present = presents.load(Ordering::Acquire);
+    let before_reconfigures = reconfigures.load(Ordering::Acquire);
+    let before_committed = chrome.committed.lock().unwrap().len();
+    let before_shown = worker.shown_chrome;
+    assert!(
+        worker.acquire_target(view1, dt5, wgpu::PresentMode::Fifo).unwrap().is_none(),
+        "stale target dt5 with swapped view1 must stop in acquire_target before configuring",
+    );
+    assert_eq!(reconfigures.load(Ordering::Acquire), before_reconfigures, "stale acquire must not reconfigure surface");
+    assert_eq!([worker.config.width, worker.config.height], [64, 48], "stale acquire must not reconfigure surface sideways");
+    assert!(worker.surface_configured, "stale acquire must leave surface configured");
+    assert!(
+        !worker.present_to_surface(view1, dt5, Some((chrome.clone(), f7_turn.clone())), FrameAim::default(), None, None).unwrap(),
+        "stale target dt5 with swapped view1 must stop before reconfiguring sideways",
+    );
+    assert_eq!(reconfigures.load(Ordering::Acquire), before_reconfigures, "stale target must not reconfigure surface");
+    assert_eq!([worker.config.width, worker.config.height], [64, 48], "stale target must not reconfigure surface sideways");
+    assert!(worker.surface_configured, "stale target must leave surface configured");
+    assert_eq!(presents.load(Ordering::Acquire), before_present);
+    assert_eq!(chrome.committed.lock().unwrap().len(), before_committed);
+    assert_eq!(worker.shown_chrome, before_shown);
+
+    let chrome_dyn: Arc<dyn ComposedLayer> = chrome.clone();
+    worker.present_ui_alone(&chrome_dyn, &f7_turn, dt5, false).unwrap();
+    assert_eq!(reconfigures.load(Ordering::Acquire), before_reconfigures, "stale UI-alone target must not reconfigure surface");
+    assert_eq!([worker.config.width, worker.config.height], [64, 48]);
+    assert_eq!(presents.load(Ordering::Acquire), before_present);
+    assert_eq!(chrome.committed.lock().unwrap().len(), before_committed);
+    assert_eq!(worker.shown_chrome, before_shown);
+
     assert!(
         !worker.present_to_surface(view0, dt5, None, FrameAim::default(), None, None).unwrap(),
-        "stale leased target dt5 must be rejected at handoff after target moved to dt7",
+        "stale leased target dt5 must stop early after target moved to dt7",
     );
+    assert_eq!(reconfigures.load(Ordering::Acquire), before_reconfigures);
     assert_eq!(presents.load(Ordering::Acquire), before_present);
 
     let configured_before_turn = worker.surface_configured;
-    assert!(worker.present_to_surface(view1, dt7, Some((chrome.clone(), f7_turn)), FrameAim::default(), None, None).unwrap());
+    assert!(worker.present_to_surface(view1, dt7, Some((chrome.clone(), f7_turn.clone())), FrameAim::default(), None, None).unwrap());
     assert!(configured_before_turn && worker.surface_configured);
     assert_eq!([worker.config.width, worker.config.height], [64, 48], "pure 90-degree turn must keep natural 64x48 buffer allocation");
+    assert_eq!(reconfigures.load(Ordering::Acquire), before_reconfigures);
+    assert_eq!(chrome.committed.lock().unwrap().len(), before_committed + 1);
+
+    let dt8 = DrawableTarget { generation: 8, quarter_turns: 3 };
+    let dt9 = DrawableTarget { generation: 9, quarter_turns: 1 };
+    let mut f8_turn = f7_turn.clone();
+    f8_turn.geometry = 8;
+    f8_turn.turned_at = 8;
+    f8_turn.revision = f7_turn.revision + 1;
+    let mut f9_turn = f8_turn.clone();
+    f9_turn.geometry = 9;
+    f9_turn.turned_at = 9;
+    f9_turn.revision = f8_turn.revision + 1;
+    let shown_after_dt7 = worker.shown_chrome;
+    let presents_after_dt7 = presents.load(Ordering::Acquire);
+    let committed_after_dt7 = chrome.committed.lock().unwrap().len();
+    let receipt_after_dt7 = report.presented_receipt();
+
+    for (label, switched) in [("late 1->3", vec![dt8]), ("late 1->3->1", vec![dt8, dt9])] {
+        *target.lock().unwrap() = Some(dt7);
+        let acquired = worker.acquire_target(view1, dt7, wgpu::PresentMode::Fifo).unwrap().expect("acquire while dt7 matches");
+        for next in switched {
+            *target.lock().unwrap() = Some(next);
+        }
+        assert!(
+            !worker.publish_inner(acquired, dt7, Some((chrome.clone(), f7_turn.clone())), FrameAim::default(), None, None).unwrap(),
+            "{label}: target switch after acquire must reject at default final check",
+        );
+        assert_eq!(presents.load(Ordering::Acquire), presents_after_dt7, "{label}: no stale present");
+        assert_eq!(chrome.committed.lock().unwrap().len(), committed_after_dt7, "{label}: no stale chrome commit");
+        assert_eq!(worker.shown_chrome, shown_after_dt7, "{label}: no stale shown_chrome");
+        assert_eq!(report.presented_receipt(), receipt_after_dt7, "{label}: no stale receipt");
+    }
+
+    *target.lock().unwrap() = Some(dt9);
+    worker.set_view(view1, geom(9)).unwrap();
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() { let _ = worker.renderer.submit_when_ready(solid_packet(&doc, view1, [48, 64]), None); }
+        worker.renderer.wait_idle().unwrap();
+    }
+    assert!(worker.present_to_surface(view1, dt9, Some((chrome.clone(), f9_turn.clone())), FrameAim::default(), None, None).unwrap());
+    assert_eq!(presents.load(Ordering::Acquire), presents_after_dt7 + 1, "matching frame commits immediately");
+    assert_eq!(chrome.committed.lock().unwrap().len(), committed_after_dt7 + 1);
+    assert_eq!(worker.shown_chrome, f9_turn.revision);
+
+    chrome.idle.store(true, Ordering::Release);
+    chrome.publish_covered(&tex1, 9, [48, 64], 1.0, true);
+    let f9_idle = chrome.latest().unwrap();
+    worker.present_ui_alone(&chrome_dyn, &f9_idle, dt9, false).unwrap();
+    assert_eq!(presents.load(Ordering::Acquire), presents_after_dt7 + 2, "matching idle Gallery frame commits immediately");
+    assert_eq!(chrome.committed.lock().unwrap().len(), committed_after_dt7 + 2);
+    assert_eq!(worker.shown_chrome, f9_idle.revision);
 }
