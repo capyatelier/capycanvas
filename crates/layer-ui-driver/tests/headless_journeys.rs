@@ -3297,20 +3297,23 @@ fn two_finger_ui_presents(spread_step: f32, shift: f32, refreshes: usize, naviga
     fingers(InputPhase::Down, center, spread);
     let mut presents = 0;
     let mut camera = 0;
+    let mut process_fonts = [0; 2];
     for refresh_index in 0..refreshes + 12 {
         if refresh_index == 12 {
-            let query = quiesce(&headless);
-            (presents, camera) = (headless.app().ui_presents(), query.camera_revision);
+            camera = quiesce(&headless).camera_revision;
         }
+        let shown = headless.app().ui_presents();
         for _ in 0..2 {
             spread *= spread_step;
             center[0] += shift;
             fingers(InputPhase::Move, center, spread);
         }
         vblank = refresh(&headless, vblank).0;
+        let loaded = ctk::style::text_measure::shared_resident_fonts().epoch();
+        if refresh_index >= 12 && process_fonts == [loaded; 2] { presents += headless.app().ui_presents() - shown; }
+        process_fonts = [process_fonts[1], loaded];
     }
     assert!(quiesce(&headless).camera_revision > camera, "the gesture did not move the view");
-    let presents = headless.app().ui_presents() - presents;
     fingers(InputPhase::Up, center, spread);
     headless.close();
     presents
