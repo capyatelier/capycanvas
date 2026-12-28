@@ -10,6 +10,7 @@ pub const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 pub const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 pub const SODIPODI_NS: &str = "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd";
 pub const INKSCAPE_NS: &str = "http://www.inkscape.org/namespaces/inkscape";
+pub const PENPOT_NS: &str = "https://penpot.app/xmlns";
 
 pub const DEFAULT_FONT_SIZE: f64 = 16.0;
 const PX_PER_INCH: f64 = 96.0;

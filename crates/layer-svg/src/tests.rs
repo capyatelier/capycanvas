@@ -433,6 +433,28 @@ fn vector_records_follow_front_to_back_paint_order() {
 }
 
 #[test]
+fn ids_that_a_program_made_up_are_no_names() {
+    use layer_core::authored::vector::Record;
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:penpot="https://penpot.app/xmlns" width="200" height="200">
+      <g id="shape-449b6580-0722-11ec-80f0-ffdf49ffffdb"><penpot:shape penpot:name="Sun" penpot:type="group"/>
+        <g id="fills-449b6580-0722-11ec-80f0-ffdf49ffffdb"><circle id="disc" cx="60" cy="60" r="20"/></g>
+      </g>
+      <g id="shape-4dadc8c0-0722-11ec-80f0-ffdf49ffffdb"><path id="stroke-shape-render-1-4dadc8c0-0722-11ec-80f0-ffdf49ffffdb-0" d="M0 0H50V50Z"/></g>
+      <g id="shape-of-water"><path d="M0 100H50V150Z"/></g>
+    </svg>"##;
+    let out = crate::import_svg_bytes(svg, "names.svg", &SvgImportLimits::default(), &AtomicBool::new(false)).unwrap();
+    let artwork = &out.document.artwork;
+    let layers: Vec<&str> = artwork.occurrences.iter().map(|(_, _, layer)| &*layer.name).collect();
+    assert_eq!(layers, ["shape-of-water", "Layer", "Sun"]);
+    let inside: Vec<Option<&str>> = artwork.vectors.iter().flat_map(|(_, _, vector)| vector.records()).filter_map(|(_, record)| match record {
+        Record::Group(group) => Some(group.name.as_deref()),
+        Record::Path(path) => Some(path.name.as_deref()),
+        _ => None,
+    }).collect();
+    assert_eq!(inside, [None, None, None, Some("disc")]);
+}
+
+#[test]
 fn gradients_to_k9_and_clips_to_v25_validate_and_save() {
     use layer_core::authored::text::{GradientKind, GradientMix, GradientSpread};
     use layer_core::authored::vector::{FillRule, Paint, PaintEntry};

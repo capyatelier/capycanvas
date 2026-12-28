@@ -279,7 +279,7 @@ fn should_split_top_level_layers(
     }
     let named_groups = children
         .iter()
-        .filter(|c| c.kind == NodeKind::Group && c.display_name().is_some())
+        .filter(|c| c.kind == NodeKind::Group && c.is_kept_together())
         .count();
     named_groups >= 2 && named_groups * 2 >= children.len()
 }
@@ -822,10 +822,9 @@ impl<'a, 'input> ShapeBuilder<'a, 'input, '_> {
 
         let mut clips = self.resolve_node_clips(node, None)?;
         let opacity = node.style.opacity.clamp(0.0, 1.0);
-        let has_name = node.display_name().is_some();
         let primary_clip = clips.pop();
         let extra_clips = clips;
-        let wrap_group = opacity < 0.9999 || primary_clip.is_some() || has_name;
+        let wrap_group = opacity < 0.9999 || primary_clip.is_some() || node.is_kept_together();
 
         for extra in &extra_clips {
             let mut cg = GroupItem::new(self.alloc_id());

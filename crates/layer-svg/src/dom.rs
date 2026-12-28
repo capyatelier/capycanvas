@@ -2,7 +2,7 @@ use crate::limits::{
     SvgImportError, SvgImportLimits, check_cancelled, is_external_reference, preflight_xml_text,
 };
 use crate::style::{
-    ComputedStyle, FontFaceRule, INKSCAPE_NS, LengthAxis, SODIPODI_NS, SVG_NS, StyleTexts, Stylesheet,
+    ComputedStyle, FontFaceRule, INKSCAPE_NS, LengthAxis, PENPOT_NS, SODIPODI_NS, SVG_NS, StyleTexts, Stylesheet,
     UnitContext, Visibility, XLINK_NS, affine_scale, affine_translate, parse_transform_attr,
     transform_origin, turned_around,
 };
@@ -526,9 +526,7 @@ impl<'a, 'input> ResolveCtx<'a, 'input> {
 
         let (title, desc) = extract_title_desc(node);
         let attrs = collect_attrs(node);
-        let label = node
-            .attribute((INKSCAPE_NS, "label"))
-            .map(str::to_owned);
+        let label = given_label(node);
         let id = node.attribute("id").map(str::to_owned);
 
         out.push(ResolvedNode {
@@ -595,7 +593,7 @@ impl<'a, 'input> ResolveCtx<'a, 'input> {
                 tag: "switch".into(),
                 kind: NodeKind::Switch,
                 id: node.attribute("id").map(str::to_owned),
-                label: node.attribute((INKSCAPE_NS, "label")).map(str::to_owned),
+                label: given_label(node),
                 title,
                 desc,
                 style: style.clone(),
@@ -730,7 +728,7 @@ impl<'a, 'input> ResolveCtx<'a, 'input> {
             tag: "use".into(),
             kind: NodeKind::Group,
             id: node.attribute("id").map(str::to_owned),
-            label: node.attribute((INKSCAPE_NS, "label")).map(str::to_owned),
+            label: given_label(node),
             title,
             desc,
             style: style.clone(),
@@ -1017,6 +1015,17 @@ fn is_supported_svg_feature(uri: &str) -> bool {
     )
 }
 
+fn given_label(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let of_penpot = || node.children().find(|child| child.has_tag_name((PENPOT_NS, "shape")))?.attribute((PENPOT_NS, "name"));
+    node.attribute((INKSCAPE_NS, "label")).or_else(of_penpot).map(str::to_owned)
+}
+
+fn holds_uuid(id: &str) -> bool {
+    id.as_bytes().windows(36).any(|part| {
+        part.iter().enumerate().all(|(at, byte)| if matches!(at, 8 | 13 | 18 | 23) { *byte == b'-' } else { byte.is_ascii_hexdigit() })
+    })
+}
+
 fn extract_title_desc(node: roxmltree::Node<'_, '_>) -> (Option<String>, Option<String>) {
     let mut title = None;
     let mut desc = None;
@@ -1105,6 +1114,10 @@ impl ResolvedNode {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| self.title.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| self.id.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| self.id.as_deref().filter(|s| !s.is_empty() && !holds_uuid(s)))
+    }
+
+    pub fn is_kept_together(&self) -> bool {
+        self.display_name().is_some() || self.id.as_deref().is_some_and(|id| !id.is_empty())
     }
 }
