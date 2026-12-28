@@ -455,6 +455,8 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     on(document, "selectionchange", |shell, event| {
         if shell.composing_dom {
             shell.sync_composition_selection(event.time_stamp());
+        } else {
+            shell.follow_keyboard_caret(event.time_stamp());
         }
     });
     on(document, "keyup", |shell, event| { shell.key(event, false); });
@@ -1080,6 +1082,17 @@ impl WebShell {
             let data = self.composition_data.clone();
             self.text_inputs(DomText::CompositionUpdate { data: &data, cursor }.convert(), time_stamp);
         }
+    }
+
+    fn follow_keyboard_caret(&mut self, time_stamp: f64) {
+        if !self.ime.enabled() || self.composition_drop.waits() {
+            return;
+        }
+        let start = self.text.selection_start().ok().flatten().unwrap_or(0) as usize;
+        let end = self.text.selection_end().ok().flatten().unwrap_or(start as u32) as usize;
+        let edit = self.synced_field.caret_moved_by_keyboard(&self.text.value(), start..end, self.ime.selected_range_utf16());
+        self.text_inputs(edit.map(WebTextInput::Edit), time_stamp);
+        self.sync_textarea_from_ime();
     }
 
     fn drop_composition(&mut self) {

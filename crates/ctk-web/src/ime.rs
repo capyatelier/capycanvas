@@ -21,6 +21,16 @@ pub(crate) struct FieldWindow {
     pub(crate) selection: Range<usize>,
 }
 
+impl FieldWindow {
+    pub(crate) fn caret_moved_by_keyboard(&self, text: &str, selection: Range<usize>, document: Range<usize>) -> Option<ImeEdit> {
+        if text != self.text || selection == self.selection {
+            return None;
+        }
+        let window_start = document.start.checked_sub(self.selection.start)?;
+        Some(ImeEdit::Select(window_start + selection.start..window_start + selection.end))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DomText<'a> {
     CompositionUpdate { data: &'a str, cursor: Option<Range<usize>> },
@@ -463,6 +473,26 @@ mod tests {
         assert!(drop.begin(true) && !drop.waits() && !drop.page_focused());
         assert!(!drop.begin(false) && drop.waits());
         assert!(drop.page_focused() && !drop.waits() && !drop.page_focused());
+    }
+
+    #[test]
+    fn a_caret_moved_on_the_keyboard_moves_in_the_text() {
+        let mut composer = ImeComposer::default();
+        let text = "はい\nHello 😀 world";
+        composer.set_state(ctk::ImeCursorState {
+            enabled: true, surrounding_text: text.into(), cursor_byte: text.len() as u32, anchor_byte: text.len() as u32, ..Default::default()
+        });
+        let window = |composer: &ImeComposer| paragraph_window(&composer.state().surrounding_text, composer.state().cursor_byte, composer.state().anchor_byte);
+        let field = window(&composer);
+        let moved = |composer: &ImeComposer, field: &FieldWindow, text: &str, to| field.caret_moved_by_keyboard(text, to, composer.selected_range_utf16());
+        assert_eq!(moved(&composer, &field, &field.text, field.selection.clone()), None, "the shell's own caret");
+        assert_eq!(moved(&composer, &field, "Hello", 2..2), None, "letters on their way");
+        let edit = moved(&composer, &field, &field.text, 2..2).unwrap();
+        assert_eq!(edit, ImeEdit::Select(5..5));
+        composer.edit(edit).unwrap();
+        assert_eq!(window(&composer), FieldWindow { selection: 2..2, ..field });
+        composer.edit(ImeEdit::Commit("x".into())).unwrap();
+        assert_eq!(composer.state().surrounding_text, "はい\nHexllo 😀 world");
     }
 
     #[test]
