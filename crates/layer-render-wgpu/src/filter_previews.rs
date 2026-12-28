@@ -449,12 +449,14 @@ mod tests {
     #[test]
     fn idle_filter_preview_requests_refresh_completed_startup_work() {
         let mut r = staged(&document([64; 2], [20, 240, 30, 255]));
+        let held = r.hold_compiles();
         r.shader_idle(false, false);
         assert!(r.request_filter_previews(request(1, &["curves"])).unwrap());
         assert!(r.filter_previews_pending());
         assert!(r.take_filter_previews().is_none());
         assert!(r.startup.as_ref().unwrap().compiler.pending() > 0);
         assert!(!r.poll_startup().unwrap().complete);
+        drop(held);
         r.shader_idle(true, true);
         let image = finish(&mut r).image;
         assert_eq!(image.request_id, 1);

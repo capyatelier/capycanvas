@@ -2149,10 +2149,12 @@ mod tests {
         let (_reference,mut host)=gpu_host(layer_ui::Platform::Android,[64;2]);
         for format in [wgpu::TextureFormat::Rgba8UnormSrgb,wgpu::TextureFormat::Bgra8UnormSrgb] {
             let gpu=host.session.engine().backend().0.as_ref().unwrap();
+            let held=gpu.hold_compiles();
             let mut presenter=layer_render_wgpu::ViewportPresenter::for_surface(gpu,format,layer_render_wgpu::SdrSurfaceColor::Srgb).unwrap();
             host.dirty=false;
             assert!(!host.prepare_canvas_presentation(&presenter));
             assert!(host.dirty);
+            drop(held);
             let gpu=host.session.engine().backend().0.as_ref().unwrap();
             pollster::block_on(presenter.prepare(gpu)).unwrap();
             host.dirty=false;
@@ -2160,10 +2162,12 @@ mod tests {
             assert!(!host.dirty);
             if format==wgpu::TextureFormat::Rgba8UnormSrgb {
                 let gpu=host.session.engine().backend().0.as_ref().unwrap();
+                let held=gpu.hold_compiles();
                 presenter.set_backdrop(gpu,&[layer_render_wgpu::BackdropRegion {
                     bounds:[4.,4.,32.,32.],radii:[2.;4],shape:layer_render_wgpu::BackdropRegion::SQUIRCLE,..Default::default()
                 }],Default::default(),false);
                 assert!(!host.prepare_canvas_presentation(&presenter));
+                drop(held);
                 let gpu=host.session.engine().backend().0.as_ref().unwrap();
                 pollster::block_on(presenter.prepare(gpu)).unwrap();
                 assert!(host.prepare_canvas_presentation(&presenter));
