@@ -286,7 +286,8 @@ impl Scene {
         bounds: DocRect,
         tile: [u32; 2],
     ) -> Result<usize, GpuRasterError> {
-        let out = self.reserve(r)?;
+        let page = DocRect::from(page_rect(tile)).translated(self.image_evaluation_origin);
+        let out = if bounds.union(page) == bounds { self.reserve(r)? } else { self.alloc(r, wgpu::Color::TRANSPARENT)? };
         self.draw(
             r,
             out,

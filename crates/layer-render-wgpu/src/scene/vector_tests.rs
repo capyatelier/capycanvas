@@ -1411,7 +1411,7 @@ impl Filtered {
         let mut effect = Occurrence::new(OccurrenceContent::Effect(application), "Filter");
         effect.attachment = Attachment::Effect;
         let effect = artwork.occurrences.insert(PortableId::random(), effect).unwrap();
-        let entries = &mut artwork.stacks.get_mut(doc.composition().result).unwrap().entries;
+        let entries = &mut artwork.stacks.get_mut(doc.scene().stack(layer).unwrap()).unwrap().entries;
         entries.insert(entries.iter().position(|entry| *entry == layer).unwrap(), effect);
         let mut engine = engine_for(layer_core::Document::from_artwork(artwork).unwrap());
         settle(&mut engine);
@@ -1426,6 +1426,24 @@ impl Filtered {
         let change = layer_core::RecordChange::replace(&doc.artwork.effects, self.application, Some(Self::application(doc, filter))).unwrap();
         self.engine.apply_edit(layer_core::Edit::Effect(change)).unwrap();
         settle(&mut self.engine);
+    }
+    fn bake(&mut self, plan: layer_core::MergePlan) {
+        let extent = plan.edits.iter().find_map(|edit| match edit {
+            layer_core::Edit::Paint(change) => change.value.as_ref().map(|paint| paint.domain),
+            _ => None,
+        }).unwrap();
+        let (edits, operations) = if let Some(capture) = plan.image_capture(extent, None) {
+            let image = pollster::block_on(self.engine.backend().snapshot_gpu().image_capture(capture, Default::default())).unwrap();
+            (plan.with_image(image.map(|(source, origin)| (layer_core::authored::Image::new(source), origin))).unwrap(), Vec::new())
+        } else {
+            (plan.edits, vec![(plan.target, plan.operation)])
+        };
+        self.engine.insert_with_operations(edits, operations, None).unwrap();
+        settle(&mut self.engine);
+    }
+    fn activate(&mut self, occurrence: OccurrenceHandle) {
+        let working = layer_core::WorkingState { occurrence: Some(occurrence), ..self.engine.document().working.clone() };
+        self.engine.apply_edit(layer_core::Edit::Working(working)).unwrap();
     }
     fn exact(&mut self) -> Vec<[f32; 4]> {
         let doc = self.engine.document().clone();
@@ -1456,6 +1474,49 @@ fn filters_on_vector_layers_read_past_tile_borders_like_on_painted_ink() {
         errors.push((filter, "exact", max_error(&vector.exact(), &painted.exact())));
     }
     errors.push(("gaussian_blur", "saved picture", max_error(&vector.saved_picture(), &painted.saved_picture())));
+    assert!(errors.iter().all(|(.., error)| *error < 2. / 255.), "{errors:?}");
+}
+
+#[test]
+fn merging_a_filtered_layer_keeps_its_picture() {
+    use layer_core::{Document, Edit, MergeKind, authored::{Artwork, ImageObject}};
+    let filters = ["gaussian_blur"];
+    let filtered = |content: &dyn Fn(&Document) -> (OccurrenceHandle, Edit)| {
+        let mut artwork = Artwork::new([600; 2]).unwrap();
+        let (paint, _) = crate::test_support::add_paint(&mut artwork, "Paint", [600; 2]);
+        let mut doc = Document::from_artwork(artwork).unwrap();
+        let (layer, edit) = content(&doc);
+        doc.apply(edit).unwrap();
+        let group = crate::artwork_sample_tests::add_group(&mut doc, vec![layer, paint], 0);
+        (Filtered::new(&doc, layer, filters[0]), layer, group)
+    };
+    let ink = |bottom| move |doc: &Document| {
+        doc.create_vector_layer_edit("Ink", VectorObject::from_records(vec![shape(1, [160., 180., 420., bottom], [0.1, 0.1, 0.4, 1.])]), None, 0).unwrap()
+    };
+    let shapes = filtered(&ink(330.));
+    let pictures = filtered(&|doc| {
+        let mut picture = ImageObject::new(layer_core::color::source::rgba8_source([260, 150], |_, _| [26, 26, 102, 255]).into());
+        picture.affine = Affine64([1., 0., 0., 1., 160., 180.]);
+        doc.create_object_layer_edit("Placed", picture, None, 0).unwrap()
+    });
+    let mut painted = filtered(&ink(250.));
+    let before = painted.0.exact();
+    painted.0.bake(painted.0.engine.document().rasterize_plan(painted.1, false).unwrap());
+    let mut errors = vec![("shape", filters[0], None, max_error(&painted.0.exact(), &before))];
+    for (content, (mut filtered, layer, group)) in [("shape", shapes), ("placed picture", pictures), ("painted ink", painted)] {
+        let merges = [(MergeKind::Down, layer), (MergeKind::Visible, layer), (MergeKind::Group, group)];
+        for filter in filters {
+            filtered.change_filter(filter);
+            let before = filtered.exact();
+            for &(kind, active) in if content == "shape" { &merges[..] } else { &merges[..1] } {
+                filtered.activate(active);
+                filtered.bake(filtered.engine.document().merge_plan(kind).unwrap());
+                errors.push((content, filter, Some(kind), max_error(&filtered.exact(), &before)));
+                filtered.engine.undo().unwrap();
+                settle(&mut filtered.engine);
+            }
+        }
+    }
     assert!(errors.iter().all(|(.., error)| *error < 2. / 255.), "{errors:?}");
 }
 
