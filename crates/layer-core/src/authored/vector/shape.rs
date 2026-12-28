@@ -263,9 +263,14 @@ impl VectorObject {
     pub fn text_item(&self, id: ItemId) -> Option<&TextItem> { self.find(id).and_then(|at| self.record(at)).and_then(Record::text) }
     pub fn path_item(&self, id: ItemId) -> Option<&super::PathItem> { self.find(id).and_then(|at| self.record(at)).and_then(Record::path) }
 
-    pub fn set_text_outline(&self, id: ItemId, stroke: Option<Stroke>) -> Result<Self, &'static str> {
-        let Some(steps) = self.text_item(id).ok_or("Item is not a text")?.with_outline_stroke(stroke) else { return Ok(self.clone()) };
-        self.set_item_steps(id, Some(steps))
+    pub fn set_text_outline(&self, id: ItemId, stroke: Option<Stroke>) -> Result<Self, &'static str> { self.set_text_outlines([(id, stroke)]) }
+
+    pub fn set_text_outlines(&self, outlines: impl IntoIterator<Item = (ItemId, Option<Stroke>)>) -> Result<Self, &'static str> {
+        let mut changed = Vec::new();
+        for (id, stroke) in outlines {
+            if let Some(steps) = self.text_item(id).ok_or("Item is not a text")?.with_outline_stroke(stroke) { changed.push((id, Some(steps))); }
+        }
+        if changed.is_empty() { Ok(self.clone()) } else { self.set_items_steps(changed) }
     }
 
     pub fn bend_text(&self, id: ItemId, bend: Option<(u8, bool, f64)>) -> Result<Self, &'static str> {

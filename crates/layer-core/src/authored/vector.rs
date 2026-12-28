@@ -20,6 +20,8 @@ pub mod region;
 mod trace;
 mod tree;
 pub use balloon::{BalloonLinkSpec, BalloonMerge, ResolvedAttachment, TextUpdate, clip_geometry_for_path, rect_clip};
+pub use tree::EncodedText;
+pub(crate) use tree::drawn_bounds;
 pub use erase::{EraseMode, Eraser, Painted};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use plan::{
@@ -1466,6 +1468,7 @@ struct Root {
     anchor_unknown: Unknown,
     anchor_resource: Option<Resource<[u8]>>,
     valid: OnceLock<Result<(), VectorValidateError>>,
+    texts_resolved: OnceLock<()>,
     plan: CachedTable<DrawPlan>,
     tree: CachedTable<tree::TreeMap>,
     content: crate::raster::ContentName,
@@ -1483,6 +1486,7 @@ impl Default for Root {
             anchor_unknown: None,
             anchor_resource: None,
             valid: OnceLock::new(),
+            texts_resolved: OnceLock::new(),
             plan: CachedTable::default(),
             tree: CachedTable::default(),
             content: crate::raster::ContentName::fresh(),
@@ -1554,6 +1558,7 @@ impl VectorObject {
             anchor_unknown: self.root.anchor_unknown.clone(),
             anchor_resource: self.root.anchor_resource.clone(),
             valid: OnceLock::new(),
+            texts_resolved: OnceLock::new(),
             plan: CachedTable::default(),
             tree: CachedTable::default(),
             content: if fresh_content { crate::raster::ContentName::fresh() } else { self.root.content },
@@ -1694,19 +1699,20 @@ impl VectorObject {
         next
     }
     pub fn resolve_texts(&self) -> Result<Self, &'static str> {
-        self.resolve_texts_with_frame(None)
+        self.resolve_texts_with_frames(Vec::new())
     }
-    pub(crate) fn resolve_texts_with_frame(&self, pre_frame: Option<crate::package::text_frame::PreFrame>) -> Result<Self, &'static str> {
-        if !self.chunks().iter().any(|c| c.summary().newer_required && c.records().iter().any(|r| matches!(r, Record::Text(_)))) {
+    pub(crate) fn resolve_texts_with_frames(&self, pre_frames: Vec<crate::package::text_frame::PreFrame>) -> Result<Self, &'static str> {
+        if self.root.texts_resolved.get().is_some() || !self.chunks().iter().any(|c| c.summary().newer_required && c.records().iter().any(|r| matches!(r, Record::Text(_)))) {
             return Ok(self.clone());
         }
         let mut chunks = self.chunks().to_vec();
         let mut slots = self.slots().to_vec();
         let changed = crate::package::text_frame::resolve_vector_texts_with_reader(
-            &mut chunks, &mut slots, None, pre_frame,
+            &mut chunks, &mut slots, None, pre_frames,
         ).map_err(|_| "Vector text cannot be resolved")?;
-        if !changed { return Ok(self.clone()); }
-        Ok(self.with_remapped_resources(Some(chunks), None, Some(slots.into()), None))
+        let resolved = if changed { self.with_remapped_resources(Some(chunks), None, Some(slots.into()), None) } else { self.clone() };
+        let _ = resolved.root.texts_resolved.set(());
+        Ok(resolved)
     }
     pub fn cleared(&self) -> Self {
         if !self.needs_fallback() && self.slots().is_empty() { return Self::default(); }

@@ -1,5 +1,5 @@
 use super::{
-    Affine64, Anchor, AnchorKind, FillRule, ItemId, PathGeometry, PathItem, Record,
+    Affine64, Anchor, AnchorKind, FillRule, IdBuild, ItemId, PathGeometry, PathItem, Record,
     Resource, Segment, Slot, Style, Subpath, VectorObject,
     outline::{add, arc, cross, dot, left_of, sub, unit},
     points::closest_segment,
@@ -9,8 +9,8 @@ use super::{
     },
     retained,
     tree::{
-        FlatTree, TreeMap, apply_text_slot_update, close_geometry, drop_slots, finalize_tree,
-        group_at, link_chain_in, slot_referenced_elsewhere,
+        EncodedText, FlatTree, SlotUses, TreeMap, close_geometry, drop_slots, finalize_tree, finalize_tree_with_frames,
+        group_at, link_chain_in, write_text,
     },
 };
 use crate::authored::{Image, text::*};
@@ -53,6 +53,22 @@ pub struct TextUpdate {
     pub result: Arc<TextResult>,
     pub media: Option<Vec<Image>>,
     pub placement: Option<Affine64>,
+}
+
+impl TextUpdate {
+    fn words(&self) -> TextWords<'_> {
+        TextWords { id: self.id, story: self.story.as_deref(), frame: self.frame.as_deref(), result: &self.result, media: self.media.as_deref(), placement: self.placement, encoded: None }
+    }
+}
+
+pub(super) struct TextWords<'a> {
+    pub(super) id: ItemId,
+    pub(super) story: Option<&'a Story>,
+    pub(super) frame: Option<&'a Frame>,
+    pub(super) result: &'a TextResult,
+    pub(super) media: Option<&'a [Image]>,
+    pub(super) placement: Option<Affine64>,
+    pub(super) encoded: Option<&'a EncodedText>,
 }
 
 struct SubpathArc {
@@ -1020,23 +1036,35 @@ pub(super) fn rewrite_text_links(
 
 fn commit_with_updates(
     previous: &VectorObject,
-    mut records: Vec<Record>,
-    mut slots: Vec<Slot>,
+    records: Vec<Record>,
+    slots: Vec<Slot>,
     counter: u64,
     updates: &[TextUpdate],
 ) -> Result<VectorObject, &'static str> {
-    if !updates.is_empty() {
-        let mut spare_all = BTreeSet::new();
-        for upd in updates {
-            let idx = records.iter().position(|r| r.id() == Some(upd.id)).ok_or("Updated text item not found")?;
-            apply_text_slot_update(&mut records, idx, previous.anchor_unknown(), &mut slots, &mut spare_all, upd)?;
+    commit_with_words(previous, records, slots, counter, &updates.iter().map(TextUpdate::words).collect::<Vec<_>>())
+}
+
+pub(super) fn commit_with_words(
+    previous: &VectorObject,
+    mut records: Vec<Record>,
+    mut slots: Vec<Slot>,
+    counter: u64,
+    texts: &[TextWords<'_>],
+) -> Result<VectorObject, &'static str> {
+    let mut frames = Vec::with_capacity(texts.len());
+    if !texts.is_empty() {
+        let (mut uses, mut spare) = (SlotUses::of(&records, previous.anchor_unknown(), slots.len()), BTreeSet::new());
+        let mut waiting: HashMap<ItemId, &TextWords<'_>, IdBuild> = texts.iter().map(|words| (words.id, words)).collect();
+        for record in &mut records {
+            let Some(words) = record.id().and_then(|id| waiting.remove(&id)) else { continue };
+            frames.extend(write_text(record, &mut uses, &mut slots, &mut spare, words)?);
+            if waiting.is_empty() { break; }
         }
-        if previous.holds_only_known_items() && !spare_all.is_empty() { drop_slots(&mut records, &mut slots, &spare_all); }
+        if !waiting.is_empty() { return Err("Updated text item not found"); }
+        if previous.holds_only_known_items() && !spare.is_empty() { drop_slots(&mut records, &mut slots, &spare); }
     }
-    let next = finalize_tree(previous, records, slots, counter)?;
-    for upd in updates {
-        if next.text_item(upd.id).is_none_or(|t| t.state.is_settled()) { return Err("Updated text story, frame and result do not match"); }
-    }
+    let next = finalize_tree_with_frames(previous, records, slots, counter, frames)?;
+    if texts.iter().any(|words| next.text_item(words.id).is_none_or(|text| text.state.is_settled())) { return Err("Updated text story, frame and result do not match"); }
     Ok(next)
 }
 
@@ -1050,19 +1078,19 @@ fn rewrite_linked_records(
     mut action: impl FnMut(bool, ItemId, u64) -> Result<LinkAction, &'static str>,
 ) -> Result<(), &'static str> {
     let updated_ids = updates.iter().map(|u| u.id).collect::<HashSet<_>>();
-    for i in 0..records.len() {
-        let (has_upd, old_r) = match &records[i] {
-            Record::Text(text) if text.links.contains(&watch_id) => (updated_ids.contains(&text.id), text.result_slot),
-            _ => continue,
-        };
-        let sole = !slot_referenced_elsewhere(records, i, src.anchor_unknown(), old_r);
-        let before_slots = slots.len();
-        let Record::Text(text) = &mut records[i] else { unreachable!() };
+    let mut uses = SlotUses::of(records, src.anchor_unknown(), slots.len());
+    for record in records {
+        let Record::Text(text) = record else { continue };
+        if !text.links.contains(&watch_id) { continue; }
+        uses.release(text);
+        let (has_upd, old_r, before_slots) = (updated_ids.contains(&text.id), text.result_slot, slots.len());
+        let sole = uses.is_free(old_r);
         rewrite_text_links(src, tree, text, slots, LinkRewrite { refresh_result: !has_upd, allow_clip_detach: has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key))?;
         if sole && text.result_slot == before_slots && slots.len() == before_slots + 1 {
             slots[old_r] = slots.pop().unwrap();
             text.result_slot = old_r;
         }
+        uses.hold(text);
     }
     Ok(())
 }
@@ -1091,7 +1119,7 @@ fn apply_grow_scales(flat: &mut FlatTree, frame: &Frame, links: &[ItemId], fit: 
     Ok(())
 }
 
-fn apply_updates_grow_scales(flat: &mut FlatTree, updates: &[TextUpdate]) -> Result<(), &'static str> {
+fn apply_updates_grow_scales<'a>(flat: &mut FlatTree, updates: impl IntoIterator<Item = &'a TextUpdate>) -> Result<(), &'static str> {
     for upd in updates {
         let Some((idx, _)) = flat.span(upd.id) else { continue };
         let Record::Text(t) = &flat.records[idx] else { continue };
@@ -1204,11 +1232,8 @@ impl VectorObject {
             return Err("Item is not a text");
         }
         apply_grow_scales(&mut flat, frame, links, result.fit)?;
-        let updates = [TextUpdate {
-            id: text_id, story: Some(Arc::new(story.clone())), frame: Some(Arc::new(frame.clone())),
-            result: Arc::new(result.clone()), media: Some(media.to_vec()), placement: Some(placement),
-        }];
-        commit_with_updates(self, flat.records, self.slots().to_vec(), self.next_item(), &updates)
+        let words = TextWords { id: text_id, story: Some(story), frame: Some(frame), result, media: Some(media), placement: Some(placement), encoded: None };
+        commit_with_words(self, flat.records, self.slots().to_vec(), self.next_item(), &[words])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1222,12 +1247,21 @@ impl VectorObject {
         let Record::Text(t) = &flat.records[idx] else { return Err("Item is not a text"); };
         let links = t.links.clone();
         apply_grow_scales(&mut flat, frame, &links, result.fit)?;
-        let mut updates = vec![TextUpdate {
-            id: text_id, story: Some(Arc::new(story.clone())), frame: Some(Arc::new(frame.clone())),
-            result: Arc::new(result.clone()), media: Some(media.to_vec()), placement: Some(placement),
-        }];
-        updates.extend(extra_updates.iter().cloned());
-        commit_with_updates(self, flat.records, self.slots().to_vec(), self.next_item(), &updates)
+        let words = TextWords { id: text_id, story: Some(story), frame: Some(frame), result, media: Some(media), placement: Some(placement), encoded: None };
+        let texts: Vec<_> = std::iter::once(words).chain(extra_updates.iter().map(TextUpdate::words)).collect();
+        commit_with_words(self, flat.records, self.slots().to_vec(), self.next_item(), &texts)
+    }
+
+    pub fn replace_texts(&self, texts: &[(TextUpdate, EncodedText)], links: Option<&[ItemId]>) -> Result<Self, &'static str> {
+        let mut flat = FlatTree::from_object(self);
+        for (update, _) in texts {
+            if flat.opaque_contained(update.id) { return Err("Cannot edit text inside an opaque container"); }
+            let at = flat.span(update.id).ok_or("Text item not found")?.0;
+            if let (Some(links), Record::Text(text)) = (links, &mut flat.records[at]) { text.links = links.into(); }
+        }
+        apply_updates_grow_scales(&mut flat, texts.iter().map(|(update, _)| update))?;
+        let words: Vec<_> = texts.iter().map(|(update, encoded)| TextWords { encoded: Some(encoded), ..update.words() }).collect();
+        commit_with_words(self, flat.records, self.slots().to_vec(), self.next_item(), &words)
     }
 
     pub fn join_balloons(

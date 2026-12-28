@@ -783,6 +783,156 @@ mod text_properties_tests {
         assert_eq!((fonts, s.engine.undo_len()), ([Some("bangers".to_string()), Some("bangers".to_string())], steps + 1), "the font drawer dresses both in one step");
     }
 
+    fn texts_of(s: &UiSession<Recorder>, layer: OccurrenceHandle) -> Vec<ItemId> {
+        s.engine.document().scene().vector_layer(layer).unwrap().records().filter_map(|(_, record)| Some(record.text()?.id)).collect()
+    }
+
+    fn sizes_of(s: &UiSession<Recorder>, layer: OccurrenceHandle) -> Vec<Option<f64>> {
+        texts_of(s, layer).into_iter().map(|item| first_char(s, layer, item).size).collect()
+    }
+
+    fn many_texts(s: &mut UiSession<Recorder>, count: usize) -> OccurrenceHandle {
+        let (layer, _) = create_point_text(s, "Sea house by the shore", 20.0, TextFlow::Horizontal);
+        while texts_of(s, layer).len() < count {
+            let texts = texts_of(s, layer);
+            s.select_vector_items(layer, texts.iter().copied().take(count - texts.len()).collect()).unwrap();
+            invoke(s, CommandId::DuplicateVectorPaths);
+        }
+        s.select_vector_items(layer, texts_of(s, layer).into_iter().collect()).unwrap();
+        s.refresh_document();
+        lay_out(s);
+        layer
+    }
+
+    fn slide(layer: OccurrenceHandle, phase: ContactPhase, key: &str, value: f64) -> UiAction {
+        let action = EffectAction::Number { layer: occurrence_token(layer), key: key.into(), operation: crate::NumericOperation::Value { value } };
+        UiAction::Effect { action: EffectAction::Gesture { phase, action: Box::new(action) } }
+    }
+
+    #[test]
+    fn a_change_to_many_texts_rebuilds_their_layer_no_more_often_than_a_change_to_two() {
+        let rebuilds = |count: usize| {
+            let mut s = props_session();
+            let layer = many_texts(&mut s, count);
+            let token = occurrence_token(layer);
+            let set = |key: &str, value| EffectAction::Set { layer: token, key: key.into(), value };
+            let drag = |key: &str, from: f64| [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up].map(|phase| slide(layer, phase, key, from + f64::from(u8::from(phase != ContactPhase::Down))));
+            let rose = RgbColor::new(RgbSpace::Srgb, [0.95, 0.3, 0.5, 1.0]).unwrap();
+            let pick = UiAction::Text { action: TextAction::Font { pick: FontPick::plain("bangers"), group: Some(FontGroup::Comic) } };
+            let changes: [Vec<UiAction>; 6] = [
+                vec![UiAction::Effect { action: set("text_size", EffectValue::Number(30.0)) }],
+                vec![UiAction::Effect { action: set("text_color", EffectValue::Color(rose)) }],
+                vec![UiAction::Effect { action: set("text_outline", EffectValue::Toggle(true)) }],
+                drag("text_size", 40.0).into(),
+                drag("text_outline_width", 2.0).into(),
+                vec![crate::FontRowView::choose(token), pick, crate::FontRowView::choose(token)],
+            ];
+            let (before, steps) = (s.engine.document().scene().vector_layer(layer).cloned(), s.engine.undo_len());
+            let work = changes.map(|actions| {
+                let (_, trees, writes) = layer_core::authored::vector::count_tree_work(|| for action in actions {
+                    s.dispatch(action).unwrap();
+                    lay_out(&mut s);
+                });
+                (trees, writes)
+            });
+            assert_eq!((sizes_of(&s, layer), s.engine.undo_len()), (vec![Some(41.0); count], steps + work.len()));
+            for _ in &work { invoke(&mut s, CommandId::Undo); }
+            assert_eq!((s.engine.document().scene().vector_layer(layer).cloned(), s.engine.undo_len()), (before, steps));
+            work
+        };
+        assert_eq!(rebuilds(12), rebuilds(2));
+    }
+
+    struct RefusesOne(Typesetter, std::sync::atomic::AtomicUsize);
+    impl TextLayout for RefusesOne {
+        fn fonts(&self) -> &dyn layer_text::FontSource { self.0.fonts() }
+        fn compose(&self, input: &layer_text::ComposeInput, work: &mut layer_text::Work<'_>, at_once: bool) -> layer_text::Outcome {
+            let left = self.1.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |left| left.checked_sub(1));
+            if left == Ok(1) { return layer_text::Outcome::Failed(layer_text::ComposeError::InvalidStory("refused")); }
+            self.0.compose(input, work, at_once)
+        }
+    }
+
+    fn refusing_session() -> (UiSession<Recorder>, Arc<RefusesOne>) {
+        let layout = Arc::new(RefusesOne(Typesetter::new(FONTS.clone()), Default::default()));
+        let mut s = session(Platform::Gtk);
+        s.install_text_layout(&(layout.clone() as Arc<dyn TextLayout>));
+        s.know_fonts(&FONTS.known());
+        (s, layout)
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_laid_out_at_the_last_size_of_a_drag_goes_back_to_its_size_before_it() {
+        for released_before_the_layout in [false, true] {
+            let (mut s, layout) = refusing_session();
+            let layer = many_texts(&mut s, 2);
+            let steps = s.engine.undo_len();
+            s.dispatch(slide(layer, ContactPhase::Down, "text_size", 30.0)).unwrap();
+            lay_out(&mut s);
+            assert_eq!(sizes_of(&s, layer), [Some(30.0); 2]);
+            s.dispatch(slide(layer, ContactPhase::Move, "text_size", 40.0)).unwrap();
+            layout.1.store(2, std::sync::atomic::Ordering::Relaxed);
+            if !released_before_the_layout {
+                lay_out(&mut s);
+                assert_eq!(sizes_of(&s, layer), [Some(40.0), Some(20.0)]);
+            }
+            s.dispatch(slide(layer, ContactPhase::Up, "text_size", 40.0)).unwrap();
+            lay_out(&mut s);
+            assert_eq!((sizes_of(&s, layer), s.engine.undo_len()), (vec![Some(40.0), Some(20.0)], steps + 1));
+            invoke(&mut s, CommandId::Undo);
+            assert_eq!((sizes_of(&s, layer), s.engine.undo_len()), (vec![Some(20.0); 2], steps));
+        }
+    }
+
+    #[test]
+    fn a_refused_layout_that_is_out_of_date_leaves_the_newer_size_to_arrive() {
+        let (mut s, layout) = refusing_session();
+        let (layer, _) = create_point_text(&mut s, "Sea house", 20.0, TextFlow::Horizontal);
+        s.dispatch(slide(layer, ContactPhase::Down, "text_size", 30.0)).unwrap();
+        let old = s.take_text_layout().unwrap();
+        s.dispatch(slide(layer, ContactPhase::Up, "text_size", 25.0)).unwrap();
+        layout.1.store(1, std::sync::atomic::Ordering::Relaxed);
+        s.finish_text_layout(old.run()).unwrap();
+        lay_out(&mut s);
+        assert_eq!(sizes_of(&s, layer), [Some(25.0)]);
+    }
+
+    #[test]
+    fn a_cancelled_drag_does_not_keep_its_preview_in_memory() {
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "Sea house", 20.0, TextFlow::Horizontal);
+        s.dispatch(slide(layer, ContactPhase::Down, "text_size", 30.0)).unwrap();
+        lay_out(&mut s);
+        let preview = Arc::downgrade(&current_text(&s, layer, item).2);
+        s.dispatch(slide(layer, ContactPhase::Cancel, "text_size", 30.0)).unwrap();
+        lay_out(&mut s);
+        assert_eq!((sizes_of(&s, layer), preview.strong_count()), (vec![Some(20.0)], 0));
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_laid_out_and_a_locked_layer_stay_as_they_are() {
+        let (mut s, layout) = refusing_session();
+        let (other, _) = create_point_text_at(&mut s, [AT[0], AT[1] + 160.0], 30, "Another layer", 20.0, TextFlow::Horizontal);
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = many_texts(&mut s, 3);
+        assert_ne!(layer, other);
+        let steps = s.engine.undo_len();
+        layout.1.store(2, std::sync::atomic::Ordering::Relaxed);
+        set_prop(&mut s, layer, "text_size", EffectValue::Number(40.0));
+        assert_eq!((sizes_of(&s, layer), s.engine.undo_len()), (vec![Some(40.0), Some(20.0), Some(40.0)], steps + 1));
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!((sizes_of(&s, layer), s.engine.undo_len()), (vec![Some(20.0); 3], steps));
+
+        let resize = |size| UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(layer), key: "text_size".into(), value: EffectValue::Number(size) } };
+        s.dispatch(resize(50.0)).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: occurrence_token(layer), value: true } }).unwrap();
+        lay_out(&mut s);
+        let _ = s.dispatch(resize(60.0));
+        lay_out(&mut s);
+        assert_eq!((sizes_of(&s, layer), s.engine.undo_len()), (vec![Some(50.0); 3], steps + 2), "the size set before the lock stays, the later one is refused");
+        assert_eq!(sizes_of(&s, other), [Some(20.0)]);
+    }
+
     #[test]
     fn several_picked_texts_change_together_and_a_layer_with_paths_stays_a_vector_layer() {
         let mut s = props_session();

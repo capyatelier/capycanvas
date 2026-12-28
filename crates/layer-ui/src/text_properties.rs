@@ -26,7 +26,7 @@ use layer_text::{
     east_asian::{is_east_asian_char, story_default_gap_beside_latin_em},
     metrics::resolve_length,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 const TEXT_FONT: &str = "text_font";
 pub(super) const TEXT_ORIGINAL_FONT: &str = "text_original_font";
@@ -239,6 +239,7 @@ struct Letters<'a> {
 }
 
 impl Letters<'_> {
+    fn fonts(&self) -> [Option<&layer_core::authored::text::FontDescriptor>; 2] { [self.style.face, drawn_by(self.style)].map(|face| self.story.fonts.get(face as usize)) }
     fn size(&self) -> f64 { self.style.size.unwrap_or(16.0) }
     fn em(&self) -> f64 { self.size().max(1e-6) }
     fn leading_px(&self) -> f64 {
@@ -333,8 +334,8 @@ fn build_snapshot(
     };
     let font = Shown::of(&chars, font_of)?;
     let font = Shown { value: shelf.name(&font.value, localization.language()), ..font };
-    let mut seen = BTreeSet::new();
-    let styles: Vec<_> = chars.iter().filter(|c| seen.insert((std::ptr::from_ref(c.story), c.style.face, drawn_by(c.style)))).collect();
+    let mut styles: Vec<&Letters> = Vec::new();
+    for c in &chars { if !styles.iter().any(|seen| seen.fonts() == c.fonts()) { styles.push(c); } }
     let mut missing: Vec<_> = styles.iter().filter_map(|c| missing_font(c.style, &c.story.fonts, source)).collect();
     missing.sort_by_key(|font| !font.here);
     let missing_font = missing.into_iter().next();
@@ -996,9 +997,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or_else(invalid)?;
-        let (mut updated, mut matched) = (object.clone(), false);
+        let (mut outlines, mut matched) = (Vec::with_capacity(items.len()), false);
         for item in items {
-            let Some(text) = updated.text_item(item) else { continue };
+            let Some(text) = object.text_item(item) else { continue };
             let TextState::Editable { story, .. } = text.state() else { continue };
             let existing = text.outline_stroke().cloned();
             let next = match (key, value) {
@@ -1017,9 +1018,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Some(stroke)
                 }
             };
-            updated = updated.set_text_outline(item, next).map_err(str::to_string)?;
+            outlines.push((item, next));
         }
         if !matched { return Err(invalid()); }
+        let updated = object.set_text_outlines(outlines).map_err(str::to_string)?;
         if updated == *object { return Ok(()); }
         let edit = document.vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
         if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error) } else { self.layer_edit(edit) }

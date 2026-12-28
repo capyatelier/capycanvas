@@ -409,6 +409,10 @@ pub struct DecodedResult {
     pub fit: Option<f64>,
     pub paint_max_media: Option<u64>,
     pub image_media_keys: Box<[u64]>,
+    drawn: std::sync::OnceLock<Option<[f64; 4]>>,
+}
+impl DecodedResult {
+    pub(crate) fn drawn_bounds(&self) -> Option<[f64; 4]> { *self.drawn.get_or_init(|| crate::authored::vector::drawn_bounds(&self.playback)) }
 }
 
 pub fn check_result_media(r: &DecodedResult, media: &[usize], slots: &[Slot]) -> CheckResult<()> {
@@ -591,7 +595,7 @@ pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) 
     let fit = Some(res.fit);
     let playback = Arc::new(res.playback.clone());
     let full = (!state.is_settled()).then(|| Arc::new(res));
-    Ok(DecodedResult { full, playback, fit, paint_max_media, image_media_keys })
+    Ok(DecodedResult { full, playback, fit, paint_max_media, image_media_keys, drawn: Default::default() })
 }
 
 pub(crate) fn encode_validated_result(r: &TextResult) -> Result<crate::authored::Resource<[u8]>, &'static str> {
@@ -768,7 +772,7 @@ pub fn decode_result_independent(data: &[u8], state: &mut CheckState) -> CheckRe
             _ => None,
         }
     } else { None };
-    Ok(DecodedResult { full, playback, fit, paint_max_media, image_media_keys })
+    Ok(DecodedResult { full, playback, fit, paint_max_media, image_media_keys, drawn: Default::default() })
 }
 
 pub fn check_result_links(result: &TextResult, story: &Story, frame: &Frame, state: &mut CheckState) {

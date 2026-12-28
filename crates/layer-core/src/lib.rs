@@ -3692,8 +3692,8 @@ pub(crate) struct CollectedResources<'a> {
 
 impl<'a> RootInventory<'a> {
     fn has_authored_id(&self,id:PortableId)->bool {self.record_ids.contains(&id) || self.images.iter().any(|image|image.id()==id) || self.indices.iter().any(|index|index.has_authored_id(id))}
-    fn resource_ids(&self)->std::collections::BTreeSet<PortableId> {
-        let mut ids=std::collections::BTreeSet::new();
+    fn resource_ids(&self)->std::collections::HashSet<PortableId, authored::vector::IdBuild> {
+        let mut ids=std::collections::HashSet::<PortableId, authored::vector::IdBuild>::default();
         let mut profile=|profile:&color::ColorProfile| {if let color::ColorProfile::Icc(resource)=profile {ids.insert(resource.id());}};
         for source in &self.sources {profile(&source.interpretation.profile);}
         for value in &self.profiles {profile(value);}
@@ -3746,11 +3746,16 @@ impl<'a> RootInventory<'a> {
     pub(crate) fn validate_resources(&self)->Result<(),String> {
         self.collect_resources_matching(None).map(|_| ())
     }
+    fn validate_added(&self,added:&std::collections::HashSet<PortableId, authored::vector::IdBuild>)->Result<(),String> {
+        self.collect_resources_matching(Some(added))?;
+        if added.iter().any(|id|self.has_authored_id(*id)) {return Err("Object and resource identities overlap".into());}
+        Ok(())
+    }
     pub(crate) fn collect_resources(&self)->Result<CollectedResources<'a>,String> {
         self.collect_resources_matching(None)
     }
     pub(crate) fn collect_resources_matching(&self, filter: Option<&std::collections::HashSet<PortableId, authored::vector::IdBuild>>)->Result<CollectedResources<'a>,String> {
-        use package::effect_records::ResourceWriter;
+        use package::{effect_records::ResourceWriter, resources::ResourceEntry};
         let keep = |id: PortableId| filter.is_none_or(|w| w.contains(&id));
         let mut resources=package::resources::ResourceInventory::default();
         let mut sources=BTreeSet::new();let mut rasters=BTreeSet::new();let mut programs=BTreeSet::new();
@@ -3816,8 +3821,8 @@ impl<'a> RootInventory<'a> {
         }
         for slot in self.vectors.iter().flat_map(|v| v.slots().iter()).chain(self.preserved_vectors.iter().flat_map(|p| p.1.iter())) {
             match slot {
-                authored::vector::Slot::TextStory(bytes) if keep(bytes.id()) => { resources.bytes("capy.text-story/1", bytes, serde_json::json!({}))?; }
-                authored::vector::Slot::TextResult(bytes) if keep(bytes.id()) => { resources.bytes("capy.text-result/1", bytes, serde_json::json!({}))?; }
+                authored::vector::Slot::TextStory(bytes) if keep(bytes.id()) => resources.admit(ResourceEntry::raw("capy.text-story/1", bytes, serde_json::json!({})))?,
+                authored::vector::Slot::TextResult(bytes) if keep(bytes.id()) => resources.admit(ResourceEntry::raw("capy.text-result/1", bytes, serde_json::json!({})))?,
                 _ => {}
             }
         }
@@ -4288,7 +4293,7 @@ impl Editor {
         retained.document(&self.document);
         let added_assets=!incoming.retained_assets(&retained);
         edit.roots(&mut retained);
-        retained.validate_resources().map_err(DocumentError::InvalidArtwork)?;
+        retained.validate_added(&resources).map_err(DocumentError::InvalidArtwork)?;
         let mut candidate = self.document.clone();
         let inverse = HistoryEntry::new(candidate.apply(edit)?, self.checkpoint);
         candidate.admit_saved_tiles(self.document.saved_tiles())?;

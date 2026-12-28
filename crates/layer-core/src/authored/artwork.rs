@@ -304,7 +304,7 @@ impl Artwork {
         }
         shape.outputs=self.outputs.iter().map(|(_,identity,_)|identity).collect();
         let mut roots=crate::RootInventory {authored_only:true,..Default::default()};roots.artwork(self);
-        shape.resources=roots.resource_ids();
+        shape.resources=roots.resource_ids().into_iter().collect();
         if shape.resources.contains(&self.id) || self.extensions.records.keys().any(|id|shape.resources.contains(id)) {return Err("Object and resource identities overlap".into());}
         shape.validate(id(&self.compositions,self.root)?,Default::default())?;
         Ok(shape)

@@ -201,6 +201,7 @@ impl ResourceInput for LeasedResources {
 #[derive(Clone, Debug)]
 pub struct ResourceEntry { pub kind: &'static str, pub data: Value, pub raw_encoding: &'static str, pub payload: Payload }
 impl ResourceEntry {
+    pub(crate) fn raw(kind: &'static str, bytes: &Resource<[u8]>, data: Value) -> Self { Self { kind, data, raw_encoding: "raw", payload: Payload::Bytes(bytes.clone()) } }
     pub(crate) fn stored_record_bound(&self)->usize {
         let widest=u64::MAX.to_string();let id=self.payload.id();let tile=matches!(self.payload,Payload::Tile(_));
         let encoding=if tile || self.raw_encoding.len()>"capy.lz4-bytes/1".len() {self.raw_encoding}else {"capy.lz4-bytes/1"};
@@ -270,6 +271,13 @@ impl ResourceInventory {
     }
     pub fn insert(&mut self, entry: ResourceEntry) -> Result<Value, String> {
         let id = entry.payload.id();
+        let added = if self.entries.contains_key(&id) { 0 } else { entry.stored_record_bound() };
+        self.admit(entry)?;
+        self.stored_bytes = self.stored_bytes.saturating_add(added);
+        Ok(reference(id))
+    }
+    pub(crate) fn admit(&mut self, entry: ResourceEntry) -> Result<(), String> {
+        let id = entry.payload.id();
         if self.images.contains_key(&id) {return Err("Object and resource identities overlap".into());}
         let conflict=|reason:&str|format!("Conflicting immutable resource identity {id} ({}): {reason}",entry.kind);
         if let Some((index, pixels)) = self.selection_chunks.get(&id) {
@@ -285,8 +293,8 @@ impl ResourceInventory {
             if previous.payload.reconcile(&entry.payload, self.transfer).map_err(conflict)? {
                 self.entries.insert(id, entry);
             }
-        } else { self.stored_bytes=self.stored_bytes.saturating_add(entry.stored_record_bound());self.entries.insert(id, entry); }
-        Ok(reference(id))
+        } else { self.entries.insert(id, entry); }
+        Ok(())
     }
     pub(crate) fn selection_pixels(&mut self, pixels: &crate::SelectionPixels) -> Result<(), String> {
         let chunks = pixels.transfer_chunks();
@@ -371,7 +379,7 @@ impl ResourceInventory {
         Ok(all.into_values().collect())
     }
     pub fn bytes(&mut self, kind: &'static str, bytes: &Resource<[u8]>, data: Value) -> Result<Value, String> {
-        self.insert(ResourceEntry { kind, data, raw_encoding:"raw", payload:Payload::Bytes(bytes.clone()) })
+        self.insert(ResourceEntry::raw(kind, bytes, data))
     }
     pub fn profile(&mut self, profile: &ColorProfile) -> Result<Value, String> { Ok(match profile {
         ColorProfile::Builtin(space) => json!({"builtin":values::encode_rgb_space(*space)}),
@@ -993,7 +1001,7 @@ impl<'a> ResourceReader<'a> {
         if object.chunks().iter().any(|c| c.summary().newer_required && c.records().iter().any(|r| matches!(r, crate::authored::vector::Record::Text(_)))) {
             let mut resolved_chunks = object.chunks().to_vec();
             let mut resolved_slots = object.slots().to_vec();
-            super::text_frame::resolve_vector_texts_with_reader(&mut resolved_chunks, &mut resolved_slots, Some(self), None)?;
+            super::text_frame::resolve_vector_texts_with_reader(&mut resolved_chunks, &mut resolved_slots, Some(self), Vec::new())?;
             object = object.with_remapped_resources(Some(resolved_chunks), None, Some(resolved_slots.into()), None);
         }
         Ok((object, reading.anchor.map(|anchor| (anchor, anchor_resource))))

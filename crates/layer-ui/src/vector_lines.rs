@@ -140,22 +140,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn path_brush_refusal(&self, action: &UiAction) -> Option<Arc<str>> {
         self.editing_vector_layer()?;
+        let any_draws_paths = |set| self.state.library_faces.resolved.brushes_of(set).iter().any(|&id| self.draws_paths(id));
         let usable = match *action {
             UiAction::SelectBrush { id } => self.draws_paths(id),
-            UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } => {
-                let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
-                resolved
-                    .brushes_of(crate::brush_library::SetKey::Builtin(group))
-                    .iter()
-                    .any(|&id| self.draws_paths(id))
-            }
-            UiAction::SelectLibrarySet { set } => {
-                let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
-                resolved
-                    .brushes_of(set)
-                    .iter()
-                    .any(|&id| self.draws_paths(id))
-            }
+            UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } => any_draws_paths(crate::brush_library::SetKey::Builtin(group)),
+            UiAction::SelectLibrarySet { set } => any_draws_paths(set),
             _ => true,
         };
         if usable { return None; }

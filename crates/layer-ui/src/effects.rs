@@ -1648,8 +1648,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return committed;
             }
             ContactPhase::Up if is_text_prop => {
-                self.effect_gesture = None;
-                let committed = self.effect_action_ungated(action);
+                let already_shown = self.effect_gesture.take().is_some_and(|gesture| gesture.shown.as_ref() == Some(&action)) && self.text_edits.has_pending();
+                let committed = if already_shown { self.commit_pending_text_edit().map(|_| ()) } else { self.effect_action_ungated(action) };
                 self.property_editor.commit_revision(self.engine.document().revision);
                 return committed;
             }
@@ -1661,6 +1661,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .latest
                     .take()
                     .filter(|_| !action.sets_path_property());
+                if is_text_prop && matches!(action, EffectAction::Set { .. } | EffectAction::Number { operation: NumericOperation::Value { .. } | NumericOperation::Position { .. }, .. }) { self.effect_gesture.as_mut().unwrap().shown = Some(action.clone()); }
                 for action in earlier.into_iter().chain([action]) {
                     if let Err(error) = self.effect_action_ungated(action) {
                         self.cancel_effect_gesture()?;

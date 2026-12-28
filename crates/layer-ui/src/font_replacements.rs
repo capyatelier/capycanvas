@@ -67,11 +67,13 @@ pub(crate) fn region_language(region: &str) -> Option<&'static str> {
     Some(match region { "JP" => "ja", "KR" => "ko", "CN" => "zh-Hans", "TW" => "zh-Hant-TW", "HK" => "zh-Hant-HK", _ => return None })
 }
 
-pub(crate) fn preload_fonts(story: &Story, fonts: &dyn FontSource) {
-    let faces: BTreeSet<u64> = story.chars.iter().map(|style| style.stand_in.as_ref().map_or(style.face, |stand_in| stand_in.face)).collect();
-    for asked in faces.into_iter().filter_map(|face| story.fonts.get(face as usize)) {
-        if let Ok(font) = best_match(asked, fonts) { fonts.load(font.key); }
+pub(crate) fn preload_fonts<'a>(stories: impl Iterator<Item = &'a Story>, fonts: &dyn FontSource) {
+    let mut drawn: Vec<&FontDescriptor> = Vec::new();
+    for story in stories {
+        let faces: BTreeSet<u64> = story.chars.iter().map(|style| style.stand_in.as_ref().map_or(style.face, |stand_in| stand_in.face)).collect();
+        for font in faces.into_iter().filter_map(|face| story.fonts.get(face as usize)) { if !drawn.contains(&font) { drawn.push(font); } }
     }
+    for asked in drawn { if let Ok(font) = best_match(asked, fonts) { fonts.load(font.key); } }
 }
 
 fn best_match(asked: &FontDescriptor, fonts: &dyn FontSource) -> Result<Candidate, bool> {

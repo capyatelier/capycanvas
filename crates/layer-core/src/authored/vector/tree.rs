@@ -1,10 +1,11 @@
 use super::*;
 use crate::authored::{Image, text::*, text_edits::is_plain_contents_steps};
 use crate::package::{
-    text_frame::{validate_edited_texts, valid_affine},
-    text_result::encode_result,
+    text_frame::{CachedResult, PreFrame, validate_edited_texts, valid_affine},
+    text_result::encode_validated_result,
     vector_records::{MAX_RECORDS, validate_steps},
 };
+use super::balloon::{TextWords, commit_with_words};
 use super::shape::line_bands;
 use std::collections::{BTreeMap, HashMap};
 
@@ -301,12 +302,11 @@ pub(super) fn close_geometry(geo: &PathGeometry) -> Result<Arc<PathGeometry>, &'
 }
 
 pub(super) fn finalize_tree(previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64) -> Result<VectorObject, &'static str> {
-    finalize_tree_with_frame(previous, records, slots, counter, None)
+    finalize_tree_with_frames(previous, records, slots, counter, Vec::new())
 }
 
-pub(super) fn finalize_tree_with_frame(
-    previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64,
-    pre_frame: Option<crate::package::text_frame::PreFrame>,
+pub(super) fn finalize_tree_with_frames(
+    previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64, pre_frames: Vec<PreFrame>,
 ) -> Result<VectorObject, &'static str> {
     #[cfg(any(test, feature = "test-support"))]
     FINALIZE_CALLS.with(|c| c.set(c.get() + 1));
@@ -314,19 +314,28 @@ pub(super) fn finalize_tree_with_frame(
     let next = VectorObject::with_slots(pack(records), Arc::from(slots))
         .with_next_item(counter.max(previous.next_item()))
         .with_loaded_anchor(previous.transform(), None, previous.anchor_unknown().clone(), None)?
-        .resolve_texts_with_frame(pre_frame)?;
+        .resolve_texts_with_frames(pre_frames)?;
     next.validate_changed(previous)?;
     validate_edited_texts(previous, &next)?;
     Ok(next)
 }
 
-type PreparedText = (Resource<[u8]>, crate::package::text_frame::PreFrame, Resource<[u8]>);
+fn encoded_frame(frame: &Frame) -> Result<PreFrame, &'static str> {
+    let (bytes, parsed, max_link) = frame.canonical_encode_parsed()?;
+    Ok((bytes.into(), Arc::new(parsed), max_link))
+}
 
-fn prepare_text_parts(story: &Story, frame: &Frame, result: &TextResult) -> Result<PreparedText, &'static str> {
-    let story_res = story.canonical_encode_resource()?;
-    let (frame_bytes, parsed_frame, max_link) = frame.canonical_encode_parsed()?;
-    let result_res = crate::package::text_result::encode_validated_result(result)?;
-    Ok((story_res, (frame_bytes.into(), Arc::new(parsed_frame), max_link), result_res))
+#[derive(Clone, PartialEq)]
+pub struct EncodedText { story: Resource<[u8]>, frame: PreFrame, result: Resource<[u8]> }
+
+impl EncodedText {
+    pub fn new(story: &Story, frame: &Frame, result: &TextResult) -> Result<Self, &'static str> {
+        let encoded = Self { story: story.canonical_encode_resource()?, frame: encoded_frame(frame)?, result: encode_validated_result(result)? };
+        if let Some((result, _)) = encoded.result.parsed::<CachedResult>() { result.drawn_bounds(); }
+        Ok(encoded)
+    }
+
+    pub fn result(&self) -> Option<Arc<TextResult>> { self.result.parsed::<CachedResult>()?.0.full.clone() }
 }
 
 fn detach_texts(src: &VectorObject, tree: &TreeMap, records: &mut [Record], targets: &IdSet, slots: &mut Vec<Slot>, drop_links: bool) -> Result<(), &'static str> {
@@ -366,6 +375,22 @@ pub(super) fn detach_unknown_outer(unknown: &Unknown, drop_slots: bool) -> Resul
     Ok((!kept.is_empty()).then(|| kept.into()))
 }
 
+pub(crate) fn drawn_bounds(playback: &TextPlayback) -> Option<[f64; 4]> {
+    let mut bounds = None;
+    let pt = |m: Affine64, p: [f32; 2], b: &mut Option<[f64; 4]>| { let q = m.map([f64::from(p[0]), f64::from(p[1])]); *b = Some(union(*b, [q[0], q[1], q[0], q[1]])); };
+    for inst in playback.instances.iter() {
+        if let Some(o) = usize::try_from(inst.outline).ok().and_then(|i| playback.outlines.get(i)) {
+            for c in o.contours.iter() {
+                pt(inst.transform, c.start, &mut bounds);
+                for seg in c.segments.iter() {
+                    match *seg { OutlineSegment::Line(a) => pt(inst.transform, a, &mut bounds), OutlineSegment::Cubic(a, b, c) => { pt(inst.transform, a, &mut bounds); pt(inst.transform, b, &mut bounds); pt(inst.transform, c, &mut bounds); } }
+                }
+            }
+        }
+    }
+    bounds
+}
+
 pub(crate) fn text_unplaced_bounds(text: &TextItem, slots: &[Slot]) -> Option<[f64; 4]> {
     let mut bounds = None;
     if let TextState::Editable { frame, result, .. } = &text.state {
@@ -397,17 +422,9 @@ pub(crate) fn text_unplaced_bounds(text: &TextItem, slots: &[Slot]) -> Option<[f
         TextState::Settled { playback: Some(p) } => p.as_ref(),
         _ => return bounds,
     };
-    let pt = |m: Affine64, p: [f32; 2], b: &mut Option<[f64; 4]>| { let q = m.map([f64::from(p[0]), f64::from(p[1])]); *b = Some(union(*b, [q[0], q[1], q[0], q[1]])); };
-    for inst in pb.instances.iter() {
-        if let Some(o) = usize::try_from(inst.outline).ok().and_then(|i| pb.outlines.get(i)) {
-            for c in o.contours.iter() {
-                pt(inst.transform, c.start, &mut bounds);
-                for seg in c.segments.iter() {
-                    match *seg { OutlineSegment::Line(a) => pt(inst.transform, a, &mut bounds), OutlineSegment::Cubic(a, b, c) => { pt(inst.transform, a, &mut bounds); pt(inst.transform, b, &mut bounds); pt(inst.transform, c, &mut bounds); } }
-                }
-            }
-        }
-    }
+    let known = match slots.get(text.result_slot) { Some(Slot::TextResult(bytes)) => bytes.parsed::<CachedResult>(), _ => None };
+    let drawn = known.map_or_else(|| drawn_bounds(pb), |(result, _)| result.drawn_bounds());
+    if let Some(drawn) = drawn { bounds = Some(union(bounds, drawn)); }
     fn walk_images(draws: &[ResultDraw], media: &[usize], slots: &[Slot], bounds: &mut Option<[f64; 4]>) {
         for d in draws {
             match d {
@@ -432,7 +449,8 @@ pub(crate) fn text_local_bounds(text: &TextItem, slots: &[Slot]) -> Option<[f64;
 }
 
 pub(super) fn drop_slots(records: &mut [Record], slots: &mut Vec<Slot>, gone: &BTreeSet<usize>) {
-    let moved = |slot: &mut usize| *slot -= gone.range(..*slot).count();
+    let sorted: Vec<usize> = gone.iter().copied().collect();
+    let moved = |slot: &mut usize| *slot -= sorted.partition_point(|gone| *gone < *slot);
     for record in records {
         if let Record::Text(text) = record {
             [&mut text.story_slot, &mut text.result_slot].into_iter().chain(text.media.iter_mut()).for_each(moved);
@@ -442,72 +460,69 @@ pub(super) fn drop_slots(records: &mut [Record], slots: &mut Vec<Slot>, gone: &B
     slots.retain(|_| slot.next().is_none_or(|slot| !gone.contains(&slot)));
 }
 
-pub(super) fn slot_referenced_elsewhere(records: &[Record], skip_idx: usize, anchor_unknown: &Unknown, slot: usize) -> bool {
-    if unknown_references(anchor_unknown).1.is_some() {
-        return true;
-    }
-    records.iter().enumerate().any(|(i, r)| {
-        i != skip_idx
-            && match r {
-                Record::Text(t) => {
-                    t.story_slot == slot
-                        || t.result_slot == slot
-                        || t.media.contains(&slot)
-                        || unknown_references(&t.unknown).1.is_some()
-                }
-                Record::Path(p) => unknown_references(&p.unknown).1.is_some(),
-                Record::Group(g) => unknown_references(&g.unknown).1.is_some(),
-                Record::Opaque(o) => o.references().1.is_some(),
-                Record::End => false,
+pub(super) struct SlotUses { by_texts: Vec<u32>, by_unknown: usize }
+
+impl SlotUses {
+    pub(super) fn of(records: &[Record], anchor_unknown: &Unknown, slots: usize) -> Self {
+        let mut uses = Self { by_texts: vec![0; slots], by_unknown: usize::from(unknown_references(anchor_unknown).1.is_some()) };
+        for record in records {
+            match record {
+                Record::Text(text) => uses.hold(text),
+                Record::Path(path) => uses.by_unknown += usize::from(unknown_references(&path.unknown).1.is_some()),
+                Record::Group(group) => uses.by_unknown += usize::from(unknown_references(&group.unknown).1.is_some()),
+                Record::Opaque(opaque) => uses.by_unknown += usize::from(opaque.references().1.is_some()),
+                Record::End => (),
             }
-    })
+        }
+        uses
+    }
+    fn slots(text: &TextItem) -> impl Iterator<Item = usize> { [text.story_slot, text.result_slot].into_iter().chain(text.media.iter().copied()) }
+    pub(super) fn hold(&mut self, text: &TextItem) {
+        for slot in Self::slots(text) {
+            if slot >= self.by_texts.len() { self.by_texts.resize(slot + 1, 0); }
+            self.by_texts[slot] += 1;
+        }
+        self.by_unknown += usize::from(unknown_references(&text.unknown).1.is_some());
+    }
+    pub(super) fn release(&mut self, text: &TextItem) {
+        for slot in Self::slots(text) { self.by_texts[slot] -= 1; }
+        self.by_unknown -= usize::from(unknown_references(&text.unknown).1.is_some());
+    }
+    pub(super) fn is_free(&self, slot: usize) -> bool { self.by_unknown == 0 && self.by_texts[slot] == 0 }
 }
 
-pub(super) fn apply_text_slot_update(
-    records: &mut [Record],
-    idx: usize,
-    anchor_unknown: &Unknown,
-    slots: &mut Vec<Slot>,
-    spare_all: &mut BTreeSet<usize>,
-    upd: &super::balloon::TextUpdate,
-) -> Result<(), &'static str> {
-    let (story, frame, result, media, placement) = (upd.story.as_deref(), upd.frame.as_deref(), &upd.result, upd.media.as_deref(), upd.placement);
-    let Record::Text(existing) = &records[idx] else { return Err("Item is not a text"); };
-    let (old_s, old_r) = (existing.story_slot, existing.result_slot);
-    let result_bytes = encode_result(result);
-    if result_bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
-    let story_bytes = story.map(Story::canonical_encode).transpose()?;
-    let frame_bytes = frame.map(Frame::canonical_encode).transpose()?.map(Arc::<[u8]>::from);
+pub(super) fn write_text(
+    record: &mut Record, uses: &mut SlotUses, slots: &mut Vec<Slot>, spare_all: &mut BTreeSet<usize>, words: &TextWords<'_>,
+) -> Result<Option<PreFrame>, &'static str> {
+    let &TextWords { story, frame, result, media, placement, encoded, .. } = words;
+    let Record::Text(text) = record else { return Err("Item is not a text"); };
     let placement = placement.map(|p| valid_affine(p).ok_or("Invalid text placement")).transpose()?;
-    let mut spare: BTreeSet<usize> = media.iter().flat_map(|_| existing.media.iter().copied())
-        .filter(|&slot| slot != old_s && slot != old_r && !slot_referenced_elsewhere(records, idx, anchor_unknown, slot)).collect();
-    let story_slot = match story_bytes {
-        Some(bytes) if !slot_referenced_elsewhere(records, idx, anchor_unknown, old_s) => { slots[old_s] = Slot::TextStory(Resource::from(bytes)); old_s }
-        Some(bytes) => { slots.push(Slot::TextStory(Resource::from(bytes))); slots.len() - 1 }
-        None => old_s,
+    let (story_res, pre_frame, result_res) = match encoded.cloned() {
+        Some(EncodedText { story, frame, result }) => (Some(story), Some(frame), result),
+        None => (story.map(Story::canonical_encode_resource).transpose()?, frame.map(encoded_frame).transpose()?, encode_validated_result(result)?),
     };
-    let result_slot = if old_r != story_slot && !slot_referenced_elsewhere(records, idx, anchor_unknown, old_r) {
-        slots[old_r] = Slot::TextResult(Resource::from(result_bytes)); old_r
-    } else {
-        slots.push(Slot::TextResult(Resource::from(result_bytes))); slots.len() - 1
+    uses.release(text);
+    let (old_story, old_result) = (text.story_slot, text.result_slot);
+    let mut spare: BTreeSet<usize> = media.iter().flat_map(|_| text.media.iter().copied())
+        .filter(|&slot| slot != old_story && slot != old_result && uses.is_free(slot)).collect();
+    let mut put = |slot: Option<usize>, content| match slot {
+        Some(slot) => { slots[slot] = content; slot }
+        None => { slots.push(content); slots.len() - 1 }
     };
-    let new_media = media.map(|imgs| imgs.iter().map(|img| {
-        let s = spare.pop_first().unwrap_or(slots.len());
-        if s < slots.len() { slots[s] = Slot::Image(img.clone()); } else { slots.push(Slot::Image(img.clone())); }
-        s
-    }).collect::<Box<[usize]>>());
+    if let Some(story) = story_res { text.story_slot = put(Some(old_story).filter(|slot| uses.is_free(*slot)), Slot::TextStory(story)); }
+    text.result_slot = put(Some(old_result).filter(|slot| *slot != text.story_slot && uses.is_free(*slot)), Slot::TextResult(result_res));
+    if let Some(media) = media { text.media = media.iter().map(|image| put(spare.pop_first(), Slot::Image(image.clone()))).collect(); }
     spare_all.extend(spare);
-    if let Record::Text(t) = &mut records[idx] {
-        (t.story_slot, t.result_slot, t.state, t.unknown) = (story_slot, result_slot, TextState::Settled { playback: None }, retained(&t.unknown, true));
-        if let Some(m) = new_media { t.media = m; }
-        if let Some(fb) = frame_bytes { t.frame_bytes = fb; }
-        if let Some(p) = placement {
-            let by = super::shape::origin_shift(t.placement, p);
-            t.placement = p;
-            if let Some(f) = frame { t.steps = super::shape::steps_for_words(t, by, f, result); }
-        }
+    if let Some((bytes, ..)) = &pre_frame { text.frame_bytes = bytes.clone(); }
+    if let Some(placement) = placement {
+        let by = super::shape::origin_shift(text.placement, placement);
+        text.placement = placement;
+        if let Some(frame) = frame { text.steps = super::shape::steps_for_words(text, by, frame, result); }
     }
-    Ok(())
+    text.state = TextState::Settled { playback: None };
+    text.unknown = retained(&text.unknown, true);
+    uses.hold(text);
+    Ok(pre_frame)
 }
 
 impl VectorObject {
@@ -697,7 +712,7 @@ impl VectorObject {
     fn add_text(&self, path: Option<ItemId>, story: &Story, frame: &Frame, result: &TextResult, media: &[Image], placement: Affine64) -> Result<(Self, ItemId), &'static str> {
         let placement = valid_affine(placement).ok_or("Invalid text placement")?;
         if self.next_item() == u64::MAX { return Err("No vector item identities remain"); }
-        let (story_res, pre_frame, result_res) = prepare_text_parts(story, frame, result)?;
+        let EncodedText { story: story_res, frame: pre_frame, result: result_res } = EncodedText::new(story, frame, result)?;
         let id = self.allocate_id();
         let mut slots = self.slots().to_vec();
         let story_slot = slots.len();
@@ -717,7 +732,7 @@ impl VectorObject {
             let at = records.iter().position(|record| record.path().is_some_and(|other| other.id == path)).ok_or("Item not found")?;
             records[at] = text;
         }
-        let next = finalize_tree_with_frame(self, records, slots, id.0 + 1, Some(pre_frame))?;
+        let next = finalize_tree_with_frames(self, records, slots, id.0 + 1, vec![pre_frame])?;
         if next.find(id).and_then(|p| next.record(p)).and_then(Record::text).is_none_or(|t| t.state.is_settled()) {
             return Err("Text story, frame and result do not match");
         }
@@ -725,55 +740,17 @@ impl VectorObject {
     }
 
     pub fn replace_text(&self, id: ItemId, story: &Story, frame: &Frame, result: &TextResult, media: &[Image], placement: Affine64) -> Result<Self, &'static str> {
-        let placement = valid_affine(placement).ok_or("Invalid text placement")?;
-        let (story_res, pre_frame, result_res) = prepare_text_parts(story, frame, result)?;
-        let mut flat = FlatTree::from_object(self);
+        let flat = FlatTree::from_object(self);
         if flat.opaque_contained(id) { return Err("Cannot edit text inside an opaque container"); }
-        let idx = flat.span(id).ok_or("Text item not found")?.0;
-        let Record::Text(existing) = &flat.records[idx] else { return Err("Item is not a text"); };
-        let (old_s, old_r) = (existing.story_slot, existing.result_slot);
-        let mut spare: BTreeSet<usize> = existing.media.iter().copied()
-            .filter(|&slot| slot != old_s && slot != old_r && !slot_referenced_elsewhere(&flat.records, idx, self.anchor_unknown(), slot)).collect();
-        let mut slots = self.slots().to_vec();
-        let story_slot = if !slot_referenced_elsewhere(&flat.records, idx, self.anchor_unknown(), old_s) {
-            slots[old_s] = Slot::TextStory(story_res);
-            old_s
-        } else {
-            let s = slots.len();
-            slots.push(Slot::TextStory(story_res));
-            s
-        };
-        let result_slot = if old_r != story_slot && !slot_referenced_elsewhere(&flat.records, idx, self.anchor_unknown(), old_r) {
-            slots[old_r] = Slot::TextResult(result_res);
-            old_r
-        } else {
-            let r = slots.len();
-            slots.push(Slot::TextResult(result_res));
-            r
-        };
-        let pictures = media.iter().map(|image| {
-            let slot = spare.pop_first().unwrap_or(slots.len());
-            let picture = Slot::Image(image.clone());
-            if slot < slots.len() { slots[slot] = picture } else { slots.push(picture) }
-            slot
-        }).collect();
-        if let Record::Text(t) = &mut flat.records[idx] {
-            t.story_slot = story_slot;
-            t.result_slot = result_slot;
-            t.media = pictures;
-            t.frame_bytes = pre_frame.0.clone();
-            let by = super::shape::origin_shift(t.placement, placement);
-            t.placement = placement;
-            t.steps = super::shape::steps_for_words(t, by, frame, result);
-            t.state = TextState::Settled { playback: None };
-            t.unknown = retained(&t.unknown, true);
-        }
-        if self.holds_only_known_items() { drop_slots(&mut flat.records, &mut slots, &spare); }
-        let next = finalize_tree_with_frame(self, flat.records, slots, self.next_item(), Some(pre_frame))?;
-        if next.find(id).and_then(|p| next.record(p)).and_then(Record::text).is_none_or(|t| t.state.is_settled()) {
-            return Err("Text story, frame and result do not match");
-        }
-        Ok(next)
+        commit_with_words(self, flat.records, self.slots().to_vec(), self.next_item(), &[TextWords { id, story: Some(story), frame: Some(frame), result, media: Some(media), placement: Some(placement), encoded: None }])
+    }
+
+    pub fn encoded_text(&self, id: ItemId) -> Option<EncodedText> {
+        let text = self.text_item(id)?;
+        let TextState::Editable { frame, .. } = &text.state else { return None };
+        let (Slot::TextStory(story), Slot::TextResult(result)) = (self.slots().get(text.story_slot)?, self.slots().get(text.result_slot)?) else { return None };
+        let last_link = frame.linked_operands().map(|(link, ..)| link).max();
+        Some(EncodedText { story: story.clone(), frame: (text.frame_bytes.clone(), frame.clone(), last_link), result: result.clone() })
     }
 
     fn edit_item(&self, id: ItemId, edit: impl FnOnce(&mut Record) -> Result<(), &'static str>) -> Result<Self, &'static str> {
@@ -956,13 +933,21 @@ impl VectorObject {
         })
     }
 
-    pub fn set_item_steps(&self, id: ItemId, steps: Option<Arc<StepList>>) -> Result<Self, &'static str> {
-        let steps = steps.filter(|s| !is_plain_contents_steps(s));
-        self.edit_item(id, |r| match r {
-            Record::Text(t) => { if let Some(s) = &steps { validate_steps(s, true, t.media.len())?; } t.steps = steps; t.unknown = retained(&t.unknown, true); Ok(()) }
-            Record::Group(g) => { if let Some(s) = &steps { validate_steps(s, false, 0)?; } g.steps = steps; g.unknown = retained(&g.unknown, true); Ok(()) }
-            _ => Err("Steps apply to text and group items"),
-        })
+    pub fn set_item_steps(&self, id: ItemId, steps: Option<Arc<StepList>>) -> Result<Self, &'static str> { self.set_items_steps([(id, steps)]) }
+
+    pub fn set_items_steps(&self, items: impl IntoIterator<Item = (ItemId, Option<Arc<StepList>>)>) -> Result<Self, &'static str> {
+        let mut flat = FlatTree::from_object(self);
+        for (id, steps) in items {
+            let steps = steps.filter(|s| !is_plain_contents_steps(s));
+            let at = flat.span(id).ok_or("Item not found")?.0;
+            let (held, unknown) = match &mut flat.records[at] {
+                Record::Text(text) => { if let Some(steps) = &steps { validate_steps(steps, true, text.media.len())?; } (&mut text.steps, &mut text.unknown) }
+                Record::Group(group) => { if let Some(steps) = &steps { validate_steps(steps, false, 0)?; } (&mut group.steps, &mut group.unknown) }
+                _ => return Err("Steps apply to text and group items"),
+            };
+            (*held, *unknown) = (steps, retained(unknown, true));
+        }
+        finalize_tree(self, flat.records, self.slots().to_vec(), self.next_item())
     }
 
     pub fn set_item_clip(&self, id: ItemId, clip: Option<Arc<(PathGeometry, FillRule)>>) -> Result<Self, &'static str> {
