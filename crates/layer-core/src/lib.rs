@@ -4253,7 +4253,7 @@ impl Editor {
         result
     }
     pub fn validate_edit(&self, edit: &Edit) -> Result<(), DocumentError> {
-        self.prepare_history_edit_with_admission(edit.clone(), self.document.memory.history_bytes(), false)
+        self.prepare_history_edit_with_admission(edit.clone(), self.document.memory.history_bytes(), false, true)
             .map(|_| ())
     }
     fn prepare_history_edit(
@@ -4261,13 +4261,14 @@ impl Editor {
         edit: Edit,
         budget: usize,
     ) -> Result<(Document, HistoryEntry), DocumentError> {
-        self.prepare_history_edit_with_admission(edit, budget, true)
+        self.prepare_history_edit_with_admission(edit, budget, true, true)
     }
     fn prepare_history_edit_with_admission(
         &self,
         edit: Edit,
         budget: usize,
         admission: bool,
+        protect: bool,
     ) -> Result<(Document, HistoryEntry), DocumentError> {
         let mut incoming=RootInventory::default();edit.roots(&mut incoming);
         let resources=incoming.resource_ids();
@@ -4294,7 +4295,7 @@ impl Editor {
         retained.validate_added(&resources).map_err(DocumentError::InvalidArtwork)?;
         let already_stored = matches!(&edit, Edit::SetRaster { revision, .. } if revision.host_backed());
         let mut candidate = self.document.clone();
-        let inverse = HistoryEntry::new(candidate.apply(edit)?, self.checkpoint);
+        let inverse = HistoryEntry::new(candidate.apply_inner(edit, protect)?, self.checkpoint);
         candidate.admit_saved_tiles(self.document.saved_tiles())?;
         let mut restored = candidate.clone();
         let forward = HistoryEntry::new(restored.apply_history(inverse.edit.clone())?, self.checkpoint);
@@ -4710,8 +4711,8 @@ impl Editor {
     }
     pub fn preview(&mut self, edit: Edit) -> Result<(), DocumentError> {
         if edit.requires_history_admission(&self.document) {
-            self.document=self.prepare_history_edit(edit,self.document.memory.history_bytes())?.0;
-        } else { self.document.apply(edit)?; }
+            self.document=self.prepare_history_edit_with_admission(edit,self.document.memory.history_bytes(),true,false)?.0;
+        } else { self.document.apply_history(edit)?; }
         Ok(())
     }
     pub fn cancel_preview(&mut self, edit: Edit) -> Result<(), DocumentError> {

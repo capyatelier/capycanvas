@@ -479,9 +479,12 @@ impl PathItem {
         }))
     }
     pub fn erased(&self, eraser: &Eraser, crossed: Option<&[&PathItem]>) -> Option<Vec<PathItem>> {
-        self.erased_up_to(eraser, crossed.map(|others| move || others.to_vec()))
+        self.erased_up_to(eraser, crossed.map(|others| move || others.iter().filter_map(|path| path.crossing_line()).collect()))
     }
-    fn erased_up_to<'a>(&self, eraser: &Eraser, crossed: Option<impl FnOnce() -> Vec<&'a PathItem>>) -> Option<Vec<PathItem>> {
+    fn crossing_line(&self) -> Option<Arc<PathGeometry>> {
+        (!self.hidden && self.style.strokes().next().is_some()).then(|| self.geometry.clone())
+    }
+    fn erased_up_to(&self, eraser: &Eraser, crossed: Option<impl FnOnce() -> Vec<Arc<PathGeometry>>>) -> Option<Vec<PathItem>> {
         let [x0, y0, x1, y1] = self.bounds();
         let area = eraser.bounds();
         if area[2] < x0 || area[0] > x1 || area[3] < y0 || area[1] > y1 { return None; }
@@ -493,8 +496,7 @@ impl PathItem {
         if cuts.iter().all(Option::is_none) { return None; }
         let stops = crossed.map(|others| {
             let lines=self.geometry.subpaths().iter().enumerate().map(|(i,s)|path_edges(s,i,0.05)).collect::<Vec<_>>();
-            let others=others().into_iter().filter(|path|!path.hidden && path.style.strokes().next().is_some())
-                .flat_map(|path|path.geometry.subpaths().iter().flat_map(|s|path_edges(s,usize::MAX,0.05))).collect::<Vec<_>>();
+            let others=others().iter().flat_map(|line|line.subpaths().iter().flat_map(|s|path_edges(s,usize::MAX,0.05))).collect::<Vec<_>>();
             crossing_stops(&lines,&others)
         });
         let results: Vec<Option<Pieces>> = self.geometry.subpaths().iter().zip(cuts).enumerate()
@@ -552,7 +554,7 @@ impl VectorObject {
                         EraseMode::Touched => path.erased(eraser, None),
                         EraseMode::ToIntersection => path.erased_up_to(eraser, Some(|| index.near(self, path.bounds()).into_iter()
                             .flat_map(|p| changes.get(&p).map_or_else(|| self.record(p).map(std::slice::from_ref).unwrap_or_default(), Vec::as_slice))
-                            .filter_map(Record::path).filter(|other| other.id != path.id).collect())),
+                            .filter_map(Record::path).filter(|other| other.id != path.id).filter_map(PathItem::crossing_line).collect())),
                     };
                     let Some(pieces) = replacement else { records.push(record.clone()); continue };
                     cut = true;
@@ -577,12 +579,13 @@ impl VectorObject {
                 _ => {}
             }
         }
-        let (mut eligible, mut stack) = (std::collections::HashMap::with_hasher(IdBuild::default()), Vec::<(bool, bool, Option<Affine64>)>::new());
+        let (mut placed, mut stack) = (std::collections::HashMap::with_hasher(IdBuild::default()), Vec::<(bool, bool, Option<Affine64>)>::new());
         for (_, r) in self.records() {
             let (hid, lck, cur_m) = stack.last().copied().unwrap_or((false, false, Some(Affine64::default())));
             match r {
-                Record::Path(p) if !hid && !lck && p.pickable() && !protected.contains(&p.id) && !(p.clip.is_some() && editable_linked.contains(&p.id)) => {
-                    if let Some(m) = cur_m && m.is_similarity() && let Some(inv) = m.inverse() { eligible.insert(p.id, inv); }
+                Record::Path(p) if !hid => {
+                    let erasable = !lck && p.pickable() && !protected.contains(&p.id) && !(p.clip.is_some() && editable_linked.contains(&p.id));
+                    if let Some(m) = cur_m && let Some(inv) = m.inverse() { placed.insert(p.id, (m, inv, erasable && m.is_similarity())); }
                 }
                 Record::Group(g) => stack.push((hid || g.hidden, lck || g.locked, cur_m.filter(|_| g.clip.is_none() && g.steps.is_none()).and_then(|m| crate::package::text_frame::valid_affine(m.compose(g.placement))))),
                 Record::Opaque(o) if o.kind & PARENT != 0 => stack.push((true, true, None)),
@@ -590,28 +593,40 @@ impl VectorObject {
                 _ => {}
             }
         }
-        let (mut fresh, mut by_id) = (self.allocate_ids(), std::collections::HashMap::with_hasher(IdBuild::default()));
-        for (_, r) in self.records() {
-            let Some(path) = r.path() else { continue };
-            let Some(&inv) = eligible.get(&path.id) else { continue };
-            let (mut current, mut cut) = (vec![path.clone()], false);
-            for eraser in erasers {
+        let mut fresh = self.allocate_ids();
+        let mut by_id = std::collections::HashMap::<ItemId, Vec<PathItem>, IdBuild>::with_hasher(IdBuild::default());
+        let paths: Vec<_> = self.records().filter_map(|(_, r)| r.path()).filter_map(|path| Some((path, *placed.get(&path.id)?))).collect();
+        for eraser in erasers {
+            let mut erased = Vec::new();
+            for &(path, (_, inv, erasable)) in &paths {
+                if !erasable { continue; }
                 let local = Eraser { from: inv.map(eraser.from), to: inv.map(eraser.to), radius: eraser.radius * inv.max_scale() };
-                current = current.into_iter().flat_map(|p| match mode {
-                    EraseMode::Whole => p.touched_by(&local).then(Vec::new),
-                    EraseMode::Touched | EraseMode::ToIntersection => p.erased(&local, None),
-                }.map_or_else(|| vec![p], |pieces| { cut = true; pieces })).collect();
+                let (mut pieces, mut cut) = (Vec::new(), false);
+                for piece in by_id.get(&path.id).map_or(std::slice::from_ref(path), Vec::as_slice) {
+                    let crossed = || paths.iter().flat_map(|(other, (m, ..))| {
+                        let to_piece = inv.compose(*m);
+                        by_id.get(&other.id).map_or(std::slice::from_ref(*other), Vec::as_slice).iter()
+                            .filter(move |other| other.id != piece.id && overlaps(to_piece.map_bounds(other.bounds()), piece.bounds()))
+                            .filter_map(PathItem::crossing_line).filter_map(move |line| Some(Arc::new(line.transformed(|p| to_piece.map(p)).ok()?)))
+                    }).collect();
+                    let left = match mode {
+                        EraseMode::Whole => piece.touched_by(&local).then(Vec::new),
+                        EraseMode::Touched => piece.erased(&local, None),
+                        EraseMode::ToIntersection => piece.erased_up_to(&local, Some(crossed)),
+                    };
+                    let Some(left) = left else { pieces.push(piece.clone()); continue };
+                    cut = true;
+                    for (i, left) in left.into_iter().enumerate() { pieces.push(PathItem { id: if i == 0 { piece.id } else { fresh.next()? }, ..left }); }
+                }
+                if cut { erased.push((path.id, pieces)); }
             }
-            if cut {
-                let recs: Option<Vec<Record>> = current.into_iter().enumerate().map(|(i, piece)| Some(Record::Path(PathItem { id: if i == 0 { path.id } else { fresh.next()? }, ..piece }))).collect();
-                by_id.insert(path.id, recs?);
-            }
+            by_id.extend(erased);
         }
         if by_id.is_empty() { return None; }
         let touched: IdSet = by_id.keys().copied().collect();
         self.detach_and_apply_path_edit(&touched, true, |records| {
             let mut out = Vec::with_capacity(records.len() + by_id.len());
-            for r in records.drain(..) { if let Record::Path(p) = &r && let Some(rep) = by_id.remove(&p.id) { out.extend(rep); } else { out.push(r); } }
+            for r in records.drain(..) { if let Record::Path(p) = &r && let Some(rep) = by_id.remove(&p.id) { out.extend(rep.into_iter().map(Record::Path)); } else { out.push(r); } }
             *records = out;
             Ok(())
         }).ok()
@@ -703,6 +718,22 @@ mod tests {
         assert_eq!(pieces.len(), 2);
         for point in [pieces[0].open_ends().unwrap()[1], pieces[1].open_ends().unwrap()[0]] {
             assert!(curved.nearest_segment(point, 0.001).unwrap().distance <= 1. / GRID, "{point:?} lies at the curved crossing");
+        }
+    }
+    #[test]
+    fn intersection_erasing_stops_at_lines_inside_and_outside_groups() {
+        let lines = [[[0., 50.], [200., 50.]], [[60., 0.], [60., 100.]], [[140., 0.], [140., 100.]]];
+        let plain = VectorObject::from_records(lines.iter().zip(1..).map(|(points, id)| Record::Path(PathItem { id: ItemId(id), ..line(points, 2., Cap::Round) })).collect());
+        let shift = Affine64([1., 0., 0., 1., 30., 10.]);
+        for grouped in [vec![1], vec![2], vec![2, 3], vec![1, 2, 3]] {
+            let (grouped, group) = plain.group_items(&grouped.into_iter().map(ItemId).collect()).unwrap();
+            let away = grouped.transform_items(&[group].into(), shift, true).unwrap().transform_items(&[group].into(), shift.inverse().unwrap(), true).unwrap();
+            for object in [&plain, &grouped, &away] {
+                let erased = object.erase(&mut VectorIndex::default(), &eraser([100., 50.], 5.), EraseMode::ToIntersection).unwrap();
+                let mut ends: Vec<_> = erased.paths().filter_map(|(_, path)| path.open_ends()).filter(|[a, b]| a[1] == b[1]).map(|[a, b]| [a[0], b[0]]).collect();
+                ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                assert!(ends.len() == 2 && ends.iter().flatten().zip([0., 59., 141., 200.]).all(|(at, stop)| (at - stop).abs() < 1.1), "{ends:?}");
+            }
         }
     }
     #[test]

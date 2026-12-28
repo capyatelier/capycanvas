@@ -43,12 +43,12 @@ pub(super) struct RecentSnap {
     symmetry: Option<Symmetry>,
 }
 
-struct Erasing { symmetry: Option<Symmetry>, ruler: Option<layer_core::RulerConstraint>, layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
+pub(super) struct Erasing { symmetry: Option<Symmetry>, ruler: Option<layer_core::RulerConstraint>, layer: OccurrenceHandle, original: VectorObject, pub(super) current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
 
 #[derive(Default)]
 pub(super) struct VectorLines {
     line: Option<Line>,
-    erasing: Option<Erasing>,
+    pub(super) erasing: Option<Erasing>,
     revision: u64,
     pen: Option<u32>,
     restore: Option<(u32, u32)>,

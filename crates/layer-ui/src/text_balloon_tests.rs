@@ -2750,3 +2750,83 @@ fn words_keep_their_lines_when_the_outline_of_any_balloon_is_erased() {
         reopened(&s);
     }
 }
+
+fn hold_eraser(s: &mut UiSession<Recorder>, points: &[Point]) {
+    for (i, point) in points.iter().enumerate() {
+        let mut e = event(s, 90 + i as u64, if i == 0 { PenPhase::Down } else { PenPhase::Move }, 0.5);
+        e.surface_position = *point;
+        s.pen(e);
+        s.frame(900_000_000 + i as u64, 900_000_000 + i as u64).unwrap();
+    }
+}
+
+fn type_letter_at_end(s: &mut UiSession<Recorder>, item: ItemId) -> [f64; 2] {
+    let layer = saved_texts(s).iter().find(|text| text.1 == item).unwrap().0;
+    invoke(s, CommandId::Move);
+    s.edit_text(layer, item, None).unwrap();
+    write(s, "!");
+    text(s, TextAction::Done);
+    let (_, story, result, place) = placed_texts(s).into_iter().find(|text| text.0 == item).unwrap();
+    assert!(story.text.ends_with('!'));
+    assert_eq!(result.clusters.len(), story.text.len(), "every letter has a place");
+    result.clusters.iter().flat_map(|cluster| [place.map(cluster.origin)[0], place.map([cluster.origin[0] + cluster.advance[0], cluster.origin[1]])[0]])
+        .fold([f64::MAX, f64::MIN], |[left, right], x| [left.min(x), right.max(x)])
+}
+
+#[test]
+fn every_eraser_mode_cuts_a_balloon_outline_in_one_step_and_leaves_the_words() {
+    for command in [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection] {
+        for words in ["Hi", "Text object test with many more words so that the balloon grows a lot"] {
+            let mut s = typing_session_sized(2000, 1500);
+            balloon_with_words(&mut s, 10, [600., 600.], words);
+            let layer = balloon_paths(&s)[0].0;
+            let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+            let (before, steps) = (object(&s), s.engine.undo_len());
+            invoke(&mut s, CommandId::Eraser);
+            invoke(&mut s, command);
+            let [x0, y0, x1, y1] = balloon_paths(&s)[0].2.geometry.hull();
+            let points = [-20., 0., 20.].map(|dx| surface_at(&s, [x1 + dx, 0.5 * (y0 + y1)]));
+            hold_eraser(&mut s, &points[..2]);
+            assert!(object(&s) != before, "{command:?} {words}: the stroke shows while it is drawn");
+            s.cancel_vector_erase();
+            assert!(object(&s) == before, "{command:?} {words}: a cancelled stroke leaves the balloon as it was");
+            press(&mut s, 100, &points);
+            lay_out(&mut s);
+            let after = object(&s);
+            assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 1), "{command:?} {words}");
+            assert_eq!(after.path_count(), usize::from(command == CommandId::EraseTouchedPart), "{command:?} {words}");
+            assert!(after.paths().all(|(_, path)| path.balloon.is_none() && !path.geometry.subpaths()[0].closed));
+            assert_eq!(saved_words(&s), [words]);
+            let mut opened = reopened(&s);
+            assert_eq!(placed_texts(&opened), placed_texts(&s), "{command:?} {words}: opened again as it was saved");
+            let item = saved_texts(&s)[0].1;
+            let [left, right] = type_letter_at_end(&mut opened, item);
+            assert!(left > x0 && right < x1, "{command:?} {words}: {left} {right} stays between {x0} and {x1}");
+            invoke(&mut s, CommandId::Undo);
+            assert!(object(&s) == before, "{command:?} {words}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_eraser_stroke_takes_back_what_it_showed() {
+    let mut s = typing_session_sized(2000, 1500);
+    balloon_with_words(&mut s, 10, [600., 600.], "Hi");
+    let (layer, balloon) = (balloon_paths(&s)[0].0, balloon_paths(&s)[0].1);
+    let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let (before, steps) = (object(&s), s.engine.undo_len());
+    invoke(&mut s, CommandId::Eraser);
+    let [_, y0, x1, y1] = balloon_paths(&s)[0].2.geometry.hull();
+    let points = [-20., 0.].map(|dx| surface_at(&s, [x1 + dx, 0.5 * (y0 + y1)]));
+    hold_eraser(&mut s, &points);
+    assert!(object(&s) != before, "the stroke shows while it is drawn");
+    let moved = before.path_item(balloon).unwrap().transformed(Affine64([1., 0., 0., 1., 40., 0.]), false).unwrap();
+    s.vector_lines.erasing.as_mut().unwrap().current = before.replace([(before.find(balloon).unwrap(), Some(Record::Path(moved)))]);
+    let mut up = event(&s, 92, PenPhase::Up, 0.5);
+    up.surface_position = points[1];
+    s.pen(up);
+    lay_out(&mut s);
+    assert!(s.state.notice.is_some(), "a balloon moved away from its words is refused");
+    assert!(object(&s) == before, "the drawing is as it was");
+    assert_eq!(s.engine.undo_len(), steps);
+}
