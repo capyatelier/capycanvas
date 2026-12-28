@@ -2605,9 +2605,9 @@ pub(super) async fn open_file_async(
     let Some(shop) = fonts else {
         return read_open(file, decoder, policy, localization, cancelled, ask);
     };
-    for attempt in 0..=16 {
+    shop.with_fonts(|error| error == layer_ui::SVG_ERROR_PENDING_FONTS, |fonts| {
         let reader = file.read().map_err(|e| e.to_string())?;
-        match read_open_from_reader_with_limits_and_fonts(
+        read_open_from_reader_with_limits_and_fonts(
             file.clone(),
             reader,
             decoder,
@@ -2616,16 +2616,9 @@ pub(super) async fn open_file_async(
             localization,
             cancelled,
             ask,
-            Some(shop.fonts.as_ref()),
-        ) {
-            Err(ref err)
-                if attempt < 16
-                    && err == layer_ui::SVG_ERROR_PENDING_FONTS
-                    && shop.load_wanted_fonts().await => {}
-            other => return other,
-        }
-    }
-    unreachable!()
+            Some(fonts),
+        )
+    }).await
 }
 
 pub(super) fn open_name(file: &FileHandle, localization: &Localizer) -> Arc<str> {

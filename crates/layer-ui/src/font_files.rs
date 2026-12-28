@@ -37,10 +37,10 @@ static LISTED: LazyLock<Vec<Listed>> = LazyLock::new(|| {
     }).collect()
 });
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FontPlace { Packaged(String), Own([u8; 32]), Device { file: Arc<str>, face: Option<u32>, postscript: Option<Arc<str>> } }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FontFile { key: FaceKey, pub place: FontPlace }
 
 pub struct FontData { bytes: Arc<[u8]>, face: u32, digest: Option<[u8; 32]>, letters: Option<Letters> }
@@ -171,7 +171,9 @@ impl LibraryFonts {
         let mut shelf = self.shelf();
         let mut files = Vec::new();
         let mut seen = HashSet::new();
-        while let Some(key) = shelf.wanted.pop_front() {
+        let mut wanted = std::mem::take(&mut shelf.wanted);
+        wanted.extend(shelf.fetching);
+        for key in wanted {
             if !seen.insert(key) || shelf.held.contains_key(&key) || shelf.missing.contains(&key) {
                 continue;
             }
@@ -199,8 +201,10 @@ impl LibraryFonts {
             Some(mut font) => {
                 let letters = font.letters.take();
                 shelf.device.learn(file.key, letters);
+                shelf.missing.remove(&file.key);
                 shelf.hold(file.key, font);
             }
+            None if shelf.held.contains_key(&file.key) => {}
             None => { shelf.missing.insert(file.key); }
         }
     }

@@ -67,7 +67,7 @@ pub fn encode_svg_import_error(err: &layer_svg::SvgImportError) -> String {
 pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
     match error {
         PSD_ERROR_PLACE_NO_IMAGE => Some(MessageId::DOCUMENTS_IMPORT_REPORT_PLACE_NO_IMAGE),
-        PSD_ERROR_TOO_LARGE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE),
+        PSD_ERROR_TOO_LARGE | SVG_ERROR_PENDING_FONTS => Some(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE),
         PSD_ERROR_DAMAGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_DAMAGED),
         PSD_ERROR_UNSUPPORTED_COLOR_PROFILE => {
             Some(MessageId::DOCUMENTS_IMPORT_ERROR_UNSUPPORTED_COLOR_PROFILE)

@@ -57,34 +57,30 @@ impl FontShop {
         }
     }
 
-    pub async fn load_wanted_fonts(&self) -> bool {
-        let mut loaded = false;
-        if self.fonts.is_unread() {
-            self.read_own().await;
-            self.list_device(false).await;
-            self.fonts.all_known();
-            loaded = true;
-        }
-        let files = self.fonts.take_wanted_files();
-        for file in files {
-            let data = self.read(&file.place).await;
-            self.fonts.install_file(file, data);
-            loaded = true;
-        }
-        loaded
-    }
-
-    async fn with_svg_fonts<T>(
-        &self,
-        mut work: impl FnMut(&LibraryFonts) -> Result<T, layer_svg::SvgImportError>,
-    ) -> Result<T, layer_svg::SvgImportError> {
-        for _ in 0..16 {
-            match work(self.fonts.as_ref()) {
-                Err(layer_svg::SvgImportError::PendingFonts) if self.load_wanted_fonts().await => {}
-                other => return other,
+    pub async fn with_fonts<T, E>(&self, lacks_fonts: impl Fn(&E) -> bool, mut work: impl FnMut(&LibraryFonts) -> Result<T, E>) -> Result<T, E> {
+        let mut read = HashSet::new();
+        loop {
+            let error = match work(&self.fonts) {
+                Err(error) if lacks_fonts(&error) => error,
+                done => return done,
+            };
+            if self.fonts.is_unread() {
+                self.read_own().await;
+                self.list_device(false).await;
+                self.fonts.all_known();
+            }
+            let files = self.fonts.take_wanted_files();
+            if !files.is_empty() && files.iter().all(|file| read.contains(file)) { return Err(error); }
+            for file in files {
+                let data = self.read(&file.place).await;
+                self.fonts.install_file(file.clone(), data);
+                read.insert(file);
             }
         }
-        work(self.fonts.as_ref())
+    }
+
+    async fn with_svg_fonts<T>(&self, work: impl FnMut(&LibraryFonts) -> Result<T, layer_svg::SvgImportError>) -> Result<T, layer_svg::SvgImportError> {
+        self.with_fonts(|error| matches!(error, layer_svg::SvgImportError::PendingFonts), work).await
     }
 
     pub async fn import_svg_bytes(
@@ -331,5 +327,58 @@ mod tests {
         assert!(fonts.next_file().is_none() && !work.show_ready_made());
         work.set_demand(FontPictureDemand { sample: 5, width: 300, rows: rows(Some(FontPictureShown::ReadyMade)) }, 0);
         assert!(!work.show_ready_made(), "it stays until the font's own picture is there");
+    }
+
+    fn words_in(families: &[&str]) -> Vec<u8> {
+        let texts: String = families.iter().enumerate()
+            .map(|(line, family)| format!("<text x='10' y='{}' font-family='{family}' font-size='20'>Sea</text>", 30 + line * 30)).collect();
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='900'>{texts}</svg>").into_bytes()
+    }
+
+    fn import_words(shop: &FontShop, families: &[&str], mut before: impl FnMut(&LibraryFonts), mut after: impl FnMut(&LibraryFonts)) -> Result<(), layer_svg::SvgImportError> {
+        let (words, limits) = (words_in(families), layer_svg::SvgImportLimits::from_app_limits(layer_core::ProjectLimits::for_import(), layer_ui::photo_decode_limits()));
+        let import = shop.with_svg_fonts(|fonts| {
+            before(fonts);
+            let imported = layer_svg::import_svg_bytes_with_fonts(&words, "words.svg", &limits, &std::sync::atomic::AtomicBool::new(false), Some(fonts));
+            after(fonts);
+            imported
+        });
+        pollster::block_on(import).map(|imported| assert!(imported.report.items.is_empty(), "{:?}", imported.report.items))
+    }
+
+    fn shop_with_known_fonts() -> FontShop {
+        let shop = FontShop::for_tests();
+        shop.fonts.all_known();
+        shop
+    }
+
+    #[test]
+    fn an_import_waits_for_a_font_that_the_app_is_already_reading() {
+        import_words(&shop_with_known_fonts(), &["Comic Neue"], |_| (), |fonts| { fonts.next_file(); }).unwrap();
+    }
+
+    #[test]
+    fn an_import_goes_on_when_the_app_finishes_reading_its_font_first() {
+        let shop = shop_with_known_fonts();
+        import_words(&shop, &["Comic Neue"], |_| (), |fonts| if let Some(file) = fonts.next_file() {
+            let font = pollster::block_on(shop.read(&file.place));
+            fonts.arrived(file, font);
+        }).unwrap();
+    }
+
+    #[test]
+    fn an_import_reads_every_font_of_a_file_that_uses_many() {
+        let families: Vec<&str> = [FontGroup::Comic, FontGroup::Handwriting, FontGroup::Titles].iter().flat_map(|group| group.library_fonts()).map(String::as_str).take(24).collect();
+        assert_eq!(families.len(), 24);
+        import_words(&shop_with_known_fonts(), &families, |_| (), |_| ()).unwrap();
+    }
+
+    #[test]
+    fn an_import_whose_font_does_not_fit_in_memory_ends_with_a_sentence() {
+        let large: Arc<[u8]> = [layer_ui_kit::UI_FONT.fallbacks[0], &vec![0; 65 << 20]].concat().into();
+        let fill_memory = |fonts: &LibraryFonts| for _ in 0..2 { fonts.add(large.clone(), [7; 32]).unwrap(); };
+        let error = import_words(&shop_with_known_fonts(), &["Comic Neue"], fill_memory, |_| ()).unwrap_err();
+        let english = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        assert_eq!(layer_ui::localize_psd_error(layer_ui::encode_svg_import_error(&error), &english), "Too large for this device");
     }
 }

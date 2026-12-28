@@ -197,3 +197,22 @@ fn large_fonts_of_one_text_stay_while_unused_ones_make_room() {
     fetch(&keys[3]);
     assert!(ready(&keys[1]) && ready(&keys[2]) && !ready(&keys[0]), "what the last text used stays");
 }
+
+#[test]
+fn a_font_that_two_readers_fetch_stays_known_when_one_of_them_fails() {
+    for first_fails in [false, true] {
+        let fonts = LibraryFonts::new(MENU_FONT_FILE);
+        let faces = ["one", "two", "three"].map(|name| DeviceFace::named(name, name, "Regular", name).unwrap());
+        fonts.know_device(faces.to_vec());
+        let load = |at: u64| layer_text::FontSource::load(&fonts, FaceKey(DEVICE + at));
+        let next = |at: u64| { load(at); fonts.next_file().unwrap() };
+        let read = |succeeds: bool| succeeds.then(|| vec![0; 40 << 20].into());
+        let file = next(0);
+        assert_eq!(fonts.take_wanted_files().first(), Some(&file));
+        fonts.install_file(file.clone(), read(!first_fails));
+        fonts.arrived(file, read(first_fails));
+        assert!(matches!(load(0), layer_text::Load::Ready(_)));
+        for other in [1, 2] { fonts.arrived(next(other), read(true)); }
+        assert!(matches!(load(0), layer_text::Load::Pending(_)), "it can be read again after it made room");
+    }
+}
