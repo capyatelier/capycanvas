@@ -2162,6 +2162,8 @@ mod tests {
             assert_eq!(host.latest_layout().drawers.len(), 1, "{what}");
             let rect = host.latest_layout().drawers[0].geometry.rect;
             assert!(built.scene.text_runs_in_view().any(|(_, text)| rect.contains([text.x, text.y])), "{what} is painted in {rect:?}");
+            let dismissal = built.scene.hit_regions.content_dismissal().unwrap_or_else(|| panic!("a tap outside closes {what}"));
+            assert!(dismissal.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], Default::default()), "{what} stays open for a tap inside");
             if snapshot.customization.quick_menu.is_some() {
                 let edge = [rect.x + 1.0, rect.y + rect.height * 0.5];
                 assert!(host.content_gesture_region().unwrap().content_revision(edge).is_some(), "{what} can be resized with a finger");

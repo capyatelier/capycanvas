@@ -2122,10 +2122,10 @@ pub(crate) fn build_scene_inner(
     let canvas_interactive = snapshot.as_deref().is_some_and(|snap| {
         !state.workspace_close_recovery_open && snap.command_search.is_none()
             && layer_ui::pending_close_confirm(&snap.host.requests).is_none()
-            && !crate::overlays::modal_open(snap) && !zen_hidden && state.pending_open().is_none()
+            && !crate::overlays::modal_open(snap) && state.pending_open().is_none()
     });
     let policy = components.gesture_policy();
-    scene.hit_regions.8 = if canvas_interactive
+    scene.hit_regions.8 = if canvas_interactive && !zen_hidden
         && let (Some(snap), Some(edge), Some(kind)) = (snapshot.as_deref(), sheet_edge, state.phone.sheet.active())
     {
         crate::phone::presented_edge_candidate(snap, edge, &hits, &parts, kind, policy).map(Box::new)
@@ -2202,7 +2202,7 @@ pub(crate) fn build_scene_inner(
         } else {
             let (mut columns, mut outlines) = (Vec::new(), Vec::new());
             if snap.workspace_update.drag.is_none() {
-                let resolved = resolved_owned.as_deref();
+                let resolved = resolved_owned.as_deref().filter(|_| !zen_hidden);
                 for d in snap.customization.column_drawers.iter().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact) {
                     let layer_ui::DrawerAnchor::Column { column, .. } = d.anchor else { continue; };
                     if !columns.contains(&column) { columns.push(column); }
@@ -2212,7 +2212,7 @@ pub(crate) fn build_scene_inner(
                     }
                     if let Some(shown) = drawers.iter().find(|shown| shown.anchor == d.anchor) { push_pair(&mut outlines, shown.outline()); }
                 }
-                for stack in snap.layout.workspace.layout.column_stacks.iter().filter(|s| s.auto_hide && s.open_column.is_some()) {
+                for stack in snap.layout.workspace.layout.column_stacks.iter().filter(|s| !zen_hidden && s.auto_hide && s.open_column.is_some()) {
                     if !columns.contains(&stack.column) { columns.push(stack.column); }
                     if let Some(r) = resolved {
                         for c in r.collapsed.iter().filter(|c| c.stack == stack.column) { push_collapsed(&mut outlines, c); }
