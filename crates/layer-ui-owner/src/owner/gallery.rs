@@ -5149,6 +5149,7 @@ impl OwnerRuntime {
                         self.gallery.refresh_list();
                     }
                     Err(error) => {
+                        self.window_close_queued = false;
                         if matches_live_tab {
                             self.gallery.tabs.get_mut(&tab_id).unwrap().pending_psd_first_save_notice = false;
                         }
@@ -13000,6 +13001,31 @@ mod tests {
             "{:?}",
             view.items
         );
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_while_quitting_keeps_the_window_open_until_the_next_quit() {
+        let (dir, roots) = temp_roots("quit-failed-save");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend.clone());
+        create_named_drawing(&mut owner, "Alpha", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().engine().document().artwork.paint.iter().count() == 2 && owner.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        let failing = backend.writes_started() + 1;
+        backend.fail_write_number(failing, "The disk is full");
+        owner.send(OwnerMsg::WindowCloseRequested);
+        assert!(settle_until(&mut owner, |owner| backend.writes_finished() >= failing && owner.runtime().gallery.in_flight_writes.is_empty()));
+        assert_eq!((owner.runtime().close_state, owner.runtime().window_close_queued), (WindowCloseState::Open, false));
+        assert!(owner.session().state().document_file.modified);
+        owner.send(OwnerMsg::WindowCloseRequested);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed));
+        assert_eq!(capy_layer_count(&primary.join("Alpha.capy")), 2);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
