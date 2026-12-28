@@ -487,8 +487,11 @@ impl PanelPopover {
 
 pub struct PenDynamicsPopover {
     pub outline: ctk_scene::PopupOutline,
+    pub rows: Rect,
+    pub rows_height: f32,
     footer: Rect,
     first: Rect,
+    label_width: f32,
     pitch: f32,
 }
 impl PenDynamicsPopover {
@@ -514,8 +517,18 @@ impl PenDynamicsPopover {
         let dynamics = &setting.details.dynamics;
         let label_width = dynamics.iter().flat_map(|d| [(&d.name, m.typography.body), (&d.range, m.typography.caption)])
             .map(|(text, style)| ctx.measure_text(text, style, None).width.ceil()).fold(0., f32::max).min(max_label).min(first.width);
-        for (i, d) in dynamics.iter().enumerate() {
-            let label = Rect { width: label_width, ..first.translate(0., i as f32 * pitch) }.intersect(content);
+        let bottom = content.max_y() - 12. - if link.is_some() { m.control_height } else { 0. };
+        let rows_height = lead + dynamics.len() as f32 * pitch - if link.is_some() { 0. } else { m.spacing.sm };
+        let rows = Rect::new(content.x, first.y - lead, content.width, (bottom - first.y + lead).clamp(0., rows_height));
+        let footer_width = link.map_or(0., |link| ctx.measure_text(link, m.typography.body, None).width.ceil() + m.spacing.sm * 3. + m.icon.chevron);
+        let footer = Rect { y: rows.max_y(), width: footer_width, ..first.translate(-m.spacing.sm, 0.) };
+        Self { outline: surface.outline, rows, rows_height, footer, first, label_width, pitch }
+    }
+    pub fn paint_labels<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, setting: &layer_ui::ToolSetting) {
+        let m = &theme.metrics;
+        for (i, d) in setting.details.dynamics.iter().enumerate() {
+            let label = Rect { width: self.label_width, ..self.first.translate(0., i as f32 * self.pitch) };
+            let two_lines = m.typography.body.line_height + m.typography.caption.line_height;
             let line = if d.range.is_empty() { label } else { Rect { y: label.y + (label.height - two_lines) * 0.5, height: m.typography.body.line_height, ..label } };
             paint_text_styled(ctx, line, &d.name, m.typography.body, theme.palette.text, TextAlign::Start, Some(1));
             if !d.range.is_empty() {
@@ -523,10 +536,6 @@ impl PenDynamicsPopover {
                 paint_text_styled(ctx, range, &d.range, m.typography.caption, theme.palette.secondary_text, TextAlign::Start, Some(1));
             }
         }
-        let before = (label_width + m.spacing.md).min(first.width);
-        let footer_width = link.map_or(0., |link| ctx.measure_text(link, m.typography.body, None).width.ceil() + m.spacing.sm * 3. + m.icon.chevron);
-        let footer = Rect { width: footer_width, ..first.translate(-m.spacing.sm, dynamics.len() as f32 * pitch) }.intersect(content);
-        Self { outline: surface.outline, footer, first: Rect { x: first.x + before, width: first.width - before, ..first }, pitch }
     }
     pub fn mount_link<O: Copy + Eq + std::hash::Hash>(&self, ctx: &mut PaintCtx<'_, ctk::LocalHit, O>, theme: &CapyTheme, link: &str,
         (hit, id, state): (ctk::LocalHit, accesskit::NodeId, Interaction), (owner, parent, clip): (O, accesskit::NodeId, Rect)) {
@@ -546,7 +555,10 @@ impl PenDynamicsPopover {
             });
         }
     }
-    pub fn row(&self, idx: usize) -> Rect { self.first.translate(0., idx as f32 * self.pitch).intersect(self.outline.rect) }
+    pub fn row(&self, m: &CapyMetrics, idx: usize) -> Rect {
+        let before = (self.label_width + m.spacing.md).min(self.first.width);
+        Rect { x: self.first.x + before, width: self.first.width - before, ..self.first.translate(0., idx as f32 * self.pitch) }
+    }
 }
 
 pub struct SettingsBarPopoverRow {

@@ -1120,7 +1120,7 @@ fn picker_row_a11y(row: &layer_ui::DrawerPickerRow, idx: usize, loc: &Localizer,
     node
 }
 
-fn scroll_area<'a>(frame_ctx: &'a CapyCtx<'_>, key: OverlayScroll, viewport: Rect, content_height: f32) -> DialogScrollArea<'a, PropertyTarget, CapyClass> {
+pub(crate) fn scroll_area<'a>(frame_ctx: &'a CapyCtx<'_>, key: OverlayScroll, viewport: Rect, content_height: f32) -> DialogScrollArea<'a, PropertyTarget, CapyClass> {
     DialogScrollArea { pool: &frame_ctx.state().allocator, key: PropertyTarget::Scroll(key.key()), class: CapyClass, viewport, content_height, scrollbars: frame_ctx.frame().scrollbars }
 }
 

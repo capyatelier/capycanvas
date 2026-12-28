@@ -664,6 +664,16 @@ impl PanelBody {
     fn as_module_mut(&mut self) -> &mut dyn PanelModule { panel_module!(self, as_mut) }
     panel_control!(scroll, scroll_mut, ScrollView, Layers, ToolSet, ToolSettings, Palettes, Properties, Adjustments, Proof);
     panel_control!(sliders, sliders_mut, AppSliderGroup, Layers, ToolSettings, Properties, Proof, Toolbar);
+    fn scrolls(&self) -> impl Iterator<Item = &ScrollView> {
+        let popup = match self { Self::ToolSettings(p) => p.dynamics_scroll.as_ref(), _ => None };
+        self.scroll().into_iter().chain(popup)
+    }
+    fn scrolls_mut(&mut self) -> impl Iterator<Item = &mut ScrollView> {
+        match self {
+            Self::ToolSettings(p) => [Some(&mut p.scroll), p.dynamics_scroll.as_mut()],
+            other => [other.scroll_mut(), None],
+        }.into_iter().flatten()
+    }
     fn revision(&self) -> u64 {
         controls_revision(self.as_module().extra_revision(), self.sliders(), self.scroll())
     }
@@ -974,7 +984,7 @@ impl PanelRegistry {
         self.instances.values().any(|i| {
             i.body.as_module().has_extra_interaction()
                 || i.body.sliders().is_some_and(SliderGroup::has_active)
-                || i.body.scroll().is_some_and(ScrollView::has_active_drag)
+                || i.body.scrolls().any(ScrollView::has_active_drag)
         })
     }
     pub(crate) fn sync_pending_reveals(&mut self, motion: impl Fn(ComponentKey) -> crate::drawers::SheetMotion) {
@@ -987,8 +997,8 @@ impl PanelRegistry {
             }
         }
     }
-    pub fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> { self.instances.values().filter_map(|i| i.body.scroll()) }
-    pub fn scroll_views_mut(&mut self) -> impl Iterator<Item = &mut ScrollView> { self.instances.values_mut().filter_map(|i| i.body.scroll_mut()) }
+    pub fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> { self.instances.values().flat_map(|i| i.body.scrolls()) }
+    pub fn scroll_views_mut(&mut self) -> impl Iterator<Item = &mut ScrollView> { self.instances.values_mut().flat_map(|i| i.body.scrolls_mut()) }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> {
         self.instances.values().filter_map(|i| i.body.sliders())
             .filter(|sg| sg.accepts(id)).find_map(|sg| sg.optimistic_value(id))

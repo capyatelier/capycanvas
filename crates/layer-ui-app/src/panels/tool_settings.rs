@@ -61,7 +61,7 @@ pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = Tool
     }).collect()] })
 }
 
-const DYNAMICS_SURFACE: u64 = 0x7072_6573_7375_7265;
+pub(crate) const DYNAMICS_SURFACE: u64 = 0x7072_6573_7375_7265;
 pub(crate) const SETTINGS_BAR_SURFACE_KEY: u64 = 0x7365_7474_696e_6773;
 pub(crate) const BAR_EDITOR_SURFACE_KEY: u64 = 0x7365_7474_696e_6564;
 pub(crate) const BAR_EDITOR_SHEET_GRIP_KEY: u64 = 0x7365_7474_696e_6772;
@@ -244,6 +244,7 @@ pub struct ToolSettingsPanel {
     bar_editor: ctk::Popover<BarPopoverTarget>,
     bar_drag: Option<(u64, OrderedListDrag)>,
     dynamics: ctk::Popover<&'static str>,
+    pub(super) dynamics_scroll: Option<ScrollView>,
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     controls: NumericPanelControls,
@@ -266,6 +267,7 @@ impl ToolSettingsPanel {
             bar_editor: ctk::Popover::default(),
             bar_drag: None,
             dynamics: ctk::Popover::default(),
+            dynamics_scroll: None,
             sliders: SliderGroup::with_filter(|id| {
                 matches!(
                     id,
@@ -941,7 +943,8 @@ pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metric
 }
 
 impl PanelModule for ToolSettingsPanel {
-    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics.revision()).wrapping_add(self.bar_editor.revision()) }
+    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics.revision()).wrapping_add(self.bar_editor.revision())
+        .wrapping_add(self.dynamics_scroll.as_ref().map_or(0, ScrollView::revision)) }
     fn has_extra_interaction(&self) -> bool {
         self.controls.state.has_active_drag() || self.gradient.dragging() || self.bar_drag.is_some()
             || self.curve_drag.is_some() || self.levels_drag.is_some()
@@ -990,7 +993,9 @@ impl PanelModule for ToolSettingsPanel {
                 self.controls.paint_field(ctx, None, footer_idx, bounds, field, Some(&self.gradient));
             });
         }
-        if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id) {
+        if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id)
+            && let Some(scroll) = &self.dynamics_scroll
+        {
             let loc = &ctx.snapshot.settings.localization;
             let vp = Rect::from_size(ctx.viewport);
             let generation = self.dynamics.generation(ctx.panel_mount);
@@ -998,13 +1003,15 @@ impl PanelModule for ToolSettingsPanel {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
                 let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting, None);
                 ctx.bind_popover(popup.outline, anchor, generation, DYNAMICS_SURFACE, false);
-                for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
-                    let amount = &dynamic.setting;
-                    let rect = popup.row(i);
-                    if rect.is_empty() { continue; }
-                    self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label, tooltip: &amount.details.description,
-                        numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, reset: None, enabled: true });
-                }
+                ctx.panel_clip = popup.outline.bounds();
+                ctx.with_scroll_view(scroll, popup.rows, popup.rows_height, None, |ctx, _| {
+                    popup.paint_labels(&mut ctx.paint, ctx.theme, setting);
+                    for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
+                        let amount = &dynamic.setting;
+                        self.controls.paint_number(ctx, popup.row(&m, i), BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label, tooltip: &amount.details.description,
+                            numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, reset: None, enabled: true });
+                    }
+                });
             });
         }
     }
@@ -1138,7 +1145,10 @@ impl PanelModule for ToolSettingsPanel {
                 !setting.details.dynamics.is_empty() && hash_key(("tool-setting-inputs", SliderId::ToolSetting(setting.id))) == *key)) {
                 let same = self.dynamics.open_key() == Some(setting.id);
                 self.close_dynamics();
-                if !same { self.dynamics.open(setting.id); }
+                if !same {
+                    self.dynamics.open(setting.id);
+                    self.dynamics_scroll = Some(ScrollView::new(ScrollAreaKey(hash_key(("pen-dynamics", self.scroll.key())))));
+                }
                 return Update::consumed().with_rebuild();
             }
         }
@@ -1154,7 +1164,8 @@ impl PanelModule for ToolSettingsPanel {
                 None => Update::consumed(),
             };
         }
-        self.controls.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, e| match e {
+        let scroll = self.dynamics_scroll.as_mut().filter(|_| self.dynamics.open_key().is_some()).unwrap_or(&mut self.scroll);
+        self.controls.dispatch(&mut self.sliders, Some(scroll), event, |_, e| match e {
             PanelEvent::Pointer { event: ev, part, hit_rect, ctx } if self.levels_drag.is_some() || matches!(part, Some(PanelPart::LevelsPlot { .. })) => {
                 let step = ctk::DirectDrag::track_slot(
                     &mut self.levels_drag,

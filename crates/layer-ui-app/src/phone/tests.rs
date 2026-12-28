@@ -124,6 +124,25 @@ impl PhoneHarness {
         self.host.dispatch_pointer(ev)
     }
 
+    fn wheel(&mut self, pos: [f32; 2], delta: f32) {
+        self.now += 16 * MS;
+        let _ = self.host.scroll_event_for_scene(ctk::ScrollInput::new(pos, [0.0, delta], self.now), 0, None);
+        let _ = self.frame();
+    }
+
+    fn drag(&mut self, start: [f32; 2], by: [f32; 2]) {
+        const STEPS: u8 = 12;
+        let mut actions: Vec<_> = self.touch(1, PointerPhase::Down, start, 2).into_ui_actions().collect();
+        for step in 1..=STEPS {
+            let part = f32::from(step) / f32::from(STEPS);
+            actions.extend(self.touch(1, PointerPhase::Move, [start[0] + by[0] * part, start[1] + by[1] * part], 16).into_ui_actions());
+            let _ = self.frame();
+        }
+        actions.extend(self.touch(1, PointerPhase::Up, [start[0] + by[0], start[1] + by[1]], 120).into_ui_actions());
+        self.apply(actions);
+        let _ = self.frame();
+    }
+
     fn tap(&mut self, pos: [f32; 2]) -> Vec<UiAction> {
         let mut out: Vec<_> = self.touch(1, PointerPhase::Down, pos, 2).into_ui_actions().collect();
         out.extend(self.touch(1, PointerPhase::Up, pos, 20).into_ui_actions());
@@ -14190,6 +14209,148 @@ fn phone_brush_editor_scales_all_controls_to_medium_in_portrait_and_landscape() 
                 assert!((btn.width - expected_input_btn).abs() <= 0.5 && (btn.height - expected_input_btn).abs() <= 0.5, "{ctx}: pen input button {btn:?}");
             }
         }
+    }
+}
+
+struct LongPenPopover { h: PhoneHarness, setting: &'static str, amounts: Vec<&'static str> }
+
+struct PenPopoverParts { popup: ctk_scene::Rect, rows: ctk_scene::Rect, offset: f32, sliders: std::collections::BTreeMap<&'static str, ctk_scene::Rect>, link: Option<ctk_scene::Rect> }
+
+impl LongPenPopover {
+    const VIEWPORT: [f32; 2] = [844.0, 390.0];
+
+    fn open(in_editor: bool) -> Self {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use crate::panels::PanelPart;
+        use layer_ui_kit::components::form::{FormPart, FormTarget};
+        let busiest = |settings: Vec<&layer_ui::ToolSetting>| {
+            let setting = settings.into_iter().max_by_key(|setting| setting.details.dynamics.len()).unwrap();
+            (setting.id, setting.details.dynamics.iter().map(|dynamic| dynamic.setting.id).collect::<Vec<_>>())
+        };
+        let mut h = PhoneHarness::new(Platform::Android, Self::VIEWPORT, 1.0, WorkspacePreset::Illustrator);
+        h.apply([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Sumi as u32 }]);
+        let (button, setting, amounts) = if in_editor {
+            h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+            let view = h.snap.brush_settings.clone().unwrap();
+            let (section, (setting, amounts)) = view.sections.iter().filter(|group| !group.rows.is_empty())
+                .map(|group| (group.section, busiest(group.rows.iter().map(|row| &row.setting).collect()))).max_by_key(|(_, (_, amounts))| amounts.len()).unwrap();
+            h.apply([UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Section { section } }]);
+            let _ = h.frame();
+            let pen = crate::overlays::OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting(setting)), target: FormTarget::Pen });
+            let button = (0..24).find_map(|_| {
+                let layout = h.host.latest_layout();
+                let found = layout.hits.visible_rect(&[], |hit| layout.parts.with_overlay(*hit, |part| *part == pen) == Some(true)).filter(|rect| rect.height > 20.0);
+                if found.is_none() { h.wheel([Self::VIEWPORT[0] * 0.5, Self::VIEWPORT[1] - 60.0], 40.0); }
+                found
+            }).expect("the row's pen button");
+            (button, setting, amounts)
+        } else {
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]);
+            let _ = h.frame();
+            let (setting, amounts) = busiest(h.snap.brush.tool_panel_settings().collect());
+            let key = ctk::hash_key(("tool-setting-inputs", crate::SliderId::ToolSetting(setting)));
+            let layout = h.host.latest_layout();
+            let button = layout.hits.iter().find_map(|(rect, hit)| {
+                (layout.parts.with_panel(*hit, |_, part| matches!(part, PanelPart::LocalButton { key: k } if *k == key)) == Some(true)).then_some(*rect)
+            }).unwrap();
+            (button, setting, amounts)
+        };
+        assert!(amounts.len() >= 5, "{setting}: {amounts:?}");
+        for (phase, wait) in [(PointerPhase::Down, 2), (PointerPhase::Up, 20)] { let _ = h.touch(3, phase, PhoneHarness::center(button), wait); }
+        let _ = h.frame();
+        Self { h, setting, amounts }
+    }
+
+    fn parts(&self) -> PenPopoverParts {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use crate::panels::PanelPart;
+        use layer_ui_kit::components::form::FormTarget;
+        let layout = self.h.host.latest_layout();
+        let popup = layout.hits.iter().filter(|&(_, hit)| layout.parts.form_part(*hit).is_some_and(|part| part.item == DialogItem::Brush(BrushItem::PenPopover))
+            || layout.parts.with_panel(*hit, |_, part| matches!(part, PanelPart::Local { key: crate::panels::tool_settings::DYNAMICS_SURFACE })) == Some(true))
+            .map(|(rect, _)| *rect).reduce(ctk_scene::Rect::union).expect("pen pop-up");
+        let (key, binding) = layout.scroll_bindings.iter().find(|(_, binding)| popup.intersect(binding.viewport_rect) == binding.viewport_rect).expect("the pop-up's rows scroll");
+        let offset = self.h.host.direct_scroll_targets().iter().find(|target| target.key == *key).unwrap().offset_y;
+        let sliders = layout.hits.iter().filter_map(|(rect, hit)| {
+            let id = match layout.parts.form_part(*hit) {
+                Some(part) if part.target == FormTarget::Slider => match part.item { DialogItem::Brush(BrushItem::Dynamic(id)) => Some(id), _ => None },
+                _ => layout.parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::Slider { id: crate::SliderId::ToolSetting(id), .. } if self.amounts.contains(id) => Some(*id),
+                    _ => None,
+                }).flatten(),
+            };
+            Some((id?, rect.translate(0.0, binding.built_offset_y - offset)))
+        }).collect();
+        let link = layout.hits.iter().find_map(|(rect, hit)| layout.parts.form_part(*hit).filter(|part| part.item == DialogItem::Brush(BrushItem::PenCurveLink)).map(|_| *rect));
+        PenPopoverParts { popup, rows: binding.viewport_rect, offset, sliders, link }
+    }
+}
+
+impl PenPopoverParts {
+    fn in_view(&self, id: &str) -> bool { self.sliders.get(id).is_some_and(|rect| rect.height >= 24.0 && self.rows.intersect(*rect) == *rect) }
+}
+
+#[test]
+fn a_long_pen_popover_scrolls_between_its_title_and_link_on_a_phone_held_sideways() {
+    for in_editor in [true, false] {
+        let mut popover = LongPenPopover::open(in_editor);
+        let mut found = std::collections::BTreeSet::new();
+        for _ in 0..24 {
+            let parts = popover.parts();
+            assert!(parts.popup.y >= 0.0 && parts.popup.max_y() <= LongPenPopover::VIEWPORT[1], "{:?}", parts.popup);
+            assert!(!in_editor || parts.link.is_some_and(|link| parts.popup.intersect(link) == link && link.height >= 24.0), "the link stays in the pop-up: {:?} in {:?}", parts.link, parts.popup);
+            found.extend(popover.amounts.iter().copied().filter(|id| parts.in_view(id)));
+            popover.h.wheel(PhoneHarness::center(parts.popup), 40.0);
+        }
+        let missing: Vec<_> = popover.amounts.iter().filter(|id| !found.contains(*id)).collect();
+        assert!(missing.is_empty(), "{}: {} of {} rows can't be reached: {missing:?}", popover.setting, missing.len(), popover.amounts.len());
+    }
+}
+
+#[test]
+fn the_rows_of_a_long_pen_popover_follow_a_finger_and_the_keyboard() {
+    for in_editor in [true, false] {
+        let mut popover = LongPenPopover::open(in_editor);
+        let value = |h: &PhoneHarness, id| h.snap.brush.tool_settings.iter().flat_map(|setting| &setting.details.dynamics).find(|dynamic| dynamic.setting.id == id).unwrap().setting.value;
+        let first = popover.amounts[0];
+        let before = value(&popover.h, first);
+
+        let parts = popover.parts();
+        let slider = parts.sliders[first];
+        let h = &mut popover.h;
+        let [x, y] = PhoneHarness::center(slider);
+        h.drag([x, y], [-slider.width * 0.3, 0.0]);
+        let slid = value(h, first);
+        assert_ne!(slid, before, "a sideways drag on a slider sets it");
+        assert_eq!(popover.parts().offset, parts.offset, "a sideways drag on a slider leaves the rows in place");
+
+        let label = [parts.rows.x + 24.0, parts.rows.max_y() - 20.0];
+        popover.h.drag(label, [0.0, -90.0]);
+        let dragged = popover.parts();
+        assert!(dragged.offset > parts.offset + 40.0, "a drag on the names scrolls: {} to {}", parts.offset, dragged.offset);
+        assert_eq!(value(&popover.h, first), slid, "a drag on the names sets nothing");
+
+        popover.h.wheel(PhoneHarness::center(dragged.popup), -900.0);
+        let tab = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_TAB, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        let responses = popover.h.snap.brush.tool_settings.iter().find(|setting| setting.id == popover.setting).unwrap().details.dynamics.clone();
+        let slider_of = |tree: &accesskit::TreeUpdate, label: &str| tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Slider && node.label() == Some(label)).map(|(id, _)| *id);
+        let start = slider_of(&popover.h.host.build_accessibility_tree(), &responses[0].setting.label);
+        popover.h.host.set_focused_a11y_node_keyboard(start);
+        let mut focused = Vec::new();
+        for _ in 0..2 * responses.len() {
+            let tree = popover.h.host.build_accessibility_tree();
+            if let Some(row) = responses.iter().find(|row| popover.h.host.focused_a11y_node().is_some_and(|node| slider_of(&tree, &row.setting.label) == Some(node))) {
+                assert!(popover.parts().in_view(row.setting.id), "{} has the focus and is out of view", row.setting.id);
+                focused.push(row.setting.id);
+            }
+            popover.h.now += 16 * MS;
+            let out = popover.h.host.key_event(&tab, popover.h.now);
+            popover.h.apply(out.into_ui_actions());
+            let _ = popover.h.frame();
+        }
+        assert_eq!(focused, popover.amounts, "the keyboard walks through every row");
     }
 }
 

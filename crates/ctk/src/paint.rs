@@ -921,6 +921,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         res
     }
 
+    pub fn replace_focus_kind(&mut self, kind: crate::FocusScopeKind) -> crate::FocusScopeKind {
+        std::mem::replace(&mut self.focus_scope.1, kind)
+    }
+
     pub fn with_focus_scope<R>(&mut self, scope: crate::FocusScopeId, kind: crate::FocusScopeKind, f: impl FnOnce(&mut Self) -> R) -> R {
         let prev = std::mem::replace(&mut self.focus_scope, (scope, kind));
         let res = f(self);

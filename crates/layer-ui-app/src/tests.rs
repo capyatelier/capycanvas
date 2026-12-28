@@ -19308,6 +19308,70 @@ fn brush_settings_rows_and_pen_popover_share_localized_numeric_control_and_touch
 }
 
 #[test]
+fn the_pen_popover_link_follows_the_amount_set_last_however_it_is_set() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use accesskit::{Action, ActionData};
+    use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_RETURN, KEYSYM_RIGHT};
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Sumi as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    let responses = snap.brush_settings.as_ref().unwrap().row("grain_fill_gaps").unwrap().setting.details.dynamics.clone();
+    let used: Vec<_> = responses.iter().filter(|response| response.setting.value != 0.0).collect();
+    let (first, last) = (used[0], used.iter().rfind(|response| response.name != used[0].name).expect("two inputs drive the gaps"));
+    let amount = |target| node(B::Dynamic(last.setting.id), target);
+    let link = |host: &WorkspaceHost| host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node(B::PenCurveLink, T::Activate)).and_then(|(_, link)| link.label().map(str::to_owned)).expect("link");
+    let value = last.setting.value;
+    let mut t = 2_000_000;
+    for way in ["typed", "typed, then left", "arrow key", "wheel", "stepped by a screen reader", "set by a screen reader", "written by a screen reader"] {
+        t += 1_000_000_000;
+        click_dialog(&mut host, &mut session, node(B::Setting("grain_fill_gaps"), T::Pen), &mut snap, t);
+        assert_eq!(link(&host), format!("Edit the {} curve", first.name), "{way}: a fresh pop-up starts with the first input");
+        let out = match way {
+            "typed" | "typed, then left" => {
+                click_dialog(&mut host, &mut session, amount(T::Readout), &mut snap, t + 100_000_000);
+                let _ = key(&mut host, 0x37, "7", t + 200_000_000);
+                if way == "typed" { key(&mut host, KEYSYM_RETURN, "", t + 300_000_000) } else {
+                    let [x, y] = node_center(&mut host, node(B::Dynamic(responses[0].setting.id), T::Slider));
+                    host.pointer_event(ContactPhase::Down, PointerButton::Primary, [x, y - 36.0], [1200.0, 900.0], t + 300_000_000)
+                }
+            }
+            "arrow key" => {
+                host.set_focused_a11y_node_keyboard(Some(amount(T::Slider)));
+                key(&mut host, KEYSYM_RIGHT, "", t + 200_000_000)
+            }
+            "wheel" => {
+                let at = node_center(&mut host, amount(T::Readout));
+                host.scroll_event(at, [0.0, -40.0], t + 200_000_000)
+            }
+            "stepped by a screen reader" => a11y_action(&mut host, Action::Increment, amount(T::Slider), None, t + 200_000_000),
+            "set by a screen reader" => a11y_action(&mut host, Action::SetValue, amount(T::Slider), Some(ActionData::NumericValue(f64::from(value) * 0.5)), t + 200_000_000),
+            _ => a11y_action(&mut host, Action::SetValue, amount(T::Slider), Some(ActionData::Value("9".into())), t + 200_000_000),
+        };
+        publish_dialog(&mut host, &mut session, out, &mut snap, t + 400_000_000);
+        let now = snap.brush_settings.as_ref().unwrap().row("grain_fill_gaps").unwrap().setting.details.dynamics.iter().find(|response| response.setting.id == last.setting.id).unwrap().setting.value;
+        assert_ne!(now, value, "{way}: the amount changed");
+        assert_eq!(link(&host), format!("Edit the {} curve", last.name), "{way}");
+        if way == "typed, then left" {
+            let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, [0.0; 2], [1200.0, 900.0], t + 500_000_000);
+        }
+        let _ = key(&mut host, KEYSYM_ESCAPE, "", t + 600_000_000);
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll }).unwrap();
+        publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t + 700_000_000);
+    }
+}
+
+#[test]
 fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_section_icons() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;

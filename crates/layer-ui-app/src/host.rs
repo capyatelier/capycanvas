@@ -809,6 +809,7 @@ impl HostState {
     fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
         self.panels.scroll_views().chain(self.dialogs.scroll_views())
             .chain(self.brush_settings.form.scroll_views())
+            .chain(&self.brush_settings.dynamics_scroll)
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
             .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll, self.command_search.results()])
@@ -816,6 +817,7 @@ impl HostState {
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
             .chain(self.brush_settings.form.scroll_views_mut())
+            .chain(&mut self.brush_settings.dynamics_scroll)
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
             .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut()]).find(|view| view.key() == key)

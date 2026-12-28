@@ -42,7 +42,7 @@ pub mod scroll_keys {
     pub const SIZES: ScrollAreaKey = ScrollAreaKey(7);
     pub const PROOF: ScrollAreaKey = ScrollAreaKey(8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, BrushLibraryRows, BrushLibrarySets, BrushLibraryChips, Calibration, PhoneMenu, PhoneDrawer, ShortcutSheet, CommandResults }
+    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, PenDynamics, BrushLibraryRows, BrushLibrarySets, BrushLibraryChips, Calibration, PhoneMenu, PhoneDrawer, ShortcutSheet, CommandResults }
     impl OverlayScroll {
         pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
     }
@@ -656,7 +656,9 @@ impl<'a> PanelContentContext<'a> {
     pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
         let scope = self.paint.begin_overlay();
         let clip = std::mem::replace(&mut self.panel_clip, Rect::from_size(self.viewport));
+        let focus = self.paint.replace_focus_kind(ctk::FocusScopeKind::Popover);
         paint(self);
+        self.paint.replace_focus_kind(focus);
         self.panel_clip = clip;
         self.paint.end_overlay(scope);
     }
@@ -694,7 +696,12 @@ impl<'a> PanelContentContext<'a> {
             self.paint.clip = prev_clip;
             return res;
         }
-        let scroll = self.scroll_state.expect("scrolling panels own a ScrollView");
+        self.with_scroll_view(self.scroll_state.expect("scrolling panels own a ScrollView"), viewport, content_height, offset_override, f)
+    }
+
+    pub fn with_scroll_view<R>(
+        &mut self, scroll: &ScrollView, viewport: Rect, content_height: f32, offset_override: Option<f32>, f: impl FnOnce(&mut Self, ScrollScope) -> R,
+    ) -> R {
         let reaches_bottom = viewport.max_y() >= self.panel_clip.max_y() - self.theme.metrics.spacing.panel_inset - 0.5;
         let content_height = content_height + if reaches_bottom { self.end_inset } else { 0.0 };
         let (key, offset_y, mount, parts) = (scroll.key(), offset_override.unwrap_or_else(|| scroll.offset_y()), self.panel_mount, &mut *self.parts);
@@ -705,7 +712,7 @@ impl<'a> PanelContentContext<'a> {
         });
         let scope = guard.scope;
         let res = f(self, scope);
-        if let Some(presentation) = self.scrollbars.presentation(key, self.scroll_state.is_some_and(ScrollView::has_active_drag)) && scope.max_scroll_y > 0.5 {
+        if let Some(presentation) = self.scrollbars.presentation(key, scroll.has_active_drag()) && scope.max_scroll_y > 0.5 {
             let state = self.interaction_for_part(&PanelPartKey::Scrollbar(key), None);
             if let Some(track) = self.paint.end_scroll_with_bar(guard, viewport, self.panel_clip.max_x(), CapyClass, state, presentation, self.theme) {
                 let hit = self.register_part(PanelPart::Scrollbar { key, track });

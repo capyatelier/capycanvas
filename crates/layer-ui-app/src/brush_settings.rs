@@ -56,6 +56,7 @@ pub(crate) struct BrushSettingsHost {
     mount: std::cell::Cell<Option<ctk::MountId>>,
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
+    pub(crate) dynamics_scroll: Option<ctk::ScrollView>,
     touched_response: Option<&'static str>,
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
@@ -76,9 +77,15 @@ pub(crate) struct BrushSettingsRetainedKey {
     form_contact: bool,
     library_scrolls: [u64; 3],
     form_scrolls: [u64; 3],
+    dynamics_scroll: Option<u64>,
 }
 
 impl BrushSettingsHost {
+    fn anchor_dynamics(&mut self, button: Rect) {
+        self.dynamics_anchor = button.translate(0.0, self.form.scroll().presented_offset_y());
+        self.dynamics_scroll = Some(ctk::ScrollView::new(OverlayScroll::PenDynamics.key()));
+        self.touched_response = None;
+    }
     pub(crate) fn flush_reveals(&mut self, motion: crate::drawers::SheetMotion) {
         self.library.flush_reveals(motion);
         self.section_reveal.commit(self.form.strip_scroll_mut(), motion);
@@ -95,6 +102,7 @@ impl BrushSettingsHost {
             form_contact: self.form.has_contact(),
             library_scrolls: self.library.scroll_views().map(ctk::ScrollView::revision),
             form_scrolls: self.form.scroll_views().map(ctk::ScrollView::revision),
+            dynamics_scroll: self.dynamics_scroll.as_ref().map(ctk::ScrollView::revision),
         }
     }
     pub(crate) fn numeric_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> {
@@ -187,9 +195,8 @@ pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
         state.layout.parts.with_overlay(*hit, |p| *p == target) == Some(true)
     }).unwrap_or_default();
     let host = &mut state.brush_settings;
-    host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().presented_offset_y());
+    host.anchor_dynamics(anchor);
     host.dynamics.open(id);
-    host.touched_response = None;
     true
 }
 
@@ -1190,6 +1197,11 @@ fn note_response(ctx: &mut CapyEventCtx<'_>, brush_item: BrushItem) {
     if let BrushItem::Dynamic(id) = brush_item { ctx.state_mut().brush_settings.touched_response = Some(id); }
 }
 
+fn set_value(ctx: &mut CapyEventCtx<'_>, brush_item: BrushItem, value: f32) -> Option<Update<AppIntent>> {
+    note_response(ctx, brush_item);
+    Some(Update::intent(AppIntent::from(brush_set(ctx.snapshot()?, setting_id(brush_item)?, value))))
+}
+
 fn curve_response<'a>(state: &HostState, view: Option<&'a BrushSettingsView>) -> Option<&'a layer_ui::BrushSettingDynamic> {
     let responses = &view?.row(state.brush_settings.dynamics.open_key()?)?.setting.details.dynamics;
     let used = |response: &&layer_ui::BrushSettingDynamic| response.setting.value != 0.0;
@@ -1227,15 +1239,16 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
                 _ => Update::consumed(),
             }
         }
-        NumericControlAction::DirectValue { id, value } => match (snap.as_deref(), setting_id(id)) {
-            (Some(snap), Some(setting)) => {
+        NumericControlAction::DirectValue { id, value } => match set_value(ctx, id, value) {
+            Some(update) => {
                 let seq = ctx.state_mut().shell.next_action_seq();
                 ctx.state_mut().brush_settings.form.set_slider_value(item(id), value, Some(seq));
-                Update::intent(AppIntent::from(brush_set(snap, setting, value))).with_rebuild()
+                update.with_rebuild()
             }
-            _ => Update::consumed(),
+            None => Update::consumed(),
         },
         NumericControlAction::Reset(id) => {
+            note_response(ctx, id);
             ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
             match (snap.as_deref(), setting_id(id)) {
                 (Some(snap), Some(setting)) => Update::intent(AppIntent::from(scope_brush_action(snap, brush(BrushSettingsAction::ResetSetting { id: setting.into() }), true))).with_rebuild(),
@@ -1253,6 +1266,7 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             _ => Update::consumed(),
         },
         NumericControlAction::DoubleTapReset { id, default, fallback } => {
+            note_response(ctx, id);
             ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
             let Some((snap, setting)) = snap.as_deref().zip(setting_id(id)) else { return Update::consumed().with_rebuild(); };
             let raw = match default {
@@ -1428,9 +1442,8 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
     {
         let anchor = ctx.rect_of(hit).unwrap_or_default();
         let host = &mut ctx.state_mut().brush_settings;
-        host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().presented_offset_y());
+        host.anchor_dynamics(anchor);
         host.dynamics.toggle(id);
-        host.touched_response = None;
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
     }
@@ -1774,6 +1787,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let state = frame.state();
     let host = &state.brush_settings;
     let row = view.row(host.dynamics.open_key()?)?;
+    let scroll = host.dynamics_scroll.as_ref()?;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
     let loc = &frame.frame().snapshot?.settings.localization;
     let link = match curve_response(state, Some(view)) {
@@ -1785,7 +1799,10 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         None => loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_OPEN_PAGE).to_string(),
     };
     let scope = out.begin_overlay();
+    let focus = out.replace_focus_kind(ctk::FocusScopeKind::Popover);
     let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting, Some(&link));
+    let scroll_part = OverlayPart::DialogBody(OverlayScroll::PenDynamics.key());
+    let scroll_hit = parts.register_hit(mount, scroll_part.part_key(), scroll_part);
     let mut register = |out: &mut crate::retained::CapyPaintCtx<'_>, brush_item, target| {
         let overlay = OverlayPart::Form(part(brush_item, target));
         let node = overlay.node();
@@ -1794,50 +1811,53 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     };
     let (surface, ..) = register(out, BrushItem::PenPopover, FormTarget::Activate);
     popup.outline.input_rects(out.corner_curve(), |rect| { out.hit_unconditional(rect, surface); });
-    let clip = popup.outline.rect;
-    for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
-        let rect = popup.row(index);
-        if rect.is_empty() { continue; }
-        let brush_item = BrushItem::Dynamic(dynamic.setting.id);
-        let id = item(brush_item);
-        let (slider_hit, slider_node, slider_state) = register(out, brush_item, FormTarget::Slider);
-        let (readout_hit, readout_node, readout_state) = register(out, brush_item, FormTarget::Readout);
-        let value = host.form.slider_value(id, dynamic.setting.value);
-        let (fill, readout) = resolve_slider_fill_and_text(&dynamic.setting.numeric, value);
-        let editor = host.numeric.editing_field(&brush_item);
-        let layout = NumberRowLayout::for_control(out, theme, ToolNumberStyle::Inline, rect, &dynamic.setting.numeric, ("", editor.is_none().then_some(readout.as_str())), slider_state);
-        let track = layout.track_rect.unwrap_or(layout.hit_rect);
-        let thumb = PropertyTarget::FormSlider(ctk::hash_key(part(brush_item, FormTarget::Slider)));
-        let thumb_transform = out.slider_thumb(&state.allocator, thumb, track, false, fill);
-        NumberRow {
-            layout, label: "", readout: &readout,
-            mode: NumberRowMode::Slider { fill, zero: zero_fill(&dynamic.setting.numeric), thumb_transform },
-            slider: layer_ui_kit::CapySlider::Labeled,
-            row_state: slider_state, readout_state,
-            editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),
-        }.paint(out, theme);
-        MountedNumericControl {
-            slider: slider_node.map(|node| (slider_hit, node, layout.hit_rect, true)),
-            readout: readout_node.map(|node| (readout_hit, node)),
-            readout_drags_track: false,
-            parent,
-            author: "",
-            label: &dynamic.setting.label,
-            editable: true,
-            numeric: &dynamic.setting.numeric,
-            value,
-            layout,
-            editor,
-            enabled: true,
-            loc,
-        }.mount(out, ComponentKey::BrushSettings, clip, |_, _, _| {});
-    }
+    let area = crate::brush_library::scroll_area(frame, OverlayScroll::PenDynamics, popup.rows, popup.rows_height);
+    scroll.paint(out, theme, area, scroll_hit, |out, _| {
+        popup.paint_labels(out, theme, &row.setting);
+        for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
+            let rect = popup.row(&theme.metrics, index);
+            let brush_item = BrushItem::Dynamic(dynamic.setting.id);
+            let id = item(brush_item);
+            let (slider_hit, slider_node, slider_state) = register(out, brush_item, FormTarget::Slider);
+            let (readout_hit, readout_node, readout_state) = register(out, brush_item, FormTarget::Readout);
+            let value = host.form.slider_value(id, dynamic.setting.value);
+            let (fill, readout) = resolve_slider_fill_and_text(&dynamic.setting.numeric, value);
+            let editor = host.numeric.editing_field(&brush_item);
+            let layout = NumberRowLayout::for_control(out, theme, ToolNumberStyle::Inline, rect, &dynamic.setting.numeric, ("", editor.is_none().then_some(readout.as_str())), slider_state);
+            let track = layout.track_rect.unwrap_or(layout.hit_rect);
+            let thumb = PropertyTarget::FormSlider(ctk::hash_key(part(brush_item, FormTarget::Slider)));
+            let thumb_transform = out.slider_thumb(&state.allocator, thumb, track, false, fill);
+            NumberRow {
+                layout, label: "", readout: &readout,
+                mode: NumberRowMode::Slider { fill, zero: zero_fill(&dynamic.setting.numeric), thumb_transform },
+                slider: layer_ui_kit::CapySlider::Labeled,
+                row_state: slider_state, readout_state,
+                editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),
+            }.paint(out, theme);
+            MountedNumericControl {
+                slider: slider_node.map(|node| (slider_hit, node, layout.hit_rect, true)),
+                readout: readout_node.map(|node| (readout_hit, node)),
+                readout_drags_track: false,
+                parent,
+                author: "",
+                label: &dynamic.setting.label,
+                editable: true,
+                numeric: &dynamic.setting.numeric,
+                value,
+                layout,
+                editor,
+                enabled: true,
+                loc,
+            }.mount(out, ComponentKey::BrushSettings, popup.rows, |_, _, _| {});
+        }
+    });
     let (link_hit, link_node, link_state) = register(out, BrushItem::PenCurveLink, FormTarget::Activate);
     if let Some(node) = link_node {
-        popup.mount_link(out, theme, &link, (link_hit, node, link_state), (ComponentKey::BrushSettings, parent, clip));
+        popup.mount_link(out, theme, &link, (link_hit, node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
     }
     let generation = host.dynamics.generation(PEN_POPOVER);
     out.stamp_owner(ComponentKey::BrushSettings);
+    out.replace_focus_kind(focus);
     out.end_overlay(scope);
     out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: host.dynamics_anchor, bounds: popup.outline, consume_outside: false });
     Some(popup.outline.rect)
@@ -1847,19 +1867,13 @@ fn view_text(frame: &CapyCtx<'_>, message: layer_ui::MessageId) -> Option<std::s
     Some(frame.frame().snapshot?.settings.localization.text(message))
 }
 
-fn numeric_part<'a>(
-    ctx: &'a CapyEventCtx<'_>,
-    target: accesskit::NodeId,
-) -> Option<(&'a UiSnapshot, &'static str, layer_ui::NumericControl, f32)> {
+fn numeric_part(ctx: &CapyEventCtx<'_>, target: accesskit::NodeId) -> Option<(BrushItem, layer_ui::NumericControl, f32)> {
     let (form, _) = find_form_hit(ctx, target)?;
     matches!(form.target, FormTarget::Readout | FormTarget::Slider).then_some(())?;
     let DialogItem::Brush(brush_item) = form.item else { return None };
-    let snap = ctx.snapshot()?;
-    let view = snap.brush_settings.as_deref()?;
-    let (numeric, current) = slider(view, brush_item)?;
-    let setting = setting_id(brush_item)?;
+    let (numeric, current) = slider(view(ctx.snapshot())?, brush_item)?;
     let live = ctx.state().brush_settings.form.slider_value(form.item, current);
-    Some((snap, setting, numeric.clone(), live))
+    Some((brush_item, numeric.clone(), live))
 }
 
 fn is_live(ctx: &CapyEventCtx<'_>) -> bool {
@@ -1882,24 +1896,24 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
     }
     match req.action {
         Action::Increment | Action::Decrement => {
-            let (snap, setting, numeric, current) = numeric_part(ctx, req.target_node)?;
+            let (amount, numeric, current) = numeric_part(ctx, req.target_node)?;
             let delta = if req.action == Action::Increment { 1.0 } else { -1.0 };
             let next = NumericControlPolicy(numeric).step(f64::from(current), delta, false) as f32;
-            return Some(Update::intent(AppIntent::from(brush_set(snap, setting, next))));
+            return set_value(ctx, amount, next);
         }
         Action::SetValue => match req.data.as_ref() {
             Some(ActionData::NumericValue(value)) => {
-                let (snap, setting, numeric, _) = numeric_part(ctx, req.target_node)?;
+                let (amount, numeric, _) = numeric_part(ctx, req.target_node)?;
                 let clamped = value.clamp(numeric.min, numeric.max) as f32;
-                return Some(Update::intent(AppIntent::from(brush_set(snap, setting, clamped))));
+                return set_value(ctx, amount, clamped);
             }
             Some(ActionData::Value(value)) => {
                 if let Some(form) = ctx.state_mut().brush_settings.form.set_text(req.target_node, value) {
                     return Some(form_update(ctx, form));
                 }
-                let (snap, setting, numeric, _) = numeric_part(ctx, req.target_node)?;
+                let (amount, numeric, _) = numeric_part(ctx, req.target_node)?;
                 let parsed = NumericControlPolicy(numeric).parse(value)? as f32;
-                return Some(Update::intent(AppIntent::from(brush_set(snap, setting, parsed))));
+                return set_value(ctx, amount, parsed);
             }
             _ => {}
         },
