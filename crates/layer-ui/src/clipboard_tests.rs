@@ -334,6 +334,34 @@ mod clipboard_checks {
     }
 
     #[test]
+    fn tool_and_size_shortcuts_run_after_pen_lift_while_active_stroke_commits() {
+        for settle_before_shortcut in [false, true] {
+            let mut s = clip_session();
+            let (preset, diameter) = (s.state.brush.preset, s.state.brush.diameter);
+            pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
+            pen_at(&mut s, 11, PenPhase::Move, [120., 100.]);
+            s.frame(20_000_000, 20_000_000).unwrap();
+            pen_at(&mut s, 12, PenPhase::Up, [140., 100.]);
+            if settle_before_shortcut {
+                s.renderer_mut().settling = true;
+                s.frame(30_000_000, 30_000_000).unwrap();
+            }
+            assert!(!s.pen_contact && s.engine.has_active_stroke());
+            assert!(key(&mut s, "]", true, false, false).handled);
+            key(&mut s, "]", false, false, false);
+            assert!(s.state.brush.preset == preset && s.state.brush.diameter > diameter);
+            assert!(key(&mut s, "j", true, false, false).handled);
+            key(&mut s, "j", false, false, false);
+            assert_eq!(s.state.brush.tool, Tool::Blend, "settle_before_shortcut={settle_before_shortcut}");
+            s.renderer_mut().settling = false;
+            for tick in 4..14 { s.frame(tick * 10_000_000, tick * 10_000_000).unwrap(); }
+            assert_eq!(s.engine.metrics().committed_strokes, 1);
+            assert_eq!(s.engine.undo_len(), 1);
+            assert_eq!(s.state.brush.tool, Tool::Blend);
+        }
+    }
+
+    #[test]
     fn shortcuts_during_held_contact_stay_blocked_and_leave_stroke_intact() {
         for held_unready in [false, true] {
             let mut s = clip_session();
