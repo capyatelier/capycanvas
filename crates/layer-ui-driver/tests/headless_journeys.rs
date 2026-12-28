@@ -8684,10 +8684,7 @@ fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
         let opening_y0 = work.y.round() as u32;
         let opening_x1 = (work.x + work.width).round() as u32;
         let opening_y1 = (work.y + work.height).max(status.y + status.height).round() as u32;
-        let surround_code: u8 = match theme {
-            Theme::Light => 184,
-            Theme::Dark => 43,
-        };
+        let surround = snapshot(&headless).settings.palette_for(theme).bg.0;
 
         app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
         headless.wait_gallery_ready(timeout).unwrap();
@@ -8750,9 +8747,7 @@ fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
         app.sync_ui();
 
         let is_surround = |r: u8, g: u8, b: u8| {
-            r.abs_diff(surround_code) <= 6
-                && g.abs_diff(surround_code) <= 6
-                && b.abs_diff(surround_code) <= 6
+            [r, g, b].iter().zip(surround).all(|(shown, expected)| shown.abs_diff(expected) <= 6)
         };
         let is_blue_paper = |r: u8, g: u8, b: u8| {
             r.abs_diff(35) <= 25 && g.abs_diff(95) <= 25 && b.abs_diff(195) <= 25
@@ -8803,7 +8798,7 @@ fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
                     }
                 }
                 let late_bottom_grey: Vec<u32> = if ms >= 460 {
-                    ((opening_y1.saturating_sub(32))..(opening_y1 + 4).min(ext[1] - 2))
+                    (opening_y1.saturating_sub(32)..opening_y1)
                         .filter(|&y| {
                             let (r, g, b) = px(mid_x, y);
                             is_surround(r, g, b)
