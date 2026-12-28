@@ -313,7 +313,8 @@ restored with a session.
 Scaling and rotating with the Move frame shows the selected paths' image
 through the frame's transform, as a drag shows it moved, and derives the paths
 once at release, so outline widths under uneven scaling, or with Scale outline
-widths off, settle only then. Edit Points drags and scrubs of the path
+widths off, settle only then. Balloons flipped or pulled unevenly show the edited paths
+instead, with their words upright and laid out again for the new shape. Edit Points drags and scrubs of the path
 Properties draw the selection's edited paths in place of the selection and
 leave the layer as it was until release. These, and eraser strokes, keep only
 the latest pen sample or value between frames, including plain sets sent during

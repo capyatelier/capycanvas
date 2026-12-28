@@ -1,11 +1,11 @@
 use super::*;
 use crate::authored::{Image, text::*, text_edits::is_plain_contents_steps};
 use crate::package::{
-    text_frame::{CachedResult, PreFrame, validate_edited_texts, valid_affine},
+    text_frame::{CachedResult, PreFrame, check_edited_texts, validate_edited_texts, valid_affine},
     text_result::encode_validated_result,
     vector_records::{MAX_RECORDS, validate_steps},
 };
-use super::balloon::{TextWords, commit_with_words};
+use super::balloon::{TextWords, baked_body_frame, commit_with_words, ungrown_slot};
 use super::shape::line_bands;
 use std::collections::{BTreeMap, HashMap};
 
@@ -305,7 +305,70 @@ pub(super) fn finalize_tree(previous: &VectorObject, records: Vec<Record>, slots
     finalize_tree_with_frames(previous, records, slots, counter, Vec::new())
 }
 
+fn finalize_move(previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64) -> Result<VectorObject, &'static str> {
+    let next = assemble(previous, records, slots, counter, Vec::new())?;
+    let mut kept = Vec::new();
+    check_edited_texts(previous, &next, |text, _| {
+        if let TextState::Editable { result: Some(result), .. } = &text.state { kept.push((text.id, result.clone())); }
+        Ok(())
+    })?;
+    if kept.is_empty() { return Ok(next); }
+    let words: Vec<_> = kept.iter().map(|(id, result)| TextWords { id: *id, story: None, frame: None, result, media: None, placement: None, encoded: None }).collect();
+    commit_with_words(previous, FlatTree::from_object(&next).records, next.slots().to_vec(), counter, &words)
+}
+
+fn upright(affine: Affine64, before: Affine64, around: [f64; 2]) -> Option<Affine64> {
+    let (after, [mx, my], [a, b, c, d, _, _]) = (affine.compose(before), affine.mirror(), affine.0);
+    let (sin, cos) = (b * mx - c * my).atan2(a * mx + d * my).sin_cos();
+    let most = affine.max_scale();
+    let size = 1f64.max((a * d - b * c).abs() / most).min(most);
+    let [e, f, g, h, _, _] = before.0;
+    let turned = Affine64([cos * size, sin * size, -sin * size, cos * size, 0., 0.]).compose(Affine64([e, f * mx * my, g * mx * my, h, 0., 0.]));
+    let (at, from) = (after.map(around), turned.map(around));
+    let [a, b, c, d, _, _] = turned.0;
+    valid_affine(after.inverse()?.compose(Affine64([a, b, c, d, at[0] - from[0], at[1] - from[1]])))
+}
+
+fn fix_grown_size(text: &mut TextItem, uses: &mut SlotUses, slots: &mut Vec<Slot>) -> Result<Vec<(ItemId, u64)>, &'static str> {
+    let bodies = text.region_links().filter(|&(_, key)| key > 0).collect();
+    let TextState::Editable { frame, result, .. } = &mut text.state else { return Ok(Vec::new()) };
+    if !frame.fit.is_some_and(|f| f.mode == FitMode::Grow) { return Ok(Vec::new()); }
+    *frame = Arc::new(Frame { fit: None, ..(**frame).clone() });
+    text.frame_bytes = frame.canonical_encode()?.into();
+    let Some(ungrown) = result.as_ref().filter(|result| result.fit != 1.).map(|result| ungrown_slot(result)).transpose()? else { return Ok(bodies) };
+    uses.release(text);
+    if uses.is_free(text.result_slot) { slots[text.result_slot] = ungrown; } else {
+        text.result_slot = slots.len();
+        slots.push(ungrown);
+    }
+    uses.hold(text);
+    Ok(bodies)
+}
+
+fn turn_words(text: &mut TextItem, by: Affine64) -> Result<(), &'static str> {
+    text.placement = valid_affine(text.placement.compose(by)).ok_or("Invalid text placement")?;
+    let TextState::Editable { frame, .. } = &text.state else { return Ok(()) };
+    let mut frame = (**frame).clone();
+    let back = by.inverse().ok_or("Invalid text placement")?;
+    let regions = frame.regions.iter_mut().flat_map(|r| r.iter_mut()).flat_map(|r| r.operands.iter_mut());
+    let exclusions = frame.exclusions.iter_mut().flat_map(|e| e.iter_mut()).map(|e| &mut e.operand);
+    let mut owns = false;
+    for operand in regions.chain(exclusions) {
+        if let Operand::Owned { transform, .. } = operand { (*transform, owns) = (valid_affine(back.compose(*transform)).ok_or("Invalid text placement")?, true); }
+    }
+    if owns { text.frame_bytes = frame.canonical_encode()?.into(); }
+    Ok(())
+}
+
 pub(super) fn finalize_tree_with_frames(
+    previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64, pre_frames: Vec<PreFrame>,
+) -> Result<VectorObject, &'static str> {
+    let next = assemble(previous, records, slots, counter, pre_frames)?;
+    validate_edited_texts(previous, &next)?;
+    Ok(next)
+}
+
+fn assemble(
     previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64, pre_frames: Vec<PreFrame>,
 ) -> Result<VectorObject, &'static str> {
     #[cfg(any(test, feature = "test-support"))]
@@ -316,7 +379,6 @@ pub(super) fn finalize_tree_with_frames(
         .with_loaded_anchor(previous.transform(), None, previous.anchor_unknown().clone(), None)?
         .resolve_texts_with_frames(pre_frames)?;
     next.validate_changed(previous)?;
-    validate_edited_texts(previous, &next)?;
     Ok(next)
 }
 
@@ -353,12 +415,12 @@ fn detach_text_targets(src: &VectorObject, tree: &TreeMap, text: &mut TextItem, 
     })
 }
 
-fn transform_root_record(rec: &mut Record, delta: Affine64, scale_widths: bool, balloon_detach: &mut IdSet) -> Result<(), &'static str> {
+fn transform_root_record(rec: &mut Record, delta: Affine64, scale_widths: bool) -> Result<(), &'static str> {
     if delta.is_identity() { return Ok(()); }
     match rec {
         Record::Group(g) => { g.placement = valid_affine(delta.compose(g.placement)).ok_or("Invalid group placement")?; g.unknown = retained(&g.unknown, true); }
         Record::Text(t) => { t.placement = valid_affine(delta.compose(t.placement)).ok_or("Invalid text placement")?; t.unknown = retained(&t.unknown, true); }
-        Record::Path(p) => { if p.balloon.as_ref().is_some_and(|b| b.transformed(delta).is_none()) { balloon_detach.insert(p.id); } *p = p.transformed(delta, scale_widths)?; }
+        Record::Path(p) => *p = p.transformed(delta, scale_widths)?,
         Record::Opaque(_) | Record::End => return Err("Cannot transform an opaque item"),
     }
     Ok(())
@@ -529,6 +591,12 @@ impl VectorObject {
     pub fn has_tree_or_text(&self) -> bool { self.chunks().iter().any(|c| c.nesting.has_group || c.summary().newer_required) }
     pub fn has_groups(&self) -> bool { self.chunks().iter().any(|c| c.nesting.has_group) }
 
+    pub fn texts_to_lay_out(&self, before: &Self) -> Vec<ItemId> {
+        if !self.has_links() { return Vec::new(); }
+        self.records().filter_map(|(_, r)| r.text()).filter(|text| before.text_item(text.id)
+            .is_some_and(|old| !same_frozen_slot(before.slots().get(old.result_slot), self.slots().get(text.result_slot)))).map(|text| text.id).collect()
+    }
+
     pub fn has_links(&self) -> bool { self.has_tree_or_text() && !self.tree_map().linked_targets.is_empty() }
 
     pub fn parent_of(&self, id: ItemId) -> Option<Option<ItemId>> {
@@ -666,6 +734,10 @@ impl VectorObject {
 
     pub fn pickable_topmost_items(&self) -> BTreeSet<ItemId> { self.pickable_children_in_scope(&[]) }
 
+    pub fn balloon_stays_whole(&self, id: ItemId, by: Affine64) -> bool {
+        let Some((path, placed)) = self.path_item(id).zip(self.effective_placement(id)) else { return true };
+        placed.inverse().is_none_or(|back| path.transformed(back.compose(by).compose(placed), true).is_ok())
+    }
     pub fn effective_placement(&self, id: ItemId) -> Option<Affine64> {
         let tree = self.tree_map();
         let node = tree.nodes.get(&id)?;
@@ -776,23 +848,21 @@ impl VectorObject {
         let target_parent = flat.parent(topmost[0]).ok_or("Item not found")?;
         let target_inv = flat.parent_affine(target_parent).ok_or("Cannot group across nonlinear group steps")?.inverse().ok_or("Target group placement is singular")?;
         let group_id = self.allocate_id();
-        let (first_start, mut spans, mut payload, mut balloon_detach) = (flat.span(topmost[0]).ok_or("Item not found")?.0, Vec::with_capacity(topmost.len()), vec![Record::Group(GroupItem::new(group_id))], IdSet::with_hasher(IdBuild::default()));
+        let (first_start, mut spans, mut payload) = (flat.span(topmost[0]).ok_or("Item not found")?.0, Vec::with_capacity(topmost.len()), vec![Record::Group(GroupItem::new(group_id))]);
         for &id in &topmost {
             let (s, e) = flat.span(id).ok_or("Item not found")?;
             let mut slice = flat.records[s..=e].to_vec();
             let p = flat.parent(id).ok_or("Item not found")?;
             if p != target_parent {
                 let delta = valid_affine(target_inv.compose(flat.parent_affine(p).ok_or("Cannot move across nonlinear group steps")?)).ok_or("Invalid relative placement")?;
-                transform_root_record(&mut slice[0], delta, true, &mut balloon_detach)?;
+                transform_root_record(&mut slice[0], delta, true)?;
             }
             spans.push((s, e));
             payload.extend(slice);
         }
         payload.push(Record::End);
-        let mut out = rebuild_without(&flat.records, &spans, Some((first_start, payload)));
-        let mut slots = self.slots().to_vec();
-        detach_texts(self, &flat.tree, &mut out, &balloon_detach, &mut slots, true)?;
-        Ok((finalize_tree(self, out, slots, group_id.0 + 1)?, group_id))
+        let out = rebuild_without(&flat.records, &spans, Some((first_start, payload)));
+        Ok((finalize_move(self, out, self.slots().to_vec(), group_id.0 + 1)?, group_id))
     }
 
     pub fn can_ungroup(&self, id: ItemId) -> bool {
@@ -822,7 +892,6 @@ impl VectorObject {
         let flat = FlatTree::from_object(self);
         let mut out = Vec::with_capacity(flat.records.len().saturating_sub(to_ungroup.len() * 2));
         let mut selected = Vec::new();
-        let mut balloon_detach = IdSet::with_hasher(IdBuild::default());
         let mut i = 0;
         while i < flat.records.len() {
             if let Record::Group(g) = &flat.records[i] && to_ungroup.contains(&g.id) {
@@ -830,7 +899,7 @@ impl VectorObject {
                 for (cs, ce) in flat.direct_children(Some(g.id)) {
                     let mut first = flat.records[cs].clone();
                     if let Some(cid) = first.id() { selected.push(cid); }
-                    transform_root_record(&mut first, g.placement, true, &mut balloon_detach)?;
+                    transform_root_record(&mut first, g.placement, true)?;
                     if g.hidden {
                         match &mut first {
                             Record::Path(p) => p.hidden = true,
@@ -857,9 +926,7 @@ impl VectorObject {
                 i += 1;
             }
         }
-        let mut slots = self.slots().to_vec();
-        detach_texts(self, &flat.tree, &mut out, &balloon_detach, &mut slots, true)?;
-        Ok((finalize_tree(self, out, slots, self.next_item())?, selected))
+        Ok((finalize_move(self, out, self.slots().to_vec(), self.next_item())?, selected))
     }
 
     pub fn move_items(&self, ids: &BTreeSet<ItemId>, target: TreeTarget) -> Result<Self, &'static str> {
@@ -886,7 +953,7 @@ impl VectorObject {
             }
         };
         let target_inv = flat.parent_affine(target_parent).ok_or("Cannot move across nonlinear group steps")?.inverse().ok_or("Destination group placement is singular")?;
-        let (mut moved_slices, mut moving_spans, mut balloon_detach) = (Vec::new(), Vec::with_capacity(topmost.len()), IdSet::with_hasher(IdBuild::default()));
+        let (mut moved_slices, mut moving_spans) = (Vec::new(), Vec::with_capacity(topmost.len()));
         for &id in &topmost {
             let (s, e) = flat.span(id).ok_or("Item not found")?;
             moving_spans.push((s, e));
@@ -894,17 +961,15 @@ impl VectorObject {
             let p = flat.parent(id).ok_or("Item not found")?;
             if p != target_parent {
                 let delta = valid_affine(target_inv.compose(flat.parent_affine(p).ok_or("Cannot move across nonlinear group steps")?)).ok_or("Invalid relative placement")?;
-                transform_root_record(&mut slice[0], delta, true, &mut balloon_detach)?;
+                transform_root_record(&mut slice[0], delta, true)?;
             }
             moved_slices.extend(slice);
         }
         let sibs = flat.direct_children(target_parent);
         if insert_index > sibs.len() { return Err("Move target index out of range"); }
         let insert_at = if insert_index < sibs.len() { sibs[insert_index].0 } else { target_parent.map_or(flat.records.len(), |gid| flat.span(gid).unwrap().1) };
-        let mut out = rebuild_without(&flat.records, &moving_spans, Some((insert_at, moved_slices)));
-        let mut slots = self.slots().to_vec();
-        detach_texts(self, &flat.tree, &mut out, &balloon_detach, &mut slots, true)?;
-        finalize_tree(self, out, slots, self.next_item())
+        let out = rebuild_without(&flat.records, &moving_spans, Some((insert_at, moved_slices)));
+        finalize_move(self, out, self.slots().to_vec(), self.next_item())
     }
 
     pub fn remove_items(&self, ids: &BTreeSet<ItemId>) -> Result<Self, &'static str> {
@@ -990,7 +1055,6 @@ impl VectorObject {
         if topmost.iter().any(|&id| flat.opaque_contained(id)) { return Err("Cannot transform items inside an opaque container"); }
         let mut moving_ids = IdSet::with_hasher(IdBuild::default());
         let mut co_move_balloons: HashMap<ItemId, Affine64, IdBuild> = HashMap::with_hasher(IdBuild::default());
-        let mut balloon_detach = IdSet::with_hasher(IdBuild::default());
         for &id in &topmost { let (s, e) = flat.span(id).ok_or("Item not found")?; flat.subtree_ids(s, e, &mut moving_ids); }
         let conjugate = |flat: &FlatTree, parent: Option<ItemId>, affine: Affine64| -> Result<Affine64, &'static str> {
             let pm = flat.parent_affine(parent).ok_or("Cannot transform across nonlinear group steps")?;
@@ -1002,46 +1066,43 @@ impl VectorObject {
             if affine.is_identity() { continue; }
             let local_m = conjugate(&flat, flat.parent(id).ok_or("Item not found")?, affine)?;
             let (s, e) = flat.span(id).ok_or("Item not found")?;
-            match &flat.records[s] {
-                Record::Path(p) if p.balloon.as_ref().is_some_and(|b| b.transformed(local_m).is_some()) => { co_move_balloons.insert(p.id, affine); }
-                Record::Group(_) if affine.is_similarity() => {
-                    for r in &flat.records[s + 1..e] { if let Record::Path(p) = r && p.balloon.is_some() { co_move_balloons.insert(p.id, affine); } }
-                }
-                _ => {}
-            }
+            for r in &flat.records[s..=e] { if let Record::Path(p) = r && p.balloon.is_some() { co_move_balloons.insert(p.id, affine); } }
             plans.push((s, local_m));
         }
         let mut co_moves = Vec::new();
         if !co_move_balloons.is_empty() {
             for (i, r) in flat.records.iter().enumerate() {
                 let Record::Text(t) = r else { continue };
-                if moving_ids.contains(&t.id) || t.state.is_settled() { continue; }
-                let (mut shared, mut conflict) = (None, false);
-                for l in t.links.iter() {
-                    if let Some(&m) = co_move_balloons.get(l) {
-                        match shared {
-                            None => shared = Some(m),
-                            Some(prev) if prev == m => {}
-                            Some(_) => { conflict = true; break; }
-                        }
-                    }
-                }
-                if conflict {
-                    balloon_detach.extend(t.links.iter().copied().filter(|l| co_move_balloons.contains_key(l)));
-                } else if let Some(affine) = shared {
-                    co_moves.push((i, conjugate(&flat, flat.parent(t.id).ok_or("Item not found")?, affine)?));
-                }
+                if t.state.is_settled() { continue; }
+                let Some(&affine) = t.region_links().find_map(|(id, _)| co_move_balloons.get(&id)) else { continue };
+                let parent = flat.parent(t.id).ok_or("Item not found")?;
+                let local_m = if moving_ids.contains(&t.id) { None } else { Some(conjugate(&flat, parent, affine)?) };
+                let by = if affine.is_turn_and_even_scale() { None } else {
+                    let [x0, y0, x1, y1] = text_unplaced_bounds(t, self.slots()).unwrap_or_default();
+                    let before = flat.parent_affine(parent).ok_or("Cannot transform across nonlinear group steps")?.compose(t.placement);
+                    Some(upright(affine, before, [0.5 * (x0 + x1), 0.5 * (y0 + y1)]).ok_or("Invalid text placement")?)
+                };
+                co_moves.push((i, local_m, by, !affine.is_similarity()));
             }
         }
         for (s, local_m) in plans {
-            transform_root_record(&mut flat.records[s], local_m, scale_widths, &mut balloon_detach)?;
+            transform_root_record(&mut flat.records[s], local_m, scale_widths)?;
         }
-        let mut slots = self.slots().to_vec();
-        detach_texts(self, &flat.tree, &mut flat.records, &balloon_detach, &mut slots, true)?;
-        for (i, local_m) in co_moves {
-            if let Record::Text(t) = &mut flat.records[i] { t.placement = valid_affine(local_m.compose(t.placement)).ok_or("Invalid text placement")?; t.unknown = retained(&t.unknown, true); }
+        let (mut slots, mut grown) = (self.slots().to_vec(), Vec::new());
+        let mut uses = co_moves.iter().any(|&(.., pulled)| pulled).then(|| SlotUses::of(&flat.records, self.anchor_unknown(), slots.len()));
+        for (i, local_m, by, pulled) in co_moves {
+            if let Some(local_m) = local_m { transform_root_record(&mut flat.records[i], local_m, scale_widths)?; }
+            let Record::Text(t) = &mut flat.records[i] else { continue };
+            if let Some(uses) = uses.as_mut().filter(|_| pulled) { grown.extend(fix_grown_size(t, uses, &mut slots)?); }
+            if let Some(by) = by { turn_words(t, by)?; }
         }
-        finalize_tree(self, flat.records, slots, self.next_item())
+        for (id, key) in grown {
+            let at = flat.span(id).ok_or("Item not found")?.0;
+            if let Record::Path(p) = &flat.records[at] && let Some(recipe) = &p.balloon && let Some(body) = recipe.body(key).filter(|body| body.scale != 1.) {
+                flat.records[at] = Record::Path(p.with_balloon(recipe.resize_body(key, baked_body_frame(body))?)?);
+            }
+        }
+        finalize_move(self, flat.records, slots, self.next_item())
     }
 
     pub(crate) fn arrange_tree_items(&self, ids: &BTreeSet<ItemId>, arrange: Arrange) -> Self {
@@ -1155,7 +1216,6 @@ impl VectorObject {
                     detach_all.extend(t.links.iter().copied().filter(|l| !copied_ids.contains(l)));
                 }
             }
-            if !delta.is_identity() && let Record::Path(p) = &slice[0] && p.balloon.as_ref().is_some_and(|b| b.transformed(delta).is_none()) { detach_all.insert(p.id); }
             slices.push((slice, delta));
         }
         if linked_copied.iter().any(|id| clipped_paths.contains(id)) {
@@ -1175,7 +1235,7 @@ impl VectorObject {
                     if !self.same_root(target) { t.unknown = detach_unknown_outer(&t.unknown, !share_slots)?; }
                 }
             }
-            transform_root_record(&mut slice[0], delta, true, &mut IdSet::with_hasher(IdBuild::default()))?;
+            transform_root_record(&mut slice[0], delta, true)?;
             for r in &mut slice {
                 match r {
                     Record::Text(t) => t.id = id_map[&t.id],

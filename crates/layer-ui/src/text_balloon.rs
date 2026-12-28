@@ -18,7 +18,7 @@ use layer_core::{
         vector::{
             Anchor, AnchorKind, AreaCut, BalloonLinkSpec, Cap, Fill, FillRule, ItemId, Join, Paint,
             PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, TextUpdate,
-            VectorObject, clip_geometry_for_path,
+            VectorObject, baked_body_frame, clip_geometry_for_path,
             map::PlaneMap,
             region::{Ring, flatten_geometry, normalize_shape, point_in_rings, rings_bounds},
         },
@@ -404,15 +404,6 @@ fn body_frame_transform(body: &BalloonBody) -> Affine64 {
     scl.compose(rot)
 }
 
-pub(super) fn baked_body_frame(body: &BalloonBody) -> [f64; 4] {
-    let [x, y, w, h] = body.frame;
-    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
-    let ncx = body.pin[0] + (cx - body.pin[0]) * body.scale;
-    let ncy = body.pin[1] + (cy - body.pin[1]) * body.scale;
-    let (nw, nh) = (w * body.scale, h * body.scale);
-    [ncx - nw * 0.5, ncy - nh * 0.5, nw, nh]
-}
-
 fn rings_overlap(a: &[Ring], b: &[Ring]) -> bool {
     if a.is_empty() || b.is_empty() { return false; }
     if a.iter().any(|r| r.points.iter().any(|&p| point_in_rings(p, b)))
@@ -504,12 +495,7 @@ fn linked_texts_for_balloons(object: &VectorObject, balloons: &BTreeSet<ItemId>,
     if balloons.is_empty() { return Vec::new(); }
     object.records().filter_map(|(_, rec)| {
         let Record::Text(text) = rec else { return None };
-        if !text.links.iter().any(|id| balloons.contains(id)) { return None; }
-        let TextState::Editable { frame, .. } = text.state() else { return None };
-        frame.linked_operands().any(|(link, _, in_reg)| {
-            in_reg && usize::try_from(link).ok().and_then(|i| text.links.get(i))
-                .is_some_and(|id| balloons.contains(id) && (!same_parent || object.same_parent(text.id, *id)))
-        }).then_some(text.id)
+        text.region_links().any(|(id, _)| balloons.contains(&id) && (!same_parent || object.same_parent(text.id, id))).then_some(text.id)
     }).collect()
 }
 
@@ -522,6 +508,27 @@ fn linked_texts_for_items(object: &VectorObject, items: &BTreeSet<ItemId>) -> Ve
         .map(|(_, p)| p.id)
         .collect();
     linked_texts_for_balloons(object, &balloons, false)
+}
+
+pub(super) fn balloons_have_words(object: &VectorObject, balloons: &BTreeSet<ItemId>) -> bool {
+    !linked_texts_for_balloons(object, balloons, false).is_empty()
+}
+
+pub(super) fn balloons_keep_room(original: &VectorObject, moved: &VectorObject) -> bool {
+    let sides = |object: &VectorObject, path: ItemId, key: u64| {
+        let recipe = object.path_item(path)?.balloon.as_deref()?;
+        let (body, placed) = (recipe.body(key)?, object.effective_placement(path)?);
+        let ([_, _, w, h], (sin, cos)) = (baked_body_frame(body), body.rotation.sin_cos());
+        let (u, v) = (placed.map_vector([w * cos, w * sin]), placed.map_vector([-h * sin, h * cos]));
+        let area = (u[0] * v[1] - u[1] * v[0]).abs();
+        Some([area / v[0].hypot(v[1]), area / u[0].hypot(u[1])])
+    };
+    moved.texts_to_lay_out(original).into_iter().filter_map(|id| moved.text_item(id)).all(|text| {
+        let TextState::Editable { story, .. } = text.state() else { return true };
+        let em = story_em(story) * moved.effective_placement(text.id).map_or(1., Affine64::max_scale);
+        text.region_links().filter_map(|(path, key)| sides(original, path, key).zip(sides(moved, path, key)))
+            .all(|(before, after)| (0..2).all(|i| after[i] >= ([1.5 * em, em][i]).min(before[i]) * (1. - 1e-6)))
+    })
 }
 
 pub(super) fn motion_items_with_balloon_texts(object: &VectorObject, items: &Arc<BTreeSet<ItemId>>) -> Arc<BTreeSet<ItemId>> {
@@ -715,7 +722,7 @@ pub(super) fn area_sources_for(
                 }
             }
         }
-        None => {}
+        Some(BalloonPendingEdit::Moved(_)) | None => {}
     }
     Some(Arc::new(sources))
 }

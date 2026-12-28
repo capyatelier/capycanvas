@@ -123,6 +123,51 @@ fn resolved_attachments_and_centerlines_follow_spec_rules() {
 }
 
 #[test]
+fn a_flipped_or_pulled_balloon_draws_its_mirrored_or_resized_outline() {
+    let points = |body: &BalloonBody, by: Affine64| -> Vec<[f64; 2]> { body.outline().unwrap().0.segments().flat_map(|s| [by.map(s.from), by.map(s.point(0.5))]).collect() };
+    let same = |a: &[[f64; 2]], b: &[[f64; 2]], what: &str| {
+        assert_eq!(a.len(), b.len(), "{what}");
+        for p in a { assert!(b.iter().any(|q| dist2d(*p, *q) < 0.05), "{what}: {p:?}"); }
+    };
+    let (geometry, rule) = drawn_with_hole();
+    let kinds = [
+        BalloonBodyKind::Ellipse, BalloonBodyKind::RoundedRect([8., 14., 20., 4.]),
+        BalloonBodyKind::Burst { reps: 7, depth: 0.25, phase: 0.4 }, BalloonBodyKind::Cloud { reps: 9, depth: 0.7, phase: 0.4 },
+        BalloonBodyKind::Wavy { reps: 5, depth: 0.3, phase: 0.4 }, BalloonBodyKind::Drawn { geometry, rule },
+    ];
+    let turn = |angle: f64, sx: f64, sy: f64| { let (s, c) = angle.sin_cos(); Affine64([c * sx, s * sx, -s * sy, c * sy, 40., -25.]) };
+    for kind in kinds {
+        for rotation in [0., 0.6, -2.] {
+            let what = format!("{kind:?} turned {rotation}");
+            let recipe = BalloonRecipe::single(kind.clone(), [20., 30., 160., 100.], rotation, Some([60., 70.])).unwrap().with_body_scales(&[(1, 1.25)]).unwrap();
+            let (recipe, other) = recipe.add_body(BalloonBodyKind::Ellipse, [260., 40., 90., 70.], 0.3, None, 1.).unwrap();
+            let (recipe, tail) = recipe.add_tail(1, 0.37, open_line([100., 100.], [120., 260.]), 18., BalloonTailKind::Pointed).unwrap();
+            let (recipe, link) = recipe.add_tail(1, 0.2, open_line([180., 80.], [260., 80.]), 12., BalloonTailKind::Link { other_body: other, other_attach: 0.8, other_width: 9. }).unwrap();
+            for flip in [turn(0., -1., 1.), turn(0., 1., -1.), turn(0.7, -1.5, 1.5), turn(-2.2, 1.5, -1.5)] {
+                let flipped = recipe.transformed(flip).unwrap();
+                flipped.evaluate().unwrap();
+                assert_eq!(std::mem::discriminant(&flipped.bodies[0].kind), std::mem::discriminant(&kind), "{what}");
+                for body in recipe.bodies.iter() { same(&points(body, flip), &points(flipped.body(body.key).unwrap(), Affine64::default()), &what); }
+                for (key, body, at) in [(tail, 1, None), (link, 1, None), (link, other, Some(0.8))] {
+                    let after = match flipped.tail(key).unwrap().kind { BalloonTailKind::Link { other_attach, .. } if at.is_some() => other_attach, _ => flipped.tail(key).unwrap().attach };
+                    let before = recipe.body(body).unwrap().attachment(at.unwrap_or(recipe.tail(key).unwrap().attach)).unwrap().point;
+                    assert!(dist2d(flipped.body(body).unwrap().attachment(after).unwrap().point, flip.map(before)) < 0.05, "{what}");
+                }
+            }
+            let pull = Affine64([2., 0., 0., 1., 5., 0.]);
+            let pulled = recipe.transformed(pull).unwrap();
+            pulled.evaluate().unwrap();
+            if rotation == 0. {
+                assert_eq!(std::mem::discriminant(&pulled.bodies[0].kind), std::mem::discriminant(&kind), "{what}");
+                assert_eq!(pulled.bodies[0].frame, [45., 30., 320., 100.], "{what}");
+            } else {
+                same(&points(&recipe.bodies[0], pull), &points(&pulled.bodies[0], Affine64::default()), &what);
+            }
+        }
+    }
+}
+
+#[test]
 fn every_body_with_every_tail_evaluates_cleanly_and_preserves_holes() {
     let (hole_geo, hole_rule) = drawn_with_hole();
     let bodies = [

@@ -2444,3 +2444,268 @@ fn balloon_leave_copy_duplicates_single_and_joined_and_restores_on_error() {
         assert!(s.engine.backend().vector_motion.is_none());
     }
 }
+
+fn balloon_with_words(s: &mut UiSession<Recorder>, first: u64, at: [f64; 2], words: &str) -> ItemId {
+    invoke(s, CommandId::Balloon);
+    click_text(s, first, at);
+    write(s, words);
+    text(s, TextAction::Done);
+    balloon_paths(s).into_iter().map(|(_, id, _)| id).max().unwrap()
+}
+
+fn balloons_on_one_layer() -> (UiSession<Recorder>, OccurrenceHandle, [ItemId; 2]) {
+    let mut s = typing_session_sized(2000, 1500);
+    let first = balloon_with_words(&mut s, 10, [600., 600.], "Text object test");
+    let second = balloon_with_words(&mut s, 40, [1500., 700.], "Over here");
+    invoke(&mut s, CommandId::Move);
+    let layer = balloon_paths(&s)[0].0;
+    (s, layer, [first, second])
+}
+
+type Selected = fn(&mut UiSession<Recorder>, OccurrenceHandle, [ItemId; 2]) -> std::collections::BTreeSet<ItemId>;
+const BALLOON_SELECTIONS: [(&str, Selected); 6] = [
+    ("one balloon", |_, _, [a, _]| [a].into()),
+    ("two balloons", |_, _, [a, b]| [a, b].into()),
+    ("everything", |s, _, _| { invoke(s, CommandId::SelectAll); (*s.selected_vector_items().unwrap().items).clone() }),
+    ("joined bodies", |s, _, [a, _]| { drag_canvas(s, 100, [1500., 700.], [1000., 640.]); assert_eq!(balloon_paths(s).len(), 1); [a].into() }),
+    ("a group", |s, layer, [a, b]| {
+        s.select_vector_items(layer, [a, b].into()).unwrap();
+        invoke(s, CommandId::GroupObjects);
+        (*s.selected_vector_items().unwrap().items).clone()
+    }),
+    ("a balloon in a group", |s, layer, [a, b]| {
+        s.select_vector_items(layer, [a, b].into()).unwrap();
+        invoke(s, CommandId::GroupObjects);
+        [a].into()
+    }),
+];
+
+fn words_and_tails(s: &UiSession<Recorder>, layer: OccurrenceHandle) -> (Vec<Affine64>, Vec<[f64; 2]>) {
+    let object = s.engine.document().scene().vector_layer(layer).unwrap();
+    let words = object.records().filter_map(|(_, record)| record.text()).map(|text| {
+        let (balloon, key) = super::text_balloon::balloon_for_text(object, text.id).expect("words stay in their balloon");
+        assert!(object.path_item(balloon).unwrap().balloon.as_ref().unwrap().body(key).is_some());
+        object.effective_placement(text.id).unwrap()
+    }).collect();
+    let tails = object.paths().filter_map(|(_, path)| Some((object.outer_placement(path.id)?, path.balloon.as_ref()?.clone()))).flat_map(|(plane, recipe)| {
+        recipe.tails.iter().map(|tail| { let line = &tail.centerline.subpaths()[0]; plane.map(line.anchor(line.len() - 1).point()) }).collect::<Vec<_>>()
+    }).collect();
+    (words, tails)
+}
+
+#[test]
+fn flipping_and_turning_keep_balloons_whole_with_readable_words_in_one_undo_step() {
+    let turns = [
+        (CommandId::TransformFlipHorizontal, [-1., 0., 0., 1.]), (CommandId::TransformFlipVertical, [1., 0., 0., -1.]),
+        (CommandId::TransformRotateLeft, [0., -1., 1., 0.]), (CommandId::TransformRotateRight, [0., 1., -1., 0.]),
+    ];
+    for (name, select) in BALLOON_SELECTIONS {
+        let (mut s, layer, balloons) = balloons_on_one_layer();
+        let items = select(&mut s, layer, balloons);
+        s.select_vector_items(layer, items.clone()).unwrap();
+        let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let (before, steps, [px, py]) = (object(&s), s.engine.undo_len(), s.vector_frame().unwrap().pivot);
+        let (words, tails) = words_and_tails(&s, layer);
+        for (command, [a, b, c, d]) in turns {
+            let turn = |p: [f64; 2]| [px + a * (p[0] - px) + c * (p[1] - py), py + b * (p[0] - px) + d * (p[1] - py)];
+            let flips = a * d - b * c < 0.;
+            invoke(&mut s, command);
+            let shown = words_and_tails(&s, layer).1;
+            assert_eq!((s.state.notice.clone(), s.text_edits.has_pending()), (None, flips), "{name} {command:?}: only a flip lays the words out again");
+            lay_out(&mut s);
+            let (after, kept) = (object(&s), words_and_tails(&s, layer));
+            assert_eq!((s.engine.undo_len(), &kept.1), (steps + 1, &shown), "{name} {command:?}");
+            assert!(kept.1.iter().zip(&tails).any(|(new, old)| { let old = turn(*old); (new[0] - old[0]).hypot(new[1] - old[1]) < 0.05 }), "{name} {command:?}");
+            for (new, old) in kept.0.iter().zip(&words) {
+                let turned = if flips { *old } else { Affine64([a, b, c, d, 0., 0.]).compose(*old) };
+                let same = |to: Affine64| new.0[..4].iter().zip(&to.0[..4]).all(|(x, y)| (x - y).abs() < 1e-9);
+                assert!(same(turned) || (items.len() == 1 && same(*old)), "{name} {command:?}: {new:?}");
+            }
+            assert_all_balloon_words_inside_outline(&s);
+            let opened = reopened(&s);
+            assert_eq!(words_and_tails(&opened, balloon_paths(&opened)[0].0).1.len(), tails.len());
+            for (command, state) in [(CommandId::Undo, &before), (CommandId::Redo, &after), (CommandId::Undo, &before)] {
+                invoke(&mut s, command);
+                assert!(object(&s) == *state, "{name} {command:?} takes one step");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_frame_shows_balloons_as_they_will_be_and_escape_puts_them_back() {
+    for (name, select) in BALLOON_SELECTIONS.into_iter().filter(|(name, _)| ["two balloons", "a group"].contains(name)) {
+        let (mut s, layer, balloons) = balloons_on_one_layer();
+        let items = select(&mut s, layer, balloons);
+        s.select_vector_items(layer, items).unwrap();
+        let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let (before, steps, frame) = (object(&s), s.engine.undo_len(), s.vector_frame().unwrap());
+        for (handle, to, lays_out) in [([1., 0.5], [-0.8, 0.5], true), ([1., 0.5], [1.4, 0.5], true), ([1., 1.], [1.3, 1.3], false), ([0.5, 0.], [0.9, 0.5], false)] {
+            let turns = handle == [0.5, 0.];
+            let from = if turns { frame.handles(f64::from(s.ruler_reach())).into_iter().find(|(handle, _)| *handle == super::transform_frame::FrameHandle::Rotate).unwrap().1 } else { frame.unit.map(handle) };
+            for end in [PenPhase::Cancel, PenPhase::Up] {
+                let at = |s: &mut UiSession<Recorder>, i: u64, phase, point: [f64; 2]| {
+                    let mut e = event(s, 500 + i, phase, 0.5);
+                    e.surface_position = surface_at(s, point);
+                    s.interaction.modifiers.shift = handle == [1., 1.];
+                    s.pen(e);
+                    s.frame((500 + i) * 10_000_000, (500 + i) * 10_000_000).unwrap();
+                    lay_out(s);
+                };
+                let middle = frame.unit.map([0.5 * (handle[0] + to[0]), 0.5 * (handle[1] + to[1])]);
+                let last = if lays_out && name == "two balloons" { [to[0] * 1e7, to[1]] } else { to };
+                at(&mut s, 0, PenPhase::Down, from);
+                at(&mut s, 1, PenPhase::Move, middle);
+                at(&mut s, 2, PenPhase::Move, frame.unit.map(to));
+                let shown = object(&s);
+                assert_eq!((shown != before, s.renderer_mut().vector_motion.is_none()), (lays_out, lays_out), "{name} {to:?}: words are laid out while the frame is dragged");
+                at(&mut s, 3, PenPhase::Move, frame.unit.map(last));
+                at(&mut s, 4, end, frame.unit.map(last));
+                if end == PenPhase::Cancel {
+                    assert!(object(&s) == before && s.engine.undo_len() == steps, "{name} {to:?}: nothing changes");
+                    continue;
+                }
+                assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 1), "{name} {to:?}");
+                assert!(!lays_out || object(&s) == shown, "{name} {to:?}: the result is what the drag showed");
+                for placement in words_and_tails(&s, layer).0 {
+                    let [a, b, c, d, ..] = placement.0;
+                    assert!((a - d).abs() < 1e-9 && (b + c).abs() < 1e-9 && (turns || a > 0.), "{name} {to:?}: {placement:?}");
+                }
+                assert_all_balloon_words_inside_outline(&s);
+                invoke(&mut s, CommandId::Undo);
+                assert!(object(&s) == before, "{name} {to:?} undoes in one step");
+            }
+        }
+    }
+}
+
+#[test]
+fn pulling_balloons_through_to_the_other_side_never_makes_them_taller() {
+    for (name, select) in BALLOON_SELECTIONS.into_iter().filter(|(name, _)| ["two balloons", "a group"].contains(name)) {
+        let (mut s, layer, balloons) = balloons_on_one_layer();
+        let items = select(&mut s, layer, balloons);
+        s.select_vector_items(layer, items).unwrap();
+        let sizes = |s: &UiSession<Recorder>| balloons.map(|id| {
+            let object = s.engine.document().scene().vector_layer(layer).unwrap();
+            let [x0, y0, x1, y1] = object.effective_placement(id).unwrap().map_bounds(object.path_item(id).unwrap().geometry.hull());
+            [x1 - x0, y1 - y0]
+        });
+        let (before, frame) = (sizes(&s), s.vector_frame().unwrap());
+        for step in 0..=20u64 {
+            let mut e = event(&s, 500 + step, match step { 0 => PenPhase::Down, 20 => PenPhase::Up, _ => PenPhase::Move }, 0.5);
+            e.surface_position = surface_at(&s, frame.unit.map([1. - 0.1 * step as f64, 0.5]));
+            s.pen(e);
+            s.frame((500 + step) * 10_000_000, (500 + step) * 10_000_000).unwrap();
+            lay_out(&mut s);
+            for ([w, h], [w0, h0]) in sizes(&s).into_iter().zip(before) {
+                assert!((h - h0).abs() < 0.5 && w > 0.05 * w0, "{name} {step}: {w}x{h} of {w0}x{h0}");
+            }
+        }
+        assert!(sizes(&s).into_iter().zip(before).all(|(now, was)| (now[0] - was[0]).abs() < 0.5), "{name}: pulled to its own mirror image");
+        assert!(words_and_tails(&s, layer).0.iter().all(|placement| placement.0[0] > 0.), "{name}: the words stay readable");
+        assert_eq!(s.state.notice, None);
+        assert_eq!(saved_texts(&reopened(&s)).len(), 2, "{name}: saved and opened again without anything left over");
+    }
+}
+
+#[test]
+fn balloons_shrunk_to_nothing_stop_at_the_last_whole_shape() {
+    let (mut s, layer, balloons) = balloons_on_one_layer();
+    let object = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let speck = object.transform_items(&[balloons[1]].into(), Affine64([0.001, 0., 0., 0.001, 1500., 700.]), true).unwrap();
+    s.show_moved_object(layer, object, speck, super::text_layout_queue::TextEditMode::Commit).unwrap();
+    lay_out(&mut s);
+    s.select_vector_items(layer, balloons.into()).unwrap();
+    let (steps, frame) = (s.engine.undo_len(), s.vector_frame().unwrap());
+    for (i, phase, at) in [(0, PenPhase::Down, [1., 1.]), (1, PenPhase::Move, [0.5, 0.5]), (2, PenPhase::Move, [0.005, 0.005]), (3, PenPhase::Up, [0.005, 0.005])] {
+        let mut e = event(&s, 500 + i, phase, 0.5);
+        e.surface_position = surface_at(&s, frame.unit.map(at));
+        s.interaction.modifiers.shift = true;
+        s.pen(e);
+        s.frame((500 + i) * 10_000_000, (500 + i) * 10_000_000).unwrap();
+        lay_out(&mut s);
+    }
+    assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 1));
+    let half = s.vector_frame().unwrap();
+    assert!((half.unit.0[0] / frame.unit.0[0] - 0.5).abs() < 0.01, "{:?}", half.unit);
+    assert_eq!(words_and_tails(&s, layer).0.len(), 2);
+}
+
+#[test]
+fn pulled_balloons_never_swap_a_font_that_is_missing_here() {
+    use crate::font_files::font_digest;
+    let there = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+    let file = crate::device_fonts::tests::renamed("comic-neue", 0, &[("Comic", "Komik")]);
+    let digest = font_digest(file.to_vec()).unwrap().try_into().unwrap();
+    let own = there.add(file, digest).unwrap();
+    let mut s = typing_session_with(&there);
+    s.know_fonts(&there.known());
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas_at_once(&mut s, 10, [120., 120.], [360., 260.]);
+    at_once(&mut s, TextAction::Font { pick: FontPick::plain(&*own), group: None });
+    type_at_once(&mut s, "Text object test with many more words than fit");
+    lay_out_with(&mut s, &there);
+    at_once(&mut s, TextAction::Done);
+    lay_out_with(&mut s, &there);
+    let mut elsewhere = reopened_with(&s, &FONTS);
+    let (layer, item, ..) = saved_texts(&elsewhere).remove(0);
+    elsewhere.edit_text(layer, item, None).unwrap();
+    type_at_once(&mut elsewhere, "s");
+    lay_out(&mut elsewhere);
+    at_once(&mut elsewhere, TextAction::Done);
+    lay_out(&mut elsewhere);
+    for (drawn, own_font) in [(&s, true), (&elsewhere, false)] {
+        let written = saved_texts(drawn).remove(0);
+        assert_eq!(written.3.faces[0].descriptor.families[0].as_ref() == "Komik Neue", own_font);
+        for (fonts, laid_out) in [(&there, true), (&*FONTS, !own_font)] {
+            let mut s = reopened_with(drawn, fonts);
+            let (layer, balloon, _) = balloon_paths(&s).remove(0);
+            s.dispatch(UiAction::SelectLayer { id: occurrence_token(layer) }).unwrap();
+            s.select_vector_items(layer, [balloon].into()).unwrap();
+            let object = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+            let recipe = object.path_item(balloon).unwrap().balloon.clone().unwrap();
+            let [x, y, w, h] = layer_core::authored::vector::baked_body_frame(&recipe.bodies[0]);
+            assert!(recipe.bodies[0].scale > 1.);
+            s.preload_text_fonts(layer, &[written.1]);
+            fetch_all(fonts);
+            let commit = super::text_layout_queue::TextEditMode::Commit;
+            for own_handle in [false, true] {
+                if own_handle {
+                    let resized = recipe.resize_body(recipe.bodies[0].key, [x, y, 0.8 * w, 1.4 * h]).unwrap();
+                    s.queue_balloon_recipe_edit(layer, balloon, &[written.1], resized, object.clone(), commit, true, true).unwrap();
+                } else {
+                    let moved = object.transform_items(&[balloon].into(), Affine64([0.8, 0., 0., 1.4, 0., 0.]), true).unwrap();
+                    s.show_moved_object(layer, object.clone(), moved, commit).unwrap();
+                }
+                lay_out_with(&mut s, fonts);
+                assert!(!s.text_edits.has_pending());
+                let body = balloon_paths(&s).remove(0).2.balloon.unwrap().bodies[0].clone();
+                assert_eq!((body.scale, body.frame.map(f64::round)[2..].to_vec()), (1., vec![(0.8 * w).round(), (1.4 * h).round()]));
+                let now = saved_texts(&s).remove(0);
+                assert_eq!((&now.2.fonts, &now.2.chars, &now.3.faces), (&written.2.fonts, &written.2.chars, &written.3.faces));
+                assert_eq!(now.3.clusters != written.3.clusters, laid_out, "own font {own_font}, own handle {own_handle}");
+                invoke(&mut s, CommandId::Undo);
+                let back = saved_texts(&s).remove(0);
+                assert_eq!((back.2, back.3), (written.2.clone(), written.3.clone()));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_balloon_flips_without_the_font_of_its_words() {
+    let (s, _, [balloon, _]) = balloons_on_one_layer();
+    let mut s = reopened_with(&s, &Arc::new(LibraryFonts::new(MENU_FONT_FILE)));
+    let layer = balloon_paths(&s)[0].0;
+    s.dispatch(UiAction::SelectLayer { id: occurrence_token(layer) }).unwrap();
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, [balloon].into()).unwrap();
+    let (steps, before) = (s.engine.undo_len(), saved_texts(&s));
+    invoke(&mut s, CommandId::TransformFlipHorizontal);
+    let job = s.take_text_layout().expect("the words are laid out again");
+    s.finish_text_layout(job.run()).unwrap();
+    assert_eq!((s.engine.undo_len(), s.text_edits.has_pending(), s.state.notice.clone()), (steps + 1, false, None));
+    assert_eq!(saved_texts(&s), before, "the words stay as they were laid out");
+    assert_eq!(words_and_tails(&s, layer).0.len(), 2);
+    assert_all_balloon_words_inside_outline(&s);
+}

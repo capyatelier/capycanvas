@@ -427,6 +427,52 @@ impl BalloonBody {
         Ok(BalloonBasis { frame: [x, y, w, h], cx, cy, rx, ry, m: scl.compose(rot) })
     }
 
+    fn transformed(&self, affine: Affine64) -> Option<Self> {
+        let ([x, y, w, h], (sin, cos)) = (self.frame, self.rotation.sin_cos());
+        let (u, v) = (affine.map_vector([cos, sin]), affine.map_vector([-sin, cos]));
+        let (p, q, det) = (u[0].hypot(u[1]), v[0].hypot(v[1]), u[0] * v[1] - u[1] * v[0]);
+        let pin = affine.map(self.pin).map(canon_f64);
+        let moved = if (u[0] * v[0] + u[1] * v[1]).abs() > 1e-9 * p * q {
+            let (geometry, rule) = Self { scale: 1., ..self.clone() }.outline().ok()?;
+            let geometry = geometry.transformed(|p| affine.map(p)).ok()?;
+            let [x0, y0, x1, y1] = geometry.hull();
+            Self { key: self.key, frame: [x0, y0, x1 - x0, y1 - y0], rotation: 0., pin, scale: self.scale, kind: BalloonBodyKind::Drawn { geometry: Arc::new(geometry), rule } }
+        } else {
+            let (p, q) = if (p - q).abs() <= 1e-9 * p.max(q) { (det.abs().sqrt(), det.abs().sqrt()) } else { (p, q) };
+            let mirror = affine.mirror();
+            let turned = self.rotation * mirror[0] * mirror[1];
+            let (sin, cos) = turned.sin_cos();
+            let across = u.map(|v| v * mirror[0]);
+            let rotation = canon_f64(turned + (cos * across[1] - sin * across[0]).atan2(cos * across[0] + sin * across[1]));
+            let center = [x + w * 0.5, y + h * 0.5];
+            let ([cx, cy], w1, h1) = (affine.map(center), canon_f64(w * p), canon_f64(h * q));
+            let phase = |phase: f64, bump: f64| match mirror {
+                [1., 1.] => phase,
+                [_, 1.] => (-phase - bump).rem_euclid(std::f64::consts::TAU),
+                _ => (std::f64::consts::PI - phase - bump).rem_euclid(std::f64::consts::TAU),
+            };
+            let kind = match &self.kind {
+                BalloonBodyKind::Ellipse => BalloonBodyKind::Ellipse,
+                BalloonBodyKind::RoundedRect(r) => {
+                    let [tl, tr, br, bl] = r.map(|v| canon_f64(v * p.min(q)));
+                    let radii = match mirror { [1., 1.] => [tl, tr, br, bl], [_, 1.] => [tr, tl, bl, br], _ => [bl, br, tr, tl] };
+                    if radii.iter().any(|v| !v.is_finite() || *v < 0.) { return None; }
+                    BalloonBodyKind::RoundedRect(clamp_rounded_radii(radii, w1, h1))
+                }
+                BalloonBodyKind::Burst { reps, depth, phase: at } => BalloonBodyKind::Burst { reps: *reps, depth: *depth, phase: phase(*at, 0.) },
+                BalloonBodyKind::Cloud { reps, depth, phase: at } => BalloonBodyKind::Cloud { reps: *reps, depth: *depth, phase: phase(*at, 0.) },
+                BalloonBodyKind::Wavy { reps, depth, phase: at } => BalloonBodyKind::Wavy { reps: *reps, depth: *depth, phase: phase(*at, std::f64::consts::PI / *reps as f64) },
+                BalloonBodyKind::Drawn { geometry, rule } => BalloonBodyKind::Drawn {
+                    geometry: Arc::new(geometry.transformed(|at| [cx + mirror[0] * p * (at[0] - center[0]), cy + mirror[1] * q * (at[1] - center[1])]).ok()?),
+                    rule: *rule,
+                },
+            };
+            Self { key: self.key, frame: [canon_f64(cx - w1 * 0.5), canon_f64(cy - h1 * 0.5), w1, h1], rotation, pin, scale: self.scale, kind }
+        };
+        let [_, _, w, h] = moved.frame;
+        (moved.frame.iter().chain(&moved.pin).all(|v| v.is_finite()) && w > 0. && h > 0. && moved.rotation.is_finite() && moved.outline().is_ok()).then_some(moved)
+    }
+
     pub fn core(&self) -> Result<Option<PathGeometry>, &'static str> {
         let BalloonBasis { cx, cy, rx, ry, m, .. } = self.checked_basis()?;
         let m_rad = rx.min(ry);
@@ -572,42 +618,24 @@ impl BalloonRecipe {
         affine.validate().ok()?;
         let [a, b, c, d, _, _] = affine.0;
         let det = a * d - b * c;
-        let (sx, sy, dot) = (a.hypot(b), c.hypot(d), a * c + b * d);
-        if !(det > 0. && det.is_finite() && sx > 0. && sy > 0.) || (sx - sy).abs() > 1e-9 * sx.max(sy) || dot.abs() > 1e-9 * sx * sy { return None; }
-        let (s, theta) = (det.sqrt(), b.atan2(a));
-        let bodies = self.bodies.iter().map(|body| {
-            let c0 = [body.frame[0] + body.frame[2] * 0.5, body.frame[1] + body.frame[3] * 0.5];
-            let (c1, w1, h1) = (affine.map(c0), body.frame[2] * s, body.frame[3] * s);
-            let (rotation, pin) = (canon_f64(body.rotation + theta), affine.map(body.pin).map(canon_f64));
-            let frame = [canon_f64(c1[0] - w1 * 0.5), canon_f64(c1[1] - h1 * 0.5), canon_f64(w1), canon_f64(h1)];
-            if !frame.iter().all(|v| v.is_finite()) || !(w1 > 0. && h1 > 0.) || !rotation.is_finite() || !pin.iter().all(|v| v.is_finite()) { return None; }
-            let kind = match &body.kind {
-                BalloonBodyKind::RoundedRect(r) => {
-                    let scaled = r.map(|v| canon_f64(v * s));
-                    if scaled.iter().any(|v| !v.is_finite() || *v < 0.) { return None; }
-                    BalloonBodyKind::RoundedRect(clamp_rounded_radii(scaled, w1, h1))
-                }
-                BalloonBodyKind::Drawn { geometry, rule } => BalloonBodyKind::Drawn {
-                    geometry: Arc::new(geometry.transformed(|p| [c1[0] + s * (p[0] - c0[0]), c1[1] + s * (p[1] - c0[1])]).ok()?),
-                    rule: *rule,
-                },
-                other => other.clone(),
-            };
-            Some(BalloonBody { key: body.key, frame, rotation, pin, scale: body.scale, kind })
-        }).collect::<Option<Vec<_>>>()?;
+        let s = det.abs().sqrt();
+        if !(s > 0. && s.is_finite()) { return None; }
+        let keeps_fractions = affine.is_turn_and_even_scale();
+        let bodies = self.bodies.iter().map(|body| body.transformed(affine)).collect::<Option<Vec<_>>>()?;
+        let attach = |key: u64, at: f64| {
+            if keeps_fractions { return Some(at); }
+            let point = affine.map(self.body(key)?.attachment(at).ok()?.point);
+            bodies.iter().find(|body| body.key == key)?.nearest_attachment(point).ok().map(|(at, _)| at)
+        };
+        let width = |w: f64| Some(canon_f64(w * s)).filter(|w| *w > 0. && w.is_finite());
         let tails = self.tails.iter().map(|tail| {
             let centerline = tail.centerline.transformed(|p| affine.map(p)).ok()?;
-            let base_width = canon_f64(tail.base_width * s);
-            if centerline.subpaths().len() != 1 || centerline.subpaths()[0].closed || !crate::package::text_frame::has_nonconstant_segment(&centerline.subpaths()[0]) || !(base_width > 0. && base_width.is_finite()) { return None; }
+            if centerline.subpaths().len() != 1 || centerline.subpaths()[0].closed || !crate::package::text_frame::has_nonconstant_segment(&centerline.subpaths()[0]) { return None; }
             let kind = match tail.kind {
-                BalloonTailKind::Link { other_body, other_attach, other_width } => {
-                    let w = canon_f64(other_width * s);
-                    if !(w > 0. && w.is_finite()) { return None; }
-                    BalloonTailKind::Link { other_body, other_attach, other_width: w }
-                }
+                BalloonTailKind::Link { other_body, other_attach, other_width } => BalloonTailKind::Link { other_body, other_attach: attach(other_body, other_attach)?, other_width: width(other_width)? },
                 other => other,
             };
-            Some(BalloonTail { key: tail.key, body_key: tail.body_key, attach: tail.attach, centerline: Arc::new(centerline), base_width, kind })
+            Some(BalloonTail { key: tail.key, body_key: tail.body_key, attach: attach(tail.body_key, tail.attach)?, centerline: Arc::new(centerline), base_width: width(tail.base_width)?, kind })
         }).collect::<Option<Vec<_>>>()?;
         Some(Self { next_key: self.next_key, bodies: bodies.into(), tails: tails.into() })
     }
@@ -742,6 +770,11 @@ impl TextItem {
         }
     }
     pub fn state(&self) -> &TextState { &self.state }
+    pub fn region_links(&self) -> impl Iterator<Item = (ItemId, u64)> + '_ {
+        let frame = if let TextState::Editable { frame, .. } = &self.state { Some(frame) } else { None };
+        frame.into_iter().flat_map(|frame| frame.linked_operands()).filter(|&(.., in_regions)| in_regions)
+            .filter_map(|(link, key, _)| Some((*self.links.get(usize::try_from(link).ok()?)?, key)))
+    }
     pub fn is_unset(&self) -> bool {
         matches!(&self.state, TextState::Editable { result, .. } if result.as_ref().is_none_or(|result| result.waits()))
     }

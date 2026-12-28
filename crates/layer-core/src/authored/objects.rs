@@ -259,6 +259,11 @@ impl Affine64 {
         let (lx, ly) = (a.hypot(b), c.hypot(d));
         (lx - ly).abs() <= 1e-6 * lx.max(ly) && (a * c + b * d).abs() <= 1e-6 * lx * ly
     }
+    pub fn is_turn_and_even_scale(self) -> bool { self.is_similarity() && self.mirror() == [1., 1.] }
+    pub(crate) fn mirror(self) -> [f64; 2] {
+        let [a, b, c, d, _, _] = self.0;
+        if a * d - b * c >= 0. { [1., 1.] } else if a < 0. { [-1., 1.] } else { [1., -1.] }
+    }
     pub fn map_bounds(self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
         let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| self.map(p));
         let mut bounds = [points[0][0], points[0][1], points[0][0], points[0][1]];

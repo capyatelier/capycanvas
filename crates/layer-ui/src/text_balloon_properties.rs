@@ -1,7 +1,7 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
 use super::text_balloon::{
-    BalloonFitChoice, BalloonShape, MAX_BALLOON_PX, baked_body_frame, balloon_for_text,
+    BalloonFitChoice, BalloonShape, MAX_BALLOON_PX, balloon_for_text,
     default_corner_px, default_flow_px, default_margin_px,
     linked_text_for_body, story_em,
 };
@@ -14,7 +14,7 @@ use layer_core::{
             BalloonBodyKind, BalloonRecipe, BalloonTailKind, BlockAlign, Exclusion, Frame,
             FrameKind, LineBreaks, Padding, WritingMode, canon_f64,
         },
-        vector::ItemId,
+        vector::{ItemId, baked_body_frame},
     },
 };
 use std::sync::Arc;

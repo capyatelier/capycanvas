@@ -1,8 +1,8 @@
 use crate::{Localizer, MessageId, UiLanguage, fonts::{FontGroup, axes_of, described, marks, place}};
 use font_library::{Drawn, Found, Stated, library};
-use layer_core::authored::text::{CharStyle, FontDescriptor, FontSlant, StandIn, Story, Tag4, TextCase};
+use layer_core::authored::text::{CharStyle, FontDescriptor, FontSlant, StandIn, Story, Tag4, TextCase, TextResult};
 use layer_text::{FontOrigin, FontSource, fonts::best_match_candidate};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 const JOINED_SIGNS: [(&str, [u8; 4]); 2] = [("jetbrains-mono", *b"calt"), ("troubleside", *b"clig")];
 
@@ -68,6 +68,20 @@ pub(crate) fn stand_in(face: u64, found: &Found, drawn: &Drawn) -> StandIn {
 }
 pub(crate) fn region_language(region: &str) -> Option<&'static str> {
     Some(match region { "JP" => "ja", "KR" => "ko", "CN" => "zh-Hans", "TW" => "zh-Hant-TW", "HK" => "zh-Hant-HK", _ => return None })
+}
+
+pub(crate) fn keeps_fonts(recorded: &TextResult, laid_out: &TextResult) -> bool {
+    fn drawn(result: &TextResult) -> impl Iterator<Item = ((Option<u64>, u64), u64, &FontDescriptor)> {
+        result.clusters.iter().filter_map(|cluster| {
+            let (mark, range) = cluster.source.aux.map_or((None, cluster.source.base), |(mark, reading)| (Some(mark), reading));
+            Some(((mark, range.start), range.end()?, &result.faces.get(usize::try_from(cluster.primary_face?).ok()?)?.descriptor))
+        })
+    }
+    let before: BTreeMap<_, _> = drawn(recorded).map(|(place, end, font)| (place, (end, font))).collect();
+    let same = |a: &FontDescriptor, b: &FontDescriptor| a == b || a.catalog.is_some() && a.catalog == b.catalog || a.digest.is_some() && (a.digest, a.face) == (b.digest, b.face);
+    drawn(laid_out).all(|(place, _, font)| {
+        before.range(..=place).next_back().is_none_or(|(&(mark, _), &(end, asked))| mark != place.0 || place.1 >= end || same(asked, font))
+    })
 }
 
 pub(crate) fn preload_fonts<'a>(stories: impl Iterator<Item = &'a Story>, fonts: &dyn FontSource) {

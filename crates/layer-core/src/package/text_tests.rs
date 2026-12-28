@@ -656,9 +656,9 @@ fn step4_spec_section15_k5_matches_exact_35_bytes_and_outer_rules() {
     let moved_path = path.transformed(Affine64([1., 0., 0., 1., 5., 5.]), false).unwrap();
     assert!(moved_path.balloon.is_some());
     assert!(conflict_obj.with_paths([(pos1, moved_path)]).unwrap().validate_changed(&conflict_obj).is_ok());
-    let uneven_path = path.transformed(Affine64([2., 0., 0., 1., 0., 0.]), false).unwrap();
-    assert!(uneven_path.balloon.is_none());
-    assert!(conflict_obj.with_paths([(pos1, uneven_path)]).unwrap().validate_changed(&conflict_obj).is_err());
+    assert!(path.transformed(Affine64([2., 0., 0., 1., 0., 0.]), false).unwrap().balloon.is_some());
+    let plain_path = PathItem { balloon: None, ..path.clone() };
+    assert!(conflict_obj.with_paths([(pos1, plain_path)]).unwrap().validate_changed(&conflict_obj).is_err());
 
     let mut nl_group = GroupItem::new(ItemId(4));
     nl_group.steps = Some(Arc::new(StepList::new(vec![

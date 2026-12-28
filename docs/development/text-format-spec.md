@@ -1400,6 +1400,12 @@ targets, parts, rules and the structure of cuts exactly.
 
 Any other difference needs a new R in the same edit, or the edit is refused.
 
+Moving, turning, flipping or resizing a balloon, its words or their group never needs a font and never
+changes one. When the words can't be laid out for the new shape with the faces R records, keep the
+glyphs, faces and maps of R under a new resource and make the move, also when a stand-in is available.
+When the edit fixes the size of a grown body, R10 of that copy is 1. The next edit of the text lays it
+out.
+
 Preserve unchanged resources exactly. For newly encoded **known** source use the following order.
 
 1. Write mandatory values. Omit an optional value equal to its stated default only when presence
@@ -1578,8 +1584,9 @@ fonts is saved. Our writer records the actual face of every native cluster that 
   looking for a face, and stays. Nothing else of C23 applies to it.
 
 For a missing face, an unverified match, text within the previous R1 whose face is not recorded or not
-certain, absent maps included, or a recorded face that is not available, keep R and linked geometry until the painter accepts a stand-in or the
-verified original becomes available. Even then wait for an explicit edit.
+certain, absent maps included, or a recorded face that is not available, keep R until the painter accepts a stand-in or the
+verified original becomes available. Even then wait for an explicit edit. Linked geometry stays too, except for the
+moves in §11.
 The whole title can still move, stretch, bend, distort and change color through live steps.
 Baked curves do not supply editable individual letters. A source-pixel leaf can take new steps
 on an enclosing group.

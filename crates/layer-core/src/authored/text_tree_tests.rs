@@ -5,7 +5,7 @@ use crate::authored::{
     vector::{
         Anchor, AnchorRef, Arrange, EraseMode, Eraser, Fill, FillRule, ItemId, OpaqueRecord, Paint,
         PaintEntry, PathGeometry, PathItem, Record, Slot, Stroke, Style, Subpath, TreeTarget,
-        VectorIndex, VectorObject,
+        VectorIndex, VectorObject, baked_body_frame,
     },
 };
 use crate::color::RgbColor;
@@ -1099,6 +1099,7 @@ fn large_balloons_turn_together_with_their_words() {
             let turned = balloon.transform_items(&BTreeSet::from([ItemId(1)]), turn, true).unwrap();
             let [now, before] = [&turned, balloon].map(|object| object.effective_placement(ItemId(2)).unwrap());
             affine_close(now, turn.compose(before), 1e-9);
+            assert!(turned.texts_to_lay_out(balloon).is_empty());
             turned
         };
         for angle in [-0.5, 0.5, 1.].map(|half| half * std::f64::consts::PI).into_iter().chain([0.7]) {
@@ -1112,7 +1113,7 @@ fn large_balloons_turn_together_with_their_words() {
 }
 
 #[test]
-fn balloons_outlines_comove_and_non_similarity_detach() {
+fn moved_turned_flipped_and_pulled_balloons_stay_whole_with_upright_words() {
     let kinds = [
         BalloonBodyKind::Ellipse,
         BalloonBodyKind::RoundedRect([8., 10., 6., 4.]),
@@ -1140,17 +1141,59 @@ fn balloons_outlines_comove_and_non_similarity_detach() {
     let moved_g = grouped.transform_items(&BTreeSet::from([gid]), translate(-10., 25.), true).unwrap();
     affine_close(moved_g.effective_placement(ItemId(2)).unwrap(), translate(-10., 25.).compose(sim).compose(translate(5., 8.)), 1e-9);
 
-    let flipped = vo.transform_items(&BTreeSet::from([ItemId(1)]), scale_xy(-1., 1.), true).unwrap();
-    assert!(flipped.find(ItemId(1)).and_then(|p| flipped.record(p)).and_then(Record::path).unwrap().balloon.is_none());
-    let ft = flipped.find(ItemId(2)).and_then(|p| flipped.record(p)).and_then(Record::text).unwrap();
-    assert!(ft.links.is_empty());
-    let TextState::Editable { frame, result, .. } = &ft.state else { panic!("expected editable") };
-    assert!(frame.fit.is_none());
-    assert_eq!(result.as_ref().unwrap().fit, 1.0);
-    assert!(matches!(frame.regions.as_ref().unwrap()[0].operands[0], Operand::Owned { .. }));
+    let (grouped, gid) = vo.group_items(&BTreeSet::from([ItemId(1), ItemId(2)])).unwrap();
+    let whole = |object: &VectorObject, pulled: bool| {
+        let text = object.text_item(ItemId(2)).unwrap();
+        let TextState::Editable { frame, result: Some(result), .. } = &text.state else { panic!("expected editable") };
+        assert_eq!((text.links.as_ref(), result.fit, frame.fit.map(|f| f.mode)), (&[ItemId(1)][..], if pulled { 1. } else { 1.25 }, (!pulled).then_some(FitMode::Grow)));
+        assert!(matches!(frame.regions.as_ref().unwrap()[0].operands[0], Operand::Linked { link: 0, part_key: 1 }));
+        let bodies = &object.path_item(ItemId(1)).unwrap().balloon.as_ref().unwrap().bodies;
+        assert_eq!(bodies.iter().map(|body| body.scale).collect::<Vec<_>>(), [if pulled { 1. } else { 1.25 }]);
+    };
+    for (affine, size) in [(scale_xy(-1., 1.), 1.), (scale_xy(1., -1.), 1.), (scale_xy(-2., 2.), 2.), (scale_xy(1.5, 0.8), 1.), (scale_xy(1., 3.), 1.), (scale_xy(-3., 1.2), 1.2), (scale_xy(0.4, -0.9), 0.9)] {
+        for (before, ids) in [(&vo, vec![1]), (&vo, vec![1, 2]), (&grouped, vec![1]), (&grouped, vec![gid.0])] {
+            let words = before.items_bounds(&BTreeSet::from([ItemId(2)])).unwrap();
+            let after = before.transform_items(&ids.iter().copied().map(ItemId).collect(), affine, true).unwrap();
+            whole(&after, !affine.is_similarity());
+            let [a, b, c, d, x, y] = after.effective_placement(ItemId(2)).unwrap().0;
+            affine_close(Affine64([a, b, c, d, 0., 0.]), scale_xy(size, size), 1e-9);
+            let middle = [0.5 * (words[0] + words[2]), 0.5 * (words[1] + words[3])];
+            let kept = [size * (middle[0] - 5.) + x, size * (middle[1] - 8.) + y];
+            assert!((kept[0] - affine.map(middle)[0]).hypot(kept[1] - affine.map(middle)[1]) < 1e-6);
+            if ids == [gid.0] { whole(&after.ungroup_item(gid).unwrap().0, !affine.is_similarity()); }
+            assert_eq!(after.texts_to_lay_out(before), [ItemId(2)]);
+            assert_eq!(after.slots().len(), before.slots().len(), "no layout is left behind");
+        }
+    }
 
-    let stretched = vo.transform_items(&BTreeSet::from([ItemId(1)]), scale_xy(1.5, 0.8), true).unwrap();
-    assert!(stretched.find(ItemId(1)).and_then(|p| stretched.record(p)).and_then(Record::path).unwrap().balloon.is_none());
+    let caption = build_vector(
+        vec![
+            Record::Path(make_balloon_path(1, BalloonBody { scale: 1.25, ..make_balloon_body(1, [0., 0., 100., 60.], BalloonBodyKind::Ellipse) })),
+            Record::Path(make_balloon_path(3, make_balloon_body(1, [300., 0., 100., 60.], BalloonBodyKind::Ellipse))),
+            Record::Text(Box::new(make_editable_text(2, 0, 1, make_frame_box(
+                100., 60.,
+                Some(vec![Region { operands: Box::from([Operand::Linked { link: 1, part_key: 1 }]), padding: Padding::Disk(4.) }]),
+                Some(FrameFit { mode: FitMode::Grow, min_ratio: 1., max_ratio: 2. }),
+            ), &[3, 1], translate(5., 8.)))),
+        ],
+        vo.slots().to_vec(),
+    );
+    let beside = caption.transform_items(&BTreeSet::from([ItemId(3)]), scale_xy(1.5, 0.8), true).unwrap();
+    for id in [1, 2] { assert_eq!(beside.record(beside.find(ItemId(id)).unwrap()), caption.record(caption.find(ItemId(id)).unwrap()), "a balloon that only stands in the table moves no words"); }
+    assert!(beside.path_item(ItemId(3)).unwrap().balloon.is_some());
+
+    for kind in [
+        BalloonBodyKind::Drawn { geometry: Arc::new(rect_geo(0., 0., 1., 1.)), rule: FillRule::NonZero },
+        BalloonBodyKind::Ellipse,
+        BalloonBodyKind::RoundedRect([0.; 4]),
+        BalloonBodyKind::Burst { reps: 8, depth: 0.3, phase: 0. },
+    ] {
+        let speck = build_vector(vec![Record::Path(make_balloon_path(1, make_balloon_body(1, [0., 0., 1., 1.], kind.clone())))], Vec::new());
+        for (size, whole) in [(0.5, true), (1. / 1024., false)] {
+            assert_eq!(speck.transform_items(&BTreeSet::from([ItemId(1)]), scale_xy(size, size), true).is_ok(), whole, "{kind:?} {size}");
+            assert_eq!(speck.balloon_stays_whole(ItemId(1), scale_xy(size, size)), whole, "{kind:?} {size}");
+        }
+    }
 
     let shaped = vo.map_paths(&BTreeSet::from([ItemId(1)]), |p| {
         Ok(Some(PathItem { balloon: None, ..p.with_geometry(Arc::new(rect_geo(0., 0., 50., 50.))) }))
@@ -1158,6 +1201,26 @@ fn balloons_outlines_comove_and_non_similarity_detach() {
     let st = shaped.find(ItemId(2)).and_then(|p| shaped.record(p)).and_then(Record::text).unwrap();
     assert!(st.links.is_empty());
     assert!(vo.find(ItemId(1)).and_then(|p| vo.record(p)).and_then(Record::path).unwrap().balloon.is_some());
+}
+
+#[test]
+fn fixing_the_size_of_a_grown_body_keeps_its_corners_and_its_pin() {
+    let mut body = make_balloon_body(1, [20., 30., 100., 60.], BalloonBodyKind::RoundedRect([10., 14., 6., 2.]));
+    (body.pin, body.scale, body.rotation) = ([20., 30.], 2., 0.4);
+    let recipe = BalloonRecipe { next_key: 2, bodies: Box::from([body.clone()]), tails: Box::default() };
+    let fixed = recipe.resize_body(1, baked_body_frame(&body)).unwrap().bodies[0].clone();
+    assert_eq!((fixed.scale, fixed.kind.clone()), (1., BalloonBodyKind::RoundedRect([20., 28., 12., 4.])));
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.01;
+    assert!(near(fixed.pin, body.pin));
+    let [before, after] = [&body, &fixed].map(|body| body.outline().unwrap().0);
+    assert!(before.anchor_count() == after.anchor_count() && before.subpaths()[0].anchors().zip(after.subpaths()[0].anchors()).all(|(a, b)| near(a.point(), b.point())));
+    let [x, y, w, h] = baked_body_frame(&body);
+    let wider = recipe.resize_body(1, [x, y, 1.5 * w, h]).unwrap().bodies[0].clone();
+    let from_middle = |body: &BalloonBody, [bx, by, bw, bh]: [f64; 4]| {
+        let ([dx, dy], (sin, cos)) = ([body.pin[0] - bx - bw / 2., body.pin[1] - by - bh / 2.], body.rotation.sin_cos());
+        [(cos * dx + sin * dy) / bw, (cos * dy - sin * dx) / bh]
+    };
+    assert!(near(from_middle(&wider, wider.frame), from_middle(&body, [x, y, w, h])), "the pin keeps its place in the shape");
 }
 
 #[test]

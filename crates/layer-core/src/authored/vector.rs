@@ -19,7 +19,7 @@ mod shape;
 pub mod region;
 mod trace;
 mod tree;
-pub use balloon::{BalloonLinkSpec, BalloonMerge, ResolvedAttachment, TextUpdate, clip_geometry_for_path, rect_clip};
+pub use balloon::{BalloonLinkSpec, BalloonMerge, ResolvedAttachment, TextUpdate, baked_body_frame, clip_geometry_for_path, rect_clip};
 pub use tree::EncodedText;
 pub(crate) use tree::drawn_bounds;
 pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, portion, remap_origin_knots};
@@ -695,7 +695,11 @@ impl PathItem {
     }
     #[inline]
     pub fn transformed(&self, affine: Affine64, scale_widths: bool) -> Result<Self, &'static str> {
-        let geometry = Arc::new(self.geometry.transformed(|p| affine.map(p))?);
+        let balloon = self.balloon.as_ref().map(|balloon| balloon.transformed(affine).map(Arc::new).ok_or("Invalid balloon transform")).transpose()?;
+        let (geometry, fill_rule) = match &balloon {
+            Some(balloon) if !affine.is_similarity() => balloon.evaluate()?,
+            _ => (self.geometry.transformed(|p| affine.map(p))?, self.fill_rule),
+        };
         let clip = match &self.clip {
             Some(c) => Some(Arc::new((c.0.transformed(|p| affine.map(p))?, c.1))),
             None => None,
@@ -706,14 +710,14 @@ impl PathItem {
         let mirror = |stroke: &Stroke| stroke.profile.as_ref().filter(|_| determinant < 0.).and_then(|profile| profile.mirrored()).map(Arc::new);
         let moved = Self {
             id: self.id,
-            geometry,
+            geometry: Arc::new(geometry),
             style: self.style.clone(),
-            fill_rule: self.fill_rule,
+            fill_rule,
             hidden: self.hidden,
             locked: self.locked,
             name: self.name.clone(),
             shape: self.shape.as_ref().and_then(|shape| shape.transformed(affine)).map(Arc::new),
-            balloon: self.balloon.as_ref().and_then(|balloon| balloon.transformed(affine)).map(Arc::new),
+            balloon,
             clip,
             unknown: retained(&self.unknown, true),
         };

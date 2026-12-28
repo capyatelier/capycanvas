@@ -1,9 +1,9 @@
 use super::*;
 use super::text_typing::{Pictures, TextLayout, settled_placement};
-use crate::font_replacements::{preload_fonts, replaced_fonts};
+use crate::font_replacements::{keeps_fonts, preload_fonts, replaced_fonts};
 use layer_core::authored::{
     Affine64, Image, OccurrenceHandle,
-    text::{BalloonRecipe, Frame as TextFrame, StepList, Story, TextState},
+    text::{BalloonRecipe, Frame as TextFrame, StepList, Story, TextResult, TextState},
     vector::{EncodedText, FillRule, ItemId, PathGeometry, PathItem, Record, Slot, TextUpdate, VectorObject},
 };
 use layer_text::{Outcome, Proposal};
@@ -20,7 +20,7 @@ pub(super) enum TextEditMode {
 struct TextRecordSnapshot {
     story: Arc<Story>,
     frame: Arc<TextFrame>,
-    result: Arc<layer_core::authored::text::TextResult>,
+    result: Arc<TextResult>,
     media: Vec<Image>,
     placement: Affine64,
     steps: Option<Arc<StepList>>,
@@ -80,6 +80,7 @@ struct TextToLayOut {
     placement: Affine64,
     first_baseline: Option<[f64; 2]>,
     pictures: Pictures,
+    recorded: Option<Arc<TextResult>>,
     unchanged: Option<Box<TextToLayOut>>,
 }
 
@@ -104,7 +105,7 @@ struct ReadyText {
     story: Arc<Story>,
     frame: Arc<TextFrame>,
     placement: Affine64,
-    result: Arc<layer_core::authored::text::TextResult>,
+    result: Arc<TextResult>,
     pictures: Pictures,
     encoded: EncodedText,
     unchanged: Option<Box<ReadyText>>,
@@ -138,7 +139,7 @@ impl TextToLayOut {
             Some(Err(EditLayoutOutcome::LacksFonts)) => return Err(EditLayoutOutcome::LacksFonts),
             words => words.and_then(Result::ok).map(Box::new),
         };
-        let story = replaced_fonts(&self.story, layout.fonts()).ok_or(EditLayoutOutcome::LacksFonts)?;
+        let story = if self.recorded.is_some() { self.story.clone() } else { replaced_fonts(&self.story, layout.fonts()).ok_or(EditLayoutOutcome::LacksFonts)? };
         let proposal = match super::text_balloon::compose_with_area(
             layout,
             &story,
@@ -155,6 +156,7 @@ impl TextToLayOut {
             Outcome::Failed(_) => return Err(EditLayoutOutcome::Failed),
         };
         let Proposal { result, auto_block, edit_map, media } = proposal;
+        if self.recorded.is_some_and(|recorded| !keeps_fonts(&recorded, &result)) { return Err(EditLayoutOutcome::NeedChoice); }
         let placement = settled_placement(self.placement, self.first_baseline, auto_block.as_ref(), &edit_map);
         let frame = auto_block.map_or(self.frame.clone(), |grown| Arc::new(TextFrame { size: Some(grown.new_size), ..(*self.frame).clone() }));
         let pictures = self.pictures.next(media).map_err(|_| EditLayoutOutcome::Failed)?;
@@ -167,12 +169,13 @@ impl TextToLayOut {
 impl EditLayoutJob {
     pub(super) fn run(self, layout: &dyn TextLayout) -> EditLayoutReply {
         let Self { token, texts, revision, balloon_edit, replaced } = self;
+        let moved = matches!(balloon_edit, Some(BalloonPendingEdit::Moved(_)));
         drop(replaced);
         let (mut ready, mut refused, mut lacks_fonts) = (Vec::with_capacity(texts.len()), None, false);
         for text in texts {
             match text.run(revision, layout) {
                 Ok(text) => ready.push(text),
-                Err(EditLayoutOutcome::LacksFonts) if balloon_edit.is_some() => lacks_fonts = true,
+                Err(EditLayoutOutcome::LacksFonts) if balloon_edit.is_some() => lacks_fonts |= !moved,
                 Err(_) if balloon_edit.is_some() => (),
                 Err(EditLayoutOutcome::LacksFonts) => return EditLayoutReply { token, revision, balloon_edit, outcome: EditLayoutOutcome::LacksFonts },
                 Err(outcome) => refused = refused.or(Some(outcome)),
@@ -202,7 +205,7 @@ impl PendingText {
         self.shown_preview.as_ref().unwrap_or(&self.base)
     }
 
-    fn to_lay_out(&self, area_sources: Option<Arc<layer_text::AreaSources>>) -> TextToLayOut {
+    fn to_lay_out(&self, area_sources: Option<Arc<layer_text::AreaSources>>, keeps_fonts: bool) -> TextToLayOut {
         let Self { change, base, pictures, shaped_picture, unchanged, .. } = self;
         let first = (*shaped_picture && unchanged.is_none()).then(|| Box::new(TextToLayOut {
             item: change.item,
@@ -212,6 +215,7 @@ impl PendingText {
             placement: base.placement,
             first_baseline: None,
             pictures: Pictures::default(),
+            recorded: None,
             unchanged: None,
         }));
         TextToLayOut {
@@ -222,6 +226,7 @@ impl PendingText {
             placement: change.placement,
             first_baseline: change.first_baseline,
             pictures: pictures.clone(),
+            recorded: keeps_fonts.then(|| base.result.clone()),
             unchanged: first,
         }
     }
@@ -242,26 +247,29 @@ fn written<'a>(object: &VectorObject, changes: impl Iterator<Item = (&'a Pending
 pub(super) enum BalloonPendingEdit {
     Recipe(ItemId, BalloonRecipe),
     Clip(ItemId, Option<(PathGeometry, FillRule)>),
+    Moved(VectorObject),
 }
 
-fn apply_balloon_pending_edit(base: &VectorObject, edit: BalloonPendingEdit, updates: &[TextUpdate]) -> Result<VectorObject, &'static str> {
-    match edit {
-        BalloonPendingEdit::Recipe(pid, recipe) => base.edit_balloon(pid, recipe, updates),
-        BalloonPendingEdit::Clip(pid, clip) => base.set_balloon_clip(pid, clip, updates),
-    }
-}
-
-fn balloon_updates(texts: &[PendingText], mut ready: impl FnMut(&PendingText) -> Option<TextUpdate>) -> Vec<TextUpdate> {
-    texts.iter().map(|text| {
-        ready(text).unwrap_or_else(|| TextUpdate {
+fn apply_balloon_pending_edit(base: &VectorObject, edit: BalloonPendingEdit, texts: &[PendingText], ready: impl Fn(&PendingText) -> Option<(TextUpdate, EncodedText)>) -> Result<VectorObject, &'static str> {
+    let updates = || texts.iter().map(|text| {
+        let sized = text.change.frame.fit.is_none() && text.base.frame.fit.is_some();
+        ready(text).map_or_else(|| TextUpdate {
             id: text.change.item,
             story: None,
-            frame: None,
-            result: text.base.result.clone(),
+            frame: sized.then(|| text.change.frame.clone()),
+            result: if sized { Arc::new(TextResult { fit: 1., ..(*text.base.result).clone() }) } else { text.base.result.clone() },
             media: None,
             placement: None,
-        })
-    }).collect()
+        }, |(update, _)| update)
+    }).collect::<Vec<_>>();
+    match edit {
+        BalloonPendingEdit::Recipe(pid, recipe) => base.edit_balloon(pid, recipe, &updates()),
+        BalloonPendingEdit::Clip(pid, clip) => base.set_balloon_clip(pid, clip, &updates()),
+        BalloonPendingEdit::Moved(moved) => {
+            let ready: Vec<_> = texts.iter().filter_map(ready).collect();
+            if ready.is_empty() { Ok(moved) } else { moved.replace_texts(&ready, None) }
+        }
+    }
 }
 
 struct PendingTextEdit {
@@ -286,6 +294,10 @@ struct PendingTextEdit {
 impl PendingTextEdit {
     fn knows(&self, current: &VectorObject) -> bool { self.known_current.as_ref().is_some_and(|known| known.same_root(current)) }
 
+    fn moved(&self) -> Option<&VectorObject> {
+        match &self.balloon_edit { Some((BalloonPendingEdit::Moved(moved), _)) => Some(moved), _ => None }
+    }
+
     fn shows_preview(&self) -> bool { self.texts.iter().any(|text| text.shown_preview.is_some()) }
 
     fn restyles(&self, paths: &[PathItem]) -> bool { self.paths.iter().map(|path| path.id).eq(paths.iter().map(|path| path.id)) }
@@ -299,6 +311,7 @@ impl PendingTextEdit {
         let balloon_changed = self.balloon_edit.as_ref().is_some_and(|(kind, base_obj)| match kind {
             BalloonPendingEdit::Recipe(pid, recipe) => base_obj.path_item(*pid).and_then(|p| p.balloon.as_deref()) != Some(recipe),
             BalloonPendingEdit::Clip(pid, clip) => base_obj.path_item(*pid).is_some_and(|p| p.clip.as_deref() != clip.as_ref()),
+            BalloonPendingEdit::Moved(moved) => !moved.same_root(base_obj),
         });
         balloon_changed || self.texts.iter().any(|text| {
             text.change.story != text.base.story
@@ -318,6 +331,10 @@ pub(super) struct TextEditQueue {
 impl TextEditQueue {
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn has_pending_move(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.moved().is_some())
     }
 
     pub(super) fn has_pending_commit(&self) -> bool {
@@ -535,6 +552,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, balloon_edit, None, Arc::default())
     }
 
+    pub(super) fn show_moved_object(&mut self, layer: OccurrenceHandle, original: VectorObject, moved: VectorObject, mode: TextEditMode) -> Result<(), String> {
+        let changes: Vec<_> = moved.texts_to_lay_out(&original).into_iter().filter_map(|item| {
+            let text = moved.text_item(item)?;
+            let TextState::Editable { story, frame, .. } = text.state() else { return None };
+            Some(TextChange { item, story: story.clone(), frame: frame.clone(), placement: text.placement, first_baseline: None })
+        }).collect();
+        if !self.text_edits.has_pending_move() {
+            let edit = self.engine.document().vector_object_edit(layer, moved.clone()).map_err(error)?;
+            if changes.is_empty() || self.text_layout_ref().is_none() { return self.layer_edit(edit); }
+            self.engine.preview_edit(edit).map_err(error)?;
+        }
+        self.queue_text_edits_inner(layer, changes, mode, mode == TextEditMode::Commit, Some((BalloonPendingEdit::Moved(moved), original)), None, Arc::default()).map(|_| ())
+    }
+
     pub(super) fn queue_text_edits(&mut self, layer: OccurrenceHandle, changes: Vec<TextChange>, mode: TextEditMode, refresh_tools: bool) -> Result<bool, String> {
         self.queue_text_edits_inner(layer, changes, mode, refresh_tools, None, None, Arc::default())
     }
@@ -666,8 +697,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             {
                 let _ = self.engine.preview_edit(restore);
             }
-            let updates = balloon_updates(&p.texts, |text| text.ready_result.as_ref().map(|r| r.update(text.change.item).0));
-            let committed = if let Ok(updated) = apply_balloon_pending_edit(&base_obj, kind, &updates) && updated != base_obj {
+            let ready = |text: &PendingText| text.ready_result.as_ref().map(|r| r.update(text.change.item));
+            let committed = if let Ok(updated) = apply_balloon_pending_edit(&base_obj, kind, &p.texts, ready) && updated != base_obj {
                 let edit = self.engine.document().vector_object_edit(p.layer, updated).map_err(error)?;
                 self.layer_edit(edit)?;
                 true
@@ -767,7 +798,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let areas: Vec<_> = {
             let p = self.text_edits.pending.as_ref()?;
             if p.asked >= p.revision { return None; }
-            let obj = p.balloon_edit.as_ref().map(|(_, b)| b).or_else(|| self.engine.document().scene().vector_layer(p.layer));
+            let obj = p.moved().or_else(|| p.balloon_edit.as_ref().map(|(_, b)| b)).or_else(|| self.engine.document().scene().vector_layer(p.layer));
             p.texts.iter().map(|pt| {
                 obj.and_then(|object| {
                     let text = object.text_item(pt.change.item)?;
@@ -779,9 +810,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let p = self.text_edits.pending.as_mut()?;
         p.asked = p.revision;
+        let reshapes = p.balloon_edit.is_some();
         Some(EditLayoutJob {
             token: p.token.clone(),
-            texts: p.texts.iter().zip(areas).map(|(pt, area)| pt.to_lay_out(area)).collect(),
+            texts: p.texts.iter().zip(areas).map(|(pt, area)| pt.to_lay_out(area, reshapes)).collect(),
             revision: p.revision,
             balloon_edit: p.balloon_edit.as_ref().map(|(kind, _)| kind.clone()),
             replaced: Vec::new(),
@@ -823,10 +855,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 };
                 let updated = if let Some(kind) = balloon_edit {
-                    let updates = self.text_edits.pending.as_ref().map_or_else(Vec::new, |p| {
-                        balloon_updates(&p.texts, |text| ready.iter().find(|next| next.item == text.change.item).map(|next| next.update().0))
-                    });
-                    apply_balloon_pending_edit(&current, kind, &updates)
+                    let texts = self.text_edits.pending.as_ref().map_or(&[][..], |p| &p.texts);
+                    apply_balloon_pending_edit(&current, kind, texts, |text| ready.iter().find(|next| next.item == text.change.item).map(ReadyText::update))
                 } else {
                     let mut ready = ready.iter().peekable();
                     let texts = self.text_edits.pending.iter().flat_map(|p| &p.texts);

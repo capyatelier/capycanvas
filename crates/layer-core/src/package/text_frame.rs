@@ -656,6 +656,13 @@ pub(crate) fn resolve_vector_texts_with_reader(
 }
 
 pub(crate) fn validate_edited_texts(previous: &crate::authored::vector::VectorObject, next: &crate::authored::vector::VectorObject) -> Result<(), &'static str> {
+    check_edited_texts(previous, next, |_, reason| Err(reason))
+}
+
+pub(crate) fn check_edited_texts(
+    previous: &crate::authored::vector::VectorObject, next: &crate::authored::vector::VectorObject,
+    mut changed: impl FnMut(&TextItem, &'static str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     use crate::authored::{Affine64, vector::{ItemId, ItemTree, PathGeometry, Record, VectorObject, same_frozen_slot}};
     enum Shape<'a> { Outline(&'a PathGeometry, FillRule), Body(&'a BalloonBody) }
     type Cut<'a> = (FillRule, &'a PathGeometry, Option<Affine64>, Vec<(Option<Affine64>, Vec<Arc<StepOp>>)>);
@@ -794,7 +801,7 @@ pub(crate) fn validate_edited_texts(previous: &crate::authored::vector::VectorOb
         let TextState::Editable { frame: new_frame, .. } = &new_t.state else { return Err("Edit would settle an editable text item"); };
         if !same_frozen_slot(previous.slots().get(prev_t.result_slot), next.slots().get(new_t.result_slot))
             || (prev_frame.regions.is_none() && prev_frame.exclusions.is_none() && new_frame.regions.is_none() && new_frame.exclusions.is_none()) { continue; }
-        if !same_frame_shell(prev_frame, new_frame) { return Err("Edit changed linked frame settings without a new result"); }
+        if !same_frame_shell(prev_frame, new_frame) { changed(new_t, "Edit changed linked frame settings without a new result")?; continue; }
         let (pt, nt) = (prev_tree.get_or_insert_with(|| ItemTree::from_chunks(previous.chunks())), next_tree.get_or_insert_with(|| ItemTree::from_chunks(next.chunks())));
         let (Some(before), Some(after)) = (resolve(previous, prev_t, prev_frame, pt), resolve(next, new_t, new_frame, nt)) else { return Err("Linked target placement cannot be resolved"); };
         if before.len() != after.len() || !before.iter().zip(&after).all(|(a, b)| {
@@ -820,7 +827,7 @@ pub(crate) fn validate_edited_texts(previous: &crate::authored::vector::VectorOb
                 },
                 (None, Some(_)) => false,
             }
-        }) { return Err("Edit changed a linked target without a matching move or new result"); }
+        }) { changed(new_t, "Edit changed a linked target without a matching move or new result")?; }
     }
     Ok(())
 }

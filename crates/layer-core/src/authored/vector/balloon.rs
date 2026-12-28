@@ -25,6 +25,15 @@ use std::sync::Arc;
 const CIRCLE_ARC: f64 = 0.552_284_749_830_793_4;
 const FLATTEN_TOL: f64 = 0.15;
 
+pub fn baked_body_frame(body: &BalloonBody) -> [f64; 4] {
+    let [x, y, w, h] = body.frame;
+    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+    let ncx = body.pin[0] + (cx - body.pin[0]) * body.scale;
+    let ncy = body.pin[1] + (cy - body.pin[1]) * body.scale;
+    let (nw, nh) = (w * body.scale, h * body.scale);
+    [ncx - nw * 0.5, ncy - nh * 0.5, nw, nh]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedAttachment {
     pub point: [f64; 2],
@@ -763,17 +772,21 @@ impl BalloonRecipe {
             return Err("Invalid balloon body frame");
         }
         let (sx, sy) = (nw / ow, nh / oh);
+        let ([bx, by, bw, bh], (sin, cos)) = (baked_body_frame(b), b.rotation.sin_cos());
+        let turned = |[x, y]: [f64; 2], sin: f64| [cos * x - sin * y, sin * x + cos * y];
+        let [across, down] = turned([b.pin[0] - bx - bw * 0.5, b.pin[1] - by - bh * 0.5], -sin);
+        let from_middle = turned([across * nw / bw, down * nh / bh], sin);
         match &mut b.kind {
             BalloonBodyKind::Drawn { geometry, .. } => {
                 *geometry = Arc::new(geometry.transformed(|p| [nx + (p[0] - ox) * sx, ny + (p[1] - oy) * sy])?);
             }
             BalloonBodyKind::RoundedRect(r) => {
-                *r = crate::authored::text::clamp_rounded_radii(*r, nw, nh);
+                *r = crate::authored::text::clamp_rounded_radii(r.map(|v| v * b.scale), nw, nh);
             }
             _ => {}
         }
         b.frame = [nx, ny, nw, nh];
-        b.pin = [canon_f64(nx + nw * 0.5), canon_f64(ny + nh * 0.5)];
+        b.pin = [canon_f64(nx + nw * 0.5 + from_middle[0]), canon_f64(ny + nh * 0.5 + from_middle[1])];
         b.scale = 1.0;
         let next = Self { next_key: self.next_key, bodies: bodies.into(), tails: self.tails.clone() };
         next.validate()?;
@@ -997,10 +1010,8 @@ pub(super) fn rewrite_text_links(
     if !has_growth && next_frame.fit.is_some_and(|f| f.mode == FitMode::Grow) {
         (next_frame.fit, touched) = (None, true);
         if refresh_result && let Some(res) = result.as_ref() && res.fit != 1.0 {
-            let bytes = encode_result(&TextResult { fit: 1.0, ..(**res).clone() });
-            if bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
             text.result_slot = slots.len();
-            slots.push(Slot::TextResult(Resource::from(bytes)));
+            slots.push(ungrown_slot(res)?);
             rebound = false;
         }
     }
@@ -1042,6 +1053,12 @@ fn commit_with_updates(
     updates: &[TextUpdate],
 ) -> Result<VectorObject, &'static str> {
     commit_with_words(previous, records, slots, counter, &updates.iter().map(TextUpdate::words).collect::<Vec<_>>())
+}
+
+pub(super) fn ungrown_slot(result: &TextResult) -> Result<Slot, &'static str> {
+    let bytes = encode_result(&TextResult { fit: 1.0, ..result.clone() });
+    if bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
+    Ok(Slot::TextResult(Resource::from(bytes)))
 }
 
 pub(super) fn commit_with_words(

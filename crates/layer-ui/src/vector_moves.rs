@@ -2,7 +2,7 @@ use super::*;
 use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathGeometry, PathItem, Record, VectorIndex, VectorObject}}};
 use layer_render::CursorSegment;
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, sync::Arc};
-use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, text_convert::CONVERSIONS, transform_frame::{Frame, FrameHandle, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
+use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, text_convert::CONVERSIONS, text_layout_queue::TextEditMode, transform_frame::{Frame, FrameHandle, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
 
 pub(super) const JOIN_TOLERANCE_PX: f64 = 6.;
 pub(super) const PICK_FINGER_PT: f64 = 12.;
@@ -41,7 +41,7 @@ impl VectorTaps {
 enum Gesture {
     Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, copy: bool, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, narrowed_from: Option<BTreeSet<ItemId>> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
-    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, strayed: bool },
+    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, balloon_words: bool, balloons: BTreeSet<ItemId>, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, strayed: bool },
     Bracket { end: bool, foot: [f64; 2], start: [f64; 2], moved: bool },
 }
 
@@ -259,8 +259,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let items = self.selected_vector_items()?.items.clone();
         let original = self.engine.document().scene().vector_layer(layer)?.clone();
         let motion_items = super::text_balloon::motion_items_with_balloon_texts(&original, &items);
+        let mut balloons = original.subtree_balloon_ids(&items);
+        let balloon_words = self.text_layout_ref().is_some() && original.has_links() && super::text_balloon::balloons_have_words(&original, &balloons);
+        balloons.retain(|id| items.contains(id));
         self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform: translation([0.; 2]) }));
-        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press: point, original, latest: None, delta: None, tap_item, tap_local, strayed: false })
+        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press: point, original, latest: None, delta: None, balloon_words, balloons, tap_item, tap_local, strayed: false })
     }
     pub(super) fn sync_vector_transform(&mut self) {
         let Some(Gesture::Transform { latest, .. }) = &mut self.vector_moves.gesture else { return };
@@ -268,11 +271,34 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.transform_vector_items(point, modifiers);
     }
     fn transform_vector_items(&mut self, point: [f64; 2], modifiers: Modifiers) {
-        let Some(Gesture::Transform { layer, motion_items, frame, handle, press, delta, .. }) = &mut self.vector_moves.gesture else { return };
+        let Some(Gesture::Transform { layer, items, original, motion_items, frame, handle, press, balloon_words, balloons, .. }) = &self.vector_moves.gesture else { return };
         let Some(transform) = frame.delta(*handle, *press, point, modifiers.shift, false, modifiers.alt) else { return };
-        *delta = Some(transform);
-        let motion = layer_render::VectorMotion { owner: *layer, items: motion_items.clone(), transform };
+        let layer = *layer;
+        let motion = layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform };
+        let reshaped = if *balloon_words && !transform.is_turn_and_even_scale() {
+            let Ok(moved) = self.transformed_vector_items(layer, original, items, transform) else { return };
+            if !super::text_balloon::balloons_keep_room(original, &moved) { return; }
+            (!moved.texts_to_lay_out(original).is_empty()).then(|| (original.clone(), moved))
+        } else {
+            let local = self.vector_delta(layer, original, transform);
+            if matches!(handle, FrameHandle::Scale(_)) && !balloons.iter().all(|&id| original.balloon_stays_whole(id, local)) { return; }
+            None
+        };
+        if let Some(Gesture::Transform { delta, .. }) = &mut self.vector_moves.gesture { *delta = Some(transform); }
+        if let Some((original, moved)) = reshaped {
+            self.engine.backend_mut().set_vector_motion(None);
+            if let Err(error) = self.show_moved_object(layer, original, moved, TextEditMode::Preview) { self.notify(error); }
+            return;
+        }
+        if self.text_edits.has_pending_move() { self.cancel_pending_text_edit(); }
         self.engine.backend_mut().set_vector_motion(Some(motion));
+    }
+    fn vector_delta(&self, layer: OccurrenceHandle, original: &VectorObject, delta: Affine64) -> Affine64 {
+        let [ox, oy] = self.engine.document().scene().occurrence_offset64(layer);
+        original.layer_to_local_delta(translation([-ox, -oy]).compose(delta).compose(translation([ox, oy])))
+    }
+    fn transformed_vector_items(&self, layer: OccurrenceHandle, original: &VectorObject, items: &BTreeSet<ItemId>, delta: Affine64) -> Result<VectorObject, &'static str> {
+        original.transform_items(items, self.vector_delta(layer, original, delta), !self.state.settings.keep_outline_widths)
     }
     pub(super) fn document_per_surface_pixel(&self) -> f64 {
         let [m0, m1, m2, m3, _, _] = self.state.camera.input_transform().surface_to_document;
@@ -619,6 +645,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match gesture {
             Gesture::Drag { layer, original, .. } => { let _ = self.restore_vector_original(layer, original); }
             Gesture::Bracket { moved: true, .. } => { self.cancel_pending_text_edit(); }
+            Gesture::Transform { .. } if self.text_edits.has_pending_move() => { self.cancel_pending_text_edit(); }
             _ => (),
         }
         self.layer_interaction.changed = true;
@@ -692,13 +719,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             })(),
             Gesture::Transform { layer, items, original, delta: Some(delta), .. } => (|| {
                 self.vector_taps.clear_sequence();
-                let [ox, oy] = self.engine.document().scene().occurrence_offset64(layer);
-                let local = original.layer_to_local_delta(translation([-ox, -oy]).compose(delta).compose(translation([ox, oy])));
-                let scale_widths = !self.state.settings.keep_outline_widths;
-                let transformed = original.transform_items(&items, local, scale_widths).map_err(str::to_string)?;
+                if self.text_edits.has_pending_move() { return self.commit_pending_text_edit().map(|_| ()); }
+                let transformed = self.transformed_vector_items(layer, &original, &items, delta)?;
                 if transformed == original { return Ok(()); }
-                let edit = self.engine.document().vector_object_edit(layer, transformed).map_err(|e| e.to_string())?;
-                self.layer_edit(edit)
+                self.show_moved_object(layer, original, transformed, TextEditMode::Commit)
             })(),
             Gesture::Transform { layer, tap_item, tap_local, strayed, .. } => {
                 if strayed {
@@ -947,8 +971,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let local = object.layer_to_local_delta(translation([-ox, -oy]).compose(turn(frame.pivot)).compose(translation([ox, oy])));
                 let turned = object.transform_items(&items, local, true).map_err(str::to_string)?;
                 if turned == *object { return Ok(()); }
-                let edit = doc.vector_object_edit(layer, turned).map_err(|e| e.to_string())?;
-                self.layer_edit(edit)
+                let object = object.clone();
+                self.show_moved_object(layer, object, turned, TextEditMode::Commit)
             })(),
             (CommandId::SelectAll, _) => {
                 let all = self.pickable_vector_items(layer);
