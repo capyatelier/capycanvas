@@ -273,6 +273,17 @@ fn letters_a_font_lacks_come_from_the_library_without_loading_every_font() {
     assert!(used.contains(&"comic-neue") && used.contains(&"noto-kufi-arabic") && used.contains(&"sarabun"), "{used:?}");
     assert!(result.clusters.iter().all(|cluster| cluster.primary_face.is_some()));
     assert!(fetched.len() <= 6, "{fetched:?}");
+
+    for (text, weight, files) in [
+        ("A नमस्ते क्षण", 400., ["comic-neue-regular", "poppins-regular"]), ("A नमस्ते", 700., ["comic-neue-bold", "poppins-bold"]),
+        ("A Բարեւ", 400., ["comic-neue-regular", "handjet"]), ("A ગુજરાતી", 400., ["comic-neue-regular", "shrikhand"]), ("A தமிழ்", 400., ["comic-neue-regular", "oi"]),
+    ] {
+        let font = FontDescriptor { catalog: Some("comic-neue".into()), weight: Some(weight), ..FontDescriptor::new(vec!["Comic Neue".into()]) };
+        let story = Story::plain(text, font, CharStyle::new(0), ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+        let (result, fetched) = lay_out(&mut Composer::new(), &Arc::new(story), &library_fonts());
+        assert_eq!(fetched, files.map(|file| format!("fonts/{file}.woff2")), "{text}");
+        assert!(result.clusters.iter().all(|cluster| cluster.primary_face.is_some()), "{text}");
+    }
 }
 
 #[test]

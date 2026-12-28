@@ -2,7 +2,7 @@ use crate::{device_fonts::{DeviceFace, DeviceFonts}, fonts::{AddedFont, FontGrou
 use font_library::{Letters, Packed, library};
 use sha2::{Digest, Sha256};
 use layer_core::authored::text::{FamilyClass, FontSlant, Tag4};
-use layer_text::{AssetTicket, AxisRange, Candidate, Candidates, FaceKey, FontDataSource, FontOrigin, FontSource, Load, Query, analyze::is_emoji_by_itself, describe_font};
+use layer_text::{AssetTicket, AxisRange, Candidate, Candidates, FaceKey, FontDataSource, FontOrigin, FontSource, Load, Query, analyze::is_emoji_by_itself, describe_font, fonts::is_nerd_font_icon_pua};
 use unicode_normalization::UnicodeNormalization;
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError}};
 
@@ -65,6 +65,11 @@ impl FontData {
 }
 
 impl Listed {
+    fn id(&self) -> &str { self.candidate.descriptor.catalog.as_deref().unwrap_or_default() }
+    fn helper_place(&self) -> (usize, bool) {
+        let helper = HELPERS.iter().position(|helper| *helper == self.id()).unwrap_or(HELPERS.len());
+        (helper, !FontGroup::Plain.library_fonts().iter().any(|plain| plain == self.id()))
+    }
     fn file(&self) -> String { self.packed.map_or_else(|| EAST_ASIAN_FONT_FILE.into(), |packed| format!("fonts/{}", packed.file)) }
 }
 
@@ -75,11 +80,8 @@ pub fn interface_font(letter: char, is_emoji: bool) -> Option<InterfaceFont> {
     let is_emoji = is_emoji || is_emoji_by_itself(letter);
     let suits = |listed: &&Listed| {
         let font = &listed.candidate.descriptor;
-        let id = font.catalog.as_deref().unwrap_or_default();
-        let helper = HELPERS.iter().position(|helper| *helper == id).unwrap_or(HELPERS.len());
-        let is_plain = FontGroup::Plain.library_fonts().iter().any(|plain| plain == id);
         let distance = font.weight.map_or(0, |weight| (weight - 400.).abs() as u32);
-        (listed.candidate.is_color != is_emoji, helper, !is_plain, font.slant != Some(FontSlant::Upright), distance)
+        (listed.candidate.is_color != is_emoji, listed.helper_place(), font.slant != Some(FontSlant::Upright), distance)
     };
     LISTED.iter().filter(|listed| listed.letters.contains(letter)).min_by_key(suits)
         .map(|listed| InterfaceFont { file: listed.file(), is_color: listed.candidate.is_color })
@@ -268,8 +270,13 @@ impl FontSource for LibraryFonts {
                     || asked.families.iter().any(|asked| own.families.iter().any(|own| same(asked, own))))
         };
         let from_menu = asked.catalog.as_deref() == Some(MENU_FONT);
-        let helps = |listed: &Listed| listed.helper && query.allow_fallback && !(from_menu && listed.candidate.descriptor.catalog.as_deref() == Some("arimo"));
-        let mut entries: Vec<Candidate> = LISTED.iter().filter(|listed| (named(&listed.candidate) || helps(listed)) && writes_sequence(listed.letters, &query.sequence)).map(|listed| listed.candidate.clone()).collect();
+        let helps = |listed: &Listed| listed.helper && query.allow_fallback && !(from_menu && listed.id() == "arimo");
+        let able = || LISTED.iter().filter(|listed| writes_sequence(listed.letters, &query.sequence));
+        let mut entries: Vec<Candidate> = able().filter(|listed| named(&listed.candidate) || helps(listed)).map(|listed| listed.candidate.clone()).collect();
+        if entries.is_empty() && query.allow_fallback && !query.sequence.chars().any(is_nerd_font_icon_pua)
+            && let Some(family) = able().min_by_key(|listed| listed.helper_place()).map(Listed::id) {
+            entries.extend(able().filter(|listed| listed.id() == family).map(|listed| listed.candidate.clone()));
+        }
         let shelf = self.shelf();
         entries.extend(shelf.own.iter().filter(|own| named(own)).cloned());
         if asked.catalog.is_none() { entries.extend(shelf.device.named(asked).cloned()); }
