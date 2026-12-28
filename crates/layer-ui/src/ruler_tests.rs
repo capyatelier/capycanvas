@@ -736,7 +736,7 @@ fn a_finger_grabs_guides_while_a_pen_does_the_drawing() {
 
 #[test]
 fn a_phone_reaches_rulers_from_its_menu_when_the_grid_has_no_button_for_them() {
-    let row = |s: &UiSession<Recorder>| s.phone_menu().unwrap().list.sections.concat().into_iter().find(|i| i.label == "Fill, Shape & Ruler");
+    let row = |s: &UiSession<Recorder>| s.phone_menu().unwrap().list.sections.concat().into_iter().find(|i| i.label == "Fill, Shape & Text");
     for (preset, offered) in [(WorkspacePreset::Painter, true), (WorkspacePreset::Illustrator, true), (WorkspacePreset::Photographer, false)] {
         let mut s = phone_session_for(Platform::Android, preset, [390, 844]);
         let Some(item) = row(&s) else { assert!(!offered, "{preset:?}"); continue };

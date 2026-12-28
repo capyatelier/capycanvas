@@ -74,12 +74,22 @@ impl BalloonShape {
         }
     }
 
+    pub const fn variant_label_id(self) -> MessageId {
+        match self {
+            Self::Oval => MessageId::TOOL_BALLOON_VARIANT_OVAL,
+            Self::Rounded => MessageId::TOOL_BALLOON_VARIANT_ROUNDED,
+            Self::Cloud => MessageId::TOOL_BALLOON_VARIANT_CLOUD,
+            Self::Burst => MessageId::TOOL_BALLOON_VARIANT_BURST,
+            Self::Wavy => MessageId::TOOL_BALLOON_VARIANT_WAVY,
+        }
+    }
+
     pub const fn icon(self) -> &'static str {
         match self {
-            Self::Oval => "ellipse",
-            Self::Rounded => "rectangle",
+            Self::Oval => "balloon",
+            Self::Rounded => "balloon-rounded",
             Self::Cloud => "balloon-cloud",
-            Self::Burst => "star",
+            Self::Burst => "balloon-burst",
             Self::Wavy => "balloon-wavy",
         }
     }
@@ -730,9 +740,29 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn balloon_action(&mut self, action: BalloonAction) -> Result<UiChange, String> {
         match action {
             BalloonAction::SetShape { shape } => {
+                let prev = self.balloons.options.shape;
                 self.balloons.options.shape = shape;
+                self.state.layer_tools.balloon_shape = shape;
+                if self.layer_interaction.tool != LayerCanvasTool::Balloon {
+                    return match self.dispatch(UiAction::Invoke { command: CommandId::Balloon }) {
+                        Ok(change) => Ok(change),
+                        Err(err) => {
+                            self.balloons.options.shape = prev;
+                            self.state.layer_tools.balloon_shape = prev;
+                            Err(err)
+                        }
+                    };
+                }
+                if let Err(crate::session_gate::GateError::Deferred) = self.remember_tool_slots() {
+                    self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::RememberToolSlots);
+                }
+                let mut changed = regions::BRUSH | regions::CANVAS_BAR | regions::COMMANDS | regions::LAYOUT;
+                if self.update_slot_drawer() {
+                    changed |= regions::CUSTOMIZATION;
+                }
                 self.refresh_tools();
-                return Ok(self.changed(regions::BRUSH | regions::CANVAS_BAR, false));
+                self.refresh_commands();
+                return Ok(self.changed(changed, false));
             }
             BalloonAction::SetOutline { enabled } => {
                 self.balloons.options.outline = enabled;

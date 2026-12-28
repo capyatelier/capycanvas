@@ -34,7 +34,7 @@ macro_rules! tool_preview_table {
         ];
 
         pub fn tool_preview_id(variant: crate::ToolVariant) -> Option<u32> {
-            use crate::{CommandId, FigureShape, RulerKind, ToolVariant};
+            use crate::{BalloonShape, CommandId, FigureShape, RulerKind, ToolVariant};
             use layer_core::GradientShape;
             let mut idx = 0u32;
             $(
@@ -63,6 +63,12 @@ tool_preview_table! {
     ToolVariant::Figure { shape: FigureShape::Polygon } => "polygon",
     ToolVariant::Figure { shape: FigureShape::Star } => "star",
     ToolVariant::Figure { shape: FigureShape::Path } => "path",
+    ToolVariant::Command { command: CommandId::Text } => "text",
+    ToolVariant::Balloon { shape: BalloonShape::Oval } => "balloon-oval",
+    ToolVariant::Balloon { shape: BalloonShape::Rounded } => "balloon-rounded",
+    ToolVariant::Balloon { shape: BalloonShape::Cloud } => "balloon-cloud",
+    ToolVariant::Balloon { shape: BalloonShape::Burst } => "balloon-burst",
+    ToolVariant::Balloon { shape: BalloonShape::Wavy } => "balloon-wavy",
     ToolVariant::Ruler { kind: RulerKind::Straight } => "ruler-straight",
     ToolVariant::Ruler { kind: RulerKind::Radial } => "ruler-radial",
     ToolVariant::Ruler { kind: RulerKind::Symmetry } => "ruler-symmetry",

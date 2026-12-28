@@ -163,6 +163,7 @@ impl LayerCanvasTool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct LayersView {
     pub tool: LayerCanvasTool,
+    pub balloon_shape: super::text_balloon::BalloonShape,
     pub selection_tool: SelectionTool,
     pub has_selection: bool,
     pub quick_mask: bool,

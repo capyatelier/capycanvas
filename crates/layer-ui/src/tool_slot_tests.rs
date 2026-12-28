@@ -1299,18 +1299,19 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     assert!(s.state().customization.drawer.is_none());
 
     activate_slot(&mut s, anchor);
-    let drawer = s.state().customization.drawer.as_ref().expect("second tap opens Fill, Shape & Ruler");
+    let drawer = s.state().customization.drawer.as_ref().expect("second tap opens Fill, Shape & Text");
     assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape));
     let bs = s.state().brush_settings.as_ref().expect("picker view");
     assert!(bs.anchored && bs.page == LibraryPage::Library && bs.library.is_none());
     let tp = bs.drawer_picker.as_ref().expect("drawer_picker");
-    assert_eq!(tp.title.as_ref(), "Fill, Shape & Ruler");
+    assert_eq!(tp.title.as_ref(), "Fill, Shape & Text");
     assert_eq!(
         tp.sets.iter().map(|s| match s.key { DrawerPickerSetKey::Slot { slot } => (slot, s.label.as_ref(), s.count), _ => unreachable!() }).collect::<Vec<_>>(),
         vec![
             (ToolSlotId::Fill, "Fill", 4),
             (ToolSlotId::Gradient, "Gradient", 3),
             (ToolSlotId::Figure, "Shape", 6),
+            (ToolSlotId::Text, "Text", 6),
             (ToolSlotId::Ruler, "Ruler", 5),
         ],
     );
@@ -1409,6 +1410,165 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     assert_eq!(paint.state().customization.drawer.as_ref().unwrap().picker, None);
 }
 
+#[test]
+fn sketch_fill_and_shape_drawer_text_group_balloons_phone_paint_restart_and_search() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1200., 900.], [1200, 900]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    let fill_id = s.state().workspace.layout.header.entries().find_map(|e| match e.item {
+        HeaderItem::Tool { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Fill } } => Some(e.id),
+        _ => None,
+    }).expect("Sketch header Fill button");
+    s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
+        id: fill_id, bounds: Bounds { x: 800., y: 0., width: 48., height: 48. },
+    }], menu: None }).unwrap();
+    let anchor = DrawerAnchor::Header { id: fill_id };
+    let header_item = |s: &UiSession<Recorder>| s.header_view().items.into_iter().find(|i| i.id == fill_id).unwrap();
+
+    activate_slot(&mut s, anchor);
+    activate_slot(&mut s, anchor);
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert_eq!(tp.title.as_ref(), "Fill, Shape & Text");
+    assert_eq!(
+        tp.sets.iter().map(|set| match set.key { DrawerPickerSetKey::Slot { slot } => (slot, set.label.as_ref(), set.icon, set.count), _ => unreachable!() }).collect::<Vec<_>>(),
+        vec![
+            (ToolSlotId::Fill, "Fill", "fill", 4),
+            (ToolSlotId::Gradient, "Gradient", "gradient", 3),
+            (ToolSlotId::Figure, "Shape", "figure", 6),
+            (ToolSlotId::Text, "Text", "text", 6),
+            (ToolSlotId::Ruler, "Ruler", "ruler", 5),
+        ],
+    );
+
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Text } } }).unwrap();
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    let expected_variants = vec![
+        ToolVariant::Command { command: CommandId::Text },
+        ToolVariant::Balloon { shape: BalloonShape::Oval },
+        ToolVariant::Balloon { shape: BalloonShape::Rounded },
+        ToolVariant::Balloon { shape: BalloonShape::Cloud },
+        ToolVariant::Balloon { shape: BalloonShape::Burst },
+        ToolVariant::Balloon { shape: BalloonShape::Wavy },
+    ];
+    let row_variants: Vec<ToolVariant> = tp.rows.iter().map(|r| match r.key { DrawerPickerRowKey::Tool { variant } => variant, _ => unreachable!() }).collect();
+    assert_eq!(row_variants, expected_variants);
+    assert_eq!(
+        tp.rows.iter().map(|r| r.item.label.as_ref()).collect::<Vec<_>>(),
+        vec!["Text", "Oval Balloon", "Rounded Balloon", "Cloud Balloon", "Burst Balloon", "Wavy Balloon"],
+    );
+    for &v in &expected_variants {
+        assert!(crate::tool_preview_id(v).is_some(), "{v:?} needs a preview picture");
+    }
+
+    for (query, expected) in [
+        ("balloon", expected_variants[1..].to_vec()),
+        ("bubble", expected_variants[1..].to_vec()),
+        ("cloud", vec![ToolVariant::Balloon { shape: BalloonShape::Cloud }]),
+        ("oval", vec![ToolVariant::Balloon { shape: BalloonShape::Oval }]),
+        ("text", expected_variants.clone()),
+    ] {
+        s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: query.into() } }).unwrap();
+        let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+        let found: Vec<_> = tp.rows.iter().map(|r| match r.key { DrawerPickerRowKey::Tool { variant } => (variant, r.location.as_deref()), _ => unreachable!() }).collect();
+        assert_eq!(found, expected.into_iter().map(|v| (v, Some("Text"))).collect::<Vec<_>>(), "query={query}");
+    }
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: "ruler".into() } }).unwrap();
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert_eq!(tp.rows.len(), 5);
+    assert!(tp.rows.iter().all(|r| r.location.as_deref() == Some("Ruler")));
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: String::new() } }).unwrap();
+
+    let cloud = ToolVariant::Balloon { shape: BalloonShape::Cloud };
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: cloud }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Balloon);
+    assert_eq!(s.balloons.options.shape, BalloonShape::Cloud);
+    assert_eq!(s.state().layer_tools.balloon_shape, BalloonShape::Cloud);
+    assert_eq!(s.state().tool_slots.fill_and_shape, Some(cloud));
+    assert_eq!(s.state().tool_slots.choices.get(&ToolSlotId::Text), Some(&cloud));
+    assert_eq!(header_item(&s).icon, "balloon-cloud");
+    assert!(header_item(&s).selected);
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert!(tp.rows.iter().any(|r| r.key == DrawerPickerRowKey::Tool { variant: cloud } && r.item.selected));
+
+    let burst = ToolVariant::Balloon { shape: BalloonShape::Burst };
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: burst }).unwrap();
+    assert_eq!(s.balloons.options.shape, BalloonShape::Burst);
+    assert_eq!(header_item(&s).icon, "balloon-burst");
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert!(tp.rows.iter().any(|r| r.key == DrawerPickerRowKey::Tool { variant: burst } && r.item.selected));
+    assert!(tp.rows.iter().any(|r| r.key == DrawerPickerRowKey::Tool { variant: cloud } && !r.item.selected));
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: cloud }).unwrap();
+
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "balloon-cloud");
+    invoke(&mut s, CommandId::Balloon);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Balloon);
+    assert_eq!(s.balloons.options.shape, BalloonShape::Cloud);
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let restored = EditingState::restore(&saved, &Localizer::shared(UiLanguage::English));
+    assert_eq!(restored.tool_slots.fill_and_shape, Some(cloud));
+    assert_eq!(restored.tool_slots.choices.get(&ToolSlotId::Text), Some(&cloud));
+    let mut restarted = session(Platform::Gtk);
+    restarted.set_viewport([1200., 900.], [1200, 900]).unwrap();
+    restarted.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    restarted.restore_editing(restored).unwrap();
+    assert_eq!(restarted.balloons.options.shape, BalloonShape::Cloud);
+    invoke(&mut restarted, CommandId::DrawingBrush);
+    invoke(&mut restarted, CommandId::Balloon);
+    assert_eq!(restarted.balloons.options.shape, BalloonShape::Cloud);
+    invoke(&mut restarted, CommandId::DrawingBrush);
+    let r_fill_id = restarted.state().workspace.layout.header.entries().find_map(|e| match e.item {
+        HeaderItem::Tool { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Fill } } => Some(e.id),
+        _ => None,
+    }).unwrap();
+    activate_slot(&mut restarted, DrawerAnchor::Header { id: r_fill_id });
+    assert_eq!(restarted.layer_interaction.tool, LayerCanvasTool::Balloon);
+    assert_eq!(restarted.balloons.options.shape, BalloonShape::Cloud);
+
+    let (mut phone, phone_anchors) = phone_tile_session(WorkspacePreset::Painter, &[ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }]);
+    let phone_fill = phone_anchors[0];
+    let burst = ToolVariant::Balloon { shape: BalloonShape::Burst };
+    tap_anchor(&mut phone, phone_fill).unwrap();
+    tap_anchor(&mut phone, phone_fill).unwrap();
+    phone.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Text } } }).unwrap();
+    phone.dispatch(UiAction::ChooseToolVariant { anchor: phone_fill, variant: burst }).unwrap();
+    assert_eq!(phone.layer_interaction.tool, LayerCanvasTool::Balloon);
+    assert_eq!(phone.balloons.options.shape, BalloonShape::Burst);
+    assert_eq!(phone.state().tool_slots.fill_and_shape, Some(burst));
+
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut desk = session(Platform::Gtk);
+        desk.set_viewport([1400., 900.], [1400, 900]).unwrap();
+        desk.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: preset.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+        let text_tile = desk.state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Text }).unwrap().id;
+        let text_anchor = DrawerAnchor::Tile { panel: Panel::Toolbar, tile: text_tile };
+        let menu = desk.context_menu(ContextTarget::ToolVariants { anchor: text_anchor }).unwrap();
+        assert_eq!(
+            menu.sections[0].iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec!["Text", "Oval Balloon", "Rounded Balloon", "Cloud Balloon", "Burst Balloon", "Wavy Balloon"],
+        );
+        let wavy = ToolVariant::Balloon { shape: BalloonShape::Wavy };
+        desk.dispatch(UiAction::ChooseToolVariant { anchor: text_anchor, variant: wavy }).unwrap();
+        assert_eq!(desk.layer_interaction.tool, LayerCanvasTool::Balloon);
+        assert_eq!(desk.balloons.options.shape, BalloonShape::Wavy);
+        assert_eq!(desk.state().tool_slots.choices.get(&ToolSlotId::Text), Some(&wavy));
+    }
+
+    let unknown: ToolSlotMemory = serde_json::from_str(r#"{"choices":{"text":{"type":"future_tool"}},"fill_and_shape":{"type":"future_tool"}}"#).unwrap();
+    assert_eq!(unknown.choices.get(&ToolSlotId::Text), None);
+    assert_eq!(unknown.fill_and_shape, None);
+    let legacy_balloon = EditingState::restore(
+        r#"{"tool_slots":{"choices":{"text":{"type":"command","command":"balloon"}}}}"#,
+        &Localizer::shared(UiLanguage::English),
+    );
+    let mut legacy_s = session(Platform::Gtk);
+    legacy_s.restore_editing(legacy_balloon).unwrap();
+    assert_eq!(legacy_s.state.slot_variant(ToolSlotId::Text), ToolVariant::Command { command: CommandId::Text });
+}
+
 fn phone_tile_session(preset: WorkspacePreset, controls: &[ToolbarControl]) -> (UiSession<Recorder>, Vec<DrawerAnchor>) {
     let mut s = transform_pixels::bake_session(true);
     s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Android)).unwrap();
@@ -1477,7 +1637,7 @@ fn phone_fill_select_and_transform_tiles_match_desktop_sketch_in_every_workspace
     };
     let (fill_picker, fill_hold) = desktop_picker(anchors[0]);
     let (select_picker, select_hold) = desktop_picker(anchors[1]);
-    assert_eq!((fill_picker.0, fill_picker.1.as_str(), fill_picker.2.clone()), (DrawerPicker::FillAndShape, "Fill, Shape & Ruler", vec!["Fill".into(), "Gradient".into(), "Shape".into(), "Ruler".into()]));
+    assert_eq!((fill_picker.0, fill_picker.1.as_str(), fill_picker.2.clone()), (DrawerPicker::FillAndShape, "Fill, Shape & Text", vec!["Fill".into(), "Gradient".into(), "Shape".into(), "Text".into(), "Ruler".into()]));
     assert_eq!((select_picker.0, select_picker.1.as_str()), (DrawerPicker::Select, "Select"));
     assert!(select_picker.3.iter().any(|row| row == "Move") && select_picker.3.iter().any(|row| row == "Crop"));
 

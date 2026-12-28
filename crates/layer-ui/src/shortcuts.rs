@@ -1675,6 +1675,7 @@ mod tests {
             ToolVariant::BrushGroup { group: ToolGroup::Pen },
             ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Pencil as u32 },
             ToolVariant::Figure { shape: FigureShape::Rectangle },
+            ToolVariant::Balloon { shape: BalloonShape::Oval },
             ToolVariant::Ruler { kind: RulerKind::Straight },
             ToolVariant::Gradient { shape: layer_core::GradientShape::Linear },
         ];

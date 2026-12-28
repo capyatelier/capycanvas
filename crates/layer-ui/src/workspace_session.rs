@@ -563,6 +563,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let LayerCanvasTool::Ruler { kind } = state.canvas_tool {
             self.rulers.kind = kind;
         }
+        if let Some(shape) = [
+            state.tool_slots.choices.get(&ToolSlotId::Text).copied(),
+            state.tool_slots.fill_and_shape,
+        ].into_iter().flatten().find_map(|v| match v {
+            ToolVariant::Balloon { shape } => Some(shape),
+            _ => None,
+        }) {
+            self.balloons.options.shape = shape;
+            self.state.layer_tools.balloon_shape = shape;
+        }
         self.sync_restore_editing(state.tools, state.tool_slots);
         if prev_preset != active_preset || prev_tool != resolved_tool || prev_brush != next_brush {
             self.on_live_brush_switched();

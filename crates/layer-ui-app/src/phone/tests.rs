@@ -18949,7 +18949,7 @@ fn phone_select_and_fill_and_shape_sheets_show_their_titles_in_light_and_dark() 
     for dark in [false, true] {
         for (preset, sheets) in [
             (WorkspacePreset::Illustrator, vec![(select, "Select")]),
-            (WorkspacePreset::Photographer, vec![(select, "Select"), (fill, "Fill, Shape & Ruler")]),
+            (WorkspacePreset::Photographer, vec![(select, "Select"), (fill, "Fill, Shape & Text")]),
         ] {
             let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, preset);
             h.dark = dark;

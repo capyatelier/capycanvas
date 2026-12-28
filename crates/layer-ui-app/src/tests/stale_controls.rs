@@ -4550,7 +4550,7 @@ fn every_tool_list_row_selects_its_tool_from_tile_drawers_and_the_tool_set_panel
     };
     let tool = |h: &ReproHarness| {
         let s = h.session.state();
-        format!("{:?}", (s.layer_tools.tool, s.brush.tool, s.brush.preset, s.color_picker.style))
+        format!("{:?}", (s.layer_tools.tool, s.layer_tools.balloon_shape, s.brush.tool, s.brush.preset, s.color_picker.style))
     };
     for (platform, viewport) in [(Platform::Gtk, [1440.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
         let source = if viewport[0] < 600.0 { PointerSource::Touch { id: 90 } } else { PointerSource::Mouse { button: ctk::MouseButton::Primary } };

@@ -377,7 +377,17 @@ fn the_text_tool_shows_itself_in_the_tool_set() {
     let mut s = typing_session();
     invoke(&mut s, CommandId::Text);
     let labels: Vec<_> = s.current_tool_set().subtools.iter().map(|item| (item.label.to_string(), item.selected)).collect();
-    assert_eq!(labels, [("Text".to_owned(), true), ("Balloon".to_owned(), false)]);
+    assert_eq!(
+        labels,
+        [
+            ("Text".to_owned(), true),
+            ("Oval Balloon".to_owned(), false),
+            ("Rounded Balloon".to_owned(), false),
+            ("Cloud Balloon".to_owned(), false),
+            ("Burst Balloon".to_owned(), false),
+            ("Wavy Balloon".to_owned(), false),
+        ]
+    );
 }
 
 #[test]

@@ -10472,6 +10472,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.vector_editing = self.editing_vector_layer().is_some();
         self.state.layer_tools.texts_in_reach = self.editing_vector_layer().is_some_and(|layer| !self.texts_in_reach(layer).is_empty());
         self.state.layer_tools.tool = self.layer_interaction.tool;
+        self.state.layer_tools.balloon_shape = self.balloons.options.shape;
         let references = self.reference_selection();
         self.state.layer_tools.can_reference = !references.is_empty();
         self.state.layer_tools.can_delete = self.selection_masks.quick() ||

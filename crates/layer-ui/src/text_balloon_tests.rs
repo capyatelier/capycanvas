@@ -43,7 +43,14 @@ fn double_click_canvas(s: &mut UiSession<Recorder>, first: u64, at: [f64; 2]) {
 fn balloon_sits_beside_text_in_slot_upgrades_saved_layouts_and_offers_tool_options() {
     assert_eq!(
         ToolSlotId::Text.variants(),
-        &[ToolVariant::Command { command: CommandId::Text }, ToolVariant::Command { command: CommandId::Balloon }]
+        &[
+            ToolVariant::Command { command: CommandId::Text },
+            ToolVariant::Balloon { shape: BalloonShape::Oval },
+            ToolVariant::Balloon { shape: BalloonShape::Rounded },
+            ToolVariant::Balloon { shape: BalloonShape::Cloud },
+            ToolVariant::Balloon { shape: BalloonShape::Burst },
+            ToolVariant::Balloon { shape: BalloonShape::Wavy },
+        ]
     );
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
         let layout = preset.layout(Platform::Gtk);
@@ -73,7 +80,17 @@ fn balloon_sits_beside_text_in_slot_upgrades_saved_layouts_and_offers_tool_optio
     invoke(&mut s, CommandId::Balloon);
     assert_eq!(s.state.tool_extra.len(), 2);
     let labels: Vec<_> = s.current_tool_set().subtools.iter().map(|i| (i.label.to_string(), i.selected)).collect();
-    assert_eq!(labels, [("Text".to_owned(), false), ("Balloon".to_owned(), true)]);
+    assert_eq!(
+        labels,
+        [
+            ("Text".to_owned(), false),
+            ("Oval Balloon".to_owned(), true),
+            ("Rounded Balloon".to_owned(), false),
+            ("Cloud Balloon".to_owned(), false),
+            ("Burst Balloon".to_owned(), false),
+            ("Wavy Balloon".to_owned(), false),
+        ]
+    );
     assert_eq!(s.balloons.options.margin, None);
     let def_margin = super::text_balloon::default_margin_px(s.text_size()) as f32;
     assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "balloon_margin").unwrap().value, def_margin);

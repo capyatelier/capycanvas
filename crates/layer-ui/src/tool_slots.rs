@@ -20,10 +20,11 @@ pub enum ToolVariant {
     BrushSet { set: crate::brush_library::SetKey },
     BrushPreset { id: u32 },
     Figure { shape: FigureShape },
+    Balloon { shape: BalloonShape },
     Ruler { kind: RulerKind },
     Gradient {shape:layer_core::GradientShape},
 }
-const FILL_AND_SHAPE_SETS: [ToolSlotId; 4] = [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure, ToolSlotId::Ruler];
+const FILL_AND_SHAPE_SETS: [ToolSlotId; 5] = [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure, ToolSlotId::Text, ToolSlotId::Ruler];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -516,7 +517,16 @@ impl ToolSlotId {
                     ]
                 }
             }
-            Self::Text => const { &[command(C::Text), command(C::Balloon)] },
+            Self::Text => const {
+                &[
+                    command(C::Text),
+                    V::Balloon { shape: BalloonShape::Oval },
+                    V::Balloon { shape: BalloonShape::Rounded },
+                    V::Balloon { shape: BalloonShape::Cloud },
+                    V::Balloon { shape: BalloonShape::Burst },
+                    V::Balloon { shape: BalloonShape::Wavy },
+                ]
+            },
             Self::Ruler => {
                 const {
                     &[
@@ -579,6 +589,7 @@ impl ToolSlotId {
             Self::ManualSelection => CommandId::Select.localized_label(localization).to_string(),
             Self::Operation => CommandId::Move.localized_label(localization).to_string(),
             Self::Figure => CommandId::Figure.localized_label(localization).to_string(),
+            Self::Text => CommandId::Text.localized_label(localization).to_string(),
             Self::Ruler => CommandId::Ruler.localized_label(localization).to_string(),
             Self::Blend => CommandId::Blend.localized_label(localization).to_string(),
             Self::Retouch | Self::PhotoRetouch => ToolGroup::Retouch.localized_label(localization).to_string(),
@@ -623,6 +634,7 @@ impl ToolVariant {
             },
             Self::BrushPreset { id } => preset(id).map(|_| tools::tool(id).command()).unwrap_or(CommandId::Brush),
             Self::Figure { .. } => CommandId::Figure,
+            Self::Balloon { .. } => CommandId::Balloon,
             Self::Ruler { .. } => CommandId::Ruler,
             Self::Gradient { .. } => CommandId::Gradient,
         }
@@ -659,6 +671,7 @@ impl ToolVariant {
                 FigureShape::Star => "star",
                 FigureShape::Path => "path",
             },
+            Self::Balloon { shape } => shape.icon(),
             Self::Ruler { kind } => match kind {
                 RulerKind::Straight => "ruler",
                 RulerKind::Radial => "ruler-radial",
@@ -712,6 +725,7 @@ impl ToolVariant {
             } => MessageId::TOOL_FIGURES_PATH,
             Self::Figure { shape: FigureShape::Polygon } => MessageId::TOOL_FIGURES_POLYGON,
             Self::Figure { shape: FigureShape::Star } => MessageId::TOOL_FIGURES_STAR,
+            Self::Balloon { shape } => shape.variant_label_id(),
             Self::Ruler {
                 kind: RulerKind::Straight,
             } => MessageId::TOOL_RULERS_STRAIGHT,
@@ -737,6 +751,7 @@ impl ToolVariant {
         let tool = state.layer_tools.tool;
         Some(match tool {
             LayerCanvasTool::Figure { shape, .. } => Self::Figure { shape },
+            LayerCanvasTool::Balloon => Self::Balloon { shape: state.layer_tools.balloon_shape },
             LayerCanvasTool::Ruler { kind } => Self::Ruler { kind },
             LayerCanvasTool::Gradient {shape}=>Self::Gradient {shape},
             LayerCanvasTool::Paint => command(state.brush.tool.command()),
@@ -747,7 +762,6 @@ impl ToolVariant {
                     LayerCanvasTool::Move => CommandId::Move,
                     LayerCanvasTool::EditPoints => CommandId::EditPoints,
                     LayerCanvasTool::Text => CommandId::Text,
-                    LayerCanvasTool::Balloon => CommandId::Balloon,
                     LayerCanvasTool::Transform => CommandId::ScaleRotate,
                     LayerCanvasTool::Region { fill: true, .. } => CommandId::Fill,
                     LayerCanvasTool::LassoFill => CommandId::LassoFill,
@@ -1238,6 +1252,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     },
                 },
             },
+            ToolVariant::Balloon { shape } => UiAction::Balloon { action: BalloonAction::SetShape { shape } },
             ToolVariant::Ruler { kind } => UiAction::Layer {
                 action: LayerAction::Tool {
                     tool: LayerCanvasTool::Ruler { kind },
@@ -1508,7 +1523,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolSlotId::Fill => (l.text(MessageId::COMMAND_FILL), "fill"),
             ToolSlotId::Gradient => (l.text(MessageId::COMMAND_GRADIENT), "gradient"),
             ToolSlotId::Figure => (l.text(MessageId::TOOL_PICKER_SET_SHAPE), "figure"),
+            ToolSlotId::Text => (l.text(MessageId::COMMAND_TEXT), "text"),
             _ => (l.text(MessageId::COMMAND_RULER), "ruler"),
+        };
+        let english = searching.then(|| Localizer::shared(UiLanguage::English));
+        let matches_variant = |variant: ToolVariant, item_label: &str| {
+            if item_label.to_lowercase().contains(&needle) { return true; }
+            let Some(en) = english.as_ref() else { return false };
+            if variant.label(en).to_lowercase().contains(&needle) { return true; }
+            match variant {
+                ToolVariant::Balloon { .. } => [
+                    l.text(MessageId::COMMAND_BALLOON),
+                    en.text(MessageId::COMMAND_BALLOON),
+                    l.text(MessageId::COMMANDS_ALIAS_BALLOON),
+                    en.text(MessageId::COMMANDS_ALIAS_BALLOON),
+                ].iter().any(|s| s.to_lowercase().contains(&needle)),
+                ToolVariant::Command { command: CommandId::Text } => [
+                    l.text(MessageId::COMMANDS_ALIAS_TEXT),
+                    en.text(MessageId::COMMANDS_ALIAS_TEXT),
+                ].iter().any(|s| s.to_lowercase().contains(&needle)),
+                _ => false,
+            }
         };
         let mut sets = Vec::with_capacity(FILL_AND_SHAPE_SETS.len());
         let mut rows = Vec::new();
@@ -1523,10 +1558,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 selected: !searching && slot == active_set,
                 start: DrawerPickerSetStart::Joined,
             });
-            let set_hit = searching && label.to_lowercase().contains(&needle);
+            let set_hit = searching
+                && (label.to_lowercase().contains(&needle)
+                    || english.as_ref().is_some_and(|en| slot.label(en).to_lowercase().contains(&needle)));
             if searching || slot == active_set {
                 for (variant, item) in choices {
-                    if !searching || set_hit || item.label.to_lowercase().contains(&needle) {
+                    if !searching || set_hit || matches_variant(variant, &item.label) {
                         rows.push(DrawerPickerRow {
                             key: DrawerPickerRowKey::Tool { variant },
                             location: searching.then(|| label.to_string()),
