@@ -9,8 +9,8 @@ const CLOSE_ICON: &str = "window-close-symbolic";
 const PHONE_DOCK_MAX_WIDTH: f32 = 520.0;
 const PHONE_DOCK_MAX_HEIGHT: f32 = 380.0;
 const DAMAGE_EXPAND: f32 = 12.0;
-const BASE_HIGHLIGHT_MIN_W: f32 = 8.0;
-const BASE_HIGHLIGHT_ALPHA: f32 = 0.35;
+const MARKED_BASE_MIN_W: f32 = 8.0;
+const MARKED_BASE_ALPHA: f32 = 0.35;
 const MIN_BTN_W_PHONE: f32 = 44.0;
 const MIN_BTN_W_DESKTOP: f32 = 52.0;
 const MIN_BTN_H_TOUCH: f32 = 36.0;
@@ -47,7 +47,7 @@ impl ReadingPopoverButton {
 
 pub struct ReadingPopoverSpec<'a> {
     pub base: &'a str,
-    pub base_highlight: Option<(u32, u32)>,
+    pub marked_base: Option<(u32, u32)>,
     pub error: Option<&'a str>,
     pub anchor_rect: [f32; 4],
     pub vertical: bool,
@@ -69,7 +69,7 @@ pub struct ReadingPopoverLayout {
     pub card: Rect,
     pub damage: Rect,
     pub base: Rect,
-    pub base_highlight: Option<Rect>,
+    pub marked_base: Option<Rect>,
     pub input: Rect,
     pub error: Option<Rect>,
     pub buttons: Vec<(ReadingPopoverButton, Rect, String, bool)>,
@@ -182,11 +182,11 @@ pub fn layout_reading_popover<T, O>(
     });
     let base_w = close.map_or(content_w, |c| (c.x - gap - (card.x + pad)).max(MIN_BASE_W));
     let base = Rect::new(card.x + pad, card.y + pad, base_w, base_h);
-    let base_highlight = spec.base_highlight.and_then(|(hs, he)| {
+    let marked_base = spec.marked_base.and_then(|(hs, he)| {
         let (s, e) = ((hs as usize).min(spec.base.len()), (he as usize).min(spec.base.len()));
         (s < e && spec.base.is_char_boundary(s) && spec.base.is_char_boundary(e)).then(|| {
             let x0 = measure_text(out, &spec.base[..s], m.typography.body);
-            let w = measure_text(out, &spec.base[s..e], m.typography.body).max(BASE_HIGHLIGHT_MIN_W);
+            let w = measure_text(out, &spec.base[s..e], m.typography.body).max(MARKED_BASE_MIN_W);
             Rect::new(base.x + x0, base.y, w.min(base.width - x0), base.height)
         })
     });
@@ -215,7 +215,7 @@ pub fn layout_reading_popover<T, O>(
         buttons.push((ReadingPopoverButton::Cancel, r, String::new(), true));
     }
     let damage = card.expand(DAMAGE_EXPAND).intersect(Rect::new(0.0, 0.0, spec.viewport[0], spec.viewport[1]));
-    ReadingPopoverLayout { card, damage, base, base_highlight, input, error, buttons }
+    ReadingPopoverLayout { card, damage, base, marked_base, input, error, buttons }
 }
 
 pub fn paint_reading_popover_chrome<T, O>(
@@ -232,10 +232,10 @@ pub fn paint_reading_popover_chrome<T, O>(
         .border(menu.surface.border)
         .shadow(menu.surface.shadow)
         .finish();
-    if let Some(hl) = layout.base_highlight {
-        out.declare(hl)
+    if let Some(mark) = layout.marked_base {
+        out.declare(mark)
             .radii(Radii::uniform(theme.metrics.form.name_error_radius))
-            .fill(theme.palette.error.with_alpha(BASE_HIGHLIGHT_ALPHA))
+            .fill(theme.palette.error.with_alpha(MARKED_BASE_ALPHA))
             .finish();
     }
     paint_text(out, theme, layout.base, base, TextRole::Body, TextAlign::Start);

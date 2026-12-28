@@ -354,6 +354,16 @@ pub(crate) mod tests {
         };
         assert_eq!(tap(&mut host, true, next_rect, 21), [TextAction::ReadingNext]);
         assert_eq!(host.focused_a11y_node(), Some(crate::a11y::reading_input_node_id()), "Next keeps input focused");
+        let done_pos = [done_rect.x + done_rect.width * 0.5, done_rect.y + done_rect.height * 0.5];
+        let off_pos = [done_rect.max_x() + 200.0, done_rect.max_y() + 200.0];
+        let slide_down = host.touch_event(1, ContactPhase::Down, done_pos, [1400., 900.], 23);
+        let slide_move = host.touch_event(1, ContactPhase::Move, off_pos, [1400., 900.], 24);
+        let slide_up = host.touch_event(1, ContactPhase::Up, off_pos, [1400., 900.], 24);
+        assert!(
+            sent(slide_down).is_empty() && sent(slide_move).is_empty() && sent(slide_up).is_empty(),
+            "sliding off a reading button before lifting cancels the press"
+        );
+        assert!(!host.has_pointer_capture(), "lifting off a button releases capture");
         assert_eq!(tap(&mut host, false, done_rect, 25), [TextAction::AcceptReading]);
 
         assert!(host.set_window_active(false), "host blur never applies or cancels");

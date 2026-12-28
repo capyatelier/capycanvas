@@ -6,7 +6,7 @@ use ctk::text_edit::{
     KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP,
 };
 use ctk::{
-    ImeCursorState, ImeEvent, Interaction, KeyPress, LocalHit, PointerEvent, PointerPhase,
+    ImeCursorState, ImeEvent, Interaction, KeyPress, LocalHit, PointerEvent,
     TextField, TextFieldEvent, TextFieldKind, TextFieldView, Update,
 };
 use ctk_scene::CursorIcon;
@@ -99,7 +99,6 @@ pub(crate) struct ReadingPopoverHost {
     blur_target: Option<(Arc<str>, u64)>,
     paste_rev: Option<u64>,
     pending_history: bool,
-    pressed_button: Option<ReadingPopoverButton>,
 }
 
 impl Default for ReadingPopoverHost {
@@ -113,7 +112,6 @@ impl Default for ReadingPopoverHost {
             blur_target: None,
             paste_rev: None,
             pending_history: false,
-            pressed_button: None,
         }
     }
 }
@@ -134,7 +132,6 @@ impl ReadingPopoverHost {
                 self.target_key = None;
                 self.blur_target = None;
                 self.pending_history = false;
-                self.pressed_button = None;
                 return ReadingSync::Closed;
             }
             return ReadingSync::Keep;
@@ -148,7 +145,6 @@ impl ReadingPopoverHost {
             }
             self.open_rev = Some(view.field_revision);
             self.target_key = Some((view.base.clone(), view.field_revision));
-            self.pressed_button = None;
             return ReadingSync::FocusField;
         }
         self.field.set_scale(scale);
@@ -216,7 +212,7 @@ pub(crate) fn build(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>
 
     let layout = layout_reading_popover(out, &theme, &ReadingPopoverSpec {
         base: &view.base,
-        base_highlight: view.base_highlight,
+        marked_base: view.base_highlight,
         error: view.error.as_deref(),
         anchor_rect: view.anchor_rect,
         vertical: view.vertical,
@@ -358,24 +354,7 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
             ReadingPopoverButton::Done | ReadingPopoverButton::Cancel => true,
         });
         if !enabled { return Update::consumed(); }
-        return match ev.phase {
-            PointerPhase::Down => {
-                ctx.state_mut().reading.pressed_button = Some(button);
-                Update::consumed().with_capture()
-            }
-            PointerPhase::Up if ctx.state_mut().reading.pressed_button.take() == Some(button) => {
-                trigger_button(ctx, button).with_release()
-            }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                ctx.state_mut().reading.pressed_button = None;
-                Update::consumed().with_release()
-            }
-            _ => Update::consumed(),
-        };
-    }
-    if ctx.state().reading.pressed_button.is_some() && matches!(ev.phase, PointerPhase::Up | PointerPhase::Cancel) {
-        ctx.state_mut().reading.pressed_button = None;
-        return Update::consumed().with_release();
+        return ctk::button_pointer_update(ev, || trigger_button(ctx, button));
     }
     if part == PART_SURFACE { return Update::consumed(); }
     Update::ignored()
