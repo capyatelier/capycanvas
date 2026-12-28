@@ -1172,7 +1172,7 @@ pub(super) fn properties(
     let vector = matches!(layer.content, OccurrenceContent::Vector(_));
     let layer_type = match layer.kind() {
         LayerKind::Paint => l.text(MessageId::RESOURCES_LAYER_TYPE_PAINT),
-        LayerKind::Object if vector && (text.is_some() || scene.vector_layer(handle).is_some_and(super::text_typing::holds_only_texts)) => l.text(MessageId::RESOURCES_LAYER_TYPE_TEXT),
+        LayerKind::Object if vector && scene.vector_layer(handle).is_some_and(super::text_typing::holds_only_texts) => l.text(MessageId::RESOURCES_LAYER_TYPE_TEXT),
         LayerKind::Object if vector => l.text(MessageId::RESOURCES_LAYER_TYPE_VECTOR),
         LayerKind::Object => Arc::from(""),
         LayerKind::Group => l.text(MessageId::RESOURCES_LAYER_TYPE_GROUP),

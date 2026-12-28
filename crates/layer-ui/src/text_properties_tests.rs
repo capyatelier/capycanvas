@@ -957,6 +957,7 @@ mod text_properties_tests {
         assert!(ctrl(&s, "text_size").is_none());
         s.select_vector_items(layer, [first].into()).unwrap();
         s.refresh_document();
+        assert_eq!(s.state.layer_properties.layer_type, "Vector layer");
         assert!(ctrl(&s, "text_size").is_some(), "one picked text keeps its rows");
     }
 
