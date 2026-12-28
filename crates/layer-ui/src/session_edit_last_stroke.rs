@@ -807,7 +807,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some((before, value)) if value != before => {
                 if let Ok(released) = self.step_setting_edit(true, Some(value)) { self.defer_publication(released); }
             }
-            Some(_) => { self.cancel_active_setting_edit(); }
+            Some(_) => {
+                let regions = self.cancel_active_setting_edit();
+                self.defer_publication(UiChange { regions, ..Default::default() });
+            }
             None => {}
         }
         self.drop_held_curve();

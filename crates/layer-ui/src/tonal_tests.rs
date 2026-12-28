@@ -352,12 +352,14 @@ mod tonal_checks {
 
         contact(&mut s, 1, ContactPhase::Down, before);
         s.pen(event(&s, 1, PenPhase::Down, 0.5));
+        assert_ne!(s.changed(0, false).regions & regions::BRUSH, 0, "the control is redrawn at rest");
         s.pen(event(&s, 2, PenPhase::Cancel, 0.5));
         assert_eq!(lower(&s), before, "a resting finger changes nothing");
 
         contact(&mut s, 2, ContactPhase::Down, before);
         contact(&mut s, 2, ContactPhase::Move, before - 2.0);
         s.pen(event(&s, 3, PenPhase::Down, 0.5));
+        assert_ne!(s.changed(0, false).regions & regions::BRUSH, 0, "the control is redrawn where the finger left it");
         assert_eq!(lower(&s), before - 2.0);
         contact(&mut s, 2, ContactPhase::Up, before - 3.0);
         assert_eq!(lower(&s), before - 2.0, "the late release belongs to a dropped drag");
