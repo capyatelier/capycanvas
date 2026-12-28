@@ -43,6 +43,8 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.SurroundingText
+import android.view.inputmethod.TextAttribute
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
@@ -101,6 +103,30 @@ object CtkShell {
             return true
         }
 
+        @SuppressLint("NewApi")
+        override fun replaceText(
+            start: Int,
+            end: Int,
+            text: CharSequence,
+            newCursorPosition: Int,
+            textAttribute: TextAttribute?,
+        ): Boolean {
+            val from = minOf(start, end).coerceAtLeast(0)
+            val to = maxOf(start, end).coerceAtLeast(from)
+            val input = textInput
+            if (from < to) {
+                val sameComposing = input.composeStart == from && input.composeEnd == to
+                if (!sameComposing) {
+                    if (input.composeStart >= 0 && input.composeEnd > input.composeStart) {
+                        nativeIme(2, "", 0, 0)
+                    }
+                    nativeIme(4, "", from, to)
+                }
+            }
+            nativeIme(1, text.toString(), 0, 0)
+            return true
+        }
+
         override fun finishComposingText(): Boolean {
             nativeIme(2, "", 0, 0)
             return true
@@ -114,6 +140,40 @@ object CtkShell {
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             nativeIme(3, "", beforeLength, afterLength)
             return true
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            val input = textInput
+            val start = input.selStart.coerceIn(0, input.text.length)
+            val end = input.selEnd.coerceIn(start, input.text.length)
+            var beforeUnits = 0
+            var remaining = beforeLength.coerceAtLeast(0)
+            var pos = start
+            while (remaining > 0 && pos > 0) {
+                val len = Character.charCount(Character.codePointBefore(input.text, pos))
+                pos -= len
+                beforeUnits += len
+                remaining--
+            }
+            var afterUnits = 0
+            remaining = afterLength.coerceAtLeast(0)
+            pos = end
+            while (remaining > 0 && pos < input.text.length) {
+                val len = Character.charCount(Character.codePointAt(input.text, pos))
+                pos += len
+                afterUnits += len
+                remaining--
+            }
+            return deleteSurroundingText(beforeUnits, afterUnits)
+        }
+
+        override fun getSurroundingText(beforeLength: Int, afterLength: Int, flags: Int): SurroundingText {
+            val input = textInput
+            val selStart = input.selStart.coerceIn(0, input.text.length)
+            val selEnd = input.selEnd.coerceIn(selStart, input.text.length)
+            val from = (selStart - beforeLength.coerceAtLeast(0)).coerceAtLeast(0)
+            val to = (selEnd + afterLength.coerceAtLeast(0)).coerceAtMost(input.text.length)
+            return SurroundingText(input.text.substring(from, to), selStart - from, selEnd - from, from)
         }
 
         override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
@@ -569,6 +629,7 @@ object CtkShell {
             outAttrs.imeOptions = input.imeOptions
             outAttrs.initialSelStart = input.selStart
             outAttrs.initialSelEnd = input.selEnd
+            outAttrs.setInitialSurroundingText(input.text)
             return TextConnection(this)
         }
 
