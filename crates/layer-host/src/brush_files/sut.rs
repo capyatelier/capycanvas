@@ -1238,11 +1238,10 @@ pub fn read_sut(
         if num("brushchangestrokecolor") == Some(1.0) && num("brushsubcolor") == Some(0.0) && let Some(amount) = share("brushstrokesubcolor") {
             settings.insert("stroke_secondary_jitter".into(), amount);
         }
-        let steady = ["flickerreductionbyspeed", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0));
-        let revision = num("brushuserevision").filter(|v| *v == 0.0 || *v == 1.0);
-        let strength = num("flickerreduction").filter(|v| (0.0..=100.0).contains(v));
-        if steady && let (Some(revision), Some(strength)) = (revision, strength) && (strength > 0.0 || revision == 0.0) {
-            settings.insert("smoothing_strength".into(), (strength / 100.0) as f32);
+        let stabilization = percent("flickerreduction", 0.0);
+        let post_correction = percent("brushrevision", 0.0).filter(|_| num("brushuserevision") == Some(1.0));
+        if let Some(strength) = stabilization.into_iter().chain(post_correction).reduce(f32::hypot) {
+            settings.insert("smoothing_strength".into(), strength.min(1.0));
         }
         let patterned = num("brushusepatternimage").is_none_or(|v| v != 0.0);
         let keys = if patterned { blob("brushpatternimagearray").map_or_else(Vec::new, pattern_keys) } else { Vec::new() };

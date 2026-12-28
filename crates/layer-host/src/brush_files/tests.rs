@@ -1265,11 +1265,11 @@ fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Off", "Unsaid", "Starts"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, FlickerReduction INTEGER, FlickerReductionBySpeed INTEGER, BrushUseRevision INTEGER, BrushRevisionBySpeed INTEGER, BrushSharpenCorner INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL, BrushSizeEffector BLOB)",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, FlickerReduction INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL, BrushSizeEffector BLOB)",
             vec![
-                vec![SqlValue::Int(1), SqlValue::Real(40.0), off(), off(), off(), on(), off(), off(), off(), SqlValue::Real(30.0), rising()],
-                vec![SqlValue::Int(2), SqlValue::Real(40.0), off(), missing(), off(), off(), off(), off(), missing(), SqlValue::Real(30.0), rising()],
-                vec![SqlValue::Int(3), SqlValue::Real(40.0), off(), off(), on(), off(), off(), on(), off(), SqlValue::Real(30.0), rising()],
+                vec![SqlValue::Int(1), SqlValue::Real(40.0), off(), off(), off(), SqlValue::Real(30.0), rising()],
+                vec![SqlValue::Int(2), SqlValue::Real(40.0), missing(), off(), missing(), SqlValue::Real(30.0), rising()],
+                vec![SqlValue::Int(3), SqlValue::Real(40.0), missing(), on(), off(), SqlValue::Real(30.0), rising()],
             ],
         ),
     ]);
@@ -1287,32 +1287,33 @@ fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off
 }
 
 #[test]
-fn clip_studio_fixed_stabilization_imports_its_strength() {
+fn clip_studio_stabilization_and_post_correction_import_as_smoothing() {
     let rows = [
-        ("Inker", Some(50), Some(0), Some(0), Some(0), Some(0.5)),
-        ("Chain", Some(50), Some(0), Some(1), Some(0), Some(0.5)),
-        ("Light", Some(6), Some(0), Some(0), Some(0), Some(0.06)),
-        ("Full", Some(100), Some(0), Some(1), Some(0), Some(1.0)),
-        ("Off", Some(0), Some(0), Some(0), Some(0), Some(0.0)),
-        ("Over", Some(101), Some(0), Some(0), Some(0), None),
-        ("Fire", Some(0), Some(0), Some(1), Some(0), None),
-        ("Speed", Some(50), Some(1), Some(0), Some(0), None),
-        ("Corner", Some(50), Some(0), Some(0), Some(1), None),
-        ("Unsaid", Some(50), Some(0), None, Some(0), None),
+        ("Inker", Some(50), Some(0), Some(0), Some(10), Some(0), Some(0.5)),
+        ("Chain", Some(30), Some(0), Some(1), Some(40), Some(0), Some(0.5)),
+        ("Light", Some(6), Some(0), Some(0), Some(10), Some(0), Some(0.06)),
+        ("Full", Some(100), Some(0), Some(1), Some(40), Some(0), Some(1.0)),
+        ("Off", Some(0), Some(0), Some(0), Some(10), Some(0), Some(0.0)),
+        ("Over", Some(101), Some(0), Some(0), Some(10), Some(0), None),
+        ("Fire", Some(0), Some(0), Some(1), Some(20), Some(0), Some(0.2)),
+        ("Speed", Some(0), Some(1), Some(0), Some(10), Some(0), Some(0.0)),
+        ("Corner", Some(50), Some(0), Some(0), Some(10), Some(1), Some(0.5)),
+        ("Finish", None, Some(0), Some(1), Some(20), Some(0), Some(0.2)),
+        ("Unsaid", None, None, None, Some(10), None, None),
     ];
     let int = |v: Option<i64>| v.map_or(SqlValue::Null, SqlValue::Int);
     let db = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, FlickerReduction INTEGER, FlickerReductionBySpeed INTEGER, BrushUseRevision INTEGER, BrushSharpenCorner INTEGER)",
-            rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Int(id), SqlValue::Real(40.0), int(row.1), int(row.2), int(row.3), int(row.4)]).collect(),
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, FlickerReduction INTEGER, FlickerReductionBySpeed INTEGER, BrushUseRevision INTEGER, BrushRevision INTEGER, BrushSharpenCorner INTEGER)",
+            rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Int(id), SqlValue::Real(40.0), int(row.1), int(row.2), int(row.3), int(row.4), int(row.5)]).collect(),
         ),
     ]);
     let read = read_sut(&db, "steady.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     for row in rows {
         let brush = read.manifest.brushes.iter().find(|b| b.name == row.0).unwrap();
-        assert_eq!(brush.settings.get("smoothing_strength").map(|v| (v * 1000.0).round() / 1000.0), row.5, "{}", row.0);
+        assert_eq!(brush.settings.get("smoothing_strength").map(|v| (v * 1000.0).round() / 1000.0), row.6, "{}", row.0);
     }
     let inker = read.manifest.brushes.iter().find(|b| b.name == "Inker").unwrap();
     let snapshot = inker.to_snapshot().unwrap();
