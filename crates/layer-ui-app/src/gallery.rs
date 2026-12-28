@@ -1676,6 +1676,8 @@ impl GalleryScreenComponent {
             GalleryPart::SidebarAddFolder,
             GalleryPart::SidebarTrash,
             GalleryPart::More,
+            GalleryPart::BulkMore,
+            GalleryPart::Files,
             GalleryPart::Back,
             GalleryPart::NewDrawing,
             GalleryPart::Import,
@@ -5639,6 +5641,135 @@ mod tests {
                     if outline.pointer.is_some_and(|p| !p.bounds().intersect(button.expand(2.0)).is_empty()))),
                     "{platform:?} {part:?}: the menu points at its button");
             }
+        }
+    }
+
+    const WIDE_BAR: [f32; 2] = [1600.0, 900.0];
+    const COMPACT_BAR: [f32; 2] = [800.0, 1280.0];
+
+    fn bar_view(selection: Option<&[GalleryItemKey]>) -> GalleryView {
+        use layer_ui::gallery::{FolderRole, GalleryAccessState, GalleryFolder, GalleryFolderKind, GalleryState};
+        let drawing = |folder: FolderId, path: &str, stack: Option<&str>| {
+            let GalleryItem::Drawing(base) = sample_drawing("Base", false, folder == FolderId::fallback()) else { unreachable!() };
+            GalleryDrawing { id: GalleryRef { folder, entry: GalleryEntryId(path.into()) }, name: path.into(), stack: stack.map(str::to_owned), ..base }
+        };
+        let folder = |id, role| GalleryFolder { id, role, kind: GalleryFolderKind::OnDevice, access: GalleryAccessState::Ready };
+        let mut state = GalleryState {
+            screen: ScreenMode::Gallery,
+            folders: vec![folder(FolderId::primary(), FolderRole::Primary), folder(FolderId::fallback(), FolderRole::Fallback)],
+            subdirectories: vec![(FolderId::primary(), "Empty".into())],
+            drawings: vec![
+                drawing(FolderId::primary(), "A.capy", None),
+                drawing(FolderId::primary(), "Work/B.capy", Some("Work")),
+                drawing(FolderId::fallback(), "Local.capy", None),
+            ],
+            select_mode: selection.is_some(),
+            ..GalleryState::default()
+        };
+        for key in selection.unwrap_or_default() {
+            match key {
+                GalleryItemKey::Drawing { target } => state.toggle_select(target.clone()),
+                GalleryItemKey::Folder { name } => state.toggle_select_folder(name.clone()),
+            }
+        }
+        let capabilities = layer_ui::gallery::GalleryCapabilities { photo_picker: true, ..Default::default() };
+        state.view(capabilities, false, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
+    }
+
+    fn bar_buttons(host: &mut WorkspaceHost, viewport: [f32; 2]) -> Vec<(accesskit::NodeId, accesskit::Node)> {
+        host.set_accessibility_active(true);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_500_000_000);
+        let bar = f64::from(layer_ui_kit::metrics::gallery::HEADER_SIZE.height());
+        host.build_accessibility_tree().nodes.into_iter()
+            .filter(|(_, node)| node.author_id().is_some_and(|id| id.starts_with("gallery-")) && node.bounds().is_some_and(|bounds| bounds.y1 <= bar))
+            .collect()
+    }
+
+    #[test]
+    fn a_screen_reader_click_on_every_bar_button_does_what_a_pointer_click_does_in_both_arrangements() {
+        use crate::tests::OutcomeActions;
+        let drawing = GalleryItemKey::Drawing { target: GalleryRef { folder: FolderId::fallback(), entry: GalleryEntryId("Local.capy".into()) } };
+        let selection = [drawing, GalleryItemKey::Folder { name: "Work".into() }];
+        let mut clicked = BTreeSet::new();
+        for viewport in [WIDE_BAR, COMPACT_BAR] {
+            for view in [bar_view(None), bar_view(Some(&selection))] {
+                let menu = |host: &WorkspaceHost| host.active_menu_popup().map(|popup| match &popup.kind {
+                    ctk::PopupKind::Menu { menu, .. } => menu.clone(),
+                    _ => panic!("a bar button opens a menu"),
+                });
+                for (id, node) in bar_buttons(&mut gallery_host(viewport, view.clone()), viewport) {
+                    let name = node.author_id().unwrap().to_owned();
+                    let mut spoken = gallery_host(viewport, view.clone());
+                    let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: id, data: None };
+                    let spoken_actions: Vec<UiAction> = spoken.apply_accessibility_action(request, 3).into_ui_actions().collect();
+                    let mut pressed = gallery_host(viewport, view.clone());
+                    let bounds = node.bounds().unwrap();
+                    let at = [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32];
+                    let pressed_actions: Vec<UiAction> = pressed.pointer_click(at, viewport, 2_000_000_000).into_ui_actions().collect();
+                    assert!(!pressed_actions.is_empty() || menu(&pressed).is_some(), "{name} at {viewport:?} does something");
+                    assert_eq!((spoken_actions, menu(&spoken)), (pressed_actions, menu(&pressed)), "{name} at {viewport:?}");
+                    clicked.insert(name);
+                }
+            }
+        }
+        for name in ["gallery-files", "gallery-import", "gallery-more", "gallery-bulk-more", "gallery-bulk-move-primary", "gallery-select", "gallery-select-done"] {
+            assert!(clicked.contains(name), "{name} in {clicked:?}");
+        }
+    }
+
+    #[test]
+    fn the_compact_selection_bar_offers_every_action_of_the_wide_one_in_the_same_state() {
+        let target = |folder, path: &str| GalleryItemKey::Drawing { target: GalleryRef { folder, entry: GalleryEntryId(path.into()) } };
+        let folder = |name: &str| GalleryItemKey::Folder { name: name.into() };
+        let offered = |viewport, view: &GalleryView| -> BTreeMap<String, bool> {
+            let mut host = gallery_host(viewport, view.clone());
+            let buttons = bar_buttons(&mut host, viewport);
+            let mut offered: BTreeMap<String, bool> = buttons.iter()
+                .filter(|(_, node)| node.author_id().is_some_and(|id| id.contains("-bulk-") || id.contains("-select-")))
+                .map(|(_, node)| (node.label().unwrap().to_owned(), !node.is_disabled())).collect();
+            if offered.remove("More").is_some() {
+                let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::BulkMore)), viewport, 2_000_000_000);
+                let menu = host.active_menu_popup().expect("More opens its menu");
+                offered.extend(menu.items.iter().filter(|item| item.action.is_some()).map(|item| (item.label.to_string(), item.enabled)));
+            }
+            offered
+        };
+        let (primary, local) = (target(FolderId::primary(), "A.capy"), target(FolderId::fallback(), "Local.capy"));
+        for (selection, moves) in [
+            (vec![], false),
+            (vec![primary.clone()], false),
+            (vec![local.clone()], true),
+            (vec![primary, local.clone()], true),
+            (vec![folder("Work")], false),
+            (vec![folder("Empty")], false),
+            (vec![folder("Empty"), local], true),
+        ] {
+            let view = bar_view(Some(&selection));
+            let wide = offered(WIDE_BAR, &view);
+            assert_eq!(wide.keys().any(|label| label.starts_with("Move to App storage") || label.starts_with("Move to Capy")), moves, "{selection:?}: {wide:?}");
+            assert_eq!(wide.get("Duplicate"), Some(&!selection.is_empty()), "{selection:?}");
+            assert_eq!(offered(COMPACT_BAR, &view), wide, "{selection:?}");
+        }
+    }
+
+    #[test]
+    fn a_bar_menu_closes_when_the_window_changes_to_an_arrangement_without_its_button() {
+        let browsing = bar_view(None);
+        let selecting = bar_view(Some(&[GalleryItemKey::Folder { name: "Work".into() }]));
+        for (view, part, from, to, stays) in [
+            (&browsing, GalleryPart::Files, WIDE_BAR, COMPACT_BAR, false),
+            (&browsing, GalleryPart::Import, WIDE_BAR, COMPACT_BAR, false),
+            (&browsing, GalleryPart::More, COMPACT_BAR, WIDE_BAR, false),
+            (&selecting, GalleryPart::BulkMore, COMPACT_BAR, WIDE_BAR, false),
+            (&browsing, GalleryPart::Files, WIDE_BAR, [1500.0, 900.0], true),
+            (&browsing, GalleryPart::More, COMPACT_BAR, [780.0, 1280.0], true),
+        ] {
+            let mut host = gallery_host(from, view.clone());
+            let _ = host.pointer_click(rect_center(gallery_part_rect(&host, part)), from, 2_000_000_000);
+            let _ = host.build_scene(from, 1.0, Some(false), 3_000_000_000);
+            assert!(host.active_menu_popup().is_some(), "{part:?} opens its menu and keeps it");
+            let _ = host.build_scene(to, 1.0, Some(false), 4_000_000_000);
+            assert_eq!(host.active_menu_popup().is_some(), stays, "{part:?} from {from:?} to {to:?}");
         }
     }
 

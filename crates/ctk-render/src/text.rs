@@ -811,7 +811,7 @@ fn truncate_with_ellipsis(
         .chain(tail.char_indices().map(|(i, c)| i + c.len_utf8()))
         .collect();
     let mut scratch = String::with_capacity(tail.len() + 4);
-    let (mut lo, mut hi, mut best) = (0usize, boundaries.len() - 1, 0usize);
+    let (mut lo, mut hi, mut best) = (0usize, boundaries.len() - 1, None);
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let end = boundaries[mid];
@@ -822,7 +822,7 @@ fn truncate_with_ellipsis(
         let fits = probe.len() == 1
             && probe.lines().next().is_some_and(|l| l.metrics().advance <= limit_w + OVERFLOW_TOLERANCE_PX);
         if fits {
-            best = end;
+            best = Some(end);
             lo = mid + 1;
         } else if mid == 0 {
             break;
@@ -830,7 +830,7 @@ fn truncate_with_ellipsis(
             hi = mid - 1;
         }
     }
-    format!("{prefix}{}…", tail[..best].trim_end())
+    best.map_or_else(String::new, |best| format!("{prefix}{}…", tail[..best].trim_end()))
 }
 
 fn is_emoji_codepoint(ch: char) -> bool {

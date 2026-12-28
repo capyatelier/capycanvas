@@ -79,6 +79,11 @@ pub fn measure_ellipsis<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &BreadcrumbT
     (ctx.measure_text(BREADCRUMB_ELLIPSIS, tokens.text, None).width + bm::PAD_X * 2.0).ceil()
 }
 
+pub fn breadcrumb_min_width(widths: &[f32], ellipsis_width: f32) -> f32 {
+    let parents = if widths.len() > 1 { ellipsis_width + bm::SEPARATOR_WIDTH } else { 0.0 };
+    parents + widths.last().map_or(0.0, |current| current.min(bm::CURRENT_MIN_WIDTH))
+}
+
 fn collapse(count: usize, collapsed: usize) -> (Vec<Option<usize>>, Range<usize>) {
     if collapsed == 0 {
         return ((0..count).map(Some).collect(), 0..0);
@@ -101,7 +106,7 @@ pub fn layout_breadcrumb(
     rtl: bool,
 ) -> Vec<CrumbPlace> {
     let count = widths.len();
-    if count == 0 || available <= 0.0 {
+    if widths.last().is_none_or(|current| available < current.min(ellipsis_width)) {
         return Vec::new();
     }
     let separator = bm::SEPARATOR_WIDTH;
@@ -112,7 +117,8 @@ pub fn layout_breadcrumb(
     let (pieces, covers) = (0..count)
         .map(|collapsed| collapse(count, collapsed))
         .find(|(pieces, _)| total(pieces) <= available)
-        .unwrap_or_else(|| collapse(count, count - 1));
+        .or_else(|| (breadcrumb_min_width(widths, ellipsis_width) <= available).then(|| collapse(count, count - 1)))
+        .unwrap_or_else(|| (vec![Some(count - 1)], 0..0));
     let leading = total(&pieces[..pieces.len() - 1]) + if pieces.len() > 1 { separator } else { 0.0 };
     let mut places = Vec::with_capacity(pieces.len() * 2);
     let mut cursor = 0.0;
@@ -126,7 +132,7 @@ pub fn layout_breadcrumb(
             places.push(CrumbPlace::Separator { rect: place(cursor, separator) });
             cursor += separator;
         }
-        let width = if n == last { width_of(&piece).min((available - leading).max(0.0)) } else { width_of(&piece) };
+        let width = if n == last { width_of(&piece).min(available - leading) } else { width_of(&piece) };
         let rect = place(cursor, width);
         places.push(match piece {
             Some(index) => CrumbPlace::Segment { index, rect },
@@ -201,10 +207,30 @@ mod tests {
         assert_eq!(widths_of(&at(full - 1.0)), ["0", "›", "…1-2", "›", "2", "›", "3"]);
         assert_eq!(widths_of(&at(100.0 + 30.0 + 140.0 + sep * 2.0)), ["0", "›", "…1-3", "›", "3"]);
         assert_eq!(widths_of(&at(30.0 + 140.0 + sep)), ["…0-3", "›", "3"]);
-        let squeezed = at(30.0 + 60.0 + sep);
+        let squeezed = at(30.0 + bm::CURRENT_MIN_WIDTH + sep);
         assert_eq!(widths_of(&squeezed), ["…0-3", "›", "3"]);
-        assert_eq!(squeezed.last().unwrap().rect().width, 60.0);
-        assert!(squeezed.last().unwrap().rect().max_x() <= 30.0 + 60.0 + sep + 0.01);
+        assert_eq!(squeezed.last().unwrap().rect().width, bm::CURRENT_MIN_WIDTH);
+        assert_eq!(widths_of(&at(30.0 + bm::CURRENT_MIN_WIDTH + sep - 1.0)), ["3"], "no room for both leaves the current name");
+    }
+
+    #[test]
+    fn a_breadcrumb_never_leaves_its_space_and_never_leaves_an_empty_part() {
+        for widths in [&[140.0][..], &[25.0], &[100.0, 25.0], &[100.0, 140.0], &[100.0, 120.0, 90.0, 140.0]] {
+            assert_eq!(breadcrumb_min_width(&widths[..1], 30.0), widths[0].min(bm::CURRENT_MIN_WIDTH), "a name alone needs no more than itself");
+            for rtl in [false, true] {
+                for tenth in -20..6000 {
+                    let available = tenth as f32 * 0.1;
+                    let places = layout_breadcrumb(widths, 30.0, 500.0, available, 0.0, 34.0, rtl);
+                    let case = format!("{widths:?} in {available} rtl={rtl}: {places:?}");
+                    let (left, right) = if rtl { (500.0 - available, 500.0) } else { (500.0, 500.0 + available) };
+                    assert!(places.iter().all(|p| p.rect().x >= left - 0.01 && p.rect().max_x() <= right + 0.01 && p.rect().width >= 14.0), "{case}");
+                    let last = widths.len() - 1;
+                    assert_eq!(places.is_empty(), available < widths[last].min(30.0), "{case}");
+                    assert!(places.last().is_none_or(|p| matches!(p, CrumbPlace::Segment { index, .. } if *index == last)), "{case}");
+                    assert_eq!(places.len() > 1, widths.len() > 1 && available >= breadcrumb_min_width(widths, 30.0), "{case}");
+                }
+            }
+        }
     }
 
     #[test]

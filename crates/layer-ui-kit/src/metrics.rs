@@ -256,6 +256,7 @@ pub mod breadcrumb {
     pub const SEPARATOR_WIDTH: f32 = 14.0;
     pub const SEPARATOR_ICON: f32 = 14.0;
     pub const CURRENT_WEIGHT: f32 = 600.0;
+    pub const CURRENT_MIN_WIDTH: f32 = 80.0;
 }
 
 pub mod gallery {

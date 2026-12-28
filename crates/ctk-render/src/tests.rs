@@ -1971,6 +1971,35 @@ fn a_letter_without_a_font_leaves_its_place_empty_while_a_font_is_awaited() {
 }
 
 #[test]
+fn ellipsized_text_draws_only_what_fits_down_to_nothing() {
+    let (device, _) = headless_device();
+    let mut atlas = crate::text::GlyphAtlas::new(&device);
+    let mut shaper = crate::TextShaper::default();
+    let run = |text: &str, width: f32, truncate| {
+        TextRun::new(text, Rect::new(0.0, 0.0, width, 20.0), 14.0, [1.0; 4], TransformId::ROOT, None, EffectId::ROOT)
+            .with_max_lines(Some(1))
+            .with_truncate(truncate)
+    };
+    for scale in [1.0, 2.0] {
+        let mut advance = |text: &str| shaper.layout(text, run(text, 0.0, TextTruncate::Ellipsis).style(), scale, ctk_scene::TextAlign::Start, None).width() / scale;
+        let (ellipsis, name) = (advance("…"), advance("Capy Canvas"));
+        let mut glyphs = |width: f32, truncate| -> Vec<u16> {
+            atlas.shape_text_run(&run("Capy Canvas", width, truncate), scale).glyphs.iter().map(|glyph| glyph.glyph_id).collect()
+        };
+        let whole = glyphs(0.0, TextTruncate::None);
+        assert_eq!(whole.len(), "Capy Canvas".len(), "text without an ellipsis is not limited by an empty box");
+        assert_eq!(glyphs(name, TextTruncate::Ellipsis), whole, "an exact fit keeps every letter");
+        let only = glyphs(ellipsis, TextTruncate::Ellipsis);
+        assert_eq!(only.len(), 1, "an exact fit keeps the ellipsis");
+        let shortened = glyphs(name - 2.0, TextTruncate::Ellipsis);
+        assert!(shortened.len() < whole.len() && shortened.last() == only.last(), "{shortened:?}");
+        for width in [0.25, ellipsis * 0.5, ellipsis - 1.0] {
+            assert!(glyphs(width, TextTruncate::Ellipsis).is_empty(), "{width} of {ellipsis}");
+        }
+    }
+}
+
+#[test]
 fn glyph_atlas_makes_room_for_new_text_by_dropping_glyphs_earlier_frames_drew() {
     let (device, queue) = headless_device();
     let mut atlas = crate::text::GlyphAtlas::new(&device);

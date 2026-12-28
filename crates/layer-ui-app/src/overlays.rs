@@ -1148,13 +1148,13 @@ fn menu_is_live(
                     crate::gallery::gallery_menu_live(state, snap, key, opener, node)
                 })
         }
-        AppPopupKey::GalleryMore
-        | AppPopupKey::GalleryFiles
-        | AppPopupKey::GalleryImport
-        | AppPopupKey::GalleryNew
-        | AppPopupKey::GalleryBulkMore
-        | AppPopupKey::GalleryEmpty
-        | AppPopupKey::GalleryCapy => {
+        AppPopupKey::GalleryMore | AppPopupKey::GalleryFiles | AppPopupKey::GalleryImport | AppPopupKey::GalleryBulkMore => {
+            snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
+                && checked.zip(opener.and_then(|(_, node)| node)).is_none_or(|((hits, parts), node)| {
+                    hits.iter().any(|(_, h)| parts.gallery(*h).is_some_and(|part| part.node() == node))
+                })
+        }
+        AppPopupKey::GalleryNew | AppPopupKey::GalleryEmpty | AppPopupKey::GalleryCapy => {
             snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
         }
         AppPopupKey::TextEdit => true,

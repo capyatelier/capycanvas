@@ -90,6 +90,7 @@ struct Bar {
     import_menu: bool,
     import_label: &'static str,
     files_label: Option<&'static str>,
+    language: Option<layer_ui::UiLanguage>,
 }
 
 impl Bar {
@@ -116,6 +117,7 @@ impl Bar {
             import_menu: false,
             import_label: "Import",
             files_label: None,
+            language: None,
         }
     }
 
@@ -141,6 +143,30 @@ impl Bar {
         ctk::with_shared_measurer(|m| {
             m.fonts().wait_until_ready();
             m.sync_fonts();
+        });
+        use layer_ui::MessageId as Id;
+        let loc = self.language.map(layer_ui::Localizer::shared);
+        let [select, done, select_all, count, share, duplicate, stack, move_to, ungroup, delete, new, import, files, empty_trash] = [
+            (Id::GALLERY_SELECT, "Select"),
+            (Id::GALLERY_SELECT_DONE, "Done"),
+            (Id::GALLERY_SELECT_ALL, "Select All"),
+            (Id::GALLERY_SELECTED_COUNT, "2 selected"),
+            (Id::GALLERY_BULK_EXPORT, "Export…"),
+            (Id::GALLERY_ACTION_DUPLICATE, "Duplicate"),
+            (Id::GALLERY_BULK_STACK, "Stack"),
+            (Id::GALLERY_ACTION_MOVE_TO_FOLDER, "Move to folder…"),
+            (Id::GALLERY_ACTION_UNGROUP, "Ungroup"),
+            (Id::GALLERY_ACTION_DELETE, "Delete"),
+            (Id::GALLERY_NEW_DRAWING, "New"),
+            (Id::GALLERY_IMPORT, self.import_label),
+            (Id::GALLERY_FILES_ALL, self.files_label.unwrap_or_default()),
+            (Id::GALLERY_ACTION_EMPTY_DELETED, ""),
+        ]
+        .map(|(id, label)| {
+            let mut args = layer_ui::FluentArgs::new();
+            args.set("count", 188);
+            args.set("folder", "Capy Canvas");
+            loc.as_ref().map_or_else(|| label.to_owned(), |loc| loc.format(id, &args))
         });
         let labels = WindowControlLabels::<Arc<str>> {
             minimize: "Minimize".into(),
@@ -242,27 +268,27 @@ impl Bar {
             zen_icon: "capy-looking-up",
             back_label: "Back",
             more_label: "More",
-            new_label: "New",
+            new_label: &new,
             new_drawing_label: "New drawing",
             is_trash: self.grid == Grid::EmptyTrash,
             trash_note: (self.grid == Grid::EmptyTrash).then_some(TRASH_NOTE),
-            empty_trash_label: None,
+            empty_trash_label: (self.grid == Grid::EmptyTrash && !empty_trash.is_empty()).then_some(&empty_trash),
             empty_trash_enabled: false,
             select_mode: self.select_mode,
-            select_label: "Select",
-            files_label: self.files_label,
-            done_label: "Done",
-            select_all_label: "Select All",
-            selection_count_label: self.select_mode.then_some("2 selected"),
+            select_label: &select,
+            files_label: (!files.is_empty()).then_some(&files),
+            done_label: &done,
+            select_all_label: &select_all,
+            selection_count_label: self.select_mode.then_some(&count),
             has_selection: self.select_mode,
             chrome_progress: if self.chrome_hidden { 0.0 } else { 1.0 },
-            import_label: self.import_label,
-            share_label: Some("Export…"),
-            duplicate_label: "Duplicate",
-            stack_label: "Stack",
-            move_to_primary_label: Some("Move to folder…"),
-            ungroup_label: Some("Ungroup"),
-            delete_label: "Delete",
+            import_label: &import,
+            share_label: Some(&share),
+            duplicate_label: &duplicate,
+            stack_label: &stack,
+            move_to_primary_label: Some(&move_to),
+            ungroup_label: Some(&ungroup),
+            delete_label: &delete,
             can_stack_selection: true,
             can_move_selection: true,
             can_import: true,
@@ -400,7 +426,7 @@ fn the_import_menu_button_matches_the_files_menu_and_fits_tablet_bars_in_every_l
         let (import_label, files_label) = (text(layer_ui::MessageId::GALLERY_IMPORT), Some(text(layer_ui::MessageId::GALLERY_FILES_ALL)));
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             for width in [744.0_f32, 1024.0] {
-                let bar = |import_menu| Bar { import_menu, import_label, files_label, ..Bar::desktop(width, STACK) };
+                let bar = |import_menu| Bar { import_menu, import_label, files_label, capabilities: NO_WINDOW_CONTROLS, ..Bar::desktop(width, STACK) };
                 let plain = bar(false).mount(&theme);
                 let (menu, scene) = bar(true).mount_scene(&theme);
                 let case = format!("{language:?} dark={} at {width}", theme.palette.dark);
@@ -436,6 +462,144 @@ fn long_gallery_path_collapses_without_overlapping_the_actions_at_800() {
             }
             if path == LONG {
                 assert!(crumbs.iter().any(|(p, _)| *p == GalleryPart::Crumb(1)), "the root stays reachable: {crumbs:?}");
+            }
+        }
+    }
+}
+
+const NO_WINDOW_CONTROLS: WindowCapabilities = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
+
+fn drawn_text(run: &ctk_scene::TextRun) -> Rect {
+    let natural = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(&run.text, run.style()))).width;
+    let rect = run.rect;
+    if rect.width <= 0.0 {
+        return Rect::new(rect.x, rect.y, natural, rect.height);
+    }
+    let width = natural.min(rect.width);
+    let slack = rect.width - width;
+    let inset = match run.align {
+        ctk_scene::TextAlign::Start => 0.0,
+        ctk_scene::TextAlign::Center => slack * 0.5,
+        ctk_scene::TextAlign::End => slack,
+    };
+    Rect::new(rect.x + inset, rect.y, width, rect.height)
+}
+
+fn top_bar_texts(mounted: &GalleryMountedLayout, scene: &SceneAssembly<LocalHit, u8>) -> Vec<(String, Rect)> {
+    let bottom = mounted.spec.top_bar.max_y();
+    scene.list.commands.iter()
+        .filter_map(|cmd| match cmd { DrawCmd::TextRun(run) if run.rect.max_y() <= bottom => Some((run.text.to_string(), drawn_text(run))), _ => None })
+        .collect()
+}
+
+fn apart(a: Rect, b: Rect) -> bool {
+    let overlap = a.intersect(b);
+    overlap.width <= 0.51 || overlap.height <= 0.0
+}
+
+fn crosses(ink: Rect, button: Rect) -> bool {
+    !apart(ink, button) && (ink.x < button.x - 0.51 || ink.max_x() > button.max_x() + 0.51)
+}
+
+fn is_wide(bar: &Bar, theme: &CapyTheme) -> bool {
+    let (mounted, scene) = bar.mount_scene(theme);
+    let case = format!("{:?} at {:?} rtl={} select={} sidebar={}", bar.language, bar.viewport, bar.rtl, bar.select_mode, bar.sidebar_progress);
+    let passive = [GalleryPart::Background, GalleryPart::DragRegion].map(|part| part.key());
+    let hits: Vec<Rect> = scene.hits.iter()
+        .filter(|(rect, hit)| rect.max_y() <= mounted.spec.top_bar.max_y() && !passive.contains(&hit.part_key))
+        .map(|(rect, _)| *rect).collect();
+    let texts = top_bar_texts(&mounted, &scene);
+    assert_eq!(hits.len(), mounted.bar_parts.len(), "{case}: {:?}", mounted.bar_parts);
+    for (i, hit) in hits.iter().enumerate() {
+        assert!(hit.width >= 14.0 && hit.x >= 0.0 && hit.max_x() <= bar.viewport[0], "{case}: {hit:?}");
+        assert!(hits[i + 1..].iter().all(|other| apart(*hit, *other)), "{case}: {hit:?} overlaps a hit in {hits:?}");
+    }
+    for (i, (text, ink)) in texts.iter().enumerate() {
+        assert!(!hits.iter().any(|hit| crosses(*ink, *hit)), "{case}: {text:?} {ink:?} crosses a button in {hits:?}");
+        assert!(texts[i + 1..].iter().all(|(_, other)| apart(*ink, *other)), "{case}: {text:?} {ink:?} is drawn over other text in {texts:?}");
+    }
+    let has = |part| part_rect(&mounted.bar_parts, part).is_some();
+    let (wide, compact) = if bar.select_mode {
+        ([GalleryPart::SelectAll, GalleryPart::BulkDuplicate, GalleryPart::BulkUngroup, GalleryPart::BulkMoveToPrimary].map(has), has(GalleryPart::BulkMore))
+    } else {
+        ([GalleryPart::Files, GalleryPart::Import, GalleryPart::Files, GalleryPart::Import].map(has), has(GalleryPart::More))
+    };
+    assert_eq!(wide, [!compact; 4], "{case}: one arrangement at a time: {:?}", mounted.bar_parts);
+    if !bar.select_mode && !compact {
+        let current = part_rect(&mounted.bar_parts, GalleryPart::Crumb(bar.path.len() as u64 - 1)).unwrap_or_else(|| panic!("{case}: the folder name"));
+        assert!(current.width >= crate::metrics::breadcrumb::CURRENT_MIN_WIDTH, "{case}: {current:?}");
+    }
+    !compact
+}
+
+#[test]
+fn an_upright_tablet_with_its_sidebar_open_shows_the_whole_folder_name_beside_its_buttons() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for rtl in [false, true] {
+            let bar = Bar {
+                rtl, viewport: [800.0, 1280.0], sidebar_progress: 1.0, import_menu: true, files_label: Some("All images"), capabilities: NO_WINDOW_CONTROLS,
+                ..Bar::desktop(800.0, ROOT)
+            };
+            assert!(!is_wide(&bar, &theme));
+            let (mounted, scene) = bar.mount_scene(&theme);
+            let name = part_rect(&mounted.bar_parts, GalleryPart::Crumb(1)).unwrap();
+            let run = drawn_button(&scene.list.commands, name).label.expect("the folder name is drawn");
+            assert_eq!((run.text.as_ref(), run.color), ("Capy Canvas", theme.palette.text.0));
+            assert!(drawn_text(run).width < run.rect.width, "nothing of the name is cut off: {run:?}");
+            let parts: Vec<GalleryPart> = mounted.bar_parts.iter().map(|(part, _)| *part).filter(|part| !matches!(part, GalleryPart::Crumb(_))).collect();
+            assert_eq!(parts, [GalleryPart::Capy, GalleryPart::NewDrawing, GalleryPart::More, GalleryPart::SelectToggle]);
+        }
+    }
+}
+
+#[test]
+fn the_gallery_bar_switches_arrangement_once_and_never_draws_over_itself_at_any_width() {
+    use layer_ui::UiLanguage as Language;
+    for (theme, rtl) in [(CapyTheme::light_default(), false), (CapyTheme::dark_default(), true)] {
+        for language in [Language::English, Language::German, Language::French, Language::BrazilianPortuguese] {
+            for (select_mode, path) in [(false, ROOT), (false, STACK), (false, LONG), (true, STACK)] {
+                for (sidebar_progress, narrowest) in [(0.0, 480), (1.0, 720)] {
+                    for capabilities in [NO_WINDOW_CONTROLS, WindowCapabilities::default()] {
+                        let wide = |width: i32| is_wide(
+                            &Bar { rtl, language: Some(language), select_mode, sidebar_progress, import_menu: true, capabilities, ..Bar::desktop(width as f32, path) },
+                            &theme,
+                        );
+                        assert!(!wide(narrowest));
+                        let (mut compact, mut fits) = (narrowest - 1, 2000);
+                        assert!(wide(fits));
+                        while fits - compact > 1 {
+                            let middle = (compact + fits) / 2;
+                            if wide(middle) { fits = middle } else { compact = middle }
+                        }
+                        for width in (fits - 12).max(narrowest)..fits + 12 {
+                            assert_eq!(wide(width), width >= fits, "{language:?} switches once, at {fits}, not at {width}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let theme = CapyTheme::light_default();
+    let sweep: Vec<bool> = (480..1200).map(|width| is_wide(&Bar { language: Some(Language::English), ..Bar::desktop(width as f32, STACK) }, &theme)).collect();
+    assert!(!sweep[0] && sweep[sweep.len() - 1] && sweep.is_sorted(), "{sweep:?}");
+}
+
+#[test]
+fn recently_deleted_keeps_its_one_button_and_bounds_the_path_beside_it() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for &language in layer_ui::localization::SHIPPED_LANGUAGES {
+            for (rtl, path) in [(false, ROOT), (true, LONG)] {
+                for width in (480..900).step_by(7) {
+                    let bar = Bar { rtl, language: Some(language), grid: Grid::EmptyTrash, ..Bar::desktop(width as f32, path) };
+                    let (mounted, scene) = bar.mount_scene(&theme);
+                    let empty = part_rect(&mounted.bar_parts, GalleryPart::EmptyTrash).unwrap();
+                    let shown = mounted.bar_parts.iter().filter(|(part, _)| !matches!(part, GalleryPart::Capy | GalleryPart::Crumb(_) | GalleryPart::WindowControl(_))).count();
+                    assert_eq!(shown, 1, "{:?}", mounted.bar_parts);
+                    assert_disjoint(&mounted.bar_parts);
+                    for (text, ink) in top_bar_texts(&mounted, &scene) {
+                        assert!(!crosses(ink, empty), "{language:?} at {width}: {text:?} {ink:?} crosses {empty:?}");
+                    }
+                }
             }
         }
     }

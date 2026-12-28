@@ -1696,7 +1696,9 @@ impl<T, O> Element<'_, '_, T, O> {
             });
             list.push(DrawCmd::Icon { rect, rotation: self.atlas_rotation, icon, tint: tint.0, transform: tx, clip, effect });
         }
-        if let Some((text, style, color, align)) = self.text {
+        if let Some((text, style, color, align)) = self.text
+            && (self.text_truncate != TextTruncate::Ellipsis || world.width > 0.0)
+        {
             let mut run = TextRun::new(text, world, style.size, color.0, tx, clip, effect)
                 .with_weight(style.weight)
                 .with_align(align)
@@ -1742,6 +1744,31 @@ mod tests {
         let side_by_side = shadow_cutout_bands(&[cutout(60., 380., 10., 30.), cutout(10., 380., 10., 30.)], extent);
         assert_eq!(side_by_side.iter().map(|(band, c)| (band.map(|b| (b.x, b.max_x())), c.rect.x)).collect::<Vec<_>>(),
             vec![(Some((0., 40.)), 10.), (Some((40., 100.)), 60.)]);
+    }
+
+    #[test]
+    fn ellipsized_text_without_width_draws_nothing_while_its_box_and_unlimited_text_stay() {
+        let style = TypeStyle { size: 13.0, line_height: 18.0, weight: 400.0 };
+        let scene = |width: f32, truncate| {
+            crate::SceneAssembly::standalone([200.0, 100.0], 1.0, CornerCurve::SQUIRCLE, |ctx| {
+                ctx.declare(Rect::new(10.0, 10.0, width, 18.0))
+                    .fill(Color([1.0; 4]))
+                    .text("Capy Canvas", style, Color([1.0; 4]), TextAlign::Start)
+                    .text_truncate(truncate)
+                    .finish();
+            })
+        };
+        for (width, truncate, texts) in [
+            (-4.0, TextTruncate::Ellipsis, 0),
+            (0.0, TextTruncate::Ellipsis, 0),
+            (1.0, TextTruncate::Ellipsis, 1),
+            (0.0, TextTruncate::None, 1),
+        ] {
+            let scene = scene(width, truncate);
+            let commands = &scene.display_list.commands;
+            assert_eq!(commands.iter().filter(|cmd| matches!(cmd, DrawCmd::TextRun(_))).count(), texts, "{width} {truncate:?}");
+            assert_eq!(commands.iter().filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })).count(), 1, "{width} {truncate:?}");
+        }
     }
 
     #[test]

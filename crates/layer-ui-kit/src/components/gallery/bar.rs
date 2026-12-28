@@ -6,8 +6,8 @@ use ctk_scene::{Rect, TextAlign, TextTruncate};
 
 use crate::components::header::{paint_header_divider, window_control_metrics};
 use crate::components::breadcrumb::{
-    BREADCRUMB_ELLIPSIS, BreadcrumbTokens, CrumbPlace, crumb_target, layout_breadcrumb, measure_crumbs,
-    measure_ellipsis, paint_crumb, paint_separator,
+    BREADCRUMB_ELLIPSIS, BreadcrumbTokens, CrumbPlace, breadcrumb_min_width, crumb_target, layout_breadcrumb,
+    measure_crumbs, measure_ellipsis, paint_crumb, paint_separator,
 };
 use crate::metrics::gallery as gm;
 use crate::{CapyButton, CapyMenuButton, CapyTheme, CapyWindowControl, GalleryTokens};
@@ -148,6 +148,12 @@ fn paint_chip<O: Copy + Eq + std::hash::Hash>(
     );
     if chip.is_choice() {
         ctk::MenuButton { class: CapyMenuButton::Secondary, rect, icon: None, label: chip.label, state }.paint(ctx, theme);
+        return;
+    }
+    if let (CapyButton::Header, Some(icon)) = (chip.class, chip.icon) {
+        let tile = gm::HEADER_SIZE.tile();
+        let visual = Rect::new(rect.x + (rect.width - tile) * 0.5, rect.y + (rect.height - tile) * 0.5, tile, tile);
+        Button::new(chip.class, visual).icon(icon).icon_size(theme.metrics.icon.lg).state(state).paint(ctx, theme);
         return;
     }
     let mut button = Button::new(chip.class, rect).state(state);
@@ -320,8 +326,54 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
     actions
 }
 
-fn phone_selection_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>> {
+fn new_tile<'a>(content: &'a GalleryScreenContent<'a>) -> ActionChip<'a> {
+    ActionChip {
+        part: GalleryPart::NewDrawing,
+        author_id: "gallery-new",
+        label: "",
+        a11y_label: content.new_drawing_label,
+        icon: Some("list-add-symbolic"),
+        class: CapyButton::Header,
+        enabled: true,
+        menu: false,
+    }
+}
+
+fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>> {
+    if content.is_trash {
+        return bar_actions(content);
+    }
     let mut actions = Vec::new();
+    if !content.select_mode {
+        if content.can_select {
+            actions.push(ActionChip {
+                part: GalleryPart::SelectToggle,
+                author_id: "gallery-select",
+                label: "",
+                a11y_label: content.select_label,
+                icon: Some("selection-checked-symbolic"),
+                class: CapyButton::Ghost,
+                enabled: true,
+                menu: false,
+            });
+        }
+        if content.can_import {
+            actions.push(ActionChip {
+                part: GalleryPart::More,
+                author_id: "gallery-more",
+                label: "",
+                a11y_label: content.more_label,
+                icon: Some("more-symbolic"),
+                class: CapyButton::Ghost,
+                enabled: true,
+                menu: true,
+            });
+        }
+        if content.can_create {
+            actions.push(new_tile(content));
+        }
+        return actions;
+    }
     if content.can_stack_selection {
         actions.push(ActionChip {
             part: GalleryPart::BulkStack,
@@ -379,6 +431,7 @@ fn phone_selection_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<Act
     actions
 }
 
+#[derive(Clone, Copy)]
 struct BarRow {
     center_y: f32,
     lead: f32,
@@ -419,10 +472,49 @@ impl BarRow {
         self.trail += if self.rtl { inset } else { -inset };
     }
 
-    fn free(&self, gap: f32) -> (f32, f32) {
-        let width = if self.rtl { self.lead - self.trail } else { self.trail - self.lead };
-        (self.lead, (width + gap).max(0.0))
+    fn free(&self) -> f32 {
+        if self.rtl { self.lead - self.trail } else { self.trail - self.lead }
     }
+
+    fn take_actions<'a, T, O>(
+        mut self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        actions: Vec<ActionChip<'a>>,
+        [icon, height]: [f32; 2],
+        gap: f32,
+    ) -> (Self, Vec<(ActionChip<'a>, Rect)>) {
+        let placed = actions
+            .into_iter()
+            .rev()
+            .map(|chip| {
+                let [width, height] = if chip.label.is_empty() {
+                    [icon; 2]
+                } else {
+                    [measure_chip_width(ctx, theme, &chip, gm::BAR_BUTTON_MIN_WIDTH), height]
+                };
+                let rect = self.take_trail(width, height, gap);
+                (chip, rect)
+            })
+            .collect();
+        (self, placed)
+    }
+}
+
+fn paint_actions<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    actions: &[(ActionChip<'_>, Rect)],
+    children: &mut Vec<NodeId>,
+) -> Vec<(GalleryPart, Rect)> {
+    actions
+        .iter()
+        .map(|(chip, rect)| {
+            paint_chip(ctx, controls, theme, *rect, chip, children);
+            (chip.part, *rect)
+        })
+        .collect()
 }
 
 pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
@@ -495,7 +587,7 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
         if shown < 1.0 && content.can_create {
             ctx.with_opacity(1.0 - shown, |ctx| ctx.with_interactive(interactive && bare, |ctx| {
                 let new = bare_row.take_trail(tile, tile, gm::BAR_GAP);
-                paint_new(ctx, controls, theme, new, new, content, children);
+                paint_chip(ctx, controls, theme, new, &new_tile(content), children);
                 if bare {
                     parts.push((GalleryPart::NewDrawing, new));
                 }
@@ -512,20 +604,20 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
                 let mut row = row(reach);
                 row.take_lead(tile, tile, gm::BAR_GAP);
                 row.lead_from(if content.rtl { bar.max_x() - gm::GRID_PAD_DESKTOP } else { bar.x + gm::GRID_PAD_DESKTOP });
-                let mut chrome = Vec::new();
-                for chip in bar_actions(content).iter().rev() {
-                    let w = measure_chip_width(ctx, theme, chip, gm::BAR_BUTTON_MIN_WIDTH);
-                    let rect = row.take_trail(w, gm::BAR_BUTTON_HEIGHT, gm::BAR_GAP);
-                    paint_chip(ctx, controls, theme, rect, chip, children);
-                    chrome.push((chip.part, rect));
-                }
-
-                let (start, available) = row.free(gm::BAR_GAP);
-                let available = (available - gm::BAR_GAP).max(0.0);
+                let crumbs = theme.breadcrumb_tokens();
+                let (widths, ellipsis) = (measure_crumbs(ctx, &crumbs, content.path), measure_ellipsis(ctx, &crumbs));
+                let needed = match content.selection_count_label {
+                    Some(heading) => ctx.measure_text(heading, tokens.heading_style, None).width.ceil(),
+                    None => breadcrumb_min_width(&widths, ellipsis),
+                };
+                let mut place = |actions| row.take_actions(ctx, theme, actions, [tile, gm::BAR_BUTTON_HEIGHT], gm::BAR_GAP);
+                let wide = place(bar_actions(content));
+                let (row, actions) = if needed <= wide.0.free() { wide } else { place(compact_actions(content)) };
+                let mut chrome = paint_actions(ctx, controls, theme, &actions, children);
                 if let Some(heading) = content.selection_count_label {
-                    paint_heading(ctx, tokens, &row, start, available, heading);
+                    paint_heading(ctx, tokens, &row, row.lead, row.free(), heading);
                 } else {
-                    chrome.extend(paint_breadcrumb(ctx, controls, theme, content, &row, start, available, children));
+                    chrome.extend(paint_breadcrumb(ctx, controls, theme, content, &row, &widths, ellipsis, children));
                 }
                 if !bare {
                     parts.extend(chrome);
@@ -622,25 +714,6 @@ fn paint_phone_capy_title<O: Copy + Eq + std::hash::Hash>(
     paint_folder_title(ctx, crumbs, title_rect, title, rtl);
 }
 
-fn paint_new<O: Copy + Eq + std::hash::Hash>(
-    ctx: &mut PaintCtx<'_, LocalHit, O>,
-    controls: &mut GalleryMount<O>,
-    theme: &CapyTheme,
-    hit_rect: Rect,
-    visual: Rect,
-    content: &GalleryScreenContent<'_>,
-    children: &mut Vec<NodeId>,
-) {
-    let state = controls.bind_button(ctx, GalleryPart::NewDrawing, hit_rect, true, children, || {
-        button_node("gallery-new", content.new_drawing_label, hit_rect)
-    });
-    Button::new(CapyButton::Header, visual)
-        .icon("list-add-symbolic")
-        .icon_size(theme.metrics.icon.lg)
-        .state(state)
-        .paint(ctx, theme);
-}
-
 fn paint_heading<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &GalleryTokens, row: &BarRow, start: f32, width: f32, heading: &str) {
     if width <= 0.0 {
         return;
@@ -662,14 +735,12 @@ fn paint_breadcrumb<O: Copy + Eq + std::hash::Hash>(
     theme: &CapyTheme,
     content: &GalleryScreenContent<'_>,
     row: &BarRow,
-    start: f32,
-    available: f32,
+    widths: &[f32],
+    ellipsis: f32,
     children: &mut Vec<NodeId>,
 ) -> Vec<(GalleryPart, Rect)> {
     let tokens = theme.breadcrumb_tokens();
-    let widths = measure_crumbs(ctx, &tokens, content.path);
-    let ellipsis = measure_ellipsis(ctx, &tokens);
-    let places = layout_breadcrumb(&widths, ellipsis, start, available, row.at(gm::BAR_BUTTON_HEIGHT), gm::BAR_BUTTON_HEIGHT, row.rtl);
+    let places = layout_breadcrumb(widths, ellipsis, row.lead, row.free(), row.at(gm::BAR_BUTTON_HEIGHT), gm::BAR_BUTTON_HEIGHT, row.rtl);
     let last = content.path.len().saturating_sub(1);
     let mut parts = Vec::new();
     for place in &places {
@@ -735,43 +806,18 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
         parts.push((GalleryPart::Back, lead));
     }
 
-    let icons: [(bool, GalleryPart, &str, &'static str, &str); 3] = [
-        (content.can_create, GalleryPart::NewDrawing, "gallery-new", "list-add-symbolic", content.new_drawing_label),
-        (content.can_import, GalleryPart::More, "gallery-more", "more-symbolic", content.more_label),
-        (content.can_select, GalleryPart::SelectToggle, "gallery-select", "selection-checked-symbolic", content.select_label),
-    ];
-    if !content.select_mode {
-        for (shown, part, author_id, icon, label) in icons {
-            if !shown {
-                continue;
-            }
-            let rect = row.take_trail(target, target, gm::PHONE_BAR_GAP);
-            parts.push((part, rect));
-            if part == GalleryPart::NewDrawing {
-                paint_new(ctx, controls, theme, rect, Rect::new(rect.x + (rect.width - tile) * 0.5, row.at(tile), tile, tile), content, children);
-                continue;
-            }
-            let chip = ActionChip { part, author_id, label: "", a11y_label: label, icon: Some(icon), class: CapyButton::Ghost, enabled: true, menu: part == GalleryPart::More };
-            paint_chip(ctx, controls, theme, rect, &chip, children);
+    let browsing = !content.select_mode && !content.is_trash;
+    if browsing || !spec.phone_portrait {
+        if !browsing && !content.nested {
+            row.inset_trail((target - tile) * 0.5);
         }
-    }
-    if !spec.phone_portrait && (content.select_mode || content.is_trash) {
-        row.inset_trail(if content.nested { 0.0 } else { (target - tile) * 0.5 });
-        let actions = if content.select_mode && !content.is_trash {
-            phone_selection_actions(content)
-        } else {
-            bar_actions(content)
-        };
-        for chip in actions.iter().rev() {
-            let w = measure_chip_width(ctx, theme, chip, gm::PHONE_TOUCH_TARGET);
-            let rect = row.take_trail(w, target, gm::BAR_GAP);
-            paint_chip(ctx, controls, theme, rect, chip, children);
-            parts.push((chip.part, rect));
-        }
+        let gap = if browsing { gm::PHONE_BAR_GAP } else { gm::BAR_GAP };
+        let (rest, actions) = row.take_actions(ctx, theme, compact_actions(content), [target; 2], gap);
+        row = rest;
+        parts.extend(paint_actions(ctx, controls, theme, &actions, children));
     }
 
-    let (start, available) = row.free(gm::PHONE_BAR_GAP);
-    let available = (available - gm::PHONE_BAR_GAP).max(0.0);
+    let (start, available) = (row.lead, row.free());
     let icon_visual = Rect::new(lead.x + (lead.width - tile) * 0.5, row.at(tile), tile, tile);
     if let Some(heading) = content.selection_count_label {
         if !content.nested {
@@ -848,11 +894,7 @@ pub(crate) fn paint_bottom_bar<O: Copy + Eq + std::hash::Hash>(
     ctx.declare(Rect::new(bar.x, bar.y, bar.width, 1.0))
         .fill(tokens.bar_border)
         .finish();
-    let actions = if content.select_mode && !content.is_trash {
-        phone_selection_actions(content)
-    } else {
-        bar_actions(content)
-    };
+    let actions = compact_actions(content);
     if actions.is_empty() {
         return Vec::new();
     }

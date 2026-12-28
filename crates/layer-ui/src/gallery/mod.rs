@@ -1015,37 +1015,19 @@ impl GalleryView {
     }
 
     pub fn bulk_overflow_menu(&self, localization: &Localizer) -> ContextMenu {
-        let targets: Vec<GalleryRef> = self.selected.iter().cloned().collect();
-        let has_selection = !targets.is_empty();
-        let mut primary = vec![ContextMenuItem {
-            enabled: has_selection,
-            ..ContextMenuItem::command(
-                localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
-                UiAction::Gallery { action: GalleryAction::Duplicate { targets: targets.clone() } },
-            )
-        }];
-        if let Some(move_label) = self.move_to_primary_label.as_ref()
-            && self.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::MoveToPrimary)
-        {
-            primary.push(ContextMenuItem {
-                enabled: has_selection,
-                ..ContextMenuItem::command(
-                    move_label.clone(),
-                    UiAction::Gallery { action: GalleryAction::MoveToPrimary { targets } },
-                )
-            });
-        }
-        if self.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Ungroup) {
-            primary.push(ContextMenuItem::command(
-                localization.text(MessageId::GALLERY_ACTION_UNGROUP).to_string(),
-                UiAction::Gallery {
-                    action: GalleryAction::Ungroup {
-                        names: self.selected_folders.iter().cloned().collect(),
-                        location: self.active_location.clone(),
-                    },
+        let targets = || self.selected.iter().cloned().collect();
+        let primary = self.bulk_actions.iter().filter_map(|bulk| {
+            let action = match bulk.kind {
+                GalleryBulkActionKind::Duplicate => GalleryAction::Duplicate { targets: targets() },
+                GalleryBulkActionKind::MoveToPrimary => GalleryAction::MoveToPrimary { targets: targets() },
+                GalleryBulkActionKind::Ungroup => GalleryAction::Ungroup {
+                    names: self.selected_folders.iter().cloned().collect(),
+                    location: self.active_location.clone(),
                 },
-            ));
-        }
+                _ => return None,
+            };
+            Some(ContextMenuItem { enabled: bulk.enabled, ..ContextMenuItem::command(bulk.label.clone(), UiAction::Gallery { action }) })
+        }).collect();
         let select_all = vec![ContextMenuItem {
             enabled: !self.items.is_empty(),
             ..ContextMenuItem::command(
