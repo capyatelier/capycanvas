@@ -345,7 +345,7 @@ impl MountedDockSurface {
             .or_else(|| drawer.columns.first().and_then(|c| c.first()).copied())
             .unwrap_or(Panel::Layers);
         let has_tab_bar = drawer.tabs.is_some();
-        compose_surface(out, s, ComponentKey::Drawer(id), PropertyTarget::Drawer(id), f.zen_effect, |out, surface| {
+        compose_surface(out, s, ComponentKey::Drawer(id), PropertyTarget::Drawer(id), f.canvas_chrome_effect, |out, surface| {
             let (opacity, tx) = frame.fade.map_or((1.0, surface.tx), |(opacity, translation, scale)|
                 (opacity, out.alloc_transform(&s.allocator, PropertyTarget::DrawerFade(id), translation, scale)));
             out.with_transform(tx, |out| out.with_opacity(opacity, |out| out.with_accessibility(interactive, |out| {
@@ -396,7 +396,7 @@ impl MountedDockSurface {
                         };
                         let grip = column_group.zip(grip_hit).map(|(group, gh)| (surface.tab_strip_drag(group), gh));
                         paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
-                            group: tab_group, parent: drawer_parent, grip, grip_node: false, accessible: !f.zen_hidden || is_quick_menu, quick_menu: is_quick_menu,
+                            group: tab_group, parent: drawer_parent, grip, grip_node: false, quick_menu: is_quick_menu,
                         }, DockTabFrame {
                             colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
                             rect: content, radii, glass, layout: &snapshot.layout.workspace.layout, localizer: loc,
@@ -2121,6 +2121,52 @@ mod tests {
             "phone quick menu stays inside viewport: {phone_qm:?}");
         let phone_dismissal = built.scene.hit_regions.content_dismissal().expect("phone quick menu dismissal");
         assert!(phone_dismissal.consume_mouse && phone_dismissal.consume_touch && !phone_dismissal.consume_pen);
+    }
+
+    #[test]
+    fn quick_menus_and_toolbar_drawers_stay_painted_in_zen_mode() {
+        use layer_ui::{CommandId, Panel, QuickMenuAction, QuickMenuTabKey, STARTER_QUICK_MENU_ID, TileAnchor};
+        let vp = [1600.0, 1000.0];
+        let mut session = UiSession::blank_localized(StubRenderer, [1600, 1000], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let panel = layout.add_toolbar(None, "Layers", &[layer_ui::ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+        let tile = layout.panel(panel).unwrap().tiles()[0].id;
+        let _ = session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetShowInZen { panel, shown: true } }).unwrap();
+        let zen = || UiAction::Invoke { command: CommandId::ZenMode };
+        let open_menu = || UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Brushes }), origin: Some([800.0, 400.0]) },
+        };
+        let close_menu = || UiAction::QuickMenu { action: QuickMenuAction::Close };
+        let open_drawer = UiAction::Customize { action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel, tile } } };
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        let mut snapshot = snap(&mut session, None, 1);
+        host.update_snapshot(snapshot.clone(), 0);
+        let steps = [
+            ("a menu opened before Zen", vec![open_menu()], false),
+            ("the open menu once Zen starts", vec![zen()], true),
+            ("the open menu once Zen ends", vec![zen()], false),
+            ("a menu opened in Zen", vec![close_menu(), zen(), open_menu()], true),
+            ("a drawer of a toolbar shown in Zen", vec![close_menu(), open_drawer], true),
+        ];
+        for (sequence, (what, actions, zen_hidden)) in (2_u64..).zip(steps) {
+            for action in actions { session.dispatch(action).unwrap(); }
+            snapshot = snap(&mut session, Some(&snapshot), sequence);
+            host.update_snapshot(snapshot.clone(), sequence * 1_000_000_000);
+            let built = host.build_scene(vp, 1.0, Some(false), sequence * 1_000_000_000 + 500_000_000);
+            assert_eq!(host.latest_layout().zen_hidden, zen_hidden, "{what}");
+            assert_eq!(host.latest_layout().drawers.len(), 1, "{what}");
+            let rect = host.latest_layout().drawers[0].geometry.rect;
+            assert!(built.scene.text_runs_in_view().any(|(_, text)| rect.contains([text.x, text.y])), "{what} is painted in {rect:?}");
+            if snapshot.customization.quick_menu.is_some() {
+                let edge = [rect.x + 1.0, rect.y + rect.height * 0.5];
+                assert!(host.content_gesture_region().unwrap().content_revision(edge).is_some(), "{what} can be resized with a finger");
+            }
+        }
     }
 
     #[test]

@@ -1151,14 +1151,14 @@ pub(crate) fn compose_surface(out: &mut CapyPaintCtx<'_>, state: &HostState,
 
 pub(crate) struct DockTabMount {
     pub group: u32, pub parent: NodeId, pub grip: Option<(LocalHit, LocalHit)>, pub grip_node: bool,
-    pub accessible: bool, pub quick_menu: bool,
+    pub quick_menu: bool,
 }
 
 pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostState, out: &mut CapyPaintCtx<'_>, theme: &CapyTheme,
     surface: &mut SurfaceMount, binding: DockTabMount, frame: DockTabFrame<'_>,
 ) {
-    let DockTabMount { group, parent, grip, grip_node, accessible, quick_menu } = binding;
-    let nodes = accessible.then_some(DockTabNodes {
+    let DockTabMount { group, parent, grip, grip_node, quick_menu } = binding;
+    let nodes = Some(DockTabNodes {
         parent, grip: grip_node.then_some((NodeId(a11y::GROUP_GRIP_BASE + u64::from(group)), group)),
         list: if quick_menu {
             ctk::a11y::keyed_node(a11y::PANEL_TABLIST_OFFSET, ("quick-menu", group))
@@ -1247,7 +1247,7 @@ impl MountedDockSurface {
                     let grip = surface.grip(gid, active);
                     let drag = surface.tab_strip_drag(gid);
                     paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
-                        group: gid, parent: group_node_id, grip: Some((drag, grip)), grip_node: true, accessible: true, quick_menu: false,
+                        group: gid, parent: group_node_id, grip: Some((drag, grip)), grip_node: true, quick_menu: false,
                     }, DockTabFrame {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
                         rect, radii, glass, layout, localizer: loc,

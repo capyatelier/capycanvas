@@ -27,11 +27,7 @@ pub(crate) fn action_dock_surface(owner: ComponentKey, ctx: &mut CapyEventCtx<'_
                 (id, g.panels.as_slice())
             }
             ComponentKey::Drawer(id) => {
-                if (!matches!(id, crate::hit::DrawerId::QuickMenu) && ctx.layout().zen_hidden)
-                    || s.drawer_transitions.contains_key(&id)
-                {
-                    return None;
-                }
+                if s.drawer_transitions.contains_key(&id) { return None; }
                 let old = crate::drawers::find_drawer(presented, id)?.tabs.as_ref()?;
                 let new = crate::drawers::find_drawer(live, id)?.tabs.as_ref()?;
                 if old.group != new.group || old.panels != new.panels { return None; }

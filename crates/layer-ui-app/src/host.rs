@@ -322,7 +322,7 @@ impl ctk::pointer::ContentGestureRegion for LayoutTree {
                 return Some(grab.source_revision(snapshot.edge_workspace_revision));
             }
         }
-        self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, snapshot.finger_drawing())
+        self.resolved.as_ref().filter(|_| !self.zen_hidden)?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, snapshot.finger_drawing())
             .map(|grab| grab.source_revision(snapshot.edge_workspace_revision))
     }
 }
@@ -1386,7 +1386,7 @@ impl WorkspaceHost {
     pub fn snapshot(&self) -> Option<&Arc<UiSnapshot>> { self.state.snapshot.as_ref() }
     pub fn content_gesture_region(&self) -> Option<Arc<dyn ctk::pointer::ContentGestureRegion>> {
         let layout = &self.state.layout;
-        (!layout.zen_hidden && layout.resolved.is_some()).then(|| layout.clone() as _)
+        layout.resolved.is_some().then(|| layout.clone() as _)
     }
     pub fn resolved_layout(&self) -> Option<&ResolvedLayout> { self.state.layout.resolved.as_deref() }
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
