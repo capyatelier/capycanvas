@@ -1202,7 +1202,25 @@ fn set_angle_follow(brush: &mut BrushSnapshot, value: u8) -> bool {
         }
     }
     brush.shape.initial_direction = value == STROKE_START && offers_stroke_start(brush);
+    turn_upright_only_for_tilt(brush);
     true
+}
+
+fn stands_in_for_tilt(rule: &BrushMapping) -> bool {
+    (rule.target, rule.sensor, rule.combine) == (BrushTarget::Rotation, BrushSensor::Direction, BrushCombine::Replace)
+        && rule.when().iter().any(|when| when.sensor == BrushSensor::TiltMagnitude)
+}
+
+fn follow(brush: &mut BrushSnapshot, value: f32, amount: fn(&mut layer_core::BrushShape) -> &mut f32) -> bool {
+    *amount(&mut brush.shape) = value;
+    turn_upright_only_for_tilt(brush);
+    true
+}
+
+fn turn_upright_only_for_tilt(brush: &mut BrushSnapshot) {
+    if brush.shape.follow_direction != 0.0 || brush.shape.follow_tilt == 0.0 {
+        brush.mappings = brush.mappings.iter().filter(|rule| !stands_in_for_tilt(rule)).cloned().collect();
+    }
 }
 
 fn is_rectangular(brush: &BrushSnapshot) -> bool {
@@ -2032,8 +2050,8 @@ pub(crate) fn apply_stored(
         "count_law" if stamp && bit => next.shape.count_law = pick(value, InclusiveRange, GatedExcess),
         "amplitude_law" if stamp && bit => next.shape.amplitude_law = pick(value, Symmetric, OneSided),
         "angle_law" if stamp && bit => next.shape.angle_law = pick(value, FollowRegister, Simultaneous),
-        "follow_direction" if (-1.0..=1.0).contains(&value) => next.shape.follow_direction = value,
-        "follow_tilt" if (0.0..=1.0).contains(&value) => next.shape.follow_tilt = value,
+        "follow_direction" if (-1.0..=1.0).contains(&value) => { follow(&mut next, value, |shape| &mut shape.follow_direction); }
+        "follow_tilt" if (0.0..=1.0).contains(&value) => { follow(&mut next, value, |shape| &mut shape.follow_tilt); }
         "follow_twist" if (0.0..=1.0).contains(&value) => next.shape.follow_twist = value,
         _ => return Err("Invalid brush setting value".into()),
     }
@@ -2500,8 +2518,10 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("stroke_saturation_jitter", MessageId::BRUSH_SETTINGS_STROKE_SATURATION_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_saturation_jitter)).editor().neutral(0.0),
     Definition::field("stroke_lightness_jitter", MessageId::BRUSH_SETTINGS_STROKE_LIGHTNESS_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_lightness_jitter)).editor().neutral(0.0),
     Definition::field("stroke_secondary_jitter", MessageId::BRUSH_SETTINGS_STROKE_SECONDARY_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_secondary_jitter)).editor().neutral(0.0),
-    Definition::field("follow_direction", MessageId::TOOL_SETTING_FOLLOW_DIRECTION, Some(MessageId::TOOL_SETTING_GROUP_TIP), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| Some(&mut b.shape.follow_direction)).editor().neutral(0.0),
-    Definition::field("follow_tilt", MessageId::TOOL_SETTING_FOLLOW_TILT, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| Some(&mut b.shape.follow_tilt)).editor().neutral(0.0),
+    Definition::custom("follow_direction", MessageId::TOOL_SETTING_FOLLOW_DIRECTION, Some(MessageId::TOOL_SETTING_GROUP_TIP), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
+        |b| Some(b.shape.follow_direction), |b, v| follow(b, v, |shape| &mut shape.follow_direction)).editor().neutral(0.0),
+    Definition::custom("follow_tilt", MessageId::TOOL_SETTING_FOLLOW_TILT, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent,
+        |b| Some(b.shape.follow_tilt), |b, v| follow(b, v, |shape| &mut shape.follow_tilt)).editor().neutral(0.0),
     Definition::field("follow_twist", MessageId::TOOL_SETTING_FOLLOW_TWIST, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| Some(&mut b.shape.follow_twist)).editor().neutral(0.0),
     Definition::custom(FOLLOW_START, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent,
         |b| offers_stroke_start(b).then(|| f32::from(u8::from(b.shape.initial_direction))), |b, v| { b.shape.initial_direction = v > 0.5; true }).neutral(0.0),

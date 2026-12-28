@@ -72,9 +72,9 @@ fn angle_follows_names_every_turner_and_a_choice_leaves_one() {
     };
     let amounts = |s: &UiSession<Recorder>| ["follow_direction", "follow_tilt", "follow_twist"].map(|id| s.state.brush_settings.as_ref().unwrap().row(id).map(|row| (row.setting.value * 100.0).round()));
     let leads = |s: &UiSession<Recorder>| tool_settings::FOLLOWS.map(|id| tool_settings::is_in_use(id, s.engine.configured_brush()));
-    assert_eq!((chosen(&s), leads(&s)), (vec!["Direction, Tilt, Twist".to_string()], [true, true, true, false]));
+    assert_eq!((chosen(&s), leads(&s)), (vec!["Direction, Twist".to_string()], [true, false, true, false]));
     let before = amounts(&s);
-    assert!(before.iter().all(|amount| amount.is_some_and(|amount| amount != 0.0)) && !menu(&s).changed, "a brush shows the amounts it uses: {before:?}");
+    assert_eq!((before, menu(&s).changed), ([Some(100.0), Some(0.0), Some(100.0)], false), "a brush shows the amounts it uses");
     s.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: 2.0 }).unwrap();
     assert_eq!((chosen(&s), amounts(&s)), (vec!["Pen tilt".to_string()], [Some(0.0), Some(100.0), Some(0.0)]));
     assert!(menu(&s).changed && leads(&s) == [false; 4], "the menu says all of a single full amount");
@@ -89,6 +89,18 @@ fn angle_follows_names_every_turner_and_a_choice_leaves_one() {
     edit_brush(&mut pencil, A::Section { section: S::Tip });
     pencil.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: 2.0 }).unwrap();
     assert_eq!((chosen(&pencil), amounts(&pencil)), (vec!["Pen tilt".to_string()], [Some(0.0), None, Some(0.0)]), "dry media lean with the pen at any amount");
+
+    let mut charcoal = open_brush_settings(DefaultBrushPreset::BroadCharcoal);
+    edit_brush(&mut charcoal, A::Section { section: S::Tip });
+    let follows_when_upright = |s: &UiSession<Recorder>| s.engine.configured_brush().mappings.iter()
+        .any(|rule| (rule.target, rule.sensor) == (layer_core::BrushTarget::Rotation, layer_core::BrushSensor::Direction));
+    assert!(follows_when_upright(&charcoal) && chosen(&charcoal) == ["Pen tilt"], "without a tilt its tip follows the stroke");
+    for value in [0.0, 1.0, 3.0] {
+        charcoal.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value }).unwrap();
+        assert!(!follows_when_upright(&charcoal), "only the chosen input turns the tip: {value}");
+    }
+    edit_brush(&mut charcoal, A::ResetSetting { id: "angle_follow".into() });
+    assert!(follows_when_upright(&charcoal));
 }
 
 #[test]

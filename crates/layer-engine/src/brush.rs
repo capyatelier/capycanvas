@@ -4436,21 +4436,62 @@ mod tests {
         }
     }
 
+    fn tip_rotation(brush: &BrushSnapshot, heading: f32, lean: Option<f32>, roll: f32) -> [f32; 2] {
+        let mut generator = DabGenerator::default();
+        generator.set_barrel_twist(true);
+        let (sin, cos) = heading.to_radians().sin_cos();
+        let mut rotation = [0.; 2];
+        for step in 0..3 {
+            let mut sample = point(20., 0.5, step * 8_000);
+            sample.position = Point { x: 200. + 40. * step as f32 * cos, y: 200. + 40. * step as f32 * sin };
+            sample.tilt = lean.map_or([0.; 2], |degrees| { let (sin, cos) = degrees.to_radians().sin_cos(); [0.5 * cos, 0.5 * sin] });
+            sample.twist = roll.to_radians();
+            let pose = generator.characterize(sample);
+            rotation = generator.evaluate(pose, brush).dab.rotation;
+            generator.last = Some(pose);
+        }
+        rotation
+    }
+
+    fn turned([a, b]: [[f32; 2]; 2]) -> f32 {
+        (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).to_degrees()
+    }
+
+    #[test]
+    fn built_in_tips_turn_with_what_their_stroke_is_for() {
+        use layer_core::DefaultBrushPreset as P;
+        let calm = |preset| {
+            let mut brush = layer_core::default_brush(preset);
+            brush.shape.rotation_jitter = 0.;
+            brush.mappings = brush.mappings.iter().filter(|rule| rule.sensor != BrushSensor::StrokeRandom).cloned().collect();
+            brush
+        };
+        let turns = |preset| {
+            let brush = calm(preset);
+            let by = |a: (f32, Option<f32>, f32), b: (f32, Option<f32>, f32)| turned([a, b].map(|(heading, lean, roll)| tip_rotation(&brush, heading, lean, roll))).round();
+            [by((0., Some(30.), 0.), (40., Some(30.), 0.)), by((0., Some(30.), 0.), (0., Some(70.), 0.)), by((0., Some(30.), 0.), (0., Some(30.), 40.)), by((0., None, 0.), (40., None, 0.))]
+        };
+        for preset in [P::Sketcher, P::BroadCharcoal, P::CharcoalVeil, P::WetSumi, P::SplitEdgeSumi, P::GrainySumi, P::SplinterSumi, P::SplayedSumi] {
+            assert_eq!(turns(preset), [0., 40., 0., if preset == P::Sketcher { 0. } else { 40. }], "{preset:?}");
+        }
+        assert_eq!(turns(P::PaintingKnife), [0., 40., 40., 40.]);
+        for preset in [P::Chisel, P::DryChiselMarker, P::PaintMarkerChisel] {
+            assert_eq!(turns(preset), [0., 40., 40., 0.], "{preset:?}");
+        }
+        for preset in [P::CalligraphyPen, P::FountainPen, P::FloodedReedPen, P::AntiquePen] {
+            assert_eq!(turns(preset), [0., 0., 40., 0.], "{preset:?}");
+        }
+        for preset in [P::BandedInk, P::LeanOilWash, P::PavementChalk, P::OilStick] {
+            assert_eq!(turns(preset), [40., 0., 0., 40.], "{preset:?}");
+        }
+    }
+
     #[test]
     fn built_in_tips_turn_evenly_as_the_pen_passes_a_half_or_full_turn() {
         for preset in layer_core::DefaultBrushPreset::ALL {
             let brush = layer_core::default_brush(preset);
-            let rotation = |degrees: f32, twist: f32| {
-                let mut sample = point(20., 0.5, 0);
-                let (sin, cos) = degrees.to_radians().sin_cos();
-                (sample.tilt, sample.twist) = ([0.5 * cos, 0.5 * sin], twist.to_radians());
-                let mut generator = DabGenerator::default();
-                generator.set_barrel_twist(true);
-                let pose = generator.characterize(sample);
-                generator.evaluate(pose, &brush).dab.rotation
-            };
-            let turned = |[a, b]: [[f32; 2]; 2]| (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).to_degrees().abs();
-            let (lean, roll) = (turned([179., -179.].map(|degrees| rotation(degrees, 0.))), turned([359., 1.].map(|twist| rotation(30., twist))));
+            let rotation = |lean, roll| tip_rotation(&brush, 0., Some(lean), roll);
+            let (lean, roll) = (turned([179., -179.].map(|lean| rotation(lean, 0.))).abs(), turned([359., 1.].map(|roll| rotation(30., roll))).abs());
             assert!(lean < 3. && roll < 3., "{preset:?} jumps {lean}° with the lean and {roll}° with the roll");
         }
     }

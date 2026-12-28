@@ -208,6 +208,30 @@ fn scaled(mapping: BrushMapping, sensor: BrushSensor, input_min: f32, input_max:
     BrushMapping { rule: Some(Arc::new(rule)), ..mapping }
 }
 
+const UPRIGHT: Option<f32> = Some(0.001 * std::f32::consts::PI / 180.);
+
+pub(crate) fn turned_by_lean(brush: BrushSnapshot, degrees: f32) -> BrushSnapshot {
+    let start = brush.angle_radians;
+    let end = start + brush.shape.follow_direction * std::f32::consts::TAU;
+    let when = vec![BrushCondition { sensor: BrushSensor::TiltMagnitude, range: [None, UPRIGHT] }];
+    let upright = BrushMapping {
+        sensor: BrushSensor::Direction, combine: BrushCombine::Replace,
+        rule: Some(Arc::new(BrushRule { key: 0, curve: None, when, scale: None })),
+        ..pressure(BrushTarget::Rotation, start, end, 1.)
+    };
+    BrushSnapshot {
+        angle_radians: degrees.to_radians(),
+        shape: BrushShape { follow_direction: 0., follow_tilt: 1., ..brush.shape },
+        mappings: [upright].into_iter().chain(brush.mappings.iter().cloned()).collect(),
+        ..brush
+    }
+}
+
+fn pulled_along_lean(brush: BrushSnapshot) -> BrushSnapshot {
+    let degrees = brush.angle_radians.to_degrees();
+    turned_by_lean(BrushSnapshot { shape: BrushShape { follow_direction: 1., ..brush.shape }, ..brush }, degrees)
+}
+
 fn along_length(target: BrushTarget, start: f32, end: f32, diameters: f32) -> BrushMapping {
     over_length(pressure(target, start, end, 1.), diameters)
 }
@@ -358,7 +382,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     use DefaultBrushPreset as P;
     use GrainBlendMode::{Height, LinearHeight, Subtract};
     match preset {
-        P::Sketcher => in_own_frame(|| BrushSnapshot {
+        P::Sketcher => in_own_frame(|| turned_by_lean(BrushSnapshot {
             tip: image(SPLIT_LEAD_NATURAL_TIP_ASSET),
             diameter: 22.,
             flow: 0.6,
@@ -367,21 +391,22 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             shape: BrushShape { rotation_jitter: 0.06, ..Default::default() },
             path: BrushPath { jitter_across: 0.02, ..Default::default() },
             grain: drawing_tooth(Height, 0.42, 0.35),
-            mappings: Arc::from([flow(0.24, 1., 1.2), size(0.75, 1.15)]),
+            mappings: Arc::from([flow(0.24, 1., 1.2), size(0.75, 1.15), leaning(BrushTarget::Diameter, 2.)]),
             ..Default::default()
-        }),
-        P::Chisel => in_own_frame(|| BrushSnapshot {
+        }, -120.)),
+        P::Chisel => in_own_frame(|| turned_by_lean(BrushSnapshot {
             tip: image(CHISEL_FELT_NATURAL_TIP_ASSET),
             diameter: 46.,
             aspect: 3.4,
             angle_radians: -0.7,
+            shape: BrushShape { follow_twist: 1., ..Default::default() },
             flow: 1.,
             spacing: 0.02,
             rendering: marker_ink(),
             grain: tooth("bristol", LinearHeight, 0.3, 0.),
             mappings: Arc::from([size(0.85, 1.), flow(0.6, 1.1, 1.)]),
             ..Default::default()
-        }),
+        }, 90.)),
         P::BulletTip => in_own_frame(|| BrushSnapshot {
             tip: image(BULLET_FELT_NATURAL_TIP_ASSET),
             diameter: 30.,
@@ -928,7 +953,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             wet_mix: BrushWetMix { pull: 0.93, mix_space: ColorMixSpace::Paint, blur: 0.2, ..Default::default() },
             ..Default::default()
         }),
-        P::PaintingKnife => in_own_frame(|| paired(BrushSnapshot {
+        P::PaintingKnife => in_own_frame(|| paired(turned_by_lean(BrushSnapshot {
             tip: image(PAINTING_KNIFE_R3V2_02_TIP_ASSET),
             diameter: 100.,
             flow: 1.,
@@ -972,7 +997,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             wet_mix: BrushWetMix { pull: 0.7, mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
-        }, SecondBrushJoin::Multiply, 1., 1.7, dry_hairs(FRAYED_FLAT_TIP_ASSET, 2., 0.1, BrushGrain { edge_softness: 0.15, ..pressed_picture(THRUMPTON_STROKE_TEXTURE, 0.55) }, &[
+        }, 0.), SecondBrushJoin::Multiply, 1., 1.7, dry_hairs(FRAYED_FLAT_TIP_ASSET, 2., 0.1, BrushGrain { edge_softness: 0.15, ..pressed_picture(THRUMPTON_STROKE_TEXTURE, 0.55) }, &[
             within(fill(0.15, 1.3), 0., 0.7),
         ]))),
         P::Sumi => in_own_frame(|| BrushSnapshot {
@@ -1070,16 +1095,16 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             ..Default::default()
         }),
-        P::WetSumi => in_own_frame(|| BrushSnapshot {
+        P::WetSumi => in_own_frame(|| pulled_along_lean(BrushSnapshot {
             shape: BrushShape { size_jitter: 0.009, ..Default::default() },
             rendering: strongest_stamp(),
             grain: Some(BrushGrain {
                 edge_softness: 0.853, texture_width: 1.08, contact_contrast: 0.54, contact_rim_relief: 0.62, contact_rim_fade: 0.39, paper_tooth: 0.032,
                 ..ink_stroke(WET_SUMI_STROKE_TEXTURE, 1.366, 36.)
             }),
-            ..ink_tuft(image(WET_SUMI_TIP_ASSET), 104., 42., [0.123, 1.055], &[soft_tail(), turned_per_stroke(5.)])
-        }),
-        P::SplitEdgeSumi => in_own_frame(|| BrushSnapshot {
+            ..ink_tuft(image(WET_SUMI_TIP_ASSET), 104., 90., [0.123, 1.055], &[soft_tail(), turned_per_stroke(5.)])
+        })),
+        P::SplitEdgeSumi => in_own_frame(|| pulled_along_lean(BrushSnapshot {
             shape: BrushShape { size_jitter: 0.013, ..Default::default() },
             rendering: strongest_stamp(),
             grain: Some(BrushGrain {
@@ -1087,11 +1112,11 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 start_at_stroke_start: true,
                 ..ink_stroke(SPLIT_EDGE_SUMI_STROKE_TEXTURE, 1.314, 36.)
             }),
-            ..ink_tuft(image(SPLIT_EDGE_SUMI_TIP_ASSET), 105., 22., [0.138, 1.095], &[
+            ..ink_tuft(image(SPLIT_EDGE_SUMI_TIP_ASSET), 105., 90., [0.138, 1.095], &[
                 within(pressure(BrushTarget::Opacity, 0.79, 1., 1.), 0.05, 0.42), soft_tail(), turned_per_stroke(6.),
             ])
-        }),
-        P::GrainySumi => in_own_frame(|| BrushSnapshot {
+        })),
+        P::GrainySumi => in_own_frame(|| pulled_along_lean(BrushSnapshot {
             spacing: 0.018,
             path: BrushPath { jitter_across: 0.005, ..Default::default() },
             shape: BrushShape { size_jitter: 0.033, ..Default::default() },
@@ -1100,25 +1125,25 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 edge_softness: 1., texture_width: 1.08, contact_contrast: 0.65, contact_rim_relief: 0.466, contact_rim_fade: 0.39, paper_tooth: 0.169,
                 ..ink_stroke(GRAINY_SUMI_STROKE_TEXTURE, 1.488, 36.)
             }),
-            ..ink_tuft(image(GRAINY_SUMI_TIP_ASSET), 92., 20., [0.145, 1.13], &[soft_tail(), turned_per_stroke(6.)])
-        }),
-        P::SplinterSumi => in_own_frame(|| BrushSnapshot {
+            ..ink_tuft(image(GRAINY_SUMI_TIP_ASSET), 92., 90., [0.145, 1.13], &[soft_tail(), turned_per_stroke(6.)])
+        })),
+        P::SplinterSumi => in_own_frame(|| pulled_along_lean(BrushSnapshot {
             grain: Some(BrushGrain { contact_rim_relief: 0.7, contact_rim_fade: 0.1, paper_tooth: 0.1, ..ink_stroke(SUMI_STROKE_TEXTURE, 1.1, 30.) }),
-            ..landing_tuft(SPLINTER_SUMI_TOUCH_TIP_ASSET, SPLINTER_SUMI_TIP_ASSET, 98., 20., 0.86, &[
+            ..landing_tuft(SPLINTER_SUMI_TOUCH_TIP_ASSET, SPLINTER_SUMI_TIP_ASSET, 98., 90., 0.86, &[
                 within(pressure(BrushTarget::GrainFillGaps, 2., 1., 1.), 0.2, 0.45),
             ])
-        }),
-        P::SplayedSumi => in_own_frame(|| BrushSnapshot {
+        })),
+        P::SplayedSumi => in_own_frame(|| pulled_along_lean(BrushSnapshot {
             spacing: 0.018,
             grain: Some(BrushGrain {
                 contact_gain: 1., contact_contrast: 0.91, contact_rim_relief: 0.951, contact_rim_fade: 0.1, paper_tooth: 0.37,
                 ..ink_stroke(SPLAYED_SUMI_STROKE_TEXTURE, 1.065, 22.)
             }),
-            ..ink_tuft(image(SPLAYED_SUMI_TIP_ASSET), 100., 88., [0.123, 1.025], &[
+            ..ink_tuft(image(SPLAYED_SUMI_TIP_ASSET), 100., 90., [0.123, 1.025], &[
                 turned_per_stroke(4.),
                 BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::GrainTextureWidth, 0.65, 1.35, 1.) },
             ])
-        }),
+        })),
         P::FadingWash => in_own_frame(|| paired(BrushSnapshot {
             spacing: 0.052,
             path: BrushPath { jitter_across: 0.008, ..Default::default() },
@@ -1152,8 +1177,9 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..Default::default()
         }),
         P::BandedInk => in_own_frame(|| BrushSnapshot {
+            shape: along_stroke(0.),
             grain: Some(BrushGrain { contact_rim_relief: 0.7, contact_rim_fade: 0.1, paper_tooth: 0.3, ..ink_stroke(BANDED_INK_STROKE_TEXTURE, 0.7, 20.) }),
-            ..landing_tuft(BANDED_INK_TOUCH_TIP_ASSET, BANDED_INK_TIP_ASSET, 96., 70., 0.94, &[])
+            ..landing_tuft(BANDED_INK_TOUCH_TIP_ASSET, BANDED_INK_TIP_ASSET, 96., 90., 0.94, &[])
         }),
         P::InkSplash => in_own_frame(|| BrushSnapshot {
             tip: images(&[
@@ -1546,18 +1572,18 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             mappings: Arc::from([pressure(BrushTarget::Diameter, 0.4, 1.04, 1.05), flow(0.24, 1., 1.22)]),
             ..Default::default()
         }),
-        P::PaintMarkerChisel => in_own_frame(|| BrushSnapshot {
+        P::PaintMarkerChisel => in_own_frame(|| turned_by_lean(BrushSnapshot {
             tip: image(CHISEL_FELT_TIP_ASSET),
             diameter: 56.,
             aspect: 3.,
-            angle_radians: 1.57,
+            angle_radians: -0.7,
             hardness: 0.99,
             flow: 1.,
             spacing: 0.025,
-            shape: BrushShape { follow_tilt: 1., ..Default::default() },
+            shape: BrushShape { follow_twist: 1., ..Default::default() },
             mappings: Arc::from([pressure(BrushTarget::Diameter, 0.62, 1., 0.7), flow(0.85, 1., 1.), tilt(BrushTarget::Aspect, 1., 0.78)]),
             ..Default::default()
-        }),
+        }, 90.)),
         P::CharcoalDust => in_own_frame(|| {
             let grains = BrushSnapshot {
                 tip: images(&[
@@ -2046,7 +2072,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                     0.202, 0.288, 0.524, 0.758, 0.882, 0.909, 0.905,
                 ]))]))
         }),
-        P::BroadCharcoal => in_own_frame(|| BrushSnapshot {
+        P::BroadCharcoal => in_own_frame(|| turned_by_lean(BrushSnapshot {
             tip: image(CHARCOAL_SIDE_TIP_ASSET),
             diameter: 90.,
             spacing: 0.045,
@@ -2058,7 +2084,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             mappings: Arc::from([leaning(BrushTarget::Diameter, 1.35), fill(0.45, 1.3), leaning(BrushTarget::GrainFillGaps, 0.75)]),
             ..full_flow()
-        }),
+        }, 0.)),
         P::PorousGouache => in_own_frame(|| {
             let dabs = BrushSnapshot {
                 tip: images(&[GOUACHE_DAB_TIP_ASSET, TORN_PIGMENT_TIP_ASSET]),
@@ -2258,7 +2284,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..full_flow()
             })
         }),
-        P::CharcoalVeil => in_own_frame(|| BrushSnapshot {
+        P::CharcoalVeil => in_own_frame(|| turned_by_lean(BrushSnapshot {
             tip: image(VINE_STICK_TIP_ASSET),
             diameter: 150.,
             stamp_opacity: 0.66,
@@ -2271,7 +2297,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             mappings: Arc::from([between(BrushTarget::Diameter, 0.75, 1.), fill(0.3, 1.15)]),
             ..full_flow()
-        }),
+        }, -90.)),
         _ => unreachable!("not an image-tip brush"),
     }
 }

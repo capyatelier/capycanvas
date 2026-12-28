@@ -130,7 +130,11 @@ fn the_first_library_with_recipes_opens_and_paints_as_it_did() {
     }
     let painted:Vec<Painted>=file("painted.jsonl").lines().map(|line|serde_json::from_str(line).unwrap()).collect();
     assert!(library.tools.brushes.keys().all(|id|painted.iter().any(|brush|brush.id==*id)));
-    for Painted {id,look,brush} in painted {
+    for Painted {id,look,mut brush} in painted {
+        if !library.tools.brushes.contains_key(&id) {
+            let today=layer_core::default_brush(library.tools.base(id).unwrap()).shape;
+            (brush.shape.follow_tilt,brush.shape.follow_twist)=(today.follow_tilt,today.follow_twist);
+        }
         let mut tools=library.tools.clone();
         if look=="saved" {tools.clear_brush_overrides(id);}
         assert_eq!(json!(tools.brush(id).unwrap()),json!(brush),"{id} {look}");

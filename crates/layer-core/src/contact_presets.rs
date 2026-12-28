@@ -240,6 +240,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.aspect = 2.1;
             brush.angle_radians = -0.58;
             brush.shape.follow_direction = 0.0;
+            brush.shape.follow_twist = 1.0;
             brush.hardness = 0.94;
             model.edge_roughness = 0.04;
             model.edge_scale = 1.2;
@@ -254,8 +255,8 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.diameter = 15.5;
             brush.aspect = 4.5;
             brush.angle_radians = -0.65;
-            // A held, angled nib changes width with drawing direction.
             brush.shape.follow_direction = 0.0;
+            brush.shape.follow_twist = 1.0;
             brush.hardness = 0.95;
             model.edge_roughness = 0.03;
             brush.mappings = Arc::from([BrushMapping {
@@ -269,6 +270,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.diameter = 17.5;
             brush.aspect = 2.7;
             brush.angle_radians = -0.6;
+            brush.shape.follow_twist = 1.0;
             brush.hardness = 0.88;
             brush.spacing = 0.1;
             model.edge_roughness = 0.56;
@@ -297,6 +299,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.diameter = 26.0;
             brush.aspect = 1.5;
             brush.angle_radians = -0.6;
+            brush.shape.follow_twist = 1.0;
             model.edge_roughness = 0.23;
             model.edge_scale = 2.8;
             model.edge_relative = 0.11;
@@ -502,9 +505,8 @@ pub(crate) fn flat_contact(preset: DefaultBrushPreset) -> BrushSnapshot {
     let pressure = |target, light| response(BrushSensor::Pressure, target, [0.0, 1.0], light, 1.0);
     let lean = |aspect| response(BrushSensor::TiltMagnitude, BrushTarget::Aspect, [0.0, 1.0], 1.0, aspect);
     let speed = |input, flow| response(BrushSensor::Speed, BrushTarget::Flow, input, 1.0, flow);
-    let shape = BrushShape { follow_tilt: 1.0, ..Default::default() };
     match preset {
-        DryChiselMarker => BrushSnapshot {
+        DryChiselMarker => crate::stamp_presets::turned_by_lean(BrushSnapshot {
             diameter: 46.0,
             aspect: 3.4,
             angle_radians: -0.7,
@@ -512,7 +514,7 @@ pub(crate) fn flat_contact(preset: DefaultBrushPreset) -> BrushSnapshot {
             opacity: 0.85,
             hardness: 0.93,
             spacing: 0.02,
-            shape,
+            shape: BrushShape { follow_twist: 1.0, ..Default::default() },
             grain: Some(crate::presets::fixed_paper_grain("bristol", 1.0)),
             contact: Some(BrushContact {
                 depletion: 0.055,
@@ -531,15 +533,16 @@ pub(crate) fn flat_contact(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([pressure(BrushTarget::Diameter, 0.88), lean(0.77), speed([120.0, 600.0], 0.82)]),
             ..Default::default()
-        },
+        }, 90.0),
         LeanOilWash => BrushSnapshot {
             diameter: 120.0,
             aspect: 2.0,
+            angle_radians: std::f32::consts::FRAC_PI_2,
             flow: 0.94,
             opacity: 0.67,
             hardness: 0.91,
             spacing: 0.035,
-            shape: BrushShape { rotation_jitter: 0.06, ..shape },
+            shape: BrushShape { rotation_jitter: 0.06, follow_direction: 1.0, ..Default::default() },
             grain: Some(crate::presets::fixed_paper_grain("canvas", 1.0)),
             contact: Some(BrushContact {
                 depletion: 0.012,

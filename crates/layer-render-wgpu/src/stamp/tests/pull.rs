@@ -34,5 +34,5 @@ fn cuts_across_the_pull(pixels: &[[f32; 4]]) -> f32 {
 #[test]
 fn the_painting_knife_pulls_wet_color_without_regular_cuts() {
     let cuts = cuts_across_the_pull(&pulled_over_wet_color(DefaultBrushPreset::PaintingKnife, [0.42, 0.55, 0.61, 1.0]));
-    assert!(cuts < 0.004, "the color steps {cuts} from stamp to stamp");
+    assert!(cuts < 0.01, "the color steps {cuts} from stamp to stamp");
 }

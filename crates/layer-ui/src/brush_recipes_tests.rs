@@ -498,6 +498,11 @@ fn the_beta_library_paints_as_it_did() {
                 let mut tools = library.clone();
                 if look == "saved" { tools.clear_brush_overrides(id); }
                 let mut then = serde_json::from_str::<Value>(frozen_line(base, false).unwrap().0).unwrap()["brush"].take();
+                if !library.brushes.contains_key(&id) {
+                    let today = layer_core::default_brush(base).shape;
+                    then["shape"]["follow_tilt"] = today.follow_tilt.into();
+                    then["shape"]["follow_twist"] = today.follow_twist.into();
+                }
                 for (place, value) in changes {
                     let (parent, member) = place.rsplit_once('/').unwrap();
                     match then.pointer_mut(parent).unwrap() {
