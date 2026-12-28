@@ -285,6 +285,7 @@ pub struct DabGenerator {
     budget_emitted: usize,
     budget_exceeded: bool,
     allow_tip_colors: bool,
+    steady: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +391,7 @@ impl Default for DabGenerator {
             budget_emitted: 0,
             budget_exceeded: false,
             allow_tip_colors: true,
+            steady: false,
         }
     }
 }
@@ -439,7 +441,8 @@ impl DabGenerator {
     }
 
     /// Resolve a cursor contact through the painting dynamics without advancing
-    /// spacing, random state or committed input. Hover updates sensors only.
+    /// spacing, random state or committed input, with every draw per stamp at the
+    /// middle of its range. Hover updates sensors only.
     pub fn cursor_contacts(&mut self, point: StrokePoint, brush: &BrushSnapshot) -> Vec<Dab> {
         self.cursor_contacts_with_heading(point, brush, None)
     }
@@ -496,7 +499,7 @@ impl DabGenerator {
             current.direction_turns = turns;
             current.direction_unwrapped = unwrapped;
         }
-        let mut preview = self.preview();
+        let mut preview = Self { steady: true, ..self.preview() };
         let evaluated = preview.evaluate(current, brush);
         let mut output = Vec::new();
         let mut damage = Rect::EMPTY;
@@ -2082,7 +2085,7 @@ impl DabGenerator {
 
     fn rule_inputs(&self, point: DynamicPoint, brush: &BrushSnapshot, variant: u32, dab_index: u32) -> RuleInputs<'_> {
         let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
-        RuleInputs { stroke: self, point, lean, variant, dab_index, diameters: self.diameters(brush), steady: false }
+        RuleInputs { stroke: self, point, lean, variant, dab_index, diameters: self.diameters(brush), steady: self.steady }
     }
 
     fn mapped_values(&self, inputs: &RuleInputs<'_>, brush: &BrushSnapshot, transfer: Option<Transfer>) -> Registers {
@@ -2450,7 +2453,7 @@ impl DabGenerator {
 
     fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
         let stamp = brush.is_stamp();
-        let count = if !stamp { 1 } else if brush.shape.count_law == layer_core::CountLaw::GatedExcess {
+        let count = if !stamp || self.steady { 1 } else if brush.shape.count_law == layer_core::CountLaw::GatedExcess {
             let n = brush.shape.count.clamp(1, 16);
             if n <= 1 { 1 } else {
                 use layer_core::{ResponseChannel as Rc, TiltGateChannel::StampCount as Sc};
@@ -2509,6 +2512,7 @@ impl DabGenerator {
         let fitting = (0..count).filter(fits).fold(0_u32, |set, i| set | 1 << i);
         let (lowest, highest) = (|set: u32| (set != 0).then(|| set.trailing_zeros()), |set: u32| set.checked_ilog2());
         let first = lowest(fitting)?;
+        if self.steady { return Some(first); }
         let (earlier, later) = self.last_image.map_or((0, fitting), |last| (fitting & ((1 << last) - 1), fitting & !((2 << last) - 1)));
         let image = match brush.tip.order() {
             BrushTipOrder::Repeat => lowest(later).unwrap_or(first),
@@ -2611,13 +2615,15 @@ impl DabGenerator {
     fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, image: u32, variant: u32) -> (Dab, f32, f32, Point) {
         let mut dab = evaluated.dab;
         let (mut size_s, mut spread) = (1.0_f32, 0.0_f32);
+        let unit = |salt: u32| if self.steady { 0.5 } else { hash_to_unit(hash32(variant ^ salt)) };
+        let half_open = |salt: u32| if self.steady { 0.5 } else { half_open_unit(hash32(variant ^ salt)) };
         let stamp = brush.is_stamp();
         let diameter = dab.radii[0] * 2.0;
         let distortion = if brush.execution == layer_core::BrushExecution::Liquify
             && !matches!(brush.deform.mode, layer_core::LiquifyMode::Crystals | layer_core::LiquifyMode::Reconstruct)
             { brush.deform.distortion * 0.1 } else { 0. };
         let mut scatter_reach = 1.0_f32;
-        let (max_along, max_across) = if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+        let (max_along, max_across) = if self.steady { (0.0, 0.0) } else if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
             use layer_core::{ResponseChannel as Rc, TiltGateChannel as Tc};
             let p = evaluated.pose.response_lanes[4].clamp(0.0, 1.0);
             let lean = evaluated.pose.point.tilt[0].hypot(evaluated.pose.point.tilt[1]);
@@ -2674,7 +2680,7 @@ impl DabGenerator {
             if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
                 let draw = |amt: f32, ch, salt: u32| {
                     let e = amt.clamp(0.0, 1.0) * brush.natural_curve_sample(ch, p);
-                    if e > 0.0 { 1.0 - e * half_open_unit(hash32(variant ^ salt)) } else { 1.0 }
+                    if e > 0.0 { 1.0 - e * half_open(salt) } else { 1.0 }
                 };
                 size_s = draw(brush.shape.size_jitter, layer_core::ResponseChannel::SizeJitter, 0x31e7_9db5);
                 let [jv, jh] = brush.options.as_deref().map_or([0.0; 2], |o| o.axis_jitter);
@@ -2691,18 +2697,18 @@ impl DabGenerator {
                 let base_flow = (dab.flow * j_op).clamp(0.0, 1.0);
                 dab.flow = evaluated.taper.map_or(base_flow, |t| (base_flow * t.o_mult).clamp(0.0, 1.0));
             } else {
-                let size = size_jitter(brush, variant);
+                let size = if self.steady { 1.0 } else { size_jitter(brush, variant) };
                 dab.radii = [dab.radii[0] * size, dab.radii[1] * size];
             }
             let angle = if brush.shape.angle_law == layer_core::AngleLaw::Simultaneous {
                 let sc = brush.shape.rotation_jitter.clamp(0.0, 1.0)
                     * brush.natural_curve_sample(layer_core::ResponseChannel::ShapeScatter, p);
                 spread = if sc > 0.0 {
-                    (2.0 * half_open_unit(hash32(variant ^ 0x967a_889b)) - 1.0) * sc * std::f32::consts::TAU
+                    (2.0 * half_open(0x967a_889b) - 1.0) * sc * std::f32::consts::TAU
                 } else { 0.0 };
                 evaluated.base_angle + spread
             } else {
-                let delta = signed_unit(hash32(variant ^ 0x967a_889b))
+                let delta = unit(0x967a_889b).mul_add(2.0, -1.0)
                     * brush.shape.rotation_jitter * std::f32::consts::TAU;
                 dab.rotation[1].atan2(dab.rotation[0]) + delta
             };
@@ -2711,12 +2717,12 @@ impl DabGenerator {
         }
         dab.texture_sign = if stamp {
             [
-                if hash_to_unit(hash32(variant ^ 0xa511_e9b3)) < brush.shape.flip_x_probability {
+                if unit(0xa511_e9b3) < brush.shape.flip_x_probability {
                     -1.0
                 } else {
                     1.0
                 },
-                if hash_to_unit(hash32(variant ^ 0x63d8_35d9)) < brush.shape.flip_y_probability {
+                if unit(0x63d8_35d9) < brush.shape.flip_y_probability {
                     -1.0
                 } else {
                     1.0
@@ -3989,25 +3995,39 @@ mod tests {
     }
 
     #[test]
-    fn cursor_reuses_shape_dynamics_without_advancing_paint_randomness() {
-        let mut brush = BrushSnapshot::default();
-        brush.shape.rotation_jitter = 0.7;
-        brush.shape.size_jitter = 0.3;
-        brush.shape.flip_x_probability = 0.6;
-        brush.shape.count = 3;
-        brush.aspect = 2.5;
-        brush.angle_radians = 0.4;
+    fn the_cursor_shows_one_stamp_at_the_middle_of_every_draw() {
+        let mut brush = BrushSnapshot { aspect: 2.5, angle_radians: 0.4, ..Default::default() };
+        brush.path.shift = [0.3, -0.2];
         let mut paint = DabGenerator::default();
         paint.reset_for_stroke(StrokeId(29), &brush);
-        let mut cursor = paint.clone();
         let sample = point(20.0, 0.4, 0);
-        let expected = cursor.cursor_contacts(sample, &brush);
-        assert_eq!(cursor.cursor_contacts(sample, &brush), expected);
-        let mut actual = Vec::new();
-        paint.append(sample, &brush, &mut actual);
-        paint.finish(&brush, &mut actual);
-        assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 3);
+        let mut expected = Vec::new();
+        let mut stroke = paint.clone();
+        stroke.append(sample, &brush, &mut expected);
+        stroke.finish(&brush, &mut expected);
+        assert_eq!(expected.len(), 1);
+
+        let mut varied = brush;
+        varied.shape = layer_core::BrushShape { rotation_jitter: 0.7, size_jitter: 0.3, count: 3, count_jitter: 0.5,
+            flip_x_probability: 0.5, flip_y_probability: 0.4, ..varied.shape };
+        (varied.path.jitter_along, varied.path.jitter_across) = (0.5, 0.8);
+        let random = BrushMapping { sensor: BrushSensor::Random, target: BrushTarget::Rotation, combine: BrushCombine::Add,
+            input_min: 0., input_max: 1., output_scale: 2., output_bias: -1., curve: BrushCurve::LINEAR, rule: None };
+        varied.mappings = varied.mappings.iter().cloned().chain([random]).collect();
+        for scatter_radial in [false, true] {
+            varied.path.scatter_radial = scatter_radial;
+            for stamps_laid in 0..8 {
+                paint.dab_index = stamps_laid;
+                let shown = paint.clone().cursor_contacts(sample, &varied);
+                let [shown] = shown[..] else { panic!("{} outlines", shown.len()) };
+                assert_eq!(
+                    (shown.center, shown.radii, shown.rotation, shown.texture_sign),
+                    (expected[0].center, expected[0].radii, expected[0].rotation, expected[0].texture_sign),
+                );
+            }
+        }
+        varied.shape.flip_x_probability = 1.0;
+        assert_eq!(paint.cursor_contacts(sample, &varied)[0].texture_sign, [-1., 1.], "a mirrored tip stays mirrored");
     }
 
     #[test]

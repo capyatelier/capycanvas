@@ -13354,6 +13354,42 @@ mod tests {
     }
 
     #[test]
+    fn a_steady_pen_shows_a_steady_outline_over_paper_and_while_it_paints() {
+        use DefaultBrushPreset as P;
+        for preset in [P::BroadCharcoal, P::Rake, P::SprayCan, P::PavementChalk, P::CharcoalVeil, P::GrainySumi, P::GPen] {
+            let (mut input, mut engine) = engine("steady outline", 1024, 256);
+            let brush = default_brush(preset);
+            engine.set_brush(brush.clone()).unwrap();
+            let mut hover = DabGenerator::default();
+            let pen = |i: u64, phase| PenEvent {
+                phase, sequence: i + 1, timestamp_ns: 1_000_000_000 + i * 4_166_667, pressure: 1.,
+                surface_position: Point { x: 100. + 2. * i as f32, y: 128. },
+                tilt_radians: [0.45, 0.35], flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::MEASURED_TILT.0),
+                ..event(i + 1, phase, 0.)
+            };
+            let mut shown = Vec::new();
+            for i in 0..160 {
+                let sample = pen(i, match i { 0..40 => PenPhase::Hover, 40 => PenPhase::Down, _ => PenPhase::Move });
+                if i >= 40 { input.push(sample).unwrap(); }
+                if i % 4 == 3 {
+                    engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 16_666_667).unwrap();
+                    let outline = engine.cursor_contacts(sample, &mut hover, 1_000_000_000);
+                    if !(40..=60).contains(&i) { shown.push((i, sample.surface_position, outline)); }
+                }
+            }
+            for pair in shown[1..10].windows(2).chain(shown[10..].windows(2)) {
+                let [(_, _, before), (i, pen, outline)] = pair else { unreachable!() };
+                let ([before], [dab]) = (&before[..], &outline[..]) else { panic!("{preset:?} shows {} outlines at {i}", outline.len()) };
+                assert!((dab.center.x - pen.x).hypot(dab.center.y - pen.y) < 0.5, "{preset:?} at {i}: {:?} for {pen:?}", dab.center);
+                let along = dab.rotation[0] * before.rotation[0] + dab.rotation[1] * before.rotation[1];
+                assert!(along > 2f32.to_radians().cos(), "{preset:?} at {i} turns by {}°", along.clamp(-1., 1.).acos().to_degrees());
+                assert!((dab.radii[0] / before.radii[0] - 1.).abs() < 0.03, "{preset:?} at {i}: {:?} after {:?}", dab.radii, before.radii);
+                assert_eq!(dab.texture_sign, before.texture_sign, "{preset:?} at {i}");
+            }
+        }
+    }
+
+    #[test]
     fn stamps_shown_ahead_of_the_pen_are_the_stamps_the_stroke_paints_there() {
         use DefaultBrushPreset as P;
         let charcoal = default_brush(P::BroadCharcoal);
