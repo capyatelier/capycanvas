@@ -741,6 +741,7 @@ workspace-tool-brush-set-description = Switch directly to this brush set
 workspace-refusal-brushes-changed-in-another-window = Brushes changed in another window. Try again.
 workspace-tool-description-import-report = Review what changed or was not imported from the original file
 workspace-tool-description-adjust-letters = Move, turn, scale, recolor and reorder individual letters
+workspace-tool-description-balloon = Drag to create a speech balloon and type inside it
 workspace-tool-description-selection-snap = Paint inside the subject, or draw around it with a lasso, to select it up to its edges
 quick-menu-starter-name = Quick Menu
 quick-menu-add-tab-menu = Add Tab

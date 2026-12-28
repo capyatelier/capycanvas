@@ -39,6 +39,7 @@ pub(super) fn is_text_property(key: &str) -> bool {
             | LETTER_ORDER
             | PAIR_KERNING
     ) || is_story_text_property(key)
+        || super::text_balloon_properties::is_balloon_property(key)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +71,7 @@ pub(super) struct LetterPropertySnapshot {
 pub(super) enum TextPropertySnapshot {
     Letters(LetterPropertySnapshot),
     Text(Box<TextPropertiesSnapshot>),
+    Balloon(Box<super::text_balloon_properties::BalloonPropertiesSnapshot>),
 }
 
 pub(super) fn mixed_label(label: MessageId, mixed: bool, l: &Localizer) -> String {
@@ -204,6 +206,7 @@ pub(super) fn controls(snapshot: &TextPropertySnapshot, l: &Localizer) -> Vec<Pr
             ]
         }
         TextPropertySnapshot::Text(tp) => super::text_properties::controls(tp, l),
+        TextPropertySnapshot::Balloon(bp) => super::text_balloon_properties::balloon_property_controls(bp, l),
     }
 }
 
@@ -258,10 +261,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }));
             }
         }
-        if !self.letters.open()
-            && let Some(tp) = self.story_text_properties(active)
-        {
-            return Some(TextPropertySnapshot::Text(Box::new(tp)));
+        if !self.letters.open() {
+            if let Some(tp) = self.story_text_properties(active) {
+                return Some(TextPropertySnapshot::Text(Box::new(tp)));
+            }
+            if let Some(bp) = self.empty_balloon_properties(active) {
+                return Some(TextPropertySnapshot::Balloon(Box::new(bp)));
+            }
         }
         None
     }
@@ -279,6 +285,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             let rounded = (f64::from(em) * 1000.0).round() / 1000.0;
             return self.set_typing_pair_kern(Some(rounded));
+        }
+        if super::text_balloon_properties::is_balloon_property(key) {
+            return self.set_balloon_property(layer, key, value);
         }
         if is_story_text_property(key) {
             return self.set_story_text_property(layer, key, value);
@@ -337,6 +346,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.set_typing_pair_kern(None)?;
             return Ok(true);
+        }
+        if super::text_balloon_properties::is_balloon_property(key) {
+            if self.engine.document().is_locked(layer) {
+                return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
+            }
+            return self.reset_balloon_property(layer, key);
         }
         if is_story_text_property(key) {
             if self.engine.document().is_locked(layer) {

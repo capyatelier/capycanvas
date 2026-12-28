@@ -39,9 +39,9 @@ impl VectorTaps {
 }
 
 enum Gesture {
-    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, narrowed_from: Option<BTreeSet<ItemId>> },
+    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, narrowed_from: Option<BTreeSet<ItemId>> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
-    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, strayed: bool },
+    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, strayed: bool },
     Bracket { end: bool, foot: [f64; 2], start: [f64; 2], moved: bool },
 }
 
@@ -96,7 +96,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let frame = move_layer.and_then(|_| self.vector_frame()).map(|f| (f, f64::from(self.ruler_reach())));
         let offset = scene.occurrence_offset64(layer);
         let (point_handles, edited_paths) = if points_layer.is_some() { self.vector_points_hit_data(&self.text_curve(layer).unwrap_or_else(|| object.clone())) } else {
-            (self.text_bracket_grips().into_iter().map(|at| [at[0] - offset[0], at[1] - offset[1]]).collect(), Vec::new())
+            (
+                self.text_bracket_grips()
+                    .into_iter()
+                    .chain(self.balloon_handle_grips())
+                    .map(|at| [at[0] - offset[0], at[1] - offset[1]])
+                    .collect(),
+                Vec::new(),
+            )
         };
         Some(super::canvas_hits::VectorHit {
             object, offset, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
@@ -151,12 +158,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(Frame { unit: Affine64([size[0], 0., 0., size[1], min[0], min[1]]), pivot: [min[0] + size[0] * 0.5, min[1] + size[1] * 0.5], corners: None })
     }
     fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap_item: Option<ItemId>) -> Option<Gesture> {
+        if self.selected_single_balloon().is_some() { return None; }
         let frame = self.vector_frame()?;
         let handle = frame.hit(point, f64::from(self.ruler_reach())).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
         let items = self.selected_vector_items()?.items.clone();
         let original = self.engine.document().scene().vector_layer(layer)?.clone();
-        self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
-        Some(Gesture::Transform { layer, items, frame, handle, press: point, original, latest: None, delta: None, tap_item, strayed: false })
+        let motion_items = super::text_balloon::motion_items_with_balloon_texts(&original, &items);
+        self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform: translation([0.; 2]) }));
+        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press: point, original, latest: None, delta: None, tap_item, strayed: false })
     }
     pub(super) fn sync_vector_transform(&mut self) {
         let Some(Gesture::Transform { latest, .. }) = &mut self.vector_moves.gesture else { return };
@@ -164,10 +173,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.transform_vector_items(point, modifiers);
     }
     fn transform_vector_items(&mut self, point: [f64; 2], modifiers: Modifiers) {
-        let Some(Gesture::Transform { layer, items, frame, handle, press, delta, .. }) = &mut self.vector_moves.gesture else { return };
+        let Some(Gesture::Transform { layer, motion_items, frame, handle, press, delta, .. }) = &mut self.vector_moves.gesture else { return };
         let Some(transform) = frame.delta(*handle, *press, point, modifiers.shift, false, modifiers.alt) else { return };
         *delta = Some(transform);
-        let motion = layer_render::VectorMotion { owner: *layer, items: items.clone(), transform };
+        let motion = layer_render::VectorMotion { owner: *layer, items: motion_items.clone(), transform };
         self.engine.backend_mut().set_vector_motion(Some(motion));
     }
     pub(super) fn document_per_surface_pixel(&self) -> f64 {
@@ -265,6 +274,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn vector_move_pen(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
         if self.drain_vector_tap(&event)? { return Ok(true); }
+        if !self.choosing_balloon_target() && self.balloon_handle_pen(event, p)? { return Ok(true); }
         let point = [f64::from(p.x), f64::from(p.y)];
         let tap_pos = self.vector_tap_pos(&event);
         let dev = Self::vector_tap_device(event.tool);
@@ -274,7 +284,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(layer) = self.vector_move_layer() else { return Ok(false) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let reach = self.vector_pick_reach(event.tool);
-                if self.choose_text_path(point, reach)? {
+                if self.choose_text_path(point, reach)? || self.choose_balloon_target(point, reach)? {
                     self.vector_taps.drained = Some((dev, event.device_id));
                     return Ok(true);
                 }
@@ -287,23 +297,44 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
                 let offset = doc.scene().occurrence_offset64(layer);
                 let local = [point[0] - offset[0], point[1] - offset[1]];
-                let hit = self.vector_moves.index.borrow_mut().hit(object, local, reach);
+                let raw_hit = self.vector_moves.index.borrow_mut().hit(object, local, reach);
+                let mut picked_balloon_body = None;
+                let hit = raw_hit.map(|id| {
+                    if let Some((balloon_id, body_key)) = super::text_balloon::balloon_for_text(object, id) {
+                        picked_balloon_body = Some((balloon_id, body_key));
+                        balloon_id
+                    } else if let Some(path) = object.path_item(id)
+                        && path.balloon.is_some()
+                    {
+                        let body_local = object.outer_placement(id).and_then(Affine64::inverse).map_or(local, |inv| inv.map(local));
+                        if let Some(body_key) = super::text_balloon::balloon_body_at_local(path, body_local) {
+                            picked_balloon_body = Some((id, body_key));
+                        }
+                        id
+                    } else {
+                        id
+                    }
+                });
                 let adding = self.interaction.modifiers.shift;
                 let alt = self.interaction.modifiers.alt;
                 let spec = self.vector_tap_spec(event.tool);
                 let mut mouse_transform_tap = None;
                 if !adding && !alt && let Some(id) = hit {
+                    let is_balloon = picked_balloon_body.is_some();
                     let key = VectorTapKey::Path(layer, id);
-                    if self.vector_taps.sequence.down(key, dev, event.device_id, tap_pos, event.timestamp_ns, spec).is_some() {
+                    if !is_balloon && self.vector_taps.sequence.down(key, dev, event.device_id, tap_pos, event.timestamp_ns, spec).is_some() {
                         self.enter_vector_edit_points(layer, id)?;
                         self.vector_taps.drained = Some((dev, event.device_id));
                         return Ok(true);
                     }
-                    if self.vector_taps.sequence.seed_key() == Some(&key) {
+                    if !is_balloon && self.vector_taps.sequence.seed_key() == Some(&key) {
                         mouse_transform_tap = Some(id);
                     }
                 } else {
                     self.vector_taps.clear_sequence();
+                }
+                if let Some((bid, bkey)) = picked_balloon_body {
+                    self.set_active_balloon_body(layer, bid, bkey);
                 }
                 let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
                 if let Some(gesture) = self.begin_vector_transform(layer, point, mouse_transform_tap) {
@@ -332,11 +363,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if items.contains(&id) {
                     let pos_locked = self.engine.document().is_position_locked(layer);
                     let (items, original) = if alt && !pos_locked { self.preview_vector_copies(layer, &items)? } else { (items, None) };
+                    let motion_items = self
+                        .engine
+                        .document()
+                        .scene()
+                        .vector_layer(layer)
+                        .map(|o| super::text_balloon::motion_items_with_balloon_texts(o, &items))
+                        .unwrap_or_else(|| items.clone());
                     if !pos_locked {
-                        self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
+                        self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform: translation([0.; 2]) }));
                     }
                     let tap_item = (!adding && !alt).then_some(id);
-                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, start: point, offset: [0.; 2], nudge: None, original, narrow, moved: false, tap_item, narrowed_from });
+                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, motion_items, start: point, offset: [0.; 2], nudge: None, original, narrow, moved: false, tap_item, narrowed_from });
                 }
                 Ok(true)
             }
@@ -359,7 +397,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut apply_transform = false;
                 let mut refused_drag = None;
                 match gesture {
-                    Gesture::Drag { layer, items, start, offset, moved, .. } => {
+                    Gesture::Drag { layer, motion_items, start, offset, moved, .. } => {
                         *offset = [point[0] - start[0], point[1] - start[1]];
                         if offset[0].hypot(offset[1]) > drag_threshold {
                             *moved = true;
@@ -369,7 +407,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             }
                         }
                         if refused_drag.is_none() && !self.engine.document().is_position_locked(*layer) {
-                            motion = Some(layer_render::VectorMotion { owner: *layer, items: items.clone(), transform: translation(*offset) });
+                            motion = Some(layer_render::VectorMotion { owner: *layer, items: motion_items.clone(), transform: translation(*offset) });
                         }
                     }
                     Gesture::Marquee { end, .. } => *end = point,
@@ -412,7 +450,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn preview_vector_copies(&mut self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> Result<(Arc<BTreeSet<ItemId>>, Option<VectorObject>), String> {
         let doc = self.engine.document();
         let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
-        let (copies, updated) = object.copy_items_into(items, &object, None)?;
+        let expanded = super::text_balloon::with_linked_balloon_texts(&object, items);
+        let (copies, updated) = object.copy_items_into(&expanded, &object, None)?;
+        let copies = super::text_balloon::without_linked_balloon_texts(&updated, copies);
         let edit = doc.vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
         self.engine.preview_edit(edit).map_err(|e| e.to_string())?;
         Ok((Arc::new(copies), Some(object)))
@@ -425,7 +465,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_nudge(&mut self, key: &str, pressed: bool, allowed: bool, modifiers: Modifiers) -> Result<bool, String> {
         let held = match &self.vector_moves.gesture { Some(Gesture::Drag { nudge: Some(held), .. }) => Some(held.clone()), _ => None };
         if !pressed { return if held.as_deref() == Some(key) { self.finish_vector_move(None).map(|()| true) } else { Ok(false) }; }
-        if allowed && key == "escape" && self.cancel_text_path_choice() { self.refresh_tools(); return Ok(true); }
+        if allowed && key == "escape" && (self.cancel_text_path_choice() || self.cancel_balloon_pick()) { self.refresh_tools(); return Ok(true); }
         if allowed && key == "escape" && held.is_some() { return Ok(self.cancel_vector_move()); }
         if allowed && !modifiers.command && !modifiers.alt && !modifiers.shift && self.vector_moves.gesture.is_none() && self.selected_vector_items().is_some() && self.editing_vector_layer().is_some() {
             match (key, self.layer_interaction.tool) {
@@ -447,16 +487,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.notify_lock_refusal(lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
             return Ok(true);
         }
-        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), start: [0.; 2], offset: [0.; 2], nudge: None, original: None, narrow: None, moved: true, tap_item: None, narrowed_from: None });
-        let Gesture::Drag { layer, items, offset, nudge, .. } = gesture else { return Ok(false) };
+        let motion_items = self.engine.document().scene().vector_layer(selection.layer)
+            .map(|o| super::text_balloon::motion_items_with_balloon_texts(o, &selection.items))
+            .unwrap_or_else(|| selection.items.clone());
+        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), motion_items, start: [0.; 2], offset: [0.; 2], nudge: None, original: None, narrow: None, moved: true, tap_item: None, narrowed_from: None });
+        let Gesture::Drag { layer, motion_items, offset, nudge, .. } = gesture else { return Ok(false) };
         *nudge = Some(key.into());
         *offset = [offset[0] + delta[0], offset[1] + delta[1]];
-        let motion = layer_render::VectorMotion { owner: *layer, items: items.clone(), transform: translation(*offset) };
+        let motion = layer_render::VectorMotion { owner: *layer, items: motion_items.clone(), transform: translation(*offset) };
         self.engine.backend_mut().set_vector_motion(Some(motion));
         Ok(true)
     }
     pub(super) fn cancel_vector_move(&mut self) -> bool {
-        let Some(gesture) = self.vector_moves.gesture.take() else { return false };
+        let balloon_cancelled = self.cancel_balloon_handle_drag();
+        let Some(gesture) = self.vector_moves.gesture.take() else { return balloon_cancelled };
         self.vector_taps.clear_sequence();
         self.engine.backend_mut().set_vector_motion(None);
         match gesture {
@@ -506,11 +550,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let local = object.layer_to_local_delta(Affine64([1., 0., 0., 1., offset[0], offset[1]]));
                 let moved = object.transform_items(&items, local, true).map_err(str::to_string)?;
+                let joined = self.try_join_dropped_balloon(&moved, &items);
+                let (final_object, joined_target) = match joined {
+                    Some((joined_obj, dst_id, body_key)) => (joined_obj, Some((dst_id, body_key))),
+                    None => (moved, None),
+                };
                 let copied = original.is_some();
                 self.restore_vector_original(layer, original)?;
-                let edit = self.engine.document().vector_object_edit(layer, moved).map_err(|e| e.to_string())?;
+                let edit = self.engine.document().vector_object_edit(layer, final_object).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)?;
-                if copied { self.select_vector_items(layer, (*items).clone())?; }
+                if let Some((dst_id, body_key)) = joined_target {
+                    self.set_active_balloon_body(layer, dst_id, body_key);
+                    self.select_vector_items(layer, BTreeSet::from([dst_id]))?;
+                } else if copied {
+                    self.select_vector_items(layer, (*items).clone())?;
+                }
                 Ok(())
             })(),
             Gesture::Drag { layer, original, moved, tap_item, narrowed_from, .. } => (|| {
@@ -784,11 +838,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let items = self.selected_vector_items().ok_or("Select paths first")?.items.clone();
                 let doc = self.engine.document();
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-                let (copies, updated) = object.copy_items_into(&items, object, None)?;
+                let expanded = super::text_balloon::with_linked_balloon_texts(object, &items);
+                let (copies, updated) = object.copy_items_into(&expanded, object, None)?;
                 if copies.is_empty() { return Ok(()); }
+                let select = super::text_balloon::without_linked_balloon_texts(&updated, copies);
                 let edit = doc.vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)?;
-                self.select_vector_items(layer, copies).map(|_| ())
+                self.select_vector_items(layer, select).map(|_| ())
             })(),
             (CommandId::SmoothPoints, _) => self.set_selected_vector_point_kind(true),
             (CommandId::CornerPoints, _) => self.set_selected_vector_point_kind(false),
@@ -842,7 +898,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(selection) = self.selected_vector_items().cloned() else { return Ok(false) };
         let doc = self.engine.document();
         let object = doc.scene().vector_layer(selection.layer).ok_or("The vector layer was removed")?;
-        let removed = object.remove_items(&selection.items).map_err(str::to_string)?;
+        let expanded = super::text_balloon::with_linked_balloon_texts(object, &selection.items);
+        let removed = object.remove_items(&expanded).map_err(str::to_string)?;
         let edit = doc.vector_object_edit(selection.layer, removed).map_err(|e| e.to_string())?;
         self.layer_edit(edit)?;
         Ok(true)
@@ -899,6 +956,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (frame, idle) = match &self.vector_moves.gesture {
             Some(Gesture::Transform { frame, delta, .. }) => (delta.map_or(*frame, |delta| frame.moved(delta)), false),
             Some(Gesture::Drag { offset, .. }) => match self.vector_frame() { Some(frame) => (frame.moved(translation(*offset)), false), None => return },
+            _ if self.selected_single_balloon().is_some() => return,
             _ => match self.vector_frame() { Some(frame) => (frame, true), None => return },
         };
         let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|p| { let [x, y] = frame.unit.map(p); point(x, y) });

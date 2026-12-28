@@ -744,6 +744,7 @@ workspace-tool-brush-set-description = Alterne diretamente para este conjunto de
 workspace-refusal-brushes-changed-in-another-window = Os pincéis mudaram em outra janela. Tente novamente.
 workspace-tool-description-import-report = Ver o que mudou ou não foi importado do arquivo original
 workspace-tool-description-adjust-letters = Mova, gire, redimensione, recolora e reordene letras individuais
+workspace-tool-description-balloon = Arraste para criar um balão e digite dentro dele
 workspace-tool-description-selection-snap = Pinte dentro do objeto, ou desenhe ao redor dele com um laço, para selecioná-lo até as bordas
 quick-menu-starter-name = Menu Rápido
 quick-menu-add-tab-menu = Adicionar aba

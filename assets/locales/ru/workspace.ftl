@@ -744,6 +744,7 @@ workspace-tool-brush-set-description = Переключает прямо на э
 workspace-refusal-brushes-changed-in-another-window = Кисти изменены в другом окне. Повторите попытку.
 workspace-tool-description-import-report = Просмотреть изменения и неимпортированные элементы исходного файла
 workspace-tool-description-adjust-letters = Перемещение, поворот, масштабирование, перекрашивание и порядок отдельных букв
+workspace-tool-description-balloon = Перетащите, чтобы создать облачко и ввести текст внутри
 workspace-tool-description-selection-snap = Закрасьте объект изнутри или обведите его лассо, чтобы выделить его до краёв
 quick-menu-starter-name = Быстрое меню
 quick-menu-add-tab-menu = Добавить вкладку

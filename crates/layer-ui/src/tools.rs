@@ -1087,6 +1087,7 @@ pub(crate) fn view_in(
             LayerCanvasTool::RotateView => (MessageId::COMMAND_ROTATE_VIEW, "rotate-right"),
             LayerCanvasTool::Crop => (MessageId::TOOL_MODE_CROP, "crop"),
             LayerCanvasTool::Text => (MessageId::COMMAND_TEXT, "text"),
+            LayerCanvasTool::Balloon => (MessageId::COMMAND_BALLOON, "balloon"),
             LayerCanvasTool::RefineEdge => (MessageId::TOOLBAR_REFINE_EDGE, "refine-edge"),
             _ => return ToolSetView::default(),
         };

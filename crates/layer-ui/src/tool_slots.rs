@@ -7,7 +7,7 @@ variants! {
     #[serde(rename_all = "snake_case")]
     pub enum ToolSlotId {
         Drawing, Marquee, Lasso, AutomaticSelection, ManualSelection, Healing,
-        PhotoFill, #[serde(alias = "lasso_fill")] Fill, Blend, Retouch, Operation, Figure, Ruler, Gradient,
+        PhotoFill, #[serde(alias = "lasso_fill")] Fill, Blend, Retouch, Operation, Figure, Text, Ruler, Gradient,
         Paint, PhotoRetouch, Bucket,
     }
 }
@@ -205,6 +205,7 @@ impl ToolbarControl {
                 CommandId::Select => G::Selection,
                 CommandId::Hand | CommandId::RotateView => G::Navigation,
                 CommandId::Figure => G::Slot(ToolSlotId::Figure),
+                CommandId::Text | CommandId::Balloon => G::Slot(ToolSlotId::Text),
                 CommandId::Ruler => G::Slot(ToolSlotId::Ruler),
                 CommandId::Gradient => G::Slot(ToolSlotId::Gradient),
                 CommandId::Move | CommandId::EditPoints => G::Slot(ToolSlotId::Operation),
@@ -515,6 +516,7 @@ impl ToolSlotId {
                     ]
                 }
             }
+            Self::Text => const { &[command(C::Text), command(C::Balloon)] },
             Self::Ruler => {
                 const {
                     &[
@@ -745,6 +747,7 @@ impl ToolVariant {
                     LayerCanvasTool::Move => CommandId::Move,
                     LayerCanvasTool::EditPoints => CommandId::EditPoints,
                     LayerCanvasTool::Text => CommandId::Text,
+                    LayerCanvasTool::Balloon => CommandId::Balloon,
                     LayerCanvasTool::Transform => CommandId::ScaleRotate,
                     LayerCanvasTool::Region { fill: true, .. } => CommandId::Fill,
                     LayerCanvasTool::LassoFill => CommandId::LassoFill,

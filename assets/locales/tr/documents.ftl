@@ -509,3 +509,4 @@ documents-import-report-not-imported-photo-heading = İçe aktarılmadı
 documents-import-report-animation-timing = Animasyon zamanlaması
 documents-import-report-first-frame-only = İlk kareden sonraki kareler
 documents-import-report-primary-image-only = Dosyadaki diğer görseller
+documents-balloon-layer-name = Konuşma balonu

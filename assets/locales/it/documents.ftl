@@ -554,3 +554,4 @@ documents-import-report-not-imported-photo-heading = Non importato
 documents-import-report-animation-timing = Temporizzazione dell’animazione
 documents-import-report-first-frame-only = Fotogrammi dopo il primo
 documents-import-report-primary-image-only = Altre immagini nel file
+documents-balloon-layer-name = Fumetto

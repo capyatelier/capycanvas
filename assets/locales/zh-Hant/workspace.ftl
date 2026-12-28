@@ -764,6 +764,7 @@ workspace-tool-brush-set-description = 直接切換至此筆刷組
 workspace-refusal-brushes-changed-in-another-window = 筆刷已在其他視窗中變更，請再試一次。
 workspace-tool-description-import-report = 檢視原檔案中已轉換或未匯入的內容
 workspace-tool-description-adjust-letters = 移動、旋轉、縮放、變更顏色並調整單個字元的堆疊順序
+workspace-tool-description-balloon = 拖曳建立對話框並在其中輸入文字
 workspace-tool-description-selection-snap = 在主體內部塗抹，或用套索沿外圍繪製，即可選取它直到邊緣
 quick-menu-starter-name = 快捷選單
 quick-menu-add-tab-menu = 新增分頁

@@ -510,3 +510,4 @@ documents-import-report-not-imported-photo-heading = 가져오지 못함
 documents-import-report-animation-timing = 애니메이션 타이밍
 documents-import-report-first-frame-only = 첫 번째 이후 프레임
 documents-import-report-primary-image-only = 파일의 다른 이미지
+documents-balloon-layer-name = 말풍선

@@ -832,10 +832,27 @@ rounded top edge after the top-left corner, patterned first vertex, drawn first 
 for generated shapes. Centerlines store master coordinates. Move their start to the resolved
 attachment and a link's end to the other attachment, translating adjacent handles with the ends.
 A free tip stays put. Along normalized length taper a pointed ribbon linearly to zero, a link
-linearly to the other width. Round keeps its width and ends in a semicircle. Bubbles place disks
-at directed length fractions i/count for i = 1…count. For count > 1 use t = (i−1)/(count−1),
-otherwise t = 1. Diameter is base width × ((1−t) + t × last fraction). Union filled bodies
-and tail shapes, keeping holes where uncovered.
+linearly to the other width. Round keeps its width and ends in a semicircle. For bubbles with `count = 1`, place one disk at directed length fraction `1` (the tip, or the
+attachment point if the resolved centerline collapses to zero length) with diameter
+`base width × last fraction`. For `count = n > 1`, flatten both the parent body's outline and the
+resolved tail centerline to polylines at `0.15` path px tolerance (straight segments as single
+chords) and normalize the parent body's rings by its fill rule, keeping holes. Measure directed
+length `L` along the flattened resolved tail's chords and evaluate any fraction `f ∈ [0, 1]` by
+linear chord-length interpolation of the original cubic segment's curve parameter `t`; if `L = 0`,
+place all disks at the attachment point. A point `p` is clear of the parent body when it lies
+outside the normalized rings by parity (an even number of rings contain `p`) and its Euclidean
+distance to every segment of every normalized ring, including holes, is at least `base width`.
+Let `f₀ = 1 / n`, `r₁ = base width / 2`, and `r₂ = r₁ · (1 − (1 − last fraction) / (n − 1))`
+(the radii of the first and second disks). Accept `f_clear = f₀` if the point at `f₀` is clear;
+otherwise scan `[f₀, 1]` in `64` equal steps `f_k = f₀ + (1 − f₀) · k / 64` (`k = 1…64`) through
+the tip, take the first step `k` whose sample is clear, bisect the blocked-to-clear interval
+`[f_{k-1}, f_k]` `14` times (setting `hi` to the midpoint when clear and `lo` otherwise), and return
+the clear end `hi` as `f_clear`; if no sample through `1` is clear, set `f_clear = 1` (the tip).
+Cap the first center's distance along the tail at `max(L / n, L − (n − 1)(r₁ + r₂))`, giving
+`f_start = min(f_clear, max(f₀, 1 − (n − 1)(r₁ + r₂) / L))`. Place disk `i` (`i = 1…n`) at directed
+length fraction `f_start + (1 − f_start) · (i − 1) / (n − 1)`, with `t = (i − 1) / (n − 1)` and
+diameter `base width × ((1 − t) + t × last fraction)`.
+Union filled bodies and tail shapes, keeping holes where uncovered.
 Save the evaluated result on the V1 grid. Never regenerate it on read.
 
 A missing body key or a tail key cannot supply a body. A bad reference inside a recipe

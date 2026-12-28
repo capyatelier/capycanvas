@@ -8,7 +8,7 @@ pub struct LayoutOrigin<'a> {
 }
 
 type Upgrade = fn(&mut DockLayout, &LayoutOrigin) -> Result<(), String>;
-const UPGRADES: &[Upgrade] = &[gallery_button, sketch_fill_button, paint_one_finger_drag, paint_brush_controls, text_tool];
+const UPGRADES: &[Upgrade] = &[gallery_button, sketch_fill_button, paint_one_finger_drag, paint_brush_controls, text_tool, balloon_tool_slot];
 pub(super) const CURRENT: u32 = UPGRADES.len() as u32;
 pub(super) fn none(upgrades: &u32) -> bool {
     *upgrades == 0
@@ -128,4 +128,19 @@ fn text_tool(layout: &mut DockLayout, origin: &LayoutOrigin) -> Result<(), Strin
     let Some(at) = tools.tiles().iter().position(|tile| tile.control == after) else { return Ok(()) };
     let before = tools.tiles().get(at + 1).map(|tile| tile.id);
     layout.insert_tools(Panel::Toolbar, before, &[text])
+}
+
+fn balloon_tool_slot(layout: &mut DockLayout, _origin: &LayoutOrigin) -> Result<(), String> {
+    let slot = ToolbarControl::ToolSlot { slot: ToolSlotId::Text };
+    if layout.has_tool(slot) {
+        return Ok(());
+    }
+    let text = command(CommandId::Text);
+    let Ok(tools) = layout.panel_mut(Panel::Toolbar) else { return Ok(()) };
+    if let Ok(tiles) = tools.tiles_mut()
+        && let Some(tile) = tiles.iter_mut().find(|tile| tile.control == text)
+    {
+        tile.control = slot;
+    }
+    Ok(())
 }

@@ -191,6 +191,7 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) box_height: Shown<f64>,
     pub(super) box_sizing: Shown<BoxSizing>,
     pub(super) box_align: Shown<BlockAlign>,
+    pub(super) balloon: Option<super::text_balloon_properties::BalloonPropertiesSnapshot>,
 }
 
 fn is_east_asian_lang(lang: Option<&Arc<str>>) -> bool {
@@ -469,6 +470,7 @@ fn build_snapshot(
         box_height,
         box_sizing,
         box_align,
+        balloon: None,
     })
 }
 
@@ -660,6 +662,10 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
         .into();
         let box_align_idx = BLOCK_ALIGNS.iter().position(|a| *a == tp.box_align.value).unwrap_or(0) as u32;
         push(&sec_box, TEXT_BOX_ALIGN, MessageId::RESOURCES_TEXT_BOX_ALIGN, tp.box_align.mixed, PropertyKind::Choice { options: box_align_opts }, EffectValue::Choice(box_align_idx), EffectValue::Choice(0), auto_block);
+    }
+
+    if let Some(bp) = &tp.balloon {
+        out.extend(super::text_balloon_properties::balloon_property_controls(bp, l));
     }
 
     out
@@ -887,23 +893,39 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn property_fonts(&self) -> Option<Fonts<'_>> {
         Some(Fonts { shelf: self.font_shelf(), source: self.text_layout_ref()?.fonts(), localization: self.localization() })
     }
+    fn texts_for_properties(&self, layer: OccurrenceHandle) -> Vec<(layer_core::authored::vector::ItemId, super::text_letters::EditableTextItem)> {
+        let texts = self.texts_to_set(layer);
+        if !texts.is_empty() {
+            return texts;
+        }
+        self.selected_balloon_text()
+            .filter(|(l, _, _)| *l == layer)
+            .and_then(|(l, tid, _)| Some(vec![(tid, self.editable_text_with_transforms(l, tid)?)]))
+            .unwrap_or_default()
+    }
     pub(super) fn story_text_properties(&self, active: OccurrenceHandle) -> Option<TextPropertiesSnapshot> {
         let desktop = self.device_class() == DeviceClass::Desktop;
         let fonts = self.property_fonts()?;
         let object = self.engine.document().scene().vector_layer(active);
         let outline_of = |item| object.and_then(|obj| obj.text_item(item)).and_then(TextItem::outline_stroke);
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
-            return build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range, outline: outline_of(typed.item) }], fonts, self.typing_pair_kern_snapshot(), desktop);
+            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range, outline: typed.item.and_then(outline_of) }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
+            snap.balloon = self.balloon_properties_for_text(active, typed.item, &typed.story, &typed.frame);
+            return Some(snap);
         }
-        let texts = self.texts_to_set(active);
-        let texts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()), outline: outline_of(*item) }).collect();
-        build_snapshot(active, &texts, fonts, None, desktop)
+        let texts = self.texts_for_properties(active);
+        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()), outline: outline_of(*item) }).collect();
+        let mut snap = build_snapshot(active, &parts, fonts, None, desktop)?;
+        if texts.len() == 1 {
+            snap.balloon = self.balloon_properties_for_text(active, Some(texts[0].0), &texts[0].1.story, &texts[0].1.frame);
+        }
+        Some(snap)
     }
 
     fn set_text_outline_property(&mut self, layer: OccurrenceHandle, key: &str, value: &EffectValue) -> Result<(), String> {
         let invalid = || self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string();
         let items: Vec<_> = match self.typing_property_target().filter(|typed| typed.layer == layer) {
-            Some(typed) => vec![typed.item],
+            Some(typed) => typed.item.into_iter().collect(),
             None if self.typing.open() => Vec::new(),
             None => self.texts_in_reach(layer),
         };
@@ -949,7 +971,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.apply_typing_property_edit(story, frame, mode == TextEditMode::Preview);
             return Ok(true);
         }
-        let changes: Option<Vec<_>> = self.texts_to_set(layer).into_iter().map(|(item, text)| {
+        let changes: Option<Vec<_>> = self.texts_for_properties(layer).into_iter().map(|(item, text)| {
             let (story, frame) = change(self, &text.story, &text.frame, (0, text.story.text.len()))?;
             Some(TextChange { item, story: Arc::new(story), frame: Arc::new(frame), placement: text.placement, first_baseline: None })
         }).collect();

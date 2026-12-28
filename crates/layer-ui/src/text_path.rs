@@ -33,8 +33,25 @@ struct Bracket { end: bool, foot: Spot, grip: Spot, top: Spot, hook: Spot }
 enum Follow { Write(Item), Choose(Item), Join { text: Item, path: Item } }
 
 pub(super) fn cut_off(result: &TextResult, words: &str) -> bool { result.consumed.start + result.consumed.len < words.len() as u64 }
-fn toward(from: Spot, to: Spot) -> Spot { let far = distance(from, to).max(1e-12); [(to[0] - from[0]) / far, (to[1] - from[1]) / far] }
+pub(super) fn toward(from: Spot, to: Spot) -> Spot { let far = distance(from, to).max(1e-12); [(to[0] - from[0]) / far, (to[1] - from[1]) / far] }
 fn beside(at: Spot, steps: &[(Spot, f64)]) -> Spot { steps.iter().fold(at, |[x, y], ([dx, dy], by)| [x + dx * by, y + dy * by]) }
+pub(super) fn append_cut_plus(
+    segments: &mut Vec<CursorSegment>,
+    place: impl Fn(Spot) -> [f32; 2],
+    middle: Spot,
+    axis_a: Spot,
+    axis_b: Spot,
+    unit: f64,
+) {
+    let arm = |way: Spot| CursorSegment {
+        from: place(beside(middle, &[(way, -PLUS_PT * unit)])),
+        to: place(beside(middle, &[(way, PLUS_PT * unit)])),
+        distance: 0.,
+        marker: 1.,
+        scale: 1.,
+    };
+    segments.extend([arm(axis_a), arm(axis_b)]);
+}
 
 impl Track {
     fn window(&self) -> [f64; 2] {
@@ -182,7 +199,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let scene = self.engine.document().scene();
         let object = scene.vector_layer(path_layer).ok_or("The vector layer was removed")?;
         let to_canvas = translation(scene.occurrence_offset64(path_layer)).compose(object.outer_placement(path).ok_or("The path has no place")?);
-        let line = object.find(path).and_then(|at| object.record(at)).and_then(Record::path).ok_or("The path was removed")?;
+        let line = object.path_item(path).ok_or("The path was removed")?;
         let subpath = near.zip(to_canvas.inverse()).and_then(|(near, inverse)| line.nearest_segment(inverse.map(near), inverse.max_scale() * 0.1)).map_or(0, |hit| hit.subpath as usize);
         let into = now.to_doc.inverse().ok_or("The text has no place")?.compose(to_canvas);
         let curve = PathGeometry::new(vec![line.geometry.subpaths()[subpath].clone()])?.transformed(|p| into.map(p))?;
@@ -208,7 +225,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match (&*texts, &*others) {
             (&[text], &[]) => Ok(Follow::Choose(at(text))),
-            (&[text], &[path]) if object.find(path).and_then(|at| object.record(at)).and_then(Record::path).is_some() => Ok(Follow::Join { text: at(text), path: at(path) }),
+            (&[text], &[path]) if object.path_item(path).is_some() => Ok(Follow::Join { text: at(text), path: at(path) }),
             (&[], &[path]) => match object.path_for_text(path) {
                 Some(line) if line.geometry.subpaths().len() == 1 => Ok(Follow::Write(at(path))),
                 Some(_) => Err(Some(MessageId::TEXT_RELEASE_COMPOUND_FIRST)),
@@ -280,7 +297,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn reshape_text_curve(&mut self, curve: &VectorObject, mode: TextEditMode) -> Result<(), String> {
         let Some((layer, item)) = self.selected_text() else { return Ok(()) };
         let Some(now) = self.editable_text_with_transforms(layer, item) else { return Ok(()) };
-        let Some(path) = curve.find(item).and_then(|at| curve.record(at)).and_then(Record::path) else { return Ok(()) };
+        let Some(path) = curve.path_item(item) else { return Ok(()) };
         let frame = Frame { curve: Some(path.geometry.clone()), ..(*now.frame).clone() };
         if self.measured_curve(&frame).is_none() { return Ok(()); }
         self.frame_selected_text(Arc::new(frame), mode)
@@ -322,8 +339,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if bracket.end && track.cut {
                 let (up, out) = (toward(bracket.foot, bracket.top), toward(bracket.hook, bracket.top));
                 let middle = beside(bracket.top, &[(out, 2. * PLUS_PT * unit)]);
-                let arm = |way: Spot| line(beside(middle, &[(way, -PLUS_PT * unit)]), beside(middle, &[(way, PLUS_PT * unit)]));
-                segments.extend([arm(up), arm(out)]);
+                append_cut_plus(segments, place, middle, up, out, unit);
             }
             append_handle_marker(segments, place(bracket.grip), false);
         }

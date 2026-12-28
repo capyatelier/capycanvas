@@ -509,3 +509,4 @@ documents-import-report-not-imported-photo-heading = 未匯入
 documents-import-report-animation-timing = 動畫時間
 documents-import-report-first-frame-only = 首張影格之後的影格
 documents-import-report-primary-image-only = 檔案中的其他影像
+documents-balloon-layer-name = 對話框

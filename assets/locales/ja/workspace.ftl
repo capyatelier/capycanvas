@@ -764,6 +764,7 @@ workspace-tool-brush-set-description = このブラシセットへ直接切り�
 workspace-refusal-brushes-changed-in-another-window = 別のウィンドウでブラシが変更されました。やり直してください。
 workspace-tool-description-import-report = 元のファイルから変換された項目や読み込まれなかった項目を確認します
 workspace-tool-description-adjust-letters = 個々の文字を移動、回転、拡大縮小、色変更、重ね順の変更をする
+workspace-tool-description-balloon = ドラッグしてフキダシを作り、中に文字を入力します
 workspace-tool-description-selection-snap = 対象の内側を塗るか、投げなわで囲むと、輪郭まで選択します
 quick-menu-starter-name = クイックメニュー
 quick-menu-add-tab-menu = タブを追加

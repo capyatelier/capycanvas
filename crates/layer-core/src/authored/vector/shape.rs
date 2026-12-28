@@ -248,6 +248,7 @@ impl TextItem {
 
 impl VectorObject {
     pub fn text_item(&self, id: ItemId) -> Option<&TextItem> { self.find(id).and_then(|at| self.record(at)).and_then(Record::text) }
+    pub fn path_item(&self, id: ItemId) -> Option<&super::PathItem> { self.find(id).and_then(|at| self.record(at)).and_then(Record::path) }
 
     pub fn set_text_outline(&self, id: ItemId, stroke: Option<Stroke>) -> Result<Self, &'static str> {
         let Some(steps) = self.text_item(id).ok_or("Item is not a text")?.with_outline_stroke(stroke) else { return Ok(self.clone()) };

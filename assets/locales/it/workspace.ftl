@@ -738,6 +738,7 @@ workspace-tool-brush-set-description = Passa direttamente a questo set di pennel
 workspace-refusal-brushes-changed-in-another-window = I pennelli sono stati modificati in un'altra finestra. Riprova.
 workspace-tool-description-import-report = Controlla cosa è cambiato o non è stato importato dal file originale
 workspace-tool-description-adjust-letters = Sposta, ruota, scala, ricolora e riordina singole lettere
+workspace-tool-description-balloon = Trascina per creare un fumetto e scrivi all’interno
 workspace-tool-description-selection-snap = Dipingi all’interno del soggetto, o disegna attorno con un lazo, per selezionarlo fino ai bordi
 quick-menu-starter-name = Menu rapido
 quick-menu-add-tab-menu = Aggiungi scheda

@@ -51,10 +51,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.editing_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::EditPoints)
     }
     fn points_object(&self, layer: OccurrenceHandle) -> Option<Cow<'_, VectorObject>> {
-        self.text_curve(layer).map(Cow::Owned).or_else(|| self.engine.document().scene().vector_layer(layer).map(Cow::Borrowed))
+        self.text_curve(layer)
+            .or_else(|| self.balloon_body_curve(layer))
+            .map(Cow::Owned)
+            .or_else(|| self.engine.document().scene().vector_layer(layer).map(Cow::Borrowed))
     }
     fn put_points(&mut self, layer: OccurrenceHandle, updated: VectorObject) -> Result<(), String> {
         if self.text_curve(layer).is_some() { return self.reshape_text_curve(&updated, TextEditMode::Commit); }
+        if self.balloon_body_curve(layer).is_some() { return self.reshape_balloon_body(&updated, TextEditMode::Commit); }
         let edit = self.engine.document().vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
         self.layer_edit(edit)
     }
@@ -212,6 +216,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let curve = original.with_paths(edited.clone())?;
             return self.reshape_text_curve(&curve, TextEditMode::Preview);
         }
+        if self.balloon_body_curve(*layer).is_some() {
+            let curve = original.with_paths(edited.clone())?;
+            return self.reshape_balloon_body(&curve, TextEditMode::Preview);
+        }
         let shown = original.selected_paths(&items).into_iter().map(|(position, path)| edited.get(&position).unwrap_or(path).clone()).collect();
         let layer = *layer;
         self.preview_vector_paths(layer, items, shown);
@@ -348,6 +356,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.remember_vector_points(layer);
             return Ok(());
         }
+        if self.balloon_body_curve(layer).is_some() {
+            self.reshape_balloon_body(&updated, TextEditMode::Commit)?;
+            self.remember_vector_points(layer);
+            return Ok(());
+        }
         let edit = self.engine.document().vector_object_edit(layer, updated.clone()).map_err(|e| e.to_string())?;
         if provisional {
             self.engine.preview_edit(edit).map_err(error)?;
@@ -367,7 +380,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn end_points_preview(&mut self) {
         self.end_path_preview();
-        if self.points_layer().is_some_and(|layer| self.text_curve(layer).is_some()) { self.cancel_pending_text_edit(); }
+        if self.points_layer().is_some_and(|layer| self.text_curve(layer).is_some() || self.balloon_body_curve(layer).is_some()) {
+            self.cancel_pending_text_edit();
+            self.cancel_balloon_prop_preview();
+        }
     }
     pub(super) fn selected_points(&self) -> BTreeMap<ItemId, BTreeSet<AnchorRef>> {
         let mut grouped: BTreeMap<ItemId, BTreeSet<AnchorRef>> = BTreeMap::new();

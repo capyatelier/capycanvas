@@ -567,11 +567,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let handle = document.scene().vector_handle(selection.layer).ok_or("The vector layer was removed")?;
         let object = document.scene().vector(handle).ok_or("The vector layer was removed")?;
         let transform = object.transform();
+        let items = super::text_balloon::with_linked_balloon_texts(object, &selection.items);
         let paths = if object.records().all(|(_, r)| r.path().is_some()) {
-            let selected = object.selected(&selection.items).into_iter().map(|path| Ok::<_, &'static str>(layer_core::authored::vector::Record::Path(if transform.is_identity() { path } else { path.transformed(transform, true)? }))).collect::<Result<Vec<_>, _>>().map_err(str::to_string)?;
+            let selected = object.selected(&items).into_iter().map(|path| Ok::<_, &'static str>(layer_core::authored::vector::Record::Path(if transform.is_identity() { path } else { path.transformed(transform, true)? }))).collect::<Result<Vec<_>, _>>().map_err(str::to_string)?;
             layer_core::authored::vector::VectorObject::with_slots(layer_core::authored::vector::VectorObject::from_records(selected).chunks().to_vec(), object.slots().clone())
         } else {
-            object.copy_items_into(&selection.items, &layer_core::authored::vector::VectorObject::default(), (!transform.is_identity()).then_some(transform))?.1
+            object.copy_items_into(&items, &layer_core::authored::vector::VectorObject::default(), (!transform.is_identity()).then_some(transform))?.1
         };
         let mut scene = (*self.engine.scene_snapshot()).clone();
         *scene.artwork.vectors.get_mut(handle).ok_or("The vector layer was removed")? = paths;
@@ -836,7 +837,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.paste_vector_items_edit(source, &all, target, Some(shift.compose(object.inverse_transform()).compose(source.transform()))).map_err(error)?
         };
         self.layer_edit(edit)?;
-        self.select_vector_items(target, ids)?;
+        let select = match self.engine.document().scene().vector_layer(target) {
+            Some(obj) => super::text_balloon::without_linked_balloon_texts(obj, ids),
+            None => ids,
+        };
+        self.select_vector_items(target, select)?;
         self.refresh_commands();
         Ok(())
     }

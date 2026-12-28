@@ -509,3 +509,4 @@ documents-import-report-not-imported-photo-heading = 未导入
 documents-import-report-animation-timing = 动画计时
 documents-import-report-first-frame-only = 首帧之后的帧
 documents-import-report-primary-image-only = 文件中的其他图像
+documents-balloon-layer-name = 对白框

@@ -557,3 +557,4 @@ documents-import-report-not-imported-photo-heading = No importado
 documents-import-report-animation-timing = Tiempo de animación
 documents-import-report-first-frame-only = Fotogramas posteriores al primero
 documents-import-report-primary-image-only = Otras imágenes del archivo
+documents-balloon-layer-name = Globo

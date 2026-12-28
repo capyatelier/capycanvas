@@ -1486,6 +1486,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PropertyBaseline::Paths { .. } => self.end_path_preview(),
             PropertyBaseline::Text { .. } if !super::text_properties::is_text_outline_property(&gesture.key) => {
                 self.cancel_pending_text_edit();
+                self.cancel_balloon_prop_preview();
                 return Ok(true);
             }
             PropertyBaseline::Trial { serial, value, .. } => {

@@ -702,7 +702,7 @@ pub(crate) fn validate_edited_texts(previous: &crate::authored::vector::VectorOb
             Operand::Owned { geometry, rule, transform } => Some(Resolved { in_regions, target: None, rel: *transform, shape: Shape::Outline(geometry, *rule), cuts: text_cuts.clone() }),
             Operand::Linked { link, part_key } => {
                 let target = *usize::try_from(*link).ok().and_then(|i| text.links.get(i))?;
-                let path = obj.find(target).and_then(|p| obj.record(p)).and_then(Record::path)?;
+                let path = obj.path_item(target)?;
                 let (rel, ta, pa_b, _) = link_chain(tree, text.id, text.placement, target)?;
                 let ta_inv = ta.inverse()?;
                 let shape = if *part_key == 0 { Shape::Outline(&path.geometry, path.fill_rule) } else { Shape::Body(path.balloon.as_ref()?.body(*part_key)?) };

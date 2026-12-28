@@ -540,7 +540,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn reconcile_trial(&mut self) -> (u32, bool) {
         let (filter, discarded) = self.reconcile_filter_trial();
-        let item = self.reconcile_simplify_paths() | self.reconcile_text_shape() | self.reconcile_text_path_choice();
+        let item = self.reconcile_simplify_paths() | self.reconcile_text_shape() | self.reconcile_text_path_choice() | self.reconcile_balloon_pick();
         let opened = self.show_words_over_picture();
         (filter | item, discarded || item != 0 || opened)
     }

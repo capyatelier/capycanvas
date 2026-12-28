@@ -527,6 +527,25 @@ pub enum BalloonTailKind {
 pub struct BalloonTail {
     pub key: u64, pub body_key: u64, pub attach: f64, pub centerline: Arc<PathGeometry>, pub base_width: f64, pub kind: BalloonTailKind,
 }
+pub fn clamp_rounded_radii(radii: [f64; 4], w: f64, h: f64) -> [f64; 4] {
+    let cap = |a: &mut f64, b: &mut f64, lim: f64| {
+        if *a + *b > lim {
+            let k = lim / (*a + *b).max(1e-12);
+            *a *= k;
+            *b *= k;
+            while *a + *b > lim {
+                if *a >= *b { *a = a.next_down(); } else { *b = b.next_down(); }
+            }
+        }
+    };
+    let [mut a0, mut a1, mut a2, mut a3] = radii.map(|v| v.max(0.0));
+    cap(&mut a0, &mut a1, w);
+    cap(&mut a1, &mut a2, h);
+    cap(&mut a2, &mut a3, w);
+    cap(&mut a3, &mut a0, h);
+    [a0, a1, a2, a3].map(canon_f64)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BalloonRecipe { pub next_key: u64, pub bodies: Box<[BalloonBody]>, pub tails: Box<[BalloonTail]> }
 impl BalloonRecipe {
@@ -538,13 +557,6 @@ impl BalloonRecipe {
         let (sx, sy, dot) = (a.hypot(b), c.hypot(d), a * c + b * d);
         if !(det > 0. && det.is_finite() && sx > 0. && sy > 0.) || (sx - sy).abs() > 1e-9 * sx.max(sy) || dot.abs() > 1e-9 * sx * sy { return None; }
         let (s, theta) = (det.sqrt(), b.atan2(a));
-        let cap = |x: &mut f64, y: &mut f64, lim: f64| {
-            if *x + *y > lim {
-                let k = lim / (*x + *y);
-                *x *= k; *y *= k;
-                while *x + *y > lim { if *x >= *y { *x = x.next_down(); } else { *y = y.next_down(); } }
-            }
-        };
         let bodies = self.bodies.iter().map(|body| {
             let c0 = [body.frame[0] + body.frame[2] * 0.5, body.frame[1] + body.frame[3] * 0.5];
             let (c1, w1, h1) = (affine.map(c0), body.frame[2] * s, body.frame[3] * s);
@@ -553,10 +565,9 @@ impl BalloonRecipe {
             if !frame.iter().all(|v| v.is_finite()) || !(w1 > 0. && h1 > 0.) || !rotation.is_finite() || !pin.iter().all(|v| v.is_finite()) { return None; }
             let kind = match &body.kind {
                 BalloonBodyKind::RoundedRect(r) => {
-                    let [mut a0, mut a1, mut a2, mut a3] = r.map(|v| canon_f64(v * s));
-                    if [a0, a1, a2, a3].iter().any(|v| !v.is_finite() || *v < 0.) { return None; }
-                    cap(&mut a0, &mut a1, w1); cap(&mut a1, &mut a2, h1); cap(&mut a2, &mut a3, w1); cap(&mut a3, &mut a0, h1);
-                    BalloonBodyKind::RoundedRect([a0, a1, a2, a3].map(canon_f64))
+                    let scaled = r.map(|v| canon_f64(v * s));
+                    if scaled.iter().any(|v| !v.is_finite() || *v < 0.) { return None; }
+                    BalloonBodyKind::RoundedRect(clamp_rounded_radii(scaled, w1, h1))
                 }
                 BalloonBodyKind::Drawn { geometry, rule } => BalloonBodyKind::Drawn {
                     geometry: Arc::new(geometry.transformed(|p| [c1[0] + s * (p[0] - c0[0]), c1[1] + s * (p[1] - c0[1])]).ok()?),

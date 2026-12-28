@@ -557,3 +557,4 @@ documents-import-report-not-imported-photo-heading = Not imported
 documents-import-report-animation-timing = Animation timing
 documents-import-report-first-frame-only = Frames after the first
 documents-import-report-primary-image-only = Other images in the file
+documents-balloon-layer-name = Balloon

@@ -915,6 +915,7 @@ impl ToolbarControl {
                             | CommandId::Move
                             | CommandId::EditPoints
                             | CommandId::Text
+                            | CommandId::Balloon
                             | CommandId::Hand
                             | CommandId::Eyedropper
                             | CommandId::Gradient

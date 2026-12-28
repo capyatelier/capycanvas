@@ -1003,6 +1003,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
         LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline },
         LayerCanvasTool::Ruler { kind: RulerKind::Straight },
         LayerCanvasTool::Text,
+        LayerCanvasTool::Balloon,
     ];
 
     for phone in [false, true] {
@@ -1144,6 +1145,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                     | LayerCanvasTool::Region { fill: true, .. }
                     | LayerCanvasTool::Gradient { .. }
                     | LayerCanvasTool::Text
+                    | LayerCanvasTool::Balloon
                     | LayerCanvasTool::Figure { .. } => {
                         let mut s = make_sketch(phone, vector);
                         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();

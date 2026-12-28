@@ -1,0 +1,1896 @@
+use layer_core::authored::text::{
+    BalloonBodyKind, BalloonTailKind, BlockAlign, FitMode, LineBreaks,
+    Operand, Padding, TextAlign,
+};
+
+fn balloon_paths(s: &UiSession<Recorder>) -> Vec<(OccurrenceHandle, ItemId, PathItem)> {
+    let scene = s.engine.document().scene();
+    scene
+        .order()
+        .iter()
+        .filter_map(|&layer| Some((layer, scene.vector_layer(layer)?)))
+        .flat_map(|(layer, obj)| {
+            obj.records()
+                .filter_map(move |(_, r)| {
+                    let Record::Path(p) = r else { return None };
+                    p.balloon.as_ref().map(|_| (layer, p.id, p.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn drag_canvas_at_once(s: &mut UiSession<Recorder>, first: u64, from: [f64; 2], to: [f64; 2]) {
+    let a = surface_at(s, from);
+    let mid = surface_at(s, [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])]);
+    let b = surface_at(s, to);
+    press(s, first, &[a, mid, b]);
+}
+
+fn drag_canvas(s: &mut UiSession<Recorder>, first: u64, from: [f64; 2], to: [f64; 2]) {
+    drag_canvas_at_once(s, first, from, to);
+    lay_out(s);
+}
+
+fn double_click_canvas(s: &mut UiSession<Recorder>, first: u64, at: [f64; 2]) {
+    let p = surface_at(s, at);
+    press(s, first, &[p, p]);
+    press(s, first + 10, &[p, p]);
+    lay_out(s);
+}
+
+#[test]
+fn balloon_sits_beside_text_in_slot_upgrades_saved_layouts_and_offers_tool_options() {
+    assert_eq!(
+        ToolSlotId::Text.variants(),
+        &[ToolVariant::Command { command: CommandId::Text }, ToolVariant::Command { command: CommandId::Balloon }]
+    );
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let layout = preset.layout(Platform::Gtk);
+        assert!(layout.has_tool(ToolbarControl::ToolSlot { slot: ToolSlotId::Text }));
+        let mut legacy = layout.clone();
+        for tile in legacy.panel_mut(Panel::Toolbar).unwrap().tiles_mut().unwrap() {
+            if tile.control == (ToolbarControl::ToolSlot { slot: ToolSlotId::Text }) {
+                tile.control = ToolbarControl::Command { command: CommandId::Text };
+            }
+        }
+        let mut raw = serde_json::to_value(&legacy).unwrap();
+        raw["upgrades"] = serde_json::json!(5);
+        let mut legacy: DockLayout = serde_json::from_value(raw).unwrap();
+        assert!(!legacy.has_tool(ToolbarControl::ToolSlot { slot: ToolSlotId::Text }));
+        legacy.upgrade(&crate::layout::LayoutOrigin { preset, platform: Platform::Gtk, included: None });
+        assert!(legacy.has_tool(ToolbarControl::ToolSlot { slot: ToolSlotId::Text }));
+    }
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Balloon);
+    assert_eq!(s.state.settings_bar_key(), Some("balloon"));
+    assert_eq!(s.state.tool_settings.iter().map(|t| t.id).collect::<Vec<_>>(), vec!["balloon_margin", "size"]);
+    let balloon_size = s.state.tool_settings.iter().find(|t| t.id == "size").unwrap().value;
+    invoke(&mut s, CommandId::Text);
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "size").unwrap().value, balloon_size);
+    invoke(&mut s, CommandId::Balloon);
+    assert_eq!(s.state.tool_extra.len(), 2);
+    let labels: Vec<_> = s.current_tool_set().subtools.iter().map(|i| (i.label.to_string(), i.selected)).collect();
+    assert_eq!(labels, [("Text".to_owned(), false), ("Balloon".to_owned(), true)]);
+    assert_eq!(s.balloons.options.margin, None);
+    let def_margin = super::text_balloon::default_margin_px(s.text_size()) as f32;
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "balloon_margin").unwrap().value, def_margin);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 24.0 }).unwrap();
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "balloon_margin").unwrap().value, 12.0);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Cloud } }).unwrap();
+    assert_eq!(s.balloons.options.shape, BalloonShape::Cloud);
+    s.dispatch(UiAction::SetToolSetting { id: "balloon_margin".into(), value: 20.0 }).unwrap();
+    assert_eq!(s.balloons.options.margin, Some(20.0));
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 40.0 }).unwrap();
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "balloon_margin").unwrap().value, 20.0);
+    s.dispatch(UiAction::ResetToolSetting { id: "balloon_margin".into() }).unwrap();
+    assert_eq!(s.balloons.options.margin, None);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 30.0 }).unwrap();
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "balloon_margin").unwrap().value, 6.0);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Oval } }).unwrap();
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "balloon_margin").unwrap().value, 15.0);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetOutline { enabled: false } }).unwrap();
+    assert!(!s.balloons.options.outline);
+}
+
+#[test]
+fn dragging_a_balloon_creates_shape_with_linked_words_grows_and_undoes_in_one_step() {
+    let mut s = typing_session();
+    let (layers, steps) = (layer_count(&s), s.engine.undo_len());
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [180.0, 140.0], [360.0, 240.0]);
+    assert!(s.state.text_typing.is_some());
+    assert_eq!(balloon_paths(&s).len(), 1);
+    write(&mut s, "Hello!");
+    text(&mut s, TextAction::Done);
+    assert!(s.state.text_typing.is_none());
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+    assert_eq!(s.engine.undo_len(), steps + 1);
+
+    let balloons = balloon_paths(&s);
+    assert_eq!(balloons.len(), 1);
+    let (layer, pid, path) = &balloons[0];
+    let recipe = path.balloon.as_ref().unwrap();
+    assert_eq!(recipe.bodies.len(), 1);
+    assert_eq!(recipe.tails.len(), 1);
+    assert!(matches!(recipe.tails[0].kind, BalloonTailKind::Pointed));
+    assert_eq!(s.selected_vector_items().map(|sel| sel.items.iter().copied().collect::<Vec<_>>()), Some(vec![*pid]));
+
+    let texts = saved_texts(&s);
+    assert_eq!(texts.len(), 1);
+    let obj = s.engine.document().scene().vector_layer(*layer).unwrap();
+    let ti = obj.text_item(texts[0].1).unwrap();
+    assert_eq!(ti.links.as_ref(), &[*pid]);
+    let TextState::Editable { story, frame, result } = ti.state() else { panic!("editable") };
+    assert_eq!(story.text.as_ref(), "Hello!");
+    assert_eq!(story.paragraphs[0].alignment, Some(TextAlign::Center));
+    assert_eq!(story.paragraphs[0].breaks, Some(LineBreaks::Even));
+    assert_eq!(frame.kind, FrameKind::Area);
+    assert_eq!(frame.block_align, Some(BlockAlign::Center));
+    assert!(matches!(frame.fit, Some(f) if f.mode == FitMode::Grow));
+    assert_eq!(frame.regions.as_ref().unwrap()[0].padding, Padding::Disk(super::text_balloon::default_margin_px(s.text_size())));
+    assert!(matches!(frame.regions.as_ref().unwrap()[0].operands[0], Operand::Linked { link: 0, part_key: 1 }));
+    let tip_before = recipe.resolve_tail_centerline(&recipe.tails[0]).unwrap().subpaths()[0].anchor(1).point();
+    let initial_scale = recipe.body(1).unwrap().scale;
+    assert_eq!(initial_scale, result.as_ref().unwrap().fit);
+
+    double_click_canvas(&mut s, 300, [270.0, 190.0]);
+    assert!(s.state.text_typing.is_some());
+    write(&mut s, " This is a much longer comic line that needs more room inside the speech balloon!");
+    text(&mut s, TextAction::Done);
+    let grown_path = balloon_paths(&s).remove(0).2;
+    let grown_recipe = grown_path.balloon.as_ref().unwrap();
+    let grown_scale = grown_recipe.body(1).unwrap().scale;
+    assert!(grown_scale > initial_scale, "balloon should grow with longer words, got {initial_scale} -> {grown_scale}");
+    let tip_after = grown_recipe.resolve_tail_centerline(&grown_recipe.tails[0]).unwrap().subpaths()[0].anchor(1).point();
+    assert!((tip_after[0] - tip_before[0]).abs() < 0.25 && (tip_after[1] - tip_before[1]).abs() < 0.25);
+
+    assert_eq!(s.engine.undo_len(), steps + 2);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    assert_eq!(saved_words(&s), ["Hello!"]);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!((layer_count(&s), balloon_paths(&s).len(), saved_texts(&s).len(), s.engine.undo_len()), (layers, 0, 0, steps));
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!((balloon_paths(&s).len(), saved_words(&s)), (1, vec!["Hello!".to_owned()]));
+    invoke(&mut s, CommandId::Redo);
+    assert!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().body(1).unwrap().scale > 1.0);
+}
+
+#[test]
+fn closing_blank_balloon_keeps_empty_path_and_cloud_uses_bubbles_tail() {
+    let mut s = typing_session();
+    let steps = s.engine.undo_len();
+    invoke(&mut s, CommandId::Balloon);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Cloud } }).unwrap();
+    drag_canvas(&mut s, 10, [160.0, 120.0], [340.0, 230.0]);
+    assert!(s.state.text_typing.is_some());
+    text(&mut s, TextAction::Done);
+    assert!(s.state.text_typing.is_none());
+    assert_eq!(saved_texts(&s).len(), 0);
+    let balloons = balloon_paths(&s);
+    assert_eq!(balloons.len(), 1);
+    let recipe = balloons[0].2.balloon.as_ref().unwrap();
+    assert!(matches!(recipe.bodies[0].kind, BalloonBodyKind::Cloud { reps: 10, depth, .. } if (depth - 0.9).abs() < 1e-6));
+    assert!(matches!(recipe.tails[0].kind, BalloonTailKind::Bubbles { count: 3, .. }));
+    assert_eq!(s.engine.undo_len(), steps + 1);
+}
+
+#[test]
+fn clicking_inside_closed_shape_with_text_tool_creates_area_text_and_keeps_shape() {
+    let (mut s, layer) = path_session(vec![circle([300.0, 260.0], 90.0)]);
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, [300.0, 260.0]);
+    assert!(s.state.text_typing.is_some());
+    write(&mut s, "Inside");
+    text(&mut s, TextAction::Done);
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert_eq!(obj.path_count(), 1);
+    let texts = saved_texts(&s);
+    assert_eq!(texts.len(), 1);
+    let ti = obj.text_item(texts[0].1).unwrap();
+    assert_eq!(ti.links.as_ref(), &[LINE]);
+    let TextState::Editable { story, frame, result } = ti.state() else { panic!("editable") };
+    assert_eq!(frame.kind, FrameKind::Area);
+    assert!(matches!(frame.regions.as_ref().unwrap()[0].operands[0], Operand::Linked { link: 0, part_key: 0 }));
+    assert_eq!(story.paragraphs[0].alignment, Some(layer_core::authored::text::TextAlign::Center));
+    assert_eq!(story.paragraphs[0].breaks, Some(layer_core::authored::text::LineBreaks::Even));
+
+    let mut left_story = (**story).clone();
+    left_story.paragraphs[0].alignment = Some(layer_core::authored::text::TextAlign::Start);
+    left_story.paragraphs[0].breaks = None;
+    let updated = obj
+        .replace_text(texts[0].1, &left_story, frame, result.as_ref().unwrap(), &[], ti.placement)
+        .unwrap();
+    let edit = s.engine.document().vector_object_edit(layer, updated).unwrap();
+    s.layer_edit(edit).unwrap();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 20, [300.0, 260.0]);
+    text(&mut s, TextAction::Done);
+    let obj_after = s.engine.document().scene().vector_layer(layer).unwrap();
+    let TextState::Editable { story: after_story, .. } = obj_after.text_item(texts[0].1).unwrap().state() else { panic!("editable") };
+    assert_eq!(after_story.paragraphs[0].alignment, None);
+    assert_eq!(after_story.paragraphs[0].breaks, None);
+}
+
+#[test]
+fn tail_tip_tail_middle_and_body_handles_edit_live_in_one_undo_step() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [180.0, 140.0], [360.0, 240.0]);
+    write(&mut s, "Aim here");
+    text(&mut s, TextAction::Done);
+
+    let (layer, pid, path, to_canvas) = s.selected_single_balloon().unwrap();
+    let handles = super::text_balloon::balloon_handles(&path, 1, to_canvas);
+    let tip = handles.iter().find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailTip { .. })).unwrap().canvas_point;
+    let mid = handles.iter().find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailMid { .. })).unwrap().canvas_point;
+    let right_edge = handles.iter().find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::Body { corner: [1, 0], .. })).unwrap().canvas_point;
+
+    let mut segs = Vec::new();
+    s.append_balloon_overlay(&mut segs);
+    assert!(!segs.is_empty());
+
+    let steps = s.engine.undo_len();
+    let target_tip = [tip[0] - 90.0, tip[1] + 40.0];
+    drag_canvas(&mut s, 100, tip, target_tip);
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    let (_, _, moved_tip_path, _) = s.selected_single_balloon().unwrap();
+    let r1 = moved_tip_path.balloon.as_ref().unwrap();
+    let cl1 = r1.resolve_tail_centerline(&r1.tails[0]).unwrap();
+    let end1 = cl1.subpaths()[0].anchor(1).point();
+    let tip_local = to_canvas.inverse().unwrap().map(target_tip);
+    assert!((end1[0] - tip_local[0]).abs() < 1.5 && (end1[1] - tip_local[1]).abs() < 1.5);
+    assert!((r1.tails[0].attach - 0.5).abs() > 0.01);
+
+    let (_, _, _, to_canvas2) = s.selected_single_balloon().unwrap();
+    let mid2 = super::text_balloon::balloon_handles(&moved_tip_path, 1, to_canvas2)
+        .into_iter()
+        .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailMid { .. }))
+        .unwrap()
+        .canvas_point;
+    let bend_to = [mid2[0] + 45.0, mid2[1] + 15.0];
+    let steps_b = s.engine.undo_len();
+    drag_canvas(&mut s, 200, mid2, bend_to);
+    assert_eq!(s.engine.undo_len(), steps_b + 1);
+    let (_, _, bent_path, _) = s.selected_single_balloon().unwrap();
+    let bent_cl = bent_path.balloon.as_ref().unwrap().resolve_tail_centerline(&bent_path.balloon.as_ref().unwrap().tails[0]).unwrap();
+    let bent_mid = bent_cl.subpaths()[0].segment(0).point(0.5);
+    let bend_local = to_canvas2.inverse().unwrap().map(bend_to);
+    assert!((bent_mid[0] - bend_local[0]).abs() < 1.5 && (bent_mid[1] - bend_local[1]).abs() < 1.5);
+    let _ = mid;
+
+    let steps_r = s.engine.undo_len();
+    let orig_w = bent_path.balloon.as_ref().unwrap().body(1).unwrap().frame[2];
+    drag_canvas(&mut s, 300, right_edge, [right_edge[0] + 80.0, right_edge[1]]);
+    assert_eq!(s.engine.undo_len(), steps_r + 1);
+    let (_, _, resized_path, _) = s.selected_single_balloon().unwrap();
+    let new_w = resized_path.balloon.as_ref().unwrap().body(1).unwrap().frame[2];
+    assert!(new_w > orig_w + 60.0, "body width should grow: {orig_w} -> {new_w}");
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+    assert!(frame.fit.is_none(), "manual body resize switches Grow to Keep size");
+
+    invoke(&mut s, CommandId::Undo);
+    let (_, _, undone_path, _) = s.selected_single_balloon().unwrap();
+    assert!((undone_path.balloon.as_ref().unwrap().body(1).unwrap().frame[2] - orig_w).abs() < 0.5);
+}
+
+#[test]
+fn moving_balloon_moves_words_together_dropping_joins_and_clicking_switches_bodies() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [100.0, 140.0], [260.0, 230.0]);
+    write(&mut s, "First");
+    text(&mut s, TextAction::Done);
+
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 100, [520.0, 140.0], [680.0, 230.0]);
+    write(&mut s, "Second");
+    text(&mut s, TextAction::Done);
+
+    assert_eq!(balloon_paths(&s).len(), 2);
+    assert_eq!(saved_texts(&s).len(), 2);
+
+    let first_before = balloon_paths(&s).into_iter().min_by_key(|b| b.1.0).unwrap();
+    let first_center = [180.0, 185.0];
+    let first_text_before = saved_texts(&s).into_iter().find(|t| t.2.text.as_ref() == "First").unwrap();
+    let orig_text_x = first_text_before.3.fragments[0].origin[0];
+    let obj_before = s.engine.document().scene().vector_layer(first_before.0).unwrap();
+    let orig_place_x = obj_before.text_item(first_text_before.1).unwrap().placement.0[4];
+
+    drag_canvas(&mut s, 200, first_center, [first_center[0] - 30.0, first_center[1] + 15.0]);
+    let obj_after = s.engine.document().scene().vector_layer(first_before.0).unwrap();
+    let moved_place_x = obj_after.text_item(first_text_before.1).unwrap().placement.0[4];
+    assert!((moved_place_x - (orig_place_x - 30.0)).abs() < 1.5, "linked text must co-move with balloon ({orig_text_x})");
+    assert_eq!(balloon_paths(&s).len(), 2, "non-overlapping move must not join");
+
+    let join_steps = s.engine.undo_len();
+    drag_canvas(&mut s, 300, [600.0, 185.0], [260.0, 200.0]);
+    assert_eq!(s.engine.undo_len(), join_steps + 1);
+    let after_join = balloon_paths(&s);
+    assert_eq!(after_join.len(), 1, "dropping one balloon onto another joins them");
+    let joined_recipe = after_join[0].2.balloon.as_ref().unwrap();
+    assert_eq!(joined_recipe.bodies.len(), 2);
+    let words: Vec<String> = saved_texts(&s).into_iter().map(|t| t.2.text.to_string()).collect();
+    assert!(words.contains(&"First".to_owned()) && words.contains(&"Second".to_owned()));
+
+    let p_b1 = surface_at(&s, [120.0, 200.0]);
+    press(&mut s, 400, &[p_b1, p_b1]);
+    let body1_key = s.balloons.active_body.unwrap().2;
+    let p_b2 = surface_at(&s, [300.0, 200.0]);
+    press(&mut s, 460, &[p_b2, p_b2]);
+    let body2_key = s.balloons.active_body.unwrap().2;
+    assert_ne!(body1_key, body2_key, "clicking different bodies switches active body handles");
+
+    double_click_canvas(&mut s, 520, [120.0, 200.0]);
+    assert!(s.state.text_typing.is_some());
+    assert_eq!(typed(&s).0, "First");
+    text(&mut s, TextAction::Done);
+
+    double_click_canvas(&mut s, 700, [300.0, 200.0]);
+    assert!(s.state.text_typing.is_some());
+    assert_eq!(typed(&s).0, "Second");
+    text(&mut s, TextAction::Done);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(balloon_paths(&s).len(), 2, "undoing join separates both balloons cleanly");
+}
+
+fn balloon_prop_set(s: &mut UiSession<Recorder>, layer: OccurrenceHandle, key: &str, value: layer_core::EffectValue) {
+    s.dispatch(UiAction::Effect {
+        action: EffectAction::Set { layer: occurrence_token(layer), key: key.into(), value },
+    })
+    .unwrap();
+    lay_out(s);
+}
+
+fn closed_rect_subpath([x, y, w, h]: [f64; 4]) -> layer_core::authored::vector::Subpath {
+    use layer_core::authored::vector::{Anchor, Subpath};
+    Subpath::new(
+        &[
+            Anchor::corner([x, y]),
+            Anchor::corner([x + w, y]),
+            Anchor::corner([x + w, y + h]),
+            Anchor::corner([x, y + h]),
+        ],
+        true,
+    )
+}
+
+fn add_path_on_layer(s: &mut UiSession<Recorder>, layer: OccurrenceHandle, subpath: layer_core::authored::vector::Subpath) -> ItemId {
+    let doc = s.engine.document();
+    let obj = doc.scene().vector_layer(layer).unwrap().clone();
+    let src = VectorObject::from_records(vec![path_record(1, vec![subpath])]);
+    let (added, updated) = src.copy_items_into(&std::collections::BTreeSet::from([ItemId(1)]), &obj, None).unwrap();
+    let id = *added.iter().next().unwrap();
+    let edit = doc.vector_object_edit(layer, updated).unwrap();
+    s.layer_edit(edit).unwrap();
+    id
+}
+
+#[test]
+fn balloon_selected_bar_shows_approved_controls_and_runs_edit_tail_fit_margin_and_edit_points() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [140.0, 140.0], [340.0, 240.0]);
+    write(&mut s, "A long comic speech balloon line that triggers growth when typed!");
+    text(&mut s, TextAction::Done);
+
+    let bar = s.state.canvas_bar.as_ref().expect("balloon selected bar");
+    assert_eq!(bar.context.kind, CanvasBarKind::VectorPaths);
+    let labels: Vec<String> = bar.items.iter().map(|i| i.label.to_string()).collect();
+    let expected_margin = format!("Margin {} px", super::text_balloon::default_margin_px(s.text_size()) as u16);
+    assert_eq!(labels, vec!["Edit Text", "Add Tail", "Fit to words", expected_margin.as_str(), "Edit points"]);
+
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).expect("more menu");
+    let more_labels: Vec<String> = more.sections.iter().flatten().map(|i| i.label.clone()).collect();
+    assert!(more_labels.contains(&"Flow Around".to_owned()));
+    assert!(more_labels.contains(&"Link Balloons".to_owned()));
+    assert!(more_labels.contains(&"Crop at Panel".to_owned()));
+    assert!(!more_labels.contains(&"Separate Balloons".to_owned()));
+
+    let steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::AddTail }).unwrap();
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    assert_eq!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.len(), 2);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.len(), 1);
+
+    let (layer, pid, grown_path, _) = s.selected_single_balloon().unwrap();
+    let grown_scale = grown_path.balloon.as_ref().unwrap().body(1).unwrap().scale;
+    let grown_w = grown_path.balloon.as_ref().unwrap().body(1).unwrap().frame[2] * grown_scale;
+    assert!(grown_scale > 1.0);
+
+    let fit_menu = s.canvas_bar_choice_menu(s.state.canvas_bar.as_ref().unwrap().context, "balloon-fit").unwrap();
+    assert_eq!(fit_menu.sections[0].len(), 3);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+    lay_out(&mut s);
+    let (_, _, kept_path, _) = s.selected_single_balloon().unwrap();
+    let kept_body = kept_path.balloon.as_ref().unwrap().body(1).unwrap();
+    assert!((kept_body.scale - 1.0).abs() < 1e-6, "leaving Grow bakes scale to 1.0");
+    assert!((kept_body.frame[2] - grown_w).abs() < 1.0, "leaving Grow preserves visible size");
+    assert_eq!(s.state.canvas_bar.as_ref().unwrap().items[2].label.as_ref(), "Keep size");
+
+    let margin_menu = s.canvas_bar_choice_menu(s.state.canvas_bar.as_ref().unwrap().context, "balloon-margin").unwrap();
+    assert!(margin_menu.sections[0].len() >= 5);
+    let m_steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetMargin { px: 28 } }).unwrap();
+    lay_out(&mut s);
+    assert_eq!(s.engine.undo_len(), m_steps + 1);
+    assert_eq!(s.state.canvas_bar.as_ref().unwrap().items[3].label.as_ref(), "Margin 28 px");
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+    assert_eq!(frame.regions.as_ref().unwrap()[0].padding, Padding::Disk(28.0));
+
+    let plus_count = |s: &UiSession<Recorder>| -> usize {
+        let mut segs = Vec::new();
+        s.append_balloon_overlay(&mut segs);
+        segs.iter().filter(|seg| seg.marker == 1.0).count()
+    };
+    assert_eq!(plus_count(&s), 0, "fitted balloon must not show cut plus");
+    text(&mut s, TextAction::Edit);
+    write(&mut s, " and many extra words that overflow the fixed balloon frame cleanly");
+    lay_out(&mut s);
+    assert_eq!(plus_count(&s), 2, "cut words while typing in a Keep-size balloon must show the plus");
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+    assert_eq!(plus_count(&s), 2, "cut words on selected balloon must show the plus");
+    s.select_vector_items(layer, std::collections::BTreeSet::from([tid])).unwrap();
+    assert_eq!(plus_count(&s), 2, "cut words when selecting the text itself must show the plus");
+    s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Grow } }).unwrap();
+    lay_out(&mut s);
+    assert_eq!(plus_count(&s), 0, "Fit to words (Grow) must clear the cut plus");
+
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Shrink } }).unwrap();
+    lay_out(&mut s);
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+    assert!(matches!(frame.fit, Some(f) if f.mode == FitMode::Shrink));
+
+    text(&mut s, TextAction::Edit);
+    assert!(s.state.text_typing.is_some());
+    text(&mut s, TextAction::Done);
+
+    invoke(&mut s, CommandId::EditPoints);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints);
+    let curve = s.balloon_body_curve(layer).expect("balloon body curve for EditPoints");
+    let anchor0 = curve.records().find_map(|(_, r)| r.path()).unwrap().geometry.subpaths()[0].anchor(0).point();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let p_canvas = [ox + curve.map_local(anchor0)[0], oy + curve.map_local(anchor0)[1]];
+    let ep_steps = s.engine.undo_len();
+    drag_canvas(&mut s, 400, p_canvas, [p_canvas[0], p_canvas[1] + 24.0]);
+    assert_eq!(s.engine.undo_len(), ep_steps + 1);
+    let edited_path = balloon_paths(&s).remove(0).2;
+    let edited_recipe = edited_path.balloon.as_ref().unwrap();
+    assert!(matches!(edited_recipe.body(1).unwrap().kind, BalloonBodyKind::Drawn { .. }));
+    assert_eq!(edited_recipe.tails.len(), 1, "tails stay attached after Edit Points");
+}
+
+#[test]
+fn balloon_properties_edit_margin_sides_size_lines_words_shape_pattern_wavy_cap_and_tail() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 16.0 }).unwrap();
+    text(&mut s, TextAction::Look { look: TextLook::Italic(true) });
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "size").unwrap().value, 16.0);
+    invoke(&mut s, CommandId::Balloon);
+    assert_eq!(s.state.tool_settings.iter().find(|t| t.id == "size").unwrap().value, 16.0);
+    drag_canvas(&mut s, 10, [140.0, 120.0], [440.0, 320.0]);
+    write(&mut s, "Balloon properties test");
+    text(&mut s, TextAction::Done);
+
+    let story0 = &saved_texts(&s)[0].2;
+    let c0 = letter_style(story0, 0);
+    assert_eq!(c0.size.unwrap_or(16.0), 16.0);
+    assert!(s.font_shelf().emphasis(c0, &story0.fonts).italic, "italic chosen before balloon stays on balloon words");
+
+    let (layer, pid, _, _) = s.selected_single_balloon().unwrap();
+    let prop_keys: Vec<String> = s.state.layer_properties.controls.iter().map(|c| c.key.clone()).collect();
+    for required in ["balloon_margin_mode", "balloon_margin_all", "balloon_size", "balloon_lines", "balloon_words", "balloon_body_shape", "balloon_tail_kind"] {
+        assert!(prop_keys.contains(&required.to_owned()), "missing property {required} in {prop_keys:?}");
+    }
+
+    balloon_prop_set(&mut s, layer, "balloon_margin_mode", layer_core::EffectValue::Choice(1));
+    assert!(s.state.layer_properties.controls.iter().any(|c| c.key == "balloon_margin_top"));
+    balloon_prop_set(&mut s, layer, "balloon_margin_top", layer_core::EffectValue::Number(8.0));
+    balloon_prop_set(&mut s, layer, "balloon_margin_right", layer_core::EffectValue::Number(20.0));
+    balloon_prop_set(&mut s, layer, "balloon_margin_bottom", layer_core::EffectValue::Number(12.0));
+    balloon_prop_set(&mut s, layer, "balloon_margin_left", layer_core::EffectValue::Number(24.0));
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+    assert_eq!(frame.regions.as_ref().unwrap()[0].padding, Padding::Edges([8.0, 20.0, 12.0, 24.0]));
+
+    balloon_prop_set(&mut s, layer, "balloon_size", layer_core::EffectValue::Choice(0));
+    balloon_prop_set(&mut s, layer, "balloon_words", layer_core::EffectValue::Choice(0));
+    let y_top = saved_texts(&s)[0].3.fragments[0].origin[1];
+    balloon_prop_set(&mut s, layer, "balloon_words", layer_core::EffectValue::Choice(1));
+    let y_mid = saved_texts(&s)[0].3.fragments[0].origin[1];
+    balloon_prop_set(&mut s, layer, "balloon_words", layer_core::EffectValue::Choice(2));
+    let y_bot = saved_texts(&s)[0].3.fragments[0].origin[1];
+    assert!(y_top < y_mid && y_mid < y_bot, "Words Top/Middle/Bottom must move text vertically: {y_top} < {y_mid} < {y_bot}");
+
+    balloon_prop_set(&mut s, layer, "balloon_size", layer_core::EffectValue::Choice(2));
+    {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+        assert!(matches!(frame.fit, Some(f) if f.mode == FitMode::Shrink));
+    }
+    balloon_prop_set(&mut s, layer, "balloon_size", layer_core::EffectValue::Choice(1));
+    {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+        assert!(matches!(frame.fit, Some(f) if f.mode == FitMode::Grow));
+    }
+
+    balloon_prop_set(&mut s, layer, "balloon_lines", layer_core::EffectValue::Choice(0));
+    assert_eq!(saved_texts(&s)[0].2.paragraphs[0].breaks.unwrap_or(LineBreaks::Ordinary), LineBreaks::Ordinary);
+    balloon_prop_set(&mut s, layer, "balloon_lines", layer_core::EffectValue::Choice(1));
+    assert_eq!(saved_texts(&s)[0].2.paragraphs[0].breaks, Some(LineBreaks::Even));
+
+    balloon_prop_set(&mut s, layer, "balloon_body_shape", layer_core::EffectValue::Choice(1));
+    assert!(matches!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().body(1).unwrap().kind, BalloonBodyKind::RoundedRect(_)));
+    balloon_prop_set(&mut s, layer, "balloon_corner_radius", layer_core::EffectValue::Number(32.0));
+    assert!(matches!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().body(1).unwrap().kind, BalloonBodyKind::RoundedRect(r) if (r[0] - 32.0).abs() < 1e-6));
+
+    balloon_prop_set(&mut s, layer, "balloon_body_shape", layer_core::EffectValue::Choice(4));
+    let depth_ctrl = s.state.layer_properties.controls.iter().find(|c| c.key == "balloon_pattern_depth").unwrap();
+    let crate::PropertyKind::Number { numeric } = &depth_ctrl.kind else { panic!("number") };
+    assert!((numeric.max - 0.5).abs() < 1e-6, "Wavy depth UI max must be capped at 0.5, got {}", numeric.max);
+    balloon_prop_set(&mut s, layer, "balloon_pattern_count", layer_core::EffectValue::Number(14.0));
+    balloon_prop_set(&mut s, layer, "balloon_pattern_depth", layer_core::EffectValue::Number(0.95));
+    assert!(matches!(
+        balloon_paths(&s)[0].2.balloon.as_ref().unwrap().body(1).unwrap().kind,
+        BalloonBodyKind::Wavy { reps: 14, depth, .. } if (depth - 0.5).abs() < 1e-6
+    ));
+
+    balloon_prop_set(&mut s, layer, "balloon_tail_kind", layer_core::EffectValue::Choice(1));
+    assert!(matches!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails[0].kind, BalloonTailKind::Round));
+    balloon_prop_set(&mut s, layer, "balloon_tail_kind", layer_core::EffectValue::Choice(2));
+    assert!(matches!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails[0].kind, BalloonTailKind::Bubbles { .. }));
+
+    let mut s_empty = typing_session();
+    invoke(&mut s_empty, CommandId::Balloon);
+    drag_canvas(&mut s_empty, 10, [140.0, 120.0], [320.0, 220.0]);
+    text(&mut s_empty, TextAction::Done);
+    assert!(s_empty.state.layer_properties.controls.iter().any(|c| c.key == "balloon_body_shape"));
+    let empty_layer = balloon_paths(&s_empty)[0].0;
+    balloon_prop_set(&mut s_empty, empty_layer, "balloon_body_shape", layer_core::EffectValue::Choice(2));
+    assert!(matches!(balloon_paths(&s_empty)[0].2.balloon.as_ref().unwrap().body(1).unwrap().kind, BalloonBodyKind::Cloud { .. }));
+}
+
+#[test]
+fn balloon_more_flow_around_link_separate_and_crop_at_panel_work_and_undo_cleanly() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 16.0 }).unwrap();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [120.0, 120.0], [440.0, 300.0]);
+    write(&mut s, "We have been over this ridge twice already and the pond was right here this morning!");
+    text(&mut s, TextAction::Done);
+    let (layer, pid, _, _) = s.selected_single_balloon().unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+    lay_out(&mut s);
+
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let face_center_local = [350.0 - ox, 210.0 - oy];
+    let face_id = add_path_on_layer(&mut s, layer, circle(face_center_local, 42.0));
+    s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+
+    s.dispatch(UiAction::Balloon { action: BalloonAction::FlowAround }).unwrap();
+    assert!(s.choosing_balloon_target() && s.command(CommandId::CancelTransform).enabled);
+    invoke(&mut s, CommandId::CancelTransform);
+    assert!(!s.choosing_balloon_target());
+
+    let flow_steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::FlowAround }).unwrap();
+    assert!(s.choosing_balloon_target());
+    let click_face = surface_at(&s, [350.0, 210.0]);
+    press(&mut s, 100, &[click_face, click_face]);
+    lay_out(&mut s);
+    assert!(!s.choosing_balloon_target());
+    assert_eq!(s.engine.undo_len(), flow_steps + 1);
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    let ti = obj.text_item(tid).unwrap();
+    assert!(ti.links.contains(&face_id));
+    let TextState::Editable { frame, .. } = ti.state() else { panic!("editable") };
+    assert_eq!(frame.exclusions.as_ref().unwrap().len(), 1);
+    assert!((frame.exclusions.as_ref().unwrap()[0].distance - 4.0).abs() < 1e-6);
+
+    balloon_prop_set(&mut s, layer, "balloon_flow_distance", layer_core::EffectValue::Number(18.0));
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+    assert!((frame.exclusions.as_ref().unwrap()[0].distance - 18.0).abs() < 1e-6);
+
+    balloon_prop_set(&mut s, layer, "balloon_clear_flow", layer_core::EffectValue::Toggle(true));
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let ti = obj.text_item(tid).unwrap();
+    assert!(!ti.links.contains(&face_id), "clearing flow around drops unused link");
+    let TextState::Editable { frame, .. } = ti.state() else { panic!("editable") };
+    assert!(frame.exclusions.is_none());
+
+    let panel_id = add_path_on_layer(&mut s, layer, closed_rect_subpath([80.0 - ox, 80.0 - oy, 200.0, 280.0]));
+    s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+    let crop_steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+    assert!(s.choosing_balloon_target());
+    let click_panel = surface_at(&s, [100.0, 100.0]);
+    press(&mut s, 200, &[click_panel, click_panel]);
+    lay_out(&mut s);
+    assert!(!s.choosing_balloon_target());
+    assert_eq!(s.engine.undo_len(), crop_steps + 1);
+    let clipped_path = balloon_paths(&s).into_iter().find(|b| b.1 == pid).unwrap().2;
+    assert!(clipped_path.clip.is_some());
+    let clipped_text = saved_texts(&s).into_iter().find(|t| t.1 == tid).unwrap();
+    let panel_right_local = 280.0 - ox;
+    for frag in clipped_text.3.fragments.iter() {
+        assert!(frag.origin[0] <= panel_right_local + 1.0, "cropped words must stay inside panel cut: {} > {panel_right_local}", frag.origin[0]);
+    }
+    let more = s.canvas_bar_menu(s.state.canvas_bar.as_ref().unwrap().context, 5).unwrap();
+    assert!(more.sections.iter().flatten().any(|i| i.label == "Remove Panel Crop"));
+    s.dispatch(UiAction::Balloon { action: BalloonAction::RemovePanelCrop }).unwrap();
+    lay_out(&mut s);
+    assert!(balloon_paths(&s).into_iter().find(|b| b.1 == pid).unwrap().2.clip.is_none());
+    let _ = panel_id;
+
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 300, [500.0, 140.0], [660.0, 240.0]);
+    write(&mut s, "Linked");
+    text(&mut s, TextAction::Done);
+    assert_eq!(balloon_paths(&s).len(), 2);
+    let link_steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+    assert!(s.choosing_balloon_target());
+    let click_first = surface_at(&s, [240.0, 200.0]);
+    press(&mut s, 400, &[click_first, click_first]);
+    assert!(!s.choosing_balloon_target());
+    assert_eq!(s.engine.undo_len(), link_steps + 1);
+    let linked_balloons = balloon_paths(&s);
+    assert_eq!(linked_balloons.len(), 1);
+    let joined_recipe = linked_balloons[0].2.balloon.as_ref().unwrap();
+    assert_eq!(joined_recipe.bodies.len(), 2);
+    assert!(joined_recipe.tails.iter().any(|t| matches!(t.kind, BalloonTailKind::Link { .. })));
+
+    let more_joined = s.canvas_bar_menu(s.state.canvas_bar.as_ref().unwrap().context, 5).unwrap();
+    assert!(more_joined.sections.iter().flatten().any(|i| i.label == "Separate Balloons"));
+    let sep_steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SeparateBalloons }).unwrap();
+    assert_eq!(s.engine.undo_len(), sep_steps + 1);
+    assert_eq!(balloon_paths(&s).len(), 2);
+    assert_eq!(saved_texts(&s).len(), 2);
+}
+
+fn copy_selected_paths_clip(s: &mut UiSession<Recorder>) -> crate::PixelClip {
+    invoke(s, CommandId::Copy);
+    let req_id = s.state.requests.iter().rev()
+        .find_map(|r| matches!(&r.kind, HostRequestKind::Document { .. }).then_some(r.id))
+        .expect("clipboard copy request");
+    let capture = s.capture_clipboard(req_id).unwrap();
+    let extent = [capture.crop[2].max(1), capture.crop[3].max(1)];
+    let clip = capture.finish(
+        "balloon-copy".into(),
+        layer_core::color::source::rgba8_source(extent, |_, _| [0; 4]),
+        Vec::new(),
+    ).unwrap();
+    s.complete_document_request(req_id, Ok(true)).unwrap();
+    clip
+}
+
+fn assert_all_balloon_words_inside_outline(s: &UiSession<Recorder>) {
+    let scene = s.engine.document().scene();
+    for &layer in scene.order() {
+        let Some(obj) = scene.vector_layer(layer) else { continue };
+        for (_, rec) in obj.records() {
+            let Record::Text(ti) = rec else { continue };
+            let TextState::Editable { result: Some(res), .. } = ti.state() else { continue };
+            let Some((pid, _)) = super::text_balloon::balloon_for_text(obj, ti.id) else { continue };
+            let path = obj.path_item(pid).unwrap();
+            let [bx0, by0, bx1, by1] = path.bounds();
+            let mut next_edge = 1u32;
+            let flat = layer_core::authored::vector::region::flatten_geometry(
+                &path.geometry,
+                path.fill_rule,
+                |p| p,
+                0.5,
+                &mut next_edge,
+            );
+            let rings = layer_core::authored::vector::region::normalize_shape(&flat.rings, flat.rule);
+            for cluster in res.clusters.iter() {
+                let Some(frag) = res.fragments.get(cluster.fragment as usize) else { continue };
+                let mid_local = ti.placement.map([
+                    cluster.origin[0] + cluster.advance[0] * 0.5,
+                    cluster.origin[1] - (frag.ascent - frag.descent) * 0.35,
+                ]);
+                assert!(
+                    mid_local[0] >= bx0 - 1.0 && mid_local[0] <= bx1 + 1.0
+                        && mid_local[1] >= by0 - 1.0 && mid_local[1] <= by1 + 1.0,
+                    "cluster midpoint {mid_local:?} escaped balloon bounds [{bx0}, {by0}, {bx1}, {by1}]"
+                );
+                assert!(
+                    layer_core::authored::vector::region::point_in_rings(mid_local, &rings),
+                    "cluster midpoint {mid_local:?} lies outside evaluated balloon outline"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_balloon_journey_make_aim_join_copy_cut_flow_resize_undo_save_reopen_and_edit() {
+    let mut s = typing_session();
+    let start_steps = s.engine.undo_len();
+    let start_layers = layer_count(&s);
+
+    invoke(&mut s, CommandId::Balloon);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 16.0 }).unwrap();
+    drag_canvas(&mut s, 10, [100.0, 100.0], [340.0, 220.0]);
+    text(&mut s, TextAction::Paste { text: "Watch out! That ridge is steeper than it looked from camp.".into() });
+    text(&mut s, TextAction::Done);
+    let step_make = s.engine.undo_len();
+    assert_eq!(step_make, start_steps + 1);
+    let (layer1, _pid1, path1, to_canvas1) = s.selected_single_balloon().unwrap();
+    assert!(path1.balloon.as_ref().unwrap().body(1).unwrap().scale >= 1.0);
+    assert_all_balloon_words_inside_outline(&s);
+
+    let handles1 = super::text_balloon::balloon_handles(&path1, 1, to_canvas1);
+    let tip1 = handles1.iter().find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailTip { .. })).unwrap().canvas_point;
+    drag_canvas(&mut s, 40, tip1, [tip1[0] - 45.0, tip1[1] + 50.0]);
+    let (_, _, path1_aimed, to_canvas1_aimed) = s.selected_single_balloon().unwrap();
+    let mid1 = super::text_balloon::balloon_handles(&path1_aimed, 1, to_canvas1_aimed)
+        .into_iter()
+        .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailMid { .. }))
+        .unwrap()
+        .canvas_point;
+    drag_canvas(&mut s, 70, mid1, [mid1[0] + 30.0, mid1[1] - 10.0]);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::AddTail }).unwrap();
+    let step_tails = s.engine.undo_len();
+    assert_eq!(step_tails, step_make + 3);
+    assert_eq!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.len(), 2);
+
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 100, [420.0, 120.0], [640.0, 230.0]);
+    write(&mut s, "I know!");
+    text(&mut s, TextAction::Done);
+    let step_second = s.engine.undo_len();
+    assert_eq!(balloon_paths(&s).len(), 2);
+
+    s.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+    let click_b1 = surface_at(&s, [220.0, 160.0]);
+    press(&mut s, 130, &[click_b1, click_b1]);
+    lay_out(&mut s);
+    let step_join = s.engine.undo_len();
+    assert_eq!(step_join, step_second + 1);
+    assert_eq!(balloon_paths(&s).len(), 1);
+    let (joined_layer, joined_pid, joined_path, _) = s.selected_single_balloon().unwrap();
+    assert_eq!(joined_layer, layer1);
+    assert_eq!(joined_path.balloon.as_ref().unwrap().bodies.len(), 2);
+    assert_eq!(saved_texts(&s).len(), 2);
+
+    let clip = copy_selected_paths_clip(&mut s);
+    let (layer2, create_l2) = s.engine.document().create_vector_layer_edit("Copy Layer", VectorObject::default(), None, 0).unwrap();
+    s.layer_edit(create_l2).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(layer2), extend: false, toggle: false } }).unwrap();
+    s.paste_clip(&clip, crate::PasteMode::InPlace).unwrap();
+    lay_out(&mut s);
+    let step_copy_layer = s.engine.undo_len();
+    let (pasted_layer, pasted_pid, pasted_path, _) = s.selected_single_balloon().unwrap();
+    assert_eq!(pasted_layer, layer2);
+    assert_eq!(pasted_path.balloon.as_ref().unwrap().bodies.len(), 2);
+    let obj2 = s.engine.document().scene().vector_layer(layer2).unwrap();
+    let pasted_texts = super::text_balloon::linked_texts_for_balloon(obj2, pasted_pid);
+    assert_eq!(pasted_texts.len(), 2, "pasting a joined balloon to another layer carries both linked texts");
+    for (tid, _) in &pasted_texts {
+        assert!(obj2.text_item(*tid).unwrap().links.contains(&pasted_pid));
+    }
+
+    invoke(&mut s, CommandId::DuplicateVectorPaths);
+    assert_eq!(
+        s.engine.document().scene().vector_layer(layer2).unwrap().paths().filter(|(_, p)| p.balloon.is_some()).count(),
+        2
+    );
+    invoke(&mut s, CommandId::ClearSelected);
+    let obj2_after_del = s.engine.document().scene().vector_layer(layer2).unwrap();
+    assert_eq!(obj2_after_del.paths().filter(|(_, p)| p.balloon.is_some()).count(), 1);
+    assert_eq!(
+        obj2_after_del.records().filter(|(_, r)| matches!(r, Record::Text(_))).count(),
+        2,
+        "deleting a duplicated balloon removes its linked texts together"
+    );
+
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(layer1), extend: false, toggle: false } }).unwrap();
+    s.select_vector_items(layer1, std::collections::BTreeSet::from([joined_pid])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SeparateBalloons }).unwrap();
+    lay_out(&mut s);
+    let step_separate = s.engine.undo_len();
+    let obj1_sep = s.engine.document().scene().vector_layer(layer1).unwrap();
+    assert_eq!(obj1_sep.paths().filter(|(_, p)| p.balloon.is_some()).count(), 2);
+    let (watch_pid, watch_key) = obj1_sep
+        .paths()
+        .find_map(|(_, p)| {
+            let bkey = p.balloon.as_ref()?.bodies[0].key;
+            let tid = super::text_balloon::linked_text_for_body(obj1_sep, p.id, bkey)?;
+            let TextState::Editable { story, .. } = obj1_sep.text_item(tid)?.state() else { return None };
+            story.text.contains("Watch out").then_some((p.id, bkey))
+        })
+        .expect("separated balloon with Watch out words");
+
+    s.select_vector_items(layer1, std::collections::BTreeSet::from([watch_pid])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+    lay_out(&mut s);
+    let [ox1, oy1] = s.engine.document().scene().occurrence_offset64(layer1);
+    let face_id = add_path_on_layer(&mut s, layer1, circle([285.0 - ox1, 160.0 - oy1], 32.0));
+    s.select_vector_items(layer1, std::collections::BTreeSet::from([watch_pid])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::FlowAround }).unwrap();
+    let click_face = surface_at(&s, [285.0, 160.0]);
+    press(&mut s, 200, &[click_face, click_face]);
+    lay_out(&mut s);
+    balloon_prop_set(&mut s, layer1, "balloon_flow_distance", layer_core::EffectValue::Number(14.0));
+    let obj1_flow = s.engine.document().scene().vector_layer(layer1).unwrap();
+    let tid1 = super::text_balloon::linked_text_for_body(obj1_flow, watch_pid, watch_key).unwrap();
+    assert!(obj1_flow.text_item(tid1).unwrap().links.contains(&face_id));
+
+    let _panel_id = add_path_on_layer(&mut s, layer1, closed_rect_subpath([60.0 - ox1, 60.0 - oy1, 210.0, 260.0]));
+    s.select_vector_items(layer1, std::collections::BTreeSet::from([watch_pid])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+    let click_panel = surface_at(&s, [80.0, 80.0]);
+    press(&mut s, 240, &[click_panel, click_panel]);
+    lay_out(&mut s);
+    let (_, _, cropped_path, cropped_to_canvas) = s.selected_single_balloon().unwrap();
+    assert!(cropped_path.clip.is_some());
+
+    let right_handle = super::text_balloon::balloon_handles(&cropped_path, watch_key, cropped_to_canvas)
+        .into_iter()
+        .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::Body { corner: [1, 0], .. }))
+        .unwrap()
+        .canvas_point;
+    let width_before = cropped_path.balloon.as_ref().unwrap().body(watch_key).unwrap().frame[2];
+    drag_canvas(&mut s, 280, right_handle, [right_handle[0] + 40.0, right_handle[1]]);
+    let (_, _, resized_path, _) = s.selected_single_balloon().unwrap();
+    assert!(resized_path.balloon.as_ref().unwrap().body(watch_key).unwrap().frame[2] > width_before + 20.0);
+
+    let final_steps = s.engine.undo_len();
+    assert!(final_steps > step_separate && step_copy_layer > step_join);
+    for _ in start_steps..final_steps {
+        invoke(&mut s, CommandId::Undo);
+        lay_out(&mut s);
+    }
+    assert_eq!((layer_count(&s), balloon_paths(&s).len(), saved_texts(&s).len()), (start_layers, 0, 0));
+    for _ in start_steps..final_steps {
+        invoke(&mut s, CommandId::Redo);
+        lay_out(&mut s);
+    }
+    assert_eq!(balloon_paths(&s).len(), 3);
+    assert_eq!(saved_texts(&s).len(), 4);
+
+    let mut reopened_s = reopened(&s);
+    assert_eq!(balloon_paths(&reopened_s).len(), 3);
+    assert_eq!(saved_texts(&reopened_s).len(), 4);
+    for &layer in reopened_s.engine.document().scene().order() {
+        let Some(obj) = reopened_s.engine.document().scene().vector_layer(layer) else { continue };
+        assert!(obj.validate().is_ok());
+        for (_, r) in obj.records() {
+            if let Record::Text(ti) = r {
+                assert!(matches!(ti.state(), TextState::Editable { .. }), "reopened balloon text must stay editable");
+            }
+        }
+    }
+
+    let (r_l2, r_p2, r_path2) = balloon_paths(&reopened_s)
+        .into_iter()
+        .find(|b| b.2.balloon.as_ref().unwrap().bodies.len() == 2)
+        .expect("reopened joined balloon on second layer");
+    let r_b2_key = r_path2.balloon.as_ref().unwrap().bodies[1].key;
+    let r_b2_frame = r_path2.balloon.as_ref().unwrap().bodies[1].frame;
+    let [rox2, roy2] = reopened_s.engine.document().scene().occurrence_offset64(r_l2);
+    let r_m2 = reopened_s.engine.document().scene().vector_layer(r_l2).unwrap().transform();
+    let b2_local = [r_b2_frame[0] + r_b2_frame[2] * 0.5, r_b2_frame[1] + r_b2_frame[3] * 0.5];
+    let b2_doc = [rox2 + r_m2.map(b2_local)[0], roy2 + r_m2.map(b2_local)[1]];
+    invoke(&mut reopened_s, CommandId::Move);
+    reopened_s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(r_l2), extend: false, toggle: false } }).unwrap();
+    reopened_s.select_vector_items(r_l2, std::collections::BTreeSet::from([r_p2])).unwrap();
+    double_click_canvas(&mut reopened_s, 400, b2_doc);
+    assert!(reopened_s.state.text_typing.is_some(), "reopened joined balloon body 2 opens for editing");
+    write(&mut reopened_s, " Wait for me!");
+    text(&mut reopened_s, TextAction::Done);
+    let obj2_edited = reopened_s.engine.document().scene().vector_layer(r_l2).unwrap();
+    let tid_b2 = super::text_balloon::linked_text_for_body(obj2_edited, r_p2, r_b2_key).unwrap();
+    let TextState::Editable { story, result: Some(res), .. } = obj2_edited.text_item(tid_b2).unwrap().state() else { panic!("editable") };
+    assert!(story.text.contains("Wait for me!"));
+    let edited_scale = obj2_edited.path_item(r_p2).unwrap()
+        .balloon.as_ref().unwrap().body(r_b2_key).unwrap().scale;
+    assert!((edited_scale - res.fit).abs() < 1e-6);
+    assert_all_balloon_words_inside_outline(&reopened_s);
+}
+
+#[test]
+fn empty_balloon_and_worded_balloon_pass_capy_1_1_3_older_reader_checks() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [150.0, 140.0], [370.0, 260.0]);
+    text(&mut s, TextAction::Done);
+
+    let (layer, _pid, path) = balloon_paths(&s).remove(0);
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert!(!obj.uses_newer_required(), "empty balloon must stay in released 1.1.3 vocabulary");
+    assert!(!obj.needs_fallback(), "empty balloon must open directly as a path in Capy 1.1.3");
+    let (eval_geo, eval_rule) = path.balloon.as_ref().unwrap().evaluate().unwrap();
+    assert_eq!(*path.geometry, eval_geo, "V1 always stores the finished balloon outline");
+    assert_eq!(path.fill_rule, eval_rule);
+
+    let mut plain_path = path.clone();
+    plain_path.balloon = None;
+    let legacy_obj = VectorObject::from_records(vec![Record::Path(plain_path)]);
+    assert!(!legacy_obj.uses_newer_required());
+    let legacy_path = legacy_obj.paths().next().unwrap().1;
+    assert_eq!(*legacy_path.geometry, eval_geo);
+    assert_eq!(legacy_path.style, path.style);
+
+    let mut reopened_empty = reopened(&s);
+    let (re_layer, re_pid, re_path) = balloon_paths(&reopened_empty).remove(0);
+    let re_obj = reopened_empty.engine.document().scene().vector_layer(re_layer).unwrap();
+    assert!(!re_obj.uses_newer_required());
+    assert!(!re_obj.needs_fallback());
+    assert!(re_path.balloon.is_some());
+
+    invoke(&mut reopened_empty, CommandId::Move);
+    reopened_empty.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(re_layer), extend: false, toggle: false } }).unwrap();
+    reopened_empty.select_vector_items(re_layer, std::collections::BTreeSet::from([re_pid])).unwrap();
+    text(&mut reopened_empty, TextAction::Edit);
+    assert!(reopened_empty.state.text_typing.is_some());
+    write(&mut reopened_empty, "Now it has comic words that grow!");
+    text(&mut reopened_empty, TextAction::Done);
+    let worded_obj = reopened_empty.engine.document().scene().vector_layer(re_layer).unwrap();
+    assert!(worded_obj.uses_newer_required());
+    assert!(worded_obj.needs_fallback());
+
+    let reopened_worded = reopened(&reopened_empty);
+    let (rw_layer, rw_pid, rw_path) = balloon_paths(&reopened_worded).remove(0);
+    let rw_obj = reopened_worded.engine.document().scene().vector_layer(rw_layer).unwrap();
+    let rw_tid = super::text_balloon::linked_text_for_body(rw_obj, rw_pid, 1).unwrap();
+    let TextState::Editable { story, result: Some(res), .. } = rw_obj.text_item(rw_tid).unwrap().state() else { panic!("editable") };
+    assert_eq!(story.text.as_ref(), "Now it has comic words that grow!");
+    let body_scale = rw_path.balloon.as_ref().unwrap().body(1).unwrap().scale;
+    assert!((body_scale - res.fit).abs() < 1e-6);
+    assert_all_balloon_words_inside_outline(&reopened_worded);
+}
+
+fn typing_session_sized(w: u32, h: u32) -> UiSession<Recorder> {
+    let doc = Document::new(
+        layer_core::PortableId::random(),
+        w,
+        h,
+        layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+    );
+    let mut s = launched(UiSession::new(Recorder::default(), doc, [1200, 900], Platform::Gtk).unwrap());
+    s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    s
+}
+
+fn centerline_bend_distance(cl: &layer_core::authored::vector::PathGeometry) -> f64 {
+    let sp = &cl.subpaths()[0];
+    let a = sp.anchor(0).point();
+    let b = sp.anchor(sp.len() - 1).point();
+    let segs: Vec<_> = sp.segments().collect();
+    let mid = segs[segs.len() / 2].point(if segs.len() % 2 == 1 { 0.5 } else { 0.0 });
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy).max(1e-6);
+    ((mid[0] - a[0]) * -dy + (mid[1] - a[1]) * dx).abs() / len
+}
+
+#[test]
+fn clicked_balloon_scales_with_em_across_canvas_sizes_and_properties_use_text_em() {
+    let speech = "Wait right here by the ridge! The trail splits just past the creek. I will scout ahead and call back.";
+    let mut ratios = Vec::new();
+    for (w, h) in [(800u32, 600u32), (1600, 1000), (4960, 7016)] {
+        let mut s = typing_session_sized(w, h);
+        let em = s.default_text_size();
+        assert!((em - (f64::from(w.min(h)) / 16.0).round().max(8.0)).abs() < 1e-6);
+        invoke(&mut s, CommandId::Balloon);
+        click_text(&mut s, 10, [f64::from(w) * 0.5, f64::from(h) * 0.5]);
+        assert!(s.state.text_typing.is_some());
+
+        let initial_path = balloon_paths(&s).remove(0).2;
+        let initial_recipe = initial_path.balloon.as_ref().unwrap();
+        let b0 = initial_recipe.body(1).unwrap();
+        assert!((b0.frame[2] / em - 5.5).abs() < 1e-4, "{w}x{h}: click width {} vs 5.5*{em}", b0.frame[2]);
+        assert!((b0.frame[3] / em - 3.2).abs() < 1e-4, "{w}x{h}: click height {} vs 3.2*{em}", b0.frame[3]);
+        let stroke_w = initial_path.style.strokes().next().unwrap().width;
+        assert!((stroke_w - (em / 20.0).max(1.0)).abs() < 0.05, "{w}x{h}: stroke_w={stroke_w} vs {}", (em / 20.0).max(1.0));
+        let t0 = &initial_recipe.tails[0];
+        let cl0 = initial_recipe.resolve_tail_centerline(t0).unwrap();
+        let (ts, te) = (cl0.subpaths()[0].anchor(0).point(), cl0.subpaths()[0].anchor(cl0.subpaths()[0].len() - 1).point());
+        let tail_len = (te[0] - ts[0]).hypot(te[1] - ts[1]);
+        let tail_len_em = tail_len / em;
+        let tail_w_em = t0.base_width / em;
+        assert!((tail_len_em - 0.45 * 3.2).abs() < 1e-4, "{w}x{h}: tail len/em={tail_len_em}");
+        assert!((tail_w_em - 0.18 * 3.2).abs() < 1e-4, "{w}x{h}: tail w/em={tail_w_em}");
+
+        text(&mut s, TextAction::Paste { text: speech.into() });
+        text(&mut s, TextAction::Done);
+        assert_all_balloon_words_inside_outline(&s);
+
+        let (layer, pid, _, _) = s.selected_single_balloon().unwrap();
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+        let TextState::Editable { frame, result: Some(res), .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+        assert!(res.clusters.len() >= 80, "{w}x{h}: all three sentences must lay out, got {} clusters", res.clusters.len());
+        let Padding::Disk(margin) = frame.regions.as_ref().unwrap()[0].padding else { panic!("disk padding") };
+        assert!((margin - (0.5 * em).round()).abs() < 1e-6, "{w}x{h}: margin {margin} vs 0.5*{em}");
+        ratios.push((tail_len_em, tail_w_em, margin / em));
+
+        let bar_ctx = s.state.canvas_bar.as_ref().unwrap().context;
+        let margin_menu = s.canvas_bar_choice_menu(bar_ctx, "balloon-margin").unwrap();
+        let menu_labels: Vec<String> = margin_menu.sections[0].iter().map(|i| i.label.clone()).collect();
+        let expected_labels: Vec<String> = [0.0, 0.2, 0.35, 0.5, 0.7, 1.0, 1.4]
+            .into_iter()
+            .map(|f| format!("{} px", (f * em).round() as u16))
+            .collect();
+        assert_eq!(menu_labels, expected_labels);
+
+        let margin_ctrl = s.state.layer_properties.controls.iter().find(|c| c.key == "balloon_margin_all").unwrap();
+        let crate::PropertyKind::Number { numeric } = &margin_ctrl.kind else { panic!("number") };
+        assert!((numeric.max - 1000.0).abs() < 1e-6);
+        assert!((numeric.soft_max - 64.0_f64.max(1.5 * em)).abs() < 1e-6);
+        assert_eq!(numeric.default_value, Some((0.5 * em).round()));
+
+        balloon_prop_set(&mut s, layer, "balloon_margin_all", layer_core::EffectValue::Number(420.0));
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Reset { layer: occurrence_token(layer), key: "balloon_margin_all".into() },
+        }).unwrap();
+        lay_out(&mut s);
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let TextState::Editable { frame, .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+        assert_eq!(frame.regions.as_ref().unwrap()[0].padding, Padding::Disk((0.5 * em).round()));
+
+        balloon_prop_set(&mut s, layer, "balloon_body_shape", layer_core::EffectValue::Choice(1));
+        let corner_ctrl = s.state.layer_properties.controls.iter().find(|c| c.key == "balloon_corner_radius").unwrap();
+        let crate::PropertyKind::Number { numeric: c_num } = &corner_ctrl.kind else { panic!("number") };
+        assert!((c_num.max - 1000.0).abs() < 1e-6);
+        assert!((c_num.soft_max - 64.0_f64.max(1.5 * em)).abs() < 1e-6);
+        assert_eq!(c_num.default_value, Some((0.6 * em).round()));
+    }
+    for r in &ratios[1..] {
+        assert!((r.0 - ratios[0].0).abs() < 1e-4);
+        assert!((r.1 - ratios[0].1).abs() < 1e-4);
+        assert!((r.2 - ratios[0].2).abs() < 0.02);
+    }
+}
+
+#[test]
+fn clicked_balloon_grows_past_two_and_a_half_times_for_long_speech() {
+    let mut s = typing_session_sized(1600, 1000);
+    invoke(&mut s, CommandId::Balloon);
+    click_text(&mut s, 10, [800.0, 500.0]);
+    let long_speech = "Every single word of this long speech must still sit comfortably inside the speech balloon without clipping off the bottom edge! Even when a character launches into a full dramatic monologue about the map, the compass, the broken bridge, the rising river, the lantern oil, the missing boots, and the three shortcuts that all led straight back to the same muddy fork in the trail, the balloon keeps growing smoothly to hold the whole monologue cleanly from start to finish.";
+    text(&mut s, TextAction::Paste { text: long_speech.into() });
+    text(&mut s, TextAction::Done);
+
+    let (layer, pid, path, _) = s.selected_single_balloon().unwrap();
+    let scale = path.balloon.as_ref().unwrap().body(1).unwrap().scale;
+    assert!(scale > 2.5 && scale <= 8.0, "expected Grow scale past 2.5x up to 8x, got {scale}");
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    let TextState::Editable { frame, result: Some(res), .. } = obj.text_item(tid).unwrap().state() else { panic!("editable") };
+    assert!((frame.fit.unwrap().max_ratio - 8.0).abs() < 1e-6);
+    assert!(res.clusters.len() >= 380, "all words must fit without truncation, got {} clusters", res.clusters.len());
+    assert_all_balloon_words_inside_outline(&s);
+}
+
+#[test]
+fn edit_points_on_balloon_body_preserves_bent_tail_and_bent_link_curves() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [100.0, 120.0], [300.0, 230.0]);
+    write(&mut s, "First");
+    text(&mut s, TextAction::Done);
+
+    let (_, _, path1, to_canvas1) = s.selected_single_balloon().unwrap();
+    let tail1_key = path1.balloon.as_ref().unwrap().tails[0].key;
+    let mid1 = super::text_balloon::balloon_handles(&path1, 1, to_canvas1)
+        .into_iter()
+        .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailMid { tail_key } if tail_key == tail1_key))
+        .unwrap()
+        .canvas_point;
+    drag_canvas(&mut s, 60, mid1, [mid1[0] + 60.0, mid1[1] + 20.0]);
+    let bent_tail_before = {
+        let r = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().clone();
+        centerline_bend_distance(&r.resolve_tail_centerline(r.tail(tail1_key).unwrap()).unwrap())
+    };
+    assert!(bent_tail_before > 30.0, "tail should be bent before Edit Points: {bent_tail_before}");
+
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 120, [500.0, 140.0], [680.0, 250.0]);
+    write(&mut s, "Second");
+    text(&mut s, TextAction::Done);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+    let click_b1 = surface_at(&s, [200.0, 175.0]);
+    press(&mut s, 180, &[click_b1, click_b1]);
+    lay_out(&mut s);
+
+    let (layer, _, joined_path, to_canvas_j) = s.selected_single_balloon().unwrap();
+    let joined_recipe = joined_path.balloon.as_ref().unwrap();
+    let link_tail = joined_recipe.tails.iter().find(|t| matches!(t.kind, BalloonTailKind::Link { .. })).unwrap();
+    let link_key = link_tail.key;
+    let body_a = link_tail.body_key;
+    let BalloonTailKind::Link { other_body: body_b, .. } = link_tail.kind else { panic!("link") };
+    let tail_on_a = joined_recipe
+        .tails
+        .iter()
+        .find(|t| !matches!(t.kind, BalloonTailKind::Link { .. }) && centerline_bend_distance(&joined_recipe.resolve_tail_centerline(t).unwrap()) > 25.0)
+        .unwrap()
+        .key;
+    let tail_owner = joined_recipe.tail(tail_on_a).unwrap().body_key;
+
+    let link_mid = super::text_balloon::balloon_handles(&joined_path, body_a, to_canvas_j)
+        .into_iter()
+        .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailMid { tail_key } if tail_key == link_key))
+        .unwrap()
+        .canvas_point;
+    drag_canvas(&mut s, 240, link_mid, [link_mid[0], link_mid[1] - 55.0]);
+    let bent_link_before = {
+        let r = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().clone();
+        centerline_bend_distance(&r.resolve_tail_centerline(r.tail(link_key).unwrap()).unwrap())
+    };
+    assert!(bent_link_before > 30.0, "link should be bent before Edit Points: {bent_link_before}");
+
+    for &bkey in &[tail_owner, if tail_owner == body_a { body_b } else { body_a }] {
+        invoke(&mut s, CommandId::Move);
+        let (_, pid, _, _) = s.selected_single_balloon().unwrap();
+        s.set_active_balloon_body(layer, pid, bkey);
+        invoke(&mut s, CommandId::EditPoints);
+        let curve = s.balloon_body_curve(layer).unwrap();
+        let anchor0 = curve.records().find_map(|(_, r)| r.path()).unwrap().geometry.subpaths()[0].anchor(0).point();
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        let p_canvas = [ox + curve.map_local(anchor0)[0], oy + curve.map_local(anchor0)[1]];
+        drag_canvas(&mut s, 320 + bkey * 40, p_canvas, [p_canvas[0], p_canvas[1] - 20.0]);
+
+        let after_recipe = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().clone();
+        let tail_bend = centerline_bend_distance(&after_recipe.resolve_tail_centerline(after_recipe.tail(tail_on_a).unwrap()).unwrap());
+        let link_bend = centerline_bend_distance(&after_recipe.resolve_tail_centerline(after_recipe.tail(link_key).unwrap()).unwrap());
+        assert!(tail_bend > 20.0, "Edit Points on body {bkey} must keep bent tail curve, got {tail_bend}");
+        assert!(link_bend > 20.0, "Edit Points on body {bkey} must keep bent link curve, got {link_bend}");
+    }
+}
+
+#[test]
+fn hover_and_hit_tests_flatten_same_path_count_with_ten_thousand_paths_as_with_ten() {
+    let measure = |extra_paths: usize| -> (usize, usize, usize) {
+        let mut s = typing_session();
+        invoke(&mut s, CommandId::Text);
+        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
+        invoke(&mut s, CommandId::Balloon);
+        drag_canvas(&mut s, 10, [100.0, 100.0], [260.0, 190.0]);
+        write(&mut s, "Hi");
+        text(&mut s, TextAction::Done);
+        let (layer, pid, _, _) = s.selected_single_balloon().unwrap();
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+
+        let mut records = Vec::with_capacity(extra_paths + 1);
+        records.push(path_record(1, vec![circle([400.0 - ox, 150.0 - oy], 30.0)]));
+        for i in 0..extra_paths {
+            let col = (i % 100) as f64;
+            let row = (i / 100) as f64;
+            records.push(path_record(
+                (i + 2) as u64,
+                vec![closed_rect_subpath([1000.0 + col * 40.0 - ox, 1000.0 + row * 40.0 - oy, 20.0, 20.0])],
+            ));
+        }
+        let doc = s.engine.document();
+        let obj = doc.scene().vector_layer(layer).unwrap().clone();
+        let src = VectorObject::from_records(records);
+        let ids: std::collections::BTreeSet<ItemId> = (1..=(extra_paths as u64 + 1)).map(ItemId).collect();
+        let (_, updated) = src.copy_items_into(&ids, &obj, None).unwrap();
+        let edit = doc.vector_object_edit(layer, updated).unwrap();
+        s.layer_edit(edit).unwrap();
+        s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+
+        s.dispatch(UiAction::Balloon { action: BalloonAction::FlowAround }).unwrap();
+        assert!(s.choosing_balloon_target());
+        let mut hover_at = |pt: [f64; 2], ts: u64| -> usize {
+            let _ = super::text_balloon::take_shape_under_flattens();
+            let mut e = event(&s, ts, PenPhase::Hover, 0.0);
+            (e.surface_position, e.tool) = (surface_at(&s, pt), layer_engine::ToolKind::Mouse);
+            s.cursor_input(Some(e));
+            let mut segs = Vec::new();
+            s.append_balloon_overlay(&mut segs);
+            super::text_balloon::take_shape_under_flattens()
+        };
+        let empty = hover_at([620.0, 150.0], 1000);
+        let on_target = hover_at([400.0, 150.0], 2000);
+        let _ = super::text_balloon::take_shape_under_flattens();
+        assert!(s.closed_shape_under([180.0, 145.0]).is_some());
+        let on_balloon = super::text_balloon::take_shape_under_flattens();
+        (empty, on_target, on_balloon)
+    };
+    let small = measure(10);
+    let large = measure(10_000);
+    assert_eq!(large, small, "flatten count with 10,000 paths {large:?} must equal 10 paths {small:?}");
+    assert_eq!(small.0, 0, "hovering empty space must flatten 0 paths");
+    assert!(small.1 <= 1 && small.2 <= 1, "hovering one shape must flatten at most 1 path: {small:?}");
+}
+
+#[test]
+fn clearing_flow_around_while_typing_drops_exclusions_and_unused_links() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 16.0 }).unwrap();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [120.0, 120.0], [440.0, 300.0]);
+    write(&mut s, "We have been over this ridge twice already and the pond was right here!");
+    text(&mut s, TextAction::Done);
+    let (layer, pid, _, _) = s.selected_single_balloon().unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+    lay_out(&mut s);
+
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let face_id = add_path_on_layer(&mut s, layer, circle([350.0 - ox, 210.0 - oy], 40.0));
+    s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::FlowAround }).unwrap();
+    let click_face = surface_at(&s, [350.0, 210.0]);
+    press(&mut s, 100, &[click_face, click_face]);
+    lay_out(&mut s);
+
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    assert!(obj.text_item(tid).unwrap().links.contains(&face_id));
+
+    double_click_canvas(&mut s, 200, [200.0, 200.0]);
+    assert!(s.state.text_typing.is_some());
+    balloon_prop_set(&mut s, layer, "balloon_clear_flow", layer_core::EffectValue::Toggle(true));
+    {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let ti = obj.text_item(tid).unwrap();
+        assert_eq!(ti.links.as_ref(), &[pid], "clearing flow around while typing drops unused link immediately");
+        let TextState::Editable { frame, .. } = ti.state() else { panic!("editable") };
+        assert!(frame.exclusions.is_none());
+    }
+    write(&mut s, " Still clear!");
+    text(&mut s, TextAction::Done);
+    {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let ti = obj.text_item(tid).unwrap();
+        assert_eq!(ti.links.as_ref(), &[pid], "closing typing keeps pruned links");
+        let TextState::Editable { story, frame, .. } = ti.state() else { panic!("editable") };
+        assert!(story.text.contains("Still clear!"));
+        assert!(frame.exclusions.is_none());
+    }
+    invoke(&mut s, CommandId::Undo);
+    {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let ti = obj.text_item(tid).unwrap();
+        assert!(ti.links.contains(&face_id), "undoing restores flow around link");
+        let TextState::Editable { frame, .. } = ti.state() else { panic!("editable") };
+        assert!(frame.exclusions.is_some());
+    }
+    invoke(&mut s, CommandId::Redo);
+    {
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let ti = obj.text_item(tid).unwrap();
+        assert_eq!(ti.links.as_ref(), &[pid]);
+        let TextState::Editable { frame, .. } = ti.state() else { panic!("editable") };
+        assert!(frame.exclusions.is_none());
+    }
+}
+
+#[test]
+fn balloon_words_whose_font_comes_late_wait_grow_and_add_no_undo_step() {
+    let finishes: [fn(&mut UiSession<Recorder>); 2] = [
+        |s| at_once(s, TextAction::Done),
+        |s| { invoke(s, CommandId::Pencil); },
+    ];
+    let speech = "We have to cross the river before sundown because the bridge will wash away in the storm tonight!";
+    for finish in finishes {
+        let fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+        let mut s = typing_session_with(&fonts);
+        invoke(&mut s, CommandId::Balloon);
+        drag_canvas_at_once(&mut s, 10, [140.0, 140.0], [280.0, 220.0]);
+        at_once(&mut s, TextAction::Font { pick: FontPick::plain(LATE), group: None });
+        type_at_once(&mut s, speech);
+        finish(&mut s);
+        assert!(!s.typing.open());
+        assert_text(&s, speech, None);
+        let (layer, pid, _) = balloon_paths(&s).remove(0);
+        assert!(super::text_balloon::linked_text_for_body(s.engine.document().scene().vector_layer(layer).unwrap(), pid, 1).is_some());
+
+        s.refresh_file_state();
+        let (steps, modified) = (s.engine.undo_len(), s.state.document_file.modified);
+        lay_out_with(&mut s, &fonts);
+        assert_text(&s, speech, Some(LATE));
+        s.refresh_file_state();
+        assert_eq!((s.engine.undo_len(), s.state.document_file.modified), (steps, modified), "late layout adds no undo step or dirty state");
+        let (_, _, path) = balloon_paths(&s).remove(0);
+        assert!(path.balloon.as_ref().unwrap().body(1).unwrap().scale > 1.0, "growing balloon scales up once its font arrives");
+        assert_all_balloon_words_inside_outline(&s);
+    }
+}
+
+#[test]
+fn done_on_balloon_keeps_words_whatever_their_font_waits_for() {
+    let own = FontDescriptor::new(vec!["Adwaita Sans".into()]);
+    let waits: [(_, Answer); 2] = [
+        (own, |_| None),
+        (library_font(LATE), |at_once| at_once.then(|| layer_text::Outcome::NeedAssets(Vec::new()))),
+    ];
+    for (font, answer) in waits {
+        let seed_fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+        seed_fonts.add(ADWAITA.into(), [8; 32]).unwrap();
+        let mut drawn = typing_session_with(&seed_fonts);
+        drawn.know_fonts(&seed_fonts.known());
+        invoke(&mut drawn, CommandId::Balloon);
+        drag_canvas_at_once(&mut drawn, 10, [120.0, 120.0], [360.0, 260.0]);
+        let pick = match font.catalog.as_deref() {
+            Some(id) => FontPick::plain(id),
+            None => FontPick::plain(seed_fonts.known().added[0].id.clone()),
+        };
+        at_once(&mut drawn, TextAction::Font { pick, group: None });
+        type_at_once(&mut drawn, "Dear");
+        lay_out_with(&mut drawn, &seed_fonts);
+        at_once(&mut drawn, TextAction::Done);
+        lay_out_with(&mut drawn, &seed_fonts);
+
+        let fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+        fonts.expect_fonts();
+        let document = package_roundtrip(drawn.engine.document());
+        let mut s = launched(UiSession::from_project(Recorder::default(), document, None, [800, 600], Platform::Gtk).unwrap());
+        s.install_text_layout(&(Arc::new(Answering(Typesetter::new(fonts.clone()), answer)) as Arc<dyn TextLayout>));
+        let (layer, item, ..) = saved_texts(&s).remove(0);
+        s.edit_text(layer, item, None).unwrap();
+        let steps = s.engine.undo_len();
+        type_at_once(&mut s, "!");
+        at_once(&mut s, TextAction::Done);
+        assert!(!s.typing.open());
+
+        let mut opened = reopened_with(&s, &fonts);
+        for check in [&s, &opened] {
+            assert_text(check, "Dear!", None);
+            let (l, tid, ..) = saved_texts(check).remove(0);
+            assert!(!check.engine.document().scene().vector_layer(l).unwrap().text_item(tid).unwrap().links.is_empty());
+        }
+
+        fonts.add(ADWAITA.into(), [8; 32]).unwrap();
+        fonts.all_known();
+        let letters_come = |session: &mut UiSession<Recorder>, words: &str| {
+            session.know_fonts(&fonts.known());
+            lay_out_with(session, &fonts);
+            let (.., story, result) = saved_texts(session).remove(0);
+            assert_eq!((&*story.text, unset_texts(session).len(), result.playback.ink.is_empty()), (words, 0, false));
+            let drawn = &result.faces[0].descriptor;
+            assert!(if font.catalog.is_some() { drawn.catalog == font.catalog } else { drawn.digest == Some([8; 32]) }, "{drawn:?}");
+            assert_all_balloon_words_inside_outline(session);
+        };
+        letters_come(&mut opened, "Dear!");
+        letters_come(&mut s, "Dear!");
+        assert_eq!(s.engine.undo_len(), steps + 1);
+        for (command, words) in [(CommandId::Undo, "Dear"), (CommandId::Redo, "Dear!")] {
+            invoke(&mut s, command);
+            letters_come(&mut s, words);
+        }
+        assert_eq!(s.engine.undo_len(), steps + 1);
+    }
+}
+
+#[test]
+fn balloon_words_are_readable_when_all_fonts_fail_and_edit_brings_chosen_font_later() {
+    let fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE).with_last_resort(ADWAITA));
+    let mut s = typing_session_with(&fonts);
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas_at_once(&mut s, 10, [120.0, 120.0], [360.0, 260.0]);
+    at_once(&mut s, TextAction::Font { pick: FontPick::plain(LATE), group: None });
+    type_at_once(&mut s, "Dear Ada");
+    at_once(&mut s, TextAction::Done);
+    while let Some(job) = s.take_text_layout() {
+        s.finish_text_layout(job.run()).unwrap();
+        let failed: Vec<_> = std::iter::from_fn(|| fonts.next_file().map(|file| fonts.arrived(file, None))).collect();
+        if !failed.is_empty() { s.fonts_arrived(); }
+    }
+    for check in [&s, &reopened_with(&s, &fonts)] {
+        let (.., result) = saved_texts(check).remove(0);
+        assert_eq!((result.mode(), result.clusters.len(), result.playback.instances.len()), (ResultMode::Native, 8, 7));
+        assert!(result.playback.instances.iter().all(|letter| letter.glyph.is_some_and(|glyph| glyph.gid != 0)), "no box");
+        assert!(result.faces.iter().all(|face| *face.descriptor.families == ["Adwaita Sans".into()]));
+        assert_all_balloon_words_inside_outline(check);
+    }
+    fonts.try_again();
+    let (layer, item, ..) = saved_texts(&s).remove(0);
+    s.edit_text(layer, item, None).unwrap();
+    type_at_once(&mut s, "!");
+    lay_out_with(&mut s, &fonts);
+    assert_text(&s, "Dear Ada!", Some(LATE));
+    assert_all_balloon_words_inside_outline(&s);
+}
+
+fn find_menu_label<'a>(sections: &'a [Vec<ContextMenuItem>], label: &str) -> Option<&'a ContextMenuItem> {
+    for item in sections.iter().flatten() {
+        if item.label == label {
+            return Some(item);
+        }
+        if let Some(found) = find_menu_label(&item.sections, label) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn remove_tail_takes_last_touched_or_last_added_dims_without_tail_and_undoes_in_one_step() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [140.0, 140.0], [340.0, 240.0]);
+    write(&mut s, "Hey");
+    text(&mut s, TextAction::Done);
+
+    let t1 = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails[0].key;
+    s.dispatch(UiAction::Balloon { action: BalloonAction::AddTail }).unwrap();
+    let t2 = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails[1].key;
+    s.dispatch(UiAction::Balloon { action: BalloonAction::AddTail }).unwrap();
+    let t3 = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails[2].key;
+    assert_ne!(t3, t2);
+
+    let remove_action = UiAction::Balloon { action: BalloonAction::RemoveTail };
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    let more_item = find_menu_label(&more.sections, "Remove Tail").unwrap();
+    assert!(more_item.enabled);
+    assert_eq!(
+        more_item.action.as_ref().map(|a| match a.unscoped() {
+            UiAction::Control { input: ControlInput::Activate { action, .. } } => action.as_ref(),
+            other => other,
+        }),
+        Some(&remove_action),
+    );
+    let edit_menu = s.application_menu(ApplicationMenu::Edit);
+    let app_item = find_menu_label(&edit_menu.sections, "Remove Tail").unwrap();
+    assert!(app_item.enabled);
+    assert_eq!(app_item.action.as_ref(), Some(&remove_action));
+
+    let steps = s.engine.undo_len();
+    s.dispatch(more_item.action.clone().unwrap()).unwrap();
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    let keys: Vec<u64> = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.iter().map(|t| t.key).collect();
+    assert_eq!(keys, vec![t1, t2]);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.len(), 3);
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.len(), 2);
+
+    let (_, _, path, to_canvas) = s.selected_single_balloon().unwrap();
+    let tip1 = super::text_balloon::balloon_handles(&path, 1, to_canvas)
+        .into_iter()
+        .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::TailTip { tail_key } if tail_key == t1))
+        .unwrap()
+        .canvas_point;
+    drag_canvas(&mut s, 80, tip1, [tip1[0] - 12.0, tip1[1] + 10.0]);
+
+    let steps = s.engine.undo_len();
+    s.dispatch(remove_action.clone()).unwrap();
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    let keys: Vec<u64> = balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.iter().map(|t| t.key).collect();
+    assert_eq!(keys, vec![t2]);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.len(), 2);
+    invoke(&mut s, CommandId::Redo);
+
+    s.dispatch(remove_action.clone()).unwrap();
+    assert!(balloon_paths(&s)[0].2.balloon.as_ref().unwrap().tails.is_empty());
+
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    assert!(!find_menu_label(&more.sections, "Remove Tail").unwrap().enabled);
+    assert!(!find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Remove Tail").unwrap().enabled);
+    let steps = s.engine.undo_len();
+    s.dispatch(remove_action.clone()).unwrap();
+    assert_eq!(s.engine.undo_len(), steps);
+
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 160, [460.0, 150.0], [640.0, 240.0]);
+    write(&mut s, "Linked");
+    text(&mut s, TextAction::Done);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+    let click_first = surface_at(&s, [240.0, 190.0]);
+    press(&mut s, 220, &[click_first, click_first]);
+    lay_out(&mut s);
+    s.dispatch(remove_action.clone()).unwrap();
+    let joined = balloon_paths(&s);
+    let tails = &joined[0].2.balloon.as_ref().unwrap().tails;
+    assert_eq!(tails.len(), 1);
+    assert!(matches!(tails[0].kind, BalloonTailKind::Link { .. }));
+    assert!(!find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Remove Tail").unwrap().enabled);
+}
+
+#[test]
+fn make_balloon_turns_closed_path_and_linked_text_into_balloon_in_one_undo_step() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let closed_id = add_path_on_layer(&mut s, layer, circle([300.0 - ox, 240.0 - oy], 90.0));
+    let open_sub = layer_core::authored::vector::Subpath::new(
+        &[
+            layer_core::authored::vector::Anchor::corner([60.0 - ox, 60.0 - oy]),
+            layer_core::authored::vector::Anchor::corner([140.0 - ox, 60.0 - oy]),
+        ],
+        false,
+    );
+    let open_id = add_path_on_layer(&mut s, layer, open_sub);
+    let make_action = UiAction::Balloon { action: BalloonAction::MakeBalloon };
+
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, std::collections::BTreeSet::from([open_id])).unwrap();
+    s.update_canvas_bar(None);
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    assert!(find_menu_label(&more.sections, "Make Balloon").is_none());
+    assert!(!find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Make Balloon").unwrap().enabled);
+
+    invoke(&mut s, CommandId::Text);
+    let inside = surface_at(&s, [300.0, 240.0]);
+    press(&mut s, 20, &[inside, inside]);
+    lay_out(&mut s);
+    write(&mut s, "Custom shape");
+    text(&mut s, TextAction::Done);
+
+    s.update_canvas_bar(None);
+    assert_eq!(s.selected_plain_closed_path(), Some((layer, closed_id)));
+    let text_bar = s.state.canvas_bar.as_ref().unwrap();
+    let text_more = s.canvas_bar_menu(text_bar.context, text_bar.items.len()).unwrap();
+    let text_make = find_menu_label(&text_more.sections, "Make Balloon").unwrap();
+    assert!(text_make.enabled);
+    assert!(find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Make Balloon").unwrap().enabled);
+    let text_steps = s.engine.undo_len();
+    s.dispatch(text_make.action.clone().unwrap()).unwrap();
+    assert_eq!(s.engine.undo_len(), text_steps + 1);
+    let obj_from_text = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert!(obj_from_text.path_item(closed_id).unwrap().balloon.is_some());
+    assert!(super::text_balloon::linked_text_for_body(obj_from_text, closed_id, 1).is_some());
+    assert!(!find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Make Balloon").unwrap().enabled);
+    invoke(&mut s, CommandId::Undo);
+
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, std::collections::BTreeSet::from([closed_id])).unwrap();
+    s.update_canvas_bar(None);
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    let more_item = find_menu_label(&more.sections, "Make Balloon").unwrap();
+    assert!(more_item.enabled);
+    assert_eq!(
+        more_item.action.as_ref().map(|a| match a.unscoped() {
+            UiAction::Control { input: ControlInput::Activate { action, .. } } => action.as_ref(),
+            other => other,
+        }),
+        Some(&make_action),
+    );
+    assert!(find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Make Balloon").unwrap().enabled);
+
+    let steps = s.engine.undo_len();
+    s.dispatch(more_item.action.clone().unwrap()).unwrap();
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    let (_, pid, path, _) = s.selected_single_balloon().unwrap();
+    assert_eq!(pid, closed_id);
+    let recipe = path.balloon.as_ref().unwrap();
+    assert!(matches!(recipe.body(1).unwrap().kind, layer_core::authored::text::BalloonBodyKind::Drawn { .. }));
+    assert_eq!(recipe.tails.len(), 1);
+    let bar_after = s.state.canvas_bar.as_ref().unwrap();
+    assert!(bar_after.items.iter().any(|i| i.label.as_ref() == "Add Tail"));
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert!(super::text_balloon::linked_text_for_body(obj, closed_id, 1).is_some());
+    assert!(!find_menu_label(&s.application_menu(ApplicationMenu::Edit).sections, "Make Balloon").unwrap().enabled);
+
+    invoke(&mut s, CommandId::Undo);
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert!(obj.path_item(closed_id).unwrap().balloon.is_none());
+    assert!(super::text_balloon::linked_text_for_body(obj, closed_id, 0).is_some());
+}
+
+#[test]
+fn flow_around_exclusion_never_claims_target_shape_as_region_story() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let rect_sub = |x: f64, y: f64, w: f64, h: f64| {
+        layer_core::authored::vector::Subpath::new(
+            &[
+                layer_core::authored::vector::Anchor::corner([x - ox, y - oy]),
+                layer_core::authored::vector::Anchor::corner([x + w - ox, y - oy]),
+                layer_core::authored::vector::Anchor::corner([x + w - ox, y + h - oy]),
+                layer_core::authored::vector::Anchor::corner([x - ox, y + h - oy]),
+            ],
+            true,
+        )
+    };
+    let a = add_path_on_layer(&mut s, layer, rect_sub(40.0, 40.0, 120.0, 90.0));
+    let b = add_path_on_layer(&mut s, layer, rect_sub(240.0, 40.0, 120.0, 90.0));
+
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, std::collections::BTreeSet::from([a])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::MakeBalloon }).unwrap();
+
+    invoke(&mut s, CommandId::Text);
+    let in_a = surface_at(&s, [100.0, 85.0]);
+    press(&mut s, 30, &[in_a, in_a]);
+    lay_out(&mut s);
+    write(&mut s, "LEFT");
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, std::collections::BTreeSet::from([a])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::FlowAround }).unwrap();
+    let in_b = surface_at(&s, [300.0, 85.0]);
+    press(&mut s, 31, &[in_b, in_b]);
+    lay_out(&mut s);
+
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert!(
+        super::text_balloon::linked_texts_for_balloon(obj, b).is_empty(),
+        "exclusion-only link must not claim B as a region story"
+    );
+
+    invoke(&mut s, CommandId::Text);
+    press(&mut s, 32, &[in_b, in_b]);
+    lay_out(&mut s);
+    write(&mut s, "RIGHT");
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let texts = saved_texts(&s);
+    assert_eq!(texts.len(), 2, "B must get its own story instead of editing A's");
+    let a_tid = super::text_balloon::linked_text_for_body(obj, a, 1).unwrap();
+    let b_tid = super::text_balloon::linked_text_for_body(obj, b, 0).unwrap();
+    assert_ne!(a_tid, b_tid);
+    let story_of = |tid| match obj.text_item(tid).unwrap().state() {
+        TextState::Editable { story, .. } => story.text.clone(),
+        _ => panic!("expected editable text"),
+    };
+    assert_eq!(story_of(a_tid).as_ref(), "LEFT");
+    assert_eq!(story_of(b_tid).as_ref(), "RIGHT");
+}
+
+#[test]
+fn linking_to_multi_body_balloon_links_the_body_under_the_picked_point() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let rect_sub = |x: f64, y: f64, w: f64, h: f64| {
+        layer_core::authored::vector::Subpath::new(
+            &[
+                layer_core::authored::vector::Anchor::corner([x - ox, y - oy]),
+                layer_core::authored::vector::Anchor::corner([x + w - ox, y - oy]),
+                layer_core::authored::vector::Anchor::corner([x + w - ox, y + h - oy]),
+                layer_core::authored::vector::Anchor::corner([x - ox, y + h - oy]),
+            ],
+            true,
+        )
+    };
+    let a = add_path_on_layer(&mut s, layer, rect_sub(40.0, 40.0, 90.0, 70.0));
+    let b = add_path_on_layer(&mut s, layer, rect_sub(240.0, 40.0, 90.0, 70.0));
+    let c = add_path_on_layer(&mut s, layer, rect_sub(240.0, 160.0, 90.0, 70.0));
+
+    invoke(&mut s, CommandId::Move);
+    for id in [a, b, c] {
+        s.select_vector_items(layer, std::collections::BTreeSet::from([id])).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::MakeBalloon }).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::RemoveTail }).unwrap();
+    }
+
+    s.select_vector_items(layer, std::collections::BTreeSet::from([a])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+    let mid_b = surface_at(&s, [285.0, 75.0]);
+    press(&mut s, 40, &[mid_b, mid_b]);
+
+    s.select_vector_items(layer, std::collections::BTreeSet::from([c])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+    press(&mut s, 41, &[mid_b, mid_b]);
+
+    let (_, _, path, _) = s.selected_single_balloon().unwrap();
+    let recipe = path.balloon.as_ref().unwrap();
+    assert_eq!(recipe.bodies.len(), 3);
+    let body_at = |cx: f64, cy: f64| {
+        recipe
+            .bodies
+            .iter()
+            .find(|body| {
+                let f = body.frame;
+                ((f[0] + f[2] * 0.5) - (cx - ox)).abs() < 2.0 && ((f[1] + f[3] * 0.5) - (cy - oy)).abs() < 2.0
+            })
+            .unwrap()
+            .key
+    };
+    let c_key = body_at(285.0, 195.0);
+    let b_key = body_at(285.0, 75.0);
+    let a_key = body_at(85.0, 75.0);
+    let c_link = recipe
+        .tails
+        .iter()
+        .find(|t| t.body_key == c_key)
+        .expect("link tail from C");
+    assert_eq!(
+        match c_link.kind { BalloonTailKind::Link { other_body, .. } => other_body, _ => 0 },
+        b_key,
+        "link from C must connect to picked body B ({b_key}), not first body A ({a_key})"
+    );
+}
+
+#[test]
+fn resizing_drawn_balloon_scales_outline_with_frame_for_all_handles_rotated_and_saved() {
+    let assert_outline_matches_frame = |path: &layer_core::authored::vector::PathItem, tag: &str| {
+        let body = path.balloon.as_ref().unwrap().body(1).unwrap();
+        let unrot = layer_core::authored::text::BalloonBody { rotation: 0.0, ..body.clone() };
+        let (geo, _) = unrot.outline().unwrap();
+        let h = geo.hull();
+        let f = body.frame;
+        assert!(
+            (h[0] - f[0]).abs() < 1.0
+                && (h[1] - f[1]).abs() < 1.0
+                && ((h[2] - h[0]) - f[2]).abs() < 1.0
+                && ((h[3] - h[1]) - f[3]).abs() < 1.0,
+            "{tag}: outline hull {h:?} must match body frame {f:?}"
+        );
+        let (rot_geo, _) = body.outline().unwrap();
+        assert_eq!(path.geometry.hull().map(|v| v.round()), rot_geo.hull().map(|v| v.round()), "{tag}: V1 hull matches rotated outline");
+    };
+
+    for (tag, with_words, rot) in [
+        ("empty-straight", false, 0.0),
+        ("words-straight", true, 0.0),
+        ("empty-rotated", false, 0.35),
+        ("words-rotated", true, 0.35),
+    ] {
+        let mut s = typing_session();
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        let rect_sub = layer_core::authored::vector::Subpath::new(
+            &[
+                layer_core::authored::vector::Anchor::corner([140.0 - ox, 120.0 - oy]),
+                layer_core::authored::vector::Anchor::corner([260.0 - ox, 120.0 - oy]),
+                layer_core::authored::vector::Anchor::corner([260.0 - ox, 200.0 - oy]),
+                layer_core::authored::vector::Anchor::corner([140.0 - ox, 200.0 - oy]),
+            ],
+            true,
+        );
+        let pid = add_path_on_layer(&mut s, layer, rect_sub);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::MakeBalloon }).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::RemoveTail }).unwrap();
+        if rot != 0.0 {
+            let obj = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+            let recipe = obj.path_item(pid).unwrap().balloon.as_ref().unwrap().edit_body(1, |b| b.rotation = rot).unwrap();
+            let updated = obj.edit_balloon(pid, recipe, &[]).unwrap();
+            let edit = s.engine.document().vector_object_edit(layer, updated).unwrap();
+            s.layer_edit(edit).unwrap();
+        }
+        if with_words {
+            invoke(&mut s, CommandId::Text);
+            let inside = surface_at(&s, [200.0, 160.0]);
+            press(&mut s, 50, &[inside, inside]);
+            lay_out(&mut s);
+            write(&mut s, "Hi");
+            text(&mut s, TextAction::Done);
+            lay_out(&mut s);
+            invoke(&mut s, CommandId::Move);
+            s.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+        }
+
+        for (step, (corner, delta)) in [([1i8, 0i8], [45.0, 0.0]), ([-1, 1], [-25.0, 30.0])].into_iter().enumerate() {
+            let (_, _, path, to_canvas) = s.selected_single_balloon().unwrap();
+            let handles = super::text_balloon::balloon_handles(&path, 1, to_canvas);
+            let h = handles
+                .iter()
+                .find(|h| matches!(h.kind, super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: c } if c == corner))
+                .expect("body handle");
+            let from = surface_at(&s, h.canvas_point);
+            let to = surface_at(&s, [h.canvas_point[0] + delta[0], h.canvas_point[1] + delta[1]]);
+            press(&mut s, 60 + step as u64, &[from, to]);
+            lay_out(&mut s);
+            let (_, _, resized, _) = s.selected_single_balloon().unwrap();
+            assert_outline_matches_frame(&resized, &format!("{tag}/handle-{step}"));
+        }
+
+        let reopened_s = reopened(&s);
+        let (_, _, reopened_path) = balloon_paths(&reopened_s).into_iter().next().unwrap();
+        assert_outline_matches_frame(&reopened_path, &format!("{tag}/reopened"));
+    }
+}
+
+#[test]
+fn marquee_and_select_all_with_balloon_texts_keep_balloon_bar_and_link_commands() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Balloon);
+    let p1 = surface_at(&s, [180.0, 180.0]);
+    press(&mut s, 70, &[p1, p1]);
+    lay_out(&mut s);
+    write(&mut s, "First");
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+
+    invoke(&mut s, CommandId::Balloon);
+    let p2 = surface_at(&s, [440.0, 180.0]);
+    press(&mut s, 71, &[p2, p2]);
+    lay_out(&mut s);
+    write(&mut s, "Second");
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+
+    let layer = balloon_paths(&s)[0].0;
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let balloons: Vec<ItemId> = obj.paths().filter(|(_, p)| p.balloon.is_some()).map(|(_, p)| p.id).collect();
+    assert_eq!(balloons.len(), 2);
+    let (b1, b2) = (balloons[0], balloons[1]);
+    let t1 = super::text_balloon::linked_text_for_body(obj, b1, 1).unwrap();
+    let t2 = super::text_balloon::linked_text_for_body(obj, b2, 1).unwrap();
+
+    invoke(&mut s, CommandId::Move);
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(layer), extend: false, toggle: false } }).unwrap();
+    s.select_vector_items(layer, std::collections::BTreeSet::from([b1, t1])).unwrap();
+    s.update_canvas_bar(None);
+    assert_eq!(s.selected_single_balloon().map(|(_, id, ..)| id), Some(b1));
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    for label in ["Edit Text", "Add Tail"] {
+        assert!(bar.items.iter().any(|i| i.label.as_ref() == label), "marquee on one bubble must show {label}");
+    }
+    assert!(s.selected_balloon_bar_values().is_some(), "marquee on one bubble must expose Fit and Margin");
+
+    s.select_vector_items(layer, std::collections::BTreeSet::from([b1, t1, b2, t2])).unwrap();
+    s.update_canvas_bar(None);
+    assert!(s.selected_two_balloons().is_some(), "marquee around two bubbles must offer Link Balloons");
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    assert!(find_menu_label(&more.sections, "Link Balloons").is_some_and(|i| i.enabled));
+
+    invoke(&mut s, CommandId::SelectAll);
+    s.update_canvas_bar(None);
+    assert!(s.selected_two_balloons().is_some(), "Select All with two bubbles must offer Link Balloons");
+
+    invoke(&mut s, CommandId::Text);
+    let p_free = surface_at(&s, [300.0, 360.0]);
+    press(&mut s, 72, &[p_free, p_free]);
+    lay_out(&mut s);
+    write(&mut s, "Free");
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+    let free_layer = s.engine.document().working.occurrence.unwrap();
+    let (free_story, free_frame, free_res, free_place) = {
+        let fobj = s.engine.document().scene().vector_layer(free_layer).unwrap();
+        let ft = fobj.records().find_map(|(_, r)| r.text()).unwrap();
+        let TextState::Editable { story, frame, result } = ft.state() else { panic!("editable free text") };
+        (story.clone(), frame.clone(), result.clone().unwrap(), ft.placement)
+    };
+    let (with_free, free_id) = s.engine.document().scene().vector_layer(layer).unwrap()
+        .with_text(&free_story, &free_frame, &free_res, &[], free_place)
+        .unwrap();
+    let edit = s.engine.document().vector_object_edit(layer, with_free).unwrap();
+    s.layer_edit(edit).unwrap();
+
+    invoke(&mut s, CommandId::Move);
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(layer), extend: false, toggle: false } }).unwrap();
+    invoke(&mut s, CommandId::SelectAll);
+    s.update_canvas_bar(None);
+    assert!(s.selected_two_balloons().is_some(), "Select All with two bubbles and free text must offer Link Balloons");
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    let link_item = find_menu_label(&more.sections, "Link Balloons").expect("Link Balloons in More menu");
+    assert!(link_item.enabled);
+    s.dispatch(link_item.action.clone().unwrap()).unwrap();
+    lay_out(&mut s);
+
+    let obj_after = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert_eq!(obj_after.paths().filter(|(_, p)| p.balloon.is_some()).count(), 1);
+    let free_after = obj_after.text_item(free_id).expect("free text must remain untouched");
+    let TextState::Editable { story, .. } = free_after.state() else { panic!("editable free text") };
+    assert_eq!(story.text.as_ref(), "Free");
+}

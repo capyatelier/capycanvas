@@ -2,6 +2,7 @@ use super::{Affine64, Resource};
 use crate::color::RgbColor;
 use std::{collections::{BTreeMap, BTreeSet, HashSet}, hash::{BuildHasherDefault, Hasher}, sync::{Arc, OnceLock}};
 
+mod balloon;
 mod erase;
 mod faces;
 mod index;
@@ -18,6 +19,7 @@ mod shape;
 pub mod region;
 mod trace;
 mod tree;
+pub use balloon::{BalloonLinkSpec, BalloonMerge, ResolvedAttachment, TextUpdate, clip_geometry_for_path, rect_clip};
 pub use erase::{EraseMode, Eraser, Painted};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use plan::{
@@ -576,6 +578,7 @@ impl PathItem {
         let [x0, y0, x1, y1] = self.bounds();
         if self.hidden || point[0] < x0 - slop || point[1] < y0 - slop || point[0] > x1 + slop || point[1] > y1 + slop { return false; }
         let tolerance = (slop * 0.25).max(0.05);
+        if let Some(clip) = &self.clip && !geometry_winds(&clip.0, clip.1, point, tolerance) { return false; }
         self.style.entries.iter().any(|entry| match entry {
             PaintEntry::Fill(_) => self.winds(point, tolerance),
             PaintEntry::Stroke(stroke) => stroke.width > 0. && self.touches(point, stroke, slop, tolerance),
@@ -589,6 +592,7 @@ impl PathItem {
         let local = inverse.map(point);
         let scale = transform.max_scale().max(1e-6);
         let tolerance = (slop * 0.25 / scale).clamp(0.01, 0.05);
+        if let Some(clip) = &self.clip && !geometry_winds(&clip.0, clip.1, local, tolerance) { return false; }
         self.style.entries.iter().any(|entry| match entry {
             PaintEntry::Fill(_) => self.winds(local, tolerance) || (slop > 0. && self.near_fill_edge(transform, point, slop, tolerance)),
             PaintEntry::Stroke(stroke) => stroke.width > 0. && rings_hit(&self.stroke_outline(stroke, tolerance), |p| transform.map(p), point, slop),
@@ -621,19 +625,7 @@ impl PathItem {
             && point[0] >= x0 && point[0] <= x1 && point[1] >= y0 && point[1] <= y1 && self.winds(point, tolerance)
     }
     fn winds(&self, point: [f64; 2], tolerance: f64) -> bool {
-        let mut winding = 0i32;
-        let mut cross = |a: [f64; 2], b: [f64; 2]| {
-            if (a[1] <= point[1]) == (b[1] <= point[1]) { return; }
-            let side = (b[0] - a[0]) * (point[1] - a[1]) - (point[0] - a[0]) * (b[1] - a[1]);
-            if (side > 0.) == (b[1] > a[1]) { winding += if b[1] > a[1] { 1 } else { -1 }; }
-        };
-        for subpath in self.geometry.subpaths() {
-            let start = subpath.anchor(0).point();
-            let mut last = start;
-            for segment in subpath.segments() { segment.flatten(tolerance, |p, _| { cross(last, p); last = p; }); }
-            cross(last, start);
-        }
-        match self.fill_rule { FillRule::NonZero => winding != 0, FillRule::EvenOdd => winding % 2 != 0 }
+        geometry_winds(&self.geometry, self.fill_rule, point, tolerance)
     }
     pub fn stroke_outline(&self, stroke: &Stroke, tolerance: f64) -> Vec<Vec<[f64; 2]>> {
         outline::outline(self, stroke, tolerance)
@@ -856,6 +848,21 @@ fn chunks_use_newer_required(chunks: &[Resource<VectorChunk>]) -> bool {
         open += chunk.nesting.net;
     }
     false
+}
+fn geometry_winds(geometry: &PathGeometry, fill_rule: FillRule, point: [f64; 2], tolerance: f64) -> bool {
+    let mut winding = 0i32;
+    let mut cross = |a: [f64; 2], b: [f64; 2]| {
+        if (a[1] <= point[1]) == (b[1] <= point[1]) { return; }
+        let side = (b[0] - a[0]) * (point[1] - a[1]) - (point[0] - a[0]) * (b[1] - a[1]);
+        if (side > 0.) == (b[1] > a[1]) { winding += if b[1] > a[1] { 1 } else { -1 }; }
+    };
+    for subpath in geometry.subpaths() {
+        let start = subpath.anchor(0).point();
+        let mut last = start;
+        for segment in subpath.segments() { segment.flatten(tolerance, |p, _| { cross(last, p); last = p; }); }
+        cross(last, start);
+    }
+    match fill_rule { FillRule::NonZero => winding != 0, FillRule::EvenOdd => winding % 2 != 0 }
 }
 fn point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let d = [b[0] - a[0], b[1] - a[1]];
@@ -1801,7 +1808,7 @@ impl VectorObject {
                             let Some(new_target_pos) = self.find(target) else {
                                 return Err("Cannot remove an item linked by a settled text");
                             };
-                            if let Some(old_p) = previous.find(target).and_then(|p| previous.record(p)).and_then(Record::path) {
+                            if let Some(old_p) = previous.path_item(target) {
                                 if let Some(old_b) = old_p.balloon.as_ref() {
                                     let Some(new_b) = self.record(new_target_pos).and_then(Record::path).and_then(|p| p.balloon.as_ref()) else {
                                         return Err("Cannot drop a balloon recipe linked by a settled text");

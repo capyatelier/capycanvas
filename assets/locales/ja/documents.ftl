@@ -510,3 +510,4 @@ documents-import-report-not-imported-photo-heading = 未読み込み
 documents-import-report-animation-timing = アニメーションのタイミング
 documents-import-report-first-frame-only = 2番目以降のフレーム
 documents-import-report-primary-image-only = ファイル内の他の画像
+documents-balloon-layer-name = フキダシ

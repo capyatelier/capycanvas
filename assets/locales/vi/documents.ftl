@@ -509,3 +509,4 @@ documents-import-report-not-imported-photo-heading = Không được nhập
 documents-import-report-animation-timing = Nhịp thời gian hoạt ảnh
 documents-import-report-first-frame-only = Các khung hình sau khung đầu tiên
 documents-import-report-primary-image-only = Các ảnh khác trong tệp
+documents-balloon-layer-name = Bóng thoại

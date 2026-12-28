@@ -3,10 +3,10 @@ use super::text_typing::{Pictures, TextLayout, settled_placement};
 use crate::font_replacements::{preload_fonts, replaced_fonts};
 use layer_core::authored::{
     Affine64, Image, OccurrenceHandle,
-    text::{Frame as TextFrame, StepList, Story, TextState},
-    vector::{ItemId, Record, Slot, VectorObject},
+    text::{BalloonRecipe, FitMode, Frame as TextFrame, StepList, Story, TextState},
+    vector::{FillRule, ItemId, PathGeometry, Record, Slot, TextUpdate, VectorObject},
 };
-use layer_text::{ComposeInput, Outcome, Proposal, Work};
+use layer_text::{Outcome, Proposal};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,7 @@ struct TextToLayOut {
     item: ItemId,
     story: Arc<Story>,
     frame: Arc<TextFrame>,
+    area_sources: Option<Arc<layer_text::AreaSources>>,
     placement: Affine64,
     first_baseline: Option<[f64; 2]>,
     pictures: Pictures,
@@ -91,7 +92,13 @@ struct ReadyText {
 
 impl ReadyText {
     fn written_to(&self, object: &VectorObject) -> Result<VectorObject, &'static str> {
-        object.replace_text(self.item, &self.story, &self.frame, &self.result, &self.pictures.images(), self.placement)
+        if self.frame.fit.is_some_and(|f| f.mode == FitMode::Grow)
+            && object.text_item(self.item).is_some_and(|t| !t.links.is_empty())
+        {
+            object.grow_balloon_for_text(self.item, &self.story, &self.frame, &self.result, &self.pictures.images(), self.placement, &[])
+        } else {
+            object.replace_text(self.item, &self.story, &self.frame, &self.result, &self.pictures.images(), self.placement)
+        }
     }
 }
 
@@ -115,12 +122,15 @@ impl TextToLayOut {
             words => words.and_then(Result::ok).map(Box::new),
         };
         let story = replaced_fonts(&self.story, layout.fonts()).ok_or(EditLayoutOutcome::LacksFonts)?;
-        let input = ComposeInput {
-            placement: self.placement,
+        let proposal = match super::text_balloon::compose_with_area(
+            layout,
+            &story,
+            &self.frame,
+            self.area_sources.as_ref(),
+            self.placement,
             revision,
-            ..ComposeInput::new(story.clone(), self.frame.clone())
-        };
-        let proposal = match layout.compose(&input, &mut Work::default(), false) {
+            false,
+        ) {
             Outcome::Ready(proposal) => *proposal,
             Outcome::NeedAssets(_) => return Err(EditLayoutOutcome::LacksFonts),
             Outcome::NeedChoice(_) => return Err(EditLayoutOutcome::NeedChoice),
@@ -172,12 +182,13 @@ impl PendingText {
         }
     }
 
-    fn to_lay_out(&self) -> TextToLayOut {
+    fn to_lay_out(&self, area_sources: Option<Arc<layer_text::AreaSources>>) -> TextToLayOut {
         let Self { change, base, pictures, shaped_picture, unchanged, .. } = self;
         let first = (*shaped_picture && unchanged.is_none()).then(|| Box::new(TextToLayOut {
             item: change.item,
             story: base.story.clone(),
             frame: base.frame.clone(),
+            area_sources: None,
             placement: base.placement,
             first_baseline: None,
             pictures: Pictures::default(),
@@ -187,11 +198,26 @@ impl PendingText {
             item: change.item,
             story: change.story.clone(),
             frame: change.frame.clone(),
+            area_sources,
             placement: change.placement,
             first_baseline: change.first_baseline,
             pictures: pictures.clone(),
             unchanged: first,
         }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum BalloonPendingEdit {
+    Recipe(ItemId, BalloonRecipe),
+    Clip(ItemId, Option<(PathGeometry, FillRule)>),
+}
+
+fn apply_balloon_pending_edit(base: &VectorObject, edit: BalloonPendingEdit, upd: TextUpdate) -> Result<VectorObject, &'static str> {
+    let upd = [upd];
+    match edit {
+        BalloonPendingEdit::Recipe(pid, recipe) => base.edit_balloon(pid, recipe, &upd),
+        BalloonPendingEdit::Clip(pid, clip) => base.set_balloon_clip(pid, clip, &upd),
     }
 }
 
@@ -204,6 +230,8 @@ struct PendingTextEdit {
     shown: u64,
     mode: TextEditMode,
     refresh_tools: bool,
+    balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
+    links_override: Option<Box<[ItemId]>>,
 }
 
 impl PendingTextEdit {
@@ -287,6 +315,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | UiAction::ToolSettingContact { .. }
             | UiAction::StepToolSetting { .. }
             | UiAction::ResetToolSetting { .. } => !self.letters.open(),
+            UiAction::Balloon { action } => !matches!(action, super::text_balloon::BalloonAction::SetShape { .. } | super::text_balloon::BalloonAction::SetOutline { .. }),
             UiAction::Layer { .. }
             | UiAction::SelectLayer { .. }
             | UiAction::SetLayerVisibility { .. }
@@ -333,6 +362,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn take_back_preview_for(&mut self, p: &mut PendingTextEdit) {
+        if let Some((_, base_obj)) = &p.balloon_edit {
+            if let Ok(edit) = self.engine.document().vector_object_edit(p.layer, base_obj.clone()) {
+                let _ = self.engine.preview_edit(edit);
+            }
+            for text in &mut p.texts {
+                text.shown_preview = None;
+                text.ready_result = None;
+            }
+            p.shown = 0;
+            return;
+        }
         if p.texts.iter().all(|text| text.shown_preview.is_none()) { return; }
         p.shown = 0;
         let Some(mut current) = self.engine.document().scene().vector_layer(p.layer).cloned() else { return };
@@ -364,10 +404,50 @@ impl<R: CanvasRenderer> UiSession<R> {
         mode: TextEditMode,
         refresh_tools: bool,
     ) -> Result<bool, String> {
-        self.queue_text_edits(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools)
+        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, None, None)
     }
 
-    pub(super) fn queue_text_edits(&mut self, layer: OccurrenceHandle, mut changes: Vec<TextChange>, mode: TextEditMode, refresh_tools: bool) -> Result<bool, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_text_edit_with_links(
+        &mut self,
+        (layer, item): (OccurrenceHandle, ItemId),
+        story: Story,
+        frame: Arc<TextFrame>,
+        placement: Affine64,
+        mode: TextEditMode,
+        refresh_tools: bool,
+        links: Box<[ItemId]>,
+    ) -> Result<bool, String> {
+        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, None, Some(links))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_text_edit_with_balloon(
+        &mut self,
+        (layer, item): (OccurrenceHandle, ItemId),
+        story: Story,
+        frame: Arc<TextFrame>,
+        placement: Affine64,
+        mode: TextEditMode,
+        refresh_tools: bool,
+        balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
+    ) -> Result<bool, String> {
+        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, balloon_edit, None)
+    }
+
+    pub(super) fn queue_text_edits(&mut self, layer: OccurrenceHandle, changes: Vec<TextChange>, mode: TextEditMode, refresh_tools: bool) -> Result<bool, String> {
+        self.queue_text_edits_inner(layer, changes, mode, refresh_tools, None, None)
+    }
+
+    fn queue_text_edits_inner(
+        &mut self,
+        layer: OccurrenceHandle,
+        mut changes: Vec<TextChange>,
+        mode: TextEditMode,
+        refresh_tools: bool,
+        balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
+        links_override: Option<Box<[ItemId]>>,
+    ) -> Result<bool, String> {
         let same_target = |p: &PendingTextEdit| !matches!(p.mode, TextEditMode::Shape(_)) && p.is_for(layer, changes.iter().map(|change| change.item));
         if self.text_edits.pending.as_ref().is_some_and(same_target) {
             if self.text_edits.pending.as_ref().is_some_and(|p| p.mode == TextEditMode::Commit && p.shown == p.revision) {
@@ -381,9 +461,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
 
         if let Some(p) = self.text_edits.pending.as_mut() {
+            let balloon_changed = match (&p.balloon_edit, &balloon_edit) {
+                (Some((a, _)), Some((b, _))) => a != b,
+                (None, None) => false,
+                _ => true,
+            };
+            let links_changed = p.links_override != links_override;
             p.refresh_tools |= refresh_tools;
             for (text, change) in p.texts.iter().zip(&mut changes) { change.first_baseline = change.first_baseline.or(text.change.first_baseline); }
-            if p.texts.iter().map(|text| &text.change).eq(&changes) {
+            if p.texts.iter().map(|text| &text.change).eq(&changes) && !balloon_changed && !links_changed {
                 if mode == TextEditMode::Commit {
                     p.mode = TextEditMode::Commit;
                     return self.commit_ready_pending_text_edit();
@@ -394,21 +480,47 @@ impl<R: CanvasRenderer> UiSession<R> {
                 text.change = change;
                 text.ready_result = None;
             }
+            p.links_override = links_override;
+            if let Some((kind, base_obj)) = balloon_edit {
+                let orig_base = p.balloon_edit.as_ref().map(|(_, b)| b.clone()).unwrap_or(base_obj);
+                p.balloon_edit = Some((kind, orig_base));
+                if let Some(text) = p.texts.first_mut() {
+                    text.shown_preview = self
+                        .engine
+                        .document()
+                        .scene()
+                        .vector_layer(layer)
+                        .and_then(|object| text_record_snapshot(object, text.change.item));
+                }
+            }
             p.revision += 1;
             p.mode = mode;
         } else {
-            let Some(object) = self.engine.document().scene().vector_layer(layer) else { return Ok(false) };
+            let current = self.engine.document().scene().vector_layer(layer);
+            let Some(base_obj) = balloon_edit.as_ref().map(|(_, obj)| obj).or(current) else { return Ok(false) };
+            let has_balloon = balloon_edit.is_some();
             let texts: Vec<_> = changes.into_iter().filter_map(|change| Some(PendingText {
-                base: text_record_snapshot(object, change.item)?,
-                shaped_picture: object.text_item(change.item).is_some_and(|text| text.maps_under_picture().is_some()),
+                base: text_record_snapshot(base_obj, change.item)?,
+                shaped_picture: base_obj.text_item(change.item).is_some_and(|text| text.maps_under_picture().is_some()),
+                shown_preview: has_balloon.then(|| current.and_then(|object| text_record_snapshot(object, change.item))).flatten(),
                 change,
-                shown_preview: None,
                 pictures: Pictures::default(),
                 ready_result: None,
                 unchanged: None,
             })).collect();
             if texts.is_empty() { return Ok(false); }
-            self.text_edits.pending = Some(PendingTextEdit { token: Arc::new(()), layer, texts, revision: 1, asked: 0, shown: 0, mode, refresh_tools });
+            self.text_edits.pending = Some(PendingTextEdit {
+                token: Arc::new(()),
+                layer,
+                texts,
+                revision: 1,
+                asked: 0,
+                shown: 0,
+                mode,
+                refresh_tools,
+                balloon_edit,
+                links_override,
+            });
         }
         self.layer_interaction.changed = true;
         if refresh_tools { self.refresh_tools(); }
@@ -432,6 +544,38 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(false);
         }
         let Some(mut p) = self.text_edits.pending.take() else { return Ok(false) };
+        if let Some((kind, base_obj)) = p.balloon_edit.take() {
+            if let Ok(restore) = self.engine.document().vector_object_edit(p.layer, base_obj.clone()) {
+                let _ = self.engine.preview_edit(restore);
+            }
+            let committed = if let Some(text) = p.texts.first_mut()
+                && let Some(next) = text.ready_result.take()
+                && let Ok(updated) = apply_balloon_pending_edit(
+                    &base_obj,
+                    kind,
+                    TextUpdate {
+                        id: text.change.item,
+                        story: Some(next.story),
+                        frame: Some(next.frame),
+                        result: next.result,
+                        media: Some(next.media),
+                        placement: Some(next.placement),
+                    },
+                )
+                && updated != base_obj
+            {
+                let edit = self.engine.document().vector_object_edit(p.layer, updated).map_err(error)?;
+                self.layer_edit(edit)?;
+                true
+            } else {
+                false
+            };
+            self.layer_interaction.changed = true;
+            if p.refresh_tools { self.refresh_tools(); }
+            self.refresh_document();
+            self.refresh_commands();
+            return Ok(committed);
+        }
         let Some(current) = self.pending_target_matches(&p) else {
             self.layer_interaction.changed = true;
             if p.refresh_tools { self.refresh_tools(); }
@@ -439,7 +583,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_commands();
             return Ok(false);
         };
-        let ready: Vec<_> = p.texts.iter_mut().map(|text| text.ready_result.take().filter(|next| *next != text.base)).collect();
+        let has_links = p.links_override.is_some();
+        let ready: Vec<_> = p.texts.iter_mut().map(|text| text.ready_result.take().filter(|next| *next != text.base || has_links)).collect();
         let base_current = if p.texts.iter().any(|text| text.shown_preview.is_some()) {
             self.take_back_preview_for(&mut p);
             let Some(restored) = self.engine.document().scene().vector_layer(p.layer).cloned() else {
@@ -449,8 +594,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             current
         };
+        let links_override = p.links_override.as_deref();
         let updated = p.texts.iter().zip(ready).filter_map(|(text, next)| Some((text, next?))).try_fold(base_current.clone(), |object, (text, next)| {
-            text.with_lines(object)?.replace_text(text.change.item, &next.story, &next.frame, &next.result, &next.media, next.placement)
+            let object = text.with_lines(object)?;
+            if let Some(links) = links_override {
+                object.replace_linked_text(text.change.item, links, &next.story, &next.frame, &next.result, &next.media, next.placement)
+            } else if next.frame.fit.is_some_and(|f| f.mode == FitMode::Grow)
+                && object.text_item(text.change.item).is_some_and(|t| !t.links.is_empty())
+            {
+                object.grow_balloon_for_text(text.change.item, &next.story, &next.frame, &next.result, &next.media, next.placement, &[])
+            } else {
+                object.replace_text(text.change.item, &next.story, &next.frame, &next.result, &next.media, next.placement)
+            }
         });
         let committed = if let Ok(updated) = updated && updated != base_current {
             let edit = self.engine.document().vector_object_edit(p.layer, updated).map_err(error)?;
@@ -512,14 +667,24 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn take_edit_layout_job(&mut self) -> Option<EditLayoutJob> {
+        let areas: Vec<_> = {
+            let p = self.text_edits.pending.as_ref()?;
+            if p.asked >= p.revision { return None; }
+            let obj = p.balloon_edit.as_ref().map(|(_, b)| b).or_else(|| self.engine.document().scene().vector_layer(p.layer));
+            p.texts.iter().map(|pt| {
+                obj.and_then(|object| {
+                    let text = object.text_item(pt.change.item)?;
+                    let links = p.links_override.as_deref().unwrap_or(&text.links);
+                    let ov = p.balloon_edit.as_ref().map(|(kind, _)| kind);
+                    super::text_balloon::area_sources_for(object, pt.change.item, &pt.change.frame, pt.change.placement, links, ov)
+                })
+            }).collect()
+        };
         let p = self.text_edits.pending.as_mut()?;
-        if p.asked >= p.revision {
-            return None;
-        }
         p.asked = p.revision;
         Some(EditLayoutJob {
             token: p.token.clone(),
-            texts: p.texts.iter().map(PendingText::to_lay_out).collect(),
+            texts: p.texts.iter().zip(areas).map(|(pt, area)| pt.to_lay_out(area)).collect(),
             revision: p.revision,
         })
     }
@@ -533,27 +698,55 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match reply.outcome {
             EditLayoutOutcome::Ready(mut ready) => {
-                let (layer, refresh_tools, current) = {
+                let (layer, refresh_tools, current, balloon_edit, links_override) = {
                     let p = self.text_edits.pending.as_mut().unwrap();
                     for next in &mut ready {
                         let Some(words) = next.unchanged.take() else { continue };
                         if let Some(text) = p.texts.iter_mut().find(|text| text.change.item == next.item) { text.unchanged = Some(words); }
                     }
                     let p = self.text_edits.pending.as_ref().unwrap();
-                    let Some(current) = self.pending_target_matches(p) else {
-                        let refresh_tools = p.refresh_tools;
-                        self.text_edits.pending = None;
-                        self.layer_interaction.changed = true;
-                        if refresh_tools { self.refresh_tools(); }
-                        self.refresh_document();
-                        self.refresh_commands();
-                        return Ok(UiChange::default());
-                    };
-                    (p.layer, p.refresh_tools, current)
+                    if let Some((kind, base_obj)) = &p.balloon_edit {
+                        (p.layer, p.refresh_tools, base_obj.clone(), Some(kind.clone()), None)
+                    } else {
+                        let Some(current) = self.pending_target_matches(p) else {
+                            let refresh_tools = p.refresh_tools;
+                            self.text_edits.pending = None;
+                            self.layer_interaction.changed = true;
+                            if refresh_tools { self.refresh_tools(); }
+                            self.refresh_document();
+                            self.refresh_commands();
+                            return Ok(UiChange::default());
+                        };
+                        (p.layer, p.refresh_tools, current, None, p.links_override.clone())
+                    }
                 };
-                let texts = self.text_edits.pending.iter().flat_map(|p| &p.texts);
-                let updated = texts.filter_map(|text| Some((text, ready.iter().find(|next| next.item == text.change.item)?)))
-                    .try_fold(current.clone(), |object, (text, next)| next.written_to(&text.with_lines(object)?));
+                let updated = if let Some(kind) = balloon_edit {
+                    ready.first().ok_or("No text ready").and_then(|next| {
+                        apply_balloon_pending_edit(
+                            &current,
+                            kind,
+                            TextUpdate {
+                                id: next.item,
+                                story: Some(next.story.clone()),
+                                frame: Some(next.frame.clone()),
+                                result: next.result.clone(),
+                                media: Some(next.pictures.images()),
+                                placement: Some(next.placement),
+                            },
+                        )
+                    })
+                } else {
+                    let texts = self.text_edits.pending.iter().flat_map(|p| &p.texts);
+                    texts.filter_map(|text| Some((text, ready.iter().find(|next| next.item == text.change.item)?)))
+                        .try_fold(current.clone(), |object, (text, next)| {
+                            let object = text.with_lines(object)?;
+                            if let Some(links) = links_override.as_deref() {
+                                object.replace_linked_text(next.item, links, &next.story, &next.frame, &next.result, &next.pictures.images(), next.placement)
+                            } else {
+                                next.written_to(&object)
+                            }
+                        })
+                };
                 let Ok(updated) = updated else {
                     self.cancel_pending_text_edit();
                     return Ok(UiChange::default());

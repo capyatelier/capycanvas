@@ -313,7 +313,7 @@ pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
 pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorFormView, ColorPickStrip, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, PaperRenameView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
-pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, TextShapeAction};
+pub use session::{BalloonAction, BalloonFitChoice, BalloonShape, FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, TextShapeAction};
 pub use session::{DocumentSwitch, HdrView, LayerControls, PreparedWorkspace, ProofMode, StrokeLifecycle, UiSession, WorkspaceAccess, SelectionBrushOptions, EdgeSnapOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
     ChoicePresentation, DeviceClass, DrawingHand, FingerDrawing, HostRequest, HostRequestKind, Platform,
@@ -735,6 +735,7 @@ command_ids! {
     AddLayer,
     NewVectorLayer,
     Text,
+    Balloon,
     NewText,
     BendText,
     TextOnPath,
@@ -1063,6 +1064,7 @@ impl CommandId {
             Self::Move => "move",
             Self::EditPoints => "edit-points",
             Self::Text | Self::NewText | Self::AdjustLetters => "text",
+            Self::Balloon => "balloon",
             Self::BendText => "text-bend",
             Self::TextOnPath => "text-path",
             Self::FlipTextSide => "text-flip-side",
@@ -1284,7 +1286,7 @@ impl CommandId {
             Self::EdgeRemoveFringe => "edge-keeping",
         })
     }
-    pub const TOOLS: [Self; 37] = [
+    pub const TOOLS: [Self; 38] = [
         Self::SelectionBrush,
         Self::TonalSelect,
         Self::DrawingBrush,
@@ -1319,6 +1321,7 @@ impl CommandId {
         Self::Gradient,
         Self::Figure,
         Self::Text,
+        Self::Balloon,
         Self::Ruler,
         Self::AutoSelect,
         Self::Fill,
@@ -1420,6 +1423,7 @@ impl CommandId {
             Self::Move => MessageId::COMMAND_MOVE,
             Self::EditPoints => MessageId::COMMAND_EDIT_POINTS,
             Self::Text => MessageId::COMMAND_TEXT,
+            Self::Balloon => MessageId::COMMAND_BALLOON,
             Self::NewText => MessageId::COMMAND_NEW_TEXT,
             Self::BendText => MessageId::COMMAND_BEND_TEXT,
             Self::TextOnPath => MessageId::COMMAND_TEXT_ON_PATH,
@@ -2091,6 +2095,7 @@ pub enum UiAction {
     FrequencySeparation { id: u32, action: FrequencySeparationAction },
     SimplifyPaths { id: u32, action: SimplifyPathsAction },
     TextShape { id: u32, action: TextShapeAction },
+    Balloon { action: BalloonAction },
     ChooseSnappedShape { index: usize },
     Ruler { action: RulerAction },
     Tonal { action: TonalAction },
@@ -2487,7 +2492,7 @@ impl UiAction {
             }
             Self::Phone { .. } | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. }
             | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. }
-            | Self::SetGalleryFiles { .. } | Self::TextEdit { .. } | Self::Text { .. } | Self::DrawingTabOrder { .. } | Self::FileDrop { .. }
+            | Self::SetGalleryFiles { .. } | Self::TextEdit { .. } | Self::Text { .. } | Self::Balloon { .. } | Self::DrawingTabOrder { .. } | Self::FileDrop { .. }
             | Self::ColorSlotMenu { .. } | Self::LayerContextMenu { .. } | Self::LayerDropPreview { .. }
             | Self::LayerGesture { .. } | Self::LayerEdit { .. } | Self::PropertyColorMenu { .. } | Self::PropertyColorValue { .. }
             | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. }
@@ -2551,7 +2556,7 @@ impl UiAction {
             | Self::SystemMotionChanged { .. } | Self::SystemContrastChanged { .. } | Self::SystemThemeChanged { .. } | Self::SetTheme { .. } | Self::PenInput { .. } | Self::FileDrop { .. }
             | Self::Notice { .. } | Self::RestoreSettings { .. } | Self::RestoreSavedSettings { .. } | Self::RestoreWorkspace { .. } | Self::CompleteRequest { .. } | Self::CompleteRequestFailure { .. }
             | Self::PrepareExport { .. } | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. } | Self::SetGalleryFiles { .. }
-            | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. } | Self::TextEdit { .. } | Self::Text { .. } | Self::DrawingTabOrder { .. } | Self::WorkspaceManager { .. }
+            | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. } | Self::TextEdit { .. } | Self::Text { .. } | Self::Balloon { .. } | Self::DrawingTabOrder { .. } | Self::WorkspaceManager { .. }
             | Self::Customize { .. } | Self::SelectPanelTab { .. } | Self::DragWorkspace { .. } | Self::BeginTabDrag { .. } | Self::ResizeFloating { .. } | Self::DoubleClickPanelHandle { .. }
             | Self::ResetColumnWidth { .. } | Self::MovePanel { .. } | Self::MoveGroup { .. } | Self::MoveColumn { .. } | Self::MoveTile { .. } | Self::DragDivider { .. } | Self::NudgeDivider { .. }
             | Self::Bubble { .. } | Self::ZoomTool { .. } | Self::SetZoom { .. } | Self::SetRotation { .. } | Self::SetRotationFromSlider { .. } | Self::SetZoomLocked { .. }

@@ -48,6 +48,7 @@ pub const TOOL_CURSOR_ICONS: &[(&str, &str)] = &[
     ("charcoal", "35cafc4a1b7e6dfec58c780431e3a5f11d8207231d7d442bdf6797d1c79b3e0b"),
     ("crosshatch", "759064ee9b372a22d271d82f33aa4e64187a4643322d02c1a0713d30e5d39a83"),
     ("text", "438731dd5fe464fe97e05c948a45cda58140ae7a0571c32d141dcc09dbdca098"),
+    ("balloon", "c974930e613e95f98eca2e8f236ff9e16a116ad4d46e4d86ebb08e0427a8f67a"),
 ];
 pub fn tool_cursor_marker(icon: &str) -> Option<f32> {
     TOOL_CURSOR_ICONS.iter().position(|(name, _)| *name == icon).map(|i| 7. + i as f32)
@@ -100,6 +101,7 @@ pub const TOOL_CURSOR_HOTSPOTS: &[[f32; 2]] = &[
     [8.0, 8.0],
     [2.5, 14.0],
     [4.4, 12.6],
+    [8.0, 8.0],
     [8.0, 8.0],
     [8.0, 8.0],
 ];

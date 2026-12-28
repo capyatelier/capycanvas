@@ -10,7 +10,7 @@ const GALLERY: ToolbarControl = ToolbarControl::Command { command: CommandId::Ga
 pub(crate) const DRAG: ToolbarControl = ToolbarControl::Command { command: CommandId::OneFingerDrag };
 const FILL: ToolbarControl = ToolbarControl::ToolSlot { slot: ToolSlotId::Fill };
 const FIGURE: ToolbarControl = ToolbarControl::ToolSlot { slot: ToolSlotId::Figure };
-const TEXT: ToolbarControl = ToolbarControl::Command { command: CommandId::Text };
+const TEXT: ToolbarControl = ToolbarControl::ToolSlot { slot: ToolSlotId::Text };
 const SLIDERS: [ToolbarControl; 2] = [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider];
 const VIEW: [f32; 2] = [1600., 1000.];
 

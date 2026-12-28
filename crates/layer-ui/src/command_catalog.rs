@@ -348,6 +348,9 @@ fn entry(
             command: CommandId::Text | CommandId::NewText,
         } => Some(MessageId::COMMANDS_ALIAS_TEXT),
         UiAction::Invoke {
+            command: CommandId::Balloon,
+        } => Some(MessageId::COMMANDS_ALIAS_BALLOON),
+        UiAction::Invoke {
             command: CommandId::BendText | CommandId::DistortText,
         } => Some(MessageId::COMMANDS_ALIAS_SHAPE_TEXT),
         UiAction::Invoke {

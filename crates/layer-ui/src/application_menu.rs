@@ -219,6 +219,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ContextMenuItem::submenu(&self.localization().text(MessageId::COMMAND_TEXT), vec![
                             [CommandId::BendText, CommandId::DistortText, CommandId::TextOnPath, CommandId::FlipTextSide].map(command).into(),
                             CONVERSIONS.map(command).into(),
+                            vec![
+                                ContextMenuItem {
+                                    enabled: self.balloon_remove_tail_enabled(),
+                                    ..ContextMenuItem::command(self.localization().text(MessageId::BALLOON_REMOVE_TAIL).as_ref(), UiAction::Balloon { action: super::text_balloon::BalloonAction::RemoveTail })
+                                },
+                                ContextMenuItem {
+                                    enabled: self.balloon_make_balloon_enabled(),
+                                    ..ContextMenuItem::command(self.localization().text(MessageId::BALLOON_MAKE_BALLOON).as_ref(), UiAction::Balloon { action: super::text_balloon::BalloonAction::MakeBalloon })
+                                },
+                            ],
                         ]),
                         ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_ARRANGE), vec![
                             [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),

@@ -9662,3 +9662,213 @@ fn the_font_drawer_changes_the_words_with_one_tap_and_shows_fonts_in_their_own_l
         shot("korean");
     }
 }
+
+#[test]
+fn speech_balloon_journey_renders_cleanly_in_light_and_dark_themes() {
+    use ctk_headless::MouseButton;
+    use layer_ui::{BalloonAction, BalloonShape, CustomizationAction, TextAction};
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("balloon-journey"));
+    if let Some(shots) = &shots { std::fs::create_dir_all(shots).unwrap(); }
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_scale(1.0),
+    ).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+    let until = |what: &str, done: &dyn Fn() -> bool| assert!(headless.wait_until(Duration::from_secs(30), || {
+        headless.advance_frame();
+        app.sync_ui();
+        done()
+    }), "{what}");
+    let drag = |from: [f32; 2], to: [f32; 2]| {
+        headless.pointer_press(MouseButton::Primary, from);
+        for step in 1..=6 {
+            headless.advance_ms(16);
+            let t = step as f32 / 6.0;
+            headless.pointer_move([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t]);
+            app.sync_ui();
+        }
+        headless.pointer_release(MouseButton::Primary, to);
+        for _ in 0..10 {
+            headless.advance_ms(16);
+            app.query_owner().unwrap();
+            app.sync_ui();
+        }
+    };
+    let shot = |name: &str| {
+        for _ in 0..30 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        headless.wait_settled(Duration::from_secs(20)).unwrap();
+        if let Some(shots) = &shots { write_window_png(&headless, &shots.join(format!("{name}.png"))); }
+    };
+
+    app.dispatch(UiAction::Invoke { command: CommandId::Balloon }).unwrap();
+    until("balloon tool settings offer margin and size", &|| {
+        let snap = snapshot(&headless);
+        snap.brush.tool_settings.iter().any(|s| s.id == "balloon_margin")
+            && snap.brush.tool_settings.iter().any(|s| s.id == "size")
+    });
+    dispatch_offered(app, UiAction::SetToolSetting { id: "size".into(), value: 26.0 });
+
+    let ax = area[0] as f32;
+    let ay = area[1] as f32;
+    let aw = area[2] as f32;
+    let ah = area[3] as f32;
+    drag([ax + aw * 0.14, ay + ah * 0.22], [ax + aw * 0.44, ay + ah * 0.48]);
+    until("typing opens inside new balloon", &|| snapshot(&headless).text_typing.is_some());
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "We have been over this ridge twice already!".into() } }).unwrap();
+    until("balloon words lay out", &|| {
+        snapshot(&headless).text_typing.as_ref().as_ref().is_some_and(|t| t.words.contains("ridge"))
+    });
+    app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+    until("Balloon selected bar shows approved controls", &|| {
+        let snap = snapshot(&headless);
+        snap.canvas_bar.as_ref().as_ref().is_some_and(|bar| {
+            let labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_ref()).collect();
+            labels == ["Edit Text", "Add Tail", "Fit to words", "Margin 13 px", "Edit points"]
+        })
+    });
+
+    app.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible { panel: Panel::Properties, visible: true },
+    }).unwrap();
+    until("Properties panel shows Balloon section", &|| {
+        let snap = snapshot(&headless);
+        ["balloon_margin_mode", "balloon_size", "balloon_lines", "balloon_words", "balloon_body_shape", "balloon_tail_kind"]
+            .iter()
+            .all(|k| snap.document.layer_properties.controls.iter().any(|c| c.key == *k))
+    });
+
+    app.dispatch(UiAction::Invoke { command: CommandId::Balloon }).unwrap();
+    until("balloon tool ready for second balloon", &|| {
+        snapshot(&headless).brush.tool_settings.iter().any(|s| s.id == "balloon_margin")
+    });
+    dispatch_offered(app, UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Cloud } });
+    drag([ax + aw * 0.54, ay + ah * 0.24], [ax + aw * 0.84, ay + ah * 0.50]);
+    until("typing opens inside cloud balloon", &|| snapshot(&headless).text_typing.is_some());
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Wait for me at the pond!".into() } }).unwrap();
+    until("cloud balloon words lay out", &|| {
+        snapshot(&headless).text_typing.as_ref().as_ref().is_some_and(|t| t.words.contains("pond"))
+    });
+    app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+    until("cloud balloon selected with Balloon bar", &|| {
+        snapshot(&headless).canvas_bar.as_ref().as_ref().is_some_and(|bar| bar.items.len() == 5)
+    });
+
+    for (theme, name) in [(Theme::Light, "balloon-app-light"), (Theme::Dark, "balloon-app-dark")] {
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        shot(name);
+    }
+}
+
+#[test]
+fn speech_balloon_scales_at_800x600_and_4960x7016_in_light_theme() {
+    use ctk_headless::MouseButton;
+    use layer_ui::{BalloonAction, BalloonShape, TextAction};
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("balloon-journey"));
+    if let Some(shots) = &shots { std::fs::create_dir_all(shots).unwrap(); }
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+
+    for ([doc_w, doc_h], name) in [([800u32, 600u32], "balloon-light-800x600"), ([4960, 7016], "balloon-light-4960x7016")] {
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default().with_initial_size([1440, 960]).with_scale(1.0),
+        ).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        let project = layer_ui::NewDocumentOptions { extent: [doc_w, doc_h], ..Default::default() }.project(&loc).unwrap();
+        app.open_project(project).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+        for _ in 0..15 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        headless.wait_settled(Duration::from_secs(20)).unwrap();
+
+        let until = |what: &str, done: &dyn Fn() -> bool| assert!(headless.wait_until(Duration::from_secs(30), || {
+            headless.advance_frame();
+            app.sync_ui();
+            done()
+        }), "{name}: {what}");
+        let doc_pt = |u: f64, v: f64| -> [f32; 2] {
+            let [a, b, c, d, x, y] = snapshot(&headless).camera.document_to_surface();
+            let (u, v) = (u as f32, v as f32);
+            [a * u + c * v + x, b * u + d * v + y]
+        };
+        let click = |u: f64, v: f64| {
+            let pt = doc_pt(u, v);
+            headless.pointer_press(MouseButton::Primary, pt);
+            headless.advance_ms(16);
+            headless.pointer_release(MouseButton::Primary, pt);
+            for _ in 0..12 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        };
+        let drag = |from: [f64; 2], to: [f64; 2]| {
+            let p0 = doc_pt(from[0], from[1]);
+            let p1 = doc_pt(to[0], to[1]);
+            headless.pointer_press(MouseButton::Primary, p0);
+            for step in 1..=8 {
+                headless.advance_ms(16);
+                let t = step as f32 / 8.0;
+                headless.pointer_move([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]);
+                app.sync_ui();
+            }
+            headless.pointer_release(MouseButton::Primary, p1);
+            for _ in 0..12 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        };
+
+        let (dw, dh) = (f64::from(doc_w), f64::from(doc_h));
+        let em = (dw.min(dh) / 16.0).round().max(8.0);
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Balloon }).unwrap();
+        until("balloon tool active", &|| snapshot(&headless).brush.tool_settings.iter().any(|s| s.id == "balloon_margin"));
+        let (cx, cy) = (dw * 0.27, dh * 0.22);
+        click(cx, cy);
+        until("typing in clicked oval", &|| snapshot(&headless).text_typing.is_some());
+        app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Look!".into() } }).unwrap();
+        until("clicked oval words lay out", &|| snapshot(&headless).text_typing.as_ref().as_ref().is_some_and(|t| t.words.contains("Look")));
+        app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+        until("clicked oval selected", &|| snapshot(&headless).canvas_bar.as_ref().as_ref().is_some_and(|b| b.items.len() == 5));
+
+        let mid = [cx + 0.279 * em, cy + 2.264 * em];
+        drag(mid, [mid[0] + 1.1 * em, mid[1] + 0.1 * em]);
+        app.dispatch(UiAction::Invoke { command: CommandId::EditPoints }).unwrap();
+        for _ in 0..8 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        drag([cx, cy - 1.6 * em], [cx, cy - 2.15 * em]);
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Balloon }).unwrap();
+        until("balloon tool for cloud", &|| snapshot(&headless).brush.tool_settings.iter().any(|s| s.id == "balloon_margin"));
+        dispatch_offered(app, UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Cloud } });
+        drag([dw * 0.54, dh * 0.10], [dw * 0.90, dh * 0.34]);
+        until("typing in cloud", &|| snapshot(&headless).text_typing.is_some());
+        app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Maybe the bridge is out...".into() } }).unwrap();
+        until("cloud words lay out", &|| snapshot(&headless).text_typing.as_ref().as_ref().is_some_and(|t| t.words.contains("bridge")));
+        app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+        until("cloud selected", &|| snapshot(&headless).text_typing.is_none());
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Balloon }).unwrap();
+        until("balloon tool for link A", &|| snapshot(&headless).brush.tool_settings.iter().any(|s| s.id == "balloon_margin"));
+        dispatch_offered(app, UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Oval } });
+        drag([dw * 0.08, dh * 0.62], [dw * 0.42, dh * 0.80]);
+        until("typing in link A", &|| snapshot(&headless).text_typing.is_some());
+        app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Come on!".into() } }).unwrap();
+        until("link A words lay out", &|| snapshot(&headless).text_typing.as_ref().as_ref().is_some_and(|t| t.words.contains("Come")));
+        app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+        until("link A done", &|| snapshot(&headless).text_typing.is_none());
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Balloon }).unwrap();
+        until("balloon tool for link B", &|| snapshot(&headless).brush.tool_settings.iter().any(|s| s.id == "balloon_margin"));
+        dispatch_offered(app, UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Rounded } });
+        drag([dw * 0.56, dh * 0.65], [dw * 0.90, dh * 0.83]);
+        until("typing in link B", &|| snapshot(&headless).text_typing.is_some());
+        app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Right behind you!".into() } }).unwrap();
+        until("link B words lay out", &|| snapshot(&headless).text_typing.as_ref().as_ref().is_some_and(|t| t.words.contains("behind")));
+        app.dispatch(UiAction::Text { action: TextAction::Done }).unwrap();
+        until("link B selected", &|| snapshot(&headless).canvas_bar.as_ref().as_ref().is_some_and(|b| b.items.len() == 5));
+
+        app.dispatch(UiAction::Balloon { action: BalloonAction::LinkBalloons }).unwrap();
+        for _ in 0..6 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        click(dw * 0.25, dh * 0.71);
+        for _ in 0..12 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+
+        click(dw * 0.03, dh * 0.95);
+        for _ in 0..30 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+        headless.wait_settled(Duration::from_secs(20)).unwrap();
+        if let Some(shots) = &shots { write_window_png(&headless, &shots.join(format!("{name}.png"))); }
+    }
+}

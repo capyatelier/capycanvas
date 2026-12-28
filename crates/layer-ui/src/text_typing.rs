@@ -121,19 +121,27 @@ impl Pictures {
 }
 
 #[derive(Clone)]
-struct Laid { token: Arc<()>, words: Words, frame: Arc<Frame>, placement: Affine64, slip: [f64; 2], result: Option<Arc<TextResult>>, pictures: Pictures, map: Arc<EditMap>, revision: u64, step: u64 }
+struct Laid { token: Arc<()>, words: Words, frame: Arc<Frame>, links: Option<Box<[ItemId]>>, placement: Affine64, slip: [f64; 2], result: Option<Arc<TextResult>>, pictures: Pictures, map: Arc<EditMap>, revision: u64, step: u64 }
 impl Laid {
     fn waits(&self) -> bool { self.result.as_ref().is_some_and(|result| result.waits()) }
     fn same_text(&self, other: &Self) -> bool {
-        self.words.story == other.words.story && self.frame == other.frame && self.placement == other.placement
+        self.words.story == other.words.story && self.frame == other.frame && self.links == other.links && self.placement == other.placement
     }
     fn written_to(&self, object: &VectorObject, item: ItemId) -> Result<VectorObject, &'static str> {
         let result = self.result.as_deref().ok_or("The words have no layout")?;
-        object.replace_text(item, &self.words.story, &self.frame, result, &self.pictures.images(), self.placement)
+        if let Some(links) = self.links.as_deref() {
+            object.replace_linked_text(item, links, &self.words.story, &self.frame, result, &self.pictures.images(), self.placement)
+        } else if self.frame.fit.is_some_and(|f| f.mode == layer_core::authored::text::FitMode::Grow)
+            && object.text_item(item).is_some_and(|t| !t.links.is_empty())
+        {
+            object.grow_balloon_for_text(item, &self.words.story, &self.frame, result, &self.pictures.images(), self.placement, &[])
+        } else {
+            object.replace_text(item, &self.words.story, &self.frame, result, &self.pictures.images(), self.placement)
+        }
     }
 }
 
-pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: ItemId, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize) }
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize) }
 type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
 
 pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
@@ -184,6 +192,7 @@ fn worker_auto_pair_kern_em(
     layout: &dyn TextLayout,
     story: &Story,
     frame: &Arc<Frame>,
+    area_sources: Option<&Arc<layer_text::AreaSources>>,
     placement: Affine64,
     prev_result: Option<&TextResult>,
     pk: PendingAutoKern,
@@ -191,15 +200,13 @@ fn worker_auto_pair_kern_em(
     let cur_gap = prev_result
         .and_then(|r| worker_pair_cluster_gap(r, pk.left_start, pk.seam_abs, pk.is_rtl))
         .or_else(|| {
-            let cur_in = ComposeInput { placement, ..ComposeInput::new(Arc::new(story.clone()), frame.clone()) };
-            match layout.compose(&cur_in, &mut Work::default(), false) {
+            match super::text_balloon::compose_with_area(layout, &Arc::new(story.clone()), frame, area_sources, placement, 0, false) {
                 Outcome::Ready(p) => worker_pair_cluster_gap(&p.result, pk.left_start, pk.seam_abs, pk.is_rtl),
                 _ => None,
             }
         })?;
     let zero_story = story.set_pair_kern(pk.left_start, pk.seam_abs, pk.right_end, Some(layer_core::authored::text::Length::em(0.0))).ok()?;
-    let zero_in = ComposeInput { placement, ..ComposeInput::new(Arc::new(zero_story), frame.clone()) };
-    let Outcome::Ready(proposal) = layout.compose(&zero_in, &mut Work::default(), false) else { return None };
+    let Outcome::Ready(proposal) = super::text_balloon::compose_with_area(layout, &Arc::new(zero_story), frame, area_sources, placement, 0, false) else { return None };
     let zero_gap = worker_pair_cluster_gap(&proposal.result, pk.left_start, pk.seam_abs, pk.is_rtl)?;
     let em_size = super::text_letters::char_style_at(story, pk.left_start as usize).size.unwrap_or(16.0).max(1e-6);
     Some((cur_gap - zero_gap) / em_size)
@@ -229,7 +236,7 @@ pub(super) fn settled_placement(placement: Affine64, first_baseline: Option<[f64
 }
 
 #[derive(Clone)]
-struct TypedText { token: Arc<()>, words: Words, frame: Arc<Frame>, placement: Affine64, first_baseline: Option<[f64; 2]>, slip: [f64; 2], pictures: Pictures, kern: Option<(PendingAutoKern, Option<Arc<TextResult>>)>, revision: u64, step: u64 }
+struct TypedText { token: Arc<()>, words: Words, frame: Arc<Frame>, links: Option<Box<[ItemId]>>, area_sources: Option<Arc<layer_text::AreaSources>>, placement: Affine64, first_baseline: Option<[f64; 2]>, slip: [f64; 2], pictures: Pictures, kern: Option<(PendingAutoKern, Option<Arc<TextResult>>)>, revision: u64, step: u64 }
 impl TypedText {
     fn lay_out(mut self, layout: &dyn TextLayout) -> Option<Laid> {
         self.words.story = replaced_fonts(&self.words.story, layout.fonts())?;
@@ -249,14 +256,13 @@ impl TypedText {
     }
     fn compose(&mut self, layout: &dyn TextLayout, at_once: bool) -> Outcome {
         if let Some((kern, shown)) = self.kern.take() {
-            let base = worker_auto_pair_kern_em(layout, &self.words.story, &self.frame, self.placement, shown.as_deref(), kern).unwrap_or(0.);
+            let base = worker_auto_pair_kern_em(layout, &self.words.story, &self.frame, self.area_sources.as_ref(), self.placement, shown.as_deref(), kern).unwrap_or(0.);
             let em = ((base + kern.delta_em).clamp(-1., 1.) * 1000.).round() / 1000.;
             if let Ok(kerned) = self.words.story.set_pair_kern(kern.left_start, kern.seam_abs, kern.right_end, Some(layer_core::authored::text::Length::em(em))) {
                 self.words.story = Arc::new(kerned);
             }
         }
-        let input = ComposeInput { placement: self.placement, revision: self.revision, ..ComposeInput::new(self.words.story.clone(), self.frame.clone()) };
-        layout.compose(&input, &mut Work::default(), at_once)
+        super::text_balloon::compose_with_area(layout, &self.words.story, &self.frame, self.area_sources.as_ref(), self.placement, self.revision, at_once)
     }
     fn laid(self, outcome: Outcome) -> Laid {
         let writing = self.words.story.writing.unwrap_or(WritingMode::HorizontalTb);
@@ -274,7 +280,7 @@ impl TypedText {
             Outcome::NeedAssets(_) => (Some(Arc::new(TextResult::waiting(TextRange::new(0, self.words.text().len() as u64)))), EditMap::empty(writing)),
             Outcome::NeedChoice(_) | Outcome::Cancelled | Outcome::Failed(_) => (None, EditMap::empty(writing)),
         };
-        Laid { token: self.token, words: self.words, frame, placement, slip, result, pictures, map: Arc::new(map), revision: self.revision, step: self.step }
+        Laid { token: self.token, words: self.words, frame, links: self.links, placement, slip, result, pictures, map: Arc::new(map), revision: self.revision, step: self.step }
     }
 }
 
@@ -292,9 +298,11 @@ struct Burst { kind: EditKind, at: Instant, caret: SelectionRange }
 struct Visit {
     place: Option<Place>,
     path: Option<Place>,
+    balloon: Option<super::text_balloon::BalloonVisit>,
     outer: Affine64,
     words: Words,
     frame: Arc<Frame>,
+    links: Option<Box<[ItemId]>>,
     placement: Affine64,
     first_baseline: Option<[f64; 2]>,
     slip: [f64; 2],
@@ -313,10 +321,10 @@ struct Visit {
 }
 
 impl Visit {
-    fn typed_text(&self) -> TypedText {
+    fn typed_text(&self, area_sources: Option<Arc<layer_text::AreaSources>>) -> TypedText {
         let pictures = self.shown.as_ref().map(|shown| shown.laid.pictures.clone()).unwrap_or_default();
         let kern = self.pending_kern.map(|kern| (kern, self.shown.as_ref().and_then(|shown| shown.laid.result.clone())));
-        TypedText { token: self.token.clone(), words: self.words.clone(), frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, pictures, kern, revision: self.revision, step: self.step }
+        TypedText { token: self.token.clone(), words: self.words.clone(), frame: self.frame.clone(), links: self.links.clone(), area_sources, placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, pictures, kern, revision: self.revision, step: self.step }
     }
     fn settled(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.revision == self.revision) }
     fn waits(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.laid.waits()) }
@@ -360,13 +368,13 @@ impl Visit {
         (self.burst, self.committed, self.first_baseline) = (None, None, None);
         self.place = shown.place;
         self.words = Words { selection: shown.selection, marked: None, goal: None, ..shown.laid.words.clone() };
-        (self.frame, self.placement, self.slip) = (shown.laid.frame.clone(), shown.laid.placement, shown.laid.slip);
+        (self.frame, self.links, self.placement, self.slip) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip);
         self.shown = Some(Shown { revision: if laid_out { self.revision } else { 0 }, ..shown });
     }
     fn keep_shown_look(&mut self) -> bool {
         let Some(shown) = self.shown.as_mut().filter(|shown| shown.laid.words.text() == self.words.text() && !shown.laid.waits()) else { return false };
         self.words = Words { selection: self.words.selection, marked: self.words.marked, ..shown.laid.words.clone() };
-        (self.frame, self.placement, self.slip, self.first_baseline) = (shown.laid.frame.clone(), shown.laid.placement, shown.laid.slip, None);
+        (self.frame, self.links, self.placement, self.slip, self.first_baseline) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, None);
         shown.revision = self.revision;
         true
     }
@@ -389,6 +397,7 @@ pub(super) struct TextTyping {
     offered: Option<TextNow>,
     clip: Option<StoryClip>,
     next: Option<Words>,
+    next_size: Option<f64>,
     press: Option<canvas::Press>,
     touched: bool,
     tapped: u64,
@@ -437,11 +446,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(visit) = self.typing.visit.as_mut().filter(|visit| !visit.settled() || visit.waits()) { visit.asked = 0; }
     }
 
+    fn area_sources_for_visit(&self, visit: &Visit) -> Option<Arc<layer_text::AreaSources>> {
+        if let Some(place) = visit.place {
+            let object = self.engine.document().scene().vector_layer(place.layer)?;
+            let text = object.text_item(place.item)?;
+            let links = visit.links.as_deref().unwrap_or(&text.links);
+            return super::text_balloon::area_sources_for(object, place.item, &visit.frame, visit.placement, links, None);
+        }
+        let bv = visit.balloon?;
+        let object = self.engine.document().scene().vector_layer(bv.layer)?;
+        super::text_balloon::area_sources_for(object, ItemId(0), &visit.frame, visit.placement, &[bv.path_id], None)
+    }
+
     pub fn take_text_layout(&mut self) -> Option<TextLayoutJob> {
         let layout = self.typing.layout.clone()?;
+        let area_sources = self.typing.visit.as_ref().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).and_then(|visit| self.area_sources_for_visit(visit));
         let typed = self.typing.visit.as_mut().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).map(|visit| {
             visit.asked = visit.revision;
-            LayoutWork::Typed(Box::new(visit.typed_text()))
+            LayoutWork::Typed(Box::new(visit.typed_text(area_sources)))
         });
         let work = typed.or_else(|| self.take_edit_layout_job().map(LayoutWork::Edit))
             .or_else(|| self.take_paths_job().map(LayoutWork::Paths))
@@ -494,10 +516,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (token, revision) = (Arc::new(()), 1);
         let (map, laid_out) = result.as_ref().map_or_else(|| (EditMap::empty(words.story.writing.unwrap_or(WritingMode::HorizontalTb)), 0),
             |result| (EditMap::from_result_for_frame(&words.story, &frame, result), revision));
-        let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
+        let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
         let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
-            place, path: None, outer, words, frame, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
+            place, path: None, balloon: None, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
             pending_kern: None,
         });
@@ -510,7 +532,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let [width, height] = self.engine.document().composition().size;
         (f64::from(width.min(height)) / 16.).round().max(8.)
     }
-    fn text_size(&self) -> f64 { self.typing.next.as_ref().and_then(|words| words.style().size).unwrap_or_else(|| self.default_text_size()) }
+    pub(super) fn text_size(&self) -> f64 { self.typing.next_size.unwrap_or_else(|| self.default_text_size()) }
     fn next_text(&self) -> Result<Words, String> {
         let font = self.starting_font();
         if let Some(mut words) = self.typing.next.clone() {
@@ -547,10 +569,74 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(visit) = &mut self.typing.visit { visit.path = Some(Place { layer, item }); }
         Ok(())
     }
+    pub(super) fn open_text_in_balloon(&mut self, layer: OccurrenceHandle, path_id: ItemId, body_key: u64, created_path: bool, created_layer: bool) -> Result<(), String> {
+        self.settle_pending_text_edit()?;
+        self.finish_text()?;
+        let (outer, is_balloon, is_cloud) = {
+            let scene = self.engine.document().scene();
+            let object = scene.vector_layer(layer).ok_or("The vector layer was removed")?;
+            let path = object.path_item(path_id).ok_or("The balloon path was removed")?;
+            let outer = translation(scene.occurrence_offset64(layer)).compose(object.outer_placement(path_id).ok_or("The path has no place")?);
+            let is_cloud = path.balloon.as_deref()
+                .and_then(|r| r.body(body_key))
+                .is_some_and(|b| matches!(b.kind, layer_core::authored::text::BalloonBodyKind::Cloud { .. }));
+            (outer, path.balloon.is_some(), is_cloud)
+        };
+        let paint = Arc::new(if is_balloon {
+            layer_core::authored::vector::Style::new(vec![
+                layer_core::authored::vector::PaintEntry::Fill(layer_core::authored::vector::Fill {
+                    paint: layer_core::authored::vector::Paint::color(layer_core::color::RgbColor::BLACK),
+                    unknown: None,
+                }),
+            ])
+        } else {
+            self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?
+        });
+        let letters = self.text_size();
+        let mut words = self.next_text()?;
+        words.restyle(|chars, _| (chars.size, chars.paint) = (Some(letters), Some(paint.clone())))?;
+        let para = Self::balloon_paragraph_style();
+        words.restyle_paragraphs(|p| {
+            p.alignment = para.alignment;
+            p.breaks = para.breaks;
+        })?;
+        let frame = self.balloon_area_frame(body_key, is_balloon, is_cloud);
+        self.open_text(None, outer, words, frame, Affine64::default(), None)?;
+        if let Some(visit) = &mut self.typing.visit {
+            visit.balloon = Some(super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path, created_layer });
+        }
+        Ok(())
+    }
     pub(super) fn typing_path(&self) -> Option<(Arc<Frame>, TextPlane, bool)> {
         let visit = self.typing.visit.as_ref().filter(|visit| visit.on_path())?;
         let cut = visit.shown.as_ref().and_then(|shown| shown.laid.result.as_ref()).is_some_and(|result| cut_off(result, visit.words.text()));
         Some((visit.frame.clone(), self.typing_plane()?, cut))
+    }
+    pub(super) fn typing_area_cut(&self) -> Option<(OccurrenceHandle, ItemId, u64, bool)> {
+        let visit = self.typing.visit.as_ref()?;
+        if visit.frame.kind != layer_core::authored::text::FrameKind::Area {
+            return None;
+        }
+        let result = visit.shown.as_ref()?.laid.result.as_ref()?;
+        if !cut_off(result, visit.words.text()) {
+            return None;
+        }
+        let vertical = visit.words.story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb;
+        if let Some(bv) = visit.balloon {
+            return Some((bv.layer, bv.path_id, bv.body_key, vertical));
+        }
+        let place = visit.place?;
+        let object = self.engine.document().scene().vector_layer(place.layer)?;
+        let text = object.text_item(place.item)?;
+        let (pid, key) = visit
+            .frame
+            .linked_operands()
+            .filter(|&(_, _, in_reg)| in_reg)
+            .filter_map(|(link, part_key, _)| {
+                usize::try_from(link).ok().and_then(|i| text.links.get(i).copied()).map(|pid| (pid, part_key))
+            })
+            .last()?;
+        Some((place.layer, pid, key, vertical))
     }
     fn typing_plane(&self) -> Option<TextPlane> {
         let visit = self.typing.visit.as_ref()?;
@@ -600,8 +686,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let scene = self.engine.document().scene();
         let outer = scene.vector_layer(layer).and_then(|object| object.outer_placement(item)).ok_or("The text has no place")?;
         let outer = translation(scene.occurrence_offset64(layer)).compose(outer);
+        let balloon_link = scene.vector_layer(layer).and_then(|object| super::text_balloon::balloon_for_text(object, item));
         let caret = story.text.len() as u64;
         self.open_text(Some(Place { layer, item }), outer, Words::new(story, caret), frame, placement, result)?;
+        if let Some((path_id, body_key)) = balloon_link
+            && let Some(visit) = &mut self.typing.visit
+        {
+            visit.balloon = Some(super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path: false, created_layer: false });
+        }
         if let Some(point) = at { self.text_reach(point, TextReach::Caret)?; }
         Ok(())
     }
@@ -633,6 +725,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.selected_text().is_some_and(|(layer, item)| self.editable_text(layer, item).is_none())
     }
     pub(super) fn edit_selected_text(&mut self) -> Result<(), String> {
+        if let Some((layer, pid, path, _)) = self.selected_single_balloon()
+            && let Some(recipe) = path.balloon.as_deref()
+        {
+            let body_key = self.active_balloon_body_key(layer, pid, recipe);
+            return self.open_or_edit_balloon_body(layer, pid, body_key, None);
+        }
         self.selected_text().map_or(Ok(()), |(layer, item)| self.edit_text(layer, item, None))
     }
 
@@ -770,6 +868,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn remember_text(&mut self, action: &TextAction) -> Result<(), String> {
         match action {
             TextAction::Look { look } => {
+                if let TextLook::Size(size) = look { self.typing.next_size = Some(f64::from(*size)); }
                 let mut next = self.next_text()?;
                 look.apply(&mut next, &self.typing.shelf)?;
                 self.typing.next = Some(next);
@@ -792,10 +891,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     fn text_now(&self) -> Option<TextNow> {
-        let (font, size) = (self.font_name(), self.text_size());
+        let font = self.font_name();
         Some(match &self.typing.visit {
-            Some(visit) => TextNow::of(&visit.words, &self.typing.shelf, font, size, visit.frame.size.is_some()),
-            None => TextNow::of(&self.next_text().ok()?, &self.typing.shelf, font, size, true),
+            Some(visit) => TextNow::of(&visit.words, &self.typing.shelf, font, 16.0, visit.frame.size.is_some()),
+            None => TextNow::of(&self.next_text().ok()?, &self.typing.shelf, font, self.text_size(), true),
         })
     }
     #[cfg(test)]
@@ -1037,8 +1136,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn settle_text(&mut self) -> Result<(), String> {
         while self.typing.visit.as_ref().is_some_and(|visit| !visit.settled()) {
+            let area_sources = self.typing.visit.as_ref().and_then(|visit| self.area_sources_for_visit(visit));
             let (Some(visit), Some(layout)) = (&self.typing.visit, self.typing.layout.clone()) else { return Ok(()) };
-            let typed = visit.typed_text();
+            let typed = visit.typed_text(area_sources);
             let laid = match typed.clone().lay_out(&*layout) {
                 Some(laid) => laid,
                 None if self.typing.visit.as_mut().is_some_and(Visit::keep_shown_look) => continue,
@@ -1083,7 +1183,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let edit = self.text_change(place, &laid, &previous)?;
                 if joins { self.engine.amend_edit(edit).map_err(error)? } else { self.layer_edit(edit)? }
             }
-            None => visit.place = Some(self.insert_text(&laid, visit.path)?),
+            None => visit.place = Some(self.insert_text(&laid, visit.path, visit.balloon, false)?),
         }
         if !joins { visit.undo.extend(visit.shown.take()); }
         visit.history = self.engine.undo_len();
@@ -1137,8 +1237,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         true
     }
-    fn insert_text(&mut self, laid: &Laid, path: Option<Place>) -> Result<Place, String> {
+    fn insert_text(&mut self, laid: &Laid, path: Option<Place>, balloon: Option<super::text_balloon::BalloonVisit>, amend: bool) -> Result<Place, String> {
         let result = laid.result.as_deref().ok_or("The words have no layout")?;
+        if let Some(bv) = balloon {
+            let document = self.engine.document();
+            let object = document.scene().vector_layer(bv.layer).ok_or("The vector layer was removed")?;
+            let (object, item) = object.with_linked_text(&[bv.path_id], bv.path_id, &laid.words.story, &laid.frame, result, &laid.pictures.images(), laid.placement)?;
+            let edit = document.vector_object_edit(bv.layer, object).map_err(error)?;
+            if amend { self.engine.amend_edit(edit).map_err(error)?; } else { self.layer_edit(edit)?; }
+            return Ok(Place { layer: bv.layer, item });
+        }
         if let Some(Place { layer, item }) = path {
             let document = self.engine.document();
             let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
@@ -1193,39 +1301,51 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.changed(regions::DOCUMENT, true)
     }
 
-    fn close_text(&mut self) -> Result<Option<Place>, String> {
+    fn close_text(&mut self) -> Result<(Option<Place>, Option<super::text_balloon::BalloonVisit>), String> {
         self.settle_text()?;
-        let Some(visit) = self.typing.visit.take() else { return Ok(None) };
+        let Some(visit) = self.typing.visit.take() else { return Ok((None, None)) };
         (self.typing.press, self.layer_interaction.changed) = (None, true);
         self.typing.taps.clear();
-        let Some((shown, place)) = visit.shown.and_then(|shown| shown.place.map(|place| (shown, place))) else { return Ok(None) };
+        let balloon = visit.balloon;
+        let created_balloon = balloon.is_some_and(|b| b.created_path);
+        let Some((shown, place)) = visit.shown.and_then(|shown| shown.place.map(|place| (shown, place))) else { return Ok((None, balloon)) };
         let laid = &shown.laid;
         let blank = laid.words.blank();
         let steps = if self.engine.undo_len() == visit.history && !visit.undo.iter().any(|shown| shown.foreign) { visit.undo.len() } else { 0 };
-        if steps < 1 + usize::from(!blank) {
+        if steps < 1 + usize::from(!blank && !created_balloon) {
             if blank { self.remove_text(place)?; }
-            return Ok((!blank).then_some(place));
+            return Ok(((!blank).then_some(place), balloon));
         }
-        if self.engine.undo().is_err() { return Ok(Some(place)); }
+        if self.engine.undo().is_err() { return Ok((Some(place), balloon)); }
         for _ in 1..steps { self.engine.undo().map_err(error)?; }
         let first = &visit.undo[0];
-        match first.place {
-            None if blank => Ok(None),
-            None => self.insert_text(laid, visit.path).map(Some),
-            Some(place) if blank => self.remove_text(place).map(|()| None),
+        let out = match first.place {
+            None if blank => None,
+            None => Some(self.insert_text(laid, visit.path, balloon, created_balloon)?),
+            Some(place) if blank => { self.remove_text(place)?; None }
             Some(place) => {
                 if !first.laid.same_text(laid) {
                     let edit = self.text_change(place, laid, &first.laid)?;
                     self.layer_edit(edit)?;
                 }
-                Ok(Some(place))
+                Some(place)
             }
-        }
+        };
+        Ok((out, balloon))
     }
     pub(super) fn finish_text(&mut self) -> Result<(), String> { self.close_text().map(|_| ()) }
     pub(super) fn leave_text(&mut self) -> Result<(), String> {
-        let place = self.close_text()?;
+        let (place, balloon) = self.close_text()?;
         self.object_tool(LayerCanvasTool::Move)?;
+        if let Some(bv) = balloon
+            && self.engine.document().scene().vector_layer(bv.layer)
+                .and_then(|o| o.path_item(bv.path_id))
+                .is_some_and(|p| p.balloon.is_some())
+        {
+            self.set_active_balloon_body(bv.layer, bv.path_id, bv.body_key);
+            self.select_vector_items(bv.layer, BTreeSet::from([bv.path_id]))?;
+            return Ok(());
+        }
         if let Some(Place { layer, item }) = place { self.select_vector_items(layer, BTreeSet::from([item]))?; }
         Ok(())
     }
@@ -1251,8 +1371,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 let (reach, spec, modifiers) = (self.vector_pick_reach(event.tool), self.vector_tap_spec(event.tool), self.interaction.modifiers);
                 let active = self.engine.document().working.occurrence;
-                let under = self.text_under(point, reach).filter(|(layer, _)| !modifiers.shift && !modifiers.alt && !self.choosing_text_path()
-                    && (Some(*layer) == active || active.and_then(|active| self.vector_item_under(active, point, reach)).is_none()));
+                let under = self.text_under(point, reach)
+                    .or_else(|| self.balloon_body_under(point).map(|(l, p, _)| (l, p)))
+                    .filter(|(layer, _)| !modifiers.shift && !modifiers.alt && !self.choosing_text_path() && !self.choosing_balloon_target()
+                        && (Some(*layer) == active || active.and_then(|active| self.vector_item_under(active, point, reach)).is_none()));
                 if under.is_none() { self.typing.taps.clear(); }
                 under.filter(|_| self.typing.taps.down(under, device, event.device_id, position, event.timestamp_ns, spec).is_some())
             }
@@ -1271,7 +1393,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let Some((layer, item)) = opened else { return Ok(false) };
         self.layer_pen(PenEvent { phase: PenPhase::Cancel, ..event })?;
-        self.edit_text(layer, item, Some(point))?;
+        if self.is_text(layer, item) {
+            self.edit_text(layer, item, Some(point))?;
+        } else {
+            let body_key = self.balloon_body_under(point).filter(|&(l, p, _)| l == layer && p == item).map_or(1, |(_, _, k)| k);
+            self.open_or_edit_balloon_body(layer, item, body_key, Some(point))?;
+        }
         Ok(true)
     }
     fn pick_text(&mut self, event: PenEvent, (layer, item): (OccurrenceHandle, ItemId)) -> Result<(), String> {
@@ -1326,16 +1453,45 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn font_shelf(&self) -> &FontShelf { &self.typing.shelf }
 
+    pub(super) fn typing_balloon_visit(&self) -> Option<super::text_balloon::BalloonVisit> {
+        self.typing.visit.as_ref().and_then(|v| v.balloon)
+    }
+
+    pub(super) fn reframe_typing_visit(&mut self) {
+        if let Some(visit) = self.typing.visit.as_mut() {
+            visit.revision += 1;
+            visit.asked = 0;
+        }
+    }
+
     pub(super) fn typing_property_target(&self) -> Option<TypedProperties> {
         let visit = self.typing.visit.as_ref()?;
-        let place = visit.place?;
+        let (layer, item) = match (visit.place, visit.balloon) {
+            (Some(place), _) => (place.layer, Some(place.item)),
+            (None, Some(bv)) => (bv.layer, None),
+            (None, None) => return None,
+        };
         let range = if visit.words.selection.is_empty() {
             (0, visit.words.story.text.len())
         } else {
             let (s, e) = visit.words.selection.ordered();
             (s as usize, e as usize)
         };
-        Some(TypedProperties { layer: place.layer, item: place.item, story: visit.words.story.clone(), frame: visit.frame.clone(), range })
+        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), range })
+    }
+
+    pub(super) fn typing_flow_target(&self, layer: OccurrenceHandle) -> Option<(Arc<Frame>, Box<[ItemId]>)> {
+        let visit = self.typing.visit.as_ref()?;
+        let place = visit.place.filter(|p| p.layer == layer)?;
+        let links = visit.links.clone().or_else(|| {
+            Some(self.engine.document().scene().vector_layer(layer)?.text_item(place.item)?.links.clone())
+        })?;
+        Some((visit.frame.clone(), links))
+    }
+
+    pub(super) fn apply_typing_links(&mut self, next_frame: Frame, links: Box<[ItemId]>) {
+        let Some(story) = self.typing.visit.as_mut().map(|v| { v.links = Some(links); (*v.words.story).clone() }) else { return };
+        self.apply_typing_property_edit(story, next_frame, false);
     }
 
     pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame, preview: bool) {

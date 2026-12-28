@@ -386,8 +386,10 @@ impl CanvasBarItem {
                 let selected = items.iter().find(|item| item.selected);
                 let word_only = !segmented && self.setting.as_ref().is_some_and(|s| s.face == CanvasBarFace::ChoiceWord);
                 let fallback = if self.label.is_empty() { label.as_ref() } else { self.label.as_ref() };
-                let caption = if *id == "perspective-face" && items.first().is_some_and(|first| first.selected) {
-                    label.as_ref()
+                let caption = if (*id == "perspective-face" && items.first().is_some_and(|first| first.selected))
+                    || *id == super::text_balloon::BALLOON_MARGIN_CHOICE
+                {
+                    fallback
                 } else {
                     selected.map_or(fallback, |item| item.label.as_ref())
                 };
@@ -592,6 +594,7 @@ pub(super) struct CanvasBarKey {
     anchor: Option<[f32; 4]>,
     flags: Vec<(CommandId, bool, bool, Option<std::sync::Arc<str>>)>,
     edits_text: Option<bool>,
+    balloon: Option<(super::text_balloon::BalloonFitChoice, u32, u32, bool, bool)>,
     letters: Option<super::text_letters::LettersBarKey>,
 }
 
@@ -801,6 +804,9 @@ enum PlanItem {
     Button(CommandId, MessageId),
     RulerToggle(&'static str, MessageId, RulerAction, bool),
     EditText,
+    BalloonAddTail,
+    BalloonFit,
+    BalloonMargin,
     LetterBar(super::text_letters::LetterBarAction),
     FinishLetters,
     Divider,
@@ -811,7 +817,7 @@ impl PlanItem {
         let (primary, shown) = match self {
             Self::Command(id) | Self::Button(id, _) => (Some(id), &[][..]),
             Self::Menu(menu) => (menu.primary(), menu.shown()),
-            Self::RulerToggle(..) | Self::Divider | Self::EditText | Self::LetterBar(_) | Self::FinishLetters => (None, &[][..]),
+            Self::RulerToggle(..) | Self::Divider | Self::EditText | Self::BalloonAddTail | Self::BalloonFit | Self::BalloonMargin | Self::LetterBar(_) | Self::FinishLetters => (None, &[][..]),
         };
         primary.into_iter().chain(shown.iter().copied())
     }
@@ -987,7 +993,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     items.push(PlanItem::Menu(CanvasBarMenu::EditShape));
                     items.push(PlanItem::Divider);
                 }
-                if self.only_texts_selected() {
+                if self.selected_single_balloon().is_some() {
+                    items.extend([
+                        PlanItem::EditText,
+                        PlanItem::BalloonAddTail,
+                        PlanItem::BalloonFit,
+                        PlanItem::BalloonMargin,
+                        PlanItem::Command(CommandId::EditPoints),
+                    ]);
+                } else if self.only_texts_selected() {
                     if self.selected_text().is_some() {
                         items.push(PlanItem::EditText);
                         let shapes: &[CommandId] = if self.selected_text_on_path() { &[CommandId::EditPoints, CommandId::FlipTextSide, CommandId::DistortText] } else { &[CommandId::BendText, CommandId::DistortText] };
@@ -1076,7 +1090,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         if self.typing.open() || self.trying_item() { return None; }
-        if let Some(message) = self.perspective_prompt_caption().or_else(|| self.choosing_text_path().then_some(MessageId::TEXT_CHOOSE_PATH)) {
+        if let Some(message) = self
+            .perspective_prompt_caption()
+            .or_else(|| self.choosing_text_path().then_some(MessageId::TEXT_CHOOSE_PATH))
+            .or_else(|| self.balloon_pick_caption())
+        {
             return Some(Plan {
                 kind: CanvasBarKind::Picker,
                 label: Some(CanvasBarCaption::Message(message)),
@@ -1298,6 +1316,45 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.align_submenu(false),
                     ],
                 ];
+                let mut balloon_items = Vec::new();
+                if let Some((flow, link, sep, crop, remove_crop)) = self.balloon_more_state() {
+                    let loc = self.localization();
+                    let b_item = |label, action, enabled| ContextMenuItem {
+                        enabled,
+                        ..ContextMenuItem::command(loc.text(label).as_ref(), UiAction::Balloon { action })
+                    };
+                    if self.selected_single_balloon().is_some() {
+                        balloon_items.push(b_item(MessageId::BALLOON_REMOVE_TAIL, super::text_balloon::BalloonAction::RemoveTail, self.balloon_remove_tail_enabled()));
+                    }
+                    if flow {
+                        balloon_items.push(b_item(MessageId::BALLOON_FLOW_AROUND, super::text_balloon::BalloonAction::FlowAround, self.vector_paths_editable()));
+                    }
+                    if link {
+                        balloon_items.push(b_item(MessageId::BALLOON_LINK_BALLOONS, super::text_balloon::BalloonAction::LinkBalloons, self.vector_paths_editable()));
+                    }
+                    if sep {
+                        balloon_items.push(b_item(MessageId::BALLOON_SEPARATE_BALLOONS, super::text_balloon::BalloonAction::SeparateBalloons, self.vector_paths_editable()));
+                    }
+                    if crop {
+                        balloon_items.push(b_item(MessageId::BALLOON_CROP_AT_PANEL, super::text_balloon::BalloonAction::CropAtPanel, self.vector_paths_editable()));
+                    }
+                    if remove_crop {
+                        balloon_items.push(b_item(MessageId::BALLOON_REMOVE_PANEL_CROP, super::text_balloon::BalloonAction::RemovePanelCrop, self.vector_paths_editable()));
+                    }
+                }
+                if self.selected_plain_closed_path().is_some() {
+                    let loc = self.localization();
+                    balloon_items.insert(0, ContextMenuItem {
+                        enabled: self.balloon_make_balloon_enabled(),
+                        ..ContextMenuItem::command(loc.text(MessageId::BALLOON_MAKE_BALLOON).as_ref(), UiAction::Balloon { action: super::text_balloon::BalloonAction::MakeBalloon })
+                    });
+                }
+                if !balloon_items.is_empty() {
+                    sections.insert(0, balloon_items);
+                }
+                if self.selected_single_balloon().is_some() {
+                    sections.insert(1, [CommandId::DuplicateVectorPaths, CommandId::ClearSelected].iter().map(item).collect());
+                }
                 if self.selected_text().is_some() {
                     sections.insert(0, [CommandId::AdjustLetters, CommandId::TextOnPath].iter().map(item).collect());
                     sections.insert(1, CONVERSIONS.iter().filter(|id| self.text_convert_refusal(**id).is_ok()).map(item).collect());
@@ -1427,7 +1484,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn canvas_bar_contact(&self) -> bool {
-        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.vector_points.gesturing() || self.vector_lines.active() || self.letters.gesturing()
+        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_lines.active() || self.letters.gesturing()
     }
 
     /// Escape dismisses what the bar edits: a selected object, guide or Clone
@@ -1536,6 +1593,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(|c| (c.id, c.enabled, c.selected, c.disabled_reason.clone()))
                 .collect(),
             edits_text: plan.items.contains(&PlanItem::EditText).then(|| self.vector_paths_editable()),
+            balloon: self.selected_balloon_bar_values().map(|(fit, m, em, sep, clip)| (fit, m.round().max(0.0) as u32, em.round().max(0.0) as u32, sep, clip)),
             letters: self.letters_bar_key().filter(|_| plan.kind == CanvasBarKind::TextLetters),
         };
         if self.canvas_bar.key.as_ref() == Some(&key) {
@@ -1569,7 +1627,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     continue;
                 }
                 PlanItem::Command(id) => id,
-                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) | PlanItem::EditText | PlanItem::LetterBar(_) | PlanItem::FinishLetters => {
+                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) | PlanItem::EditText | PlanItem::BalloonAddTail | PlanItem::BalloonFit | PlanItem::BalloonMargin | PlanItem::LetterBar(_) | PlanItem::FinishLetters => {
                     items.push(CanvasBarItem { separated: std::mem::take(&mut separated), ..self.canvas_bar_item(entry) });
                     continue;
                 }
@@ -1706,6 +1764,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.rulers.matching.is_some()
             || self.rulers.prompt.is_some()
             || self.choosing_text_path()
+            || self.choosing_balloon_target()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths));
         let language = self.localization().language();
@@ -1841,6 +1900,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.rulers.matching.is_some()
             || self.rulers.prompt.is_some()
             || self.choosing_text_path()
+            || self.choosing_balloon_target()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| {
                 matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths)
@@ -1918,13 +1978,77 @@ impl<R: CanvasRenderer> UiSession<R> {
             PlanItem::Command(id) => (id, self.bar_label(id)),
             PlanItem::Button(id, label) => (id, self.localization().text(label)),
             PlanItem::EditText => {
-                let shown_only = self.selected_text_shown_only();
+                let shown_only = self.selected_text_shown_only() && self.selected_single_balloon().is_none();
                 let button = ToolSetItem {
                     enabled: self.vector_paths_editable() && !shown_only, tooltip: None,
                     disabled_reason: shown_only.then(|| self.localization().text(MessageId::TEXT_SHOWN_ONLY)), label: self.localization().text(MessageId::TEXT_EDIT), icon: "text",
                     action: UiAction::Text { action: TextAction::Edit }, tap_action: None, selected: false, preview: None, changed: false,
                 };
                 return CanvasBarItem::from_item("text-edit", button, false, false);
+            }
+            PlanItem::BalloonAddTail => {
+                let button = ToolSetItem {
+                    enabled: self.vector_paths_editable(), tooltip: None, disabled_reason: None,
+                    label: self.localization().text(MessageId::BALLOON_ADD_TAIL), icon: "balloon",
+                    action: UiAction::Balloon { action: super::text_balloon::BalloonAction::AddTail },
+                    tap_action: None, selected: false, preview: None, changed: false,
+                };
+                return CanvasBarItem::from_item("balloon-add-tail", button, false, false);
+            }
+            PlanItem::BalloonFit => {
+                use super::text_balloon::{BALLOON_FIT_CHOICE, BalloonAction, BalloonFitChoice};
+                let loc = self.localization();
+                let current = self.selected_balloon_bar_values().map_or(BalloonFitChoice::Grow, |(f, ..)| f);
+                let enabled = self.vector_paths_editable() && self.selected_balloon_text().is_some();
+                let items: Vec<ToolSetItem> = BalloonFitChoice::ALL
+                    .into_iter()
+                    .map(|mode| ToolSetItem {
+                        enabled, disabled_reason: None, tooltip: None,
+                        label: loc.text(mode.label_id()), icon: "",
+                        action: UiAction::Balloon { action: BalloonAction::SetFit { mode } },
+                        tap_action: None, selected: mode == current, preview: None, changed: false,
+                    })
+                    .collect();
+                let label = loc.text(current.label_id());
+                return CanvasBarItem {
+                    option: ToolOption::Choice {
+                        id: BALLOON_FIT_CHOICE, label: label.clone(), segmented: false, labeled: false,
+                        columns: None, beside: None, before: None, heading: None, reset: None, items,
+                    },
+                    label, accent: false, menu: None, icon: None, icon_only: false, separated: false,
+                    setting: Some(CanvasBarSetting { id: BALLOON_FIT_CHOICE.into(), face: CanvasBarFace::ChoiceWord, row: CanvasBarRow::Bottom, dot_roles: Vec::new() }),
+                    reset_plan: None,
+                };
+            }
+            PlanItem::BalloonMargin => {
+                use super::text_balloon::{BALLOON_MARGIN_CHOICE, BalloonAction, balloon_margin_presets};
+                let loc = self.localization();
+                let (cur_px, em) = self.selected_balloon_bar_values().map_or_else(
+                    || (self.balloon_margin_px().round().max(0.0) as u16, self.text_size()),
+                    |(_, m, em, ..)| (m.round().max(0.0) as u16, em),
+                );
+                let enabled = self.vector_paths_editable() && self.selected_balloon_text().is_some();
+                let mut args = crate::localization::FluentArgs::new();
+                args.set("px", i64::from(cur_px));
+                let label: std::sync::Arc<str> = loc.format(MessageId::BALLOON_MARGIN_PX, &args).into();
+                let items: Vec<ToolSetItem> = balloon_margin_presets(em)
+                    .into_iter()
+                    .map(|px| ToolSetItem {
+                        enabled, disabled_reason: None, tooltip: None,
+                        label: format!("{px} px").into(), icon: "",
+                        action: UiAction::Balloon { action: BalloonAction::SetMargin { px } },
+                        tap_action: None, selected: px == cur_px, preview: None, changed: false,
+                    })
+                    .collect();
+                return CanvasBarItem {
+                    option: ToolOption::Choice {
+                        id: BALLOON_MARGIN_CHOICE, label: label.clone(), segmented: false, labeled: false,
+                        columns: None, beside: None, before: None, heading: None, reset: None, items,
+                    },
+                    label, accent: false, menu: None, icon: None, icon_only: false, separated: false,
+                    setting: Some(CanvasBarSetting { id: BALLOON_MARGIN_CHOICE.into(), face: CanvasBarFace::ChoiceWord, row: CanvasBarRow::Bottom, dot_roles: Vec::new() }),
+                    reset_plan: None,
+                };
             }
             PlanItem::LetterBar(kind) => {
                 use super::text_letters::LetterBarAction;

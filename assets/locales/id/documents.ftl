@@ -655,3 +655,4 @@ documents-import-report-not-imported-photo-heading = Tidak diimpor
 documents-import-report-animation-timing = Waktu animasi
 documents-import-report-first-frame-only = Frame setelah yang pertama
 documents-import-report-primary-image-only = Gambar lain di file
+documents-balloon-layer-name = Balon kata

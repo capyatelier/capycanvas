@@ -764,6 +764,7 @@ workspace-tool-brush-set-description = 直接切换到此画笔组
 workspace-refusal-brushes-changed-in-another-window = 画笔已在另一窗口中更改，请重试。
 workspace-tool-description-import-report = 查看原文件中已转换或未导入的内容
 workspace-tool-description-adjust-letters = 移动、旋转、缩放、更改颜色并调整单个字符的叠放顺序
+workspace-tool-description-balloon = 拖动创建对白框并在其中输入文字
 workspace-tool-description-selection-snap = 在主体内部涂抹，或用套索沿外围绘制，即可选中它直到边缘
 quick-menu-starter-name = 快捷菜单
 quick-menu-add-tab-menu = 添加标签页

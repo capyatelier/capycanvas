@@ -557,3 +557,4 @@ documents-import-report-not-imported-photo-heading = Nicht importiert
 documents-import-report-animation-timing = Animations-Timing
 documents-import-report-first-frame-only = Frames nach dem ersten
 documents-import-report-primary-image-only = Weitere Bilder in der Datei
+documents-balloon-layer-name = Sprechblase

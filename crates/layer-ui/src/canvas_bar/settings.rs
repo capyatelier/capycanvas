@@ -674,6 +674,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("grain_depth", false),
     ]),
     ("text", &[("text-font", true), ("size", true), ("text-style", true), ("text-align", true), ("text-flow", false)]),
+    ("balloon", &[("balloon-shape", true), ("balloon_margin", true), ("size", true), ("balloon-outline", true)]),
     ("figure/line", &[("size", true), ("opacity", true)]),
     ("figure/rectangle", &[
         ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
@@ -1100,6 +1101,7 @@ impl UiState {
             LayerCanvasTool::Figure { shape: FigureShape::Star, .. } => "figure/star",
             LayerCanvasTool::Ruler { .. } => "ruler",
             LayerCanvasTool::Text => "text",
+            LayerCanvasTool::Balloon => "balloon",
             LayerCanvasTool::Move => "move",
             LayerCanvasTool::Zoom => "zoom",
             tool if tool.selection_tool().is_some() => match tool.selection_tool().unwrap() {

@@ -1798,6 +1798,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.layer_interaction.sweeping_visibility()
             || self.vector_lines.erasing()
             || self.vector_moves.gesturing()
+            || self.balloons.dragging()
             || self.vector_taps.provisional_anchor.is_some()
         {
             Err(FileFailure::CanvasOperation.message(self.localization()))

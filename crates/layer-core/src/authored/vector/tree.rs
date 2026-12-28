@@ -34,16 +34,16 @@ pub struct ResolvedAreaContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeTarget { RootIndex(usize), InsideGroup { group: ItemId, index: usize }, Before(ItemId), After(ItemId) }
 
-struct FlatTree {
-    records: Vec<Record>,
-    spans: HashMap<ItemId, (usize, usize), IdBuild>,
-    parents: HashMap<ItemId, Option<ItemId>, IdBuild>,
-    opaque_ends: HashMap<usize, usize, IdBuild>,
-    opaque_contained: IdSet,
+pub(super) struct FlatTree {
+    pub(super) records: Vec<Record>,
+    pub(super) spans: HashMap<ItemId, (usize, usize), IdBuild>,
+    pub(super) parents: HashMap<ItemId, Option<ItemId>, IdBuild>,
+    pub(super) opaque_ends: HashMap<usize, usize, IdBuild>,
+    pub(super) opaque_contained: IdSet,
 }
 
 impl FlatTree {
-    fn from_object(obj: &VectorObject) -> Self {
+    pub(super) fn from_object(obj: &VectorObject) -> Self {
         let records: Vec<Record> = obj.records().map(|(_, r)| r.clone()).collect();
         let mut spans = HashMap::with_capacity_and_hasher(records.len(), IdBuild::default());
         let mut parents = HashMap::with_capacity_and_hasher(records.len(), IdBuild::default());
@@ -72,7 +72,7 @@ impl FlatTree {
         Self { records, spans, parents, opaque_ends, opaque_contained }
     }
 
-    fn parent_affine(&self, mut cur: Option<ItemId>) -> Option<Affine64> {
+    pub(super) fn parent_affine(&self, mut cur: Option<ItemId>) -> Option<Affine64> {
         let mut acc = Affine64::default();
         while let Some(gid) = cur {
             let Record::Group(g) = &self.records[self.spans.get(&gid)?.0] else { return None; };
@@ -83,7 +83,7 @@ impl FlatTree {
         Some(acc)
     }
 
-    fn has_clipped_ancestor(&self, mut cur: Option<ItemId>) -> bool {
+    pub(super) fn has_clipped_ancestor(&self, mut cur: Option<ItemId>) -> bool {
         while let Some(gid) = cur {
             if let Some(&(s, _)) = self.spans.get(&gid) && let Record::Group(g) = &self.records[s] && g.clip.is_some() { return true; }
             cur = self.parents.get(&gid).copied().flatten();
@@ -125,7 +125,7 @@ impl FlatTree {
     }
 }
 
-fn rebuild_without(records: &[Record], removed: &[(usize, usize)], insert: Option<(usize, Vec<Record>)>) -> Vec<Record> {
+pub(super) fn rebuild_without(records: &[Record], removed: &[(usize, usize)], insert: Option<(usize, Vec<Record>)>) -> Vec<Record> {
     let mut sorted;
     let spans = if removed.is_sorted_by_key(|&(start, _)| start) {
         removed
@@ -159,16 +159,16 @@ fn rebuild_without(records: &[Record], removed: &[(usize, usize)], insert: Optio
     out
 }
 
-fn close_geometry(geo: &PathGeometry) -> Result<Arc<PathGeometry>, &'static str> {
+pub(super) fn close_geometry(geo: &PathGeometry) -> Result<Arc<PathGeometry>, &'static str> {
     if geo.subpaths().iter().all(|s| s.closed) { return Ok(Arc::new(geo.clone())); }
     Ok(Arc::new(PathGeometry::new(geo.subpaths().iter().map(|s| Subpath::new(&s.to_vec(), true)).collect())?))
 }
 
-fn finalize_tree(previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64) -> Result<VectorObject, &'static str> {
+pub(super) fn finalize_tree(previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64) -> Result<VectorObject, &'static str> {
     finalize_tree_with_frame(previous, records, slots, counter, None)
 }
 
-fn finalize_tree_with_frame(
+pub(super) fn finalize_tree_with_frame(
     previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64,
     pre_frame: Option<crate::package::text_frame::PreFrame>,
 ) -> Result<VectorObject, &'static str> {
@@ -202,61 +202,9 @@ fn detach_texts(src: &VectorObject, records: &mut [Record], targets: &IdSet, slo
 
 fn detach_text_targets(src: &VectorObject, tree: &ItemTree, text: &mut TextItem, targets: &IdSet, slots: &mut Vec<Slot>, drop_links: bool) -> Result<bool, &'static str> {
     if !text.links.iter().any(|id| targets.contains(id)) { return Ok(false); }
-    let TextState::Editable { frame, result, .. } = &text.state else { return Err("Cannot detach an item linked by a settled text"); };
-    let orig_place = src.find(text.id).and_then(|p| src.record(p)).and_then(Record::text).map_or(text.placement, |t| t.placement);
-    let (mut next_frame, mut touched) = ((**frame).clone(), false);
-    let mut resolve_op = |op: &mut Operand| -> Result<(), &'static str> {
-        let Operand::Linked { link, part_key } = *op else { return Ok(()); };
-        let Some(&tid) = usize::try_from(link).ok().and_then(|i| text.links.get(i)) else { return Ok(()); };
-        if !targets.contains(&tid) { return Ok(()); }
-        let path = src.find(tid).and_then(|p| src.record(p)).and_then(Record::path).ok_or("Linked target is not a path")?;
-        let (rel, _, pa_b, _) = link_chain(tree, text.id, orig_place, tid).ok_or("Cannot detach link across nonlinear group steps")?;
-        if path.clip.is_some() || pa_b.iter().any(|&gi| tree.groups[gi as usize].clip.is_some()) {
-            return Err("Cannot detach a clipped linked region without recomposing");
-        }
-        let (geometry, rule) = if part_key == 0 { (close_geometry(&path.geometry)?, path.fill_rule) } else {
-            let (g, r) = path.balloon.as_ref().and_then(|b| b.body(part_key)).ok_or("Linked balloon body is unavailable")?.outline()?;
-            (Arc::new(g), r)
-        };
-        *op = Operand::Owned { geometry, rule, transform: rel };
-        touched = true;
-        Ok(())
-    };
-    for op in next_frame.regions.iter_mut().flat_map(|r| r.iter_mut()).flat_map(|r| r.operands.iter_mut())
-        .chain(next_frame.exclusions.iter_mut().flat_map(|e| e.iter_mut()).map(|e| &mut e.operand))
-    { resolve_op(op)?; }
-    let has_growth = next_frame.regions.as_ref().is_some_and(|regs| regs.iter().any(|r| r.operands.iter().any(|o| matches!(*o, Operand::Linked { part_key, .. } if part_key > 0))));
-    if !has_growth && next_frame.fit.is_some_and(|f| f.mode == FitMode::Grow) {
-        next_frame.fit = None;
-        touched = true;
-        if let Some(res) = result.as_ref() && res.fit != 1.0 {
-            let mut updated = (**res).clone();
-            updated.fit = 1.0;
-            let bytes = encode_result(&updated);
-            if bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
-            text.result_slot = slots.len();
-            slots.push(Slot::TextResult(Resource::from(bytes)));
-        }
-    }
-    if drop_links {
-        let mut used = vec![false; text.links.len()];
-        for (link, _, _) in next_frame.linked_operands() { if let Ok(i) = usize::try_from(link) && i < used.len() { used[i] = true; } }
-        let (mut remap, mut kept) = (vec![None; text.links.len()], Vec::new());
-        for (i, &id) in text.links.iter().enumerate() {
-            if !targets.contains(&id) || used[i] { remap[i] = Some(kept.len() as u64); kept.push(id); }
-        }
-        if kept.len() != text.links.len() {
-            for op in next_frame.regions.iter_mut().flat_map(|r| r.iter_mut()).flat_map(|r| r.operands.iter_mut())
-                .chain(next_frame.exclusions.iter_mut().flat_map(|e| e.iter_mut()).map(|e| &mut e.operand))
-            {
-                if let Operand::Linked { link, .. } = op && let Ok(i) = usize::try_from(*link) && let Some(Some(ni)) = remap.get(i) { *link = *ni; }
-            }
-            text.links = kept.into();
-            touched = true;
-        }
-    }
-    if touched { text.frame_bytes = next_frame.canonical_encode()?.into(); text.unknown = retained(&text.unknown, true); }
-    Ok(touched)
+    super::balloon::rewrite_text_links(src, tree, text, slots, super::balloon::LinkRewrite { refresh_result: true, allow_clip_detach: false, drop_links }, |id| targets.contains(&id), |pid, _| {
+        Ok(if targets.contains(&pid) { super::balloon::LinkAction::Detach } else { super::balloon::LinkAction::Keep })
+    })
 }
 
 fn transform_root_record(rec: &mut Record, delta: Affine64, scale_widths: bool, balloon_detach: &mut IdSet) -> Result<(), &'static str> {
@@ -270,7 +218,7 @@ fn transform_root_record(rec: &mut Record, delta: Affine64, scale_widths: bool, 
     Ok(())
 }
 
-fn detach_unknown_outer(unknown: &Unknown, drop_slots: bool) -> Result<Unknown, &'static str> {
+pub(super) fn detach_unknown_outer(unknown: &Unknown, drop_slots: bool) -> Result<Unknown, &'static str> {
     let mut kept = Vec::new();
     for p in unknown.iter().flat_map(|u| u.iter()) {
         let class = p.tag >> 2 & 3;
@@ -346,7 +294,7 @@ pub(crate) fn text_local_bounds(text: &TextItem, slots: &[Slot]) -> Option<[f64;
     }
 }
 
-fn drop_slots(records: &mut [Record], slots: &mut Vec<Slot>, gone: &BTreeSet<usize>) {
+pub(super) fn drop_slots(records: &mut [Record], slots: &mut Vec<Slot>, gone: &BTreeSet<usize>) {
     let moved = |slot: &mut usize| *slot -= gone.range(..*slot).count();
     for record in records {
         if let Record::Text(text) = record {
@@ -357,7 +305,7 @@ fn drop_slots(records: &mut [Record], slots: &mut Vec<Slot>, gone: &BTreeSet<usi
     slots.retain(|_| slot.next().is_none_or(|slot| !gone.contains(&slot)));
 }
 
-fn slot_referenced_elsewhere(records: &[Record], skip_idx: usize, anchor_unknown: &Unknown, slot: usize) -> bool {
+pub(super) fn slot_referenced_elsewhere(records: &[Record], skip_idx: usize, anchor_unknown: &Unknown, slot: usize) -> bool {
     if unknown_references(anchor_unknown).1.is_some() {
         return true;
     }
@@ -376,6 +324,53 @@ fn slot_referenced_elsewhere(records: &[Record], skip_idx: usize, anchor_unknown
                 Record::End => false,
             }
     })
+}
+
+pub(super) fn apply_text_slot_update(
+    records: &mut [Record],
+    idx: usize,
+    anchor_unknown: &Unknown,
+    slots: &mut Vec<Slot>,
+    spare_all: &mut BTreeSet<usize>,
+    upd: &super::balloon::TextUpdate,
+) -> Result<(), &'static str> {
+    let (story, frame, result, media, placement) = (upd.story.as_deref(), upd.frame.as_deref(), &upd.result, upd.media.as_deref(), upd.placement);
+    let Record::Text(existing) = &records[idx] else { return Err("Item is not a text"); };
+    let (old_s, old_r) = (existing.story_slot, existing.result_slot);
+    let result_bytes = encode_result(result);
+    if result_bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
+    let story_bytes = story.map(Story::canonical_encode).transpose()?;
+    let frame_bytes = frame.map(Frame::canonical_encode).transpose()?.map(Arc::<[u8]>::from);
+    let placement = placement.map(|p| valid_affine(p).ok_or("Invalid text placement")).transpose()?;
+    let mut spare: BTreeSet<usize> = media.iter().flat_map(|_| existing.media.iter().copied())
+        .filter(|&slot| slot != old_s && slot != old_r && !slot_referenced_elsewhere(records, idx, anchor_unknown, slot)).collect();
+    let story_slot = match story_bytes {
+        Some(bytes) if !slot_referenced_elsewhere(records, idx, anchor_unknown, old_s) => { slots[old_s] = Slot::TextStory(Resource::from(bytes)); old_s }
+        Some(bytes) => { slots.push(Slot::TextStory(Resource::from(bytes))); slots.len() - 1 }
+        None => old_s,
+    };
+    let result_slot = if old_r != story_slot && !slot_referenced_elsewhere(records, idx, anchor_unknown, old_r) {
+        slots[old_r] = Slot::TextResult(Resource::from(result_bytes)); old_r
+    } else {
+        slots.push(Slot::TextResult(Resource::from(result_bytes))); slots.len() - 1
+    };
+    let new_media = media.map(|imgs| imgs.iter().map(|img| {
+        let s = spare.pop_first().unwrap_or(slots.len());
+        if s < slots.len() { slots[s] = Slot::Image(img.clone()); } else { slots.push(Slot::Image(img.clone())); }
+        s
+    }).collect::<Box<[usize]>>());
+    spare_all.extend(spare);
+    if let Record::Text(t) = &mut records[idx] {
+        (t.story_slot, t.result_slot, t.state, t.unknown) = (story_slot, result_slot, TextState::Settled { playback: None }, retained(&t.unknown, true));
+        if let Some(m) = new_media { t.media = m; }
+        if let Some(fb) = frame_bytes { t.frame_bytes = fb; }
+        if let Some(p) = placement {
+            let by = super::shape::origin_shift(t.placement, p);
+            t.placement = p;
+            if let Some(f) = frame { t.steps = super::shape::steps_for_words(t, by, f, result); }
+        }
+    }
+    Ok(())
 }
 
 impl VectorObject {

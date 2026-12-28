@@ -506,3 +506,4 @@ documents-import-report-not-imported-photo-heading = ไม่ได้นำเ
 documents-import-report-animation-timing = จังหวะเวลาแอนิเมชัน
 documents-import-report-first-frame-only = เฟรมหลังจากเฟรมแรก
 documents-import-report-primary-image-only = ภาพอื่นในไฟล์
+documents-balloon-layer-name = บอลลูนคำพูด

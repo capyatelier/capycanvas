@@ -213,6 +213,11 @@ pub use vector_simplify::SimplifyPathsAction;
 pub(crate) use vector_simplify::{SIMPLIFY_AMOUNT, SIMPLIFY_OPENING_AMOUNT};
 #[path = "text_convert.rs"]
 mod text_convert;
+#[path = "text_balloon.rs"]
+mod text_balloon;
+#[path = "text_balloon_properties.rs"]
+mod text_balloon_properties;
+pub use text_balloon::{BalloonAction, BalloonFitChoice, BalloonShape};
 #[path = "text_path.rs"]
 mod text_path;
 #[path = "text_shape.rs"]
@@ -441,6 +446,7 @@ pub struct UiSession<R: CanvasRenderer> {
     text_edits: Box<text_layout_queue::TextEditQueue>,
     letters: Box<text_letters::TextLetters>,
     text_paths: text_path::TextPaths,
+    balloons: text_balloon::BalloonState,
     vector_points: vector_points::VectorPoints,
     vector_taps: vector_moves::VectorTaps,
     align: align::AlignState,
@@ -788,6 +794,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             text_edits: Default::default(),
             letters: Default::default(),
             text_paths: Default::default(),
+            balloons: Default::default(),
             vector_points: Default::default(),
             vector_taps: Default::default(),
             align: Default::default(),
@@ -3241,7 +3248,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
         if id == CommandId::ResetLayout && self.managed_workspace.is_some() {
             self.state.localization.text(MessageId::COMMAND_RESTORE_STARTING_LAYOUT)
-        } else if (self.rulers.matching.is_some() || self.rulers.prompt.is_some() || self.choosing_text_path()) && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
+        } else if (self.rulers.matching.is_some() || self.rulers.prompt.is_some() || self.choosing_text_path() || self.choosing_balloon_target()) && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
             self.state.localization.text(if id == CommandId::ApplyTransform { MessageId::COMMON_DONE } else { MessageId::TOOLBAR_CANCEL })
         } else if self.trying() && id == CommandId::ApplyTransform {
             self.state.localization.text(MessageId::COMMON_APPLY)
@@ -3560,7 +3567,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ClearLayer | CommandId::FillSelection | CommandId::RepairSourceProfile | CommandId::RasterizeSource
             | CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask
                 if self.selection_masks.target().is_some() => false,
-            CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::Text | CommandId::NewText | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
+            CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::Text | CommandId::Balloon | CommandId::NewText | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
                 if self.selection_masks.target().is_some() => idle,
             CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask => {
                 let handle = active.unwrap_or_default();
@@ -3674,7 +3681,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ApplyTransform => {
                 idle && ((self.operation.active() && !self.applying_mode() && !self.edge_apply_pending()) || self.match_can_done() || self.trial_can_apply())
             }
-            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some() || self.rulers.prompt.is_some() || self.choosing_text_path()),
+            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some() || self.rulers.prompt.is_some() || self.choosing_text_path() || self.choosing_balloon_target()),
             CommandId::ResetTransform => idle && self.operation.active() && !self.edge_apply_pending(),
             CommandId::TransformFlipHorizontal
             | CommandId::TransformFlipVertical
@@ -3962,6 +3969,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     )
                     | (CommandId::EditPoints, LayerCanvasTool::EditPoints)
                     | (CommandId::Text, LayerCanvasTool::Text)
+                    | (CommandId::Balloon, LayerCanvasTool::Balloon)
                     | (CommandId::ScaleRotate, LayerCanvasTool::Transform)
                     | (CommandId::Hand, LayerCanvasTool::Hand)
                     | (CommandId::Zoom, LayerCanvasTool::Zoom)
@@ -4082,6 +4090,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Move => LayerCanvasTool::Move,
             CommandId::EditPoints => LayerCanvasTool::EditPoints,
             CommandId::Text => LayerCanvasTool::Text,
+            CommandId::Balloon => LayerCanvasTool::Balloon,
             _ => return None,
         })
     }
@@ -4587,6 +4596,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (HOST, false)
             }
             UiAction::Text { action } => return Ok(self.text_action(action)?),
+            UiAction::Balloon { action } => return Ok(self.balloon_action(action)?),
             UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
             UiAction::Gallery { action } => {
                 self.request(HostRequestKind::Gallery { action, dispatch_seq: self.active_dispatch_seq })?;
@@ -5953,6 +5963,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
+                }
+                if id == text_balloon::BALLOON_MARGIN {
+                    self.balloons.options.margin = None;
+                    self.refresh_tools();
+                    return Ok(self.changed(BRUSH, false));
                 }
                 let value = self.tool_numeric_default(&id).ok_or("This setting has no default")?;
                 let stored = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
@@ -7526,9 +7541,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok((BRUSH | DOCUMENT | COMMANDS, true));
         }
         if self.trying() && command == CommandId::ApplyTransform { return Ok((self.apply_trial()?, true)); }
-        if (self.rulers.prompt.is_some() || self.choosing_text_path()) && command == CommandId::CancelTransform {
+        if (self.rulers.prompt.is_some() || self.choosing_text_path() || self.choosing_balloon_target()) && command == CommandId::CancelTransform {
             self.cancel_perspective_prompt();
             self.cancel_text_path_choice();
+            self.cancel_balloon_pick();
             self.refresh_tools();
             return Ok((BRUSH | DOCUMENT | COMMANDS, true));
         }
@@ -7686,7 +7702,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ScaleRotate | CommandId::Ruler | CommandId::Figure | CommandId::LassoFill
             | CommandId::Hand | CommandId::Zoom | CommandId::RotateView
-            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints | CommandId::Text
+            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints | CommandId::Text | CommandId::Balloon
             | CommandId::Gradient | CommandId::EncloseFill | CommandId::PaintUnfilled
             | CommandId::AutoSelect | CommandId::Fill
             | CommandId::TonalSelect | CommandId::SelectionBrush | CommandId::Select
@@ -8824,7 +8840,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if id == refine_edge::EDGE_SIZE { return region_tools::RegionTools::default_value(id); }
         if id.starts_with("transform_") { return self.transform_default_value(id); }
         if id.starts_with("tonal_") { return self.selection_tools.options.tonal.reset_value(id).ok(); }
-        if id == "size" && self.layer_interaction.tool == LayerCanvasTool::Text { return Some(self.default_text_size() as f32); }
+        if id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon) { return Some(self.default_text_size() as f32); }
+        if id == text_balloon::BALLOON_MARGIN { return Some(text_balloon::default_margin_px(self.text_size()) as f32); }
         if let Some(value) = figures::FigureOptions::default_value(id) { return Some(value); }
         if id.starts_with("selection_") { return SelectionOptions::default_value(id); }
         if self.layer_interaction.tool.region().is_some() && id != "opacity"
@@ -8911,9 +8928,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None, 0)? {
             return Ok((regions, wake, false));
         }
-        if id == "size" && self.layer_interaction.tool == LayerCanvasTool::Text {
+        if id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon) {
             let change = self.set_text_size(value)?;
             return Ok((change.regions, change.canvas_wake, false));
+        }
+        if id == text_balloon::BALLOON_MARGIN {
+            self.set_balloon_margin_setting(value)?;
+            self.refresh_tools();
+            return Ok((BRUSH, false, false));
         }
         if id == "size" && self.set_vector_figure_width(value)? {
             return Ok((BRUSH, false, false));
@@ -9492,6 +9514,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.letter_settings()
         } else if self.layer_interaction.tool == LayerCanvasTool::Text {
             self.text_settings()
+        } else if self.layer_interaction.tool == LayerCanvasTool::Balloon {
+            self.balloon_settings()
         } else if let Some(width) = self.selected_vector_outline_width() {
             vec![ToolSetting {
                 preview: false,
@@ -9530,7 +9554,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference) {
             self.state.tool_actions.push(ToolSettingAction::new(CommandId::StopAtColors, true));
         }
-        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else if self.layer_interaction.tool == LayerCanvasTool::Text { self.text_options() } else { self.tonal_extra() };
+        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else if self.layer_interaction.tool == LayerCanvasTool::Text { self.text_options() } else if self.layer_interaction.tool == LayerCanvasTool::Balloon { self.balloon_options() } else { self.tonal_extra() };
         self.state.tool_extra.extend(self.perspective_face_option());
         self.state.changed_choices = self.changed_choices();
         self.state.layer_tools.mask_editing = self.mask_editing_view();
@@ -11220,6 +11244,7 @@ mod tests {
     include!("text_waiting_tests.rs");
     include!("text_shape_tests.rs");
     include!("text_path_tests.rs");
+    include!("text_balloon_tests.rs");
     include!("text_convert_tests.rs");
     include!("text_letters_tests.rs");
     include!("text_properties_tests.rs");

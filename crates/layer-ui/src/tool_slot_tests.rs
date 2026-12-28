@@ -607,7 +607,7 @@ fn shipped_paint_order_keeps_remembered_groups_in_their_slots() {
         Command { command: C::Pen }, Command { command: C::Pencil }, Command { command: C::Brush }, Command { command: C::Eraser },
         Command { command: C::Airbrush }, ToolSlot { slot: S::Blend }, Command { command: C::Liquify }, ToolSlot { slot: S::Retouch }, Divider,
         ToolSlot { slot: S::ManualSelection }, ToolSlot { slot: S::AutomaticSelection }, ToolSlot { slot: S::Fill }, ToolSlot { slot: S::Gradient }, Divider,
-        ToolSlot { slot: S::Operation }, ToolSlot { slot: S::Figure }, Command { command: C::Text }, ToolSlot { slot: S::Ruler },
+        ToolSlot { slot: S::Operation }, ToolSlot { slot: S::Figure }, ToolSlot { slot: S::Text }, ToolSlot { slot: S::Ruler },
         Command { command: C::Hand }, Command { command: C::Zoom }, Command { command: C::Eyedropper }, Color,
     ];
     for platform in Platform::ALL {
@@ -648,7 +648,7 @@ fn slot_menus_publish_only_member_choices_and_activate_their_leaf_tools() {
     let slots = [ToolSlotId::Drawing, ToolSlotId::Marquee, ToolSlotId::Lasso,
         ToolSlotId::AutomaticSelection, ToolSlotId::ManualSelection, ToolSlotId::Healing,
         ToolSlotId::PhotoFill, ToolSlotId::Fill, ToolSlotId::Blend, ToolSlotId::Retouch, ToolSlotId::Operation,
-        ToolSlotId::Figure, ToolSlotId::Ruler, ToolSlotId::Gradient, ToolSlotId::Paint, ToolSlotId::PhotoRetouch, ToolSlotId::Bucket];
+        ToolSlotId::Figure, ToolSlotId::Text, ToolSlotId::Ruler, ToolSlotId::Gradient, ToolSlotId::Paint, ToolSlotId::PhotoRetouch, ToolSlotId::Bucket];
     for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows] {
         let (mut s, panel, ids) = slot_fixture(platform, &slots);
         for (slot, tile) in slots.into_iter().zip(ids) {

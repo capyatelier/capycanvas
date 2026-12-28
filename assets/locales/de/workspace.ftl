@@ -741,6 +741,7 @@ workspace-tool-brush-set-description = Direkt zu diesem Pinselset wechseln
 workspace-refusal-brushes-changed-in-another-window = Pinsel wurden in einem anderen Fenster geändert. Versuchen Sie es erneut.
 workspace-tool-description-import-report = Prüfen, was aus der Originaldatei geändert oder nicht importiert wurde
 workspace-tool-description-adjust-letters = Einzelne Buchstaben verschieben, drehen, skalieren, umfärben und neu anordnen
+workspace-tool-description-balloon = Ziehen, um eine Sprechblase zu erstellen und darin zu schreiben
 workspace-tool-description-selection-snap = Male innerhalb des Motivs oder umrande es mit einem Lasso, um es bis zu seinen Kanten auszuwählen
 quick-menu-starter-name = Schnellmenü
 quick-menu-add-tab-menu = Tab hinzufügen

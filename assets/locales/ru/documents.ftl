@@ -517,3 +517,4 @@ documents-import-report-not-imported-photo-heading = Не импортирова
 documents-import-report-animation-timing = Тайминг анимации
 documents-import-report-first-frame-only = Кадры после первого
 documents-import-report-primary-image-only = Другие изображения в файле
+documents-balloon-layer-name = Облачко

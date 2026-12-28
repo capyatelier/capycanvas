@@ -65,6 +65,7 @@ pub enum LayerCanvasTool {
     Move,
     EditPoints,
     Text,
+    Balloon,
     Transform,
     Crop,
     Select,
@@ -111,7 +112,7 @@ impl std::hash::Hash for LayerCanvasTool {
             Self::Gradient { shape } => shape.hash(state),
             Self::Figure { shape, paint } => { shape.hash(state); std::mem::discriminant(&paint).hash(state); }
             Self::Ruler { kind } => kind.hash(state),
-            Self::Paint | Self::Move | Self::EditPoints | Self::Text | Self::Transform | Self::Crop | Self::Select
+            Self::Paint | Self::Move | Self::EditPoints | Self::Text | Self::Balloon | Self::Transform | Self::Crop | Self::Select
             | Self::LassoFill | Self::Hand | Self::Zoom | Self::RotateView | Self::PickVisible | Self::PickLayer | Self::RefineEdge => {}
         }
     }
@@ -2313,7 +2314,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
             return self.ruler_pen(event, p);
         }
-        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? || self.text_pen(event, p)? {
+        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? || self.balloon_pen(event, p)? || self.text_pen(event, p)? {
             return Ok(());
         }
         if self.layer_interaction.tool == LayerCanvasTool::Transform || self.operation.moving_pixels() || self.operation.moving_layer() {
@@ -2502,7 +2503,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
         let matching = self.cancel_match_picture();
-        let prompt = self.cancel_perspective_prompt() | self.cancel_text_path_choice();
+        let prompt = self.cancel_perspective_prompt() | self.cancel_text_path_choice() | self.cancel_balloon_pick();
         let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
         let answering = self.region_tools.snapping() || self.region_tools.lines.waiting();
@@ -2669,6 +2670,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.append_vector_path_overlay(segments);
         self.append_vector_points_overlay(segments);
         self.append_text_path_overlay(segments);
+        self.append_balloon_overlay(segments);
         self.append_text_overlay(segments);
         self.append_letter_overlay(segments);
         self.append_crop_overlay(segments);

@@ -5013,3 +5013,126 @@ fn inline_outlines_finish_progressively_without_threads_and_stop_deferring() {
     vecs.advance(editor.document().scene(), palette);
     assert!(!vecs.deferred, "idle frame after completion must not keep requesting frames");
 }
+
+#[test]
+fn balloon_all_bodies_tails_and_panel_cut_render_cleanly() {
+    use layer_core::authored::text::{BalloonBodyKind, BalloonRecipe, BalloonTailKind};
+    let mut stroke = Stroke::new(paint([0.08, 0.08, 0.1, 1.0]), 3.5);
+    (stroke.cap, stroke.join) = (Cap::Round, Join::Round);
+    let style = Arc::new(Style::new(vec![
+        PaintEntry::Fill(Fill { paint: paint([1.0, 0.99, 0.96, 1.0]), unknown: None }),
+        PaintEntry::Stroke(stroke),
+    ]));
+    let open = |p0: [f64; 2], p1: [f64; 2]| Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner(p0), Anchor::corner(p1)], false)]).unwrap());
+    let curved = |p0: [f64; 2], mid: [f64; 2], p1: [f64; 2]| {
+        let c0 = [(mid[0] - p0[0]) * (2.0 / 3.0), (mid[1] - p0[1]) * (2.0 / 3.0)];
+        let c1 = [(mid[0] - p1[0]) * (2.0 / 3.0), (mid[1] - p1[1]) * (2.0 / 3.0)];
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[
+            Anchor::new(p0, [0.0; 2], c0, AnchorKind::CORNER),
+            Anchor::new(p1, c1, [0.0; 2], AnchorKind::CORNER),
+        ], false)]).unwrap())
+    };
+    let drawn_hole = |ox: f64, oy: f64, w: f64| {
+        let outer = [[ox, oy], [ox + w, oy], [ox + w, oy + 90.0], [ox, oy + 90.0]].map(Anchor::corner);
+        let hole = [[ox + w * 0.3, oy + 25.0], [ox + w * 0.7, oy + 25.0], [ox + w * 0.7, oy + 65.0], [ox + w * 0.3, oy + 65.0]].map(Anchor::corner);
+        (Arc::new(PathGeometry::new(vec![Subpath::new(&outer, true), Subpath::new(&hole, true)]).unwrap()), FillRule::EvenOdd)
+    };
+    let (cols, rows, cw, ch) = (6u32, 7u32, 260.0f64, 195.0f64);
+    let extent = [cols * cw as u32, rows * ch as u32 + 490];
+    let mut records: Vec<Record> = Vec::new();
+    let mut next_id = 2u64;
+    for r in 0..6usize {
+        for c in 0..6usize {
+            let (ox, oy) = (c as f64 * cw + 22.0, r as f64 * ch + 18.0);
+            let frame = [ox, oy, if c == 5 { 115.0 } else { 150.0 }, 90.0];
+            let kind = match r {
+                0 => BalloonBodyKind::Ellipse,
+                1 => BalloonBodyKind::RoundedRect([18.0; 4]),
+                2 => BalloonBodyKind::Burst { reps: 12, depth: 0.25, phase: 0.0 },
+                3 => BalloonBodyKind::Cloud { reps: 10, depth: 0.9, phase: 0.0 },
+                4 => BalloonBodyKind::Wavy { reps: 8, depth: 0.15, phase: 0.0 },
+                _ => { let (g, rl) = drawn_hole(ox, oy, frame[2]); BalloonBodyKind::Drawn { geometry: g, rule: rl } }
+            };
+            let base = BalloonRecipe::single(kind, frame, 0.0, None).unwrap();
+            let a_bot = base.body(1).unwrap().attachment(0.5).unwrap().point;
+            let recipe = match c {
+                0 => base.add_tail(1, 0.5, open(a_bot, [a_bot[0] + 40.0, a_bot[1] + 62.0]), 22.0, BalloonTailKind::Pointed).unwrap().0,
+                1 => base.add_tail(1, 0.5, curved(a_bot, [a_bot[0] + 45.0, a_bot[1] + 28.0], [a_bot[0] + 10.0, a_bot[1] + 68.0]), 22.0, BalloonTailKind::Pointed).unwrap().0,
+                2 => base.add_tail(1, 0.5, open(a_bot, [a_bot[0] + 35.0, a_bot[1] + 55.0]), 16.0, BalloonTailKind::Round).unwrap().0,
+                3 => base.add_tail(1, 0.5, curved(a_bot, [a_bot[0] + 40.0, a_bot[1] + 25.0], [a_bot[0] + 55.0, a_bot[1] + 58.0]), 16.0, BalloonTailKind::Round).unwrap().0,
+                4 => base.add_tail(1, 0.5, curved(a_bot, [a_bot[0] + 25.0, a_bot[1] + 32.0], [a_bot[0] + 5.0, a_bot[1] + 72.0]), 20.0, BalloonTailKind::Bubbles { count: 3, last_fraction: 0.4 }).unwrap().0,
+                _ => {
+                    let (with2, b2) = base.add_body(BalloonBodyKind::Ellipse, [ox + 148.0, oy + 22.0, 82.0, 68.0], 0.0, None, 1.0).unwrap();
+                    let (a_frac, a_r) = with2.body(1).unwrap().nearest_attachment([ox + 189.0, oy + 56.0]).unwrap();
+                    let (b_frac, b_l) = with2.body(b2).unwrap().nearest_attachment([ox + 58.0, oy + 45.0]).unwrap();
+                    with2.add_tail(1, a_frac, open(a_r.point, b_l.point), 20.0, BalloonTailKind::Link { other_body: b2, other_attach: b_frac, other_width: 14.0 }).unwrap().0
+                }
+            };
+            records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), recipe, style.clone()).unwrap()));
+            next_id += 1;
+        }
+    }
+    let oy = 6.0 * ch + 18.0;
+    let overlap = BalloonRecipe::single(BalloonBodyKind::Ellipse, [22.0, oy, 130.0, 82.0], 0.0, None).unwrap()
+        .add_body(BalloonBodyKind::Cloud { reps: 10, depth: 0.9, phase: 0.0 }, [112.0, oy + 35.0, 120.0, 82.0], 0.0, None, 1.0).unwrap().0;
+    records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), overlap, style.clone()).unwrap()));
+    next_id += 1;
+
+    let grown = BalloonRecipe::single(BalloonBodyKind::Ellipse, [282.0, oy, 110.0, 70.0], 0.0, Some([282.0, oy])).unwrap()
+        .add_tail(1, 0.5, open([337.0, oy + 70.0], [337.0, oy + 145.0]), 20.0, BalloonTailKind::Pointed).unwrap().0
+        .with_body_scales(&[(1, 1.35)]).unwrap();
+    records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), grown, style.clone()).unwrap()));
+    next_id += 1;
+
+    let cut_rect = [585.0, oy - 10.0, 180.0, 165.0];
+    let cut_recipe = BalloonRecipe::single(BalloonBodyKind::Cloud { reps: 10, depth: 0.9, phase: 0.0 }, [542.0, oy, 160.0, 95.0], 0.0, None).unwrap()
+        .add_tail(1, 0.5, open([622.0, oy + 95.0], [650.0, oy + 150.0]), 22.0, BalloonTailKind::Pointed).unwrap().0;
+    let mut cut_path = PathItem::new_balloon(ItemId(next_id), cut_recipe, style.clone()).unwrap();
+    cut_path.clip = Some(Arc::new(rect_clip(cut_rect).unwrap()));
+    records.push(Record::Path(cut_path));
+    next_id += 1;
+
+    let aligned = BalloonRecipe::single(BalloonBodyKind::RoundedRect([14.0; 4]), [802.0, oy + 10.0, 120.0, 80.0], 0.0, None).unwrap()
+        .add_body(BalloonBodyKind::RoundedRect([14.0; 4]), [862.0, oy + 10.0, 120.0, 80.0], 0.0, None, 1.0).unwrap().0;
+    records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), aligned, style.clone()).unwrap()));
+    next_id += 1;
+
+    let multi = BalloonRecipe::single(BalloonBodyKind::Ellipse, [1062.0, oy, 110.0, 68.0], 0.0, None).unwrap();
+    let (multi, mb2) = multi.add_body(BalloonBodyKind::Cloud { reps: 9, depth: 0.9, phase: 0.0 }, [1175.0, oy + 18.0, 110.0, 68.0], 0.1, None, 1.0).unwrap();
+    let (multi, mb3) = multi.add_body(BalloonBodyKind::Burst { reps: 10, depth: 0.25, phase: 0.0 }, [1305.0, oy + 2.0, 110.0, 72.0], -0.1, None, 1.0).unwrap();
+    let (multi, mb4) = multi.add_body(BalloonBodyKind::Wavy { reps: 8, depth: 0.15, phase: 0.0 }, [1155.0, oy + 95.0, 130.0, 62.0], 0.0, None, 1.0).unwrap();
+    let (multi, _) = multi.add_tail(1, 0.5, open([1117.0, oy + 68.0], [1085.0, oy + 145.0]), 18.0, BalloonTailKind::Pointed).unwrap();
+    let (multi, _) = multi.add_tail(mb2, 0.25, open([1285.0, oy + 52.0], [1305.0, oy + 38.0]), 16.0, BalloonTailKind::Link { other_body: mb3, other_attach: 0.75, other_width: 14.0 }).unwrap();
+    let (multi, _) = multi.add_tail(mb4, 0.25, curved([1285.0, oy + 126.0], [1355.0, oy + 135.0], [1425.0, oy + 145.0]), 16.0, BalloonTailKind::Bubbles { count: 3, last_fraction: 0.4 }).unwrap();
+    records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), multi, style.clone()).unwrap()));
+    next_id += 1;
+
+    let oy8 = 7.0 * ch + 22.0;
+    for (i, kind) in [
+        BalloonBodyKind::Cloud { reps: 14, depth: 0.9, phase: 0.0 },
+        BalloonBodyKind::Burst { reps: 16, depth: 0.25, phase: 0.0 },
+        BalloonBodyKind::Wavy { reps: 14, depth: 0.15, phase: 0.0 },
+    ].into_iter().enumerate() {
+        let wide = BalloonRecipe::single(kind.clone(), [40.0 + i as f64 * 490.0, oy8, 360.0, 120.0], 0.0, None).unwrap();
+        records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), wide, style.clone()).unwrap()));
+        next_id += 1;
+        let tall = BalloonRecipe::single(kind, [175.0 + i as f64 * 490.0, oy8 + 165.0, 90.0, 270.0], 0.0, None).unwrap();
+        records.push(Record::Path(PathItem::new_balloon(ItemId(next_id), tall, style.clone()).unwrap()));
+        next_id += 1;
+    }
+    records.push(shape(1, [0.0, 0.0, extent[0] as f64, extent[1] as f64], [0.85, 0.89, 0.94, 1.0]));
+
+    let (editor, _) = document(extent, records);
+    let doc = editor.document();
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let pixels = native(&mut r, doc);
+    let w = extent[0] as usize;
+    let bg = pixels[0];
+    let cut_y = (oy + 45.0) as usize;
+    let px_out = pixels[cut_y * w + 560];
+    let px_edge = pixels[cut_y * w + 585];
+    let px_in = pixels[cut_y * w + 620];
+    assert!((px_out[0] - bg[0]).abs() < 0.02, "outside panel cut must show background {bg:?}, got {px_out:?}");
+    assert!(px_in[0] > 0.95 && px_in[1] > 0.95, "inside panel cut must show white fill, got {px_in:?}");
+    assert!(px_edge[0] > bg[0] - 0.05, "panel cut edge must not draw a dark stroke, got {px_edge:?}");
+}

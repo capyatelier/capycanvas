@@ -735,6 +735,7 @@ workspace-tool-brush-set-description = Chuyển trực tiếp sang bộ cọ nà
 workspace-refusal-brushes-changed-in-another-window = Cọ đã thay đổi ở cửa sổ khác. Hãy thử lại.
 workspace-tool-description-import-report = Xem những gì đã thay đổi hoặc chưa được nhập từ tệp gốc
 workspace-tool-description-adjust-letters = Di chuyển, xoay, đổi tỉ lệ, đổi màu và sắp xếp lại từng chữ cái
+workspace-tool-description-balloon = Kéo để tạo bóng thoại và nhập chữ bên trong
 workspace-tool-description-selection-snap = Vẽ bên trong chủ thể, hoặc vẽ quanh nó bằng công cụ chọn tự do, để chọn nó đến tận các cạnh
 quick-menu-starter-name = Menu nhanh
 quick-menu-add-tab-menu = Thêm thẻ

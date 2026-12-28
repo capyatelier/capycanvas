@@ -63,7 +63,8 @@ impl Visit {
         }
     }
     pub(super) fn on_path(&self) -> bool { self.frame.kind == FrameKind::Path }
-    fn wraps(&self) -> bool { self.frame.size.is_some() || !self.on_path() && !self.words.blank() }
+    pub(super) fn is_area(&self) -> bool { self.frame.kind == FrameKind::Area }
+    fn wraps(&self) -> bool { !self.is_area() && (self.frame.size.is_some() || !self.on_path() && !self.words.blank()) }
     fn held(&self, edge: Edge, plane: TextPlane) -> Held {
         if edge == Edge::Border || self.frame.size.is_some() { return Held { frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, plane }; }
         let [x0, y0, x1, y1] = self.bounds();
@@ -115,6 +116,24 @@ impl Visit {
 impl<R: CanvasRenderer> UiSession<R> {
     fn text_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
         let (visit, plane) = (self.typing.visit.as_ref()?, self.typing_plane()?);
+        if visit.is_area() {
+            if let Some(bv) = visit.balloon
+                && self.balloon_body_under(point).is_some_and(|(l, p, k)| l == bv.layer && p == bv.path_id && (bv.body_key == 0 || k == bv.body_key))
+            {
+                return Some(None);
+            }
+            if let Some(bv) = visit.balloon
+                && bv.body_key == 0
+                && self.closed_shape_under(point).is_some_and(|(l, p, _, _)| l == bv.layer && p == bv.path_id)
+            {
+                return Some(None);
+            }
+            let [x0, y0, x1, y1] = visit.bounds();
+            if plane.unmap(point).is_some_and(|[x, y]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y)) {
+                return Some(None);
+            }
+            return None;
+        }
         let bounds @ [x0, y0, x1, y1] = visit.bounds();
         let handles = visit.wraps().then(|| visit.side_handles(visit.outline(self.document_per_logical_point())));
         let grabbed = handles.into_iter().flatten().filter_map(|(at, end)| Some((far(plane.map(at)?, point), end)))
@@ -244,7 +263,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(Press::Draw { start, .. }) => {
                 let size = [(point[0] - start[0]).abs(), (point[1] - start[1]).abs()];
                 if size[0].max(size[1]) <= self.vector_drag_threshold() {
-                    return if self.begin_text_near(start, reach)? { Ok(()) } else { self.begin_text(start, None) };
+                    if self.begin_text_near(start, reach)? { return Ok(()); }
+                    if self.begin_text_in_closed_shape(start)? { return Ok(()); }
+                    return self.begin_text(start, None);
                 }
                 let least = self.text_size();
                 self.begin_text([start[0].min(point[0]), start[1].min(point[1])], Some(size.map(|side| side.max(least))))
