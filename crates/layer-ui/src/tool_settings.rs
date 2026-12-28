@@ -1758,7 +1758,7 @@ impl Blocked {
 
 fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> Option<crate::PenInput> {
     brush.mappings.iter().take(layer_core::MAX_BRUSH_MAPPINGS)
-        .find(|m| m.combine == BrushCombine::Replace && crate::brush_settings::target_setting(m.target) == Some(id))
+        .find(|m| m.combine == BrushCombine::Replace && m.when().is_empty() && crate::brush_settings::target_setting(m.target) == Some(id))
         .map(|m| crate::PenInput::of(m.sensor))
 }
 

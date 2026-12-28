@@ -104,6 +104,20 @@ fn angle_follows_names_every_turner_and_a_choice_leaves_one() {
 }
 
 #[test]
+fn a_value_that_the_pen_sets_only_while_it_stands_upright_can_be_set_by_hand() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    for preset in [DefaultBrushPreset::Sketcher, DefaultBrushPreset::Chisel, DefaultBrushPreset::BroadCharcoal, DefaultBrushPreset::WetSumi, DefaultBrushPreset::DryChiselMarker] {
+        let mut s = open_brush_settings(preset);
+        edit_brush(&mut s, A::Section { section: S::Tip });
+        let angle = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("angle").cloned().unwrap();
+        assert_eq!((angle(&s).enabled, angle(&s).pen_sets, angle(&s).basic), (true, false, true), "{preset:?}: a leaning pen turns the tip by its angle");
+        let before = s.engine.configured_brush().angle_radians;
+        s.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 33.0 }).unwrap();
+        assert!(s.engine.configured_brush().angle_radians != before && angle(&s).enabled, "{preset:?}");
+    }
+}
+
+#[test]
 fn a_setting_that_answers_an_input_twice_lists_both_with_the_range_of_each() {
     use crate::{BrushCurveKey, BrushSettingsAction as A, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::HogFlat);
