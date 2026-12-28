@@ -893,6 +893,7 @@ fn watermarks_skip_replays_and_reject_gaps_extensions_after_an_end_and_older_str
     assert!(Watermark::admit(Some(mark), &at(4, 4, 1, false)).is_err(), "a gap is rejected");
     let (_, ended) = Watermark::admit(Some(mark), &at(4, 3, 0, true)).unwrap();
     assert!(ended.closed && ended.accepted == 3);
+    assert_eq!(Watermark::admit(Some(mark), &at(4, 7, 0, true)).unwrap(), (0, ended), "a close whose earlier dabs were refused ends the wash at its last accepted dab");
     assert_eq!(Watermark::admit(Some(ended), &at(4, 2, 1, true)).unwrap(), (1, ended), "a repeated end is a no-op");
     assert!(Watermark::admit(Some(ended), &at(4, 3, 1, false)).is_err(), "an ended stroke cannot be extended");
     assert_eq!(Watermark::admit(Some(ended), &at(3, 0, 5, false)).unwrap(), (5, ended), "an older stroke injects nothing");
@@ -5275,6 +5276,10 @@ fn fine_watercolor_edges_do_not_darken_and_subcell_hairlines_stay_shift_invarian
 
 #[test]
 fn a_refused_threaded_wash_lift_closes_at_the_accepted_ordinal() {
+    for lift_in_its_own_frame in [false, true] { close_a_refused_wash(lift_in_its_own_frame); }
+}
+
+fn close_a_refused_wash(lift_in_its_own_frame: bool) {
     let extent = WIDE;
     let layer = paint_document(extent, "withdrawn wash lift");
     let mut r = crate::memory::memory_tests::renderer(layer.composition().color,
@@ -5297,7 +5302,9 @@ fn a_refused_threaded_wash_lift_closes_at_the_accepted_ordinal() {
             damage: dabs[1].bounds(), ..first },
     ];
     let _held = crate::memory::memory_tests::pin_every_free_byte(&mut r);
-    let refused = submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(layer.scene(), extent) });
+    let shown = if lift_in_its_own_frame { 1 } else { batches.len() };
+    let refused = submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches[..shown], ..packet(layer.scene(), extent) });
+    if lift_in_its_own_frame { batches.remove(0); }
     assert!(matches!(refused, Err(crate::GpuRasterError::StrokeMemory)), "the unsubmitted lift needs room for new wash tiles: {refused:?}");
     let refusal = r.drawn.refusal(stroke);
     assert_eq!(refusal, layer_render::Refusal { stroke, drawn: 1, hits: 0 });
@@ -5308,7 +5315,7 @@ fn a_refused_threaded_wash_lift_closes_at_the_accepted_ordinal() {
         dabs: &dabs, dab_batches: &batches,
         ..packet(layer.scene(), extent)
     }).unwrap();
-    assert_eq!(batches[0].first_stroke_dab, 1);
+    assert_eq!(batches[0].first_stroke_dab, if lift_in_its_own_frame { 2 } else { 1 });
     assert_eq!(r.wet.watermark(target), Some(Watermark { stroke, accepted: 1, closed: true }));
 }
 

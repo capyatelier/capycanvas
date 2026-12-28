@@ -834,15 +834,16 @@ impl Watermark {
     fn start(stroke: StrokeId) -> Self { Self { stroke, accepted: 0, closed: false } }
     pub(crate) fn admit(mark: Option<Self>, batch: &DabBatch) -> Result<(usize, Self), GpuRasterError> {
         let count = u64::from(batch.dab_count);
-        let through = batch.first_stroke_dab + count;
         let mark = match mark {
             Some(mark) if mark.stroke > batch.stroke_id => return Ok((count as usize, mark)),
             Some(mark) if mark.stroke == batch.stroke_id => mark,
             _ => Self::start(batch.stroke_id),
         };
-        if batch.first_stroke_dab > mark.accepted { return Err(GpuRasterError::Invariant("a watercolor batch skips dabs its wash never received")); }
+        let first = if count == 0 { mark.accepted } else { batch.first_stroke_dab };
+        let through = first + count;
+        if first > mark.accepted { return Err(GpuRasterError::Invariant("a watercolor batch skips dabs its wash never received")); }
         if mark.closed && through > mark.accepted { return Err(GpuRasterError::Invariant("a watercolor batch extends a stroke after its wash ended")); }
-        let skip = mark.accepted.saturating_sub(batch.first_stroke_dab).min(count) as usize;
+        let skip = (mark.accepted - first).min(count) as usize;
         Ok((skip, Self { accepted: mark.accepted.max(through), closed: mark.closed || batch.stroke_end, ..mark }))
     }
 }
