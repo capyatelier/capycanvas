@@ -17,6 +17,7 @@ icu_properties = { version = "2.3.0", default-features = false, features = ["com
 harfrust = { version = "0.15.0", default-features = false, features = ["std"] }
 read-fonts = { version = "0.46.0", default-features = false, features = ["std"] }
 libm = "0.2.16"
+png = "=0.18.1"
 sha2 = "=0.11.0"
 
 [dev-dependencies]

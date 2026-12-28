@@ -2186,6 +2186,7 @@ dependencies = [
  "libm",
  "parlance",
  "parley_engine",
+ "png 0.18.1",
  "read-fonts",
  "sha2 0.11.0",
 ]

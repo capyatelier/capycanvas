@@ -748,6 +748,23 @@ impl PaintSink for ColrRasterSink<'_> {
     }
 }
 
+const LARGEST_PNG_LETTER: u32 = 1024;
+
+fn read_png_letter(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = reader.info().size();
+    if width.max(height) > LARGEST_PNG_LETTER {
+        return None;
+    }
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    if reader.next_frame(&mut pixels).ok()?.color_type == png::ColorType::GrayscaleAlpha {
+        pixels = pixels.as_chunks::<2>().0.iter().flat_map(|&[shade, alpha]| [shade, shade, shade, alpha]).collect();
+    }
+    Some((width, height, pixels))
+}
+
 pub fn extract_color_visual(
     face: &InstantiatedFace,
     gid: GlyphId,
@@ -852,8 +869,7 @@ pub fn extract_color_visual(
         .bitmap_strikes()
         .select_bitmap(gid, Some(effective_px as f32))
     {
-        let w = bm.width();
-        let h = bm.height();
+        let (mut w, mut h) = (bm.width(), bm.height());
         if w == 0 || h == 0 {
             return None;
         }
@@ -898,7 +914,10 @@ pub fn extract_color_visual(
                     }
                 }
             }
-            Pixels::Png(_) => return None,
+            Pixels::Png(bytes) => {
+                (w, h, rgba8) = read_png_letter(bytes)?;
+                has_cov = rgba8.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0);
+            }
         }
         let ppem_x = f64::from(bm.ppem_x().max(1));
         let ppem_y = f64::from(bm.ppem_y().max(1));

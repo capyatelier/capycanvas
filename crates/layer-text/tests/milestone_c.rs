@@ -1545,6 +1545,10 @@ fn build_colrv0_font() -> Arc<[u8]> {
 }
 
 fn build_cbdt_bitmap_emoji_font(emoji: &str) -> Arc<[u8]> {
+    build_cbdt_font(emoji, 1, &[0u8, 220, 255, 255].repeat(400))
+}
+
+fn build_cbdt_font(emoji: &str, image_format: u16, picture: &[u8]) -> Arc<[u8]> {
     let mut glyphs = build_simple_specs(emoji, 1000);
     glyphs[0].rect = None;
     let w = 20u8;
@@ -1557,10 +1561,8 @@ fn build_cbdt_bitmap_emoji_font(emoji: &str) -> Arc<[u8]> {
     cbdt.push(0u8);
     cbdt.push(16u8);
     cbdt.push(20u8);
-    for _ in 0..(usize::from(w) * usize::from(h)) {
-        cbdt.extend_from_slice(&[0u8, 220, 255, 255]);
-    }
-    let data_len = (5 + usize::from(w) * usize::from(h) * 4) as u32;
+    cbdt.extend_from_slice(picture);
+    let data_len = (5 + picture.len()) as u32;
 
     let mut cblc = Vec::new();
     cblc.extend_from_slice(&3u16.to_be_bytes());
@@ -1585,7 +1587,7 @@ fn build_cbdt_bitmap_emoji_font(emoji: &str) -> Arc<[u8]> {
     cblc.extend_from_slice(&8u32.to_be_bytes());
 
     cblc.extend_from_slice(&1u16.to_be_bytes());
-    cblc.extend_from_slice(&1u16.to_be_bytes());
+    cblc.extend_from_slice(&image_format.to_be_bytes());
     cblc.extend_from_slice(&4u32.to_be_bytes());
     cblc.extend_from_slice(&0u32.to_be_bytes());
     cblc.extend_from_slice(&data_len.to_be_bytes());
@@ -1692,6 +1694,42 @@ fn an_emoji_comes_from_the_chosen_font_only_when_that_draws_all_of_it_in_color()
         let Outcome::Ready(laid) = composer.compose(&input, &fonts, &mut Work::default()) else { panic!("{chosen} {text:?}") };
         let face = laid.result.clusters[0].primary_face.unwrap() as usize;
         assert_eq!(laid.result.faces[face].descriptor.catalog.as_deref(), Some(drawn), "{chosen} {text:?}");
+    }
+}
+
+#[test]
+fn letters_a_font_stores_as_png_pictures_are_drawn() {
+    let (red, blue) = ([250, 40, 30], [20, 60, 240]);
+    let picture = |color: png::ColorType, of: &dyn Fn([u8; 3]) -> Vec<u8>| {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 20, 20);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        if color == png::ColorType::Indexed { encoder.set_palette([red, blue].concat()); }
+        encoder.write_header().unwrap().write_image_data(&[of(red).repeat(200), of(blue).repeat(200)].concat()).unwrap();
+        [(bytes.len() as u32).to_be_bytes().to_vec(), bytes].concat()
+    };
+    let gray = |pixel: [u8; 3]| [pixel[0]; 3];
+    for (png, wanted) in [
+        (picture(png::ColorType::Rgba, &|c| [c.as_slice(), &[128]].concat()), Some([(red, 128), (blue, 128)])),
+        (picture(png::ColorType::Rgb, &|c| c.to_vec()), Some([(red, 255), (blue, 255)])),
+        (picture(png::ColorType::Indexed, &|c| vec![u8::from(c == blue)]), Some([(red, 255), (blue, 255)])),
+        (picture(png::ColorType::Grayscale, &|c| vec![c[0]]), Some([(gray(red), 255), (gray(blue), 255)])),
+        ([[0, 0, 0, 9].as_slice(), b"no pixels"].concat(), None),
+    ] {
+        let mut fonts = MemoryFontSource::new();
+        fonts.add_font_bytes(build_cbdt_font("😀", 17, &png), 0, Some("pictures"), FontOrigin::Library, false);
+        let mut font = FontDescriptor::new(vec![Arc::from("pictures")]);
+        font.catalog = Some(Arc::from("pictures"));
+        let story = Story::plain("😀", font, CharStyle { size: Some(40.0), ..CharStyle::new(0) }, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+        let input = ComposeInput::new(Arc::new(story), Arc::new(Frame::point()));
+        let Outcome::Ready(laid) = Composer::new().compose(&input, &fonts, &mut Work::default()) else { panic!("the font is there") };
+        let drawn = laid.media.first().map(|media| {
+            assert_eq!([media.width, media.height], [20, 20]);
+            [0, 399].map(|at| { let [r, g, b, a] = media.rgba8.as_chunks::<4>().0[at]; ([r, g, b], a) })
+        });
+        assert_eq!(drawn, wanted);
+        assert_eq!(laid.result.playback.ink.len(), usize::from(wanted.is_some()));
     }
 }
 
