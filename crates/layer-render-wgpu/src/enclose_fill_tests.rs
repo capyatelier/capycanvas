@@ -380,7 +380,7 @@ fn regions_whose_coverage_exceeds_the_device_are_refused_and_the_renderer_keeps_
     let mut query = request(RegionSource::Composite, rectangle([0, 0, 1, 1]), Default::default(), 0.);
     query.enclosure = None;
     assert!(matches!(r.request_region(query.clone().into()), Err(GpuRasterError::SizeOverflow)));
-    assert_eq!(r.regions.as_ref().unwrap().flood.storage_bytes(), 48);
+    assert_eq!(r.regions.as_ref().unwrap().flood.storage_bytes(), crate::flood::Flood::new(&r.device).storage_bytes(), "a refused region keeps nothing");
     let alpha = vec![0.; (extent[0] * extent[1]) as usize];
     frame(&mut r, &uniform_document(extent, &alpha), extent);
     check(&receive_request(&mut r, query), &vec![255; alpha.len()], extent);
