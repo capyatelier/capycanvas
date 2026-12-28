@@ -5054,6 +5054,7 @@ fn small_washes_that_finish_well_within_the_period_lift_a_floored_cap_toward_wha
 fn pinned_renderer(color: layer_core::color::DocumentColor) -> Result<WgpuRasterizer, crate::GpuRasterError> {
     let mut renderer = WgpuRasterizer::new_native_headless(color)?;
     renderer.set_gpu_clock(Arc::new(|| 0));
+    pollster::block_on(renderer.device.compilation().unwrap().prepare_all(super::pipelines(&renderer).deferred_kernels())).unwrap();
     Ok(renderer)
 }
 
