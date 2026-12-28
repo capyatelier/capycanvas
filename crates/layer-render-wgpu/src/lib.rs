@@ -153,6 +153,8 @@ mod taper_tests;
 #[cfg(test)]
 mod symmetry_tests;
 #[cfg(test)]
+mod stamp_lead_tests;
+#[cfg(test)]
 mod delivered_pixel_tests;
 #[cfg(test)]
 mod stroke_start_tests;
@@ -188,6 +190,7 @@ mod selection_refine;
 mod selection_paint;
 mod selection_previews;
 mod selection_readback;
+mod stamp_lead;
 mod tonal;
 mod telemetry;
 pub use frame_timing::{GpuFrameSample, GpuFrameTimer, GpuFrameTimingStats};
@@ -1351,6 +1354,7 @@ pub struct WgpuRasterizer {
     metrics: GpuRasterMetrics,
     telemetry: telemetry::Telemetry,
     frame_pace: frame_pace::FramePace,
+    stamp_lead: Vec<stamp_lead::StampLead>,
     ready_since: Option<web_time::Instant>,
 }
 
@@ -1557,6 +1561,7 @@ impl WgpuRasterizer {
             startup: None,
             telemetry,
             frame_pace: Default::default(),
+            stamp_lead: Vec::new(),
             ready_since: None,
             adapter,
             device,
@@ -5668,12 +5673,13 @@ impl WgpuRasterizer {
         {
             self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::IntentionalEmpty));
         }
+        let stamp_lead = std::mem::take(&mut self.stamp_lead);
         self.encode_mask_dabs(
             &mut encoder,
             packet,
             original_batches,
             &committed_preview,
-            false,
+            None,
         )?;
         if self.stamp.merge_pending() && self.settling.is_none() {
             self.settling = Some(artwork::PendingFrame::new(
@@ -5989,24 +5995,13 @@ impl WgpuRasterizer {
             self.prepare_preview_cells(&old_preview,&new_preview);
         }
         if live_preview_preflight.is_none() {
-            let allow_speculative = self.frame_pace.allow_stamp_preview();
             for batch in &stamp_previews {
-                if !allow_speculative && !batch.held_preview && !batch.stroke_start {
-                    continue;
-                }
                 let allow_display_preview = stamp_previews
                     .iter()
                     .filter(|other| other.target == batch.target && other.stroke_id == batch.stroke_id)
                     .count()
                     == 1;
-                let d = self.encode_stamp_batch(
-                    &mut encoder,
-                    batch,
-                    packet.dabs,
-                    true,
-                    requested_view,
-                    allow_display_preview,
-                )?;
+                let d = self.encode_stamp_preview(&mut encoder, packet, batch, &stamp_lead, allow_display_preview)?;
                 if !d.is_empty() {
                     stamp_extra_damage.push((batch.target, d));
                     dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, d, packet.document_extent));
@@ -6014,7 +6009,7 @@ impl WgpuRasterizer {
             }
         }
         if !nonstamp_live_preview_deferred {
-            self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,true)?;
+            self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,Some(&stamp_lead))?;
         }
         if !nonstamp_live_preview_deferred && !new_preview_ids.is_empty() && !reuse_preview && (fill_preview.is_none() || fill_changed) {
             for page in &mut self.preview_coverage_pages {

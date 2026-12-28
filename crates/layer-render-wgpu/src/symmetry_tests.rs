@@ -5,15 +5,15 @@ use layer_core::{BrushSnapshot, BrushStabilization, BrushTaper, DefaultBrushPres
 use layer_engine::{CanvasEngine, InputProducer, PenEvent};
 
 const EXTENT: [u32; 2] = [512, 512];
-type Canvas = (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>);
+pub(crate) type Canvas = (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>);
 
 fn guide(mode: SymmetryMode, sections: u8) -> RulerGeometry { guide_at(256., mode, sections) }
 
-fn guide_at(middle: f32, mode: SymmetryMode, sections: u8) -> RulerGeometry {
+pub(crate) fn guide_at(middle: f32, mode: SymmetryMode, sections: u8) -> RulerGeometry {
     RulerGeometry::Symmetry { center: Point { x: middle, y: middle }, end: Point { x: middle, y: 0. }, mode, sections }
 }
 
-fn set_guide(canvas: &mut Canvas, geometry: Option<RulerGeometry>) {
+pub(crate) fn set_guide(canvas: &mut Canvas, geometry: Option<RulerGeometry>) {
     let rulers = geometry.map(|geometry| Ruler::new(PortableId::random(), geometry)).into_iter().collect();
     let edit = canvas.1.document().ruler_edit(rulers).unwrap();
     canvas.1.apply_edit(edit).unwrap();
@@ -22,7 +22,7 @@ fn set_guide(canvas: &mut Canvas, geometry: Option<RulerGeometry>) {
 
 fn canvas(feedback: bool) -> Canvas { canvas_of(EXTENT, feedback) }
 
-fn canvas_of(extent: [u32; 2], feedback: bool) -> Canvas {
+pub(crate) fn canvas_of(extent: [u32; 2], feedback: bool) -> Canvas {
     let mut document = paint_document(extent, "symmetry");
     let select = document.select_occurrence_edit(occurrence_id(&document)).unwrap();
     document.apply(select).unwrap();

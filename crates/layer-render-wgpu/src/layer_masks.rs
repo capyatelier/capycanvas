@@ -542,8 +542,9 @@ impl WgpuRasterizer {
         packet: FramePacket<'_>,
         batches: &[DabBatch],
         committed: &[(SourceTarget, u32)],
-        prediction:bool,
+        stamp_lead: Option<&[crate::stamp_lead::StampLead]>,
     ) -> Result<(), GpuRasterError> {
+        let prediction = stamp_lead.is_some();
         let scene = packet.scene;
         for (index, batch) in batches
             .iter()
@@ -594,13 +595,12 @@ impl WgpuRasterizer {
                         live.mode == layer_render::LiveEditFrameMode::Preview && live.target == batch.target
                     });
                 if !handled_by_live_preview {
-                    if batch.dab_count > 0
-                        && (!prediction
-                            || batch.held_preview
-                            || batch.stroke_start
-                            || self.frame_pace.allow_stamp_preview())
-                    {
-                        self.encode_stamp_batch(encoder, batch, packet.dabs, prediction, packet.view, false)?;
+                    if batch.dab_count > 0 {
+                        if let Some(lead) = stamp_lead {
+                            self.encode_stamp_preview(encoder, FramePacket { dab_batches: batches, ..packet }, batch, lead, false)?;
+                        } else {
+                            self.encode_stamp_batch(encoder, batch, packet.dabs, false, packet.view, false)?;
+                        }
                     }
                     if !prediction && batch.stroke_end {
                         let cooperative = packet.commit_rasters

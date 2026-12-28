@@ -81,6 +81,20 @@ pub(crate) fn draw(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputP
     settle(engine);
 }
 
+pub(crate) fn hold_frame_in_flight(r: &mut WgpuRasterizer) -> submission::CommandEncoder {
+    r.wait_idle().unwrap();
+    r.frame_pace.pin(
+        crate::frame_pace::FASTEST_INTERVAL_MS,
+        [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
+    );
+    let pending = submission::CommandEncoder::new(&r.device, &Default::default());
+    r.frame_pace.start(&r.device, &r.queue);
+    r.frame_pace.begin(true);
+    r.frame_pace.submitted(&pending, web_time::Instant::now(), 0, false);
+    assert!(!r.frame_pace.allow_stamp_preview());
+    pending
+}
+
 fn estimated(events: &[PenEvent], index: usize) -> (Vec<PenEvent>, PenEvent) {
     let mut estimated = events.to_vec();
     estimated[index].flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
@@ -734,20 +748,6 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
         (input, e)
     };
 
-    let hold_in_flight = |r: &mut WgpuRasterizer| {
-        r.wait_idle().unwrap();
-        r.frame_pace.pin(
-            crate::frame_pace::FASTEST_INTERVAL_MS,
-            [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
-        );
-        let pending = submission::CommandEncoder::new(&r.device, &Default::default());
-        r.frame_pace.start(&r.device, &r.queue);
-        r.frame_pace.begin(true);
-        r.frame_pace.submitted(&pending, web_time::Instant::now(), 0, false);
-        assert!(!r.frame_pace.allow_stamp_preview());
-        pending
-    };
-
     let push_sample = |input: &mut InputProducer<PenEvent>,
                        seq: &mut u64,
                        tool: layer_engine::ToolKind,
@@ -804,18 +804,20 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
                 e.backend_mut().wait_idle().unwrap();
                 e.render_frame_for(now, now + 16_000_000).unwrap();
                 assert!(e.backend().stamp.has_preview(), "curve={curve} x={:.0}: baseline preview must exist before in-flight check", pos.x);
-                let pending = hold_in_flight(e.backend_mut());
                 let mut pos2 = pos;
-                for dt in [10u64, 20, 30, 40] {
+                for dt in (10..=400u64).step_by(10) {
                     let t2 = (t_ms + dt).min(total_ms);
                     pos2 = at((t2 as f32 / total_ms as f32).min(1.0));
-                    push_sample(&mut input, &mut seq, layer_engine::ToolKind::Mouse, 0.5, PenPhase::Move, start_ns + t2 * 1_000_000, pos2);
+                    let now2 = start_ns + t2 * 1_000_000;
+                    push_sample(&mut input, &mut seq, layer_engine::ToolKind::Mouse, 0.5, PenPhase::Move, now2, pos2);
+                    if dt % 40 == 0 {
+                        let pending = hold_frame_in_flight(e.backend_mut());
+                        e.render_frame_for(now2, now2 + 16_000_000).unwrap();
+                        drop(pending);
+                        e.backend_mut().wait_idle().unwrap();
+                    }
                 }
-                skip_until_ms = t_ms + 40;
-                let now2 = start_ns + skip_until_ms * 1_000_000;
-                e.render_frame_for(now2, now2 + 16_000_000).unwrap();
-                drop(pending);
-                e.backend_mut().wait_idle().unwrap();
+                skip_until_ms = t_ms + 400;
                 e.backend_mut().frame_pace.pin(
                     crate::frame_pace::FASTEST_INTERVAL_MS,
                     [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
@@ -875,14 +877,17 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
     e.backend_mut().wait_idle().unwrap();
     e.render_frame_for(start_ns + 400_000_000, start_ns + 416_000_000).unwrap();
     assert!(e.backend().stamp.has_preview(), "untapered pen stroke renders speculative preview when gate is open");
-    let pending = hold_in_flight(e.backend_mut());
-    push_sample(&mut input, &mut seq, layer_engine::ToolKind::Pen, 0.6, PenPhase::Move, start_ns + 410_000_000, layer_core::Point { x: 676., y: 310. });
-    e.render_frame_for(start_ns + 416_000_000, start_ns + 432_000_000).unwrap();
-    drop(pending);
-    e.backend_mut().wait_idle().unwrap();
+    for i in 41..=46u64 {
+        let t_ns = start_ns + i * 10_000_000;
+        push_sample(&mut input, &mut seq, layer_engine::ToolKind::Pen, 0.6, PenPhase::Move, t_ns, layer_core::Point { x: 430. + 6. * i as f32, y: 310. });
+        let pending = hold_frame_in_flight(e.backend_mut());
+        e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+        drop(pending);
+        e.backend_mut().wait_idle().unwrap();
+    }
     assert!(
         !e.backend().stamp.has_preview(),
-        "untapered pen stroke keeps dropping speculative stamp preview under frame_pace pressure"
+        "an untapered pen stroke draws no new stamps ahead of the pen while frames wait for the GPU"
     );
 }
 
@@ -1083,15 +1088,19 @@ fn waiting_pen_up_paintbrush_keeps_end_dab_visible_with_frame_in_flight() {
         push_sample(&mut input, &mut seq, phase, t_ns, [x, 420.], p);
         if i % 3 == 2 {
             e.backend_mut().inner.wait_idle().unwrap();
+            let pending = (i > 12).then(|| hold_frame_in_flight(&mut e.backend_mut().inner));
             e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+            drop(pending);
         }
     }
     t_ns += 4_000_000;
     push_sample(&mut input, &mut seq, PenPhase::Up, t_ns, [720., 420.], 0.0);
     assert_eq!(e.frame_demand(), FrameDemand::Animate, "one frame with held_preview is due after Up reaches head");
-    e.backend_mut().inner.wait_idle().unwrap();
+    let pending = hold_frame_in_flight(&mut e.backend_mut().inner);
     e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+    drop(pending);
     e.backend_mut().inner.wait_idle().unwrap();
+    let first = e.backend_mut().inner.readback_srgb_rgba8().unwrap();
     assert_ne!(e.frame_demand(), FrameDemand::Animate, "engine stops animating once the waiting pen-up frame is drawn");
     wait_until("backend settles to Wait while pen-up waits", || {
         let demand = e.frame_demand();
@@ -1106,18 +1115,9 @@ fn waiting_pen_up_paintbrush_keeps_end_dab_visible_with_frame_in_flight() {
     });
     assert!(e.backend().inner.stamp.has_preview(), "waiting pen-up draws the unfinalized end dab");
     let expected = e.backend_mut().inner.readback_srgb_rgba8().unwrap();
+    assert_eq!(first, expected, "a waiting pen-up shows its end dab in its first frame, with a frame in flight");
 
-    let inner = &mut e.backend_mut().inner;
-    inner.wait_idle().unwrap();
-    inner.frame_pace.pin(
-        crate::frame_pace::FASTEST_INTERVAL_MS,
-        [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
-    );
-    let pending = submission::CommandEncoder::new(&inner.device, &Default::default());
-    inner.frame_pace.start(&inner.device, &inner.queue);
-    inner.frame_pace.begin(true);
-    inner.frame_pace.submitted(&pending, web_time::Instant::now(), 0, false);
-    assert!(!inner.frame_pace.allow_stamp_preview());
+    let pending = hold_frame_in_flight(&mut e.backend_mut().inner);
 
     t_ns += 16_666_667;
     e.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
