@@ -24,10 +24,11 @@ use crate::text::walk::{
     refine_x_list_kerning, walk_svg_text,
 };
 use layer_core::authored::text::{
-    CharStyle, CoverageRef, FamilyClass, FitAdjust, FitSpan, FontSlant, Frame, FrameKind, Gradient,
-    GradientBox, OutlineSegment, PenAnchor, PenSpan, ResultCluster, ResultDraw, ResultInstance, ResultMode,
-    ResultStamp, Span, SpanBody, Story, TextAlign, TextItem, TextOutline, TextPlayback, TextRange,
-    TextResult, UprightMode, UprightSpan, WritingMode, canon_f64, has_hard_break,
+    CharStyle, CoverageRef, FamilyClass, FitAdjust, FitSpan, FontDescriptor, FontSlant, Frame,
+    FrameKind, Gradient, GradientBox, OutlineSegment, PenAnchor, PenSpan, ResultCluster,
+    ResultDraw, ResultInstance, ResultMode, ResultStamp, Span, SpanBody, Story, TextAlign,
+    TextItem, TextOutline, TextPlayback, TextRange, TextResult, UprightMode, UprightSpan,
+    WritingMode, canon_f64, has_hard_break,
 };
 use layer_core::authored::vector::{Fill, FillRule, ItemId, Paint, PaintEntry, Stroke, Style};
 use layer_core::authored::{Affine64, Image, ImportReportKind, ImportTextSetting, bounded_name};
@@ -1144,36 +1145,6 @@ fn compose_walked_text(
         .iter()
         .map(|&setting| ImportReportKind::TextSettingNotKept { setting })
         .collect();
-    for &(_, style_idx) in walked.story.runs.iter() {
-        if let Some(cs) = walked.story.chars.get(style_idx as usize)
-            && let Some(si) = cs.stand_in.as_deref()
-            && si.face != cs.face
-            && let Some(asked) = walked.story.fonts.get(cs.face as usize)
-            && let Some(drawn) = walked.story.fonts.get(si.face as usize)
-            && let Some(wanted) = asked
-                .families
-                .iter()
-                .find(|f| !fonts::is_generic_family(f))
-                .or_else(|| asked.postscript.as_ref().filter(|p| !fonts::is_generic_family(p)))
-            && let Some(used) = drawn.families.first()
-            && !wanted.eq_ignore_ascii_case(used)
-        {
-            let renamed = font_library::library()
-                .find(wanted, font_library::Stated::default())
-                .is_some_and(|f| {
-                    f.stand_in.is_none() && drawn.catalog.as_deref() == Some(f.font.id.as_str())
-                });
-            if !renamed {
-                let note = ImportReportKind::StandInFont {
-                    wanted: wanted.to_string(),
-                    used: used.to_string(),
-                };
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
-        }
-    }
 
     let ComposedLetters { mut result, media, letters_box: outlined_box } = match check_supported(&walked.story, &frame) {
         Ok(()) => {
@@ -1201,11 +1172,12 @@ fn compose_walked_text(
                         if !notes.contains(&note) {
                             notes.push(note);
                         }
-                        match compose_source_outlines(&walked.story, &frame, &combined, cancelled)? {
+                        match compose_source_outlines(&walked.story, &frame, &combined, cancelled, &mut notes)? {
                             Some(built) => built,
                             None => return Ok(None),
                         }
                     } else {
+                        collect_font_report_notes(&walked.story, &proposal.result, &combined, &mut notes);
                         if let Some(grown) = proposal.auto_block {
                             frame.size = Some(grown.new_size);
                             placement = grown.new_placement;
@@ -1240,7 +1212,7 @@ fn compose_walked_text(
                     }
                 }
             }
-            match compose_source_outlines(&walked.story, &frame, &combined, cancelled)? {
+            match compose_source_outlines(&walked.story, &frame, &combined, cancelled, &mut notes)? {
                 Some(built) => built,
                 None => return Ok(None),
             }
@@ -1382,28 +1354,64 @@ fn letters_box(result: &TextResult) -> Option<[f64; 4]> {
     cells.reduce(united)
 }
 
-fn has_missing_printable_glyphs(story: &Story, result: &TextResult) -> bool {
-    let text = story.text.as_ref();
-    for cl in result.clusters.iter() {
-        if cl.source.aux.is_some() || cl.primary_face.is_some() {
-            continue;
-        }
-        let s = cl.source.base.start as usize;
-        let e = cl.source.base.end().unwrap_or(cl.source.base.start) as usize;
-        if let Some(slice) = text.get(s..e)
-            && slice.chars().any(|ch| {
-                !ch.is_whitespace()
-                    && !ch.is_control()
-                    && !matches!(
-                        ch,
-                        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FE00}'..='\u{FE0F}'
-                    )
-            })
-        {
-            return true;
+fn face_display_name(descriptor: &FontDescriptor) -> Option<String> {
+    if let Some(id) = descriptor.catalog.as_deref()
+        && let Some(font) = font_library::library().font(id)
+    {
+        return Some(font.name.clone());
+    }
+    descriptor
+        .families
+        .first()
+        .or(descriptor.postscript.as_ref())
+        .map(|s| s.to_string())
+}
+
+fn collect_font_report_notes(
+    story: &Story,
+    result: &TextResult,
+    fonts: &dyn FontSource,
+    notes: &mut Vec<ImportReportKind>,
+) {
+    let is_renamed = |asked: &FontDescriptor, _: &CharStyle, drawn: &FontDescriptor| {
+        asked
+            .families
+            .iter()
+            .find(|f| !fonts::is_generic_family(f))
+            .or_else(|| asked.postscript.as_ref().filter(|p| !fonts::is_generic_family(p)))
+            .and_then(|wanted| font_library::library().find(wanted, font_library::Stated::default()))
+            .is_some_and(|f| f.stand_in.is_none() && drawn.catalog.as_deref() == Some(f.font.id.as_str()))
+    };
+    for used in layer_text::fonts::replaced_font_uses(
+        story,
+        Some(result),
+        (0, story.text.len()),
+        fonts,
+        is_renamed,
+        fonts::is_generic_family,
+    ) {
+        let note = match used {
+            layer_text::fonts::ReplacedFont::Unrendered => {
+                ImportReportKind::TextSettingNotKept { setting: ImportTextSetting::Font }
+            }
+            layer_text::fonts::ReplacedFont::StandIn { wanted, drawn, .. } => {
+                let Some(name) = face_display_name(drawn) else { continue };
+                if wanted.eq_ignore_ascii_case(&name) {
+                    continue;
+                }
+                ImportReportKind::StandInFont { wanted: wanted.to_string(), used: name }
+            }
+        };
+        if !notes.contains(&note) {
+            notes.push(note);
         }
     }
-    false
+}
+
+fn has_missing_printable_glyphs(story: &Story, result: &TextResult) -> bool {
+    layer_text::fonts::drawn_fonts(story, result, (0, story.text.len()))
+        .iter()
+        .any(|style| style.has_unrendered)
 }
 
 fn raster_emoji_clusters(result: &TextResult) -> HashSet<u64> {
@@ -1597,6 +1605,7 @@ fn compose_source_outlines(
     frame: &Frame,
     fonts: &dyn FontSource,
     cancelled: &AtomicBool,
+    notes: &mut Vec<ImportReportKind>,
 ) -> Result<Option<ComposedLetters>, SvgImportError> {
     let text_len = story.text.len();
     let mut pens: Vec<(usize, Option<&PenSpan>)> = story
@@ -1647,6 +1656,7 @@ fn compose_source_outlines(
         let mut work = Work::with_cancel(cancelled);
         match composer.compose(&input, fonts, &mut work) {
             Outcome::Ready(mut prop) => {
+                collect_font_report_notes(&sub, &prop.result, fonts, notes);
                 let adv_x: f64 = prop.result.clusters.iter().map(|c| c.advance[0]).sum();
                 let adv_y: f64 = prop.result.clusters.iter().map(|c| c.advance[1]).sum();
                 let mut growth = 0.0;

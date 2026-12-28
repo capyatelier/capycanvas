@@ -1446,3 +1446,219 @@ impl FontSource for MemoryFontSource {
             .map_or(Load::Unavailable, Load::Ready)
     }
 }
+
+pub fn has_visible_letters(slice: &str) -> bool {
+    slice.chars().any(|ch| {
+        !ch.is_whitespace() && !ch.is_control()
+            && !matches!(ch, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FE00}'..='\u{FE0F}')
+    })
+}
+
+pub fn best_match_candidate(asked: &FontDescriptor, fonts: &dyn FontSource) -> Result<Candidate, bool> {
+    let query = Query {
+        descriptor: asked.clone(), axes: Vec::new(), language: "und".into(), script: Tag4(*b"Zyyy"),
+        sequence: String::new(), presentation: GlyphPresentation::Text, allow_fallback: false, require_verified: false,
+    };
+    let mut found = fonts.candidates(&query);
+    let best = rank_candidates(&query, &found.entries).first().map(|best| best.candidate_index);
+    best.map(|index| found.entries.swap_remove(index)).ok_or(found.pending_index.is_some())
+}
+
+#[derive(Clone, Debug)]
+pub struct DrawnStyle<'a> {
+    pub style_index: usize,
+    pub faces: Vec<&'a ActualFace>,
+    pub has_unrendered: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReplacedFont<'a> {
+    StandIn { wanted: &'a str, drawn: &'a FontDescriptor, here: bool },
+    Unrendered,
+}
+
+pub fn drawn_fonts<'a>(
+    story: &Story,
+    result: &'a layer_core::authored::text::TextResult,
+    (a, b): (usize, usize),
+) -> Vec<DrawnStyle<'a>> {
+    if story.text.is_empty() || a >= b { return Vec::new(); }
+    let (mut active_runs, mut style_slot, mut entries, mut pos) = (Vec::new(), vec![None; story.chars.len()], Vec::new(), 0usize);
+    for &(len, ci) in story.runs.iter() {
+        let (next, idx) = (pos + len as usize, ci as usize);
+        if next > a && pos < b && idx < story.chars.len() {
+            let slot = *style_slot[idx].get_or_insert_with(|| { entries.push((idx, Vec::new(), false)); entries.len() - 1 });
+            active_runs.push((pos.max(a), next.min(b), slot));
+        }
+        pos = next;
+    }
+    if active_runs.is_empty() { return Vec::new(); }
+
+    let (text, mut run_cursor) = (story.text.as_ref(), 0usize);
+    for cl in result.clusters.iter().filter(|cl| cl.source.aux.is_none()) {
+        let (s, e) = (cl.source.base.start as usize, cl.source.base.end().unwrap_or(cl.source.base.start) as usize);
+        if e <= a || s >= b || !text.get(s..e).is_some_and(has_visible_letters) { continue; }
+        if run_cursor < active_runs.len() && active_runs[run_cursor].0 <= s {
+            while run_cursor < active_runs.len() && active_runs[run_cursor].1 <= s { run_cursor += 1; }
+        } else {
+            run_cursor = active_runs.partition_point(|r| r.1 <= s);
+        }
+        for &(_, _, slot) in active_runs[run_cursor..].iter().take_while(|r| r.0 < e) {
+            match cl.primary_face {
+                Some(fi) if (fi as usize) < result.faces.len() => {
+                    if !entries[slot].1.contains(&fi) { entries[slot].1.push(fi); }
+                }
+                _ => entries[slot].2 = true,
+            }
+        }
+    }
+
+    entries.into_iter().filter(|(_, ids, unrendered)| *unrendered || !ids.is_empty()).map(|(style_index, ids, has_unrendered)| {
+        let mut faces: Vec<&'a ActualFace> = Vec::with_capacity(ids.len());
+        for fi in ids {
+            let face = &result.faces[fi as usize];
+            if !faces.iter().any(|existing| existing.descriptor.matches(&face.descriptor)) { faces.push(face); }
+        }
+        DrawnStyle { style_index, faces, has_unrendered }
+    }).collect()
+}
+
+pub fn replaced_font_uses<'a>(
+    story: &'a Story,
+    result: Option<&'a layer_core::authored::text::TextResult>,
+    range: (usize, usize),
+    fonts: &dyn FontSource,
+    is_renamed: impl Fn(&FontDescriptor, &CharStyle, &FontDescriptor) -> bool,
+    is_generic: impl Fn(&str) -> bool,
+) -> Vec<ReplacedFont<'a>> {
+    let entries: Vec<DrawnStyle<'a>> = match result {
+        Some(res) => drawn_fonts(story, res, range),
+        None => {
+            let ((a, b), mut seen, mut out, mut pos) = (range, vec![false; story.chars.len()], Vec::new(), 0usize);
+            for &(len, ci) in story.runs.iter() {
+                let (next, idx) = (pos + len as usize, ci as usize);
+                if next > a && pos < b && idx < story.chars.len() && !seen[idx]
+                    && story.text.get(pos.max(a)..next.min(b)).is_some_and(has_visible_letters)
+                {
+                    seen[idx] = true;
+                    out.push(DrawnStyle { style_index: idx, faces: Vec::new(), has_unrendered: false });
+                }
+                pos = next;
+            }
+            out
+        }
+    };
+
+    let (mut out, mut availability) = (Vec::new(), vec![None::<Result<bool, bool>>; story.fonts.len()]);
+    let mut check_font = |face_idx: usize, asked: &FontDescriptor| -> Result<bool, bool> {
+        *availability[face_idx].get_or_insert_with(|| match best_match_candidate(asked, fonts) {
+            Ok(best) => Ok(matches!(fonts.load(best.key), Load::Unavailable)),
+            Err(pending) => Err(pending),
+        })
+    };
+
+    for entry in entries {
+        if entry.has_unrendered { out.push(ReplacedFont::Unrendered); }
+        let (Some(style), Some(asked)) = (story.chars.get(entry.style_index), story.chars.get(entry.style_index).and_then(|s| story.fonts.get(s.face as usize))) else { continue };
+        let Some(wanted) = asked.families.iter().map(Arc::as_ref).find(|f| !f.is_empty() && !is_generic(f))
+            .or_else(|| asked.postscript.as_deref().filter(|p| !p.is_empty() && !is_generic(p)))
+        else { continue };
+        let stand_in_desc = style.stand_in.as_deref().filter(|si| si.face != style.face).and_then(|si| story.fonts.get(si.face as usize));
+        let is_missing_stand_in = stand_in_desc.is_some_and(|si| !is_renamed(asked, style, si));
+        let matches_asked = |face: &FontDescriptor| face.matches(asked) || is_renamed(asked, style, face);
+
+        if result.is_none() {
+            if is_missing_stand_in && let Some(si) = stand_in_desc {
+                out.push(ReplacedFont::StandIn { wanted, drawn: si, here: check_font(style.face as usize, asked).is_ok() });
+            }
+            continue;
+        }
+        if entry.faces.is_empty() || entry.faces.iter().all(|f| matches_asked(&f.descriptor)) { continue; }
+        let (report, here) = if is_missing_stand_in {
+            (true, check_font(style.face as usize, asked).is_ok())
+        } else if entry.faces.iter().any(|f| matches_asked(&f.descriptor)) {
+            (false, false)
+        } else {
+            (check_font(style.face as usize, asked).unwrap_or_else(|pending| !pending), false)
+        };
+        if !report { continue; }
+        let chosen = stand_in_desc
+            .filter(|si| entry.faces.iter().any(|f| f.descriptor.matches(si)))
+            .or_else(|| entry.faces.iter().find(|f| !matches_asked(&f.descriptor)).map(|f| &f.descriptor));
+        if let Some(drawn) = chosen { out.push(ReplacedFont::StandIn { wanted, drawn, here }); }
+    }
+    out
+}
+
+#[cfg(test)]
+mod drawn_font_tests {
+    use super::*;
+    use layer_core::authored::text::{
+        CaretAffinity, CaretStop, ParagraphStyle, ResultCluster, ResultFragment, ResultMode,
+        ResultRef, ResultStamp, StandIn, TextPlayback, TextResult, WritingMode,
+    };
+
+    #[test]
+    fn drawn_fonts_finds_reversed_first_run_and_replaced_last_style_among_200_styles() {
+        let (style_count, letters_per_style) = (200usize, 25usize);
+        let total_letters = style_count * letters_per_style;
+        let text: String = "a".repeat(total_letters);
+        let arimo = FontDescriptor { families: ["Arimo".into()].into(), catalog: Some("arimo".into()), ..FontDescriptor::default() };
+        let emoji = FontDescriptor { families: ["Noto Color Emoji".into()].into(), catalog: Some("noto-color-emoji".into()), ..FontDescriptor::default() };
+        let missing = FontDescriptor { families: ["Acme Missing".into()].into(), ..FontDescriptor::default() };
+        let fonts = vec![arimo.clone(), emoji.clone(), missing];
+        let mut chars = Vec::with_capacity(style_count);
+        let mut runs = Vec::with_capacity(style_count);
+        for i in 0..style_count {
+            let mut cs = CharStyle::new(if i == style_count - 1 { 2 } else { 0 });
+            cs.size = Some(12.0 + i as f64 * 0.1);
+            if i == style_count - 1 {
+                cs.stand_in = Some(Box::new(StandIn {
+                    face: 0, size_ratio: 1.0, width_ratio: 1.0, axes: [].into(), features: [].into(),
+                    synthesis: 0, language: None, case: None,
+                }));
+            }
+            chars.push(cs);
+            runs.push((letters_per_style as u64, i as u64));
+        }
+        let story = Story {
+            text: text.into(), fonts: fonts.into(), chars: chars.into(), paragraphs: [ParagraphStyle::default()].into(),
+            runs: runs.into(), para_rows: [(0, 0)].into(), next_mark: None, spans: [].into(), writing: Some(WritingMode::HorizontalTb),
+        };
+        let mut clusters: Vec<_> = (0..total_letters).map(|i| ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange::new(i as u64, 1), aux: None },
+            primary_face: Some(u64::from(i >= (style_count - 1) * letters_per_style)),
+            bidi_level: 0,
+            origin: [i as f64 * 10.0, 0.0],
+            advance: [10.0, 0.0],
+            stops: [CaretStop { offset: i as u64, caret: [i as f64 * 10.0, 0.0], affinity: CaretAffinity::Downstream }].into(),
+        }).collect();
+        clusters[0..letters_per_style].reverse();
+        let result = TextResult {
+            consumed: TextRange::new(0, total_letters as u64),
+            faces: [
+                ActualFace { descriptor: arimo, axes: [].into(), synthesis: 0, reason: MatchReason::Catalog },
+                ActualFace { descriptor: emoji.clone(), axes: [].into(), synthesis: 0, reason: MatchReason::ScriptFallback },
+            ].into(),
+            fragments: [ResultFragment {
+                source: ResultRef { base: TextRange::new(0, total_letters as u64), aux: None },
+                origin: [0.0, 0.0], tangent: [1.0, 0.0], ascent: 10.0, descent: 2.0, row: 0, region: 0,
+            }].into(),
+            clusters: clusters.into(),
+            playback: TextPlayback {
+                stamp: ResultStamp { mode: ResultMode::Native, composer: "test".into(), shaper: "test".into(), unicode: "test".into(), data_hash: None },
+                outlines: [].into(), instances: [].into(), ink: [].into(), silhouette: [].into(),
+            },
+            fit: 1.0, hints: [].into(), unknown_ignorable: [].into(),
+        };
+
+        let source = MemoryFontSource::new();
+        let used = replaced_font_uses(&story, Some(&result), (0, total_letters), &source, |_, _, _| false, |_| false);
+        assert_eq!(used.len(), 1);
+        assert!(matches!(used[0], ReplacedFont::StandIn { wanted: "Acme Missing", drawn, here: false } if drawn.matches(&emoji)));
+        let drawn = drawn_fonts(&story, &result, (0, total_letters));
+        assert_eq!(drawn.len(), style_count);
+        assert!(drawn[0].faces.len() == 1 && !drawn[0].has_unrendered, "reversed RTL first run stays found");
+    }
+}

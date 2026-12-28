@@ -1,7 +1,7 @@
 use crate::{Localizer, MessageId, UiLanguage, fonts::{FontGroup, axes_of, described, marks, place}};
 use font_library::{Drawn, Found, Stated, library};
 use layer_core::authored::text::{CharStyle, FontDescriptor, FontSlant, StandIn, Story, Tag4, TextCase};
-use layer_text::{Candidate, FontOrigin, FontSource, GlyphPresentation, Query, fonts::rank_candidates};
+use layer_text::{FontOrigin, FontSource, fonts::best_match_candidate};
 use std::{collections::BTreeSet, sync::Arc};
 
 const JOINED_SIGNS: [(&str, [u8; 4]); 2] = [("jetbrains-mono", *b"calt"), ("troubleside", *b"clig")];
@@ -36,12 +36,15 @@ pub fn replaced_fonts(story: &Arc<Story>, fonts: &dyn FontSource) -> Option<Arc<
 pub fn missing_font(style: &CharStyle, table: &[FontDescriptor], fonts: &dyn FontSource) -> Option<MissingFont> {
     let stand_in = style.stand_in.as_ref().filter(|stand_in| stand_in.face != style.face)?;
     let (asked, drawn) = (table.get(style.face as usize)?, table.get(stand_in.face as usize)?);
-    let renamed = find(asked, style).is_some_and(|found| found.stand_in.is_none() && drawn.catalog.as_deref() == Some(&*found.font.id));
-    (!renamed).then(|| MissingFont {
+    (!is_renamed_font(asked, style, drawn)).then(|| MissingFont {
         name: asked.families.first().or(asked.postscript.as_ref()).cloned().unwrap_or_default(),
         drawn_as: drawn.families.first().cloned().unwrap_or_default(),
-        here: best_match(asked, fonts).is_ok(),
+        here: best_match_candidate(asked, fonts).is_ok(),
     })
+}
+
+pub(crate) fn is_renamed_font(asked: &FontDescriptor, style: &CharStyle, drawn: &FontDescriptor) -> bool {
+    find(asked, style).is_some_and(|found| found.stand_in.is_none() && drawn.catalog.as_deref() == Some(&*found.font.id))
 }
 
 pub fn use_original_font(style: &mut CharStyle, table: &[FontDescriptor], fonts: &dyn FontSource) {
@@ -50,7 +53,7 @@ pub fn use_original_font(style: &mut CharStyle, table: &[FontDescriptor], fonts:
 
 pub fn device_font_note(style: &CharStyle, table: &[FontDescriptor], fonts: &dyn FontSource, l: &Localizer) -> Option<Arc<str>> {
     let drawn = table.get(style.stand_in.as_ref().map_or(style.face, |stand_in| stand_in.face) as usize)?;
-    let best = best_match(drawn, fonts).ok()?;
+    let best = best_match_candidate(drawn, fonts).ok()?;
     (best.origin == FontOrigin::Device && best.descriptor.digest.is_none()).then(|| l.text(MessageId::FONTS_DEVICE_NOTE))
 }
 
@@ -73,21 +76,12 @@ pub(crate) fn preload_fonts<'a>(stories: impl Iterator<Item = &'a Story>, fonts:
         let faces: BTreeSet<u64> = story.chars.iter().map(|style| style.stand_in.as_ref().map_or(style.face, |stand_in| stand_in.face)).collect();
         for font in faces.into_iter().filter_map(|face| story.fonts.get(face as usize)) { if !drawn.contains(&font) { drawn.push(font); } }
     }
-    for asked in drawn { if let Ok(font) = best_match(asked, fonts) { fonts.load(font.key); } }
+    for asked in drawn { if let Ok(font) = best_match_candidate(asked, fonts) { fonts.load(font.key); } }
 }
 
-fn best_match(asked: &FontDescriptor, fonts: &dyn FontSource) -> Result<Candidate, bool> {
-    let query = Query {
-        descriptor: asked.clone(), axes: Vec::new(), language: "und".into(), script: Tag4(*b"Zyyy"), sequence: String::new(),
-        presentation: GlyphPresentation::Text, allow_fallback: false, require_verified: false,
-    };
-    let mut known = fonts.candidates(&query);
-    let best = rank_candidates(&query, &known.entries).first().map(|best| best.candidate_index);
-    best.map(|best| known.entries.swap_remove(best)).ok_or(known.pending_index.is_some())
-}
 fn is_drawn_as_asked(asked: &FontDescriptor, style: &CharStyle, fonts: &dyn FontSource) -> Option<bool> {
     if asked.catalog.as_deref().is_some_and(|id| library().font(id).is_some()) { return Some(true); }
-    match best_match(asked, fonts).map(|best| best.origin) {
+    match best_match_candidate(asked, fonts).map(|best| best.origin) {
         Ok(FontOrigin::Library) => Some(style.axes.is_some() || find(asked, style).is_none_or(|found| {
             let drawn = found.drawn();
             found.stand_in.is_none() && drawn.stretch == 1. && !drawn.thicken && !drawn.lean

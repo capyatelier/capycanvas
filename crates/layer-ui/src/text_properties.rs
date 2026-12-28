@@ -5,16 +5,17 @@ use super::text_letter_properties::{PAIR_KERN_STEP_EM, PAIR_KERNING, PairKernSna
 use super::text_letters::{fill_style_for_color, letter_paint_color};
 use super::text_look::{Shown, overlapping_char_styles, resolve_align};
 use super::vector_properties::{OutlineSpec, edit_stroke_property, outline_values, push_outline_controls};
-use crate::{font_replacements::{MissingFont, device_font_note, missing_font, use_original_font}, fonts::{Emphasis, FontShelf, drawn_by}};
+use crate::{font_replacements::{MissingFont, device_font_note, is_renamed_font, use_original_font}, fonts::{Emphasis, FontShelf, drawn_by}};
 use layer_core::{
     EffectValue,
     authored::{
         OccurrenceHandle,
         text::{
-            BlockAlign, BoxSizing, CharStyle, Emphasis as CharEmphasis, EmphasisKind, EmphasisSide,
-            Frame as TextFrame, FrameKind, HangingStops, Length, LineBreaks, ParagraphStyle,
-            PunctuationWidth, ReadingLayout, ReadingSide, SpanBody, Story, TextAlign, TextCase,
-            TextDirection, TextItem, TextPosition, TextState, WritingMode, canon_f64,
+            BlockAlign, BoxSizing, CharStyle, Emphasis as CharEmphasis, EmphasisKind,
+            EmphasisSide, FontDescriptor, Frame as TextFrame, FrameKind, HangingStops, Length,
+            LineBreaks, ParagraphStyle, PunctuationWidth, ReadingLayout, ReadingSide, ResultMode,
+            SpanBody, Story, TextAlign, TextCase, TextDirection, TextItem, TextPosition, TextResult,
+            TextState, WritingMode, canon_f64,
         },
         vector::{Join, Paint, Stroke},
     },
@@ -24,6 +25,7 @@ use layer_text::{
     FontSource,
     analyze::paragraph_is_rtl,
     east_asian::{is_east_asian_char, story_default_gap_beside_latin_em},
+    fonts::{ReplacedFont, replaced_font_uses},
     metrics::resolve_length,
 };
 use std::sync::Arc;
@@ -301,9 +303,38 @@ fn overlapping_paragraphs(story: &Story, range: (usize, usize)) -> Vec<ParaEntry
 struct TextPart<'a> {
     story: &'a Story,
     frame: &'a TextFrame,
+    result: Option<&'a TextResult>,
     range: (usize, usize),
     outline: Option<&'a Stroke>,
     reading_range: Option<(usize, usize)>,
+}
+
+fn font_display_name(descriptor: &FontDescriptor, shelf: &FontShelf, language: UiLanguage) -> Arc<str> {
+    let raw = shelf
+        .worn(descriptor)
+        .or_else(|| descriptor.families.first().cloned())
+        .or_else(|| descriptor.postscript.clone())
+        .unwrap_or_default();
+    shelf.name(&raw, language)
+}
+
+fn missing_font_for_parts(texts: &[TextPart<'_>], fonts: Fonts<'_>) -> Option<MissingFont> {
+    let lang = fonts.localization.language();
+    let mut missing = Vec::new();
+    for part in texts {
+        if part.result.is_some_and(|r| r.mode() != ResultMode::Native) {
+            continue;
+        }
+        for used in replaced_font_uses(part.story, part.result, part.range, fonts.source, is_renamed_font, |_| false) {
+            let ReplacedFont::StandIn { wanted, drawn, here } = used else { continue };
+            let drawn_as = font_display_name(drawn, fonts.shelf, lang);
+            if !drawn_as.is_empty() && !drawn_as.eq_ignore_ascii_case(wanted) {
+                missing.push(MissingFont { name: Arc::from(wanted), drawn_as, here });
+            }
+        }
+    }
+    missing.sort_by_key(|font| !font.here);
+    missing.into_iter().next()
 }
 
 #[derive(Clone, Copy)]
@@ -336,9 +367,7 @@ fn build_snapshot(
     let font = Shown { value: shelf.name(&font.value, localization.language()), ..font };
     let mut styles: Vec<&Letters> = Vec::new();
     for c in &chars { if !styles.iter().any(|seen| seen.fonts() == c.fonts()) { styles.push(c); } }
-    let mut missing: Vec<_> = styles.iter().filter_map(|c| missing_font(c.style, &c.story.fonts, source)).collect();
-    missing.sort_by_key(|font| !font.here);
-    let missing_font = missing.into_iter().next();
+    let missing_font = missing_font_for_parts(texts, Fonts { shelf, source, localization });
     let device_note = styles.iter().find_map(|c| device_font_note(c.style, &c.story.fonts, source, localization));
 
     let emp_of = |c: &Letters| shelf.emphasis(c.style, &c.story.fonts);
@@ -975,12 +1004,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let object = self.engine.document().scene().vector_layer(active);
         let outline_of = |item| object.and_then(|obj| obj.text_item(item)).and_then(TextItem::outline_stroke);
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
-            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range, outline: typed.item.and_then(outline_of), reading_range: typed.reading_range }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
+            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, result: typed.result.as_deref(), range: typed.range, outline: typed.item.and_then(outline_of), reading_range: typed.reading_range }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
             snap.balloon = self.balloon_properties_for_text(active, typed.item, &typed.story, &typed.frame);
             return Some(snap);
         }
         let texts = self.texts_for_properties(active);
-        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()), outline: outline_of(*item), reading_range: Some((0, text.story.text.len())) }).collect();
+        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, result: Some(&text.result), range: (0, text.story.text.len()), outline: outline_of(*item), reading_range: Some((0, text.story.text.len())) }).collect();
         let mut snap = build_snapshot(active, &parts, fonts, None, desktop)?;
         if texts.len() == 1 {
             snap.balloon = self.balloon_properties_for_text(active, Some(texts[0].0), &texts[0].1.story, &texts[0].1.frame);

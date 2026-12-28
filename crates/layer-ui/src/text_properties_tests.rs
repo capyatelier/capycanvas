@@ -1343,4 +1343,92 @@ mod text_properties_tests {
             }
         }
     }
+
+    #[test]
+    fn missing_font_note_names_the_font_that_actually_draws_and_hides_when_unchanged() {
+        let ask_missing = |s: &mut UiSession<Recorder>, words: &str| -> (OccurrenceHandle, ItemId, Vec<Arc<str>>) {
+            let (layer, item) = create_point_text(s, words, 40.0, TextFlow::Horizontal);
+            let ed = s.editable_text_with_transforms(layer, item).unwrap();
+            let asked = ed.story.restyle_chars(0, words.len(), |chars, table| {
+                table.push(layer_core::authored::text::FontDescriptor {
+                    families: ["Acme Missing".into()].into(),
+                    ..layer_core::authored::text::FontDescriptor::default()
+                });
+                (chars.face, chars.stand_in) = (table.len() as u64 - 1, None);
+            }).unwrap();
+            s.queue_text_edit((layer, item), asked, ed.frame, ed.placement, crate::session::text_layout_queue::TextEditMode::Commit, true).unwrap();
+            lay_out(s);
+            (layer, item, font_row(s).2.notes)
+        };
+
+        let mut s = props_session();
+        let (_, _, emoji_notes) = ask_missing(&mut s, "😀");
+        assert_eq!(emoji_notes, vec![Arc::from("Shown in Noto Color Emoji instead of Acme Missing.")]);
+        text(&mut s, TextAction::Edit);
+        assert_eq!(font_row(&s).2.notes, vec![Arc::from("Shown in Noto Color Emoji instead of Acme Missing.")]);
+        text(&mut s, TextAction::Done);
+
+        let mut s = props_session();
+        let (_, _, symbol_notes) = ask_missing(&mut s, "\u{2B80}");
+        assert_eq!(symbol_notes, vec![Arc::from("Shown in Noto Sans Symbols 2 instead of Acme Missing.")]);
+
+        let mut s = props_session();
+        let (_, _, mixed_notes) = ask_missing(&mut s, "Hello 😀");
+        assert_eq!(mixed_notes, vec![Arc::from("Shown in Arimo instead of Acme Missing.")]);
+
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "Hello", 40.0, TextFlow::Horizontal);
+        let ed = s.editable_text_with_transforms(layer, item).unwrap();
+        let mut blank_story = (*ed.story).clone();
+        blank_story.text = Arc::from("   ");
+        blank_story.runs = Box::from([(3, 0)]);
+        let blank_asked = blank_story.restyle_chars(0, 3, |chars, table| {
+            table.push(layer_core::authored::text::FontDescriptor {
+                families: ["Acme Missing".into()].into(),
+                ..layer_core::authored::text::FontDescriptor::default()
+            });
+            (chars.face, chars.stand_in) = (table.len() as u64 - 1, None);
+        }).unwrap();
+        s.queue_text_edit((layer, item), blank_asked, ed.frame, ed.placement, crate::session::text_layout_queue::TextEditMode::Commit, true).unwrap();
+        lay_out(&mut s);
+        assert!(font_row(&s).2.notes.is_empty(), "whitespace-only text hides missing-font note: {:?}", font_row(&s).2.notes);
+
+        let mut s = props_session();
+        let (layer, item, _) = ask_missing(&mut s, "Hello");
+        let (story, frame, _) = current_text(&s, layer, item);
+        let placement = s.engine.document().scene().vector_layer(layer).unwrap().text_item(item).unwrap().placement;
+        let source_pixels = layer_core::authored::text::TextResult::waiting(layer_core::authored::text::TextRange::new(0, 5));
+        let updated = s.engine.document().scene().vector_layer(layer).unwrap()
+            .replace_text(item, &story, &frame, &source_pixels, &[], placement).unwrap();
+        let edit = s.engine.document().vector_object_edit(layer, updated).unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        s.refresh_document();
+        assert!(font_row(&s).2.notes.is_empty(), "untouched SourcePixels text hides missing-font note: {:?}", font_row(&s).2.notes);
+
+        let offline = LibraryFonts::with_packaged_menu_font();
+        offline.all_known();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80">
+          <text x="10" y="40" font-family="Bangers" font-size="24">Sea</text>
+        </svg>"##;
+        let limits = layer_svg::SvgImportLimits::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let imported = loop {
+            match layer_svg::import_svg_bytes_with_fonts(svg, "offline.svg", &limits, &cancel, Some(&offline)) {
+                Err(layer_svg::SvgImportError::PendingFonts) => {
+                    for file in offline.take_wanted_files() {
+                        offline.install_file(file, None);
+                    }
+                }
+                Ok(out) => break out,
+                Err(err) => panic!("unexpected offline svg error: {err:?}"),
+            }
+        };
+        assert!(
+            imported.report.items.iter().any(|i| i.kind == layer_core::authored::ImportReportKind::TextSettingNotKept {
+                setting: layer_core::authored::ImportTextSetting::Font,
+            }),
+            "offline library font drawing empty boxes must appear in import report: {:?}",
+            imported.report.items,
+        );
+    }
 }

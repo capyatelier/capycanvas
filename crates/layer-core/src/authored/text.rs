@@ -182,7 +182,16 @@ pub struct FontDescriptor {
     pub weight: Option<f64>, pub width: Option<f64>, pub slant: Option<FontSlant>, pub face: Option<u64>,
     pub digest: Option<[u8; 32]>, pub catalog: Option<Arc<str>>,
 }
-impl FontDescriptor { pub fn new(families: Vec<Arc<str>>) -> Self { Self { families: families.into(), ..Self::default() } } }
+impl FontDescriptor {
+    pub fn new(families: Vec<Arc<str>>) -> Self { Self { families: families.into(), ..Self::default() } }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.catalog.is_some() && self.catalog == other.catalog
+            || self.digest.is_some() && self.digest == other.digest
+            || self.postscript.as_deref().zip(other.postscript.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            || self.families.iter().any(|a| other.families.iter().any(|b| a.eq_ignore_ascii_case(b)))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Kerning { Metrics = 0, Optical = 1, Off = 2 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum TextCase { Normal = 0, Uppercase = 1, SmallCaps = 2, Lowercase = 3, Capitalize = 4 }

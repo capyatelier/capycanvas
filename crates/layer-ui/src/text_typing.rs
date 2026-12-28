@@ -162,7 +162,7 @@ impl Laid {
     }
 }
 
-pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)> }
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub result: Option<Arc<TextResult>>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)> }
 type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
 
 pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
@@ -1690,7 +1690,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             (s as usize, e as usize)
         };
         let reading_range = reading::reading_target_range_at(&visit.words.story, visit.words.selection);
-        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), range, reading_range })
+        let result = visit.shown.as_ref().and_then(|shown| shown.laid.result.clone());
+        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), result, range, reading_range })
     }
 
     pub(super) fn typing_flow_target(&self, layer: OccurrenceHandle) -> Option<(Arc<Frame>, Box<[ItemId]>)> {

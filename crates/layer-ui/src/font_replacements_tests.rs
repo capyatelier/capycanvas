@@ -1,7 +1,7 @@
 use super::*;
 use crate::{font_files::LibraryFonts, fonts::tests::MENU_FONT_FILE};
 use layer_core::authored::text::{ParagraphStyle, WritingMode};
-use layer_text::{Candidate, Candidates, FaceKey, Load};
+use layer_text::{Candidate, Candidates, FaceKey, Load, Query};
 
 struct Installed(LibraryFonts, Vec<&'static str>);
 impl FontSource for Installed {

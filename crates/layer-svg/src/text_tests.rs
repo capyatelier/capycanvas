@@ -1577,6 +1577,98 @@ fn multiple_text_paths_in_one_text_stay_grouped() {
     assert_eq!(texts_in_group, 2, "both textPaths from one <text> must sit inside one group");
 }
 
+#[test]
+fn unreadable_library_font_and_symbol_fallback_report_what_actually_drew() {
+    struct OfflineFonts;
+    impl layer_text::FontSource for OfflineFonts {
+        fn candidates(&self, _: &layer_text::Query) -> layer_text::Candidates {
+            layer_text::Candidates {
+                inventory_version: 1,
+                pending_index: None,
+                entries: Vec::new(),
+            }
+        }
+        fn load(&self, _: FaceKey) -> layer_text::Load {
+            layer_text::Load::Unavailable
+        }
+    }
+
+    struct WithoutBangers<'a>(&'a MemoryFontSource);
+    impl layer_text::FontSource for WithoutBangers<'_> {
+        fn candidates(&self, query: &layer_text::Query) -> layer_text::Candidates {
+            self.0.candidates(query)
+        }
+        fn load(&self, key: FaceKey) -> layer_text::Load {
+            let is_bangers = self
+                .0
+                .candidates_slice()
+                .iter()
+                .find(|c| c.key == key)
+                .is_some_and(|c| c.descriptor.catalog.as_deref() == Some("bangers"));
+            if is_bangers {
+                layer_text::Load::Unavailable
+            } else {
+                self.0.load(key)
+            }
+        }
+    }
+
+    let cancel = AtomicBool::new(false);
+    let limits = SvgImportLimits::default();
+    let bangers_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80">
+      <text x="10" y="40" font-family="Bangers" font-size="24">Sea</text>
+    </svg>"##;
+
+    let offline = import_svg_bytes_with_fonts(bangers_svg, "offline.svg", &limits, &cancel, Some(&OfflineFonts)).unwrap();
+    assert!(!offline.report.is_clean(), "unreadable library font drawing tofu must not be clean");
+    assert!(
+        offline.report.items.iter().any(|i| i.kind == ImportReportKind::TextSettingNotKept { setting: ImportTextSetting::Font }),
+        "unreadable library font drawing tofu must report missing font: {:?}",
+        offline.report.items,
+    );
+
+    let fallback = import_svg_bytes_with_fonts(bangers_svg, "fallback.svg", &limits, &cancel, Some(&WithoutBangers(test_fonts()))).unwrap();
+    assert!(
+        fallback.report.items.iter().any(|i| matches!(&i.kind, ImportReportKind::StandInFont { wanted, used } if wanted == "Bangers" && used != "Bangers")),
+        "unreadable library font falling back to another font must report StandInFont: {:?}",
+        fallback.report.items,
+    );
+
+    let mut with_emoji = MemoryFontSource::new();
+    let lib = font_library::library();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/library");
+    for id in ["arimo", "noto-color-emoji"] {
+        let font = lib.font(id).expect("bundled font");
+        for face in &font.faces {
+            let Some(packed) = &face.packed else { continue };
+            let bytes: Arc<[u8]> = Arc::from(lib.unpack(&std::fs::read(root.join(&packed.file)).unwrap()).unwrap());
+            let mut cand = describe_font(Arc::clone(&bytes), 0, Some(face.sha256), Some(id), FontOrigin::Library).unwrap();
+            let key = FaceKey((with_emoji.candidates_slice().len() as u64) + 1);
+            cand.key = key;
+            cand.catalog_order = key.0 as u32;
+            with_emoji.add_candidate(cand, FontDataSource::WholeFile { bytes, face_index: 0, digest: Some(face.sha256), digest_checked: true });
+        }
+    }
+    let emoji_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"80\">\
+      <text x=\"10\" y=\"40\" font-family=\"Acme Missing\" font-size=\"24\">😀</text>\
+    </svg>";
+    let emoji = import_svg_bytes_with_fonts(emoji_svg.as_bytes(), "emoji.svg", &limits, &cancel, Some(&with_emoji)).unwrap();
+    assert!(
+        emoji.report.items.iter().any(|i| i.kind == ImportReportKind::StandInFont {
+            wanted: "Acme Missing".into(),
+            used: "Noto Color Emoji".into(),
+        }),
+        "emoji drawn in Noto Color Emoji must name Noto Color Emoji, not Arimo: {:?}",
+        emoji.report.items,
+    );
+
+    let blank_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80">
+      <text x="10" y="40" xml:space="preserve" font-family="Acme Missing" font-size="24">   </text>
+    </svg>"##;
+    let blank = import_svg_bytes_with_fonts(blank_svg, "blank.svg", &limits, &cancel, Some(&with_emoji)).unwrap();
+    assert!(blank.report.is_clean(), "whitespace-only missing font stays clean: {:?}", blank.report.items);
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
