@@ -1465,6 +1465,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
 
                 CommandId::Move => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_MOVE).to_string(),
                 CommandId::EditPoints => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_EDIT_POINTS).to_string(),
+                CommandId::CorrectLine => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CORRECT_LINE).to_string(),
                 CommandId::Text => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TEXT).to_string(),
                 CommandId::Balloon => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_BALLOON).to_string(),
                 CommandId::AdjustLetters => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ADJUST_LETTERS).to_string(),

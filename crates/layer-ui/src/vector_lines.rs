@@ -99,7 +99,7 @@ pub(super) fn snapped_kind_label(kind: SnappedShapeKind, l: &Localizer) -> Arc<s
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_contact(&self) -> bool {
-        self.vector_lines.active() || self.vector_lines.erasing() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_paths.placing() || self.vector_taps.provisional_anchor.is_some()
+        self.vector_lines.active() || self.vector_lines.erasing() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_correct.gesturing() || self.vector_paths.placing() || self.vector_taps.provisional_anchor.is_some()
     }
     pub(super) fn editing_vector_layer(&self) -> Option<OccurrenceHandle> {
         let document = self.engine.document();
@@ -231,7 +231,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(layer) = self.editing_vector_layer() else { return Vec::new() };
         let l = self.localization();
         [(CommandId::Move, LayerCanvasTool::Move, l.text(if self.texts_in_reach(layer).is_empty() { MessageId::TOOL_SELECT_PATHS } else { MessageId::TOOL_OPERATION_MOVE })),
-            (CommandId::EditPoints, LayerCanvasTool::EditPoints, CommandId::EditPoints.localized_label(l))]
+            (CommandId::EditPoints, LayerCanvasTool::EditPoints, CommandId::EditPoints.localized_label(l)),
+            (CommandId::CorrectLine, LayerCanvasTool::CorrectLine, CommandId::CorrectLine.localized_label(l))]
             .into_iter().map(|(command, tool, label)| {
                 let state = self.command(command);
                 ToolSetItem { enabled: state.enabled, disabled_reason: state.disabled_reason, tooltip: None, label, icon: command.icon().unwrap_or("move"),

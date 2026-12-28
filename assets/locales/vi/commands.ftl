@@ -825,3 +825,5 @@ commands-selection-snap-unavailable = Bắt dính vào cạnh không khả dụn
 commands-selection-snap-angles-constrained = Tắt “Giới hạn cạnh theo góc 45°” để bắt dính vào cạnh
 commands-selection-snap-load-failed = Không thể tải Bắt dính vào cạnh. Hãy thử lại.
 commands-selection-snap-nothing-found = Chưa chọn được gì. Hãy thử vẽ sâu hơn vào trong chủ thể.
+command-correct-line = Chỉnh nét
+commands-alias-correct-line = làm dày làm mảnh độ dày làm mượt kéo nét vẽ lại nét vector

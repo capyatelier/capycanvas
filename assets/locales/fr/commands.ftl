@@ -827,3 +827,5 @@ commands-selection-snap-unavailable = Aligner sur les bords n’est pas disponib
 commands-selection-snap-angles-constrained = Désactivez « Contraindre les bords à 45° » pour aligner sur les bords
 commands-selection-snap-load-failed = Impossible de charger Aligner sur les bords. Réessayer.
 commands-selection-snap-nothing-found = Rien n’est sélectionné. Peignez plus à l’intérieur du sujet.
+command-correct-line = Corriger la ligne
+commands-alias-correct-line = épaissir affiner épaisseur lisser pincer redessiner trait vectoriel

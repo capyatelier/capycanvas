@@ -1407,3 +1407,5 @@ commands-selection-snap-unavailable = Lekatkan ke tepi tidak tersedia untuk kanv
 commands-selection-snap-angles-constrained = Matikan “Batasi tepi ke 45°” untuk melekatkan ke tepi
 commands-selection-snap-load-failed = Tidak dapat memuat Lekatkan ke tepi. Coba lagi.
 commands-selection-snap-nothing-found = Tidak ada yang terpilih. Coba lukis lebih ke dalam objek.
+command-correct-line = Koreksi garis
+commands-alias-correct-line = tebalkan tipiskan lebar haluskan cubit gambar ulang garis vektor

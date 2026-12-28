@@ -827,3 +827,5 @@ commands-selection-snap-unavailable = Snap to edges is unavailable for this canv
 commands-selection-snap-angles-constrained = Turn off Constrain edges to 45° to snap to edges
 commands-selection-snap-load-failed = Couldn't load Snap to edges. Try again.
 commands-selection-snap-nothing-found = Nothing selected. Try painting further inside the subject.
+command-correct-line = Correct line
+commands-alias-correct-line = thicken thin width smooth pinch redraw vector line

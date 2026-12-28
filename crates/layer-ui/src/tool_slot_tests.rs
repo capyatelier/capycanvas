@@ -1937,6 +1937,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
         vec![
             (0, ToolVariant::Command { command: CommandId::Move }, "Select paths"),
             (0, ToolVariant::Command { command: CommandId::EditPoints }, "Edit points"),
+            (0, ToolVariant::Command { command: CommandId::CorrectLine }, "Correct line"),
             (1, ToolVariant::Command { command: CommandId::Lasso }, "Lasso selection"),
             (1, ToolVariant::Command { command: CommandId::RectangleSelect }, "Rectangle select"),
             (1, ToolVariant::Command { command: CommandId::EllipseSelect }, "Ellipse select"),

@@ -2979,6 +2979,7 @@ mod tests {
             let auto_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::AutoSelect }))), FormTarget::Activate).expect("Auto row");
             let crop_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Crop }))), FormTarget::Activate).expect("Crop row");
             assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::EditPoints }))), FormTarget::Activate).is_none());
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::CorrectLine }))), FormTarget::Activate).is_none());
             assert!((lasso_b.x0 - crop_b.x0).abs() < 1.0);
             assert!((lasso_b.x1 - crop_b.x1).abs() < 1.0);
 
@@ -3064,12 +3065,14 @@ mod tests {
         let vec_tree = host.build_accessibility_tree();
         let paths_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Move }))), FormTarget::Activate).expect("Select paths row");
         let edit_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::EditPoints }))), FormTarget::Activate).expect("Edit points row");
+        let correct_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::CorrectLine }))), FormTarget::Activate).expect("Correct line row");
         let vec_lasso_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).expect("Lasso row");
         let vec_paint_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::SelectionBrush }))), FormTarget::Activate).expect("Paint selection row");
         let vec_crop_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Crop }))), FormTarget::Activate).expect("Crop row");
         let section_gap = (layer_ui_kit::CAPY_METRICS.for_drawer(layer_ui::DrawerScale::from_tile_height(48.0)).drawer.set_row_height * 0.5).round();
         assert!(paths_b.y1 <= edit_b.y0 + 3.0);
-        assert!(((vec_lasso_b.y0 - edit_b.y1) as f32 - section_gap).abs() < 1.5);
+        assert!(edit_b.y1 <= correct_b.y0 + 3.0);
+        assert!(((vec_lasso_b.y0 - correct_b.y1) as f32 - section_gap).abs() < 1.5);
         assert!(((vec_crop_b.y0 - vec_paint_b.y1) as f32 - section_gap).abs() < 1.5);
 
         let phone_vp = [390.0_f32, 844.0_f32];

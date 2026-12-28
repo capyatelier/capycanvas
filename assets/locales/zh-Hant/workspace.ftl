@@ -791,3 +791,4 @@ quick-menu-add-tab-button = 新增分頁…
 quick-menu-delete-menu = 刪除快捷選單
 quick-menu-remove-opener = 移除
 quick-menu-remove-tab = 移除分頁
+workspace-tool-description-correct-line = 直接在向量線條上塗抹以加粗、變細、平滑、捏合或重繪線條

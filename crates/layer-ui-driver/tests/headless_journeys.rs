@@ -10514,3 +10514,335 @@ fn readings_walk_all_seven_jobs_in_light_dark_vertical_and_phones() {
     save_shot(&phone360, "16-phone-360-ru-dark");
     phone360.close();
 }
+
+#[test]
+fn correct_line_part_a_light_dark_and_phone() {
+    use ctk_headless::{MouseButton, PenPhase, PenTool};
+    use ctk_runtime::platform::FormFactor;
+    use layer_ui::{CorrectLineAction, CorrectLineMode, FingerDrawing};
+
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("part-a"));
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let pump = |h: &HeadlessApp, n: usize| {
+        for _ in 0..n {
+            h.advance_ms(16);
+            h.sync_shell();
+        }
+        h.wait_settled(Duration::from_secs(10)).unwrap();
+    };
+    let save_shot = |h: &HeadlessApp, name: &str| {
+        pump(h, 6);
+        if let Some(dir) = &shots {
+            write_window_png(h, &dir.join(format!("{name}.png")));
+        }
+    };
+    let draw_s_curve = |h: &HeadlessApp, work: [f32; 4]| {
+        let cx = work[0] + work[2] * 0.5;
+        let cy = work[1] + work[3] * 0.5;
+        let span = (work[2] * 0.34).min(240.0);
+        let amp = (work[3] * 0.08).min(45.0);
+        let steps = 28usize;
+        let pt = |i: usize| {
+            let u = i as f32 / steps as f32;
+            let x = cx - span + u * span * 2.0;
+            let y = cy + (u * std::f32::consts::TAU).sin() * amp;
+            [x, y]
+        };
+        h.pointer_press(MouseButton::Primary, pt(0));
+        for i in 1..=steps {
+            h.advance_ms(16);
+            h.pointer_move(pt(i));
+            h.sync_shell();
+        }
+        h.inject(HeadlessEvent::PointerButton { button: MouseButton::Primary, pressed: false });
+        pump(h, 6);
+        (cx, cy, span, amp)
+    };
+    let pen_hover = |h: &HeadlessApp, pos: [f32; 2]| {
+        h.inject(HeadlessEvent::Pen {
+            phase: PenPhase::Hover,
+            tool: PenTool::Pen,
+            position_logical: pos,
+            pressure: 0.0,
+            tilt_radians: [0.0, 0.0],
+            twist_radians: 0.0,
+            distance: 0.0,
+        });
+        pump(h, 4);
+    };
+
+    let desktop = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1400, 900])
+            .with_workspaces_dir(unique_workspaces_dir("correct-line-desktop")),
+    )
+    .expect("launch desktop");
+    desktop.wait_ready(Duration::from_secs(30)).unwrap();
+    let dwork = desktop.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+    let dapp = desktop.app();
+    dapp.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    dapp.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+    dapp.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+    dapp.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+    pump(&desktop, 4);
+    let (cx, cy, span, amp) = draw_s_curve(&desktop, dwork);
+
+    dapp.dispatch(UiAction::Invoke { command: CommandId::CorrectLine }).unwrap();
+    dapp.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
+    pump(&desktop, 4);
+    for pass in 0..3 {
+        let start = [cx - span * 0.25, cy + (0.375 * std::f32::consts::TAU).sin() * amp];
+        let mid = [cx, cy];
+        let end = [cx + span * 0.25, cy + (0.625 * std::f32::consts::TAU).sin() * amp];
+        desktop.pointer_press(MouseButton::Primary, start);
+        for step in 1..=12 {
+            let u = step as f32 / 12.0;
+            let p = if u < 0.5 {
+                let k = u * 2.0;
+                [start[0] + (mid[0] - start[0]) * k, start[1] + (mid[1] - start[1]) * k]
+            } else {
+                let k = (u - 0.5) * 2.0;
+                [mid[0] + (end[0] - mid[0]) * k, mid[1] + (end[1] - mid[1]) * k]
+            };
+            desktop.advance_ms(16);
+            desktop.pointer_move(p);
+            desktop.sync_shell();
+        }
+        desktop.inject(HeadlessEvent::PointerButton { button: MouseButton::Primary, pressed: false });
+        pump(&desktop, if pass == 2 { 6 } else { 3 });
+    }
+    pen_hover(&desktop, [cx, cy]);
+    save_shot(&desktop, "desktop-light");
+
+    dapp.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    pen_hover(&desktop, [cx, cy]);
+    save_shot(&desktop, "desktop-dark");
+
+    dapp.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    dapp.dispatch(UiAction::CorrectLine { action: CorrectLineAction::SetMode { mode: CorrectLineMode::Redraw } }).unwrap();
+    pen_hover(&desktop, [cx, cy]);
+    save_shot(&desktop, "desktop-redraw-light");
+
+    dapp.dispatch(UiAction::CorrectLine { action: CorrectLineAction::SetMode { mode: CorrectLineMode::Thicken } }).unwrap();
+    dapp.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(layer_ui::WorkspaceState {
+            layout: layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Gtk),
+            ..Default::default()
+        }),
+    })
+    .unwrap();
+    pen_hover(&desktop, [cx, cy]);
+    save_shot(&desktop, "desktop-sketch-light");
+    desktop.close();
+
+    let phone = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([390, 844])
+            .with_scale(2.0)
+            .with_form_factor(FormFactor::Phone)
+            .with_workspaces_dir(unique_workspaces_dir("correct-line-phone")),
+    )
+    .expect("launch phone");
+    phone.wait_ready(Duration::from_secs(30)).unwrap();
+    let pwork = phone.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+    let papp = phone.app();
+    papp.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    papp.dispatch(UiAction::RestoreSettings {
+        settings: Box::new(layer_ui::Settings { finger_drawing: FingerDrawing::On, ..Default::default() }),
+    })
+    .unwrap();
+    papp.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+    papp.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+    papp.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+    pump(&phone, 4);
+    let (pcx, pcy, pspan, pamp) = draw_s_curve(&phone, pwork);
+
+    papp.dispatch(UiAction::Invoke { command: CommandId::CorrectLine }).unwrap();
+    papp.dispatch(UiAction::SetBrushSize { value: 56.0 }).unwrap();
+    pump(&phone, 4);
+    for _ in 0..3 {
+        let start = [pcx - pspan * 0.25, pcy + (0.375 * std::f32::consts::TAU).sin() * pamp];
+        let end = [pcx + pspan * 0.25, pcy + (0.625 * std::f32::consts::TAU).sin() * pamp];
+        phone.pointer_press(MouseButton::Primary, start);
+        for step in 1..=10 {
+            let u = step as f32 / 10.0;
+            phone.advance_ms(16);
+            phone.pointer_move([start[0] + (end[0] - start[0]) * u, start[1] + (end[1] - start[1]) * u]);
+            phone.sync_shell();
+        }
+        phone.inject(HeadlessEvent::PointerButton { button: MouseButton::Primary, pressed: false });
+        pump(&phone, 4);
+    }
+    pen_hover(&phone, [pcx, pcy]);
+    save_shot(&phone, "phone-light");
+
+    papp.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    pen_hover(&phone, [pcx, pcy]);
+    save_shot(&phone, "phone-dark");
+    phone.close();
+}
+
+#[test]
+fn correct_line_before_after_shaky_line() {
+    use ctk_headless::{MouseButton, PenPhase, PenTool};
+    use layer_ui::{CorrectLineAction, CorrectLineMode};
+
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("modes"));
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let pump = |h: &HeadlessApp, n: usize| {
+        for _ in 0..n {
+            h.advance_ms(16);
+            h.sync_shell();
+        }
+        h.wait_settled(Duration::from_secs(10)).unwrap();
+    };
+    let save_shot = |h: &HeadlessApp, name: &str| {
+        pump(h, 6);
+        if let Some(dir) = &shots {
+            write_window_png(h, &dir.join(format!("{name}.png")));
+        }
+    };
+    let drag = |h: &HeadlessApp, pts: &[[f32; 2]]| {
+        h.pointer_press(MouseButton::Primary, pts[0]);
+        for &p in &pts[1..] {
+            h.advance_ms(16);
+            h.pointer_move(p);
+            h.sync_shell();
+        }
+        h.inject(HeadlessEvent::PointerButton { button: MouseButton::Primary, pressed: false });
+        pump(h, 6);
+    };
+    let pen_hover = |h: &HeadlessApp, pos: [f32; 2]| {
+        h.inject(HeadlessEvent::Pen {
+            phase: PenPhase::Hover,
+            tool: PenTool::Pen,
+            position_logical: pos,
+            pressure: 0.0,
+            tilt_radians: [0.0, 0.0],
+            twist_radians: 0.0,
+            distance: 0.0,
+        });
+        pump(h, 4);
+    };
+
+    let launch = |tag: &str| {
+        let h = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1280, 800])
+                .with_workspaces_dir(unique_workspaces_dir(tag)),
+        )
+        .expect("launch");
+        h.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = h.app();
+        app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Gtk),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: 10.0 }).unwrap();
+        pump(&h, 4);
+        let work = h.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+        let cx = work[0] + work[2] * 0.46;
+        let cy = work[1] + work[3] * 0.52;
+        let span = (work[2] * 0.24).min(210.0);
+        let shaky: Vec<[f32; 2]> = (0..=48)
+            .map(|i| {
+                let u = i as f32 / 48.0;
+                let x = cx - span + u * span * 2.0;
+                let arch = (u * std::f32::consts::PI).sin() * -42.0;
+                let jitter = if i == 0 || i == 48 { 0.0 } else { (u * 18.0 * std::f32::consts::PI).sin() * 8.0 };
+                [x, cy + arch + jitter]
+            })
+            .collect();
+        drag(&h, &shaky);
+        (h, cx, cy, span, shaky)
+    };
+
+    {
+        let (h, cx, cy, span, shaky) = launch("correct-smooth");
+        let app = h.app();
+        app.dispatch(UiAction::Invoke { command: CommandId::CorrectLine }).unwrap();
+        app.dispatch(UiAction::CorrectLine { action: CorrectLineAction::SetMode { mode: CorrectLineMode::Smooth } }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: 180.0 }).unwrap();
+        let start_pt = shaky[4];
+        pen_hover(&h, [cx, cy - 42.0]);
+        save_shot(&h, "smooth-before");
+        let before = app.readback_canvas().unwrap();
+
+        let mut pass: Vec<[f32; 2]> = vec![start_pt];
+        for i in 1..=24 {
+            let u = 0.08 + 0.84 * (i as f32 / 24.0);
+            pass.push([cx - span + u * span * 2.0, cy - (u * std::f32::consts::PI).sin() * 42.0]);
+        }
+        for _ in 0..3 {
+            drag(&h, &pass);
+        }
+        let after = app.readback_canvas().unwrap();
+        assert_ne!(before, after, "Smooth must visibly smooth the shaky line");
+        pen_hover(&h, [cx, cy - 42.0]);
+        save_shot(&h, "smooth-after");
+        h.close();
+    }
+
+    {
+        let (h, cx, cy, span, shaky) = launch("correct-pinch");
+        let app = h.app();
+        let target_tip = [cx + span + 28.0, cy - 46.0];
+        drag(&h, &[target_tip, [target_tip[0] + 68.0, target_tip[1] + 54.0]]);
+        app.dispatch(UiAction::Invoke { command: CommandId::CorrectLine }).unwrap();
+        app.dispatch(UiAction::CorrectLine { action: CorrectLineAction::SetMode { mode: CorrectLineMode::Pinch } }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: 140.0 }).unwrap();
+        let start_tip = *shaky.last().unwrap();
+        pen_hover(&h, start_tip);
+        save_shot(&h, "pinch-before");
+        let before = app.readback_canvas().unwrap();
+
+        let pull: Vec<[f32; 2]> = (0..=14)
+            .map(|i| {
+                let u = i as f32 / 14.0;
+                [start_tip[0] + (target_tip[0] - start_tip[0]) * u, start_tip[1] + (target_tip[1] - start_tip[1]) * u]
+            })
+            .collect();
+        drag(&h, &pull);
+        let after = app.readback_canvas().unwrap();
+        assert_ne!(before, after, "Pinch must snap the tip onto the neighbor stroke");
+        pen_hover(&h, target_tip);
+        save_shot(&h, "pinch-after");
+        h.close();
+    }
+
+    {
+        let (h, cx, cy, _, shaky) = launch("correct-redraw");
+        let app = h.app();
+        app.dispatch(UiAction::Invoke { command: CommandId::CorrectLine }).unwrap();
+        app.dispatch(UiAction::CorrectLine { action: CorrectLineAction::SetMode { mode: CorrectLineMode::Redraw } }).unwrap();
+        pen_hover(&h, [cx, cy - 42.0]);
+        save_shot(&h, "redraw-before");
+        let before = app.readback_canvas().unwrap();
+
+        let join_a = shaky[10];
+        let join_b = shaky[38];
+        let mut trace: Vec<[f32; 2]> = Vec::with_capacity(21);
+        for i in 0..=20 {
+            let u = i as f32 / 20.0;
+            let x = join_a[0] + (join_b[0] - join_a[0]) * u;
+            let y = join_a[1] + (join_b[1] - join_a[1]) * u + (u * std::f32::consts::PI).sin() * 72.0;
+            trace.push([x, y]);
+        }
+        drag(&h, &trace);
+        let after = app.readback_canvas().unwrap();
+        assert_ne!(before, after, "Redraw must replace the shaky middle span");
+        pen_hover(&h, [cx, cy + 44.0]);
+        save_shot(&h, "redraw-after");
+        h.close();
+    }
+}

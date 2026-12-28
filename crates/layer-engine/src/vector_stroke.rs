@@ -7,6 +7,7 @@ use layer_core::{BrushSnapshot, RulerConstraint, StrokeId, StrokePoint};
 use layer_render::{CanvasRenderer, Dab};
 use std::collections::BTreeMap;
 
+pub mod correct_line;
 mod path_simplify;
 pub use path_simplify::PathSimplify;
 

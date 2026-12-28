@@ -1221,3 +1221,9 @@ text-reading-error-count =
        *[other] { $readings } Lesungen für { $chars } Zeichen.
     }
 text-reading-error-layout = Die Lesung konnte nicht gesetzt werden.
+tool-correct-mode = Modus
+tool-correct-thicken = Verdicken
+tool-correct-thin = Verjüngen
+tool-correct-smooth = Glätten
+tool-correct-pinch = Kneifen
+tool-correct-redraw = Neu zeichnen

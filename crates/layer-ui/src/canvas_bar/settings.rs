@@ -702,6 +702,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("guide-color", false), ("guide_opacity", false), ("guide_thickness", false), ("guide_lines", false),
     ]),
     ("move", &[("move_leave_copy", true), ("transform_snapping", true)]),
+    ("correct_line", &[("correct-mode", true), ("size", true)]),
     ("zoom", &[("zoom-click", true), ("zoom-drag", true), ("center_zoom_clicks", false)]),
     ("vector_eraser", &[("vector-eraser-mode", true)]),
     ("select/lasso", &[
@@ -872,7 +873,7 @@ pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
         "selection-source" | "text-align" => CanvasBarFace::ChoiceIcon,
         "close-gaps" | "straight-parallel" | "ellipse-circle" | "ellipse-rings" => CanvasBarFace::Toggle,
         "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" | "text-font" => CanvasBarFace::ChoiceWord,
-        "figure-mode" | "vector-eraser-mode" | "selection-mode" => CanvasBarFace::ChoiceMode,
+        "figure-mode" | "vector-eraser-mode" | "selection-mode" | "correct-mode" => CanvasBarFace::ChoiceMode,
         "tonal-tones" => CanvasBarFace::ToneStrip,
         "size" | "unfilled_size" | "figure_corner_radius" | "opacity" | "selection_brush_size" | "selection_brush_opacity" => {
             CanvasBarFace::ScalarGlyph
@@ -1103,6 +1104,7 @@ impl UiState {
             LayerCanvasTool::Text => "text",
             LayerCanvasTool::Balloon => "balloon",
             LayerCanvasTool::Move => "move",
+            LayerCanvasTool::CorrectLine => "correct_line",
             LayerCanvasTool::Zoom => "zoom",
             tool if tool.selection_tool().is_some() => match tool.selection_tool().unwrap() {
                 SelectionTool::Lasso => "select/lasso",

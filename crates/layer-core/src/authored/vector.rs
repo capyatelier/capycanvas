@@ -22,14 +22,14 @@ mod tree;
 pub use balloon::{BalloonLinkSpec, BalloonMerge, ResolvedAttachment, TextUpdate, clip_geometry_for_path, rect_clip};
 pub use tree::EncodedText;
 pub(crate) use tree::drawn_bounds;
-pub use erase::{EraseMode, Eraser, Painted};
+pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, portion, remap_origin_knots};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use plan::{
     BindingId, CutMask, DrawPlan, ImageBinding, ItemEntry, Mask, MaskCache, MaskId, OutlineBudget,
     PlanOp, PlanStep, PlaybackRef, SuffixId, SuffixNode, chain_stretch, map_rings_through_chain,
     resolve_mask_rings, rings_bounds_opt,
 };
-pub use points::{AnchorRef, SegmentHit};
+pub use points::{AnchorRef, SegmentHit, closest_segment};
 pub use shape::{BEND_STYLES, TextPlane, affine_at_middle, origin_shift};
 pub use index::VectorIndex;
 pub use trace::{ContourTrace, contour_owners};
@@ -127,6 +127,12 @@ impl Segment {
         let count = if self.is_line() { 1 } else { ((0.75 * bend / tolerance).sqrt().ceil() as usize).clamp(1, 4096) };
         for i in 1..count { let t = i as f64 / count as f64; emit(self.point(t), t); }
         emit(p3, 1.);
+    }
+    pub fn bounds(&self) -> [f64; 4] {
+        [self.from, self.control[0], self.control[1], self.to].into_iter().fold(
+            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+        )
     }
     pub fn split(&self, t: f64) -> (Self, Self) {
         let lerp = |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];

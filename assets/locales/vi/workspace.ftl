@@ -762,3 +762,4 @@ quick-menu-add-tab-button = Thêm thẻ…
 quick-menu-delete-menu = Xóa menu nhanh
 quick-menu-remove-opener = Xóa
 quick-menu-remove-tab = Gỡ thẻ
+workspace-tool-description-correct-line = Làm dày, làm mảnh, làm mượt, kéo hoặc vẽ lại nét vector trực tiếp trên đường nét

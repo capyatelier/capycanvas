@@ -914,6 +914,7 @@ impl ToolbarControl {
                         CommandId::ScaleRotate
                             | CommandId::Move
                             | CommandId::EditPoints
+                            | CommandId::CorrectLine
                             | CommandId::Text
                             | CommandId::Balloon
                             | CommandId::Hand

@@ -1227,3 +1227,9 @@ text-reading-error-count =
         }
     }
 text-reading-error-layout = No se pudo componer la lectura.
+tool-correct-mode = Modo
+tool-correct-thicken = Engrosar
+tool-correct-thin = Adelgazar
+tool-correct-smooth = Suavizar
+tool-correct-pinch = Pellizcar
+tool-correct-redraw = Redibujar

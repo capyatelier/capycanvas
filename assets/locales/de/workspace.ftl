@@ -768,3 +768,4 @@ quick-menu-add-tab-button = Tab hinzufügen…
 quick-menu-delete-menu = Schnellmenü löschen
 quick-menu-remove-opener = Entfernen
 quick-menu-remove-tab = Tab entfernen
+workspace-tool-description-correct-line = Vektorlinien direkt auf der Linie verdicken, verjüngen, glätten, kneifen oder neu zeichnen

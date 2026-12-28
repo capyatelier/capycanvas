@@ -1227,3 +1227,9 @@ text-reading-error-count =
         }
     }
 text-reading-error-layout = Impossibile impaginare la lettura.
+tool-correct-mode = Modalità
+tool-correct-thicken = Ispessisci
+tool-correct-thin = Assottiglia
+tool-correct-smooth = Leviga
+tool-correct-pinch = Pizzica
+tool-correct-redraw = Ridisegna

@@ -765,3 +765,4 @@ quick-menu-add-tab-button = Sekme Ekle…
 quick-menu-delete-menu = Hızlı Menüyü Sil
 quick-menu-remove-opener = Kaldır
 quick-menu-remove-tab = Sekmeyi kaldır
+workspace-tool-description-correct-line = Vektör çizgilerini doğrudan çizgi üzerinde kalınlaştırın, inceltin, yumuşatın, çekin veya yeniden çizin

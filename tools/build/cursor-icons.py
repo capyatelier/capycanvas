@@ -15,7 +15,7 @@ ICONS = (
     "selection-brush", "tonal-select", "lasso-fill", "hand", "eyedropper",
     "fill", "gradient", "gradient-radial", "gradient-reflected", "line",
     "rectangle", "ellipse", "path", "ruler", "ruler-parallel", "ruler-radial", "ruler-symmetry", "ruler-perspective", "ruler-ellipse",
-    "ink", "charcoal", "crosshatch", "text", "balloon",
+    "ink", "charcoal", "crosshatch", "text", "balloon", "correct-line",
 )
 SIZE = 64
 EXTENT = 20
@@ -28,7 +28,7 @@ HOTSPOTS = {
     "heal": (2.34, 13.66), "spot-heal": (4, 12), "eyedropper": (2, 14),
     "move": (6, 5.5),
     "selection-brush": (5.3, 13.7), "auto-select": (2, 14), "color-select": (2, 13),
-    "lasso": (3, 13), "lasso-fill": (3, 13), "line": (2, 14), "path": (2.5, 13), "edit-points": (8, 5), "ruler": (2, 14),
+    "lasso": (3, 13), "lasso-fill": (3, 13), "line": (2, 14), "path": (2.5, 13), "edit-points": (8, 5), "correct-line": (9.5, 7.5), "ruler": (2, 14),
 }
 
 

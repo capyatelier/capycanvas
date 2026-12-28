@@ -768,3 +768,4 @@ quick-menu-add-tab-button = Ajouter un onglet…
 quick-menu-delete-menu = Supprimer le menu rapide
 quick-menu-remove-opener = Retirer
 quick-menu-remove-tab = Supprimer l’onglet
+workspace-tool-description-correct-line = Épaissir, affiner, lisser, pincer ou redessiner les traits vectoriels directement sur la ligne

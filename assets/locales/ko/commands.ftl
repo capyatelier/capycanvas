@@ -823,3 +823,5 @@ commands-selection-snap-unavailable = 이 캔버스나 기기에서는 가장자
 commands-selection-snap-angles-constrained = 가장자리에 스냅하려면 ‘가장자리를 45° 단위로 제한’을 끄세요
 commands-selection-snap-load-failed = 가장자리에 스냅을 불러오지 못했습니다. 다시 시도하세요.
 commands-selection-snap-nothing-found = 선택된 것이 없습니다. 대상의 더 안쪽을 칠해 보세요.
+command-correct-line = 선 수정
+commands-alias-correct-line = 선 굵기 굵게 가늘게 매끄럽게 집기 다시 그리기 벡터

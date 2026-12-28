@@ -823,3 +823,5 @@ commands-selection-snap-unavailable = ไม่สามารถใช้กา
 commands-selection-snap-angles-constrained = ปิด “จำกัดขอบที่ 45°” เพื่อใช้การยึดติดขอบ
 commands-selection-snap-load-failed = โหลดการยึดติดขอบไม่ได้ ลองอีกครั้ง
 commands-selection-snap-nothing-found = ไม่ได้เลือกอะไร ลองระบายให้ลึกเข้าไปในวัตถุ
+command-correct-line = แก้เส้น
+commands-alias-correct-line = ทำให้หนา ทำให้บาง ความหนาเส้น ทำให้เรียบ ดึงเส้น วาดใหม่ เวกเตอร์

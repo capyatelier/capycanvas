@@ -1228,3 +1228,9 @@ text-reading-error-count =
         }
     }
 text-reading-error-layout = Não foi possível posicionar a leitura.
+tool-correct-mode = Modo
+tool-correct-thicken = Engrossar
+tool-correct-thin = Afinar
+tool-correct-smooth = Suavizar
+tool-correct-pinch = Beliscar
+tool-correct-redraw = Redesenhar

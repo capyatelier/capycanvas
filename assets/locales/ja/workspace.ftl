@@ -791,3 +791,4 @@ quick-menu-add-tab-button = タブを追加…
 quick-menu-delete-menu = クイックメニューを削除
 quick-menu-remove-opener = 削除
 quick-menu-remove-tab = タブを削除
+workspace-tool-description-correct-line = ベクターの線を直接なぞって太く、細く、滑らかに、つまみ、描き直します

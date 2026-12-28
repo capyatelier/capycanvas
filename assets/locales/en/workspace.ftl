@@ -768,3 +768,4 @@ quick-menu-add-tab-button = Add Tab…
 quick-menu-delete-menu = Delete Quick Menu
 quick-menu-remove-opener = Remove
 quick-menu-remove-tab = Remove tab
+workspace-tool-description-correct-line = Thicken, thin, smooth, pinch or redraw vector strokes directly on the line

@@ -771,3 +771,4 @@ quick-menu-add-tab-button = Добавить вкладку…
 quick-menu-delete-menu = Удалить быстрое меню
 quick-menu-remove-opener = Убрать
 quick-menu-remove-tab = Удалить вкладку
+workspace-tool-description-correct-line = Утолщайте, утончайте, сглаживайте, тяните или перерисовывайте векторные линии прямо по штриху

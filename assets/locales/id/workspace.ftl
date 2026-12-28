@@ -1342,3 +1342,4 @@ quick-menu-add-tab-button = Tambah Tab…
 quick-menu-delete-menu = Hapus Menu Cepat
 quick-menu-remove-opener = Hapus
 quick-menu-remove-tab = Hapus tab
+workspace-tool-description-correct-line = Tebalkan, tipiskan, haluskan, cubit, atau gambar ulang goresan vektor langsung pada garis

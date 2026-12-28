@@ -765,3 +765,4 @@ quick-menu-add-tab-button = Aggiungi scheda…
 quick-menu-delete-menu = Elimina menu rapido
 quick-menu-remove-opener = Rimuovi
 quick-menu-remove-tab = Rimuovi scheda
+workspace-tool-description-correct-line = Ispessisci, assottiglia, leviga, pizzica o ridisegna i tratti vettoriali direttamente sulla linea

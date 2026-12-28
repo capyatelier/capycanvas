@@ -827,3 +827,5 @@ commands-selection-snap-unavailable = Ajustar a los bordes no está disponible p
 commands-selection-snap-angles-constrained = Desactiva «Restringir bordes a 45°» para ajustar a los bordes
 commands-selection-snap-load-failed = No se pudo cargar Ajustar a los bordes. Inténtalo de nuevo.
 commands-selection-snap-nothing-found = No se seleccionó nada. Pinta más hacia el interior del motivo.
+command-correct-line = Corregir línea
+commands-alias-correct-line = engrosar adelgazar grosor suavizar pellizcar redibujar línea vectorial

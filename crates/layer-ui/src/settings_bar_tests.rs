@@ -974,6 +974,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
         LayerCanvasTool::Paint,
         LayerCanvasTool::Move,
         LayerCanvasTool::EditPoints,
+        LayerCanvasTool::CorrectLine,
         LayerCanvasTool::Transform,
         LayerCanvasTool::Crop,
         LayerCanvasTool::RefineEdge,
@@ -1082,6 +1083,13 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                             assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPoints), "{tag}/points");
                             assert_options_reachable(&mut s, &format!("{tag}/points"), false);
                         }
+                    }
+                    LayerCanvasTool::CorrectLine => {
+                        let mut s = make_sketch(phone, vector);
+                        invoke(&mut s, CommandId::CorrectLine);
+                        assert_options_reachable(&mut s, &format!("{tag}/thicken"), false);
+                        s.dispatch(UiAction::CorrectLine { action: CorrectLineAction::SetMode { mode: CorrectLineMode::Redraw } }).unwrap();
+                        assert_options_reachable(&mut s, &format!("{tag}/redraw"), false);
                     }
                     LayerCanvasTool::Transform => {
                         if !vector {

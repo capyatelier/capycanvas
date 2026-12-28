@@ -64,6 +64,7 @@ pub enum LayerCanvasTool {
     Paint,
     Move,
     EditPoints,
+    CorrectLine,
     Text,
     Balloon,
     Transform,
@@ -112,7 +113,7 @@ impl std::hash::Hash for LayerCanvasTool {
             Self::Gradient { shape } => shape.hash(state),
             Self::Figure { shape, paint } => { shape.hash(state); std::mem::discriminant(&paint).hash(state); }
             Self::Ruler { kind } => kind.hash(state),
-            Self::Paint | Self::Move | Self::EditPoints | Self::Text | Self::Balloon | Self::Transform | Self::Crop | Self::Select
+            Self::Paint | Self::Move | Self::EditPoints | Self::CorrectLine | Self::Text | Self::Balloon | Self::Transform | Self::Crop | Self::Select
             | Self::LassoFill | Self::Hand | Self::Zoom | Self::RotateView | Self::PickVisible | Self::PickLayer | Self::RefineEdge => {}
         }
     }
@@ -155,7 +156,7 @@ impl LayerCanvasTool {
         (self.selection_tool().is_some() && self.selection_tool() != Some(SelectionTool::Tonal))
             || matches!(
                 self,
-                Self::Transform | Self::Crop | Self::Move | Self::EditPoints
+                Self::Transform | Self::Crop | Self::Move | Self::EditPoints | Self::CorrectLine
                     | Self::LassoFill | Self::EncloseFill { .. } | Self::PaintUnfilled { .. } | Self::Figure { .. }
             )
     }
@@ -2319,7 +2320,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
             return self.ruler_pen(event, p);
         }
-        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? || self.balloon_pen(event, p)? || self.text_pen(event, p)? {
+        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? || self.vector_correct_pen(event, p)? || self.balloon_pen(event, p)? || self.text_pen(event, p)? {
             return Ok(());
         }
         if self.layer_interaction.tool == LayerCanvasTool::Transform || self.operation.moving_pixels() || self.operation.moving_layer() {
@@ -2505,7 +2506,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let effect = self.cancel_effect_gesture()?;
         let sweep = self.cancel_visibility_sweep()?;
         let sdr = self.cancel_sdr_gesture()?;
-        let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
+        let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_correct() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
         let matching = self.cancel_match_picture();
         let prompt = self.cancel_perspective_prompt() | self.cancel_text_path_choice() | self.cancel_balloon_pick();
@@ -2674,6 +2675,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.text_shape.is_some() { self.append_text_shape_overlay(segments); } else if !self.letters.open() { self.append_vector_move_overlay(segments); }
         self.append_vector_path_overlay(segments);
         self.append_vector_points_overlay(segments);
+        self.append_vector_correct_overlay(segments);
         self.append_text_path_overlay(segments);
         self.append_balloon_overlay(segments);
         self.append_text_overlay(segments);

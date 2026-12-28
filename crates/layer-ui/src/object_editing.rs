@@ -536,7 +536,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.layer_interaction.tool != tool {
             self.vector_taps.clear_sequence();
         }
-        if !matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
+        if !matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints | LayerCanvasTool::CorrectLine)
             && !(tool == LayerCanvasTool::Text && self.typing.editing_placed())
         {
             self.clear_vector_group_scope();

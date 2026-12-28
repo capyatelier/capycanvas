@@ -830,3 +830,5 @@ commands-selection-snap-unavailable = Привязка к краям недос�
 commands-selection-snap-angles-constrained = Выключите «Ограничить края углами 45°», чтобы привязывать к краям
 commands-selection-snap-load-failed = Не удалось загрузить «Привязать к краям». Повторите попытку.
 commands-selection-snap-nothing-found = Ничего не выделено. Попробуйте закрасить ближе к середине объекта.
+command-correct-line = Коррекция линии
+commands-alias-correct-line = утолщение утончение толщина сглаживание щипок перерисовка векторная линия

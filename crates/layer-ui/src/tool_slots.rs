@@ -132,7 +132,7 @@ pub(crate) enum ToolControlGroup {
 fn select_sections(vector_editing: bool) -> &'static [&'static [CommandId]] {
     if vector_editing {
         &[
-            &[CommandId::Move, CommandId::EditPoints],
+            &[CommandId::Move, CommandId::EditPoints, CommandId::CorrectLine],
             &[
                 CommandId::Lasso,
                 CommandId::RectangleSelect,
@@ -209,7 +209,7 @@ impl ToolbarControl {
                 CommandId::Text | CommandId::Balloon => G::Slot(ToolSlotId::Text),
                 CommandId::Ruler => G::Slot(ToolSlotId::Ruler),
                 CommandId::Gradient => G::Slot(ToolSlotId::Gradient),
-                CommandId::Move | CommandId::EditPoints => G::Slot(ToolSlotId::Operation),
+                CommandId::Move | CommandId::EditPoints | CommandId::CorrectLine => G::Slot(ToolSlotId::Operation),
                 CommandId::Fill | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled => G::Slot(ToolSlotId::Fill),
                 _ => G::Brush(command.paint_tool()?),
             },
@@ -322,7 +322,7 @@ impl ToolControlGroup {
                 variant,
                 ToolVariant::Command { command }
                     if SelectionTool::ALL.iter().any(|t| t.command() == command)
-                        || matches!(command, CommandId::Move | CommandId::EditPoints | CommandId::Crop)
+                        || matches!(command, CommandId::Move | CommandId::EditPoints | CommandId::CorrectLine | CommandId::Crop)
             ),
             Self::Navigation => matches!(variant, ToolVariant::Command { command: CommandId::Hand | CommandId::RotateView }),
             Self::Selection => matches!(variant, ToolVariant::Command { command } if SelectionTool::ALL.iter().any(|t| t.command() == command)),
@@ -347,7 +347,7 @@ impl ToolControlGroup {
                 || (state.layer_tools.tool == LayerCanvasTool::Move && !state.layer_tools.vector_transform_active)
                 || matches!(
                     state.layer_tools.tool,
-                    LayerCanvasTool::EditPoints | LayerCanvasTool::Crop | LayerCanvasTool::RefineEdge
+                    LayerCanvasTool::EditPoints | LayerCanvasTool::CorrectLine | LayerCanvasTool::Crop | LayerCanvasTool::RefineEdge
                 ),
             Self::Navigation => matches!(state.layer_tools.tool, LayerCanvasTool::Hand | LayerCanvasTool::RotateView),
             Self::Selection => state.layer_tools.tool.selection_tool().is_some(),
@@ -496,7 +496,7 @@ impl ToolSlotId {
                 V::BrushPreset { id: DefaultBrushPreset::HealingBrush as u32 },
                 V::BrushPreset { id: DefaultBrushPreset::SpotHealingBrush as u32 },
             ] },
-            Self::Operation => const { &[command(C::ScaleRotate), command(C::Move), command(C::EditPoints), command(C::Crop)] },
+            Self::Operation => const { &[command(C::ScaleRotate), command(C::Move), command(C::EditPoints), command(C::CorrectLine), command(C::Crop)] },
             Self::Figure => {
                 const {
                     &[
@@ -761,6 +761,7 @@ impl ToolVariant {
                 match tool {
                     LayerCanvasTool::Move => CommandId::Move,
                     LayerCanvasTool::EditPoints => CommandId::EditPoints,
+                    LayerCanvasTool::CorrectLine => CommandId::CorrectLine,
                     LayerCanvasTool::Text => CommandId::Text,
                     LayerCanvasTool::Transform => CommandId::ScaleRotate,
                     LayerCanvasTool::Region { fill: true, .. } => CommandId::Fill,
@@ -987,6 +988,7 @@ impl UiState {
         match self.layer_tools.tool {
             LayerCanvasTool::Move if !self.layer_tools.vector_transform_active => command(CommandId::Move),
             LayerCanvasTool::EditPoints => command(CommandId::EditPoints),
+            LayerCanvasTool::CorrectLine => command(CommandId::CorrectLine),
             LayerCanvasTool::Crop => command(CommandId::Crop),
             tool => command(tool.selection_tool().unwrap_or(self.layer_tools.selection_tool).command()),
         }

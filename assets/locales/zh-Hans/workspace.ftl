@@ -791,3 +791,4 @@ quick-menu-add-tab-button = 添加标签页…
 quick-menu-delete-menu = 删除快捷菜单
 quick-menu-remove-opener = 移除
 quick-menu-remove-tab = 移除标签页
+workspace-tool-description-correct-line = 直接在矢量线条上涂抹以加粗、变细、平滑、捏合或重绘线条

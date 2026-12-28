@@ -21,7 +21,7 @@ mod test_support;
 pub use edge_snap::{EdgeTrace, corner_strip, snapped_corner};
 pub use selection_stroke::SelectionStroke;
 pub use shape_snap::{SnappedCandidate, SnappedShapeKind, SnappedShapeSet, snap_stroke};
-pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, PathSimplify, PolylineFit};
+pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, PathSimplify, PolylineFit, correct_line};
 #[cfg(feature = "prediction-bench")]
 pub mod prediction_bench;
 pub mod recording;

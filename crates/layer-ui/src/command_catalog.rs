@@ -345,6 +345,9 @@ fn entry(
             command: CommandId::EditPoints,
         } => Some(MessageId::COMMANDS_ALIAS_EDIT_POINTS),
         UiAction::Invoke {
+            command: CommandId::CorrectLine,
+        } => Some(MessageId::COMMANDS_ALIAS_CORRECT_LINE),
+        UiAction::Invoke {
             command: CommandId::Text | CommandId::NewText,
         } => Some(MessageId::COMMANDS_ALIAS_TEXT),
         UiAction::Invoke {
@@ -623,7 +626,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             },
             T::Hand | T::Zoom | T::RotateView => ToolCategory::Navigation,
             T::PickVisible | T::PickLayer => ToolCategory::ColorSampling,
-            T::Move | T::EditPoints | T::Transform | T::Crop => ToolCategory::MoveTransform,
+            T::Move | T::EditPoints | T::CorrectLine | T::Transform | T::Crop => ToolCategory::MoveTransform,
             T::Figure { .. } | T::Ruler { .. } | T::Text => ToolCategory::ShapesRulers,
             T::Gradient { .. } | T::LassoFill | T::EncloseFill { .. } | T::PaintUnfilled {..} | T::Region { fill: true, .. } => {
                 ToolCategory::FillGradient
@@ -1256,6 +1259,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | C::Figure
             | C::Move
             | C::EditPoints
+            | C::CorrectLine
             | C::Text
             | C::NewText
             | C::LassoFill

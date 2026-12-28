@@ -791,3 +791,4 @@ quick-menu-add-tab-button = 탭 추가…
 quick-menu-delete-menu = 빠른 메뉴 삭제
 quick-menu-remove-opener = 제거
 quick-menu-remove-tab = 탭 제거
+workspace-tool-description-correct-line = 벡터 선 위를 직접 문질러 굵게, 가늘게, 매끄럽게, 집거나 다시 그립니다

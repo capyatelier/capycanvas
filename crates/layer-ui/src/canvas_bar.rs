@@ -1498,7 +1498,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn canvas_bar_contact(&self) -> bool {
-        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_lines.active() || self.letters.gesturing()
+        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_correct.gesturing() || self.vector_lines.active() || self.letters.gesturing()
     }
 
     /// Escape dismisses what the bar edits: a selected object, guide or Clone

@@ -8,7 +8,7 @@ pub struct SegmentHit { pub subpath: u32, pub segment: u32, pub t: f64, pub dist
 
 fn offset(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [b[0] - a[0], b[1] - a[1]] }
 
-pub(super) fn closest_segment(segment:Segment,point:[f64;2],from:f64,to:f64)->(f64,f64) {
+pub fn closest_segment(segment:Segment,point:[f64;2],from:f64,to:f64)->(f64,f64) {
     let distance=|t| {let p=segment.point(t);(p[0]-point[0]).hypot(p[1]-point[1])};
     let (mut lo,mut hi)=(from,to);
     for _ in 0..40 {
@@ -23,7 +23,7 @@ impl PathItem {
     fn bases(&self) -> Vec<u32> {
         self.geometry.subpaths().iter().scan(0u32, |base, subpath| { let at = *base; *base += subpath.segment_count() as u32; Some(at) }).collect()
     }
-    fn restyled_profiles(&self, remap: impl Fn(&WidthProfile) -> Option<WidthProfile>) -> Arc<Style> {
+    pub fn restyled_profiles(&self, remap: impl Fn(&WidthProfile) -> Option<WidthProfile>) -> Arc<Style> {
         if self.style.strokes().all(|stroke| stroke.profile.is_none()) { return self.style.clone(); }
         Arc::new(Style::new(self.style.entries.iter().map(|entry| match entry {
             PaintEntry::Stroke(stroke) => PaintEntry::Stroke(Stroke { profile: stroke.profile.as_deref().and_then(&remap).map(Arc::new), ..stroke.clone() }),
@@ -31,18 +31,36 @@ impl PathItem {
         }).collect()))
     }
     pub fn nearest_segment(&self, point: [f64; 2], tolerance: f64) -> Option<SegmentHit> {
+        self.nearest_segment_within(point, tolerance, f64::INFINITY)
+    }
+    pub fn nearest_segment_within(&self, point: [f64; 2], tolerance: f64, limit: f64) -> Option<SegmentHit> {
+        let mut cap = limit;
+        for subpath in self.geometry.subpaths() {
+            for anchor in subpath.anchors() {
+                let q = anchor.point();
+                let d = (q[0] - point[0]).hypot(q[1] - point[1]);
+                if d < cap { cap = d; }
+            }
+        }
         let mut best: Option<SegmentHit> = None;
         for (s, subpath) in self.geometry.subpaths().iter().enumerate() {
             for (index, segment) in subpath.segments().enumerate() {
+                let [x0, y0, x1, y1] = segment.bounds();
+                let dx = (x0 - point[0]).max(point[0] - x1).max(0.);
+                let dy = (y0 - point[1]).max(point[1] - y1).max(0.);
+                if cap.is_finite() && dx * dx + dy * dy > cap * cap + 1e-12 { continue; }
                 let (mut last, mut last_t) = (segment.from, 0.);
                 segment.flatten(tolerance, |p, t| {
                     let d = offset(last, p);
                     let length = d[0] * d[0] + d[1] * d[1];
                     let u = if length > 0. { (((point[0] - last[0]) * d[0] + (point[1] - last[1]) * d[1]) / length).clamp(0., 1.) } else { 0. };
                     let distance = (last[0] + d[0] * u - point[0]).hypot(last[1] + d[1] * u - point[1]);
-                    if best.is_none_or(|b| distance - tolerance <= b.distance) {
-                        let (at,distance)=closest_segment(segment,point,last_t,t);
-                        if best.is_none_or(|b| distance < b.distance) { best = Some(SegmentHit { subpath: s as u32, segment: index as u32, t: at, distance }); }
+                    if distance - tolerance <= cap {
+                        let (at, distance) = closest_segment(segment, point, last_t, t);
+                        if distance <= limit && best.is_none_or(|b| distance < b.distance) {
+                            best = Some(SegmentHit { subpath: s as u32, segment: index as u32, t: at, distance });
+                            cap = cap.min(distance);
+                        }
                     }
                     (last, last_t) = (p, t);
                 });

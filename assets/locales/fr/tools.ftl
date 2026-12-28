@@ -1227,3 +1227,9 @@ text-reading-error-count =
         }
     }
 text-reading-error-layout = Impossible de placer cette lecture.
+tool-correct-mode = Mode
+tool-correct-thicken = Épaissir
+tool-correct-thin = Affiner
+tool-correct-smooth = Lisser
+tool-correct-pinch = Pincer
+tool-correct-redraw = Redessiner

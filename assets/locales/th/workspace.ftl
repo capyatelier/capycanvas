@@ -753,3 +753,4 @@ quick-menu-add-tab-button = เพิ่มแท็บ…
 quick-menu-delete-menu = ลบเมนูด่วน
 quick-menu-remove-opener = เอาออก
 quick-menu-remove-tab = ลบแท็บ
+workspace-tool-description-correct-line = ปรับความหนา ทำให้เรียบ ดึง หรือวาดเส้นเวกเตอร์ใหม่บนเส้นได้โดยตรง

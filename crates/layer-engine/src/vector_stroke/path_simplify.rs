@@ -13,12 +13,12 @@ const WIDTH_TOLERANCE: f64 = 0.05;
 const FEWEST_CLOSED: usize = 3;
 const NEGLIGIBLE: f64 = 1e-7;
 
-fn corner(turn: f64) -> bool { turn < 55f64.to_radians().cos() }
+pub(crate) fn corner(turn: f64) -> bool { turn < 55f64.to_radians().cos() }
 
-struct Fit { cubic: Cubic, error: f64 }
+pub(crate) struct Fit { pub(crate) cubic: Cubic, pub(crate) error: f64 }
 impl Fit {
     fn new(cubic: Cubic, points: &[[f64; 2]], u: &[f64]) -> Self { Self { cubic, error: worst(points, u, &cubic) } }
-    fn closest(points: &[[f64; 2]], [left, right]: [Direction; 2]) -> Self {
+    pub(crate) fn closest(points: &[[f64; 2]], [left, right]: [Direction; 2]) -> Self {
         let weights = vec![1.; points.len()];
         let mut u = chord_parameters(points);
         let mut best: Option<Self> = None;

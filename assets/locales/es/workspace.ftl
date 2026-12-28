@@ -768,3 +768,4 @@ quick-menu-add-tab-button = Añadir pestaña…
 quick-menu-delete-menu = Eliminar menú rápido
 quick-menu-remove-opener = Quitar
 quick-menu-remove-tab = Quitar pestaña
+workspace-tool-description-correct-line = Engrosa, adelgaza, suaviza, pellizca o redibuja trazos vectoriales directamente sobre la línea

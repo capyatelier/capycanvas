@@ -690,6 +690,7 @@ pub(crate) fn tool_command(action: &UiAction) -> Option<CommandId> {
         LayerCanvasTool::PaintUnfilled {..} => CommandId::PaintUnfilled,
         LayerCanvasTool::Move => CommandId::Move,
         LayerCanvasTool::EditPoints => CommandId::EditPoints,
+        LayerCanvasTool::CorrectLine => CommandId::CorrectLine,
         LayerCanvasTool::Text => CommandId::Text,
         LayerCanvasTool::Balloon => CommandId::Balloon,
         _ => return None,

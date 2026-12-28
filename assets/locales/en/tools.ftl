@@ -1228,3 +1228,9 @@ text-reading-error-count =
         }
     }
 text-reading-error-layout = Could not lay out reading.
+tool-correct-mode = Mode
+tool-correct-thicken = Thicken
+tool-correct-thin = Thin
+tool-correct-smooth = Smooth
+tool-correct-pinch = Pinch
+tool-correct-redraw = Redraw

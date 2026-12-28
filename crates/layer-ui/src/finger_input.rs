@@ -127,6 +127,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .and_then(|_| self.region_tools.lines.take_open());
         self.vector_taps.clear_sequence();
         self.cancel_provisional_vector_anchor()?;
+        self.cancel_vector_correct();
         self.release_finger_cursor();
         if let Some(raw) = raw && let Some(event) = self.take_pen_cancel(raw, layer_engine::ToolKind::Finger) {
             self.bubble_stroke(event.phase, [event.surface_position.x, event.surface_position.y]);

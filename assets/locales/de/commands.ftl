@@ -827,3 +827,5 @@ commands-selection-snap-unavailable = An Kanten ausrichten ist für diese Leinwa
 commands-selection-snap-angles-constrained = „Kanten auf 45° beschränken“ ausschalten, um an Kanten auszurichten
 commands-selection-snap-load-failed = An Kanten ausrichten konnte nicht geladen werden. Erneut versuchen.
 commands-selection-snap-nothing-found = Nichts ausgewählt. Male weiter innen im Motiv.
+command-correct-line = Linie korrigieren
+commands-alias-correct-line = verdicken verjüngen linienbreite glätten kneifen neu zeichnen vektorlinie

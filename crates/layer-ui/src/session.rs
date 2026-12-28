@@ -207,6 +207,9 @@ mod blending;
 #[path = "retouch_layers.rs"]
 mod retouch_layers;
 pub use retouch_layers::{FrequencySeparationAction, FrequencySeparationView};
+#[path = "vector_correct.rs"]
+mod vector_correct;
+pub use vector_correct::{CorrectLineAction, CorrectLineMode};
 #[path = "vector_simplify.rs"]
 mod vector_simplify;
 pub use vector_simplify::SimplifyPathsAction;
@@ -448,6 +451,7 @@ pub struct UiSession<R: CanvasRenderer> {
     text_paths: text_path::TextPaths,
     balloons: text_balloon::BalloonState,
     vector_points: vector_points::VectorPoints,
+    vector_correct: vector_correct::VectorCorrect,
     vector_taps: vector_moves::VectorTaps,
     align: align::AlignState,
     mouse_double_click_ns: Option<u64>,
@@ -796,6 +800,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             text_paths: Default::default(),
             balloons: Default::default(),
             vector_points: Default::default(),
+            vector_correct: Default::default(),
             vector_taps: Default::default(),
             align: Default::default(),
             mouse_double_click_ns: None,
@@ -1271,6 +1276,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.cursor.place(event);
         self.warp_hover(event.filter(|e| e.phase == PenPhase::Hover).map(|e| self.state.camera.input_transform().map(e.surface_position)));
+        self.hover_vector_correct(event);
         if let Some(event) = event.filter(|e| e.phase == PenPhase::Hover) {
             self.sync_retouch_points();
             self.hover_polygon(event);
@@ -3567,7 +3573,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ClearLayer | CommandId::FillSelection | CommandId::RepairSourceProfile | CommandId::RasterizeSource
             | CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask
                 if self.selection_masks.target().is_some() => false,
-            CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::Text | CommandId::Balloon | CommandId::NewText | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
+            CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::CorrectLine | CommandId::Text | CommandId::Balloon | CommandId::NewText | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
                 if self.selection_masks.target().is_some() => idle,
             CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask => {
                 let handle = active.unwrap_or_default();
@@ -3968,6 +3974,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         LayerCanvasTool::Move | LayerCanvasTool::Transform
                     )
                     | (CommandId::EditPoints, LayerCanvasTool::EditPoints)
+                    | (CommandId::CorrectLine, LayerCanvasTool::CorrectLine)
                     | (CommandId::Text, LayerCanvasTool::Text)
                     | (CommandId::Balloon, LayerCanvasTool::Balloon)
                     | (CommandId::ScaleRotate, LayerCanvasTool::Transform)
@@ -4089,6 +4096,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Lasso => LayerCanvasTool::Select,
             CommandId::Move => LayerCanvasTool::Move,
             CommandId::EditPoints => LayerCanvasTool::EditPoints,
+            CommandId::CorrectLine => LayerCanvasTool::CorrectLine,
             CommandId::Text => LayerCanvasTool::Text,
             CommandId::Balloon => LayerCanvasTool::Balloon,
             _ => return None,
@@ -4597,6 +4605,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Text { action } => return Ok(self.text_action(action)?),
             UiAction::Balloon { action } => return Ok(self.balloon_action(action)?),
+            UiAction::CorrectLine { action } => return Ok(self.correct_line_action(action)?),
             UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
             UiAction::Gallery { action } => {
                 self.request(HostRequestKind::Gallery { action, dispatch_seq: self.active_dispatch_seq })?;
@@ -5823,6 +5832,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::SetBrushSize { value } if self.set_vector_figure_width(value)? => {
                 (BRUSH, false)
+            }
+            UiAction::SetBrushSize { value } if self.set_correct_line_size(value)? => {
+                (BRUSH, true)
             }
             UiAction::SetBrushSize { value } => {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
@@ -7503,13 +7515,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn sync_previews(&mut self, now_ns: u64, presentation_ns: u64) -> (Option<[u64; 2]>, bool) {
-        let waiting = self.vector_moves.transform_waiting() || self.vector_points.waiting() || self.vector_lines.erase_waiting() || self.effect_preview_waiting();
+        let waiting = self.vector_moves.transform_waiting() || self.vector_points.waiting() || self.vector_correct.waiting() || self.vector_lines.erase_waiting() || self.effect_preview_waiting();
         if !waiting || (presentation_ns > now_ns && presentation_ns <= self.preview_target) { return (None, false); }
         self.preview_target = presentation_ns;
         let before = self.engine.document().revision;
         let trial_before = self.filter_trial.as_ref().map(|t| t.candidate.revision);
         self.sync_vector_transform();
-        if let Err(error) = self.sync_vector_points().and_then(|()| self.sync_vector_erase()) {
+        if let Err(error) = self.sync_vector_points().and_then(|()| self.sync_vector_correct()).and_then(|()| self.sync_vector_erase()) {
             let _ = self.cancel_layer_gesture();
             self.cancel_vector_erase();
             self.notify(error);
@@ -7704,7 +7716,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ScaleRotate | CommandId::Ruler | CommandId::Figure | CommandId::LassoFill
             | CommandId::Hand | CommandId::Zoom | CommandId::RotateView
-            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints | CommandId::Text | CommandId::Balloon
+            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints | CommandId::CorrectLine | CommandId::Text | CommandId::Balloon
             | CommandId::Gradient | CommandId::EncloseFill | CommandId::PaintUnfilled
             | CommandId::AutoSelect | CommandId::Fill
             | CommandId::TonalSelect | CommandId::SelectionBrush | CommandId::Select
@@ -8842,6 +8854,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if id == refine_edge::EDGE_SIZE { return region_tools::RegionTools::default_value(id); }
         if id.starts_with("transform_") { return self.transform_default_value(id); }
         if id.starts_with("tonal_") { return self.selection_tools.options.tonal.reset_value(id).ok(); }
+        if id == "size" && self.layer_interaction.tool == LayerCanvasTool::CorrectLine { return Some(vector_correct::DEFAULT_CORRECT_SIZE); }
         if id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon) { return Some(self.default_text_size() as f32); }
         if id == text_balloon::BALLOON_MARGIN { return Some(text_balloon::default_margin_px(self.text_size()) as f32); }
         if let Some(value) = figures::FigureOptions::default_value(id) { return Some(value); }
@@ -8941,6 +8954,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if id == "size" && self.set_vector_figure_width(value)? {
             return Ok((BRUSH, false, false));
+        }
+        if id == "size" && self.set_correct_line_size(value)? {
+            return Ok((BRUSH, true, false));
         }
         if id == "liquify_amount" {
             self.adjust_liquify(value)?;
@@ -9518,6 +9534,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.text_settings()
         } else if self.layer_interaction.tool == LayerCanvasTool::Balloon {
             self.balloon_settings()
+        } else if self.layer_interaction.tool == LayerCanvasTool::CorrectLine {
+            self.vector_correct_settings()
         } else if let Some(width) = self.selected_vector_outline_width() {
             vec![ToolSetting {
                 preview: false,
@@ -9556,7 +9574,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference) {
             self.state.tool_actions.push(ToolSettingAction::new(CommandId::StopAtColors, true));
         }
-        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else if self.layer_interaction.tool == LayerCanvasTool::Text { self.text_options() } else if self.layer_interaction.tool == LayerCanvasTool::Balloon { self.balloon_options() } else { self.tonal_extra() };
+        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else if self.layer_interaction.tool == LayerCanvasTool::Text { self.text_options() } else if self.layer_interaction.tool == LayerCanvasTool::Balloon { self.balloon_options() } else if self.layer_interaction.tool == LayerCanvasTool::CorrectLine { self.vector_correct_options() } else { self.tonal_extra() };
         self.state.tool_extra.extend(self.perspective_face_option());
         self.state.changed_choices = self.changed_choices();
         self.state.layer_tools.mask_editing = self.mask_editing_view();
@@ -14238,7 +14256,7 @@ mod tests {
         assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Transform);
         assert_eq!(s.state.tool_settings.len(), 6);
         assert!(s.state.tool_set.groups.is_empty());
-        assert_eq!(s.state.tool_set.subtools.len(), 4);
+        assert_eq!(s.state.tool_set.subtools.len(), 5);
         for (id, value) in [
             ("transform_x", 30.),
             ("transform_width", 1.5),
@@ -23869,6 +23887,10 @@ mod tests {
     mod layout_drop_tests {
         use super::*;
         include!("layout_drop_tests.rs");
+    }
+    mod vector_correct_tests {
+        use super::*;
+        include!("vector_correct_tests.rs");
     }
 }
 

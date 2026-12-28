@@ -771,3 +771,4 @@ quick-menu-add-tab-button = Adicionar aba…
 quick-menu-delete-menu = Excluir Menu Rápido
 quick-menu-remove-opener = Remover
 quick-menu-remove-tab = Remover aba
+workspace-tool-description-correct-line = Engrosse, afine, suavize, belisque ou redesenhe traços vetoriais diretamente na linha

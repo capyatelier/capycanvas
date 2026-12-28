@@ -118,17 +118,17 @@ impl Eraser {
 }
 
 #[derive(Clone, Copy)]
-struct Origin { segment: u32, from: f64, to: f64 }
+pub struct Origin { pub segment: u32, pub from: f64, pub to: f64 }
 type Pieces = Vec<Vec<(usize, f64, f64)>>;
 
-fn portion(segment: Segment, from: f64, to: f64) -> Segment {
+pub fn portion(segment: Segment, from: f64, to: f64) -> Segment {
+    if from <= 0. && to >= 1. { return segment; }
     let right = if from > 0. { segment.split(from).1 } else { segment };
-    if to < 1. { right.split((to - from) / (1. - from)).0 } else { right }
+    if to < 1. { right.split(((to - from) / (1. - from)).clamp(0., 1.)).0 } else { right }
 }
 
 fn apart(segment: &Segment, area: [f64; 4], reach: f64) -> bool {
-    let [x0, y0, x1, y1] = [segment.from, segment.control[0], segment.control[1], segment.to].iter()
-        .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    let [x0, y0, x1, y1] = segment.bounds();
     area[2] < x0 - reach || area[0] > x1 + reach || area[3] < y0 - reach || area[1] > y1 + reach
 }
 
@@ -399,37 +399,48 @@ pub(super) fn crossing_stops(lines: &[Vec<Edge>], others: &[Edge]) -> Vec<Vec<f6
     }).collect()
 }
 
+pub fn build_subpath(segments: &[Segment], closed: bool, kind_at: impl Fn(usize, [f64; 2], [f64; 2]) -> AnchorKind) -> Subpath {
+    let n = segments.len();
+    let relative = |handle: [f64; 2], point: [f64; 2]| [handle[0] - point[0], handle[1] - point[1]];
+    let count = if closed { n } else { n + 1 };
+    let anchors: Vec<Anchor> = (0..count).map(|k| {
+        let point = if k < n { segments[k].from } else { segments[n - 1].to };
+        let incoming = if k > 0 { relative(segments[k - 1].control[1], point) }
+            else if closed { relative(segments[n - 1].control[1], point) } else { [0.; 2] };
+        let outgoing = if k < n { relative(segments[k].control[0], point) } else { [0.; 2] };
+        Anchor::new(point, incoming, outgoing, kind_at(k, incoming, outgoing))
+    }).collect();
+    Subpath::new(&anchors, closed)
+}
+
 fn build(subpath: &Subpath, piece: &[(usize, f64, f64)]) -> Subpath {
     let segments: Vec<Segment> = piece.iter().map(|&(index, from, to)| portion(subpath.segment(index), from, to)).collect();
-    let relative = |handle: [f64; 2], point: [f64; 2]| [handle[0] - point[0], handle[1] - point[1]];
-    let anchors: Vec<Anchor> = (0..=segments.len()).map(|k| {
-        let point = if k < segments.len() { segments[k].from } else { segments[k - 1].to };
-        let incoming = if k > 0 { relative(segments[k - 1].control[1], point) } else { [0.; 2] };
-        let outgoing = if k < segments.len() { relative(segments[k].control[0], point) } else { [0.; 2] };
+    build_subpath(&segments, false, |k, incoming, outgoing| {
         let cut = (k == 0 && piece[0].1 > 0.) || (k == segments.len() && piece[k - 1].2 < 1.);
         let original = if k < segments.len() { piece[k].0 } else { (piece[k - 1].0 + 1) % subpath.len() };
-        let kind = match subpath.anchor(original).kind {
+        match subpath.anchor(original).kind {
             _ if cut || k == 0 || k == segments.len() => AnchorKind::CORNER,
             AnchorKind::SYMMETRIC if (incoming[0].hypot(incoming[1]) - outgoing[0].hypot(outgoing[1])).abs() > 1e-6 => AnchorKind::SMOOTH,
             kind => kind,
-        };
-        Anchor::new(point, incoming, outgoing, kind)
-    }).collect();
-    Subpath::new(&anchors, false)
+        }
+    })
+}
+
+pub fn remap_origin_knots(profile: &WidthProfile, origin: Origin, new_seg: u32, pin: bool, push: &mut impl FnMut(WidthKnot)) {
+    let span = origin.to - origin.from;
+    let pin = pin || origin.from > 0. || origin.to < 1.;
+    if pin { let [l, r] = profile.at(origin.segment, origin.from); push(WidthKnot::new(new_seg, 0., l, r)); }
+    for knot in profile.segment_knots(origin.segment).iter().filter(|k| k.t() >= origin.from && k.t() <= origin.to) {
+        push(WidthKnot::new(new_seg, ((knot.t() - origin.from) / span).clamp(0., 1.), knot.left(), knot.right()));
+    }
+    if pin { let [l, r] = profile.at(origin.segment, origin.to); push(WidthKnot::new(new_seg, 1., l, r)); }
 }
 
 fn remap(profile: &WidthProfile, origins: &[Origin], pinned: &[bool]) -> Option<WidthProfile> {
     let mut knots: Vec<WidthKnot> = Vec::new();
     let mut push = |knot: WidthKnot| if knots.last().is_none_or(|last| (last.segment(), last.t()) < (knot.segment(), knot.t())) { knots.push(knot); };
-    for (j, (origin, &pin)) in origins.iter().zip(pinned).enumerate() {
-        let j = j as u32;
-        let span = origin.to - origin.from;
-        let pin = pin || origin.from > 0. || origin.to < 1.;
-        if pin { let [l, r] = profile.at(origin.segment, origin.from); push(WidthKnot::new(j, 0., l, r)); }
-        for knot in profile.segment_knots(origin.segment).iter().filter(|k| k.t() >= origin.from && k.t() <= origin.to) {
-            push(WidthKnot::new(j, ((knot.t() - origin.from) / span).clamp(0., 1.), knot.left(), knot.right()));
-        }
-        if pin { let [l, r] = profile.at(origin.segment, origin.to); push(WidthKnot::new(j, 1., l, r)); }
+    for (j, (&origin, &pin)) in origins.iter().zip(pinned).enumerate() {
+        remap_origin_knots(profile, origin, j as u32, pin, &mut push);
     }
     if knots.is_empty() { let [l, r] = profile.at(origins.first()?.segment, origins[0].from); knots.push(WidthKnot::new(0, 0., l, r)); }
     WidthProfile::new(knots).ok()
@@ -515,11 +526,7 @@ impl PathItem {
         }
         Some(outputs.into_iter().filter(|(subpaths, _, _)| !subpaths.is_empty()).filter_map(|(subpaths, origins, pinned)| {
             let geometry = PathGeometry::new(subpaths).ok()?;
-            let entries = self.style.entries.iter().map(|entry| match entry {
-                PaintEntry::Stroke(stroke) => PaintEntry::Stroke(Stroke { profile: stroke.profile.as_ref().and_then(|p| remap(p, &origins, &pinned)).map(Arc::new), ..stroke.clone() }),
-                other => other.clone(),
-            }).collect();
-            Some(PathItem { style: Arc::new(Style::new(entries)), ..self.with_geometry(Arc::new(geometry)) })
+            Some(PathItem { style: self.restyled_profiles(|p| remap(p, &origins, &pinned)), ..self.with_geometry(Arc::new(geometry)) })
         }).collect())
     }
 }
