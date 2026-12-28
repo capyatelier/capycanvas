@@ -20,7 +20,7 @@ texture	Brush-Artery-Worn-Dots.jpg	builtin:stroke-texture/thrumpton-v1
 texture	Brush-Pocket-Munched-Paper.png	paper://cold_press
 texture	Brush-Pocket-Recycled-Paper.png	paper://coarse_sanded
 texture	Brush-Preset-Bonobo.png	paper://coarse_sanded
-texture	Brush-Preset-Canvas.jpg	builtin:stroke-texture/thrumpton-v1
+texture	Brush-Preset-Canvas.jpg	builtin:stroke-texture/worn-linen-v1
 texture	Brush-Preset-Grunge.jpg	paper://handmade_paper
 texture	Brush-Preset-Oil-Pastel.jpg	paper://handmade_paper
 texture	Brush-Preset-Sketch-Paper.jpg	paper://drawing_paper
