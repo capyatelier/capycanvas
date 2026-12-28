@@ -947,6 +947,7 @@ fn read_brush<R: Read + Seek>(
             settings.extend([("dilution".into(), 1.0), ("charge".into(), 0.0), ("attack".into(), 0.0)]);
         } else {
             settings.insert("dilution".into(), dilution.min(WETTEST_PAINT).min(1.0 - attack.unwrap_or(0.0).powf(ATTACK_HOLD)));
+            flags.wet_approx |= charge < 1.0 && number("dynamicsLoad").is_some();
         }
         let pull = number("dynamicsWetAccumulation")
             .or_else(|| number("dynamicsSmudgeAccumulation"))

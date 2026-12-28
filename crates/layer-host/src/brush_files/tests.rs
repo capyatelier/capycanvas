@@ -2141,6 +2141,23 @@ fn procreate_tilt_leaves_an_upright_pen_alone_and_acts_only_past_procreates_lean
 }
 
 #[test]
+fn procreate_paint_that_would_run_out_is_reported_as_approximate() {
+    let wet_notes = |fields: &[(&'static str, f64)]| {
+        let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat(), 100_000);
+        let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+        let read = read_brush_file(&mut Cursor::new(&zip), "wet.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        read.notes.iter().filter(|n| **n == BrushImportNote::ProcreateWetMixApproximate).count()
+    };
+    let mixing = ("dynamicsMix", 0.5);
+    assert_eq!(wet_notes(&[mixing, ("dynamicsLoad", 0.6)]), 1);
+    assert_eq!(wet_notes(&[mixing, ("dynamicsLoad", 0.6), ("dynamicsMixSoftening", 0.5)]), 1);
+    assert_eq!(wet_notes(&[mixing, ("dynamicsLoad", 1.0)]), 0);
+    assert_eq!(wet_notes(&[mixing]), 0);
+    assert_eq!(wet_notes(&[("dynamicsLoad", 0.6)]), 0);
+    assert_eq!(wet_notes(&[("dynamicsMix", 1.0), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0)]), 0);
+}
+
+#[test]
 fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
     let wet = |fields: Vec<(&'static str, f64)>| {
         let brush = procreate_brush(fields);
