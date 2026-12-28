@@ -40,7 +40,7 @@ struct RequestId {
 
 enum ResultKind {
     Action(Result<(), String>),
-    SettingsSaved { attempted: Box<layer_ui::Settings>, result: Result<String, String> },
+    SettingsSaved { result: Result<String, String> },
     SettingsLoaded { generation: u64, saved: Option<String> },
     Reused(Option<SaveDestination>, Chooser),
     Picked(Result<FileChoice, ServiceError>),
@@ -595,7 +595,7 @@ pub(super) struct HostRequests {
     staged_backup: Option<(u64, ReadBrushes)>,
     kept: HashMap<u64, KeptFile>,
     settings_base: layer_ui::Settings,
-    settings_saving: Option<RequestId>,
+    settings_saving: Option<(RequestId, Box<layer_ui::Settings>)>,
     settings_gen: u64,
     settings_reload_in_flight: bool,
 }
@@ -789,9 +789,7 @@ impl HostRequests {
     }
 
     fn retire(&mut self, id: &RequestId) -> Option<CaptureControl> {
-        if self.settings_saving == Some(*id) {
-            self.settings_saving = None;
-        }
+        self.settings_saving.take_if(|(saving, _)| saving == id);
         self.worker_jobs.remove(id);
         self.progress.remove(id);
         self.running.remove(id)
@@ -802,6 +800,33 @@ impl HostRequests {
     pub(super) fn note_settings_restored(&mut self, settings: &layer_ui::Settings) {
         self.settings_base = settings.clone();
         self.settings_gen = self.settings_gen.wrapping_add(1);
+    }
+
+    fn save_settings(&mut self, id: RequestId, settings: &layer_ui::Settings, session: &Session) {
+        let next = Box::new(settings.clone());
+        let base = self.settings_saving.replace((id, next.clone())).map_or_else(|| self.settings_base.clone(), |(_, saving)| *saving);
+        self.settings_gen = self.settings_gen.wrapping_add(1);
+        let (services, localization) = (self.services.clone(), session.localization().clone());
+        self.submit(id, move || ResultKind::SettingsSaved {
+            result: services
+                .settings_store()
+                .and_then(|store| {
+                    store
+                        .ok_or_else(|| localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string())?
+                        .write_changes(&base, &next)
+                })
+                .map_err(|detail| layer_ui::DocumentDeliveryMessage::SavePreferences { detail }.message(&localization)),
+        });
+    }
+
+    pub(super) fn save_last_settings(&mut self, tab: u64, session: &Session) {
+        let last = session.state().requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::SaveSettings { settings } => Some((RequestId { tab, drawing: session.engine().document().owner, request: r.id }, settings)),
+            _ => None,
+        });
+        if let Some((id, settings)) = last.filter(|(id, _)| !self.running.contains_key(id)) {
+            self.save_settings(id, settings, session);
+        }
     }
 
     fn has_pending_settings_save(&self, tabs: &Tabs, active: &Session) -> bool {
@@ -1567,21 +1592,7 @@ impl HostRequests {
                     if self.settings_saving.is_some() {
                         continue;
                     }
-                    self.settings_saving = Some(id);
-                    self.settings_gen = self.settings_gen.wrapping_add(1);
-                    let (base, next, localization) = (self.settings_base.clone(), (**settings).clone(), session.localization().clone());
-                    let attempted = Box::new(next.clone());
-                    self.submit(id, move || {
-                        let result = services
-                            .settings_store()
-                            .and_then(|store| {
-                                store
-                                    .ok_or_else(|| localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string())?
-                                    .write_changes(&base, &next)
-                            })
-                            .map_err(|detail| layer_ui::DocumentDeliveryMessage::SavePreferences { detail }.message(&localization));
-                        ResultKind::SettingsSaved { attempted, result }
-                    });
+                    self.save_settings(id, settings, session);
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let chooser = document_chooser(request, session);
@@ -1884,8 +1895,9 @@ impl HostRequests {
             }
             return Ok(Some(active.dispatch(UiAction::RestoreSettings { settings: Box::new(loaded) })?));
         }
-        if let ResultKind::SettingsSaved { attempted, result } = completion.result {
-            let Some(_) = self.retire(&id) else { return Ok(None) };
+        if let ResultKind::SettingsSaved { result } = completion.result {
+            let saving = self.settings_saving.take();
+            let Some(((_, attempted), _)) = saving.zip(self.retire(&id)) else { return Ok(None) };
             let (error, merged_text) = match result {
                 Ok(text) => (None, Some(text)),
                 Err(error) => (Some(error), None),

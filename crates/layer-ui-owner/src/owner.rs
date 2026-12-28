@@ -5409,6 +5409,7 @@ impl ModelApp for OwnerLoopState {
                 ws.stop();
             }
             self.rt.gallery.retire_lanes();
+            self.rt.requests.save_last_settings(self.rt.drawing_tabs.selected(), &self.rt.session);
             self.rt.requests.retire_lanes();
             now_ns.saturating_add(CANVAS_RETIREMENT_LIMIT_NS)
         });
@@ -8167,8 +8168,10 @@ mod tests {
         use layer_ui::Theme;
         let (dir, roots, mut owner) = settings_fixture();
         owner.hold_storage(true);
-        owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) });
-        owner.turn();
+        for theme in [Theme::Light, Theme::Dark] {
+            owner.dispatch(UiAction::SetTheme { theme: Some(theme) });
+            owner.turn();
+        }
         owner.send(OwnerMsg::RequestClose);
         for _ in 0..8 {
             owner.turn();
@@ -8181,6 +8184,22 @@ mod tests {
         owner.turn();
         assert!(owner.closing(), "the queued close goes ahead once the write is done");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_the_app_keeps_the_settings_changed_during_a_write() {
+        use layer_ui::Theme;
+        for last in [Some(Theme::Dark), None] {
+            let (dir, roots, mut owner) = settings_fixture();
+            owner.hold_lane("capy-file-requests", true);
+            for theme in [Some(Theme::Light), last] {
+                owner.dispatch(UiAction::SetTheme { theme });
+                owner.turn();
+            }
+            owner.shut_down_releasing(&["capy-file-requests"]);
+            assert_eq!(saved_theme(&roots), last);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
