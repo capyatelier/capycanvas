@@ -385,6 +385,8 @@ pub(crate) fn as_bytes<T: PodBytes>(slice: &[T]) -> &[u8] {
     }
 }
 
+pub(crate) const RULE_UNIFORM_OVER: u32 = 5;
+
 pub(crate) fn rule_code(acc: BrushAccumulation) -> u32 {
     match acc {
         BrushAccumulation::Flow => 0,

@@ -29,7 +29,7 @@ use binning::{
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
-    rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted,
+    RULE_UNIFORM_OVER, rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted,
     wet_paint_load, wet_unevened,
 };
 use layer_core::{
@@ -4191,8 +4191,15 @@ impl WgpuRasterizer {
         };
         let (mut grain_sharp, grain_lod) = sharp_grain_host(grain_view, style.grain_eligibility().sharp, grain_lod);
         grain_sharp[3] = (binned.dabs.len() * 2) as u32;
+        let rule = if style.rendering.accumulation == BrushAccumulation::Uniform
+            && (tip_modes != 0 || strip_mode != 0)
+        {
+            RULE_UNIFORM_OVER
+        } else {
+            rule_code(style.rendering.accumulation)
+        };
         let uniform = AccumUniform {
-            extent_rule_flags: [extent[0], extent[1], rule_code(style.rendering.accumulation), accum_flags],
+            extent_rule_flags: [extent[0], extent[1], rule, accum_flags],
             grain_tile,
             grain_axes,
             grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],

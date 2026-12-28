@@ -63,6 +63,15 @@ fn step_color(
             let u = clamp(w * ((cap - a) / max(1.0 - a, 1e-6)), 0.0, 1.0);
             return vec4<f32>(color * u, u) + state * (1.0 - u);
         }
+        case 5u: {
+            if cap <= 0.0 { return state; }
+            var k = w;
+            if a > cap {
+                k = w * (cap / a);
+            }
+            let a_next = step_rule(1u, a, w, cap);
+            return vec4<f32>(state.rgb * (1.0 - k) + color * (w * cap), a_next);
+        }
         default: {
             if ACCUM_FAST {
                 if (blend_code & 255u) == 1u {
@@ -205,7 +214,8 @@ fn accum_hit_pixel(
             *dirty = true;
         }
     } else {
-        let next = step_color(rule, blend_code, *state, color, strength, extra.color.w, ordered);
+        let cap = select(extra.color.w, extra.color.w * top, rule == 5u);
+        let next = step_color(rule, blend_code, *state, color, strength, cap, ordered);
         if any(next != *state) {
             *state = next;
             *dirty = true;

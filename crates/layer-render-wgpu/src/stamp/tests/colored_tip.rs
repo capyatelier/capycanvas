@@ -235,11 +235,30 @@ fn overlap_rules_maximum_ties_per_dab_blend_and_contact_tooth() {
 
     let px_glaze = paint_dabs(&mut r, &doc, make_style(BrushAccumulation::Uniform, BrushBlendMode::Normal, 1.0), &make_pair(0.5, 0.8, 0.5, 0.8), extent, 4, true);
     let pg = pixel_at(&px_glaze, extent[0], 64, 64);
-    let a1 = 0.4_f32;
-    let delta = 0.5 * (0.8 - a1);
-    let sa = delta / (1.0 - a1);
-    let want_g_r = (red_lin[0] * a1) * (1.0 - sa) + blue_lin[0] * sa;
-    assert!((pg[3] - (a1 + delta)).abs() < 1e-3 && (pg[0] - want_g_r).abs() < 0.02, "glaze: {pg:?}");
+    let want_g_r = red_lin[0] * 0.2 + blue_lin[0] * 0.4;
+    let want_g_b = red_lin[2] * 0.2 + blue_lin[2] * 0.4;
+    assert!(
+        (pg[3] - 0.6).abs() < 1e-3 && (pg[0] - want_g_r).abs() < 0.02 && (pg[2] - want_g_b).abs() < 0.02,
+        "uniform picture overlap: {pg:?}"
+    );
+
+    let px_half_over = paint_dabs(&mut r, &doc, make_style(BrushAccumulation::Uniform, BrushBlendMode::Normal, 1.0), &make_pair(1.0, 1.0, 0.5, 1.0), extent, 8, true);
+    let ph = pixel_at(&px_half_over, extent[0], 64, 64);
+    let want_h_r = red_lin[0] * 0.5 + blue_lin[0] * 0.5;
+    let want_h_b = red_lin[2] * 0.5 + blue_lin[2] * 0.5;
+    assert!(
+        (ph[3] - 1.0).abs() < 1e-3 && (ph[0] - want_h_r).abs() < 0.02 && (ph[2] - want_h_b).abs() < 0.02,
+        "half blue over opaque red at cap 1: {ph:?}"
+    );
+
+    let px_low_cap = paint_dabs(&mut r, &doc, make_style(BrushAccumulation::Uniform, BrushBlendMode::Normal, 1.0), &make_pair(1.0, 1.0, 1.0, 0.25), extent, 9, true);
+    let pl = pixel_at(&px_low_cap, extent[0], 64, 64);
+    let want_l_r = red_lin[0] * 0.75 + blue_lin[0] * 0.25;
+    let want_l_b = red_lin[2] * 0.75 + blue_lin[2] * 0.25;
+    assert!(
+        (pl[3] - 1.0).abs() < 1e-3 && (pl[0] - want_l_r).abs() < 0.02 && (pl[2] - want_l_b).abs() < 0.02,
+        "full blue at cap 0.25 over opaque red: {pl:?}"
+    );
 
     let px_grad = paint_dabs(&mut r, &doc, make_style(BrushAccumulation::Gradual, BrushBlendMode::Normal, 1.0), &make_pair(0.5, 1.0, 0.5, 1.0), extent, 5, true);
     let pr = pixel_at(&px_grad, extent[0], 64, 64);
@@ -255,9 +274,9 @@ fn overlap_rules_maximum_ties_per_dab_blend_and_contact_tooth() {
     let grain_id = AssetId::from("test:ct-grain");
     let grain_bytes: Vec<u8> = (0..64 * 64).map(|i| if (i % 64) < 32 { 220 } else { 40 }).collect();
     r.prepare_asset(&grain_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &grain_bytes }).unwrap();
-    let mut b_contact = colored_brush(vec![a_red], vec![Some(PictureColor::Picture)], 64.0, BrushAccumulation::Flow);
+    let mut b_contact = colored_brush(vec![a_red.clone()], vec![Some(PictureColor::Picture)], 64.0, BrushAccumulation::Flow);
     b_contact.grain = Some(BrushGrain {
-        texture: Some(grain_id),
+        texture: Some(grain_id.clone()),
         depth: 1.0,
         mode: GrainBlendMode::Contact,
         placement: GrainPlacement::CanvasFixed,
@@ -277,6 +296,67 @@ fn overlap_rules_maximum_ties_per_dab_blend_and_contact_tooth() {
     let high = pixel_at(&px_contact, extent[0], 72, 64);
     let low = pixel_at(&px_contact, extent[0], 48, 64);
     assert!(high[3] > 0.2 && high[0] > high[2] * 5.0 && (high[3] - low[3]).abs() > 0.1, "contact+tooth: high={high:?} low={low:?}");
+
+    let mut b_u_contact = colored_brush(
+        vec![a_red, a_blue],
+        vec![Some(PictureColor::Picture), Some(PictureColor::Picture)],
+        64.0,
+        BrushAccumulation::Uniform,
+    );
+    b_u_contact.grain = Some(BrushGrain {
+        texture: Some(grain_id),
+        depth: 1.0,
+        mode: GrainBlendMode::Contact,
+        placement: GrainPlacement::CanvasFixed,
+        ..Default::default()
+    });
+    let mut s_u_contact = DabStyle::for_brush(&b_u_contact, StrokeTool::Brush);
+    s_u_contact.blend_space = BlendSpace::Linear;
+    let [mut uc0, mut uc1] = make_pair(1.0, 1.0, 0.5, 1.0);
+    uc0.radii = [28.0, 28.0];
+    uc1.radii = [28.0, 28.0];
+    uc0.material[0] = 1.0;
+    uc1.material[0] = 1.0;
+    uc0.material[3] = 0.6;
+    uc1.material[3] = 0.6;
+    uc0.contact[1] = 0.005;
+    uc1.contact[1] = 0.005;
+    let px_uc = paint_dabs(&mut r, &doc, s_u_contact, &[uc0, uc1], extent, 10, true);
+    let puc = pixel_at(&px_uc, extent[0], 48, 64);
+    assert!(
+        puc[3] > 0.15 && puc[3] < 0.85
+            && (puc[0] / puc[3] - (red_lin[0] * 0.5 + blue_lin[0] * 0.5)).abs() < 0.03
+            && (puc[2] / puc[3] - (red_lin[2] * 0.5 + blue_lin[2] * 0.5)).abs() < 0.03,
+        "uniform picture over fractional contact ceiling: {puc:?}"
+    );
+
+    let split_ga: Vec<u8> = (0..32)
+        .flat_map(|_| (0..32).flat_map(|x| [if x < 16 { 0u8 } else { 255u8 }, 255u8]))
+        .collect();
+    let ground_u8 = [240u8, 240, 240, 255];
+    let mut doc_u8 = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    paint_mut(&mut doc_u8).base = Some(PaintBase::new(rgba8_source(extent, |_, _| ground_u8).into()));
+    let mut r_u8 = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let a_split = upload_tip_picture(&mut r_u8, "test:ct-split-ga", PixelFormat::GrayAlpha8, 32, 32, split_ga);
+    let make_two_ink = |opacity: f32| {
+        let mut b = colored_brush(vec![a_split.clone()], vec![Some(PictureColor::SecondColor)], 32.0, BrushAccumulation::Uniform);
+        b.opacity = opacity;
+        let mut s = DabStyle::for_brush(&b, StrokeTool::Brush);
+        s.blend_space = BlendSpace::Perceptual;
+        s
+    };
+    let d_first = make_dab([56.0, 64.0], 16.0, srgb_hex(0x2060C0), 1.0, 1.0);
+    let d_second = make_dab([72.0, 64.0], 16.0, srgb_hex(0x2060C0), 1.0, 1.0);
+    let px_100 = paint_dabs(&mut r_u8, &doc_u8, make_two_ink(1.0), &[d_first, d_second], extent, 11, true);
+    let px_50 = paint_dabs(&mut r_u8, &doc_u8, make_two_ink(0.5), &[d_first, d_second], extent, 12, true);
+    let got_100 = linear_to_srgb_u8(pixel_at(&px_100, extent[0], 64, 64));
+    let got_50 = linear_to_srgb_u8(pixel_at(&px_50, extent[0], 64, 64));
+    let main_u8 = [0x20u8, 0x60, 0xC0];
+    for c in 0..3 {
+        assert!(got_100[c].abs_diff(main_u8[c]) <= 1, "offset two-ink 100%: got={got_100:?} want={main_u8:?}");
+        let mid = (u16::from(got_100[c]) + u16::from(ground_u8[c])).div_ceil(2) as u8;
+        assert!(got_50[c].abs_diff(mid) <= 1, "offset two-ink 50%: got={got_50:?} want_mid={mid} (100%={got_100:?})");
+    }
 }
 
 #[test]
