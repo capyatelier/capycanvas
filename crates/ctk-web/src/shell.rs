@@ -3,7 +3,7 @@ use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
 use crate::layout::{
     LayoutPublishKey, SAFE_AREA_PROBES, VisualViewport, insets_from_probe_sizes, keyboard_inset, opens_a_virtual_keyboard, pin_holds,
-    safe_area_probe_styles, should_publish_layout, visible_bottom,
+    resolved_rotation, safe_area_probe_styles, should_publish_layout, visible_bottom,
 };
 use crate::pointer::{
     RawWebPointerEvent, RawWebPointerSample, WebPointerKind, WebPointerNormalizer, logical_from_client,
@@ -151,7 +151,6 @@ struct WebShell {
     css_size: [f64; 2],
     pinned_width: Option<f64>,
     pointer_down_kind: SurfacePointerKind,
-    rotation: Option<DisplayRotation>,
     published: Option<LayoutPublishKey>,
     layout_frame: Option<AnimationFrameCallback>,
     serial: u32,
@@ -241,7 +240,6 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             css_size: [0.0, 0.0],
             pinned_width: None,
             pointer_down_kind: SurfacePointerKind::Mouse,
-            rotation: display_rotation(),
             published: None,
             layout_frame: None,
             serial: 0,
@@ -589,7 +587,7 @@ impl WebShell {
             }
         };
         let physical = physical.map(|n| n.max(1));
-        let rotation = display_rotation().or(self.rotation);
+        let rotation = resolved_rotation(self.published, physical, display_orientation());
         let safe_area = self.safe_area();
         let keyboard = keyboard_inset(self.root.get_bounding_client_rect().bottom(), visual_viewport());
         let key = LayoutPublishKey::new(physical, scale, rotation, safe_area, keyboard);
@@ -605,7 +603,6 @@ impl WebShell {
         self.physical = physical;
         self.scale = scale;
         self.css_size = css_size;
-        self.rotation = rotation;
         self.published = Some(key);
         if size_changed {
             self.pointers.set_physical_size(physical, scale);
@@ -616,10 +613,10 @@ impl WebShell {
             let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
             let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
         }
-        self.publish_layout(WindowInsets { safe_area, keyboard, ..WindowInsets::default() });
+        self.publish_layout(WindowInsets { safe_area, keyboard, ..WindowInsets::default() }, rotation);
     }
 
-    fn publish_layout(&mut self, insets: WindowInsets) {
+    fn publish_layout(&mut self, insets: WindowInsets, rotation: Option<DisplayRotation>) {
         self.serial = self.serial.wrapping_add(1).max(1);
         let document = web_sys::window().and_then(|window| window.document());
         let fullscreen = document.as_ref().is_some_and(|document| document.fullscreen_element().is_some());
@@ -635,7 +632,7 @@ impl WebShell {
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
             configured: true,
-            rotation: self.rotation,
+            rotation,
             screen: crate::browser::screen_metrics(self.scale),
             display_density: ctk::DisplayDensity::from_logical_ppi(ctk::DisplayDensity::WEB_LOGICAL_PPI),
             ..ShellLayout::default()
@@ -1204,19 +1201,23 @@ fn has_back_marker() -> bool {
         .unwrap_or(false)
 }
 
-fn display_rotation() -> Option<DisplayRotation> {
-    let angle = web_sys::window().and_then(|window| {
-        js_sys::Reflect::get(&window, &"screen".into())
-            .ok()
-            .and_then(|screen| js_sys::Reflect::get(&screen, &"orientation".into()).ok())
-            .and_then(|orientation| js_sys::Reflect::get(&orientation, &"angle".into()).ok())
-            .and_then(|angle| angle.as_f64())
-            .or_else(|| js_sys::Reflect::get(&window, &"orientation".into()).ok().and_then(|angle| angle.as_f64()))
-    })?;
-    if !angle.is_finite() {
-        return None;
+fn display_orientation() -> Option<(DisplayRotation, bool)> {
+    let window = web_sys::window()?;
+    let get = |obj: &wasm_bindgen::JsValue, key: &str| js_sys::Reflect::get(obj, &key.into()).ok();
+    let parse = |val: Option<wasm_bindgen::JsValue>| {
+        let angle = val?.as_f64().filter(|a| a.is_finite())?;
+        Some(DisplayRotation::from_quarter_turns((angle.round() as i32).div_euclid(90).rem_euclid(4) as u32))
+    };
+    if let Some(orientation) = get(&window, "screen").and_then(|s| get(&s, "orientation")).filter(|o| o.is_object())
+        && let Some(rotation) = parse(get(&orientation, "angle"))
+    {
+        let landscape = get(&orientation, "type")
+            .and_then(|v| v.as_string())
+            .map_or(!rotation.quarter_turns().is_multiple_of(2), |t| t.starts_with("landscape"));
+        return Some((rotation, landscape));
     }
-    Some(DisplayRotation::from_quarter_turns((angle.round() as i32).div_euclid(90).rem_euclid(4) as u32))
+    let rotation = parse(get(&window, "orientation"))?;
+    Some((rotation, !rotation.quarter_turns().is_multiple_of(2)))
 }
 
 struct WebPopupLayers;

@@ -61,6 +61,19 @@ pub(crate) fn should_publish_layout(
     force || published != Some(next)
 }
 
+pub(crate) fn resolved_rotation(
+    published: Option<LayoutPublishKey>,
+    physical: [u32; 2],
+    sampled: Option<(DisplayRotation, bool)>,
+) -> Option<DisplayRotation> {
+    let prev = published.and_then(|key| key.rotation);
+    let Some((next, screen_landscape)) = sampled else { return prev };
+    let Some(published) = published else { return Some(next) };
+    let odd_turn = prev.is_some_and(|p| !next.quarter_turns().abs_diff(p.quarter_turns()).is_multiple_of(2));
+    let shape_disagrees = physical[0] != physical[1] && (physical[0] > physical[1]) != screen_landscape;
+    if odd_turn && physical == published.physical && shape_disagrees { prev } else { Some(next) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SafeAreaSide {
     Top,
@@ -252,5 +265,131 @@ mod tests {
         for insets in [left_cutout, right_cutout, top_cutout, bottom_cutout, four_sided] {
             assert_eq!(insets_from_probe_sizes(observed_probe_sizes(insets)), insets);
         }
+    }
+
+    #[test]
+    fn resolved_rotation_keeps_angle_paired_with_window_size_across_turn_sequences() {
+        let land = [2559, 1243];
+        let port = [1600, 2202];
+        let square = [1000, 1000];
+        let narrow = [1200, 1243];
+        let no_insets = EdgeInsets::default();
+        let make_key = |physical, rotation| LayoutPublishKey::new(physical, 2.125, rotation, no_insets, no_insets);
+        type Initial = Option<([u32; 2], Option<DisplayRotation>)>;
+        type Step = ([u32; 2], Option<(DisplayRotation, bool)>, Option<DisplayRotation>, bool);
+        let run = |name: &str, initial: Initial, steps: &[Step]| {
+            let mut published = initial.map(|(size, rot)| make_key(size, rot));
+            for (index, &(size, sampled, want_rot, want_publish)) in steps.iter().enumerate() {
+                let got_rot = resolved_rotation(published, size, sampled);
+                assert_eq!(got_rot, want_rot, "{name} step {index}: size={size:?} sampled={sampled:?}");
+                let next = make_key(size, got_rot);
+                let publishes = should_publish_layout(published, next, false);
+                assert_eq!(publishes, want_publish, "{name} step {index}: publish mismatch size={size:?} sampled={sampled:?}");
+                if publishes {
+                    published = Some(next);
+                }
+            }
+        };
+
+        let cases: &[(&str, Initial, &[Step])] = &[
+            (
+                "angle first then size (landscape to portrait)",
+                Some((land, Some(DisplayRotation::R90))),
+                &[
+                    (land, Some((DisplayRotation::R0, false)), Some(DisplayRotation::R90), false),
+                    (port, Some((DisplayRotation::R0, false)), Some(DisplayRotation::R0), true),
+                ],
+            ),
+            (
+                "angle first then size (portrait to landscape)",
+                Some((port, Some(DisplayRotation::R0))),
+                &[
+                    (port, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R0), false),
+                    (land, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), true),
+                ],
+            ),
+            (
+                "angle first then size on landscape-natural screen",
+                Some((land, Some(DisplayRotation::R0))),
+                &[
+                    (land, Some((DisplayRotation::R90, false)), Some(DisplayRotation::R0), false),
+                    (port, Some((DisplayRotation::R90, false)), Some(DisplayRotation::R90), true),
+                ],
+            ),
+            (
+                "size first then angle",
+                Some((land, Some(DisplayRotation::R90))),
+                &[
+                    (port, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), true),
+                    (port, Some((DisplayRotation::R0, false)), Some(DisplayRotation::R0), true),
+                ],
+            ),
+            (
+                "both at once",
+                Some((land, Some(DisplayRotation::R90))),
+                &[(port, Some((DisplayRotation::R0, false)), Some(DisplayRotation::R0), true)],
+            ),
+            (
+                "half turn",
+                Some((land, Some(DisplayRotation::R90))),
+                &[
+                    (land, Some((DisplayRotation::R270, true)), Some(DisplayRotation::R270), true),
+                    (land, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), true),
+                ],
+            ),
+            (
+                "unknown angle keeps published rotation",
+                Some((land, Some(DisplayRotation::R90))),
+                &[(land, None, Some(DisplayRotation::R90), false)],
+            ),
+            (
+                "first sample accepts reported angle regardless of shape",
+                None,
+                &[(port, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), true)],
+            ),
+            (
+                "square window accepts quarter turns in both directions",
+                Some((square, Some(DisplayRotation::R0))),
+                &[
+                    (square, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), true),
+                    (square, Some((DisplayRotation::R0, false)), Some(DisplayRotation::R0), true),
+                ],
+            ),
+            (
+                "window resized without a turn",
+                Some((land, Some(DisplayRotation::R90))),
+                &[
+                    (narrow, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), true),
+                    (narrow, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R90), false),
+                ],
+            ),
+            (
+                "two quick quarter turns ending in half turn with no intermediate size",
+                Some((port, Some(DisplayRotation::R0))),
+                &[
+                    (port, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R0), false),
+                    (port, Some((DisplayRotation::R180, false)), Some(DisplayRotation::R180), true),
+                ],
+            ),
+            (
+                "two quick quarter turns with only the last size arriving",
+                Some((port, Some(DisplayRotation::R0))),
+                &[
+                    (port, Some((DisplayRotation::R90, true)), Some(DisplayRotation::R0), false),
+                    (land, Some((DisplayRotation::R270, true)), Some(DisplayRotation::R270), true),
+                ],
+            ),
+        ];
+
+        for &(name, initial, steps) in cases {
+            run(name, initial, steps);
+        }
+
+        let with_safe_area = LayoutPublishKey::new(land, 2.125, Some(DisplayRotation::R90), EdgeInsets { left: 24.0, ..no_insets }, no_insets);
+        assert_eq!(
+            resolved_rotation(Some(with_safe_area), land, Some((DisplayRotation::R0, false))),
+            Some(DisplayRotation::R90),
+            "inset change while angle arrives before size still keeps published rotation",
+        );
     }
 }
