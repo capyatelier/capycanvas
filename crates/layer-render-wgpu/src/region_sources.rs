@@ -374,7 +374,7 @@ impl RawRegions {
                 || r.watercolor_style(target).is_some() {return Ok(());}
             for &coordinate in tiles {
                 if page_rect(coordinate).intersect(PixelRect::full(scene.target_extent(target))).is_empty()
-                    || r.paint_layers.iter().any(|layer|layer.id==target && layer.pages.iter().any(|page|page.coordinate==coordinate)) {continue;}
+                    || r.paint_layers.iter().any(|layer|layer.id==target && layer.pages.at(coordinate).is_some()) {continue;}
                 if let Some(blob)=r.native_color_tile(target,coordinate)? {stored.raster(blob,space,space);}
                 else if let Some(base)=scene.paint_base(target) {stored.base(base,coordinate,space);}
                 if stored.stored()>limit {return Ok(());}
@@ -570,7 +570,7 @@ impl RawRegions {
         let mut uniforms = vec![0; stride as usize * planned.len().max(1)];
         // Occupancy only, without decoding/copying originals or retaining pages.
         let has_tile = |coordinate: [u32;2]| placed || layer.is_none_or(|id|
-            r.paint_layers.iter().find(|l| l.id == id).is_some_and(|l| l.pages.iter().any(|p| p.coordinate == coordinate))
+            r.paint_layers.iter().find(|l| l.id == id).is_some_and(|l| l.pages.at(coordinate).is_some())
                 || r.native_backing(id).is_some_and(|data| data.tiles.contains_key(&layer_core::raster::TileKey {
                     plane:layer_core::raster::RasterPlane::Color,coordinate }))
                 || r.tiled_sources.get(&id).is_some_and(|base| source_access::paint_base_contains(base, coordinate)));

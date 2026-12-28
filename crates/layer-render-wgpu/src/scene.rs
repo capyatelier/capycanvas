@@ -787,7 +787,7 @@ impl Scene {
         self.jobs.clear(); self.source_jobs.clear();
         let stored = r.paint_layers.iter().find(|stored| stored.id == target);
         let pages = r.preview_pages_for(target).iter().filter(|page| !page_rect(page.coordinate).intersect(damage).is_empty()
-                && !stored.is_some_and(|stored| stored.pages.iter().any(|own| own.coordinate == page.coordinate)))
+                && !stored.is_some_and(|stored| stored.pages.at(page.coordinate).is_some()))
             .map(|page| page.coordinate).collect();
         self.copy_source_pages(r, scene, target, pages, true, encoder)?;
         self.encode_jobs(r, encoder)
@@ -812,7 +812,7 @@ impl Scene {
             let pages=if preview {r.preview_pages_mut(target).ok_or(GpuRasterError::Invariant("prepared copy source pages state is inconsistent"))?}else {
                 &mut r.paint_layers.iter_mut().find(|layer|layer.id==target).ok_or(GpuRasterError::MissingPaintLayer(target))?.pages
             };
-            let page=pages.iter_mut().find(|page|page.coordinate==coordinate).ok_or(GpuRasterError::Invariant("prepared copy source pages state is inconsistent"))?;
+            let page=pages.at_mut(coordinate).ok_or(GpuRasterError::Invariant("prepared copy source pages state is inconsistent"))?;
             let receipt=encoder.submission();
             let write=page.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?.completed(complete);
             let output=write.value().view.clone();
@@ -2053,10 +2053,10 @@ impl Scene {
         for &c in &coordinates {
             let intent=r.raster_intent(target,RasterPlane::Color,c)?;
             let ticket=preview.then(||r.preview_version(target,RasterPlane::Color,c,PreviewStage::Final)).transpose()?;
-            let input=ticket.as_ref().map(|ticket|if r.preview_pages_for(target).iter().any(|page|page.coordinate==c && page.active().has_name(ticket.version())) {Ok(ticket.version().clone())}
+            let input=ticket.as_ref().map(|ticket|if r.preview_pages_at(target,c).any(|page|page.active().has_name(ticket.version())) {Ok(ticket.version().clone())}
                 else {r.preview_expected(target,RasterPlane::Color,c,PreviewStage::BeforeFill)}).transpose()?;
             let pages=if preview {r.preview_pages_mut(target).ok_or(GpuRasterError::Invariant("prepared fill preview state is inconsistent"))?}else {&mut r.paint_layers[stored_index].pages};
-            let page=pages.iter_mut().find(|page|page.coordinate==c).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?;
+            let page=pages.at_mut(c).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?;
             let receipt=encoder.submission();
             let write=if let Some(input)=input {page.active_mut().revise(&input,&receipt)}else {page.active_mut().write(&intent,&receipt)}
                 .ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?;
@@ -2078,7 +2078,7 @@ impl Scene {
             complete&=bound;
             let publication=publication.completed(complete);
             if !complete && let Some(ticket)=ticket {
-                r.preview_pages_mut(target).and_then(|pages| pages.iter_mut().find(|page|page.coordinate==c)).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?.derived=Some(ticket.written(false));
+                r.preview_pages_mut(target).and_then(|pages| pages.at_mut(c)).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?.derived=Some(ticket.written(false));
             }
             let resolved=views.zip(resolve.as_ref()).map(|((views,_composed),(page,record))| {
                 let view=self.pool[page.index].view.clone();

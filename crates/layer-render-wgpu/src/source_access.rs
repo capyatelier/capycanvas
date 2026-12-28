@@ -151,7 +151,7 @@ impl WgpuRasterizer {
     pub(super) fn preview_page(&self, target: SourceTarget, coordinate: [u32; 2]) -> Option<&LayerPage> {
         let layer = self.preview_layers.get(&target)?;
         if !layer.footprint.contains(&coordinate) { return None; }
-        layer.pages.iter().find(|p| p.coordinate == coordinate)
+        layer.pages.at(coordinate)
     }
 
     pub(super) fn preview_input_tiles(&self, target: SourceTarget) -> std::collections::BTreeSet<[u32; 2]> {

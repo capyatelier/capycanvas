@@ -263,11 +263,7 @@ impl WgpuRasterizer {
                 }
                 if retired.len() > first { forgotten.push((layer.id, coordinate, retired[first..].iter().map(|surface: &PageSurface| surface.view.clone()).collect())); }
             }
-            let mut index = 0;
-            while index < layer.coverage_pages.len() {
-                let page = &layer.coverage_pages[index];
-                if !take((layer.id, page.coordinate, Offered::coverage(page))) { index += 1; continue; }
-                let page = layer.take_coverage(index);
+            for page in layer.coverage_pages.take_where(|page| take((layer.id, page.coordinate, Offered::coverage(page)))) {
                 forgotten.push((layer.id, page.coordinate, page.views()));
                 retired.push(page.primary.retire());retired.push(page.secondary.retire());
             }

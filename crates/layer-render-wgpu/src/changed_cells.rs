@@ -148,7 +148,7 @@ impl ChangedCells {
         for state in [old,new] {
             for (&id, tiles) in state.layers {
                 for &coordinate in tiles {
-                    if !r.preview_layers.get(&id).is_some_and(|layer| layer.pages.iter().any(|p|p.coordinate==coordinate && p.primary.preview()==Some((id,coordinate)))) {
+                    if !r.preview_layers.get(&id).is_some_and(|layer| layer.pages.all_at(coordinate).any(|p|p.primary.preview()==Some((id,coordinate)))) {
                         self.forced.insert((id,coordinate));
                     }
                 }
@@ -177,7 +177,7 @@ mod tests {
         let retire_every_page=|r:&mut WgpuRasterizer| {
             for index in 0..r.paint_layers.len() {
                 for coordinate in page_coordinates(PixelRect::full(extent)) {
-                    if !r.paint_layers[index].pages.iter().any(|page|page.coordinate==coordinate) {
+                    if r.paint_layers[index].pages.at(coordinate).is_none() {
                         let page=r.create_page(coordinate,"retired changed cells");r.paint_layers[index].pages.push(page);
                     }
                 }

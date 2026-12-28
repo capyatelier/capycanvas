@@ -627,7 +627,7 @@ fn independent_full_page_dispatch_preserves_contact_hull_pixels() {
             else {(0..2).flat_map(|x|(0..2).map(move|y|[x,y])).collect()};
         let versions=r.raster_versions(canvas.document.scene(),canvas.base).unwrap();
         let actual:Vec<_>=coordinates.iter().map(|coord|r.paint_layers.iter().find(|l|l.id==canvas.base)
-            .and_then(|l|l.pages.iter().find(|p|p.coordinate==*coord)).map(|p|crate::layer_tests::page_bytes(r,&p.active().read(versions.tile(layer_core::raster::RasterPlane::Color,*coord),None).unwrap().value().texture))
+            .and_then(|l|l.pages.at(*coord)).map(|p|crate::layer_tests::page_bytes(r,&p.active().read(versions.tile(layer_core::raster::RasterPlane::Color,*coord),None).unwrap().value().texture))
             .unwrap_or_else(||vec![0;256*256*16])).collect();
         let key=crate::test_support::submit_encoded(r,|r,encoder| {
             r.prepare_uploads(FramePacket {dabs:&[dab],dab_batches:std::slice::from_ref(&batch),..packet(canvas.document.scene(),extent)},&mut [Vec::new()],encoder).unwrap();

@@ -825,7 +825,7 @@ mod tests {
                     ..crate::test_support::packet(document.scene(),extent)}).unwrap();
             }
             let coverage:Vec<f32>=crate::test_support::mask_page_bytes(&r,covered,[0,0]).as_chunks::<4>().0.iter().map(|v|f32::from_le_bytes(*v)).collect();
-            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.at([0,0]).unwrap();
             let deposit=crate::test_support::float_pixels(&r,&r.read_color_page(painted,page,false,None).unwrap().value().texture);
             let peak=deposit.iter().map(|p|p[3]).fold(0f32,f32::max);
             assert_eq!(peak>0.1,weight>0.,"incoming={incoming:?} weight={weight}: the painted completion deposits {peak}");
@@ -860,7 +860,7 @@ mod tests {
                     ..crate::test_support::packet(document.scene(),extent)}).unwrap();
             }
             let coverage:Vec<f32>=crate::test_support::mask_page_bytes(&r,covered,[0,0]).as_chunks::<4>().0.iter().map(|v|f32::from_le_bytes(*v)).collect();
-            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.at([0,0]).unwrap();
             let paint=crate::test_support::float_pixels(&r,&r.read_color_page(painted,page,false,None).unwrap().value().texture);
             let edge=(1.-f64::from(hardness)).max(1./radius);
             for off in 0..=radius as usize {

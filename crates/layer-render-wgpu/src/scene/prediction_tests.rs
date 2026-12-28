@@ -147,7 +147,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
                     write.encoded(name).publish(&receipt);
                     let written = page.primary.read(name, Some(&receipt)).unwrap().replace(&intent, &receipt);
                     page.primary_needs_clear = false;
-                    r.paint_layers.iter_mut().find(|layer| layer.id == target).unwrap().pages = vec![page];
+                    r.paint_layers.iter_mut().find(|layer| layer.id == target).unwrap().pages = [page].into_iter().collect();
                     r.record_raster_write(target, written).unwrap();
                 });
             }
@@ -185,7 +185,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
                 assert!(page.primary.read(&name,None).is_some());
                 r.preview_layers.insert(target, crate::PreviewLayer {
                     declaration: Some(declaration),
-                    pages: vec![page],
+                    pages: [page].into_iter().collect(),
                     footprint: [[0; 2]].into(),
                     damage: PixelRect::full([256; 2]),
                 });

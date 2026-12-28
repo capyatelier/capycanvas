@@ -342,7 +342,7 @@ fn source_tile_decodes(r: &WgpuRasterizer, scene: SceneView<'_>, tile: [u32; 2])
     let sources = r.source_tiles.borrow();
     let space = r.document_color().space;
     let resident = |id: SourceTarget| {
-        r.paint_layers.iter().any(|l| l.id == id && l.pages.iter().any(|p| p.coordinate == tile))
+        r.paint_layers.iter().any(|l| l.id == id && l.pages.at(tile).is_some())
     };
     scene.order().iter().any(|&h| {
         if !scene.visible(h) { return false; }

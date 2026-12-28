@@ -11,14 +11,15 @@ impl WgpuRasterizer {
             match publication.kind {
                 MaterialOutputKind::Color=> {
                     if let Some(ticket)=publication.preview {
-                        self.preview_pages_mut(batch.target).and_then(|pages| pages.iter_mut().find(|page|page.coordinate==publication.coordinate))
+                        self.preview_pages_mut(batch.target).and_then(|pages| pages.at_mut(publication.coordinate))
                             .ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.derived=Some(ticket);
                     }else {self.record_raster_write(batch.target,written)?;}
                 },
                 MaterialOutputKind::Coverage=> {
                     let pages=if publication.preview.is_some() {&mut self.preview_coverage_pages}else {
                         &mut self.paint_layers.iter_mut().find(|layer|layer.id==batch.target).ok_or(GpuRasterError::MissingPaintLayer(batch.target))?.coverage_pages};
-                    pages.iter_mut().find(|page|page.matches(publication.coordinate,&batch.style)).ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.state=Some(state);
+                    let index=pages.index_where(publication.coordinate,|page|page.fits(&batch.style)).ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?;
+                    pages[index].state=Some(state);
                 },
             }
         }
@@ -77,17 +78,14 @@ impl WgpuRasterizer {
                 self.accepted_raster_output(batch.target,if preview {RasterOutput::PreviewCompanion(coordinate)}else {RasterOutput::Companion(coordinate)})?;
             }
             let (pages, coverage_pages) = if preview {
-                (self.preview_pages_for(batch.target), &self.preview_coverage_pages)
+                (&prepared_raster_output(self.preview_layers.get(&batch.target))?.pages, &self.preview_coverage_pages)
             } else {
-                (
-                    self.paint_layers[layer_index].pages.as_slice(),
-                    &self.paint_layers[layer_index].coverage_pages,
-                )
+                (&self.paint_layers[layer_index].pages, &self.paint_layers[layer_index].coverage_pages)
             };
-            let page_index = prepared_raster_output(pages.iter().position(|p| p.coordinate == coordinate))?;
+            let page_index = prepared_raster_output(pages.index_of(coordinate))?;
             let page = &pages[page_index];
             let coverage_index = if !from_persistent && plan.coverage {
-                Some(prepared_raster_output(coverage_pages.iter().position(|p| p.matches(coordinate, &batch.style)))?)
+                Some(prepared_raster_output(coverage_pages.index_where(coordinate, |p| p.fits(&batch.style)))?)
             } else { None };
             let coverage = coverage_index.map(|i| &coverage_pages[i]);
             jobs.push(MaterialJob {

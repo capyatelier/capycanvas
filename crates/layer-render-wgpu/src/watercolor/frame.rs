@@ -33,7 +33,7 @@ impl Room {
 pub(crate) struct Legacy {
     target: SourceTarget,
     style: Option<crate::WatercolorLayerStyle>,
-    wetness: Vec<crate::WatercolorWetnessPage>,
+    wetness: crate::page_list::PageList<crate::WatercolorWetnessPage>,
     coverage: Vec<([u32; 2], Option<StrokeId>, Option<crate::MaterialState>)>,
 }
 
@@ -757,7 +757,7 @@ impl WgpuRasterizer {
                 self.accepted_raster_output(target, RasterOutput::Color(tile))?;
                 let intent = self.raster_intent(target, RasterPlane::Color, tile)?;
                 let paint_layer = layer.map(|index| &self.paint_layers[index]).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-                let page = prepared_raster_output(paint_layer.pages.iter().find(|page| page.coordinate == tile))?;
+                let page = prepared_raster_output(paint_layer.pages.at(tile))?;
                 let complete = page.active().read(intent.version(), Some(&receipt)).is_some_and(|read| read.complete());
                 let wet = self.wet.target(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
                 let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
@@ -776,7 +776,7 @@ impl WgpuRasterizer {
             }
             for (tile, intent, bounds) in planned {
                 let paint_layer = layer.map(|index| &mut self.paint_layers[index]).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-                let page = prepared_raster_output(paint_layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
+                let page = prepared_raster_output(paint_layer.pages.at_mut(tile))?;
                 let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
                 let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
                 let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();

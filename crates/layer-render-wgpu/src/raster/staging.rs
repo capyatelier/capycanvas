@@ -114,10 +114,9 @@ impl Output {
         (Self::Mask(a,_),Self::Mask(b,_))=>a==b,_=>self==other,
     }}
     fn preview_present(&self,r:&WgpuRasterizer,target:SourceTarget,level:u32)->bool {match self {
-        Self::PreviewColor(c)=>r.preview_pages_for(target).iter().any(|page|page.coordinate==*c && page.primary.size().width==PAGE_SIZE>>level),
-        Self::PreviewCoverage(c,slabs,rgba)=>r.preview_coverage_pages.iter().any(|page|page.coordinate==*c
-            && page.primary.size().height==PAGE_SIZE*slabs && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==*rgba),
-        Self::PreviewCompanion(c)=>r.preview_pages_for(target).iter().any(|page|page.coordinate==*c && page.secondary.is_some()),
+        Self::PreviewColor(c)=>r.preview_pages_at(target,*c).any(|page|page.primary.size().width==PAGE_SIZE>>level),
+        Self::PreviewCoverage(c,slabs,rgba)=>r.preview_coverage_pages.all_at(*c).any(|page|page.shape()==(*slabs,*rgba)),
+        Self::PreviewCompanion(c)=>r.preview_pages_at(target,*c).any(|page|page.secondary.is_some()),
         _=>false,
     }}
 }
@@ -161,8 +160,8 @@ impl TargetRestore {
                     .or_else(||data.tiles.get(key).map(RasterTile::content_version))
                     .unwrap_or_else(||super::contents::fallback(&defaults[super::contents::index(key.plane)],key.coordinate));
                 r.paint_layers.iter().find(|layer|layer.id==target).is_some_and(|layer|match key.plane {
-                    RasterPlane::Color=>layer.pages.iter().find(|page|page.coordinate==key.coordinate).is_some_and(|page|page.active().has_name(&name)),
-                    _=>layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==key.coordinate).is_some_and(|page|page.surface.has_name(&name)),
+                    RasterPlane::Color=>layer.pages.at(key.coordinate).is_some_and(|page|page.active().has_name(&name)),
+                    _=>layer.watercolor_wetness_pages.at(key.coordinate).is_some_and(|page|page.surface.has_name(&name)),
                 })
             },
         }};
@@ -225,15 +224,14 @@ impl TargetRestore {
             if let Output::StrokeStart(_,id,true)=output && self.pending.iter().any(|source|
                 matches!(source,SourcePage::Output(Output::StrokeStart(at,old,false)) if *at==c && old==id)) {continue;}
             let layer=(!reset).then(||r.paint_layers.iter().find(|layer|layer.id==self.target)).flatten();
-            let page=layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==c))
+            let page=layer.and_then(|layer|layer.pages.at(c))
                 .filter(|page|!rewritten && (!self.replace || self.selected.tiles.contains_key(&key)) && page.active().has_name(&name));
             if matches!(output,Output::Companion(_)|Output::StrokeStart(_,_,false)) && page.is_none() && !rewritten {continue;}
             let present=match output {
                 Output::Color(_)=>page.is_some(),Output::Companion(_)=>page.is_some_and(|page|page.secondary.is_some()),
                 Output::StrokeStart(_,id,_)=>!clear_starts && page.is_some_and(|page|page.stroke_start.as_ref().is_some_and(|start|start.state.stroke==*id)),
-                Output::Coverage(_,slabs,rgba)=>!self.replace && layer.is_some_and(|layer|layer.coverage_pages.iter().any(|page|page.coordinate==c
-                    && page.primary.size().height==PAGE_SIZE*slabs && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==*rgba)),
-                Output::Wetness(_)=>layer.is_some_and(|layer|layer.watercolor_wetness_pages.iter().any(|page|page.coordinate==c))
+                Output::Coverage(_,slabs,rgba)=>!self.replace && layer.is_some_and(|layer|layer.coverage_pages.all_at(c).any(|page|page.shape()==(*slabs,*rgba))),
+                Output::Wetness(_)=>layer.is_some_and(|layer|layer.watercolor_wetness_pages.at(c).is_some())
                     && (!self.replace || self.selected.tiles.contains_key(&TileKey {plane:RasterPlane::WatercolorWetness,coordinate:c})),
                 Output::Mask(_,default)=>!reset && r.layer_masks.pages.get(&(self.target,c)).is_some_and(|page| {
                     let key=TileKey {plane:RasterPlane::Mask,coordinate:c};
@@ -526,22 +524,32 @@ impl WgpuRasterizer {
         let outputs=self.restore_preflight.as_ref().and_then(|restore|match &restore.key {
             Key::Frame {outputs,..}=>Some(outputs.iter().copied().filter(|(_,output)|output.preview()).collect::<BTreeSet<_>>()),_=>None,
         }).unwrap_or_default();
+        let mut idle=None;
         for &(target,output) in &outputs {
             if output.preview_present(self,target,level) {continue;}
+            let (idle_colors,idle_coverage)=idle.get_or_insert_with(|| {
+                let colors=self.preview_layers.iter().map(|(&target,layer)|(target,layer.pages.iter().enumerate().rev()
+                    .filter(|(_,page)|page.primary.size().width==PAGE_SIZE>>level && !outputs.contains(&(target,Output::PreviewColor(page.coordinate)))).map(|(index,_)|index).collect())).collect::<BTreeMap<_,Vec<_>>>();
+                let wanted=outputs.iter().map(|&(_,output)|output).collect::<BTreeSet<_>>();
+                let mut coverage=BTreeMap::<_,Vec<_>>::new();
+                for (index,page) in self.preview_coverage_pages.iter().enumerate().rev() {
+                    let shape=page.shape();
+                    if !wanted.contains(&Output::PreviewCoverage(page.coordinate,shape.0,shape.1)) {coverage.entry(shape).or_default().push(index);}
+                }
+                (colors,coverage)
+            });
             let coordinate=output.coordinate();
             match output {
                 Output::PreviewColor(_)=>{
-                    if let Some(pages)=self.preview_pages_mut(target)
-                        && let Some(page)=pages.iter_mut().find(|page|!outputs.contains(&(target,Output::PreviewColor(page.coordinate)))
-                            && page.primary.size().width==PAGE_SIZE>>level) {
-                        page.coordinate=coordinate;page.active_secondary=false;page.clear_stroke_start();page.release_bindings();
+                    if let Some(index)=idle_colors.get_mut(&target).and_then(Vec::pop) {
+                        let page=self.preview_layers.get_mut(&target).unwrap().pages.move_to(index,coordinate);
+                        page.active_secondary=false;page.clear_stroke_start();page.release_bindings();
                     }
                 },
                 Output::PreviewCoverage(_,slabs,rgba)=>{
-                    if let Some(page)=self.preview_coverage_pages.iter_mut().find(|page|
-                        !outputs.contains(&(target,Output::PreviewCoverage(page.coordinate,page.primary.size().height/PAGE_SIZE,page.primary.format()==wgpu::TextureFormat::Rgba32Float)))
-                        && page.primary.size().height==PAGE_SIZE*slabs && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==rgba) {
-                        page.coordinate=coordinate;page.owner=None;page.active_secondary=false;page.release_bindings();
+                    if let Some(index)=idle_coverage.get_mut(&(slabs,rgba)).and_then(Vec::pop) {
+                        let page=self.preview_coverage_pages.move_to(index,coordinate);
+                        page.owner=None;page.active_secondary=false;page.release_bindings();
                     }
                 },_=>{},
             }
@@ -563,7 +571,7 @@ impl WgpuRasterizer {
             Output::PreviewCoverage(coordinate,slabs,rgba)=>self.preview_coverage_pages.push(self.create_stroke_coverage_page(coordinate,slabs,rgba)),
             Output::PreviewCompanion(coordinate)=>{
                 let surface=resident::Resident::unwritten(self.create_page_surface(&self.raster_tiers.paint,"prepared preview companion"));
-                let page=prepared_raster_output(self.preview_pages_mut(target).and_then(|pages|pages.iter_mut().find(|page|page.coordinate==coordinate)))?;
+                let page=prepared_raster_output(self.preview_pages_mut(target).and_then(|pages|pages.at_mut(coordinate)))?;
                 page.secondary=Some(surface);
             },_=>unreachable!(),
         }}
@@ -1178,7 +1186,8 @@ impl WgpuRasterizer {
                 self.visit_brush_tile(restore,outputs,preview,target,coordinate,&mut |slot,resident|identity.push((slot,resident.map_or(0,BrushReference::identity))))?;
                 if tiles.get(&(target,coordinate)).is_some_and(|held|*held==identity) {continue;}
                 residents.remove(&(target,RasterPlane::Color,coordinate));
-                state.retain(|(id,at,_),_|(*id,*at)!=(target,coordinate));
+                let [first,last]=[scene::sources::BrushState::Coverage(0,false),scene::sources::BrushState::Start(layer_core::StrokeId(u64::MAX))].map(|slot|(target,coordinate,slot));
+                state.extract_if(first..=last,|_,_|true).for_each(drop);
                 tiles.insert((target,coordinate),identity.clone());
             }
             #[cfg(test)] crate::test_support::PassCounts {brush_acceptances:1,..Default::default()}.record();
@@ -1200,8 +1209,8 @@ impl WgpuRasterizer {
         visit:&mut dyn FnMut(BrushSlot,Option<&dyn BrushReference>))->Result<(),GpuRasterError> {
         let layer=self.paint_layers.iter().find(|layer|layer.id==target);
         let predicted=preview.contains(&target);
-        let persistent=layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
-        let preview=self.preview_pages_for(target).iter().find(|page|predicted && page.coordinate==coordinate);
+        let persistent=layer.and_then(|layer|layer.pages.at(coordinate));
+        let preview=self.preview_pages_at(target,coordinate).find(|_|predicted);
         visit(BrushSlot::Color(false),None);
         if let Some(page)=persistent {
             for surface in std::iter::once(&page.primary).chain(page.secondary.as_ref()) {visit(BrushSlot::Color(false),Some(surface));}
@@ -1211,10 +1220,11 @@ impl WgpuRasterizer {
             visit(BrushSlot::Color(true),None);
             for surface in std::iter::once(&page.primary).chain(page.secondary.as_ref()) {visit(BrushSlot::Color(true),Some(surface));}
         }
-        let coverage=layer.into_iter().flat_map(|layer|&layer.coverage_pages).map(|page|(page,false))
-            .chain(self.preview_coverage_pages.iter().filter(|_|predicted).map(|page|(page,true)));
-        for (page,predicted) in coverage.filter(|(page,_)|page.coordinate==coordinate) {
-            let kind=scene::sources::BrushState::Coverage(page.primary.size().height/PAGE_SIZE,page.primary.format()==wgpu::TextureFormat::Rgba32Float);
+        let coverage=layer.into_iter().flat_map(|layer|layer.coverage_pages.all_at(coordinate)).map(|page|(page,false))
+            .chain(self.preview_coverage_pages.all_at(coordinate).filter(|_|predicted).map(|page|(page,true)));
+        for (page,predicted) in coverage {
+            let (slabs,rgba)=page.shape();
+            let kind=scene::sources::BrushState::Coverage(slabs,rgba);
             visit(BrushSlot::State(kind,predicted),None);
             for surface in [&page.primary,&page.secondary] {visit(BrushSlot::State(kind,predicted),Some(surface));}
         }
@@ -1397,14 +1407,12 @@ impl WgpuRasterizer {
         for (target,output) in outputs {
             let coordinate=output.coordinate();
             let layer=self.paint_layers.iter().find(|layer|layer.id==*target);
-            let color=||layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
+            let color=||layer.and_then(|layer|layer.pages.at(coordinate));
             let ready=match output {
                 Output::Color(_)=>color().is_some(),
                 Output::Companion(_)=>color().is_some_and(|page|page.secondary.is_some()),
-                Output::Coverage(_,slabs,rgba)=>layer.is_some_and(|layer|layer.coverage_pages.iter().any(|page|
-                    page.coordinate==coordinate && page.primary.size().height==PAGE_SIZE*slabs
-                        && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==*rgba)),
-                Output::Wetness(_)=>layer.is_some_and(|layer|layer.watercolor_wetness_pages.iter().any(|page|page.coordinate==coordinate)),
+                Output::Coverage(_,slabs,rgba)=>layer.is_some_and(|layer|layer.coverage_pages.all_at(coordinate).any(|page|page.shape()==(*slabs,*rgba))),
+                Output::Wetness(_)=>layer.is_some_and(|layer|layer.watercolor_wetness_pages.at(coordinate).is_some()),
                 Output::Mask(..)=>self.layer_masks.pages.contains_key(&(*target,coordinate)),
                 Output::StrokeStart(_,stroke,preview)=>color().map_or(!*preview,|page|page.stroke_start.as_ref().is_some_and(|start|start.state.stroke==*stroke))
                     || restore.starts.iter().any(|(id,c,s,p,_)|id==target && *c==coordinate && s==stroke && (*preview || p==preview)),
@@ -1440,10 +1448,10 @@ impl WgpuRasterizer {
         let PreparedPages {colors,masks,wetness,coverage,companions,starts}=pages;
         if !colors.is_empty() || !wetness.is_empty() || !coverage.is_empty() || !companions.is_empty() {
             let layer=self.paint_layers.iter_mut().find(|layer|layer.id==target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-            for page in colors {layer.pages.retain(|old|old.coordinate!=page.coordinate);layer.pages.push(page);}
-            for page in wetness {layer.watercolor_wetness_pages.retain(|old|old.coordinate!=page.coordinate);layer.watercolor_wetness_pages.push(page);}
+            for page in colors {layer.pages.put(page);}
+            for page in wetness {layer.watercolor_wetness_pages.put(page);}
             layer.coverage_pages.extend(coverage);
-            for (c,surface) in companions {layer.pages.iter_mut().find(|page|page.coordinate==c).ok_or(GpuRasterError::InvalidExtent)?.secondary=Some(surface);}
+            for (c,surface) in companions {layer.pages.at_mut(c).ok_or(GpuRasterError::InvalidExtent)?.secondary=Some(surface);}
         }
         for (c,page) in masks {self.layer_masks.pages.insert((target,c),page);}
         if !starts.is_empty() {self.restore_preflight.as_mut().ok_or(GpuRasterError::InvalidExtent)?.starts.extend(starts.into_iter().map(|(c,id,preview,page)|(target,c,id,preview,page)));}

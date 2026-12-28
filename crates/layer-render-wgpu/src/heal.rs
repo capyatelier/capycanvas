@@ -616,7 +616,7 @@ impl Job {
     fn coverage(&self,r:&WgpuRasterizer,i:usize,receipt:&crate::submission::Submission)->Result<source_access::Sampled<wgpu::TextureView>,GpuRasterError> {
         let intent=r.raster_intent(self.batch.target,layer_core::raster::RasterPlane::Color,self.pages[i])?;
         let Some(page)=r.paint_layers.iter().find(|l|l.id==self.batch.target)
-            .and_then(|l|l.coverage_pages.iter().find(|p|p.coordinate==self.pages[i] && p.owner==Some(self.batch.stroke_id))) else {return Ok(source_access::Sampled::new(r.empty_scalar_view.clone(),true));};
+            .and_then(|l|l.coverage_pages.all_at(self.pages[i]).find(|p|p.owner==Some(self.batch.stroke_id))) else {return Ok(source_access::Sampled::new(r.empty_scalar_view.clone(),true));};
         let state=page.state.as_ref().filter(|state|state.matches(self.batch.stroke_id,&intent)).ok_or(GpuRasterError::Invariant("prepared coverage state is inconsistent"))?;
         page.active().read(&state.version,Some(receipt)).map(|read|source_access::Sampled::read(&read)).ok_or(GpuRasterError::Invariant("accepted input is not readable"))
     }
@@ -729,7 +729,7 @@ impl Job {
                     let start = match sources.stroke.as_ref().filter(|s| s.id == self.batch.stroke_id).and_then(|s| s.pages.get(&page)) {
                         Some(Some((slot,expected))) => source_access::Sampled::read(&sources.pool[*slot].read(expected,Some(&receipt))?).take(&mut complete), _ => r.empty_view.clone(),
                     };
-                    let Some(index) = r.paint_layers[layer].pages.iter().position(|p| p.coordinate == page) else { continue; };
+                    let Some(index) = r.paint_layers[layer].pages.index_of(page) else { continue; };
                     if r.paint_layers[layer].pages[index].secondary.is_none() {
                         r.paint_layers[layer].pages[index].secondary = Some(resident::Resident::unwritten(r.create_page_surface(&r.raster_tiers.paint,"layer sparse destination companion")));
                     }

@@ -69,6 +69,7 @@ mod liquify_sources;
 mod brush_stamp;
 mod changed_cells;
 mod material_tiles;
+mod page_list;
 mod bindings;
 use brush_tiles::BrushTile;
 #[cfg(not(target_arch = "wasm32"))]
@@ -586,9 +587,9 @@ impl std::error::Error for GpuRasterError {}
 
 struct PaintLayer {
     id: SourceTarget,
-    pages: Vec<LayerPage>,
-    coverage_pages: Vec<StrokeCoveragePage>,
-    watercolor_wetness_pages: Vec<WatercolorWetnessPage>,
+    pages: page_list::PageList<LayerPage>,
+    coverage_pages: page_list::PageList<StrokeCoveragePage>,
+    watercolor_wetness_pages: page_list::PageList<WatercolorWetnessPage>,
     watercolor: Option<WatercolorLayerStyle>,
 }
 impl PaintLayer {
@@ -601,9 +602,6 @@ impl PaintLayer {
         }
         page.active_secondary = false;
         Some(spare)
-    }
-    fn take_coverage(&mut self, index: usize) -> StrokeCoveragePage {
-        self.coverage_pages.remove(index)
     }
 }
 
@@ -767,11 +765,15 @@ struct StrokeCoveragePage {
     state:Option<MaterialState>,
 }
 
+impl page_list::Placed for LayerPage { fn coordinate(&self) -> [u32; 2] { self.coordinate } fn place(&mut self, at: [u32; 2]) { self.coordinate = at; } }
+impl page_list::Placed for StrokeCoveragePage { fn coordinate(&self) -> [u32; 2] { self.coordinate } fn place(&mut self, at: [u32; 2]) { self.coordinate = at; } }
+impl page_list::Placed for WatercolorWetnessPage { fn coordinate(&self) -> [u32; 2] { self.coordinate } fn place(&mut self, at: [u32; 2]) { self.coordinate = at; } }
+
 impl StrokeCoveragePage {
-    fn matches(&self, coordinate: [u32; 2], style: &layer_render::DabStyle) -> bool {
-        self.coordinate == coordinate && self.primary.size().height == PAGE_SIZE * stroke_coverage_slabs(style)
-            && (self.primary.format() == wgpu::TextureFormat::Rgba32Float) == stable_blender(style)
+    fn shape(&self) -> (u32, bool) {
+        (self.primary.size().height / PAGE_SIZE, self.primary.format() == wgpu::TextureFormat::Rgba32Float)
     }
+    fn fits(&self, style: &layer_render::DabStyle) -> bool { self.shape() == (stroke_coverage_slabs(style), stable_blender(style)) }
 
     fn release_bindings(&self) {
         for surface in [&self.primary, &self.secondary] {
@@ -1100,7 +1102,7 @@ struct DrawingPresentation {
 #[derive(Default)]
 pub(crate) struct PreviewLayer {
     pub(crate) declaration: Option<Arc<scene::PreviewDeclaration>>,
-    pub(crate) pages: Vec<LayerPage>,
+    pub(crate) pages: page_list::PageList<LayerPage>,
     pub(crate) footprint: std::collections::BTreeSet<[u32; 2]>,
     pub(crate) damage: PixelRect,
 }
@@ -1257,7 +1259,7 @@ pub struct WgpuRasterizer {
     tiled_sources: std::collections::BTreeMap<SourceTarget, layer_core::authored::PaintBase>,
     preview_layers: std::collections::BTreeMap<SourceTarget, PreviewLayer>,
     preview_producer: Option<submission::Submission>,
-    preview_coverage_pages: Vec<StrokeCoveragePage>,
+    preview_coverage_pages: page_list::PageList<StrokeCoveragePage>,
     live_stroke: Option<StrokeId>,
     drawn: layer_render::DrawnInk,
     frame_ink: layer_render::InkFrame,
@@ -1688,7 +1690,7 @@ impl WgpuRasterizer {
             blend_space: layer_core::BlendSpace::Linear,
             preview_layers: std::collections::BTreeMap::new(),
             preview_producer: None,
-            preview_coverage_pages: Vec::with_capacity(8),
+            preview_coverage_pages: Default::default(),
             live_stroke: None,
             drawn: Default::default(),
             frame_ink: Default::default(),
@@ -2789,8 +2791,8 @@ impl WgpuRasterizer {
         self.paint_layers.retain(|stored| retained.contains_key(&stored.id) && matches!(stored.id, SourceTarget::Paint(_)));
         for &target in retained.keys().filter(|target| matches!(target, SourceTarget::Paint(_))) {
             if self.paint_layers.iter().all(|stored| stored.id != target) {
-                self.paint_layers.push(PaintLayer { id: target, pages: Vec::with_capacity(8), coverage_pages: Vec::with_capacity(4),
-                    watercolor_wetness_pages: Vec::with_capacity(4), watercolor: None });
+                self.paint_layers.push(PaintLayer { id: target, pages: Default::default(), coverage_pages: Default::default(),
+                    watercolor_wetness_pages: Default::default(), watercolor: None });
             }
         }
         Ok(resized)
@@ -2915,7 +2917,7 @@ impl WgpuRasterizer {
 
     fn stroke_start_at(&self,batch:&DabBatch,coordinate:[u32;2],intent:&raster::contents::Intent,reads_preview:bool,
         declaration:Option<&Arc<scene::PreviewDeclaration>>)->Option<(&StrokeStart,bool)> {
-        self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate))
+        self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.at(coordinate))
             .and_then(|page|page.stroke_start.as_ref()).filter(|start|start.state.matches(batch.stroke_id,intent)).map(|start|(start,false))
             .or_else(||reads_preview.then(||self.preview_page(batch.target, coordinate)).flatten().and_then(|page|page.stroke_start.as_ref())
                 .filter(|start|start.matches(batch.stroke_id,intent,declaration)).map(|start|(start,true)))
@@ -2962,9 +2964,9 @@ impl WgpuRasterizer {
             let collecting=accepting.is_some();
             if Self::tracks_stroke_start(batch) && !(declares_preview && !reads_preview) {
                 let committed_start = declaration.as_ref().is_some_and(|declaration|declaration.committed_seed(coordinate));
-                let needed = if reads_preview { !committed_start && self.preview_pages_for(batch.target).iter().find(|page|page.coordinate==coordinate)
+                let needed = if reads_preview { !committed_start && self.preview_pages_at(batch.target,coordinate).next()
                     .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.matches(batch.stroke_id,intent,declaration.as_ref()))) }
-                    else {self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate))
+                    else {self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.at(coordinate))
                         .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.state.matches(batch.stroke_id,intent)))};
                 let start = if needed {
                     self.accepted_raster_output(batch.target,RasterOutput::StrokeStart(coordinate,batch.stroke_id,reads_preview))?;
@@ -2986,10 +2988,10 @@ impl WgpuRasterizer {
                     Some((read.sampled(),witness))
                 }else {None};
                 let page = if reads_preview {
-                    (!committed_start).then(|| self.preview_pages_mut(batch.target).and_then(|pages| pages.iter_mut().find(|p| p.coordinate == coordinate))).flatten()
+                    (!committed_start).then(|| self.preview_pages_mut(batch.target).and_then(|pages| pages.at_mut(coordinate))).flatten()
                 } else {
                     self.paint_layers.iter_mut().find(|l| l.id == batch.target)
-                        .and_then(|l| l.pages.iter_mut().find(|p| p.coordinate == coordinate))
+                        .and_then(|l| l.pages.at_mut(coordinate))
                 };
                 if let (Some(page),Some((mut start,shared)))=(page,start) {
                     let expected=preview_expected.as_ref().unwrap_or_else(||intent.version());
@@ -3046,18 +3048,15 @@ impl WgpuRasterizer {
                 }
             }
             let predicted_coverage = if reads_preview {
-                self.preview_coverage_pages
-                    .iter()
-                    .find(|p| p.matches(coordinate, &batch.style))
+                self.preview_coverage_pages.all_at(coordinate).find(|p| p.fits(&batch.style))
             } else {
                 None
             }
             ;
             let coverage_page=predicted_coverage.or_else(|| {
                 layer
-                    .coverage_pages
-                    .iter()
-                    .find(|p| p.matches(coordinate, &batch.style) && p.owner == Some(batch.stroke_id))
+                    .coverage_pages.all_at(coordinate)
+                    .find(|p| p.fits(&batch.style) && p.owner == Some(batch.stroke_id))
             })
             .map(|page| {
                 let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,intent)).ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))?;
@@ -3298,9 +3297,12 @@ impl WgpuRasterizer {
         (self.preview_layers.len() == 1).then(|| self.preview_layers.values().next().and_then(|layer| layer.declaration.as_ref())).flatten()
     }
     pub(crate) fn preview_pages_for(&self, target: SourceTarget) -> &[LayerPage] {
-        self.preview_layers.get(&target).map_or(&[], |layer| layer.pages.as_slice())
+        self.preview_layers.get(&target).map_or(&[], |layer| &*layer.pages)
     }
-    pub(crate) fn preview_pages_mut(&mut self, target: SourceTarget) -> Option<&mut Vec<LayerPage>> {
+    pub(crate) fn preview_pages_at(&self, target: SourceTarget, coordinate: [u32; 2]) -> impl Iterator<Item = &LayerPage> {
+        self.preview_layers.get(&target).into_iter().flat_map(move |layer| layer.pages.all_at(coordinate))
+    }
+    pub(crate) fn preview_pages_mut(&mut self, target: SourceTarget) -> Option<&mut page_list::PageList<LayerPage>> {
         self.preview_layers.get_mut(&target).map(|layer| &mut layer.pages)
     }
 
@@ -3332,12 +3334,12 @@ impl WgpuRasterizer {
         let layer=self.paint_layers.iter().find(|layer|layer.id==target)?;
         match pass {
             scene::PreviewPass::Color=>None,
-            scene::PreviewPass::Coverage=>match layer.coverage_pages.iter().find(|page|page.matches(coordinate,&batch.style) && page.owner==Some(batch.stroke_id)) {
+            scene::PreviewPass::Coverage=>match layer.coverage_pages.all_at(coordinate).find(|page|page.fits(&batch.style) && page.owner==Some(batch.stroke_id)) {
                 Some(page)=>page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&input)).map(|state|(vec![state.version.clone()],false)),
                 None=>Some((Vec::new(),false)),
             },
             scene::PreviewPass::StrokeStart=> {
-                if let Some(start)=layer.pages.iter().find(|page|page.coordinate==coordinate).and_then(|page|page.stroke_start.as_ref())
+                if let Some(start)=layer.pages.at(coordinate).and_then(|page|page.stroke_start.as_ref())
                     .filter(|start|start.state.matches(batch.stroke_id,&input)) {Some((vec![start.state.version.clone()],true))}
                 else if from_persistent {Some((vec![input.version().clone()],false))}
                 else {declaration.version(target,RasterPlane::Color,coordinate,declaration.seed_stage(plane,coordinate,pass)?).ok().map(|version|(vec![version],false))}
@@ -4372,8 +4374,9 @@ impl CanvasRenderer for WgpuRasterizer {
         for layer in self.paint_layers.iter_mut().rev() {
             let id = layer.id;
             retired.extend(layer.pages.iter_mut().filter_map(|page| Some((id, page.coordinate, vec![page.clear_stroke_start()?]))));
-            retired.extend(layer.coverage_pages.extract_if(.., |p| p.primary.size().height != PAGE_SIZE).map(|page| (id, page.coordinate, page.views())));
-            while layer.coverage_pages.len() > warm_coverage { let page = layer.take_coverage(0); retired.push((id, page.coordinate, page.views())); }
+            retired.extend(layer.coverage_pages.take_where(|p| p.primary.size().height != PAGE_SIZE).into_iter().map(|page| (id, page.coordinate, page.views())));
+            let cold = layer.coverage_pages.len().saturating_sub(warm_coverage);
+            retired.extend(layer.coverage_pages.take_first(cold).into_iter().map(|page| (id, page.coordinate, page.views())));
             warm_coverage -= layer.coverage_pages.len();
             for index in (0..layer.pages.len()).rev() {
                 if layer.pages[index].secondary.is_none() { continue; }
@@ -6024,12 +6027,12 @@ impl WgpuRasterizer {
                         let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
                         let source=if new_preview_requires_base {
                             self.paint_layers.iter().find(|layer|layer.id==layer_id).ok_or(GpuRasterError::MissingPaintLayer(layer_id))?
-                                .pages.iter().find(|page|page.coordinate==coordinate).map(|page|page.active().read(intent.version(),Some(&receipt))
+                                .pages.at(coordinate).map(|page|page.active().read(intent.version(),Some(&receipt))
                                     .map(|read|(read.value().texture.clone(),read.input())).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))).transpose()?
                         }else {None};
                         let complete=source.as_ref().is_none_or(|(_,committed)|committed.complete());
                         let ticket=self.preview_version(layer_id,RasterPlane::Color,coordinate,scene::PreviewStage::Seed)?.written(complete);
-                        let preview=prepared_raster_output(self.preview_layers.get_mut(&layer_id).and_then(|layer| layer.pages.iter_mut().find(|page|page.coordinate==coordinate)))?;
+                        let preview=prepared_raster_output(self.preview_layers.get_mut(&layer_id).and_then(|layer| layer.pages.at_mut(coordinate)))?;
                         let write=preview.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?.completed(complete);
                         let copied=if let Some((texture,committed))=&source {write.value().copy_from(texture,texture.size(),&mut encoder);resident::Delta::seeded(committed,PixelRect::EMPTY)}
                         else {write.value().clear(&self.zero_pages,&mut encoder);resident::Delta::Unknown};
@@ -6048,10 +6051,10 @@ impl WgpuRasterizer {
                     let batch=prepared_raster_output(packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && batch.target==layer_id
                         && BrushPassPlan::for_style(&batch.style).coverage && stroke_coverage_slabs(&batch.style)==slabs && stable_blender(&batch.style)==rgba
                         && !batch_pixel_rect(batch,self.target_extent(batch.target)).intersect(page_rect(coordinate)).is_empty()))?;
-                    let index=prepared_raster_output(self.preview_coverage_pages.iter().position(|page|page.matches(coordinate,&batch.style)))?;
+                    let index=prepared_raster_output(self.preview_coverage_pages.index_where(coordinate,|page|page.fits(&batch.style)))?;
                     let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
                     let committed=self.paint_layers.iter().find(|layer|layer.id==layer_id).ok_or(GpuRasterError::MissingPaintLayer(layer_id))?
-                        .coverage_pages.iter().find(|page|page.matches(coordinate,&batch.style) && page.owner==Some(batch.stroke_id));
+                        .coverage_pages.all_at(coordinate).find(|page|page.fits(&batch.style) && page.owner==Some(batch.stroke_id));
                     let source=committed.map(|page| {
                         let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&intent)).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))?;
                         page.active().read(&state.version,Some(&receipt)).map(|read|(read.value().texture.clone(),read.input()))

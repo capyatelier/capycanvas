@@ -194,7 +194,7 @@ impl Scene {
         for coordinate in page_coordinates(region) {
             let drawn=if preview {
                 let version=r.preview_expected(target,RasterPlane::Color,coordinate,PreviewStage::Final)?;let receipt=encoder.submission();
-                r.preview_pages_for(target).iter().find(|page|page.coordinate==coordinate).and_then(|page|page.active().read(version,Some(&receipt)))
+                r.preview_pages_at(target,coordinate).next().and_then(|page|page.active().read(version,Some(&receipt)))
                     .map(|read|source_access::Sampled::new(source_access::RawTile {texture:read.value().texture.clone().into(),view:read.value().view.clone()},read.complete()))
             }else {None};
             let tile=match drawn {Some(tile)=>Some(tile),None=>r.raw_layer_tile(target,coordinate,crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,encoder)?}

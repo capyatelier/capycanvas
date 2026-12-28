@@ -512,7 +512,7 @@ impl RetouchSources {
             .paint_layers
             .iter()
             .find(|l| l.id == layer)
-            .and_then(|l| l.pages.iter().find(|p| p.coordinate == coordinate));
+            .and_then(|l| l.pages.at(coordinate));
         let original = r.native_color_tile(layer, coordinate).is_ok_and(|tile| tile.is_some())
             || r.tiled_sources.get(&layer).is_some_and(|base| source_access::paint_base_contains(base, coordinate));
         let copy=if page.is_some_and(|page|!page.primary_needs_clear || original) {

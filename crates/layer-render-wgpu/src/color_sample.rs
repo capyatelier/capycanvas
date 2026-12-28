@@ -102,7 +102,7 @@ impl WgpuRasterizer {
             if self.watercolor_style(target).is_some() || self.has_preview_layer(target) || self.has_stamp_overlay(target) { return true; }
             let tile = [(lx as u32) / PAGE_SIZE, (ly as u32) / PAGE_SIZE];
             return view.paint_base(target).is_some_and(|base| source_access::paint_base_contains(base, tile))
-                || self.paint_layers.iter().any(|l| l.id == target && l.pages.iter().any(|p| p.coordinate == tile))
+                || self.paint_layers.iter().any(|l| l.id == target && l.pages.at(tile).is_some())
                 || self.native_color_tile(target, tile).map_or(true, |blob| blob.is_some());
         }
         view.vector_layer(handle).is_none_or(|v| v.paths().next().is_some())

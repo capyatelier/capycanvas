@@ -714,10 +714,10 @@ impl Liquify {
     fn carry_preview(r:&mut WgpuRasterizer,stroke:&Stroke,batch:&DabBatch,batch_index:usize,coordinate:[u32;2],receipt:&submission::Submission)
         ->Result<Option<layer_core::raster::ContentVersion>,GpuRasterError> {
         let Some((_,held))=stroke.preview_tiles.get(&coordinate).filter(|(inputs,_)|*inputs==stroke.preview_inputs(&coordinate)) else {return Ok(None);};
-        if !r.preview_pages_for(batch.target).iter().any(|page|page.coordinate==coordinate && page.active().read(held,Some(receipt)).is_some_and(|read|read.complete())) {return Ok(None);}
+        if !r.preview_pages_at(batch.target,coordinate).any(|page|page.active().read(held,Some(receipt)).is_some_and(|read|read.complete())) {return Ok(None);}
         r.accepted_raster_output(batch.target,RasterOutput::PreviewColor(coordinate))?;
         let ticket=r.preview_version(batch.target,layer_core::raster::RasterPlane::Color,coordinate,scene::PreviewStage::AfterBatch(batch_index))?;
-        let page=prepared_raster_output(r.preview_pages_mut(batch.target).and_then(|pages| pages.iter_mut().find(|page|page.coordinate==coordinate)))?;
+        let page=prepared_raster_output(r.preview_pages_mut(batch.target).and_then(|pages| pages.at_mut(coordinate)))?;
         let write=page.active_mut().revise(held,receipt).ok_or(GpuRasterError::Invariant("a carried Liquify preview changed"))?;
         let ticket=ticket.written(write.complete());
         let version=ticket.version().clone();
@@ -977,13 +977,13 @@ impl Liquify {
             let copied_outside=(preview && block==1 && batch.style.liquify.as_ref().is_none_or(|context|context.amount.is_none())
                 && stroke.colored(coordinate).is_some()==prior_view.is_some()).then(|| {
                 let committed=r.raster_intent(batch.target,layer_core::raster::RasterPlane::Color,*coordinate).ok()?;
-                let read=r.paint_layers[layer].pages.iter().find(|page|page.coordinate==*coordinate)?.active().read(committed.version(),Some(&receipt))?;
+                let read=r.paint_layers[layer].pages.at(*coordinate)?.active().read(committed.version(),Some(&receipt))?;
                 let predicted=context.tiles.iter().find(|tile|tile.coordinate==*coordinate)?.local;
                 (*current.as_ref()?==read.value().view)
                     .then(||resident::Delta::seeded(&read.input(),predicted.union(stroke.dirty_at(coordinate).unwrap_or(PixelRect::EMPTY))))
             }).flatten();
             let pages=if preview {r.preview_pages_mut(batch.target).ok_or(GpuRasterError::Invariant("prepared preview layer is missing"))?}else {&mut r.paint_layers[layer].pages};
-            let page=prepared_raster_output(pages.iter_mut().find(|p|p.coordinate==*coordinate))?;
+            let page=prepared_raster_output(pages.at_mut(*coordinate))?;
             let write=if preview {page.active_mut().overwrite(&receipt)}else {page.active_mut().write(&intent,&receipt)}
                 .ok_or(GpuRasterError::Invariant("prepared encode state is inconsistent"))?.completed(complete);
             let preview_version=preview_version.map(|ticket|ticket.written(write.complete()));

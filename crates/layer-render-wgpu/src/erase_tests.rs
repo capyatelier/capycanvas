@@ -204,7 +204,11 @@ fn a_whole_layer_erase_settles_watercolor_pages_in_any_order() {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let mut layer = paint_document(EXTENT, "watercolor erase order");
         authored_wash(&mut r, &mut layer, EXTENT, [256., 140.], 100.);
-        if reverse { r.paint_layers[0].pages.reverse(); }
+        if reverse {
+            let pages = &mut r.paint_layers[0].pages;
+            let reversed: Vec<_> = pages.take_first(pages.len()).into_iter().rev().collect();
+            pages.extend(reversed);
+        }
         let full = Rect { min: Point::default(), max: Point { x: 600., y: 300. } };
         run(&mut r, &mut layer, erase_operation(rectangle([560., 260., 600., 300.]), false), full, &[]);
         assert!(r.paint_layers[0].watercolor.is_none());
@@ -567,7 +571,9 @@ fn settles_in_any_order(extent: [u32; 2], center: [f32; 2], radius: f32, pages: 
         let (mut r, mut layer) = wash(extent, center, radius);
         assert_eq!(r.paint_layers[0].pages.len(), pages);
         let before = backing(&layer);
-        order(&mut r.paint_layers[0].pages);
+        let mut reordered = r.paint_layers[0].pages.take_first(pages);
+        order(&mut reordered);
+        r.paint_layers[0].pages.extend(reordered);
         let op = operation(&mut r, &mut layer);
         (before, settle(&mut r, &mut layer, extent, op))
     }).collect();

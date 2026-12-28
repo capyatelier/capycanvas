@@ -4284,7 +4284,7 @@ impl WgpuRasterizer {
         let plane = layer_core::raster::RasterPlane::Color;
         for page in pages {
             let view = self.paint_layers.iter().find(|l| l.id == target)
-                .and_then(|l| l.pages.iter().find(|p| p.coordinate == page))
+                .and_then(|l| l.pages.at(page))
                 .and_then(|p| self.read_color_page(target, p, false, Some(receipt)).ok())
                 .map(|read| read.value().view.clone());
             if view.is_none()
@@ -6384,7 +6384,7 @@ impl WgpuRasterizer {
                     }
                     for (target, c, prev_secondary) in committed.flipped_paint {
                         if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target)
-                            && let Some(page) = layer.pages.iter_mut().find(|p| p.coordinate == c)
+                            && let Some(page) = layer.pages.at_mut(c)
                         {
                             page.active_secondary = prev_secondary;
                         }
@@ -6392,7 +6392,7 @@ impl WgpuRasterizer {
                     let mut restored_empty = Vec::with_capacity(committed.inserted_paint.len());
                     for (target, c, prev) in committed.inserted_paint {
                         if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target)
-                            && let Some(idx) = layer.pages.iter().position(|p| p.coordinate == c)
+                            && let Some(idx) = layer.pages.index_of(c)
                         {
                             let removed = match prev {
                                 Some(old) => std::mem::replace(&mut layer.pages[idx], old),
@@ -6546,10 +6546,8 @@ impl WgpuRasterizer {
                 };
                 if let Some(page_idx) = self.paint_layers[layer_idx]
                     .pages
-                    .iter()
-                    .position(|p| {
-                        p.coordinate == c
-                            && p.secondary.is_none()
+                    .index_where(c, |p| {
+                        p.secondary.is_none()
                             && !p.active_secondary
                             && p.primary.read(intent.version(), None).is_some()
                             && !self
@@ -6754,11 +6752,7 @@ impl WgpuRasterizer {
                     chunk_new_paint.push((c, page, encoding));
                     continue;
                 }
-                let Some(page_idx) = self.paint_layers[layer_idx]
-                    .pages
-                    .iter()
-                    .position(|p| p.coordinate == c)
-                else {
+                let Some(page_idx) = self.paint_layers[layer_idx].pages.index_of(c) else {
                     return Err(GpuRasterError::Invariant("stamp merge paint page missing"));
                 };
                 let secondary = !self.paint_layers[layer_idx].pages[page_idx].active_secondary;
@@ -6904,10 +6898,7 @@ impl WgpuRasterizer {
                     .position(|l| l.id == target)
                     .ok_or(GpuRasterError::MissingPaintLayer(target))?;
                 for (c, _, written) in &staged_paint {
-                    if !self.paint_layers[layer_idx]
-                        .pages
-                        .iter()
-                        .any(|p| p.coordinate == *c)
+                    if self.paint_layers[layer_idx].pages.index_of(*c).is_none()
                         || !self.can_record_raster_write(target, written)
                     {
                         return Err(GpuRasterError::Invariant(
@@ -6923,11 +6914,7 @@ impl WgpuRasterizer {
                     }
                 }
                 for (c, secondary, written) in staged_paint {
-                    let page = self.paint_layers[layer_idx]
-                        .pages
-                        .iter_mut()
-                        .find(|p| p.coordinate == c)
-                        .unwrap();
+                    let page = self.paint_layers[layer_idx].pages.at_mut(c).unwrap();
                     pred_color_pages.insert(c, Some(page.active().texture_reference()));
                     let prev = page.active_secondary;
                     page.active_secondary = secondary;
@@ -6935,11 +6922,7 @@ impl WgpuRasterizer {
                     self.record_raster_write(target, written.with_submission(submission.clone()))?;
                 }
                 for (c, page, written) in staged_new_paint {
-                    let prev = if let Some(idx) = self.paint_layers[layer_idx]
-                        .pages
-                        .iter()
-                        .position(|p| p.coordinate == c)
-                    {
+                    let prev = if let Some(idx) = self.paint_layers[layer_idx].pages.index_of(c) {
                         pred_color_pages.insert(
                             c,
                             Some(self.paint_layers[layer_idx].pages[idx].active().texture_reference()),

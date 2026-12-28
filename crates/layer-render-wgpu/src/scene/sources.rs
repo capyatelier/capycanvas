@@ -150,10 +150,10 @@ fn written_choices(r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,pla
         let preview=r.preview_page(target,coordinate);
         let overlay=match preview {Some(page)=>Some(finished(r,page.derived.as_ref(),page.active(),target,plane,coordinate,consumer)?),None=>None};
         if overlay.is_some() && r.preview_requires_base {return Some([overlay,None]);}
-        let base=current(layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate)).map(crate::LayerPage::active))?;
+        let base=current(layer.and_then(|layer|layer.pages.at(coordinate)).map(crate::LayerPage::active))?;
         return Some([Some(base),overlay]);
     }
-    let input=current(layer.and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate)).map(|page|&page.surface))?;
+    let input=current(layer.and_then(|layer|layer.watercolor_wetness_pages.at(coordinate)).map(|page|&page.surface))?;
     Some([Some(input),None])
 }
 fn resolve(leases:&[Lease],choices:&[Option<Selected>;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
@@ -365,7 +365,7 @@ impl Inputs {
             r.layer_masks.pages.get(&(id,coordinate)).and_then(|page|page.read(name,consumer).ok()).map(Selected::resident)
         }else {
             let name=framed.map_or_else(||r.current_raster_version(id,plane,coordinate),Ok)?;
-            r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate))
+            r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.watercolor_wetness_pages.at(coordinate))
                 .and_then(|page|page.surface.read(name,consumer)).map(Selected::resident)
         };
         let selected=if let Some(read)=resident {Some(read)}else if let Some(blob)=r.native_plane_tile(id,plane,coordinate)? {
@@ -376,7 +376,7 @@ impl Inputs {
     fn raw_color(&mut self,r:&WgpuRasterizer,id:SourceTarget,coordinate:[u32;2],preview:Option<PreviewStage>,expected:Option<&layer_core::raster::ContentVersion>,consumer:Option<&crate::submission::Submission>)->Result<(),GpuRasterError> {
         if let Some(expected)=expected && r.current_raster_version(id,RasterPlane::Color,coordinate)?.matches(expected)!=Some(true) {return Err(GpuRasterError::NotReady);}
         let predicted=preview.and_then(|_|r.preview_page(id,coordinate));
-        let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
+        let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.at(coordinate));
         let resident=if let Some(page)=predicted {
             let version=r.preview_expected(id,RasterPlane::Color,coordinate,preview.unwrap())?;
             Some(Selected::resident(page.active().read(version,consumer).ok_or(GpuRasterError::NotReady)?))
@@ -416,7 +416,7 @@ impl Inputs {
     fn color(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,declaration:&Declaration,id:SourceTarget,coordinate:[u32;2],use_:SourceUse)->Result<(),GpuRasterError> {
         let (wanted,consumer)=(declaration.wanted.as_deref(),declaration.consumer.as_ref());
         if self.record_capture(r,scene,wanted,consumer,(id,RasterPlane::Color,coordinate))? {return Ok(());}
-        let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
+        let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.at(coordinate));
         let preview=(!declaration.authored).then(||r.preview_page(id,coordinate)).flatten();
         let page=preview.filter(|_|r.preview_requires_base).or(persistent);
         let base=if !declaration.authored
@@ -452,7 +452,7 @@ impl Inputs {
         let (wanted,consumer)=(declaration.wanted.as_deref(),declaration.consumer.as_ref());
         if self.record_capture(r,scene,wanted,consumer,(id,plane,coordinate))? {return Ok(());}
         let page=r.paint_layers.iter().find(|layer|layer.id==id)
-            .and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate));
+            .and_then(|layer|layer.watercolor_wetness_pages.at(coordinate));
         let resident=page.map(|page|r.read_scene_wetness_input(scene,id,page,wanted,consumer))
             .transpose()?.flatten().map(Selected::resident);
         let input=match resident {Some(read)=>Some(read),None=>self.fallback(r,scene,id,plane,coordinate,SourceUse::Native)?};

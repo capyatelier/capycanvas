@@ -150,7 +150,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn read_layer_color(&self,target:SourceTarget,coordinate:[u32;2],expected:&ContentVersion,consumer:Option<&submission::Submission>)
         ->Option<crate::resident::Read<'_,PageSurface>> {
-        self.paint_layers.iter().find(|layer|layer.id==target)?.pages.iter().find(|page|page.coordinate==coordinate)?.active().read(expected,consumer)
+        self.paint_layers.iter().find(|layer|layer.id==target)?.pages.at(coordinate)?.active().read(expected,consumer)
     }
 
     pub(crate) fn raster_version_for(&self,scene:SceneView<'_>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Result<ContentVersion,GpuRasterError> {
