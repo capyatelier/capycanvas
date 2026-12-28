@@ -224,14 +224,18 @@ impl ToolSetting {
     pub fn tooltip(&self) -> Arc<str> { self.tooltip_localized(&Localizer::shared(UiLanguage::English)) }
 }
 
+#[derive(Clone, Copy)]
 enum Access {
     Field(fn(&mut BrushSnapshot) -> Option<&mut f32>),
     Custom {
         get: fn(&BrushSnapshot) -> Option<f32>,
         set: fn(&mut BrushSnapshot, f32) -> bool,
     },
+    SecondTip(&'static Definition),
+    TipImage(usize),
 }
 
+#[derive(Clone, Copy)]
 struct Definition {
     id: &'static str,
     label: MessageId,
@@ -284,6 +288,8 @@ impl Definition {
                 field(&mut copy).copied()
             }
             Access::Custom { get, .. } => get(brush),
+            Access::SecondTip(own) => of_second_tip(brush, |second| own.get(second))?,
+            Access::TipImage(index) => brush.is_stamp().then(|| brush.tip_images.get(index).map_or(1.0, |image| image.weight)),
         }
     }
 
@@ -301,10 +307,23 @@ impl Definition {
                 }
             }
             Access::Custom { set, .. } => set(brush, value),
+            Access::SecondTip(own) => second_brush(brush).is_some_and(|second| own.set(&mut second.brush, value)),
+            Access::TipImage(index) => {
+                let mut images = tip_images(brush);
+                let Some(image) = images.get_mut(index) else { return false };
+                image.weight = value;
+                set_tip_images(brush, images);
+                true
+            }
         }
     }
 
     fn applicable(&self, brush: &BrushSnapshot) -> bool {
+        if let Access::SecondTip(own) = self.access { return of_second_tip(brush, |second| own.applicable(second)) == Some(true); }
+        if let Access::TipImage(index) = self.access {
+            let images = brush.tip.assets().len();
+            return brush.is_stamp() && brush.tip.order() == layer_core::BrushTipOrder::Random && images > 1 && index < images;
+        }
         let taper = |shown: fn(TaperMode) -> bool| can_taper(brush) && shown(brush.taper.mode);
         match self.id {
             "taper_start_widths" | "taper_end_widths" => taper(|mode| mode == TaperMode::Fixed),
@@ -321,6 +340,7 @@ impl Definition {
             "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
             "follow_tilt" => turns_by_amounts(brush) && brush.contact.is_none_or(|contact| contact.dry.is_none()),
             "follow_twist" => turns_by_amounts(brush),
+            "streak_count" => brush.execution == BrushExecution::Watercolor || brush.contact.is_some_and(|contact| contact.fiber_strength > 0.0),
             "paint" | "dilution" => brush.execution != BrushExecution::Smudge,
             "pull" => brush.execution != BrushExecution::Smudge || !matches!(brush.blender.kind,
                 BlenderKind::Blur | BlenderKind::Sharpen | BlenderKind::Crystal | BlenderKind::Comb | BlenderKind::Dither),
@@ -337,6 +357,7 @@ impl Definition {
     }
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
+        if let Access::SecondTip(own) = self.access && let Some(numeric) = of_second_tip(brush, |second| own.numeric(second)) { return numeric; }
         let mut numeric = (self.numeric)();
         if let Some(entry) = dynamic(self.id) {
             return dynamic_numeric(brush, &entry);
@@ -384,6 +405,7 @@ pub(crate) struct Dynamic {
     pub target: BrushTarget,
     pub sensor: BrushSensor,
     pub place: usize,
+    pub tip: crate::TipTarget,
 }
 
 type DynamicRow = (&'static str, BrushTarget, &'static [(BrushSensor, [&'static str; RULE_PLACES])]);
@@ -423,12 +445,54 @@ const DYNAMICS: &[DynamicRow] = dynamics_table![
     ("strength", DeformStrength),
 ];
 
-fn dynamics() -> impl Iterator<Item = Dynamic> {
-    DYNAMICS.iter().flat_map(row_dynamics)
+const SECOND_TIP_DYNAMICS: &[DynamicRow] = dynamics_table![
+    ("second_size", Diameter),
+    ("second_flow", Flow),
+    ("second_hardness", Hardness),
+    ("second_roundness", Aspect),
+    ("second_angle", Rotation),
+    ("second_spacing", Spacing),
+    ("second_count", Count),
+    ("second_scatter_along", ScatterAlong),
+    ("second_scatter_across", ScatterAcross),
+    ("second_grain_depth", GrainDepth),
+    ("second_grain_fill_gaps", GrainFillGaps),
+    ("second_grain_interior_streaks", GrainInteriorStreaks),
+    ("second_grain_edge_softness", GrainEdgeSoftness),
+    ("second_grain_texture_width", GrainTextureWidth),
+];
+
+fn dynamics_on(tip: crate::TipTarget) -> &'static [DynamicRow] {
+    match tip { crate::TipTarget::Primary => DYNAMICS, crate::TipTarget::Second => SECOND_TIP_DYNAMICS }
 }
 
-fn row_dynamics(&(setting, target, inputs): &'static DynamicRow) -> impl Iterator<Item = Dynamic> {
-    inputs.iter().flat_map(move |&(sensor, ids)| ids.into_iter().enumerate().map(move |(place, id)| Dynamic { id, setting, target, sensor, place }))
+fn dynamic_rows() -> impl Iterator<Item = (crate::TipTarget, &'static DynamicRow)> {
+    [crate::TipTarget::Primary, crate::TipTarget::Second].into_iter().flat_map(|tip| dynamics_on(tip).iter().map(move |row| (tip, row)))
+}
+
+fn dynamics() -> impl Iterator<Item = Dynamic> {
+    dynamic_rows().flat_map(row_dynamics)
+}
+
+fn row_dynamics((tip, &(setting, target, inputs)): (crate::TipTarget, &'static DynamicRow)) -> impl Iterator<Item = Dynamic> {
+    inputs.iter().flat_map(move |&(sensor, ids)| ids.into_iter().enumerate().map(move |(place, id)| Dynamic { id, setting, target, sensor, place, tip }))
+}
+
+pub(crate) fn rules(brush: &BrushSnapshot, tip: crate::TipTarget) -> &[BrushMapping] {
+    match tip {
+        crate::TipTarget::Primary => &brush.mappings,
+        crate::TipTarget::Second => brush.second_brush.as_ref().map_or(&[], |second| &second.brush.mappings),
+    }
+}
+
+pub(crate) fn recurve(brush: &mut BrushSnapshot, curve: impl Fn(crate::TipTarget, &[BrushMapping], usize) -> Option<BrushCurve>) {
+    for tip in [crate::TipTarget::Primary, crate::TipTarget::Second] {
+        let mut mappings = rules(brush, tip).to_vec();
+        let curves: Vec<_> = (0..mappings.len()).filter_map(|index| Some((index, curve(tip, &mappings, index)?))).collect();
+        if curves.is_empty() { continue; }
+        for (index, curve) in curves { mappings[index].curve = curve; }
+        if let Some(part) = part_mut(brush, tip) { part.mappings = mappings.into(); }
+    }
 }
 
 pub(crate) fn dynamic(id: &str) -> Option<Dynamic> {
@@ -436,7 +500,7 @@ pub(crate) fn dynamic(id: &str) -> Option<Dynamic> {
 }
 
 pub(crate) fn dynamics_of(setting: &str) -> impl Iterator<Item = Dynamic> {
-    DYNAMICS.iter().find(|row| row.0 == setting).into_iter().flat_map(row_dynamics)
+    dynamic_rows().find(|(_, row)| row.0 == setting).into_iter().flat_map(row_dynamics)
 }
 
 pub(crate) fn dynamics_by(setting: &str, input: crate::PenInput) -> impl Iterator<Item = Dynamic> {
@@ -449,14 +513,14 @@ pub(crate) fn response(setting: &str, input: crate::PenInput) -> Option<&'static
     dynamic(setting).filter(|entry| entry.sensor == sensor).or_else(|| dynamics_by(setting, input).next()).map(|entry| entry.id)
 }
 
-pub(crate) fn dynamic_for(target: BrushTarget, sensor: BrushSensor, place: usize) -> Option<&'static str> {
-    let (_, _, inputs) = DYNAMICS.iter().find(|row| row.1 == target)?;
+pub(crate) fn dynamic_for(tip: crate::TipTarget, target: BrushTarget, sensor: BrushSensor, place: usize) -> Option<&'static str> {
+    let (_, _, inputs) = dynamics_on(tip).iter().find(|row| row.1 == target)?;
     inputs.iter().find(|input| input.0 == sensor)?.1.get(place).copied()
 }
 
-pub(crate) fn dynamic_of_rule(rules: &[BrushMapping], index: usize) -> Option<&'static str> {
+pub(crate) fn dynamic_of_rule(tip: crate::TipTarget, rules: &[BrushMapping], index: usize) -> Option<&'static str> {
     let rule = rules.get(index)?;
-    dynamic_for(rule.target, rule.sensor, rules[..index].iter().filter(|other| is_dynamic(other, rule.target, rule.sensor)).count())
+    dynamic_for(tip, rule.target, rule.sensor, rules[..index].iter().filter(|other| is_dynamic(other, rule.target, rule.sensor)).count())
 }
 
 pub(crate) fn first_place(id: &'static str) -> &'static str {
@@ -468,7 +532,7 @@ pub(crate) fn later_places(brush: &BrushSnapshot, first: &'static str) -> impl I
 }
 
 pub(crate) fn rule_of<'a>(brush: &'a BrushSnapshot, entry: &Dynamic) -> Option<&'a BrushMapping> {
-    brush.mappings.iter().filter(|rule| is_dynamic(rule, entry.target, entry.sensor)).nth(entry.place)
+    rules(brush, entry.tip).iter().filter(|rule| is_dynamic(rule, entry.target, entry.sensor)).nth(entry.place)
 }
 
 pub(crate) fn base_setting(id: &str) -> &str {
@@ -523,6 +587,9 @@ fn peak(rule: &BrushMapping) -> f32 {
 }
 
 fn set_dynamic(brush: &mut BrushSnapshot, entry: &Dynamic, amount: f32) -> bool {
+    if entry.tip == crate::TipTarget::Second {
+        return second_brush(brush).is_some_and(|second| set_dynamic(&mut second.brush, &Dynamic { tip: crate::TipTarget::Primary, ..*entry }, amount));
+    }
     let &Dynamic { target, sensor, place, .. } = entry;
     let mut mappings = brush.mappings.to_vec();
     let places: Vec<_> = (0..mappings.len()).filter(|&index| is_dynamic(&mappings[index], target, sensor)).collect();
@@ -560,6 +627,7 @@ pub(crate) fn has_variation_row(base: &str) -> bool {
     matches!(base, "flow" | "opacity" | "grain_depth")
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ChoiceSetting {
     pub id: &'static str,
     pub label: MessageId,
@@ -572,9 +640,13 @@ pub(crate) struct ChoiceSetting {
 }
 
 impl ChoiceSetting {
-    pub fn applies(&self, brush: &BrushSnapshot) -> bool { (self.applicable)(brush) }
-    pub fn value(&self, brush: &BrushSnapshot) -> u8 { (self.get)(brush) }
+    fn on_its_tip<T>(&self, brush: &BrushSnapshot, read: impl FnOnce(&BrushSnapshot) -> T) -> Option<T> {
+        if own_setting(self.id).is_some() { of_second_tip(brush, read) } else { Some(read(brush)) }
+    }
+    pub fn applies(&self, brush: &BrushSnapshot) -> bool { self.on_its_tip(brush, self.applicable) == Some(true) }
+    pub fn value(&self, brush: &BrushSnapshot) -> u8 { self.on_its_tip(brush, self.get).unwrap_or_default() }
     pub fn options_for(&self, brush: &BrushSnapshot) -> Vec<(u8, MessageId)> {
+        if let Some(own) = own_setting(self.id).and_then(choice) { return of_second_tip(brush, |second| own.options_for(second)).unwrap_or_default(); }
         let mut options = (self.options)();
         if self.id == "angle_follow" && !offers_stroke_start(brush) {
             options.retain(|(value, _)| *value != STROKE_START);
@@ -700,6 +772,17 @@ pub(crate) fn ignores_second_brush_setting(brush: &BrushSnapshot, id: &str) -> b
         && !matches!(id, "second_mode" | "second_strength")
 }
 
+fn plain_tip_image() -> layer_core::BrushTipImage { layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: Arc::from([]) } }
+
+fn tip_images(brush: &BrushSnapshot) -> Vec<layer_core::BrushTipImage> {
+    if brush.tip_images.is_empty() { vec![plain_tip_image(); brush.tip.assets().len()] } else { brush.tip_images.to_vec() }
+}
+
+fn set_tip_images(brush: &mut BrushSnapshot, images: Vec<layer_core::BrushTipImage>) {
+    let plain = plain_tip_image();
+    brush.tip_images = if images.iter().all(|image| *image == plain) { Default::default() } else { images.into() };
+}
+
 pub(crate) fn set_tip_image(brush: &mut BrushSnapshot, tip: BrushTip) {
     set_tip_image_with_ids(brush, tip, &[]);
 }
@@ -739,14 +822,8 @@ pub(crate) fn set_tip_image_with_ids(brush: &mut BrushSnapshot, tip: BrushTip, i
     let same_assets = brush.tip.assets() == tip.assets();
     let explicit_ids = ids.len() == tip.assets().len() && ids.iter().any(|id| !id.is_empty());
     if !brush.tip_images.is_empty() && (!same_assets || explicit_ids) {
-        let plain = || layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: std::sync::Arc::from([]) };
-        let empty = plain();
-        let resolved = remap_tip_slots(brush.tip.assets(), &brush.tip_ids, &brush.tip_images, tip.assets(), ids, plain);
-        brush.tip_images = if resolved.iter().any(|img| *img != empty) {
-            resolved.into()
-        } else {
-            Default::default()
-        };
+        let resolved = remap_tip_slots(brush.tip.assets(), &brush.tip_ids, &brush.tip_images, tip.assets(), ids, plain_tip_image);
+        set_tip_images(brush, resolved);
     }
     if !same_assets {
         if !brush.tip_colors.is_empty() {
@@ -760,6 +837,77 @@ pub(crate) fn set_tip_image_with_ids(brush: &mut BrushSnapshot, tip: BrushTip, i
     brush.tip = tip;
 }
 
+pub(crate) fn weigh_tip_images(brush: &mut BrushSnapshot, tip: crate::TipTarget, weight: impl Fn(usize) -> Option<f32>) {
+    let Some(brush) = part_mut(brush, tip) else { return };
+    let mut images = tip_images(brush);
+    for (index, image) in images.iter_mut().enumerate() { image.weight = weight(index).unwrap_or(image.weight); }
+    set_tip_images(brush, images);
+}
+
+macro_rules! tip_image_settings {
+    ($($number:literal)*) => { [$((concat!("second_tip_image_", $number), concat!("tip_image_", $number))),*] };
+}
+const TIP_IMAGE_SETTINGS: [(&str, &str); layer_core::MAX_BRUSH_TIP_IMAGES] = tip_image_settings!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+
+pub(crate) fn tip_image_of(id: &str) -> Option<(crate::TipTarget, usize)> {
+    TIP_IMAGE_SETTINGS.iter().enumerate().find_map(|(index, &(second, own))| match id {
+        _ if id == own => Some((crate::TipTarget::Primary, index)),
+        _ if id == second => Some((crate::TipTarget::Second, index)),
+        _ => None,
+    })
+}
+
+const SECOND_TIP_SETTINGS: &[(&str, &str)] = &[
+    ("second_flow", "flow"), ("second_hardness", "hardness"), ("second_overlap", "overlap"),
+    ("second_spacing", "spacing"), ("second_spacing_jitter", "spacing_jitter"),
+    ("second_scatter_across", "scatter_across"), ("second_scatter_along", "scatter_along"),
+    ("second_scatter_bias", "scatter_bias"), ("second_scatter_radial", "scatter_radial"),
+    ("second_count_jitter", "count_jitter"), ("second_size_jitter", "size_jitter"),
+    ("second_angle_follow", ANGLE_FOLLOW), ("second_follow_direction", "follow_direction"), ("second_follow_tilt", "follow_tilt"),
+    ("second_follow_twist", "follow_twist"), ("second_follow_stroke_start", FOLLOW_START),
+    ("second_flip_x", "flip_x"), ("second_flip_y", "flip_y"), ("second_tilt_gradation", "tilt_gradation"),
+    ("second_grain_placement", "grain_placement"), ("second_grain_mode", "grain_mode"), ("second_grain_depth", "grain_depth"),
+    ("second_grain_fill_gaps", "grain_fill_gaps"), ("second_grain_interior_streaks", "grain_interior_streaks"),
+    ("second_grain_edge_softness", "grain_edge_softness"), ("second_grain_contact_rim_relief", "grain_contact_rim_relief"),
+    ("second_grain_paper_tooth", "grain_paper_tooth"), ("second_grain_texture_width", "grain_texture_width"),
+    ("second_grain_spread_with_pressure", "grain_spread_with_pressure"), ("second_grain_repeat_length", "grain_repeat_length"),
+    ("second_grain_scale", "grain_scale"), ("second_grain_contrast", "grain_contrast"), ("second_grain_brightness", "grain_brightness"),
+    ("second_grain_contact_gain", "grain_contact_gain"), ("second_grain_contact_contrast", "grain_contact_contrast"),
+    ("second_grain_contact_rim_fade", "grain_contact_rim_fade"), ("second_grain_gaps_stay_empty", "grain_gaps_stay_empty"),
+    ("second_grain_rotation", "grain_rotation"), ("second_grain_invert", "grain_invert"),
+    ("second_grain_start_at_stroke_start", "grain_start_at_stroke_start"), ("second_grain_repeat_across", "grain_repeat_across"),
+    ("second_grain_new_position", "grain_new_position"), ("second_grain_turns", "grain_turns"),
+];
+
+fn second_tip_settings() -> impl Iterator<Item = &'static (&'static str, &'static str)> { SECOND_TIP_SETTINGS.iter().chain(&TIP_IMAGE_SETTINGS) }
+
+pub(crate) fn own_setting(id: &str) -> Option<&'static str> {
+    second_tip_settings().find(|(second, _)| *second == id).map(|(_, own)| *own)
+}
+
+pub(crate) fn own_texture_setting(id: &str) -> Option<&'static str> { own_setting(id).filter(|own| own.starts_with("grain_")) }
+
+static NO_SECOND_TIP: std::sync::LazyLock<BrushSecond> = std::sync::LazyLock::new(BrushSecond::default);
+
+pub(crate) fn part(brush: &BrushSnapshot, tip: crate::TipTarget) -> Option<&BrushSnapshot> {
+    match tip {
+        crate::TipTarget::Primary => Some(brush),
+        crate::TipTarget::Second => brush.is_stamp().then(|| &*brush.second_brush.as_ref().unwrap_or(&NO_SECOND_TIP).brush),
+    }
+}
+
+pub(crate) fn part_mut(brush: &mut BrushSnapshot, tip: crate::TipTarget) -> Option<&mut BrushSnapshot> {
+    match tip {
+        crate::TipTarget::Primary => Some(brush),
+        crate::TipTarget::Second if brush.second_brush.is_none() && brush.second_color.is_some() => None,
+        crate::TipTarget::Second => second_brush(brush).map(|second| &mut *second.brush),
+    }
+}
+
+fn of_second_tip<T>(brush: &BrushSnapshot, read: impl FnOnce(&BrushSnapshot) -> T) -> Option<T> {
+    part(brush, crate::TipTarget::Second).map(read)
+}
+
 fn second_brush(brush: &mut BrushSnapshot) -> Option<&mut BrushSecond> {
     if !brush.is_stamp() {
         return None;
@@ -768,13 +916,18 @@ fn second_brush(brush: &mut BrushSnapshot) -> Option<&mut BrushSecond> {
 }
 
 pub(crate) fn second_mode_code(brush: &BrushSnapshot) -> u8 {
-    if let Some(second) = brush.second_brush.as_ref() {
-        return second.join as u8;
+    match (&brush.second_brush, &brush.second_color) {
+        (Some(second), color) if color.is_none() || second.join.is_active() => second.join as u8,
+        (_, Some(_)) => SECOND_MODE_TWO_COLORS,
+        _ => SECOND_MODE_OFF,
     }
-    if brush.second_color.is_some() {
-        return SECOND_MODE_TWO_COLORS;
+}
+
+pub(crate) fn add_second_tip_beside_two_colors(brush: &mut BrushSnapshot) {
+    if brush.second_brush.is_none() && let Some(color) = brush.second_color.clone() {
+        set_second_mode(brush, SECOND_MODE_OFF);
+        brush.second_color = Some(color);
     }
-    SECOND_MODE_OFF
 }
 
 pub(crate) fn second_tip_image(brush: &BrushSnapshot) -> Option<&BrushTip> {
@@ -807,7 +960,7 @@ pub(crate) fn set_second_mode(brush: &mut BrushSnapshot, value: u8) -> bool {
         return false;
     };
     if mode == SECOND_MODE_TWO_COLORS {
-        if brush.second_brush.is_some() && brush.second_color.is_some() {
+        if brush.second_color.is_some() && brush.second_brush.as_ref().is_some_and(|second| second.join.is_active()) {
             return false;
         }
         let (tip, strength) = if let Some(color) = &brush.second_color {
@@ -866,10 +1019,16 @@ pub(crate) fn usable_second_modes(preset: u32, brush: &BrushSnapshot, stroke: St
     }
 }
 
+static TEXTURED_SECOND_TIP: std::sync::LazyLock<BrushSnapshot> = std::sync::LazyLock::new(|| {
+    let mut brush = crate::tools::defaults(crate::BrushType::Stamp.template_preset());
+    if let Some(second) = part_mut(&mut brush, crate::TipTarget::Second) { crate::SavedBrushTexture::DocumentPaper.apply(second); }
+    brush
+});
+
 pub(crate) fn readable_second_tip_value(id: &str, value: f64) -> bool {
     !id.starts_with("second_") || is_second_tip_setting(id)
         && (value.fract() == 0.0 || choice(id).is_none() && id != "second_count")
-        && edit_value(&crate::tools::defaults(crate::BrushType::Stamp.template_preset()), id, value as f32).is_ok()
+        && edit_value(&TEXTURED_SECOND_TIP, dynamic(id).map_or(id, |entry| first_place(entry.id)), value as f32).is_ok()
 }
 
 pub(crate) fn shown_second_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> u8 {
@@ -1160,8 +1319,14 @@ fn get_angle_follow(brush: &BrushSnapshot) -> u8 {
     }
 }
 
-pub(crate) fn follow_label(brush: &BrushSnapshot, localizer: &Localizer) -> Arc<str> {
+pub(crate) fn angle_follow(menu: &str) -> Option<&'static AngleFollow> { ANGLE_FOLLOW_MENUS.iter().find(|follow| follow.menu == menu) }
+
+pub(crate) fn angle_follow_of(amount: &str) -> Option<&'static AngleFollow> { ANGLE_FOLLOW_MENUS.iter().find(|follow| follow.amounts.contains(&amount)) }
+
+pub(crate) fn follow_label(menu: &str, brush: &BrushSnapshot, localizer: &Localizer) -> Arc<str> {
     use crate::PenInput::{Direction, Tilt, Twist};
+    let target = if menu == ANGLE_FOLLOW { crate::TipTarget::Primary } else { crate::TipTarget::Second };
+    let brush = part(brush, target).unwrap_or(brush);
     let chosen = get_angle_follow(brush);
     if let Some((_, label)) = ANGLE_FOLLOWS.iter().find(|(value, _)| *value == chosen) { return localizer.text(*label); }
     let shape = &brush.shape;
@@ -1169,17 +1334,17 @@ pub(crate) fn follow_label(brush: &BrushSnapshot, localizer: &Localizer) -> Arc<
         .map(|(_, input)| localizer.text(input.label()).to_string()).collect::<Vec<_>>().join(", ").into()
 }
 
-pub(crate) fn follow_items(brush: &BrushSnapshot, localizer: &Localizer, item: impl Fn(u8, Arc<str>) -> crate::ToolSetItem) -> Vec<crate::ToolSetItem> {
-    let several = (get_angle_follow(brush) == FOLLOWS_SEVERAL).then(|| item(FOLLOWS_SEVERAL, follow_label(brush, localizer)));
-    let choices = choice(ANGLE_FOLLOW).into_iter().flat_map(|choice| choice.options_for(brush));
+pub(crate) fn follow_items(menu: &ChoiceSetting, brush: &BrushSnapshot, localizer: &Localizer, item: impl Fn(u8, Arc<str>) -> crate::ToolSetItem) -> Vec<crate::ToolSetItem> {
+    let several = (menu.value(brush) == FOLLOWS_SEVERAL).then(|| item(FOLLOWS_SEVERAL, follow_label(menu.id, brush, localizer)));
+    let choices = menu.options_for(brush).into_iter();
     several.into_iter().chain(choices.map(|(value, label)| item(value, localizer.text(label)))).collect()
 }
 
 pub(crate) fn written(id: &str, value: f32, brush: &BrushSnapshot) -> Vec<(String, f32)> {
-    if id != ANGLE_FOLLOW { return vec![(id.to_owned(), value)]; }
+    let Some(follow) = angle_follow(id) else { return vec![(id.to_owned(), value)] };
     let start = f32::from(STROKE_START);
     let amounts = [value == 1.0 || value == start, value == 2.0, value == 3.0, value == start];
-    FOLLOWS.into_iter().zip(amounts).filter(|(id, _)| value != f32::from(FOLLOWS_SEVERAL) && self::value(brush, id).is_some())
+    follow.amounts.into_iter().zip(amounts).filter(|(id, _)| value != f32::from(FOLLOWS_SEVERAL) && self::value(brush, id).is_some())
         .map(|(id, on)| (id.to_owned(), f32::from(u8::from(on)))).collect()
 }
 
@@ -1364,7 +1529,12 @@ const SQUASH_DIRECTIONS: [(u8, MessageId); 2] = [
 
 pub(crate) const ANGLE_FOLLOW: &str = "angle_follow";
 pub(crate) const FOLLOW_START: &str = "follow_stroke_start";
-pub(crate) const FOLLOWS: [&str; 4] = ["follow_direction", "follow_tilt", "follow_twist", FOLLOW_START];
+pub(crate) struct AngleFollow { pub menu: &'static str, pub stored: &'static str, pub amounts: [&'static str; 4] }
+const ANGLE_FOLLOW_MENUS: [AngleFollow; 2] = [
+    AngleFollow { menu: ANGLE_FOLLOW, stored: ANGLE_FOLLOW, amounts: ["follow_direction", "follow_tilt", "follow_twist", FOLLOW_START] },
+    AngleFollow { menu: "second_angle_follow", stored: "second_follow",
+        amounts: ["second_follow_direction", "second_follow_tilt", "second_follow_twist", "second_follow_stroke_start"] },
+];
 const FOLLOWS_SEVERAL: u8 = 5;
 
 const ANGLE_FOLLOWS: [(u8, MessageId); 5] = [
@@ -1388,7 +1558,15 @@ const WATERCOLOR_TIPS: [(WatercolorTip, MessageId); 5] = [
     (WatercolorTip::Filbert, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_FILBERT),
 ];
 
-pub(crate) const CHOICES: &[ChoiceSetting] = &[
+pub(crate) static CHOICES: std::sync::LazyLock<Vec<ChoiceSetting>> = std::sync::LazyLock::new(|| {
+    let second = SECOND_TIP_SETTINGS.iter().filter_map(|&(id, own)| {
+        let own = OWN_CHOICES.iter().find(|choice| choice.id == own)?;
+        Some(ChoiceSetting { id, group: MessageId::TOOL_SETTING_GROUP_TIP, ..*own })
+    });
+    OWN_CHOICES.iter().copied().chain(second).collect()
+});
+
+const OWN_CHOICES: &[ChoiceSetting] = &[
     ChoiceSetting {
         id: SECOND_COLOR_SOURCE,
         label: MessageId::BRUSH_SETTINGS_SECOND_COLOR_SOURCE,
@@ -1440,7 +1618,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
     },
     ChoiceSetting {
         id: "second_mode",
-        label: MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE,
+        label: MessageId::BRUSH_SETTINGS_MODE,
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
         applicable: BrushSnapshot::is_stamp,
@@ -1583,15 +1761,20 @@ const LAYOUT: &[(&str, bool)] = &[
     ("watercolor_tip", true), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
     ("hardness", true), ("roundness", true), ("squash_direction", false), ("angle", true),
     ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
+    ("streak_count", false), ("tip_image_1", false), ("watercolor_ridge", false), ("point_softness", false),
     ("grain_placement", true), ("grain_mode", true), ("grain_depth", true), ("grain_fill_gaps", true), ("grain_interior_streaks", true),
     ("grain_edge_softness", true), ("grain_contact_rim_relief", true), ("grain_paper_tooth", true), ("grain_texture_width", true),
     ("grain_spread_with_pressure", false), ("grain_repeat_length", true), ("grain_scale", true), ("grain_contrast", true), ("grain_brightness", false),
     ("grain_contact_gain", false), ("grain_contact_contrast", false), ("grain_contact_rim_fade", false), ("grain_depth@random", false),
     ("grain_gaps_stay_empty", false), ("grain_rotation", false), ("grain_invert", false), ("grain_start_at_stroke_start", false),
     ("grain_repeat_across", false), ("grain_new_position", false), ("grain_grows", false), ("grain_turns", false), ("grain_keep_size", false),
-    ("second_mode", true), ("second_strength", true), ("second_size", true), ("second_spacing", true), ("second_scatter_across", true),
-    ("second_rotation_jitter", true), ("second_follow", false), ("second_scatter_along", false), ("second_angle", false), ("second_roundness", false),
-    ("second_count", false),
+    ("second_mode", true), ("second_strength", true), ("second_flow", true), ("second_size", true), ("second_spacing", true),
+    ("second_scatter_across", true), ("second_rotation_jitter", true), ("second_hardness", true),
+    ("second_overlap", false), ("second_angle_follow", false), ("second_follow_direction", false), ("second_follow_tilt", false),
+    ("second_follow_twist", false), ("second_size_offset", false), ("second_scatter_along", false), ("second_size_jitter", false),
+    ("second_spacing_jitter", false), ("second_angle", false), ("second_roundness", false), ("second_count", false),
+    ("second_count_jitter", false), ("second_scatter_bias", false), ("second_scatter_radial", false), ("second_flip_x", false),
+    ("second_flip_y", false), ("second_tilt_gradation", false), ("second_tip_image_1", false),
     (SECOND_COLOR_SOURCE, true), ("secondary_color", true), ("stamp_hue_jitter", true), ("stamp_saturation_jitter", true),
     ("stamp_lightness_jitter", true), ("stamp_secondary_jitter", true), ("stroke_hue_jitter", false), ("stroke_saturation_jitter", false),
     ("stroke_lightness_jitter", false), ("stroke_secondary_jitter", false),
@@ -1602,7 +1785,9 @@ const LAYOUT: &[(&str, bool)] = &[
 ];
 
 pub(crate) fn position(id: &str) -> usize {
-    LAYOUT.iter().position(|(listed, _)| *listed == id).unwrap_or(LAYOUT.len())
+    let id = tip_image_of(id).map_or(id, |(tip, _)| if tip == crate::TipTarget::Second { TIP_IMAGE_SETTINGS[0].0 } else { TIP_IMAGE_SETTINGS[0].1 });
+    let place = |id: &str| LAYOUT.iter().position(|(listed, _)| *listed == id);
+    place(id).or_else(|| own_setting(id).and_then(place)).unwrap_or(LAYOUT.len())
 }
 
 pub(crate) fn choice_basic(id: &str) -> bool {
@@ -1616,6 +1801,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
         "anti_aliasing" => !brush.rendering.anti_aliasing,
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
+        "second_overlap" => part(brush, crate::TipTarget::Second).is_some_and(|second| second.rendering.accumulation != NO_SECOND_TIP.brush.rendering.accumulation),
         _ => choice(id).is_some_and(|c| c.value(brush) != 0),
     }
 }
@@ -1642,7 +1828,8 @@ pub(crate) fn editor_only(id: &str) -> bool {
 }
 
 pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
-    let first = LAYOUT.iter().find(|(listed, _)| *listed == id).map_or_else(|| matches!(
+    let listed = |id: &str| LAYOUT.iter().find(|(listed, _)| *listed == id);
+    let first = listed(id).or_else(|| listed(own_setting(id)?)).map_or_else(|| matches!(
         id,
         "size" | "flow" | "strength" | "watercolor_strength" | "thickness" | "pressure_smoothing" | "smoothing_strength" | "fade_steps"
             | "taper_start" | "taper_end" | "taper_pointiness" | "corner_sharpness" | "material_hardness" | "edge_roughness" | "edge_size"
@@ -1653,7 +1840,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn stays_folded(id: &str) -> bool {
-    matches!(id, "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade")
+    matches!(id, "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade" | "streak_count" | "watercolor_ridge" | "point_softness") || tip_image_of(id).is_some()
 }
 
 fn shown_only_while_set(id: &str) -> bool { matches!(id, "grain_grows" | "grain_keep_size") }
@@ -1665,8 +1852,14 @@ pub(crate) fn switched_on(id: &str, stored: bool) -> bool { stored != (id == "gr
 pub(crate) fn in_use(brush: &BrushSnapshot) -> std::collections::BTreeSet<&'static str> {
     DEFINITIONS.iter().filter(|d| is_in_use(d.id, brush)).map(|d| row(d.id))
         .chain(CHOICES.iter().filter(|c| c.applies(brush) && choice_in_use(c.id, brush)).map(|c| c.id))
-        .chain(brush.mappings.iter().filter_map(|rule| crate::brush_settings::target_setting(rule.target)))
+        .chain(answers(brush).map(|(id, _)| id))
         .collect()
+}
+
+pub(crate) fn answers(brush: &BrushSnapshot) -> impl Iterator<Item = (&'static str, &BrushMapping)> {
+    let second = |rule: &BrushMapping| SECOND_TIP_DYNAMICS.iter().find(|row| row.1 == rule.target).map(|row| row.0);
+    brush.mappings.iter().filter_map(|rule| Some((crate::brush_settings::target_setting(rule.target)?, rule)))
+        .chain(rules(brush, crate::TipTarget::Second).iter().filter_map(move |rule| Some((second(rule)?, rule))))
 }
 
 pub(crate) fn offered(id: &str, brush: &BrushSnapshot) -> bool {
@@ -1678,7 +1871,7 @@ pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     let stored = stored(id, brush);
     let Some(definition) = DEFINITIONS.iter().find(|d| d.id == stored) else { return false };
     let Some(current) = definition.get(brush) else { return false };
-    if FOLLOWS.contains(&stored) && current == 1.0 && get_angle_follow(brush) != FOLLOWS_SEVERAL { return false; }
+    if let Some(menu) = angle_follow_of(stored).and_then(|follow| choice(follow.menu)) && current == 1.0 && menu.value(brush) != FOLLOWS_SEVERAL { return false; }
     match definition.neutral {
         Some(neutral) => (current - neutral).abs() > 1e-4,
         None => true,
@@ -1708,21 +1901,19 @@ pub(crate) fn paper_tooth_fallback(localizer: &Localizer) -> Arc<str> {
     localizer.format(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_FALLBACK, &args).into()
 }
 
-pub(crate) fn second_tip_label(id: &str) -> Option<MessageId> {
-    Some(match id {
-        "second_mode" => MessageId::BRUSH_SETTINGS_MODE,
-        "second_strength" => MessageId::BRUSH_SETTINGS_MODE_STRENGTH,
-        "second_size" => MessageId::BRUSH_SETTINGS_SIZE,
-        "second_follow" => MessageId::BRUSH_SETTINGS_TEXTURE_FOLLOWS_STROKE,
-        "second_spacing" => MessageId::TOOL_SETTING_SPACING,
-        "second_scatter_across" => MessageId::BRUSH_SETTINGS_SCATTER_ACROSS,
-        "second_scatter_along" => MessageId::BRUSH_SETTINGS_SCATTER_ALONG,
-        "second_angle" => MessageId::TOOL_SETTING_ANGLE,
-        "second_count" => MessageId::BRUSH_SETTINGS_COUNT,
-        "second_roundness" => MessageId::BRUSH_SETTINGS_ROUNDNESS,
-        "second_rotation_jitter" => MessageId::TOOL_SETTING_ROTATION_JITTER,
-        _ => return None,
-    })
+pub(crate) fn own_label(id: &str, label: MessageId, localizer: &Localizer) -> Arc<str> {
+    let Some((_, index)) = tip_image_of(id) else { return localizer.text(label) };
+    let mut args = crate::localization::FluentArgs::new();
+    args.set("number", index + 1);
+    localizer.format(label, &args).into()
+}
+
+pub(crate) fn named(id: &str, label: MessageId, localizer: &Localizer) -> Arc<str> {
+    let own = own_label(id, label, localizer);
+    if !is_second_tip_setting(id) { return own; }
+    let mut args = crate::localization::FluentArgs::new();
+    args.set("name", own.to_string());
+    localizer.format(MessageId::BRUSH_SETTINGS_SECOND_TIP_SETTING, &args).into()
 }
 
 #[derive(Clone, Copy)]
@@ -1770,9 +1961,11 @@ fn senses(id: &str, brush: &BrushSnapshot) -> bool { !crate::brush_settings::pen
 
 pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     use Blocked::*;
+    if let Some(own) = own_setting(id) { return of_second_tip(brush, |second| blocked(own, second)).flatten(); }
     if let Some(input) = replaced_by_pen(id, brush) { return Some(SetBy(input)); }
     if id == "squash_direction" { return is_round(brush).then(|| Below(if is_rectangular(brush) { MessageId::BRUSH_SETTINGS_THICKNESS } else { MessageId::BRUSH_SETTINGS_ROUNDNESS }, "100 %")); }
     if id == TAPER { return taper_blocked(brush); }
+    if id == "streak_count" && brush.contact.is_some_and(|contact| contact.fiber_strength <= 0.0) { return Some(Above(MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, "0 %")); }
     if !brush.is_stamp() { return blocked_texture(id, brush); }
     let zero = |id: &str| value(brush, id).is_none_or(|value| value <= 0.0) && !senses(id, brush);
     match id {
@@ -1969,6 +2162,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "second_follow" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_FOLLOW,
         "second_strength" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_STRENGTH,
         "second_size" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_SIZE,
+        "second_size_offset" => MessageId::TOOL_SETTING_ABOUT_EXTRA_SIZE,
         "second_spacing" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_SPACING,
         "second_scatter_across" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_SCATTER_ACROSS,
         "second_scatter_along" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_SCATTER_ALONG,
@@ -1976,7 +2170,11 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "second_count" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_COUNT,
         "second_roundness" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_ROUNDNESS,
         "second_rotation_jitter" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_ROTATION_VARIATION,
-        _ => return None,
+        "streak_count" => MessageId::TOOL_SETTING_ABOUT_STREAK_COUNT,
+        "watercolor_ridge" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_RIDGE,
+        "point_softness" => MessageId::TOOL_SETTING_ABOUT_POINT_SOFTNESS,
+        id if TIP_IMAGE_SETTINGS.iter().any(|(_, own)| *own == id) => MessageId::BRUSH_SETTINGS_ABOUT_IMAGE_FREQUENCY,
+        id => return own_setting(id).and_then(about),
     })
 }
 
@@ -1990,7 +2188,7 @@ pub(crate) fn defined(id: &str) -> bool {
 
 pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
     if let Some(choice) = choice(id) {
-        return Some(localizer.text(choice.label));
+        return Some(named(id, choice.label, localizer));
     }
     DEFINITIONS
         .iter()
@@ -1999,7 +2197,7 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
             let base = base_setting(id);
             DEFINITIONS.iter().find(|d| d.id == base || row(d.id) == base)
         })
-        .map(|d| localizer.text(d.label))
+        .map(|d| named(id, d.label, localizer))
 }
 
 const V4_COMMON: &[&str] = &["min_size", "max_size", "min_opacity", "max_opacity", "curve_evaluator",
@@ -2324,7 +2522,24 @@ pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
     definition.get(brush)
 }
 
-const DEFINITIONS: &[Definition] = &[
+static TIP_IMAGE_DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::LazyLock::new(|| {
+    TIP_IMAGE_SETTINGS.iter().enumerate().map(|(index, &(_, id))| Definition {
+        id, label: MessageId::BRUSH_SETTINGS_IMAGE_FREQUENCY, group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        numeric: || NumericControl { min: layer_core::recipe::table::WEIGHT[0], soft_min: layer_core::recipe::table::WEIGHT[0], max: layer_core::recipe::table::WEIGHT[1], soft_max: 4.0, ..NumericControl::percent() },
+        access: Access::TipImage(index), editor_only: true, neutral: Some(1.0),
+    }).collect()
+});
+
+static DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::LazyLock::new(|| {
+    let own = || OWN_DEFINITIONS.iter().chain(TIP_IMAGE_DEFINITIONS.iter());
+    let second = second_tip_settings().filter_map(|&(id, setting)| {
+        let own = own().find(|definition| definition.id == setting)?;
+        Some(Definition { id, group: Some(MessageId::TOOL_SETTING_GROUP_TIP), access: Access::SecondTip(own), editor_only: true, ..*own })
+    });
+    own().copied().chain(second).collect()
+});
+
+const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("size", MessageId::TOOL_SETTING_SIZE, None, NumericControl::brush_size, |b| Some(&mut b.diameter)),
     Definition::field("flow", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.flow)),
     Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
@@ -2464,6 +2679,13 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("flip_x", MessageId::BRUSH_SETTINGS_FLIP_HORIZONTAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_x_probability)).editor().neutral(0.0),
     Definition::field("flip_y", MessageId::BRUSH_SETTINGS_FLIP_VERTICAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_y_probability)).editor().neutral(0.0),
     Definition::field("material_hardness", MessageId::TOOL_SETTING_MATERIAL_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_MATERIAL), NumericControl::percent, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.loading)),
+    Definition::field("point_softness", MessageId::TOOL_SETTING_POINT_SOFTNESS, Some(MessageId::TOOL_SETTING_GROUP_MATERIAL),
+        || NumericControl { min: 0.005, soft_min: 0.005, max: 0.8, soft_max: 0.8, ..NumericControl::percent() }, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.softness)).editor().neutral(0.1),
+    Definition::field("streak_count", MessageId::TOOL_SETTING_STREAK_COUNT, Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        || NumericControl { slider_snap: crate::NumericSliderSnap::Resolution, ..NumericControl::number(1.0, 128.0, 1.0, 0) },
+        |b| b.contact.as_mut().filter(|contact| contact.dry.is_none()).map(|contact| &mut contact.fibers)).editor().neutral(24.0),
+    Definition::field("watercolor_ridge", MessageId::TOOL_SETTING_WATERCOLOR_RIDGE, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR),
+        || NumericControl::number(0.0, 4.0, 0.01, 2).unit("×"), |b| b.contact.as_mut().filter(|_| b.execution == BrushExecution::Watercolor).map(|contact| &mut contact.ridge)).editor().neutral(1.0),
     Definition::field("edge_roughness", MessageId::TOOL_SETTING_BLOTS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| relative_edge(b).map(|c| &mut c.edge_roughness)),
     Definition::field(
         "edge_size", MessageId::TOOL_SETTING_BLOT_SIZE, Some(MessageId::TOOL_SETTING_GROUP_TIP),
@@ -2592,44 +2814,31 @@ const DEFINITIONS: &[Definition] = &[
     ).editor().neutral(0.0),
     Definition::custom(
         "second_strength",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_STRENGTH,
+        MessageId::BRUSH_SETTINGS_MODE_STRENGTH,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         NumericControl::percent,
         get_second_strength,
         set_second_strength,
     ).editor(),
     Definition::custom(
+        "second_size_offset",
+        MessageId::BRUSH_SETTINGS_EXTRA_SIZE,
+        Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        || NumericControl { soft_min: -200.0, soft_max: 200.0, resolution: 1.0, ..NumericControl::number(-layer_core::MAX_SECOND_SIZE_OFFSET, layer_core::MAX_SECOND_SIZE_OFFSET, 1.0, 0).unit("px") },
+        |b| b.is_stamp().then(|| b.second_brush.as_ref().map_or(0.0, |second| second.size_offset as f32)),
+        |b, value| second_brush(b).map(|second| if second.size_offset as f32 != value { second.size_offset = value.into() }).is_some(),
+    ).editor().neutral(0.0),
+    Definition::custom(
         "second_size",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_SIZE,
+        MessageId::BRUSH_SETTINGS_SIZE,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         || NumericControl { min: 0.05, soft_min: 0.05, max: 10.0, soft_max: 7.0, ..NumericControl::percent() },
         get_second_size,
         set_second_size,
     ).editor(),
     Definition::field(
-        "second_spacing",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_SPACING,
-        Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { min: 0.005, soft_min: 0.005, max: 10.0, soft_max: 1.0, mapping: crate::NumericMapping::LogMiddle { middle: 0.1 }, ..NumericControl::percent() },
-        |b| second_brush(b).map(|second| &mut second.brush.spacing),
-    ).editor(),
-    Definition::field(
-        "second_scatter_across",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_SCATTER_ACROSS,
-        Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
-        |b| second_brush(b).map(|second| &mut second.brush.path.jitter_across),
-    ).editor().neutral(0.0),
-    Definition::field(
-        "second_scatter_along",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_SCATTER_ALONG,
-        Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
-        |b| second_brush(b).map(|second| &mut second.brush.path.jitter_along),
-    ).editor().neutral(0.0),
-    Definition::field(
         "second_angle",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_ANGLE,
+        MessageId::TOOL_SETTING_ANGLE,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         || NumericControl {
             scale: 180.0 / std::f64::consts::PI,
@@ -2642,7 +2851,7 @@ const DEFINITIONS: &[Definition] = &[
     ).editor().neutral(0.0),
     Definition::custom(
         "second_count",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_COUNT,
+        MessageId::BRUSH_SETTINGS_COUNT,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         || NumericControl {
             resolution: 1.0,
@@ -2654,7 +2863,7 @@ const DEFINITIONS: &[Definition] = &[
     ).editor().neutral(1.0),
     Definition::custom(
         "second_roundness",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_ROUNDNESS,
+        MessageId::BRUSH_SETTINGS_ROUNDNESS,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         || NumericControl { min: 0.02, soft_min: 0.05, max: 1.0, soft_max: 1.0, ..NumericControl::percent() },
         get_second_roundness,
@@ -2662,7 +2871,7 @@ const DEFINITIONS: &[Definition] = &[
     ).editor().neutral(1.0),
     Definition::custom(
         "second_rotation_jitter",
-        MessageId::BRUSH_SETTINGS_SECOND_TIP_ROTATION_VARIATION,
+        MessageId::TOOL_SETTING_ROTATION_JITTER,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         NumericControl::percent,
         get_second_rotation_jitter,
@@ -2726,7 +2935,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(matches!(d.id, "pull" | "persistence" | "average_pickup") && brush.moves_paint_only()) { return None; }
-            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) || d.id == FOLLOW_START { return None; }
+            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) || matches!(d.id, FOLLOW_START | "second_follow_stroke_start") { return None; }
             let value = d.get(brush)?;
             let rank = match d.id {
                 "size" => Some(0),
@@ -2741,7 +2950,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             let numeric = d.numeric(brush);
             Some((order, ToolSetting { preview: false,
                 id,
-                label: localizer.text(d.label),
+                label: named(d.id, d.label, localizer),
                 label_id: d.label,
                 group_id: group.map_or("", MessageId::key),
                 group: group.map(|id| localizer.text(id)).unwrap_or_else(|| Arc::from("")),
@@ -2782,6 +2991,13 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         }
         let mut next = brush.clone();
         next.taper.mode = mode;
+        return Ok(next);
+    }
+    if let Some(own) = own_setting(id).filter(|own| choice(own).is_some()) {
+        let mut next = brush.clone();
+        let second = second_brush(&mut next).ok_or("This setting is not used by the selected tool")?;
+        *second.brush = edit_value(&second.brush, own, value)?;
+        validate_settled(&next)?;
         return Ok(next);
     }
     if let Some(choice) = choice(id) {
@@ -2889,7 +3105,7 @@ mod tests {
         let brush = default_brush(DefaultBrushPreset::Paintbrush);
         let rows: Vec<_> = controls(id, &brush, &english).into_iter().map(|control| control.id).collect();
         let mut tools = crate::tools::ToolMemory::default();
-        tools.set_texture(id, crate::SavedBrushTexture::DocumentPaper).unwrap();
+        tools.set_texture(id, crate::TipTarget::Primary, crate::SavedBrushTexture::DocumentPaper).unwrap();
         for (row, amount) in [("flow@random", 0.3), ("opacity@random", 0.45), ("grain_depth@random", 0.2)] {
             if row != "grain_depth@random" { assert!(rows.contains(&row), "{row} is a Brush Settings row"); }
             tools.set_override(id, row, amount, &english).unwrap();

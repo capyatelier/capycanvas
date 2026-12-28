@@ -153,6 +153,7 @@ fn changing_tip_order_or_editing_the_image_list_keeps_retained_image_metadata_an
         assets: [random_before.tip.assets()[1].clone(), random_before.tip.assets()[0].clone(), added_asset.clone()].into(),
         order: crate::BrushTipOrder::Random,
     };
+    edited_list.tip_images = [1, 0].map(|slot| random_before.tip_images[slot].clone()).into_iter().chain([crate::BrushTipImage { when: Vec::new(), weight: 1.0, rules: [].into() }]).collect();
     let after_list = updated(&random_recipe, &random_before, &edited_list, &picture);
     assert_eq!(after_list.left_out, [""; 0]);
     assert_eq!(opened(&write(&after_list.recipe)), after_list.recipe);
@@ -406,4 +407,11 @@ fn repeated_pictures_preserve_slot_color_conditions_weight_and_rules_through_edi
     assert_eq!(images[1].when, When::from([(Input::Pressure, [Some(0.0), Some(0.5)])]));
     assert_eq!(images[1].rules, vec![rule_a]);
     assert_eq!(opened(&write(&made.recipe)), made.recipe);
+
+    let mut swapped = before.clone();
+    let mut slots = before.tip_images.to_vec();
+    (slots[0].weight, slots[1].weight) = (5.0, 2.0);
+    swapped.tip_images = slots.into();
+    let made = updated(&recipe, &before, &swapped, &pic_name);
+    assert_eq!(made.recipe.main.tip.images.iter().map(|image| (image.id.as_str(), image.weight)).collect::<Vec<_>>(), [("slot-a", Some(5.0)), ("slot-b", Some(2.0))]);
 }

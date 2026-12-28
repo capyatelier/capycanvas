@@ -946,11 +946,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             if let Some(order) = &well.order { builder.push_brush_choice(target, order); }
             builder.push_brush_menu(target, &well.menu);
         }
-        if let Some(tex) = &view.texture_well {
-            builder.push_action(target, reset("texture"));
+        for (id, well) in [("texture", &view.texture_well), ("second_texture", &view.second_texture_well)] {
+            let Some(tex) = well else { continue };
+            builder.push_action(target, reset(id));
             builder.push_brush_menu(target, &tex.menu);
         }
-        for pictures in [BrushPictureLibrary::Tip, BrushPictureLibrary::SecondTip, BrushPictureLibrary::Texture].into_iter().filter_map(|library| view.pictures(library)) {
+        for pictures in BrushPictureLibrary::ALL.into_iter().filter_map(|library| view.pictures(library)) {
             for action in pictures.tiles.iter().map(|tile| &tile.action).chain(pictures.groups.iter().map(|group| &group.action)).chain([&pictures.toggle, &pictures.import.action]) {
                 builder.push_action(target, action.clone());
             }

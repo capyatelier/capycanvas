@@ -405,6 +405,7 @@ pub fn smooth_curves(brush: &BrushSnapshot) -> Vec<Vec<[f32; 2]>> {
 }
 
 pub struct RuleShape {
+    pub on_main: bool,
     pub target: BrushTarget,
     pub sensor: BrushSensor,
     pub place: usize,
@@ -413,12 +414,18 @@ pub struct RuleShape {
 }
 
 pub fn rule_shapes(recipe: &Recipe) -> Vec<RuleShape> {
-    let mut shapes: Vec<_> = recipe.main.rules.iter().filter_map(|rule| {
+    let mut shapes = shapes_of(&recipe.main, true);
+    shapes.extend(recipe.second.iter().flat_map(|second| shapes_of(&second.part, false)));
+    shapes
+}
+
+fn shapes_of(part: &Part, on_main: bool) -> Vec<RuleShape> {
+    let mut shapes: Vec<_> = part.rules.iter().filter_map(|rule| {
         let Effect::Driven(response, out) = &rule.effect else { return None };
         if (rule.target, response.by, &response.curve, out) == ("stamp_opacity", Input::Distance, &None, &[1.0, 0.0]) { return None; }
-        let target = table::setting_on(recipe.main.engine, rule.target)?.target?;
+        let target = table::setting_on(part.engine, rule.target)?.target?;
         let points = response.curve.as_ref().map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], |curve| in_32_bits(&curve.points));
-        Some(((rule.how, &rule.id), RuleShape { target, sensor: response.by.sensor(), place: 0, points, drawn: response.curve.as_ref().is_some_and(|curve| !curve.straight) }))
+        Some(((rule.how, &rule.id), RuleShape { on_main, target, sensor: response.by.sensor(), place: 0, points, drawn: response.curve.as_ref().is_some_and(|curve| !curve.straight) }))
     }).collect();
     for index in 0..shapes.len() {
         let (order, shape) = &shapes[index];

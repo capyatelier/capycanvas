@@ -9,7 +9,7 @@ use crate::brush_settings::{BrushSettingsAction, EditLastStrokeBar, TipTarget};
 const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
 
-type RulePlace = (layer_core::BrushTarget, layer_core::BrushSensor, usize);
+type RulePlace = (TipTarget, layer_core::BrushTarget, layer_core::BrushSensor, usize);
 type ResolvedMappingCurve = (RulePlace, layer_core::BrushCurve);
 
 pub(crate) enum SettingEditKind {
@@ -61,20 +61,23 @@ impl EditLastStrokeSession {
     }
 }
 
-fn rule_place(rules: &[layer_core::BrushMapping], index: usize) -> RulePlace {
+fn rule_place(tip: TipTarget, rules: &[layer_core::BrushMapping], index: usize) -> RulePlace {
     let (target, sensor) = (rules[index].target, rules[index].sensor);
-    (target, sensor, rules[..index].iter().filter(|rule| (rule.target, rule.sensor) == (target, sensor)).count())
+    (tip, target, sensor, rules[..index].iter().filter(|rule| (rule.target, rule.sensor) == (target, sensor)).count())
 }
 
 fn mapping_curves_from(brush: &BrushSnapshot) -> Vec<ResolvedMappingCurve> {
-    brush.mappings.iter().enumerate().map(|(index, rule)| (rule_place(&brush.mappings, index), rule.curve)).collect()
+    [TipTarget::Primary, TipTarget::Second].into_iter().map(|tip| (tip, tool_settings::rules(brush, tip)))
+        .flat_map(|(tip, rules)| rules.iter().enumerate().map(move |(index, rule)| (rule_place(tip, rules, index), rule.curve))).collect()
 }
 
-fn apply_grain_texture(
-    dst: &mut Option<layer_core::BrushGrain>,
-    src: Option<layer_core::BrushGrain>,
-) {
-    match (dst, src) {
+fn curve_at(curves: &[ResolvedMappingCurve], place: RulePlace) -> Option<layer_core::BrushCurve> {
+    curves.iter().find(|(at, _)| *at == place).map(|(_, curve)| *curve)
+}
+
+fn apply_grain_texture(brush: &mut BrushSnapshot, target: TipTarget, src: Option<layer_core::BrushGrain>) {
+    let Some(part) = tool_settings::part_mut(brush, target) else { return };
+    match (&mut part.grain, src) {
         (Some(dst), Some(src)) => dst.texture = src.texture,
         (dst @ None, Some(src)) => *dst = Some(src),
         (Some(dst), None) => dst.texture = None,
@@ -88,27 +91,8 @@ fn apply_matching_curves(
     own_overrides: &std::collections::BTreeSet<crate::BrushCurveKey>,
     resolved_curves: &[ResolvedMappingCurve],
 ) {
-    if keys.is_empty() || brush.mappings.is_empty() {
-        return;
-    }
-    let mut mappings = brush.mappings.to_vec();
-    for (index, mapping) in mappings.iter_mut().enumerate() {
-        let own = crate::BrushCurveKey::of_rule(&brush.mappings, index);
-        let matched = keys.iter().any(|&key| match key {
-            crate::BrushCurveKey::Setting(_) => own == Some(key),
-            crate::BrushCurveKey::Channel(_) => false,
-            crate::BrushCurveKey::Input(input) => {
-                crate::PenInput::of(mapping.sensor) == input
-                    && own.is_none_or(|k| !own_overrides.contains(&k))
-            }
-        });
-        if matched
-            && let Some((_, curve)) = resolved_curves.iter().find(|(place, _)| *place == rule_place(&brush.mappings, index))
-        {
-            mapping.curve = *curve;
-        }
-    }
-    brush.mappings = mappings.into();
+    tool_settings::recurve(brush, |tip, rules, index| keys.iter().any(|key| key.drives(tip, rules, index, |own| own_overrides.contains(&own)))
+        .then(|| curve_at(resolved_curves, rule_place(tip, rules, index))).flatten());
 }
 
 fn apply_setting_edits(
@@ -118,11 +102,6 @@ fn apply_setting_edits(
     second_tip_fallback: Option<&layer_core::BrushTip>,
     resolved_curves: &[ResolvedMappingCurve],
 ) -> Option<BrushSnapshot> {
-    let existed: Vec<(layer_core::BrushTarget, layer_core::BrushSensor)> = accepted
-        .mappings
-        .iter()
-        .map(|m| (m.target, m.sensor))
-        .collect();
     let mut next = accepted.clone();
     let ordered = edits.iter().filter(|(id, _)| id == "second_mode")
         .chain(edits.iter().filter(|(id, _)| id != "second_mode"));
@@ -140,21 +119,9 @@ fn apply_setting_edits(
         }
     }
     let mut settled = tool_settings::settled(base_preset, next);
-    if !resolved_curves.is_empty() && !settled.mappings.is_empty() {
-        let mut mappings = settled.mappings.to_vec();
-        let mut changed = false;
-        for (index, mapping) in mappings.iter_mut().enumerate() {
-            if !existed.contains(&(mapping.target, mapping.sensor))
-                && let Some((_, curve)) = resolved_curves.iter().find(|(place, _)| *place == rule_place(&settled.mappings, index))
-            {
-                mapping.curve = *curve;
-                changed = true;
-            }
-        }
-        if changed {
-            settled.mappings = mappings.into();
-        }
-    }
+    let existed = |tip, rule: &layer_core::BrushMapping| tool_settings::rules(accepted, tip).iter().any(|old| (old.target, old.sensor) == (rule.target, rule.sensor));
+    tool_settings::recurve(&mut settled, |tip, rules, index| (!existed(tip, &rules[index]))
+        .then(|| curve_at(resolved_curves, rule_place(tip, rules, index))).flatten());
     Some(settled)
 }
 
@@ -387,24 +354,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
             let compiled = crate::tools::preview_curve_edit(&mut next, key, &points);
-            if !next.mappings.is_empty() {
-                let mut mappings = next.mappings.to_vec();
-                for (index, mapping) in mappings.iter_mut().enumerate() {
-                    let own = crate::BrushCurveKey::of_rule(&next.mappings, index);
-                    let matched = match key {
-                        crate::BrushCurveKey::Setting(_) => own == Some(key),
-                        crate::BrushCurveKey::Channel(_) => false,
-                        crate::BrushCurveKey::Input(input) => {
-                            crate::PenInput::of(mapping.sensor) == input
-                                && own.is_none_or(|k| !own_overrides.contains(&k))
-                        }
-                    };
-                    if matched {
-                        mapping.curve = compiled;
-                    }
-                }
-                next.mappings = mappings.into();
-            }
+            tool_settings::recurve(&mut next, |tip, rules, index| key.drives(tip, rules, index, |own| own_overrides.contains(&own)).then_some(compiled));
             Some(next)
         }));
         if preview_only {
@@ -445,7 +395,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.settle_last_stroke(edit);
     }
 
-    pub(super) fn on_live_brush_texture_edited(&mut self) {
+    pub(super) fn on_live_brush_texture_edited(&mut self, target: TipTarget) {
         if !self.edit_last_stroke.enabled {
             self.invalidate_live_edit_for_brush_change();
             return;
@@ -453,10 +403,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.engine.live_edit_preset_id() != Some(self.state.brush.preset) {
             return;
         }
-        let configured_grain = self.engine.configured_brush().grain.clone();
+        let configured_grain = tool_settings::part(self.engine.configured_brush(), target).and_then(|part| part.grain.clone());
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
-            apply_grain_texture(&mut next.grain, configured_grain);
+            apply_grain_texture(&mut next, target, configured_grain);
             Some(next)
         }));
         self.engine.settle_last_stroke(edit);
@@ -533,11 +483,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 edits.push((stored, value));
             }
         }
-        let second_tip_fallback = edits
-            .iter()
-            .any(|(id, _)| id == "second_mode")
-            .then(|| tool_settings::second_tip_image(configured).cloned())
-            .flatten();
+        let second_mode = edits.iter().find(|(id, _)| id == "second_mode").map(|&(_, mode)| mode as u8);
+        let second_tip_fallback = second_mode
+            .and_then(|_| tool_settings::second_tip_image(configured).cloned());
         let curve_keys: Vec<crate::BrushCurveKey> = delta
             .overrides
             .curves
@@ -548,8 +496,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             .then(|| configured.tip.clone());
         let second_tip_change = delta.overrides.second_tip.is_some()
             .then(|| tool_settings::second_tip_image(configured).cloned());
-        let texture_change = delta.overrides.texture.is_some()
-            .then(|| configured.grain.clone());
+        let weights = [(TipTarget::Primary, delta.overrides.tip.is_some()), (TipTarget::Second, delta.overrides.second_tip.is_some())]
+            .map(|(target, changed)| changed.then(|| (target, crate::SavedBrushTip::of_brush(configured, target))));
+        let texture_changes = [(TipTarget::Primary, delta.overrides.texture.is_some()), (TipTarget::Second, delta.overrides.second_texture.is_some())]
+            .map(|(target, changed)| changed.then(|| (target, tool_settings::part(configured, target).and_then(|part| part.grain.clone()))));
         let secondary_color_change = (!delta.overrides.colors.is_empty()
             || edits.iter().any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE))
             .then_some(configured.color_dynamics.secondary_color_rgba_linear);
@@ -563,6 +513,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let base_preset = self.state.brush.base;
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
+            if let Some(mode) = second_mode { tool_settings::set_second_mode(&mut next, mode); }
             if let Some(tip) = tip_change {
                 tool_settings::set_tip_image(&mut next, tip);
             }
@@ -571,8 +522,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             {
                 tool_settings::set_second_tip_image(&mut next, src);
             }
-            if let Some(grain) = texture_change {
-                apply_grain_texture(&mut next.grain, grain);
+            for (target, tip) in weights.into_iter().flatten() {
+                tool_settings::weigh_tip_images(&mut next, target, |index| Some(tip.weight(index)));
+            }
+            for (target, grain) in texture_changes.into_iter().flatten() {
+                apply_grain_texture(&mut next, target, grain);
             }
             if let Some(secondary) = secondary_color_change {
                 next.color_dynamics.secondary_color_rgba_linear = secondary;

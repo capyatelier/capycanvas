@@ -313,14 +313,14 @@ fn turning_the_second_tip_off_in_the_editor_dims_its_controls_and_keeps_them() {
     set_second(&mut s, "second_size", 0.5);
     set_second(&mut s, "second_count", 3.);
     let shown = view(&s);
-    assert!(shown.choice("second_follow").is_some_and(|choice| choice.enabled) && row(&shown, "second_strength").is_some_and(|(enabled, _)| enabled));
+    assert!(shown.choice("second_angle_follow").is_some_and(|choice| choice.enabled) && row(&shown, "second_strength").is_some_and(|(enabled, _)| enabled));
     assert!(shown.second_tip_well.as_ref().is_some_and(|well| well.on));
     assert_eq!(s.engine.configured_brush().second_brush.as_ref().map(|second| (second.join, second.size_ratio, second.brush.shape.count, second.brush.tip.clone())),
         Some((layer_core::SecondBrushJoin::Wash, 0.5, 3, leaf_tip().to_brush_tip())));
     set_second(&mut s, "second_mode", 0.);
     let off = view(&s);
     assert_eq!((row(&off, "second_size"), row(&off, "second_count")), (Some((false, 0.5)), Some((false, 3.))), "Off dims the rows and shows their values");
-    assert!(row(&off, "second_strength").is_some_and(|(enabled, _)| !enabled) && off.choice("second_follow").is_some_and(|choice| !choice.enabled));
+    assert!(row(&off, "second_strength").is_some_and(|(enabled, _)| !enabled) && off.choice("second_angle_follow").is_some_and(|choice| !choice.enabled));
     let well = off.second_tip_well.unwrap();
     let pictures = well.pictures.unwrap();
     assert!(!well.on && pictures.tiles[0].selected && pictures.tiles.iter().filter(|tile| tile.selected).count() == 1, "Off chooses None");
@@ -484,7 +484,7 @@ fn a_layer_mask_offers_only_off_and_shows_the_saved_mode_as_off() {
     let view = s.state.brush_settings.as_ref().unwrap();
     assert!(view.second_tip_well.is_none());
     assert!(!view.shown.iter().flat_map(|group| &group.rows).any(|row| crate::tool_settings::is_second_tip_setting(row.setting.id)));
-    assert!(!view.shown.iter().flat_map(|group| &group.choices).any(|choice| choice.id() == Some("second_follow")));
+    assert!(!view.shown.iter().flat_map(|group| &group.choices).any(|choice| choice.id() == Some("second_angle_follow")));
     layer(&mut s, crate::LayerAction::Select { id: 1, mask: false });
     assert_eq!(second_mode_items(&s).unwrap()[1], ("Mask".to_string(), true), "the saved mode returns on the layer");
 }
@@ -818,8 +818,8 @@ fn resetting_a_second_tip_choice_after_a_type_change_returns_to_the_type_default
     });
     let id = s.state.brush.preset;
     set_second(&mut s, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK));
-    set_second(&mut s, "second_follow", 1.);
-    for setting in ["second_follow", "second_mode"] {
+    set_second(&mut s, "second_angle_follow", 1.);
+    for setting in ["second_angle_follow", "second_mode"] {
         assert!(second_choice_changed(&s, setting), "{setting}");
         s.dispatch(UiAction::ResetToolSetting { id: setting.into() }).unwrap();
         assert!(s.tools.overrides.get(&id).is_none_or(|values| !values.contains_key(setting)), "{setting}");
@@ -1024,8 +1024,8 @@ fn mask_and_wash_saved_as_own_brush_keep_controls_undo_and_edit_last_stroke() {
             second_mode_items(&reopened).unwrap().into_iter().find(|(_, selected)| *selected).map(|(name, _)| name).as_deref(),
             Some(label),
         );
-        let ToolOption::Checklist { items, .. } = &view.choice("second_follow").unwrap().option else { panic!() };
-        assert!(items[0].selected, "{label}: second_follow stays enabled");
+        let ToolOption::Choice { items, .. } = &view.choice("second_angle_follow").unwrap().option else { panic!() };
+        assert_eq!(items.iter().find(|item| item.selected).map(|item| &*item.label), Some("Stroke direction"), "{label}: the tip still follows the stroke");
         for &(id, expected) in &slider_values {
             let actual = view.row(id).unwrap_or_else(|| panic!("{label}: missing row {id}")).setting.value;
             assert!((actual - expected).abs() < 1e-4, "{label} {id}: got {actual}, expected {expected}");

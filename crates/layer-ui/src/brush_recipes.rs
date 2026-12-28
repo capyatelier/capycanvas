@@ -3,7 +3,7 @@ use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
 use crate::profile_library::profile_identity;
 use crate::tool_settings::{LONGEST_FADE, StrokeUse, borrow_second_tip_image, dynamic_for, every_id, fade_steps, is_second_tip_setting, paints_color_for, settle_for, value};
 use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
-use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, Localizer, PenInput};
+use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, Localizer, PenInput, TipTarget};
 use layer_core::authored::PortableId;
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
@@ -200,7 +200,11 @@ pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
 }
 pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
     let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
-    let rules = rule_shapes(recipe);
+    let (rules, second): (Vec<_>, Vec<_>) = rule_shapes(recipe).into_iter().partition(|rule| rule.on_main);
+    curves.extend(second.into_iter().filter(|rule| rule.drawn).filter_map(|rule| {
+        let key = dynamic_for(TipTarget::Second, rule.target, rule.sensor, rule.place)?;
+        Some((BrushCurveKey::Setting(key), CurveChoice::Points(rule.points)))
+    }));
     for input in PenInput::ALL {
         let rules = || rules.iter().filter(|rule| PenInput::of(rule.sensor) == input);
         let as_many = |rule: &&RuleShape| (rules().filter(|other| (&other.points, other.drawn) == (&rule.points, rule.drawn)).count(), !rule.drawn);
@@ -209,7 +213,7 @@ pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
         for rule in rules() {
             let beside_own = rules().any(|first| (first.target, first.sensor, first.place) == (rule.target, rule.sensor, 0) && own(first));
             if !(rule.drawn || shared.drawn || beside_own) { continue; }
-            let key = if own(rule) || beside_own { dynamic_for(rule.target, rule.sensor, rule.place).map(BrushCurveKey::Setting) } else { Some(BrushCurveKey::Input(input)) };
+            let key = if own(rule) || beside_own { dynamic_for(TipTarget::Primary, rule.target, rule.sensor, rule.place).map(BrushCurveKey::Setting) } else { Some(BrushCurveKey::Input(input)) };
             curves.extend(key.map(|key| (key, CurveChoice::Points(rule.points.clone()))));
         }
     }
@@ -254,7 +258,7 @@ impl OwnBrush {
     }
 
     pub(crate) fn images(&self) -> crate::SavedBrushImages<'_> {
-        crate::SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
+        crate::SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref(), second_texture: None }
     }
 
     pub(crate) fn put(&mut self, recipe: SavedRecipe) { (self.recipe, self.kept) = (Some(recipe), Kept::default()); }
@@ -311,12 +315,13 @@ impl OwnBrush {
         let mut own = BrushFields {
             settings: self.settings.clone(), colors: self.colors.clone(), curves: self.curves.clone(), tip: self.tip.clone().filter(|tip| tip.is_valid()),
             second_tip: self.second_tip.clone().filter(|tip| tip.is_valid()), texture: self.texture.clone().filter(|texture| texture.is_valid()), brush_type: self.brush_type,
+            ..BrushFields::default()
         };
         own.colors.retain(|key, color| key == "secondary_color" && color.validate_working_spaces().is_ok());
         let start = |layers: &[&BrushFields]| baseline_of(swept.clone(), stamp.clone(), layers.iter().map(|layer| (&layer.settings, layer.images(), layer.brush_type)));
         let first = start(&[&own]);
         own.brush_type = own.brush_type.filter(|_| BrushType::of(&first).is_some());
-        ToolMemory::retain_settings(base, typed(first, own.brush_type), own.brush_type.is_some(), own.texture.as_ref(), &mut own.settings);
+        ToolMemory::retain_settings(base, typed(first, own.brush_type), own.brush_type.is_some(), own.texture.as_ref(), None, &mut own.settings);
         let natural = own.settings.get("curve_evaluator") == Some(&1.0);
         own.curves.retain(|key, choice| valid_curve_choice(*key, choice, false, natural));
         let options = self.options.as_ref().filter(|options| options.validate().is_ok());
@@ -428,7 +433,7 @@ impl ToolMemory {
             settle_for(base, &mut brush, StrokeUse { erases: tool(base) == Tool::Eraser, coverage: false });
             brush
         };
-        let after = settled(self.changed(id, &values, self.textures.get(&id))?);
+        let after = settled(self.changed(id, &values, self.images(id))?);
         let mut recipe = match self.brushes.get(&id) {
             Some(own) => {
                 let recipe = own.look(id).saved.read(&own.name).ok_or(NEEDS_NEWER)?;
@@ -452,13 +457,14 @@ impl ToolMemory {
     }
 
     pub(crate) fn set_changes(&mut self, id: u32, changes: BrushFields) {
-        let BrushFields { settings, colors, curves, tip, second_tip, texture, brush_type } = changes;
+        let BrushFields { settings, colors, curves, tip, second_tip, texture, second_texture, brush_type } = changes;
         set_or_remove(&mut self.overrides, id, Some(settings).filter(|settings| !settings.is_empty()));
         set_or_remove(&mut self.colors, id, Some(colors).filter(|colors| !colors.is_empty()));
         set_or_remove(&mut self.curves, id, Some(curves).filter(|curves| !curves.is_empty()));
         set_or_remove(&mut self.tips, id, tip);
         set_or_remove(&mut self.second_tips, id, second_tip);
         set_or_remove(&mut self.textures, id, texture);
+        set_or_remove(&mut self.second_textures, id, second_texture);
         set_or_remove(&mut self.brush_types, id, brush_type);
     }
 }

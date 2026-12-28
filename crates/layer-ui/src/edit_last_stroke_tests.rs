@@ -425,7 +425,7 @@ fn curve_contact(epoch: u64, phase: ContactPhase, y: f32) -> crate::CurveEditorA
 }
 
 fn brush_sliders(s: &UiSession<Recorder>) -> Vec<ToolSetting> {
-    let rows = s.state.brush_settings.as_ref().unwrap().sections.iter().flat_map(|group| &group.rows).map(|row| &row.setting);
+    let rows = s.state.brush_settings.as_ref().unwrap().sections.iter().flat_map(|group| &group.rows).filter(|row| row.enabled).map(|row| &row.setting);
     rows.flat_map(|setting| std::iter::once(setting).chain(setting.details.dynamics.iter().map(|dynamic| &dynamic.setting)))
         .cloned()
         .collect()
@@ -1710,7 +1710,7 @@ fn edit_last_stroke_menu_duplicate_and_off_texture_or_type_wait_for_pending_rele
     assert!(s.engine.live_edit_settle_pending());
     invoke(&mut s, CommandId::EditLastStroke);
     s.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::SelectTextureImage { asset: None },
+        action: BrushSettingsAction::SelectTextureImage { target: crate::TipTarget::Primary, asset: None },
     })
     .unwrap();
     assert!(

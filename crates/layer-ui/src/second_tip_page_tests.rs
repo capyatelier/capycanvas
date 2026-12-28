@@ -1,0 +1,349 @@
+fn paper() -> String { layer_core::paper::paper_asset_id("canvas") }
+
+fn joined(s: &mut UiSession<Recorder>) -> u32 {
+    set_second(s, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK));
+    s.state.brush.preset
+}
+
+fn act(s: &mut UiSession<Recorder>, action: crate::BrushSettingsAction) { s.dispatch(UiAction::BrushSettings { action }).unwrap(); }
+
+fn rows_of(view: &crate::BrushSettingsView, section: crate::BrushSettingsSection) -> Vec<&'static str> { view.group(section).map(shown_ids).unwrap_or_default() }
+
+#[test]
+fn a_second_tip_setting_changes_the_second_tip_alone() {
+    use tool_settings::{edit_value, own_setting, value};
+    let mut s = open_second_tip_editor(dry_paint, |_, _| {});
+    let id = joined(&mut s);
+    act(&mut s, crate::BrushSettingsAction::SelectTextureImage { target: crate::TipTarget::Second, asset: Some(paper()) });
+    let brush = s.tools.brush(id).unwrap();
+    let mut tried = 0;
+    for (setting, from) in tool_settings::every_id().filter_map(|setting| Some((setting, value(&brush, setting)?))).filter(|(setting, _)| own_setting(setting).is_some()) {
+        let to = if from == 1.0 { 0.0 } else { 1.0 };
+        let Ok(edited) = edit_value(&brush, setting, to) else { continue };
+        let restored = layer_core::BrushSnapshot { second_brush: brush.second_brush.clone(), ..edited.clone() };
+        assert_eq!(restored, brush, "{setting} reaches the first tip");
+        assert_eq!(value(&edited, own_setting(setting).unwrap()), value(&brush, own_setting(setting).unwrap()), "{setting}");
+        assert!(tool_settings::readable_second_tip_value(setting, f64::from(to)), "{setting} opens again");
+        tried += usize::from(edited != brush);
+    }
+    assert!(tried > 30, "{tried} settings changed the second tip");
+    let lost = crate::EditingState::restore(&serde_json::json!({"tools": {"overrides": {id.to_string(): {"second_size": 0.5, "second_size@pressure#3": 0.4}}}}).to_string(), &english()).tools;
+    assert!(lost.overrides[&id].contains_key("second_size@pressure#3"), "reading drops no edit of a response the brush lost");
+    assert_eq!(lost.brush(id).unwrap().second_brush.unwrap().size_ratio, 0.5);
+}
+
+#[test]
+fn a_backup_brings_every_second_tip_change_back() {
+    let l = english();
+    let later = "grain_fill_gaps@pressure#2";
+    let id = second_tip_preset(|id, brush| dry_paint(id, brush) && tool_settings::value(brush, later).is_some());
+    let mut tools = crate::tools::ToolMemory::default();
+    let assets = vec![layer_core::LEAF_TIP_ASSET.to_string(), layer_core::SPLATTER_TIP_ASSET.to_string(), layer_core::ROUGH_BLOB_TIP_ASSET.to_string()];
+    tools.set_tip(id, crate::TipTarget::Second, crate::SavedBrushTip::images(assets, layer_core::BrushTipOrder::Random)).unwrap();
+    for (setting, value) in [("second_mode", 1.0), ("second_flow", 0.5), ("second_size@pressure", 0.7), (later, 0.25), ("second_tip_image_2", 0.5)] { tools.set_override(id, setting, value, &l).unwrap(); }
+    tools.set_texture(id, crate::TipTarget::Second, crate::SavedBrushTexture::image(paper())).unwrap();
+    tools.curves.entry(id).or_default().insert(crate::BrushCurveKey::Setting("second_size@pressure"), crate::CurveChoice::Points(vec![[0.0, 1.0], [1.0, 0.0]]));
+    tools.overrides.get_mut(&id).unwrap().insert("flow@pressure#2".into(), 0.25);
+    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
+    let mut restored = crate::tools::ToolMemory::default();
+    crate::brush_pack::apply_restore_backup(&mut restored, &read_again(&backup), crate::brush_pack::RestoreBackupMode::Replace, &l).unwrap();
+    assert_eq!(restored.overrides[&id], tools.overrides[&id]);
+    for setting in ["second_flow", "second_size@pressure", later, "flow@pressure#2"] { assert!(restored.overrides[&id].contains_key(setting), "{setting}"); }
+    assert_eq!(restored.second_tips.get(&id), tools.second_tips.get(&id));
+    assert_eq!(restored.second_tips[&id].weight(1), 0.5);
+    assert_eq!(restored.second_textures.get(&id), tools.second_textures.get(&id));
+    assert!(restored.second_textures.contains_key(&id));
+    assert_eq!(restored.curves.get(&id), tools.curves.get(&id));
+    assert_eq!(restored.brush(id).unwrap(), tools.brush(id).unwrap());
+}
+
+#[test]
+fn image_frequencies_are_left_out_while_equal_and_an_unreadable_list_counts_as_equal() {
+    let (l, id) = (english(), dry_stamp());
+    let assets = [layer_core::LEAF_TIP_ASSET, layer_core::SPLATTER_TIP_ASSET];
+    let plain = crate::SavedBrushTip::images(assets.map(str::to_owned).to_vec(), layer_core::BrushTipOrder::Random);
+    assert!(serde_json::to_value(&plain).unwrap().get("weights").is_none());
+    let read = |weights: serde_json::Value| {
+        let tip = serde_json::json!({"kind": "images", "assets": assets, "order": "random", "weights": weights});
+        crate::EditingState::restore(&serde_json::json!({"tools": {"tips": {id.to_string(): tip}}}).to_string(), &l).tools
+    };
+    for unreadable in [serde_json::json!([0.5]), serde_json::json!([0.5, 1, 2]), serde_json::json!("often"), serde_json::json!([0.5, "x"]), serde_json::json!([0.5, -1]), serde_json::Value::Null] {
+        let tools = read(unreadable.clone());
+        assert_eq!(tools.tips.get(&id), Some(&plain), "{unreadable}");
+        assert!(tools.brush(id).unwrap().tip_images.is_empty());
+    }
+    let tools = read(serde_json::json!([0.5, 1]));
+    assert_eq!(tools.brush(id).unwrap().tip_images.iter().map(|image| image.weight).collect::<Vec<_>>(), [0.5, 1.0]);
+    assert_eq!(serde_json::to_value(&tools.tips[&id]).unwrap()["weights"], serde_json::json!([0.5, 1.0]));
+}
+
+#[test]
+fn a_saved_tip_without_frequencies_keeps_the_brushs_own_and_even_ones_are_saved() {
+    use crate::TipTarget::Primary;
+    let l = english();
+    let mut tools = crate::tools::ToolMemory::default();
+    let own = |tools: &crate::tools::ToolMemory, id| tools.type_tip(id, Primary).unwrap();
+    let weights = |tools: &crate::tools::ToolMemory, id| tools.brush(id).unwrap().tip_images.iter().map(|image| image.weight).collect::<Vec<_>>();
+    let id = second_tip_preset(|id, _| own(&tools, id).weight_at(0).is_some());
+    let mut assets = own(&tools, id).assets().to_vec();
+    assets.reverse();
+    let saved = serde_json::json!({"tools": {"tips": {id.to_string(): {"kind": "images", "assets": assets, "order": "random"}}}});
+    let read = |state: &serde_json::Value| crate::EditingState::restore(&state.to_string(), &l).tools;
+    let mut reversed = weights(&tools, id);
+    reversed.reverse();
+    assert_eq!(weights(&read(&saved), id), reversed);
+    for index in 0..assets.len() { tools.set_override(id, &format!("tip_image_{}", index + 1), 1.0, &l).unwrap(); }
+    let again = read(&serde_json::json!({"tools": tools}));
+    assert_eq!(serde_json::to_value(&again.tips[&id]).unwrap()["weights"], serde_json::json!(vec![1.0; assets.len()]));
+    assert!(weights(&again, id).iter().all(|weight| *weight == 1.0));
+}
+
+#[test]
+fn a_second_tips_texture_never_carries_a_picture_color() {
+    let (l, id) = (english(), dry_stamp());
+    let strip = serde_json::json!({"kind": "image", "asset": layer_core::paper::paper_asset_id(&"5".repeat(64)), "color": "picture"});
+    let saved = serde_json::json!({"tools": {"overrides": {id.to_string(): {"second_mode": 1}}, "second_textures": {id.to_string(): strip}}});
+    let mut tools = crate::EditingState::restore(&saved.to_string(), &l).tools;
+    let brush = tools.brush(id).unwrap();
+    let grain = brush.second_brush.as_ref().unwrap().brush.grain.clone().unwrap();
+    assert!(grain.texture.is_some() && grain.color.is_none());
+    assert!(brush.validate().is_ok());
+    let colored = serde_json::from_value(strip).unwrap();
+    assert!(tools.set_texture(id, crate::TipTarget::Second, colored).is_err());
+}
+
+#[test]
+fn choosing_a_texture_for_one_tip_leaves_the_others_alone_and_only_the_first_is_colored() {
+    use crate::{SavedBrushTexture as Texture, TipTarget::{Primary, Second}};
+    use layer_core::PictureColor::Picture;
+    let l = english();
+    let strip = layer_core::paper::paper_asset_id(&"5".repeat(64));
+    let mut tools = crate::tools::ToolMemory::default();
+    let id = tools.duplicate(dry_stamp(), &l).unwrap();
+    tools.set_texture(id, Primary, Texture::Image { asset: strip.clone(), color: Some(Picture) }).unwrap();
+    for (setting, value) in [("grain_placement", layer_core::GrainPlacement::FollowsStroke as u8), ("second_mode", tool_settings::SECOND_MODE_MASK)] {
+        tools.set_override(id, setting, f32::from(value), &l).unwrap();
+    }
+    tools.update_default(id, &l).unwrap();
+    let textures = |tools: &crate::tools::ToolMemory| {
+        let brush = tools.brush(id).unwrap();
+        let second = brush.second_brush.as_ref().unwrap().brush.grain.clone().unwrap_or_default();
+        (brush.active_ribbon_color(), brush.grain.unwrap().texture.unwrap().0.to_string(), second.color, second.texture.map(|asset| asset.0.to_string()))
+    };
+    let choose = |tools: &mut crate::tools::ToolMemory, target, asset: &str| {
+        tools.choose_texture(id, target, Texture::image(asset.to_owned()), &l).unwrap();
+        textures(tools)
+    };
+    for second in [paper(), strip.clone()] {
+        assert_eq!(choose(&mut tools, Second, &second), (Some(Picture), strip.clone(), None, Some(second)));
+    }
+    assert_eq!(choose(&mut tools, Primary, &paper()), (None, paper(), None, Some(strip.clone())));
+    assert_eq!(choose(&mut tools, Primary, &strip), (Some(Picture), strip.clone(), None, Some(strip)));
+}
+
+#[test]
+fn each_image_of_a_random_tip_has_a_folded_row_for_how_often_it_is_picked() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S, TipTarget};
+    let mut s = open_second_tip_editor(dry_paint, |_, _| {});
+    let id = s.state.brush.preset;
+    act(&mut s, A::SetTipShape { target: TipTarget::Primary, shape: crate::BrushTipShape::Images });
+    let first = s.tools.tip_of(id, TipTarget::Primary).unwrap().assets()[0].clone();
+    for asset in [layer_core::LEAF_TIP_ASSET, layer_core::SPLATTER_TIP_ASSET].into_iter().filter(|asset| *asset != first) { act(&mut s, A::ToggleTipImage { target: TipTarget::Primary, asset: asset.into() }); }
+    let count = s.tools.tip_of(id, TipTarget::Primary).unwrap().assets().len();
+    let rows = |s: &mut UiSession<Recorder>| rows_of(&open_page(s, S::Tip), S::Tip).into_iter().filter(|id| id.starts_with("tip_image_")).count();
+    act(&mut s, A::SetTipOrder { target: TipTarget::Primary, order: layer_core::BrushTipOrder::Repeat });
+    assert_eq!(rows(&mut s), 0, "every image has its turn unless the order is random");
+    act(&mut s, A::SetTipOrder { target: TipTarget::Primary, order: layer_core::BrushTipOrder::Random });
+    assert_eq!(rows(&mut s), count);
+    let before = s.tools.tip_of(id, TipTarget::Primary).unwrap();
+    for frequency in [0.75, 0.5, 0.25] { set_second(&mut s, "tip_image_2", frequency); }
+    act(&mut s, A::Undo);
+    assert_eq!(s.tools.tip_of(id, TipTarget::Primary).unwrap(), before, "a drag is one step");
+    act(&mut s, A::Redo);
+    let view = open_page(&mut s, S::Tip);
+    let row = view.group(S::Tip).unwrap().rows.iter().find(|row| row.setting.id == "tip_image_2").unwrap().clone();
+    assert_eq!((&*row.setting.label, row.setting.value, row.changed, row.basic), ("Image 2 frequency", 0.25, true, false));
+    assert!(!s.tools.overrides.get(&id).is_some_and(|values| values.contains_key("tip_image_2")), "the frequency lives in the tip");
+    let second = s.tools.tip_of(id, TipTarget::Primary).unwrap().assets()[1].clone();
+    let weight_of = |s: &UiSession<Recorder>, asset: &str| { let tip = s.tools.tip_of(id, TipTarget::Primary).unwrap(); tip.assets().iter().position(|name| name == asset).map(|index| tip.weight(index)) };
+    act(&mut s, A::ToggleTipImage { target: TipTarget::Primary, asset: first });
+    assert_eq!(weight_of(&s, &second), Some(0.25), "a frequency stays with its image");
+    let recipe = as_recipe(&s.tools.brush(id).unwrap());
+    let kept = recipe.main.tip.images.iter().filter(|image| image.weight == Some(0.25)).count();
+    assert_eq!(kept, 1, "a saved brush keeps it");
+    s.dispatch(UiAction::ResetToolSetting { id: "tip_image_1".into() }).unwrap();
+    assert_eq!(weight_of(&s, &second), Some(1.0));
+}
+
+#[test]
+fn a_saved_second_tip_that_follows_the_stroke_paints_the_same_before_and_after_the_first_new_amount() {
+    use tool_settings::{edit_value, value};
+    let mut tried = 0;
+    for preset in DefaultBrushPreset::ALL {
+        let id = preset as u32;
+        let default = crate::ToolMemory::default().brush(id).unwrap();
+        if !default.is_stamp() { continue; }
+        for follows in [0.0f32, 1.0] {
+            let saved = serde_json::json!({"tools": {"overrides": {id.to_string(): {"second_mode": 1, "second_follow": follows}}}});
+            let mut tools = crate::EditingState::restore(&saved.to_string(), &english()).tools;
+            assert_eq!(tools.overrides[&id].get("second_follow"), Some(&follows), "reading keeps the saved choice");
+            let before = tools.brush(id).unwrap();
+            assert_eq!(before.second_brush.as_ref().unwrap().brush.shape.follow_direction, follows, "{preset:?}");
+            if value(&before, "second_follow_twist").is_none() { continue; }
+            tools.set_override(id, "second_follow_twist", 0.35, &english()).unwrap();
+            assert_eq!(tools.brush(id).unwrap(), edit_value(&before, "second_follow_twist", 0.35).unwrap(), "{preset:?} {follows}");
+            assert!(!tools.overrides[&id].contains_key("second_follow"), "the amounts replace the choice");
+            tools.set_override(id, "second_follow_twist", value(&before, "second_follow_twist").unwrap(), &english()).unwrap();
+            assert_eq!(tools.brush(id).unwrap(), before, "{preset:?} {follows}");
+            tried += 1;
+        }
+    }
+    assert!(tried > 20);
+}
+
+#[test]
+fn a_second_tip_response_draws_its_own_curve_and_never_the_shared_one() {
+    use crate::{BrushCurveKey as K, BrushSettingsAction as A, BrushSettingsSection as S, PenInput};
+    let mut s = open_second_tip_editor(dry_paint, |_, _| {});
+    let id = joined(&mut s);
+    set_second(&mut s, "second_size@pressure", 0.8);
+    let curves = |s: &UiSession<Recorder>| {
+        let brush = s.engine.configured_brush();
+        let of = |tip| tool_settings::rules(brush, tip).iter().filter(|rule| rule.sensor == layer_core::BrushSensor::Pressure && !tool_settings::falls_off(rule)).map(|rule| rule.curve).collect::<Vec<_>>();
+        (of(crate::TipTarget::Primary), of(crate::TipTarget::Second))
+    };
+    let (first, second) = curves(&s);
+    assert_eq!(second, [layer_core::BrushCurve::LINEAR]);
+    let points = vec![[0.0, 1.0], [1.0, 0.0]];
+    act(&mut s, A::SetPenCurve { key: K::Input(PenInput::Pressure), points: points.clone() });
+    assert_eq!(curves(&s).1, second, "the shared curve belongs to the first tip");
+    act(&mut s, A::Undo);
+    act(&mut s, A::SetPenCurve { key: K::Setting("second_size@pressure"), points });
+    assert_eq!(curves(&s).0, first);
+    assert_ne!(curves(&s).1, second);
+    let view = open_page(&mut s, S::Pen);
+    let input = view.pen.active.iter().find(|input| input.input == PenInput::Pressure).unwrap();
+    assert!(input.bindings.iter().any(|binding| &*binding.name == "Second tip: Size" && binding.label == binding.name));
+    let edited = s.tools.brush(id).unwrap();
+    let mut restored = crate::EditingState::restore(&serde_json::to_string(&crate::EditingState { tools: s.tools.clone(), ..Default::default() }).unwrap(), &english()).tools;
+    assert_eq!(restored.brush(id).unwrap(), edited);
+    restored.clear_changes(id);
+    assert_ne!(restored.brush(id).unwrap(), edited);
+}
+
+#[test]
+fn two_colors_offers_neither_a_texture_nor_pen_responses_for_the_second_tip() {
+    use crate::{BrushSettingsSection as S, TipTarget};
+    let mut s = open_second_tip_editor(dry_paint, wet);
+    let id = joined(&mut s);
+    act(&mut s, crate::BrushSettingsAction::SelectTextureImage { target: TipTarget::Second, asset: Some(paper()) });
+    set_second(&mut s, "second_size@pressure", 0.5);
+    let own = |view: &crate::BrushSettingsView| rows_of(view, S::SecondTip).into_iter().filter(|id| tool_settings::own_setting(id).is_some() || id.contains('@')).count();
+    assert!(own(&open_page(&mut s, S::SecondTip)) > 10);
+    set_second(&mut s, "second_mode", f32::from(tool_settings::SECOND_MODE_TWO_COLORS));
+    let view = open_page(&mut s, S::SecondTip);
+    let group = view.group(S::SecondTip).unwrap();
+    let works: Vec<_> = group.rows.iter().filter(|row| row.enabled).map(|row| row.setting.id).chain(group.choices.iter().filter(|choice| choice.enabled).filter_map(|choice| choice.id())).collect();
+    assert_eq!(works, ["second_strength", "second_mode"]);
+    let texture = view.second_texture_well.as_ref().unwrap();
+    assert!(texture.pictures.tiles.iter().all(|tile| !tile.enabled && &*tile.tooltip == "Works when Mode isn't Two colors"));
+    assert_eq!(view.more.iter().map(|more| &*more.set).collect::<Vec<_>>(), ["", ""], "a texture that isn't painted is not named");
+    assert!(s.tools.second_textures.contains_key(&id), "the texture waits for the next mode");
+}
+
+#[test]
+fn a_second_tips_texture_stays_in_its_fold_and_its_rows_name_the_pen_inputs_they_answer() {
+    use crate::{BrushSettingsAction as A, BrushSettingsFold, BrushSettingsSection as S, TipTarget};
+    let mut s = open_second_tip_editor(dry_paint, |_, _| {});
+    joined(&mut s);
+    act(&mut s, A::SelectTextureImage { target: TipTarget::Second, asset: Some(paper()) });
+    set_second(&mut s, "second_size@pressure", 0.5);
+    set_second(&mut s, "second_grain_depth@tilt", 0.5);
+    set_second(&mut s, "second_grain_scale", 2.0);
+    act(&mut s, A::More { section: S::SecondTip, fold: BrushSettingsFold::Texture });
+    let view = open_page(&mut s, S::SecondTip);
+    let texture = |ids: Vec<&'static str>| ids.into_iter().filter(|id| tool_settings::own_texture_setting(id).is_some()).collect::<Vec<_>>();
+    assert_eq!(texture(view.shown.iter().flat_map(shown_ids).collect()), [""; 0]);
+    let fold = view.more.iter().find(|more| more.fold == BrushSettingsFold::Texture).unwrap();
+    let folded = shown_ids(&fold.page);
+    assert!(folded.starts_with(&["second_grain_placement", "second_grain_mode", "second_grain_depth"]) && texture(folded.clone()) == folded, "{folded:?}");
+    let inputs = |id: &str| view.group(S::SecondTip).unwrap().rows.iter().find(|row| row.setting.id == id).unwrap().setting.details.inputs.clone();
+    assert_eq!((inputs("second_size"), inputs("second_grain_depth"), inputs("second_flow")), (vec![crate::PenInput::Pressure], vec![crate::PenInput::Tilt], vec![]));
+}
+
+#[test]
+fn a_brush_made_with_two_colors_takes_a_textured_second_tip_and_goes_back() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S, TipTarget};
+    let two_colors = tool_settings::SECOND_MODE_TWO_COLORS;
+    let mut s = open_second_tip_editor(|_, brush| tool_settings::second_mode_code(brush) == two_colors, |_, _| {});
+    let id = joined(&mut s);
+    act(&mut s, A::SelectTextureImage { target: TipTarget::Second, asset: Some(paper()) });
+    let depth = |s: &mut UiSession<Recorder>| {
+        let row = open_page(s, S::SecondTip).group(S::SecondTip).unwrap().rows.iter().find(|row| row.setting.id == "second_grain_depth").unwrap().clone();
+        (row.enabled, row.changed, row.setting.value)
+    };
+    let (_, _, own) = depth(&mut s);
+    set_second(&mut s, "second_grain_depth", 0.35);
+    assert_eq!(depth(&mut s), (true, true, 0.35));
+    act(&mut s, A::ResetSetting { id: "second_grain_depth".into() });
+    assert_eq!(depth(&mut s), (true, false, own));
+    set_second(&mut s, "second_mode", f32::from(two_colors));
+    assert!(!s.tools.overrides.get(&id).is_some_and(|values| values.contains_key("second_mode")), "Two colors is the brush's own mode");
+    assert!(s.engine.configured_brush().second_brush.is_none() && s.engine.configured_brush().second_color.is_some());
+}
+
+#[test]
+fn a_second_tip_keeps_its_texture_responses_and_frequencies_in_the_last_stroke_and_in_a_saved_brush() {
+    use crate::{BrushSettingsAction as A, TipTarget::Second};
+    let two_colors = |_: u32, brush: &layer_core::BrushSnapshot| tool_settings::second_mode_code(brush) == tool_settings::SECOND_MODE_TWO_COLORS;
+    for made_for in [dry_paint as fn(u32, &layer_core::BrushSnapshot) -> bool, two_colors] {
+        let mut s = open_second_tip_editor(made_for, |_, _| {});
+        s.frame(1, 1).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        joined(&mut s);
+        act(&mut s, A::SelectTextureImage { target: Second, asset: Some(paper()) });
+        act(&mut s, A::SetTipShape { target: Second, shape: crate::BrushTipShape::Images });
+        for asset in [layer_core::LEAF_TIP_ASSET, layer_core::SPLATTER_TIP_ASSET] { act(&mut s, A::ToggleTipImage { target: Second, asset: asset.into() }); }
+        act(&mut s, A::SetTipOrder { target: Second, order: layer_core::BrushTipOrder::Random });
+        for (setting, value) in [("second_tip_image_2", 0.25), ("second_flow", 0.5), ("second_size@pressure", 0.4), ("second_grain_depth", 0.35)] { set_second(&mut s, setting, value); }
+        let chosen = s.engine.configured_brush().second_brush.clone().unwrap();
+        assert!(chosen.brush.grain.is_some() && chosen.brush.tip_images.iter().any(|image| image.weight == 0.25) && !chosen.brush.mappings.is_empty());
+        draw_live_stroke(&mut s, 10_000_000);
+        let painted = |s: &UiSession<Recorder>| s.engine.live_edit_accepted_brush().unwrap().second_brush.clone();
+        assert_eq!(painted(&s).as_ref(), Some(&chosen));
+        for (at, action, second) in [(100_000_000, A::ResetAll, None), (140_000_000, A::Undo, Some(&chosen))] {
+            act(&mut s, action);
+            live_frame(&mut s, at);
+            live_frame(&mut s, at + 16_000_000);
+            assert_eq!(painted(&s).as_ref().filter(|second| second.join.is_active()), second);
+        }
+        act(&mut s, A::SaveAsNew);
+        let id = s.state.brush.preset;
+        assert!(!s.tools.overrides.contains_key(&id) && !s.tools.second_textures.contains_key(&id) && !s.tools.second_tips.contains_key(&id));
+        let saved = s.tools.brush(id).unwrap().second_brush.unwrap();
+        let paints = |second: &layer_core::BrushSecond| (second.join, second.strength, second.brush.tip.clone(), second.brush.tip_images.clone(), second.brush.flow, second.brush.grain.clone(), second.brush.mappings.clone());
+        assert_eq!(paints(&saved), paints(&chosen));
+    }
+}
+
+#[test]
+fn the_other_engines_fold_their_authors_settings_away() {
+    use crate::BrushSettingsSection as S;
+    for (preset, section, setting, label, value) in [
+        (DefaultBrushPreset::WatercolorWash, S::Watercolor, "watercolor_ridge", "Darker lines", 2.0),
+        (DefaultBrushPreset::WatercolorWash, S::Tip, "streak_count", "Number of streaks", 60.0),
+        (DefaultBrushPreset::Pencil, S::Material, "point_softness", "Point softness", 0.4),
+    ] {
+        let mut s = open_brush_settings(preset);
+        let row = |s: &mut UiSession<Recorder>| open_page(s, section).group(section).unwrap().rows.iter().find(|row| row.setting.id == setting).cloned();
+        let before = row(&mut s).unwrap_or_else(|| panic!("{setting}"));
+        assert_eq!((&*before.setting.label, before.basic, before.changed), (label, false, false), "{setting}");
+        set_second(&mut s, setting, value);
+        let after = row(&mut s).unwrap();
+        assert!(after.changed && after.setting.value == value, "{setting}");
+        let id = s.state.brush.preset;
+        assert_eq!(tool_settings::value(&s.tools.brush(id).unwrap(), setting), Some(value));
+    }
+    let view = open_page(&mut open_brush_settings(DefaultBrushPreset::Paintbrush), S::Tip);
+    assert!(!["streak_count", "watercolor_ridge", "point_softness"].iter().any(|id| view.sections.iter().any(|group| shown_ids(group).contains(id))));
+}

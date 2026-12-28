@@ -1643,6 +1643,7 @@ mod tests {
         assert_eq!(presented.serve(&mut host, &clock, deadline, std::time::Duration::from_millis(300)), 0);
         host.dispatch(UiAction::BrushSettings {
             action: layer_ui::BrushSettingsAction::SelectTextureImage {
+                target: layer_ui::TipTarget::Primary,
                 asset: Some(layer_core::paper::paper_asset_id("bristol")),
             },
         }).unwrap();

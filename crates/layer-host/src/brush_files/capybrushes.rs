@@ -867,6 +867,7 @@ mod tests {
         let tip_brush = tools.duplicate(pb, &loc).unwrap();
         BrushLibraryOp::RenameBrush { id: tip_brush, name: "Multi Color".into() }.apply(&mut tools, &mut slots, &loc).unwrap();
         tools.tips.insert(tip_brush, SavedBrushTip::Images {
+            weights: Vec::new(),
             assets: vec![tip_asset_id(&ga_tip_id), tip_asset_id(&rgba_tip_id), tip_asset_id(&rgba_tip_id), tip_asset_id(&ga_tip_id)],
             order: layer_core::BrushTipOrder::Repeat,
             colors: vec![Some(PictureColor::SecondColor), Some(PictureColor::Picture), Some(PictureColor::Main), Some(PictureColor::Main)],

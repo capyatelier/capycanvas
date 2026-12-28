@@ -99,8 +99,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.refresh_brush_settings();
                         self.changed(crate::regions::BRUSH | crate::regions::SETTINGS | crate::regions::HOST, true)
                     }),
-                QueuedBrushInput::TextureImported { preset, asset } => self
-                    .apply_imported_texture_to_brush(preset, asset)
+                QueuedBrushInput::TextureImported { preset, target, asset } => self
+                    .apply_imported_texture_to_brush(preset, target, asset)
                     .map(|()| {
                         self.refresh_brush_settings();
                         self.changed(crate::regions::BRUSH | crate::regions::SETTINGS | crate::regions::HOST, true)

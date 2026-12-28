@@ -13,23 +13,31 @@ pub(crate) const RECENT_PICTURES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BrushPictureLibrary { Tip, SecondTip, Texture }
+pub enum BrushPictureLibrary { Tip, SecondTip, Texture, SecondTexture }
 
 impl BrushPictureLibrary {
-    pub(crate) fn kind(self) -> BrushAssetKind {
-        if self == Self::Texture { BrushAssetKind::Texture } else { BrushAssetKind::Tip }
+    pub const ALL: [Self; 4] = [Self::Tip, Self::SecondTip, Self::Texture, Self::SecondTexture];
+
+    pub fn texture(target: crate::TipTarget) -> Self {
+        match target { crate::TipTarget::Primary => Self::Texture, crate::TipTarget::Second => Self::SecondTexture }
     }
 
-    pub(crate) fn section(self) -> crate::BrushSettingsSection {
+    pub fn is_texture(self) -> bool { matches!(self, Self::Texture | Self::SecondTexture) }
+
+    pub(crate) fn kind(self) -> BrushAssetKind {
+        if self.is_texture() { BrushAssetKind::Texture } else { BrushAssetKind::Tip }
+    }
+
+    pub fn section(self) -> crate::BrushSettingsSection {
         match self {
             Self::Tip => crate::BrushSettingsSection::Tip,
-            Self::SecondTip => crate::BrushSettingsSection::SecondTip,
+            Self::SecondTip | Self::SecondTexture => crate::BrushSettingsSection::SecondTip,
             Self::Texture => crate::BrushSettingsSection::Texture,
         }
     }
 
     fn all_label(self) -> MessageId {
-        if self == Self::Texture { MessageId::BRUSH_SETTINGS_ALL_TEXTURES } else { MessageId::BRUSH_SETTINGS_ALL_TIPS }
+        if self.is_texture() { MessageId::BRUSH_SETTINGS_ALL_TEXTURES } else { MessageId::BRUSH_SETTINGS_ALL_TIPS }
     }
 }
 
@@ -178,7 +186,7 @@ impl BrushPictures {
             let mut lead: Vec<String> = Vec::new();
             let used = used();
             let paper = crate::DOCUMENT_PAPER_TEXTURE.to_owned();
-            let (front, popular) = if library == BrushPictureLibrary::Texture { (own.iter().chain([&paper]).collect(), &used.textures) } else { (Vec::new(), &used.tips) };
+            let (front, popular) = if library.is_texture() { (own.iter().chain([&paper]).collect(), &used.textures) } else { (Vec::new(), &used.tips) };
             let rest = own.iter().chain(recent).chain(popular).filter(|_| !open);
             for id in chosen.iter().chain(front).chain(rest) {
                 if !lead.contains(id) { lead.push(id.clone()); }
@@ -227,8 +235,12 @@ pub(crate) struct OwnTexture {
 }
 
 impl OwnTexture {
-    pub(crate) fn menus() -> [&'static ChoiceSetting; 2] {
-        ["grain_placement", "grain_mode"].map(|id| tool_settings::choice(id).expect("the texture menus are choices"))
+    pub(crate) fn menus(target: crate::TipTarget) -> [&'static ChoiceSetting; 2] {
+        let ids = match target {
+            crate::TipTarget::Primary => ["grain_placement", "grain_mode"],
+            crate::TipTarget::Second => ["second_grain_placement", "second_grain_mode"],
+        };
+        ids.map(|id| tool_settings::choice(id).expect("the texture menus are choices"))
     }
 
     pub(crate) fn label(&self, localizer: &Localizer) -> Arc<str> {
@@ -264,7 +276,7 @@ fn used() -> &'static Used {
                 if let Some(asset) = tip_masks::builtin_stroke_textures().find(|asset| *asset == id)
                     && own.iter().all(|texture| texture.asset != asset)
                 {
-                    own.push(OwnTexture { asset, brush: label, number: None, menu_values: OwnTexture::menus().map(|menu| menu.value(part)) });
+                    own.push(OwnTexture { asset, brush: label, number: None, menu_values: OwnTexture::menus(crate::TipTarget::Primary).map(|menu| menu.value(part)) });
                 }
             }
         }

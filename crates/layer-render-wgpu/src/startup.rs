@@ -467,7 +467,7 @@ pub struct ShaderBrushKey {
     blender: Option<destination_material::Blender>,
     reach: dry_material::Reach,
     copies: bool,
-    second: (u8, Vec<layer_core::AssetId>),
+    second: (u8, [bool; 2], Vec<layer_core::AssetId>),
     wet: Option<(u8, u8)>,
     stamp: [(u8, u32); 2],
     paper_tooth: Option<layer_core::AssetId>,
@@ -518,6 +518,10 @@ impl ShaderBrushKey {
             second: (
                 style.second_brush.as_deref().map_or(0, |second| second.join as u8)
                     | if style.second_color_tip.is_some() { 128 } else { 0 },
+                crate::stamp::second_field(&style, mask).map_or([false; 2], |second| {
+                    let second = crate::stamp::second_accum_style(&style, second);
+                    [second.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&second)]
+                }),
                 crate::stamp::second_tip_assets(&style),
             ),
             wet,
@@ -1266,6 +1270,25 @@ mod tests {
         let dry = ShaderBrushKey::new(&document, &plain);
         plain.wet_mix.dilution = 0.5;
         assert!(dry != ShaderBrushKey::new(&document, &plain), "wet paint prepares its passes");
+    }
+
+    #[test]
+    fn brush_shader_key_tracks_how_the_second_tip_uses_its_own_texture() {
+        let document = Document::new(layer_core::authored::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        let mut second = layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Multiply, strength: 1.0, ..Default::default() };
+        second.brush.grain = Some(layer_core::BrushGrain { texture: Some(layer_core::AssetId::from("test:weave")), ..Default::default() });
+        brush.second_brush = Some(second);
+        let mut keys = vec![ShaderBrushKey::new(&document, &brush)];
+        for change in [
+            |grain: &mut layer_core::BrushGrain| grain.placement = layer_core::GrainPlacement::PerStroke,
+            |grain: &mut layer_core::BrushGrain| (grain.placement, grain.mode, grain.paper_tooth) = (layer_core::GrainPlacement::CanvasFixed, layer_core::GrainBlendMode::Contact, 0.5),
+        ] {
+            change(brush.second_brush.as_mut().unwrap().brush.grain.as_mut().unwrap());
+            keys.push(ShaderBrushKey::new(&document, &brush));
+        }
+        assert!(keys[0] != keys[1], "the pass that lays a texture once per stroke is prepared");
+        assert!(keys[0] != keys[2], "the passes with the paper's tooth are prepared");
     }
 
     #[test]

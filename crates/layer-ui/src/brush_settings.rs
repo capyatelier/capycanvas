@@ -92,7 +92,7 @@ impl BrushSettingsSection {
     pub(crate) fn of_setting(id: &str, group_id: &str) -> Self {
         match id {
             "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow" | "follow_direction" | "follow_tilt" | "follow_twist"
-            | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "tilt_gradation" => return Self::Tip,
+            | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "tilt_gradation" | "streak_count" => return Self::Tip,
             "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission"
             | "falloff_distance" => return Self::Stroke,
@@ -128,13 +128,16 @@ impl BrushSettingsSection {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BrushSettingsFold { #[default] More, Paint, Picture }
+pub enum BrushSettingsFold { #[default] More, Paint, Picture, Texture }
 
 impl BrushSettingsFold {
-    pub const ALL: [Self; 3] = [Self::More, Self::Paint, Self::Picture];
+    pub const ALL: [Self; 4] = [Self::Texture, Self::Paint, Self::Picture, Self::More];
 
     fn of_setting(section: BrushSettingsSection, id: &str) -> Self {
-        if section != BrushSettingsSection::Texture { return Self::More; }
+        let own = tool_settings::own_texture_setting(id);
+        if section == BrushSettingsSection::SecondTip && own.is_some_and(tool_settings::choice_basic) { return Self::Texture; }
+        if section != BrushSettingsSection::Texture && own.is_none() { return Self::More; }
+        let id = own.unwrap_or(id);
         match id {
             "grain_depth" | "grain_depth@random" | "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth"
             | "grain_gaps_stay_empty" | "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_relief" | "grain_contact_rim_fade" => Self::Paint,
@@ -215,9 +218,19 @@ pub enum BrushSettingsAction {
         #[serde(default)]
         target: TipTarget,
     },
-    SelectTextureImage { asset: Option<String> },
-    ClearTexture,
-    ImportTexture,
+    SelectTextureImage {
+        #[serde(default)]
+        target: TipTarget,
+        asset: Option<String>,
+    },
+    ClearTexture {
+        #[serde(default)]
+        target: TipTarget,
+    },
+    ImportTexture {
+        #[serde(default)]
+        target: TipTarget,
+    },
     Pictures { library: BrushPictureLibrary },
     PictureGroup { group: Option<BrushPictureGroup> },
     SetType { brush_type: BrushType },
@@ -300,8 +313,19 @@ impl BrushCurveKey {
             .or_else(|| layer_core::ResponseChannel::from_saved_key(key).map(Self::Channel))
     }
 
-    pub fn of_rule(rules: &[layer_core::BrushMapping], index: usize) -> Option<Self> {
-        tool_settings::dynamic_of_rule(rules, index).map(Self::Setting)
+    pub fn of_rule(tip: TipTarget, rules: &[layer_core::BrushMapping], index: usize) -> Option<Self> {
+        tool_settings::dynamic_of_rule(tip, rules, index).map(Self::Setting)
+    }
+    pub(crate) fn drives(self, tip: TipTarget, rules: &[layer_core::BrushMapping], index: usize, has_own_curve: impl Fn(Self) -> bool) -> bool {
+        let own = Self::of_rule(tip, rules, index);
+        match self {
+            Self::Setting(_) => own == Some(self),
+            Self::Channel(_) => false,
+            Self::Input(input) => tip == TipTarget::Primary && PenInput::of(rules[index].sensor) == input && own.is_none_or(|key| !has_own_curve(key)),
+        }
+    }
+    pub(crate) fn shares_curves(self) -> bool {
+        !matches!(self, Self::Setting(id) if tool_settings::dynamic(id).is_some_and(|entry| entry.tip == TipTarget::Second))
     }
 
     pub(crate) fn first(self) -> Self {
@@ -432,13 +456,18 @@ pub struct BrushFields {
     pub second_tip: Option<SavedBrushTip>,
     #[serde(default, deserialize_with = "saved_texture", skip_serializing_if = "Option::is_none")]
     pub texture: Option<SavedBrushTexture>,
+    #[serde(default, deserialize_with = "saved_texture", skip_serializing_if = "Option::is_none")]
+    pub second_texture: Option<SavedBrushTexture>,
     #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub brush_type: Option<BrushType>,
 }
 
 impl BrushFields {
     pub(crate) fn images(&self) -> SavedBrushImages<'_> {
-        SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
+        SavedBrushImages {
+            tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(),
+            texture: self.texture.as_ref(), second_texture: self.second_texture.as_ref(),
+        }
     }
 
     pub(crate) fn uses_picture_color(&self) -> bool {
@@ -457,9 +486,11 @@ impl BrushFields {
                 if let Some(name) = layer_core::tip_masks::tip_id_from_asset(asset).and_then(|id| names.get(id)) { *asset = layer_core::tip_masks::tip_asset_id(name); }
             }
         }
-        if let Some(SavedBrushTexture::Image { asset, .. }) = &mut self.texture
-            && let Some(name) = layer_core::paper::paper_id_from_asset(asset).and_then(|id| names.get(id))
-        { *asset = layer_core::paper::paper_asset_id(name); }
+        for texture in [&mut self.texture, &mut self.second_texture].into_iter().flatten() {
+            if let SavedBrushTexture::Image { asset, .. } = texture
+                && let Some(name) = layer_core::paper::paper_id_from_asset(asset).and_then(|id| names.get(id))
+            { *asset = layer_core::paper::paper_asset_id(name); }
+        }
     }
 }
 
@@ -468,11 +499,19 @@ pub struct SavedBrushImages<'a> {
     pub tip: Option<&'a SavedBrushTip>,
     pub second_tip: Option<&'a SavedBrushTip>,
     pub texture: Option<&'a SavedBrushTexture>,
+    pub second_texture: Option<&'a SavedBrushTexture>,
 }
 
-impl SavedBrushImages<'_> {
+impl<'a> SavedBrushImages<'a> {
+    pub(crate) fn with_texture(self, target: TipTarget, texture: &'a SavedBrushTexture) -> Self {
+        match target {
+            TipTarget::Primary => Self { texture: Some(texture), ..self },
+            TipTarget::Second => Self { second_texture: Some(texture), ..self },
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.tip.is_none() && self.second_tip.is_none() && self.texture.is_none()
+        self.tip.is_none() && self.second_tip.is_none() && self.texture.is_none() && self.second_texture.is_none()
     }
 }
 
@@ -726,12 +765,12 @@ pub(crate) fn dropped_settings_for_type(
             push(control.label);
         }
     }
-    for choice in tool_settings::CHOICES {
+    for choice in tool_settings::CHOICES.iter() {
         if choice.applies(before)
             && !choice.applies(after)
             && tool_settings::choice_in_use(choice.id, before)
         {
-            push(localizer.text(choice.label));
+            push(tool_settings::named(choice.id, choice.label, localizer));
         }
     }
     if tool_settings::color_mixing_visible(before)
@@ -809,6 +848,13 @@ impl TipTarget {
         }
     }
 
+    pub fn texture_id(self) -> &'static str {
+        match self {
+            Self::Primary => "texture",
+            Self::Second => "second_texture",
+        }
+    }
+
     pub(crate) fn order_id(self) -> &'static str {
         match self {
             Self::Primary => "tip_order",
@@ -857,7 +903,7 @@ fn valid_slot_id(text: &str) -> bool {
     (1..=64).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedBrushTip {
     Round,
@@ -872,12 +918,16 @@ pub enum SavedBrushTip {
         assets: Vec<String>,
         #[serde(default)]
         order: layer_core::BrushTipOrder,
+        #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Vec::is_empty")]
+        weights: Vec<Option<f32>>,
         #[serde(default, deserialize_with = "lenient_picture_colors", skip_serializing_if = "Vec::is_empty")]
         colors: Vec<Option<layer_core::PictureColor>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         slot_ids: Vec<Option<String>>,
     },
 }
+
+fn valid_weight(weight: f32) -> bool { (layer_core::recipe::table::WEIGHT[0]..=layer_core::recipe::table::WEIGHT[1]).contains(&f64::from(weight)) }
 
 pub(crate) fn saved_tip<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<SavedBrushTip>, D::Error> {
     Ok(SavedBrushTip::from_saved(&serde_json::Value::deserialize(deserializer)?))
@@ -898,25 +948,54 @@ impl SavedBrushTip {
     }
 
     pub fn images(assets: Vec<String>, order: layer_core::BrushTipOrder) -> Self {
-        Self::Images { assets, order, colors: Vec::new(), slot_ids: Vec::new() }
+        Self::Images { assets, order, weights: Vec::new(), colors: Vec::new(), slot_ids: Vec::new() }
+    }
+
+    pub(crate) fn weight_at(&self, index: usize) -> Option<f32> {
+        match self {
+            Self::Images { weights, .. } => weights.get(index).copied().flatten().filter(|weight| valid_weight(*weight)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn weight(&self, index: usize) -> f32 { self.weight_at(index).unwrap_or(1.0) }
+
+    pub(crate) fn weighed(self, weight: impl Fn(usize) -> f32) -> Self {
+        match self {
+            Self::Images { assets, order, colors, slot_ids, .. } => {
+                let weights = (0..assets.len()).map(|index| Some(weight(index))).collect();
+                Self::canonical_images(assets, order, weights, colors, slot_ids)
+            }
+            single => single,
+        }
+    }
+
+    pub(crate) fn in_order(self, order: layer_core::BrushTipOrder) -> Self {
+        match self {
+            Self::Round => Self::images(vec![layer_core::ROUGH_BLOB_TIP_ASSET.into()], order),
+            Self::Image { asset, color, slot_id } => Self::canonical_images(vec![asset], order, Vec::new(), vec![color], vec![slot_id]),
+            Self::Images { assets, weights, colors, slot_ids, .. } => Self::canonical_images(assets, order, weights, colors, slot_ids),
+        }
     }
 
     pub(crate) fn with_first_image(self, asset: String) -> Self {
         match self {
-            Self::Images { mut assets, order, mut colors, mut slot_ids } if !assets.is_empty() => {
+            Self::Images { mut assets, order, mut weights, mut colors, mut slot_ids } if !assets.is_empty() => {
                 match assets.iter().position(|existing| *existing == asset) {
                     Some(index) => {
                         assets.swap(0, index);
+                        if weights.len() == assets.len() { weights.swap(0, index); }
                         if colors.len() == assets.len() { colors.swap(0, index); }
                         if slot_ids.len() == assets.len() { slot_ids.swap(0, index); }
                     }
                     None => {
                         assets[0] = asset;
+                        if let Some(first) = weights.first_mut() { *first = None; }
                         if let Some(first) = colors.first_mut() { *first = None; }
                         if let Some(first) = slot_ids.first_mut() { *first = None; }
                     }
                 }
-                Self::canonical_images(assets, order, colors, slot_ids)
+                Self::canonical_images(assets, order, weights, colors, slot_ids)
             }
             _ => Self::image(asset),
         }
@@ -925,16 +1004,20 @@ impl SavedBrushTip {
     pub(crate) fn canonical_images(
         assets: Vec<String>,
         order: layer_core::BrushTipOrder,
+        mut weights: Vec<Option<f32>>,
         mut colors: Vec<Option<layer_core::PictureColor>>,
         mut slot_ids: Vec<Option<String>>,
     ) -> Self {
+        if weights.len() != assets.len() || !weights.iter().any(Option::is_some) {
+            weights.clear();
+        }
         if colors.len() != assets.len() || !colors.iter().any(Option::is_some) {
             colors.clear();
         }
         if slot_ids.len() != assets.len() || !slot_ids.iter().any(Option::is_some) {
             slot_ids.clear();
         }
-        Self::Images { assets, order, colors, slot_ids }
+        Self::Images { assets, order, weights, colors, slot_ids }
     }
 
     fn from_saved(value: &serde_json::Value) -> Option<Self> {
@@ -957,17 +1040,20 @@ impl SavedBrushTip {
             }
             "images" => {
                 let raw_assets = value.get("assets")?.as_array()?;
+                let raw_weights: Vec<f32> = value.get("weights").and_then(|weights| serde_json::from_value(weights.clone()).ok())
+                    .filter(|weights: &Vec<f32>| weights.len() == raw_assets.len() && weights.iter().copied().all(valid_weight)).unwrap_or_default();
                 let raw_colors = value.get("colors").and_then(serde_json::Value::as_array);
                 let raw_ids = value.get("slot_ids").and_then(serde_json::Value::as_array);
-                let (mut assets, mut colors, mut slot_ids) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut assets, mut weights, mut colors, mut slot_ids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for (i, item) in raw_assets.iter().enumerate() {
                     let Some(asset) = item.as_str().filter(|asset| Self::valid_asset(asset)) else { continue };
                     assets.push(asset.to_owned());
+                    weights.push(raw_weights.get(i).copied());
                     colors.push(color_for(asset, raw_colors.and_then(|c| c.get(i))));
                     slot_ids.push(slot_for(raw_ids.and_then(|ids| ids.get(i))));
                 }
                 let order = value.get("order").and_then(|order| serde_json::from_value(order.clone()).ok()).unwrap_or_default();
-                Self::canonical_images(assets, order, colors, slot_ids)
+                Self::canonical_images(assets, order, weights, colors, slot_ids)
             }
             _ => return None,
         };
@@ -978,6 +1064,15 @@ impl SavedBrushTip {
         layer_core::tip_masks::is_builtin_tip(asset)
             || layer_core::tip_masks::tip_id_from_asset(asset)
                 .is_some_and(crate::paper_library::valid_paper_id)
+    }
+
+    pub(crate) fn of_brush(brush: &BrushSnapshot, target: TipTarget) -> Self {
+        let (tip, images) = match (target, &brush.second_brush) {
+            (TipTarget::Primary, _) => (Self::from_brush_primary(brush), &brush.tip_images),
+            (TipTarget::Second, Some(second)) => (Self::from_tip(&second.brush.tip), &second.brush.tip_images),
+            (TipTarget::Second, None) => return tool_settings::second_tip_image(brush).map_or(Self::Round, Self::from_tip),
+        };
+        if images.iter().all(|image| image.weight == 1.0) { tip } else { tip.weighed(|index| images.get(index).map_or(1.0, |image| image.weight)) }
     }
 
     pub(crate) fn from_tip(tip: &layer_core::BrushTip) -> Self {
@@ -991,7 +1086,7 @@ impl SavedBrushTip {
         }
     }
 
-    pub(crate) fn from_brush_primary(brush: &layer_core::BrushSnapshot) -> Self {
+    fn from_brush_primary(brush: &layer_core::BrushSnapshot) -> Self {
         let keep_ids = brush.tip_ids.len() == brush.tip.assets().len()
             && (brush.has_colored_tip() || !brush.tip_images.is_empty());
         let id_at = |i: usize| -> Option<String> {
@@ -1011,17 +1106,14 @@ impl SavedBrushTip {
             layer_core::BrushTip::Masks { assets, order } => {
                 let colors: Vec<_> = (0..assets.len()).map(|i| brush.tip_color(i)).collect();
                 let slot_ids: Vec<_> = (0..assets.len()).map(id_at).collect();
-                Self::canonical_images(assets.iter().map(|a| a.0.to_string()).collect(), *order, colors, slot_ids)
+                Self::canonical_images(assets.iter().map(|a| a.0.to_string()).collect(), *order, Vec::new(), colors, slot_ids)
             }
         }
     }
 
     pub(crate) fn match_default_slots(self, default: &Self) -> Self {
         let default_assets = default.assets();
-        if default_assets.is_empty() {
-            return self;
-        }
-        let match_slots = |assets: &[String], colors: &mut [Option<layer_core::PictureColor>], slot_ids: &mut [Option<String>]| {
+        let match_slots = |assets: &[String], weights: &mut [Option<f32>], colors: &mut [Option<layer_core::PictureColor>], slot_ids: &mut [Option<String>]| {
             let mut used = vec![false; default_assets.len()];
             for (i, asset) in assets.iter().enumerate() {
                 if let Some(id) = slot_ids[i].as_deref()
@@ -1030,6 +1122,7 @@ impl SavedBrushTip {
                     })
                 {
                     used[j] = true;
+                    weights[i] = weights[i].or(Some(default.weight(j)));
                 }
             }
             for (i, asset) in assets.iter().enumerate() {
@@ -1038,6 +1131,7 @@ impl SavedBrushTip {
                 }
                 if let Some(j) = (0..default_assets.len()).find(|&j| !used[j] && default_assets[j] == *asset) {
                     used[j] = true;
+                    weights[i] = weights[i].or(Some(default.weight(j)));
                     slot_ids[i] = default.slot_id_at(j).map(str::to_owned);
                     if colors[i].is_none() {
                         colors[i] = default.color_at(j);
@@ -1050,14 +1144,20 @@ impl SavedBrushTip {
             Self::Image { asset, color, slot_id } => {
                 let mut colors = [color];
                 let mut slot_ids = [slot_id];
-                match_slots(std::slice::from_ref(&asset), &mut colors, &mut slot_ids);
+                match_slots(std::slice::from_ref(&asset), &mut [None], &mut colors, &mut slot_ids);
                 Self::Image { asset, color: colors[0], slot_id: slot_ids[0].take() }
             }
-            Self::Images { assets, order, colors, slot_ids } => {
+            Self::Images { assets, order, weights, colors, slot_ids } => {
+                let mut weights: Vec<_> = (0..assets.len()).map(|i| weights.get(i).copied().flatten()).collect();
                 let mut colors: Vec<_> = (0..assets.len()).map(|i| colors.get(i).copied().flatten()).collect();
                 let mut slot_ids: Vec<_> = (0..assets.len()).map(|i| slot_ids.get(i).cloned().flatten()).collect();
-                match_slots(&assets, &mut colors, &mut slot_ids);
-                Self::canonical_images(assets, order, colors, slot_ids)
+                match_slots(&assets, &mut weights, &mut colors, &mut slot_ids);
+                if (0..default_assets.len()).all(|j| default.weight(j) == 1.0) && weights.iter().all(|weight| weight.unwrap_or(1.0) == 1.0) {
+                    weights.clear();
+                } else {
+                    for weight in &mut weights { *weight = Some(weight.unwrap_or(1.0)); }
+                }
+                Self::canonical_images(assets, order, weights, colors, slot_ids)
             }
         }
     }
@@ -1066,7 +1166,7 @@ impl SavedBrushTip {
         match self {
             Self::Round => Self::Round,
             Self::Image { asset, slot_id, .. } => Self::Image { asset, color: None, slot_id },
-            Self::Images { assets, order, slot_ids, .. } => Self::Images { assets, order, colors: Vec::new(), slot_ids },
+            Self::Images { assets, order, weights, slot_ids, .. } => Self::Images { assets, order, weights, colors: Vec::new(), slot_ids },
         }
     }
 
@@ -1138,6 +1238,7 @@ impl SavedBrushTip {
             _ => Vec::new(),
         };
         crate::tool_settings::set_tip_image_with_ids(brush, tip, &ids);
+        crate::tool_settings::weigh_tip_images(brush, TipTarget::Primary, |index| self.weight_at(index));
         let len = brush.tip.assets().len();
         brush.tip_colors = if self.has_color() && len > 0 {
             (0..len).map(|i| self.color_at(i)).collect()
@@ -1894,8 +1995,8 @@ pub(crate) fn target_setting(target: BrushTarget) -> Option<&'static str> {
 }
 
 pub(crate) fn pen_inputs(brush: &BrushSnapshot, id: &str) -> Vec<PenInput> {
-    let mut inputs = brush.mappings.iter().filter(|mapping| target_setting(mapping.target) == Some(id) && mapping.output_scale != 0.0)
-        .map(|mapping| PenInput::of(mapping.sensor)).collect::<Vec<_>>();
+    let mut inputs = tool_settings::answers(brush).filter(|(setting, rule)| *setting == id && rule.output_scale != 0.0)
+        .map(|(_, rule)| PenInput::of(rule.sensor)).collect::<Vec<_>>();
     inputs.sort_unstable();
     inputs.dedup();
     inputs
@@ -2021,10 +2122,10 @@ fn choice_value(action: &crate::UiAction) -> Option<f32> {
 
 pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, defaults: &BrushSnapshot, overrides: Option<&Overrides>, localizer: &Localizer) -> Option<(&'static str, bool, Arc<str>)> {
     let (ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. }) = option else { return None };
-    let changed = if tool_settings::is_second_tip_setting(id) {
+    let changed = if let Some(follow) = tool_settings::angle_follow(id) {
+        follow.amounts.iter().any(|id| tool_settings::value(brush, id) != tool_settings::value(defaults, id))
+    } else if tool_settings::is_second_tip_setting(id) {
         overrides.is_some_and(|values| values.contains_key(*id))
-    } else if *id == tool_settings::ANGLE_FOLLOW {
-        tool_settings::FOLLOWS.iter().any(|id| tool_settings::value(brush, id) != tool_settings::value(defaults, id))
     } else if *id == tool_settings::TAPER {
         brush.taper.mode != defaults.taper.mode
     } else {
@@ -2051,7 +2152,7 @@ pub(crate) fn default_item<'a>(option: &'a ToolOption, defaults: &BrushSnapshot)
 fn default_choice(option: &ToolOption, defaults: &BrushSnapshot, localizer: &Localizer) -> Option<Arc<str>> {
     match option {
         ToolOption::Checklist { id, .. } => Some(localizer.text(if tool_settings::switched_on(id, tool_settings::value(defaults, id)? == 1.) { MessageId::SETTINGS_ON } else { MessageId::SETTINGS_OFF })),
-        ToolOption::Choice { id: tool_settings::ANGLE_FOLLOW, .. } => Some(tool_settings::follow_label(defaults, localizer)),
+        ToolOption::Choice { id, .. } if tool_settings::angle_follow(id).is_some() => Some(tool_settings::follow_label(id, defaults, localizer)),
         _ => default_item(option, defaults).map(|item| item.label.clone()),
     }
 }
@@ -2140,6 +2241,7 @@ pub struct BrushSettingsView {
     pub tip_well: Option<BrushTipWellView>,
     pub second_tip_well: Option<BrushTipWellView>,
     pub texture_well: Option<BrushTextureWellView>,
+    pub second_texture_well: Option<BrushTextureWellView>,
     pub pen: BrushPenSectionView,
     pub section: BrushSettingsSection,
     pub query: String,
@@ -2203,6 +2305,7 @@ impl BrushSettingsView {
             BrushPictureLibrary::Tip => self.tip_well.as_ref()?.pictures.as_deref(),
             BrushPictureLibrary::SecondTip => self.second_tip_well.as_ref()?.pictures.as_deref(),
             BrushPictureLibrary::Texture => self.texture_well.as_ref().map(|well| &*well.pictures),
+            BrushPictureLibrary::SecondTexture => self.second_texture_well.as_ref().map(|well| &*well.pictures),
         }
     }
     pub fn color(&self, id: &str) -> Option<&BrushSettingsColor> {
@@ -2297,6 +2400,7 @@ pub(crate) fn curve_points_in(curves: &CurveOverrides, key: BrushCurveKey) -> Op
 
 pub(crate) fn follows_shared_curve(live: Option<&CurveOverrides>, saved: Option<&CurveOverrides>, key: BrushCurveKey) -> bool {
     match live.and_then(|live| curve_choice_in(live, key)) {
+        _ if !key.shares_curves() => false,
         Some(choice) => *choice == CurveChoice::Shared,
         None => saved.and_then(|saved| curve_points_in(saved, key)).is_none(),
     }
@@ -2326,8 +2430,9 @@ impl CurveSources<'_> {
         if let BrushCurveKey::Setting(id) = key {
             let own = || tool_settings::dynamic(id).and_then(|entry| tool_settings::rule_of(self.defaults, &entry));
             let shared = BrushCurveKey::Input(input);
-            return match own().filter(|_| curve_points_in(self.saved, shared).is_none()) {
+            return match own().filter(|_| !key.shares_curves() || curve_points_in(self.saved, shared).is_none()) {
                 Some(rule) => curve_points_from_brush_curve(rule.curve),
+                None if !key.shares_curves() => vec![[0.0, 0.0], [1.0, 1.0]],
                 None => self.default_points(shared),
             };
         }
@@ -2335,7 +2440,7 @@ impl CurveSources<'_> {
             .and_then(|native| native.mappings.iter().find(|m| PenInput::of(m.sensor) == input).map(|m| m.curve));
         let rules = &self.defaults.mappings;
         (0..rules.len())
-            .find(|&index| PenInput::of(rules[index].sensor) == input && BrushCurveKey::of_rule(rules, index).is_none_or(|own| curve_points_in(self.saved, own).is_none()))
+            .find(|&index| PenInput::of(rules[index].sensor) == input && BrushCurveKey::of_rule(TipTarget::Primary, rules, index).is_none_or(|own| curve_points_in(self.saved, own).is_none()))
             .map(|index| rules[index].curve)
             .or_else(native)
             .map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], curve_points_from_brush_curve)
@@ -2505,8 +2610,8 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub default_curves: &'a CurveOverrides,
     pub tip_override: Option<&'a SavedBrushTip>,
     pub second_tip_override: Option<&'a SavedBrushTip>,
-    pub texture_override: Option<&'a SavedBrushTexture>,
-    pub default_texture: &'a SavedBrushTexture,
+    pub texture_overrides: [Option<&'a SavedBrushTexture>; 2],
+    pub default_textures: &'a [SavedBrushTexture; 2],
     pub default_brush_type: Option<BrushType>,
     pub tip_library: &'a [crate::paper_library::PaperEntry],
     pub paper_library: &'a [crate::paper_library::PaperEntry],
@@ -2569,6 +2674,7 @@ pub(crate) fn unavailable_view(
         tip_well: None,
         second_tip_well: None,
         texture_well: None,
+        second_texture_well: None,
         pen: BrushPenSectionView {
             note: Arc::from(""),
             add_setting_label: Arc::from(""),
@@ -2826,7 +2932,7 @@ pub(crate) fn view(
         let blocked = if enabled { tool_settings::blocked(id, brush).map(|reason| reason.text(localizer)) } else { Some(asleep(id)) };
         let works = blocked.is_none();
         let in_use = works && tool_settings::choice_in_use(id, brush);
-        let basic = tool_settings::choice_basic(id) && (works || !enabled) || works && settled(id);
+        let basic = tool_settings::own_texture_setting(id).is_none() && (tool_settings::choice_basic(id) && (works || !enabled) || works && settled(id));
         let description = blocked.unwrap_or_else(|| if id == "second_mode" && two_colors {
             localizer.text(MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_TWO_COLORS)
         } else {
@@ -2888,7 +2994,7 @@ pub(crate) fn view(
         ].into_iter().flatten().collect();
         let works = enabled && !disabled;
         let pen_sets = enabled && tool_settings::set_by_pen(setting.id, brush);
-        let basic = (works || pen_sets) && (tool_settings::is_basic(setting.id, input.base_preset, brush) || pen_sets
+        let basic = tool_settings::own_texture_setting(setting.id).is_none() && (works || pen_sets) && (tool_settings::is_basic(setting.id, input.base_preset, brush) || pen_sets
             || settled(setting.id) && !tool_settings::stays_folded(setting.id));
         let in_use = works && (tool_settings::is_in_use(setting.id, brush) || !details.inputs.is_empty());
         let row = BrushSettingRow {
@@ -2983,7 +3089,8 @@ pub(crate) fn view(
                 let mut args = FluentArgs::new();
                 args.set("input", localizer.text(pen_input.label()).to_string());
                 args.set("setting", name.to_string());
-                let label = if sources.follows_shared(BrushCurveKey::Setting(dynamic_id)) {
+                let key = BrushCurveKey::Setting(dynamic_id);
+                let label = if !key.shares_curves() || sources.follows_shared(key) {
                     name.clone()
                 } else {
                     localizer.format(MessageId::BRUSH_SETTINGS_PEN_OWN_CURVE, &args).into()
@@ -3043,14 +3150,15 @@ pub(crate) fn view(
                 action: crate::UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: pen_input, key } },
             };
             let curve_menu = (!own_keys.is_empty()).then(|| {
-                let choices: Vec<_> = std::iter::once(choose(shared_key, localizer.text(MessageId::BRUSH_SETTINGS_PEN_SHARED_CURVE)))
+                let shared = own_keys.iter().any(|key| key.shares_curves()).then(|| choose(shared_key, localizer.text(MessageId::BRUSH_SETTINGS_PEN_SHARED_CURVE)));
+                let choices: Vec<_> = shared.into_iter()
                     .chain(bindings.iter().zip(&own_keys).map(|(binding, &key)| choose(key, binding.name.clone())))
                     .collect();
                 BrushPenCurveMenu {
                     label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_CURVE),
                     selected: choices.iter().find(|choice| choice.selected).map(|choice| choice.label.clone()).unwrap_or_default(),
                     choices,
-                    use_shared: (selected.is_setting() && !sources.follows_shared(selected)).then(|| BrushPenCurveChoice {
+                    use_shared: (selected.is_setting() && selected.shares_curves() && !sources.follows_shared(selected)).then(|| BrushPenCurveChoice {
                         label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_USE_SHARED_CURVE),
                         selected: false,
                         action: crate::UiAction::BrushSettings { action: BrushSettingsAction::UseSharedCurve { key: selected } },
@@ -3106,10 +3214,9 @@ pub(crate) fn view(
         unused: pen_unused,
     };
     let tip_well = input.brush.is_stamp().then(|| {
-        let default_tip = SavedBrushTip::from_brush_primary(input.defaults);
-        let current = input.tip_override
-            .cloned()
-            .unwrap_or_else(|| SavedBrushTip::from_brush_primary(input.brush));
+        let of_primary = |brush| SavedBrushTip::of_brush(brush, TipTarget::Primary);
+        let default_tip = of_primary(input.defaults);
+        let current = input.tip_override.cloned().unwrap_or_else(|| of_primary(input.brush));
         tip_well_view(TipTarget::Primary, TipTarget::Primary.labels(words.is_empty()), true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SECOND_MODE_OFF), &session.pictures, &input, localizer, &about, &command)
     });
     let second_mode = tool_settings::shown_second_mode(input.base_preset, input.brush, input.stroke);
@@ -3122,7 +3229,10 @@ pub(crate) fn view(
     let second_tip_well = second_well_mode.map(|(mode, enabled)| {
         let saved = |brush: &BrushSnapshot| {
             let tip = tool_settings::second_tip_image(brush).cloned().unwrap_or(layer_core::BrushTip::AnalyticEllipse);
-            SavedBrushTip::from_tip(&tool_settings::borrowed_second_tip(tool_settings::is_two_colors_mode(mode), &tip, &input.brush.tip).unwrap_or(tip))
+            match tool_settings::borrowed_second_tip(tool_settings::is_two_colors_mode(mode), &tip, &input.brush.tip) {
+                Some(borrowed) => SavedBrushTip::from_tip(&borrowed),
+                None => SavedBrushTip::of_brush(brush, TipTarget::Second),
+            }
         };
         let current = input.second_tip_override.cloned().unwrap_or_else(|| saved(input.brush));
         let default_tip = saved(input.defaults);
@@ -3133,12 +3243,15 @@ pub(crate) fn view(
             group(&mut sections, section, localizer).changed |= well.changed;
         }
     }
-    let texture_well = if tool_settings::takes_texture(input.brush) {
-        let default_texture = input.default_texture.clone();
-        let current_texture = input.texture_override.unwrap_or(input.default_texture).clone();
+    let texture_view = |target: TipTarget| {
+        let shown = tool_settings::part(input.brush, target).is_some_and(tool_settings::takes_texture)
+            && (target == TipTarget::Primary || second_tip_well.is_some());
+        if !shown { return None; }
+        let default_texture = input.default_textures[target as usize].clone();
+        let current_texture = input.texture_overrides[target as usize].unwrap_or(&default_texture).clone();
         let texture_changed = current_texture != default_texture;
         let choose = |asset: Option<&str>| crate::UiAction::BrushSettings {
-            action: BrushSettingsAction::SelectTextureImage { asset: asset.map(str::to_owned) },
+            action: BrushSettingsAction::SelectTextureImage { target, asset: asset.map(str::to_owned) },
         };
         let pick = |id: &str, label: Arc<str>, group| BrushPictureTile {
             selected: current_texture.asset() == Some(id),
@@ -3149,7 +3262,7 @@ pub(crate) fn view(
             .map(|paper| crate::session::effects::resource_label(&paper.label, localizer))
             .or_else(|| input.paper_library.iter().find(|entry| entry.id == id).map(|entry| Arc::from(entry.name.as_str())));
         let document_paper = paper_label(&input.document_paper_key);
-        let menus = crate::brush_pictures::OwnTexture::menus();
+        let menus = crate::brush_pictures::OwnTexture::menus(target);
         let brought = |message, name: Option<&Arc<str>>, values: [u8; 2]| -> Arc<str> {
             let mut args = FluentArgs::new();
             for ((menu, value), arg) in menus.into_iter().zip(values).zip(["placement", "mode"]) {
@@ -3162,7 +3275,7 @@ pub(crate) fn view(
         let mut tiles = Vec::new();
         if input.brush.is_stamp() {
             tiles.push(BrushPictureTile::none(current_texture == SavedBrushTexture::Off, localizer.text(MessageId::RESOURCES_PAPER_NONE),
-                crate::UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture }));
+                crate::UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture { target } }));
         }
         let document_label = localizer.text(MessageId::BRUSH_SETTINGS_TEXTURE_CANVAS_PAPER);
         tiles.push(BrushPictureTile {
@@ -3181,6 +3294,10 @@ pub(crate) fn view(
             let tooltip = brought(MessageId::BRUSH_SETTINGS_PICTURES_BRINGS, Some(&tile.label), texture.menu_values);
             BrushPictureTile { tooltip, preview_side: layer_core::tip_masks::TIP_PREVIEW_SIZE, ..tile }
         }));
+        if target == TipTarget::Second && !tool_settings::is_second_brush_mode(second_mode) {
+            let reason = asleep("second_size");
+            for tile in &mut tiles { (tile.enabled, tile.tooltip) = (false, reason.clone()); }
+        }
         let label_of = |texture: &SavedBrushTexture| tiles.iter().find(|tile| *tile.id == *texture.tile_id()).map(|tile| tile.label.clone());
         let image_label = localizer.text(MessageId::BRUSH_SETTINGS_TEXTURE_IMAGE);
         let default_name = label_of(&default_texture).unwrap_or_else(|| image_label.clone());
@@ -3201,25 +3318,25 @@ pub(crate) fn view(
                 command(
                     MessageId::BRUSH_SETTINGS_RESET_SETTING,
                     crate::UiAction::BrushSettings {
-                        action: BrushSettingsAction::ResetSetting { id: "texture".into() },
+                        action: BrushSettingsAction::ResetSetting { id: target.texture_id().into() },
                     },
                 )
             })
             .into_iter()
             .collect();
-        let texture_group = group(&mut sections, BrushSettingsSection::Texture, localizer);
-        texture_group.changed |= texture_changed;
         Some(BrushTextureWellView {
             label: image_label,
             description: about("texture_image"),
-            pictures: session.pictures.view(BrushPictureLibrary::Texture, tiles, named, (MessageId::BRUSH_SETTINGS_TEXTURE_IMPORT, BrushSettingsAction::ImportTexture), localizer),
+            pictures: session.pictures.view(BrushPictureLibrary::texture(target), tiles, named, (MessageId::BRUSH_SETTINGS_TEXTURE_IMPORT, BrushSettingsAction::ImportTexture { target }), localizer),
             changed: texture_changed,
             default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
             menu,
         })
-    } else {
-        None
     };
+    let [texture_well, second_texture_well] = [TipTarget::Primary, TipTarget::Second].map(texture_view);
+    for (well, section) in [(&texture_well, BrushSettingsSection::Texture), (&second_texture_well, BrushSettingsSection::SecondTip)] {
+        if let Some(well) = well { group(&mut sections, section, localizer).changed |= well.changed; }
+    }
     let brush_type = BrushType::of(input.brush).map(|current| {
         let default = input.default_brush_type.unwrap_or(current);
         let type_changed = current != default;
@@ -3287,7 +3404,7 @@ pub(crate) fn view(
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
         + curve_changes
         + [&tip_well, &second_tip_well].into_iter().flatten().filter(|well| well.changed).count()
-        + usize::from(texture_well.as_ref().is_some_and(|well| well.changed))
+        + [&texture_well, &second_texture_well].into_iter().flatten().filter(|well| well.changed).count()
         + usize::from(brush_type.as_ref().is_some_and(|kind| kind.changed));
     let changes_text: Arc<str> = if changes == 0 { Arc::from("") } else {
         let mut args = FluentArgs::new();
@@ -3298,7 +3415,8 @@ pub(crate) fn view(
         else { sections.first().map_or_else(BrushSettingsSection::default, |group| group.section) };
     let (shown, more) = if words.is_empty() {
         sections.iter().find(|group| group.section == section).map_or((Vec::new(), Vec::new()), |group| {
-            let (page, more) = group.clone().with_page_labels(localizer).page(&session.more, second_tip_well.as_ref().filter(|well| well.on), localizer);
+            let second = (second_tip_well.as_ref().filter(|well| well.on), second_texture_well.as_ref().filter(|well| well.pictures.tiles.iter().any(|tile| tile.enabled)));
+            let (page, more) = group.clone().with_page_labels(localizer).page(&session.more, second, localizer);
             (vec![page], more)
         })
     } else {
@@ -3482,6 +3600,7 @@ pub(crate) fn view(
         tip_well,
         second_tip_well,
         texture_well,
+        second_texture_well,
         pen,
         section,
         query: session.query.clone(),
@@ -3528,6 +3647,10 @@ pub(crate) fn undo_step_tooltip(
     }
 }
 
+fn words_for<'a>(id: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+    aliases(id).iter().chain(tool_settings::own_setting(id).map_or(&[][..], aliases)).copied()
+}
+
 fn aliases(id: &str) -> &'static [&'static str] {
     match id {
         "size" => &["diameter", "minimum diameter"],
@@ -3543,6 +3666,8 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "watercolor_capacity" => &["capacity", "holds", "reservoir", "water", "watercolor"],
         "size_jitter" => &["jitter", "random size", "size jitter", "minimum diameter", "shape dynamics"],
         "rotation_jitter" => &["jitter", "random angle", "angle jitter", "rotation jitter"],
+        "streak_count" | "watercolor_ridge" => &["bristle", "hair", "streaks", "lines"],
+        "point_softness" => &["softness", "point", "edge", "pencil"],
         "flip_x" => &["mirror", "horizontal", "random flip"],
         "flip_y" => &["mirror", "vertical", "random flip"],
         "count" => &["density", "particles", "dabs", "spray", "scatter count"],
@@ -3561,8 +3686,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "wet_edge" => &["wet edges", "wet edge", "edge", "pooling"],
         "burnt_edge" => &["burnt edges", "burn", "edge"],
         "second_mode" | "second_follow" => &["second tip", "dual brush", "dual tip", "spatter"],
-        "second_size" | "second_spacing" | "second_strength" | "second_scatter_across" | "second_scatter_along" | "second_count"
-        | "second_angle" | "second_roundness" | "second_rotation_jitter" => &["second tip", "dual brush", "spatter"],
+        id if tool_settings::is_second_tip_setting(id) => &["second tip", "dual brush", "spatter"],
         "grain_placement" => &["texture", "grain", "movement", "moving", "pattern"],
         "grain_mode" => &["texture", "grain", "blend", "depth"],
         "grain_scale" | "grain_rotation" | "grain_brightness" | "grain_contrast" | "grain_grows" | "grain_turns" | "grain_invert"
@@ -3649,9 +3773,12 @@ impl BrushSettingsGroup {
         }
     }
 
-    pub(crate) fn page(&self, opened: &[(BrushSettingsSection, BrushSettingsFold)], second_tip: Option<&BrushTipWellView>, localizer: &Localizer) -> (Self, Vec<BrushSettingsMore>) {
+    pub(crate) fn page(&self, opened: &[(BrushSettingsSection, BrushSettingsFold)], second: (Option<&BrushTipWellView>, Option<&BrushTextureWellView>), localizer: &Localizer) -> (Self, Vec<BrushSettingsMore>) {
+        let (second_tip, second_texture) = second;
+        let in_texture = |fold| self.section == BrushSettingsSection::SecondTip && matches!(fold, BrushSettingsFold::Paint | BrushSettingsFold::Picture);
+        let texture_open = opened.contains(&(self.section, BrushSettingsFold::Texture));
         let page = Self { actions: self.actions.clone(), ..self.part(|_, basic| basic) };
-        let more = BrushSettingsFold::ALL.into_iter().filter_map(|fold| {
+        let more = BrushSettingsFold::ALL.into_iter().filter(|&fold| texture_open || !in_texture(fold)).filter_map(|fold| {
             let folded = self.part(|id, basic| !basic && BrushSettingsFold::of_setting(self.section, id) == fold);
             let (works, asleep): (Vec<_>, Vec<_>) = folded.items().into_iter().partition(|item| item.enabled());
             let count = works.len() + asleep.len();
@@ -3664,6 +3791,7 @@ impl BrushSettingsGroup {
             };
             let set = works.iter().filter(|item| item.in_use()).count();
             let label = match (fold, second_tip.filter(|_| self.section == BrushSettingsSection::SecondTip)) {
+                (BrushSettingsFold::Texture, _) => localizer.text(BrushSettingsSection::Texture.label()),
                 (BrushSettingsFold::Paint, _) => numbered(MessageId::BRUSH_SETTINGS_MORE_PAINT, count),
                 (BrushSettingsFold::Picture, _) => numbered(MessageId::BRUSH_SETTINGS_MORE_PICTURE, count),
                 (BrushSettingsFold::More, Some(tip)) => {
@@ -3683,7 +3811,11 @@ impl BrushSettingsGroup {
             Some(BrushSettingsMore {
                 fold,
                 label,
-                set: if set > 0 && !open { numbered(MessageId::BRUSH_SETTINGS_FOLDED_SET, set) } else { Arc::from("") },
+                set: match second_texture.filter(|_| fold == BrushSettingsFold::Texture) {
+                    Some(texture) => texture.pictures.name.clone(),
+                    None if set > 0 && !open => numbered(MessageId::BRUSH_SETTINGS_FOLDED_SET, set),
+                    None => Arc::from(""),
+                },
                 tooltip: works.iter().chain(&asleep).map(|item| item.label()).collect::<Vec<_>>().join(", ").into(),
                 open,
                 action: BrushSettingsAction::More { section: self.section, fold },
@@ -3695,12 +3827,12 @@ impl BrushSettingsGroup {
 
     fn with_page_labels(mut self, localizer: &Localizer) -> Self {
         if self.section != BrushSettingsSection::SecondTip { return self; }
-        self.rows.iter_mut().for_each(|row| if let Some(label) = tool_settings::second_tip_label(row.setting.id) { row.setting.label = localizer.text(label); });
+        self.rows.iter_mut().for_each(|row| row.setting.label = tool_settings::own_label(row.setting.id, row.setting.label_id, localizer));
         self.choices.iter_mut().for_each(|choice| {
-            let Some(short) = choice.id().and_then(tool_settings::second_tip_label) else { return };
+            let Some(short) = choice.id().and_then(tool_settings::choice).map(|choice| localizer.text(choice.label)) else { return };
             match &mut choice.option {
-                ToolOption::Choice { label, .. } => *label = localizer.text(short),
-                ToolOption::Checklist { items, .. } => if let Some(item) = items.first_mut() { item.label = localizer.text(short); },
+                ToolOption::Choice { label, .. } => *label = short,
+                ToolOption::Checklist { items, .. } => if let Some(item) = items.first_mut() { item.label = short; },
                 _ => {}
             }
         });
@@ -3710,8 +3842,8 @@ impl BrushSettingsGroup {
     fn matching(&self, words: &[&str]) -> Option<Self> {
         let english = Localizer::shared(crate::UiLanguage::English);
         let whole = found(words, [&*self.label, &*english.text(self.section.label())]);
-        let rows = self.rows.iter().filter(|row| whole || found(words, [&*row.setting.label, &*english.text(row.setting.label_id)]
-            .into_iter().chain(aliases(row.setting.id).iter().copied()))).cloned().collect::<Vec<_>>();
+        let rows = self.rows.iter().filter(|row| whole || found(words, [&*row.setting.label, &*tool_settings::named(row.setting.id, row.setting.label_id, &english)]
+            .into_iter().chain(words_for(row.setting.id)))).cloned().collect::<Vec<_>>();
         let choices = self.choices.iter().filter(|choice| whole || {
             let (ToolOption::Choice { id, label, items, .. } | ToolOption::Checklist { id, label, items, .. }) = &choice.option else { return false };
             let translated = tool_settings::choice(id).map_or_else(Vec::new, |choice| std::iter::once(choice.label)
@@ -3719,7 +3851,7 @@ impl BrushSettingsGroup {
             found(words, std::iter::once(&**label)
                 .chain(items.iter().map(|item| &*item.label))
                 .chain(translated.iter().map(|text| &**text))
-                .chain(aliases(id).iter().copied()))
+                .chain(words_for(id)))
         }).cloned().collect::<Vec<_>>();
         let colors = self.colors.iter().filter(|color| whole || found(words, [&*color.label, &*english.text(MessageId::BRUSH_SETTINGS_SECONDARY_COLOR)].into_iter().chain(aliases(color.id).iter().copied()))).cloned().collect::<Vec<_>>();
         let actions = self.actions.iter().filter(|action| whole || found(words, [&*action.label, &*action.command.localized_label(&english), &*action.description])).cloned().collect::<Vec<_>>();

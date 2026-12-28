@@ -829,7 +829,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         for setting in &self.state.tool_settings {
-            let named = |l: &Localizer, label: Arc<str>| if tool_settings::FOLLOWS.contains(&setting.id) {
+            let named = |l: &Localizer, label: Arc<str>| if tool_settings::angle_follow_of(setting.id).is_some_and(|follow| follow.menu == tool_settings::ANGLE_FOLLOW) {
                 command_text(l, MessageId::COMMANDS_PATH, &[("path", l.text(MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW).to_string()), ("label", label.to_string())]).into()
             } else {
                 label
@@ -837,7 +837,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let item = parameter_entry(
                 format!("tool_setting.{}", setting.id),
                 named(l, setting.label.clone()),
-                &named(&english, english.text(setting.label_id)),
+                &named(&english, tool_settings::named(setting.id, setting.label_id, &english)),
                 l.text(MessageId::COMMANDS_TOOL_SETTINGS),
                 &setting.label,
                 &setting.numeric,

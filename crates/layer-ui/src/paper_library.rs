@@ -407,7 +407,7 @@ impl std::ops::Deref for TilePixels {
 }
 
 pub(crate) enum BrushImportTarget {
-    Apply(u32),
+    Apply(u32, crate::TipTarget),
     Stale,
     Other,
 }
@@ -439,8 +439,8 @@ pub(crate) struct PaperLibrary {
     pub stroke_pinned_textures: BTreeSet<String>,
     pending_tip_imports: BTreeMap<u32, (u32, crate::TipTarget, bool)>,
     latest_tip_import: BTreeMap<(u32, crate::TipTarget), u32>,
-    pending_texture_imports: BTreeMap<u32, u32>,
-    latest_texture_import: BTreeMap<u32, u32>,
+    pending_texture_imports: BTreeMap<u32, (u32, crate::TipTarget)>,
+    latest_texture_import: BTreeMap<(u32, crate::TipTarget), u32>,
     recent_choices: BTreeMap<BrushAssetKind, Vec<String>>,
 }
 impl PaperLibrary {
@@ -568,9 +568,9 @@ impl PaperLibrary {
         self.pending_tip_imports.insert(request, (brush, target, replace_first));
         self.latest_tip_import.insert((brush, target), request);
     }
-    pub fn record_texture_import(&mut self, request: u32, brush: u32) {
-        self.pending_texture_imports.insert(request, brush);
-        self.latest_texture_import.insert(brush, request);
+    pub fn record_texture_import(&mut self, request: u32, brush: u32, target: crate::TipTarget) {
+        self.pending_texture_imports.insert(request, (brush, target));
+        self.latest_texture_import.insert((brush, target), request);
     }
     pub fn take_tip_import(&mut self, request: Option<u32>) -> Option<(u32, crate::TipTarget, bool)> {
         let request = request?;
@@ -584,12 +584,12 @@ impl PaperLibrary {
         let Some(request) = request else {
             return BrushImportTarget::Other;
         };
-        let Some(brush) = self.pending_texture_imports.remove(&request) else {
+        let Some((brush, target)) = self.pending_texture_imports.remove(&request) else {
             return BrushImportTarget::Other;
         };
-        if self.latest_texture_import.get(&brush) == Some(&request) {
-            self.latest_texture_import.remove(&brush);
-            BrushImportTarget::Apply(brush)
+        if self.latest_texture_import.get(&(brush, target)) == Some(&request) {
+            self.latest_texture_import.remove(&(brush, target));
+            BrushImportTarget::Apply(brush, target)
         } else {
             BrushImportTarget::Stale
         }
@@ -600,10 +600,10 @@ impl PaperLibrary {
         {
             self.latest_tip_import.remove(&(brush, target));
         }
-        if let Some(brush) = self.pending_texture_imports.remove(&request)
-            && self.latest_texture_import.get(&brush) == Some(&request)
+        if let Some(texture) = self.pending_texture_imports.remove(&request)
+            && self.latest_texture_import.get(&texture) == Some(&request)
         {
-            self.latest_texture_import.remove(&brush);
+            self.latest_texture_import.remove(&texture);
         }
     }
     pub fn set_tip_entries(&mut self, entries: Vec<PaperEntry>) {

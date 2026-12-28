@@ -206,7 +206,7 @@ fn a_second_brush_holds_every_value_a_second_tip_could_have() {
             let shape = (second.brush.spacing, second.brush.aspect, second.brush.angle_radians, second.brush.shape.follow_direction, second.brush.shape.rotation_jitter);
             assert_eq!(shape, (brush.brush.spacing, brush.brush.aspect, brush.brush.angle_radians, brush.brush.shape.follow_direction, brush.brush.shape.rotation_jitter));
             let scatter = (second.brush.path.jitter_along, second.brush.path.jitter_across, second.brush.shape.count, second.brush.diameter);
-            assert_eq!(scatter, (brush.brush.path.jitter_along, brush.brush.path.jitter_across, brush.brush.shape.count, (brush.size_ratio * f64::from(compiled.brush.diameter)) as f32));
+            assert_eq!(scatter, (brush.brush.path.jitter_along, brush.brush.path.jitter_across, brush.brush.shape.count, brush.resolved_diameter(compiled.brush.diameter)));
             assert_eq!((second.strength, second.brush.tip), (brush.strength, brush.brush.tip));
         }
     }
@@ -622,7 +622,7 @@ fn colored_tips_and_strips_keep_choices_in_saved_state_color_panel_and_double_lo
     assert_eq!(PackManifest::read(&future_manifest).err(), Some(ManifestError::UnsupportedVersion));
 
     let mut strip_tools = ToolMemory::default();
-    strip_tools.set_texture(pb, SavedBrushTexture::Image { asset: strip_asset.clone(), color: Some(PictureColor::SecondColor) }).unwrap();
+    strip_tools.set_texture(pb, TipTarget::Primary, SavedBrushTexture::Image { asset: strip_asset.clone(), color: Some(PictureColor::SecondColor) }).unwrap();
     strip_tools.set_override(pb, "grain_placement", f32::from(layer_core::GrainPlacement::FollowsStroke as u8), &loc).unwrap();
     let mut strip_brush = strip_tools.brush(pb).unwrap();
     assert_eq!(strip_brush.active_ribbon_color(), Some(PictureColor::SecondColor));
@@ -632,7 +632,7 @@ fn colored_tips_and_strips_keep_choices_in_saved_state_color_panel_and_double_lo
 
     let own = strip_tools.duplicate(pb, &loc).unwrap();
     assert_eq!(strip_tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::SecondColor));
-    strip_tools.set_texture(own, SavedBrushTexture::Image { asset: strip_asset, color: Some(PictureColor::Picture) }).unwrap();
+    strip_tools.set_texture(own, TipTarget::Primary, SavedBrushTexture::Image { asset: strip_asset, color: Some(PictureColor::Picture) }).unwrap();
     strip_tools.update_default(own, &loc).unwrap();
     let copy = strip_tools.duplicate(own, &loc).unwrap();
     assert_eq!(strip_tools.brush(copy).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
@@ -663,7 +663,7 @@ fn choosing_own_colored_texture_restores_color_and_leaves_unchanged_brush_intact
 
     let mut tools = ToolMemory::default();
     let own = tools.duplicate(pb, &loc).unwrap();
-    tools.set_texture(own, SavedBrushTexture::Image {
+    tools.set_texture(own, TipTarget::Primary, SavedBrushTexture::Image {
         asset: strip_asset.clone(),
         color: Some(PictureColor::Picture),
     }).unwrap();
@@ -674,17 +674,17 @@ fn choosing_own_colored_texture_restores_color_and_leaves_unchanged_brush_intact
     assert_eq!(tools.textures.get(&own), None);
     assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
 
-    let edits = tools.choose_texture(own, SavedBrushTexture::image(strip_asset.clone()), &loc).unwrap();
+    let edits = tools.choose_texture(own, TipTarget::Primary, SavedBrushTexture::image(strip_asset.clone()), &loc).unwrap();
     assert!(edits.is_empty());
     assert_eq!(tools.brushes[&own].generation, gen_before);
     assert_eq!(tools.textures.get(&own), None);
     assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
 
-    tools.choose_texture(own, SavedBrushTexture::image(other_asset.clone()), &loc).unwrap();
+    tools.choose_texture(own, TipTarget::Primary, SavedBrushTexture::image(other_asset.clone()), &loc).unwrap();
     assert_eq!(tools.textures.get(&own), Some(&SavedBrushTexture::image(other_asset)));
     assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), None);
 
-    tools.choose_texture(own, SavedBrushTexture::image(strip_asset), &loc).unwrap();
+    tools.choose_texture(own, TipTarget::Primary, SavedBrushTexture::image(strip_asset), &loc).unwrap();
     assert_eq!(tools.textures.get(&own), None);
     assert_eq!(tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
 }

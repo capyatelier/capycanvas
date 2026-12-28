@@ -350,7 +350,8 @@ fn generated_saved_documents_set_every_field() {
         let brush=layer_core::default_brush(preset(id).unwrap());
         for control in crate::tool_settings::controls(id,&brush,&english) {
             let key=crate::tool_settings::stored(control.id,&brush);
-            assert!(editing["tools"]["overrides"][id.to_string()].get(key).is_some(),"brush {id} missing {key}");
+            let saved=if crate::tool_settings::tip_image_of(key).is_some() {editing["tools"]["tips"][id.to_string()].get("weights")} else {editing["tools"]["overrides"][id.to_string()].get(key)};
+            assert!(saved.is_some(),"brush {id} missing {key}");
         }
     }
     std::fs::remove_dir_all(directory).unwrap();
@@ -382,6 +383,7 @@ fn complete_editing(english:&Localizer)->EditingState {
     };
     editing.tools.transform_mode = Some(crate::session::operation::TransformMode::Distort);
     let color=editing.colors.foreground;
+    let burlap = || crate::SavedBrushTexture::image(layer_core::paper::paper_asset_id("burlap"));
     for id in brush_ids() {
         let defaults=layer_core::default_brush(preset(id).unwrap());
         let controls=crate::tool_settings::controls(id,&defaults,english);
@@ -396,11 +398,12 @@ fn complete_editing(english:&Localizer)->EditingState {
             editing.tools.set_tip(id, crate::TipTarget::Primary, crate::SavedBrushTip::images(
                 vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()],
                 layer_core::BrushTipOrder::Reverse,
-            )).unwrap();
+            ).weighed(|index| 0.5 + index as f32)).unwrap();
             editing.tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::SPLATTER_TIP_ASSET.into()));
             let modes = crate::tool_settings::usable_second_modes(id, &defaults, crate::tool_settings::StrokeUse::default());
             let mode = modes.iter().rev().copied().find(|&mode| crate::tool_settings::is_second_brush_mode(mode)).or(modes.last().copied()).unwrap();
             editing.tools.set_override(id, "second_mode", f32::from(mode), english).unwrap();
+            if crate::tool_settings::is_second_brush_mode(mode) { editing.tools.set_texture(id, crate::TipTarget::Second, burlap()).unwrap(); }
             editing.tools.set_override(id, "second_follow", 1.0, english).unwrap();
             let configured = editing.tools.brush(id).unwrap();
             for control in crate::tool_settings::controls(id, &configured, english).into_iter().filter(|control| control.id.starts_with("second_") && !controls.iter().any(|set| set.id == control.id)) {
@@ -409,9 +412,7 @@ fn complete_editing(english:&Localizer)->EditingState {
             }
         }
         if crate::tool_settings::reads_texture(&defaults) {
-            editing.tools.set_texture(id, crate::SavedBrushTexture::image(
-                layer_core::paper::paper_asset_id("burlap"),
-            )).unwrap();
+            editing.tools.set_texture(id, crate::TipTarget::Primary, burlap()).unwrap();
         }
         editing.tools.set_curve(id,crate::PenInput::Pressure.into(),vec![[0.,0.],[0.4,0.75],[1.,1.]]).unwrap();
         editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());

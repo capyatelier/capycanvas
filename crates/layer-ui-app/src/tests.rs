@@ -14106,15 +14106,27 @@ fn brush_settings_rows_stand_in_the_order_of_their_page() {
     for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     let area = node_bounds(&host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
-    let t = dialog_spring_ns(true) + 1_000_000;
-    host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 5000.0], t);
-    host.build_scene([1200.0, 900.0], 1.0, Some(true), t + 500_000_000);
-    let tops = snap.brush_settings.as_ref().unwrap().more[0].page.items().into_iter().map(|item| match item {
-        layer_ui::BrushSettingsItem::Choice(choice) => node_bounds(&host, node(B::Choice(choice.id().unwrap()), T::Activate)).y,
-        layer_ui::BrushSettingsItem::Row(row) => node_bounds(&host, node(B::Setting(row.setting.id), T::Slider)).y,
+    let more = snap.brush_settings.as_ref().unwrap().more.iter().find(|more| more.fold == BrushSettingsFold::More).unwrap();
+    let nodes: Vec<_> = more.page.items().into_iter().filter(layer_ui::BrushSettingsItem::enabled).map(|item| match item {
+        layer_ui::BrushSettingsItem::Choice(choice) => [T::Activate, T::Option(0)].map(|target| node(B::Choice(choice.id().unwrap()), target)),
+        layer_ui::BrushSettingsItem::Row(row) => [node(B::Setting(row.setting.id), T::Slider); 2],
         layer_ui::BrushSettingsItem::Color(_) => unreachable!(),
-    }).collect::<Vec<_>>();
-    assert!(tops.len() == 5 && tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
+    }).collect();
+    let body = [area.x + area.width * 0.75, area.y + area.height * 0.7];
+    let mut found = vec![None; nodes.len()];
+    let mut t = dialog_spring_ns(true) + 1_000_000;
+    for _ in 0..40 {
+        let offset = host.latest_layout().scroll_bindings.iter().find(|(_, binding)| binding.viewport_rect.contains(body)).unwrap().1.built_offset_y;
+        let tree = host.build_accessibility_tree();
+        for (found, nodes) in found.iter_mut().zip(&nodes).filter(|(found, _)| found.is_none()) {
+            *found = tree.nodes.iter().find(|(id, _)| nodes.contains(id)).and_then(|(_, node)| node.bounds()).map(|bounds| bounds.y0 as f32 + offset);
+        }
+        host.scroll_event(body, [0.0, 100.0], t);
+        t += 500_000_000;
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+    }
+    let tops: Vec<_> = found.into_iter().map(|top| top.expect("every row is mounted once the page is scrolled")).collect();
+    assert!(tops.len() > 5 && tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
 }
 
 #[test]
@@ -18943,7 +18955,7 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
     let tex_asset = session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().pictures.tiles.iter().filter(|tile| tile.icon.is_none()).nth(1).unwrap().id.to_string();
-    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: Some(tex_asset) } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { target: layer_ui::TipTarget::Primary, asset: Some(tex_asset) } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, hold_due + 200_000);
     assert!(session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().changed);
     click_dialog(&mut host, &mut session, node(B::Pictures(layer_ui::BrushPictureLibrary::Texture), T::Reset), &mut snap, hold_due + 300_000);
@@ -19245,7 +19257,7 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     host.record_submitted_scene(4);
     host.ack_scene_presented(4);
     let tex_import = a11y_click(&mut host, node(B::PictureImport(layer_ui::BrushPictureLibrary::Texture), T::Activate), 4_300_000);
-    let tex_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture });
+    let tex_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture { target: layer_ui::TipTarget::Primary } });
     assert!(tex_import.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == tex_ref)));
 
     session.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();

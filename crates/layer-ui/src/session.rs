@@ -8690,22 +8690,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, erasing)?;
         if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id) {
             let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
-            if !brush.mappings.is_empty() {
-                let mut mappings = brush.mappings.to_vec();
-                for (index, mapping) in mappings.iter_mut().enumerate() {
-                    let own = crate::BrushCurveKey::of_rule(&brush.mappings, index);
-                    let previewed = match drag.key {
-                        crate::BrushCurveKey::Setting(_) => own == Some(drag.key),
-                        crate::BrushCurveKey::Channel(_) => false,
-                        crate::BrushCurveKey::Input(input) => crate::PenInput::of(mapping.sensor) == input
-                            && own.is_none_or(|key| self.tools.follows_shared_curve(id, key)),
-                    };
-                    if previewed {
-                        mapping.curve = compiled;
-                    }
-                }
-                brush.mappings = mappings.into();
-            }
+            let own_curve = |key| !self.tools.follows_shared_curve(id, key);
+            tool_settings::recurve(&mut brush, |tip, rules, index| drag.key.drives(tip, rules, index, own_curve).then_some(compiled));
         }
         self.prepare_brush_tips(&mut brush, true)?;
         brush.diameter = self.state.brush.diameter;
@@ -9028,6 +9014,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut applied = Vec::new();
         let mut edited_any = false;
         let edits: Vec<_> = edits.into_iter().flat_map(|(id, value)| tool_settings::written(id, value, self.engine.configured_brush())).collect();
+        let tip_image = edits.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
         for (id, value) in edits {
             let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
@@ -9043,7 +9030,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if record_history && self.brush_settings.is_some() {
-            self.observe_brush_values(preset);
+            self.observe_brush_edit(preset, tip_image.as_deref());
         }
         if let Some(session) = self.brush_settings.as_mut() {
             session.undo_focus = true;
@@ -11462,6 +11449,7 @@ mod tests {
     include!("second_tip_settings_tests.rs");
     include!("setting_curve_tests.rs");
     include!("pen_response_tests.rs");
+    include!("second_tip_page_tests.rs");
     include!("blending_tests.rs");
     include!("retouch_layer_tests.rs");
 
@@ -12307,7 +12295,7 @@ mod tests {
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: TipTarget::Primary } }).unwrap();
         let tip_req = s.state.requests.iter().rev()
             .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).unwrap();
-        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture { target: crate::TipTarget::Primary } }).unwrap();
         let tex_req = s.state.requests.iter().rev()
             .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::Import { layer: None } }).then_some(r.id)).unwrap();
 

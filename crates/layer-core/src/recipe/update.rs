@@ -52,6 +52,13 @@ fn put_tip(out: &mut Tip, old: Tip, new: Tip, after_tip_ids: &[Arc<str>]) {
     if old.images != new.images {
         let mut kept: Vec<Option<TipImage>> = std::mem::take(&mut out.images).into_iter().map(Some).collect();
         let explicit_ids = after_tip_ids.len() == new.images.len();
+        let carry = |mut existing: TipImage, added: &TipImage| {
+            let same_picture = || old.images.iter().filter(|before| before.image == existing.image);
+            let before = same_picture().find(|before| before.id == existing.id).or_else(|| same_picture().next()).and_then(|before| before.weight);
+            if before.unwrap_or(1.0) != added.weight.unwrap_or(1.0) { existing.weight = added.weight; }
+            existing.color = added.color;
+            existing
+        };
         let mut matched: Vec<Result<TipImage, TipImage>> = new.images.into_iter().map(Err).collect();
         for (i, slot) in matched.iter_mut().enumerate() {
             let Err(added) = slot else { continue };
@@ -60,9 +67,7 @@ fn put_tip(out: &mut Tip, old: Tip, new: Tip, after_tip_ids: &[Arc<str>]) {
             if let Some(at) = kept.iter().position(|existing| {
                 existing.as_ref().is_some_and(|existing| existing.id == target_id && existing.image == added.image)
             }) {
-                let mut existing = kept[at].take().unwrap();
-                existing.color = added.color;
-                *slot = Ok(existing);
+                *slot = Ok(carry(kept[at].take().unwrap(), added));
             }
         }
         for (i, slot) in matched.iter_mut().enumerate() {
@@ -71,9 +76,7 @@ fn put_tip(out: &mut Tip, old: Tip, new: Tip, after_tip_ids: &[Arc<str>]) {
             if let Some(at) = kept.iter().position(|existing| {
                 existing.as_ref().is_some_and(|existing| existing.image == added.image)
             }) {
-                let mut existing = kept[at].take().unwrap();
-                existing.color = added.color;
-                *slot = Ok(existing);
+                *slot = Ok(carry(kept[at].take().unwrap(), added));
             }
         }
         let mut used: Vec<String> = matched.iter().filter_map(|item| item.as_ref().ok().map(|image| image.id.clone())).collect();

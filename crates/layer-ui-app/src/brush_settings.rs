@@ -43,7 +43,6 @@ pub enum BrushItem {
     Library(LibraryItem),
 }
 
-const PICTURE_LIBRARIES: [BrushPictureLibrary; 3] = [BrushPictureLibrary::Tip, BrushPictureLibrary::SecondTip, BrushPictureLibrary::Texture];
 const PEN_POPOVER: &str = "brush-settings-pen-popover";
 
 #[derive(Default)]
@@ -356,7 +355,7 @@ fn library_block(pictures: &BrushPicturesView, phone: bool) -> FormBlock<'_, Dia
 }
 
 fn tile_image(library: BrushPictureLibrary) -> crate::TileImage {
-    if library == BrushPictureLibrary::Texture { crate::TileImage::BrushTexture } else { crate::TileImage::BrushTip }
+    if library.is_texture() { crate::TileImage::BrushTexture } else { crate::TileImage::BrushTip }
 }
 
 fn tiles_block<'a>(host: &'a BrushSettingsHost, pictures: &'a BrushPicturesView, numbered: bool, phone: bool) -> FormBlock<'a, DialogItem> {
@@ -372,13 +371,7 @@ fn tiles_block<'a>(host: &'a BrushSettingsHost, pictures: &'a BrushPicturesView,
 }
 
 fn open_pictures(view: &BrushSettingsView) -> Option<&BrushPicturesView> {
-    let library = match view.section {
-        BrushSettingsSection::Tip => BrushPictureLibrary::Tip,
-        BrushSettingsSection::SecondTip => BrushPictureLibrary::SecondTip,
-        BrushSettingsSection::Texture => BrushPictureLibrary::Texture,
-        _ => return None,
-    };
-    view.pictures(library).filter(|pictures| pictures.open)
+    BrushPictureLibrary::ALL.into_iter().filter(|library| library.section() == view.section).filter_map(|library| view.pictures(library)).find(|pictures| pictures.open)
 }
 
 fn library_head(view: &BrushSettingsView) -> Option<Form<'_, DialogItem>> {
@@ -391,10 +384,14 @@ fn well_blocks<'a>(host: &'a BrushSettingsHost, view: &'a BrushSettingsView, sec
     match section {
         BrushSettingsSection::Tip => if let Some(tip) = &view.tip_well { tip_well_blocks(host, tip, TipTarget::Primary, view.phone, blocks); },
         BrushSettingsSection::SecondTip => if let Some(tip) = &view.second_tip_well { tip_well_blocks(host, tip, TipTarget::Second, view.phone, blocks); },
-        BrushSettingsSection::Texture => if let Some(texture) = &view.texture_well {
-            blocks.extend([library_block(&texture.pictures, view.phone), tiles_block(host, &texture.pictures, false, view.phone)]);
-        },
+        BrushSettingsSection::Texture => texture_well_blocks(host, view, BrushPictureLibrary::Texture, blocks),
         _ => {}
+    }
+}
+
+fn texture_well_blocks<'a>(host: &'a BrushSettingsHost, view: &'a BrushSettingsView, library: BrushPictureLibrary, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    if let Some(pictures) = view.pictures(library) {
+        blocks.extend([library_block(pictures, view.phone), tiles_block(host, pictures, false, view.phone)]);
     }
 }
 
@@ -460,6 +457,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         for more in view.more.iter().filter(|more| more.page.section == group.section) {
             blocks.push(FormBlock::More { id: item(BrushItem::More(more.fold)), label: &more.label, set: &more.set, open: more.open, tooltip: &more.tooltip });
             if more.open {
+                if more.fold == layer_ui::BrushSettingsFold::Texture { texture_well_blocks(host, view, BrushPictureLibrary::SecondTexture, &mut blocks); }
                 let (works, asleep): (Vec<_>, Vec<_>) = more.page.items().into_iter().partition(BrushSettingsItem::enabled);
                 push_items(host, &works, &mut blocks);
                 push_items(host, &asleep, &mut blocks);
@@ -901,7 +899,7 @@ fn paint_panel(
                 tile_requests.push(crate::TileImageRequest { kind, id: id.clone(), side });
             }
         };
-        for pictures in PICTURE_LIBRARIES.into_iter().filter_map(|library| view.pictures(library)) {
+        for pictures in BrushPictureLibrary::ALL.into_iter().filter_map(|library| view.pictures(library)) {
             for tile in pictures.tiles.iter().filter(|tile| tile.icon.is_none()) { push(tile_image(pictures.library), &tile.preview_key, tile.preview_side); }
         }
         for sheet in ["grain_mode", "second_mode"] { push(crate::TileImage::BrushModes, &sheet.into(), layer_ui::BrushModePicture::SHEET_SIDE); }
@@ -1125,6 +1123,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
             BrushPictureLibrary::Tip => &view.tip_well.as_ref()?.images_description,
             BrushPictureLibrary::SecondTip => &view.second_tip_well.as_ref()?.images_description,
             BrushPictureLibrary::Texture => &view.texture_well.as_ref()?.description,
+            BrushPictureLibrary::SecondTexture => &view.second_texture_well.as_ref()?.description,
         },
         (B::PenAmount(id), T::Toggle(_)) => &view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.remove_tooltip,
         (B::PenAmount(id), _) => &view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.amount.details.description,
@@ -1159,6 +1158,7 @@ fn row_menu(view: &BrushSettingsView, brush_item: BrushItem) -> Option<ContextMe
             BrushPictureLibrary::Tip => &view.tip_well.as_ref()?.menu,
             BrushPictureLibrary::SecondTip => &view.second_tip_well.as_ref()?.menu,
             BrushPictureLibrary::Texture => &view.texture_well.as_ref()?.menu,
+            BrushPictureLibrary::SecondTexture => &view.second_texture_well.as_ref()?.menu,
         }, None),
         BrushItem::Type => (&view.brush_type.as_ref()?.menu, None),
         _ => return None,

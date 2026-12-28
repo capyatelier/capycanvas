@@ -1850,13 +1850,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.apply_loaded_paper();
             }
             None => match self.papers.take_texture_import(request) {
-                crate::paper_library::BrushImportTarget::Apply(preset) => {
+                crate::paper_library::BrushImportTarget::Apply(preset, target) => {
                     let asset = layer_core::paper::paper_asset_id(id);
-                    if !self.queue_or_check_workspace_input(crate::brush_library::QueuedBrushInput::TextureImported { preset, asset: asset.clone() })? {
-                        match self.apply_imported_texture_to_brush(preset, asset.clone()) {
+                    if !self.queue_or_check_workspace_input(crate::brush_library::QueuedBrushInput::TextureImported { preset, target, asset: asset.clone() })? {
+                        match self.apply_imported_texture_to_brush(preset, target, asset.clone()) {
                             Ok(()) => {}
                             Err(GateError::Deferred) => {
-                                self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TextureImported { preset, asset });
+                                self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TextureImported { preset, target, asset });
                             }
                             Err(GateError::Failed(error)) => return Err(error),
                         }
@@ -1871,19 +1871,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_brush_settings();
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS | regions::HOST, true))
     }
-    pub(super) fn apply_imported_texture_to_brush(&mut self, preset: u32, asset: String) -> GateResult<()> {
-        if !self.tools.exists(preset) || !self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::takes_texture(&brush)) {
+    pub(super) fn apply_imported_texture_to_brush(&mut self, preset: u32, target: crate::TipTarget, asset: String) -> GateResult<()> {
+        if !self.tools.exists(preset) || !self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::part(&brush, target).is_some_and(crate::tool_settings::takes_texture)) {
             return Ok(());
         }
         let before = self.tools.values(preset);
         self.papers.note_choice(crate::paper_library::BrushAssetKind::Texture, &asset);
-        self.reorder_pictures(crate::BrushPictureLibrary::Texture);
-        self.try_mutate_session(|m| m.tools.choose_texture(preset, crate::SavedBrushTexture::image(asset), m.localization))?;
+        self.reorder_pictures(crate::BrushPictureLibrary::texture(target));
+        self.try_mutate_session(|m| m.tools.choose_texture(preset, target, crate::SavedBrushTexture::image(asset), m.localization))?;
         let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_TEXTURE, preset);
         self.record_brush_values_edit(preset, before, label);
         if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.reconfigure_active_brush()?;
-            self.on_live_brush_texture_edited();
+            self.on_live_brush_texture_edited(target);
         } else {
             self.refresh_tools();
         }

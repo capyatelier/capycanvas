@@ -758,10 +758,10 @@ fn tool_defaults(preset: DefaultBrushPreset, mut brush: BrushSnapshot) -> BrushS
 pub(crate) fn stamp_defaults(preset: DefaultBrushPreset) -> Option<BrushSnapshot> {
     layer_core::stamp_baseline(preset).map(|brush| tool_defaults(preset, brush))
 }
-fn spread_angle_follow(values: &mut BTreeMap<String, f32>, defaults: &BrushSnapshot) {
-    use crate::tool_settings::{ANGLE_FOLLOW, FOLLOWS, edit_value, value};
-    let Some(read) = values.remove(ANGLE_FOLLOW).and_then(|follow| edit_value(defaults, ANGLE_FOLLOW, follow).ok()) else { return };
-    for setting in FOLLOWS {
+fn spread_angle_follow(values: &mut BTreeMap<String, f32>, defaults: &BrushSnapshot, follow: &crate::tool_settings::AngleFollow) {
+    use crate::tool_settings::{edit_value, value};
+    let Some(read) = values.remove(follow.stored).and_then(|stored| edit_value(defaults, follow.stored, stored).ok()) else { return };
+    for setting in follow.amounts {
         if let Some(amount) = value(&read, setting).filter(|&amount| value(defaults, setting) != Some(amount)) {
             values.entry(setting.into()).or_insert(amount);
         }
@@ -1224,6 +1224,8 @@ pub struct ToolMemory {
     pub second_tips: BTreeMap<u32, crate::SavedBrushTip>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::brush_settings::saved_textures", skip_serializing_if = "BTreeMap::is_empty")]
     pub textures: BTreeMap<u32, crate::SavedBrushTexture>,
+    #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::brush_settings::saved_textures", skip_serializing_if = "BTreeMap::is_empty")]
+    pub second_textures: BTreeMap<u32, crate::SavedBrushTexture>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
     pub brush_types: BTreeMap<u32, crate::BrushType>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
@@ -1340,11 +1342,21 @@ fn resolve_curves(
             .unwrap_or_else(|| layer_core::CompiledCurveSet::compile_updating(known, entries()))
     });
     if curves.is_none_or(BTreeMap::is_empty) { return; }
+    if let Some(second) = brush.second_brush.as_mut().filter(|second| !second.brush.mappings.is_empty()) {
+        let mut mappings = second.brush.mappings.to_vec();
+        for (index, mapping) in mappings.iter_mut().enumerate() {
+            let own = crate::BrushCurveKey::of_rule(crate::TipTarget::Second, &second.brush.mappings, index);
+            let Some(points) = own.and_then(|key| crate::brush_settings::curve_points_in(curves?, key)) else { continue };
+            mapping.curve = eval_brush_curve(brush.curve_evaluator, None, points);
+            if let Some(rule) = &mut mapping.rule { Arc::make_mut(rule).curve = None; }
+        }
+        second.brush.mappings = mappings.into();
+    }
     let (mut native, mut mappings) = (None, brush.mappings.to_vec());
     for (index, mapping) in mappings.iter_mut().enumerate().filter(|(_, mapping)| !crate::tool_settings::falls_off(mapping)) {
         let (shared, own) = (
             crate::BrushCurveKey::Input(crate::PenInput::of(mapping.sensor)),
-            crate::BrushCurveKey::of_rule(&brush.mappings, index),
+            crate::BrushCurveKey::of_rule(crate::TipTarget::Primary, &brush.mappings, index),
         );
         let saved_points = |key| saved.and_then(|m| crate::brush_settings::curve_points_in(m, key));
         let live_shared = || curves.and_then(|m| crate::brush_settings::curve_points_in(m, shared));
@@ -1530,6 +1542,11 @@ impl ToolMemory {
         self.set_override_for(id, setting, value, false, localizer)
     }
     pub(crate) fn set_override_for(&mut self, id: u32, setting: &str, value: f32, erasing: bool, localizer: &Localizer) -> Result<(), String> {
+        if let Some((target, index)) = crate::tool_settings::tip_image_of(setting) {
+            let tip = self.tip_of(id, target)?;
+            let weight = |at| if at == index { value } else { tip.weight(at) };
+            return self.set_tip(id, target, tip.clone().weighed(weight));
+        }
         let defaults = self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)?;
         let setting = crate::tool_settings::stored(setting, &defaults);
         let edited = crate::tool_settings::edit(&defaults, setting, value, localizer)?;
@@ -1538,7 +1555,7 @@ impl ToolMemory {
         let before = (!use_eraser).then(|| self.overrides.get(&id).cloned());
         let map = if use_eraser { &mut self.eraser_values } else { &mut self.overrides };
         let values = map.entry(id).or_default();
-        if crate::tool_settings::FOLLOWS.contains(&setting) { spread_angle_follow(values, &defaults); }
+        if let Some(follow) = crate::tool_settings::angle_follow_of(setting) { spread_angle_follow(values, &defaults, follow); }
         if !use_eraser && let Some(superseded) = crate::tool_settings::supersedes(setting) { values.remove(superseded); }
         if edited == defaults || value == default { values.remove(setting); } else { values.insert(setting.into(), value); }
         if values.is_empty() { map.remove(&id); }
@@ -1557,6 +1574,7 @@ impl ToolMemory {
             || self.tips.contains_key(&id)
             || self.second_tips.contains_key(&id)
             || self.textures.contains_key(&id)
+            || self.second_textures.contains_key(&id)
             || self.brush_types.contains_key(&id)
     }
     pub(crate) fn has_any_changes(&self) -> bool {
@@ -1567,6 +1585,7 @@ impl ToolMemory {
             || !self.tips.is_empty()
             || !self.second_tips.is_empty()
             || !self.textures.is_empty()
+            || !self.second_textures.is_empty()
             || !self.brush_types.is_empty()
     }
     pub(crate) fn clear_changes(&mut self, id: u32) -> bool {
@@ -1584,6 +1603,7 @@ impl ToolMemory {
         removed |= self.tips.remove(&id).is_some();
         removed |= self.second_tips.remove(&id).is_some();
         removed |= self.textures.remove(&id).is_some();
+        removed |= self.second_textures.remove(&id).is_some();
         removed |= self.brush_types.remove(&id).is_some();
         if removed {
             self.bump_brush_generation(id);
@@ -1599,6 +1619,7 @@ impl ToolMemory {
         self.tips.clear();
         self.second_tips.clear();
         self.textures.clear();
+        self.second_textures.clear();
         self.brush_types.clear();
         self.refresh_all_compiled_curves();
     }
@@ -1620,6 +1641,7 @@ impl ToolMemory {
         if !target.is_stamp() {
             self.tips.remove(&id);
             self.second_tips.remove(&id);
+            self.second_textures.remove(&id);
         }
         if !crate::tool_settings::takes_texture(target) {
             self.textures.remove(&id);
@@ -1671,12 +1693,34 @@ impl ToolMemory {
             crate::TipTarget::Second => &mut self.second_tips,
         }
     }
+    fn textures_for(&self, target: crate::TipTarget) -> &BTreeMap<u32, crate::SavedBrushTexture> {
+        match target {
+            crate::TipTarget::Primary => &self.textures,
+            crate::TipTarget::Second => &self.second_textures,
+        }
+    }
+    fn textures_for_mut(&mut self, target: crate::TipTarget) -> &mut BTreeMap<u32, crate::SavedBrushTexture> {
+        match target {
+            crate::TipTarget::Primary => &mut self.textures,
+            crate::TipTarget::Second => &mut self.second_textures,
+        }
+    }
+    pub(crate) fn images(&self, id: u32) -> crate::SavedBrushImages<'_> {
+        crate::SavedBrushImages {
+            tip: self.tips.get(&id), second_tip: self.second_tips.get(&id),
+            texture: self.textures.get(&id), second_texture: self.second_textures.get(&id),
+        }
+    }
+    pub(crate) fn type_texture(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTexture, String> {
+        let defaults = self.type_defaults(id)?;
+        Ok(crate::SavedBrushTexture::from_grain(crate::tool_settings::part(&defaults, target).and_then(|part| part.grain.as_ref())))
+    }
+    pub(crate) fn texture_of(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTexture, String> {
+        self.textures_for(target).get(&id).map_or_else(|| self.type_texture(id, target), |texture| Ok(texture.clone()))
+    }
     pub(crate) fn type_tip(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTip, String> {
         let defaults = self.type_defaults(id)?;
-        Ok(match target {
-            crate::TipTarget::Primary => crate::SavedBrushTip::from_brush_primary(&defaults),
-            crate::TipTarget::Second => crate::tool_settings::second_tip_image(&defaults).map_or(crate::SavedBrushTip::Round, crate::SavedBrushTip::from_tip),
-        })
+        Ok(crate::SavedBrushTip::of_brush(&defaults, target))
     }
     pub(crate) fn tip_of(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTip, String> {
         let tip = match self.tips_for(target).get(&id) {
@@ -1704,11 +1748,7 @@ impl ToolMemory {
             return Err("This brush does not support custom tip images".into());
         }
         let default_tip = self.type_tip(id, target)?;
-        let tip = if target == crate::TipTarget::Primary {
-            tip.match_default_slots(&default_tip)
-        } else {
-            tip
-        };
+        let tip = tip.match_default_slots(&default_tip);
         let tips = self.tips_for_mut(target);
         let before = tips.get(&id).cloned();
         if tip == default_tip {
@@ -1724,45 +1764,46 @@ impl ToolMemory {
         if had { self.bump_brush_generation(id); }
         had
     }
-    pub(crate) fn set_texture(&mut self, id: u32, texture: crate::SavedBrushTexture) -> Result<(), String> {
+    pub(crate) fn set_texture(&mut self, id: u32, target: crate::TipTarget, texture: crate::SavedBrushTexture) -> Result<(), String> {
         if !texture.is_valid() {
             return Err("Invalid brush texture image".into());
         }
         let defaults = self.type_defaults(id)?;
-        if !crate::tool_settings::takes_texture(&defaults) {
+        if !crate::tool_settings::part(&defaults, target).is_some_and(crate::tool_settings::takes_texture) {
             return Err("This brush does not read texture images".into());
         }
-        if texture.has_color() && !defaults.is_stamp() {
+        if texture.has_color() && (target == crate::TipTarget::Second || !defaults.is_stamp()) {
             return Err("This brush does not support colored texture images".into());
         }
-        let default_texture = crate::SavedBrushTexture::from_grain(defaults.grain.as_ref());
-        let before = self.textures.get(&id).cloned();
+        let default_texture = self.type_texture(id, target)?;
+        let textures = self.textures_for_mut(target);
+        let before = textures.get(&id).cloned();
         if texture == default_texture {
-            self.textures.remove(&id);
+            textures.remove(&id);
         } else {
-            self.textures.insert(id, texture);
+            textures.insert(id, texture);
         }
-        if self.textures.get(&id) != before.as_ref() { self.bump_brush_generation(id); }
+        if self.textures_for(target).get(&id) != before.as_ref() { self.bump_brush_generation(id); }
         Ok(())
     }
-    pub(crate) fn choose_texture(&mut self, id: u32, texture: crate::SavedBrushTexture, localizer: &Localizer) -> Result<Vec<(String, f32)>, String> {
+    pub(crate) fn choose_texture(&mut self, id: u32, target: crate::TipTarget, texture: crate::SavedBrushTexture, localizer: &Localizer) -> Result<Vec<(String, f32)>, String> {
         use crate::SavedBrushTexture as Texture;
-        let own = Texture::from_grain(self.type_defaults(id)?.grain.as_ref());
+        let own = self.type_texture(id, target)?;
         let texture = match (&texture, &own) {
             (Texture::Image { asset, color: None }, Texture::Image { asset: own_asset, .. })
                 if asset == own_asset => own.clone(),
             _ => texture,
         };
-        let current = self.textures.get(&id).unwrap_or(&own).clone();
+        let current = self.texture_of(id, target)?;
         if texture == current { return Ok(Vec::new()); }
-        let menus = crate::brush_pictures::OwnTexture::menus();
+        let menus = crate::brush_pictures::OwnTexture::menus(target);
         let made_for_a_brush = |texture: &Texture| texture.asset().and_then(crate::brush_pictures::own_texture);
         let brings = |texture: &Texture| made_for_a_brush(texture).filter(|_| *texture != own).map(|own| own.menu_values);
         let before = self.brush(id)?;
         let kept = brings(&current).is_some_and(|brought| brought == menus.map(|menu| menu.value(&before)));
         let returns = texture == own && current != Texture::Off && made_for_a_brush(&own).is_some();
         let off = texture == Texture::Off;
-        if !off { self.set_texture(id, texture.clone())?; }
+        if !off { self.set_texture(id, target, texture.clone())?; }
         let mut edits = Vec::new();
         if kept || returns || brings(&texture).is_some() {
             let defaults = self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)?;
@@ -1774,11 +1815,11 @@ impl ToolMemory {
                 }
             }
         }
-        if off { self.set_texture(id, texture)?; edits.clear(); }
+        if off { self.set_texture(id, target, texture)?; edits.clear(); }
         Ok(edits)
     }
-    pub(crate) fn reset_texture(&mut self, id: u32) -> bool {
-        let had = self.textures.remove(&id).is_some();
+    pub(crate) fn reset_texture(&mut self, id: u32, target: crate::TipTarget) -> bool {
+        let had = self.textures_for_mut(target).remove(&id).is_some();
         if had { self.bump_brush_generation(id); }
         had
     }
@@ -1808,7 +1849,7 @@ impl ToolMemory {
         crate::brush_settings::follows_shared_curve(self.curves.get(&id), self.saved_curves(id), key)
     }
     pub(crate) fn own_curve_keys(&self, id: u32, rules: &[layer_core::BrushMapping]) -> std::collections::BTreeSet<crate::BrushCurveKey> {
-        (0..rules.len()).filter_map(|index| crate::BrushCurveKey::of_rule(rules, index)).filter(|&key| !self.follows_shared_curve(id, key)).collect()
+        (0..rules.len()).filter_map(|index| crate::BrushCurveKey::of_rule(crate::TipTarget::Primary, rules, index)).filter(|&key| !self.follows_shared_curve(id, key)).collect()
     }
     pub(crate) fn refresh_compiled_curves(&mut self, id: u32) {
         let compiled = self.curves.get(&id).filter(|_| self.uses_natural_curves(id)).map(|live| {
@@ -2005,7 +2046,7 @@ impl ToolMemory {
                 return Err("Invalid remembered tool group".into());
             }
         }
-        for &id in self.overrides.keys().chain(self.colors.keys()).chain(self.curves.keys()).chain(self.tips.keys()).chain(self.second_tips.keys()).chain(self.textures.keys()).chain(self.brush_types.keys()) {
+        for &id in self.overrides.keys().chain(self.colors.keys()).chain(self.curves.keys()).chain(self.tips.keys()).chain(self.second_tips.keys()).chain(self.textures.keys()).chain(self.second_textures.keys()).chain(self.brush_types.keys()) {
             self.brush(id)?;
         }
         for &id in self.brush_types.keys() {
@@ -2033,19 +2074,19 @@ impl ToolMemory {
                 return Err("Invalid brush tip image".into());
             }
         }
-        for texture in self.textures.values() {
+        for texture in self.textures.values().chain(self.second_textures.values()) {
             if !texture.is_valid() {
                 return Err("Invalid brush texture image".into());
             }
         }
         Ok(())
     }
-    fn apply_saved_texture(brush: &mut BrushSnapshot, texture: Option<&crate::SavedBrushTexture>) {
-        if let Some(saved_texture) = texture
-            && crate::tool_settings::takes_texture(brush)
-            && saved_texture.is_valid()
+    fn apply_saved_texture(brush: &mut BrushSnapshot, target: crate::TipTarget, texture: Option<&crate::SavedBrushTexture>) {
+        if let Some(saved) = texture.filter(|saved| saved.is_valid())
+            && let Some(part) = crate::tool_settings::part_mut(brush, target).filter(|part| crate::tool_settings::takes_texture(part))
         {
-            saved_texture.apply(brush);
+            saved.apply(part);
+            if target == crate::TipTarget::Second && let Some(grain) = &mut part.grain { grain.color = None; }
         }
     }
     pub(crate) fn retain_settings(
@@ -2053,13 +2094,18 @@ impl ToolMemory {
         mut current: BrushSnapshot,
         rebased: bool,
         texture: Option<&crate::SavedBrushTexture>,
+        second_texture: Option<&crate::SavedBrushTexture>,
         values: &mut BTreeMap<String, f32>,
     ) {
-        Self::apply_saved_texture(&mut current, texture);
+        Self::apply_saved_texture(&mut current, crate::TipTarget::Primary, texture);
+        Self::apply_saved_texture(&mut current, crate::TipTarget::Second, second_texture);
         crate::tool_settings::read_old_stamp_edges(preset, &current, values);
-        let mut dormant_grain = (current.grain.is_none() && crate::tool_settings::takes_texture(&current)).then(|| {
+        let asleep = |target: &crate::TipTarget| crate::tool_settings::part(&current, *target)
+            .is_some_and(|part| part.grain.is_none() && crate::tool_settings::takes_texture(part));
+        let sleeping: Vec<_> = [crate::TipTarget::Primary, crate::TipTarget::Second].into_iter().filter(asleep).collect();
+        let mut dormant_grain = (!sleeping.is_empty()).then(|| {
             let mut woken = current.clone();
-            crate::SavedBrushTexture::DocumentPaper.apply(&mut woken);
+            for target in sleeping { Self::apply_saved_texture(&mut woken, target, Some(&crate::SavedBrushTexture::DocumentPaper)); }
             woken
         });
         let mut unreadable = Vec::new();
@@ -2130,11 +2176,13 @@ impl ToolMemory {
         let known_in = |id: &u32, brushes: &BTreeMap<u32, OwnBrush>| preset(*id).is_ok() || brushes.contains_key(id);
         self.brush_types.retain(|id, _| known_in(id, &self.brushes) && preset(self.brushes.get(id).map_or(*id, OwnBrush::known_base)).ok().is_some_and(|base| crate::BrushType::of(&defaults(base)).is_some()));
         let live_brushes_for_tex = &self.brushes;
-        self.textures.retain(|id, texture| known_in(id, live_brushes_for_tex) && texture.is_valid());
+        for textures in [&mut self.textures, &mut self.second_textures] {
+            textures.retain(|id, texture| known_in(id, live_brushes_for_tex) && texture.is_valid());
+        }
         let mut overrides = std::mem::take(&mut self.overrides);
         overrides.retain(|&id, values| {
             let (Ok(preset), Ok(current)) = (self.base(id), self.type_defaults(id)) else { return false };
-            Self::retain_settings(preset, current, self.brush_types.contains_key(&id), self.textures.get(&id), values);
+            Self::retain_settings(preset, current, self.brush_types.contains_key(&id), self.textures.get(&id), self.second_textures.get(&id), values);
             !values.is_empty()
         });
         self.overrides = overrides;
@@ -2221,13 +2269,15 @@ impl ToolMemory {
         self.drawing = self.drawing.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Drawing));
         self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt));
         for id in self.brushes.keys().copied().collect::<Vec<_>>() { self.wake(id); }
-        for id in self.tips.keys().copied().collect::<Vec<_>>() {
-            if let Ok(default_tip) = self.type_tip(id, crate::TipTarget::Primary)
-                && let Some(tip) = self.tips.remove(&id)
-            {
-                let resolved = tip.match_default_slots(&default_tip);
-                if resolved != default_tip {
-                    self.tips.insert(id, resolved);
+        for target in [crate::TipTarget::Primary, crate::TipTarget::Second] {
+            for id in self.tips_for(target).keys().copied().collect::<Vec<_>>() {
+                if let Ok(default_tip) = self.type_tip(id, target)
+                    && let Some(tip) = self.tips_for_mut(target).remove(&id)
+                {
+                    let resolved = tip.match_default_slots(&default_tip);
+                    if target == crate::TipTarget::Second || resolved != default_tip {
+                        self.tips_for_mut(target).insert(id, resolved);
+                    }
                 }
             }
         }
@@ -2399,6 +2449,7 @@ impl ToolMemory {
                 tip: self.tips.get(&id).cloned(),
                 second_tip: self.second_tips.get(&id).cloned(),
                 texture: self.textures.get(&id).cloned(),
+                second_texture: self.second_textures.get(&id).cloned(),
                 brush_type: self.brush_types.get(&id).copied(),
             },
             eraser_values: self.eraser_values.get(&id).cloned().unwrap_or_default(),
@@ -2438,6 +2489,7 @@ impl ToolMemory {
         self.tips.remove(&id);
         self.second_tips.remove(&id);
         self.textures.remove(&id);
+        self.second_textures.remove(&id);
         self.brush_types.remove(&id);
         self.refresh_compiled_curves(id);
     }
@@ -2561,7 +2613,7 @@ impl ToolMemory {
             Some(look) => look.brush.clone(),
             None => {
                 let empty = BTreeMap::new();
-                let images = crate::SavedBrushImages { tip: self.tips.get(&id), second_tip: self.second_tips.get(&id), texture: None };
+                let images = crate::SavedBrushImages { texture: None, second_texture: None, ..self.images(id) };
                 let mut brush = baseline(base, [(self.overrides.get(&id).unwrap_or(&empty), images, self.brush_types.get(&id).copied())]);
                 finalize_brush(base as u32, &mut brush, None, None, false, None, None, None);
                 brush
@@ -2576,8 +2628,9 @@ impl ToolMemory {
     }
     pub(crate) fn setting_defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
         let mut defaults = self.type_defaults_in(id, space)?;
-        if let Some(texture) = self.textures.get(&id).filter(|_| crate::tool_settings::takes_texture(&defaults)) {
-            texture.apply(&mut defaults);
+        if self.second_textures.contains_key(&id) { crate::tool_settings::add_second_tip_beside_two_colors(&mut defaults); }
+        for target in [crate::TipTarget::Primary, crate::TipTarget::Second] {
+            Self::apply_saved_texture(&mut defaults, target, self.textures_for(target).get(&id));
         }
         Ok(defaults)
     }
@@ -2592,13 +2645,13 @@ impl ToolMemory {
         })
     }
     pub fn brush(&self, id: u32) -> Result<BrushSnapshot, String> {
-        self.brush_textured(id, self.textures.get(&id))
+        self.brush_textured(id, self.images(id))
     }
-    pub(crate) fn brush_textured(&self, id: u32, texture: Option<&crate::SavedBrushTexture>) -> Result<BrushSnapshot, String> {
-        let changed = self.changed(id, self.overrides.get(&id).unwrap_or(&BTreeMap::new()), texture)?;
+    pub(crate) fn brush_textured(&self, id: u32, images: crate::SavedBrushImages) -> Result<BrushSnapshot, String> {
+        let changed = self.changed(id, self.overrides.get(&id).unwrap_or(&BTreeMap::new()), images)?;
         Ok(crate::tool_settings::settled(self.base_id(id), changed))
     }
-    pub(crate) fn changed(&self, id: u32, values: &BTreeMap<String, f32>, texture: Option<&crate::SavedBrushTexture>) -> Result<BrushSnapshot, String> {
+    pub(crate) fn changed(&self, id: u32, values: &BTreeMap<String, f32>, images: crate::SavedBrushImages) -> Result<BrushSnapshot, String> {
         let mut brush = self.defaults(id)?;
         if values.contains_key("watercolor_character_scale")
             && let Some(contact) = brush.contact.as_mut().filter(|contact| contact.fiber_strength == 0.0)
@@ -2608,9 +2661,6 @@ impl ToolMemory {
         }
         let (none, brush_type) = (BTreeMap::new(), self.brush_types.get(&id).copied());
         let colors = self.colors.get(&id).unwrap_or(&none);
-        let images = crate::SavedBrushImages {
-            tip: self.tips.get(&id), second_tip: self.second_tips.get(&id), texture,
-        };
         if !(values.is_empty() && colors.is_empty() && images.is_empty() && brush_type.is_none()) {
             brush = Self::apply_layer(self.base_id(id), brush, values, colors,
                 images, brush_type, None, layer_core::color::RgbSpace::Srgb)?;
@@ -2658,7 +2708,7 @@ impl ToolMemory {
             options.validate().map_err(|_| "Invalid brush options".to_string())?;
             brush.options = (!options.is_default()).then(|| Arc::new(options.clone()));
         }
-        Self::apply_saved_texture(&mut brush, images.texture);
+        Self::apply_saved_texture(&mut brush, crate::TipTarget::Primary, images.texture);
         if let Some(&mode) = values.get("second_mode") {
             if !crate::tool_settings::readable_second_tip_value("second_mode", f64::from(mode)) {
                 return Err("Invalid second tip setting second_mode".into());
@@ -2673,7 +2723,9 @@ impl ToolMemory {
             && saved.is_valid()
         {
             crate::tool_settings::set_second_tip_image(&mut brush, saved.to_brush_tip());
+            crate::tool_settings::weigh_tip_images(&mut brush, crate::TipTarget::Second, |index| saved.weight_at(index));
         }
+        Self::apply_saved_texture(&mut brush, crate::TipTarget::Second, images.second_texture);
         let mut brush = ordered_settings(values)
             .filter(|(setting, _)| setting.as_str() != "second_mode")
             .try_fold(brush, |brush, (setting, &value)| {

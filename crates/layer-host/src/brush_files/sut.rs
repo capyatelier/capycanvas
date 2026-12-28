@@ -1297,7 +1297,7 @@ pub fn read_sut(
                 1 => SavedBrushTip::Image { asset: tip_assets.remove(0), color: tip_colors[0], slot_id: None },
                 _ => {
                     let colors = if tip_colors.iter().any(Option::is_some) { tip_colors } else { Vec::new() };
-                    SavedBrushTip::Images { assets: tip_assets, order, colors, slot_ids: Vec::new() }
+                    SavedBrushTip::Images { assets: tip_assets, order, weights: Vec::new(), colors, slot_ids: Vec::new() }
                 }
             }
         };

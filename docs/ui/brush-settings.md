@@ -124,7 +124,10 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   this drawing, the recent ones and the most used; the order stays while pictures
   are chosen. **All tips** or **All textures** opens the library in place of the
   page, sorted by group and with a group filter, and + imports an image. At most `MAX_BRUSH_TIP_IMAGES` images
-  make a tip.
+  make a tip. With several images in random order, a row under More for each
+  image sets how often it is picked. The frequencies are saved with the images
+  (`weights` in `SavedBrushTip::Images`). A list that is missing or can't be read
+  means the brush's own frequencies, 100 % for most brushes.
 - **Mode pictures.** The Mode menus of Texture and Second tip show what each mode
   paints (`BrushModePicture`), drawn once on the owner's worker with the formulas
   the renderer's tests hold the shaders to (`GrainBlendMode::apply`,
@@ -177,9 +180,10 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   its end, starting at the label column, opens the rest in place on that page
   until the editor closes, and then reads "Fewer settings"
   (`BrushSettingsView::more`, toggled by `BrushSettingsAction::More`). Texture
-  has two, More on paint and edges and More on picture and position, and Second
-  tip's names its tip. A closed one says how many of its settings are in use, and
-  its tooltip names them. A row changes place only when its page opens again.
+  has two, More on paint and edges and More on picture and position. Second tip
+  has its Texture, with the same two inside, and a More that names its tip. A
+  closed one says how many of its settings are in use, and its tooltip names them.
+  A row changes place only when its page opens again.
 - **Form grid.** Each row starts with the eye column aligned with the label
   line (vertically centred on Taper's segmented control), then labels and
   dropdowns share one left edge, slider tracks start 36 px in from the label
@@ -205,7 +209,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   twelve ways to join a second brush. Two colors is for wet stamps that paint
   color and don't have a second brush as well. On a layer or selection mask the
   brush paints with its first tip alone and only Off is usable. Off dims the
-  well and rows and keeps every value. A stored mode the brush can't use shows
+  well and rows and keeps every value. The second tip has its own strength,
+  spacing, scatter, texture and pen responses. Each is an ordinary setting read
+  from and written to the second tip (`tool_settings::SECOND_TIP_SETTINGS` pairs
+  the `second_` id with the setting's own), and its responses keep their own
+  curves and never follow the shared one. Two colors uses only the image and
+  Mode strength. A stored mode the brush can't use shows
   as Off, with the stored value unchanged.
 - **Edges and pressure.** Every stamp brush has Wet edge (Blending); it is a main
   control of Tea and Coffee Gouache Wash, and it dims while the brush mixes

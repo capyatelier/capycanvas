@@ -925,6 +925,8 @@ pub struct BrushFieldChanges {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<(Option<crate::SavedBrushTexture>, Option<crate::SavedBrushTexture>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_texture: Option<(Option<crate::SavedBrushTexture>, Option<crate::SavedBrushTexture>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_type: Option<(Option<crate::BrushType>, Option<crate::BrushType>)>,
 }
 
@@ -937,13 +939,15 @@ impl BrushFieldChanges {
             tip: diff_opt_field(&before.tip, &after.tip),
             second_tip: diff_opt_field(&before.second_tip, &after.second_tip),
             texture: diff_opt_field(&before.texture, &after.texture),
+            second_texture: diff_opt_field(&before.second_texture, &after.second_texture),
             brush_type: diff_opt_field(&before.brush_type, &after.brush_type),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.settings.is_empty() && self.colors.is_empty() && self.curves.is_empty()
-            && self.tip.is_none() && self.second_tip.is_none() && self.texture.is_none() && self.brush_type.is_none()
+            && self.tip.is_none() && self.second_tip.is_none() && self.texture.is_none() && self.second_texture.is_none()
+            && self.brush_type.is_none()
     }
 
     fn merge(&mut self, next: Self) {
@@ -953,6 +957,7 @@ impl BrushFieldChanges {
         merge_opt_delta(&mut self.tip, next.tip);
         merge_opt_delta(&mut self.second_tip, next.second_tip);
         merge_opt_delta(&mut self.texture, next.texture);
+        merge_opt_delta(&mut self.second_texture, next.second_texture);
         merge_opt_delta(&mut self.brush_type, next.brush_type);
     }
 
@@ -962,9 +967,7 @@ impl BrushFieldChanges {
         settings: Option<&BTreeMap<String, f32>>,
         colors: Option<&BTreeMap<String, layer_core::color::RgbColor>>,
         curves: Option<&crate::CurveOverrides>,
-        tip: Option<&crate::SavedBrushTip>,
-        second_tip: Option<&crate::SavedBrushTip>,
-        texture: Option<&crate::SavedBrushTexture>,
+        images: crate::SavedBrushImages,
         brush_type: Option<crate::BrushType>,
         redo: bool,
         skip_working: bool,
@@ -976,9 +979,10 @@ impl BrushFieldChanges {
         settings_ok
             && check_nested_map(colors, &self.colors, redo)
             && check_nested_map(curves, &self.curves, redo)
-            && self.tip.as_ref().is_none_or(|(b, a)| tip == (if redo { b } else { a }).as_ref())
-            && self.second_tip.as_ref().is_none_or(|(b, a)| second_tip == (if redo { b } else { a }).as_ref())
-            && self.texture.as_ref().is_none_or(|(b, a)| texture == (if redo { b } else { a }).as_ref())
+            && self.tip.as_ref().is_none_or(|(b, a)| images.tip == (if redo { b } else { a }).as_ref())
+            && self.second_tip.as_ref().is_none_or(|(b, a)| images.second_tip == (if redo { b } else { a }).as_ref())
+            && self.texture.as_ref().is_none_or(|(b, a)| images.texture == (if redo { b } else { a }).as_ref())
+            && self.second_texture.as_ref().is_none_or(|(b, a)| images.second_texture == (if redo { b } else { a }).as_ref())
             && self.brush_type.as_ref().is_none_or(|(b, a)| brush_type == *(if redo { b } else { a }))
     }
 
@@ -989,6 +993,7 @@ impl BrushFieldChanges {
         apply_opt_map(&mut current.tips, preset, &self.tip, redo);
         apply_opt_map(&mut current.second_tips, preset, &self.second_tip, redo);
         apply_opt_map(&mut current.textures, preset, &self.texture, redo);
+        apply_opt_map(&mut current.second_textures, preset, &self.second_texture, redo);
         apply_opt_map(&mut current.brush_types, preset, &self.brush_type, redo);
     }
 }
@@ -1047,7 +1052,7 @@ impl BrushValuesDelta {
 
     pub fn single_coalesce_key(&self) -> Option<String> {
         if !self.recipe.is_empty() || !self.eraser_values.is_empty() || !self.overrides.colors.is_empty()
-            || self.overrides.tip.is_some() || self.overrides.second_tip.is_some() || self.overrides.texture.is_some() || self.overrides.brush_type.is_some()
+            || self.overrides.tip.is_some() || self.overrides.second_tip.is_some() || self.overrides.texture.is_some() || self.overrides.second_texture.is_some() || self.overrides.brush_type.is_some()
         {
             return None;
         }
@@ -1080,9 +1085,7 @@ impl BrushValuesDelta {
             current.overrides.get(&preset),
             current.colors.get(&preset),
             current.curves.get(&preset),
-            current.tips.get(&preset),
-            current.second_tips.get(&preset),
-            current.textures.get(&preset),
+            current.images(preset),
             current.brush_types.get(&preset).copied(),
             redo,
             skip_working,
@@ -1377,6 +1380,7 @@ fn brush_values_differ(before: &ToolMemory, after: &ToolMemory, id: u32) -> bool
         || before.tips.get(&id) != after.tips.get(&id)
         || before.second_tips.get(&id) != after.second_tips.get(&id)
         || before.textures.get(&id) != after.textures.get(&id)
+        || before.second_textures.get(&id) != after.second_textures.get(&id)
         || before.brush_types.get(&id) != after.brush_types.get(&id)
         || before.brushes.get(&id).zip(after.brushes.get(&id)).is_some_and(|(before, after)| !same_recipe(id, before, after))
 }
@@ -1433,6 +1437,7 @@ impl BrushHistoryPatch {
             .chain(before.tips.keys()).chain(after.tips.keys())
             .chain(before.second_tips.keys()).chain(after.second_tips.keys())
             .chain(before.textures.keys()).chain(after.textures.keys())
+            .chain(before.second_textures.keys()).chain(after.second_textures.keys())
             .chain(before.brush_types.keys()).chain(after.brush_types.keys())
         {
             let include_working = before.exists(id) != after.exists(id);
@@ -2148,7 +2153,7 @@ pub(crate) struct CommittedBrushStep {
 pub(crate) enum QueuedBrushInput {
     Action(UiAction),
     TipImported { preset: u32, target: crate::TipTarget, asset: String, replace_first: bool },
-    TextureImported { preset: u32, asset: String },
+    TextureImported { preset: u32, target: crate::TipTarget, asset: String },
     CommitSpring,
     ResetBrushes,
     RememberToolSlots,
@@ -2192,7 +2197,7 @@ impl BrushWindowHistory {
         self.redo.clear();
     }
 
-    pub fn observe(&mut self, preset: u32, current: &BrushValues, label: impl FnOnce(Option<&str>) -> String) -> Option<u64> {
+    pub fn observe(&mut self, preset: u32, current: &BrushValues, tip_image: Option<&str>, label: impl FnOnce(Option<&str>) -> String) -> Option<u64> {
         let Some(previous) = self.seen.get(&preset) else {
             self.seen.insert(preset, current.clone());
             return None;
@@ -2203,7 +2208,7 @@ impl BrushWindowHistory {
         if delta.is_empty() {
             return None;
         }
-        let single = delta.single_coalesce_key();
+        let single = tip_image.map(str::to_owned).or_else(|| delta.single_coalesce_key());
         let coalesce = single.as_ref().map(|key| BrushCoalesce { preset, key: key.clone() });
         if let Some(key) = &coalesce
             && self.last_coalesce.as_ref() == Some(key)

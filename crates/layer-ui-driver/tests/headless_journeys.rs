@@ -4896,7 +4896,10 @@ fn second_tip_block(view: &layer_ui::BrushSettingsView) -> Option<SecondTipBlock
         _ => None,
     })?;
     Some(SecondTipBlock {
-        rows: page.rows.iter().map(|row| (row.setting.id, row.enabled)).collect(),
+        rows: page.items().into_iter().filter_map(|item| match item {
+            layer_ui::BrushSettingsItem::Row(row) => Some((row.setting.id, row.enabled)),
+            _ => None,
+        }).collect(),
         choices: page.choices.iter().filter_map(|choice| choice.id()).collect(),
         modes: modes.iter().map(|item| (item.label.to_string(), item.selected)).collect(),
         offered: modes.iter().filter(|item| item.disabled_reason.is_none()).map(|item| item.label.to_string()).collect(),
@@ -5009,13 +5012,16 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         let mask = block().unwrap();
         assert_eq!(
             mask.rows,
-            ["second_strength", "second_size", "second_spacing", "second_scatter_across", "second_rotation_jitter"].map(|id| (id, true)),
+            ["second_strength", "second_flow", "second_size", "second_spacing", "second_scatter_across", "second_rotation_jitter", "second_hardness"].map(|id| (id, true)),
             "{theme:?}: Mask rows after the image picker"
         );
         assert_eq!(mask.choices, ["second_mode"], "{theme:?}: Mask choices");
         let view = snap().brush_settings.clone().unwrap();
         let folds = view.more.iter().map(|more| (&*more.label, &*more.tooltip)).collect::<Vec<_>>();
-        assert_eq!(folds, [("More on the round tip (5)", "Follows stroke, Scatter along, Tip angle, Roundness, Count")]);
+        assert_eq!(folds, [
+            ("Texture", "Apply texture to, Texture mode, Texture strength, Fill gaps, Interior streaks, Edge softness, Drier edges, Paper tooth, Texture width, Repeat length, Texture scale, Contrast"),
+            ("More on the round tip (18)", "Overlap, Angle follows, Stroke direction, Pen tilt, Pen twist, Extra size, Scatter along, Size variation, Spacing variation, Tip angle, Roundness, Count, Tilt gradation, Count variation, Scatter bias, Radial spray, Flip horizontal, Flip vertical"),
+        ]);
         assert!(view.well(TipTarget::Second).is_some_and(|well| well.shape == layer_ui::BrushTipShape::Round), "{theme:?}: Mask starts with a round second tip");
         let body = [view.bounds.x + view.bounds.width * 0.75, view.bounds.y + view.bounds.height * 0.75];
         let second_image = || headless.accessibility().latest_tree().and_then(|tree| tree.nodes.into_iter()
@@ -5072,7 +5078,7 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         wait_for("a wet brush offers Two colors too", &|block| block.offered == [&JOINS[..], &["Two colors"]].concat());
         let wet = block().unwrap();
         assert_eq!(selected(&wet).as_deref(), Some("Mask"), "{theme:?}: Mask stays on a brush that becomes wet");
-        assert_eq!((&wet.rows, &wet.well), (&mask.rows, &block_of_mask.well), "{theme:?}: the Mask settings stay in use on a wet brush");
+        assert_eq!((&wet.rows, &wet.well), (&block_of_mask.rows, &block_of_mask.well), "{theme:?}: the Mask settings stay in use on a wet brush");
         capture("wet");
 
         pick_mode("Two colors");

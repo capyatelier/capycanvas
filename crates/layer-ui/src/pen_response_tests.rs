@@ -38,7 +38,8 @@ fn saved_edits_of_a_response_the_brush_lost_stay_without_effect() {
 
 #[test]
 fn a_saved_choice_of_angle_follows_paints_the_same_before_and_after_the_first_new_amount() {
-    use tool_settings::{ANGLE_FOLLOW, FOLLOWS, edit_value, value};
+    use tool_settings::{ANGLE_FOLLOW, edit_value, value};
+    let follows = tool_settings::angle_follow(ANGLE_FOLLOW).unwrap().amounts;
     for preset in DefaultBrushPreset::ALL {
         let id = preset as u32;
         let default = crate::ToolMemory::default().brush(id).unwrap();
@@ -55,7 +56,7 @@ fn a_saved_choice_of_angle_follows_paints_the_same_before_and_after_the_first_ne
             assert!(!tools.overrides[&id].contains_key(ANGLE_FOLLOW), "the four amounts replace the choice");
             tools.set_override(id, "follow_twist", value(&before, "follow_twist").unwrap(), &english()).unwrap();
             let back = tools.brush(id).unwrap();
-            assert_eq!(FOLLOWS.map(|id| value(&back, id)), FOLLOWS.map(|id| value(&before, id)));
+            assert_eq!(follows.map(|id| value(&back, id)), follows.map(|id| value(&before, id)));
         }
     }
 }
@@ -71,7 +72,7 @@ fn angle_follows_names_every_turner_and_a_choice_leaves_one() {
         _ => panic!("Angle follows is a menu"),
     };
     let amounts = |s: &UiSession<Recorder>| ["follow_direction", "follow_tilt", "follow_twist"].map(|id| s.state.brush_settings.as_ref().unwrap().row(id).map(|row| (row.setting.value * 100.0).round()));
-    let leads = |s: &UiSession<Recorder>| tool_settings::FOLLOWS.map(|id| tool_settings::is_in_use(id, s.engine.configured_brush()));
+    let leads = |s: &UiSession<Recorder>| tool_settings::angle_follow("angle_follow").unwrap().amounts.map(|id| tool_settings::is_in_use(id, s.engine.configured_brush()));
     assert_eq!((chosen(&s), leads(&s)), (vec!["Direction, Twist".to_string()], [true, false, true, false]));
     let before = amounts(&s);
     assert_eq!((before, menu(&s).changed), ([Some(100.0), Some(0.0), Some(100.0)], false), "a brush shows the amounts it uses");

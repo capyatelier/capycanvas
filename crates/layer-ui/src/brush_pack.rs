@@ -164,17 +164,17 @@ impl PackBrush {
         collect_assets(self.images(), &mut out);
         out
     }
-    pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() } }
+    pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref(), second_texture: None } }
 }
 
 impl PackBrushOverride {
     fn fields(&self) -> BrushFields {
         BrushFields {
             settings: self.settings.clone(), colors: self.colors.clone(), curves: self.curves.clone(), tip: self.tip.clone(),
-            second_tip: self.second_tip.clone(), texture: self.texture.clone(), brush_type: self.brush_type,
+            second_tip: self.second_tip.clone(), texture: self.texture.clone(), brush_type: self.brush_type, ..BrushFields::default()
         }
     }
-    pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() } }
+    pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref(), second_texture: None } }
 }
 
 pub(crate) fn is_absent_options(options: &Option<layer_core::BrushOptions>) -> bool {
@@ -274,12 +274,14 @@ fn collect_picture_uses(images: SavedBrushImages, out: &mut BTreeSet<(PictureUse
             }
         }
     }
-    if let Some(texture) = images.texture
-        && let Some(raw) = texture.asset().and_then(layer_core::paper::paper_id_from_asset)
-        && layer_core::paper::built_in_paper(raw).is_none()
-        && valid_paper_id(raw)
-    {
-        out.insert((PictureUse::texture(texture.color()), raw.to_string()));
+    let textures = [(images.texture, images.texture.and_then(|texture| texture.color())), (images.second_texture, None)];
+    for (texture, color) in textures {
+        if let Some(raw) = texture.and_then(|texture| texture.asset()).and_then(layer_core::paper::paper_id_from_asset)
+            && layer_core::paper::built_in_paper(raw).is_none()
+            && valid_paper_id(raw)
+        {
+            out.insert((PictureUse::texture(color), raw.to_string()));
+        }
     }
 }
 
@@ -320,7 +322,7 @@ fn validate_authored(
         return Err("Invalid brush curve points".into());
     }
     if images.tip.into_iter().chain(images.second_tip).any(|t| !t.is_valid()) { return Err("Invalid brush tip image".into()); }
-    if images.texture.is_some_and(|t| !t.is_valid()) { return Err("Invalid brush texture image".into()); }
+    if images.texture.into_iter().chain(images.second_texture).any(|t| !t.is_valid()) { return Err("Invalid brush texture image".into()); }
     if brush_type.is_some() && BrushType::of(&tools::defaults(base)).is_none() { return Err("This brush cannot change brush type".into()); }
     ToolMemory::configured(base as u32, baseline, settings, saved_settings, colors, curves, saved_curves, images, brush_type, options, layer_core::color::RgbSpace::Srgb)
 }
@@ -562,7 +564,7 @@ impl ToolMemory {
         let mut out = BTreeSet::new();
         for own in self.brushes.values() { collect_assets(own.images(), &mut out); }
         for tip in self.tips.values().chain(self.second_tips.values()) { collect_assets(SavedBrushImages { tip: Some(tip), ..SavedBrushImages::default() }, &mut out); }
-        for tex in self.textures.values() { collect_assets(SavedBrushImages { texture: Some(tex), ..SavedBrushImages::default() }, &mut out); }
+        for tex in self.textures.values().chain(self.second_textures.values()) { collect_assets(SavedBrushImages { texture: Some(tex), ..SavedBrushImages::default() }, &mut out); }
         let pictures = self.brushes.values().filter_map(|own| own.recipe.as_ref()).flat_map(SavedRecipe::pictures);
         pictures.map(|(_, name)| name).chain(out.into_iter().map(|(_, id)| id)).collect()
     }
@@ -857,10 +859,11 @@ impl BrushPack {
             collect_picture_uses(images, &mut needed);
             needed.iter().all(|(used, name)| usable(*used, name))
         };
-        for BrushFields { tip, second_tip, texture, .. } in self.library.iter_mut().flat_map(|library| library.brushes.values_mut()).map(|known| &mut known.changes) {
+        for BrushFields { tip, second_tip, texture, second_texture, .. } in self.library.iter_mut().flat_map(|library| library.brushes.values_mut()).map(|known| &mut known.changes) {
             tip.take_if(|tip| !there(SavedBrushImages { tip: Some(tip), ..SavedBrushImages::default() }));
             second_tip.take_if(|tip| !there(SavedBrushImages { second_tip: Some(tip), ..SavedBrushImages::default() }));
             texture.take_if(|texture| !there(SavedBrushImages { texture: Some(texture), ..SavedBrushImages::default() }));
+            second_texture.take_if(|texture| !there(SavedBrushImages { second_texture: Some(texture), ..SavedBrushImages::default() }));
         }
     }
 
@@ -868,7 +871,7 @@ impl BrushPack {
         let mut out = BTreeSet::new();
         for brush in self.brushes.iter().filter_map(|brush| brush.painted().ok()) {
             let (tip, texture) = (SavedBrushTip::from_tip(&brush.tip), SavedBrushTexture::from_grain(brush.grain.as_ref()));
-            collect_assets(SavedBrushImages { tip: Some(&tip), second_tip: None, texture: Some(&texture) }, &mut out);
+            collect_assets(SavedBrushImages { tip: Some(&tip), texture: Some(&texture), ..SavedBrushImages::default() }, &mut out);
             out.extend(brush.tip.assets().iter().filter_map(|asset| layer_core::recipe::built_in_picture_name(&asset.0)).map(|name| (BrushAssetKind::Tip, name.to_owned())));
         }
         out
@@ -1352,7 +1355,7 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, pack: &BrushPack, mod
             if let Some(r) = tools.sets.remove(&sid) { tools.record_set_tombstone(sid, r.uid); }
         }
         tools.overrides.clear(); tools.colors.clear(); tools.curves.clear(); tools.tips.clear(); tools.second_tips.clear();
-        tools.textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.eraser_values.clear(); tools.set_order.clear(); tools.members.clear();
+        tools.textures.clear(); tools.second_textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.eraser_values.clear(); tools.set_order.clear(); tools.members.clear();
         tools.brushes.keys().copied().filter(|id| !matched_brushes.contains(id)).collect()
     } else { Vec::new() };
     for (target, known) in library.brushes.iter().filter(|(_, known)| **known != LibraryBrush::default()) {

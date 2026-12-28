@@ -208,19 +208,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.select_brush_preserving_use(preset)?;
                             self.on_live_brush_tip_edited(target);
                         }
-                    } else if let brush_settings::SavedBrushTip::Images { assets, colors, slot_ids, .. } = self.tools.tip_of(preset, target)? {
+                    } else if let tip @ brush_settings::SavedBrushTip::Images { .. } = self.tools.tip_of(preset, target)? {
                         let order = self.tools.type_tip(preset, target)?.order().unwrap_or_default();
-                        let next = brush_settings::SavedBrushTip::canonical_images(assets, order, colors, slot_ids);
-                        self.try_mutate_session(|m| m.tools.set_tip(preset, target, next))?;
+                        self.try_mutate_session(|m| m.tools.set_tip(preset, target, tip.in_order(order)))?;
                         self.brush_history.break_coalescing();
                         self.select_brush_preserving_use(preset)?;
                         self.on_live_brush_tip_edited(target);
                     }
-                } else if id == "texture" {
-                    if self.mutate_session(|m| m.tools.reset_texture(preset))? {
+                } else if let Some(target) = [TipTarget::Primary, TipTarget::Second].into_iter().find(|target| id == target.texture_id()) {
+                    if self.mutate_session(|m| m.tools.reset_texture(preset, target))? {
                         self.brush_history.break_coalescing();
                         self.select_brush_preserving_use(preset)?;
-                        self.on_live_brush_texture_edited();
+                        self.on_live_brush_texture_edited(target);
                     }
                 } else if id == "brush_type" {
                     if self.try_mutate_session(|m| m.tools.reset_brush_type(preset))? {
@@ -242,7 +241,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .map(|default| (dynamic, default))
                             .into_iter().collect()
                     } else {
-                        let own = if base == tool_settings::ANGLE_FOLLOW { &tool_settings::FOLLOWS[..] } else { std::slice::from_ref(&base) };
+                        let own = tool_settings::angle_follow(base).map_or(std::slice::from_ref(&base), |follow| &follow.amounts[..]);
                         own.iter().copied().chain(tool_settings::dynamics_of(base).map(|entry| entry.id))
                             .filter_map(|id| Some((id, tool_settings::value(&defaults, id)?)))
                             .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default)).collect()
@@ -518,14 +517,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     },
                     brush_settings::BrushTipShape::Images => {
                         let order = current.order().unwrap_or_default();
-                        if current.assets().is_empty() {
-                            brush_settings::SavedBrushTip::images(vec![layer_core::ROUGH_BLOB_TIP_ASSET.into()], order)
-                        } else {
-                            let assets = current.assets().to_vec();
-                            let colors = (0..assets.len()).map(|i| current.color_at(i)).collect();
-                            let slot_ids = (0..assets.len()).map(|i| current.slot_id_at(i).map(str::to_owned)).collect();
-                            brush_settings::SavedBrushTip::canonical_images(assets, order, colors, slot_ids)
-                        }
+                        current.in_order(order)
                     }
                 };
                 self.reorder_pictures(target.into());
@@ -546,34 +538,29 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let preset = self.state.brush.preset;
                 let current = self.tools.tip_of(preset, target)?;
                 let mut assets = current.assets().to_vec();
+                let mut weights: Vec<_> = (0..assets.len()).map(|i| current.weight_at(i)).collect();
                 let mut colors: Vec<_> = (0..assets.len()).map(|i| current.color_at(i)).collect();
                 let mut slot_ids: Vec<_> = (0..assets.len()).map(|i| current.slot_id_at(i).map(str::to_owned)).collect();
                 let order = current.order().unwrap_or_default();
                 if let Some(pos) = assets.iter().position(|existing| existing == &asset) {
                     if assets.len() > 1 {
                         assets.remove(pos);
+                        weights.remove(pos);
                         colors.remove(pos);
                         slot_ids.remove(pos);
                     }
                 } else if assets.len() < layer_core::MAX_BRUSH_TIP_IMAGES {
                     assets.push(asset);
+                    weights.push(None);
                     colors.push(None);
                     slot_ids.push(None);
                 }
-                self.set_brush_tip(preset, target, brush_settings::SavedBrushTip::canonical_images(assets, order, colors, slot_ids))?;
+                self.set_brush_tip(preset, target, brush_settings::SavedBrushTip::canonical_images(assets, order, weights, colors, slot_ids))?;
             }
             BrushSettingsAction::SetTipOrder { target, order } => {
                 let preset = self.state.brush.preset;
                 let current = self.tools.tip_of(preset, target)?;
-                let next = if current.assets().is_empty() {
-                    brush_settings::SavedBrushTip::images(vec![layer_core::ROUGH_BLOB_TIP_ASSET.into()], order)
-                } else {
-                    let assets = current.assets().to_vec();
-                    let colors = (0..assets.len()).map(|i| current.color_at(i)).collect();
-                    let slot_ids = (0..assets.len()).map(|i| current.slot_id_at(i).map(str::to_owned)).collect();
-                    brush_settings::SavedBrushTip::canonical_images(assets, order, colors, slot_ids)
-                };
-                self.set_brush_tip(preset, target, next)?;
+                self.set_brush_tip(preset, target, current.in_order(order))?;
             }
             BrushSettingsAction::ImportTip { target } => {
                 let preset = self.state.brush.preset;
@@ -585,18 +572,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.papers.record_tip_import(id, preset, target, self.one_tip_image(preset, target));
                 return Ok(self.changed(crate::regions::BRUSH | crate::regions::HOST, false));
             }
-            BrushSettingsAction::SelectTextureImage { .. } | BrushSettingsAction::ClearTexture => {
+            BrushSettingsAction::SelectTextureImage { target, .. } | BrushSettingsAction::ClearTexture { target } => {
                 let preset = self.state.brush.preset;
                 let texture = match action {
-                    BrushSettingsAction::SelectTextureImage { asset } => brush_settings::SavedBrushTexture::from_asset(asset),
+                    BrushSettingsAction::SelectTextureImage { asset, .. } => brush_settings::SavedBrushTexture::from_asset(asset),
                     _ => brush_settings::SavedBrushTexture::Off,
                 };
-                self.note_picture_choice(BrushPictureLibrary::Texture, texture.tile_id());
-                let brought = self.try_mutate_session(|m| m.tools.choose_texture(preset, texture, m.localization))?;
+                self.note_picture_choice(BrushPictureLibrary::texture(target), texture.tile_id());
+                let brought = self.try_mutate_session(|m| m.tools.choose_texture(preset, target, texture, m.localization))?;
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
                 self.select_brush_preserving_use(preset)?;
-                self.on_live_brush_texture_edited();
+                self.on_live_brush_texture_edited(target);
                 self.on_live_brush_settings_edited(brought, None);
             }
             BrushSettingsAction::Pictures { library } => {
@@ -610,14 +597,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::PictureGroup { group } => {
                 self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.pictures.group = group;
             }
-            BrushSettingsAction::ImportTexture => {
+            BrushSettingsAction::ImportTexture { target } => {
                 let preset = self.state.brush.preset;
                 let id = self.reserve_request_id()?;
                 self.queue_host_request(
                     id,
                     HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Import { layer: None } },
                 );
-                self.papers.record_texture_import(id, preset);
+                self.papers.record_texture_import(id, preset, target);
                 return Ok(self.changed(crate::regions::BRUSH | crate::regions::HOST, false));
             }
             BrushSettingsAction::SetType { brush_type } => {
@@ -697,11 +684,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn observe_brush_values(&mut self, preset: u32) {
+    pub(super) fn observe_brush_values(&mut self, preset: u32) { self.observe_brush_edit(preset, None); }
+
+    pub(super) fn observe_brush_edit(&mut self, preset: u32, tip_image: Option<&str>) {
         let current = self.tools.values(preset);
         let brush_title = self.tools.label(preset, &self.state.localization).unwrap_or_default();
         let loc = self.state.localization.clone();
-        if let Some(step_id) = self.brush_history.observe(preset, &current, |key| {
+        if let Some(step_id) = self.brush_history.observe(preset, &current, tip_image, |key| {
             let mut args = fluent_bundle::FluentArgs::new();
             args.set("name", brush_title.as_ref());
             match key {
@@ -1143,15 +1132,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn settle_pictures(&mut self, preset: u32) {
-        let picture = |texture: brush_settings::SavedBrushTexture| vec![texture.tile_id().to_owned()];
+        let picture = |texture: Result<brush_settings::SavedBrushTexture, String>| texture.map(|texture| vec![texture.tile_id().to_owned()]).unwrap_or_default();
         let pictures = |tip: Result<brush_settings::SavedBrushTip, String>| tip.map(|tip| tip.assets().to_vec()).unwrap_or_default();
         let Some(session) = self.brush_settings.as_mut() else { return };
-        let own = self.tools.type_defaults(preset).map(|brush| brush_settings::SavedBrushTexture::from_grain(brush.grain.as_ref())).unwrap_or_default();
-        let current = self.tools.textures.get(&preset).unwrap_or(&own).clone();
-        session.pictures.settle(BrushPictureLibrary::Texture, &picture(current), &picture(own), self.papers.recent_choices(crate::paper_library::BrushAssetKind::Texture));
         for target in [TipTarget::Primary, TipTarget::Second] {
             session.pictures.settle(target.into(), &pictures(self.tools.tip_of(preset, target)), &pictures(self.tools.type_tip(preset, target)),
                 self.papers.recent_choices(crate::paper_library::BrushAssetKind::Tip));
+            session.pictures.settle(BrushPictureLibrary::texture(target), &picture(self.tools.texture_of(preset, target)), &picture(self.tools.type_texture(preset, target)),
+                self.papers.recent_choices(crate::paper_library::BrushAssetKind::Texture));
         }
     }
 
@@ -1173,13 +1161,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let picture = asset.clone();
         let next = match current {
             current if replace_first => current.with_first_image(asset),
-            brush_settings::SavedBrushTip::Images { mut assets, order, mut colors, mut slot_ids } => {
+            brush_settings::SavedBrushTip::Images { mut assets, order, mut weights, mut colors, mut slot_ids } => {
                 if !assets.contains(&asset) && assets.len() < layer_core::MAX_BRUSH_TIP_IMAGES {
                     assets.push(asset);
+                    if !weights.is_empty() { weights.push(None); }
                     if !colors.is_empty() { colors.push(None); }
                     if !slot_ids.is_empty() { slot_ids.push(None); }
                 }
-                brush_settings::SavedBrushTip::canonical_images(assets, order, colors, slot_ids)
+                brush_settings::SavedBrushTip::canonical_images(assets, order, weights, colors, slot_ids)
             }
             _ => brush_settings::SavedBrushTip::image(asset),
         };
@@ -1766,7 +1755,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
             .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
         let choices_for = |brush: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
-            choice.applies(brush)
+            choice.id != "second_follow" && choice.applies(brush)
                 && self.keeps_offering(choice.id, brush)
                 && (!tool_settings::is_color_setting(choice.id)
                     || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))
@@ -1780,9 +1769,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             if choice.toggle {
                 ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), tool_settings::switched_on(choice.id, current == 1))] }
             } else {
-                let items = (choice.id == tool_settings::ANGLE_FOLLOW).then(|| tool_settings::follow_items(brush, localization, |value, label|
+                let items = tool_settings::angle_follow(choice.id).map(|_| tool_settings::follow_items(choice, brush, localization, |value, label|
                     crate::ToolSetItem { label, ..item(choice.id, choice.label, value, value == current) }));
-                dropdown(choice.id, localization.text(choice.label), segmented, items.unwrap_or_else(|| choice.options_for(brush).into_iter()
+                dropdown(choice.id, tool_settings::named(choice.id, choice.label, localization), segmented, items.unwrap_or_else(|| choice.options_for(brush).into_iter()
                     .map(|(value, label)| {
                         let usable = !second_mode || tool_settings::usable_second_modes(self.state.brush.base, brush, stroke).contains(&value);
                         crate::ToolSetItem {
@@ -1810,7 +1799,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let default_curves = self.tools.saved_curves(preset).unwrap_or(&empty_curves);
         let tip_override = self.tools.tips.get(&preset);
         let second_tip_override = self.tools.second_tips.get(&preset);
-        let texture_override = self.tools.textures.get(&preset);
+        let images = self.tools.images(preset);
         let tip_library = self.papers.tip_entries.as_deref().unwrap_or(&[]);
         let paper_library = self.papers.entries.as_deref().unwrap_or(&[]);
         let document_paper_key = self.active_document_paper_key();
@@ -1844,20 +1833,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             Vec::new()
         };
-        let base_texture = brush_settings::SavedBrushTexture::from_grain(raw_defaults.grain.as_ref());
-        let texture_dormant = tool_settings::takes_texture(brush) && brush.grain.is_none();
+        let targets = [TipTarget::Primary, TipTarget::Second];
+        let default_textures = targets.map(|target| self.tools.type_texture(preset, target).unwrap_or_default());
+        let dormant_textures = targets.map(|target| tool_settings::part(brush, target).is_some_and(|part| tool_settings::takes_texture(part) && part.grain.is_none()));
+        let texture_dormant = dormant_textures.contains(&true);
         let second_tip_dormant = tool_settings::waking_second_mode(self.state.brush.base, brush, stroke).is_some();
         let round_dormant = brush.is_stamp() && brush.tip != layer_core::BrushTip::AnalyticEllipse;
         let probes = (texture_dormant || second_tip_dormant || round_dormant).then(|| {
             let mut probe = brush.clone();
             let mut probe_defaults = if texture_dormant { raw_defaults } else { defaults.clone() };
-            if texture_dormant {
-                let waking = base_texture.clone().waking();
-                probe.grain = Some(self.tools.brush_textured(preset, Some(&waking)).ok().and_then(|woken| woken.grain).unwrap_or_default());
-                waking.apply(&mut probe_defaults);
-            }
             tool_settings::wake_second_tip(self.state.brush.base, &mut probe, stroke);
             tool_settings::wake_second_tip(self.state.brush.base, &mut probe_defaults, stroke);
+            for (target, texture) in targets.into_iter().zip(&default_textures).zip(dormant_textures).filter_map(|(pair, dormant)| dormant.then_some(pair)) {
+                let waking = texture.clone().waking();
+                let woken = self.tools.brush_textured(preset, images.with_texture(target, &waking)).ok();
+                let grain = woken.as_ref().and_then(|woken| tool_settings::part(woken, target)?.grain.clone()).unwrap_or_default();
+                if let Some(part) = tool_settings::part_mut(&mut probe, target) { part.grain = Some(grain); }
+                if let Some(part) = tool_settings::part_mut(&mut probe_defaults, target) { waking.apply(part); }
+            }
             if round_dormant {
                 (probe.tip, probe_defaults.tip) = (layer_core::BrushTip::AnalyticEllipse, layer_core::BrushTip::AnalyticEllipse);
             }
@@ -1913,8 +1906,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             default_curves,
             tip_override,
             second_tip_override,
-            texture_override,
-            default_texture: &base_texture,
+            texture_overrides: [images.texture, images.second_texture],
+            default_textures: &default_textures,
             default_brush_type,
             tip_library,
             paper_library,
