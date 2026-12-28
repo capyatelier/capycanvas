@@ -1,6 +1,7 @@
 use super::{OwnerRuntime, OwnerSender, WindowCloseState};
 use crate::capy_app::CapyUiEvent;
 use crate::owner_state::OwnerMsg;
+use ctk_runtime::services::FileHandle;
 use ctk_runtime::state::{Delivery, ShellCmd, UiMsg};
 use layer_host::recovery::{Capture, Notice, RecoverySession, Restored, SessionLayout};
 use layer_host::session_stores::SessionStores;
@@ -79,6 +80,9 @@ pub(super) struct OwnerRecovery {
     saved_keys: Vec<String>,
     active_recovered_tab: Option<u64>,
     launch_notified: bool,
+    adopted: Option<u64>,
+    waiting: Option<RecoveryReply>,
+    opens: Vec<FileHandle>,
 }
 
 #[cfg(test)]
@@ -179,7 +183,7 @@ impl OwnerRecovery {
         Ok(Self {
             lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
             closed: BTreeSet::new(), held: BTreeMap::new(), next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
-            active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false,
+            active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false, adopted: None, waiting: None, opens: Vec::new(),
         })
     }
 
@@ -272,10 +276,27 @@ impl OwnerRuntime {
         let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SessionRecovery(prompt), Delivery::BeforeRender));
     }
 
-    pub(super) fn on_recovery(&mut self, RecoveryReply(done): RecoveryReply) {
+    pub(super) fn open_files(&mut self, files: Vec<FileHandle>) {
+        match self.recovery.as_mut().filter(|recovery| !recovery.launch_notified) {
+            Some(recovery) => recovery.opens.extend(files),
+            None if files.is_empty() => {}
+            None => self.requests.classify_files(files, None),
+        }
+    }
+
+    fn restoring_waits(&self) -> bool { self.close_state == WindowCloseState::Open && self.has_pending_document_request() }
+
+    pub(super) fn resume_restoring(&mut self) {
+        if self.restoring_waits() { return; }
+        if let Some(recovery) = self.recovery.as_mut() && let Some(reply) = recovery.waiting.take() { recovery.owner.send(OwnerMsg::Recovery(reply)); }
+    }
+
+    pub(super) fn on_recovery(&mut self, reply: RecoveryReply) {
+        let waits = reply.opens_drawing() && self.restoring_waits();
         let Some(recovery) = self.recovery.as_mut() else { return };
+        if waits { recovery.waiting = Some(reply); return; }
         recovery.busy = false;
-        match done {
+        match reply.0 {
             Done::Opened { stores, set_aside, unreadable, active_key, saved_keys } => {
                 recovery.set_aside.extend(set_aside);
                 recovery.active_key = active_key;
@@ -350,13 +371,13 @@ impl OwnerRuntime {
     }
 
     fn finish_gallery_recovery_launch(&mut self) {
-        let target_tab = {
+        let (target_tab, files) = {
             let Some(recovery) = self.recovery.as_mut() else { return };
             if recovery.launch_notified {
                 return;
             }
             recovery.launch_notified = true;
-            recovery.active_recovered_tab
+            (recovery.active_recovered_tab, std::mem::take(&mut recovery.opens))
         };
         if self.gallery.launch_pending()
             && let Some(target) = target_tab
@@ -369,6 +390,7 @@ impl OwnerRuntime {
             self.open_gallery_without_launch_drawing();
         }
         self.gallery.settle_launch();
+        self.open_files(files);
     }
 
     fn show_next_set_aside(&mut self) {
@@ -413,6 +435,8 @@ impl OwnerRuntime {
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
         let before = self.restored_tab_after(&drawing.key);
+        let front = self.recovery_placeholder().is_none().then(|| self.drawing_tabs.selected())
+            .filter(|front| self.recovery.as_ref().is_some_and(|recovery| !recovery.launch_notified && recovery.adopted != Some(*front)));
         self.drawing_tabs.adopt_session(&mut self.session, session, false, before);
         let live = self.drawing_tabs.selected();
         self.register_adopted_gallery_tab(live);
@@ -424,6 +448,8 @@ impl OwnerRuntime {
         recovery.stores.as_ref().ok_or("Session recovery stopped")?.install_storage(live, &self.session)?;
         recovery.installed.insert(live);
         recovery.closed.remove(&live);
+        recovery.adopted = Some(live);
+        if let Some(front) = front { self.select_drawing_tab_without_flush(&front.to_string())?; }
         Ok(live)
     }
 

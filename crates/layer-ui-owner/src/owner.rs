@@ -4695,10 +4695,8 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::OpenFiles(files) => {
-                if !files.is_empty() {
-                    self.rt.requests.classify_files(files, None);
-                    *immediate_expedite = true;
-                }
+                self.rt.open_files(files);
+                *immediate_expedite = true;
             }
             OwnerMsg::FileDrop { files, target, position_logical: [x, y] } => {
                 if self.rt.close_state != WindowCloseState::Open || self.rt.window_close_queued {
@@ -5318,6 +5316,7 @@ impl ModelApp for OwnerLoopState {
         if let Some(poll) = self.rt.reply_bench_drain(now_wait) { next.at(poll); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
         self.rt.sync_unsaved_work();
+        self.rt.resume_restoring();
         if let Some(due) = self.rt.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due()) {
             let remaining = due.saturating_duration_since(web_time::Instant::now());
             if remaining.is_zero() { self.rt.checkpoint_recovery(); } else { next.at(now_wait.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)); }

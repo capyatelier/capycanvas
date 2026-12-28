@@ -12944,6 +12944,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn relaunch_after_two_drawings(label: &str) -> (PathBuf, OwnerFixture) {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots(label);
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        {
+            let mut first = launch_with_recovery(&roots, &primary, false);
+            create_named_drawing(&mut first, "Other", None);
+            create_named_drawing(&mut first, "Fern", None);
+            wait_recovery_current(&mut first, &roots, 2);
+            first.send(OwnerMsg::RequestClose);
+            assert!(settle_until(&mut first, |owner| owner.runtime().close_state == WindowCloseState::Closed));
+        }
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        (dir, OwnerFixture::with_gallery_holding([1200, 800], roots, backend, &["capy-recovery"]))
+    }
+
+    fn assert_in_front_of_restored(owner: &mut OwnerFixture, front: &str) {
+        let restored = settle_until(owner, |owner| owner.runtime().snapshot.document.tabs.len() == 3
+            && owner.runtime().recovery.as_ref().is_some_and(|recovery| recovery.is_idle()));
+        owner.settle(64);
+        let tabs: Vec<_> = owner.runtime().snapshot.document.tabs.iter().map(|tab| (tab.title.clone(), tab.active)).collect();
+        assert!(restored && active_tab_title(&owner.runtime().snapshot).is_some_and(|title| title.starts_with(front)), "{tabs:?}");
+    }
+
+    #[test]
+    fn a_file_the_app_starts_with_opens_in_front_of_the_restored_drawings() {
+        for name in ["Harbor.capy", "Sky.png"] {
+            let (dir, mut owner) = relaunch_after_two_drawings("launch-with-file");
+            let path = dir.join(name);
+            if name.ends_with(".capy") {
+                std::fs::write(&path, include_bytes!("../../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
+            } else {
+                let source = layer_core::color::source::rgba8_source([32, 24], |_, _| [40, 120, 200, 255]);
+                layer_color::photo::write_png(&mut std::fs::File::create(&path).unwrap(), &source).unwrap();
+            }
+            owner.send(OwnerMsg::OpenFiles(vec![FileHandle::local(path)]));
+            drive_launch(&mut owner, 100);
+            owner.hold_lane("capy-recovery", false);
+            assert_in_front_of_restored(&mut owner, name.split('.').next().unwrap());
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_drawing_created_during_the_launch_stays_in_front_of_the_restored_drawings() {
+        for created_first in [true, false] {
+            let (dir, mut owner) = relaunch_after_two_drawings("launch-with-new-drawing");
+            drive_launch(&mut owner, 100);
+            if created_first {
+                create_named_drawing(&mut owner, "Study", None);
+                owner.hold_lane("capy-recovery", false);
+            } else {
+                owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+                assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+                owner.hold_lane("capy-recovery", false);
+                drive_launch(&mut owner, 200);
+                let id = owner.session().new_drawing_view().expect("restoring leaves the open dialog alone").id;
+                owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Name { text: "Study".into() } });
+                owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
+            }
+            assert_in_front_of_restored(&mut owner, "Study");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn an_opened_picture_restored_at_launch_stays_behind_the_painters_drawing_and_is_saved_like_a_fresh_one() {
         let (dir, roots) = temp_roots("launch-opened-picture");
