@@ -577,6 +577,215 @@ fn move_tool_nudges_duplicates_and_copies_paths() {
 }
 
 #[test]
+fn move_leave_copy_duplicates_vector_items_and_restores_on_cancel_or_error() {
+    use layer_core::authored::vector::ItemId;
+    let mut s = typing_session();
+    layer(&mut s, LayerAction::NewVector);
+    let vec_layer = s.engine.document().working.occurrence.unwrap();
+    put_paths(&mut s, vec_layer, vec![
+        straight(1, &[[100., 200.], [260., 200.]], false),
+        straight(2, &[[100., 340.], [260., 340.]], false),
+        straight(3, &[[420., 200.], [580., 200.]], false),
+        straight(4, &[[420., 340.], [580., 340.]], false),
+    ]);
+    let obj = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(vec_layer).unwrap().clone();
+    let p0 = |s: &UiSession<Recorder>, id: ItemId| obj(s).path_item(id).unwrap().geometry.subpaths()[0].anchor(0).point();
+    let selected = |s: &UiSession<Recorder>| s.selected_vector_items().map(|v| (*v.items).clone());
+    let drag_pts = |s: &mut UiSession<Recorder>, t: u64, from: [f64; 2], to: [f64; 2]| {
+        let a = surface_at(s, from);
+        let m = surface_at(s, [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])]);
+        let b = surface_at(s, to);
+        press(s, t, &[a, m, b]);
+    };
+
+    invoke(&mut s, CommandId::Move);
+    for (i, (leave_copy, alt_held, expects_copy)) in [(false, false, false), (true, false, true), (false, true, true), (true, true, false)].into_iter().enumerate() {
+        if s.operation.leave_copy != leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+        let before = obj(&s);
+        let steps = s.engine.undo_len();
+        let a = surface_at(&s, [180., 200.]);
+        let b = surface_at(&s, [220., 230.]);
+        s.interaction.modifiers = Modifiers { alt: alt_held, ..Modifiers::default() };
+        let mut down = event(&s, 10 + i as u64 * 10, PenPhase::Down, 0.5);
+        down.surface_position = a;
+        s.pen(down);
+        s.interaction.modifiers = Modifiers { alt: !alt_held, ..Modifiers::default() };
+        let mut mv = event(&s, 11 + i as u64 * 10, PenPhase::Move, 0.5);
+        mv.surface_position = b;
+        s.pen(mv);
+        let mut up = event(&s, 12 + i as u64 * 10, PenPhase::Up, 0.5);
+        up.surface_position = b;
+        s.pen(up);
+        s.interaction.modifiers = Modifiers::default();
+        assert_eq!(s.engine.undo_len(), steps + 1, "{leave_copy}/{alt_held}: one undo step");
+        if expects_copy {
+            assert_eq!(obj(&s).path_count(), before.path_count() + 1, "{leave_copy}/{alt_held}: leaves original and copies");
+            assert_eq!(p0(&s, ItemId(1)), [100., 200.], "{leave_copy}/{alt_held}: original stays put");
+            let copy = *selected(&s).unwrap().iter().next().unwrap();
+            assert_ne!(copy, ItemId(1));
+        } else {
+            assert_eq!(obj(&s).path_count(), before.path_count(), "{leave_copy}/{alt_held}: moves without copying");
+            assert!((p0(&s, ItemId(1))[0] - 140.).abs() < 1.5);
+        }
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(obj(&s), before, "{leave_copy}/{alt_held}: undo restores");
+    }
+
+    if !s.operation.leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+    let before = obj(&s);
+    let steps = s.engine.undo_len();
+    let click = surface_at(&s, [180., 200.]);
+    press(&mut s, 100, &[click, click]);
+    assert_eq!((obj(&s), s.engine.undo_len(), selected(&s)), (before.clone(), steps, Some([ItemId(1)].into())), "click without drag with Leave Copy on selects with no copy or undo");
+
+    let on_first = surface_at(&s, [140., 200.]);
+    let wobbled = Point { x: on_first.x + 1., y: on_first.y };
+    if s.operation.leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+    s.select_vector_items(vec_layer, [ItemId(1), ItemId(2)].into()).unwrap();
+    let mut down = event(&s, 104, PenPhase::Down, 0.5);
+    down.surface_position = on_first;
+    s.pen(down);
+    let mut mv = event(&s, 105, PenPhase::Move, 0.5);
+    mv.surface_position = wobbled;
+    s.pen(mv);
+    assert!(s.engine.backend().vector_motion.as_ref().is_some_and(|m| m.transform.0[4] > 0.), "normal multi-selection drag previews from the first pixel");
+    let mut cancel = event(&s, 106, PenPhase::Cancel, 0.5);
+    cancel.surface_position = wobbled;
+    s.pen(cancel);
+
+    for (idx, (leave_copy, alt_held, expects_narrow)) in [(true, false, true), (false, true, false)].into_iter().enumerate() {
+        if s.operation.leave_copy != leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+        s.select_vector_items(vec_layer, [ItemId(1), ItemId(2)].into()).unwrap();
+        s.interaction.modifiers = Modifiers { alt: alt_held, ..Modifiers::default() };
+        press(&mut s, 110 + idx as u64 * 10, &[on_first, wobbled, wobbled]);
+        s.interaction.modifiers = Modifiers::default();
+        let expect = if expects_narrow { [ItemId(1)].into() } else { [ItemId(1), ItemId(2)].into() };
+        assert_eq!(selected(&s), Some(expect), "{leave_copy}/{alt_held}: 1 px wobble on multi-selection keeps selection rule");
+        assert_eq!((obj(&s), s.engine.undo_len()), (before.clone(), steps), "{leave_copy}/{alt_held}: 1 px wobble leaves no copy or undo");
+    }
+    if !s.operation.leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+
+    let p2 = surface_at(&s, [140., 340.]);
+    press(&mut s, 130, &[p2, p2]);
+    press(&mut s, 140, &[p2, p2]);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "double-click with Leave Copy on opens Edit Points");
+    assert_eq!((obj(&s), s.engine.undo_len()), (before.clone(), steps));
+    invoke(&mut s, CommandId::Move);
+
+    s.select_vector_items(vec_layer, [ItemId(1), ItemId(2)].into()).unwrap();
+    let steps = s.engine.undo_len();
+    drag_pts(&mut s, 150, [140., 200.], [190., 240.]);
+    assert_eq!((obj(&s).path_count(), s.engine.undo_len()), (6, steps + 1), "dragging several items copies all in one step");
+    invoke(&mut s, CommandId::Undo);
+
+    s.select_vector_items(vec_layer, [ItemId(3), ItemId(4)].into()).unwrap();
+    invoke(&mut s, CommandId::GroupObjects);
+    let group_id = *selected(&s).unwrap().iter().next().unwrap();
+    let before_group_drag = obj(&s);
+    let steps = s.engine.undo_len();
+    drag_pts(&mut s, 170, [460., 200.], [510., 240.]);
+    assert_eq!((obj(&s).path_count(), s.engine.undo_len()), (6, steps + 1), "dragging a group copies it in one step");
+    assert_ne!(selected(&s), Some([group_id].into()));
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(obj(&s), before_group_drag);
+
+    let g_pt = surface_at(&s, [460., 200.]);
+    press(&mut s, 190, &[g_pt, g_pt]);
+    press(&mut s, 200, &[g_pt, g_pt]);
+    assert_eq!(s.vector_group_scope(vec_layer), vec![group_id], "double-click enters group with Leave Copy on");
+    let steps = s.engine.undo_len();
+    drag_pts(&mut s, 210, [460., 200.], [500., 230.]);
+    assert_eq!((obj(&s).path_count(), s.engine.undo_len()), (5, steps + 1), "dragging inside opened group copies inside it");
+    let copied_in_group = *selected(&s).unwrap().iter().next().unwrap();
+    assert_eq!(obj(&s).parent_of(copied_in_group), Some(Some(group_id)));
+    invoke(&mut s, CommandId::Undo);
+    s.leave_vector_group().unwrap();
+
+    s.select_vector_items(vec_layer, [ItemId(1)].into()).unwrap();
+    let frame = s.vector_frame().unwrap();
+    let corner = frame.unit.map([1., 1.]);
+    let steps = s.engine.undo_len();
+    drag_pts(&mut s, 230, corner, [corner[0] + 40., corner[1] + 20.]);
+    assert_eq!((obj(&s).path_count(), s.engine.undo_len()), (4, steps + 1), "corner handle scales without copying");
+    invoke(&mut s, CommandId::Undo);
+
+    let before_nudge = obj(&s);
+    for pressed in [true, false] {
+        s.input(UiInput::Key { latin: None, key: "arrowright".into(), pressed, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    }
+    assert_eq!(obj(&s).path_count(), before_nudge.path_count(), "arrow keys nudge without copying when Leave Copy is on");
+    assert!((p0(&s, ItemId(1))[0] - 101.).abs() < 1e-4);
+    invoke(&mut s, CommandId::Undo);
+
+    let before_cancel = obj(&s);
+    let steps = s.engine.undo_len();
+    for (idx, how) in ["escape", "cancel", "blur"].into_iter().enumerate() {
+        let a = surface_at(&s, [140., 200.]);
+        let b = surface_at(&s, [210., 250.]);
+        let mut down = event(&s, 300 + idx as u64 * 10, PenPhase::Down, 0.5);
+        down.surface_position = a;
+        s.pen(down);
+        let mut mv = event(&s, 301 + idx as u64 * 10, PenPhase::Move, 0.5);
+        mv.surface_position = b;
+        s.pen(mv);
+        assert_eq!(obj(&s).path_count(), before_cancel.path_count() + 1, "{how}: copy is previewed mid-drag");
+        match how {
+            "escape" => { s.input(UiInput::Key { latin: None, key: "escape".into(), pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap(); }
+            "cancel" => { let mut c = event(&s, 302 + idx as u64 * 10, PenPhase::Cancel, 0.5); c.surface_position = b; s.pen(c); }
+            _ => { s.input(UiInput::Blur).unwrap(); }
+        }
+        assert_eq!((obj(&s), s.engine.undo_len()), (before_cancel.clone(), steps), "{how} restores drawing with no copy");
+    }
+
+    for lock_action in [LayerAction::Lock { id: occurrence_token(vec_layer), value: true }, LayerAction::PositionLock { id: occurrence_token(vec_layer), value: true }] {
+        layer(&mut s, lock_action);
+        let steps = s.engine.undo_len();
+        drag_pts(&mut s, 360, [140., 200.], [200., 240.]);
+        assert_eq!((obj(&s), s.engine.undo_len()), (before_cancel.clone(), steps), "locked layer refuses Leave Copy drag");
+        layer(&mut s, LayerAction::Lock { id: occurrence_token(vec_layer), value: false });
+        layer(&mut s, LayerAction::PositionLock { id: occurrence_token(vec_layer), value: false });
+    }
+
+    invoke(&mut s, CommandId::Text);
+    let t_pt = surface_at(&s, [200., 500.]);
+    press(&mut s, 400, &[t_pt, t_pt]);
+    lay_out(&mut s);
+    write(&mut s, "Hello");
+    text(&mut s, TextAction::Done);
+    let text_layer = s.engine.document().working.occurrence.unwrap();
+    invoke(&mut s, CommandId::Move);
+    let t_before = s.engine.document().scene().vector_layer(text_layer).unwrap().clone();
+    let t_id = saved_texts(&s)[0].1;
+    let t_b = t_before.item_bounds(t_id).unwrap();
+    let t_mid = [0.5 * (t_b[0] + t_b[2]), 0.5 * (t_b[1] + t_b[3])];
+    let t_steps = s.engine.undo_len();
+    let t_at = surface_at(&s, t_mid);
+    let t_wobble = Point { x: t_at.x + 1., y: t_at.y };
+    for (idx, (leave_copy, alt_held)) in [(true, false), (false, true)].into_iter().enumerate() {
+        if s.operation.leave_copy != leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+        for (sub, preselect) in [false, true].into_iter().enumerate() {
+            let init = if preselect { [t_id].into() } else { std::collections::BTreeSet::new() };
+            s.select_vector_items(text_layer, init).unwrap();
+            s.interaction.modifiers = Modifiers { alt: alt_held, ..Modifiers::default() };
+            press(&mut s, 410 + (idx * 2 + sub) as u64 * 100, &[t_at, t_wobble, t_wobble]);
+            s.interaction.modifiers = Modifiers::default();
+            assert_eq!(s.selected_vector_items().map(|v| (*v.items).clone()), Some([t_id].into()), "{leave_copy}/{alt_held}/{preselect}: text selected");
+            assert_eq!(s.engine.document().scene().vector_layer(text_layer).unwrap(), &t_before, "{leave_copy}/{alt_held}/{preselect}: 1 px wobble leaves text unchanged");
+            assert_eq!((saved_texts(&s).len(), s.engine.undo_len()), (1, t_steps), "{leave_copy}/{alt_held}/{preselect}: 1 px wobble makes no copy or undo");
+        }
+    }
+    if !s.operation.leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+    double_click_canvas(&mut s, 820, t_mid);
+    assert!(s.state.text_typing.is_some(), "double-click with Leave Copy on opens text");
+    text(&mut s, TextAction::Done);
+    assert_eq!((saved_texts(&s).len(), s.engine.undo_len()), (1, t_steps), "double-click text makes no copy");
+    drag_pts(&mut s, 900, t_mid, [t_mid[0] + 60., t_mid[1] + 30.]);
+    assert_eq!((saved_texts(&s).len(), s.engine.undo_len()), (2, t_steps + 1), "dragging text with Leave Copy on copies it in one step");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(text_layer).unwrap(), &t_before);
+}
+
+#[test]
 fn properties_restyle_every_selected_path_in_one_undo_step() {
     use layer_core::{EffectValue, authored::vector::{Cap, Join, PaintEntry}};
     let (mut s, layer) = vector_session();

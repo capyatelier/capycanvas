@@ -1476,9 +1476,12 @@ pub(crate) mod tests {
         invoke(&mut s, CommandId::Move);
         s.input(UiInput::Key { key: "alt".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers { alt: true, ..Modifiers::default() }, editing: false, divider: None }).unwrap();
         s.pen(pen(&s, 20, PenPhase::Down, [180., 320.], 51_000_000));
+        assert_eq!(path_count(&s), 3);
+        assert!(s.recovery_document().busy && s.capture_session().is_err());
+        s.pen(pen(&s, 21, PenPhase::Move, [220., 320.], 51_500_000));
         assert_eq!(path_count(&s), 4);
         assert!(s.recovery_document().busy && s.capture_session().is_err());
-        s.pen(pen(&s, 21, PenPhase::Cancel, [180., 320.], 52_000_000));
+        s.pen(pen(&s, 22, PenPhase::Cancel, [220., 320.], 52_000_000));
         s.input(UiInput::Key { key: "alt".into(), latin: None, pressed: false, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
         assert_eq!(path_count(&s), 3);
         assert!(!s.recovery_document().busy && s.capture_session().is_ok());

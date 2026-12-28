@@ -39,7 +39,7 @@ impl VectorTaps {
 }
 
 enum Gesture {
-    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, narrowed_from: Option<BTreeSet<ItemId>> },
+    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, copy: bool, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, narrowed_from: Option<BTreeSet<ItemId>> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
     Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, strayed: bool },
     Bracket { end: bool, foot: [f64; 2], start: [f64; 2], moved: bool },
@@ -447,7 +447,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let items = self.select_vector_items(layer, items)?;
                 if items.contains(&id) {
                     let pos_locked = self.engine.document().is_position_locked(layer);
-                    let (items, original) = if alt && !pos_locked { self.preview_vector_copies(layer, &items)? } else { (items, None) };
+                    let copy = self.move_leaves_copy();
                     let motion_items = self
                         .engine
                         .document()
@@ -460,7 +460,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     let tap_item = (!adding && !alt).then_some(id);
                     let tap_local = tap_item.map(|_| (local, reach));
-                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, motion_items, start: point, offset: [0.; 2], nudge: None, original, narrow, moved: false, tap_item, tap_local, narrowed_from });
+                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, motion_items, start: point, offset: [0.; 2], nudge: None, copy, original: None, narrow, moved: false, tap_item, tap_local, narrowed_from });
                 }
                 Ok(true)
             }
@@ -482,17 +482,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut clear_click = false;
                 let mut apply_transform = false;
                 let mut refused_drag = None;
+                let mut start_copy = None;
                 match gesture {
-                    Gesture::Drag { layer, motion_items, start, offset, moved, .. } => {
+                    Gesture::Drag { layer, items, motion_items, start, offset, copy, original, moved, .. } => {
                         *offset = [point[0] - start[0], point[1] - start[1]];
                         if offset[0].hypot(offset[1]) > drag_threshold {
                             *moved = true;
                             clear_click = true;
                             if self.engine.document().is_position_locked(*layer) {
                                 refused_drag = Some(*layer);
+                            } else if *copy && original.is_none() {
+                                start_copy = Some((*layer, items.clone()));
                             }
                         }
-                        if refused_drag.is_none() && !self.engine.document().is_position_locked(*layer) {
+                        if (!*copy || *moved) && refused_drag.is_none() && start_copy.is_none() && !self.engine.document().is_position_locked(*layer) {
                             motion = Some(layer_render::VectorMotion { owner: *layer, items: motion_items.clone(), transform: translation(*offset) });
                         }
                     }
@@ -518,6 +521,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.cancel_vector_move();
                     if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
                         return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
+                    }
+                }
+                if let Some((layer, items)) = start_copy {
+                    let (copies, orig) = match self.preview_vector_copies(layer, &items) {
+                        Ok(pair) => pair,
+                        Err(err) => { self.cancel_vector_move(); return Err(err); }
+                    };
+                    let copy_motion = self.engine.document().scene().vector_layer(layer)
+                        .map(|o| super::text_balloon::motion_items_with_balloon_texts(o, &copies))
+                        .unwrap_or_else(|| copies.clone());
+                    if let Some(Gesture::Drag { items, motion_items, offset, original, .. }) = &mut self.vector_moves.gesture {
+                        *items = copies;
+                        *motion_items = copy_motion.clone();
+                        *original = orig;
+                        motion = Some(layer_render::VectorMotion { owner: layer, items: copy_motion, transform: translation(*offset) });
                     }
                 }
                 if clear_click { self.vector_taps.clear_sequence(); }
@@ -585,7 +603,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let motion_items = self.engine.document().scene().vector_layer(selection.layer)
             .map(|o| super::text_balloon::motion_items_with_balloon_texts(o, &selection.items))
             .unwrap_or_else(|| selection.items.clone());
-        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), motion_items, start: [0.; 2], offset: [0.; 2], nudge: None, original: None, narrow: None, moved: true, tap_item: None, tap_local: None, narrowed_from: None });
+        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), motion_items, start: [0.; 2], offset: [0.; 2], nudge: None, copy: false, original: None, narrow: None, moved: true, tap_item: None, tap_local: None, narrowed_from: None });
         let Gesture::Drag { layer, motion_items, offset, nudge, .. } = gesture else { return Ok(false) };
         *nudge = Some(key.into());
         *offset = [offset[0] + delta[0], offset[1] + delta[1]];
@@ -630,17 +648,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     fn finish_vector_move(&mut self, release: Option<(contact_gestures::TapDevice, u64, [f32; 2], u64)>) -> Result<(), String> {
-        let Some(gesture) = self.vector_moves.gesture.take() else { return Ok(()) };
+        let Some(mut gesture) = self.vector_moves.gesture.take() else { return Ok(()) };
+        let mut rollback = match &mut gesture {
+            Gesture::Drag { layer, original, .. } => original.take().map(|o| (*layer, o)),
+            _ => None,
+        };
+        let copied = rollback.is_some();
         let result = match gesture {
-            Gesture::Drag { layer, original, narrow: Some(target), moved: false, tap_item, tap_local, narrowed_from, .. } => (|| {
-                self.restore_vector_original(layer, original)?;
+            Gesture::Drag { layer, narrow: Some(target), moved: false, tap_item, tap_local, narrowed_from, .. } => (|| {
                 self.select_vector_items(layer, [target].into())?;
                 self.complete_vector_move_tap(layer, release, tap_item, tap_local, narrowed_from, true)
             })(),
-            Gesture::Drag { layer, items, offset, original, .. } if offset != [0.; 2] => (|| {
+            Gesture::Drag { layer, items, offset, copy, moved, .. } if offset != [0.; 2] && (!copy || moved) => (|| {
                 self.vector_taps.clear_sequence();
                 if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
-                    self.restore_vector_original(layer, original)?;
                     return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
                 }
                 let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
@@ -651,8 +672,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Some((joined_obj, dst_id, body_key)) => (joined_obj, Some((dst_id, body_key))),
                     None => (moved, None),
                 };
-                let copied = original.is_some();
-                self.restore_vector_original(layer, original)?;
+                if let Some((layer, original)) = rollback.take() { self.restore_vector_original(layer, Some(original))?; }
                 let edit = self.engine.document().vector_object_edit(layer, final_object).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)?;
                 if let Some((dst_id, body_key)) = joined_target {
@@ -663,8 +683,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 Ok(())
             })(),
-            Gesture::Drag { layer, original, moved, tap_item, tap_local, narrowed_from, .. } => (|| {
-                self.restore_vector_original(layer, original)?;
+            Gesture::Drag { layer, moved, tap_item, tap_local, narrowed_from, .. } => (|| {
                 if moved {
                     self.vector_taps.clear_sequence();
                     return Ok(());
@@ -709,6 +728,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.select_vector_items(layer, kept.into_iter().chain(found).collect()).map(|_| ())
             }
         };
+        if let Some((layer, original)) = rollback {
+            let _ = self.restore_vector_original(layer, Some(original));
+        }
         self.engine.backend_mut().set_vector_motion(None);
         self.layer_interaction.changed = true;
         result

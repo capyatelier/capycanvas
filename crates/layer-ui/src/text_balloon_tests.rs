@@ -2326,3 +2326,121 @@ fn balloon_late_out_of_order_layout_reply_never_reverts_newer_outline() {
     lay_out(&mut ooo);
     balloon_result_matches_live_outline(&ooo, o_layer, o_pid, o_tid, "out-of-order/final");
 }
+
+#[test]
+fn balloon_leave_copy_duplicates_single_and_joined_and_restores_on_error() {
+    use layer_core::authored::text::BalloonTail;
+    use layer_core::authored::vector::{Anchor, PathGeometry, Subpath};
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 10, [100.0, 140.0], [260.0, 230.0]);
+    write(&mut s, "First");
+    text(&mut s, TextAction::Done);
+    let (layer, pid, _) = balloon_paths(&s).remove(0);
+
+    invoke(&mut s, CommandId::Move);
+    invoke(&mut s, CommandId::MoveLeaveCopy);
+
+    let before_dc = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let dc_steps = s.engine.undo_len();
+    double_click_canvas(&mut s, 50, [180.0, 185.0]);
+    assert!(s.state.text_typing.is_some(), "double-click opens balloon words with Leave Copy on");
+    text(&mut s, TextAction::Done);
+    assert_eq!((balloon_paths(&s).len(), saved_texts(&s).len(), s.engine.undo_len()), (1, 1, dc_steps));
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before_dc);
+
+    let (_, _, path, to_canvas) = s.selected_single_balloon().unwrap();
+    let handle_pt = super::text_balloon::balloon_handles(&path, 1, to_canvas)
+        .into_iter()
+        .find(|h| h.kind == super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] })
+        .unwrap()
+        .canvas_point;
+    let h_steps = s.engine.undo_len();
+    drag_canvas(&mut s, 90, handle_pt, [handle_pt[0] + 40.0, handle_pt[1]]);
+    assert_eq!((balloon_paths(&s).len(), saved_texts(&s).len(), s.engine.undo_len()), (1, 1, h_steps + 1), "handle drag resizes balloon without copying");
+    invoke(&mut s, CommandId::Undo);
+
+    let single_before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let single_steps = s.engine.undo_len();
+    let b_at = surface_at(&s, [180.0, 185.0]);
+    let b_wobble = Point { x: b_at.x + 1.0, y: b_at.y };
+    for (idx, (leave_copy, alt_held)) in [(true, false), (false, true)].into_iter().enumerate() {
+        if s.operation.leave_copy != leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+        for (sub, preselect) in [false, true].into_iter().enumerate() {
+            let init = if preselect { std::collections::BTreeSet::from([pid]) } else { std::collections::BTreeSet::new() };
+            s.select_vector_items(layer, init).unwrap();
+            s.interaction.modifiers = Modifiers { alt: alt_held, ..Modifiers::default() };
+            press(&mut s, 150 + (idx * 2 + sub) as u64 * 100, &[b_at, b_wobble, b_wobble]);
+            s.interaction.modifiers = Modifiers::default();
+            assert_eq!(s.selected_vector_items().map(|v| (*v.items).clone()), Some(std::collections::BTreeSet::from([pid])), "{leave_copy}/{alt_held}/{preselect}: balloon selected");
+            assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &single_before, "{leave_copy}/{alt_held}/{preselect}: 1 px wobble leaves balloon unchanged");
+            assert_eq!((balloon_paths(&s).len(), saved_texts(&s).len(), s.engine.undo_len()), (1, 1, single_steps), "{leave_copy}/{alt_held}/{preselect}: 1 px wobble makes no copy or undo");
+        }
+    }
+    if !s.operation.leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+    drag_canvas(&mut s, 550, [180.0, 185.0], [460.0, 185.0]);
+    assert_eq!((balloon_paths(&s).len(), saved_texts(&s).len(), s.engine.undo_len()), (2, 2, single_steps + 1), "Leave Copy drags a copy of the balloon and its words");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &single_before);
+
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 650, [520.0, 140.0], [680.0, 230.0]);
+    write(&mut s, "Second");
+    text(&mut s, TextAction::Done);
+    invoke(&mut s, CommandId::Move);
+    invoke(&mut s, CommandId::MoveLeaveCopy);
+    drag_canvas(&mut s, 750, [600.0, 185.0], [260.0, 200.0]);
+    assert_eq!((balloon_paths(&s).len(), saved_texts(&s).len()), (1, 2), "joined balloon");
+
+    invoke(&mut s, CommandId::MoveLeaveCopy);
+    let joined_before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let joined_steps = s.engine.undo_len();
+    drag_canvas(&mut s, 850, [160.0, 185.0], [160.0, 460.0]);
+    assert_eq!((balloon_paths(&s).len(), saved_texts(&s).len(), s.engine.undo_len()), (2, 4, joined_steps + 1), "Leave Copy copies joined balloon with both texts");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &joined_before);
+
+    invoke(&mut s, CommandId::Undo);
+    let (err_layer, err_pid, _) = balloon_paths(&s).into_iter().find(|b| b.1 == pid).unwrap();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(err_layer);
+    let panel_id = add_path_on_layer(&mut s, err_layer, closed_rect_subpath([60.0 - ox, 60.0 - oy, 300.0, 260.0]));
+    s.select_vector_items(err_layer, std::collections::BTreeSet::from([err_pid, panel_id])).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+    lay_out(&mut s);
+    let err_path = balloon_paths(&s).into_iter().find(|b| b.1 == err_pid).unwrap().2;
+    assert!(err_path.clip.is_some());
+    let mut recipe = (*err_path.balloon.unwrap()).clone();
+    let tail_key = recipe.next_key;
+    recipe.next_key += 1;
+    let tail_geo = PathGeometry::new(vec![Subpath::new(
+        &[Anchor::corner([65_520.0, 200.0]), Anchor::corner([65_520.0 + 1.0 / 256.0, 200.0])],
+        false,
+    )]).unwrap();
+    let mut tails = recipe.tails.to_vec();
+    tails.push(BalloonTail { key: tail_key, body_key: 1, attach: 0.25, centerline: Arc::new(tail_geo), base_width: 16.0, kind: BalloonTailKind::Pointed });
+    recipe.tails = tails.into();
+    let obj_with_tail = s.engine.document().scene().vector_layer(err_layer).unwrap()
+        .edit_balloon(err_pid, recipe, &[]).unwrap();
+    let edit = s.engine.document().vector_object_edit(err_layer, obj_with_tail).unwrap();
+    s.layer_edit(edit).unwrap();
+    s.select_vector_items(err_layer, std::collections::BTreeSet::from([err_pid])).unwrap();
+
+    for (idx, (leave_copy, alt_held)) in [(false, true), (true, false)].into_iter().enumerate() {
+        if s.operation.leave_copy != leave_copy { invoke(&mut s, CommandId::MoveLeaveCopy); }
+        let before_err = s.engine.document().scene().vector_layer(err_layer).unwrap().clone();
+        let err_steps = s.engine.undo_len();
+        s.interaction.modifiers = Modifiers { alt: alt_held, ..Modifiers::default() };
+        let start = Point { x: 180.0, y: 185.0 };
+        let end = Point { x: 196.0, y: 185.0 };
+        s.vector_move_pen(event(&s, 950 + idx as u64 * 100, PenPhase::Down, 0.5), start).unwrap();
+        s.vector_move_pen(event(&s, 951 + idx as u64 * 100, PenPhase::Move, 0.5), end).unwrap();
+        let res = s.vector_move_pen(event(&s, 952 + idx as u64 * 100, PenPhase::Up, 0.5), end);
+        s.interaction.modifiers = Modifiers::default();
+        assert!(res.is_err(), "{leave_copy}/{alt_held}: collapsing tail at 65536 must refuse");
+        assert_eq!(s.engine.document().scene().vector_layer(err_layer).unwrap(), &before_err, "{leave_copy}/{alt_held}: failed drag restores original without previewed copy");
+        assert_eq!(s.engine.undo_len(), err_steps, "{leave_copy}/{alt_held}: failed drag adds no undo step");
+        assert!(s.engine.backend().vector_motion.is_none());
+    }
+}

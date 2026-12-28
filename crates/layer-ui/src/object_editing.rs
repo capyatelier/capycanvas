@@ -235,7 +235,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         let start = objects.iter().map(|h| Ok((*h, doc.scene().object(*h).ok_or("Unknown image")?.affine))).collect::<Result<Vec<_>, String>>()?;
         let snapping = (handle == ObjectHandle::Move).then(|| self.object_snapping(point.map(f64::round))).flatten();
-        let copy = handle == ObjectHandle::Move && self.operation.leave_copy != modifiers.alt && !self.objects.placing();
+        let copy = handle == ObjectHandle::Move && self.move_leaves_copy() && !self.objects.placing();
         self.objects.gesture = Some(Gesture { handle, nudge: None, press: point, setup, copy, start,
             frame: frame.unwrap(), delta: Affine64::default(), snapping, moved: false, pivot: false });
         Ok(())

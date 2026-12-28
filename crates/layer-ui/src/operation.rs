@@ -563,6 +563,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
     }
+    pub(super) fn move_leaves_copy(&self) -> bool { self.operation.leave_copy != self.interaction.modifiers.alt }
     /// Start dragging the selected pixels with Move from `p`, in document
     /// pixels: a translation by whole layer pixels that keeps the Move tool,
     /// and with `keep_source` leaves the originals in place.

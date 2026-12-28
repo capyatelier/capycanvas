@@ -2340,8 +2340,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(());
             }
             if self.moves_selected_pixels() || !matches!(self.engine.document().working.target, Some(SourceTarget::Coverage(_))) {
-                let keep_source = self.operation.leave_copy != self.interaction.modifiers.alt;
-                return self.begin_move_transform(p, keep_source);
+                return self.begin_move_transform(p, self.move_leaves_copy());
             }
         }
         match event.phase {

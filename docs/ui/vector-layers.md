@@ -277,8 +277,9 @@ With **Move** on a vector layer, whether or not pixels are selected:
   keeps them rectangles and ellipses.
 - Arrow keys nudge the selected paths by one pixel, ten with Shift; a held key
   previews the move and commits it as one undo step on release.
-- Alt-dragging a path drags copies of the selected paths, placed in front, and
-  leaves the originals; the copies become the selection.
+- Dragging a path with **Leave Copy** on (or with Alt held when it is off; Alt
+  held while it is on moves the original) drags copies of the selected items,
+  placed in front, and leaves the originals; the copies become the selection.
 - **Select All** (Ctrl+A) on a vector layer with paths selects every path and
   switches to Move; on an empty vector layer it selects pixels as usual.
   **Deselect** and Escape clear the path selection, along with any pixel
@@ -369,6 +370,7 @@ same path as fitting at pen-up.
 `arrange_commands_restack_selected_paths_one_step_at_a_time`,
 `figure_shapes_on_vector_layers_become_selected_editable_paths`,
 `move_tool_nudges_duplicates_and_copies_paths`,
+`move_leave_copy_duplicates_vector_items_and_restores_on_cancel_or_error`,
 `properties_restyle_every_selected_path_in_one_undo_step`,
 `rasterize_layer_turns_a_vector_layer_into_paint_in_one_undo_step`,
 `monoline_draws_constant_width_vector_lines`,
