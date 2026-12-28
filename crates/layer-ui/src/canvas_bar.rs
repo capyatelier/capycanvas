@@ -1123,6 +1123,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 items: Vec::new(), completion: vec![PlanItem::Button(CommandId::Eyedropper, MessageId::TOOLBAR_CANCEL)],
                 placement: Some(CanvasBarPlacement::BottomEdge) });
         }
+        if self.filter_trial.is_some() { return None; }
         if self.content_bounds.baking() {
             return Some(Plan { kind: CanvasBarKind::Transform, label: Some(CanvasBarCaption::Message(MessageId::TRANSFORM_APPLYING)),
                 items: Vec::new(), completion: vec![PlanItem::Command(CommandId::CancelTransform)],

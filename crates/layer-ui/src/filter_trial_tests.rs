@@ -1843,3 +1843,42 @@ fn enter_accepts_every_open_try_as_its_check_mark_does() {
         assert!(!by_key.published_command(CommandId::ApplyTransform).enabled, "{what}: nothing is left to accept");
     }
 }
+
+#[test]
+fn trying_a_filter_with_selected_vector_paths_shows_the_filter_action_bar() {
+    for (what, mut s) in [
+        ("path", shaky_line_session().0),
+        ("text", finished_text("Sea house", TextFlow::Horizontal)),
+    ] {
+        assert_eq!(
+            s.state.canvas_bar.as_ref().map(|b| b.context.kind),
+            Some(CanvasBarKind::VectorPaths),
+            "{what}: VectorPaths bar is open before trying a filter"
+        );
+        try_filter(&mut s, "gaussian_blur");
+        assert!(s.has_filter_trial(), "{what}: filter trial starts");
+        assert!(
+            s.state.canvas_bar.is_none(),
+            "{what}: VectorPaths bar hides while trying a filter"
+        );
+        let bar = s
+            .state
+            .settings_bar
+            .as_ref()
+            .unwrap_or_else(|| panic!("{what}: filter action bar shown"));
+        assert_eq!(bar.key.as_deref(), Some("filter/gaussian_blur"), "{what}");
+        assert_eq!(
+            bar.completion.iter().filter_map(|i| i.setting_id()).collect::<Vec<_>>(),
+            vec!["filter-cancel", "filter-apply"],
+            "{what}"
+        );
+        let serial = trial_serial(&s);
+        s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+        assert!(!s.has_filter_trial(), "{what}: trial discarded");
+        assert_eq!(
+            s.state.canvas_bar.as_ref().map(|b| b.context.kind),
+            Some(CanvasBarKind::VectorPaths),
+            "{what}: VectorPaths bar returns after discarding filter trial"
+        );
+    }
+}
