@@ -12,6 +12,8 @@ use ctk_runtime::ime::{ImeEdit, utf16_len, utf16_to_byte};
 const KEYSYM_F1: u32 = 0xffbe;
 const WINDOW_HALF_CHARS: usize = 256;
 const MAX_SELECTION_CHARS: usize = 512;
+const LATIN_LETTER_EMS: f32 = 0.6;
+pub(crate) const FIELD_LETTER_SQUEEZE: f32 = 0.0001;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FieldWindow {
@@ -160,7 +162,20 @@ pub(crate) fn diff_field_edit(before: &FieldWindow, after_text: &str, after_sele
     edits
 }
 
-pub(crate) fn textarea_layout(rect: Rect, _vertical: bool, viewport: [f32; 2]) -> TextareaBox {
+pub(crate) fn caret_inside(preedit: &str, cursor: Option<&Range<usize>>) -> f32 {
+    let ems = |letters: &str| letters.chars().map(|letter| if letter.is_ascii() { LATIN_LETTER_EMS } else { 1.0 }).sum::<f32>();
+    match cursor.map(|cursor| (utf16_to_byte(preedit, cursor.start), cursor.is_empty())) {
+        Some((caret, true)) if caret < preedit.len() => ems(&preedit[..caret]) / ems(preedit),
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn textarea_layout(rect: Rect, vertical: bool, caret_inside: f32, viewport: [f32; 2]) -> TextareaBox {
+    let rect = if vertical {
+        Rect::new(rect.x + rect.width * 1.25, rect.y + rect.height * caret_inside, rect.width, rect.width)
+    } else {
+        Rect::new(rect.x + rect.width * caret_inside, rect.y, rect.width * (1.0 - caret_inside), rect.height)
+    };
     let vw = viewport[0].max(1.0);
     let vh = viewport[1].max(1.0);
     let x0 = if rect.x.is_finite() { rect.x } else { 0.0 };
@@ -417,12 +432,29 @@ mod tests {
         let event = composer.edit(edit.clone()).unwrap();
         assert_eq!(event.preedit_cursor, Some((6, 27)));
 
-        let horiz = textarea_layout(Rect::new(100.0, 200.0, 120.0, 48.0), false, [1200.0, 800.0]);
+        let horiz = textarea_layout(Rect::new(100.0, 200.0, 120.0, 48.0), false, 0.0, [1200.0, 800.0]);
         assert_eq!((horiz.width, horiz.height, horiz.font_size, horiz.writing_mode), (120.0, 48.0, 48.0, "horizontal-tb"));
-        let vert = textarea_layout(Rect::new(870.0, 560.0, 52.0, 180.0), true, [1200.0, 800.0]);
-        assert_eq!((vert.width, vert.height, vert.font_size, vert.writing_mode), (52.0, 180.0, 180.0, "horizontal-tb"));
-        let zoomed = textarea_layout(Rect::new(900.0, 500.0, 600.0, 400.0), false, [1200.0, 800.0]);
+        let column = Rect::new(870.0, 560.0, 52.0, 180.0);
+        let beside = textarea_layout(column, true, 0.0, [1200.0, 800.0]);
+        assert_eq!((beside.left, beside.top, beside.height, beside.font_size, beside.writing_mode), (935.0, 560.0, 52.0, 52.0, "horizontal-tb"));
+        let first_letter = Rect { height: 52.0, ..column };
+        assert_eq!(textarea_layout(first_letter, true, 0.0, [1200.0, 800.0]), beside, "a list opened at the first letter stays clear of the next ones");
+        let zoomed = textarea_layout(Rect::new(900.0, 500.0, 600.0, 400.0), false, 0.0, [1200.0, 800.0]);
         assert_eq!((zoomed.left, zoomed.top, zoomed.width, zoomed.height, zoomed.font_size), (900.0, 500.0, 300.0, 300.0, 300.0));
+    }
+
+    #[test]
+    fn the_list_opens_at_the_marked_part_or_at_the_caret_inside_the_word() {
+        let sentence = "私は学校に行き";
+        assert_eq!([Some(2..5), Some(7..7), Some(0..0), None].map(|cursor| caret_inside(sentence, cursor.as_ref())), [0.0; 4]);
+        assert_eq!(caret_inside(sentence, Some(&(2..2))), 2.0 / 7.0);
+        assert_eq!(caret_inside("nに", Some(&(1..1))), 0.6 / 1.6);
+        assert_eq!(caret_inside("", Some(&(0..0))), 0.0);
+        let at = |vertical| textarea_layout(Rect::new(400.0, 300.0, 80.0, 160.0), vertical, 0.25, [1200.0, 800.0]);
+        assert_eq!((at(false).left, at(false).top, at(false).width), (420.0, 300.0, 60.0));
+        assert_eq!((at(true).left, at(true).top), (500.0, 340.0));
+        let words_before = WINDOW_HALF_CHARS as f32 * at(false).font_size * FIELD_LETTER_SQUEEZE;
+        assert!(words_before < 5.0, "the words before the open one move the list by {words_before} px");
     }
 
     #[test]

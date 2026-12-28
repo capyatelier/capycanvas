@@ -17,8 +17,8 @@ use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
 use crate::ime::{
-    CompositionDrop, DomText, FieldWindow, TextareaBox, WebTextInput, composition_cursor, diff_field_edit, keyboard_attributes,
-    paragraph_window, textarea_layout,
+    CompositionDrop, DomText, FieldWindow, TextareaBox, WebTextInput, FIELD_LETTER_SQUEEZE, caret_inside, composition_cursor,
+    diff_field_edit, keyboard_attributes, paragraph_window, textarea_layout,
 };
 use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
@@ -356,6 +356,7 @@ fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web
         ("position", "absolute"), ("left", "0"), ("top", "0"), ("width", "1px"), ("height", "1px"), ("opacity", "0"),
         ("padding", "0"), ("border", "0"), ("margin", "0"), ("resize", "none"), ("overflow", "hidden"), ("font-size", "16px"),
         ("line-height", "1"), ("white-space", "pre"), ("overflow-wrap", "normal"),
+        ("transform-origin", "0 0"), ("transform", &format!("scaleX({FIELD_LETTER_SQUEEZE})")),
         ("pointer-events", "none"), ("caret-color", "transparent"), ("background", "transparent"), ("color", "transparent"),
     ] {
         let _ = style.set_property(property, value);
@@ -1263,7 +1264,8 @@ impl WebShell {
     }
 
     fn set_ime(&mut self, state: ctk::ImeCursorState) {
-        let layout = textarea_layout(state.cursor_rect, state.vertical, [self.css_size[0] as f32, self.css_size[1] as f32]);
+        let caret_inside = caret_inside(self.ime.preedit(), self.composition_cursor.as_ref());
+        let layout = textarea_layout(state.cursor_rect, state.vertical, caret_inside, [self.css_size[0] as f32, self.css_size[1] as f32]);
         if self.synced_textarea_box != Some(layout) {
             let style = self.text.style();
             for (property, value) in [
