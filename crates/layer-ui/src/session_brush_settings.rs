@@ -221,6 +221,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.select_brush_preserving_use(preset)?;
                         self.on_live_brush_texture_edited(target);
                     }
+                } else if let Some(target) = brush_settings::PictureColorTarget::for_setting(&id) {
+                    self.reset_picture_colors(preset, target)?;
                 } else if id == "brush_type" {
                     if self.try_mutate_session(|m| m.tools.reset_brush_type(preset))? {
                         self.brush_history.break_coalescing();
@@ -529,7 +531,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let next = if self.one_tip_image(preset, target) {
                     self.tools.tip_of(preset, target)?.with_first_image(asset)
                 } else {
-                    brush_settings::SavedBrushTip::image(asset)
+                    let color = (target == TipTarget::Primary)
+                        .then(|| self.selected_tip_default_color(preset, &asset))
+                        .flatten();
+                    brush_settings::SavedBrushTip::Image { asset, color, slot_id: None }
                 };
                 self.set_brush_tip(preset, target, next)?;
             }
@@ -550,9 +555,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         slot_ids.remove(pos);
                     }
                 } else if assets.len() < layer_core::MAX_BRUSH_TIP_IMAGES {
+                    let color = (target == TipTarget::Primary)
+                        .then(|| self.selected_tip_default_color(preset, &asset))
+                        .flatten();
                     assets.push(asset);
                     weights.push(None);
-                    colors.push(None);
+                    colors.push(color);
                     slot_ids.push(None);
                 }
                 self.set_brush_tip(preset, target, brush_settings::SavedBrushTip::canonical_images(assets, order, weights, colors, slot_ids))?;
@@ -583,8 +591,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
                 self.select_brush_preserving_use(preset)?;
-                self.on_live_brush_texture_edited(target);
-                self.on_live_brush_settings_edited(brought, None);
+                self.on_live_brush_texture_with_edits(target, brought);
+            }
+            BrushSettingsAction::SetPictureColors { target, enabled } => {
+                let preset = self.state.brush.preset;
+                self.set_picture_colors(preset, target, enabled)?;
             }
             BrushSettingsAction::Pictures { library } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
@@ -1110,6 +1121,82 @@ impl<R: CanvasRenderer> UiSession<R> {
         brush_settings::tip_shapes(target, mode) == [brush_settings::BrushTipShape::Image]
     }
 
+    fn selected_tip_default_color(&self, preset: u32, asset: &str) -> Option<layer_core::PictureColor> {
+        let default_tip = self.tools.type_tip(preset, TipTarget::Primary).ok();
+        if default_tip.as_ref().is_some_and(|tip| tip.assets().iter().any(|existing| existing == asset)) {
+            return None;
+        }
+        layer_core::tip_masks::tip_id_from_asset(asset)
+            .and_then(|raw| self.papers.tip_kind(raw))
+            .and_then(layer_core::tip_masks::PictureKind::default_color)
+    }
+
+    fn apply_picture_colors(&mut self, preset: u32, target: brush_settings::PictureColorTarget, enabled: bool, observe: bool) -> GateResult<bool> {
+        let changed = match target {
+            brush_settings::PictureColorTarget::Tip => {
+                let (current, default_tip) = (self.tools.tip_of(preset, TipTarget::Primary)?, self.tools.type_tip(preset, TipTarget::Primary)?);
+                let mut any_capable = false;
+                let next = current.with_picture_colors(enabled, |i, asset| {
+                    let kind = brush_settings::tip_picture_kind(&self.papers, asset, current.color_at(i), default_tip.default_color_for(asset, current.slot_id_at(i), i));
+                    any_capable |= kind.is_some();
+                    kind
+                });
+                if !any_capable { return Ok(false); }
+                let changed = next != current;
+                if changed { self.try_mutate_session(|m| m.tools.set_tip(preset, TipTarget::Primary, next))?; }
+                changed
+            }
+            brush_settings::PictureColorTarget::Texture => {
+                let (current, default_texture) = (self.tools.texture_of(preset, TipTarget::Primary)?, self.tools.type_texture(preset, TipTarget::Primary)?);
+                let default_color = (current.asset() == default_texture.asset()).then(|| default_texture.color()).flatten();
+                let Some(kind) = current.asset().and_then(|asset| brush_settings::texture_picture_kind(&self.papers, asset, current.color(), default_color)) else {
+                    return Ok(false);
+                };
+                let next = current.with_picture_color(enabled, Some(kind));
+                let changed = next != current;
+                if changed { self.try_mutate_session(|m| m.tools.set_texture(preset, TipTarget::Primary, next))?; }
+                changed
+            }
+        };
+        if changed {
+            self.brush_history.break_coalescing();
+            if observe { self.observe_brush_values(preset); }
+            self.select_brush_preserving_use(preset)?;
+            match target {
+                brush_settings::PictureColorTarget::Tip => self.on_live_brush_tip_edited(TipTarget::Primary),
+                brush_settings::PictureColorTarget::Texture => self.on_live_brush_texture_edited(TipTarget::Primary),
+            }
+        }
+        Ok(true)
+    }
+
+    fn set_picture_colors(&mut self, preset: u32, target: brush_settings::PictureColorTarget, enabled: bool) -> GateResult<()> {
+        let brush = self.engine.configured_brush();
+        if target == brush_settings::PictureColorTarget::Texture
+            && !brush.grain.as_ref().is_some_and(layer_core::BrushGrain::follows_stroke)
+        {
+            return Err("This brush cannot use picture colors here".into());
+        }
+        if let Some(reason) = tool_settings::picture_colors_blocked(target, brush) {
+            return Err(reason.text(&self.state.localization).to_string().into());
+        }
+        if !self.apply_picture_colors(preset, target, enabled, true)? {
+            return Err("This brush has no colored pictures".into());
+        }
+        Ok(())
+    }
+
+    fn reset_picture_colors(&mut self, preset: u32, target: brush_settings::PictureColorTarget) -> GateResult<()> {
+        let default_on = match target {
+            brush_settings::PictureColorTarget::Tip => self.tools.type_tip(preset, TipTarget::Primary)?.default_picture_colors_on(&self.papers),
+            brush_settings::PictureColorTarget::Texture => self.tools.type_texture(preset, TipTarget::Primary)?.default_picture_colors_on(&self.papers),
+        };
+        if !self.apply_picture_colors(preset, target, default_on, false)? {
+            return Err("This brush has no colored pictures".into());
+        }
+        Ok(())
+    }
+
     fn set_brush_tip(&mut self, preset: u32, target: brush_settings::TipTarget, tip: brush_settings::SavedBrushTip) -> GateResult<()> {
         let waking = self.second_tip_waking(target);
         self.try_mutate_session(|m| {
@@ -1119,8 +1206,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_history.break_coalescing();
         self.observe_brush_values(preset);
         self.select_brush_preserving_use(preset)?;
-        self.on_live_brush_settings_edited(waking, None);
-        self.on_live_brush_tip_edited(target);
+        self.on_live_brush_tip_with_edits(target, waking);
         Ok(())
     }
 
@@ -1918,6 +2004,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             default_brush_type,
             tip_library,
             paper_library,
+            papers: &self.papers,
             document_paper_key,
             paper_tooth_fallback: self.engine.document().nearest_paper_binding(self.engine.document().working.target).is_none(),
             pad_in_color,

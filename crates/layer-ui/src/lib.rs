@@ -167,7 +167,7 @@ pub use brush_settings::{
     BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsFold, BrushSettingsGroup, BrushSettingsItem, BrushSettingsMore,
     BrushSettingsToolAction,
     BrushSettingsSection, BrushSettingsView, BrushTextureWellView, BrushTipShape,
-    BrushTipShapeOption, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
+    BrushTipShapeOption, BrushTipWellView, BrushType, BrushTypeOption, PictureColorTarget, TipTarget,
     BrushTypeView, BrushValues, CurveChoice, CurveOverrides, PenInput, same_curve_points, SavedBrushImages, SavedBrushTexture, SavedBrushTip,
     BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
     BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
@@ -2464,7 +2464,7 @@ impl UiAction {
                 | B::EditPenCurve { .. } | B::UseSharedCurve { .. } | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. }
                 | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. }
-                | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::ImportTexture { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::SetType { .. } | B::Menu { .. } => self == offered,
+                | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::SetType { .. } | B::Menu { .. } => self == offered,
             },
             Self::Effect { action } => {
                 let inner = match action { E::Gesture { action, .. } => action.as_ref(), other => other };
@@ -2591,7 +2591,7 @@ impl UiAction {
                 | B::Rename { .. } | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                 | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. } | B::SelectTextureImage { .. } | B::ClearTexture { .. }
-                | B::ImportTexture { .. } | B::SetType { .. } => false,
+                | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::SetType { .. } => false,
             },
             Self::Control { .. } | Self::ActivateTile { .. } | Self::ActivateHeaderItem { .. } | Self::DoubleClickTool { .. } | Self::ChooseToolVariant { .. } | Self::ToolSettingContact { .. }
             | Self::SetToolSetting { .. } | Self::ResetToolSetting { .. } | Self::ToggleSliderBookmark { .. } | Self::SetBrushOpacity { .. } | Self::SetBrushStrength { .. }

@@ -231,6 +231,10 @@ pub enum BrushSettingsAction {
         #[serde(default)]
         target: TipTarget,
     },
+    SetPictureColors {
+        target: PictureColorTarget,
+        enabled: bool,
+    },
     Pictures { library: BrushPictureLibrary },
     PictureGroup { group: Option<BrushPictureGroup> },
     SetType { brush_type: BrushType },
@@ -824,6 +828,58 @@ pub struct BrushTypeOption {
     pub action: crate::UiAction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureColorTarget { Tip, Texture }
+
+impl PictureColorTarget {
+    pub const fn setting_id(self) -> &'static str {
+        match self { Self::Tip => "tip_picture_colors", Self::Texture => "texture_picture_colors" }
+    }
+
+    pub(crate) fn for_setting(id: &str) -> Option<Self> {
+        match id {
+            "tip_picture_colors" => Some(Self::Tip),
+            "texture_picture_colors" => Some(Self::Texture),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_picture_kind(
+    loaded: Option<layer_core::tip_masks::PictureKind>,
+    current: Option<layer_core::PictureColor>,
+    default: Option<layer_core::PictureColor>,
+) -> Option<layer_core::tip_masks::PictureKind> {
+    if let Some(kind) = loaded { return kind.default_color().map(|_| kind); }
+    match current.filter(|color| color.is_active()).or(default.filter(|color| color.is_active()))? {
+        layer_core::PictureColor::Picture => Some(layer_core::tip_masks::PictureKind::Rgba),
+        layer_core::PictureColor::SecondColor => Some(layer_core::tip_masks::PictureKind::GrayAlpha),
+        layer_core::PictureColor::Main => None,
+    }
+}
+
+pub(crate) fn tip_picture_kind(
+    papers: &crate::paper_library::PaperLibrary,
+    asset: &str,
+    current: Option<layer_core::PictureColor>,
+    default: Option<layer_core::PictureColor>,
+) -> Option<layer_core::tip_masks::PictureKind> {
+    let raw = layer_core::tip_masks::tip_id_from_asset(asset)?;
+    resolve_picture_kind(papers.tip_kind(raw), current, default)
+}
+
+pub(crate) fn texture_picture_kind(
+    papers: &crate::paper_library::PaperLibrary,
+    asset: &str,
+    current: Option<layer_core::PictureColor>,
+    default: Option<layer_core::PictureColor>,
+) -> Option<layer_core::tip_masks::PictureKind> {
+    if !SavedBrushTexture::custom_file_asset(asset) { return None; }
+    let raw = layer_core::paper::paper_id_from_asset(asset)?;
+    resolve_picture_kind(papers.texture_kind(raw), current, default)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TipTarget {
@@ -1175,6 +1231,52 @@ impl SavedBrushTip {
             Self::Round => false,
             Self::Image { color, .. } => color.is_some(),
             Self::Images { colors, .. } => colors.iter().any(Option::is_some),
+        }
+    }
+
+    pub(crate) fn has_active_color(&self) -> bool {
+        match self {
+            Self::Round => false,
+            Self::Image { color, .. } => color.is_some_and(layer_core::PictureColor::is_active),
+            Self::Images { colors, .. } => colors.iter().any(|color| color.is_some_and(layer_core::PictureColor::is_active)),
+        }
+    }
+
+    pub(crate) fn default_color_for(&self, asset: &str, slot_id: Option<&str>, index: usize) -> Option<layer_core::PictureColor> {
+        let assets = self.assets();
+        if let Some(id) = slot_id
+            && let Some(j) = (0..assets.len()).find(|&j| assets[j] == asset && self.slot_id_at(j) == Some(id))
+        {
+            return self.color_at(j);
+        }
+        if assets.get(index).map(String::as_str) == Some(asset) {
+            return self.color_at(index);
+        }
+        assets.iter().position(|existing| existing == asset).and_then(|j| self.color_at(j))
+    }
+
+    pub(crate) fn default_picture_colors_on(&self, papers: &crate::paper_library::PaperLibrary) -> bool {
+        let capable = self.has_color()
+            || self.assets().iter().enumerate().any(|(i, asset)| tip_picture_kind(papers, asset, self.color_at(i), self.color_at(i)).is_some());
+        !capable || self.has_active_color()
+    }
+
+    pub(crate) fn with_picture_colors(
+        &self,
+        enabled: bool,
+        mut kind_at: impl FnMut(usize, &str) -> Option<layer_core::tip_masks::PictureKind>,
+    ) -> Self {
+        let mut pick = |i: usize, asset: &str, existing: Option<layer_core::PictureColor>| match kind_at(i, asset).and_then(layer_core::tip_masks::PictureKind::default_color) {
+            Some(default) => Some(if enabled { default } else { layer_core::PictureColor::Main }),
+            None => existing,
+        };
+        match self {
+            Self::Round => Self::Round,
+            Self::Image { asset, color, slot_id } => Self::Image { asset: asset.clone(), color: pick(0, asset, *color), slot_id: slot_id.clone() },
+            Self::Images { assets, order, weights, colors, slot_ids } => {
+                let next_colors = assets.iter().enumerate().map(|(i, asset)| pick(i, asset, colors.get(i).copied().flatten())).collect();
+                Self::canonical_images(assets.clone(), *order, weights.clone(), next_colors, slot_ids.clone())
+            }
         }
     }
 
@@ -1739,6 +1841,33 @@ impl SavedBrushTexture {
 
     pub(crate) fn has_color(&self) -> bool {
         self.color().is_some()
+    }
+
+    pub(crate) fn has_active_color(&self) -> bool {
+        self.color().is_some_and(layer_core::PictureColor::is_active)
+    }
+
+    pub(crate) fn default_picture_colors_on(&self, papers: &crate::paper_library::PaperLibrary) -> bool {
+        let capable = self.has_color()
+            || self.asset().is_some_and(|asset| texture_picture_kind(papers, asset, self.color(), self.color()).is_some());
+        !capable || self.has_active_color()
+    }
+
+    pub(crate) fn without_color(self) -> Self {
+        match self {
+            Self::Image { asset, .. } => Self::Image { asset, color: None },
+            other => other,
+        }
+    }
+
+    pub(crate) fn with_picture_color(&self, enabled: bool, kind: Option<layer_core::tip_masks::PictureKind>) -> Self {
+        match (self, kind.and_then(layer_core::tip_masks::PictureKind::default_color)) {
+            (Self::Image { asset, .. }, Some(default)) => Self::Image {
+                asset: asset.clone(),
+                color: Some(if enabled { default } else { layer_core::PictureColor::Main }),
+            },
+            _ => self.clone(),
+        }
     }
 
     pub(crate) fn apply(&self, brush: &mut BrushSnapshot) {
@@ -2615,6 +2744,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub default_brush_type: Option<BrushType>,
     pub tip_library: &'a [crate::paper_library::PaperEntry],
     pub paper_library: &'a [crate::paper_library::PaperEntry],
+    pub papers: &'a crate::paper_library::PaperLibrary,
     pub document_paper_key: String,
     pub paper_tooth_fallback: bool,
     pub pad_in_color: bool,
@@ -2720,6 +2850,48 @@ fn not_two_colors(localizer: &Localizer) -> Arc<str> {
     tool_settings::Blocked::IsNot(MessageId::BRUSH_SETTINGS_MODE, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS).text(localizer)
 }
 
+fn picture_colors_choice(
+    target: PictureColorTarget,
+    brush: &BrushSnapshot,
+    kinds: &[Option<layer_core::tip_masks::PictureKind>],
+    current_on: bool,
+    default_on: bool,
+    localizer: &Localizer,
+    command: &dyn Fn(MessageId, crate::UiAction) -> BrushRowMenuItem,
+) -> Option<BrushSettingsChoice> {
+    let has_rgba = kinds.contains(&Some(layer_core::tip_masks::PictureKind::Rgba));
+    let has_two_ink = kinds.contains(&Some(layer_core::tip_masks::PictureKind::GrayAlpha));
+    if !has_rgba && !has_two_ink { return None; }
+    let id = target.setting_id();
+    let blocked = tool_settings::picture_colors_blocked(target, brush).map(|reason| reason.text(localizer));
+    let (works, changed) = (blocked.is_none(), current_on != default_on);
+    let label = localizer.text(MessageId::BRUSH_SETTINGS_USE_PICTURE_COLORS);
+    let description = blocked.unwrap_or_else(|| localizer.text(if has_two_ink && !has_rgba {
+        MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS_TWO_INK
+    } else {
+        MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS
+    }));
+    let mut args = FluentArgs::new();
+    args.set("value", localizer.text(if default_on { MessageId::SETTINGS_ON } else { MessageId::SETTINGS_OFF }).to_string());
+    let menu = changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: id.into() })).into_iter().collect();
+    Some(BrushSettingsChoice {
+        option: ToolOption::Checklist {
+            id,
+            label: label.clone(),
+            before: None,
+            items: vec![crate::ToolSetItem {
+                enabled: works, disabled_reason: None, tooltip: None, label, icon: "",
+                action: crate::UiAction::BrushSettings { action: BrushSettingsAction::SetPictureColors { target, enabled: !current_on } },
+                tap_action: None, selected: current_on, preview: None, changed,
+            }],
+        },
+        description, note: Arc::from(""), changed, basic: works, in_use: works && current_on, enabled: works,
+        in_tool_panel: None, panel_tooltip: Arc::from(""),
+        default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
+        menu,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tip_well_view(
     target: TipTarget,
@@ -2727,6 +2899,7 @@ fn tip_well_view(
     on: bool,
     current_tip: &SavedBrushTip,
     default_tip: &SavedBrushTip,
+    has_color_switch: bool,
     shapes: &[BrushTipShape],
     pictures: &BrushPictures,
     input: &BrushSettingsInput<'_>,
@@ -2735,7 +2908,11 @@ fn tip_well_view(
     command: &dyn Fn(MessageId, crate::UiAction) -> BrushRowMenuItem,
 ) -> BrushTipWellView {
     let shape = if shapes.contains(&current_tip.shape()) { current_tip.shape() } else { shapes[0] };
-    let tip_changed = current_tip != default_tip;
+    let tip_changed = if has_color_switch {
+        current_tip.clone().without_colors() != default_tip.clone().without_colors()
+    } else {
+        current_tip != default_tip
+    };
     let shape_changed = current_tip.shape() != default_tip.shape() || current_tip.assets() != default_tip.assets();
     let shape_options = [
         (BrushTipShape::Round, MessageId::BRUSH_SETTINGS_TIP_SHAPE_ROUND, MessageId::BRUSH_SETTINGS_ABOUT_TIP_ROUND),
@@ -3213,12 +3390,22 @@ pub(crate) fn view(
         active: pen_active,
         unused: pen_unused,
     };
-    let tip_well = input.brush.is_stamp().then(|| {
+    let (tip_well, tip_picture_colors) = if input.brush.is_stamp() {
         let of_primary = |brush| SavedBrushTip::of_brush(brush, TipTarget::Primary);
         let default_tip = of_primary(input.defaults);
         let current = input.tip_override.cloned().unwrap_or_else(|| of_primary(input.brush));
-        tip_well_view(TipTarget::Primary, TipTarget::Primary.labels(words.is_empty()), true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SECOND_MODE_OFF), &session.pictures, &input, localizer, &about, &command)
-    });
+        let kinds: Vec<_> = current.assets().iter().enumerate().map(|(i, asset)| {
+            tip_picture_kind(input.papers, asset, current.color_at(i), default_tip.default_color_for(asset, current.slot_id_at(i), i))
+        }).collect();
+        let color_switch = picture_colors_choice(
+            PictureColorTarget::Tip, input.brush, &kinds, current.has_active_color(), default_tip.default_picture_colors_on(input.papers), localizer, &command,
+        );
+        let well = tip_well_view(
+            TipTarget::Primary, TipTarget::Primary.labels(words.is_empty()), true, &current, &default_tip, color_switch.is_some(),
+            tip_shapes(TipTarget::Primary, tool_settings::SECOND_MODE_OFF), &session.pictures, &input, localizer, &about, &command,
+        );
+        (Some(well), color_switch)
+    } else { (None, None) };
     let second_mode = tool_settings::shown_second_mode(input.base_preset, input.brush, input.stroke);
     let second_well_mode = if second_mode == tool_settings::SECOND_MODE_OFF {
         let mode = tool_settings::shown_second_mode(input.base_preset, dormant.brush, input.stroke);
@@ -3236,20 +3423,40 @@ pub(crate) fn view(
         };
         let current = input.second_tip_override.cloned().unwrap_or_else(|| saved(input.brush));
         let default_tip = saved(input.defaults);
-        tip_well_view(TipTarget::Second, TipTarget::Second.labels(words.is_empty()), enabled, &current, &default_tip, tip_shapes(TipTarget::Second, mode), &session.pictures, &input, localizer, &about, &command)
+        tip_well_view(TipTarget::Second, TipTarget::Second.labels(words.is_empty()), enabled, &current, &default_tip, false, tip_shapes(TipTarget::Second, mode), &session.pictures, &input, localizer, &about, &command)
     });
     for (well, section) in [(&tip_well, BrushSettingsSection::Tip), (&second_tip_well, BrushSettingsSection::SecondTip)] {
         if let Some(well) = well {
             group(&mut sections, section, localizer).changed |= well.changed;
         }
     }
+    if let Some(choice) = tip_picture_colors {
+        let target = group(&mut sections, BrushSettingsSection::Tip, localizer);
+        target.changed |= choice.changed;
+        target.choices.push(choice);
+    }
     let texture_view = |target: TipTarget| {
         let shown = tool_settings::part(input.brush, target).is_some_and(tool_settings::takes_texture)
             && (target == TipTarget::Primary || second_tip_well.is_some());
-        if !shown { return None; }
+        if !shown { return (None, None); }
         let default_texture = input.default_textures[target as usize].clone();
         let current_texture = input.texture_overrides[target as usize].unwrap_or(&default_texture).clone();
-        let texture_changed = current_texture != default_texture;
+        let color_switch = (target == TipTarget::Primary
+            && input.brush.grain.as_ref().is_some_and(layer_core::BrushGrain::follows_stroke))
+            .then(|| {
+                let default_color = (current_texture.asset() == default_texture.asset()).then(|| default_texture.color()).flatten();
+                let kind = current_texture.asset().and_then(|asset| texture_picture_kind(input.papers, asset, current_texture.color(), default_color));
+                picture_colors_choice(
+                    PictureColorTarget::Texture, input.brush, &[kind], current_texture.has_active_color(),
+                    default_texture.default_picture_colors_on(input.papers), localizer, &command,
+                )
+            })
+            .flatten();
+        let texture_changed = if color_switch.is_some() {
+            current_texture.clone().without_color() != default_texture.clone().without_color()
+        } else {
+            current_texture != default_texture
+        };
         let choose = |asset: Option<&str>| crate::UiAction::BrushSettings {
             action: BrushSettingsAction::SelectTextureImage { target, asset: asset.map(str::to_owned) },
         };
@@ -3324,18 +3531,23 @@ pub(crate) fn view(
             })
             .into_iter()
             .collect();
-        Some(BrushTextureWellView {
+        (Some(BrushTextureWellView {
             label: image_label,
             description: about("texture_image"),
             pictures: session.pictures.view(BrushPictureLibrary::texture(target), tiles, named, (MessageId::BRUSH_SETTINGS_TEXTURE_IMPORT, BrushSettingsAction::ImportTexture { target }), localizer),
             changed: texture_changed,
             default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
             menu,
-        })
+        }), color_switch)
     };
-    let [texture_well, second_texture_well] = [TipTarget::Primary, TipTarget::Second].map(texture_view);
+    let [(texture_well, texture_picture_colors), (second_texture_well, _)] = [TipTarget::Primary, TipTarget::Second].map(texture_view);
     for (well, section) in [(&texture_well, BrushSettingsSection::Texture), (&second_texture_well, BrushSettingsSection::SecondTip)] {
         if let Some(well) = well { group(&mut sections, section, localizer).changed |= well.changed; }
+    }
+    if let Some(choice) = texture_picture_colors {
+        let target = group(&mut sections, BrushSettingsSection::Texture, localizer);
+        target.changed |= choice.changed;
+        target.choices.push(choice);
     }
     let brush_type = BrushType::of(input.brush).map(|current| {
         let default = input.default_brush_type.unwrap_or(current);
@@ -3728,6 +3940,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "attack" => &["pressure mix", "wet mix"],
         "blur" => &["soften", "wet blur"],
         tool_settings::COLOR_MIXING => &["paint", "pigment", "kubelka", "munk", "spectral", "oklab", "linear", "gamma", "classic", "mix"],
+        id if PictureColorTarget::for_setting(id).is_some() => &["picture", "color", "colors", "colour"],
         _ => &[],
     }
 }

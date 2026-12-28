@@ -665,6 +665,8 @@ impl PaperLibrary {
     }
     pub fn tip_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.tips.get(id).cloned()?; self.touch_mask(BrushAssetKind::Tip, id); Some(m) }
     pub fn texture_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.textures.get(id).cloned()?; self.touch_mask(BrushAssetKind::Texture, id); Some(m) }
+    pub fn tip_kind(&self, id: &str) -> Option<layer_core::tip_masks::PictureKind> { self.tips.get(id).map(|t| t.0) }
+    pub fn texture_kind(&self, id: &str) -> Option<layer_core::tip_masks::PictureKind> { self.textures.get(id).map(|t| t.0) }
     #[cfg(test)]
     pub fn resident_mask_bytes(&self) -> usize { self.resident_mask_bytes }
     pub fn cached_tips(&self) -> Vec<(String, TipMask)> {

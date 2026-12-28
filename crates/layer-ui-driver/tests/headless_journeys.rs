@@ -9875,3 +9875,204 @@ fn speech_balloon_scales_at_800x600_and_4960x7016_in_light_theme() {
         if let Some(shots) = &shots { write_window_png(&headless, &shots.join(format!("{name}.png"))); }
     }
 }
+
+#[test]
+fn brush_settings_use_picture_colors_toggles_preview_strip_in_light_and_dark() {
+    use layer_core::package::archive::{BRUSHES_MIMETYPE, InputMember, crc32, write_archive};
+    use layer_core::recipe::{Engine, Part, PictureColor, Recipe, SavedRecipe, Shape, Tip, TipImage, Tool as RecipeTool, When};
+    use layer_core::tip_masks::{PictureKind, TipPicture};
+    use layer_core::{DefaultBrushPreset, PortableId};
+    use layer_ui::brush_pack::{BrushPack, PackedBrush};
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, NoticeActionId, PictureColorTarget};
+
+    let side = 32u32;
+    let mut tip_pixels = vec![0u8; (side * side * 4) as usize];
+    for y in 4..28 {
+        for x in 4..28 {
+            let i = ((y * side + x) * 4) as usize;
+            tip_pixels[i..i + 4].copy_from_slice(&[235, 30, 30, 255]);
+        }
+    }
+    let tip_pic = TipPicture { kind: PictureKind::Rgba, width: side, height: side, pixels: tip_pixels };
+    let tip_png = layer_core::tip_masks::encode_tip_picture_png(PictureKind::Rgba, side, side, &tip_pic.pixels).unwrap();
+    let tip_id = layer_ui::paper_library::sha256_hex(&tip_png);
+    let brush_uid = PortableId::from_bytes([0xab; 16]);
+    let recipe = Recipe {
+        id: brush_uid.to_string(),
+        name: "Red Stamp".into(),
+        tool: RecipeTool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: Default::default(),
+            procreate: Default::default(),
+            curves: Default::default(),
+            tip: Tip {
+                shape: Shape::Images,
+                order: None,
+                images: vec![TipImage {
+                    id: "red".into(),
+                    image: tip_id.clone(),
+                    color: Some(PictureColor::Picture),
+                    when: When::new(),
+                    weight: None,
+                    rules: Vec::new(),
+                }],
+                second_color: None,
+            },
+            texture: None,
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    };
+    let saved_recipe = SavedRecipe::try_from(&recipe).unwrap();
+    let pack = BrushPack {
+        name: Some("Color Tip Pack".into()),
+        sets: Vec::new(),
+        brushes: vec![PackedBrush {
+            recipe: saved_recipe.clone(),
+            name: "Red Stamp".into(),
+            base: DefaultBrushPreset::Paintbrush as u32,
+            set: None,
+            meta: Default::default(),
+        }],
+        library: None,
+    };
+    let manifest_bytes = pack.manifest().unwrap();
+    let brush_member = format!("brushes/{}.json", saved_recipe.id().unwrap());
+    let image_member = format!("images/{tip_id}.png");
+    let pack_entries = [
+        ("mimetype", BRUSHES_MIMETYPE.to_vec()),
+        ("manifest.json", manifest_bytes),
+        (brush_member.as_str(), saved_recipe.text().as_bytes().to_vec()),
+        (image_member.as_str(), tip_png),
+    ];
+    let mut pack_bytes = Vec::new();
+    {
+        let mut readers: Vec<_> = pack_entries.iter().map(|(_, data)| std::io::Cursor::new(data.as_slice())).collect();
+        let mut members: Vec<_> = pack_entries.iter().zip(&mut readers).map(|((name, data), input)| InputMember {
+            name,
+            length: data.len() as u64,
+            crc32: crc32(data),
+            input,
+        }).collect();
+        write_archive(&mut pack_bytes, &mut members, 1 << 20).unwrap();
+    }
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("picture-colors-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&dir);
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(roots.workspaces())
+                .with_storage_roots(roots.clone()),
+        )
+        .expect("launch headless app");
+        headless.open_new_drawing_from_gallery(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_frame();
+            app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)
+        }));
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+
+        let pack_file = dir.join("color-tip.capybrushes");
+        std::fs::write(&pack_file, &pack_bytes).unwrap();
+        drop_files_on_canvas(&headless, vec![pack_file]);
+
+        let mut import_notice = None;
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            if app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
+            import_notice = s.host.notice.as_ref()
+                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes))
+                .map(|n| n.id);
+            import_notice.is_some()
+        }), "{theme:?}: pack drop did not finish");
+
+        app.dispatch(UiAction::Notice { id: import_notice.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
+        let mut brush_id = None;
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            brush_id = snap().brush_settings.as_deref()
+                .and_then(|v| v.library.as_ref()?.brushes.iter().find(|b| b.label.as_ref() == "Red Stamp").map(|b| b.id));
+            brush_id.is_some()
+        }), "{theme:?}: imported Red Stamp did not appear");
+
+        app.dispatch(UiAction::SelectBrush { id: brush_id.unwrap() }).unwrap();
+        app.dispatch(UiAction::SetColor { rgba: [0.05, 0.15, 0.95, 1.0] }).unwrap();
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Tip } }).unwrap();
+
+        let switch_node = || headless.accessibility().latest_tree().and_then(|tree| {
+            tree.nodes.into_iter()
+                .find(|(_, node)| node.label() == Some("Use picture colors"))
+                .and_then(|(_, node)| node.bounds())
+        });
+        let strip_red_pixels = || -> Option<usize> {
+            let bounds = snap().brush_settings.as_deref()?.bounds;
+            let ([width, height], bgra) = headless.readback_composed_bgra8()?;
+            let x0 = (bounds.x + 8.0).max(0.0) as u32;
+            let x1 = (bounds.x + bounds.width - 8.0).min(width as f32) as u32;
+            let y0 = (bounds.y + 36.0).max(0.0) as u32;
+            let y1 = (bounds.y + 180.0).min(height as f32) as u32;
+            let mut red = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * width + x) * 4) as usize;
+                    let (b, g, r) = (bgra[i], bgra[i + 1], bgra[i + 2]);
+                    if r > g.saturating_add(40) && r > b.saturating_add(40) {
+                        red += 1;
+                    }
+                }
+            }
+            Some(red)
+        };
+
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_ms(16);
+            headless.sync_shell();
+            snap().brush_settings.as_deref().is_some_and(|v| v.pad_in_color)
+                && switch_node().is_some()
+                && strip_red_pixels().is_some_and(|red| red > 50)
+        }), "{theme:?}: preview strip did not show colored red tip; red={:?}", strip_red_pixels());
+
+        let bounds = switch_node().unwrap();
+        headless.pointer_click([((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32]);
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_ms(16);
+            headless.sync_shell();
+            snap().brush_settings.as_deref().is_some_and(|v| {
+                !v.pad_in_color
+                    && v.changes == 1
+                    && v.choice(PictureColorTarget::Tip.setting_id()).is_some_and(|c| c.changed)
+            }) && strip_red_pixels() == Some(0)
+        }), "{theme:?}: turning Use picture colors off did not clear red from preview strip; red={:?}", strip_red_pixels());
+
+        let bounds = switch_node().unwrap();
+        headless.pointer_click([((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32]);
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_ms(16);
+            headless.sync_shell();
+            snap().brush_settings.as_deref().is_some_and(|v| v.pad_in_color && v.changes == 0)
+                && strip_red_pixels().is_some_and(|red| red > 50)
+        }), "{theme:?}: turning Use picture colors back on did not restore red preview strip; red={:?}", strip_red_pixels());
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

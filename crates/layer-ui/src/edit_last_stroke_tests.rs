@@ -1991,3 +1991,224 @@ fn edit_last_stroke_second_quick_release_settles_after_the_first_without_other_i
         }
     }
 }
+
+#[test]
+fn edit_last_stroke_picture_color_toggle_and_gray_texture_swap_match_fresh_paint() {
+    use crate::{BrushSettingsAction as A, PictureColorTarget, TipTarget};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::recipe::table::Value;
+    use layer_core::recipe::{
+        Effect, Engine, How, Input, Part, Picture, PictureColor, Recipe, Response, Rule, Shape,
+        Texture, Tip, TipImage, TipOrder, Tool as RecipeTool, When,
+    };
+    use layer_core::tip_masks::{PictureKind, TipPicture};
+    use layer_core::{Edit, Rect, Selection};
+
+    let rgba_pic = TipPicture { kind: PictureKind::Rgba, width: 4, height: 4, pixels: [220, 40, 20, 255].repeat(16) };
+    let two_ink_pic = TipPicture { kind: PictureKind::GrayAlpha, width: 4, height: 4, pixels: [200, 255].repeat(16) };
+    let (rgba_id, two_ink_id) = (rgba_pic.identity(), two_ink_pic.identity());
+    let primary_ink = RgbColor::new(RgbSpace::Srgb, [0.1, 0.25, 0.9, 1.0]).unwrap();
+    let panel_bg = RgbColor::new(RgbSpace::Srgb, [0.15, 0.85, 0.2, 1.0]).unwrap();
+    let sel_rect = Rect { min: Point { x: 140.0, y: 140.0 }, max: Point { x: 320.0, y: 240.0 } };
+    let selection = Selection::polygon(sel_rect.corners().to_vec()).unwrap();
+
+    let setup_session = |recipe: Option<&Recipe>, bg: RgbColor, with_selection: bool| -> UiSession<Recorder> {
+        let mut s = session(Platform::Gtk);
+        s.tip_picture_loaded(&rgba_id, PictureKind::Rgba, 4, 4, rgba_pic.pixels.clone().into()).unwrap();
+        s.tip_picture_loaded(&two_ink_id, PictureKind::GrayAlpha, 4, 4, two_ink_pic.pixels.clone().into()).unwrap();
+        s.texture_picture_loaded(&two_ink_id, PictureKind::GrayAlpha, 4, 4, two_ink_pic.pixels.clone().into()).unwrap();
+        s.state.colors.background = bg;
+        s.dispatch(UiAction::SetColor { rgba: primary_ink.encoded_in(RgbSpace::Srgb).unwrap() }).unwrap();
+        if with_selection {
+            let mut working = s.engine.document().working.clone();
+            working.selection = Some(selection.clone());
+            s.layer_edit(Edit::Working(working)).unwrap();
+        }
+        if let Some(recipe) = recipe {
+            let own_id = crate::tools::OWN_BRUSH_FIRST;
+            let saved = layer_core::recipe::SavedRecipe::try_from(recipe).unwrap();
+            let own = crate::tools::OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, recipe.name.clone(), saved);
+            s.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
+            s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+        } else {
+            select_dry_paintbrush(&mut s);
+        }
+        s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+        s
+    };
+
+    let fresh_paint_with_seed = |template: &UiSession<Recorder>, recipe: Option<&Recipe>, bg: RgbColor, with_selection: bool, seed: layer_core::StrokeId| {
+        let mut fresh = setup_session(recipe, bg, with_selection);
+        let brush = template.engine.configured_brush().clone();
+        fresh.engine.set_brush(brush).unwrap();
+        while fresh.engine.document().next_stroke_id() < seed {
+            let _ = fresh.engine.allocate_stroke_id();
+        }
+        assert_eq!(fresh.engine.document().next_stroke_id(), seed);
+        fresh.engine.backend_mut().canvas_batches.clear();
+        draw_live_stroke(&mut fresh, 10_000_000);
+        let (_, style, dabs) = fresh.engine.backend().canvas_batches.last().cloned().expect("fresh batch");
+        (style, dabs)
+    };
+    let normalize_style = |mut style: layer_render::DabStyle, stroke_id: layer_core::StrokeId, uses_second_color: bool| {
+        style.grain_seed = Some(style.grain_seed.unwrap_or(stroke_id.0));
+        if !uses_second_color {
+            style.second_color = [0.0; 3];
+        }
+        style
+    };
+    let assert_settled_matches_fresh = |s: &UiSession<Recorder>, recipe: Option<&Recipe>, bg: RgbColor, with_selection: bool, seed: layer_core::StrokeId, label: &str| {
+        let (settled_id, settled_style, settled_dabs) = s.engine.backend().canvas_batches.last().cloned().expect("settled batch");
+        assert_eq!(settled_style.grain_seed, Some(seed.0), "{label}: live edit must preserve seed stroke id");
+        let (fresh_style, fresh_dabs) = fresh_paint_with_seed(s, recipe, bg, with_selection, seed);
+        let uses_second = s.engine.configured_brush().uses_second_color();
+        assert_eq!(
+            normalize_style(settled_style, settled_id, uses_second),
+            normalize_style(fresh_style, seed, uses_second),
+            "{label}: DabStyle must match fresh paint"
+        );
+        assert_eq!(settled_dabs, fresh_dabs, "{label}: dabs must match fresh paint");
+    };
+
+    let tip_recipe = Recipe {
+        id: "223344556677889900aabbccddeeff11".into(),
+        name: "Live Colored Tip".into(),
+        tool: RecipeTool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: Default::default(),
+            procreate: Default::default(),
+            curves: Default::default(),
+            tip: Tip {
+                shape: Shape::Images,
+                order: Some(TipOrder::Random),
+                images: vec![
+                    TipImage {
+                        id: "s-rgba".into(),
+                        image: rgba_id.clone(),
+                        color: Some(PictureColor::Picture),
+                        when: When::new(),
+                        weight: Some(2.0),
+                        rules: vec![Rule {
+                            id: "r1".into(),
+                            target: "size",
+                            how: How::Multiply,
+                            effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.5, 1.0]),
+                            when: When::new(),
+                            scale: None,
+                        }],
+                    },
+                    TipImage {
+                        id: "s-ink".into(),
+                        image: two_ink_id.clone(),
+                        color: Some(PictureColor::SecondColor),
+                        when: When::new(),
+                        weight: Some(3.0),
+                        rules: Vec::new(),
+                    },
+                ],
+                second_color: None,
+            },
+            texture: None,
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    };
+
+    let mut s = setup_session(Some(&tip_recipe), panel_bg, true);
+    draw_live_stroke(&mut s, 10_000_000);
+    let seed = s.engine.backend().canvas_batches.last().unwrap().0;
+    invoke(&mut s, CommandId::EditLastStroke);
+
+    s.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: false } }).unwrap();
+    drain_live_settle(&mut s, 100_000_000);
+    assert_eq!(s.engine.live_edit_accepted_brush().unwrap().tip_colors.as_ref(), &[Some(PictureColor::Main), Some(PictureColor::Main)]);
+    assert_settled_matches_fresh(&s, Some(&tip_recipe), panel_bg, true, seed, "tip colors off");
+
+    s.dispatch(UiAction::BrushSettings { action: A::Undo }).unwrap();
+    drain_live_settle(&mut s, 200_000_000);
+    assert_eq!(s.engine.live_edit_accepted_brush().unwrap().tip_colors.as_ref(), &[Some(PictureColor::Picture), Some(PictureColor::SecondColor)]);
+    assert_settled_matches_fresh(&s, Some(&tip_recipe), panel_bg, true, seed, "tip colors undo");
+
+    s.dispatch(UiAction::BrushSettings { action: A::Redo }).unwrap();
+    drain_live_settle(&mut s, 300_000_000);
+    assert_eq!(s.engine.live_edit_accepted_brush().unwrap().tip_colors.as_ref(), &[Some(PictureColor::Main), Some(PictureColor::Main)]);
+    assert_settled_matches_fresh(&s, Some(&tip_recipe), panel_bg, true, seed, "tip colors redo");
+
+    let ribbon_recipe = Recipe {
+        id: "3344556677889900aabbccddeeff1122".into(),
+        name: "Live Two-Ink Ribbon".into(),
+        tool: RecipeTool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: [("grain_placement", Value::Word("follows_stroke"))].into_iter().collect(),
+            procreate: Default::default(),
+            curves: Default::default(),
+            tip: Tip { shape: Shape::Round, order: None, images: Vec::new(), second_color: None },
+            texture: Some(Texture {
+                id: "strip".into(),
+                picture: Picture::Image(two_ink_id.clone()),
+                color: Some(PictureColor::Main),
+            }),
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    };
+
+    let mut s_rib = setup_session(Some(&ribbon_recipe), panel_bg, false);
+    draw_live_stroke(&mut s_rib, 10_000_000);
+    let rib_seed = s_rib.engine.backend().canvas_batches.last().unwrap().0;
+    invoke(&mut s_rib, CommandId::EditLastStroke);
+
+    s_rib.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Texture, enabled: true } }).unwrap();
+    drain_live_settle(&mut s_rib, 100_000_000);
+    assert_eq!(s_rib.engine.live_edit_accepted_brush().unwrap().grain.as_ref().unwrap().color, Some(PictureColor::SecondColor));
+    assert_eq!(
+        s_rib.engine.live_edit_accepted_brush().unwrap().color_dynamics.secondary_color_rgba_linear,
+        panel_bg.linear_in(RgbSpace::Srgb).unwrap(),
+    );
+    assert_settled_matches_fresh(&s_rib, Some(&ribbon_recipe), panel_bg, false, rib_seed, "ribbon colors on");
+
+    s_rib.dispatch(UiAction::BrushSettings { action: A::Undo }).unwrap();
+    drain_live_settle(&mut s_rib, 200_000_000);
+    assert_eq!(s_rib.engine.live_edit_accepted_brush().unwrap().grain.as_ref().unwrap().color, Some(PictureColor::Main));
+    assert_settled_matches_fresh(&s_rib, Some(&ribbon_recipe), panel_bg, false, rib_seed, "ribbon colors undo");
+
+    let mut s_gray = setup_session(None, panel_bg, false);
+    draw_live_stroke(&mut s_gray, 10_000_000);
+    let gray_seed = s_gray.engine.backend().canvas_batches.last().unwrap().0;
+    invoke(&mut s_gray, CommandId::EditLastStroke);
+
+    let linen = layer_core::paper::paper_asset_id("linen");
+    s_gray.dispatch(UiAction::BrushSettings { action: A::SelectTextureImage { target: TipTarget::Primary, asset: Some(linen.clone()) } }).unwrap();
+    drain_live_settle(&mut s_gray, 100_000_000);
+    assert_eq!(s_gray.engine.live_edit_accepted_brush().unwrap().grain.as_ref().and_then(|g| g.texture.as_ref()).map(|a| a.0.as_ref()), Some(linen.as_str()));
+    assert_settled_matches_fresh(&s_gray, None, panel_bg, false, gray_seed, "gray texture swap");
+
+    s_gray.dispatch(UiAction::BrushSettings { action: A::ClearTexture { target: TipTarget::Primary } }).unwrap();
+    drain_live_settle(&mut s_gray, 200_000_000);
+    assert!(s_gray.engine.live_edit_accepted_brush().unwrap().grain.is_none());
+    assert_settled_matches_fresh(&s_gray, None, panel_bg, false, gray_seed, "gray texture clear");
+
+    s_gray.dispatch(UiAction::BrushSettings { action: A::Undo }).unwrap();
+    drain_live_settle(&mut s_gray, 300_000_000);
+    assert_eq!(s_gray.engine.live_edit_accepted_brush().unwrap().grain.as_ref().and_then(|g| g.texture.as_ref()).map(|a| a.0.as_ref()), Some(linen.as_str()));
+    assert_settled_matches_fresh(&s_gray, None, panel_bg, false, gray_seed, "gray texture undo clear");
+
+    s_gray.dispatch(UiAction::BrushSettings { action: A::Redo }).unwrap();
+    drain_live_settle(&mut s_gray, 400_000_000);
+    assert!(s_gray.engine.live_edit_accepted_brush().unwrap().grain.is_none());
+    assert_settled_matches_fresh(&s_gray, None, panel_bg, false, gray_seed, "gray texture redo clear");
+}

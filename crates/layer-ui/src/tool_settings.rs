@@ -1758,11 +1758,11 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
 const LAYOUT: &[(&str, bool)] = &[
     ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("count", false), ("count_jitter", false),
     ("scatter_bias", false), ("timed_emission", false), ("falloff_distance", false), ("scatter_radial", false),
-    ("watercolor_tip", true), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
+    ("tip_picture_colors", true), ("watercolor_tip", true), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
     ("hardness", true), ("roundness", true), ("squash_direction", false), ("angle", true),
     ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
     ("streak_count", false), ("tip_image_1", false), ("watercolor_ridge", false), ("point_softness", false),
-    ("grain_placement", true), ("grain_mode", true), ("grain_depth", true), ("grain_fill_gaps", true), ("grain_interior_streaks", true),
+    ("texture_picture_colors", true), ("grain_placement", true), ("grain_mode", true), ("grain_depth", true), ("grain_fill_gaps", true), ("grain_interior_streaks", true),
     ("grain_edge_softness", true), ("grain_contact_rim_relief", true), ("grain_paper_tooth", true), ("grain_texture_width", true),
     ("grain_spread_with_pressure", false), ("grain_repeat_length", true), ("grain_scale", true), ("grain_contrast", true), ("grain_brightness", false),
     ("grain_contact_gain", false), ("grain_contact_contrast", false), ("grain_contact_rim_fade", false), ("grain_depth@random", false),
@@ -1983,6 +1983,41 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
             if !brush.mixes_stamp_paint() => Some(EitherAbove(MessageId::TOOL_SETTING_PULL, MessageId::TOOL_SETTING_DILUTION)),
         _ => blocked_texture(id, brush),
     }
+}
+
+pub(crate) fn picture_colors_blocked(target: crate::PictureColorTarget, brush: &BrushSnapshot) -> Option<Blocked> {
+    use Blocked::*;
+    if !brush.is_stamp() {
+        return Some(Is(MessageId::BRUSH_SETTINGS_TYPE, MessageId::BRUSH_SETTINGS_TYPE_STAMP));
+    }
+    if brush.mixes_stamp_paint()
+        || [BrushTarget::Pull, BrushTarget::Deposit, BrushTarget::Dilution]
+            .into_iter()
+            .any(|t| brush.changes(t))
+    {
+        return Some(Says(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_MIXING));
+    }
+    if brush.second_color.is_some() {
+        return Some(IsNot(MessageId::BRUSH_SETTINGS_MODE, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS));
+    }
+    if brush.stabilization.filter == layer_core::InputFilter::Ordered {
+        return Some(Says(MessageId::BRUSH_SETTINGS_PICTURE_COLORS_UNUSABLE));
+    }
+    if target == crate::PictureColorTarget::Texture {
+        if brush.has_colored_tip() {
+            return Some(Says(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_COLORED_TIP));
+        }
+        let eligibility = brush.stamp_grain_eligibility();
+        if !eligibility.follows_stroke() {
+            return Some(match eligibility.restriction {
+                Some(layer_core::StampGrainRestriction::OrderedModeNeedsNonFollows) => {
+                    Says(MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE_NEEDS_NON_FOLLOWS)
+                }
+                _ => Is(MessageId::BRUSH_SETTINGS_TEXTURE_APPLY, MessageId::BRUSH_SETTINGS_TEXTURE_FOLLOWS_STROKE),
+            });
+        }
+    }
+    None
 }
 
 pub(crate) fn taper_blocked(brush: &BrushSnapshot) -> Option<Blocked> {

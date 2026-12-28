@@ -28707,3 +28707,100 @@ fn credits_page_shows_plain_unavailable_line_in_development_build() {
     }).collect();
     assert!(texts.iter().any(|t| t == "Credits aren't included in this development build."), "{texts:?}");
 }
+
+#[test]
+fn use_picture_colors_renders_below_pictures_above_order_and_folds_when_blocked() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_core::tip_masks::{PictureKind, TipPicture};
+    use layer_ui::{
+        BrushPictureLibrary, BrushSettingsAction as A, BrushSettingsFold, BrushSettingsSection,
+        BrushTipShape, PictureColorTarget, TipTarget,
+    };
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let rgba_pic = TipPicture { kind: PictureKind::Rgba, width: 4, height: 4, pixels: [220, 40, 20, 255].repeat(16) };
+    let rgba_id = rgba_pic.identity();
+    let rgba_tip_asset = layer_core::tip_masks::tip_asset_id(&rgba_id);
+    let rgba_tex_asset = layer_core::paper::paper_asset_id(&rgba_id);
+
+    let mount_brush_settings = |session: &mut UiSession<DummyRenderer>| {
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        let opened = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+        for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) {
+            session.dispatch(action).unwrap();
+        }
+        publish_dialog(&mut host, session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
+        (host, snap)
+    };
+    let find_node = |host: &mut WorkspaceHost, target: accesskit::NodeId| {
+        let area = node_bounds(host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
+        let body = [area.x + area.width * 0.75, area.y + area.height * 0.7];
+        let mut t = dialog_spring_ns(true) + 1_000_000;
+        for _ in 0..30 {
+            let offset = host.latest_layout().scroll_bindings.iter().find(|(_, b)| b.viewport_rect.contains(body)).map_or(0.0, |(_, b)| b.built_offset_y);
+            let tree = host.build_accessibility_tree();
+            if let Some((_, n)) = tree.nodes.iter().find(|(id, _)| *id == target)
+                && let Some(bounds) = n.bounds()
+            {
+                return Some((bounds.y0 as f32 + offset, n.is_disabled()));
+            }
+            host.scroll_event(body, [0.0, 120.0], t);
+            t += 500_000_000;
+            host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+        }
+        None
+    };
+
+    let mut session = test_session();
+    session.tip_picture_loaded(&rgba_id, PictureKind::Rgba, 4, 4, rgba_pic.pixels.clone().into()).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: A::Section { section: BrushSettingsSection::Tip } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: A::SelectTipImage { target: TipTarget::Primary, asset: rgba_tip_asset } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: A::SetTipShape { target: TipTarget::Primary, shape: BrushTipShape::Images } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: A::ToggleTipImage { target: TipTarget::Primary, asset: layer_core::ROUGH_BLOB_TIP_ASSET.into() } }).unwrap();
+
+    let (mut host, mut snap) = mount_brush_settings(&mut session);
+    let pic_y = find_node(&mut host, node(B::Pictures(BrushPictureLibrary::Tip), T::Option(0))).expect("tip tile").0;
+    let switch_id = PictureColorTarget::Tip.setting_id();
+    let (switch_y, switch_disabled) = find_node(&mut host, node(B::Choice(switch_id), T::Activate)).expect("tip color switch");
+    let order_y = find_node(&mut host, node(B::Choice("tip_order"), T::Activate)).expect("tip order").0;
+    assert!(!switch_disabled);
+    assert!(pic_y < switch_y && switch_y < order_y, "switch ({switch_y}) must sit below pictures ({pic_y}) and above Order ({order_y})");
+
+    session.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true) + 20_000_000);
+    assert!(find_node(&mut host, node(B::Choice(switch_id), T::Activate)).is_none(), "blocked tip switch moves into More");
+    session.dispatch(UiAction::BrushSettings { action: A::More { section: BrushSettingsSection::Tip, fold: BrushSettingsFold::More } }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true) + 40_000_000);
+    let (_, folded_disabled) = find_node(&mut host, node(B::Choice(switch_id), T::Activate)).expect("folded tip color switch");
+    assert!(folded_disabled);
+
+    let mut tex_session = test_session();
+    tex_session.texture_picture_loaded(&rgba_id, PictureKind::Rgba, 4, 4, rgba_pic.pixels.into()).unwrap();
+    tex_session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    tex_session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    tex_session.dispatch(UiAction::BrushSettings { action: A::Section { section: BrushSettingsSection::Texture } }).unwrap();
+    tex_session.dispatch(UiAction::BrushSettings { action: A::SelectTextureImage { target: TipTarget::Primary, asset: Some(rgba_tex_asset) } }).unwrap();
+    tex_session.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::FollowsStroke as u8) }).unwrap();
+    tex_session.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Texture, enabled: true } }).unwrap();
+
+    let (mut tex_host, mut tex_snap) = mount_brush_settings(&mut tex_session);
+    let tex_pic_y = find_node(&mut tex_host, node(B::Pictures(BrushPictureLibrary::Texture), T::Option(0))).expect("texture tile").0;
+    let tex_switch_id = PictureColorTarget::Texture.setting_id();
+    let (tex_switch_y, tex_disabled) = find_node(&mut tex_host, node(B::Choice(tex_switch_id), T::Activate)).expect("texture color switch");
+    assert!(!tex_disabled && tex_pic_y < tex_switch_y, "texture switch ({tex_switch_y}) must sit below pictures ({tex_pic_y})");
+
+    tex_session.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
+    publish_dialog(&mut tex_host, &mut tex_session, crate::UiEventOutcome::default(), &mut tex_snap, dialog_spring_ns(true) + 20_000_000);
+    assert!(find_node(&mut tex_host, node(B::Choice(tex_switch_id), T::Activate)).is_none(), "blocked ribbon switch moves into More");
+    tex_session.dispatch(UiAction::BrushSettings { action: A::More { section: BrushSettingsSection::Texture, fold: BrushSettingsFold::Picture } }).unwrap();
+    publish_dialog(&mut tex_host, &mut tex_session, crate::UiEventOutcome::default(), &mut tex_snap, dialog_spring_ns(true) + 40_000_000);
+    let (_, tex_folded_disabled) = find_node(&mut tex_host, node(B::Choice(tex_switch_id), T::Activate)).expect("folded ribbon color switch");
+    assert!(tex_folded_disabled);
+}

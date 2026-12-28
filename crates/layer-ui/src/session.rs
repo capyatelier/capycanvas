@@ -5958,7 +5958,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let value = brush_settings::special_setting_default(&id).ok_or("This setting has no default")?;
                     return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 }
-                if crate::brush_settings::TipTarget::for_setting(&id).is_some_and(|(_, order)| order) {
+                if crate::brush_settings::TipTarget::for_setting(&id).is_some_and(|(_, order)| order)
+                    || crate::brush_settings::PictureColorTarget::for_setting(&id).is_some()
+                {
                     return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
                 }
                 if !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {

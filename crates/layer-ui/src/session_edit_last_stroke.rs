@@ -75,12 +75,132 @@ fn curve_at(curves: &[ResolvedMappingCurve], place: RulePlace) -> Option<layer_c
     curves.iter().find(|(at, _)| *at == place).map(|(_, curve)| *curve)
 }
 
+struct TipSnapshotDelta {
+    target: TipTarget,
+    tip: layer_core::BrushTip,
+    tip_images: Arc<[layer_core::BrushTipImage]>,
+    tip_colors: Arc<[Option<layer_core::PictureColor>]>,
+    tip_ids: Arc<[Arc<str>]>,
+}
+
+impl TipSnapshotDelta {
+    fn capture(configured: &BrushSnapshot, target: TipTarget) -> Option<Self> {
+        match target {
+            TipTarget::Primary => Some(Self {
+                target,
+                tip: configured.tip.clone(),
+                tip_images: configured.tip_images.clone(),
+                tip_colors: configured.tip_colors.clone(),
+                tip_ids: configured.tip_ids.clone(),
+            }),
+            TipTarget::Second => Some(Self {
+                target,
+                tip: tool_settings::second_tip_image(configured)?.clone(),
+                tip_images: configured
+                    .second_brush
+                    .as_ref()
+                    .map(|second| second.brush.tip_images.clone())
+                    .unwrap_or_default(),
+                tip_colors: Default::default(),
+                tip_ids: Default::default(),
+            }),
+        }
+    }
+
+    fn apply(&self, brush: &mut BrushSnapshot) {
+        match self.target {
+            TipTarget::Primary => {
+                brush.tip = self.tip.clone();
+                brush.tip_images = self.tip_images.clone();
+                brush.tip_colors = self.tip_colors.clone();
+                brush.tip_ids = self.tip_ids.clone();
+            }
+            TipTarget::Second => {
+                tool_settings::set_second_tip_image(brush, self.tip.clone());
+                if let Some(second) = brush.second_brush.as_mut() {
+                    second.brush.tip_images = self.tip_images.clone();
+                }
+            }
+        }
+    }
+}
+
+struct LiveBrushDelta {
+    base_preset: u32,
+    edits: Vec<(String, f32)>,
+    second_mode: Option<u8>,
+    second_tip_fallback: Option<layer_core::BrushTip>,
+    tips: [Option<TipSnapshotDelta>; 2],
+    textures: [Option<(TipTarget, Option<layer_core::BrushGrain>)>; 2],
+    secondary_color: [f32; 4],
+    secondary_color_edited: bool,
+    synced_second_main_flow: Option<f32>,
+    curve_keys: Vec<crate::BrushCurveKey>,
+    own_overrides: std::collections::BTreeSet<crate::BrushCurveKey>,
+    resolved_curves: Vec<ResolvedMappingCurve>,
+}
+
+#[derive(Default)]
+struct LiveBrushDeltaSpec {
+    edits: Vec<(String, f32)>,
+    second_tip_fallback: Option<layer_core::BrushTip>,
+    tips: [bool; 2],
+    textures: [bool; 2],
+    secondary_color: bool,
+    curve_keys: Vec<crate::BrushCurveKey>,
+}
+
+impl LiveBrushDelta {
+    fn apply(self, accepted: &BrushSnapshot) -> Option<BrushSnapshot> {
+        let had_second_color = accepted.uses_second_color();
+        let mut next = accepted.clone();
+        if let Some(mode) = self.second_mode {
+            tool_settings::set_second_mode(&mut next, mode);
+        }
+        for tip in self.tips.into_iter().flatten() {
+            tip.apply(&mut next);
+        }
+        for (target, grain) in self.textures.into_iter().flatten() {
+            apply_grain_texture(&mut next, target, grain);
+        }
+        if !self.edits.is_empty() {
+            next = apply_setting_edits(
+                self.base_preset,
+                &next,
+                &self.edits,
+                self.second_tip_fallback.as_ref(),
+                &self.resolved_curves,
+            )?;
+        }
+        if self.secondary_color_edited
+            || !had_second_color
+                && next.uses_second_color()
+                && next.color_dynamics.secondary_color_source == layer_core::SecondColorSource::ColorPanel
+        {
+            next.color_dynamics.secondary_color_rgba_linear = self.secondary_color;
+        }
+        if let Some(second) = next.second_brush.as_mut() {
+            second.main_flow = self.synced_second_main_flow;
+        }
+        apply_matching_curves(&mut next, &self.curve_keys, &self.own_overrides, &self.resolved_curves);
+        Some(next)
+    }
+}
+
 fn apply_grain_texture(brush: &mut BrushSnapshot, target: TipTarget, src: Option<layer_core::BrushGrain>) {
     let Some(part) = tool_settings::part_mut(brush, target) else { return };
+    let stamp = part.is_stamp();
     match (&mut part.grain, src) {
-        (Some(dst), Some(src)) => dst.texture = src.texture,
+        (Some(dst), Some(src)) => {
+            dst.texture = src.texture;
+            dst.color = src.color;
+        }
         (dst @ None, Some(src)) => *dst = Some(src),
-        (Some(dst), None) => dst.texture = None,
+        (Some(_), None) if stamp => part.grain = None,
+        (Some(dst), None) => {
+            dst.texture = None;
+            dst.color = None;
+        }
         (None, None) => {}
     }
 }
@@ -268,6 +388,51 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.invalidate_live_edit_for_brush_change();
     }
 
+    fn settle_live_brush_delta(&mut self, spec: LiveBrushDeltaSpec) {
+        if !self.edit_last_stroke.enabled {
+            self.invalidate_live_edit_for_brush_change();
+            return;
+        }
+        let preset = self.state.brush.preset;
+        if self.engine.live_edit_preset_id() != Some(preset) {
+            return;
+        }
+        let configured = self.engine.configured_brush();
+        let second_mode = spec.edits.iter().find(|(id, _)| id == "second_mode").map(|&(_, mode)| mode as u8);
+        let second_tip_fallback = spec.second_tip_fallback.or_else(|| {
+            second_mode.and_then(|_| tool_settings::second_tip_image(configured).cloned())
+        });
+        let tips = [TipTarget::Primary, TipTarget::Second].map(|target| {
+            spec.tips[target as usize].then(|| TipSnapshotDelta::capture(configured, target)).flatten()
+        });
+        let textures = [TipTarget::Primary, TipTarget::Second].map(|target| {
+            spec.textures[target as usize]
+                .then(|| (target, tool_settings::part(configured, target).and_then(|part| part.grain.clone())))
+        });
+        let secondary_color_edited = spec.secondary_color
+            || spec.edits.iter().any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE);
+        let own_overrides = if spec.curve_keys.iter().any(|k| !k.is_setting()) {
+            self.tools.own_curve_keys(preset, &configured.mappings)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let delta = LiveBrushDelta {
+            base_preset: self.state.brush.base,
+            edits: spec.edits,
+            second_mode,
+            second_tip_fallback,
+            tips,
+            textures,
+            secondary_color: configured.color_dynamics.secondary_color_rgba_linear,
+            secondary_color_edited,
+            synced_second_main_flow: configured.second_brush.as_ref().and_then(|s| s.main_flow),
+            curve_keys: spec.curve_keys,
+            own_overrides,
+            resolved_curves: mapping_curves_from(configured),
+        };
+        self.engine.settle_last_stroke(LiveBrushEdit::Apply(Box::new(move |accepted| delta.apply(accepted))));
+    }
+
     pub(super) fn on_live_brush_settings_and_curves_edited(
         &mut self,
         edits: Vec<(String, f32)>,
@@ -277,49 +442,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if edits.is_empty() && reset_curve_keys.is_empty() {
             return;
         }
-        if !self.edit_last_stroke.enabled {
-            self.invalidate_live_edit_for_brush_change();
-            return;
-        }
-        let preset = self.state.brush.preset;
-        if self.engine.live_edit_preset_id() != Some(preset) {
-            return;
-        }
-        let base_preset = self.state.brush.base;
-        let configured = self.engine.configured_brush();
-        let resolved_curves = mapping_curves_from(configured);
-        let synced_secondary = edits
-            .iter()
-            .any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE)
-            .then_some(configured.color_dynamics.secondary_color_rgba_linear);
-        let synced_second_main_flow = configured.second_brush.as_ref().and_then(|s| s.main_flow);
-        let own_overrides = if reset_curve_keys.iter().any(|k| !k.is_setting()) {
-            self.tools.own_curve_keys(preset, &configured.mappings)
-        } else {
-            std::collections::BTreeSet::new()
-        };
-        let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-            let mut next = if edits.is_empty() {
-                accepted.clone()
-            } else {
-                apply_setting_edits(
-                    base_preset,
-                    accepted,
-                    &edits,
-                    second_tip_fallback.as_ref(),
-                    &resolved_curves,
-                )?
-            };
-            if let Some(secondary) = synced_secondary {
-                next.color_dynamics.secondary_color_rgba_linear = secondary;
-            }
-            if let Some(second) = next.second_brush.as_mut() {
-                second.main_flow = synced_second_main_flow;
-            }
-            apply_matching_curves(&mut next, &reset_curve_keys, &own_overrides, &resolved_curves);
-            Some(next)
-        }));
-        self.engine.settle_last_stroke(edit);
+        self.settle_live_brush_delta(LiveBrushDeltaSpec {
+            edits,
+            second_tip_fallback,
+            curve_keys: reset_curve_keys,
+            ..Default::default()
+        });
     }
 
     pub(super) fn on_live_brush_settings_edited(
@@ -370,67 +498,27 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn on_live_brush_tip_edited(&mut self, target: TipTarget) {
-        if !self.edit_last_stroke.enabled {
-            self.invalidate_live_edit_for_brush_change();
-            return;
-        }
-        if self.engine.live_edit_preset_id() != Some(self.state.brush.preset) {
-            return;
-        }
-        let configured = self.engine.configured_brush();
-        let primary_tip = configured.tip.clone();
-        let second_tip = tool_settings::second_tip_image(configured).cloned();
-        let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-            let mut next = accepted.clone();
-            match target {
-                TipTarget::Primary => tool_settings::set_tip_image(&mut next, primary_tip),
-                TipTarget::Second => {
-                    if let Some(src) = second_tip {
-                        tool_settings::set_second_tip_image(&mut next, src);
-                    }
-                }
-            }
-            Some(next)
-        }));
-        self.engine.settle_last_stroke(edit);
+        self.on_live_brush_tip_with_edits(target, Vec::new());
+    }
+
+    pub(super) fn on_live_brush_tip_with_edits(&mut self, target: TipTarget, edits: Vec<(String, f32)>) {
+        let mut tips = [false; 2];
+        tips[target as usize] = true;
+        self.settle_live_brush_delta(LiveBrushDeltaSpec { edits, tips, ..Default::default() });
     }
 
     pub(super) fn on_live_brush_texture_edited(&mut self, target: TipTarget) {
-        if !self.edit_last_stroke.enabled {
-            self.invalidate_live_edit_for_brush_change();
-            return;
-        }
-        if self.engine.live_edit_preset_id() != Some(self.state.brush.preset) {
-            return;
-        }
-        let configured_grain = tool_settings::part(self.engine.configured_brush(), target).and_then(|part| part.grain.clone());
-        let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-            let mut next = accepted.clone();
-            apply_grain_texture(&mut next, target, configured_grain);
-            Some(next)
-        }));
-        self.engine.settle_last_stroke(edit);
+        self.on_live_brush_texture_with_edits(target, Vec::new());
+    }
+
+    pub(super) fn on_live_brush_texture_with_edits(&mut self, target: TipTarget, edits: Vec<(String, f32)>) {
+        let mut textures = [false; 2];
+        textures[target as usize] = true;
+        self.settle_live_brush_delta(LiveBrushDeltaSpec { edits, textures, ..Default::default() });
     }
 
     pub(super) fn on_live_brush_secondary_color_edited(&mut self) {
-        if !self.edit_last_stroke.enabled {
-            self.invalidate_live_edit_for_brush_change();
-            return;
-        }
-        if self.engine.live_edit_preset_id() != Some(self.state.brush.preset) {
-            return;
-        }
-        let secondary = self
-            .engine
-            .configured_brush()
-            .color_dynamics
-            .secondary_color_rgba_linear;
-        let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-            let mut next = accepted.clone();
-            next.color_dynamics.secondary_color_rgba_linear = secondary;
-            Some(next)
-        }));
-        self.engine.settle_last_stroke(edit);
+        self.settle_live_brush_delta(LiveBrushDeltaSpec { secondary_color: true, ..Default::default() });
     }
 
     pub(super) fn on_live_brush_replaced(&mut self) {
@@ -472,81 +560,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         let configured = self.engine.configured_brush();
-        let mut setting_keys = std::collections::BTreeSet::new();
-        for key in delta.overrides.settings.keys() {
-            setting_keys.insert(key.clone());
-        }
-        let mut edits = Vec::new();
-        for key in setting_keys {
-            let stored = tool_settings::stored(&key, configured).to_owned();
-            if let Some(value) = tool_settings::value(configured, &stored) {
-                edits.push((stored, value));
-            }
-        }
-        let second_mode = edits.iter().find(|(id, _)| id == "second_mode").map(|&(_, mode)| mode as u8);
-        let second_tip_fallback = second_mode
-            .and_then(|_| tool_settings::second_tip_image(configured).cloned());
-        let curve_keys: Vec<crate::BrushCurveKey> = delta
-            .overrides
-            .curves
-            .keys()
-            .copied()
+        let edits = delta.overrides.settings.keys()
+            .filter_map(|key| {
+                let stored = tool_settings::stored(key, configured).to_owned();
+                tool_settings::value(configured, &stored).map(|value| (stored, value))
+            })
             .collect();
-        let tip_change = delta.overrides.tip.is_some()
-            .then(|| configured.tip.clone());
-        let second_tip_change = delta.overrides.second_tip.is_some()
-            .then(|| tool_settings::second_tip_image(configured).cloned());
-        let weights = [(TipTarget::Primary, delta.overrides.tip.is_some()), (TipTarget::Second, delta.overrides.second_tip.is_some())]
-            .map(|(target, changed)| changed.then(|| (target, crate::SavedBrushTip::of_brush(configured, target))));
-        let texture_changes = [(TipTarget::Primary, delta.overrides.texture.is_some()), (TipTarget::Second, delta.overrides.second_texture.is_some())]
-            .map(|(target, changed)| changed.then(|| (target, tool_settings::part(configured, target).and_then(|part| part.grain.clone()))));
-        let secondary_color_change = (!delta.overrides.colors.is_empty()
-            || edits.iter().any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE))
-            .then_some(configured.color_dynamics.secondary_color_rgba_linear);
-        let synced_second_main_flow = configured.second_brush.as_ref().and_then(|s| s.main_flow);
-        let resolved_curves = mapping_curves_from(configured);
-        let own_overrides = if curve_keys.iter().any(|k| !k.is_setting()) {
-            self.tools.own_curve_keys(preset, &configured.mappings)
-        } else {
-            std::collections::BTreeSet::new()
-        };
-        let base_preset = self.state.brush.base;
-        let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-            let mut next = accepted.clone();
-            if let Some(mode) = second_mode { tool_settings::set_second_mode(&mut next, mode); }
-            if let Some(tip) = tip_change {
-                tool_settings::set_tip_image(&mut next, tip);
-            }
-            if let Some(second_tip) = second_tip_change
-                && let Some(src) = second_tip
-            {
-                tool_settings::set_second_tip_image(&mut next, src);
-            }
-            for (target, tip) in weights.into_iter().flatten() {
-                tool_settings::weigh_tip_images(&mut next, target, |index| Some(tip.weight(index)));
-            }
-            for (target, grain) in texture_changes.into_iter().flatten() {
-                apply_grain_texture(&mut next, target, grain);
-            }
-            if let Some(secondary) = secondary_color_change {
-                next.color_dynamics.secondary_color_rgba_linear = secondary;
-            }
-            if !edits.is_empty() {
-                next = apply_setting_edits(
-                    base_preset,
-                    &next,
-                    &edits,
-                    second_tip_fallback.as_ref(),
-                    &resolved_curves,
-                )?;
-            }
-            if let Some(second) = next.second_brush.as_mut() {
-                second.main_flow = synced_second_main_flow;
-            }
-            apply_matching_curves(&mut next, &curve_keys, &own_overrides, &resolved_curves);
-            Some(next)
-        }));
-        self.engine.settle_last_stroke(edit);
+        self.settle_live_brush_delta(LiveBrushDeltaSpec {
+            edits,
+            tips: [delta.overrides.tip.is_some(), delta.overrides.second_tip.is_some()],
+            textures: [delta.overrides.texture.is_some(), delta.overrides.second_texture.is_some()],
+            secondary_color: !delta.overrides.colors.is_empty(),
+            curve_keys: delta.overrides.curves.keys().copied().collect(),
+            ..Default::default()
+        });
     }
 
     pub(super) fn cancel_active_live_curve(&mut self) -> bool {

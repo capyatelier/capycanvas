@@ -380,10 +380,16 @@ fn library_head(view: &BrushSettingsView) -> Option<Form<'_, DialogItem>> {
     Some(Form { blocks: vec![library_block(pictures, view.phone), FormBlock::Chips { id: item(BrushItem::PictureGroups(pictures.library)), entries: groups }] })
 }
 
-fn well_blocks<'a>(host: &'a BrushSettingsHost, view: &'a BrushSettingsView, section: BrushSettingsSection, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+fn well_blocks<'a>(
+    host: &'a BrushSettingsHost,
+    view: &'a BrushSettingsView,
+    section: BrushSettingsSection,
+    tip_colors: Option<&'a BrushSettingsChoice>,
+    blocks: &mut Vec<FormBlock<'a, DialogItem>>,
+) {
     match section {
-        BrushSettingsSection::Tip => if let Some(tip) = &view.tip_well { tip_well_blocks(host, tip, TipTarget::Primary, view.phone, blocks); },
-        BrushSettingsSection::SecondTip => if let Some(tip) = &view.second_tip_well { tip_well_blocks(host, tip, TipTarget::Second, view.phone, blocks); },
+        BrushSettingsSection::Tip => if let Some(tip) = &view.tip_well { tip_well_blocks(host, tip, TipTarget::Primary, tip_colors, view.phone, blocks); },
+        BrushSettingsSection::SecondTip => if let Some(tip) = &view.second_tip_well { tip_well_blocks(host, tip, TipTarget::Second, None, view.phone, blocks); },
         BrushSettingsSection::Texture => texture_well_blocks(host, view, BrushPictureLibrary::Texture, blocks),
         _ => {}
     }
@@ -395,7 +401,14 @@ fn texture_well_blocks<'a>(host: &'a BrushSettingsHost, view: &'a BrushSettingsV
     }
 }
 
-fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, target: TipTarget, phone: bool, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+fn tip_well_blocks<'a>(
+    host: &'a BrushSettingsHost,
+    tip: &'a BrushTipWellView,
+    target: TipTarget,
+    tip_colors: Option<&'a BrushSettingsChoice>,
+    phone: bool,
+    blocks: &mut Vec<FormBlock<'a, DialogItem>>,
+) {
     let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, face: OptionFace::Label, selected: option.selected, enabled: option.enabled }).collect();
     blocks.push(FormBlock::Setting(FormSetting {
         row: FormRow { id: item(BrushItem::TipShape(target)), label: &tip.shape_label, description: &tip.shape_description, control: FormControl::Options(shapes), enabled: true },
@@ -405,6 +418,7 @@ fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, t
     if let Some(pictures) = &tip.pictures {
         blocks.extend([library_block(pictures, phone), tiles_block(host, pictures, numbered, phone)]);
     }
+    blocks.extend(tip_colors.and_then(|choice| choice_row(host, choice)));
     blocks.extend(tip.order.as_ref().and_then(|order| choice_row(host, order)));
 }
 
@@ -448,11 +462,18 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             reset: heading_reset,
             collapse: None,
         });
-        let items = group.items();
         let fade = group.section == BrushSettingsSection::Pen && group.show_well;
         let searching = !view.query.is_empty();
+        let tip_colors_id = layer_ui::PictureColorTarget::Tip.setting_id();
+        let tip_colors = (!searching && group.show_well && group.section == BrushSettingsSection::Tip && view.tip_well.is_some())
+            .then(|| group.choices.iter().find(|choice| choice.id() == Some(tip_colors_id)))
+            .flatten();
+        let mut items = group.items();
+        if tip_colors.is_some() {
+            items.retain(|entry| !matches!(entry, BrushSettingsItem::Choice(choice) if choice.id() == Some(tip_colors_id)));
+        }
         if searching && !fade { push_items(host, &items, &mut blocks); }
-        if group.show_well { well_blocks(host, view, group.section, &mut blocks); }
+        if group.show_well { well_blocks(host, view, group.section, tip_colors, &mut blocks); }
         if !searching && !fade { push_items(host, &items, &mut blocks); }
         for more in view.more.iter().filter(|more| more.page.section == group.section) {
             blocks.push(FormBlock::More { id: item(BrushItem::More(more.fold)), label: &more.label, set: &more.set, open: more.open, tooltip: &more.tooltip });

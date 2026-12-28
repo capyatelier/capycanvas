@@ -5162,3 +5162,388 @@ fn unchanged_tip_without_slot_ids_regains_default_slots_and_clears_change_mark()
     assert_eq!(third.tip_images[2], layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: std::sync::Arc::from([]) });
     assert_eq!(third.tip_color(2), None);
 }
+
+#[test]
+fn use_picture_colors_switch_shows_toggles_folds_resets_and_undoes() {
+    use crate::{
+        BrushSettingsAction as A, BrushSettingsFold, BrushSettingsSection, PictureColorTarget,
+        SavedBrushTexture, SavedBrushTip, TipTarget, ToolOption,
+    };
+    use layer_core::recipe::table::Value;
+    use layer_core::recipe::{
+        Effect, Engine, How, Input, Part, Picture, PictureColor, Recipe, Response, Rule, Shape,
+        Texture, Tip, TipImage, TipOrder, Tool as RecipeTool, When,
+    };
+    use layer_core::tip_masks::{PictureKind, TipPicture};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let rgba_pic = TipPicture { kind: PictureKind::Rgba, width: 4, height: 4, pixels: [230, 30, 30, 255].repeat(16) };
+    let two_ink_pic = TipPicture { kind: PictureKind::GrayAlpha, width: 4, height: 4, pixels: [210, 255].repeat(16) };
+    let gray_pic = TipPicture { kind: PictureKind::Gray, width: 4, height: 4, pixels: vec![200; 16] };
+    let (rgba_id, two_ink_id, gray_id) = (rgba_pic.identity(), two_ink_pic.identity(), gray_pic.identity());
+    let (rgba_tip_asset, two_ink_tip_asset, gray_tip_asset) = (
+        layer_core::tip_masks::tip_asset_id(&rgba_id),
+        layer_core::tip_masks::tip_asset_id(&two_ink_id),
+        layer_core::tip_masks::tip_asset_id(&gray_id),
+    );
+    let rgba_tex_asset = layer_core::paper::paper_asset_id(&rgba_id);
+    let load_assets = |s: &mut UiSession<Recorder>| {
+        s.tip_picture_loaded(&rgba_id, PictureKind::Rgba, 4, 4, rgba_pic.pixels.clone().into()).unwrap();
+        s.tip_picture_loaded(&two_ink_id, PictureKind::GrayAlpha, 4, 4, two_ink_pic.pixels.clone().into()).unwrap();
+        s.tip_picture_loaded(&gray_id, PictureKind::Gray, 4, 4, gray_pic.pixels.clone().into()).unwrap();
+        s.texture_picture_loaded(&rgba_id, PictureKind::Rgba, 4, 4, rgba_pic.pixels.clone().into()).unwrap();
+        s.texture_picture_loaded(&two_ink_id, PictureKind::GrayAlpha, 4, 4, two_ink_pic.pixels.clone().into()).unwrap();
+        s.texture_picture_loaded(&gray_id, PictureKind::Gray, 4, 4, gray_pic.pixels.clone().into()).unwrap();
+    };
+    let rule = |id: &str, target: &'static str, range: [f64; 2]| Rule {
+        id: id.into(),
+        target,
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, range),
+        when: When::new(),
+        scale: None,
+    };
+    let install_recipe = |name: &str, tip: Tip, texture: Option<Texture>, ribbon: bool| -> (UiSession<Recorder>, u32) {
+        let mut settings = std::collections::BTreeMap::new();
+        if ribbon {
+            settings.insert("grain_placement", Value::Word("follows_stroke"));
+        }
+        let recipe = Recipe {
+            id: "11223344556677889900aabbccddeeff".into(),
+            name: name.into(),
+            tool: RecipeTool::Brush,
+            main: Part {
+                id: "main".into(),
+                engine: Engine::Stamp,
+                settings,
+                procreate: Default::default(),
+                curves: Default::default(),
+                tip,
+                texture,
+                rules: Vec::new(),
+            },
+            second: None,
+            second_color: None,
+            controls: Vec::new(),
+            info: Default::default(),
+            extra: Default::default(),
+            source: None,
+        };
+        let own_id = crate::tools::OWN_BRUSH_FIRST;
+        let mut s = session(Platform::Gtk);
+        load_assets(&mut s);
+        let saved = layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap();
+        let own = crate::tools::OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, name.into(), saved);
+        s.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+        (s, own_id)
+    };
+    let switch_of = |s: &UiSession<Recorder>, target: PictureColorTarget| {
+        s.state.brush_settings.as_ref().unwrap().choice(target.setting_id()).cloned()
+    };
+    let is_on = |choice: &crate::BrushSettingsChoice| match &choice.option {
+        ToolOption::Checklist { items, .. } => items[0].selected,
+        other => panic!("expected checklist, got {other:?}"),
+    };
+
+    let gray_session = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    assert!(switch_of(&gray_session, PictureColorTarget::Tip).is_none());
+    assert!(switch_of(&gray_session, PictureColorTarget::Texture).is_none());
+
+    let (s_gray, _) = install_recipe(
+        "Gray Custom",
+        Tip {
+            shape: Shape::Images,
+            order: None,
+            images: vec![TipImage { id: "g".into(), image: gray_id.clone(), color: None, when: When::new(), weight: None, rules: Vec::new() }],
+            second_color: None,
+        },
+        None,
+        false,
+    );
+    assert!(switch_of(&s_gray, PictureColorTarget::Tip).is_none());
+    assert_eq!(s_gray.engine.configured_brush().tip.assets()[0].0.as_ref(), gray_tip_asset);
+
+    let (s_two, _) = install_recipe(
+        "Two Ink Tip",
+        Tip {
+            shape: Shape::Images,
+            order: None,
+            images: vec![TipImage { id: "t".into(), image: two_ink_id.clone(), color: Some(PictureColor::SecondColor), when: When::new(), weight: None, rules: Vec::new() }],
+            second_color: None,
+        },
+        None,
+        false,
+    );
+    let two_choice = switch_of(&s_two, PictureColorTarget::Tip).expect("two-ink switch");
+    assert_eq!(two_choice.name(), Some("Use picture colors"));
+    assert_eq!(two_choice.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS_TWO_INK).as_ref());
+    assert!(two_choice.description.contains("background color"));
+    assert!(two_choice.basic && two_choice.enabled && is_on(&two_choice) && !two_choice.changed);
+
+    let (mut s, own_id) = install_recipe(
+        "Mixed Multi Tip",
+        Tip {
+            shape: Shape::Images,
+            order: Some(TipOrder::Random),
+            images: vec![
+                TipImage { id: "slot-rgba".into(), image: rgba_id.clone(), color: Some(PictureColor::Picture), when: When::new(), weight: Some(2.0), rules: vec![rule("r1", "size", [0.4, 1.0])] },
+                TipImage { id: "slot-mask".into(), image: gray_id.clone(), color: None, when: When::new(), weight: Some(0.5), rules: vec![rule("r2", "flow", [0.3, 0.9])] },
+                TipImage { id: "slot-ink".into(), image: two_ink_id.clone(), color: Some(PictureColor::SecondColor), when: When::new(), weight: Some(3.0), rules: vec![rule("r3", "opacity", [0.5, 1.0])] },
+            ],
+            second_color: None,
+        },
+        None,
+        false,
+    );
+    let orig_brush = s.engine.configured_brush().clone();
+    edit_brush(&mut s, A::Section { section: BrushSettingsSection::Tip });
+    let on_choice = switch_of(&s, PictureColorTarget::Tip).expect("mixed tip switch");
+    assert_eq!(on_choice.name(), Some("Use picture colors"));
+    assert_eq!(on_choice.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS).as_ref());
+    assert!(on_choice.basic && on_choice.enabled && is_on(&on_choice) && !on_choice.changed);
+    assert!(s.state.brush_settings.as_ref().unwrap().pad_in_color);
+
+    edit_brush(&mut s, A::SetPictureColors { target: PictureColorTarget::Tip, enabled: false });
+    let off_brush = s.engine.configured_brush().clone();
+    assert_eq!(off_brush.tip, orig_brush.tip);
+    assert_eq!(off_brush.tip_images, orig_brush.tip_images);
+    assert_eq!(off_brush.tip_ids, orig_brush.tip_ids);
+    assert_eq!(off_brush.tip_colors.as_ref(), &[Some(PictureColor::Main), None, Some(PictureColor::Main)]);
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let off_choice = view.choice(PictureColorTarget::Tip.setting_id()).unwrap();
+    assert!(!is_on(off_choice) && off_choice.changed && off_choice.default_tooltip.contains("On"));
+    assert!(!view.tip_well.as_ref().unwrap().changed);
+    assert!(view.group(BrushSettingsSection::Tip).unwrap().changed);
+    assert_eq!((view.changes, view.changes_text.as_ref(), view.has_changes, view.pad_in_color), (1, "1 change", true, false));
+
+    edit_brush(&mut s, A::Undo);
+    assert_eq!(s.engine.configured_brush().tip_colors.as_ref(), &[Some(PictureColor::Picture), None, Some(PictureColor::SecondColor)]);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 0);
+    assert!(!s.state.brush_settings.as_ref().unwrap().has_changes);
+    assert!(s.state.brush_settings.as_ref().unwrap().pad_in_color);
+
+    edit_brush(&mut s, A::Redo);
+    assert_eq!(s.engine.configured_brush().tip_colors.as_ref(), &[Some(PictureColor::Main), None, Some(PictureColor::Main)]);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 1);
+
+    s.dispatch(UiAction::ResetToolSetting { id: PictureColorTarget::Tip.setting_id().into() }).unwrap();
+    assert_eq!(s.engine.configured_brush().tip_colors.as_ref(), &[Some(PictureColor::Picture), None, Some(PictureColor::SecondColor)]);
+    assert_eq!(s.engine.configured_brush().tip_images, orig_brush.tip_images);
+    assert_eq!(s.engine.configured_brush().tip_ids, orig_brush.tip_ids);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 0);
+    assert!(!s.state.brush_settings.as_ref().unwrap().has_changes);
+
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.5 }).unwrap();
+    let wet_view = s.state.brush_settings.as_ref().unwrap();
+    let wet_choice = wet_view.choice(PictureColorTarget::Tip.setting_id()).unwrap();
+    assert!(!wet_choice.enabled && !wet_choice.basic && !wet_choice.in_use);
+    assert_eq!(wet_choice.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_MIXING).as_ref());
+    assert!(wet_view.shown.iter().all(|g| g.choices.iter().all(|c| c.id() != Some(PictureColorTarget::Tip.setting_id()))));
+    assert!(wet_view.more.iter().any(|m| m.fold == BrushSettingsFold::More && m.page.choices.iter().any(|c| c.id() == Some(PictureColorTarget::Tip.setting_id()) && !c.enabled)));
+    assert!(s.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: false } }).is_err());
+
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.0 }).unwrap();
+    let dry_again = s.state.brush_settings.as_ref().unwrap().choice(PictureColorTarget::Tip.setting_id()).unwrap();
+    assert!(dry_again.enabled && dry_again.basic);
+
+    s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 1.0 }).unwrap();
+    edit_brush(&mut s, A::SelectTipImage { target: TipTarget::Second, asset: rgba_tip_asset.clone() });
+    edit_brush(&mut s, A::Section { section: BrushSettingsSection::SecondTip });
+    let sec_view = s.state.brush_settings.as_ref().unwrap();
+    assert!(sec_view.group(BrushSettingsSection::SecondTip).unwrap().choices.iter().all(|c| c.id().is_none_or(|id| PictureColorTarget::for_setting(id).is_none())));
+    let _ = own_id;
+
+    let (mut s_tex, tex_id) = install_recipe(
+        "Colored Ribbon",
+        Tip { shape: Shape::Round, order: None, images: Vec::new(), second_color: None },
+        Some(Texture {
+            id: "strip".into(),
+            picture: Picture::Image(rgba_id.clone()),
+            color: Some(PictureColor::Picture),
+        }),
+        true,
+    );
+    edit_brush(&mut s_tex, A::Section { section: BrushSettingsSection::Texture });
+    let ribbon_on = switch_of(&s_tex, PictureColorTarget::Texture).expect("ribbon switch");
+    assert!(ribbon_on.basic && ribbon_on.enabled && is_on(&ribbon_on) && !ribbon_on.changed);
+    assert_eq!(ribbon_on.name(), Some("Use picture colors"));
+    assert_eq!(ribbon_on.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS).as_ref());
+
+    edit_brush(&mut s_tex, A::SetPictureColors { target: PictureColorTarget::Texture, enabled: false });
+    assert_eq!(s_tex.engine.configured_brush().grain.as_ref().unwrap().color, Some(PictureColor::Main));
+    let tex_view = s_tex.state.brush_settings.as_ref().unwrap();
+    assert!(!tex_view.texture_well.as_ref().unwrap().changed);
+    assert_eq!((tex_view.changes, tex_view.has_changes, tex_view.pad_in_color), (1, true, false));
+    edit_brush(&mut s_tex, A::Undo);
+    assert_eq!(s_tex.engine.configured_brush().grain.as_ref().unwrap().color, Some(PictureColor::Picture));
+    assert_eq!(s_tex.state.brush_settings.as_ref().unwrap().changes, 0);
+    edit_brush(&mut s_tex, A::Redo);
+    assert_eq!(s_tex.engine.configured_brush().grain.as_ref().unwrap().color, Some(PictureColor::Main));
+    s_tex.dispatch(UiAction::ResetToolSetting { id: PictureColorTarget::Texture.setting_id().into() }).unwrap();
+    assert_eq!(s_tex.engine.configured_brush().grain.as_ref().unwrap().color, Some(PictureColor::Picture));
+    assert_eq!(s_tex.state.brush_settings.as_ref().unwrap().changes, 0);
+
+    edit_brush(&mut s_tex, A::Search { query: "picture colors".into() });
+    assert!(s_tex.state.brush_settings.as_ref().unwrap().shown.iter().any(|g| g.choices.iter().any(|c| c.id() == Some(PictureColorTarget::Texture.setting_id()))));
+    edit_brush(&mut s_tex, A::Search { query: String::new() });
+
+    s_tex.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::Moving as u8) }).unwrap();
+    assert!(switch_of(&s_tex, PictureColorTarget::Texture).is_none(), "ordinary non-ribbon texture must not show the switch");
+    assert!(s_tex.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Texture, enabled: false } }).is_err());
+
+    s_tex.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::FollowsStroke as u8) }).unwrap();
+    assert!(switch_of(&s_tex, PictureColorTarget::Texture).is_some());
+
+    s_tex.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.4 }).unwrap();
+    let wet_tex = s_tex.state.brush_settings.as_ref().unwrap();
+    let wet_tex_choice = wet_tex.choice(PictureColorTarget::Texture.setting_id()).unwrap();
+    assert!(!wet_tex_choice.enabled && !wet_tex_choice.basic);
+    assert_eq!(wet_tex_choice.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_MIXING).as_ref());
+    assert!(wet_tex.more.iter().any(|m| m.fold == BrushSettingsFold::Picture && m.page.choices.iter().any(|c| c.id() == Some(PictureColorTarget::Texture.setting_id()) && !c.enabled)));
+    s_tex.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.0 }).unwrap();
+
+    edit_brush(&mut s_tex, A::SelectTipImage { target: TipTarget::Primary, asset: rgba_tip_asset });
+    let blocked_by_tip = switch_of(&s_tex, PictureColorTarget::Texture).unwrap();
+    assert!(!blocked_by_tip.enabled && !blocked_by_tip.basic);
+    assert_eq!(blocked_by_tip.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_COLORED_TIP).as_ref());
+    edit_brush(&mut s_tex, A::SetTipShape { target: TipTarget::Primary, shape: crate::BrushTipShape::Round });
+
+    edit_brush(&mut s_tex, A::SetType { brush_type: BrushType::DryMedia });
+    edit_brush(&mut s_tex, A::Section { section: BrushSettingsSection::Texture });
+    let dry_media_blocked = switch_of(&s_tex, PictureColorTarget::Texture).expect("dry media ribbon switch");
+    assert!(!dry_media_blocked.enabled && !dry_media_blocked.basic);
+    assert!(dry_media_blocked.description.contains("Stamp"), "{}", dry_media_blocked.description);
+    assert!(s_tex.state.brush_settings.as_ref().unwrap().more.iter().any(|m| {
+        m.fold == BrushSettingsFold::Picture
+            && m.page.choices.iter().any(|c| c.id() == Some(PictureColorTarget::Texture.setting_id()) && !c.enabled)
+    }));
+
+    for preset in [DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::GPen, DefaultBrushPreset::Smudge] {
+        let b = layer_core::default_brush(preset);
+        for target in [PictureColorTarget::Tip, PictureColorTarget::Texture] {
+            let reason = crate::tool_settings::picture_colors_blocked(target, &b).expect("non-stamp blocked");
+            assert!(reason.text(&loc).contains("Stamp"), "{preset:?} {target:?}: {}", reason.text(&loc));
+        }
+    }
+    let mut ordered_stamp = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    ordered_stamp.stabilization.filter = layer_core::InputFilter::Ordered;
+    assert_eq!(
+        crate::tool_settings::picture_colors_blocked(PictureColorTarget::Tip, &ordered_stamp).unwrap().text(&loc).as_ref(),
+        loc.text(MessageId::BRUSH_SETTINGS_PICTURE_COLORS_UNUSABLE).as_ref(),
+    );
+    let _ = tex_id;
+
+    let (s_two_strip, _) = install_recipe(
+        "Two Ink Ribbon",
+        Tip { shape: Shape::Round, order: None, images: Vec::new(), second_color: None },
+        Some(Texture {
+            id: "strip".into(),
+            picture: Picture::Image(two_ink_id.clone()),
+            color: Some(PictureColor::SecondColor),
+        }),
+        true,
+    );
+    let two_strip = switch_of(&s_two_strip, PictureColorTarget::Texture).expect("two-ink ribbon switch");
+    assert_eq!(two_strip.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS_TWO_INK).as_ref());
+
+    let unloaded_tip_recipe = Recipe {
+        id: "6677889900aabbccddeeff1122334455".into(),
+        name: "Unloaded Two Ink Tip".into(),
+        tool: RecipeTool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: Default::default(),
+            procreate: Default::default(),
+            curves: Default::default(),
+            tip: Tip {
+                shape: Shape::Images,
+                order: None,
+                images: vec![TipImage {
+                    id: "u-tip".into(),
+                    image: two_ink_id.clone(),
+                    color: Some(PictureColor::Main),
+                    when: When::new(),
+                    weight: None,
+                    rules: Vec::new(),
+                }],
+                second_color: None,
+            },
+            texture: None,
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    };
+    let mut s_unloaded_tip = session(Platform::Gtk);
+    let u_tip_id = crate::tools::OWN_BRUSH_FIRST;
+    let u_tip_own = crate::tools::OwnBrush::from_recipe(
+        DefaultBrushPreset::Paintbrush as u32,
+        unloaded_tip_recipe.name.clone(),
+        layer_core::recipe::SavedRecipe::try_from(&unloaded_tip_recipe).unwrap(),
+    );
+    s_unloaded_tip.mutate_session(|m| { m.tools.brushes.insert(u_tip_id, u_tip_own); }).unwrap();
+    s_unloaded_tip.dispatch(UiAction::SelectBrush { id: u_tip_id }).unwrap();
+    s_unloaded_tip.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+    assert!(switch_of(&s_unloaded_tip, PictureColorTarget::Tip).is_none());
+    assert!(s_unloaded_tip.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: true } }).is_err());
+    assert!(!s_unloaded_tip.tools.tips.contains_key(&u_tip_id));
+    s_unloaded_tip.tip_picture_loaded(&two_ink_id, PictureKind::GrayAlpha, 4, 4, two_ink_pic.pixels.clone().into()).unwrap();
+    let loaded_tip_switch = switch_of(&s_unloaded_tip, PictureColorTarget::Tip).expect("switch appears once tip loads");
+    assert!(!is_on(&loaded_tip_switch));
+    assert_eq!(loaded_tip_switch.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS_TWO_INK).as_ref());
+    edit_brush(&mut s_unloaded_tip, A::SetPictureColors { target: PictureColorTarget::Tip, enabled: true });
+    assert_eq!(s_unloaded_tip.engine.configured_brush().tip_colors.as_ref(), &[Some(PictureColor::SecondColor)]);
+
+    let unloaded_strip_recipe = Recipe {
+        id: "77889900aabbccddeeff112233445566".into(),
+        name: "Unloaded Two Ink Strip".into(),
+        tool: RecipeTool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: [("grain_placement", Value::Word("follows_stroke"))].into_iter().collect(),
+            procreate: Default::default(),
+            curves: Default::default(),
+            tip: Tip { shape: Shape::Round, order: None, images: Vec::new(), second_color: None },
+            texture: Some(Texture {
+                id: "u-strip".into(),
+                picture: Picture::Image(two_ink_id.clone()),
+                color: Some(PictureColor::Main),
+            }),
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    };
+    let mut s_unloaded_strip = session(Platform::Gtk);
+    let u_strip_own = crate::tools::OwnBrush::from_recipe(
+        DefaultBrushPreset::Paintbrush as u32,
+        unloaded_strip_recipe.name.clone(),
+        layer_core::recipe::SavedRecipe::try_from(&unloaded_strip_recipe).unwrap(),
+    );
+    s_unloaded_strip.mutate_session(|m| { m.tools.brushes.insert(u_tip_id, u_strip_own); }).unwrap();
+    s_unloaded_strip.dispatch(UiAction::SelectBrush { id: u_tip_id }).unwrap();
+    s_unloaded_strip.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+    assert!(switch_of(&s_unloaded_strip, PictureColorTarget::Texture).is_none());
+    assert!(s_unloaded_strip.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Texture, enabled: true } }).is_err());
+    assert!(!s_unloaded_strip.tools.textures.contains_key(&u_tip_id));
+    s_unloaded_strip.texture_picture_loaded(&two_ink_id, PictureKind::GrayAlpha, 4, 4, two_ink_pic.pixels.into()).unwrap();
+    let loaded_strip_switch = switch_of(&s_unloaded_strip, PictureColorTarget::Texture).expect("switch appears once strip loads");
+    assert!(!is_on(&loaded_strip_switch));
+    assert_eq!(loaded_strip_switch.description.as_ref(), loc.text(MessageId::BRUSH_SETTINGS_ABOUT_PICTURE_COLORS_TWO_INK).as_ref());
+    edit_brush(&mut s_unloaded_strip, A::SetPictureColors { target: PictureColorTarget::Texture, enabled: true });
+    assert_eq!(s_unloaded_strip.engine.configured_brush().grain.as_ref().unwrap().color, Some(PictureColor::SecondColor));
+
+    let _ = (SavedBrushTexture::Image { asset: rgba_tex_asset, color: None }, SavedBrushTip::image(two_ink_tip_asset));
+}
