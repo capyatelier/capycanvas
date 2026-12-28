@@ -16,7 +16,7 @@ pub(super) enum Press {
     Draw { start: [f64; 2], end: [f64; 2] },
     Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool },
-    Edge { edge: Edge, start: [f64; 2], held: Held, dragged: bool },
+    Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool },
     Outside,
 }
 
@@ -70,6 +70,19 @@ impl Visit {
         let first_baseline = self.map().and_then(|map| map.lines.first()).map(|line| minus(line.baseline_origin, [x0, y0]));
         Held { frame: Arc::new(text_box([x1 - x0, y1 - y0])), placement: self.placement.compose(translation([x0, y0])), first_baseline, slip: plus(self.slip, [x0, y0]), plane }
     }
+    fn outline(&self, logical_point: f64) -> [f64; 4] {
+        let gap = if self.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * logical_point / self.to_canvas().max_scale().max(1e-9) };
+        let [x0, y0, x1, y1] = self.bounds();
+        [x0 - gap, y0 - gap, x1 + gap, y1 + gap]
+    }
+    fn side_handles(&self, outline: [f64; 4]) -> [(Spot, bool); 2] {
+        let axis = self.line_axis();
+        [(0, false), (2, true)].map(|(side, end)| {
+            let mut middle = [(outline[0] + outline[2]) * 0.5, (outline[1] + outline[3]) * 0.5];
+            middle[axis] = outline[side + axis];
+            (middle, end)
+        })
+    }
     fn line_axis(&self) -> usize { usize::from(self.words.story.writing.is_some_and(|writing| writing != WritingMode::HorizontalTb)) }
 
     fn drag_edge(&mut self, edge: Edge, [from, to]: [Spot; 2], Held { frame, placement, first_baseline, slip, plane }: &Held, least: f64) {
@@ -103,6 +116,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn text_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
         let (visit, plane) = (self.typing.visit.as_ref()?, self.typing_plane()?);
         let bounds @ [x0, y0, x1, y1] = visit.bounds();
+        let handles = visit.wraps().then(|| visit.side_handles(visit.outline(self.document_per_logical_point())));
+        let grabbed = handles.into_iter().flatten().filter_map(|(at, end)| Some((far(plane.map(at)?, point), end)))
+            .filter(|(far, _)| *far <= reach).min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, end)) = grabbed { return Some(Some(Edge::Side { end })); }
         if plane.unmap(point).is_some_and(|[x, y]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y)) { return Some(None); }
         let near = NearSide::of(&plane, bounds, point)?;
         if near.far > OUTLINE_GAP_PT * self.document_per_logical_point() + reach { return None; }
@@ -180,12 +197,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.typing.press = Some(Press::Outside);
             return Ok(());
         };
+        let extend = self.interaction.modifiers.shift;
+        let tap = match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret };
         if let (Some(edge), Some(visit), Some(plane)) = (edge, &self.typing.visit, self.typing_plane()) {
-            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), dragged: false });
+            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), tap, dragged: false });
             return Ok(());
         }
-        let extend = self.interaction.modifiers.shift;
-        self.text_reach(point, match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret })?;
+        self.text_reach(point, tap)?;
         self.typing.press = Some(select);
         Ok(())
     }
@@ -209,7 +227,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let to = [point[0] + grip[0], point[1] + grip[1]];
                 if *dragged { self.text_reach(to, TextReach::Extend)?; }
             }
-            Some(Press::Edge { edge, start, held, dragged }) if *dragged || far(*start, point) > threshold => {
+            Some(Press::Edge { edge, start, held, dragged, .. }) if *dragged || far(*start, point) > threshold => {
                 if let Some(visit) = &mut self.typing.visit {
                     if !std::mem::replace(dragged, true) { visit.step += 1; }
                     visit.drag_edge(*edge, [*start, point], held, least);
@@ -229,7 +247,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let least = self.text_size();
                 self.begin_text([start[0].min(point[0]), start[1].min(point[1])], Some(size.map(|side| side.max(least))))
             }
-            Some(Press::Edge { dragged: false, .. }) => self.text_reach(point, TextReach::Caret),
+            Some(Press::Edge { tap, dragged: false, .. }) => self.text_reach(point, tap),
             Some(Press::Outside) => self.leave_text(),
             _ => Ok(()),
         }
@@ -342,14 +360,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let (Some(visit), Some(plane)) = (&self.typing.visit, self.typing_plane()) else { return };
         if visit.wraps() {
-            let gap = if visit.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * self.document_per_logical_point() / visit.to_canvas().max_scale().max(1e-9) };
-            let [x0, y0, x1, y1] = visit.bounds();
-            let bounds = [x0 - gap, y0 - gap, x1 + gap, y1 + gap];
+            let bounds = visit.outline(self.document_per_logical_point());
             outline(&plane, bounds, segments);
-            let axis = visit.line_axis();
-            for side in [0, 2] {
-                let mut middle = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
-                middle[axis] = bounds[side + axis];
+            for (middle, _) in visit.side_handles(bounds) {
                 if let Some(middle) = place(&plane, middle) { append_handle_marker(segments, middle, false); }
             }
         }

@@ -501,6 +501,32 @@ fn while_typing_the_border_moves_the_text_and_a_side_wraps_it_again() {
 }
 
 #[test]
+fn a_box_handle_answers_over_its_whole_square_and_a_tap_on_it_still_reaches_the_letters() {
+    for (tool, inside) in [(layer_engine::ToolKind::Mouse, 4.), (layer_engine::ToolKind::Finger, 10.)] {
+        for end in [false, true] {
+            let mut s = typing_session();
+            invoke(&mut s, CommandId::Text);
+            drag_text(&mut s, 10, layer_engine::ToolKind::Mouse, &[[200., 200.], [300., 260.], [500., 320.]]);
+            text(&mut s, TextAction::Look { look: TextLook::Size(40.) });
+            write(&mut s, "wide words wrap here and here");
+            let (at, Some([width, height])) = saved_place(&s) else { panic!("a box") };
+            let inward = if end { -inside } else { inside } * s.document_per_logical_point();
+            let grab = [at[0] + if end { width } else { 0. } + inward, at[1] + height * 0.5];
+            let to = [grab[0] + if end { -100. } else { 100. }, grab[1]];
+            drag_text(&mut s, 30, tool, &[grab, to, to]);
+            let (_, Some([narrower, _])) = saved_place(&s) else { panic!("a box") };
+            assert!((width - narrower - 100.).abs() < 1., "{tool:?} {end}: {width} {narrower}");
+            invoke(&mut s, CommandId::Undo);
+            let near = [at[0] + inside * s.document_per_logical_point(), at[1] + height * 0.5];
+            click_with(&mut s, tool, 100, 2, near);
+            lay_out(&mut s);
+            let (words, [from, to]) = typed(&s);
+            assert_eq!(&words[from as usize..to as usize], "here", "{tool:?}: a double click on the handle selects the word under it");
+        }
+    }
+}
+
+#[test]
 fn a_side_also_wraps_a_text_that_was_typed_after_a_click() {
     let mouse = layer_engine::ToolKind::Mouse;
     for flow in [TextFlow::Horizontal, TextFlow::Vertical] {
