@@ -1072,6 +1072,45 @@ fn tree_finding5_group_and_ungroup_inside_cut_group_both_directions() {
     assert!(vo_reg_t.set_item_clip(inner_t2, Some(Arc::new((rect_geo(0., 0., 50., 50.), FillRule::NonZero)))).is_err());
 }
 
+fn balloon_with_words(body: BalloonBody) -> VectorObject {
+    let fb = make_frame_box(
+        100.0, 60.0,
+        Some(vec![Region { operands: Box::from([Operand::Linked { link: 0, part_key: 1 }]), padding: Padding::Disk(4.0) }]),
+        Some(FrameFit { mode: FitMode::Grow, min_ratio: 1.0, max_ratio: 2.0 }),
+    );
+    build_vector(
+        vec![Record::Path(make_balloon_path(1, body)), Record::Text(Box::new(make_editable_text(2, 0, 1, fb, &[1], translate(5., 8.))))],
+        vec![Slot::TextStory(Resource::from(make_story("Boom!", vec![], None).canonical_encode().unwrap())), Slot::TextResult(Resource::from(make_result_bytes(1.25)))],
+    )
+}
+
+#[test]
+fn large_balloons_turn_together_with_their_words() {
+    for kind in [
+        BalloonBodyKind::Ellipse,
+        BalloonBodyKind::RoundedRect([8., 10., 6., 4.]),
+        BalloonBodyKind::Cloud { reps: 10, depth: 0.2, phase: 0.0 },
+        BalloonBodyKind::Drawn { geometry: Arc::new(rect_geo(612.5, 340.25, 1129.5, 641.25)), rule: FillRule::EvenOdd },
+    ] {
+        let mut body = make_balloon_body(1, [612.5, 340.25, 517., 301.], kind);
+        (body.pin, body.scale) = ([640., 420.], 1.25);
+        let balloon = balloon_with_words(body);
+        let turned = |balloon: &VectorObject, turn: Affine64| {
+            let turned = balloon.transform_items(&BTreeSet::from([ItemId(1)]), turn, true).unwrap();
+            let [now, before] = [&turned, balloon].map(|object| object.effective_placement(ItemId(2)).unwrap());
+            affine_close(now, turn.compose(before), 1e-9);
+            turned
+        };
+        for angle in [-0.5, 0.5, 1.].map(|half| half * std::f64::consts::PI).into_iter().chain([0.7]) {
+            turned(&balloon, translate(1730.5, 95.75).compose(rotate(angle)));
+        }
+        for quarter in [Affine64([0., -1., 1., 0., 0., 0.]), Affine64([0., 1., -1., 0., 0., 0.])] {
+            let mut balloon = turned(&balloon, translate(50_000.3, -50_000.7));
+            for _ in 0..20 { balloon = turned(&balloon, translate(50_640.3, -49_580.7).compose(quarter).compose(translate(-50_640.3, 49_580.7))); }
+        }
+    }
+}
+
 #[test]
 fn balloons_outlines_comove_and_non_similarity_detach() {
     let kinds = [
@@ -1088,21 +1127,9 @@ fn balloons_outlines_comove_and_non_similarity_detach() {
         assert!(geo.subpaths().iter().all(|s| s.closed) && geo.anchor_count() >= 4);
     }
 
-    let sb = make_story("Boom!", vec![], None).canonical_encode().unwrap();
-    let rb = make_result_bytes(1.25);
     let mut body = make_balloon_body(1, [0., 0., 100., 60.], BalloonBodyKind::RoundedRect([10., 10., 10., 10.]));
     body.scale = 1.25;
-    let balloon = make_balloon_path(1, body.clone());
-    let fb = make_frame_box(
-        100.0, 60.0,
-        Some(vec![Region { operands: Box::from([Operand::Linked { link: 0, part_key: 1 }]), padding: Padding::Disk(4.0) }]),
-        Some(FrameFit { mode: FitMode::Grow, min_ratio: 1.0, max_ratio: 2.0 }),
-    );
-    let text = make_editable_text(2, 0, 1, fb, &[1], translate(5., 8.));
-    let vo = build_vector(
-        vec![Record::Path(balloon), Record::Text(Box::new(text))],
-        vec![Slot::TextStory(Resource::from(sb)), Slot::TextResult(Resource::from(rb))],
-    );
+    let vo = balloon_with_words(body);
 
     let sim = translate(30., -15.).compose(rotate(0.4)).compose(scale_xy(1.2, 1.2));
     let moved = vo.transform_items(&BTreeSet::from([ItemId(1)]), sim, true).unwrap();

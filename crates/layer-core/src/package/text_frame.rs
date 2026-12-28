@@ -723,7 +723,7 @@ pub(crate) fn validate_edited_texts(previous: &crate::authored::vector::VectorOb
         let q = if vec { t.map_vector(pa) } else { t.map(pa) };
         (0..2).all(|r| {
             let (c0, c1) = (inv.0[r], inv.0[r + 2]);
-            let lin = (c0 * ma.0[0] * pa[0]).abs() + (c1 * ma.0[1] * pa[0]).abs() + (c0 * ma.0[2] * pa[1]).abs() + (c1 * ma.0[3] * pa[1]).abs();
+            let lin = (c0.abs() + c1.abs()) * ma.0[..4].iter().map(|v| v.abs()).sum::<f64>() * (pa[0].abs() + pa[1].abs());
             let tr = if vec { 0.0 } else { (c0 * ma.0[4]).abs() + (c1 * ma.0[5]).abs() + inv.0[r + 4].abs() };
             (q[r] - pb[r]).abs() <= step + 16.0 * f64::EPSILON * (lin + tr + pb[r].abs() + 1.0)
         })
