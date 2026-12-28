@@ -462,7 +462,11 @@ impl Drawing {
         self.package=if error==layer_core::package::storage_budget::STORAGE_UNAVAILABLE {None}else {self.release_package_wait();Some((inventory.clone(),Err(error.into())))};
     }
     fn release_package_wait(&mut self) {self.deferred_since=None;if let Some(memory)=&self.memory {memory.release_package_wait();}self.finish_package(Ok(()));}
-    fn save_unrecorded(&self,stamp:&SessionStamp)->bool {self.committed.as_ref().is_some_and(|committed|!same_save(committed,stamp))}
+    fn save_unrecorded(&self,stamp:&SessionStamp)->bool {
+        let at_save=|stamp:&SessionStamp|stamp.checkpoint==stamp.state.saved_checkpoint;
+        self.committed.as_ref().is_some_and(|committed|!same_save(committed,stamp)
+            || at_save(stamp) && [Some(committed),self.inflight.as_ref()].into_iter().flatten().any(|copy|!at_save(copy)))
+    }
     fn current(&self,stamp:&SessionStamp)->bool {
         self.committed.as_ref().is_some_and(|current|same_checkpoint(current,stamp)) && self.inflight.as_ref().is_none_or(|current|same_checkpoint(current,stamp))
             && self.pending.checkpoint.as_ref().is_none_or(|request|matches!(&request.work,Work::Checkpoint {stamp:current,..} if same_checkpoint(current,stamp)))

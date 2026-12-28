@@ -540,18 +540,25 @@ impl OwnerRuntime {
         if unsaved != self.last_unsaved_work {
             self.last_unsaved_work = unsaved;
             self.shell.send(ShellCmd::SetUnsavedWork(unsaved));
+            if self.save_unrecorded() { self.checkpoint_recovery_soon(); }
         }
+    }
+
+    fn save_unrecorded(&self) -> bool {
+        let placeholder = self.recovery_placeholder();
+        self.recovery.as_ref().and_then(|recovery| recovery.stores.as_ref()).is_some_and(|stores| {
+            self.drawing_tabs.order().iter().filter(|&&id| Some(id) != placeholder).any(|&id| {
+                self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| stores.save_unrecorded(id, &session.session_stamp()))
+            })
+        })
     }
 
     fn unsaved_work(&self) -> bool {
         let stores = self.recovery.as_ref().and_then(|recovery| recovery.stores.as_ref());
         self.drawing_tabs.order().iter().any(|&id| self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
-            let modified = session.state().document_file.modified;
-            stores.map_or(modified, |stores| {
-                let stamp = session.session_stamp();
-                (modified && !stores.is_current(id, &stamp)) || stores.save_unrecorded(id, &stamp)
-            })
+            session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
         }))
+            || self.save_unrecorded()
             || self.recovery.as_ref().is_some_and(|recovery| {
                 recovery.held.values().any(|held| {
                     stores.is_none_or(|stores| !stores.is_current(held.id, &held.stamp))

@@ -303,9 +303,9 @@ path. The acknowledged drawing remains saved whether or not the sweep finishes.
 Hosts coalesce changes on a two-second schedule and skip unchanged session stamps.
 Stamps include artwork identity, editor and working-state generations, the save
 checkpoint and persisted camera/file state. Clean drawings, selection changes and
-camera-only changes are included. A save or gallery publish is checkpointed at once
-instead of on that schedule. Unchanged resource payloads are reused. Each
-drawing has one accepted checkpoint operation; a completion acknowledges its
+camera-only changes are included. A save, a gallery publish or an undo back to the
+save is checkpointed at once instead of on that schedule. Unchanged resource
+payloads are reused. Each drawing has one accepted checkpoint operation; a completion acknowledges its
 captured state, never later edits. Slow storage or a large operation can extend
 the unprotected interval beyond the scheduling delay.
 Committed cleanup warnings do not acknowledge edits that arrived during the

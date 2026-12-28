@@ -13460,6 +13460,34 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_undone_after_its_recovery_copy_stays_undone_after_an_unclean_stop() {
+        let (dir, roots) = temp_roots("undone-recovery");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
+        let unsaved = |owner: &OwnerFixture| owner.runtime().last_unsaved_work;
+        let mut owner = launch_with_recovery(&roots, &primary, false);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Canvas));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == 2));
+        wait_recovery_current(&mut owner, &roots, 1);
+        assert!(settle_until(&mut owner, |owner| !unsaved(owner)));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == 1 && unsaved(owner)), "leaving now would bring the undone layer back");
+        assert!(owner.runtime().recovery.as_ref().is_some_and(|recovery| !recovery.is_idle()), "the copy without the layer starts at once");
+        assert!(settle_until(&mut owner, |owner| !unsaved(owner)));
+        drop(owner);
+
+        let mut relaunched = launch_with_recovery(&roots, &primary, false);
+        assert!(settle_until(&mut relaunched, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        assert_eq!((layers(&relaunched), relaunched.session().state().document_file.modified), (1, false));
+        drop(relaunched);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reopened_published_recovery_relaunches_to_the_clean_drawing_after_unclean_stop() {
         let (dir, roots) = temp_roots("published-recovery-relaunch");
         let primary = dir.join("documents");
