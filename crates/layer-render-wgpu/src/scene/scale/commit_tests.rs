@@ -805,3 +805,66 @@ fn a_two_page_cell_streams_beside_a_four_page_cell_refused_a_need_it_does_not_sh
     assert!(attempt.cache.streaming(cells[1]).unwrap() && !attempt.cache.streaming(cells[0]).unwrap(),
         "with room between their needs the two-page cell streams and the four-page cell stays refused: {:?}",attempt.refused_needs(cells));
 }
+
+#[test]
+fn a_refused_admission_releases_unwritten_recycled_pages() {
+    let extent=[2*PAGE_SIZE,PAGE_SIZE];
+    let mut attempt=Attempt::inputs(0,1,extent,0,false,false,None);
+    let initial=frame(&attempt.doc,0);
+    attempt.scene.scale_sources.prepare(&attempt.r,initial,&[]);
+    attempt.cache.prepare_graph(&attempt.r,initial,&attempt.scene).unwrap();
+    let root=attempt.cache.graph.root.clone().unwrap();
+    let other_region=page_rect([1,0]);
+    let target_region=page_rect([0,0]);
+    let donor_expr:graph::Node=Arc::new(graph::Expression::Color([0.2f32.to_bits(),0,0,1.0f32.to_bits()]));
+    let donor_key=attempt.cache.page_key(donor_expr,other_region);
+    let target_key=attempt.cache.page_key(root,target_region);
+    let interest=attempt.cache.parent_interest(target_region);
+    let input_plan=attempt.cache.input_plan(attempt.doc.scene());
+    for closed_ask in [false,true] {
+        let mut encoder=submission::CommandEncoder::new(&attempt.r.device,&Default::default());
+        {
+            let mut store=attempt.cache.pages.lock().unwrap();
+            let held=store.claim(&attempt.r,donor_key.clone(),u64::MAX,attempt.cache.window,Class::Visible).unwrap();
+            let write=store.prepare_write(donor_key.clone(),other_region,pages::Accuracy::Display,0).unwrap();
+            store.commit(write,1,&mut encoder);
+            store.set_optional(&donor_key);
+            drop(held);
+        }
+        attempt.r.uploads.finish(&encoder);
+        encoder.submit(&attempt.r.queue);
+        crate::test_support::complete(&attempt.r);
+
+        let display=attempt.r.scene_tiers.display.clone();
+        let saved_limit=display.limit();
+        display.set_limit(display.used(),0);
+        let closed=closed_ask.then(||display.wanting(Class::Authored,1));
+        let scratch=[attempt.scene.pool.len()+1,0];
+        let mut encoder=submission::CommandEncoder::new(&attempt.r.device,&Default::default());
+        let outcome=attempt.cache.accept_working(
+            &mut attempt.scene,
+            &mut attempt.r,
+            interest.clone(),
+            vec![(target_key.clone(),target_region)],
+            crate::scene::sources::Inputs::default(),
+            scratch,
+            input_plan,
+            true,
+            Class::Authored,
+            Class::Authored,
+            crate::frame_demand::Allowance::Fresh,
+            closed.as_ref(),
+            sources::Stream::default(),
+            &mut encoder,
+        ).unwrap();
+        assert!(outcome.is_err(),"closed_ask={closed_ask}: admission must be refused");
+        let store=attempt.cache.pages.lock().unwrap();
+        assert!(
+            store.retained_pages().iter().all(|page|!page.written.is_empty()),
+            "closed_ask={closed_ask}: refused admission must not leave unwritten recycled pages",
+        );
+        assert_eq!(store.bytes(),0,"closed_ask={closed_ask}: unwritten recycled page must be retired");
+        drop(store);
+        display.set_limit(saved_limit,0);
+    }
+}

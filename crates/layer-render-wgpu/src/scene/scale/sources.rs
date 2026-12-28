@@ -319,6 +319,13 @@ impl Cache {
         }
         Ok((areas,stream))
     }
+    fn abort_working(&mut self,held:Vec<(pages::Key,pages::Held)>,recycled:&[pages::Key],acceptance:&pages::Accepted) {
+        drop(held);
+        self.cohort=Default::default();
+        let mut pages=self.pages.lock().unwrap();
+        pages.release_unwanted(recycled);
+        pages.finish_inputs(acceptance);
+    }
     #[expect(clippy::too_many_arguments,reason="Accepted output, inputs, scratch and streamed source writes share one working reservation")]
     pub(super) fn accept_working(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,interest:pages::Interest,areas:Vec<(pages::Key,PixelRect)>,
         native:super::super::sources::Inputs,scratch:[usize;2],plan:display_mips::Plan,tiled:bool,class:Class,objects:Class,allowance:crate::frame_demand::Allowance,
@@ -349,17 +356,23 @@ impl Cache {
         let native_bytes=native.additional_bytes(&r.source_tiles.borrow())+workspace;
         let display=&r.scene_tiers.display;
         let wanted=(native_bytes+bytes+scratch_bytes).saturating_sub(display.headroom(class).min(display.grant().saturating_sub(display.used())));
+        let mut recycled=Vec::new();
         if wanted!=0 && bytes!=0 {
             let siblings=self.siblings(&areas);
-            held.extend(self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window,&siblings));
+            let taken=self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window,&siblings);
+            recycled.extend(taken.iter().map(|(key,_)|key.clone()));
+            held.extend(taken);
             bytes=missing.iter().map(pages::Key::bytes).sum();
         }
         let asks=[(display,native_bytes+bytes+scratch_bytes),(&self.pages.lock().unwrap().tier(),bytes),(&scene.tiers.gpu,scratch_bytes)];
         if let Some(closed)=closed.filter(|closed|class>=closed.class() && asks.iter().any(|(tier,ask)|closed.refuses(tier,*ask))) {
-            drop(held);self.cohort=Default::default();self.pages.lock().unwrap().finish_inputs(&acceptance);
+            self.abort_working(held,&recycled,&acceptance);
             return Ok(Err(Some(closed.clone())));
         }
-        let refusal=if native.objects().is_empty() {None}else {scene.object_results.admit(r,objects,native.objects(),None)?};
+        let refusal=if native.objects().is_empty() {None}else {match scene.object_results.admit(r,objects,native.objects(),None) {
+            Ok(refusal)=>refusal,
+            Err(error)=>{self.abort_working(held,&recycled,&acceptance);return Err(error);}
+        }};
         let (mut reservations,mut refused,mut funded)=(None,None,None);
         let mut context=(&mut *self,&mut *scene,&mut held,&mut reservations,&mut refused,&mut funded);
         let result=native.accept(r,&mut context,|(cache,scene,_,reservations,refused,_),r,_| {
@@ -397,7 +410,7 @@ impl Cache {
             let mut pages=self.pages.lock().unwrap();pages.accept(&interest,inputs,acceptance)?;
             pages.hold_inputs(&handle,sources)?;pages.hold_stream(&handle,stream)
         });
-        if result.is_err() {drop(held);self.cohort=Default::default();self.pages.lock().unwrap().finish_inputs(&handle);}
+        if result.is_err() {self.abort_working(held,&recycled,&handle);}
         #[cfg(test)]
         if result.is_ok() {crate::test_support::PassCounts {unit_admissions:1,..Default::default()}.record();}
         match result {Ok(())=>Ok(Ok(handle)),Err(GpuRasterError::Waiting(waiting))=>Ok(Err(refused.or_else(||Some(waiting.need().clone())))),
