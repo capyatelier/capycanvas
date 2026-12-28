@@ -361,6 +361,13 @@ const ROWS: &[Row] = &[
         ..EMPTY
     },
     Row {
+        file: "shadow named in a style element",
+        drawing: r##"<style>@import url("https://fonts.example/css2?family=A:wght@300;400&amp;display=swap"); /* { */ :root /* far, */ {--far:drop-shadow(20px 10px 0 #000)} .b, /* c, */ g /* { */ [id="c,d"]{--near:0;filter:var(--far)}</style><g><rect id="c,d" x="40" y="30" width="80" height="30"/><path d="M150 5H160V15Z"/></g>"##,
+        notes: &["ShapeAsPixels"],
+        places: &[[40.0, 30.0, 140.0, 70.0], [150.0, 5.0, 160.0, 15.0]],
+        ..EMPTY
+    },
+    Row {
         file: "shadow with sums",
         drawing: r##"<rect x="40" y="30" width="80" height="30" style="filter:drop-shadow(calc(10px + 10px) 10px 0 #000)"/>"##,
         notes: &["UnrecognizedLayerData"],

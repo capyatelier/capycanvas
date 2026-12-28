@@ -7,7 +7,7 @@ use crate::limits::{
 };
 use crate::own_box::read_svg_text;
 use crate::style::{
-    ComputedStyle, LengthAxis, Stylesheet, UnitContext, XLINK_NS, affine_scale, affine_translate,
+    ComputedStyle, LengthAxis, StyleTexts, Stylesheet, UnitContext, XLINK_NS, affine_scale, affine_translate,
 };
 use crate::text::fonts::EmbeddedFonts;
 use layer_core::authored::vector::{FillRule, PathGeometry};
@@ -786,7 +786,8 @@ fn replace_texts_with_paths(
     }
     let mut replacements = Vec::new();
     if has_text {
-        let sheet = Stylesheet::collect(&doc, limits, cancelled)?;
+        let styles = StyleTexts::collect(&doc, limits, cancelled)?;
+        let sheet = Stylesheet::parse(&styles, limits, cancelled)?;
         let embedded_fonts = EmbeddedFonts::from_rules(&sheet.font_faces, limits, cancelled);
         let (vw, vh) = match resolve_root_viewport(root, &sheet, limits) {
             Ok((w, h, vb, _)) => match vb {
@@ -992,7 +993,7 @@ fn pixmap_to_source_image(pix: &resvg::tiny_skia::Pixmap) -> Result<Arc<SourceIm
         .map_err(SvgImportError::InvalidSvg)
 }
 
-fn push_xml_escaped(out: &mut String, val: &str) {
+pub(crate) fn push_xml_escaped(out: &mut String, val: &str) {
     for ch in val.chars() {
         match ch {
             '&' => out.push_str("&amp;"),

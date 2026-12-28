@@ -249,6 +249,8 @@ fn css_cascade_specificity_inheritance_vars_and_hidden_rules() {
     let cancel = AtomicBool::new(false);
     let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" style="--accent: #112233; color: #aa0000; font-size: 20px">
       <style>
+        :root { --dark: hsl(210deg, 50%, 20%); --edge: #445566; }
+        .dark { --own: 0; fill: var(--dark, rgb(1, 2, 3)); stroke: var(--edge); }
         rect { fill: #00ff00; stroke-width: 2; }
         .card rect { fill: #0000ff; }
         #hero { fill: var(--accent); stroke: currentColor; }
@@ -258,6 +260,7 @@ fn css_cascade_specificity_inheritance_vars_and_hidden_rules() {
         <rect id="hero" fill="#123456" visibility="visible" width="10" height="10"/>
         <rect id="hidden-rect" width="10" height="10"/>
         <rect id="imp" class="forced" style="fill: #000000" width="10" height="10"/>
+        <path class="dark" d="M0 0H10V10Z"/>
       </g>
       <g display="none">
         <rect id="gone" visibility="visible" width="10" height="10"/>
@@ -268,7 +271,7 @@ fn css_cascade_specificity_inheritance_vars_and_hidden_rules() {
     let card = &parsed.root_children[0];
     assert_eq!(card.style.visibility, Visibility::Hidden);
     assert!(approx(card.style.font_size, 30.0));
-    assert_eq!(card.children.len(), 3);
+    assert_eq!(card.children.len(), 4);
 
     let hero = &card.children[0];
     assert_eq!(hero.style.visibility, Visibility::Visible);
@@ -284,6 +287,9 @@ fn css_cascade_specificity_inheritance_vars_and_hidden_rules() {
 
     let imp = &card.children[2];
     assert_eq!(imp.style.get("fill"), Some("#ff00ff"));
+
+    let dark = &card.children[3];
+    assert_eq!((dark.style.get("fill"), dark.style.get("stroke")), (Some("hsl(210deg, 50%, 20%)"), Some("#445566")));
 }
 
 #[test]

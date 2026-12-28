@@ -1,4 +1,5 @@
 use crate::limits::{SvgImportError, SvgImportLimits, check_cancelled, is_external_reference};
+use crate::raster::push_xml_escaped;
 use layer_core::authored::Affine64;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -133,9 +134,37 @@ struct CssDecl {
     important: bool,
 }
 
+enum RuleSelector<'a> {
+    Root,
+    Elements(simplecss::Selector<'a>),
+}
+
+impl<'a> RuleSelector<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        match text.trim() {
+            ":root" => Some(Self::Root),
+            text => simplecss::Selector::parse(text).map(Self::Elements),
+        }
+    }
+
+    fn specificity(&self) -> [u8; 3] {
+        match self {
+            Self::Root => [0, 1, 0],
+            Self::Elements(selector) => selector.specificity(),
+        }
+    }
+
+    fn matches(&self, node: roxmltree::Node<'_, '_>) -> bool {
+        match self {
+            Self::Root => node == node.document().root_element(),
+            Self::Elements(selector) => selector.matches(&XmlElement(node)),
+        }
+    }
+}
+
 struct CssRule<'a> {
-    selector: simplecss::Selector<'a>,
-    specificity: [u8; 3],
+    written: &'a str,
+    selectors: Vec<RuleSelector<'a>>,
     decls: Vec<CssDecl>,
     order: usize,
 }
@@ -145,18 +174,16 @@ pub struct Stylesheet<'a> {
     pub font_faces: Vec<FontFaceRule>,
 }
 
-impl<'a> Stylesheet<'a> {
+pub struct StyleTexts(Vec<String>);
+
+impl StyleTexts {
     pub fn collect(
-        doc: &'a roxmltree::Document<'a>,
+        doc: &roxmltree::Document<'_>,
         limits: &SvgImportLimits,
         cancelled: &AtomicBool,
     ) -> Result<Self, SvgImportError> {
-        let mut sheet = Self {
-            rules: Vec::new(),
-            font_faces: Vec::new(),
-        };
+        let mut texts = Vec::new();
         let mut total_bytes = 0usize;
-        let mut order = 0usize;
         for node in doc.descendants() {
             check_cancelled(cancelled)?;
             if !node.is_element() || node.tag_name().name() != "style" {
@@ -180,8 +207,26 @@ impl<'a> Stylesheet<'a> {
                 if total_bytes > limits.max_css_bytes {
                     return Err(SvgImportError::TooLarge("CSS stylesheet exceeds limit".into()));
                 }
-                sheet.parse_css(css, limits, &mut order, cancelled)?;
+                texts.push(without_comments(css));
             }
+        }
+        Ok(Self(texts))
+    }
+}
+
+impl<'a> Stylesheet<'a> {
+    pub fn parse(
+        texts: &'a StyleTexts,
+        limits: &SvgImportLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, SvgImportError> {
+        let mut sheet = Self {
+            rules: Vec::new(),
+            font_faces: Vec::new(),
+        };
+        let mut order = 0usize;
+        for css in &texts.0 {
+            sheet.parse_css(css, limits, &mut order, cancelled)?;
         }
         Ok(sheet)
     }
@@ -194,32 +239,39 @@ impl<'a> Stylesheet<'a> {
         cancelled: &AtomicBool,
     ) -> Result<(), SvgImportError> {
         self.collect_font_faces(css);
-        let parsed = simplecss::StyleSheet::parse(css);
-        for rule in parsed.rules {
+        for (written, declarations) in rule_blocks(css) {
             check_cancelled(cancelled)?;
-            if self.rules.len() >= limits.max_css_rules {
+            let selectors: Vec<_> = split_outside_quotes(written, |ch| ch == ',').into_iter().filter_map(RuleSelector::parse).collect();
+            let decls: Vec<CssDecl> = parse_css_declarations(declarations)
+                .into_iter()
+                .map(|(name, value, important)| CssDecl { name, value, important })
+                .collect();
+            if decls.is_empty() || selectors.is_empty() {
+                continue;
+            }
+            *order += selectors.len();
+            if *order > limits.max_css_rules {
                 return Err(SvgImportError::TooLarge("CSS rule count exceeds limit".into()));
             }
-            let decls: Vec<CssDecl> = rule
-                .declarations
-                .iter()
-                .map(|d| CssDecl {
-                    name: normalize_prop_name(d.name),
-                    value: d.value.trim().to_owned(),
-                    important: d.important,
-                })
-                .collect();
-            if !decls.is_empty() {
-                self.rules.push(CssRule {
-                    specificity: rule.selector.specificity(),
-                    selector: rule.selector,
-                    decls,
-                    order: *order,
-                });
-                *order += 1;
-            }
+            self.rules.push(CssRule { written, selectors, decls, order: *order });
         }
         Ok(())
+    }
+
+    pub fn xml(&self) -> String {
+        let mut css = String::new();
+        for rule in &self.rules {
+            css.push_str(rule.written);
+            css.push('{');
+            for decl in rule.decls.iter().filter(|decl| !decl.name.starts_with("--")) {
+                css.push_str(&format!("{}:{}{};", decl.name, decl.value, if decl.important { "!important" } else { "" }));
+            }
+            css.push('}');
+        }
+        let mut xml = String::from("<style>");
+        push_xml_escaped(&mut xml, &css);
+        xml.push_str("</style>");
+        xml
     }
 
     fn collect_font_faces(&mut self, css: &str) {
@@ -268,21 +320,19 @@ impl<'a> Stylesheet<'a> {
     }
 
     pub fn values_with_references(&self, node: roxmltree::Node<'_, '_>) -> impl Iterator<Item = &str> {
-        let elem = XmlElement(node);
         self.rules
             .iter()
-            .filter(move |rule| rule.decls.iter().any(|decl| decl.value.contains("url(")) && rule.selector.matches(&elem))
+            .filter(move |rule| rule.decls.iter().any(|decl| decl.value.contains("url(")) && rule.selectors.iter().any(|selector| selector.matches(node)))
             .flat_map(|rule| rule.decls.iter().map(|decl| decl.value.as_str()))
     }
 
     fn matching_decls(&self, node: roxmltree::Node<'_, '_>) -> Vec<(u8, [u8; 3], usize, &CssDecl)> {
-        let elem = XmlElement(node);
         let mut out = Vec::new();
         for rule in &self.rules {
-            if rule.selector.matches(&elem) {
+            if let Some(specificity) = rule.selectors.iter().filter(|selector| selector.matches(node)).map(RuleSelector::specificity).max() {
                 for decl in &rule.decls {
                     let imp = u8::from(decl.important);
-                    out.push((imp, rule.specificity, rule.order, decl));
+                    out.push((imp, specificity, rule.order, decl));
                 }
             }
         }
@@ -327,6 +377,31 @@ impl simplecss::Element for XmlElement<'_, '_> {
             _ => false,
         }
     }
+}
+
+fn without_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some((before, comment)) = rest.split_once("/*") {
+        out.push_str(before);
+        out.push(' ');
+        rest = comment.split_once("*/").map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
+    out
+}
+
+fn rule_blocks(mut css: &str) -> Vec<(&str, &str)> {
+    let mut blocks = Vec::new();
+    while let Some((before, body)) = css.split_once('{') {
+        let end = find_matching(body, ['{', '}']).unwrap_or(body.len());
+        let selectors = before.rsplit([';', '}']).next().unwrap_or(before).trim();
+        if !selectors.starts_with('@') {
+            blocks.push((selectors, &body[..end]));
+        }
+        css = body.get(end + 1..).unwrap_or("");
+    }
+    blocks
 }
 
 fn parse_css_declarations(raw: &str) -> Vec<(String, String, bool)> {
@@ -844,7 +919,7 @@ pub(crate) fn resolve_css_vars(raw: &str, custom: &BTreeMap<String, String>, max
             break;
         };
         let rest = &current[pos + 4..];
-        let Some(close) = find_matching_paren(rest) else {
+        let Some(close) = find_matching(rest, ['(', ')']) else {
             break;
         };
         let inner = &rest[..close];
@@ -869,25 +944,23 @@ pub(crate) fn resolve_css_vars(raw: &str, custom: &BTreeMap<String, String>, max
     current
 }
 
-pub(crate) fn find_matching_paren(s: &str) -> Option<usize> {
+pub(crate) fn find_matching(s: &str, [open, close]: [char; 2]) -> Option<usize> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
-            _ => {}
         }
     }
     None
 }
 
 fn expand_font_shorthand(val: &str, mut emit: impl FnMut(&str, String)) {
-    let tokens: Vec<&str> = split_css_whitespace_outside_quotes(val);
+    let tokens: Vec<&str> = split_outside_quotes(val, |ch| ch.is_ascii_whitespace());
     if tokens.is_empty() {
         return;
     }
@@ -932,7 +1005,7 @@ fn expand_font_shorthand(val: &str, mut emit: impl FnMut(&str, String)) {
     }
 }
 
-fn split_css_whitespace_outside_quotes(s: &str) -> Vec<&str> {
+fn split_outside_quotes(s: &str, separates: impl Fn(char) -> bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let mut quote: Option<char> = None;
@@ -948,7 +1021,7 @@ fn split_css_whitespace_outside_quotes(s: &str) -> Vec<&str> {
                 start = Some(i);
             }
             quote = Some(ch);
-        } else if ch.is_ascii_whitespace() {
+        } else if separates(ch) {
             if let Some(st) = start.take() {
                 out.push(&s[st..i]);
             }

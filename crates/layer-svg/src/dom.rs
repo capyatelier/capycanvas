@@ -2,7 +2,7 @@ use crate::limits::{
     SvgImportError, SvgImportLimits, check_cancelled, is_external_reference, preflight_xml_text,
 };
 use crate::style::{
-    ComputedStyle, FontFaceRule, INKSCAPE_NS, LengthAxis, SODIPODI_NS, SVG_NS, Stylesheet,
+    ComputedStyle, FontFaceRule, INKSCAPE_NS, LengthAxis, SODIPODI_NS, SVG_NS, StyleTexts, Stylesheet,
     UnitContext, Visibility, XLINK_NS, affine_scale, affine_translate, parse_transform_attr,
     transform_origin, turned_around,
 };
@@ -88,7 +88,8 @@ pub fn parse_svg_tree(
 ) -> Result<ParsedSvg, SvgImportError> {
     let text = preflight_xml_text(bytes, limits, cancelled)?;
     let doc = parse_roxml_doc(&text, limits, cancelled)?;
-    let sheet = Stylesheet::collect(&doc, limits, cancelled)?;
+    let styles = StyleTexts::collect(&doc, limits, cancelled)?;
+    let sheet = Stylesheet::parse(&styles, limits, cancelled)?;
     let (id_index, flags) = collect_ids_and_flags(&doc, cancelled)?;
     resolve_document_tree(&doc, &sheet, &id_index, flags, limits, cancelled)
 }

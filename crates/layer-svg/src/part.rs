@@ -1,6 +1,6 @@
 use crate::raster::{apply_replacements, push_escaped_attr, inherited_css_string};
 use crate::style::{
-    ComputedStyle, Stylesheet, UnitContext, XLINK_NS, find_matching_paren, parse_css_color, resolve_css_vars,
+    ComputedStyle, Stylesheet, UnitContext, XLINK_NS, find_matching, parse_css_color, resolve_css_vars,
 };
 use crate::limits::SvgImportLimits;
 use crate::text::frame::extract_url_refs;
@@ -24,13 +24,6 @@ struct Reference {
 pub struct PartDocument {
     pub xml: String,
     pub flat_mesh: bool,
-}
-
-pub fn collect_styles_xml(doc: &Document<'_>, raw_xml: &str) -> String {
-    doc.descendants()
-        .filter(|node| node.is_element() && node.tag_name().name() == "style")
-        .filter_map(|node| raw_xml.get(node.range()))
-        .collect()
 }
 
 impl<'a, 'input> PartSource<'_, 'a, 'input> {
@@ -159,7 +152,7 @@ fn named_values(raw: &str, values: &BTreeMap<String, String>, limits: &SvgImport
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(at) = rest.find("var(") {
-        let Some(length) = find_matching_paren(&rest[at + 4..]) else { break };
+        let Some(length) = find_matching(&rest[at + 4..], ['(', ')']) else { break };
         let (name, after) = rest[at..].split_at(length + 5);
         let value = resolve_css_vars(name, values, limits.max_var_depth);
         out.push_str(&rest[..at]);

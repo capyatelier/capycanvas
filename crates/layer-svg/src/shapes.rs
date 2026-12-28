@@ -15,14 +15,14 @@ use crate::paint::{
     PaintContext, PaintSlot, RasterPaintReason, ResolvedPaint, parse_blend_mode, parse_clip_rule,
     parse_fill_rule, parse_paint_order, parse_stroke_params, resolve_paint,
 };
-use crate::part::{PartSource, collect_styles_xml, is_plain_color};
+use crate::part::{PartSource, is_plain_color};
 use crate::raster::{
     ImageClipResult, PartLosses, PartPicture, clip_image_object, decode_embedded_image,
     image_node_rect, rasterize_part,
 };
 use crate::report::{SvgImportOutcome, SvgImportReport};
 use crate::style::{
-    ComputedStyle, INKSCAPE_NS, LengthAxis, Stylesheet, UnitContext, affine_rotate, affine_scale,
+    ComputedStyle, INKSCAPE_NS, LengthAxis, StyleTexts, Stylesheet, UnitContext, affine_rotate, affine_scale,
     affine_translate, extract_url_token, parse_angle_degrees, parse_css_color,
     parse_opacity_value, parse_transform_attr,
 };
@@ -107,7 +107,8 @@ pub fn import_svg_bytes_with_fonts(
 ) -> Result<SvgImportOutcome, SvgImportError> {
     let raw_xml = read_svg_text(bytes, fonts, limits, cancelled)?;
     let doc = parse_roxml_doc(&raw_xml, limits, cancelled)?;
-    let sheet = Stylesheet::collect(&doc, limits, cancelled)?;
+    let styles = StyleTexts::collect(&doc, limits, cancelled)?;
+    let sheet = Stylesheet::parse(&styles, limits, cancelled)?;
     let (id_index, flags) = collect_ids_and_flags(&doc, cancelled)?;
     let parsed = match resolve_document_tree(&doc, &sheet, &id_index, flags.clone(), limits, cancelled) {
         Ok(parsed) => parsed,
@@ -207,7 +208,7 @@ fn build_document_from_parsed<'a, 'input>(
 ) -> Result<SvgImportOutcome, SvgImportError> {
     let mut report = init_report(source_name, &parsed.flags);
 
-    let styles_xml = collect_styles_xml(doc, raw_xml);
+    let styles_xml = sheet.xml();
     let embedded_fonts = EmbeddedFonts::from_rules(&parsed.font_faces, limits, cancelled);
     let node_by_xml_id: HashMap<usize, roxmltree::Node<'a, 'input>> = doc
         .descendants()

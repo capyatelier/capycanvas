@@ -6,7 +6,7 @@ use crate::geometry::{build_shape_geometry, object_box, united};
 use crate::limits::{SvgImportError, SvgImportLimits, check_cancelled, preflight_xml_text};
 use crate::raster::{href_target, image_node_rect, inherited_css_string};
 use crate::style::{
-    ComputedStyle, LengthAxis, Stylesheet, UnitContext, affine_translate, parse_transform_attr, transform_origin, turned_around,
+    ComputedStyle, LengthAxis, StyleTexts, Stylesheet, UnitContext, affine_translate, parse_transform_attr, transform_origin, turned_around,
 };
 use crate::text::{fonts::EmbeddedFonts, text_box};
 use layer_core::authored::Affine64;
@@ -48,7 +48,8 @@ fn fixed_origins(
         Err(SvgImportError::InvalidXml(_)) => return Ok(BTreeMap::new()),
         Err(err) => return Err(err),
     };
-    let sheet = Stylesheet::collect(&doc, limits, cancelled)?;
+    let styles = StyleTexts::collect(&doc, limits, cancelled)?;
+    let sheet = Stylesheet::parse(&styles, limits, cancelled)?;
     let (id_index, _) = collect_ids_and_flags(&doc, cancelled)?;
     let embedded_fonts = EmbeddedFonts::from_rules(&sheet.font_faces, limits, cancelled);
     let root = doc.root_element();
