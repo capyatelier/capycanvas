@@ -1474,7 +1474,6 @@ fn a_full_upload_window_yields_an_upload_without_waiting_for_the_gpu_and_its_rel
     let limit = r.source_tiles.borrow().in_flight.limit();
     let reserved = r.source_tiles.borrow().admit_upload(crate::residency::Class::Authored, limit).unwrap();
     r.source_tiles.borrow().charge_upload(&busy, reserved, limit).unwrap();
-    busy.submit(&r.queue);
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     let pixels = crate::prepare_image_tile(&source, [0, 0], r.document_color().space, &r.device.source_samples, None).unwrap();
     let started = std::time::Instant::now();
@@ -1483,6 +1482,7 @@ fn a_full_upload_window_yields_an_upload_without_waiting_for_the_gpu_and_its_rel
     assert!(matches!(result, Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))), "a full upload window must yield the upload: {:?}", result.map(drop));
     assert!(elapsed < std::time::Duration::from_millis(100), "the upload waited {elapsed:?} for the GPU");
     assert_eq!(r.source_tiles.borrow().in_flight.used(), limit);
+    busy.submit(&r.queue);
     after_wake(&mut r, &wake, |r| {
         let pixels = crate::prepare_image_tile(&source, [0, 0], r.document_color().space, &r.device.source_samples, None).unwrap();
         Scene::decode_prepared(r, &mut encoder, &source, [0, 0], pixels)
@@ -1498,7 +1498,6 @@ fn background_uploads_cannot_take_the_upload_floor_reserved_for_visible_work() {
     let busy = queued_gpu_work(&r);
     let reserved = r.source_tiles.borrow().admit_upload(crate::residency::Class::Authored, 2 * NORMALIZED_PAGE_BYTES).unwrap();
     r.source_tiles.borrow().charge_upload(&busy, reserved, 2 * NORMALIZED_PAGE_BYTES).unwrap();
-    busy.submit(&r.queue);
     let mut scene = Scene::new(&r).unwrap();
     for (x, class) in [(0, Class::Prefetch), (1, Class::Visible)] {
         let (_, pending) = r.source_tiles.borrow_mut().plan(&r, &source, [x, 0]).unwrap();
@@ -1565,7 +1564,6 @@ fn decode_results_keep_their_requester_class_and_navigator_results_cannot_take_t
     let busy = queued_gpu_work(&r);
     let reserved = r.source_tiles.borrow().admit_upload(crate::residency::Class::Authored, 2 * NORMALIZED_PAGE_BYTES).unwrap();
     r.source_tiles.borrow().charge_upload(&busy, reserved, 2 * NORMALIZED_PAGE_BYTES).unwrap();
-    busy.submit(&r.queue);
     let space = r.device.working_space();
     for (x, class) in [(0, Class::Navigator), (1, Class::Visible)] {
         let pixels = crate::prepare_image_tile(&source, [x, 0], space, &r.device.source_samples, None);

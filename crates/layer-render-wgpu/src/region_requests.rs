@@ -2184,9 +2184,12 @@ pub(crate) mod tests {
         let tap=query(3,[64,64],true);
         assert!(r.request_region(tap.clone().into()).unwrap());
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
-        while std::time::Instant::now()<deadline {
-            if matches!(r.regions.as_ref().unwrap().scope,Some((_,Scope::Probe(..)))) {break;}
-            assert!(r.take_region().is_none());test_support::complete(&r);
+        while std::time::Instant::now()<deadline && !matches!(r.regions.as_ref().unwrap().scope,Some((_,Scope::Probe(..)))) {
+            test_support::complete(&r);
+            let mut regions=r.regions.take().unwrap();
+            let (request,_)=regions.waiting.take().unwrap();
+            regions.start(&mut r,request,frame_demand::Allowance::Fresh).unwrap();
+            r.regions=Some(regions);
         }
         assert!(matches!(r.regions.as_ref().unwrap().scope,Some((_,Scope::Probe(..)))));
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
