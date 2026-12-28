@@ -17,8 +17,8 @@ use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
 use crate::ime::{
-    DomText, FieldWindow, TextareaBox, WebTextInput, composition_cursor, diff_field_edit, keyboard_attributes, paragraph_window,
-    textarea_layout,
+    CompositionDrop, DomText, FieldWindow, TextareaBox, WebTextInput, composition_cursor, diff_field_edit, keyboard_attributes,
+    paragraph_window, textarea_layout,
 };
 use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
@@ -174,7 +174,7 @@ struct WebShell {
     text: web_sys::HtmlTextAreaElement,
     ime: ImeComposer,
     composing_dom: bool,
-    suppressing_composition: bool,
+    composition_drop: CompositionDrop,
     composition_origin: usize,
     composition_data: String,
     composition_cursor: Option<std::ops::Range<usize>>,
@@ -280,7 +280,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             text,
             ime: ImeComposer::default(),
             composing_dom: false,
-            suppressing_composition: false,
+            composition_drop: CompositionDrop::default(),
             composition_origin: 0,
             composition_data: String::new(),
             composition_cursor: None,
@@ -340,6 +340,10 @@ fn layer(document: &web_sys::Document, root: &web_sys::HtmlElement, name: &str) 
     let _ = style.set_property("display", if name == "content" { "block" } else { "none" });
     let _ = root.append_child(&canvas);
     canvas
+}
+
+fn page_has_focus() -> bool {
+    web_sys::window().and_then(|window| window.document()).is_none_or(|document| document.has_focus().unwrap_or(true))
 }
 
 fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web_sys::HtmlTextAreaElement {
@@ -455,7 +459,9 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     on(document, "keyup", |shell, event| { shell.key(event, false); });
     on(&window, "focus", |shell, _| {
         shell.input.route(RouterInput::WindowFocus { focused: true, scale: shell.scale as f32, time: InputTimestamp::same(now_ns()) });
-        if shell.ime.enabled() {
+        if shell.composition_drop.page_focused() {
+            shell.drop_composition();
+        } else if shell.ime.enabled() {
             shell.focus_text();
             shell.sync_textarea_from_ime();
         }
@@ -1051,7 +1057,7 @@ impl WebShell {
     }
 
     fn sync_textarea_from_ime(&mut self) {
-        if !self.ime.enabled() || self.composing_dom || self.ime.state().composing {
+        if !self.ime.enabled() || self.composing_dom || self.composition_drop.waits() || self.ime.state().composing {
             return;
         }
         let state = self.ime.state();
@@ -1062,7 +1068,7 @@ impl WebShell {
     }
 
     fn sync_composition_selection(&mut self, time_stamp: f64) {
-        if !self.composing_dom || self.suppressing_composition || self.composition_data.is_empty() {
+        if !self.composing_dom || self.composition_data.is_empty() {
             return;
         }
         let start = self.text.selection_start().ok().flatten().unwrap_or(0) as usize;
@@ -1075,8 +1081,16 @@ impl WebShell {
         }
     }
 
+    fn drop_composition(&mut self) {
+        let _ = self.text.blur();
+        let state = self.ime.state();
+        let window = paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte);
+        self.sync_textarea(window);
+        self.schedule_refocus(2);
+    }
+
     fn composition(&mut self, event: web_sys::Event) {
-        if self.suppressing_composition {
+        if self.composition_drop.waits() {
             return;
         }
         let Ok(event) = event.dyn_into::<web_sys::CompositionEvent>() else { return };
@@ -1143,10 +1157,7 @@ impl WebShell {
                 }
                 if frames > 1 {
                     shell.schedule_refocus(frames - 1);
-                } else if web_sys::window()
-                    .and_then(|window| window.document())
-                    .is_none_or(|document| document.has_focus().unwrap_or(true))
-                {
+                } else if page_has_focus() {
                     shell.focus_text();
                     shell.sync_textarea_from_ime();
                 }
@@ -1189,7 +1200,7 @@ impl WebShell {
     }
 
     fn on_input(&mut self, event: web_sys::Event) {
-        if self.suppressing_composition {
+        if self.composition_drop.waits() {
             return;
         }
         let composing = event.dyn_ref::<web_sys::InputEvent>().is_some_and(web_sys::InputEvent::is_composing) || self.composing_dom;
@@ -1281,6 +1292,7 @@ impl WebShell {
         });
         match sync.keyboard {
             Some(KeyboardRequest::Show) => {
+                self.composition_drop = CompositionDrop::default();
                 let canvas_bottom = self.root.get_bounding_client_rect().bottom();
                 if opens_a_virtual_keyboard(self.pointer_down_kind) && visible_bottom(canvas_bottom, visual_viewport()) >= canvas_bottom - 0.5 {
                     let _ = self.root.style().remove_property("height");
@@ -1298,6 +1310,7 @@ impl WebShell {
             }
             Some(KeyboardRequest::Hide) => {
                 self.cancel_refocus();
+                self.composition_drop = CompositionDrop::default();
                 self.composing_dom = false;
                 self.handled_before_input = false;
                 self.schedule_layout_sample();
@@ -1306,16 +1319,14 @@ impl WebShell {
                 apply_non_text_surface(&self.text.style());
             }
             None if sync.reset && self.ime.enabled() => {
-                self.suppressing_composition = true;
                 self.composing_dom = false;
                 self.handled_before_input = false;
-                let _ = self.text.blur();
-                self.sync_textarea(window.unwrap_or_default());
-                self.suppressing_composition = false;
-                self.schedule_refocus(2);
+                if self.composition_drop.begin(page_has_focus()) {
+                    self.drop_composition();
+                }
             }
             None => {
-                if self.ime.enabled() && !self.composing_dom
+                if self.ime.enabled() && !self.composing_dom && !self.composition_drop.waits()
                     && let Some(window) = window
                     && window != self.synced_field
                 {

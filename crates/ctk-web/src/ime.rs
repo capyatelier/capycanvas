@@ -52,6 +52,26 @@ pub(crate) struct TextareaBox {
     pub(crate) writing_mode: &'static str,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct CompositionDrop {
+    waits_for_page_focus: bool,
+}
+
+impl CompositionDrop {
+    pub(crate) fn begin(&mut self, page_has_focus: bool) -> bool {
+        self.waits_for_page_focus = !page_has_focus;
+        page_has_focus
+    }
+
+    pub(crate) fn page_focused(&mut self) -> bool {
+        std::mem::take(&mut self.waits_for_page_focus)
+    }
+
+    pub(crate) fn waits(&self) -> bool {
+        self.waits_for_page_focus
+    }
+}
+
 pub(crate) fn composition_cursor(origin_utf16: usize, preedit: &str, sel_start: usize, sel_end: usize) -> Range<usize> {
     let len = utf16_len(preedit);
     let start = sel_start.saturating_sub(origin_utf16).min(len);
@@ -403,6 +423,14 @@ mod tests {
         assert_eq!((vert.width, vert.height, vert.font_size, vert.writing_mode), (52.0, 180.0, 180.0, "horizontal-tb"));
         let zoomed = textarea_layout(Rect::new(900.0, 500.0, 600.0, 400.0), false, [1200.0, 800.0]);
         assert_eq!((zoomed.left, zoomed.top, zoomed.width, zoomed.height, zoomed.font_size), (900.0, 500.0, 300.0, 300.0, 300.0));
+    }
+
+    #[test]
+    fn a_word_finished_while_another_window_has_the_focus_leaves_the_input_method_when_the_page_returns() {
+        let mut drop = CompositionDrop::default();
+        assert!(drop.begin(true) && !drop.waits() && !drop.page_focused());
+        assert!(!drop.begin(false) && drop.waits());
+        assert!(drop.page_focused() && !drop.waits() && !drop.page_focused());
     }
 
     #[test]
