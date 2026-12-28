@@ -18,6 +18,7 @@ pub mod panel_configuration;
 pub mod panel_layout;
 pub mod phone_sheet;
 pub mod progress;
+mod quick_menu_picture;
 pub mod reading_popover;
 pub mod surface;
 pub mod swipe;

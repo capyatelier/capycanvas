@@ -1012,16 +1012,24 @@ fn paint_color_wheel_markers<T, O>(
     1. + HELD_THUMB_GROWTH * intensity
 }
 
+pub(super) fn paint_color_wheel_disc<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, rect: Rect,
+    colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition,
+) {
+    let hue = colors.wheel_components()[0];
+    let shape = match colors.shape { ColorShape::Circle => 0., ColorShape::Square => 1., ColorShape::Triangle => 2. };
+    let ok = layer_ui::okhsv_hue_parameters(colors.rgb_space(), hue);
+    let gain = if headroom > 0. { colors.hdr_intensity().exp2() } else { 1. };
+    paint_color_wheel_cmd(ctx, rect, [hue, shape, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1., 0.]);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_color_wheel<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
     colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition, hold: ColorWheelHold<'_>,
 ) -> f32 {
     let hue = colors.wheel_components()[0];
-    let shape = match colors.shape { ColorShape::Circle => 0., ColorShape::Square => 1., ColorShape::Triangle => 2. };
-    let ok = layer_ui::okhsv_hue_parameters(colors.rgb_space(), hue);
-    let gain = if headroom > 0. { colors.hdr_intensity().exp2() } else { 1. };
-    paint_color_wheel_cmd(ctx, rect, [hue, shape, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1., 0.]);
+    paint_color_wheel_disc(ctx, rect, colors, headroom, rendition);
     paint_color_wheel_markers(ctx, theme, rect, colors, hue, opaque_linear(colors.definition()), headroom, rendition, hold)
 }
 

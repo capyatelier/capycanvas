@@ -156,7 +156,58 @@ fn new_toolbar_leads_the_choices_for_a_new_quick_menu_and_a_new_tab() {
         assert!(tabs[2].iter().all(|tab| matches!(tab, QuickMenuNewTab::CopyToolbar { .. })));
         assert_eq!(tabs.len(), 3);
         assert!(tabs[1].len() > 1 && !tabs[2].is_empty());
+        for item in sections.iter().flatten() {
+            let icon = item.icon.as_deref().unwrap_or_else(|| panic!("missing icon on {}", item.label));
+            assert!(crate::icon_ships(icon), "{icon} on {} does not ship", item.label);
+        }
     }
+}
+
+#[test]
+fn quick_menu_list_rows_describe_tabs_real_columns_previews_and_accessible_labels() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::QuickMenus);
+    let view = s.preferences().unwrap();
+    let starter = &view.quick_menus.menus[0];
+    assert_eq!(starter.tabs.len(), 5);
+    assert_eq!(starter.tabs[0].preview, QuickMenuTabPreview::Toolbar {
+        columns: 3,
+        tiles: vec![
+            QuickMenuPreviewTile::Icon { icon: "pencil" },
+            QuickMenuPreviewTile::Icon { icon: "pen" },
+            QuickMenuPreviewTile::Icon { icon: "oil-paint" },
+            QuickMenuPreviewTile::Icon { icon: "flip-horizontal" },
+            QuickMenuPreviewTile::Icon { icon: "eraser" },
+            QuickMenuPreviewTile::Icon { icon: "ruler-symmetry" },
+            QuickMenuPreviewTile::Icon { icon: "add-layer" },
+            QuickMenuPreviewTile::Color,
+            QuickMenuPreviewTile::Icon { icon: "tool-set" },
+        ],
+    });
+    assert_eq!(starter.tabs[1].preview, QuickMenuTabPreview::Panel { icon: "tool-set" });
+    match &starter.tabs[2].preview {
+        QuickMenuTabPreview::Toolbar { columns, tiles } => assert_eq!((*columns, tiles.len()), (4, 12)),
+        other => panic!("expected 4x3 tools preview, got {other:?}"),
+    }
+    assert_eq!(starter.tabs[3].preview, QuickMenuTabPreview::ColorWheel);
+    assert_eq!(starter.tabs[4].preview, QuickMenuTabPreview::Panel { icon: "palette" });
+    assert_eq!(starter.openers, ["Y", "Right button", "Upper side button"]);
+    assert_eq!(
+        starter.accessible_label(&view.quick_menus.copy.opens_with, &view.quick_menus.copy.not_set),
+        "Quick Menu, Tool Set, Tools, Color, Palettes. Opens with Y, Right button, Upper side button"
+    );
+
+    for tab in [QuickMenuNewTab::Panel { panel: Panel::Color }, QuickMenuNewTab::Panel { panel: Panel::Layers }, QuickMenuNewTab::NewToolbar] {
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab } }).unwrap();
+    }
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::CloseQuickMenu }).unwrap();
+    let rows = s.preferences().unwrap().quick_menus.menus;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].tabs[0].preview, QuickMenuTabPreview::ColorWheel);
+    assert_eq!(rows[2].tabs[0].preview, QuickMenuTabPreview::Panel { icon: "layers" });
+    assert_eq!(rows[3].tabs[0].preview, QuickMenuTabPreview::Toolbar { columns: 3, tiles: vec![] });
+    assert!(rows[3].openers.is_empty());
+    assert_eq!(rows[3].accessible_label(&view.quick_menus.copy.opens_with, &view.quick_menus.copy.not_set), "New Toolbar. Not set");
 }
 
 #[test]
@@ -1071,8 +1122,8 @@ fn quick_menu_preferences_page_search_window_menu_and_edit_tools() {
     assert_eq!(view.quick_menus.menus.len(), 1);
     assert!(!view.quick_menus.show_restore_starter);
     assert!(view.quick_menus.detail.is_none());
-    assert!(view.quick_menus.menus[0].title.contains("Palettes"));
-    assert!(view.quick_menus.menus[0].openers.contains("Y"));
+    assert!(view.quick_menus.menus[0].tabs.iter().any(|tab| tab.title == "Palettes"));
+    assert!(view.quick_menus.menus[0].openers.iter().any(|o| o == "Y"));
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::Search { query: "Palettes".into() } }).unwrap();
     let searched = s.preferences().unwrap();

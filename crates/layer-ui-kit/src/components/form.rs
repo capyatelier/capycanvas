@@ -17,6 +17,7 @@ use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle, scroll_top_fade_opacity, with_scroll_top_fade};
 use super::field::FieldFrame;
 use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text, zero_fill};
+use super::quick_menu_picture::{paint_quick_menu_row, quick_menu_row_height, quick_menu_rows_height};
 
 use crate::theme::{CapyCheckbox, CapySlider};
 use crate::components::curve::CurveEditor;
@@ -428,6 +429,7 @@ pub enum FormBlock<'a, I> {
     Choices { id: I, entries: Vec<FormEntry<'a>> },
     Links { id: I, entries: Vec<FormEntry<'a>> },
     Destinations { id: I, entries: Vec<FormEntry<'a>> },
+    QuickMenus { id: I, list: FormQuickMenus<'a> },
     Picks { id: I, entries: Vec<FormEntry<'a>> },
     Ordered { id: I, rows: Vec<FormOrdered<'a, I>>, drag: Option<OrderedDrag> },
     Chips { id: I, entries: Vec<FormEntry<'a>> },
@@ -445,6 +447,12 @@ pub enum FormBlock<'a, I> {
     Faded(Form<'a, I>),
     Preview { id: I, entry: FormEntry<'a>, note: &'a str, sizes: [PreviewSize; 2] },
     Document { id: I, text: Option<&'a DocumentText> },
+}
+
+pub struct FormQuickMenus<'a> {
+    pub menus: &'a [layer_ui::QuickMenuListRow],
+    pub opens_with: &'a str,
+    pub not_set: &'a str,
 }
 
 pub struct FormLibrary<'a, I> {
@@ -477,7 +485,7 @@ impl<I> FormBlock<'_, I> {
             Self::Heading(_) | Self::GroupHeader { .. } | Self::SectionHeading { .. } | Self::Title(_) | Self::Lead(_)
             | Self::Note(_) | Self::Caption { .. } | Self::Error(_) | Self::TypeFooter(_) | Self::Break
             | Self::More { .. } | Self::List { .. } | Self::Checks { .. } | Self::Choices { .. } | Self::Links { .. }
-            | Self::Destinations { .. } | Self::Picks { .. } | Self::Chips { .. } | Self::Strip { .. }
+            | Self::Destinations { .. } | Self::QuickMenus { .. } | Self::Picks { .. } | Self::Chips { .. } | Self::Strip { .. }
             | Self::Tiles { .. } | Self::Library(_) | Self::Well { .. } | Self::Comparison { .. } | Self::Picker { .. }
             | Self::Image { .. } | Self::Preview { .. } | Self::Document { .. } => false,
         }
@@ -496,7 +504,7 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::Number(row) => hash_key((kind, &row.id)),
             Self::Library(library) => hash_key((kind, &library.id)),
             Self::More { id, .. }
-            | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Destinations { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
+            | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Destinations { id, .. } | Self::QuickMenus { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } | Self::Document { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
             Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Faded(_) | Self::Break => hash_key((kind, index)),
@@ -966,7 +974,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         for (index, block) in self.blocks.iter().enumerate() {
             let boxed = m.boxed && match block {
-                FormBlock::Row(_) | FormBlock::Setting(_) | FormBlock::Checks { .. } | FormBlock::Choices { .. } | FormBlock::Links { .. } | FormBlock::Destinations { .. } | FormBlock::Picks { .. } => true,
+                FormBlock::Row(_) | FormBlock::Setting(_) | FormBlock::Checks { .. } | FormBlock::Choices { .. } | FormBlock::Links { .. } | FormBlock::Destinations { .. } | FormBlock::QuickMenus { .. } | FormBlock::Picks { .. } => true,
                 FormBlock::Tiles { .. } | FormBlock::Swatches { layout: SwatchLayout::Inline | SwatchLayout::Below, .. } =>
                     matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Row(_))) && open.is_some(),
                 _ => false,
@@ -1073,6 +1081,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Choices { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Reserve(0.0)),
                 FormBlock::Picks { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Mark),
                 FormBlock::Destinations { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Open),
+                FormBlock::QuickMenus { list, .. } => quick_menu_rows_height(ctx, theme, list, w),
                 FormBlock::Links { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Next),
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },
@@ -1481,6 +1490,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Reserve(0.0)),
                 FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
                 FormBlock::Destinations { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Open),
+                FormBlock::QuickMenus { id, list } => paint_boxed_rows(
+                    ctx, theme, &m, binding, *id, list.menus.len(), area, slot.edges, true,
+                    |ctx, i| quick_menu_row_height(ctx, theme, list, &list.menus[i], area.width),
+                    |_| true,
+                    |i, r| labeled_node(Role::Button, "", list.menus[i].accessible_label(list.opens_with, list.not_set), Some(r)),
+                    |ctx, i, cell, state, boxed| paint_quick_menu_row(ctx, theme, list, &list.menus[i], cell, state, boxed),
+                ),
                 FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
                     let om = Metrics { pad: m.f.ordered_pad, ..m };
@@ -2421,9 +2437,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let [pad, fill, radius] = m.f.badge;
                 let ink = if row.enabled { m.ink } else { m.off };
                 let pill = Rect::new(control.x, control.y + ((control.height - m.detail.line_height) * 0.5).round(), control.width, m.detail.line_height);
-                ctx.declare(pill).radius(radius).fill(ink.with_alpha(ink.0[3] * fill)).finish();
-                let r = Rect::new(pill.x + pad, pill.y, (pill.width - pad * 2.0).max(0.0), pill.height);
-                ctx.declare(r).text(*text, m.detail, ink, TextAlign::Center).max_lines(Some(1)).finish();
+                paint_badge_pill(ctx, pill, text, m.detail, ink, ink.with_alpha(ink.0[3] * fill), pad, radius, true);
             }
             FormControl::Badge(_) => {}
             FormControl::Pair { swatches, captions } => {
@@ -2864,7 +2878,7 @@ fn choice_node(role: Role, entry: &FormEntry<'_>, rect: Rect) -> Node {
     node
 }
 
-fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, Border) {
+pub(super) fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, Border) {
     let c = &theme.palette;
     let base = if selected { c.selection } else { Color::TRANSPARENT };
     let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
@@ -2875,40 +2889,62 @@ fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, B
 enum Trailing { Check, Reserve(f32), Next, Open, Mark }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn paint_badge_pill<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, pill: Rect, text: &str, style: TypeStyle, ink: Color, fill: Color, pad_x: f32, radius: f32, single_line: bool,
+) {
+    ctx.declare(pill).radius(radius).fill(fill).finish();
+    let inner = Rect::new(pill.x + pad_x, pill.y, (pill.width - pad_x * 2.0).max(0.0), pill.height);
+    let mut decl = ctx.declare(inner).text(text, style, ink, TextAlign::Center).max_lines(single_line.then_some(1));
+    if !single_line {
+        decl = decl.text_wrap(TextWrap::WordChar);
+    }
+    decl.finish();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_boxed_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>, id: I, count: usize,
+    area: Rect, edges: [bool; 2], register_offscreen: bool,
+    mut height: impl FnMut(&PaintCtx<'_, LocalHit, O>, usize) -> f32,
+    mut enabled: impl FnMut(usize) -> bool,
+    mut node: impl FnMut(usize, Rect) -> Node,
+    mut paint: impl FnMut(&mut PaintCtx<'_, LocalHit, O>, usize, Rect, Interaction, Option<Radii>),
+) {
+    let (mut top, last, visible) = (area.y, count.saturating_sub(1), binding.clip.translate(0.0, ctx.scroll_y()));
+    for index in 0..count {
+        let cell = Rect::new(area.x, top, area.width, height(ctx, index));
+        top = cell.max_y();
+        let offscreen = !visible.is_empty() && cell.intersect(visible).is_empty();
+        if offscreen && register_offscreen {
+            let (hit, id_node) = (binding.bind)(FormPart { item: id, target: FormTarget::Option(index) }, "");
+            MountedFocus::Button.register_in_rect(ctx, binding.owner, hit, id_node, Some(cell));
+        }
+        if offscreen && !ctx.declares_a11y() { continue; }
+        if m.boxed && index > 0 { ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish(); }
+        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, enabled(index), MountedFocus::Button, |r| node(index, r));
+        let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
+        let [top_e, bot_e] = [edges[0] && index == 0, edges[1] && index == last];
+        paint(ctx, index, cell, state, m.boxed.then(|| Radii::new(corner(top_e), corner(top_e), corner(bot_e), corner(bot_e))));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>, id: I, entries: &[FormEntry<'_>],
     area: Rect, edges: [bool; 2], trailing: Trailing,
 ) {
-    let mut top = area.y;
-    let last = entries.len().saturating_sub(1);
-    let visible = binding.clip.translate(0.0, ctx.scroll_y());
-    for (index, entry) in entries.iter().enumerate() {
-        let height = m.listed_entry_height(ctx, theme, entry, area.width, trailing);
-        let cell = Rect::new(area.x, top, area.width, height);
-        top = cell.max_y();
-        let offscreen = !visible.is_empty() && cell.intersect(visible).is_empty();
-        if offscreen && trailing == Trailing::Open {
-            let (hit, node) = (binding.bind)(FormPart { item: id, target: FormTarget::Option(index) }, "");
-            MountedFocus::Button.register_in_rect(ctx, binding.owner, hit, node, Some(cell));
-        }
-        if offscreen && !ctx.declares_a11y() {
-            continue;
-        }
-        if m.boxed && index > 0 {
-            ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish();
-        }
-        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, entry.enabled, MountedFocus::Button,
-            |r| match trailing {
-                Trailing::Check => check_node(entry, r),
-                Trailing::Reserve(_) => choice_node(Role::ListItem, entry, r),
-                Trailing::Next | Trailing::Open => choice_node(Role::Button, entry, r),
-                Trailing::Mark => { let mut node = choice_node(Role::RadioButton, entry, r); node.set_toggled(toggled(entry.selected)); node }
-            });
-        let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
-        let [top_edge, bottom_edge] = [edges[0] && index == 0, edges[1] && index == last];
-        let boxed = m.boxed.then(|| Radii::new(corner(top_edge), corner(top_edge), corner(bottom_edge), corner(bottom_edge)));
-        paint_entry(ctx, theme, m, entry, cell, state, trailing, boxed);
-    }
+    paint_boxed_rows(
+        ctx, theme, m, binding, id, entries.len(), area, edges, trailing == Trailing::Open,
+        |ctx, i| m.listed_entry_height(ctx, theme, &entries[i], area.width, trailing),
+        |i| entries[i].enabled,
+        |i, r| match trailing {
+            Trailing::Check => check_node(&entries[i], r),
+            Trailing::Reserve(_) => choice_node(Role::ListItem, &entries[i], r),
+            Trailing::Next | Trailing::Open => choice_node(Role::Button, &entries[i], r),
+            Trailing::Mark => { let mut n = choice_node(Role::RadioButton, &entries[i], r); n.set_toggled(toggled(entries[i].selected)); n }
+        },
+        |ctx, i, cell, state, boxed| paint_entry(ctx, theme, m, &entries[i], cell, state, trailing, boxed),
+    );
 }
 
 struct EntryBoxes { check: Option<Rect>, arrow: Option<Rect>, value: Option<Rect>, mark: Option<Rect>, icon: Option<Rect>, swatch: Option<Rect>, dot: Option<Rect>, text: Rect }

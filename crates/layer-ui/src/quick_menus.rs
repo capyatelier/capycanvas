@@ -176,6 +176,29 @@ impl QuickMenuTab {
         }
     }
 
+    pub fn icon(&self) -> &'static str {
+        match &self.content {
+            QuickMenuTabContent::Panel { panel } => panel.icon(),
+            QuickMenuTabContent::Toolbar { .. } => self.panel_config().map_or("toolbar", |c| c.icon()),
+        }
+    }
+
+    pub fn preview(&self) -> QuickMenuTabPreview {
+        match &self.content {
+            QuickMenuTabContent::Panel { panel: Panel::Color } => QuickMenuTabPreview::ColorWheel,
+            QuickMenuTabContent::Panel { panel } => QuickMenuTabPreview::Panel { icon: panel.icon() },
+            QuickMenuTabContent::Toolbar { tile_style, tiles, .. } => {
+                let controls: Vec<_> = tiles.iter().map(|t| t.control).filter(|c| *c != ToolbarControl::Divider).collect();
+                let columns = QuickMenu::toolbar_grid_columns(controls.len(), *tile_style);
+                let tiles = controls.into_iter().take(columns * 3).map(|c| match c {
+                    ToolbarControl::Color => QuickMenuPreviewTile::Color,
+                    _ => QuickMenuPreviewTile::Icon { icon: c.icon() },
+                }).collect();
+                QuickMenuTabPreview::Toolbar { columns: columns as u8, tiles }
+            }
+        }
+    }
+
     pub fn panel_config(&self) -> Option<PanelConfig> {
         let QuickMenuTabContent::Toolbar { id, name, icon, tile_style, tiles } = &self.content else {
             return None;
@@ -294,20 +317,19 @@ impl QuickMenu {
             })
     }
 
+    pub fn toolbar_grid_columns(tile_count: usize, style: TileStyle) -> usize {
+        if tile_count == 0 { 3 }
+        else if style.label_lines() > 0 { tile_count.clamp(1, 3) }
+        else if tile_count <= 3 { tile_count }
+        else if tile_count <= 9 { 3 }
+        else { 4 }
+    }
+
     pub fn toolbar_grid_width(tiles: &[ToolbarTile], style: TileStyle) -> f32 {
         if tiles.is_empty() {
             return 174.;
         }
-        let n = tiles.len();
-        let cols = if style.label_lines() > 0 {
-            n.clamp(1, 3)
-        } else if n <= 3 {
-            n
-        } else if n <= 9 {
-            3
-        } else {
-            4
-        };
+        let cols = Self::toolbar_grid_columns(tiles.len(), style);
         cols as f32 * style.size()[0] + cols.saturating_sub(1) as f32 * style.gap() + 2. * TOOLBAR_PADDING
     }
 }
@@ -447,6 +469,7 @@ pub struct QuickMenuPageCopy {
     pub new_menu: String,
     pub restore_starter: String,
     pub opens_with: String,
+    pub not_set: String,
     pub add_opener: String,
     pub tabs: String,
     pub edit_tools: String,
@@ -456,11 +479,30 @@ pub struct QuickMenuPageCopy {
     pub remove_tab: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct QuickMenuListRow {
-    pub id: u32,
-    pub title: String,
-    pub openers: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuickMenuPreviewTile { Icon { icon: &'static str }, Color }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuickMenuTabPreview {
+    Toolbar { columns: u8, tiles: Vec<QuickMenuPreviewTile> },
+    ColorWheel,
+    Panel { icon: &'static str },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QuickMenuListTab { pub title: String, pub icon: &'static str, pub preview: QuickMenuTabPreview }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QuickMenuListRow { pub id: u32, pub tabs: Vec<QuickMenuListTab>, pub openers: Vec<String> }
+
+impl QuickMenuListRow {
+    pub fn accessible_label(&self, opens_with: &str, not_set: &str) -> String {
+        let titles = self.tabs.iter().map(|tab| tab.title.as_str()).collect::<Vec<_>>().join(", ");
+        if self.openers.is_empty() { return format!("{titles}. {not_set}"); }
+        format!("{titles}. {opens_with} {}", self.openers.join(", "))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -943,8 +985,8 @@ impl Settings {
             .iter()
             .map(|menu| QuickMenuListRow {
                 id: menu.id,
-                title: menu.row_title(l),
-                openers: self.format_quick_menu_openers(menu, platform, l),
+                tabs: menu.tabs.iter().map(|tab| QuickMenuListTab { title: tab.title(l), icon: tab.icon(), preview: tab.preview() }).collect(),
+                openers: self.quick_menu_openers(menu, platform).into_iter().map(|o| o.localized_label(platform, l)).collect(),
             })
             .collect();
         let detail = editing.and_then(|id| menus.iter().find(|m| m.id == id)).map(|menu| {
@@ -1013,6 +1055,7 @@ impl Settings {
                 new_menu: l.text(MessageId::QUICK_MENU_NEW_MENU).to_string(),
                 restore_starter: l.text(MessageId::QUICK_MENU_RESTORE_STARTER).to_string(),
                 opens_with: l.text(MessageId::QUICK_MENU_OPENS_WITH).to_string(),
+                not_set: l.text(MessageId::QUICK_MENU_NOT_SET).to_string(),
                 add_opener: l.text(MessageId::QUICK_MENU_ADD_OPENER).to_string(),
                 tabs: l.text(MessageId::QUICK_MENU_TABS).to_string(),
                 edit_tools: l.text(MessageId::QUICK_MENU_EDIT_TOOLS).to_string(),
@@ -1230,31 +1273,14 @@ impl Settings {
             Some(menu) => UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu, tab } },
             None => UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab } },
         };
-        let panels = Panel::ALL
-            .into_iter()
-            .filter(|p| p.kind() == PanelKind::Content)
-            .map(|panel| {
-                ContextMenuItem::command(
-                    panel.localized_label(l).to_string(),
-                    action_for(QuickMenuNewTab::Panel { panel }),
-                )
-            })
-            .collect();
-        let new_toolbar = vec![ContextMenuItem::command(
-            l.text(MessageId::QUICK_MENU_NEW_TOOLBAR).to_string(),
-            action_for(QuickMenuNewTab::NewToolbar),
-        )];
-        let toolbars = layout
-            .panels
-            .iter()
-            .filter(|p| p.id.kind() == PanelKind::Tiles)
-            .map(|panel| {
-                ContextMenuItem::command(
-                    panel.title_localized(l),
-                    action_for(QuickMenuNewTab::CopyToolbar { source: panel.id }),
-                )
-            })
-            .collect();
+        let item = |label: String, tab: QuickMenuNewTab, icon: &'static str| ContextMenuItem {
+            icon: Some(Arc::from(icon)), ..ContextMenuItem::command(label, action_for(tab))
+        };
+        let panels = Panel::ALL.into_iter().filter(|p| p.kind() == PanelKind::Content)
+            .map(|panel| item(panel.localized_label(l).to_string(), QuickMenuNewTab::Panel { panel }, panel.icon())).collect();
+        let new_toolbar = vec![item(l.text(MessageId::QUICK_MENU_NEW_TOOLBAR).to_string(), QuickMenuNewTab::NewToolbar, "new-toolbar")];
+        let toolbars = layout.panels.iter().filter(|p| p.id.kind() == PanelKind::Tiles)
+            .map(|panel| item(panel.title_localized(l), QuickMenuNewTab::CopyToolbar { source: panel.id }, panel.icon())).collect();
         vec![new_toolbar, panels, toolbars]
     }
 

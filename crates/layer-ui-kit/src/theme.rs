@@ -495,6 +495,7 @@ pub struct CapyPalette {
 const WARNING_LIGHT: Color = Color::rgba(144.0 / 255.0, 84.0 / 255.0, 0.0, 1.0);
 const WARNING_DARK: Color = Color::rgba(1.0, 194.0 / 255.0, 82.0 / 255.0, 1.0);
 const SWIPE_DESTRUCTIVE_FILL: Color = Color::rgba(192.0 / 255.0, 28.0 / 255.0, 40.0 / 255.0, 1.0);
+pub(crate) const QUICK_MENU_LIGHT_PAPER: Color = Color::rgba(247.0 / 255.0, 246.0 / 255.0, 242.0 / 255.0, 1.0);
 
 impl CapyPalette {
     pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {

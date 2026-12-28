@@ -3,8 +3,8 @@ use layer_ui::{
     UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormHost, FormOrdered, FormRow, FormTarget, FormToggle,
-    ToggleInk,
+    Form, FormBlock, FormControl, FormEntry, FormHost, FormOrdered, FormQuickMenus, FormRow,
+    FormTarget, FormToggle, ToggleInk,
 };
 
 use super::{Activation, DialogItem as D, add_button, entry, remove_row, row, shortcuts};
@@ -30,16 +30,13 @@ pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Op
     let mut blocks = Vec::new();
     let Some(detail) = &page.detail else {
         if !page.menus.is_empty() {
-            blocks.push(FormBlock::Destinations {
+            blocks.push(FormBlock::QuickMenus {
                 id: D::QuickMenuList,
-                entries: page
-                    .menus
-                    .iter()
-                    .map(|menu| FormEntry {
-                        detail: &menu.openers,
-                        ..entry(&menu.title)
-                    })
-                    .collect(),
+                list: FormQuickMenus {
+                    menus: &page.menus,
+                    opens_with: &copy.opens_with,
+                    not_set: &copy.not_set,
+                },
             });
         }
         blocks.push(FormBlock::Row(FormRow {
@@ -430,6 +427,100 @@ mod tests {
                 m.sync(edit_tools);
                 assert!(m.session.preferences().is_none(), "Edit Tools closes Preferences");
                 assert!(m.session.state().customization.quick_menu.is_some(), "Edit Tools opens menu on canvas");
+            }
+        }
+    }
+
+    #[test]
+    fn quick_menu_list_pictures_layout_a11y_scroll_and_german() {
+        use ctk_scene::DrawCmd;
+        use layer_ui::{Localizer, Panel, QuickMenuNewTab, UiLanguage};
+
+        let in_box = |b: ctk_scene::Rect, row: ctk_scene::Rect| {
+            b.x >= row.x - 1.0 && b.max_x() <= row.max_x() + 1.0 && b.y >= row.y - 1.0 && b.max_y() <= row.max_y() + 1.0
+        };
+        let has_polyline = |built: &crate::BuiltScene, row: ctk_scene::Rect| {
+            built.scene.display_list.commands.iter().any(|c| {
+                matches!(c, DrawCmd::Polyline { .. }) && {
+                    let b = c.world_bounds(&built.scene.transforms);
+                    b.x < row.max_x() && b.max_x() > row.x && b.y < row.max_y() && b.max_y() > row.y
+                }
+            })
+        };
+
+        for (platform, viewport) in [(Platform::Gtk, [1400.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
+            for dark in [false, true] {
+                let mut m = Mounted::open(platform, viewport, dark);
+                let row0 = m.hit(D::QuickMenuList, FormTarget::Option(0)).expect("lone starter row");
+                let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
+                assert!(has_polyline(&built, row0), "lone menu paints paper brush strokes");
+                let title_r = built.scene.text_runs_in_view().into_iter().find(|(run, r)| in_box(*r, row0) && run.text.as_ref() == "Quick Menu").unwrap().1;
+                let pic_r = built.scene.display_list.commands.iter().filter_map(|c| match c {
+                    DrawCmd::Icon { icon, .. } if icon.as_str() == "pencil" => {
+                        let r = c.world_bounds(&built.scene.transforms);
+                        in_box(r, row0).then_some(r)
+                    }
+                    _ => None,
+                }).next().expect("toolbar tile icon");
+                if viewport[0] <= 400.0 {
+                    assert!(pic_r.max_y() < title_r.y, "phone lone menu puts picture above text");
+                } else {
+                    assert!(pic_r.max_x() < title_r.x, "desktop lone menu puts picture left of text");
+                }
+                let layout = m.host.latest_layout();
+                let hits_in_row = layout.hits.iter().filter(|(r, h)| {
+                    layout.parts.with_overlay(**h, |_| true) == Some(true) && in_box(**r, row0)
+                }).count();
+                assert_eq!(hits_in_row, 1, "picture adds no hit targets");
+                let tree = m.host.build_accessibility_tree();
+                assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Quick Menu, Tool Set, Tools, Color, Palettes. Opens with Y"))));
+            }
+        }
+
+        let mut m = Mounted::open(Platform::Gtk, [1400.0, 900.0], false);
+        for tab in [QuickMenuNewTab::Panel { panel: Panel::Color }, QuickMenuNewTab::Panel { panel: Panel::Layers }, QuickMenuNewTab::NewToolbar] {
+            m.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab })).unwrap();
+        }
+        m.sync([preference(PreferenceAction::CloseQuickMenu)]);
+        let built = m.host.build_scene([1400.0, 900.0], 1.0, Some(false), m.t + 1);
+        let strip_fill = layer_ui_kit::CapyTheme::light_default().palette.tabbar_opaque.0;
+        let has_strip = |row: ctk_scene::Rect| built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == strip_fill && in_box(c.world_bounds(&built.scene.transforms), row)));
+        let row0 = m.hit(D::QuickMenuList, FormTarget::Option(0)).unwrap();
+        let row1 = m.hit(D::QuickMenuList, FormTarget::Option(1)).unwrap();
+        let row2 = m.hit(D::QuickMenuList, FormTarget::Option(2)).unwrap();
+        let row3 = m.hit(D::QuickMenuList, FormTarget::Option(3)).unwrap();
+        assert!([row0, row1, row2, row3].into_iter().all(|row| !has_polyline(&built, row)), "multi-menu list omits paper strokes");
+        assert!(has_strip(row0), "5-tab menu draws tab strip");
+        assert!(!has_strip(row1) && !has_strip(row2) && !has_strip(row3), "single-tab menus draw no tab strip");
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Custom(_)) && in_box(c.world_bounds(&built.scene.transforms), row1)), "Color menu paints color wheel");
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic") && in_box(c.world_bounds(&built.scene.transforms), row3)), "empty toolbar paints placeholder icon");
+
+        for _ in 4..layer_ui::MAX_QUICK_MENUS {
+            m.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } })).unwrap();
+        }
+        m.sync([preference(PreferenceAction::CloseQuickMenu)]);
+        assert!(!m.click(D::QuickMenuList, FormTarget::Option(layer_ui::MAX_QUICK_MENUS - 1)).is_empty(), "32 menus scroll to the last row");
+
+        let mut de = Mounted::open(Platform::Android, [390.0, 844.0], false);
+        let de_loc = Localizer::shared(UiLanguage::German);
+        de.session.set_localization(de_loc.clone());
+        de.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::NewToolbar })).unwrap();
+        let new_id = de.session.preferences().unwrap().quick_menus.menus.last().unwrap().id;
+        let tb_id = match de.session.state().settings.effective_quick_menus(&de_loc).last().unwrap().tabs[0].key() {
+            QuickMenuTabKey::Toolbar { id } => id,
+            _ => unreachable!(),
+        };
+        de.session.dispatch(quick_menu(QuickMenuAction::RenameToolbar { menu: new_id, toolbar: tb_id, name: "Schnellauswahlwerkzeuge".into() })).unwrap();
+        de.session.dispatch(quick_menu(QuickMenuAction::AddTab { menu: new_id, tab: QuickMenuNewTab::Panel { panel: Panel::ToolSettings } })).unwrap();
+        de.sync([preference(PreferenceAction::CloseQuickMenu)]);
+        let built_de = de.host.build_scene([390.0, 844.0], 1.0, Some(false), de.t + 1);
+        for index in 0..2 {
+            let row = de.hit(D::QuickMenuList, FormTarget::Option(index)).unwrap();
+            for (run, rect) in built_de.scene.text_runs_in_view() {
+                if rect.y >= row.y - 1.0 && rect.y < row.max_y() {
+                    assert!(rect.x >= row.x && rect.max_x() <= row.max_x() + 0.5 && rect.max_y() <= row.max_y() + 1.0,
+                        "German text {:?} clipped at 390px: {rect:?} vs {row:?}", run.text);
+                }
             }
         }
     }
