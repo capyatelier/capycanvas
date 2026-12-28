@@ -72,6 +72,7 @@ pub struct PanelRenderOutput {
     pub requested_tile_images: Vec<crate::TileImageRequest>,
     pub requested_toolbar_stamp: bool,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
+    pub requested_font_pictures: crate::FontPictureDemand,
     pub waveform_request: Option<ctk::MotionContent<layer_ui::snapshot::WaveformRequest>>,
     pub navigator_overviews: Vec<ctk::MotionContent<NavigatorOverviewSpec>>,
     pub(crate) inventory: Vec<PanelInventory>,
@@ -96,6 +97,7 @@ impl PanelRenderOutput {
         for id in &other.requested_filter_previews {
             if !self.requested_filter_previews.contains(id) { self.requested_filter_previews.push(id.clone()); }
         }
+        if !other.requested_font_pictures.rows.is_empty() { self.requested_font_pictures = other.requested_font_pictures.clone(); }
         if let Some(request) = &other.waveform_request { self.waveform_request = Some(request.clone()); }
         self.navigator_overviews.extend_from_slice(&other.navigator_overviews);
     }

@@ -2068,6 +2068,7 @@ mod tests {
         let row = |command: layer_ui::CommandId, section: u8| layer_ui::DrawerPickerRow {
             key: layer_ui::DrawerPickerRowKey::Tool { variant: layer_ui::ToolVariant::Command { command } },
             location: None,
+            favorite: None,
             section,
             item: layer_ui::ToolSetItem {
                 enabled: true,
@@ -2095,6 +2096,8 @@ mod tests {
             row(layer_ui::CommandId::Crop, 3),
         ];
         let picker_view = layer_ui::DrawerPickerView {
+            note: None,
+            sample: 0,
             picker: layer_ui::DrawerPicker::Select,
             title: "Select".into(),
             source: layer_ui::DrawerPickerSource::List,

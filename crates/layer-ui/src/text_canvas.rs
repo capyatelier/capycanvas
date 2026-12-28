@@ -1,0 +1,383 @@
+use super::*;
+use crate::{Bounds, CanvasSystemCursor, TILE_SIZE, session::{canvas_bar::settings_bar_area, filter_handles::append_handle_marker}};
+use layer_core::authored::text::FrameKind;
+use layer_engine::ToolKind;
+
+const OUTLINE_GAP_PT: f64 = 6.;
+const GRIP_RADIUS: f32 = 6.;
+const GRIP_REACH_PT: f64 = 22.;
+const CARET_ROOM: f32 = 28.;
+const BAR_ROOM: f32 = TILE_SIZE + 24.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Edge { Border, Side { end: bool } }
+
+pub(super) enum Press {
+    Draw { start: [f64; 2], end: [f64; 2] },
+    Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool },
+    Select { start: [f64; 2], grip: [f64; 2], dragged: bool },
+    Edge { edge: Edge, start: [f64; 2], held: Held, dragged: bool },
+    Outside,
+}
+
+pub(super) struct Held { frame: Arc<Frame>, placement: Affine64, first_baseline: Option<[f64; 2]>, slip: [f64; 2], plane: TextPlane }
+
+const CURVE_PARTS: u32 = 24;
+type Spot = [f64; 2];
+
+fn between(a: Spot, b: Spot, t: f64) -> Spot { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] }
+fn parts(plane: &TextPlane) -> impl Iterator<Item = f64> + Clone + use<> {
+    let parts = if plane.is_flat() { 1 } else { CURVE_PARTS };
+    (0..=parts).map(move |part| f64::from(part) / f64::from(parts))
+}
+fn corners([x0, y0, x1, y1]: [f64; 4]) -> [Spot; 4] { [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] }
+
+struct NearSide { side: usize, far: f64, at: Spot }
+impl NearSide {
+    fn of(plane: &TextPlane, bounds: [f64; 4], point: Spot) -> Option<Self> {
+        let corners = corners(bounds);
+        (0..4).filter_map(|side| {
+            let drawn: Vec<(Spot, Spot)> = parts(plane).filter_map(|t| { let at = between(corners[side], corners[(side + 1) % 4], t); Some((at, plane.map(at)?)) }).collect();
+            drawn.windows(2).map(|pair| {
+                let ((from, a), (to, b)) = (pair[0], pair[1]);
+                let along = minus(b, a);
+                let t = ((point[0] - a[0]) * along[0] + (point[1] - a[1]) * along[1]) / (along[0] * along[0] + along[1] * along[1]).max(f64::MIN_POSITIVE);
+                let t = t.clamp(0., 1.);
+                Self { side, far: far(between(a, b, t), point), at: between(from, to, t) }
+            }).min_by(|a, b| a.far.total_cmp(&b.far))
+        }).min_by(|a, b| a.far.total_cmp(&b.far))
+    }
+}
+
+struct Grip { ball: [f64; 2], stem: [[f64; 2]; 2], end: bool }
+
+fn far(from: [f64; 2], to: [f64; 2]) -> f64 { (to[0] - from[0]).hypot(to[1] - from[1]) }
+
+impl Visit {
+    pub(super) fn bounds(&self) -> [f64; 4] {
+        let bounds = self.map().and_then(|map| map.text_bounds());
+        match (self.frame.size, bounds) {
+            (Some([width, height]), _) => [0., 0., width, height],
+            (None, Some(bounds)) => bounds,
+            (None, None) => self.map().map_or([0.; 4], |map| map.caret_at(self.words.selection.focus_pos()).bounds()),
+        }
+    }
+    pub(super) fn on_path(&self) -> bool { self.frame.kind == FrameKind::Path }
+    fn wraps(&self) -> bool { self.frame.size.is_some() || !self.on_path() && !self.words.blank() }
+    fn held(&self, edge: Edge, plane: TextPlane) -> Held {
+        if edge == Edge::Border || self.frame.size.is_some() { return Held { frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, plane }; }
+        let [x0, y0, x1, y1] = self.bounds();
+        let first_baseline = self.map().and_then(|map| map.lines.first()).map(|line| minus(line.baseline_origin, [x0, y0]));
+        Held { frame: Arc::new(text_box([x1 - x0, y1 - y0])), placement: self.placement.compose(translation([x0, y0])), first_baseline, slip: plus(self.slip, [x0, y0]), plane }
+    }
+    fn line_axis(&self) -> usize { usize::from(self.words.story.writing.is_some_and(|writing| writing != WritingMode::HorizontalTb)) }
+
+    fn drag_edge(&mut self, edge: Edge, [from, to]: [Spot; 2], Held { frame, placement, first_baseline, slip, plane }: &Held, least: f64) {
+        match (edge, frame.size, plane.unmap(from).zip(plane.unmap(to))) {
+            (Edge::Border, ..) => {
+                let Some(inverse) = self.outer.inverse() else { return };
+                self.placement = inverse.compose(translation(minus(to, from))).compose(self.outer).compose(*placement);
+            }
+            (Edge::Side { end }, Some(mut size), Some((from, to))) => {
+                let axis = self.line_axis();
+                let along = to[axis] - from[axis];
+                let was = size[axis];
+                size[axis] = (was + if end { along } else { -along }).max(least);
+                let mut shift = [0.; 2];
+                if !end { shift[axis] = was - size[axis]; }
+                self.frame = Arc::new(Frame { size: Some(size), ..(**frame).clone() });
+                (self.placement, self.first_baseline, self.slip) = (placement.compose(translation(shift)), *first_baseline, plus(*slip, shift));
+            }
+            _ => return,
+        }
+        self.reframed();
+    }
+    pub(super) fn reframed(&mut self) {
+        self.revision += 1;
+        self.burst = None;
+        self.redo.clear();
+    }
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    fn text_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
+        let (visit, plane) = (self.typing.visit.as_ref()?, self.typing_plane()?);
+        let bounds @ [x0, y0, x1, y1] = visit.bounds();
+        if plane.unmap(point).is_some_and(|[x, y]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y)) { return Some(None); }
+        let near = NearSide::of(&plane, bounds, point)?;
+        if near.far > OUTLINE_GAP_PT * self.document_per_logical_point() + reach { return None; }
+        let side = visit.wraps() && near.side % 2 != visit.line_axis();
+        Some(Some(if side { Edge::Side { end: matches!(near.side, 1 | 2) } } else { Edge::Border }))
+    }
+    pub(super) fn typed_spot(&self, point: Spot) -> Option<Spot> {
+        let (visit, plane) = (self.typing.visit.as_ref()?, self.typing_plane()?);
+        plane.unmap(point).or_else(|| NearSide::of(&plane, visit.bounds(), point).map(|near| near.at))
+    }
+
+    fn text_grips(&self) -> Vec<Grip> {
+        let Some(visit) = self.typing.visit.as_ref().filter(|visit| self.typing.touched && visit.settled() && !visit.words.selection.is_empty()) else { return Vec::new() };
+        let (Some(map), Some(plane)) = (visit.map(), self.typing_plane()) else { return Vec::new() };
+        let (start, end) = visit.words.selection.ordered();
+        let radius = f64::from(GRIP_RADIUS) * self.document_per_logical_point();
+        [(CaretPos::downstream(start), false), (CaretPos::upstream(end), true)].into_iter().filter_map(|(pos, end)| {
+            let caret = map.caret_at(pos);
+            let stem = [plane.map(caret.start_point())?, plane.map(caret.end_point())?];
+            let (near, away) = if end { (stem[1], stem[0]) } else { (stem[0], stem[1]) };
+            let length = far(away, near).max(1e-9);
+            Some(Grip { ball: std::array::from_fn(|axis| near[axis] + (near[axis] - away[axis]) / length * radius), stem, end })
+        }).collect()
+    }
+    fn text_holds(&self, position: [f32; 2]) -> bool {
+        let point = self.text_point(position);
+        self.text_edge(point, self.vector_pick_reach(ToolKind::Finger)).is_some() || self.text_bracket_at(point).is_some()
+            || self.text_grips().iter().any(|grip| far(grip.ball, point) <= GRIP_REACH_PT * self.document_per_logical_point())
+    }
+    fn text_point(&self, [x, y]: [f32; 2]) -> [f64; 2] {
+        let p = self.state.camera.input_transform().map(Point { x, y });
+        [f64::from(p.x), f64::from(p.y)]
+    }
+    pub(in crate::session) fn finger_types(&self, position: [f32; 2]) -> bool {
+        self.layer_interaction.tool == LayerCanvasTool::Text && (self.finger_mode() != FingerDrawing::MoveCanvas || self.text_holds(position))
+    }
+    pub(in crate::session) fn tap_text(&mut self, position: [f32; 2]) -> Result<bool, String> {
+        if self.layer_interaction.tool != LayerCanvasTool::Text || self.finger_types(position) { return Ok(false); }
+        let point = self.text_point(position);
+        self.typing.touched = true;
+        let reach = self.vector_pick_reach(ToolKind::Finger);
+        self.press_text(point, reach, 1)?;
+        self.release_text(point, reach)?;
+        self.layer_interaction.changed = true;
+        Ok(true)
+    }
+    fn grab_text_grip(&mut self, point: [f64; 2]) -> bool {
+        let reach = GRIP_REACH_PT * self.document_per_logical_point();
+        let grip = self.text_grips().into_iter().min_by(|a, b| far(a.ball, point).total_cmp(&far(b.ball, point))).filter(|grip| far(grip.ball, point) <= reach);
+        let (Some(grip), Some(visit)) = (grip, &mut self.typing.visit) else { return false };
+        let (start, end) = visit.words.selection.ordered();
+        if grip.end { visit.words.select(start, CaretPos::upstream(end)) } else { visit.words.select(end, CaretPos::downstream(start)) }
+        let offset = std::array::from_fn(|axis| (grip.stem[0][axis] + grip.stem[1][axis]) * 0.5 - point[axis]);
+        self.typing.press = Some(Press::Select { start: point, grip: offset, dragged: true });
+        true
+    }
+
+    fn press_text(&mut self, point: [f64; 2], reach: f64, taps: u8) -> Result<(), String> {
+        let select = Press::Select { start: point, grip: [0.; 2], dragged: false };
+        if !self.typing.open() {
+            let Some((layer, item)) = self.text_under(point, reach) else {
+                self.typing.press = Some(Press::Draw { start: point, end: point });
+                return Ok(());
+            };
+            self.edit_text(layer, item, Some(point))?;
+            self.typing.press = Some(select);
+            return Ok(());
+        }
+        if taps == 1 && self.grab_text_grip(point) { return Ok(()); }
+        if let Some((end, foot)) = self.text_bracket_at(point) {
+            self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false });
+            return Ok(());
+        }
+        let Some(edge) = self.text_edge(point, reach) else {
+            self.typing.press = Some(Press::Outside);
+            return Ok(());
+        };
+        if let (Some(edge), Some(visit), Some(plane)) = (edge, &self.typing.visit, self.typing_plane()) {
+            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), dragged: false });
+            return Ok(());
+        }
+        let extend = self.interaction.modifiers.shift;
+        self.text_reach(point, match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret })?;
+        self.typing.press = Some(select);
+        Ok(())
+    }
+    fn drag_text(&mut self, point: [f64; 2]) -> Result<(), String> {
+        let (threshold, least) = (self.vector_drag_threshold(), self.text_size());
+        if let Some(Press::Slide { end, start, foot, dragged }) = &self.typing.press && (*dragged || far(*start, point) > threshold) {
+            let first = !dragged;
+            let frame = self.text_slid(*end, [point[0] + foot[0], point[1] + foot[1]]);
+            if let Some(Press::Slide { dragged, .. }) = &mut self.typing.press { *dragged = true; }
+            if let (Some(visit), Some(frame)) = (&mut self.typing.visit, frame) {
+                visit.step += u64::from(first);
+                visit.frame = frame;
+                visit.reframed();
+            }
+            return Ok(());
+        }
+        match &mut self.typing.press {
+            Some(Press::Draw { end, .. }) => *end = point,
+            Some(Press::Select { start, grip, dragged }) => {
+                *dragged |= far(*start, point) > threshold;
+                let to = [point[0] + grip[0], point[1] + grip[1]];
+                if *dragged { self.text_reach(to, TextReach::Extend)?; }
+            }
+            Some(Press::Edge { edge, start, held, dragged }) if *dragged || far(*start, point) > threshold => {
+                if let Some(visit) = &mut self.typing.visit {
+                    if !std::mem::replace(dragged, true) { visit.step += 1; }
+                    visit.drag_edge(*edge, [*start, point], held, least);
+                }
+            }
+            Some(Press::Edge { .. } | Press::Slide { .. } | Press::Outside) | None => (),
+        }
+        Ok(())
+    }
+    fn release_text(&mut self, point: [f64; 2], reach: f64) -> Result<(), String> {
+        match self.typing.press.take() {
+            Some(Press::Draw { start, .. }) => {
+                let size = [(point[0] - start[0]).abs(), (point[1] - start[1]).abs()];
+                if size[0].max(size[1]) <= self.vector_drag_threshold() {
+                    return if self.begin_text_near(start, reach)? { Ok(()) } else { self.begin_text(start, None) };
+                }
+                let least = self.text_size();
+                self.begin_text([start[0].min(point[0]), start[1].min(point[1])], Some(size.map(|side| side.max(least))))
+            }
+            Some(Press::Edge { dragged: false, .. }) => self.text_reach(point, TextReach::Caret),
+            Some(Press::Outside) => self.leave_text(),
+            _ => Ok(()),
+        }
+    }
+    pub(in crate::session) fn text_pen(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
+        if self.layer_interaction.tool != LayerCanvasTool::Text { return Ok(false); }
+        let point = [f64::from(p.x), f64::from(p.y)];
+        let (device, position) = (Self::vector_tap_device(event.tool), self.vector_tap_pos(&event));
+        match event.phase {
+            PenPhase::Down => {
+                let spec = contact_gestures::TapSpec { clock: contact_gestures::TapClock::DownToDown, min_gap_ns: 0, max_count: 3, ..self.vector_tap_spec(event.tool) };
+                let taps = self.typing.taps.down(None, device, event.device_id, position, event.timestamp_ns, spec).map_or(1, |hit| hit.count);
+                self.typing.touched = event.tool == ToolKind::Finger;
+                self.press_text(point, self.vector_pick_reach(event.tool), taps)?;
+            }
+            PenPhase::Move => {
+                self.typing.taps.moved(device, event.device_id, position, event.timestamp_ns);
+                self.drag_text(point)?;
+            }
+            PenPhase::Up => {
+                self.typing.taps.up(device, event.device_id, position, event.timestamp_ns, true);
+                self.drag_text(point)?;
+                self.release_text(point, self.vector_pick_reach(event.tool))?;
+            }
+            PenPhase::Cancel => self.typing.press = None,
+            PenPhase::Hover => (),
+        }
+        self.layer_interaction.changed = true;
+        Ok(true)
+    }
+
+    pub(in crate::session) fn text_cursor(&self) -> Option<CanvasSystemCursor> {
+        if self.layer_interaction.tool != LayerCanvasTool::Text { return None; }
+        let over = || {
+            let event = self.cursor.event.filter(|event| event.phase == PenPhase::Hover)?;
+            let p = self.state.camera.input_transform().map(event.surface_position);
+            let point = [f64::from(p.x), f64::from(p.y)];
+            if self.text_bracket_at(point).is_some() { return Some(Edge::Border); }
+            self.text_edge(point, self.vector_pick_reach(event.tool)).flatten()
+        };
+        let edge = match &self.typing.press {
+            Some(Press::Edge { edge, .. }) => Some(*edge),
+            Some(Press::Slide { .. }) => Some(Edge::Border),
+            Some(_) => None,
+            None => over(),
+        };
+        let across = self.typing.visit.as_ref().is_some_and(|visit| visit.line_axis() == 0);
+        Some(match edge {
+            Some(Edge::Side { .. }) if across => CanvasSystemCursor::EwResize,
+            Some(_) => CanvasSystemCursor::Grab,
+            None => CanvasSystemCursor::Text,
+        })
+    }
+
+    fn typing_area(&self) -> Option<Bounds> {
+        let resolved = self.layout(self.logical_viewport?);
+        let mut area = settings_bar_area(&resolved);
+        let room = BAR_ROOM.min(area.height * 0.5);
+        if resolved.phone.is_none() && resolved.settings_bar_position.is_top() { area.y += room; }
+        area.height -= room;
+        Some(area)
+    }
+    pub(super) fn show_caret(&mut self) -> u32 {
+        if self.typing.press.is_some() || !self.typing.visit.as_ref().is_some_and(Visit::settled) { return 0; }
+        let (Some(view), Some(area)) = (self.text_typing_view(), self.typing_area()) else { return 0 };
+        let [x, y, width, height] = view.caret_rect;
+        let shift = [(x, width, area.x, area.width), (y, height, area.y, area.height)].map(|(at, size, start, extent)| {
+            let (low, high) = (start, start + extent - size);
+            let room = CARET_ROOM.min((high - low).max(0.) * 0.5);
+            if at < low { low + room - at } else if at > high { high - room - at } else { 0. }
+        });
+        if shift == [0.; 2] { return 0; }
+        let (before, scale) = (self.free_camera(), self.surface_scale());
+        let mut after = before.clone();
+        for axis in 0..2 { after.translation[axis] += shift[axis] * scale; }
+        after.revision += 1;
+        let start = self.typing.lifted.take().filter(|lift| lift.after == before.revision).map_or(before.translation, |lift| lift.before);
+        let center = after.view_center();
+        self.show_camera(after, center);
+        if self.state.phone.keyboard > 0. { self.typing.lifted = Some(Lift { before: start, after: self.state.camera.revision }); }
+        regions::CAMERA
+    }
+    pub(in crate::session) fn keyboard_moved(&mut self) -> u32 {
+        if self.state.phone.keyboard > 0. { return self.show_caret(); }
+        let Some(lift) = self.typing.lifted.take().filter(|lift| lift.after == self.state.camera.revision) else { return 0 };
+        let mut camera = self.free_camera();
+        camera.translation = lift.before;
+        camera.revision += 1;
+        let center = camera.view_center();
+        self.show_camera(camera, center);
+        regions::CAMERA
+    }
+
+    pub(in crate::session) fn append_text_overlay(&self, segments: &mut Vec<CursorSegment>) {
+        let map = self.document_to_logical();
+        let logical = |[x, y]: Spot| map(Point { x: x as f32, y: y as f32 });
+        let place = |plane: &TextPlane, p: Spot| plane.map(p).map(logical);
+        let outline = |plane: &TextPlane, bounds: [f64; 4], segments: &mut Vec<CursorSegment>| {
+            let corners = corners(bounds);
+            let drawn: Vec<_> = (0..4).flat_map(|side| parts(plane).skip(usize::from(side > 0)).filter_map(move |t| place(plane, between(corners[side], corners[(side + 1) % 4], t)))).collect();
+            let mut distance = 0.;
+            for pair in drawn.windows(2) {
+                let (from, to) = (pair[0], pair[1]);
+                segments.push(CursorSegment { from, to, distance, marker: 0., scale: 1. });
+                distance += (to[0] - from[0]).hypot(to[1] - from[1]);
+            }
+        };
+        if let Some(Press::Draw { start, end }) = self.typing.press.as_ref().filter(|press| matches!(press, Press::Draw { start, end } if start != end)) {
+            outline(&TextPlane::new(Vec::new(), [0.; 4], Affine64::default()), [start[0], start[1], end[0], end[1]], segments);
+        }
+        let (Some(visit), Some(plane)) = (&self.typing.visit, self.typing_plane()) else { return };
+        if visit.wraps() {
+            let gap = if visit.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * self.document_per_logical_point() / visit.to_canvas().max_scale().max(1e-9) };
+            let [x0, y0, x1, y1] = visit.bounds();
+            let bounds = [x0 - gap, y0 - gap, x1 + gap, y1 + gap];
+            outline(&plane, bounds, segments);
+            let axis = visit.line_axis();
+            for side in [0, 2] {
+                let mut middle = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+                middle[axis] = bounds[side + axis];
+                if let Some(middle) = place(&plane, middle) { append_handle_marker(segments, middle, false); }
+            }
+        }
+        let (Some(edit), true) = (visit.map(), visit.settled()) else { return };
+        let (start, end) = visit.words.selection.ordered();
+        let strip = |[a, b, c, d]: [Spot; 4]| parts(&plane).filter_map(|t| Some([place(&plane, between(a, b, t))?, place(&plane, between(d, c, t))?])).collect::<Vec<_>>();
+        for quad in edit.selection_shapes(start, end) {
+            for pair in strip(quad.corners()).windows(2) {
+                let middle = |[p, q]: [[f32; 2]; 2]| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+                let height = |[p, q]: [[f32; 2]; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+                segments.push(CursorSegment::band(middle(pair[0]), middle(pair[1]), SELECTION_TINT, SELECTION_OPACITY, (height(pair[0]) + height(pair[1])) * 0.5));
+            }
+        }
+        if let Some((from, to)) = visit.words.marked {
+            for quad in edit.selection_shapes(from, to) {
+                segments.extend(strip(quad.corners()).windows(2).map(|pair| CursorSegment { from: pair[0][1], to: pair[1][1], distance: 0., marker: 1., scale: 1. }));
+            }
+        }
+        if visit.words.selection.is_empty() {
+            let caret = edit.caret_at(visit.words.selection.focus_pos());
+            if let (Some(from), Some(to)) = (place(&plane, caret.start_point()), place(&plane, caret.end_point())) {
+                segments.push(CursorSegment { from, to, distance: 0., marker: 1., scale: 1. });
+            }
+        }
+        for grip in self.text_grips() {
+            let [from, to, ball] = [grip.stem[0], grip.stem[1], grip.ball].map(logical);
+            segments.push(CursorSegment { from, to, distance: 0., marker: 1., scale: 1. });
+            segments.push(CursorSegment::ball(ball, GRIP_RADIUS));
+        }
+    }
+}

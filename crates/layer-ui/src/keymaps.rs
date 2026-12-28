@@ -171,6 +171,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("command.Eraser", &[]),
             ("color.transparent", &["e"]),
             ("command.Move", &["t"]),
+            ("command.Text", &[]),
             ("command.FlipHorizontal", &["m"]),
             ("command.Lasso", &[]),
             ("command.RotateLeft", &["4"]),

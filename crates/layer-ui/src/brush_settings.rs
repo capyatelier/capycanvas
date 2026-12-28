@@ -1596,6 +1596,7 @@ pub(crate) fn special_setting_default(id: &str) -> Option<f32> {
         "drying_time" => Some(crate::WatercolorDrying::DEFAULT_SECONDS),
         "liquify_amount" => Some(1.0),
         crate::session::SIMPLIFY_AMOUNT => Some(crate::session::SIMPLIFY_OPENING_AMOUNT),
+        crate::session::TEXT_BEND => Some(0.),
         _ => None,
     }
 }

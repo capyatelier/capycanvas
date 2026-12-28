@@ -57,7 +57,7 @@ independent.
   Rust owns all menu copy, sections, availability and shortcut hints.
 - **Tool keys** follow [Clip Studio Paint's families](https://help.clip-studio.com/en-us/manual_en/780_shortcuts/Tool_Shortcuts.htm):
   P Pen/Pencil, B Brush/Airbrush, E Eraser, J Blend/Liquify, S
-  Clone Stamp/Healing Brush/Spot Healing Brush, M selection, W Auto select, F Fill/Lasso fill/Enclose and Fill, G Gradient, O Move, U Figure, Shift+U Ruler,
+  Clone Stamp/Healing Brush/Spot Healing Brush, M selection, W Auto select, F Fill/Lasso fill/Enclose and Fill, G Gradient, O Move, U Figure, T Text, Shift+U Ruler,
   H Hand and I Eyedropper. Repeating a family key cycles its tools in toolbar
   order. Space pans temporarily, Tab toggles Zen, and Primary+0 fits the canvas.
 - **Tool Set and Tool** show only the active tool's groups and settings. Group
@@ -103,9 +103,9 @@ and Strength the remaining height, side by side, with Show value and Expand to
 fit enabled. Restoring a built-in workspace uses the current host's arrangement;
 saved custom layouts retain their authored arrangement.
 
-Paint keeps 18 tool positions in CSP order: Pen, Pencil, Brush, Eraser,
+Paint keeps 19 tool positions in CSP order: Pen, Pencil, Brush, Eraser,
 Airbrush, Blend, Liquify, Retouch; Selection, Auto select, Fill, Gradient;
-Operation, Figure, Ruler, Hand, Zoom and Eyedropper. The color
+Operation, Figure, Text, Ruler, Hand, Zoom and Eyedropper. The color
 selector follows the tools. Selection contains Lasso, Rectangle, Ellipse, Polygon and Paint
 Selection; Auto select includes Select by Color and Tonal range. Fill offers
 Fill, Lasso Fill and Enclose and Fill as siblings. Blend exposes Blend,
@@ -125,9 +125,9 @@ and automatic memberships. Its Commands
 toolbar holds New, Open, Save; Undo, Redo; Clear, Fill selection, Scale/rotate;
 and Flip horizontal.
 
-Photo has 16 tool positions on these hosts: Operation, Crop; Marquee, Lasso,
+Photo has 17 tool positions on these hosts: Operation, Crop; Marquee, Lasso,
 Auto select, Paint Selection; Drawing, Eraser, Clone, Healing, Blend, Liquify,
-Gradient/Fill; Hand, Zoom and Eyedropper, followed by the color selector. Marquee holds
+Gradient/Fill, Text; Hand, Zoom and Eyedropper, followed by the color selector. Marquee holds
 Rectangle and Ellipse, Lasso holds Lasso and Polygon, and Drawing holds Brush,
 Pen, Pencil and Airbrush. Healing starts with Spot Heal and includes
 Heal. Gradient/Fill includes all existing gradient variations, Fill, Lasso fill

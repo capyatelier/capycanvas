@@ -8,6 +8,7 @@ pub enum ImeEdit {
     Preedit { text: String, cursor: Option<Range<usize>> },
     Commit(String),
     DeleteSurrounding { before: usize, after: usize },
+    ComposeAgain(Range<usize>),
     EndComposition,
 }
 
@@ -37,6 +38,7 @@ pub struct ImeComposer {
     state: ImeCursorState,
     preedit: String,
     preedit_cursor: Option<Range<usize>>,
+    composed_again: Option<Range<usize>>,
 }
 
 impl ImeComposer {
@@ -53,6 +55,10 @@ impl ImeComposer {
         if !state.enabled {
             self.clear_preedit();
         }
+        let document = |state: &ImeCursorState| (state.enabled, state.cursor_byte, state.anchor_byte);
+        if document(&self.state) != document(&state) || self.state.surrounding_text != state.surrounding_text {
+            self.composed_again = None;
+        }
         self.state = state;
         focus
     }
@@ -61,9 +67,9 @@ impl ImeComposer {
         let event = match edit {
             ImeEdit::Preedit { text, cursor } => {
                 let cursor = cursor.map(|range| utf16_to_byte(&text, range.start)..utf16_to_byte(&text, range.end));
-                preedit_event(text, cursor)
+                self.over_composed_again(preedit_event(text, cursor))
             }
-            ImeEdit::Commit(text) => ImeEvent { commit: Some(text), ..ImeEvent::default() },
+            ImeEdit::Commit(text) => self.over_composed_again(ImeEvent { commit: Some(text), ..ImeEvent::default() }),
             ImeEdit::DeleteSurrounding { before, after } => {
                 let (start, end) = self.selection();
                 let text = &self.state.surrounding_text;
@@ -75,7 +81,17 @@ impl ImeComposer {
                     ..self.kept_preedit()
                 }
             }
-            ImeEdit::EndComposition if self.preedit.is_empty() => return None,
+            ImeEdit::ComposeAgain(range) => {
+                let text = &self.state.surrounding_text;
+                let range = utf16_to_byte(text, range.start.min(range.end))..utf16_to_byte(text, range.end.max(range.start));
+                let (start, end) = self.selection();
+                self.composed_again = Some(range).filter(|range| self.preedit.is_empty() && !range.is_empty() && range.start <= start && end <= range.end);
+                return None;
+            }
+            ImeEdit::EndComposition if self.preedit.is_empty() => {
+                self.composed_again = None;
+                return None;
+            }
             ImeEdit::EndComposition => ImeEvent { commit: Some(self.preedit.clone()), ..ImeEvent::default() },
         };
         self.apply(&event);
@@ -106,10 +122,12 @@ impl ImeComposer {
     }
 
     pub fn marked_range_utf16(&self) -> Option<Range<usize>> {
-        (!self.preedit.is_empty()).then(|| {
-            let start = utf16_len(&self.state.surrounding_text[..self.selection().0]);
-            start..start + utf16_len(&self.preedit)
-        })
+        let at = |byte| utf16_len(&self.state.surrounding_text[..byte]);
+        if self.preedit.is_empty() {
+            return self.composed_again.as_ref().map(|range| at(range.start)..at(range.end));
+        }
+        let start = at(self.selection().0);
+        Some(start..start + utf16_len(&self.preedit))
     }
 
     pub fn document_text(&self, range: Range<usize>) -> String {
@@ -123,6 +141,12 @@ impl ImeComposer {
 
     fn kept_preedit(&self) -> ImeEvent {
         preedit_event(self.preedit.clone(), self.preedit_cursor.clone())
+    }
+
+    fn over_composed_again(&self, event: ImeEvent) -> ImeEvent {
+        let Some(range) = &self.composed_again else { return event };
+        let (start, end) = self.selection();
+        ImeEvent { delete_before: (start - range.start) as u32, delete_after: (range.end - end) as u32, ..event }
     }
 
     fn selection(&self) -> (usize, usize) {
@@ -139,6 +163,7 @@ impl ImeComposer {
 
     fn apply(&mut self, event: &ImeEvent) {
         self.clear_preedit();
+        self.composed_again = None;
         let (start, end) = self.selection();
         let text = &mut self.state.surrounding_text;
         let after = floor_boundary(text, end + event.delete_after as usize);
@@ -253,6 +278,34 @@ mod tests {
         let cleared = composer.edit(ImeEdit::Preedit { text: String::new(), cursor: None }).unwrap();
         assert_eq!(cleared, ImeEvent::default());
         assert_eq!(composer.set_state(ImeCursorState::default()), Some(ImeFocus::Lost));
+    }
+
+    #[test]
+    fn a_written_word_can_be_composed_again() {
+        let mut composer = ImeComposer::default();
+        composer.set_state(focused("né à", 3));
+        assert_eq!(composer.edit(ImeEdit::ComposeAgain(0..2)), None);
+        composer.set_state(ImeCursorState { cursor_rect: Rect::new(0.0, 0.0, 2.0, 18.0), ..focused("né à", 3) });
+        assert_eq!(composer.marked_range_utf16(), Some(0..2));
+        let changed = composer.edit(ImeEdit::Preedit { text: "nés".into(), cursor: None }).unwrap();
+        assert_eq!((changed.delete_before, changed.delete_after, changed.preedit.as_deref()), (3, 0, Some("nés")));
+        assert_eq!((composer.document_text(0..5), composer.marked_range_utf16()), ("nés à".into(), Some(0..3)));
+        composer.edit(ImeEdit::EndComposition);
+
+        composer.set_state(focused("né à", 1));
+        composer.edit(ImeEdit::ComposeAgain(0..2));
+        let picked = composer.edit(ImeEdit::Commit("nez".into())).unwrap();
+        assert_eq!((picked.delete_before, picked.delete_after, composer.state().surrounding_text.as_str()), (1, 2, "nez à"));
+
+        for leave in [ImeEdit::EndComposition, ImeEdit::DeleteSurrounding { before: 0, after: 0 }, ImeEdit::ComposeAgain(3..4)] {
+            composer.set_state(focused("né à", 3));
+            composer.edit(ImeEdit::ComposeAgain(0..2));
+            composer.edit(leave);
+            assert_eq!(composer.marked_range_utf16(), None);
+        }
+        composer.edit(ImeEdit::ComposeAgain(0..2));
+        composer.set_state(focused("né à", 5));
+        assert_eq!(composer.marked_range_utf16(), None);
     }
 
     #[test]

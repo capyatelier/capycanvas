@@ -441,7 +441,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Tile { panel: *panel, tile: tile.id }, fixed).ok())
                     .flatten()
             })),
-            crate::DrawerAnchor::Column { .. } | crate::DrawerAnchor::QuickMenu { .. } => None,
+            crate::DrawerAnchor::Column { .. } | crate::DrawerAnchor::Button { .. } | crate::DrawerAnchor::QuickMenu { .. } => None,
         }
     }
 
@@ -514,7 +514,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn sync_brush_drawer(&mut self) -> u32 {
         let mut extra = 0u32;
-        if let Some(picker) = self.state.customization.drawer.as_ref().and_then(|d| d.picker) {
+        let picker = self.state.customization.drawer.as_ref().and_then(|d| d.picker);
+        if picker != Some(crate::DrawerPicker::Fonts) { extra |= self.close_fonts().unwrap_or_default(); }
+        if let Some(picker) = picker {
             let needs_open = self.brush_settings.as_ref().is_none_or(|s| !s.anchored || s.picker != Some(picker));
             if needs_open {
                 let prev = self.brush_settings.take();
@@ -560,6 +562,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                     crate::DrawerPicker::Select => {}
+                    crate::DrawerPicker::Fonts => {
+                        extra |= self.open_fonts();
+                    }
                 }
                 if let Some(prev) = prev {
                     session.open_inputs = prev.open_inputs;
@@ -712,13 +717,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     BrushLibraryAction::SelectDrawerPickerSet { key } => {
                         let picker = self.brush_settings.as_ref()
                             .and_then(|s| s.picker)
-                            .filter(|p| matches!(p, crate::DrawerPicker::FillAndShape | crate::DrawerPicker::Filters))
+                            .filter(|p| p.is_tool_picker() && p.has_search())
                             .ok_or("Picker is closed")?;
                         match (picker, &key) {
                             (crate::DrawerPicker::FillAndShape, crate::DrawerPickerSetKey::Slot { slot })
                                 if Self::is_fill_and_shape_set(*slot) => {}
                             (crate::DrawerPicker::Filters, crate::DrawerPickerSetKey::FilterCategory { category })
                                 if self.effect_catalog.categories().iter().any(|c| c.id == *category) => {}
+                            (crate::DrawerPicker::Fonts, crate::DrawerPickerSetKey::FontGroup { .. }) => {}
                             _ => return Err("Unknown tool set".into()),
                         }
                         let st = self.drawer_pickers.entry(picker).or_default();
@@ -731,7 +737,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             (LibrarySource::Recent, None, None, None, None);
                     }
                     BrushLibraryAction::SetSearch { query }
-                        if self.brush_settings.as_ref().and_then(|s| s.picker).is_some_and(|p| matches!(p, crate::DrawerPicker::FillAndShape | crate::DrawerPicker::Filters)) =>
+                        if self.brush_settings.as_ref().and_then(|s| s.picker).is_some_and(|p| p.is_tool_picker() && p.has_search()) =>
                     {
                         let picker = self.brush_settings.as_ref().and_then(|s| s.picker).unwrap();
                         self.drawer_pickers.entry(picker).or_default().query = query;

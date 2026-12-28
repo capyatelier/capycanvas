@@ -16,7 +16,7 @@ use layer_ui::brush_pack::{
 };
 use layer_ui::paper_library::{BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity, BrushAssetKind, PaperRequest, PaperResult};
 use layer_workspace::HostStore;
-use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
+use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, VectorFallbackCapture};
 use layer_ui::{ChooserFolder, ColorAction, ColorEditorDialogAction, ColorLibrary, ColorLibraryAction, PaletteCommand, PalettePromptAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
     ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, PhotoOpenPolicy, ScreenInfo,
@@ -66,6 +66,9 @@ enum ResultKind {
     Palette(Result<Option<ColorLibraryAction>, String>),
     Then(Result<FileChoice, ServiceError>, FileJob),
     Paper(Box<PaperTask>, Result<PaperResult, String>, bool),
+    FontPicked(Result<FileChoice, ServiceError>),
+    Font(Result<Arc<str>, String>),
+    DeviceFonts,
     PaperPicked(Box<PaperTask>, Result<FileChoice, ServiceError>, layer_host::photo_reader::Decoder),
     PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
     Lookup(Result<Arc<layer_core::Lut3d>, String>),
@@ -420,7 +423,7 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, 
                 match export_bytes(gpu, source.capture, recipe, control.clone(), worker, yielder).await {
                     Ok(_) if control.is_cancelled() => Err(cancel),
                     Ok(output) => {
-                        let layer_host::export_worker::ExportOutput { bytes, reservations } = output;
+                        let layer_host::export_worker::ExportOutput { bytes, reservations, .. } = output;
                         let written = file.commit_bytes(bytes).await.map(|()| None).map_err(|error| error.to_string());
                         drop(reservations);
                         written
@@ -566,6 +569,7 @@ pub(super) struct HostRequests {
     services: Arc<dyn HostServices>,
     platform: Arc<dyn PlatformServices>,
     memory_budget: layer_core::MemoryBudget,
+    fonts: crate::fonts::FontShop,
     running: HashMap<RequestId, CaptureControl>,
     progress: HashMap<RequestId, Arc<RequestProgress>>,
     dialogs: HashSet<RequestId>,
@@ -623,12 +627,13 @@ pub(super) async fn stage_brush_handles(
 }
 
 impl HostRequests {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(host: &dyn LoopHost, files: JobLane, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>,
-        platform: Arc<dyn PlatformServices>, memory_budget: layer_core::MemoryBudget) -> Result<Self, String> {
+        platform: Arc<dyn PlatformServices>, memory_budget: layer_core::MemoryBudget, fonts: crate::fonts::FontShop) -> Result<Self, String> {
         let lane_work = Arc::new(());
         let (worker, previews) = (super::drained_lane(files, &lane_work, &owner), super::drained_lane(host.job_lane("capy-export-previews")?, &lane_work, &owner));
         Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_probes: Arc::new(()),
-            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, worker_jobs: HashMap::new(), owner, comp, services, platform, memory_budget,
+            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, worker_jobs: HashMap::new(), owner, comp, services, platform, memory_budget, fonts,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_backup: None, kept: HashMap::new(),
             settings_base: layer_ui::Settings::default(), settings_saving: None, settings_gen: 0, settings_reload_in_flight: false })
@@ -1614,6 +1619,11 @@ impl HostRequests {
                     let localization = session.localization().clone();
                     self.choose_then(id, keymap_chooser(session, None), move |file| ResultKind::Keymap(file.map_or(Ok(None), |file| keymap_file(&file, None, &localization))));
                 }
+                HostRequestKind::AddFont => self.choose_into(id, font_chooser(session), ResultKind::FontPicked),
+                HostRequestKind::UseDeviceFonts => {
+                    let fonts = self.fonts.clone();
+                    self.submit_async(id, move || async move { fonts.list_device(true).await; ResultKind::DeviceFonts });
+                }
                 HostRequestKind::LoadCredits => {
                     let packaged = services.packaged_files();
                     self.submit_async(id, move || async move {
@@ -2206,6 +2216,30 @@ impl HostRequests {
                 return Ok(None);
             }
             ResultKind::Then(Err(error), _) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error.into()) }),
+            ResultKind::FontPicked(result) => match result.map(|choice| choice.first()) {
+                Ok(Some(file)) if !cancelled => {
+                    self.running.insert(id, job);
+                    let (fonts, localization) = (self.fonts.clone(), session.localization().clone());
+                    self.submit_async(id, move || async move {
+                        let _ = file.ensure_readable().await;
+                        let added = match read_font(&file) { Some(bytes) => fonts.add(bytes).await, None => None };
+                        ResultKind::Font(added.ok_or_else(|| layer_ui::file_open_failure(&localization, file.name())))
+                    });
+                    return Ok(None);
+                }
+                result => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err().map(String::from) }),
+            },
+            ResultKind::Font(Ok(font)) => {
+                let known = session.know_fonts(&self.fonts.fonts.known());
+                let worn = session.wear_added_font(font)?;
+                session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }).map(|done| known.merged(worn).merged(done))
+            }
+            ResultKind::DeviceFonts => {
+                let known = session.know_fonts(&self.fonts.fonts.known());
+                let shown = session.show_device_fonts();
+                session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }).map(|done| known.merged(shown).merged(done))
+            }
+            ResultKind::Font(Err(error)) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             ResultKind::PaperPicked(task, Ok(choice), decode) => match choice.first() {
                 Some(file) => {
                     self.running.insert(id, job.clone());
@@ -2245,6 +2279,20 @@ fn paper_chooser(localization: &Localizer, request: &PaperRequest) -> Chooser {
         mode: FileChooserMode::Open { multiple: false }, title, accept_label: localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
         filters: vec![FileFilter { name: layer_ui::DocumentDeliveryCopy::new(localization).images.as_ref().into(), extensions }], folder: None,
     } }
+}
+
+fn font_chooser(session: &Session) -> Chooser {
+    let localization = session.localization();
+    let title = localization.text(layer_ui::MessageId::FONTS_ADD);
+    Chooser { folder: None, request: FileChooserRequest { mode: FileChooserMode::Open { multiple: false }, accept_label: title.clone(), title,
+        filters: vec![FileFilter { name: localization.text(layer_ui::MessageId::FONTS_TITLE), extensions: vec!["ttf", "otf", "ttc"] }], folder: None } }
+}
+
+fn read_font(file: &FileHandle) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.read().and_then(|input| input.take(layer_host::font_store::MAX_FONT_BYTES + 1).read_to_end(&mut bytes)).ok()?;
+    (bytes.len() as u64 <= layer_host::font_store::MAX_FONT_BYTES).then_some(bytes)
 }
 
 fn palette_chooser(session: &Session, export: Option<(String, layer_ui::PaletteFormat)>) -> Chooser {
@@ -2380,10 +2428,15 @@ impl PackageCapture {
 async fn package_preview(context: ContextCapture, gpu: Option<SnapshotGpu>, capture: &mut layer_core::ArtworkCapture, cancelled: &AtomicBool,
 ) -> Result<Option<layer_core::package::codec::CapturedPreview>, String> {
     layer_canvas_host::render_thread::install_context(context.resolve().await?, capture)?;
-    Ok(match gpu {
-        Some(gpu) => gpu.package_preview_async(capture, cancelled).await,
-        None => None,
-    })
+    match gpu {
+        Some(gpu) => {
+            if gpu.capture_vector_fallbacks_async(capture, cancelled).await == VectorFallbackCapture::Cancelled {
+                return Err("Package operation cancelled".into());
+            }
+            Ok(gpu.package_preview_async(capture, cancelled).await)
+        }
+        None => Ok(None),
+    }
 }
 
 async fn encode_package(package: layer_core::package::codec::PreparedPackage, cancelled: &AtomicBool) -> Result<(Vec<u8>, DestinationFingerprint), String> {
@@ -4168,5 +4221,94 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_writes_provisional_fallback_without_gpu_or_on_loss_and_replaces_it_on_next_gpu_save() {
+        use layer_core::authored::{Affine64, vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject}};
+        use layer_core::package::{ImmutableBacking, archive::Directory, codec::{OpenOutcome, PreparedPackage}};
+        use layer_render_wgpu::WgpuRasterizer;
+
+        let localization = Localizer::shared(UiLanguage::English);
+        let cancel = AtomicBool::new(false);
+        let w = Affine64([2., 0., 0., 1., 12., -4.]);
+        let line = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([10., 12.]), Anchor::corner([34., 26.])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 4.))])),
+        );
+        let anchored = VectorObject::from_records(vec![Record::Path(line.clone())]).with_transform(w).unwrap();
+        let mut doc = layer_ui::new_drawing(128, 96, &localization).unwrap();
+        let (_, edit) = doc.create_vector_layer_edit("Anchored", anchored, None, 0).unwrap();
+        doc.apply(edit).unwrap();
+        let mut seed_bytes = Vec::new();
+        let seed_capture = layer_core::Editor::new(doc.clone()).capture(1, Default::default()).unwrap();
+        PreparedPackage::prepare(&seed_capture, None, &cancel).unwrap().write(&mut seed_bytes, &cancel).unwrap();
+
+        let fallback_manifest = |bytes: &[u8]| -> serde_json::Value {
+            let mut cur = std::io::Cursor::new(bytes);
+            let dir = Directory::read(&mut cur, 16, 1 << 20).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&dir.read_member(&mut cur, dir.member("manifest.json").unwrap(), 1 << 20).unwrap()).unwrap();
+            manifest["objects"].as_array().unwrap().iter()
+                .find(|r| r["type"] == "capy.vector-object/1").unwrap()["data"]["fallback"].clone()
+        };
+        let reopen = |bytes: Vec<u8>| -> layer_core::Artwork {
+            let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+            match layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap() {
+                OpenOutcome::Candidate { artwork, .. } => artwork,
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let seed_file = PickedFile::new("web-file:1/Anchored.capy", &seed_bytes);
+        let (mut owner, chooser) = opened(&seed_file);
+        let out_no_gpu = PickedFile::new("web-file:2/AnchoredNoGpu.capy", &[]);
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(out_no_gpu.clone())]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs });
+        settle(&mut owner, "Save As without GPU settles", |owner| !owner.state().document_file.busy);
+        assert_eq!(owner.host_error(), None);
+        let no_gpu_bytes = out_no_gpu.contents();
+        assert_eq!(fallback_manifest(&no_gpu_bytes)["interpolation"], "nearest");
+        let opened_no_gpu = reopen(no_gpu_bytes);
+        let reopened_vec = opened_no_gpu.vectors.iter().next().unwrap().2;
+        assert_eq!(reopened_vec.transform(), w);
+        assert_eq!(reopened_vec.paths().next().unwrap().1, &line);
+        assert!(reopened_vec.fallback().is_some_and(|fb| fb.stale) && reopened_vec.needs_fallback_capture());
+
+        let lost_renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let lost_gpu = lost_renderer.snapshot_gpu();
+        lost_renderer.renderer_factory().on_device_lost()("simulated loss".into());
+        let lost_capture = layer_core::Editor::new(layer_core::Document::from_artwork(opened_no_gpu).unwrap()).capture(1, Default::default()).unwrap();
+        let context = owner.session().engine().backend().capture_context().unwrap();
+        owner.turn();
+        let (lost_bytes, _) = pollster::block_on(PackageCapture {
+            project: lost_capture,
+            context,
+            gpu: Some(lost_gpu),
+        }.encode(&cancel)).unwrap();
+        assert_eq!(fallback_manifest(&lost_bytes)["interpolation"], "nearest");
+        let opened_after_loss = reopen(lost_bytes);
+        let after_loss_vec = opened_after_loss.vectors.iter().next().unwrap().2;
+        assert_eq!(after_loss_vec.transform(), w);
+        assert_eq!(after_loss_vec.paths().next().unwrap().1, &line);
+        assert!(after_loss_vec.fallback().is_some_and(|fb| fb.stale) && after_loss_vec.needs_fallback_capture());
+
+        let working_renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let working_gpu = working_renderer.snapshot_gpu();
+        let recovery_capture = layer_core::Editor::new(layer_core::Document::from_artwork(opened_after_loss).unwrap()).capture(1, Default::default()).unwrap();
+        let context = owner.session().engine().backend().capture_context().unwrap();
+        owner.turn();
+        let (gpu_bytes, _) = pollster::block_on(PackageCapture {
+            project: recovery_capture,
+            context,
+            gpu: Some(working_gpu),
+        }.encode(&cancel)).unwrap();
+        assert!(fallback_manifest(&gpu_bytes).get("interpolation").is_none());
+        let final_art = reopen(gpu_bytes);
+        let final_vec = final_art.vectors.iter().next().unwrap().2;
+        assert_eq!(final_vec.transform(), w);
+        assert_eq!(final_vec.paths().next().unwrap().1, &line);
+        assert!(final_vec.fallback().is_some() && !final_vec.needs_fallback_capture());
+        assert!(final_vec.fallback().unwrap().image.extent[0] > 1 && final_vec.fallback().unwrap().image.extent[1] > 1);
     }
 }

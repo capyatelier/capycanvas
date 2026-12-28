@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/layer-core",
+    "crates/layer-text",
     "crates/layer-color",
     "crates/psd-format",
     "crates/layer-psd",

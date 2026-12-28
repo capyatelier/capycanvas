@@ -107,6 +107,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::Invoke { command }
             }
             TouchGesture::Tap(1) => {
+                let at = self.interaction.gesture_camera.as_ref().and_then(|snapshot| snapshot.members.first()).map(|(_, at)| *at);
+                if let Some(at) = at && self.tap_text(at)? {
+                    reply.handled = true;
+                    reply.change = reply.change.merged(self.changed(regions::DOCUMENT, true));
+                    return Ok(());
+                }
                 if self.finger_drawing() || !self.brush_settings.as_ref().is_some_and(|s| s.anchored && s.page == LibraryPage::Brush) {
                     return Ok(());
                 }

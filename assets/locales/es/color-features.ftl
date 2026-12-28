@@ -414,6 +414,24 @@ color-features-export-psd-new-changes-title = Cambios nuevos desde la última ex
 color-features-export-psd-kept-as-layers = Todo se conserva como capas.
 color-features-export-psd-wet-paint = La pintura húmeda de { $layer } se guarda como píxeles secos.
 color-features-export-psd-vector = Las formas vectoriales de { $layer } se guardan como píxeles.
+color-features-export-psd-text = El texto de { $layer } se guarda como píxeles.
+color-features-export-psd-text-edited = Al editar el texto de { $layer } en Photoshop se pierde: { $settings }.
+color-features-export-psd-text-loss-readings = lecturas junto a las letras
+color-features-export-psd-text-loss-emphasis-marks = marcas de énfasis
+color-features-export-psd-text-loss-moved-letters = letras movidas o giradas
+color-features-export-psd-text-loss-vertical = orden de columnas y letras tumbadas
+color-features-export-psd-text-loss-line-rules = reglas de salto de línea
+color-features-export-psd-text-loss-font-axes = controles deslizantes de la fuente
+color-features-export-psd-text-loss-overline = líneas sobre las letras
+color-features-export-psd-text-loss-gradients = degradados
+color-features-export-psd-text-loss-outlines = contornos adicionales
+color-features-export-psd-text-loss-bend = curvaturas
+color-features-export-psd-text-loss-perspective = perspectiva
+color-features-export-psd-text-loss-path-side = lado del trazado
+color-features-export-psd-text-loss-balloon-shape = ajuste al globo
+color-features-export-psd-text-loss-box-align = posición en el cuadro
+color-features-export-psd-text-loss-crop = recorte
+color-features-export-psd-text-loss-filters = filtros
 color-features-export-psd-image-object = La imagen de { $layer } se guarda como píxeles.
 color-features-export-psd-paper = { $layer } se guarda como píxeles.
 color-features-export-psd-generator = { $effect } en { $layer } se guarda como píxeles.
@@ -449,3 +467,22 @@ color-features-export-psd-perspective-guides-dropped = { $count ->
     [one] 1 guía de perspectiva no se guardará en el PSD.
    *[other] { $count } guías de perspectiva no se guardarán en el PSD.
 }
+
+color-features-export-svg-text = Texto
+color-features-export-svg-text-keep = El texto sigue siendo texto
+color-features-export-svg-text-shapes = Texto como formas
+color-features-export-svg-changes-title = Texto en SVG
+color-features-export-svg-kept-as-text = Todo el texto sigue siendo texto.
+color-features-export-svg-reason-as-shapes = El texto en { $layer } se guarda como formas.
+color-features-export-svg-reason-scaled-slanted = Las letras escaladas o inclinadas en { $layer } se convierten en formas.
+color-features-export-svg-reason-letter-order = Las letras en { $layer } que se superponen en tu propio orden se convierten en formas.
+color-features-export-svg-reason-shared-outline = El texto en { $layer } con un contorno común alrededor de todas las letras se convierte en formas.
+color-features-export-svg-reason-bend = El texto curvado en { $layer } se convierte en formas.
+color-features-export-svg-reason-perspective = El texto en perspectiva en { $layer } se convierte en formas.
+color-features-export-svg-reason-grid-warp = El texto deformado en { $layer } se convierte en formas.
+color-features-export-svg-reason-settled = El texto en { $layer } que no se puede editar se convierte en formas.
+color-features-export-svg-reason-hidden-or-faded = Las letras ocultas o transparentes en { $layer } se convierten en formas.
+color-features-export-svg-reason-complex-paint = El texto en { $layer } con rellenos en capas o degradados se convierte en formas.
+color-features-export-svg-reason-readings = Las guías de lectura en { $layer } se convierten en formas.
+color-features-export-svg-reason-emphasis = Las marcas de énfasis en { $layer } se convierten en formas.
+color-features-export-svg-reason-optical-kerning = El texto con espaciado óptico en { $layer } se convierte en formas.

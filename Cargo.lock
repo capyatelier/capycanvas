@@ -2032,6 +2032,8 @@ dependencies = [
 name = "layer-host"
 version = "1.2.0"
 dependencies = [
+ "font-library",
+ "fontique",
  "futures-util",
  "js-sys",
  "layer-color",
@@ -2040,6 +2042,7 @@ dependencies = [
  "layer-psd",
  "layer-render",
  "layer-render-wgpu",
+ "layer-text",
  "layer-ui",
  "layer-web-store",
  "libjpeg-turbo-rs",
@@ -2151,6 +2154,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-text"
+version = "1.2.0"
+dependencies = [
+ "font-library",
+ "harfrust",
+ "icu_properties",
+ "layer-core",
+ "libm",
+ "parlance",
+ "parley_engine",
+ "read-fonts",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "layer-ui"
 version = "1.2.0"
 dependencies = [
@@ -2159,6 +2177,7 @@ dependencies = [
  "flate2",
  "fluent-bundle",
  "fluent-syntax",
+ "font-library",
  "futures-util",
  "layer-build-info",
  "layer-color",
@@ -2167,6 +2186,7 @@ dependencies = [
  "layer-psd",
  "layer-render",
  "layer-render-wgpu",
+ "layer-text",
  "pollster",
  "psd-format",
  "quick-xml",
@@ -2176,6 +2196,7 @@ dependencies = [
  "unic-langid",
  "unicode-normalization",
  "web-time",
+ "zeno",
 ]
 
 [[package]]
@@ -2272,6 +2293,7 @@ dependencies = [
  "layer-psd",
  "layer-render",
  "layer-render-wgpu",
+ "layer-text",
  "layer-ui",
  "layer-ui-app",
  "layer-ui-kit",

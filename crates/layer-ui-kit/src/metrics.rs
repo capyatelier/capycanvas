@@ -34,6 +34,8 @@ pub mod brush_settings_header {
 pub mod brush_library {
     pub const SET_ROW_HEIGHT: f32 = 34.0;
     pub const SET_ROW_GAP: f32 = 2.0;
+    pub const SET_LINE_GAP: f32 = 6.0;
+    pub const PHONE_SET_ROW_HEIGHT: f32 = 48.0;
     pub const BRUSH_ROW_GAP: f32 = 4.0;
     pub const CHIP_STRIP_HEIGHT: f32 = 34.0;
     pub const CHIP_GAP: f32 = 6.0;
@@ -159,6 +161,7 @@ pub mod properties {
     pub const NUMBER_MEASURE_HEIGHT: f32 = 46.0;
     pub const CURVE_PLOT_HEIGHT: f32 = 124.0;
     pub const CURVE_ROW_HEIGHT: f32 = 152.0;
+    pub const FONT_NOTE_LINES: usize = 3;
     pub const CURVE_MEASURE_HEIGHT: f32 = 160.0;
     pub const LEVELS_HISTOGRAM_HEIGHT: f32 = 88.0;
     pub const SECTION_HEIGHT: f32 = 20.0;

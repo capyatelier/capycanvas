@@ -1,0 +1,880 @@
+use super::*;
+use super::effects::{PropertyControl, PropertyKind};
+use super::text_layout_queue::{TextChange, TextEditMode};
+use super::text_letter_properties::{PAIR_KERN_STEP_EM, PAIR_KERNING, PairKernSnapshot, mixed_label};
+use super::text_letters::{fill_style_for_color, letter_paint_color};
+use super::text_look::{Shown, overlapping_char_styles, resolve_align};
+use crate::{font_replacements::{MissingFont, device_font_note, missing_font, use_original_font}, fonts::{Emphasis, FontShelf, drawn_by}};
+use layer_core::{
+    EffectValue,
+    authored::{
+        OccurrenceHandle,
+        text::{
+            BlockAlign, BoxSizing, CharStyle, Emphasis as CharEmphasis, EmphasisKind, EmphasisSide,
+            Frame as TextFrame, FrameKind, HangingStops, Length, LineBreaks, ParagraphStyle,
+            PunctuationWidth, Story, TextAlign, TextCase, TextDirection, WritingMode, canon_f64,
+        },
+    },
+    color::RgbColor,
+};
+use layer_text::{
+    FontSource,
+    analyze::paragraph_is_rtl,
+    east_asian::{is_east_asian_char, story_default_gap_beside_latin_em},
+    metrics::resolve_length,
+};
+use std::{collections::BTreeSet, sync::Arc};
+
+const TEXT_FONT: &str = "text_font";
+pub(super) const TEXT_ORIGINAL_FONT: &str = "text_original_font";
+const TEXT_BOLD: &str = "text_bold";
+const TEXT_ITALIC: &str = "text_italic";
+const TEXT_SIZE: &str = "text_size";
+const TEXT_COLOR: &str = "text_color";
+const TEXT_TRACKING: &str = "text_tracking";
+const TEXT_LEADING_AUTO: &str = "text_leading_auto";
+const TEXT_LEADING: &str = "text_leading";
+const TEXT_SCALE_X: &str = "text_scale_x";
+const TEXT_SCALE_Y: &str = "text_scale_y";
+const TEXT_BASELINE: &str = "text_baseline";
+const TEXT_CASE: &str = "text_case";
+const TEXT_UNDERLINE: &str = "text_underline";
+const TEXT_STRIKE: &str = "text_strike";
+const TEXT_LANGUAGE: &str = "text_language";
+const TEXT_EMPHASIS_DOTS: &str = "text_emphasis_dots";
+
+const TEXT_FLOW: &str = "text_flow";
+const TEXT_ALIGN: &str = "text_align";
+const TEXT_LAST_LINE: &str = "text_last_line";
+const TEXT_FIRST_INDENT: &str = "text_first_indent";
+const TEXT_START_INDENT: &str = "text_start_indent";
+const TEXT_END_INDENT: &str = "text_end_indent";
+const TEXT_SPACE_BEFORE: &str = "text_space_before";
+const TEXT_SPACE_AFTER: &str = "text_space_after";
+const TEXT_LINE_BREAKS: &str = "text_line_breaks";
+const TEXT_DIRECTION: &str = "text_direction";
+const TEXT_UPRIGHT_DIGITS: &str = "text_upright_digits";
+const TEXT_HANGING_STOPS: &str = "text_hanging_stops";
+const TEXT_PUNCTUATION_WIDTH: &str = "text_punctuation_width";
+const TEXT_GAP_BESIDE_LATIN: &str = "text_gap_beside_latin";
+
+const TEXT_BOX_WIDTH: &str = "text_box_width";
+const TEXT_BOX_SIZING: &str = "text_box_sizing";
+const TEXT_BOX_HEIGHT: &str = "text_box_height";
+const TEXT_BOX_ALIGN: &str = "text_box_align";
+
+const DECO_UNDERLINE: u8 = 1;
+const DECO_STRIKE: u8 = 4;
+const MAX_PIXEL_PROP: f64 = 4096.0;
+const MAX_BOX_DIM: f64 = layer_core::MAX_EXTENT as f64;
+
+const CASES: [TextCase; 5] = [
+    TextCase::Normal,
+    TextCase::Uppercase,
+    TextCase::SmallCaps,
+    TextCase::Lowercase,
+    TextCase::Capitalize,
+];
+const ALIGNS: [TextAlign; 4] = [TextAlign::Start, TextAlign::Center, TextAlign::End, TextAlign::Justify];
+const DIRECTIONS: [TextDirection; 3] = [TextDirection::Auto, TextDirection::Ltr, TextDirection::Rtl];
+const BREAKS: [LineBreaks; 2] = [LineBreaks::Ordinary, LineBreaks::Even];
+const PUNCT_WIDTHS: [PunctuationWidth; 3] = [PunctuationWidth::Auto, PunctuationWidth::Full, PunctuationWidth::Half];
+const BLOCK_ALIGNS: [BlockAlign; 4] = [BlockAlign::Start, BlockAlign::Center, BlockAlign::End, BlockAlign::Justify];
+const EXTRA_LANGUAGES: [(&str, &str); 2] = [("ar", "العربية"), ("he", "עברית")];
+
+pub(super) fn is_story_text_property(key: &str) -> bool {
+    matches!(
+        key,
+        TEXT_ORIGINAL_FONT
+            | TEXT_BOLD
+            | TEXT_ITALIC
+            | TEXT_SIZE
+            | TEXT_COLOR
+            | TEXT_TRACKING
+            | TEXT_LEADING_AUTO
+            | TEXT_LEADING
+            | TEXT_SCALE_X
+            | TEXT_SCALE_Y
+            | TEXT_BASELINE
+            | TEXT_CASE
+            | TEXT_UNDERLINE
+            | TEXT_STRIKE
+            | TEXT_LANGUAGE
+            | TEXT_EMPHASIS_DOTS
+            | TEXT_FLOW
+            | TEXT_ALIGN
+            | TEXT_LAST_LINE
+            | TEXT_FIRST_INDENT
+            | TEXT_START_INDENT
+            | TEXT_END_INDENT
+            | TEXT_SPACE_BEFORE
+            | TEXT_SPACE_AFTER
+            | TEXT_LINE_BREAKS
+            | TEXT_DIRECTION
+            | TEXT_UPRIGHT_DIGITS
+            | TEXT_HANGING_STOPS
+            | TEXT_PUNCTUATION_WIDTH
+            | TEXT_GAP_BESIDE_LATIN
+            | TEXT_BOX_WIDTH
+            | TEXT_BOX_SIZING
+            | TEXT_BOX_HEIGHT
+            | TEXT_BOX_ALIGN
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TextPropertiesSnapshot {
+    pub(super) layer: OccurrenceHandle,
+    pub(super) desktop: bool,
+    pub(super) is_box: bool,
+    pub(super) writing: Shown<WritingMode>,
+    pub(super) needs_east_asian: bool,
+    pub(super) needs_upright_digits: bool,
+    pub(super) font: Shown<Arc<str>>,
+    pub(super) missing_font: Option<MissingFont>,
+    pub(super) device_note: Option<Arc<str>>,
+    pub(super) bold: Shown<bool>,
+    pub(super) italic: Shown<bool>,
+    pub(super) size: Shown<f64>,
+    pub(super) color: Shown<RgbColor>,
+    pub(super) tracking_em: Shown<f64>,
+    pub(super) leading_auto: Shown<bool>,
+    pub(super) leading_px: Shown<f64>,
+    pub(super) pair_kern: Option<PairKernSnapshot>,
+    pub(super) scale_x: Shown<f64>,
+    pub(super) scale_y: Shown<f64>,
+    pub(super) baseline_px: Shown<f64>,
+    pub(super) case: Shown<TextCase>,
+    pub(super) underline: Shown<bool>,
+    pub(super) strike: Shown<bool>,
+    pub(super) languages: Vec<(Option<Arc<str>>, Arc<str>)>,
+    pub(super) language_idx: Shown<u32>,
+    pub(super) emphasis_dots: Shown<u32>,
+    pub(super) align: Shown<TextAlign>,
+    pub(super) last_line: Shown<TextAlign>,
+    pub(super) first_indent_px: Shown<f64>,
+    pub(super) start_indent_px: Shown<f64>,
+    pub(super) end_indent_px: Shown<f64>,
+    pub(super) space_before_px: Shown<f64>,
+    pub(super) space_after_px: Shown<f64>,
+    pub(super) line_breaks: Shown<LineBreaks>,
+    pub(super) direction: Shown<TextDirection>,
+    pub(super) upright_digits: Shown<u32>,
+    pub(super) hanging_stops: Shown<bool>,
+    pub(super) punctuation_width: Shown<PunctuationWidth>,
+    pub(super) gap_beside_latin_em: Shown<f64>,
+    pub(super) box_width: Shown<f64>,
+    pub(super) box_height: Shown<f64>,
+    pub(super) box_sizing: Shown<BoxSizing>,
+    pub(super) box_align: Shown<BlockAlign>,
+}
+
+fn is_east_asian_lang(lang: Option<&Arc<str>>) -> bool {
+    let Some(lang) = lang.map(|s| s.as_ref()) else { return false };
+    let primary = lang.split('-').next().unwrap_or("");
+    primary.eq_ignore_ascii_case("ja")
+        || primary.eq_ignore_ascii_case("zh")
+        || primary.eq_ignore_ascii_case("ko")
+}
+
+fn align_index(align: TextAlign) -> u32 {
+    ALIGNS.iter().position(|x| *x == align).unwrap_or(0) as u32
+}
+
+fn emphasis_code(e: Option<&CharEmphasis>) -> u32 {
+    match e.map(|em| &em.kind) {
+        None => 0,
+        Some(EmphasisKind::Dot | EmphasisKind::Own(_)) => 1,
+        Some(EmphasisKind::Sesame) => 2,
+    }
+}
+
+fn upright_code(u: Option<(u8, bool)>) -> u32 {
+    match u.map_or(0, |(d, _)| d) {
+        0 => 0,
+        1..=2 => 1,
+        3 => 2,
+        _ => 3,
+    }
+}
+
+struct Letters<'a> {
+    story: &'a Story,
+    style: &'a CharStyle,
+    auto_leading: f64,
+}
+
+impl Letters<'_> {
+    fn size(&self) -> f64 { self.style.size.unwrap_or(16.0) }
+    fn em(&self) -> f64 { self.size().max(1e-6) }
+    fn leading_px(&self) -> f64 {
+        self.style.leading.map_or_else(|| canon_f64((self.em() * self.auto_leading * 10.0).round() / 10.0), |len| canon_f64(resolve_length(len, self.em())))
+    }
+}
+
+fn overlapping_letters(story: &Story, range: (usize, usize)) -> Vec<Letters<'_>> {
+    let auto_leading = overlapping_paragraphs(story, range).first().and_then(|p| p.style.auto_leading).unwrap_or(1.2);
+    overlapping_char_styles(story, range).into_iter().map(|style| Letters { story, style, auto_leading }).collect()
+}
+
+struct ParaEntry<'a> {
+    story: &'a Story,
+    em: f64,
+    style: &'a ParagraphStyle,
+    range: (usize, usize),
+    rtl: bool,
+}
+
+fn overlapping_paragraphs(story: &Story, range: (usize, usize)) -> Vec<ParaEntry<'_>> {
+    let (a, b) = range;
+    let em = overlapping_char_styles(story, range).first().and_then(|style| style.size).unwrap_or(16.0).max(1e-6);
+    let mut out = Vec::new();
+    let mut p_start = 0usize;
+    for (p_idx, part) in story.text.split('\n').enumerate() {
+        let p_end = p_start + part.len();
+        let hits = if a == b { a >= p_start && a <= p_end } else { p_end >= a && p_start < b };
+        if hits
+            && let Some(&(pi, _)) = story.para_rows.get(p_idx)
+            && let Some(style) = story.paragraphs.get(pi as usize)
+        {
+            out.push(ParaEntry {
+                story,
+                em,
+                style,
+                range: (p_start, p_end),
+                rtl: paragraph_is_rtl(part, style.direction),
+            });
+        }
+        p_start = p_end + 1;
+    }
+    if out.is_empty()
+        && let Some(&(pi, _)) = story.para_rows.first()
+        && let Some(style) = story.paragraphs.get(pi as usize)
+    {
+        let part = story.text.split('\n').next().unwrap_or("");
+        out.push(ParaEntry {
+            story,
+            em,
+            style,
+            range: (0, part.len()),
+            rtl: paragraph_is_rtl(part, style.direction),
+        });
+    }
+    out
+}
+
+struct TextPart<'a> {
+    story: &'a Story,
+    frame: &'a TextFrame,
+    range: (usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct Fonts<'a> {
+    shelf: &'a FontShelf,
+    source: &'a dyn FontSource,
+    localization: &'a Localizer,
+}
+
+fn build_snapshot(
+    layer: OccurrenceHandle,
+    texts: &[TextPart<'_>],
+    Fonts { shelf, source, localization }: Fonts<'_>,
+    pair_kern: Option<PairKernSnapshot>,
+    desktop: bool,
+) -> Option<TextPropertiesSnapshot> {
+    let chars: Vec<_> = texts.iter().flat_map(|text| overlapping_letters(text.story, text.range)).collect();
+    let paras: Vec<_> = texts.iter().flat_map(|text| overlapping_paragraphs(text.story, text.range)).collect();
+    let c0 = chars.first()?.style;
+
+    let writing = Shown::of(texts, |text| text.story.writing.unwrap_or(WritingMode::HorizontalTb))?;
+    let vertical = texts.iter().any(|text| text.story.writing.is_some_and(|writing| writing != WritingMode::HorizontalTb));
+    let is_box = texts.iter().all(|text| text.frame.kind == FrameKind::Box);
+
+    let font_of = |c: &Letters| -> Arc<str> {
+        let font = c.story.fonts.get(drawn_by(c.style) as usize);
+        font.and_then(|font| shelf.worn(font).or_else(|| font.families.first().cloned())).unwrap_or_default()
+    };
+    let font = Shown::of(&chars, font_of)?;
+    let font = Shown { value: shelf.name(&font.value, localization.language()), ..font };
+    let mut seen = BTreeSet::new();
+    let styles: Vec<_> = chars.iter().filter(|c| seen.insert((std::ptr::from_ref(c.story), c.style.face, drawn_by(c.style)))).collect();
+    let mut missing: Vec<_> = styles.iter().filter_map(|c| missing_font(c.style, &c.story.fonts, source)).collect();
+    missing.sort_by_key(|font| !font.here);
+    let missing_font = missing.into_iter().next();
+    let device_note = styles.iter().find_map(|c| device_font_note(c.style, &c.story.fonts, source, localization));
+
+    let emp_of = |c: &Letters| shelf.emphasis(c.style, &c.story.fonts);
+    let bold = Shown::of(&chars, |c| emp_of(c).bold)?;
+    let italic = Shown::of(&chars, |c| emp_of(c).italic)?;
+
+    let size = Shown::of_f64(&chars, 1e-6, Letters::size)?;
+    let color = Shown::of(&chars, |c| letter_paint_color(c.style))?;
+    let tracking_em = Shown::of_f64(&chars, 1e-5, |c| c.style.tracking.map_or(0.0, |len| canon_f64(resolve_length(len, c.em()) / c.em())))?;
+
+    let leading_auto = Shown::of(&chars, |c| c.style.leading.is_none())?;
+    let leading_px = Shown::of_f64(&chars, 1e-4, Letters::leading_px)?;
+
+    let scale_x = Shown::of_f64(&chars, 1e-6, |c| c.style.scale_x.unwrap_or(1.0))?;
+    let scale_y = Shown::of_f64(&chars, 1e-6, |c| c.style.scale_y.unwrap_or(1.0))?;
+    let baseline_px = Shown::of_f64(&chars, 1e-4, |c| c.style.baseline_shift.map_or(0.0, |len| canon_f64(resolve_length(len, c.em()))))?;
+    let case = Shown::of(&chars, |c| c.style.case.unwrap_or(TextCase::Normal))?;
+    let underline = Shown::of(&chars, |c| (c.style.decoration.unwrap_or(0) & DECO_UNDERLINE) != 0)?;
+    let strike = Shown::of(&chars, |c| (c.style.decoration.unwrap_or(0) & DECO_STRIKE) != 0)?;
+
+    let mut languages: Vec<(Option<Arc<str>>, Arc<str>)> = Vec::with_capacity(1 + UiLanguage::ALL.len() + EXTRA_LANGUAGES.len());
+    languages.push((None, Arc::from("")));
+    for lang in UiLanguage::ALL {
+        languages.push((Some(Arc::from(lang.tag())), Arc::from(lang.native_name())));
+    }
+    for &(tag, label) in &EXTRA_LANGUAGES {
+        languages.push((Some(Arc::from(tag)), Arc::from(label)));
+    }
+    let same_tag = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (None, None) => true,
+        _ => false,
+    };
+    if let Some(tag) = &c0.language
+        && !languages.iter().any(|(t, _)| same_tag(t.as_deref(), Some(tag.as_ref())))
+    {
+        languages.push((Some(tag.clone()), tag.clone()));
+    }
+    let lang_shown = Shown::from_items(&chars, |c| c.style.language.as_deref(), |a, b| same_tag(*a, *b))?;
+    let language_idx = Shown {
+        value: languages
+            .iter()
+            .position(|(t, _)| same_tag(t.as_deref(), lang_shown.value))
+            .unwrap_or(0) as u32,
+        mixed: lang_shown.mixed,
+    };
+    let emphasis_dots = Shown::of(&chars, |c| emphasis_code(c.style.emphasis.as_ref()))?;
+
+    let align = Shown::of(&paras, |p| resolve_align(p.style.alignment.unwrap_or(TextAlign::Start), p.rtl))?;
+    let last_line = Shown::of(&paras, |p| resolve_align(p.style.last_line.unwrap_or(TextAlign::Start), p.rtl))?;
+    let px_of = |p: &ParaEntry, len: Option<Length>| len.map_or(0.0, |l| canon_f64(resolve_length(l, p.em)));
+    let first_indent_px = Shown::of_f64(&paras, 1e-4, |p| px_of(p, p.style.first_indent))?;
+    let start_indent_px = Shown::of_f64(&paras, 1e-4, |p| px_of(p, p.style.start_indent))?;
+    let end_indent_px = Shown::of_f64(&paras, 1e-4, |p| px_of(p, p.style.end_indent))?;
+    let space_before_px = Shown::of_f64(&paras, 1e-4, |p| px_of(p, p.style.spacing.map(|s| s[0])))?;
+    let space_after_px = Shown::of_f64(&paras, 1e-4, |p| px_of(p, p.style.spacing.map(|s| s[1])))?;
+    let line_breaks = Shown::of(&paras, |p| p.style.breaks.unwrap_or(LineBreaks::Ordinary))?;
+    let direction = Shown::of(&paras, |p| p.style.direction.unwrap_or(TextDirection::Auto))?;
+    let upright_digits = Shown::of(&paras, |p| upright_code(p.style.upright_numbers))?;
+    let hanging_stops = Shown::of(&paras, |p| p.style.hanging_stops == Some(HangingStops::WhenNeeded))?;
+    let punctuation_width = Shown::of(&paras, |p| p.style.punctuation_width.unwrap_or(PunctuationWidth::Auto))?;
+    let gap_values: Vec<f64> = paras
+        .iter()
+        .filter_map(|p| {
+            p.style
+                .gap_beside_latin
+                .map(|len| canon_f64(resolve_length(len, p.em) / p.em))
+                .or_else(|| story_default_gap_beside_latin_em(p.story, p.range))
+        })
+        .collect();
+    let gap_beside_latin_em = Shown::of_f64(&gap_values, 1e-5, |&v| v)
+        .unwrap_or(Shown { value: 0.0, mixed: false });
+
+    let needs_east_asian = vertical
+        || texts.iter().any(|text| text.story.text.chars().any(is_east_asian_char))
+        || chars.iter().any(|c| is_east_asian_lang(c.style.language.as_ref()) || c.style.emphasis.is_some())
+        || paras.iter().any(|p| p.style.hanging_stops.is_some() || p.style.punctuation_width.is_some() || p.style.gap_beside_latin.is_some());
+    let needs_upright_digits = vertical || paras.iter().any(|p| p.style.upright_numbers.is_some());
+
+    let [box_width, box_height] = [0, 1].map(|side| Shown::of_f64(texts, 1e-4, |text| text.frame.size.unwrap_or([240.0, 120.0])[side]));
+    let (box_width, box_height) = (box_width?, box_height?);
+    let box_sizing = Shown::of(texts, |text| text.frame.sizing.unwrap_or(BoxSizing::Fixed))?;
+    let box_align = Shown::of(texts, |text| text.frame.block_align.unwrap_or(BlockAlign::Start))?;
+
+    Some(TextPropertiesSnapshot {
+        layer,
+        desktop,
+        is_box,
+        writing,
+        needs_east_asian,
+        needs_upright_digits,
+        font,
+        missing_font,
+        device_note,
+        bold,
+        italic,
+        size,
+        color,
+        tracking_em,
+        leading_auto,
+        leading_px,
+        pair_kern,
+        scale_x,
+        scale_y,
+        baseline_px,
+        case,
+        underline,
+        strike,
+        languages,
+        language_idx,
+        emphasis_dots,
+        align,
+        last_line,
+        first_indent_px,
+        start_indent_px,
+        end_indent_px,
+        space_before_px,
+        space_after_px,
+        line_breaks,
+        direction,
+        upright_digits,
+        hanging_stops,
+        punctuation_width,
+        gap_beside_latin_em,
+        box_width,
+        box_height,
+        box_sizing,
+        box_align,
+    })
+}
+
+pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<PropertyControl> {
+    let sec_char = l.text(MessageId::RESOURCES_TEXT_SECTION_CHARACTER).to_string();
+    let sec_para = l.text(MessageId::RESOURCES_TEXT_SECTION_PARAGRAPH).to_string();
+    let sec_box = l.text(MessageId::RESOURCES_TEXT_SECTION_BOX).to_string();
+    let layer_token = occurrence_token(tp.layer);
+    let name = tp.font.value.clone();
+    let shown_instead = tp.missing_font.as_ref().map(|font| {
+        let mut args = FluentArgs::new();
+        args.set("name", font.name.as_ref());
+        args.set("drawn", font.drawn_as.as_ref());
+        Arc::from(l.format(MessageId::FONTS_INSTEAD, &args))
+    });
+    let mut out = vec![PropertyControl {
+        section: Some(sec_char.clone()),
+        font: Some(FontRowView {
+            notes: shown_instead.into_iter().chain(tp.device_note.clone()).collect(),
+            original: tp.missing_font.as_ref().filter(|font| font.here).map(|_| l.text(MessageId::FONTS_USE_ORIGINAL)),
+        }),
+        ..PropertyControl::new(TEXT_FONT, &mixed_label(MessageId::TEXT_FONT, tp.font.mixed, l), PropertyKind::Choice { options: [name].into() }, EffectValue::Choice(0), EffectValue::Choice(0))
+    }];
+
+    let mut push = |section: &str, key: &str, label_id: MessageId, mixed: bool, kind: PropertyKind, value: EffectValue, default: EffectValue, disabled: bool| {
+        if disabled && !tp.desktop {
+            return;
+        }
+        let color_action = matches!(kind, PropertyKind::Color { .. }).then(|| UiAction::Effect {
+            action: EffectAction::UseCurrentColor { layer: layer_token, key: key.into() },
+        });
+        let mut c = PropertyControl::new(key, &mixed_label(label_id, mixed, l), kind, value, default);
+        c.section = Some(section.to_string());
+        c.color_action = color_action;
+        c.disabled = disabled;
+        out.push(c);
+    };
+
+    push(&sec_char, TEXT_BOLD, MessageId::TEXT_BOLD, tp.bold.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.bold.switch_on()), EffectValue::Toggle(false), false);
+    push(&sec_char, TEXT_ITALIC, MessageId::TEXT_ITALIC, tp.italic.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.italic.switch_on()), EffectValue::Toggle(false), false);
+
+    let size_control = NumericControl { min: 1.0, max: MAX_PIXEL_PROP, soft_min: 4.0, soft_max: 400.0, ..NumericControl::outline_width() };
+    push(&sec_char, TEXT_SIZE, MessageId::TEXT_SIZE, tp.size.mixed, PropertyKind::Number { numeric: size_control }, EffectValue::Number(tp.size.value as f32), EffectValue::Number(tp.size.value as f32), false);
+    push(&sec_char, TEXT_COLOR, MessageId::RESOURCES_TEXT_LETTER_COLOR, tp.color.mixed, PropertyKind::Color { opaque: false }, EffectValue::Color(tp.color.value), EffectValue::Color(tp.color.value), false);
+
+    let tracking_control = NumericControl {
+        min: -0.5, max: 2.0, soft_min: -0.2, soft_max: 0.5, step: 0.01, resolution: 0.001, digits: 0, scale: 1000.0, unit: String::new(), default_value: Some(0.0),
+        ..NumericControl::number(-0.5, 2.0, 0.01, 0)
+    };
+    push(&sec_char, TEXT_TRACKING, MessageId::RESOURCES_TEXT_LETTER_SPACING, tp.tracking_em.mixed, PropertyKind::Number { numeric: tracking_control }, EffectValue::Number(tp.tracking_em.value as f32), EffectValue::Number(0.0), false);
+
+    push(&sec_char, TEXT_LEADING_AUTO, MessageId::RESOURCES_TEXT_LINE_SPACING_AUTO, tp.leading_auto.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.leading_auto.switch_on()), EffectValue::Toggle(true), false);
+    let leading_control = NumericControl { min: 1.0, max: MAX_PIXEL_PROP, soft_min: 8.0, soft_max: 400.0, ..NumericControl::outline_width() };
+    push(&sec_char, TEXT_LEADING, MessageId::RESOURCES_TEXT_LINE_SPACING, tp.leading_px.mixed, PropertyKind::Number { numeric: leading_control }, EffectValue::Number(tp.leading_px.value as f32), EffectValue::Number(tp.leading_px.value as f32), tp.leading_auto.value && !tp.leading_auto.mixed);
+
+    let kern_control = NumericControl {
+        min: -1.0, max: 1.0, soft_min: -0.5, soft_max: 0.5, step: PAIR_KERN_STEP_EM, resolution: 0.001, digits: 0, scale: 1000.0, unit: String::new(), default_value: Some(0.0),
+        ..NumericControl::number(-1.0, 1.0, PAIR_KERN_STEP_EM, 0)
+    };
+    let kern_val = tp.pair_kern.as_ref().map_or(0.0, |pk| pk.kern_em) as f32;
+    push(&sec_char, PAIR_KERNING, MessageId::RESOURCES_TEXT_KERNING, false, PropertyKind::Number { numeric: kern_control }, EffectValue::Number(kern_val), EffectValue::Number(0.0), tp.pair_kern.is_none());
+
+    let scale_control = NumericControl {
+        min: 0.25, max: 4.0, soft_min: 0.5, soft_max: 2.0, step: 0.05, resolution: 0.001, digits: 0, scale: 100.0, unit: "%".into(), default_value: Some(1.0),
+        ..NumericControl::percent()
+    };
+    push(&sec_char, TEXT_SCALE_X, MessageId::RESOURCES_TEXT_WIDTH, tp.scale_x.mixed, PropertyKind::Number { numeric: scale_control.clone() }, EffectValue::Number(tp.scale_x.value as f32), EffectValue::Number(1.0), false);
+    push(&sec_char, TEXT_SCALE_Y, MessageId::RESOURCES_TEXT_HEIGHT, tp.scale_y.mixed, PropertyKind::Number { numeric: scale_control }, EffectValue::Number(tp.scale_y.value as f32), EffectValue::Number(1.0), false);
+
+    let baseline_control = NumericControl {
+        min: -MAX_PIXEL_PROP, max: MAX_PIXEL_PROP, soft_min: -100.0, soft_max: 100.0, step: 1.0, resolution: 0.1, digits: 1, unit: "px".into(), default_value: Some(0.0),
+        ..NumericControl::number(-MAX_PIXEL_PROP, MAX_PIXEL_PROP, 1.0, 1)
+    };
+    push(&sec_char, TEXT_BASELINE, MessageId::RESOURCES_TEXT_BASELINE, tp.baseline_px.mixed, PropertyKind::Number { numeric: baseline_control }, EffectValue::Number(tp.baseline_px.value as f32), EffectValue::Number(0.0), false);
+
+    let case_opts: Arc<[Arc<str>]> = [
+        MessageId::RESOURCES_TEXT_CASE_NORMAL,
+        MessageId::RESOURCES_TEXT_CASE_UPPER,
+        MessageId::RESOURCES_TEXT_CASE_SMALL_CAPS,
+        MessageId::RESOURCES_TEXT_CASE_LOWER,
+        MessageId::RESOURCES_TEXT_CASE_TITLE,
+    ]
+    .map(|id| l.text(id))
+    .into();
+    let case_idx = CASES.iter().position(|c| *c == tp.case.value).unwrap_or(0) as u32;
+    push(&sec_char, TEXT_CASE, MessageId::RESOURCES_TEXT_CAPITALS, tp.case.mixed, PropertyKind::Choice { options: case_opts }, EffectValue::Choice(case_idx), EffectValue::Choice(0), false);
+    push(&sec_char, TEXT_UNDERLINE, MessageId::RESOURCES_TEXT_UNDERLINE, tp.underline.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.underline.switch_on()), EffectValue::Toggle(false), false);
+    push(&sec_char, TEXT_STRIKE, MessageId::RESOURCES_TEXT_STRIKE, tp.strike.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.strike.switch_on()), EffectValue::Toggle(false), false);
+
+    let lang_opts: Arc<[Arc<str>]> = tp
+        .languages
+        .iter()
+        .map(|(tag, label)| if tag.is_none() { l.text(MessageId::RESOURCES_TEXT_LANGUAGE_AUTO) } else { label.clone() })
+        .collect();
+    push(&sec_char, TEXT_LANGUAGE, MessageId::RESOURCES_TEXT_LANGUAGE, tp.language_idx.mixed, PropertyKind::Choice { options: lang_opts }, EffectValue::Choice(tp.language_idx.value), EffectValue::Choice(0), false);
+
+    if tp.needs_east_asian {
+        let dot_opts: Arc<[Arc<str>]> = [MessageId::RESOURCES_TEXT_EMPHASIS_NONE, MessageId::RESOURCES_TEXT_EMPHASIS_DOT, MessageId::RESOURCES_TEXT_EMPHASIS_SESAME]
+            .map(|id| l.text(id))
+            .into();
+        push(&sec_char, TEXT_EMPHASIS_DOTS, MessageId::RESOURCES_TEXT_EMPHASIS_DOTS, tp.emphasis_dots.mixed, PropertyKind::Choice { options: dot_opts }, EffectValue::Choice(tp.emphasis_dots.value), EffectValue::Choice(0), false);
+    }
+
+    let flow_opts: Arc<[Arc<str>]> = [MessageId::TEXT_FLOW_HORIZONTAL, MessageId::TEXT_FLOW_VERTICAL].map(|id| l.text(id)).into();
+    push(&sec_para, TEXT_FLOW, MessageId::TEXT_FLOW, tp.writing.mixed, PropertyKind::Choice { options: flow_opts }, EffectValue::Choice(u32::from(tp.writing.value != WritingMode::HorizontalTb)), EffectValue::Choice(0), false);
+
+    let align_opts: Arc<[Arc<str>]> = [MessageId::TEXT_ALIGN_START, MessageId::TEXT_ALIGN_CENTER, MessageId::TEXT_ALIGN_END, MessageId::TEXT_ALIGN_JUSTIFY]
+        .map(|id| l.text(id))
+        .into();
+    push(&sec_para, TEXT_ALIGN, MessageId::TEXT_ALIGN, tp.align.mixed, PropertyKind::Choice { options: align_opts.clone() }, EffectValue::Choice(align_index(tp.align.value)), EffectValue::Choice(0), false);
+    push(&sec_para, TEXT_LAST_LINE, MessageId::RESOURCES_TEXT_LAST_LINE, tp.last_line.mixed, PropertyKind::Choice { options: align_opts }, EffectValue::Choice(align_index(tp.last_line.value)), EffectValue::Choice(0), tp.align.value != TextAlign::Justify && !tp.align.mixed);
+
+    let first_indent_control = NumericControl {
+        min: -MAX_PIXEL_PROP, max: MAX_PIXEL_PROP, soft_min: -100.0, soft_max: 200.0, step: 1.0, resolution: 0.1, digits: 1, unit: "px".into(), default_value: Some(0.0),
+        ..NumericControl::number(-MAX_PIXEL_PROP, MAX_PIXEL_PROP, 1.0, 1)
+    };
+    let pos_px_control = NumericControl {
+        min: 0.0, max: MAX_PIXEL_PROP, soft_min: 0.0, soft_max: 120.0, step: 1.0, resolution: 0.1, digits: 1, unit: "px".into(), default_value: Some(0.0),
+        ..NumericControl::number(0.0, MAX_PIXEL_PROP, 1.0, 1)
+    };
+    push(&sec_para, TEXT_FIRST_INDENT, MessageId::RESOURCES_TEXT_FIRST_INDENT, tp.first_indent_px.mixed, PropertyKind::Number { numeric: first_indent_control }, EffectValue::Number(tp.first_indent_px.value as f32), EffectValue::Number(0.0), false);
+    push(&sec_para, TEXT_START_INDENT, MessageId::RESOURCES_TEXT_START_INDENT, tp.start_indent_px.mixed, PropertyKind::Number { numeric: pos_px_control.clone() }, EffectValue::Number(tp.start_indent_px.value as f32), EffectValue::Number(0.0), false);
+    push(&sec_para, TEXT_END_INDENT, MessageId::RESOURCES_TEXT_END_INDENT, tp.end_indent_px.mixed, PropertyKind::Number { numeric: pos_px_control.clone() }, EffectValue::Number(tp.end_indent_px.value as f32), EffectValue::Number(0.0), false);
+    push(&sec_para, TEXT_SPACE_BEFORE, MessageId::RESOURCES_TEXT_SPACE_BEFORE, tp.space_before_px.mixed, PropertyKind::Number { numeric: pos_px_control.clone() }, EffectValue::Number(tp.space_before_px.value as f32), EffectValue::Number(0.0), false);
+    push(&sec_para, TEXT_SPACE_AFTER, MessageId::RESOURCES_TEXT_SPACE_AFTER, tp.space_after_px.mixed, PropertyKind::Number { numeric: pos_px_control }, EffectValue::Number(tp.space_after_px.value as f32), EffectValue::Number(0.0), false);
+
+    let break_opts: Arc<[Arc<str>]> = [MessageId::RESOURCES_TEXT_LINE_BREAKS_ORDINARY, MessageId::RESOURCES_TEXT_LINE_BREAKS_EVEN].map(|id| l.text(id)).into();
+    let break_idx = BREAKS.iter().position(|b| *b == tp.line_breaks.value).unwrap_or(0) as u32;
+    push(&sec_para, TEXT_LINE_BREAKS, MessageId::RESOURCES_TEXT_LINE_BREAKS, tp.line_breaks.mixed, PropertyKind::Choice { options: break_opts }, EffectValue::Choice(break_idx), EffectValue::Choice(0), !tp.is_box);
+
+    let dir_opts: Arc<[Arc<str>]> = [MessageId::RESOURCES_TEXT_DIRECTION_AUTO, MessageId::RESOURCES_TEXT_DIRECTION_LTR, MessageId::RESOURCES_TEXT_DIRECTION_RTL]
+        .map(|id| l.text(id))
+        .into();
+    let dir_idx = DIRECTIONS.iter().position(|d| *d == tp.direction.value).unwrap_or(0) as u32;
+    push(&sec_para, TEXT_DIRECTION, MessageId::RESOURCES_TEXT_DIRECTION, tp.direction.mixed, PropertyKind::Choice { options: dir_opts }, EffectValue::Choice(dir_idx), EffectValue::Choice(0), false);
+
+    if tp.needs_upright_digits {
+        let up_opts: Arc<[Arc<str>]> = [
+            MessageId::RESOURCES_TEXT_UPRIGHT_OFF,
+            MessageId::RESOURCES_TEXT_UPRIGHT_2,
+            MessageId::RESOURCES_TEXT_UPRIGHT_3,
+            MessageId::RESOURCES_TEXT_UPRIGHT_4,
+        ]
+        .map(|id| l.text(id))
+        .into();
+        push(&sec_para, TEXT_UPRIGHT_DIGITS, MessageId::RESOURCES_TEXT_UPRIGHT_DIGITS, tp.upright_digits.mixed, PropertyKind::Choice { options: up_opts }, EffectValue::Choice(tp.upright_digits.value), EffectValue::Choice(0), false);
+    }
+
+    if tp.needs_east_asian {
+        push(&sec_para, TEXT_HANGING_STOPS, MessageId::RESOURCES_TEXT_HANGING_STOPS, tp.hanging_stops.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.hanging_stops.switch_on()), EffectValue::Toggle(false), false);
+        let punct_opts: Arc<[Arc<str>]> = [MessageId::RESOURCES_TEXT_PUNCTUATION_AUTO, MessageId::RESOURCES_TEXT_PUNCTUATION_FULL, MessageId::RESOURCES_TEXT_PUNCTUATION_HALF]
+            .map(|id| l.text(id))
+            .into();
+        let punct_idx = PUNCT_WIDTHS.iter().position(|p| *p == tp.punctuation_width.value).unwrap_or(0) as u32;
+        push(&sec_para, TEXT_PUNCTUATION_WIDTH, MessageId::RESOURCES_TEXT_PUNCTUATION_WIDTH, tp.punctuation_width.mixed, PropertyKind::Choice { options: punct_opts }, EffectValue::Choice(punct_idx), EffectValue::Choice(0), false);
+        let gap_control = NumericControl {
+            min: 0.0, max: 0.5, soft_min: 0.0, soft_max: 0.5, step: 0.025, resolution: 0.001, digits: 0, scale: 100.0, unit: "%".into(), default_value: Some(0.25),
+            ..NumericControl::percent()
+        };
+        push(&sec_para, TEXT_GAP_BESIDE_LATIN, MessageId::RESOURCES_TEXT_GAP_BESIDE_LATIN, tp.gap_beside_latin_em.mixed, PropertyKind::Number { numeric: gap_control }, EffectValue::Number(tp.gap_beside_latin_em.value as f32), EffectValue::Number(0.25), false);
+    }
+
+    if tp.is_box {
+        let dim_control = NumericControl {
+            min: 16.0, max: MAX_BOX_DIM, soft_min: 16.0, soft_max: 1600.0, step: 1.0, resolution: 0.5, digits: 0, unit: "px".into(), default_value: None,
+            ..NumericControl::number(16.0, MAX_BOX_DIM, 1.0, 0)
+        };
+        let auto_block = tp.box_sizing.value == BoxSizing::AutoBlock && !tp.box_sizing.mixed;
+        let vert = tp.writing.value != WritingMode::HorizontalTb;
+        push(&sec_box, TEXT_BOX_WIDTH, MessageId::RESOURCES_TEXT_BOX_WIDTH, tp.box_width.mixed, PropertyKind::Number { numeric: dim_control.clone() }, EffectValue::Number(tp.box_width.value as f32), EffectValue::Number(tp.box_width.value as f32), vert && auto_block);
+        let sizing_opts: Arc<[Arc<str>]> = [MessageId::RESOURCES_TEXT_BOX_SIZING_AUTO, MessageId::RESOURCES_TEXT_BOX_SIZING_FIXED].map(|id| l.text(id)).into();
+        push(&sec_box, TEXT_BOX_SIZING, MessageId::RESOURCES_TEXT_BOX_SIZING, tp.box_sizing.mixed, PropertyKind::Choice { options: sizing_opts }, EffectValue::Choice(u32::from(tp.box_sizing.value == BoxSizing::Fixed)), EffectValue::Choice(0), false);
+        push(&sec_box, TEXT_BOX_HEIGHT, MessageId::RESOURCES_TEXT_BOX_HEIGHT, tp.box_height.mixed, PropertyKind::Number { numeric: dim_control }, EffectValue::Number(tp.box_height.value as f32), EffectValue::Number(tp.box_height.value as f32), !vert && auto_block);
+        let box_align_opts: Arc<[Arc<str>]> = if vert {
+            [MessageId::RESOURCES_TEXT_BOX_ALIGN_RIGHT, MessageId::RESOURCES_TEXT_BOX_ALIGN_MIDDLE, MessageId::RESOURCES_TEXT_BOX_ALIGN_LEFT, MessageId::TEXT_ALIGN_JUSTIFY]
+        } else {
+            [MessageId::RESOURCES_TEXT_BOX_ALIGN_TOP, MessageId::RESOURCES_TEXT_BOX_ALIGN_MIDDLE, MessageId::RESOURCES_TEXT_BOX_ALIGN_BOTTOM, MessageId::TEXT_ALIGN_JUSTIFY]
+        }
+        .map(|id| l.text(id))
+        .into();
+        let box_align_idx = BLOCK_ALIGNS.iter().position(|a| *a == tp.box_align.value).unwrap_or(0) as u32;
+        push(&sec_box, TEXT_BOX_ALIGN, MessageId::RESOURCES_TEXT_BOX_ALIGN, tp.box_align.mixed, PropertyKind::Choice { options: box_align_opts }, EffectValue::Choice(box_align_idx), EffectValue::Choice(0), auto_block);
+    }
+
+    out
+}
+
+fn restyle_chars(
+    s: &Story,
+    range: (usize, usize),
+    f: impl Fn(&mut CharStyle, &mut Vec<layer_core::authored::text::FontDescriptor>),
+) -> Option<Story> {
+    if s.text.is_empty() {
+        let mut st = s.clone();
+        let mut fonts = st.fonts.to_vec();
+        let mut chars = st.chars.to_vec();
+        let ci = st.para_rows.first().map_or(0, |&(_, c)| c as usize);
+        if let Some(c) = chars.get_mut(ci) {
+            f(c, &mut fonts);
+        }
+        st.fonts = fonts.into();
+        st.chars = chars.into();
+        Some(st)
+    } else {
+        s.restyle_chars(range.0, range.1, f).ok()
+    }
+}
+
+fn mutate_story_and_frame(
+    story: &Story,
+    frame: &TextFrame,
+    range: (usize, usize),
+    key: &str,
+    value: &EffectValue,
+    languages: &[(Option<Arc<str>>, Arc<str>)],
+    Fonts { shelf, source, .. }: Fonts<'_>,
+) -> Option<(Story, TextFrame)> {
+    let (a, b) = range;
+    let mut next_story = story.clone();
+    let mut next_frame = frame.clone();
+
+    match (key, value) {
+        (TEXT_ORIGINAL_FONT, EffectValue::Toggle(true)) => {
+            next_story = restyle_chars(story, range, |c, fonts| use_original_font(c, fonts, source))?;
+        }
+        (TEXT_BOLD, EffectValue::Toggle(bold)) => {
+            next_story = restyle_chars(story, range, |c, fonts| shelf.emphasize(&|e| Emphasis { bold: *bold, ..e }, c, fonts))?;
+        }
+        (TEXT_ITALIC, EffectValue::Toggle(italic)) => {
+            next_story = restyle_chars(story, range, |c, fonts| shelf.emphasize(&|e| Emphasis { italic: *italic, ..e }, c, fonts))?;
+        }
+        (TEXT_SIZE, EffectValue::Number(size)) if size.is_finite() && *size > 0.0 => {
+            next_story = restyle_chars(story, range, |c, _| c.size = Some(canon_f64(f64::from(*size).clamp(1.0, MAX_PIXEL_PROP))))?;
+        }
+        (TEXT_COLOR, EffectValue::Color(color)) => {
+            let style = fill_style_for_color(*color);
+            next_story = restyle_chars(story, range, |c, _| c.paint = Some(style.clone()))?;
+        }
+        (TEXT_TRACKING, EffectValue::Number(em)) if em.is_finite() => {
+            let v = (f64::from(*em).clamp(-0.5, 2.0) * 1000.0).round() / 1000.0;
+            next_story = restyle_chars(story, range, |c, _| c.tracking = (v != 0.0).then_some(Length::em(v)))?;
+        }
+        (TEXT_LEADING_AUTO, EffectValue::Toggle(auto)) => {
+            let fallback = overlapping_letters(story, range).first()?.leading_px().max(1.0);
+            next_story = restyle_chars(story, range, |c, _| {
+                c.leading = (!*auto).then_some(Length::px(canon_f64(fallback)));
+            })?;
+        }
+        (TEXT_LEADING, EffectValue::Number(px)) if px.is_finite() && *px > 0.0 => {
+            let v = canon_f64(f64::from(*px).clamp(1.0, MAX_PIXEL_PROP));
+            next_story = restyle_chars(story, range, |c, _| c.leading = Some(Length::px(v)))?;
+        }
+        (TEXT_SCALE_X, EffectValue::Number(s)) if s.is_finite() => {
+            let v = canon_f64(f64::from(*s).clamp(0.25, 4.0));
+            next_story = restyle_chars(story, range, |c, _| c.scale_x = ((v - 1.0).abs() > 1e-6).then_some(v))?;
+        }
+        (TEXT_SCALE_Y, EffectValue::Number(s)) if s.is_finite() => {
+            let v = canon_f64(f64::from(*s).clamp(0.25, 4.0));
+            next_story = restyle_chars(story, range, |c, _| c.scale_y = ((v - 1.0).abs() > 1e-6).then_some(v))?;
+        }
+        (TEXT_BASELINE, EffectValue::Number(px)) if px.is_finite() => {
+            let v = canon_f64(f64::from(*px).clamp(-MAX_PIXEL_PROP, MAX_PIXEL_PROP));
+            next_story = restyle_chars(story, range, |c, _| c.baseline_shift = (v != 0.0).then_some(Length::px(v)))?;
+        }
+        (TEXT_CASE, EffectValue::Choice(idx)) => {
+            let case = *CASES.get(*idx as usize)?;
+            next_story = restyle_chars(story, range, |c, _| c.case = (case != TextCase::Normal).then_some(case))?;
+        }
+        (TEXT_UNDERLINE, EffectValue::Toggle(on)) => {
+            next_story = restyle_chars(story, range, |c, _| {
+                let next = if *on { c.decoration.unwrap_or(0) | DECO_UNDERLINE } else { c.decoration.unwrap_or(0) & !DECO_UNDERLINE };
+                c.decoration = (next != 0).then_some(next);
+            })?;
+        }
+        (TEXT_STRIKE, EffectValue::Toggle(on)) => {
+            next_story = restyle_chars(story, range, |c, _| {
+                let next = if *on { c.decoration.unwrap_or(0) | DECO_STRIKE } else { c.decoration.unwrap_or(0) & !DECO_STRIKE };
+                c.decoration = (next != 0).then_some(next);
+            })?;
+        }
+        (TEXT_LANGUAGE, EffectValue::Choice(idx)) => {
+            let (tag, _) = languages.get(*idx as usize)?;
+            next_story = restyle_chars(story, range, |c, _| c.language = tag.clone())?;
+        }
+        (TEXT_EMPHASIS_DOTS, EffectValue::Choice(idx)) => {
+            let em = match *idx {
+                0 => None,
+                1 => Some(CharEmphasis { kind: EmphasisKind::Dot, side: EmphasisSide::Auto }),
+                2 => Some(CharEmphasis { kind: EmphasisKind::Sesame, side: EmphasisSide::Auto }),
+                _ => return None,
+            };
+            next_story = restyle_chars(story, range, |c, _| c.emphasis = em.clone())?;
+        }
+        (TEXT_FLOW, EffectValue::Choice(idx)) => {
+            let writing = match *idx {
+                0 => WritingMode::HorizontalTb,
+                1 => WritingMode::VerticalRl,
+                _ => return None,
+            };
+            next_story.writing = Some(writing);
+        }
+        (TEXT_ALIGN, EffectValue::Choice(idx)) => {
+            let align = *ALIGNS.get(*idx as usize)?;
+            next_story = story.restyle_paragraphs(a, b, |p| p.alignment = Some(align)).ok()?;
+        }
+        (TEXT_LAST_LINE, EffectValue::Choice(idx)) => {
+            let last = *ALIGNS.get(*idx as usize)?;
+            next_story = story.restyle_paragraphs(a, b, |p| p.last_line = Some(last)).ok()?;
+        }
+        (TEXT_FIRST_INDENT, EffectValue::Number(px)) if px.is_finite() => {
+            let v = canon_f64(f64::from(*px).clamp(-MAX_PIXEL_PROP, MAX_PIXEL_PROP));
+            next_story = story.restyle_paragraphs(a, b, |p| p.first_indent = (v != 0.0).then_some(Length::px(v))).ok()?;
+        }
+        (TEXT_START_INDENT, EffectValue::Number(px)) if px.is_finite() => {
+            let v = canon_f64(f64::from(*px).clamp(0.0, MAX_PIXEL_PROP));
+            next_story = story.restyle_paragraphs(a, b, |p| p.start_indent = (v != 0.0).then_some(Length::px(v))).ok()?;
+        }
+        (TEXT_END_INDENT, EffectValue::Number(px)) if px.is_finite() => {
+            let v = canon_f64(f64::from(*px).clamp(0.0, MAX_PIXEL_PROP));
+            next_story = story.restyle_paragraphs(a, b, |p| p.end_indent = (v != 0.0).then_some(Length::px(v))).ok()?;
+        }
+        (TEXT_SPACE_BEFORE, EffectValue::Number(px)) if px.is_finite() => {
+            let v = canon_f64(f64::from(*px).clamp(0.0, MAX_PIXEL_PROP));
+            next_story = story.restyle_paragraphs(a, b, |p| {
+                let after = p.spacing.map_or(Length::px(0.0), |s| s[1]);
+                p.spacing = (v != 0.0 || after.value != 0.0).then_some([Length::px(v), after]);
+            }).ok()?;
+        }
+        (TEXT_SPACE_AFTER, EffectValue::Number(px)) if px.is_finite() => {
+            let v = canon_f64(f64::from(*px).clamp(0.0, MAX_PIXEL_PROP));
+            next_story = story.restyle_paragraphs(a, b, |p| {
+                let before = p.spacing.map_or(Length::px(0.0), |s| s[0]);
+                p.spacing = (before.value != 0.0 || v != 0.0).then_some([before, Length::px(v)]);
+            }).ok()?;
+        }
+        (TEXT_LINE_BREAKS, EffectValue::Choice(idx)) => {
+            let br = *BREAKS.get(*idx as usize)?;
+            next_story = story.restyle_paragraphs(a, b, |p| p.breaks = Some(br)).ok()?;
+        }
+        (TEXT_DIRECTION, EffectValue::Choice(idx)) => {
+            let dir = *DIRECTIONS.get(*idx as usize)?;
+            next_story = story.restyle_paragraphs(a, b, |p| p.direction = Some(dir)).ok()?;
+        }
+        (TEXT_UPRIGHT_DIGITS, EffectValue::Choice(idx)) => {
+            let digits = match *idx {
+                0 => 0u8,
+                1 => 2,
+                2 => 3,
+                3 => 4,
+                _ => return None,
+            };
+            next_story = story
+                .restyle_paragraphs(a, b, |p| {
+                    let pairs = p.upright_numbers.is_some_and(|(_, pairs)| pairs);
+                    p.upright_numbers = (digits != 0 || pairs).then_some((digits, pairs));
+                })
+                .ok()?;
+        }
+        (TEXT_HANGING_STOPS, EffectValue::Toggle(on)) => {
+            let hs = if *on { HangingStops::WhenNeeded } else { HangingStops::Off };
+            next_story = story.restyle_paragraphs(a, b, |p| p.hanging_stops = Some(hs)).ok()?;
+        }
+        (TEXT_PUNCTUATION_WIDTH, EffectValue::Choice(idx)) => {
+            let pw = *PUNCT_WIDTHS.get(*idx as usize)?;
+            next_story = story.restyle_paragraphs(a, b, |p| p.punctuation_width = Some(pw)).ok()?;
+        }
+        (TEXT_GAP_BESIDE_LATIN, EffectValue::Number(em)) if em.is_finite() => {
+            let v = (f64::from(*em).clamp(0.0, 0.5) * 1000.0).round() / 1000.0;
+            next_story = story.restyle_paragraphs(a, b, |p| p.gap_beside_latin = Some(Length::em(v))).ok()?;
+        }
+        (TEXT_BOX_WIDTH, EffectValue::Number(w)) if w.is_finite() && *w >= 16.0 && next_frame.kind == FrameKind::Box => {
+            let [_, h] = next_frame.size.unwrap_or([240.0, 120.0]);
+            next_frame.size = Some([canon_f64(f64::from(*w).clamp(16.0, MAX_BOX_DIM)), h]);
+        }
+        (TEXT_BOX_HEIGHT, EffectValue::Number(h)) if h.is_finite() && *h >= 16.0 && next_frame.kind == FrameKind::Box => {
+            let [w, _] = next_frame.size.unwrap_or([240.0, 120.0]);
+            next_frame.size = Some([w, canon_f64(f64::from(*h).clamp(16.0, MAX_BOX_DIM))]);
+        }
+        (TEXT_BOX_SIZING, EffectValue::Choice(idx)) if next_frame.kind == FrameKind::Box => {
+            next_frame.sizing = Some(match *idx {
+                0 => BoxSizing::AutoBlock,
+                1 => BoxSizing::Fixed,
+                _ => return None,
+            });
+        }
+        (TEXT_BOX_ALIGN, EffectValue::Choice(idx)) if next_frame.kind == FrameKind::Box => {
+            next_frame.block_align = Some(*BLOCK_ALIGNS.get(*idx as usize)?);
+        }
+        _ => return None,
+    }
+    Some((next_story, next_frame))
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    fn property_fonts(&self) -> Option<Fonts<'_>> {
+        Some(Fonts { shelf: self.font_shelf(), source: self.text_layout_ref()?.fonts(), localization: self.localization() })
+    }
+    pub(super) fn story_text_properties(&self, active: OccurrenceHandle) -> Option<TextPropertiesSnapshot> {
+        let desktop = self.device_class() == DeviceClass::Desktop;
+        let fonts = self.property_fonts()?;
+        if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
+            return build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range }], fonts, self.typing_pair_kern_snapshot(), desktop);
+        }
+        let texts = self.texts_to_set(active);
+        let texts: Vec<_> = texts.iter().map(|(_, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()) }).collect();
+        build_snapshot(active, &texts, fonts, None, desktop)
+    }
+
+    fn change_texts(
+        &mut self,
+        layer: OccurrenceHandle,
+        mode: TextEditMode,
+        change: impl Fn(&Self, &Story, &TextFrame, (usize, usize)) -> Option<(Story, TextFrame)>,
+    ) -> Result<bool, String> {
+        if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == layer) {
+            let Some((story, frame)) = change(self, &typed.story, &typed.frame, typed.range) else { return Ok(false) };
+            self.apply_typing_property_edit(story, frame);
+            return Ok(true);
+        }
+        let changes: Option<Vec<_>> = self.texts_to_set(layer).into_iter().map(|(item, text)| {
+            let (story, frame) = change(self, &text.story, &text.frame, (0, text.story.text.len()))?;
+            Some(TextChange { item, story: Arc::new(story), frame: Arc::new(frame), placement: text.placement, first_baseline: None })
+        }).collect();
+        let Some(changes) = changes.filter(|changes| !changes.is_empty()) else { return Ok(false) };
+        self.queue_text_edits(layer, changes, mode, true)?;
+        Ok(true)
+    }
+
+    pub(super) fn set_story_text_property(&mut self, layer: OccurrenceHandle, key: &str, value: &EffectValue) -> Result<(), String> {
+        let languages = self.story_text_properties(layer).map(|shown| shown.languages).unwrap_or_default();
+        let mode = if self.effect_gesture.is_some() { TextEditMode::Preview } else { TextEditMode::Commit };
+        let changed = self.change_texts(layer, mode, |session, story, frame, range| mutate_story_and_frame(story, frame, range, key, value, &languages, session.property_fonts()?))?;
+        changed.then_some(()).ok_or_else(|| self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string())
+    }
+
+    pub(super) fn reset_story_text_property(&mut self, layer: OccurrenceHandle, key: &str) -> Result<bool, String> {
+        match key {
+            TEXT_LEADING => {
+                self.set_story_text_property(layer, TEXT_LEADING_AUTO, &EffectValue::Toggle(true))?;
+                Ok(true)
+            }
+            TEXT_GAP_BESIDE_LATIN => self.change_texts(layer, TextEditMode::Commit, |_, story, frame, (from, to)| {
+                Some((story.restyle_paragraphs(from, to, |p| p.gap_beside_latin = None).ok()?, frame.clone()))
+            }),
+            _ => Ok(false),
+        }
+    }
+}

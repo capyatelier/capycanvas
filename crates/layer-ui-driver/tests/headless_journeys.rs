@@ -9557,3 +9557,76 @@ fn outside_file_leave_fades_gallery_over_live_canvas_through_mid_fade_resize_wit
     headless.close();
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn the_font_drawer_changes_the_words_with_one_tap_and_shows_fonts_in_their_own_letters() {
+    use layer_ui::{PreferenceAction, PreferenceId, PreferenceValue, TextAction, UiLanguage};
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("font-drawer"));
+    if let Some(shots) = &shots { std::fs::create_dir_all(shots).unwrap(); }
+    for phone in [false, true] {
+        let mut config = HeadlessAppConfig::default().with_initial_size(if phone { [360, 740] } else { [1600, 1000] }).with_scale(if phone { 2.0 } else { 1.0 });
+        if phone { config = config.with_form_factor(ctk_runtime::platform::FormFactor::Phone); }
+        let headless = HeadlessApp::launch(config).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        let view = || {
+            let snapshot = app.shared.model.snapshot.load_full();
+            let picker = snapshot.as_ref().as_ref()?.brush_settings.as_ref()?.drawer_picker.clone();
+            picker.filter(|picker| picker.picker == layer_ui::DrawerPicker::Fonts)
+        };
+        let worn = || view().and_then(|view| view.rows.iter().find(|row| row.item.selected).map(|row| row.item.label.to_string()));
+        let until = |what: &str, done: &dyn Fn() -> bool| assert!(headless.wait_until(Duration::from_secs(30), || {
+            headless.advance_frame();
+            app.sync_ui();
+            done()
+        }), "phone {phone}: {what}");
+        let named = |label: &str, role: Role| headless.accessibility().latest_tree().and_then(|tree| tree.nodes.into_iter()
+            .filter(|(_, node)| node.label() == Some(label) && node.role() == role)
+            .filter_map(|(_, node)| node.bounds()).max_by(|one, other| one.y0.total_cmp(&other.y0)));
+        let tap = |label: &str, role: Role| {
+            until(label, &|| named(label, role).is_some());
+            let place = named(label, role).unwrap();
+            headless.pointer_click([((place.x0 + place.x1) * 0.5) as f32, ((place.y0 + place.y1) * 0.5) as f32]);
+        };
+        let shows_letters = |label: &str| named(label, Role::ListItem).is_some_and(|row| {
+            let ([width, _], pixels) = headless.readback_composed_bgra8().unwrap();
+            let scale = if phone { 2. } else { 1. };
+            let at = |x: f64, y: f64| pixels.get(((y * scale) as usize * width as usize + (x * scale) as usize) * 4 + 1).copied().unwrap_or_default();
+            let ground = at(row.x0 + 12., row.y0 + 3.);
+            (8..36).flat_map(|y| (12..90).map(move |x| (x, y))).filter(|&(x, y)| at(row.x0 + f64::from(x), row.y0 + f64::from(y)).abs_diff(ground) > 90).count() > 40
+        });
+        let shot = |name: &str| {
+            for _ in 0..40 { headless.advance_ms(16); app.query_owner().unwrap(); app.sync_ui(); }
+            headless.wait_settled(Duration::from_secs(20)).unwrap();
+            if let Some(shots) = &shots { write_window_png(&headless, &shots.join(format!("{}-{name}.png", if phone { "phone" } else { "desktop" }))); }
+        };
+        app.dispatch(UiAction::Text { action: TextAction::New }).unwrap();
+        app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Boom!".into() } }).unwrap();
+        shot("words");
+        tap("Comic Neue", Role::Button);
+        until("the drawer opens", &|| view().is_some_and(|view| !view.rows.is_empty()));
+        for theme in [Theme::Light, Theme::Dark] {
+            app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+            for font in ["Comic Neue", "Capy TroubleSide", "Bangers"] { until(font, &|| shows_letters(font)); }
+            shot(&format!("{theme:?}"));
+        }
+        tap("Bangers", Role::ListItem);
+        until("the tapped font is worn", &|| worn().as_deref() == Some("Bangers"));
+        shot("tapped");
+        for language in [UiLanguage::German, UiLanguage::Japanese, UiLanguage::English] {
+            let at = UiLanguage::ALL.iter().position(|known| *known == language).unwrap() as u32 + 1;
+            app.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(at) } }).unwrap();
+            until("the letters stay", &|| shows_letters("Bangers"));
+            shot(&format!("{language:?}"));
+        }
+        let caret = || snapshot(&headless).text_typing.as_ref().as_ref().map(|typing| typing.caret_rect);
+        for action in [TextAction::Fonts { beside: None, layer: None }, TextAction::SelectAll] { app.dispatch(UiAction::Text { action }).unwrap(); }
+        until("the drawer closes", &|| view().is_none());
+        let before = caret();
+        app.dispatch(UiAction::Text { action: TextAction::Paste { text: "도망쳐!".into() } }).unwrap();
+        until("the Korean words are drawn", &|| caret() != before);
+        app.dispatch(UiAction::Text { action: TextAction::Fonts { beside: None, layer: None } }).unwrap();
+        until("Korean words open the Korean fonts", &|| view().is_some_and(|view| view.sets.iter().any(|set| set.selected && &*set.label == "Korean")));
+        shot("korean");
+    }
+}

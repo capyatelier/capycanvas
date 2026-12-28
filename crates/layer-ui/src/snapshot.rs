@@ -202,6 +202,7 @@ pub struct UiSnapshot {
     pub host: Arc<HostSnapshot>,
     pub customization: Arc<CustomizationState>,
     pub command_search: Arc<Option<CommandSearchView>>,
+    pub text_typing: Arc<Option<crate::TextTypingView>>,
     pub preferences: Arc<Option<PreferencesView>>,
     pub progress: Option<Arc<RequestProgress>>,
     pub canvas_bar: Arc<Option<CanvasBarView>>,
@@ -616,6 +617,7 @@ impl UiSnapshot {
             }),
             customization: Arc::new(state.customization.clone()),
             command_search: Arc::new(state.command_search.clone()),
+            text_typing: Arc::new(state.text_typing.clone()),
             preferences: Arc::new(None),
             progress: None,
             canvas_bar: Arc::new(state.canvas_bar.clone()),
@@ -859,6 +861,7 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.command_search)
             },
+            text_typing: if *self.text_typing == state.text_typing { Arc::clone(&self.text_typing) } else { Arc::new(state.text_typing.clone()) },
             preferences: Arc::clone(&self.preferences),
             progress: self.progress.clone(),
             canvas_bar: if has(regions::CANVAS_BAR) {

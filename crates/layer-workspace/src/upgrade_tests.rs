@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 const GALLERY: ToolbarControl = ToolbarControl::Command { command: CommandId::Gallery };
 pub(crate) const DRAG: ToolbarControl = ToolbarControl::Command { command: CommandId::OneFingerDrag };
 const FILL: ToolbarControl = ToolbarControl::ToolSlot { slot: ToolSlotId::Fill };
+const FIGURE: ToolbarControl = ToolbarControl::ToolSlot { slot: ToolSlotId::Figure };
+const TEXT: ToolbarControl = ToolbarControl::Command { command: CommandId::Text };
 const SLIDERS: [ToolbarControl; 2] = [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider];
 const VIEW: [f32; 2] = [1600., 1000.];
 
@@ -227,6 +229,7 @@ fn what_a_painter_removed_or_hid_stays_that_way() {
         assert_eq!(bands(&elsewhere), bands(&shown_first), "sliders already shown elsewhere don't move");
         assert!(titled(&released("1.1.0", Sketch, Gtk).upgraded(custom, |layout| remove(layout, FILL)), FILL).is_none());
         assert!(!released("1.1.0", Paint, Gtk).upgraded(custom, |layout| remove(layout, DRAG)).has_tool(DRAG));
+        assert!(!released("1.1.0", Paint, Gtk).upgraded(custom, |layout| remove(layout, FIGURE)).has_tool(TEXT), "Text goes beside Figure or nowhere");
         for preset in [Sketch, Paint, Photo] {
             let released = released("1.1.0", preset, Gtk);
             let mut without = released.upgraded(custom, |_| ());

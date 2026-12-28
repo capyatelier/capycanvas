@@ -120,12 +120,14 @@ fn named_keysym(key: &str, modifiers: KeyModifiers) -> Option<u32> {
     })
 }
 
-pub(crate) fn input_mode(purpose: TextFieldKind) -> (&'static str, &'static str) {
-    match purpose {
-        TextFieldKind::Text => ("text", "done"),
-        TextFieldKind::Search => ("search", "search"),
-        TextFieldKind::Number => ("decimal", "done"),
-    }
+pub(crate) fn keyboard_attributes(purpose: TextFieldKind) -> [(&'static str, &'static str); 3] {
+    let (mode, hint, capitals) = match purpose {
+        TextFieldKind::Text => ("text", "done", "off"),
+        TextFieldKind::Multiline => ("text", "enter", "sentences"),
+        TextFieldKind::Search => ("search", "search", "off"),
+        TextFieldKind::Number => ("decimal", "done", "off"),
+    };
+    [("inputmode", mode), ("enterkeyhint", hint), ("autocapitalize", capitals)]
 }
 
 #[cfg(test)]
@@ -219,8 +221,10 @@ mod tests {
 
     #[test]
     fn t14_web_fields_ask_for_the_keyboard_that_fits_their_purpose() {
-        assert_eq!(input_mode(TextFieldKind::Number), ("decimal", "done"));
-        assert_eq!(input_mode(TextFieldKind::Search), ("search", "search"));
-        assert_eq!(input_mode(TextFieldKind::Text), ("text", "done"));
+        let values = |purpose| keyboard_attributes(purpose).map(|(_, value)| value);
+        assert_eq!(values(TextFieldKind::Number), ["decimal", "done", "off"]);
+        assert_eq!(values(TextFieldKind::Search), ["search", "search", "off"]);
+        assert_eq!(values(TextFieldKind::Text), ["text", "done", "off"]);
+        assert_eq!(values(TextFieldKind::Multiline), ["text", "enter", "sentences"]);
     }
 }

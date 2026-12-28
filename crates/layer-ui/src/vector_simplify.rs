@@ -127,7 +127,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if draft.simplified.is_empty() || !current.same_root(&draft.original) {
                     return Ok(());
                 }
-                let updated = draft.original.with_paths(draft.simplified.into_values()).map_err(str::to_string)?;
+                let simplified = draft.simplified;
+                let ids: BTreeSet<ItemId> = simplified.keys().copied().collect();
+                let updated = draft.original.map_paths(&ids, |path| Ok(simplified.get(&path.id).map(|(_, p)| p.clone())))
+                    .map_err(str::to_string)?.unwrap_or(draft.original);
                 let edit = document.vector_object_edit(draft.layer, updated).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)
             }

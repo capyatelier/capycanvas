@@ -80,8 +80,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finger.device = device;
         self.state.phone.device_class = device;
         let (bounds_changed, followed) = self.sync_work_area();
+        let props_changed = self.text_properties() != self.letters.shown_properties;
+        if props_changed {
+            self.refresh_document();
+        }
         self.changed(
             regions::CUSTOMIZATION | regions::SETTINGS | regions::LAYOUT
+                | if props_changed { regions::DOCUMENT } else { 0 }
                 | if bounds_changed || followed { regions::CAMERA } else { 0 },
             followed,
         )
@@ -132,7 +137,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_perspective_rechoose();
         if let Some(pointer) = pointer {
             self.clone_source_input(pointer.id, ContactPhase::Cancel, pointer.position);
-            let _ = self.cancel_filter_handle_drag();
+            let _ = self.cancel_trial_handle_drag();
             self.interaction.pointer = None;
         }
         if let Some(contact) = contact {
@@ -196,7 +201,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     } else if !self.trying()
                         && (self.finger_drawing()
-                            || (self.finger_mode() == FingerDrawing::Off && self.object_touch_hit(position)))
+                            || (self.finger_mode() == FingerDrawing::Off && self.object_touch_hit(position))
+                            || self.finger_types(position))
                         && self.interaction.pointer.is_none()
                         && !self.uses_fill_gesture() && self.navigation_mode().is_none()
                         && !self.zen_peek.swiping()

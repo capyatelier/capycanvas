@@ -9,7 +9,7 @@ use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::system_overlays::{DeferredEdges, DeviceIdiom, StatusBarStyle, SystemOverlayPolicy};
 use crate::pacing::FALLBACK_PERIOD_NS;
-use crate::text_input::{self, KeyCode};
+use crate::text_input::{self, CaretSlide, KeyCode};
 use ctk::{KeyModifiers, TextFieldKind};
 use ctk_runtime::ime::ImeFocus;
 use std::ops::Range;
@@ -242,6 +242,7 @@ struct TextInputIvars {
     permitted: Cell<bool>,
     input_delegate: RefCell<Option<Weak<ProtocolObject<dyn UITextInputDelegate>>>>,
     tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
+    slide: Cell<Option<CaretSlide>>,
 }
 
 define_class!(
@@ -289,7 +290,7 @@ define_class!(
         fn keyboard_type(&self) -> UIKeyboardType {
             match self.purpose() {
                 TextFieldKind::Number => UIKeyboardType::DecimalPad,
-                TextFieldKind::Text | TextFieldKind::Search => UIKeyboardType::Default,
+                TextFieldKind::Text | TextFieldKind::Multiline | TextFieldKind::Search => UIKeyboardType::Default,
             }
         }
 
@@ -297,6 +298,7 @@ define_class!(
         fn return_key_type(&self) -> UIReturnKeyType {
             match self.purpose() {
                 TextFieldKind::Search => UIReturnKeyType::Search,
+                TextFieldKind::Multiline => UIReturnKeyType::Default,
                 TextFieldKind::Text | TextFieldKind::Number => UIReturnKeyType::Done,
             }
         }
@@ -308,7 +310,10 @@ define_class!(
 
         #[unsafe(method(autocapitalizationType))]
         fn autocapitalization_type(&self) -> UITextAutocapitalizationType {
-            UITextAutocapitalizationType::None
+            match self.purpose() {
+                TextFieldKind::Multiline => UITextAutocapitalizationType::Sentences,
+                TextFieldKind::Text | TextFieldKind::Search | TextFieldKind::Number => UITextAutocapitalizationType::None,
+            }
         }
 
         #[unsafe(method(spellCheckingType))]
@@ -477,6 +482,24 @@ define_class!(
         #[unsafe(method_id(closestPositionToPoint:withinRange:))]
         fn closest_position_to_point_within_range(&self, _point: CGPoint, range: &UITextRange) -> Option<Retained<UITextPosition>> {
             Some(text_position(self.mtm(), bounds(range).start))
+        }
+
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            self.ivars().slide.set(Some(CaretSlide::new([point.x, point.y])));
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            let Some(mut slide) = self.ivars().slide.get() else { return };
+            let keys = slide.moved([point.x, point.y]);
+            self.ivars().slide.set(Some(slide));
+            with_state(|state| state.text_input(keys));
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            self.ivars().slide.set(None);
         }
 
         #[unsafe(method_id(characterRangeAtPoint:))]

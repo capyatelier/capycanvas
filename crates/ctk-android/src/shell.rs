@@ -356,8 +356,9 @@ impl ShellState {
                 }
                 ShellEvent::Motion(event, pinned) => self.route_motion(&event, pinned),
                 ShellEvent::Ime(edit) => {
-                    if let Some(ime) = self.ime.edit(edit) {
-                        self.route_input(RouterInput::Ime { ime, time_ns: ctk_runtime::linux::monotonic_ns() });
+                    match self.ime.edit(edit) {
+                        Some(ime) => self.route_input(RouterInput::Ime { ime, time_ns: ctk_runtime::linux::monotonic_ns() }),
+                        None => self.host.set_text_input(&EditorState::of(&self.ime)),
                     }
                 }
                 ShellEvent::Key(key) => self.route_input(RouterInput::Key { key, time_ns: ctk_runtime::linux::monotonic_ns() }),

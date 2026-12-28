@@ -54,7 +54,7 @@ fn handle_surface(s: &UiSession<Recorder>, kind: FilterHandleKind) -> [f32; 2] {
     doc_to_surface(s, h.document)
 }
 
-fn drag_pointer(
+pub(super) fn drag_pointer(
     s: &mut UiSession<Recorder>,
     id: u64,
     kind: PointerKind,

@@ -12,6 +12,7 @@ documents-layer-name = Lapisan { $number }
 
 documents-group-name = Grup { $number }
 documents-vector-layer-name = Vektor { $number }
+documents-text-layer-name = Teks
 
 documents-selection-name = Seleksi { $number }
 
@@ -563,6 +564,15 @@ documents-import-report-smart-filter-mask = Masker filter pintar tidak diterapka
 documents-import-report-clipping-dropped = Masker kliping tidak diterapkan
 documents-import-report-channel-restrictions = Batasan pencampuran saluran
 documents-import-report-text-pixels = Teks, disimpan sebagai piksel
+documents-import-report-text-in-shape = Teks di dalam bentuk, kata-katanya belum bisa diedit
+documents-import-report-text-setting = Setelan teks, hilang saat teks diedit
+documents-import-report-text-setting-spacing = Jarak pada baris rata kiri-kanan
+documents-import-report-text-setting-line-breaks = Aturan ganti baris
+documents-import-report-text-setting-line-up = Perataan huruf yang ukurannya berbeda
+documents-import-report-text-setting-hard-edges = Huruf bertepi tajam
+documents-import-report-text-setting-alternates = Bentuk huruf alternatif
+documents-import-report-text-setting-named-styles = Gaya karakter dan paragraf
+documents-import-report-text-setting-font = Font tanpa nama di file
 documents-import-report-smart-object-pixels = Smart object, disimpan sebagai piksel
 documents-import-report-shape-pixels = Lapisan bentuk, disimpan sebagai piksel
 documents-import-report-vector-mask-pixels = Masker vektor, dilukis ke masker lapisan

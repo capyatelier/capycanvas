@@ -6,7 +6,7 @@ use std::sync::Arc;
 use accesskit::{Action, ActionData, ActionRequest, CustomAction, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_node};
 use ctk::paint::{ButtonParent, MountedButton, MountedControl, MountedFocus, MountedHitShape};
-use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_LEFT, KEYSYM_UP, context_menu_key};
+use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_SPACE, KEYSYM_TAB, KEYSYM_UP, context_menu_key};
 use ctk::widget::RevealAlign;
 use ctk::{
     CursorRole, DialogScrollArea, DropSlot, GestureAxis, GestureIntent, GestureOffers, Interaction,
@@ -26,7 +26,7 @@ use layer_ui_kit::components::brush_library::{
     LibraryPhoneLayout, SingleColumnPickerLayout, default_row_width, default_set_width,
     library_narrow_rename_field_rect, library_set_rename_field_rect, narrow_chip_width,
     paint_library_button, paint_library_drag_overlay, paint_library_error_pill,
-    paint_library_set_row, RowTrailing,
+    library_set_start_height, paint_library_note, paint_library_set_row, paint_library_set_start, wrapped_library_set_row_height, FontRowSpec, RowTrailing, font_note_fits, font_picture_width, font_row_height, paint_font_row,
 };
 use layer_ui_kit::components::controls::{
     BrushLibraryRowSpec, BrushPreviewRowSpec, brush_library_row_height, paint_brush_preview_row,
@@ -58,12 +58,14 @@ pub enum LibraryItem {
     Back, Search, Recent, Set(SetKey), SetRename, NewSet,
     Brush(u32), BrushChevron(u32), BrushSwipeAction(u32, u8), SetSwipeAction(SetKey, u8),
     ToolSet(ToolSlotId), ToolRow(ToolVariant), ToolChevron(ToolVariant), FilterSet(u64), FilterRow(u64),
+    FontSet(layer_ui::fonts::FontGroup), FontRow(u64), FontFavorite(u64),
 }
 
 fn picker_set_item(key: &layer_ui::DrawerPickerSetKey) -> LibraryItem {
     match key {
         layer_ui::DrawerPickerSetKey::Slot { slot } => LibraryItem::ToolSet(*slot),
         layer_ui::DrawerPickerSetKey::FilterCategory { category } => LibraryItem::FilterSet(hash_key(category.as_ref())),
+        layer_ui::DrawerPickerSetKey::FontGroup { group } => LibraryItem::FontSet(*group),
     }
 }
 
@@ -71,6 +73,7 @@ fn picker_row_item(key: &layer_ui::DrawerPickerRowKey) -> LibraryItem {
     match key {
         layer_ui::DrawerPickerRowKey::Tool { variant } => LibraryItem::ToolRow(*variant),
         layer_ui::DrawerPickerRowKey::Filter { id } => LibraryItem::FilterRow(hash_key(id.as_ref())),
+        layer_ui::DrawerPickerRowKey::Font { pick } => LibraryItem::FontRow(hash_key(&*pick.font)),
     }
 }
 
@@ -114,6 +117,7 @@ struct SwipeDrag<K> { reorder: ReorderDrag<K>, origin: f32, policy: BrushSwipePo
 #[derive(Clone, Debug)]
 enum LibraryDrag {
     BrushSwipe(SwipeDrag<u32>),
+    FontSwipe(SwipeDrag<u64>),
     SetSwipe(SwipeDrag<SetKey>),
     BrushReorder {
         reorder: ReorderDrag<u32>, from_index: Option<usize>, label: String,
@@ -152,6 +156,8 @@ pub(crate) struct BrushLibraryHost {
     rename: TextField,
     renaming_set: Option<SetKey>,
     brush_swipe: SwipeReveal<u32>,
+    font_swipe: SwipeReveal<u64>,
+    font_rects: RefCell<Vec<(u64, Rect)>>,
     set_swipe: SwipeReveal<SetKey>,
     row_rects: RefCell<Vec<(usize, u32, Rect)>>,
     set_rects: RefCell<Vec<(usize, SetKey, Rect)>>,
@@ -160,6 +166,7 @@ pub(crate) struct BrushLibraryHost {
     list_bounds: Cell<Rect>,
     chip_reveal: ListReveal<()>,
     set_reveal: ListReveal<SetKey>,
+    group_reveal: ListReveal<()>,
     row_reveal: ListReveal<()>,
     mount: Cell<Option<MountId>>,
     scroll_by_source: HashMap<LibrarySource, f32>,
@@ -183,6 +190,8 @@ impl Default for BrushLibraryHost {
             rename: TextField::new(TextFieldKind::Text),
             renaming_set: None,
             brush_swipe: SwipeReveal::default(),
+            font_swipe: SwipeReveal::default(),
+            font_rects: RefCell::new(Vec::new()),
             set_swipe: SwipeReveal::default(),
             row_rects: RefCell::new(Vec::new()),
             set_rects: RefCell::new(Vec::new()),
@@ -191,6 +200,7 @@ impl Default for BrushLibraryHost {
             list_bounds: Cell::new(Rect::ZERO),
             chip_reveal: ListReveal::default(),
             set_reveal: ListReveal::default(),
+            group_reveal: ListReveal::default(),
             row_reveal: ListReveal::default(),
             mount: Cell::new(None),
             scroll_by_source: HashMap::new(),
@@ -214,6 +224,7 @@ impl BrushLibraryHost {
     pub(crate) fn flush_reveals(&mut self, motion: SheetMotion) {
         self.chip_reveal.commit(&mut self.chips_scroll, motion);
         self.set_reveal.commit(&mut self.sets_scroll, motion);
+        self.group_reveal.commit(&mut self.sets_scroll, motion);
         self.row_reveal.commit(&mut self.rows_scroll, motion);
     }
     pub(crate) fn has_active_drag(&self) -> bool { self.drag.is_some() }
@@ -243,7 +254,7 @@ impl BrushLibraryHost {
         }
     }
 
-    fn close_all_swipes(&mut self) -> bool { self.brush_swipe.close() | self.set_swipe.close() }
+    fn close_all_swipes(&mut self) -> bool { self.brush_swipe.close() | self.set_swipe.close() | self.font_swipe.close() }
 
     fn drag_cursor_default(&self) -> CursorIcon {
         match &self.drag {
@@ -276,7 +287,9 @@ impl BrushLibraryHost {
             self.chips_scroll.sync_offset(0.0, None);
             self.chip_reveal.clear();
             self.set_reveal.clear();
+            self.group_reveal.clear();
             self.row_reveal.clear();
+            self.font_swipe.close();
             self.panel_bounds.set(Rect::ZERO);
             self.list_bounds.set(Rect::ZERO);
             self.close_fields();
@@ -299,6 +312,7 @@ impl BrushLibraryHost {
             let remembered_rows = self.picker_scroll.get(&key).copied();
             if self.last_picker.as_ref() != Some(&state_key) {
                 self.save_picker_scroll();
+                self.font_swipe.close();
                 self.rows_scroll.sync_offset(remembered_rows.unwrap_or(0.0), None);
                 if remember_phone_filters {
                     if view.narrow && let Some(chips_x) = self.picker_chips_scroll.get(&tp.picker).copied() {
@@ -315,6 +329,7 @@ impl BrushLibraryHost {
                 for (list, wanted) in [(&self.chip_reveal, chips), (&self.row_reveal, rows)] {
                     if wanted { list.request((), RevealAlign::Nearest) } else { list.clear() }
                 }
+                if tp.picker == DrawerPicker::Fonts { self.group_reveal.request((), crate::drawers::open_reveal_align(view.phone)); }
             }
             return;
         }
@@ -429,6 +444,7 @@ impl BrushLibraryHost {
         self.list_bounds.set(Rect::ZERO);
         self.row_rects.borrow_mut().clear();
         self.set_rects.borrow_mut().clear();
+        self.font_rects.borrow_mut().clear();
         let narrow = view.narrow;
         let (main, strip_vp, sets_vp) = if narrow {
             let l = LibraryNarrowLayout::compute(rect, theme);
@@ -452,12 +468,16 @@ impl BrushLibraryHost {
                 }).collect();
                 self.paint_chip_strip(
                     frame_ctx, out, mount, vp, theme, 0, None, None, CursorIcon::Default, &items,
-                    |i, r| picker_set_a11y(&tp.sets[i], r),
+                    |i, r| picker_set_a11y(&tp.sets[i], loc, r),
                 );
             } else if let Some(vp) = sets_vp {
-                self.paint_picker_sets(frame_ctx, out, mount, vp, tp, theme, bottom_clearance[0]);
+                self.paint_picker_sets(frame_ctx, out, mount, vp, tp, loc, theme, view.phone, bottom_clearance[0]);
             }
-            self.paint_picker_list(frame_ctx, out, mount, main, tp, loc, theme, view.phone, bottom_clearance[1]);
+            if tp.picker == DrawerPicker::Fonts {
+                self.paint_font_list(frame_ctx, out, mount, main, tp, loc, theme, bottom_clearance[1]);
+            } else {
+                self.paint_picker_list(frame_ctx, out, mount, main, tp, loc, theme, view.phone, bottom_clearance[1]);
+            }
             return;
         }
         let Some(lib) = view.library.as_deref() else { return };
@@ -533,7 +553,7 @@ impl BrushLibraryHost {
                     if out.declares_a11y()
                         && let Some(node) = item_node(picker_row_item(&row.key), FormTarget::Activate)
                     {
-                        out.a11y_owned_scrolled(Some(list_node), node, owner, r, vp, || picker_row_a11y(row, idx, r));
+                        out.a11y_owned_scrolled(Some(list_node), node, owner, r, vp, || picker_row_a11y(row, idx, loc, r));
                     }
                     continue;
                 }
@@ -546,7 +566,7 @@ impl BrushLibraryHost {
                     _ => true,
                 };
                 let st = MountedButton { hit, node, enabled: row.item.enabled && offered }
-                    .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
+                    .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, loc, r))
                     .with(Interaction::SELECTED, row.item.selected);
                 let chevron = match &row.key {
                     layer_ui::DrawerPickerRowKey::Tool { variant: variant @ ToolVariant::Command { command } }
@@ -559,7 +579,7 @@ impl BrushLibraryHost {
                 };
                 let trailing = chevron.as_ref().map_or(RowTrailing::None, |(hit, node)| RowTrailing::Chevron(out.interaction_for_owned(&owner, hit, Some(*node))));
                 let chevron_rect = with_scroll_top_fade(out, r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, picker_row_item(&row.key), r, row.item.icon, &row.item.label, trailing, st, false, false, false)
+                    paint_library_set_row(out, theme, picker_row_item(&row.key), r, row.item.icon, &row.item.label, 1, trailing, st, false, false, false)
                 });
                 if let Some(((hit, node), rect)) = chevron.zip(chevron_rect) {
                     MountedButton { hit, node, enabled: true }
@@ -573,29 +593,86 @@ impl BrushLibraryHost {
     fn paint_picker_sets(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        vp: Rect, tp: &DrawerPickerView, theme: &CapyTheme, bottom_extra: f32,
+        vp: Rect, tp: &DrawerPickerView, loc: &Localizer, theme: &CapyTheme, phone: bool, bottom_extra: f32,
     ) {
-        let dr = &theme.metrics.drawer;
+        let m = &theme.metrics;
+        let dr = &m.drawer;
         let (owner, dialog) = (mount.owner(), mount.dialog());
-        let (pad, row_h, stride) = (dr.padding, dr.set_row_height, dr.set_row_height + dr.set_row_gap);
-        let content_h = padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad) + bottom_extra;
-        let oy = if vp.height > 0.0 { self.sets_scroll.offset_y().clamp(0.0, (content_h - vp.height).max(0.0)) } else { self.sets_scroll.offset_y() };
+        let phone_fonts = phone && tp.picker == DrawerPicker::Fonts;
+        let (pad, row_h, lines) = if phone_fonts { (m.spacing.sm, dr.set_row_height.max(layer_ui_kit::metrics::brush_library::PHONE_SET_ROW_HEIGHT), 2) } else { (dr.padding, dr.set_row_height, 1) };
+        let w = (vp.width - pad * 2.0).max(0.0);
+        let asks = |set: &layer_ui::DrawerPickerSet| tp.picker == DrawerPicker::Fonts && set.count == 0;
+        let mut next = pad;
+        let places: Vec<(f32, f32)> = tp.sets.iter().map(|set| {
+            let top = next + library_set_start_height(&set.start, m);
+            let height = if asks(set) { row_h.max(wrapped_library_set_row_height(out, m, w, &set.label)) } else { row_h };
+            next = top + height + dr.set_row_gap;
+            (top, height)
+        }).collect();
+        let content_h = places.last().map_or(pad, |(top, height)| top + height) + pad + bottom_extra;
+        let oy = reveal_scroll(&self.group_reveal, self.sets_scroll.offset_y(), vp.height, content_h, |()| {
+            tp.sets.iter().position(|set| set.selected).map(|at| places[at])
+        });
         self.chip_reveal.clear();
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibrarySets, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
         self.sets_scroll.paint_at(out, theme, area, oy, scroll_hit, |out, _| {
-            let w = (vp.width - pad * 2.0).max(0.0);
-            for (i, set) in tp.sets.iter().enumerate() {
-                let r = Rect::new(vp.x + pad, vp.y + pad + i as f32 * stride, w, row_h);
+            for (set, &(top, height)) in tp.sets.iter().zip(&places) {
+                let r = Rect::new(vp.x + pad, vp.y + top, w, height);
+                paint_library_set_start(out, theme, &set.start, r, pad);
                 let (hit, node) = mount.form_hit(form_part(picker_set_item(&set.key), FormTarget::Activate), &set.label);
-                let st = bind_interactive_row(out, owner, dialog, hit, node, r, vp, CursorIcon::Default, || picker_set_a11y(set, r))
+                let st = bind_interactive_row(out, owner, dialog, hit, node, r, vp, CursorIcon::Default, || picker_set_a11y(set, loc, r))
                     .with(Interaction::SELECTED, set.selected);
-                let count = set.count.to_string();
+                let count = (!phone_fonts && !asks(set)).then(|| set.count.to_string());
                 with_scroll_top_fade(out, r, vp, oy, |out| {
-                    paint_library_set_row(out, theme, picker_set_item(&set.key), r, set.icon, &set.label, RowTrailing::Count(&count), st, false, false, false);
+                    paint_library_set_row(out, theme, picker_set_item(&set.key), r, set.icon, &set.label, if asks(set) { 4 } else { lines }, count.as_deref().map_or(RowTrailing::None, RowTrailing::Count), st, false, false, false);
                 });
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_font_list(
+        &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
+        mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
+        vp: Rect, tp: &DrawerPickerView, loc: &Localizer, theme: &CapyTheme, bottom_extra: f32,
+    ) {
+        let owner = mount.owner();
+        let state = frame_ctx.state();
+        let pad = theme.metrics.drawer.padding;
+        let row_w = (vp.width - pad * 2.0).max(0.0);
+        let vp = tp.note.as_deref().map_or(vp, |note| paint_library_note(out, theme, vp, font_picture_width(row_w), note));
+        let note_below = tp.rows.iter().any(|row| row.location.as_deref()
+            .is_some_and(|note| !font_note_fits(out, theme, row_w, &row.item.label, note, row.favorite == Some(true))));
+        state.demand.borrow_mut().requested_font_pictures = crate::FontPictureDemand { sample: tp.sample, width: font_picture_width(row_w) as u32, rows: Vec::new() };
+        let selected = tp.rows.iter().position(|row| row.item.selected);
+        self.paint_virtual_list(
+            frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &loc.text(MessageId::FONTS_NO_MATCHES), tp.rows.len(), selected, bottom_extra, font_row_height(theme, note_below),
+            |out, mount, list_node, idx, r, oy| {
+                let row = &tp.rows[idx];
+                let layer_ui::DrawerPickerRowKey::Font { pick } = &row.key else { return };
+                let picture = state.panels.shared.font_picture(pick, tp.sample);
+                if r.max_y() > vp.y + oy && r.y < vp.max_y() + oy {
+                    state.demand.borrow_mut().requested_font_pictures.rows.push((pick.clone(), picture.map(|picture| {
+                        if picture.sample == 0 { crate::FontPictureShown::ReadyMade } else { crate::FontPictureShown::Own }
+                    })));
+                }
+                let item = picker_row_item(&row.key);
+                let LibraryItem::FontRow(font) = item else { return };
+                if let Some((world, _)) = out.resolve_hit_rect(r) { self.font_rects.borrow_mut().push((font, world)); }
+                let presented = self.font_swipe.presented(out, &font, ctk::settle::CAROUSEL_SPRING);
+                let swipe_offset = paint_swipe_tray(out, mount, theme, list_node, r, row.favorite_action(loc).as_slice(), presented, |_| LibraryItem::FontFavorite(font));
+                let (hit, node) = mount.form_hit(form_part(item, FormTarget::Activate), &row.item.label);
+                let body = r.translate(-swipe_offset, 0.0).intersect(r);
+                let st = bind_interactive_row(out, owner, list_node, hit, node, body, vp, CursorIcon::Default, || picker_row_a11y(row, idx, loc, body))
+                    .with(Interaction::SELECTED, row.item.selected);
+                with_scroll_top_fade(out, r, vp, oy, |out| paint_font_row(out, theme, font, FontRowSpec {
+                    rect: r, name: &row.item.label, note: row.location.as_deref(), note_below, favorite: row.favorite == Some(true),
+                    picture: picture.map(|picture| (picture.texture, picture.size)), swipe_offset, state: st,
+                }));
+            },
+            |idx, r| (item_node(picker_row_item(&tp.rows[idx].key), FormTarget::Activate), r, picker_row_a11y(&tp.rows[idx], idx, loc, r)),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -611,10 +688,11 @@ impl BrushLibraryHost {
         let selected = tp.rows.iter().position(|r| r.item.selected);
         let flush_horizontal = phone && tp.picker == layer_ui::DrawerPicker::Filters;
         self.paint_virtual_list(
-            frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &empty_msg, tp.rows.len(), selected, bottom_extra,
+            frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &empty_msg, tp.rows.len(), selected, bottom_extra, preview_row_height(theme, vp),
             |out, mount, list_node, idx, r, oy| {
                 let row = &tp.rows[idx];
                 let swatch = match &row.key {
+                    layer_ui::DrawerPickerRowKey::Font { .. } => None,
                     layer_ui::DrawerPickerRowKey::Tool { variant } => {
                         layer_ui::tool_preview_id(*variant).and_then(|id| self.resolve_swatch(state, id, generation))
                     }
@@ -628,7 +706,7 @@ impl BrushLibraryHost {
                 let item = picker_row_item(&row.key);
                 let (hit, node) = mount.form_hit(form_part(item, FormTarget::Activate), tip);
                 let st = MountedButton { hit, node, enabled: row.item.enabled }
-                    .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
+                    .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, loc, r))
                     .with(Interaction::SELECTED, row.item.selected);
                 with_scroll_top_fade(out, r, vp, oy, |out| {
                     paint_brush_preview_row(out, theme, BrushPreviewRowSpec {
@@ -643,7 +721,7 @@ impl BrushLibraryHost {
                     })
                 });
             },
-            |idx, r| (item_node(picker_row_item(&tp.rows[idx].key), FormTarget::Activate), r, picker_row_a11y(&tp.rows[idx], idx, r)),
+            |idx, r| (item_node(picker_row_item(&tp.rows[idx].key), FormTarget::Activate), r, picker_row_a11y(&tp.rows[idx], idx, loc, r)),
         );
     }
 
@@ -686,7 +764,7 @@ impl BrushLibraryHost {
             let recent_selected = matches!(lib.source, LibrarySource::Recent);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, in_scroll_hit_range(recent_r.translate(0.0, -offset_y), vp), recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
                 with_scroll_top_fade(out, recent_r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, LibraryItem::Recent, recent_r, "layer-star-symbolic", &recent_label, RowTrailing::None, st, false, false, false);
+                    paint_library_set_row(out, theme, LibraryItem::Recent, recent_r, "layer-star-symbolic", &recent_label, 1, RowTrailing::None, st, false, false, false);
                 });
             }
 
@@ -705,7 +783,7 @@ impl BrushLibraryHost {
                 if lib.renaming_set == Some(set.key) && self.rename.is_open() {
                     let st = Interaction::NONE.with(Interaction::SELECTED, set.selected);
                     with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
-                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), row_r, set.icon, "", RowTrailing::None, st, false, false, false);
+                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), row_r, set.icon, "", 1, RowTrailing::None, st, false, false, false);
                         let field_r = library_set_rename_field_rect(theme, row_r);
                         self.paint_rename_field(out, mount, field_r, vp, lib, loc, theme);
                     });
@@ -725,7 +803,7 @@ impl BrushLibraryHost {
                 with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
                     let paint_inner = |out: &mut CapyPaintCtx<'_>| {
                         let count = set.count.to_string();
-                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), shifted, set.icon, &set.label, RowTrailing::Count(&count), st, lifted, set.highlighted || drop_into, drop_into);
+                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), shifted, set.icon, &set.label, 1, RowTrailing::Count(&count), st, lifted, set.highlighted || drop_into, drop_into);
                     };
                     if swipe_off > 0.0 { out.with_clip(row_r, Radii::ZERO, paint_inner); } else { paint_inner(out); }
                 });
@@ -743,7 +821,7 @@ impl BrushLibraryHost {
             let new_r = Rect::new(vp.x + pad_x, vp.y + new_rel_y, row_w, row_h);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::NewSet, &new_set_label, new_r, vp, in_scroll_hit_range(new_r.translate(0.0, -offset_y), vp), false, || ctk::a11y::action_button(new_set_label.as_ref(), new_r)) {
                 with_scroll_top_fade(out, new_r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, LibraryItem::NewSet, new_r, "layer-plus-symbolic", &new_set_label, RowTrailing::None, st, false, false, false);
+                    paint_library_set_row(out, theme, LibraryItem::NewSet, new_r, "layer-plus-symbolic", &new_set_label, 1, RowTrailing::None, st, false, false, false);
                 });
             }
         });
@@ -889,7 +967,7 @@ impl BrushLibraryHost {
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
         vp: Rect, theme: &CapyTheme, title: &str, empty_msg: &str,
-        count: usize, selected_index: Option<usize>, bottom_extra: f32,
+        count: usize, selected_index: Option<usize>, bottom_extra: f32, row_h: f32,
         mut paint_row: impl FnMut(&mut CapyPaintCtx<'_>, &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>, NodeId, usize, Rect, f32),
         offscreen_a11y: impl Fn(usize, Rect) -> (Option<NodeId>, Rect, accesskit::Node),
     ) {
@@ -901,7 +979,6 @@ impl BrushLibraryHost {
         }
         let (pad, row_gap) = (theme.metrics.drawer.padding, theme.metrics.drawer.brush_row_gap);
         let row_w = (vp.width - pad * 2.0).max(0.0);
-        let row_h = brush_library_row_height(theme, row_w);
         let list = VirtualList::new(count, row_h + row_gap, row_h);
         let list_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "brush-library-list");
         if out.declares_a11y() {
@@ -914,8 +991,7 @@ impl BrushLibraryHost {
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibraryRows, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryRows.key()));
         self.rows_scroll.paint_at(out, theme, area, offset_y, scroll_hit, |out, _| {
-            let visible = list.rows(pad - offset_y, vp.height);
-            for idx in visible.clone() {
+            let visible = list.rows(pad - offset_y, vp.height);            for idx in visible.clone() {
                 paint_row(out, mount, list_node, idx, list.row(row_w, idx).translate(vp.x + pad, vp.y + pad), offset_y);
             }
             emit_offscreen_a11y(out, owner, list_node, vp, count, &visible, |idx| {
@@ -961,7 +1037,7 @@ impl BrushLibraryHost {
         let (can_reorder, row_cursor) = (lib.active_set().is_some(), self.drag_cursor_default());
         let selected = lib.brushes.iter().position(|b| b.active);
         self.paint_virtual_list(
-            frame_ctx, out, mount, vp, theme, lib.set_title.as_ref(), &empty_msg, lib.brushes.len(), selected, bottom_extra,
+            frame_ctx, out, mount, vp, theme, lib.set_title.as_ref(), &empty_msg, lib.brushes.len(), selected, bottom_extra, preview_row_height(theme, vp),
             |out, mount, list_node, idx, row_r, offset_y| {
                 let row = &lib.brushes[idx];
                 let swatch = self.resolve_swatch(state, row.id, generation);
@@ -1024,18 +1100,21 @@ impl BrushLibraryHost {
     }
 }
 
-fn picker_set_a11y(set: &layer_ui::DrawerPickerSet, r: Rect) -> accesskit::Node {
+fn preview_row_height(theme: &CapyTheme, vp: Rect) -> f32 { brush_library_row_height(theme, (vp.width - theme.metrics.drawer.padding * 2.0).max(0.0)) }
+
+fn picker_set_a11y(set: &layer_ui::DrawerPickerSet, loc: &Localizer, r: Rect) -> accesskit::Node {
     let id = match &set.key {
         layer_ui::DrawerPickerSetKey::Slot { slot } => format!("drawer-picker-set-{slot:?}"),
         layer_ui::DrawerPickerSetKey::FilterCategory { category } => format!("drawer-picker-set-{category}"),
+        layer_ui::DrawerPickerSetKey::FontGroup { group } => format!("drawer-picker-set-{group:?}"),
     };
-    let mut node = labeled_node(Role::Button, id, set.label.as_ref(), Some(r));
+    let mut node = labeled_node(Role::Button, id, set.accessible_name(loc), Some(r));
     if set.selected { node.set_selected(true); }
     node
 }
 
-fn picker_row_a11y(row: &layer_ui::DrawerPickerRow, idx: usize, r: Rect) -> accesskit::Node {
-    let mut node = labeled_node(Role::ListItem, format!("drawer-picker-row-{idx}"), row.item.label.as_ref(), Some(r));
+fn picker_row_a11y(row: &layer_ui::DrawerPickerRow, idx: usize, loc: &Localizer, r: Rect) -> accesskit::Node {
+    let mut node = labeled_node(Role::ListItem, format!("drawer-picker-row-{idx}"), row.accessible_name(loc), Some(r));
     if row.item.selected { node.set_selected(true); }
     if !row.item.enabled { node.set_disabled(); }
     node
@@ -1192,6 +1271,14 @@ fn open_library_menu(
     match node { Some(n) => upd.with_focus(n), None => upd }
 }
 
+fn open_font_menu(ctx: &CapyEventCtx<'_>, view: &BrushSettingsView, node: NodeId) -> Option<Update<AppIntent>> {
+    let row = view.drawer_picker.as_deref()?.rows.iter().find(|row| item_node(picker_row_item(&row.key), FormTarget::Activate) == Some(node))?;
+    let item @ LibraryItem::FontRow(font) = picker_row_item(&row.key) else { return None };
+    let menu = row.menu(&presented_snap(ctx)?.settings.localization)?;
+    let anchor = ctx.state().brush_settings.library.font_rects.borrow().iter().find(|(known, _)| *known == font).map_or(Rect::ZERO, |(_, rect)| *rect);
+    Some(open_library_menu(ctx, item, menu, anchor, None, Some(node)))
+}
+
 fn open_node_context_menu(ctx: &CapyEventCtx<'_>, lib: &layer_ui::BrushLibraryView, loc: &Localizer, node: NodeId) -> Option<Update<AppIntent>> {
     if let Some(row) = lib.brushes.iter().find(|r| item_node(LibraryItem::Brush(r.id), FormTarget::Activate) == Some(node))
         && let Some(menu) = lib.brush_menu(row.id, loc)
@@ -1259,8 +1346,11 @@ pub(crate) fn toggle_search(ctx: &mut CapyEventCtx<'_>, _snap: &UiSnapshot, view
 pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, _rect: Rect) -> Option<ctk::LeafOffers> {
     let FormPart { item: DialogItem::Brush(BrushItem::Library(item)), target: FormTarget::Activate } = part else { return None };
     let view = presented_snap(ctx)?.brush_settings.as_deref()?;
-    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::ToolChevron(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_)) {
+    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::ToolChevron(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_) | LibraryItem::FontSet(_)) {
         return Some(GestureOffers::TAP.into());
+    }
+    if matches!(item, LibraryItem::FontRow(_)) {
+        return Some(ctk::LeafOffers::from(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, false, true)));
     }
     let lib = view.library.as_deref()?;
     let set_fixed = |set| lib.sets.iter().position(|s| s.key == set).is_some_and(|i| i < fixed_set_prefix(lib));
@@ -1330,17 +1420,22 @@ pub(crate) fn activate_item(
             ctx.state_mut().brush_settings.library.search_open = false;
             act(BrushLibraryAction::SelectDrawerPickerSet { key: layer_ui::DrawerPickerSetKey::Slot { slot } })
         }
-        LibraryItem::FilterSet(cat_hash) => {
-            let key = view.drawer_picker.as_deref()?.sets.iter().find(|s| picker_set_item(&s.key) == LibraryItem::FilterSet(cat_hash))?.key.clone();
+        LibraryItem::FilterSet(_) | LibraryItem::FontSet(_) => {
+            let key = view.drawer_picker.as_deref()?.sets.iter().find(|s| picker_set_item(&s.key) == item)?.key.clone();
             ctx.state_mut().brush_settings.library.search_open = false;
             act(BrushLibraryAction::SelectDrawerPickerSet { key })
+        }
+        LibraryItem::FontFavorite(_) => {
+            let action = font_row(view, item)?.favorite_action(loc)?.action;
+            ctx.state_mut().brush_settings.library.font_swipe.close();
+            Some(Update::intent(AppIntent::from(action)).with_rebuild())
         }
         LibraryItem::ToolChevron(_) => {
             Some(Update::intent(AppIntent::from(UiAction::Phone {
                 action: layer_ui::PhoneAction::SelectionToolBar,
             })))
         }
-        LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => {
+        LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) | LibraryItem::FontRow(_) => {
             let row = ctx.snapshot()?.brush_settings.as_deref()?.drawer_picker.as_deref()?
                 .rows.iter().find(|r| picker_row_item(&r.key) == item && r.item.enabled)?;
             let action = match layer_ui::ControlOffers::tool_choice_surface(&row.item.action) {
@@ -1353,7 +1448,26 @@ pub(crate) fn activate_item(
     }
 }
 
+fn font_row(view: &BrushSettingsView, item: LibraryItem) -> Option<&layer_ui::DrawerPickerRow> {
+    let (LibraryItem::FontRow(font) | LibraryItem::FontFavorite(font)) = item else { return None };
+    view.drawer_picker.as_deref()?.rows.iter().find(|row| picker_row_item(&row.key) == LibraryItem::FontRow(font))
+}
+
+pub(crate) fn trying_fonts(snap: &UiSnapshot) -> Option<&DrawerPickerView> {
+    snap.brush_settings.as_deref()?.drawer_picker.as_deref().filter(|picker| picker.picker == DrawerPicker::Fonts)
+}
+
+pub(crate) fn font_drawer_takes(fonts: &DrawerPickerView, focused: Option<NodeId>, by_key: bool, key: &KeyPress) -> bool {
+    let items = fonts.sets.iter().map(|set| picker_set_item(&set.key)).chain(fonts.rows.iter().map(|row| picker_row_item(&row.key)));
+    let holds = |node| items.map(|item| item_node(item, FormTarget::Activate)).any(|item| item == Some(node));
+    focused.is_some_and(holds) && !key.modifiers.chorded() && (
+        matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN | KEYSYM_TAB) || context_menu_key(key)
+            || by_key && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)
+    )
+}
+
 pub(crate) fn holds_row_menu(snap: &UiSnapshot, item: LibraryItem) -> bool {
+    if snap.brush_settings.as_deref().is_some_and(|view| font_row(view, item).is_some()) { return true; }
     let Some(lib) = library_view(Some(snap)) else { return false };
     match item {
         LibraryItem::Brush(id) => lib.brushes.iter().any(|r| r.id == id),
@@ -1366,7 +1480,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, item: LibraryItem, loc: &Localiz
     let lib = view.library.as_deref();
     match item {
         LibraryItem::Back => Some(view.back_tooltip.to_string()),
-        LibraryItem::Search => Some(loc.text(if view.drawer_picker.is_some() { MessageId::WORKSPACE_PICKER_SEARCH_HINT } else { MessageId::BRUSH_LIBRARY_SEARCH }).to_string()),
+        LibraryItem::Search => Some(loc.text(view.drawer_picker.as_deref().map_or(MessageId::BRUSH_LIBRARY_SEARCH, |picker| picker.picker.search_hint())).to_string()),
         LibraryItem::Recent => Some(loc.text(MessageId::BRUSH_LIBRARY_RECENT).to_string()),
         LibraryItem::NewSet => Some(loc.text(MessageId::BRUSH_LIBRARY_NEW_SET).to_string()),
         LibraryItem::Brush(id) => lib.and_then(|l| l.brushes.iter().find(|r| r.id == id)).map(|r| {
@@ -1375,8 +1489,8 @@ pub(crate) fn tooltip(view: &BrushSettingsView, item: LibraryItem, loc: &Localiz
         LibraryItem::BrushChevron(_) => Some(layer_ui::CommandId::EditBrush.localized_label(loc).to_string()),
         LibraryItem::ToolChevron(_) => Some(layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc).to_string()),
         LibraryItem::Set(set) => lib.and_then(|l| l.sets.iter().find(|s| s.key == set)).map(|s| s.label.to_string()),
-        LibraryItem::ToolSet(_) | LibraryItem::FilterSet(_) => view.drawer_picker.as_deref().and_then(|p| p.sets.iter().find(|s| picker_set_item(&s.key) == item)).map(|s| s.label.to_string()),
-        LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => view.drawer_picker.as_deref().and_then(|p| p.rows.iter().find(|r| picker_row_item(&r.key) == item)).map(|r| r.item.disabled_reason.as_deref().or(r.item.tooltip.as_deref()).unwrap_or(&r.item.label).to_string()),
+        LibraryItem::ToolSet(_) | LibraryItem::FilterSet(_) | LibraryItem::FontSet(_) => view.drawer_picker.as_deref().and_then(|p| p.sets.iter().find(|s| picker_set_item(&s.key) == item)).map(|s| s.label.to_string()),
+        LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) | LibraryItem::FontRow(_) => view.drawer_picker.as_deref().and_then(|p| p.rows.iter().find(|r| picker_row_item(&r.key) == item)).map(|r| r.item.disabled_reason.as_deref().or(r.item.tooltip.as_deref()).unwrap_or(&r.item.label).to_string()),
         _ => None,
     }
 }
@@ -1386,14 +1500,15 @@ pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect:
     let Some(FormPart { item: DialogItem::Brush(BrushItem::Library(lib_item)), .. }) = part else { return Update::consumed() };
     let mut upd = cancel_drag(ctx).unwrap_or_else(Update::consumed);
     let Some(snap) = presented_snap(ctx) else { return upd };
-    let Some(lib) = library_view(Some(snap)) else { return upd };
     let loc = &snap.settings.localization;
     let anchor = pos.map_or(rect, ctk::overlay::pointer_anchor);
-    let menu = match lib_item {
-        LibraryItem::Brush(id) => lib.brush_menu(id, loc),
-        LibraryItem::Set(set) => lib.set_menu(set, loc),
+    let font = snap.brush_settings.as_deref().and_then(|view| font_row(view, lib_item)?.menu(loc));
+    let lib = library_view(Some(snap));
+    let menu = font.or_else(|| match (lib_item, lib?) {
+        (LibraryItem::Brush(id), lib) => lib.brush_menu(id, loc),
+        (LibraryItem::Set(set), lib) => lib.set_menu(set, loc),
         _ => None,
-    };
+    });
     let Some(menu) = menu else { return upd };
     upd.merge(open_library_menu(ctx, lib_item, menu, anchor, hit, item_node(lib_item, FormTarget::Activate)));
     if pos.is_some() { upd.with_release() } else { upd }
@@ -1482,9 +1597,21 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
         });
     }
 
+    if let Some((item @ LibraryItem::FontRow(font), target)) = lib_item {
+        if matches!(ev.gesture, Some(GestureIntent::Drag(_) | GestureIntent::Hold)) { return begin_font_swipe(ctx, font, ev); }
+        return button_pointer_update(ev, || {
+            let host = &mut ctx.state_mut().brush_settings.library;
+            let was_swiped = host.font_swipe.is_open(&font);
+            host.close_all_swipes();
+            let anchor = hit.and_then(|h| ctx.rect_of(h)).unwrap_or_default();
+            let upd = if was_swiped { Update::consumed().with_a11y_changed() } else { activate_item(ctx, item, target, hit, anchor).unwrap_or_else(Update::consumed) };
+            with_item_focus(upd, item, FormTarget::Activate)
+        });
+    }
+
     if let Some((item, target)) = lib_item {
         return button_pointer_update(ev, || {
-            if !matches!(item, LibraryItem::BrushSwipeAction(..) | LibraryItem::SetSwipeAction(..)) {
+            if !matches!(item, LibraryItem::BrushSwipeAction(..) | LibraryItem::SetSwipeAction(..) | LibraryItem::FontFavorite(_)) {
                 ctx.state_mut().brush_settings.library.close_all_swipes();
             }
             let anchor = hit.and_then(|h| ctx.rect_of(h)).unwrap_or_default();
@@ -1501,6 +1628,17 @@ impl BrushLibraryHost {
     fn field_mut_is_selecting(&self, item: LibraryItem) -> bool {
         if item == LibraryItem::Search { self.search.is_selecting() } else { self.rename.is_selecting() }
     }
+}
+
+fn begin_font_swipe(ctx: &mut CapyEventCtx<'_>, font: u64, ev: &PointerEvent) -> Update<AppIntent> {
+    let host = &mut ctx.state_mut().brush_settings.library;
+    host.font_swipe.close_unless(|open, _| *open == font);
+    if !allows_drag_scroll(ev.source) || ev.gesture != Some(GestureIntent::Drag(GestureAxis::Horizontal)) { return Update::consumed(); }
+    let rect = host.font_rects.borrow().iter().find(|(known, _)| *known == font).map(|(_, rect)| *rect).unwrap_or_default();
+    let policy = BrushSwipePolicy::new(1, true, if rect.width > 0.0 { rect.width } else { default_row_width() });
+    let origin = policy.offset(0.0, -host.font_swipe.grab(font)).max(0.0);
+    host.drag = Some(LibraryDrag::FontSwipe(SwipeDrag { reorder: ReorderDrag::pickup(font, ev, rect), origin, policy }));
+    Update::consumed().with_capture()
 }
 
 fn begin_brush_drag(ctx: &mut CapyEventCtx<'_>, id: u32, ev: &PointerEvent) -> Update<AppIntent> {
@@ -1594,7 +1732,10 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
         return upd.with_rebuild();
     }
     let snap = presented_snap(ctx).cloned();
-    let Some(lib) = library_view(snap.as_ref()) else { return cancel_drag(ctx).map_or_else(Update::ignored, Update::with_release) };
+    let lib = library_view(snap.as_ref());
+    if lib.is_none() && !matches!(ctx.state().brush_settings.library.drag, Some(LibraryDrag::FontSwipe(_))) {
+        return cancel_drag(ctx).map_or_else(Update::ignored, Update::with_release);
+    }
     let external_chip = external_tool_set_chip_at(ctx, ev.pos);
     let panel_bounds = ctx.state().brush_settings.library.panel_bounds.get();
     let list_bounds = ctx.state().brush_settings.library.list_bounds.get();
@@ -1613,7 +1754,14 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
             if keep { host.drag = Some(drag); }
             upd
         }
+        LibraryDrag::FontSwipe(swipe) => {
+            let host = &mut ctx.state_mut().brush_settings.library;
+            let (keep, upd) = step_swipe(swipe, &mut host.font_swipe, ev);
+            if keep { host.drag = Some(drag); }
+            upd
+        }
         LibraryDrag::BrushReorder { reorder, from_index, source_set, copy, pulled, drop, spring, .. } => {
+            let Some(lib) = lib else { return Update::ignored() };
             let id = *reorder.source();
             let prev_spring = *spring;
             if !panel_bounds.contains(ev.pos) && external_chip.is_none() {
@@ -1703,6 +1851,7 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
             }
         }
         LibraryDrag::SetReorder { reorder, from_index, horizontal, drop, .. } => {
+            let Some(lib) = lib else { return Update::ignored() };
             let set = *reorder.source();
             let Some(step) = reorder.track(ev, || 0).intents_iter().next().copied() else {
                 ctx.state_mut().brush_settings.library.drag = Some(drag);
@@ -1808,6 +1957,16 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
     {
         return upd;
     }
+    if let Some(fonts) = picker.filter(|picker| picker.picker == DrawerPicker::Fonts)
+        && let Some(at) = fonts.rows.iter().position(|row| focused.is_some() && item_node(picker_row_item(&row.key), FormTarget::Activate) == focused)
+    {
+        if context_menu_key(key) { return open_font_menu(ctx, view, focused.unwrap()).unwrap_or_else(Update::ignored); }
+        if key.modifiers.alt || key.modifiers.primary() || !matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) { return Update::ignored(); }
+        let next = if key.keysym == KEYSYM_UP { at.checked_sub(1) } else { Some(at + 1) };
+        let Some(row) = next.and_then(|next| fonts.rows.get(next)) else { return Update::consumed() };
+        ctx.state().brush_settings.library.row_reveal.request((), RevealAlign::Nearest);
+        return with_item_focus(Update::intent(AppIntent::from(row.item.action.clone())).with_rebuild(), picker_row_item(&row.key), FormTarget::Activate);
+    }
     let Some(lib) = lib else { return Update::ignored() };
     if context_menu_key(key) && let Some(node) = focused
         && let Some(upd) = open_node_context_menu(ctx, lib, &snap.as_ref().unwrap().settings.localization, node)
@@ -1889,7 +2048,10 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
     if lib.is_none() && view.drawer_picker.is_none() { return None; }
     match req.action {
         Action::Click => click_node(ctx, req.target_node),
-        Action::ShowContextMenu => open_node_context_menu(ctx, lib?, &snap.settings.localization, req.target_node),
+        Action::ShowContextMenu => match lib {
+            Some(lib) => open_node_context_menu(ctx, lib, &snap.settings.localization, req.target_node),
+            None => open_font_menu(ctx, view, req.target_node),
+        },
         Action::CustomAction => {
             let lib = lib?;
             let Some(ActionData::CustomAction(action_id)) = req.data else { return None };

@@ -551,6 +551,7 @@ pub struct PanelSharedData {
     brush_request_generations: HashMap<u32, u64>,
     pub toolbar_stamp: AsyncResult<(u64, u32, u32, f32, f32)>,
     pub filter_preview_textures: AsyncResults<u64, u64>,
+    pub font_pictures: AsyncResults<u64, crate::FontPictureTexture>,
     pub waveform_texture: AsyncResult<(u64, u64, u32, u32)>,
     pub desired_waveform_key: Option<u64>,
     pub proof_texture: AsyncResult<()>,
@@ -570,6 +571,9 @@ impl PanelSharedData {
     pub(crate) fn brush_swatch_needs_request(&self, id: u32, generation: u64) -> bool {
         self.brush_swatches.peek(&id).is_none()
             || id >= layer_ui::OWN_BRUSH_FIRST && self.brush_request_generations.get(&id) != Some(&generation)
+    }
+    pub fn font_picture(&self, pick: &layer_ui::fonts::FontPick, sample: u64) -> Option<crate::FontPictureTexture> {
+        self.font_pictures.get(&ctk::hash_key(pick)).copied().filter(|picture| picture.sample == 0 || picture.sample == sample)
     }
     pub fn filter_preview_texture(&self, id: &str) -> Option<u64> {
         self.filter_preview_textures.get(&ctk::hash_key(id)).copied()

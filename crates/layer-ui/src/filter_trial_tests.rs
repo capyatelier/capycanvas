@@ -1792,3 +1792,54 @@ fn posterize_slider_puts_ten_levels_at_the_middle_of_its_track() {
     assert!(fill(3.) > 0.2 && fill(6.) > 0.35, "small counts get room: 3 at {}, 6 at {}", fill(3.), fill(6.));
     let _ = s.discard_trial();
 }
+
+#[test]
+fn enter_accepts_every_open_try_as_its_check_mark_does() {
+    let text_try = |command| {
+        let mut s = finished_text("Sea house", TextFlow::Horizontal);
+        invoke(&mut s, command);
+        pull_handle(&mut s, 0, [6., -14.]);
+        s
+    };
+    let simplify_try = || {
+        let (mut s, _) = shaky_line_session();
+        invoke(&mut s, CommandId::SimplifyPaths);
+        set_simplify(&mut s, 0.6);
+        s
+    };
+    let filter_try = || {
+        let mut s = finished_text("Sea house", TextFlow::Horizontal);
+        try_filter(&mut s, "gaussian_blur");
+        s
+    };
+    let kept = |s: &UiSession<Recorder>| {
+        let scene = s.engine.document().scene();
+        scene.order().iter().map(|&layer| (scene.occurrence(layer).unwrap().kind(), scene.vector_layer(layer).map(|object| {
+            object.records().map(|(_, record)| (record.path().map(|path| path.geometry.anchor_count()), format!("{:?}", record.text().map(|text| &text.steps)))).collect::<Vec<_>>()
+        }))).collect::<Vec<_>>()
+    };
+    let check_mark = |s: &UiSession<Recorder>| match (&s.filter_trial, &s.vector_simplify, &s.text_shape) {
+        (Some(trial), ..) => UiAction::Effect { action: EffectAction::ApplyTrial { serial: trial.serial } },
+        (_, Some(draft), _) => UiAction::SimplifyPaths { id: draft.id, action: SimplifyPathsAction::Apply },
+        (.., draft) => UiAction::TextShape { id: draft.as_ref().unwrap().id, action: TextShapeAction::Apply },
+    };
+    let tries: [(&str, &dyn Fn() -> UiSession<Recorder>); 4] =
+        [("Bend", &|| text_try(CommandId::BendText)), ("Distort", &|| text_try(CommandId::DistortText)), ("Simplify", &simplify_try), ("a filter", &filter_try)];
+    for (what, start) in tries {
+        let (mut by_key, mut by_check) = (start(), start());
+        let (steps, before) = (by_key.engine.undo_len(), kept(&by_key));
+        assert!(by_key.published_command(CommandId::ApplyTransform).enabled, "{what}: menus and the shortcut list offer it");
+        key(&mut by_key, "Enter", true, false, true);
+        key(&mut by_key, "Enter", false, false, true);
+        assert!(by_key.trying() && by_key.engine.undo_len() == steps, "{what}: a text field keeps its own Enter");
+        assert!(key(&mut by_key, "Enter", true, false, false).handled);
+        key(&mut by_key, "Enter", false, false, false);
+        let done = check_mark(&by_check);
+        by_check.dispatch(done).unwrap();
+        assert!(!by_key.trying() && !by_key.typing.open(), "{what}: Enter closes the try and starts nothing else");
+        assert_eq!((by_key.engine.undo_len(), by_check.engine.undo_len()), (steps + 1, steps + 1), "{what}");
+        assert_ne!(kept(&by_key), before, "{what}");
+        assert_eq!(kept(&by_key), kept(&by_check), "{what}: Enter keeps what the check mark keeps");
+        assert!(!by_key.published_command(CommandId::ApplyTransform).enabled, "{what}: nothing is left to accept");
+    }
+}

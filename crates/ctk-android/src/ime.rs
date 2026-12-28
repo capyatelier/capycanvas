@@ -9,6 +9,7 @@ pub(crate) const CONNECTION_PREEDIT: i32 = 0;
 pub(crate) const CONNECTION_COMMIT: i32 = 1;
 pub(crate) const CONNECTION_FINISH: i32 = 2;
 pub(crate) const CONNECTION_DELETE: i32 = 3;
+pub(crate) const CONNECTION_COMPOSE_AGAIN: i32 = 4;
 
 const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
@@ -20,17 +21,22 @@ const TYPE_CLASS_NUMBER: i32 = 0x2;
 const TYPE_NUMBER_FLAG_SIGNED: i32 = 0x1000;
 const TYPE_NUMBER_FLAG_DECIMAL: i32 = 0x2000;
 const TYPE_TEXT_FLAG_NO_SUGGESTIONS: i32 = 0x80000;
+const TYPE_TEXT_FLAG_CAP_SENTENCES: i32 = 0x4000;
+const TYPE_TEXT_FLAG_MULTI_LINE: i32 = 0x20000;
+const IME_ACTION_NONE: i32 = 0x1;
 const IME_ACTION_SEARCH: i32 = 0x3;
 const IME_ACTION_DONE: i32 = 0x6;
 const IME_FLAG_NO_EXTRACT_UI: i32 = 0x1000_0000;
 const IME_FLAG_NO_FULLSCREEN: i32 = 0x0200_0000;
 
 pub(crate) fn connection_edit(kind: i32, text: String, before: i32, after: i32) -> Option<ImeEdit> {
+    let [first, last] = [before, after].map(|at| at.max(0) as usize);
     Some(match kind {
         CONNECTION_PREEDIT => ImeEdit::Preedit { text, cursor: None },
         CONNECTION_COMMIT => ImeEdit::Commit(text),
         CONNECTION_FINISH => ImeEdit::EndComposition,
-        CONNECTION_DELETE => ImeEdit::DeleteSurrounding { before: before.max(0) as usize, after: after.max(0) as usize },
+        CONNECTION_DELETE => ImeEdit::DeleteSurrounding { before: first, after: last },
+        CONNECTION_COMPOSE_AGAIN => ImeEdit::ComposeAgain(first..last),
         _ => return None,
     })
 }
@@ -100,6 +106,7 @@ impl EditorState {
     pub(crate) fn of(composer: &ImeComposer) -> Self {
         let (input_type, action) = match composer.state().purpose {
             TextFieldKind::Text => (TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS, IME_ACTION_DONE),
+            TextFieldKind::Multiline => (TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_MULTI_LINE | TYPE_TEXT_FLAG_CAP_SENTENCES, IME_ACTION_NONE),
             TextFieldKind::Search => (TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS, IME_ACTION_SEARCH),
             TextFieldKind::Number => (TYPE_CLASS_NUMBER | TYPE_NUMBER_FLAG_SIGNED | TYPE_NUMBER_FLAG_DECIMAL, IME_ACTION_DONE),
         };
@@ -132,6 +139,9 @@ mod tests {
             (CONNECTION_PREEDIT, "ñ", 0, 0),
             (CONNECTION_FINISH, "", 0, 0),
             (CONNECTION_FINISH, "", 0, 0),
+            (CONNECTION_COMPOSE_AGAIN, "", 2, 8),
+            (CONNECTION_PREEDIT, "worlds", 0, 0),
+            (CONNECTION_FINISH, "", 0, 0),
         ];
         let mut states = Vec::new();
         let stream: Vec<_> = calls.into_iter().filter_map(|(kind, text, before, after)| {
@@ -147,11 +157,14 @@ mod tests {
             (0, Some("world"), None),
             (0, None, Some("ñ")),
             (0, Some("ñ"), None),
+            (7, None, Some("worlds")),
+            (0, Some("worlds"), None),
         ]);
         assert_eq!((states[1].text.as_str(), states[1].selection, states[1].composing), ("Hi wor", [6, 6], [3, 6]));
         assert_eq!((states[2].text.as_str(), states[2].composing), ("Hiwor", [2, 5]));
         let last = states.last().unwrap();
-        assert_eq!((last.text.as_str(), last.selection, last.composing), ("Hiworldñ", [8, 8], [-1, -1]));
+        assert_eq!((last.text.as_str(), last.selection, last.composing), ("Hiworlds", [8, 8], [-1, -1]));
+        assert_eq!((states[7].text.as_str(), states[7].composing), ("Hiworldñ", [2, 8]));
         assert_eq!(last.input_type & TYPE_CLASS_TEXT, TYPE_CLASS_TEXT);
     }
 
@@ -184,5 +197,9 @@ mod tests {
         assert_eq!(number.input_type & 0xf, TYPE_CLASS_NUMBER);
         composer.set_state(ctk::ImeCursorState { enabled: true, purpose: TextFieldKind::Search, ..Default::default() });
         assert_eq!(EditorState::of(&composer).ime_options & 0xff, IME_ACTION_SEARCH);
+        composer.set_state(ctk::ImeCursorState { enabled: true, purpose: TextFieldKind::Multiline, ..Default::default() });
+        let paragraphs = EditorState::of(&composer);
+        assert_eq!(paragraphs.ime_options & 0xff, IME_ACTION_NONE);
+        assert_ne!(paragraphs.input_type & TYPE_TEXT_FLAG_MULTI_LINE, 0);
     }
 }

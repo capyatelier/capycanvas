@@ -127,6 +127,14 @@ impl HostServices for WebHostServices {
         Ok(Some(layer_host::PaperStore::browser()))
     }
 
+    fn font_store(&self) -> Result<Option<layer_host::FontStore>, String> {
+        Ok(Some(layer_host::FontStore::browser()))
+    }
+
+    fn device_fonts(&self) -> Option<layer_ui_owner::DeviceFonts> {
+        Some(layer_ui_owner::DeviceFonts)
+    }
+
     fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
         self.packaged_files.clone()
     }

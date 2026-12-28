@@ -1002,6 +1002,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
         LayerCanvasTool::Figure { shape: FigureShape::Star, paint: FigurePaint::Outline },
         LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline },
         LayerCanvasTool::Ruler { kind: RulerKind::Straight },
+        LayerCanvasTool::Text,
     ];
 
     for phone in [false, true] {
@@ -1142,6 +1143,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                     | LayerCanvasTool::PaintUnfilled { .. }
                     | LayerCanvasTool::Region { fill: true, .. }
                     | LayerCanvasTool::Gradient { .. }
+                    | LayerCanvasTool::Text
                     | LayerCanvasTool::Figure { .. } => {
                         let mut s = make_sketch(phone, vector);
                         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
@@ -1717,6 +1719,7 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
         ("ruler", "ruler", vec![
             UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Straight } } },
         ]),
+        ("text", "text", vec![UiAction::Invoke { command: CommandId::Text }]),
         ("move", "move", vec![UiAction::Invoke { command: CommandId::Move }]),
         ("zoom", "zoom", vec![UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Zoom } }]),
         ("vector_eraser", "vector_eraser", vec![
@@ -1920,7 +1923,7 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
             "enclose_fill", "figure/ellipse", "figure/line", "figure/path", "figure/polygon",
             "figure/rectangle", "figure/star", "fill", "gradient", "lasso_fill", "move", "paint_unfilled",
             "ruler", "select/auto", "select/brush", "select/color", "select/ellipse",
-            "select/lasso", "select/polygon", "select/rectangle", "select/tonal", "vector_eraser", "zoom",
+            "select/lasso", "select/polygon", "select/rectangle", "select/tonal", "text", "vector_eraser", "zoom",
         ]
     );
 }

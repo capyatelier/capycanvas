@@ -30,6 +30,7 @@ use layer_ui_kit::components::header::ids::FloatingPanelId;
 use crate::SliderId;
 use crate::a11y;
 use crate::bubbles::BubblesController;
+use crate::canvas_text::{CanvasText, CanvasTextKey, ime_write};
 use crate::header::{HeaderPart, window_control_probes};
 use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
@@ -1079,7 +1080,18 @@ impl<'a> CapyEventCtx<'a> {
                 Some(ctk::Update::intent(AppIntent::from(action)))
             }
             PanelPart::Menu { .. } => crate::panels::menu_part_update(part, rect, mount, self.state.snapshot.as_deref()?),
-            other => other.button_action().cloned().map(|action| ctk::Update::intent(AppIntent::from(action))),
+            other => {
+                let action = other.button_action()?;
+                let typing = self.state.snapshot.as_ref().is_some_and(|snap| snap.text_typing.is_some());
+                let inner = match action { UiAction::Control { input } => input.inner_action().unwrap_or(action), action => action.unscoped() };
+                let action = match inner {
+                    UiAction::Text { action: layer_ui::TextAction::Fonts { beside: None, layer } } if !typing => UiAction::Text { action: layer_ui::TextAction::Fonts {
+                        layer: *layer, beside: Some([rect.x, rect.y, rect.width, rect.height].map(|side| side.round() as i32)),
+                    } },
+                    _ => action.clone(),
+                };
+                Some(ctk::Update::intent(AppIntent::from(action)))
+            }
         }
     }
     pub(crate) fn now_ns(&self) -> u64 { self.now_ns }
@@ -1137,6 +1149,7 @@ pub struct WorkspaceHost {
     inputs: ctk::retained::InputLayouts<LayoutTree>, scroll_offsets: Vec<ScrollHitOffset>,
     pending_layer_context: Option<PendingLayerContext>,
     text_edit_target: Option<NodeId>,
+    canvas_text: CanvasText,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
     snapped_pointer_capture: bool,
@@ -1170,7 +1183,7 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
-            pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
+            pending_layer_context: None, text_edit_target: None, canvas_text: CanvasText::default(), key_modifiers: KeyModifiers::default(), repaint_panel: None,
             snapped_pointer_capture: false,
             edge_back: ctk::EdgeBackTrack::default(),
         }
@@ -1414,8 +1427,35 @@ impl WorkspaceHost {
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         self.state.sync_scroll_offset(key, offset_y)
     }
+    fn typing_on_canvas(&self) -> bool {
+        self.canvas_text.is_open() && !self.text_input_active() && self.state.panels.inline_rename_editor().is_none()
+            && !self.state.snapshot.as_deref().is_some_and(|snap| snap.command_search.is_some() || crate::overlays::modal_open(snap))
+    }
+    fn send_canvas_text(&mut self, action: layer_ui::TextAction, now_ns: u64) -> UiEventOutcome {
+        self.canvas_text.send(&action, self.peek_action_seq());
+        self.dispatch_menu_action(UiAction::Text { action }, now_ns)
+    }
+    fn canvas_text_key(&mut self, key: &KeyPress, now_ns: u64) -> Option<UiEventOutcome> {
+        if key.keysym == KEYSYM_ESCAPE || self.popup_takes_keys() || !self.typing_on_canvas() { return None; }
+        let (focused, by_key) = (self.components.focused_node(), self.components.focus().focus_visible());
+        if let Some(fonts) = self.state.snapshot.as_deref().and_then(crate::brush_library::trying_fonts) {
+            if crate::brush_library::font_drawer_takes(fonts, focused, by_key, key) { return None; }
+            self.components.set_focus_with_modality(None, by_key);
+        }
+        Some(match self.canvas_text.key(key)? {
+            CanvasTextKey::Action(action) => self.send_canvas_text(action, now_ns),
+            CanvasTextKey::Paste => UiEventOutcome {
+                ops: vec![AppOutputOp::Effect(Effect::ReadClipboardText(a11y::DRAWING_CANVAS_NODE_ID))], consumed: true, ..Default::default()
+            },
+        })
+    }
     pub fn ime_state(&mut self) -> ImeCursorState {
         self.sync_ime_composing();
+        let sheet_open = self.state.snapshot.as_deref().is_some_and(|snapshot| snapshot.active_phone_sheet.is_some());
+        if !sheet_open && self.typing_on_canvas() && let Some(state) = self.canvas_text.ime_state() {
+            let fonts_take_its_place = self.state.snapshot.as_deref().is_some_and(|snap| snap.brush_settings.as_deref().is_some_and(|view| view.phone) && crate::brush_library::trying_fonts(snap).is_some());
+            return if fonts_take_its_place { ImeCursorState::default() } else { state };
+        }
         if self.state.gallery_rename.is_open()
             && let Some(state) = self.state.gallery_rename.ime_state()
         {
@@ -1680,6 +1720,15 @@ impl WorkspaceHost {
         let evicted = shared.filter_preview_textures.retain(|key, existing| *key == id || *existing != tex);
         shared.filter_preview_textures.insert(id, tex) | evicted
     }
+    pub fn set_font_picture(&mut self, id: u64, picture: crate::FontPictureTexture) {
+        let pictures = &mut self.state.panels.shared.font_pictures;
+        pictures.retain(|key, existing| *key == id || existing.texture != picture.texture);
+        pictures.insert(id, picture);
+    }
+    pub fn release_font_picture(&mut self, texture: u64) {
+        self.state.panels.shared.font_pictures.retain(|_, existing| existing.texture != texture);
+    }
+    pub fn forget_font_pictures(&mut self) { self.state.panels.shared.font_pictures.retain(|_, _| false); }
     pub fn set_brush_pad(&mut self, texture: Option<u64>) {
         self.state.brush_settings.pad.set(texture);
     }
@@ -1829,6 +1878,7 @@ impl WorkspaceHost {
             || self.popup_takes_keys()
             || self.popup_open()
             || self.text_input_active()
+            || self.typing_on_canvas()
             || self.phone_sheet_blocks_gallery_back()
         {
             return None;
@@ -1989,6 +2039,7 @@ impl WorkspaceHost {
         let blocks_gallery_scrub = self.gallery_is_screen()
             || self.popup_takes_keys()
             || self.text_input_active()
+            || self.typing_on_canvas()
             || self.phone_sheet_blocks_gallery_back()
             || self.has_mounted_transient();
         let hero_doc_aspect = crate::scene::active_document_size(&self.state, self.state.snapshot.as_deref())
@@ -2550,7 +2601,7 @@ impl WorkspaceHost {
         let snapped = matches!(phase, ctk::KeyPhase::Down(_))
             .then(|| self.snap_screen_switch_and_rebuild(now_ns))
             .flatten();
-        let out = self.key_press_inner(key, phase, now_ns);
+        let out = self.canvas_text_key(key, now_ns).unwrap_or_else(|| self.key_press_inner(key, phase, now_ns));
         merge_snapped_outcome(snapped, out)
     }
     fn dismiss_top_layer(&mut self, phase: ctk::KeyPhase, now_ns: u64, is_escape: bool) -> Option<UiEventOutcome> {
@@ -2679,6 +2730,10 @@ impl WorkspaceHost {
                     ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close }))],
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                 });
+            }
+            let session_closes_more = is_escape && snap.customization.has_drawer();
+            if self.typing_on_canvas() && !session_closes_more && phase != ctk::KeyPhase::Repeat {
+                return Some(self.send_canvas_text(layer_ui::TextAction::Done, now_ns));
             }
         }
         None
@@ -2850,6 +2905,7 @@ impl WorkspaceHost {
         let modal_active = self.popup_takes_keys()
             && self.active_menu_popup().is_none()
             && !self.state.snapshot.as_deref().is_some_and(crate::overlays::key_capture);
+        if !matches!(command, CommandId::Undo | CommandId::Redo) && let Some(typed) = self.canvas_text_key(&key, now_ns) { return Some(typed); }
         if self.text_input_active() || modal_active || (*command == CommandId::SelectAll && self.is_gallery_settled()) {
             let mut edited = self.key_event(&key, now_ns);
             edited.consumed = true;
@@ -2887,11 +2943,13 @@ impl WorkspaceHost {
                 ops: vec![AppOutputOp::Action(SessionCommand::Ui(action))], consumed: true, needs_rebuild: true, ..Default::default()
             });
         }
+        if node == a11y::DRAWING_CANVAS_NODE_ID && self.typing_on_canvas() { return self.send_canvas_text(layer_ui::TextAction::Paste { text }, now_ns); }
         if self.components.focused_node() != Some(node) { return UiEventOutcome::default(); }
         self.ime_event(&ImeEvent { commit: Some(text), ..ImeEvent::default() }, now_ns)
     }
 
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
+        if self.typing_on_canvas() { return self.send_canvas_text(layer_ui::TextAction::Write { write: ime_write(ime) }, now_ns); }
         if !self.text_input_active() { return UiEventOutcome::default(); }
         let Some(owner) = self.focused_input_owner() else { return UiEventOutcome::default() };
         let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
@@ -3026,6 +3084,7 @@ impl WorkspaceHost {
     }
 
     fn present_snapshot(&mut self, mut next: Arc<UiSnapshot>, job_due: bool, now_ns: u64) -> bool {
+        self.canvas_text.sync(&next);
         let asks = crate::dialogs::OpenDialog::of(&next).is_some() || pending_close_confirm(&next.host.requests).is_some();
         let running = self.state.running_job.clone();
         let may_show = running.is_some() || !asks;

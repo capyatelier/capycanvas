@@ -8,7 +8,7 @@ pub struct LayoutOrigin<'a> {
 }
 
 type Upgrade = fn(&mut DockLayout, &LayoutOrigin) -> Result<(), String>;
-const UPGRADES: &[Upgrade] = &[gallery_button, sketch_fill_button, paint_one_finger_drag, paint_brush_controls];
+const UPGRADES: &[Upgrade] = &[gallery_button, sketch_fill_button, paint_one_finger_drag, paint_brush_controls, text_tool];
 pub(super) const CURRENT: u32 = UPGRADES.len() as u32;
 pub(super) fn none(upgrades: &u32) -> bool {
     *upgrades == 0
@@ -110,4 +110,22 @@ fn paint_brush_controls(layout: &mut DockLayout, origin: &LayoutOrigin) -> Resul
     }
     layout.set_panel_visible(id, true)?;
     WorkspacePreset::stack_paint_sliders(layout, id)
+}
+
+fn text_tool(layout: &mut DockLayout, origin: &LayoutOrigin) -> Result<(), String> {
+    let text = command(CommandId::Text);
+    let after = ToolbarControl::ToolSlot {
+        slot: match origin.preset {
+            WorkspacePreset::Illustrator => ToolSlotId::Figure,
+            WorkspacePreset::Photographer => ToolSlotId::PhotoFill,
+            WorkspacePreset::Painter => return Ok(()),
+        },
+    };
+    if layout.has_tool(text) {
+        return Ok(());
+    }
+    let Ok(tools) = layout.panel(Panel::Toolbar) else { return Ok(()) };
+    let Some(at) = tools.tiles().iter().position(|tile| tile.control == after) else { return Ok(()) };
+    let before = tools.tiles().get(at + 1).map(|tile| tile.id);
+    layout.insert_tools(Panel::Toolbar, before, &[text])
 }

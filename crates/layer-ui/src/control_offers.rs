@@ -432,6 +432,10 @@ impl OfferBuilder {
         match &control.kind {
             PropertyKind::Number { .. } => { self.push_action(target, effect_number_template(layer, key)); self.push_action(target, UiAction::Effect { action: EffectAction::Reset { layer, key: key.clone() } }); }
             PropertyKind::Choice { .. } if control.paper.is_some() => self.push_action(target, UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }),
+            PropertyKind::Choice { .. } if let Some(font) = &control.font => {
+                self.push_action(target, FontRowView::choose(layer));
+                if font.original.is_some() { self.push_action(target, FontRowView::use_original(layer)); }
+            }
             PropertyKind::Choice { options } => for i in 0..options.len() { self.push_action(target, UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Choice(i as u32) } }); },
             PropertyKind::Toggle => for v in [false, true] { self.push_action(target, UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Toggle(v) } }); },
             PropertyKind::Color { .. } => self.push_action(target, UiAction::Effect { action: EffectAction::UseCurrentColor { layer, key: key.clone() } }),

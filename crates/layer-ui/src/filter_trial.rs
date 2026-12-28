@@ -13,7 +13,9 @@ pub(crate) enum ScenePreviewOwner {
     FilterTrial,
     FrequencySeparation,
     ImportCompare,
+    TextShape,
     RefineEdge,
+    OpenText,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,8 +132,30 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn trying(&self) -> bool {
-        self.filter_trial.is_some() || self.vector_simplify.is_some()
+        self.filter_trial.is_some() || self.trying_item()
     }
+
+    pub(super) fn trying_item(&self) -> bool { self.vector_simplify.is_some() || self.text_shape.is_some() }
+    pub(super) fn discard_item_trial(&mut self) -> u32 { self.discard_simplify_paths() | self.discard_text_shape() }
+
+    pub(super) fn trial_can_apply(&self) -> bool { self.trying() && self.vector_simplify.as_ref().is_none_or(|draft| draft.points_left.is_some()) }
+    pub(super) fn apply_trial(&mut self) -> Result<u32, String> {
+        if let Some(serial) = self.active_filter_trial_serial() { return self.finish_filter_trial(FilterTrialEnd::Apply { serial }); }
+        if self.vector_simplify.is_some() { self.simplify_paths_action(SimplifyPathsAction::Apply)?; } else { self.text_shape_action(TextShapeAction::Apply)?; }
+        Ok(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS)
+    }
+
+    pub(super) fn trial_handles(&self) -> Vec<[f32; 2]> {
+        self.filter_handle_overlay().map_or_else(|| self.text_shape_handles(), |overlay| overlay.handles.into_iter().map(|handle| handle.logical).collect())
+    }
+    pub(super) fn trial_handle_dragging(&self) -> bool { self.filter_handle_dragging() || self.text_shape_dragging() }
+    pub(super) fn begin_trial_handle_drag(&mut self, id: u64, kind: PointerKind, position: [f32; 2]) -> bool {
+        self.begin_filter_handle_contact(id, kind, position) || self.begin_text_shape_drag(id, kind, position)
+    }
+    pub(super) fn trial_handle_input(&mut self, id: u64, kind: PointerKind, phase: ContactPhase, position: [f32; 2]) -> Option<UiChange> {
+        self.filter_handle_input(id, kind, phase, position).or_else(|| self.text_shape_input(id, kind, phase, position))
+    }
+    pub(super) fn cancel_trial_handle_drag(&mut self) -> bool { self.cancel_filter_handle_drag() || self.cancel_text_shape_drag() }
 
     pub fn discard_trial(&mut self) -> UiChange {
         let regions = self.discard_trial_internal();
@@ -143,7 +167,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn discard_trial_internal(&mut self) -> u32 {
-        self.discard_filter_trial_internal() | self.discard_simplify_paths()
+        self.discard_filter_trial_internal() | self.discard_item_trial()
     }
 
     pub(crate) fn active_filter_trial_serial(&self) -> Option<u64> {
@@ -263,6 +287,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if owner != ScenePreviewOwner::FilterTrial && self.filter_trial.is_some() {
             let _ = self.discard_filter_trial_internal();
         }
+        if owner != ScenePreviewOwner::OpenText { self.typing.preview_replaced(); }
         self.scene_preview_owner = Some(owner);
         self.engine.set_scene_preview(Some(preview));
     }
@@ -276,6 +301,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn clear_all_scene_previews(&mut self) {
         let _ = self.discard_filter_trial_internal();
+        self.typing.preview_replaced();
         self.scene_preview_owner = None;
         self.engine.set_scene_preview(None);
     }
@@ -516,8 +542,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn reconcile_trial(&mut self) -> (u32, bool) {
         let (filter, discarded) = self.reconcile_filter_trial();
-        let simplify = self.reconcile_simplify_paths();
-        (filter | simplify, discarded || simplify != 0)
+        let item = self.reconcile_simplify_paths() | self.reconcile_text_shape() | self.reconcile_text_path_choice();
+        let opened = self.show_words_over_picture();
+        (filter | item, discarded || item != 0 || opened)
     }
 
     fn reconcile_filter_trial(&mut self) -> (u32, bool) {

@@ -12,7 +12,7 @@ saves goes wherever they choose, never into these folders.
 | Kind | Stores | Lifetime |
 | --- | --- | --- |
 | Config | Preferences (`settings.json`), export presets | Kept; backed up. Reading never fails; unreadable fields keep their defaults. |
-| Data | Workspaces, toolbars, palettes and tool memory (`workspaces/`), imported color profiles (`color-profiles/`), imported papers (`papers/`) | Kept; backed up. Never deleted automatically. |
+| Data | Workspaces, toolbars, palettes and tool memory (`workspaces/`), imported color profiles (`color-profiles/`), imported papers (`papers/`), added fonts (`fonts/`) | Kept; backed up. Never deleted automatically. |
 | State | Restartable editing sessions, including drawings never saved to a file (`sessions/`); the last folder per file dialog (`file-dialogs/`) | Kept on this device; not backed up. |
 | Cache | The latest copied image other apps paste from (`clipboard/`), compiled shader pipelines (`shaders/`) | Regenerated or replaced; the platform may clear it. |
 | Temp | Copies of opened `.capy` files, parked drawing tabs, pasted images being read | Gone when the app stops. |

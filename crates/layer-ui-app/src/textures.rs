@@ -12,7 +12,21 @@ pub enum TextureNamespace {
     GalleryThumb,
     GalleryLive,
     TransitionHero,
+    FontPicture,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPictureShown { ReadyMade, Own }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontPictureDemand {
+    pub sample: u64,
+    pub width: u32,
+    pub rows: Vec<(layer_ui::fonts::FontPick, Option<FontPictureShown>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontPictureTexture { pub sample: u64, pub texture: u64, pub size: [f32; 2] }
 
 pub fn gallery_thumb_key(reference: &layer_ui::gallery::GalleryRef) -> u64 {
     ctk::hash_key(("gallery-thumb", reference.folder.0.as_str(), reference.entry.0.as_str()))
@@ -42,8 +56,8 @@ impl TileImageRequest {
 }
 
 impl TextureNamespace {
-    const ALL: [Self; 12] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
-        Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad, Self::GalleryThumb, Self::GalleryLive, Self::TransitionHero];
+    const ALL: [Self; 13] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
+        Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad, Self::GalleryThumb, Self::GalleryLive, Self::TransitionHero, Self::FontPicture];
 
     pub const fn id(self) -> u32 { self as u32 + 1 }
 

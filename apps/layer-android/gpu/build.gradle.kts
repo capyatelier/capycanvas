@@ -173,6 +173,7 @@ val generateRustNotices by tasks.registering(Exec::class) {
     inputs.files(fileTree(rootDir.resolve("../../crates")) { include("**/Cargo.toml") })
     inputs.files(fileTree(rootDir.resolve("../../vendor")) { include("**/Cargo.toml", "**/LICENSE*", "**/COPYING*") })
     inputs.files(fileTree(rootDir.resolve("../../tools/build")) { include("dependency-notices.mjs", "packaged-files.mjs", "about.toml", "licenses/**") })
+    inputs.files(fileTree(rootDir.resolve("../../assets/fonts")), rootDir.resolve("../../crates/font-library/data/library.json"))
     inputs.property("abi", capyAbis)
     inputs.property("rustVersion", providers.exec { commandLine("rustc", "--version") }.standardOutput.asText)
     outputs.dir(packagedOut)

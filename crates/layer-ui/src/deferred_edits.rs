@@ -172,7 +172,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | NewDocument | OpenDocument | ExportDocument | ExportAgain | UseReferenceBelow | SelectAll | Deselect | InvertSelection
                 | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline | RefineEdge
                 | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
-                | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | CanvasSize | ImageSize)).then_some(Writes),
+                | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | BendText | DistortText | TextOnPath | FlipTextSide | ConvertToPointText | ConvertToTextBox | ConvertToPaths | AdjustLetters | CanvasSize | ImageSize)).then_some(Writes),
         UiAction::Layer { action } => match action {
             LayerAction::DuplicateSelected | LayerAction::Duplicate { .. } => Some(Reads),
             LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. }
@@ -213,6 +213,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
         UiAction::ImageSize { action, .. } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
         UiAction::FrequencySeparation { action, .. } => matches!(action, FrequencySeparationAction::Apply).then_some(Reads),
         UiAction::SimplifyPaths { action, .. } => matches!(action, SimplifyPathsAction::Apply).then_some(Writes),
+        UiAction::TextShape { action, .. } => matches!(action, TextShapeAction::Apply).then_some(Writes),
         UiAction::ChooseSnappedShape { .. } | UiAction::Ruler { .. } => Some(Writes),
         UiAction::Tonal { .. } => Some(Reads),
         UiAction::ImportReport { action } => matches!(action, ImportReportAction::UseFlattenedImage { .. }).then_some(Writes),
@@ -741,7 +742,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. }
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
                 | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. }
-                | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Ruler { .. } | UiAction::Tonal { .. }
+                | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::TextShape { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Ruler { .. } | UiAction::Tonal { .. }
                 | UiAction::TransformReference { .. })))
             && !(self.deferred_edits.is_empty() && configures_brush && !detaches_live && !self.fill_waits_for_commit())
     }

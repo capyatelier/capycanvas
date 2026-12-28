@@ -414,6 +414,24 @@ color-features-export-psd-new-changes-title = Новые изменения по
 color-features-export-psd-kept-as-layers = Всё сохраняется в виде слоёв.
 color-features-export-psd-wet-paint = Влажная краска на слое { $layer } сохраняется как сухие пиксели.
 color-features-export-psd-vector = Векторные фигуры на слое { $layer } сохраняются как пиксели.
+color-features-export-psd-text = Текст на слое { $layer } сохраняется как пиксели.
+color-features-export-psd-text-edited = При правке текста на слое { $layer } в Photoshop теряется: { $settings }.
+color-features-export-psd-text-loss-readings = подсказки чтения рядом с буквами
+color-features-export-psd-text-loss-emphasis-marks = знаки выделения
+color-features-export-psd-text-loss-moved-letters = сдвинутые или повёрнутые буквы
+color-features-export-psd-text-loss-vertical = порядок столбцов и лежащие буквы
+color-features-export-psd-text-loss-line-rules = правила переноса строк
+color-features-export-psd-text-loss-font-axes = ползунки шрифта
+color-features-export-psd-text-loss-overline = линии над буквами
+color-features-export-psd-text-loss-gradients = градиенты
+color-features-export-psd-text-loss-outlines = дополнительные обводки
+color-features-export-psd-text-loss-bend = изгибы
+color-features-export-psd-text-loss-perspective = перспектива
+color-features-export-psd-text-loss-path-side = сторона контура
+color-features-export-psd-text-loss-balloon-shape = подгонка под облачко
+color-features-export-psd-text-loss-box-align = положение в рамке
+color-features-export-psd-text-loss-crop = обрезка
+color-features-export-psd-text-loss-filters = фильтры
 color-features-export-psd-image-object = Изображение на слое { $layer } сохраняется как пиксели.
 color-features-export-psd-paper = Слой { $layer } сохраняется как пиксели.
 color-features-export-psd-generator = { $effect } на слое { $layer } сохраняется как пиксели.
@@ -453,3 +471,22 @@ color-features-export-psd-perspective-guides-dropped = { $count ->
     [few] { $count } направляющие перспективы не будут сохранены в PSD.
    *[other] { $count } направляющих перспективы не будут сохранены в PSD.
 }
+
+color-features-export-svg-text = Текст
+color-features-export-svg-text-keep = Оставить текстом
+color-features-export-svg-text-shapes = Текст как фигуры
+color-features-export-svg-changes-title = Текст в SVG
+color-features-export-svg-kept-as-text = Весь текст остаётся текстом.
+color-features-export-svg-reason-as-shapes = Текст на слое { $layer } сохраняется как фигуры.
+color-features-export-svg-reason-scaled-slanted = Масштабированные или наклонённые буквы на слое { $layer } становятся фигурами.
+color-features-export-svg-reason-letter-order = Буквы на слое { $layer } с собственным порядком наложения становятся фигурами.
+color-features-export-svg-reason-shared-outline = Текст на слое { $layer } с общим контуром вокруг всех букв становится фигурами.
+color-features-export-svg-reason-bend = Изогнутый текст на слое { $layer } становится фигурами.
+color-features-export-svg-reason-perspective = Текст в перспективе на слое { $layer } становится фигурами.
+color-features-export-svg-reason-grid-warp = Искажённый текст на слое { $layer } становится фигурами.
+color-features-export-svg-reason-settled = Текст на слое { $layer }, который нельзя редактировать, становится фигурами.
+color-features-export-svg-reason-hidden-or-faded = Скрытые или полупрозрачные буквы на слое { $layer } становятся фигурами.
+color-features-export-svg-reason-complex-paint = Текст на слое { $layer } с многослойной или градиентной заливкой становится фигурами.
+color-features-export-svg-reason-readings = Подсказки чтения на слое { $layer } становятся фигурами.
+color-features-export-svg-reason-emphasis = Знаки выделения на слое { $layer } становятся фигурами.
+color-features-export-svg-reason-optical-kerning = Текст с оптическим интервалом на слое { $layer } становится фигурами.

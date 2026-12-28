@@ -579,7 +579,7 @@ fn queued_header_measurements_cannot_overwrite_a_replaced_header() {
 #[test]
 fn shipped_tool_slot_presets_keep_compact_counts_and_separate_pen_and_pencil() {
     for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows] {
-        for (preset, count) in [(WorkspacePreset::Illustrator, 18), (WorkspacePreset::Photographer, 16)] {
+        for (preset, count) in [(WorkspacePreset::Illustrator, 19), (WorkspacePreset::Photographer, 17)] {
             let layout = preset.layout(platform);
             let controls: Vec<_> = layout.panel(Panel::Toolbar).unwrap().tiles().iter().map(|tile| tile.control).collect();
             assert_eq!(controls.iter().filter(|control| !matches!(control, ToolbarControl::Color | ToolbarControl::Divider)).count(), count);
@@ -607,7 +607,7 @@ fn shipped_paint_order_keeps_remembered_groups_in_their_slots() {
         Command { command: C::Pen }, Command { command: C::Pencil }, Command { command: C::Brush }, Command { command: C::Eraser },
         Command { command: C::Airbrush }, ToolSlot { slot: S::Blend }, Command { command: C::Liquify }, ToolSlot { slot: S::Retouch }, Divider,
         ToolSlot { slot: S::ManualSelection }, ToolSlot { slot: S::AutomaticSelection }, ToolSlot { slot: S::Fill }, ToolSlot { slot: S::Gradient }, Divider,
-        ToolSlot { slot: S::Operation }, ToolSlot { slot: S::Figure }, ToolSlot { slot: S::Ruler },
+        ToolSlot { slot: S::Operation }, ToolSlot { slot: S::Figure }, Command { command: C::Text }, ToolSlot { slot: S::Ruler },
         Command { command: C::Hand }, Command { command: C::Zoom }, Command { command: C::Eyedropper }, Color,
     ];
     for platform in Platform::ALL {

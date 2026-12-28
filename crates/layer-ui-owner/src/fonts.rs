@@ -1,0 +1,255 @@
+use crate::{capy_app::{font_picture_key, font_picture_pool}, owner::OwnerSender, owner_state::OwnerMsg, pixel_work::premultiply_rgba8};
+use ctk_runtime::{platform::{JobLane, Outcome, WorkerLane}, state::CompMsg};
+use layer_host::{DeviceFonts, DeviceList, FontStore, PackagedFiles};
+use layer_render::CanvasRenderer;
+use layer_ui_app::{FontPictureDemand, FontPictureShown};
+use layer_ui::{UiSession, font_files::{FontData, FontPlace, LibraryFonts, font_digest, unpack_font}, font_pictures::{FontPicture, FontPictureReply, draw_font_picture}, fonts::{FontPick, KnownFonts}};
+use std::{collections::HashSet, sync::Arc};
+
+const SETTLED_NS: u64 = 120_000_000;
+
+fn ready_made_picture(font: &str) -> Option<&'static [u8]> {
+    let pictures: &[(&str, &'static [u8])] = include!(concat!(env!("OUT_DIR"), "/font_previews.rs"));
+    pictures.iter().find_map(|(id, bytes)| (*id == font).then_some(*bytes))
+}
+
+fn decode_ready_made(picks: Vec<FontPick>) -> Vec<(FontPick, FontPicture)> {
+    picks.into_iter().filter_map(|pick| {
+        let (extent, rgba) = layer_color::photo::decode_rgba8_webp(ready_made_picture(&pick.font)?).ok()?;
+        Some((pick, FontPicture { extent, alpha: rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect() }))
+    }).collect()
+}
+
+pub(crate) fn hex(digest: &[u8]) -> String { digest.iter().map(|byte| format!("{byte:02x}")).collect() }
+
+fn digest_of(id: &str) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    if id.len() != 64 { return None; }
+    for (at, byte) in digest.iter_mut().enumerate() { *byte = u8::from_str_radix(id.get(2 * at..2 * at + 2)?, 16).ok()?; }
+    Some(digest)
+}
+
+#[derive(Clone)]
+pub(crate) struct FontShop { pub fonts: Arc<LibraryFonts>, pub store: Option<FontStore>, device: Option<DeviceFonts>, worker: Option<WorkerLane>, packaged: Option<PackagedFiles> }
+
+impl FontShop {
+    pub fn new(services: &dyn crate::HostServices, worker: Option<WorkerLane>) -> Self {
+        let fonts = Arc::new(LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]).with_last_resort(layer_ui_kit::UI_FONT.faces[0]));
+        fonts.expect_fonts();
+        Self { fonts, store: services.font_store().ok().flatten(), device: services.device_fonts(), worker, packaged: services.packaged_files() }
+    }
+
+    async fn call(&self, job: fn(Vec<u8>) -> Result<Vec<u8>, String>, input: Vec<u8>) -> Option<Vec<u8>> {
+        match self.worker.as_ref()?.call(job, input).await { Outcome::Done(output) => Some(output), Outcome::Cancelled | Outcome::Failed(_) => None }
+    }
+
+    async fn read(&self, place: &FontPlace) -> Option<FontData> {
+        match place {
+            FontPlace::Packaged(name) => {
+                let file = match &self.packaged { Some(packaged) => packaged.read(name).await.ok(), None => None };
+                self.call(unpack_font, file.map(|file| file.to_vec()).or_else(|| checked_in(name))?).await.map(FontData::from)
+            }
+            FontPlace::Own(digest) => self.store.as_ref()?.read(&hex(digest)).await.ok().map(FontData::from),
+            FontPlace::Device { file, .. } => {
+                let bytes = self.device?.read(file).await?;
+                let digest = self.call(font_digest, bytes.clone()).await?.try_into().ok()?;
+                FontData::of_device(bytes, digest, place)
+            }
+        }
+    }
+
+    async fn read_own(&self) {
+        let Some(store) = &self.store else { return };
+        for id in store.ids().await {
+            if let Some(digest) = digest_of(&id) && let Ok(bytes) = store.read(&id).await { self.fonts.add(bytes.into(), digest); }
+        }
+    }
+
+    pub async fn list_device(&self, ask: bool) {
+        let Some(device) = self.device else { return };
+        match device.list(ask).await {
+            DeviceList::Fonts(faces) => self.fonts.know_device(faces),
+            DeviceList::MustAsk => self.fonts.offer_device(),
+        }
+    }
+
+    pub async fn add(&self, bytes: Vec<u8>) -> Option<Arc<str>> {
+        let bytes: Arc<[u8]> = bytes.into();
+        let digest: [u8; 32] = self.call(font_digest, bytes.to_vec()).await?.try_into().ok()?;
+        let id = self.fonts.add(bytes.clone(), digest)?;
+        if let Some(store) = &self.store { store.add(&hex(&digest), &bytes).await.ok()?; }
+        Some(id)
+    }
+}
+
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+fn checked_in(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(format!("{}/../../assets/{}", env!("CARGO_MANIFEST_DIR"), name.replacen("fonts/", "fonts/library/", 1))).ok()
+}
+#[cfg(not(all(debug_assertions, not(target_arch = "wasm32"))))]
+fn checked_in(_name: &str) -> Option<Vec<u8>> { None }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Own { Unread, Reading, Known }
+
+pub(crate) struct FontWork {
+    owner: OwnerSender,
+    files: JobLane,
+    lists: JobLane,
+    pixels: JobLane,
+    shop: FontShop,
+    own: Own,
+    device_known: bool,
+    fetching: bool,
+    drawing: bool,
+    demand: FontPictureDemand,
+    sent: HashSet<(u64, u64)>,
+    waiting: HashSet<u64>,
+    settled: u64,
+    due: Option<u64>,
+}
+
+impl FontWork {
+    pub fn new(owner: OwnerSender, files: JobLane, lists: JobLane, pixels: JobLane, shop: FontShop) -> Self {
+        Self { owner, files, lists, pixels, shop, own: Own::Unread, device_known: false, fetching: false, drawing: false, demand: FontPictureDemand::default(), sent: HashSet::new(), waiting: HashSet::new(), settled: 0, due: None }
+    }
+    pub fn own_fonts_known(&self) -> bool { self.own == Own::Known }
+    pub fn deadline(&self) -> Option<u64> { self.due }
+
+    pub fn set_demand(&mut self, demand: FontPictureDemand, now: u64) {
+        if self.demand.rows.is_empty() { self.shop.fonts.try_again(); }
+        if demand.sample != self.demand.sample || demand.width != self.demand.width { self.sent.clear(); }
+        if !demand.rows.iter().map(|(pick, _)| pick).eq(self.demand.rows.iter().map(|(pick, _)| pick)) {
+            self.shop.fonts.forget_rows();
+            self.waiting.clear();
+            self.settled = now + SETTLED_NS;
+        }
+        self.sent.retain(|(id, sample)| demand.rows.iter().any(|(pick, shown)| ctk::hash_key(pick) == *id && match shown {
+            None => true,
+            Some(FontPictureShown::ReadyMade) => *sample != 0,
+            Some(FontPictureShown::Own) => false,
+        }));
+        self.demand = demand;
+        self.due = Some(now);
+    }
+
+    pub fn own_fonts_read(&mut self) {
+        self.own = Own::Known;
+        self.list_read();
+    }
+    pub fn device_fonts_read(&mut self) {
+        self.device_known = true;
+        self.list_read();
+    }
+    fn list_read(&self) { if self.own_fonts_known() && self.device_known { self.shop.fonts.all_known(); } }
+    pub fn known_fonts(&self) -> Option<KnownFonts> { self.own_fonts_known().then(|| self.shop.fonts.known()) }
+
+    pub fn file_arrived<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) {
+        self.fetching = false;
+        self.waiting.clear();
+        self.due = (!self.demand.rows.is_empty()).then_some(now);
+        session.fonts_arrived();
+    }
+
+    pub fn poll<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) {
+        if self.own == Own::Unread && session.uses_fonts() {
+            self.own = Own::Reading;
+            let (shop, owner) = (self.shop.clone(), self.owner.clone());
+            self.files.request_async(|| false, move || async move { shop.read_own().await }, move |_| { owner.send(OwnerMsg::OwnFontsRead); });
+            let (shop, owner) = (self.shop.clone(), self.owner.clone());
+            self.lists.request_async(|| false, move || async move { shop.list_device(false).await }, move |_| { owner.send(OwnerMsg::DeviceFontsRead); });
+        }
+        if !self.fetching && let Some(file) = self.shop.fonts.next_file() {
+            self.fetching = true;
+            let (shop, fonts, place, owner) = (self.shop.clone(), self.shop.fonts.clone(), file.place.clone(), self.owner.clone());
+            self.files.request_async(|| false, move || async move { shop.read(&place).await }, move |outcome| {
+                fonts.arrived(file, match outcome { Outcome::Done(font) => font, Outcome::Cancelled | Outcome::Failed(_) => None });
+                owner.send(OwnerMsg::FontFileArrived);
+            });
+        }
+        if self.due.is_none_or(|due| due > now) || self.drawing { return; }
+        self.due = None;
+        self.draw(session, now);
+    }
+
+    fn show_ready_made(&mut self) -> bool {
+        let ready_made: Vec<_> = self.demand.rows.iter().filter(|(pick, shown)| shown.is_none() && ready_made_picture(&pick.font).is_some() && self.sent.insert((ctk::hash_key(pick), 0)))
+            .map(|(pick, _)| pick.clone()).collect();
+        if ready_made.is_empty() { return false; }
+        self.drawing = true;
+        let owner = self.owner.clone();
+        self.pixels.request(|| false, move || decode_ready_made(ready_made), move |outcome| {
+            let pictures = match outcome { Outcome::Done(pictures) => pictures, Outcome::Cancelled | Outcome::Failed(_) => Vec::new() };
+            owner.send(OwnerMsg::FontPicturesReady { sample: 0, pictures, waits: None });
+        });
+        true
+    }
+
+    fn draw<R: CanvasRenderer>(&mut self, session: &UiSession<R>, now: u64) {
+        if self.show_ready_made() { return; }
+        let sample = self.demand.sample;
+        let missing = self.demand.rows.iter().find(|(pick, shown)| *shown != Some(FontPictureShown::Own) && !self.waiting.contains(&ctk::hash_key(pick)) && !self.sent.contains(&(ctk::hash_key(pick), sample)));
+        let Some((pick, _)) = missing.cloned() else { return };
+        if self.settled > now || !session.filter_previews_idle() || !self.own_fonts_known() {
+            self.due = Some(self.settled.max(now + SETTLED_NS / 4));
+            return;
+        }
+        self.sent.insert((ctk::hash_key(&pick), sample));
+        self.due = Some(now);
+        let Some(story) = session.font_sample(&pick) else { return };
+        self.drawing = true;
+        let (fonts, width, owner) = (self.shop.fonts.clone(), self.demand.width as f32, self.owner.clone());
+        self.pixels.request(|| false, move || draw_font_picture(&story, width, &fonts), move |outcome| {
+            let (pictures, waits) = match outcome {
+                Outcome::Done(FontPictureReply::Ready(picture)) => (vec![(pick, picture)], None),
+                Outcome::Done(FontPictureReply::WaitsForFonts) => (Vec::new(), Some(ctk::hash_key(&pick))),
+                Outcome::Done(FontPictureReply::Nothing) | Outcome::Cancelled | Outcome::Failed(_) => (Vec::new(), None),
+            };
+            owner.send(OwnerMsg::FontPicturesReady { sample, pictures, waits });
+        });
+    }
+
+    pub fn drawn(&mut self, sample: u64, pictures: Vec<(FontPick, FontPicture)>, waits: Option<u64>, now: u64) -> Vec<CompMsg> {
+        self.drawing = false;
+        self.due = Some(now);
+        if let Some(id) = waits { self.sent.remove(&(id, sample)); self.waiting.insert(id); }
+        if sample != 0 && sample != self.demand.sample { return Vec::new(); }
+        pictures.into_iter().filter(|(pick, _)| self.demand.rows.iter().any(|(row, _)| row == pick)).map(|(pick, picture)| {
+            let mut rgba: Vec<u8> = picture.alpha.iter().flat_map(|&alpha| [255, 255, 255, alpha]).collect();
+            premultiply_rgba8(&mut rgba);
+            CompMsg::UploadTexture { key: font_picture_key(&pick, sample, picture.extent), pool: font_picture_pool(), width: picture.extent[0], height: picture.extent[1], rgba }
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk_runtime::platform::LoopWaker;
+    use layer_ui::fonts::FontGroup;
+    use std::time::Duration;
+
+    struct NoopWaker;
+    impl LoopWaker for NoopWaker {
+        fn wake(&self) {}
+        fn wait_until(&self, _: Option<u64>) {}
+    }
+
+    #[test]
+    fn every_row_shows_the_picture_packed_with_the_app_before_any_font_is_read() {
+        let (owner, replies) = crate::owner::owner_channel(Arc::new(NoopWaker));
+        let fonts = Arc::new(LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]));
+        let shop = FontShop { fonts: fonts.clone(), store: None, device: None, worker: None, packaged: None };
+        let mut work = FontWork::new(owner, crate::test_job_lane(), crate::test_job_lane(), crate::test_job_lane(), shop);
+        let korean: Vec<FontPick> = FontGroup::Korean.library_fonts().iter().map(|id| FontPick::plain(id.as_str())).collect();
+        let rows = |shown| korean.iter().cloned().chain([FontPick::plain("device-komikneue")]).map(|pick| (pick, shown)).collect();
+        work.set_demand(FontPictureDemand { sample: 4, width: 300, rows: rows(None) }, 0);
+        assert!(work.show_ready_made());
+        let OwnerMsg::FontPicturesReady { sample, pictures, waits } = replies.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("pictures") };
+        assert!(pictures.iter().all(|(_, picture)| picture.alpha.iter().any(|alpha| *alpha > 128)));
+        assert_eq!(work.drawn(sample, pictures, waits, 0).len(), korean.len());
+        assert!(fonts.next_file().is_none() && !work.show_ready_made());
+        work.set_demand(FontPictureDemand { sample: 5, width: 300, rows: rows(Some(FontPictureShown::ReadyMade)) }, 0);
+        assert!(!work.show_ready_made(), "it stays until the font's own picture is there");
+    }
+}

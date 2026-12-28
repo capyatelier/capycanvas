@@ -345,6 +345,21 @@ fn entry(
             command: CommandId::EditPoints,
         } => Some(MessageId::COMMANDS_ALIAS_EDIT_POINTS),
         UiAction::Invoke {
+            command: CommandId::Text | CommandId::NewText,
+        } => Some(MessageId::COMMANDS_ALIAS_TEXT),
+        UiAction::Invoke {
+            command: CommandId::BendText | CommandId::DistortText,
+        } => Some(MessageId::COMMANDS_ALIAS_SHAPE_TEXT),
+        UiAction::Invoke {
+            command: CommandId::TextOnPath | CommandId::FlipTextSide,
+        } => Some(MessageId::COMMANDS_ALIAS_TEXT_ON_PATH),
+        UiAction::Invoke {
+            command: CommandId::ConvertToPaths,
+        } => Some(MessageId::COMMANDS_ALIAS_CONVERT_TO_PATHS),
+        UiAction::Invoke {
+            command: CommandId::AdjustLetters,
+        } => Some(MessageId::COMMANDS_ALIAS_ADJUST_LETTERS),
+        UiAction::Invoke {
             command: CommandId::Eraser | CommandId::EraseToIntersection,
         } => Some(MessageId::COMMANDS_ALIAS_ERASER),
         UiAction::Layer {
@@ -606,7 +621,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             T::Hand | T::Zoom | T::RotateView => ToolCategory::Navigation,
             T::PickVisible | T::PickLayer => ToolCategory::ColorSampling,
             T::Move | T::EditPoints | T::Transform | T::Crop => ToolCategory::MoveTransform,
-            T::Figure { .. } | T::Ruler { .. } => ToolCategory::ShapesRulers,
+            T::Figure { .. } | T::Ruler { .. } | T::Text => ToolCategory::ShapesRulers,
             T::Gradient { .. } | T::LassoFill | T::EncloseFill { .. } | T::PaintUnfilled {..} | T::Region { fill: true, .. } => {
                 ToolCategory::FillGradient
             }
@@ -836,7 +851,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.selection_masks.quick()
             && document.working.occurrence.and_then(|handle| document.scene().occurrence(handle)).is_some_and(|l| l.kind() != LayerKind::Selection)
         {
-            let canonical_properties = effects::properties(document, self.state.settings.selection_painting, &self.papers, self.path_styles().as_ref(), &english);
+            let canonical_properties = effects::properties(
+                document,
+                self.state.settings.selection_painting,
+                &self.papers,
+                self.path_styles().as_ref(),
+                self.text_properties().as_ref(),
+                &english,
+            );
             let set = |key: &str, value| UiAction::Effect {
                 action: EffectAction::Set { layer: active, key: key.into(), value },
             };
@@ -1159,6 +1181,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(reason) = self.object_disabled_reason(command).or_else(|| self.vector_disabled_reason(command)) {
             return reason;
         }
+        if command == C::AdjustLetters && let Some(reason) = self.adjust_letters_disabled_reason() {
+            return reason;
+        }
         if self.workspace_read_only() && !matches!(command, C::ApplyTransform | C::CancelTransform) {
             return l.text(if self.workspace_access == crate::WorkspaceAccess::OwnerLost {
                 MessageId::COMMANDS_WORKSPACE_OWNERSHIP_NEEDS_RECOVERY
@@ -1223,6 +1248,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | C::Figure
             | C::Move
             | C::EditPoints
+            | C::Text
+            | C::NewText
             | C::LassoFill
             | C::EncloseFill
             | C::PaintUnfilled

@@ -8,16 +8,17 @@ use ctk::{
 use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
-    ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction,
+    ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction, FontRowView,
     ImportReportAction, MessageId, NumericControl, Panel, PaperPickerAction, PropertyHeaderPart,
     PropertyKind, PropertyColorTarget, UiAction,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::charts::{
-    visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_histogram,
+    visit_font_notes, visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_histogram,
     paint_property_import_note, paint_property_toggle,
 };
 use layer_ui_kit::components::controls::{TextRole, ToolNumberStyle};
+use layer_ui_kit::metrics::properties::FONT_NOTE_LINES;
 use super::tool_settings::BoundNumber;
 
 use crate::SliderId;
@@ -76,10 +77,11 @@ impl<'a> PropertyBinding<'a> {
         (on, action)
     }
 
-    pub fn paper(&self, options: &'a [Arc<str>]) -> (&'a str, UiAction) {
+    pub fn picker(&self, options: &'a [Arc<str>]) -> (&'a str, UiAction) {
         let idx = match self.control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
         let chosen = options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
-        (chosen, UiAction::PaperPicker { action: PaperPickerAction::Open { layer: self.layer } })
+        let open = if self.control.font.is_some() { FontRowView::choose(self.layer) } else { UiAction::PaperPicker { action: PaperPickerAction::Open { layer: self.layer } } };
+        (chosen, open)
     }
 
     pub fn color(&self, ctx: &PanelContentContext<'_>) -> (Option<layer_core::color::RgbColor>, bool, UiAction) {
@@ -370,7 +372,12 @@ impl PanelModule for PropertiesPanel {
                 let prop = PropertyBinding { layer: layer_id, epoch: props.epoch, trial_serial: None, control, enabled: row_enabled };
                 let set_effect = |value| UiAction::Effect { action: EffectAction::Set { layer: layer_id, key: control.key.clone(), value } };
                 if matches!(control.kind, PropertyKind::Toggle | PropertyKind::Choice { .. } | PropertyKind::Color { .. }) {
-                    ctx.text(rects.label, label, TextRole::Body, TextAlign::Start);
+                    if row_enabled {
+                        ctx.text(rects.label, label, TextRole::Body, TextAlign::Start);
+                    } else {
+                        layer_ui_kit::components::controls::paint_disabled_text(&mut ctx.paint, ctx.theme, rects.label, label, TextRole::Body, TextAlign::Start);
+                        ctx.record(ElementKind::TextRun, rects.label, Some(label));
+                    }
                 }
                 match &control.kind {
                     PropertyKind::Number { numeric } => {
@@ -387,13 +394,21 @@ impl PanelModule for PropertiesPanel {
                             author_id: author.as_deref(), role: Role::Switch, toggled: Some(on), enabled: row_enabled, ..Default::default()
                         });
                     }
-                    PropertyKind::Choice { options } if control.paper.is_some() => {
-                        let (chosen, action) = prop.paper(options);
-                        let key = hash_key(("property-paper", layer_id, control.key.as_str()));
+                    PropertyKind::Choice { options } if control.paper.is_some() || control.font.is_some() => {
+                        let (chosen, action) = prop.picker(options);
+                        let key = hash_key(("property-picker", layer_id, control.key.as_str()));
                         let state = ctx.action_state(key, row_enabled);
                         ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
                             paint, theme, layer_ui_kit::CapyMenuButton::ChoiceField, rects.primary, None, chosen, state, record));
-                        bind_panel_button(ctx, rects.primary, key, action, label, PanelButtonOptions { enabled: row_enabled, ..Default::default() });
+                        let author = ctx.declares_a11y().then(|| format!("property-{}", control.key));
+                        bind_panel_button(ctx, rects.primary, key, action, label, PanelButtonOptions { author_id: author.as_deref(), enabled: row_enabled, ..Default::default() });
+                        visit_font_notes(control, row, &m, |text, button, rect| {
+                            if !button { return ctx.text_lines(rect, text, TextRole::CaptionSecondary, TextAlign::Start, Some(FONT_NOTE_LINES as u32)); }
+                            let key = hash_key(("property-original-font", layer_id));
+                            let state = ctx.action_state(key, row_enabled);
+                            ctx.control_button(rect, text, true, state);
+                            bind_panel_button(ctx, rect, key, FontRowView::use_original(layer_id), text, PanelButtonOptions { author_id: Some("property-original-font"), enabled: row_enabled, ..Default::default() });
+                        });
                     }
                     PropertyKind::Choice { options } => {
                         let idx = match control.value { EffectValue::Choice(i) => i as usize, _ => 0 };

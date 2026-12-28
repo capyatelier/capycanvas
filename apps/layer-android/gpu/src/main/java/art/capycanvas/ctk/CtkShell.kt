@@ -107,6 +107,11 @@ object CtkShell {
             return true
         }
 
+        override fun setComposingRegion(start: Int, end: Int): Boolean {
+            nativeIme(4, "", start, end)
+            return true
+        }
+
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             nativeIme(3, "", beforeLength, afterLength)
             return true

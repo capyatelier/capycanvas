@@ -78,7 +78,7 @@ mod edge_contacts;
 mod canvas_hits;
 #[path = "tool_slots.rs"]
 mod tool_slots;
-pub use tool_slots::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView};
+pub use tool_slots::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerSetStart, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView};
 use tool_slots::ToolControlGroup;
 #[path = "gesture_input.rs"]
 mod gesture_input;
@@ -122,6 +122,25 @@ mod vector_moves;
 mod vector_paths;
 #[path = "vector_points.rs"]
 mod vector_points;
+#[path = "text_waiting.rs"]
+mod text_waiting;
+#[path = "text_words.rs"]
+mod text_words;
+#[path = "text_look.rs"]
+mod text_look;
+pub use text_words::{TextMove, TextSpan, TextWrite};
+#[path = "text_typing.rs"]
+mod text_typing;
+pub use text_look::{TextFlow, TextLook, TextSide};
+pub use text_typing::{TextAction, TextLayout, TextLayoutJob, TextLayoutReply, TextReach, TextTypingView, Typesetter};
+#[path = "text_layout_queue.rs"]
+mod text_layout_queue;
+#[path = "text_letters.rs"]
+mod text_letters;
+#[path = "text_letter_properties.rs"]
+mod text_letter_properties;
+#[path = "text_properties.rs"]
+mod text_properties;
 #[path = "align.rs"]
 mod align;
 #[path = "vector_properties.rs"]
@@ -192,6 +211,14 @@ pub use retouch_layers::{FrequencySeparationAction, FrequencySeparationView};
 mod vector_simplify;
 pub use vector_simplify::SimplifyPathsAction;
 pub(crate) use vector_simplify::{SIMPLIFY_AMOUNT, SIMPLIFY_OPENING_AMOUNT};
+#[path = "text_convert.rs"]
+mod text_convert;
+#[path = "text_path.rs"]
+mod text_path;
+#[path = "text_shape.rs"]
+mod text_shape;
+pub use text_shape::TextShapeAction;
+pub(crate) use text_shape::TEXT_BEND;
 #[path = "selection_refine.rs"]
 mod selection_refine;
 pub use selection_refine::{RefineKind, SelectionRefineView};
@@ -242,7 +269,7 @@ pub use renderer_lifecycle::ThumbnailRequests;
 pub use document_files::*;
 pub use effects::{
     GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState, FilterScope,
-    LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius,
+    LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, FontRowView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius,
 };
 
 #[derive(Clone, Copy)]
@@ -408,8 +435,12 @@ pub struct UiSession<R: CanvasRenderer> {
     painted_selections: painted_selections::PaintedSelections,
     phone_selection_bar: Option<SelectionTool>,
     vector_lines: Box<vector_lines::VectorLines>,
-    vector_moves: vector_moves::VectorMoves,
+    vector_moves: Box<vector_moves::VectorMoves>,
     vector_paths: vector_paths::VectorPaths,
+    typing: Box<text_typing::TextTyping>,
+    text_edits: Box<text_layout_queue::TextEditQueue>,
+    letters: Box<text_letters::TextLetters>,
+    text_paths: text_path::TextPaths,
     vector_points: vector_points::VectorPoints,
     vector_taps: vector_moves::VectorTaps,
     align: align::AlignState,
@@ -439,6 +470,7 @@ pub struct UiSession<R: CanvasRenderer> {
     new_drawing_order: Option<NewDrawingOrder>,
     frequency_separation: Option<retouch_layers::SeparationDraft>,
     vector_simplify: Option<vector_simplify::SimplifyDraft>,
+    text_shape: Option<Box<text_shape::ShapeDraft>>,
     content_bounds: image_geometry::ContentBounds,
     conversion: Option<layer_conversions::PendingConversion>,
     rulers: Box<rulers::RulerInteraction>,
@@ -752,6 +784,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_lines: Default::default(),
             vector_moves: Default::default(),
             vector_paths: Default::default(),
+            typing: Default::default(),
+            text_edits: Default::default(),
+            letters: Default::default(),
+            text_paths: Default::default(),
             vector_points: Default::default(),
             vector_taps: Default::default(),
             align: Default::default(),
@@ -781,6 +817,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             new_drawing_order: None,
             frequency_separation: None,
             vector_simplify: None,
+            text_shape: None,
             content_bounds: Default::default(),
             conversion: None,
             rulers: Default::default(),
@@ -892,6 +929,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 theme: Theme::Light,
                 palette: Settings::default().palette(Theme::Light, platform, None),
                 command_search: None,
+                text_typing: None,
                 settings_open: false,
                 preferences: PreferencesState::default(),
                 customization: CustomizationState::default(),
@@ -1254,6 +1292,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || !resizing && !straight_line && (self.interaction.navigation.is_some() || self.interaction.pointer.is_some_and(|p| !p.paint))
             || resizing && !painting
             || self.layer_interaction.tool.navigation().is_some()
+            || self.layer_interaction.tool == LayerCanvasTool::Text
             || self.interaction.facts.popup_open
             || self.state.settings_open
             || self.state.customization.header_editing
@@ -1965,6 +2004,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.handled = true;
                     return Ok(reply);
                 }
+                if pressed && divider.is_none() && self.typing.open() && !self.shortcut_input_blocked(editing, false)
+                    && let Some(action) = TextAction::typed(&key, modifiers)
+                {
+                    reply.change = reply.change.merged(self.dispatch(UiAction::Text { action })?);
+                    reply.handled = true;
+                    return Ok(reply);
+                }
                 let key = shortcut_key(&key, latin.as_deref()).to_ascii_lowercase();
                 let name = KeyChord::new(&key, Modifiers::default()).key;
                 let hold_allowed = !editing
@@ -1987,8 +2033,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let nudges = hold_allowed
                     && !self.quick_menu_is_open()
                     && self.state.preferences.capture.is_none()
-                    && self.vector_simplify.is_none();
+                    && !self.trying_item()
+                    && !(key == "enter" && self.trying());
                 if self.object_nudge(&key, pressed, nudges, modifiers)?
+                    || self.text_letters_key(&key, pressed, nudges, modifiers)?
                     || self.vector_nudge(&key, pressed, nudges, modifiers)?
                     || self.transform_nudge(&key, pressed, nudges, modifiers)? {
                     self.refresh_commands();
@@ -2069,7 +2117,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
-                        if self.cancel_filter_handle_drag() {
+                        if self.cancel_trial_handle_drag() {
                             self.interaction.pointer = None;
                             reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
                             reply.handled = true;
@@ -2237,9 +2285,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             position,
                             navigation,
                         });
-                        if trial_swallows && self.filter_handle_hit(position).is_some() {
-                            self.begin_filter_handle_contact(id, kind, position);
-                        } else if !trial_swallows && button == PointerButton::Primary && self.clone_source_contact(kind, position) {
+                        if trial_swallows {
+                            self.begin_trial_handle_drag(id, kind, position);
+                        } else if button == PointerButton::Primary && self.clone_source_contact(kind, position) {
                             self.begin_clone_source_contact(id, kind, position);
                         }
                     }
@@ -2247,7 +2295,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && (!p.paint || (button==PointerButton::Primary && (phase!=ContactPhase::Down || !owned)))) {
                         reply.handled = true;
                         reply.paint = contact.paint;
-                        if let Some(change) = self.filter_handle_input(id, kind, phase, position) {
+                        if let Some(change) = self.trial_handle_input(id, kind, phase, position) {
                             reply.change = reply.change.merged(change);
                         } else if let Some(change) = self.clone_source_input(id, phase, position) {
                             reply.change = reply.change.merged(change);
@@ -2315,7 +2363,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let non_touch_paint = non_touch_pointer && self.interaction.pointer.take().is_some_and(|p| p.paint);
                 reply.cancel_paint |= non_touch_paint || (!finger_contact && (cancelled_non_touch_pen || self.pen_contact));
-                if !self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch) && self.cancel_filter_handle_drag() {
+                if !self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch) && self.cancel_trial_handle_drag() {
                     reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
                 }
                 reply.change = reply.change.merged(self.release_keys()?);
@@ -3192,8 +3240,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
         if id == CommandId::ResetLayout && self.managed_workspace.is_some() {
             self.state.localization.text(MessageId::COMMAND_RESTORE_STARTING_LAYOUT)
-        } else if (self.rulers.matching.is_some() || self.rulers.prompt.is_some()) && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
+        } else if (self.rulers.matching.is_some() || self.rulers.prompt.is_some() || self.choosing_text_path()) && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
             self.state.localization.text(if id == CommandId::ApplyTransform { MessageId::COMMON_DONE } else { MessageId::TOOLBAR_CANCEL })
+        } else if self.trying() && id == CommandId::ApplyTransform {
+            self.state.localization.text(MessageId::COMMON_APPLY)
         } else if self.cropping() && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform) {
             match id {
                 CommandId::ApplyTransform => self.state.localization.text(MessageId::COMMAND_APPLY_CROP),
@@ -3509,7 +3559,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ClearLayer | CommandId::FillSelection | CommandId::RepairSourceProfile | CommandId::RasterizeSource
             | CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask
                 if self.selection_masks.target().is_some() => false,
-            CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
+            CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::Text | CommandId::NewText | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
                 if self.selection_masks.target().is_some() => idle,
             CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask => {
                 let handle = active.unwrap_or_default();
@@ -3621,9 +3671,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::PlacementOriginalSize => false,
             CommandId::ApplyTransform => {
-                idle && ((self.operation.active() && !self.applying_mode() && !self.edge_apply_pending()) || self.match_can_done())
+                idle && ((self.operation.active() && !self.applying_mode() && !self.edge_apply_pending()) || self.match_can_done() || self.trial_can_apply())
             }
-            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some() || self.rulers.prompt.is_some()),
+            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some() || self.rulers.prompt.is_some() || self.choosing_text_path()),
             CommandId::ResetTransform => idle && self.operation.active() && !self.edge_apply_pending(),
             CommandId::TransformFlipHorizontal
             | CommandId::TransformFlipVertical
@@ -3639,7 +3689,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 idle && self.operation.transforming() && !self.operation.outline()
             }
             CommandId::TransformPerspective => {
-                idle && self.transform_mode().is_some_and(|(mode, _)| mode == operation::TransformMode::Distort)
+                idle && (self.text_perspective().is_some() || self.transform_mode().is_some_and(|(mode, _)| mode == operation::TransformMode::Distort))
             }
             CommandId::TransformUniform => {
                 idle && self.transform_mode().is_some_and(|(mode, _)| mode == operation::TransformMode::Free)
@@ -3664,7 +3714,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::FinishPath | CommandId::CancelPath => self.vector_paths.drafting(),
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
             | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath
-            | CommandId::SimplifyPaths | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => false,
+            | CommandId::SimplifyPaths | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints
+            | CommandId::BendText | CommandId::DistortText | CommandId::TextOnPath | CommandId::FlipTextSide
+            | CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => false,
+            CommandId::AdjustLetters => self.adjust_letters_enabled(),
             CommandId::MaskSelection => {
                 idle && document.working.selection.is_some()
                     && self.selection_masks.target().is_none()
@@ -3692,7 +3745,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::CloneFlipVertical
             | CommandId::CloneResetOffset => self.clone_command_enabled(id),
             CommandId::Undo => {
-                if self.rulers.matching.is_some() {
+                if let Some(ready) = self.text_history_ready(false) {
+                    ready
+                } else if self.rulers.matching.is_some() {
                     self.canvas_contact_idle() && self.rulers.matching.as_ref().is_some_and(|m| !m.history.is_empty())
                 } else if !self.trying()
                     && let Some(local) = self.local_transform_history(false)
@@ -3706,11 +3761,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                             || self.mode_apply_pending()
                             || self.vector_paths.drafting()
                             || self.rulers.preview.is_some()
+                            || self.text_edits.has_pending_commit()
+                            || self.typing.to_paths.is_some()
                             || can_undo)
                 }
             }
             CommandId::Redo => {
-                if self.rulers.matching.is_some() {
+                if let Some(ready) = self.text_history_ready(true) {
+                    ready
+                } else if self.rulers.matching.is_some() {
                     false
                 } else if !self.trying()
                     && let Some(local) = self.local_transform_history(true)
@@ -3792,7 +3851,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::RedoWorkspace => {
                 !self.state.customization.header_editing && self.workspace_history.can_redo()
             }
-            CommandId::AddLayer | CommandId::NewVectorLayer => idle,
+            CommandId::AddLayer | CommandId::NewVectorLayer | CommandId::NewText => idle,
             CommandId::UseReferenceBelow => {
                 self.require_action_idle().is_ok() && self.use_reference_below_reason().is_none()
             }
@@ -3832,7 +3891,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 layer_engine::can_taper(self.engine.configured_brush())
             }
             CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection => self.vector_erasing_layer(false).is_some(),
-            CommandId::ScaleOutlineWidths => self.selected_vector_items().is_some(),
+            CommandId::ScaleOutlineWidths => self.selected_vector_items().is_some() && !self.only_texts_selected(),
             _ => true,
         });
         let selection = tool.selection_tool();
@@ -3901,6 +3960,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         LayerCanvasTool::Move | LayerCanvasTool::Transform
                     )
                     | (CommandId::EditPoints, LayerCanvasTool::EditPoints)
+                    | (CommandId::Text, LayerCanvasTool::Text)
                     | (CommandId::ScaleRotate, LayerCanvasTool::Transform)
                     | (CommandId::Hand, LayerCanvasTool::Hand)
                     | (CommandId::Zoom, LayerCanvasTool::Zoom)
@@ -3936,7 +3996,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && scene.occurrence(active.unwrap_or_default()).and_then(|l| l.mask.as_ref()).is_some_and(|m| m.enabled))
             || (id == CommandId::TransformSnapping && self.operation.snapping)
             || (id == CommandId::AlignToCanvas && self.align.to_canvas)
-            || (id == CommandId::TransformPerspective && self.transform_mode().is_some_and(|(_, perspective)| perspective))
+            || (id == CommandId::TransformPerspective && self.text_perspective().or(self.transform_mode().map(|(_, perspective)| perspective)) == Some(true))
             || (id == CommandId::TransformUniform && self.transform_mode().is_some() && self.operation.aspect)
             || transform_choice(id).is_some_and(|choice| match choice {
                 TransformChoice::Mode(mode) => self.transform_mode().is_some_and(|(current, _)| current == mode),
@@ -4020,6 +4080,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Lasso => LayerCanvasTool::Select,
             CommandId::Move => LayerCanvasTool::Move,
             CommandId::EditPoints => LayerCanvasTool::EditPoints,
+            CommandId::Text => LayerCanvasTool::Text,
             _ => return None,
         })
     }
@@ -4155,6 +4216,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::ImageSize { id, .. } => self.image_size.as_ref().is_none_or(|d| d.view.id != *id),
             UiAction::FrequencySeparation { id, .. } => self.frequency_separation.as_ref().is_none_or(|d| d.view.id != *id),
             UiAction::SimplifyPaths { id, .. } => self.vector_simplify.as_ref().is_none_or(|d| d.id != *id),
+            UiAction::TextShape { id, .. } => self.text_shape.as_ref().is_none_or(|d| d.id != *id),
             UiAction::NewDrawing { id, .. } => self.new_drawing.as_ref().is_none_or(|d| d.id != *id),
             UiAction::PressureCalibration { id, .. }
             | UiAction::CurveEditor { target: CurveEditorTarget::Pressure { id }, .. } => {
@@ -4301,7 +4363,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             regions |= regions::SETTINGS_BAR;
         }
-        if self.cancel_filter_handle_drag() {
+        if self.cancel_trial_handle_drag() {
             regions |= regions::SETTINGS_BAR;
         }
         regions |= self.cancel_all_control_edits();
@@ -4489,8 +4551,41 @@ impl<R: CanvasRenderer> UiSession<R> {
             .is_some_and(|panel| crate::quick_menus::quick_menu_panel_pick_closes(panel, &action));
         let mut changed_layer_rows: Option<Vec<layer_core::authored::OccurrenceHandle>> = None;
         let host_report=action.is_host_report();
+        if self.action_settles_pending_text_edit(&action) {
+            self.settle_pending_text_edit()?;
+        }
         let (mut changed, mut wake) = match action {
             UiAction::TextEdit { .. } => return Err("Text editing runs in the focused text field".into()),
+            UiAction::Text { action: TextAction::Fonts { beside, layer } } => {
+                let mut closed = 0;
+                let anchor = if self.phone_layout().is_some() {
+                    closed = self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+                    DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet }
+                } else {
+                    beside.map_or_else(|| self.beside_text(), |bounds| DrawerAnchor::Button { bounds })
+                };
+                let open = self.state.customization.drawer.as_ref().is_some_and(|drawer| drawer.picker == Some(DrawerPicker::Fonts));
+                if !open { self.choose_fonts_for(layer); }
+                self.state.customization.drawer = (!open).then(|| ContentDrawer::for_picker(DrawerPicker::Fonts, anchor));
+                (CUSTOMIZATION | LAYOUT | closed, true)
+            }
+            UiAction::Text { action: TextAction::FavoriteFont { pick, favorite } } => {
+                self.state.settings.fonts.set_favorite(pick, favorite);
+                save_settings = true;
+                self.refresh_brush_settings();
+                (SETTINGS | BRUSH, false)
+            }
+            UiAction::Text { action: TextAction::AddFont } => {
+                self.request(HostRequestKind::AddFont)?;
+                (HOST, false)
+            }
+            UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: crate::DrawerPickerSetKey::FontGroup { group: crate::fonts::FontGroup::Device } } }
+                if self.typing.shelf.asks_for_device() =>
+            {
+                self.request(HostRequestKind::UseDeviceFonts)?;
+                (HOST, false)
+            }
+            UiAction::Text { action } => return Ok(self.text_action(action)?),
             UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
             UiAction::Gallery { action } => {
                 self.request(HostRequestKind::Gallery { action, dispatch_seq: self.active_dispatch_seq })?;
@@ -4805,6 +4900,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             return Err("Invalid native control metrics".into());
                         }
                         let before = self.phone_layout().map(|p| p.landscape);
+                        let covered = self.state.phone.keyboard;
                         let viewport = self.workspace_viewport();
                         let metrics = crate::PhoneWindowMetrics {
                             native,
@@ -4824,10 +4920,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if self.phone_layout().map(|p| p.landscape) != before {
                             cancelled = self.cancel_phone_presentation()?;
                         }
+                        if self.state.phone.keyboard != covered { cancelled |= self.keyboard_moved(); }
                     }
                 }
                 self.refresh_chrome();
-                (LAYOUT | CUSTOMIZATION | COMMANDS | cancelled, false)
+                (LAYOUT | CUSTOMIZATION | COMMANDS | cancelled, cancelled & CAMERA != 0)
             }
             UiAction::PropertyColorMenu { target } => {
                 self.open_property_color(target)?;
@@ -5236,6 +5333,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::SimplifyPaths { action, .. } => {
                 self.simplify_paths_action(action)?;
+                (DOCUMENT | BRUSH | COMMANDS, true)
+            }
+            UiAction::TextShape { action, .. } => {
+                self.text_shape_action(action)?;
                 (DOCUMENT | BRUSH | COMMANDS, true)
             }
             UiAction::ChooseSnappedShape { index } => {
@@ -6273,7 +6374,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.phone_layout().is_none()
                                 || anchor != PhoneDrawerAnchor::Sheet && self.state.anchor_control(d.anchor).is_none()
                         } else {
-                            d.anchor.tile().is_none_or(|a| {
+                            !matches!(d.anchor, DrawerAnchor::Button { .. }) && d.anchor.tile().is_none_or(|a| {
                                 let panel_active = if matches!(a.panel, Panel::QuickMenuToolbar(_)) {
                                     self.state
                                         .customization
@@ -6596,6 +6697,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.retire_paint_contact_if_held(&event);
             return Ok(());
+        }
+        if event.phase == PenPhase::Down
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !self.letters.open()
+            && self.layer_interaction.tool.navigation().is_none()
+            && self.eyedropper.picking.previous.is_none()
+            && let Err(error) = self.settle_pending_text_edit()
+        {
+            self.notify(error);
         }
         if self.paints_selection() {
             self.retire_paint_contact_if_held(&event);
@@ -7255,6 +7365,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.advance_frequency_separation();
         let simplified = self.advance_simplify_paths();
         changed |= simplified;
+        if self.show_arrived_texts()? { changed |= regions::DOCUMENT; }
+        if self.show_text_paths()? { changed |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR; }
         changed |= self.poll_region_tool()?;
         changed |= self.advance_refine_edge();
         self.sync_edge_view();
@@ -7330,8 +7442,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW;
         }
         changed |= self.recolor_selected_vector_paths(before_colors)?.0;
+        self.sync_letters_after_edit();
         let unpublished_preview = preview == Some([revision, self.engine.document().revision]) && !self.layer_interaction.changed
-            && self.engine.document().working.generation == working_generation && self.path_styles() == self.vector_moves.shown_styles;
+            && self.engine.document().working.generation == working_generation
+            && self.path_styles() == self.vector_moves.shown_styles
+            && self.text_properties() == self.letters.shown_properties;
         if (self.engine.document().revision != revision || self.layer_interaction.changed) && !unpublished_preview {
             self.layer_interaction.changed = false;
             self.refresh_document();
@@ -7390,6 +7505,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn invoke(&mut self, command: CommandId) -> GateResult<(u32, bool)> {
         use regions::*;
+        self.settle_text()?;
+        let settles = text_layout_queue::command_settles_pending_text_edit(command);
+        if settles { self.settle_pending_text_edit()?; }
+        if settles || command == CommandId::AdjustLetters { self.finish_text_paths()?; }
         if let Some(result) = self.object_command(command) {
             result?;
             return Ok((DOCUMENT | BRUSH | COMMANDS, true));
@@ -7404,8 +7523,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_tools();
             return Ok((BRUSH | DOCUMENT | COMMANDS, true));
         }
-        if self.rulers.prompt.is_some() && command == CommandId::CancelTransform {
+        if self.trying() && command == CommandId::ApplyTransform { return Ok((self.apply_trial()?, true)); }
+        if (self.rulers.prompt.is_some() || self.choosing_text_path()) && command == CommandId::CancelTransform {
             self.cancel_perspective_prompt();
+            self.cancel_text_path_choice();
             self.refresh_tools();
             return Ok((BRUSH | DOCUMENT | COMMANDS, true));
         }
@@ -7563,7 +7684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ScaleRotate | CommandId::Ruler | CommandId::Figure | CommandId::LassoFill
             | CommandId::Hand | CommandId::Zoom | CommandId::RotateView
-            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints
+            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints | CommandId::Text
             | CommandId::Gradient | CommandId::EncloseFill | CommandId::PaintUnfilled
             | CommandId::AutoSelect | CommandId::Fill
             | CommandId::TonalSelect | CommandId::SelectionBrush | CommandId::Select
@@ -7668,7 +7789,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((BRUSH | DOCUMENT | COMMANDS, true))
             }
             CommandId::TransformPerspective => {
-                self.toggle_transform_perspective()?;
+                if !self.toggle_text_perspective() { self.toggle_transform_perspective()?; }
                 Ok((BRUSH | COMMANDS, false))
             }
             CommandId::TransformUniform => {
@@ -7983,6 +8104,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::Undo | CommandId::Redo => {
                 let redo = command == CommandId::Redo;
+                if self.text_history(redo)? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
+                if !redo && (self.undo_pending_text_edit() || self.typing.to_paths.take().is_some()) { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if !redo && self.rulers.matching.is_some() {
                     self.undo_match_edge();
                     return Ok((BRUSH | DOCUMENT | COMMANDS, true));
@@ -8054,6 +8177,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 })?;
                 Ok((0, true))
             }
+            CommandId::NewText => {
+                self.new_text()?;
+                Ok((BRUSH | DOCUMENT | COMMANDS, true))
+            }
             CommandId::NewVectorLayer => {
                 self.layer_action(LayerAction::NewVector)?;
                 let closed = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
@@ -8074,6 +8201,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath | CommandId::SimplifyPaths
             | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => {
                 Err(self.localization().text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER).to_string().into())
+            }
+            CommandId::BendText | CommandId::DistortText | CommandId::FlipTextSide
+            | CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => Err(self.localization().text(MessageId::COMMANDS_SELECT_A_TEXT).to_string().into()),
+            CommandId::TextOnPath => Err(self.localization().text(MessageId::COMMANDS_SELECT_A_TEXT_OR_PATH).to_string().into()),
+            CommandId::AdjustLetters => {
+                self.enter_adjust_letters()?;
+                Ok((DOCUMENT | BRUSH | COMMANDS | CANVAS_BAR, true))
             }
             CommandId::BringToFront | CommandId::BringForward | CommandId::SendBackward | CommandId::SendToBack => {
                 use layer_core::authored::vector::Arrange;
@@ -8691,7 +8825,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn bound_setting(&self, id: &str) -> Option<ToolSetting> {
-        self.simplify_setting().filter(|setting| setting.id == id)
+        self.simplify_setting().or_else(|| self.text_bend_setting()).filter(|setting| setting.id == id)
             .or_else(|| tool_settings::shown(&self.bound_brush_settings(), id).cloned())
     }
 
@@ -8702,6 +8836,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if id == refine_edge::EDGE_SIZE { return region_tools::RegionTools::default_value(id); }
         if id.starts_with("transform_") { return self.transform_default_value(id); }
         if id.starts_with("tonal_") { return self.selection_tools.options.tonal.reset_value(id).ok(); }
+        if id == "size" && self.layer_interaction.tool == LayerCanvasTool::Text { return Some(self.default_text_size() as f32); }
         if let Some(value) = figures::FigureOptions::default_value(id) { return Some(value); }
         if id.starts_with("selection_") { return SelectionOptions::default_value(id); }
         if self.layer_interaction.tool.region().is_some() && id != "opacity"
@@ -8781,8 +8916,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_simplify_amount(value)?;
             return Ok((SETTINGS_BAR, true, false));
         }
+        if id == TEXT_BEND {
+            self.set_text_bend(value)?;
+            return Ok((SETTINGS_BAR, true, false));
+        }
         if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None, 0)? {
             return Ok((regions, wake, false));
+        }
+        if id == "size" && self.layer_interaction.tool == LayerCanvasTool::Text {
+            let change = self.set_text_size(value)?;
+            return Ok((change.regions, change.canvas_wake, false));
         }
         if id == "size" && self.set_vector_figure_width(value)? {
             return Ok((BRUSH, false, false));
@@ -9239,7 +9382,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(arranging.then_some([CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]).into_iter().flatten())
                 .chain(turning.into_iter().flatten())
                 .chain(matches!(tool, LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. }).then_some(CommandId::FigureSquare))
-                .chain(arranging.then_some(CommandId::ScaleOutlineWidths))
+                .chain((arranging && !self.only_texts_selected()).then_some(CommandId::ScaleOutlineWidths))
                 .chain(editing_points.then_some([CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath]).into_iter().flatten())
                 .map(|command| {
                     let mut action = ToolSettingAction::new(command, command.is_toggle());
@@ -9352,6 +9495,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect()
         } else if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) || self.guide_bar_tool() && self.selected_ruler().is_some() {
             self.ruler_controls()
+        } else if self.letters.open() {
+            self.letter_settings()
+        } else if self.layer_interaction.tool == LayerCanvasTool::Text {
+            self.text_settings()
         } else if let Some(width) = self.selected_vector_outline_width() {
             vec![ToolSetting {
                 preview: false,
@@ -9390,7 +9537,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference) {
             self.state.tool_actions.push(ToolSettingAction::new(CommandId::StopAtColors, true));
         }
-        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else { self.tonal_extra() };
+        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else if self.layer_interaction.tool == LayerCanvasTool::Text { self.text_options() } else { self.tonal_extra() };
         self.state.tool_extra.extend(self.perspective_face_option());
         self.state.changed_choices = self.changed_choices();
         self.state.layer_tools.mask_editing = self.mask_editing_view();
@@ -9502,7 +9649,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.deferred_contact().unwrap_or(self.pen_contact)
             && !self.vector_contact()
             && self.effect_gesture.is_none()
-            && !self.filter_handle_dragging()
+            && !self.trial_handle_dragging()
             && self.object_motion.is_none()
             && self.layer_interaction.gradient_before.is_none()
             && self.selection_masks.quick_property_gesture.is_none()
@@ -9586,6 +9733,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn changed_with_canvas_bar_layout(&mut self, regions: u32, canvas_wake: bool, resolved_bar: Option<ResolvedLayout>) -> UiChange {
         let (trial_regions, trial_wake) = self.reconcile_trial();
         let canvas_wake = canvas_wake || trial_wake;
+        self.state.text_typing = self.text_typing_view();
         let geometry_requested = regions & regions::CANVAS_BAR_GEOMETRY != 0;
         self.state.phone.swapped = self.state.settings.phone_swap_sides;
         let mut regions = (regions | trial_regions) & !regions::CANVAS_BAR_GEOMETRY;
@@ -10071,8 +10219,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_layer_properties(&mut self) {
+        if self.state.workspace.layout.panel_group(Panel::Properties).is_some() {
+            self.preload_shown_text_fonts();
+        }
         let paths = self.path_styles();
         self.vector_moves.shown_styles.clone_from(&paths);
+        let text_props = self.text_properties();
+        self.letters.shown_properties.clone_from(&text_props);
         let doc = self.engine.document();
         self.state.layer_properties = if self.selection_masks.quick() {
             selection_properties::properties(
@@ -10089,6 +10242,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.settings.selection_painting,
                 &self.papers,
                 paths.as_ref(),
+                text_props.as_ref(),
                 self.localization(),
             );
             properties.add_filter = doc
@@ -10149,6 +10303,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_document();
             return;
         }
+        self.prune_stale_pending_text_edit();
         self.refresh_file_state();
         for &handle in handles {
             self.layer_preview_revisions.update_handle(self.engine.document(), handle);
@@ -10199,6 +10354,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_document(&mut self) {
+        self.prune_stale_pending_text_edit();
         self.sync_object_session();
         self.reconcile_selection_mask();
         let doc = self.engine.document();
@@ -10290,6 +10446,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
         self.state.layer_tools.working_generation = self.engine.document().working.generation;
         self.state.layer_tools.vector_editing = self.editing_vector_layer().is_some();
+        self.state.layer_tools.texts_in_reach = self.editing_vector_layer().is_some_and(|layer| !self.texts_in_reach(layer).is_empty());
         self.state.layer_tools.tool = self.layer_interaction.tool;
         let references = self.reference_selection();
         self.state.layer_tools.can_reference = !references.is_empty();
@@ -11059,6 +11216,13 @@ mod tests {
     include!("snapped_line_tests.rs");
     include!("vector_line_tests.rs");
     include!("vector_edge_tests.rs");
+    include!("text_typing_tests.rs");
+    include!("text_waiting_tests.rs");
+    include!("text_shape_tests.rs");
+    include!("text_path_tests.rs");
+    include!("text_convert_tests.rs");
+    include!("text_letters_tests.rs");
+    include!("text_properties_tests.rs");
     include!("toolbar_component_tests.rs");
     include!("tool_slot_tests.rs");
     include!("canvas_bar_tests.rs");

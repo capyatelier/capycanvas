@@ -568,6 +568,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::ImageSize { action, .. } => *action == ImageSizeAction::Cancel,
             UiAction::FrequencySeparation { action, .. } => *action == FrequencySeparationAction::Cancel,
             UiAction::SimplifyPaths { action, .. } => *action == SimplifyPathsAction::Cancel,
+            UiAction::TextShape { action, .. } => *action == TextShapeAction::Cancel,
             _ => action.is_host_report(),
         }
     }

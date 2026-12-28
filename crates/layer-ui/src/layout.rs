@@ -1517,7 +1517,7 @@ impl<'a> LayoutResolveInput<'a> {
     }
     pub fn resolve(&self, viewport: [f32; 2]) -> ResolvedLayout {
         if let Some(phone) = self.phone_presentation(viewport) {
-            return ResolvedLayout { viewport, work_area: phone.work_area,
+            return ResolvedLayout { viewport, keyboard: phone.keyboard, work_area: phone.work_area,
                 phone: Some(phone),
                 settings_bar_position: SettingsBarPosition::BottomCenter,
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,
@@ -1539,6 +1539,7 @@ impl<'a> LayoutResolveInput<'a> {
             result.measurement_requests=self.requests(cache,&result).into_iter().filter(|request|request.width>0.).collect();
         }
         for group in &mut result.groups {group.zen_kept=self.keeps(group.id);}
+        result.keyboard = self.phone_state.keyboard;
         result
     }
     pub fn panel_measurement_requests(
@@ -1948,6 +1949,8 @@ pub struct ResolvedLayout {
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub measurement_requests: Vec<crate::PanelMeasurementRequest>,
     pub viewport: [f32; 2],
+    #[serde(default)]
+    pub keyboard: f32,
     pub tab_bar_height: f32,
     /// Unobstructed document fitting area, not the GPU widget allocation.
     pub work_area: Bounds,
@@ -4486,6 +4489,7 @@ impl DockLayout {
             vector_surfaces: Vec::new(),
             measurement_requests: Vec::new(),
             viewport: [width, height],
+            keyboard: 0.,
             tab_bar_height: TAB_BAR_HEIGHT,
             work_area: remaining,
             status: Bounds::default(),

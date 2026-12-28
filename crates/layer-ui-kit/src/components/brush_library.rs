@@ -185,6 +185,37 @@ impl LibraryEmptyLayout {
     }
 }
 
+pub fn library_set_start_height(start: &layer_ui::DrawerPickerSetStart, m: &crate::CapyMetrics) -> f32 {
+    match start {
+        layer_ui::DrawerPickerSetStart::Joined => 0.0,
+        layer_ui::DrawerPickerSetStart::Line => bl::SET_LINE_GAP * 2.0 + 1.0,
+        layer_ui::DrawerPickerSetStart::Caption { .. } => bl::SET_LINE_GAP + m.typography.caption.line_height + m.spacing.xs,
+    }
+}
+
+pub fn paint_library_set_start<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, start: &layer_ui::DrawerPickerSetStart, row: Rect, inset: f32) {
+    let width = (row.width - inset * 2.0).max(0.0);
+    match start {
+        layer_ui::DrawerPickerSetStart::Joined => {}
+        layer_ui::DrawerPickerSetStart::Line => {
+            out.declare(Rect::new(row.x + inset, row.y - bl::SET_LINE_GAP - 1.0, width, 1.0)).fill(theme.palette.sidebar_border).finish();
+        }
+        layer_ui::DrawerPickerSetStart::Caption { text } => {
+            let style = theme.metrics.typography.caption;
+            out.declare(Rect::new(row.x + inset, row.y - theme.metrics.spacing.xs - style.line_height, width, style.line_height))
+                .text(&**text, style, theme.palette.secondary_text, TextAlign::Start).max_lines(Some(1)).finish();
+        }
+    }
+}
+
+pub fn paint_library_note<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, vp: Rect, width: f32, note: &str) -> Rect {
+    let (style, pad, width) = (theme.metrics.typography.caption, theme.metrics.drawer.padding, width.max(1.0));
+    let height = out.measure_text(note, style, Some(width)).height.ceil();
+    out.declare(Rect::new(vp.x + (vp.width - width) * 0.5, vp.y + pad, width, height)).text(note, style, theme.palette.secondary_text, TextAlign::Start)
+        .max_lines(Some((height / style.line_height).round().max(1.0) as u32)).finish();
+    Rect::new(vp.x, vp.y + pad + height, vp.width, (vp.height - pad - height).max(0.0))
+}
+
 pub fn paint_library_button<T, O>(
     out: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -218,6 +249,11 @@ pub fn library_narrow_rename_field_rect(theme: &CapyTheme, bar: Rect) -> Rect {
     Rect::new(bar.x + pad, bar.y + (bar.height - field_h) * 0.5, (bar.width - pad * 2.0).max(40.0), field_h)
 }
 
+pub fn wrapped_library_set_row_height<T, O>(out: &PaintCtx<'_, T, O>, m: &crate::CapyMetrics, width: f32, label: &str) -> f32 {
+    let label_width = width - m.spacing.sm * 3.0 - m.icon.md;
+    out.measure_text(label, m.typography.body, Some(label_width)).height.ceil() + m.spacing.sm * 2.0
+}
+
 #[derive(Clone, Copy)]
 pub enum RowTrailing<'a> {
     None,
@@ -233,6 +269,7 @@ pub fn paint_library_set_row<T, O>(
     rect: Rect,
     icon: &'static str,
     label: &str,
+    label_lines: u32,
     trailing: RowTrailing<'_>,
     state: Interaction,
     lifted: bool,
@@ -243,7 +280,7 @@ pub fn paint_library_set_row<T, O>(
     out.press_surface(("library-set-row", key), rect, press_state, theme.press(), |out, effective| {
         let state = state.with(Interaction::PRESSED, effective.is_pressed());
         let (m, c) = (&theme.metrics, &theme.palette);
-        let pad = m.drawer.padding;
+        let pad = if label_lines > 1 { m.spacing.sm } else { m.drawer.padding };
         Button::new(CapyButton::ListRow, rect).state(state).paint(out, theme);
         if accent_ring {
             let width = if drop_target { m.border.emphasis } else { m.border.selected };
@@ -270,14 +307,80 @@ pub fn paint_library_set_row<T, O>(
             }
         }
         let tx = icon_r.max_x() + m.spacing.sm;
-        let label_r = Rect::new(tx, rect.y + (rect.height - lh) * 0.5, (right - tx).max(8.0), lh);
+        let label_w = (right - tx).max(8.0);
+        let label_h = if label_lines == 1 { lh } else { out.measure_text(label, m.typography.body, Some(label_w)).height.min(lh * label_lines as f32) };
+        let label_r = Rect::new(tx, rect.y + (rect.height - label_h) * 0.5, label_w, label_h);
         out.declare(label_r)
             .text(label, m.typography.body, fg, TextAlign::Start)
             .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
+            .max_lines(Some(label_lines))
             .finish();
         chevron
     })
+}
+
+pub struct FontRowSpec<'a> {
+    pub rect: Rect,
+    pub name: &'a str,
+    pub note: Option<&'a str>,
+    pub note_below: bool,
+    pub favorite: bool,
+    pub picture: Option<(u64, [f32; 2])>,
+    pub swipe_offset: f32,
+    pub state: Interaction,
+}
+
+const FONT_ROW_PAD: [f32; 3] = [7.0, 12.0, 6.0];
+const FONT_NOTE_GAP: f32 = 10.0;
+
+pub fn font_row_height(theme: &CapyTheme, note_below: bool) -> f32 {
+    let [top, _, bottom] = FONT_ROW_PAD;
+    top + layer_ui::font_pictures::FONT_PICTURE_HEIGHT + 1.0 + theme.metrics.typography.caption.line_height * if note_below { 2.0 } else { 1.0 } + bottom
+}
+
+pub fn font_picture_width(row_width: f32) -> f32 { (row_width - FONT_ROW_PAD[1] * 2.0).max(16.0) }
+
+fn font_star_width(theme: &CapyTheme, favorite: bool) -> f32 { if favorite { theme.metrics.icon.xs + theme.metrics.spacing.xs } else { 0.0 } }
+
+pub fn font_note_fits<T, O>(out: &PaintCtx<'_, T, O>, theme: &CapyTheme, row_width: f32, name: &str, note: &str, favorite: bool) -> bool {
+    let width = |text: &str| out.measure_text(text, theme.metrics.typography.caption, None).width.ceil();
+    width(name) + font_star_width(theme, favorite) + FONT_NOTE_GAP + width(note) <= font_picture_width(row_width)
+}
+
+pub fn paint_font_row<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, key: impl Hash, spec: FontRowSpec<'_>) {
+    let rect = spec.rect.translate(-spec.swipe_offset, 0.0);
+    let paint = |out: &mut PaintCtx<'_, T, O>| out.press_surface(("font-row", key), rect, spec.state, theme.press(), |out, state| {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let [top, side, bottom] = FONT_ROW_PAD;
+        let style = m.typography.caption;
+        Button::new(CapyButton::ListRow, rect).state(state).paint(out, theme);
+        let (x, width) = (rect.x + side, font_picture_width(rect.width));
+        if let Some((texture, [w, h])) = spec.picture {
+            let scale = (width / w).min(1.0);
+            let room = layer_ui::font_pictures::FONT_PICTURE_HEIGHT;
+            out.declare(Rect::new(x, rect.y + top + (room - h * scale) * 0.5, w * scale, h * scale)).image(texture, [0., 0., 1., 1.], c.text).finish();
+        }
+        let ink = if state.contains(Interaction::SELECTED) { c.text } else { c.secondary_text };
+        let lines = if spec.note_below { 2.0 } else { 1.0 };
+        let y = rect.max_y() - bottom - style.line_height * lines;
+        let star = font_star_width(theme, spec.favorite);
+        if spec.favorite {
+            let size = m.icon.xs;
+            out.declare(Rect::new(x, y + (style.line_height - size) * 0.5, size, size)).icon("layer-star-fill-symbolic", c.standalone_accent, None).finish();
+        }
+        let mut name_width = width - star;
+        if let Some(note) = spec.note {
+            let wanted = out.measure_text(note, style, None).width.ceil();
+            let note_rect = if spec.note_below { Rect::new(x, y + style.line_height, width, style.line_height) } else {
+                name_width -= wanted + FONT_NOTE_GAP;
+                Rect::new(x + width - wanted, y, wanted, style.line_height)
+            };
+            out.declare(note_rect).text(note, style, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        }
+        out.declare(Rect::new(x + star, y, name_width.max(8.0), style.line_height)).text(spec.name, style, ink, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    });
+    if spec.swipe_offset > 0.0 { out.with_clip(spec.rect, ctk_scene::Radii::ZERO, paint); } else { paint(out); }
 }
 
 pub fn paint_library_error_pill<T, O>(

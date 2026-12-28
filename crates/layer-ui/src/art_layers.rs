@@ -64,6 +64,7 @@ pub enum LayerCanvasTool {
     Paint,
     Move,
     EditPoints,
+    Text,
     Transform,
     Crop,
     Select,
@@ -110,7 +111,7 @@ impl std::hash::Hash for LayerCanvasTool {
             Self::Gradient { shape } => shape.hash(state),
             Self::Figure { shape, paint } => { shape.hash(state); std::mem::discriminant(&paint).hash(state); }
             Self::Ruler { kind } => kind.hash(state),
-            Self::Paint | Self::Move | Self::EditPoints | Self::Transform | Self::Crop | Self::Select
+            Self::Paint | Self::Move | Self::EditPoints | Self::Text | Self::Transform | Self::Crop | Self::Select
             | Self::LassoFill | Self::Hand | Self::Zoom | Self::RotateView | Self::PickVisible | Self::PickLayer | Self::RefineEdge => {}
         }
     }
@@ -165,6 +166,7 @@ pub struct LayersView {
     pub has_selection: bool,
     pub quick_mask: bool,
     pub vector_editing: bool,
+    pub texts_in_reach: bool,
     pub vector_transform_active: bool,
     pub mask_editing: Option<MaskEditingView>,
     pub selection_resize: Option<super::selection_refine::SelectionRefineView>,
@@ -195,10 +197,10 @@ pub struct LayersView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LayerFooterButton { NewLayer, NewVectorLayer, NewGroup, NewSelectionLayer, AddMask, AddFilter, ImportImage, Delete }
+pub enum LayerFooterButton { NewLayer, NewVectorLayer, NewText, NewGroup, NewSelectionLayer, AddMask, AddFilter, ImportImage, Delete }
 impl LayerFooterButton {
-    pub const ORDER: [Self; 8] = [Self::NewLayer, Self::NewVectorLayer, Self::NewGroup, Self::NewSelectionLayer, Self::AddMask, Self::AddFilter, Self::ImportImage, Self::Delete];
-    const PRIORITY: [Self; 8] = [Self::NewLayer, Self::NewVectorLayer, Self::Delete, Self::AddMask, Self::AddFilter, Self::NewGroup, Self::ImportImage, Self::NewSelectionLayer];
+    pub const ORDER: [Self; 9] = [Self::NewLayer, Self::NewVectorLayer, Self::NewText, Self::NewGroup, Self::NewSelectionLayer, Self::AddMask, Self::AddFilter, Self::ImportImage, Self::Delete];
+    const PRIORITY: [Self; 9] = [Self::NewLayer, Self::NewVectorLayer, Self::Delete, Self::AddMask, Self::AddFilter, Self::NewGroup, Self::ImportImage, Self::NewSelectionLayer, Self::NewText];
     /// The narrowest footer, insets included, that holds this button, every
     /// button that outranks it and the actions button at the trailing edge.
     pub fn min_width(self) -> f32 {
@@ -804,7 +806,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let target = if above { current.checked_sub(1)? } else { current + 1 };
         self.state.layers.get(target).map(|row| row.id)
     }
-    fn occurrence_change(&self, id: OccurrenceHandle, value: Occurrence) -> Result<Edit, String> {
+    pub(super) fn occurrence_change(&self, id: OccurrenceHandle, value: Occurrence) -> Result<Edit, String> {
         Ok(Edit::Occurrence(RecordChange::replace(&self.engine.document().artwork.occurrences, id, Some(value))?))
     }
     fn visibility_edit(&self, values: impl IntoIterator<Item = (OccurrenceHandle, bool)>) -> Result<Edit, String> {
@@ -1242,15 +1244,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn new_layer(&mut self, kind: NewContent, placement: NewPlacement) -> Result<(), String> {
         self.return_to_artwork()?;
         let doc = self.engine.document();
-        let scene = doc.scene();
-        let active = doc.working.occurrence;
-        let clipped = placement == NewPlacement::Clipped;
-        let under_clip = placement == NewPlacement::Under && active.and_then(|h| scene.occurrence(h)).is_some_and(|o| o.attachment == Attachment::Clip);
-        if clipped && !active.is_some_and(|h| scene.eligible_target(h)) {
-            return Err("Choose a paint layer, object layer or isolated group to clip to".into());
-        }
-        let (parent,stack_handle,index,_)=self.new_layer_insertion(placement)?;
-        let mut stack=doc.artwork.stacks.get(stack_handle).unwrap().clone();
         let mut edits = Vec::new();
         let (content, name) = match kind {
             NewContent::Group => {
@@ -1278,6 +1271,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let mut layer = Occurrence::new(content, self.numbered_document_name(name, number));
         if kind == NewContent::Group { layer.blend = self.new_group_blend(); }
+        self.insert_new_layer(layer, edits, placement).map(|_| ())
+    }
+    pub(super) fn new_vector_layer(&mut self, object: layer_core::authored::vector::VectorObject, name: String) -> Result<OccurrenceHandle, String> {
+        self.return_to_artwork()?;
+        let change = RecordChange::insert(&self.engine.document().artwork.vectors, object);
+        self.insert_new_layer(Occurrence::new(OccurrenceContent::Vector(change.handle), name), vec![Edit::Vector(change)], NewPlacement::Above)
+    }
+    fn insert_new_layer(&mut self, mut layer: Occurrence, mut edits: Vec<Edit>, placement: NewPlacement) -> Result<OccurrenceHandle, String> {
+        let doc = self.engine.document();
+        let scene = doc.scene();
+        let active = doc.working.occurrence;
+        let clipped = placement == NewPlacement::Clipped;
+        let under_clip = placement == NewPlacement::Under && active.and_then(|h| scene.occurrence(h)).is_some_and(|o| o.attachment == Attachment::Clip);
+        if clipped && !active.is_some_and(|h| scene.eligible_target(h)) {
+            return Err("Choose a paint layer, object layer or isolated group to clip to".into());
+        }
+        let (parent,stack_handle,index,_)=self.new_layer_insertion(placement)?;
+        let mut stack=doc.artwork.stacks.get(stack_handle).unwrap().clone();
+        let id = doc.artwork.occurrences.next_handle();
         layer.attachment = if clipped || under_clip { Attachment::Clip } else { Attachment::None };
         let mut working = doc.working.clone();
         working.occurrence = Some(id); working.target = match layer.content { OccurrenceContent::Paint(h) => Some(SourceTarget::Paint(h)), _ => None }; working.inspect_mask = None;
@@ -1286,7 +1298,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         edits.extend([Edit::Occurrence(RecordChange::insert(&doc.artwork.occurrences, layer)), Edit::Stack(RecordChange::replace(&doc.artwork.stacks, stack_handle, Some(stack))?), Edit::Working(working)]);
         self.layer_edit(Edit::Batch(edits))?;
         if let Some(parent) = parent { self.layer_interaction.collapsed.remove(&parent); }
-        Ok(())
+        Ok(id)
     }
     pub(super) fn layer_action(&mut self, action: LayerAction) -> Result<(), String> {
         if self.selection_masks.quick() {
@@ -1746,8 +1758,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     let layer = self.editable_layer(id)?;
                     match layer.content {
-                        OccurrenceContent::Vector(vector) => self.layer_edit(Edit::Vector(RecordChange::replace(
-                            &self.engine.document().artwork.vectors, vector, Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?))?,
+                        OccurrenceContent::Vector(vector) => {
+                            let cleared = self.engine.document().artwork.vectors.get(vector).ok_or("Unknown vector layer")?.cleared();
+                            self.layer_edit(Edit::Vector(RecordChange::replace(&self.engine.document().artwork.vectors, vector, Some(cleared))?))?
+                        }
                         OccurrenceContent::Paint(_) => {
                             if let Some((lock, holder)) = doc.pixels_lock_holder(handle) {
                                 return Err(notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
@@ -1900,6 +1914,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let item = match button {
                 LayerFooterButton::NewLayer => item(l.text(MessageId::COMMAND_ADD_LAYER), "add-layer", (self.wrap_layer_action(A::New { group: false, clipped: false }), add)),
                 LayerFooterButton::NewVectorLayer => item(l.text(MessageId::COMMAND_NEW_VECTOR_LAYER), "add-vector-layer", invoke_doc(CommandId::NewVectorLayer)),
+                LayerFooterButton::NewText => item(l.text(MessageId::COMMAND_NEW_TEXT), "text", invoke_doc(CommandId::NewText)),
                 LayerFooterButton::NewGroup => item(l.text(MessageId::RESOURCES_LAYER_MENU_NEW_GROUP), "folder", (self.wrap_layer_action(A::New { group: true, clipped: false }), add)),
                 LayerFooterButton::NewSelectionLayer => item(l.text(MessageId::COMMAND_NEW_SELECTION_LAYER), "selection-brush", invoke_doc(CommandId::NewSelectionLayer)),
                 LayerFooterButton::AddMask => {
@@ -1953,6 +1968,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             item(l.text(MessageId::RESOURCES_LAYER_MENU_NEW_CLIPPING_LAYER), A::New { group: false, clipped: true }, open && handle.is_some_and(|h| scene.eligible_target(h))),
             item(l.text(MessageId::RESOURCES_LAYER_MENU_NEW_GROUP), A::New { group: true, clipped: false }, group),
             item(CommandId::NewVectorLayer.localized_label(l), A::NewVector, open),
+            ContextMenuItem { enabled: open, ..ContextMenuItem::command(CommandId::NewText.localized_label(l).as_ref(), UiAction::layer_edit(self.layer_document_target(), UiAction::Invoke { command: CommandId::NewText })) },
         ]];
         if handle.is_some() && handle == doc.working.occurrence {
             sections.push(self.fill_layer_items());
@@ -2279,6 +2295,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.phase != PenPhase::Cancel && (!p.x.is_finite() || !p.y.is_finite()) {
             return Err("Invalid canvas point".into());
         }
+        if self.text_letters_pen(event, p)? { return Ok(()); }
+        if self.text_double_click(event, p)? { return Ok(()); }
         if let Some(moving) = &mut self.content_bounds.moving {
             match event.phase {
                 PenPhase::Move | PenPhase::Up => { moving.latest = Some((event, p)); return Ok(()); }
@@ -2295,7 +2313,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
             return self.ruler_pen(event, p);
         }
-        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? {
+        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? || self.text_pen(event, p)? {
             return Ok(());
         }
         if self.layer_interaction.tool == LayerCanvasTool::Transform || self.operation.moving_pixels() || self.operation.moving_layer() {
@@ -2484,7 +2502,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
         let matching = self.cancel_match_picture();
-        let prompt = self.cancel_perspective_prompt();
+        let prompt = self.cancel_perspective_prompt() | self.cancel_text_path_choice();
         let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
         let answering = self.region_tools.snapping() || self.region_tools.lines.waiting();
@@ -2647,9 +2665,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.append_ruler_overlay(segments);
         self.append_transform_overlay(segments);
         self.append_object_overlay(segments);
-        self.append_vector_move_overlay(segments);
+        if self.text_shape.is_some() { self.append_text_shape_overlay(segments); } else if !self.letters.open() { self.append_vector_move_overlay(segments); }
         self.append_vector_path_overlay(segments);
         self.append_vector_points_overlay(segments);
+        self.append_text_path_overlay(segments);
+        self.append_text_overlay(segments);
+        self.append_letter_overlay(segments);
         self.append_crop_overlay(segments);
         self.append_clone_overlay(segments);
         self.append_filter_handle_overlay(segments);

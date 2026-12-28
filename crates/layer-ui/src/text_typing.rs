@@ -1,0 +1,1284 @@
+use super::*;
+use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letters::EditableTextItem, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{TextMove, TextSpan, Words, text_name}, transform_frame::translation};
+use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
+use layer_render::CursorSegment;
+use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontShelf, FontWords}};
+use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
+use std::{collections::{BTreeSet, VecDeque}, sync::{Arc, Mutex}, time::Duration};
+use web_time::Instant;
+
+#[path = "text_canvas.rs"]
+mod canvas;
+
+const PAUSE: Duration = Duration::from_secs(1);
+const LIFTED_GAP: f32 = 12.;
+const SELECTION_TINT: [u8; 3] = [53, 132, 228];
+const SELECTION_OPACITY: f32 = 0.38;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TextAction {
+    New,
+    Edit,
+    AdjustLetters,
+    SendLetterBack,
+    BringLetterForward,
+    ResetLetter,
+    Kern { to: TextMove, big: bool },
+    SetKern { em: Option<f64> },
+    Write { write: TextWrite },
+    Paste { text: String },
+    Step { to: TextMove, span: TextSpan, extend: bool },
+    Erase { forward: bool, span: TextSpan },
+    Reach { point: [f64; 2], reach: TextReach },
+    Look { look: TextLook },
+    Properties,
+    Fonts {
+        #[serde(default, skip_serializing_if = "Option::is_none")] beside: Option<[i32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] layer: Option<u64>,
+    },
+    Font { pick: FontPick, #[serde(default, skip_serializing_if = "Option::is_none")] group: Option<FontGroup> },
+    FavoriteFont { pick: FontPick, favorite: bool },
+    AddFont,
+    SelectAll,
+    Copy,
+    Cut,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextReach { Caret, Extend, Word, Paragraph }
+
+impl TextAction {
+    pub(super) fn typed(key: &str, modifiers: Modifiers) -> Option<Self> {
+        if modifiers.command || modifiers.alt { return None; }
+        let write = |text: &str| Some(Self::Write { write: TextWrite::text(text) });
+        let step = |to| Some(Self::Step { to, span: TextSpan::Letter, extend: modifiers.shift });
+        match key {
+            "Enter" => write(if modifiers.shift { TextWrite::LINE_BREAK } else { "\n" }),
+            "Backspace" | "Delete" => Some(Self::Erase { forward: key == "Delete", span: TextSpan::Letter }),
+            "ArrowLeft" => step(TextMove::Left),
+            "ArrowRight" => step(TextMove::Right),
+            "ArrowUp" => step(TextMove::Up),
+            "ArrowDown" => step(TextMove::Down),
+            _ => (key.chars().count() == 1).then(|| write(key)).flatten(),
+        }
+    }
+    fn needs_layout(&self) -> bool {
+        matches!(self, Self::Step { .. } | Self::Erase { .. } | Self::Reach { .. } | Self::Kern { .. } | Self::SetKern { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TextTypingView {
+    pub words: Arc<str>,
+    pub anchor: u32,
+    pub caret: u32,
+    pub caret_rect: [f32; 4],
+    pub composing: bool,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+pub trait TextLayout: Send + Sync {
+    fn fonts(&self) -> &dyn FontSource;
+    fn compose(&self, input: &ComposeInput, work: &mut Work<'_>, at_once: bool) -> Outcome;
+}
+
+pub struct Typesetter { composer: Mutex<Composer>, fonts: Arc<LibraryFonts> }
+impl Typesetter {
+    pub fn new(fonts: Arc<LibraryFonts>) -> Self { Self { composer: Mutex::default(), fonts } }
+}
+impl TextLayout for Typesetter {
+    fn fonts(&self) -> &dyn FontSource { &*self.fonts }
+    fn compose(&self, input: &ComposeInput, work: &mut Work<'_>, at_once: bool) -> Outcome {
+        if at_once { return Composer::new().compose(input, &FontsAtHand(&*self.fonts), work); }
+        let mut composer = self.composer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.fonts.take_dropped() { composer.clear_caches(); }
+        composer.compose(input, &*self.fonts, work)
+    }
+}
+
+fn plus(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] + b[0], a[1] + b[1]] }
+fn minus(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] - b[0], a[1] - b[1]] }
+pub(super) fn holds_only_texts(object: &VectorObject) -> bool {
+    object.records().all(|(_, record)| matches!(record, Record::Text(_) | Record::Group(_) | Record::End)) && object.records().any(|(_, record)| record.text().is_some())
+}
+pub(super) fn text_box([width, height]: [f64; 2]) -> Frame { Frame { sizing: Some(BoxSizing::AutoBlock), ..Frame::box_frame(width, height) } }
+
+#[derive(Clone, Default)]
+pub(super) struct Pictures(Arc<[(ProposalMedia, Image)]>);
+impl Pictures {
+    pub fn next(&self, media: Vec<ProposalMedia>) -> Result<Self, String> {
+        media.into_iter().map(|picture| {
+            let image = match self.0.iter().find(|(known, _)| *known == picture) { Some((_, image)) => image.clone(), None => picture.to_image()? };
+            Ok((picture, image))
+        }).collect::<Result<_, String>>().map(Self)
+    }
+    pub fn images(&self) -> Vec<Image> { self.0.iter().map(|(_, image)| image.clone()).collect() }
+}
+
+#[derive(Clone)]
+struct Laid { token: Arc<()>, words: Words, frame: Arc<Frame>, placement: Affine64, slip: [f64; 2], result: Option<Arc<TextResult>>, pictures: Pictures, map: Arc<EditMap>, revision: u64, step: u64 }
+impl Laid {
+    fn waits(&self) -> bool { self.result.as_ref().is_some_and(|result| result.waits()) }
+    fn same_text(&self, other: &Self) -> bool {
+        self.words.story == other.words.story && self.frame == other.frame && self.placement == other.placement
+    }
+    fn written_to(&self, object: &VectorObject, item: ItemId) -> Result<VectorObject, &'static str> {
+        let result = self.result.as_deref().ok_or("The words have no layout")?;
+        object.replace_text(item, &self.words.story, &self.frame, result, &self.pictures.images(), self.placement)
+    }
+}
+
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize) }
+type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
+
+pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
+enum LayoutWork { Typed(Box<TypedText>), Edit(EditLayoutJob), Paths(PathsJob), Unset(Vec<UnsetLayer>) }
+pub struct TextLayoutReply(LaidOut);
+enum LaidOut { Typed(Option<Box<Laid>>), Edit(EditLayoutReply), Paths(PathsReply), Unset(SetTexts) }
+#[cfg(test)]
+impl TextLayoutReply {
+    pub fn waits_for_fonts(&self) -> bool {
+        match &self.0 {
+            LaidOut::Typed(laid) => laid.is_none(),
+            LaidOut::Edit(edit) => edit.lacks_fonts(),
+            LaidOut::Paths(_) => false,
+            LaidOut::Unset(texts) => texts.lack_fonts(),
+        }
+    }
+}
+
+struct FontsAtHand<'a>(&'a dyn FontSource);
+impl FontSource for FontsAtHand<'_> {
+    fn candidates(&self, query: &Query) -> Candidates { Candidates { pending_index: None, ..self.0.candidates(query) } }
+    fn load(&self, key: FaceKey) -> Load {
+        match self.0.load(key) { Load::Pending(_) => Load::Unavailable, loaded => loaded }
+    }
+    fn covers(&self, key: FaceKey, sequence: &str) -> Option<bool> { self.0.covers(key, sequence) }
+}
+
+#[derive(Clone, Copy)]
+struct PendingAutoKern {
+    left_start: u64,
+    seam_abs: u64,
+    right_end: u64,
+    is_rtl: bool,
+    delta_em: f64,
+}
+
+fn worker_pair_cluster_gap(result: &TextResult, left_start: u64, right_start: u64, is_rtl: bool) -> Option<f64> {
+    let left = result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == left_start)?;
+    let right = result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == right_start)?;
+    let frag = result.fragments.get(left.fragment as usize)?;
+    let sign = if is_rtl { -1.0 } else { 1.0 };
+    let dx = right.origin[0] - left.origin[0];
+    let dy = right.origin[1] - left.origin[1];
+    Some(sign * (dx * frag.tangent[0] + dy * frag.tangent[1]))
+}
+
+fn worker_auto_pair_kern_em(
+    layout: &dyn TextLayout,
+    story: &Story,
+    frame: &Arc<Frame>,
+    placement: Affine64,
+    prev_result: Option<&TextResult>,
+    pk: PendingAutoKern,
+) -> Option<f64> {
+    let cur_gap = prev_result
+        .and_then(|r| worker_pair_cluster_gap(r, pk.left_start, pk.seam_abs, pk.is_rtl))
+        .or_else(|| {
+            let cur_in = ComposeInput { placement, ..ComposeInput::new(Arc::new(story.clone()), frame.clone()) };
+            match layout.compose(&cur_in, &mut Work::default(), false) {
+                Outcome::Ready(p) => worker_pair_cluster_gap(&p.result, pk.left_start, pk.seam_abs, pk.is_rtl),
+                _ => None,
+            }
+        })?;
+    let zero_story = story.set_pair_kern(pk.left_start, pk.seam_abs, pk.right_end, Some(layer_core::authored::text::Length::em(0.0))).ok()?;
+    let zero_in = ComposeInput { placement, ..ComposeInput::new(Arc::new(zero_story), frame.clone()) };
+    let Outcome::Ready(proposal) = layout.compose(&zero_in, &mut Work::default(), false) else { return None };
+    let zero_gap = worker_pair_cluster_gap(&proposal.result, pk.left_start, pk.seam_abs, pk.is_rtl)?;
+    let em_size = super::text_letters::char_style_at(story, pk.left_start as usize).size.unwrap_or(16.0).max(1e-6);
+    Some((cur_gap - zero_gap) / em_size)
+}
+
+impl TextLayoutJob {
+    pub fn run(self) -> TextLayoutReply {
+        TextLayoutReply(match self.work {
+            LayoutWork::Typed(text) => LaidOut::Typed(text.lay_out(&*self.layout).map(Box::new)),
+            LayoutWork::Edit(job) => LaidOut::Edit(job.run(&*self.layout)),
+            LayoutWork::Paths(job) => LaidOut::Paths(job.run()),
+            LayoutWork::Unset(layers) => LaidOut::Unset(set_texts(&*self.layout, layers)),
+        })
+    }
+}
+
+pub(super) fn settled_placement(placement: Affine64, first_baseline: Option<[f64; 2]>, grown: Option<&AutoBlockAdjustment>, map: &EditMap) -> Affine64 {
+    match first_baseline.zip(map.lines.first()) {
+        Some((wanted, line)) => {
+            let across = usize::from(map.writing == WritingMode::HorizontalTb);
+            let mut shift = [0.; 2];
+            shift[across] = wanted[across] - line.baseline_origin[across];
+            placement.compose(translation(shift)).canonical()
+        }
+        None => grown.map_or(placement, |grown| grown.new_placement),
+    }
+}
+
+#[derive(Clone)]
+struct TypedText { token: Arc<()>, words: Words, frame: Arc<Frame>, placement: Affine64, first_baseline: Option<[f64; 2]>, slip: [f64; 2], pictures: Pictures, kern: Option<(PendingAutoKern, Option<Arc<TextResult>>)>, revision: u64, step: u64 }
+impl TypedText {
+    fn lay_out(mut self, layout: &dyn TextLayout) -> Option<Laid> {
+        self.words.story = replaced_fonts(&self.words.story, layout.fonts())?;
+        match self.compose(layout, false) { Outcome::NeedAssets(_) => None, outcome => Some(self.laid(outcome)) }
+    }
+    fn lay_out_at_once(mut self, layout: &dyn TextLayout) -> Laid {
+        if let Some(story) = replaced_fonts(&self.words.story, layout.fonts()) { self.words.story = story; }
+        let mut outcome = self.compose(layout, true);
+        if let Outcome::Ready(proposal) = &mut outcome {
+            let shown = &mut proposal.result;
+            for letter in &mut shown.clusters { letter.primary_face = None; }
+            *shown = TextResult { fragments: std::mem::take(&mut shown.fragments), clusters: std::mem::take(&mut shown.clusters), fit: shown.fit, ..TextResult::waiting(shown.consumed) };
+            proposal.media.clear();
+            proposal.auto_block = None;
+        }
+        self.laid(outcome)
+    }
+    fn compose(&mut self, layout: &dyn TextLayout, at_once: bool) -> Outcome {
+        if let Some((kern, shown)) = self.kern.take() {
+            let base = worker_auto_pair_kern_em(layout, &self.words.story, &self.frame, self.placement, shown.as_deref(), kern).unwrap_or(0.);
+            let em = ((base + kern.delta_em).clamp(-1., 1.) * 1000.).round() / 1000.;
+            if let Ok(kerned) = self.words.story.set_pair_kern(kern.left_start, kern.seam_abs, kern.right_end, Some(layer_core::authored::text::Length::em(em))) {
+                self.words.story = Arc::new(kerned);
+            }
+        }
+        let input = ComposeInput { placement: self.placement, revision: self.revision, ..ComposeInput::new(self.words.story.clone(), self.frame.clone()) };
+        layout.compose(&input, &mut Work::default(), at_once)
+    }
+    fn laid(self, outcome: Outcome) -> Laid {
+        let writing = self.words.story.writing.unwrap_or(WritingMode::HorizontalTb);
+        let (mut frame, mut placement, mut slip) = (self.frame, self.placement, self.slip);
+        let mut pictures = Pictures::default();
+        let (result, map) = match outcome {
+            Outcome::Ready(proposal) => {
+                let Proposal { result, edit_map, media, auto_block } = *proposal;
+                placement = settled_placement(self.placement, self.first_baseline, auto_block.as_ref(), &edit_map);
+                slip = plus(slip, origin_shift(self.placement, placement));
+                if let Some(grown) = auto_block { frame = Arc::new(Frame { size: Some(grown.new_size), ..(*frame).clone() }); }
+                let drawn = self.pictures.next(media).map(|next| pictures = next);
+                (drawn.ok().map(|()| Arc::new(result)), edit_map)
+            }
+            Outcome::NeedAssets(_) => (Some(Arc::new(TextResult::waiting(TextRange::new(0, self.words.text().len() as u64)))), EditMap::empty(writing)),
+            Outcome::NeedChoice(_) | Outcome::Cancelled | Outcome::Failed(_) => (None, EditMap::empty(writing)),
+        };
+        Laid { token: self.token, words: self.words, frame, placement, slip, result, pictures, map: Arc::new(map), revision: self.revision, step: self.step }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place { layer: OccurrenceHandle, item: ItemId }
+
+#[derive(Clone)]
+struct Shown { place: Option<Place>, laid: Arc<Laid>, selection: SelectionRange, revision: u64 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditKind { Type, Erase, Style, Font, Whole }
+
+struct Burst { kind: EditKind, at: Instant, caret: SelectionRange }
+
+struct Visit {
+    place: Option<Place>,
+    path: Option<Place>,
+    outer: Affine64,
+    words: Words,
+    frame: Arc<Frame>,
+    placement: Affine64,
+    first_baseline: Option<[f64; 2]>,
+    slip: [f64; 2],
+    token: Arc<()>,
+    revision: u64,
+    step: u64,
+    burst: Option<Burst>,
+    shown: Option<Shown>,
+    undo: Vec<Shown>,
+    redo: Vec<Shown>,
+    waiting: VecDeque<TextAction>,
+    history: usize,
+    committed: Option<u64>,
+    asked: u64,
+    pending_kern: Option<PendingAutoKern>,
+}
+
+impl Visit {
+    fn typed_text(&self) -> TypedText {
+        let pictures = self.shown.as_ref().map(|shown| shown.laid.pictures.clone()).unwrap_or_default();
+        let kern = self.pending_kern.map(|kern| (kern, self.shown.as_ref().and_then(|shown| shown.laid.result.clone())));
+        TypedText { token: self.token.clone(), words: self.words.clone(), frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, pictures, kern, revision: self.revision, step: self.step }
+    }
+    fn settled(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.revision == self.revision) }
+    fn waits(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.laid.waits()) }
+    fn map(&self) -> Option<&Arc<EditMap>> { self.shown.as_ref().map(|shown| &shown.laid.map) }
+    fn note(&mut self, before: &Words, kind: EditKind, trying_fonts: bool) {
+        if self.words.story == before.story {
+            let settled = self.settled();
+            if let Some(shown) = self.shown.as_mut().filter(|_| settled) { shown.selection = self.words.selection; }
+            return;
+        }
+        let now = Instant::now();
+        let caret = before.selection.ordered().0 as usize;
+        let starts_word = before.text()[..caret].ends_with(char::is_whitespace)
+            && self.words.text().get(caret..).is_some_and(|typed| !typed.starts_with(char::is_whitespace));
+        let joins = before.marked.is_some() || kind != EditKind::Whole && !(kind == EditKind::Type && starts_word)
+            && self.burst.as_ref().is_some_and(|burst| burst.kind == kind && burst.caret == before.selection
+                && (trying_fonts && kind == EditKind::Font || now - burst.at < PAUSE));
+        if !joins { self.step += 1; }
+        self.revision += 1;
+        self.redo.clear();
+        self.pending_kern = None;
+        self.burst = Some(Burst { kind, at: now, caret: self.words.selection });
+    }
+    fn return_to(&mut self, shown: Shown) {
+        self.revision += 1;
+        let laid_out = shown.laid.revision > 0;
+        self.asked = if laid_out && !shown.laid.waits() { self.revision } else { 0 };
+        self.step += 1;
+        self.pending_kern = None;
+        (self.burst, self.committed, self.first_baseline) = (None, None, None);
+        self.place = shown.place;
+        self.words = Words { selection: shown.selection, marked: None, goal: None, ..shown.laid.words.clone() };
+        (self.frame, self.placement, self.slip) = (shown.laid.frame.clone(), shown.laid.placement, shown.laid.slip);
+        self.shown = Some(Shown { revision: if laid_out { self.revision } else { 0 }, ..shown });
+    }
+    fn keep_shown_look(&mut self) -> bool {
+        let Some(shown) = self.shown.as_mut().filter(|shown| shown.laid.words.text() == self.words.text() && !shown.laid.waits()) else { return false };
+        self.words = Words { selection: self.words.selection, marked: self.words.marked, ..shown.laid.words.clone() };
+        (self.frame, self.placement, self.slip, self.first_baseline) = (shown.laid.frame.clone(), shown.laid.placement, shown.laid.slip, None);
+        shown.revision = self.revision;
+        true
+    }
+    fn to_canvas(&self) -> Affine64 { self.outer.compose(self.placement) }
+}
+
+struct Lift { before: [f32; 2], after: u64 }
+struct FontTrial { before: Option<Words>, was: Option<Arc<str>>, undo: usize, picked: Option<(FontPick, Option<FontGroup>)>, view: Option<(Camera, u64)> }
+
+
+#[derive(Default)]
+pub(super) struct TextTyping {
+    visit: Option<Visit>,
+    layout: Option<Arc<dyn TextLayout>>,
+    pub(super) shelf: FontShelf,
+    trial: Option<FontTrial>,
+    over_picture: Option<((u64, Revision), Arc<Laid>)>,
+    fonts_for: Option<(OccurrenceHandle, Vec<ItemId>)>,
+    font: Option<FontPick>,
+    offered: Option<TextNow>,
+    clip: Option<StoryClip>,
+    next: Option<Words>,
+    press: Option<canvas::Press>,
+    touched: bool,
+    lifted: Option<Lift>,
+    taps: contact_gestures::TapSequence<Option<(OccurrenceHandle, ItemId)>>,
+    copied: Option<Arc<str>>,
+    pub(super) waiting: WaitingTexts,
+    pub(super) to_paths: Option<TextToPaths>,
+}
+impl TextTyping {
+    pub(super) fn open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn preview_replaced(&mut self) { self.over_picture = None; }
+}
+
+pub(super) fn ends_typing(command: CommandId) -> bool {
+    use shortcuts::ShortcutSection as S;
+    command == CommandId::CloseDocument
+        || !matches!(command, CommandId::Undo | CommandId::Redo | CommandId::NewText | CommandId::AdjustLetters)
+            && matches!(shortcuts::command_section(command), S::Edit | S::Select | S::Transform | S::Layer | S::Tools)
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    pub fn install_text_layout(&mut self, layout: &Arc<dyn TextLayout>) {
+        if self.typing.layout.is_none() { self.typing.layout = Some(layout.clone()); }
+    }
+    pub(super) fn text_layout_ref(&self) -> Option<&Arc<dyn TextLayout>> { self.typing.layout.as_ref() }
+    pub fn take_copied_text(&mut self) -> Option<Arc<str>> { self.typing.copied.take() }
+    pub fn uses_fonts(&mut self) -> bool { self.typing.visit.is_some() || self.typing.trial.is_some() || self.letters.open() || self.text_edits.has_pending() || self.texts_wait() }
+    pub fn fonts_arrived(&mut self) {
+        self.typing.waiting.fonts_arrived();
+        self.text_edits.fonts_arrived();
+        if let Some(visit) = self.typing.visit.as_mut().filter(|visit| !visit.settled() || visit.waits()) { visit.asked = 0; }
+    }
+
+    pub fn take_text_layout(&mut self) -> Option<TextLayoutJob> {
+        let layout = self.typing.layout.clone()?;
+        let typed = self.typing.visit.as_mut().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).map(|visit| {
+            visit.asked = visit.revision;
+            LayoutWork::Typed(Box::new(visit.typed_text()))
+        });
+        let work = typed.or_else(|| self.take_edit_layout_job().map(LayoutWork::Edit))
+            .or_else(|| self.take_paths_job().map(LayoutWork::Paths))
+            .or_else(|| self.next_unset_layers().map(LayoutWork::Unset))?;
+        Some(TextLayoutJob { layout, work })
+    }
+    pub fn finish_text_layout(&mut self, TextLayoutReply(laid): TextLayoutReply) -> Result<UiChange, String> {
+        let laid = match laid {
+            LaidOut::Typed(Some(laid)) => *laid,
+            LaidOut::Typed(None) => return Ok(UiChange::default()),
+            LaidOut::Edit(reply) => return self.finish_edit_layout(reply),
+            LaidOut::Paths(reply) => {
+                let shown = self.paths_arrived(reply)?;
+                return Ok(if shown { self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR, true) } else { UiChange::default() });
+            }
+            LaidOut::Unset(texts) => {
+                let shown = self.texts_arrived(texts)?;
+                return Ok(if shown { self.changed(regions::DOCUMENT, true) } else { UiChange::default() });
+            }
+        };
+        let wanted = self.typing.visit.as_ref().is_some_and(|visit| Arc::ptr_eq(&laid.token, &visit.token)
+            && visit.shown.as_ref().is_none_or(|shown| laid.revision > shown.revision || laid.revision == shown.revision && shown.laid.waits()));
+        if !wanted { return Ok(UiChange::default()); }
+        self.show_text(laid)?;
+        self.run_text()?;
+        self.offer_text_options();
+        self.refresh_document();
+        self.refresh_commands();
+        let followed = self.show_caret();
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
+    }
+    fn open_text(&mut self, place: Option<Place>, outer: Affine64, words: Words, frame: Arc<Frame>, placement: Affine64, result: Option<Arc<TextResult>>) -> Result<(), String> {
+        let (token, revision) = (Arc::new(()), 1);
+        let (map, laid_out) = result.as_ref().map_or_else(|| (EditMap::empty(words.story.writing.unwrap_or(WritingMode::HorizontalTb)), 0),
+            |result| (EditMap::from_result_for_frame(&words.story, &frame, result), revision));
+        let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
+        let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out });
+        self.typing.visit = Some(Visit {
+            place, path: None, outer, words, frame, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
+            undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
+            pending_kern: None,
+        });
+        self.layer_interaction.changed = true;
+        if self.layer_interaction.tool != LayerCanvasTool::Text { self.object_tool(LayerCanvasTool::Text)?; }
+        Ok(())
+    }
+
+    pub(super) fn default_text_size(&self) -> f64 {
+        let [width, height] = self.engine.document().composition().size;
+        (f64::from(width.min(height)) / 16.).round().max(8.)
+    }
+    fn text_size(&self) -> f64 { self.typing.next.as_ref().and_then(|words| words.style().size).unwrap_or_else(|| self.default_text_size()) }
+    fn next_text(&self) -> Result<Words, String> {
+        let font = self.starting_font();
+        if let Some(mut words) = self.typing.next.clone() {
+            words.restyle_words(|chars, fonts| self.typing.shelf.dress(&font, chars, fonts))?;
+            return Ok(words);
+        }
+        let (mut chars, mut fonts) = (CharStyle::new(0), Vec::new());
+        self.typing.shelf.dress(&font, &mut chars, &mut fonts);
+        let story = Story::plain("", fonts.pop().ok_or("No fonts are ready")?, chars, ParagraphStyle::default(), WritingMode::HorizontalTb)?;
+        Ok(Words::new(Arc::new(story), 0))
+    }
+    fn begin_text(&mut self, at: [f64; 2], size: Option<[f64; 2]>) -> Result<(), String> {
+        self.settle_pending_text_edit()?;
+        self.finish_text()?;
+        let (_, _, _, shift) = self.new_layer_insertion(art_layers::NewPlacement::Above)?;
+        let origin = shift.map(|v| -(v as f64));
+        let words = self.fresh_words()?;
+        let frame = size.map_or_else(Frame::point, text_box);
+        let placement = translation([at[0] - origin[0], at[1] - origin[1]]);
+        self.open_text(None, translation(origin), words, Arc::new(frame), placement, None)
+    }
+    fn fresh_words(&mut self) -> Result<Words, String> {
+        let paint = Arc::new(self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?);
+        let letters = self.text_size();
+        let mut words = self.next_text()?;
+        words.restyle(|chars, _| (chars.size, chars.paint) = (Some(letters), Some(paint.clone())))?;
+        Ok(words)
+    }
+    pub(super) fn open_text_on_path(&mut self, (layer, item): (OccurrenceHandle, ItemId), outer: Affine64, frame: Arc<Frame>) -> Result<(), String> {
+        self.settle_pending_text_edit()?;
+        self.finish_text()?;
+        let words = self.fresh_words()?;
+        self.open_text(None, outer, words, frame, Affine64::default(), None)?;
+        if let Some(visit) = &mut self.typing.visit { visit.path = Some(Place { layer, item }); }
+        Ok(())
+    }
+    pub(super) fn typing_path(&self) -> Option<(Arc<Frame>, TextPlane, bool)> {
+        let visit = self.typing.visit.as_ref().filter(|visit| visit.on_path())?;
+        let cut = visit.shown.as_ref().and_then(|shown| shown.laid.result.as_ref()).is_some_and(|result| cut_off(result, visit.words.text()));
+        Some((visit.frame.clone(), self.typing_plane()?, cut))
+    }
+    fn typing_plane(&self) -> Option<TextPlane> {
+        let visit = self.typing.visit.as_ref()?;
+        let shaped = visit.place.zip(visit.shown.as_ref()).and_then(|(Place { layer, item }, shown)| {
+            let object = self.engine.document().scene().vector_layer(layer)?;
+            let text = object.text_item(item)?;
+            if let Some(maps) = text.maps_under_picture() {
+                let ([x0, y0, x1, y1], [x, y]) = (visit.bounds(), visit.slip);
+                return Some((maps, [x0 + x, y0 + y, x1 + x, y1 + y], visit.slip));
+            }
+            let maps = Some(text.maps()).filter(|maps| !maps.is_empty())?;
+            Some((maps, object.text_room(item)?, minus(visit.slip, shown.laid.slip)))
+        });
+        let (maps, room, by) = shaped.unwrap_or_default();
+        Some(TextPlane::new(maps, room, visit.to_canvas()).from_corner(by))
+    }
+    pub(super) fn new_text(&mut self) -> Result<(), String> {
+        let view = self.state.camera.input_transform();
+        let [left, top, width, height] = self.state.camera.work_area;
+        let center = view.map(Point { x: left + width * 0.5, y: top + height * 0.5 });
+        let span = f64::from(width) * self.document_per_surface_pixel() * 2. / 3.;
+        let size = self.text_size();
+        self.begin_text([f64::from(center.x) - span * 0.5, f64::from(center.y) - size], Some([span, size * 1.5]))
+    }
+    fn editable_text(&self, layer: OccurrenceHandle, item: ItemId) -> Option<EditableText> {
+        let object = self.engine.document().scene().vector_layer(layer)?;
+        let Record::Text(text) = object.record(object.find(item)?)? else { return None };
+        let TextState::Editable { story, frame, result } = text.state() else { return None };
+        let native = result.clone().filter(|result| result.playback.stamp.mode == layer_core::authored::text::ResultMode::Native);
+        Some((story.clone(), frame.clone(), native, text.placement))
+    }
+    pub(super) fn is_text(&self, layer: OccurrenceHandle, item: ItemId) -> bool {
+        self.engine.document().scene().vector_layer(layer).and_then(|object| object.record(object.find(item)?)).is_some_and(|record| matches!(record, Record::Text(_)))
+    }
+    pub(super) fn edit_text(&mut self, layer: OccurrenceHandle, item: ItemId, at: Option<[f64; 2]>) -> Result<(), String> {
+        self.settle_pending_text_edit()?;
+        if self.text_edits.pending_for(layer, item).is_some() {
+            self.cancel_pending_text_edit();
+        }
+        self.finish_text()?;
+        if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
+        let Some((story, frame, result, placement)) = self.editable_text(layer, item) else {
+            return if self.is_text(layer, item) { Err(self.localization().text(MessageId::TEXT_SHOWN_ONLY).to_string()) } else { Ok(()) };
+        };
+        if self.engine.document().working.occurrence != Some(layer) { self.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?; }
+        self.select_vector_items(layer, BTreeSet::from([item]))?;
+        let scene = self.engine.document().scene();
+        let outer = scene.vector_layer(layer).and_then(|object| object.outer_placement(item)).ok_or("The text has no place")?;
+        let outer = translation(scene.occurrence_offset64(layer)).compose(outer);
+        let caret = story.text.len() as u64;
+        self.open_text(Some(Place { layer, item }), outer, Words::new(story, caret), frame, placement, result)?;
+        if let Some(point) = at { self.text_reach(point, TextReach::Caret)?; }
+        Ok(())
+    }
+
+    pub(super) fn only_texts_selected(&self) -> bool {
+        self.selected_vector_items().is_some_and(|selection| selection.items.iter().all(|item| self.is_text(selection.layer, *item)))
+    }
+    pub(super) fn texts_in_reach(&self, layer: OccurrenceHandle) -> Vec<ItemId> {
+        let document = self.engine.document();
+        let Some(object) = document.scene().vector_layer(layer) else { return Vec::new() };
+        let picked = document.working.vector_items.as_ref().filter(|picked| picked.layer == layer).map(|picked| &picked.items);
+        if !picked.map_or_else(|| holds_only_texts(object), |items| items.iter().all(|item| self.is_text(layer, *item))) { return Vec::new(); }
+        object.records().filter_map(|(_, record)| Some(record.text()?.id)).filter(|item| picked.is_none_or(|items| items.contains(item))).collect()
+    }
+    pub(super) fn texts_to_set(&self, layer: OccurrenceHandle) -> Vec<(ItemId, EditableTextItem)> {
+        if self.typing.open() { return Vec::new(); }
+        self.texts_in_reach(layer).into_iter().filter_map(|item| Some((item, self.editable_text_with_transforms(layer, item)?))).collect()
+    }
+    pub(super) fn preload_shown_text_fonts(&mut self) {
+        let Some(layer) = self.engine.document().working.occurrence else { return };
+        let texts: Vec<_> = self.texts_to_set(layer).into_iter().map(|(item, _)| item).collect();
+        if !texts.is_empty() { self.preload_text_fonts(layer, &texts); }
+    }
+    pub(super) fn selected_text(&self) -> Option<(OccurrenceHandle, ItemId)> {
+        let selection = self.selected_vector_items().filter(|selection| selection.items.len() == 1)?;
+        selection.items.first().map(|item| (selection.layer, *item)).filter(|(layer, item)| self.is_text(*layer, *item))
+    }
+    pub(super) fn selected_text_shown_only(&self) -> bool {
+        self.selected_text().is_some_and(|(layer, item)| self.editable_text(layer, item).is_none())
+    }
+    pub(super) fn edit_selected_text(&mut self) -> Result<(), String> {
+        self.selected_text().map_or(Ok(()), |(layer, item)| self.edit_text(layer, item, None))
+    }
+
+    pub(super) fn text_action(&mut self, action: TextAction) -> Result<UiChange, String> {
+        let mut awaited = false;
+        match action {
+            TextAction::New => self.new_text()?,
+            TextAction::Edit => self.edit_selected_text()?,
+            TextAction::AdjustLetters => self.enter_adjust_letters()?,
+            TextAction::SendLetterBack => self.step_picked_letter_order(-1)?,
+            TextAction::BringLetterForward => self.step_picked_letter_order(1)?,
+            TextAction::ResetLetter => self.reset_picked_letters()?,
+            TextAction::Done if self.letters.open() => self.leave_letters()?,
+            TextAction::Done => self.leave_text()?,
+            TextAction::Properties => return self.reveal_panel(crate::Panel::Properties),
+            TextAction::Font { pick, group } if self.typing.fonts_for.is_some() => self.dress_selected_text(pick, group)?,
+            action => {
+                self.remember_text(&action)?;
+                if let Some(visit) = &mut self.typing.visit { visit.waiting.push_back(action); }
+                self.run_text()?;
+                awaited = self.typing.layout.is_some()
+                    && self.typing.visit.as_ref().is_some_and(|visit| !visit.settled());
+            }
+        }
+        if awaited {
+            self.state.text_typing = self.text_typing_view();
+            return Ok(UiChange::default());
+        }
+        self.layer_interaction.changed = true;
+        self.offer_text_options();
+        if self.text_properties() != self.letters.shown_properties {
+            self.refresh_document();
+        }
+        self.refresh_commands();
+        let followed = self.show_caret();
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
+    }
+    fn run_text(&mut self) -> Result<(), String> {
+        while let Some(visit) = &mut self.typing.visit
+            && visit.waiting.front().is_some_and(|action| visit.settled() || !action.needs_layout())
+            && let Some(action) = visit.waiting.pop_front()
+        {
+            self.perform_text(action)?;
+        }
+        Ok(())
+    }
+    fn perform_text(&mut self, action: TextAction) -> Result<(), String> {
+        let app_lang = self.localization().language().tag();
+        let clip = matches!(action, TextAction::Paste { .. }).then(|| self.typing.clip.clone()).flatten();
+        let reached = if let TextAction::Reach { point, .. } = action { self.typed_spot(point) } else { None };
+        let Some(visit) = &mut self.typing.visit else { return Ok(()) };
+        let map = visit.map().cloned().unwrap_or_else(|| Arc::new(EditMap::empty(WritingMode::HorizontalTb)));
+        let before = visit.words.clone();
+        let kind = match &action { TextAction::Write { .. } => EditKind::Type, TextAction::Erase { .. } => EditKind::Erase,
+            TextAction::Font { .. } => EditKind::Font, TextAction::Look { look: TextLook::Size(_) } => EditKind::Style, _ => EditKind::Whole };
+        match action {
+            TextAction::Write { write } => visit.words.write(&write, app_lang)?,
+            TextAction::Paste { text } => match clip.filter(|clip| *clip.story.text == *layer_core::authored::text_edits::normalize_story_input(&text)) {
+                Some(clip) => visit.words.paste(&clip)?,
+                None => visit.words.write(&TextWrite::text(text), app_lang)?,
+            },
+            TextAction::Step { to, span, extend } => visit.words.step(&map, to, span, extend),
+            TextAction::Erase { forward, span } => visit.words.erase(&map, forward, span)?,
+            TextAction::Reach { reach, .. } => {
+                let Some(spot) = reached else { return Ok(()) };
+                let pos = map.hit_test(spot).pos;
+                let range = match reach {
+                    TextReach::Word => Some(map.word_range_at(pos.offset)),
+                    TextReach::Paragraph => Some(map.paragraph_range_at(pos.offset)),
+                    TextReach::Caret | TextReach::Extend => None,
+                };
+                match range {
+                    Some(range) => visit.words.select(range.start, CaretPos::upstream(range.start + range.len)),
+                    None => visit.words.select(if reach == TextReach::Extend { visit.words.selection.anchor } else { pos.offset }, pos),
+                }
+            }
+            TextAction::Look { look } => look.apply(&mut visit.words, &self.typing.shelf)?,
+            TextAction::Font { pick, .. } => visit.words.restyle_words(|chars, fonts| self.typing.shelf.dress(&pick, chars, fonts))?,
+            TextAction::SelectAll => visit.words.select_all(),
+            TextAction::Copy | TextAction::Cut => if let Some(clip) = visit.words.copy()? {
+                if action == TextAction::Cut { visit.words.write(&TextWrite::text(""), app_lang)?; }
+                self.typing.copied = Some(clip.story.text.clone());
+                self.typing.clip = Some(clip);
+            },
+            TextAction::Kern { to, big } => {
+                let Some((left_start, seam_abs, right_end, explicit_em, is_rtl, writing)) = Self::visit_pair_kern_info(visit) else {
+                    return Ok(());
+                };
+                let Some(sign) = Self::pair_kern_direction_sign(writing, is_rtl, to) else {
+                    return Ok(());
+                };
+                let step = if big { super::text_letter_properties::PAIR_KERN_BIG_STEP_EM } else { super::text_letter_properties::PAIR_KERN_STEP_EM };
+                if let Some(em) = explicit_em {
+                    let next_em = (((em + sign * step).clamp(-1.0, 1.0)) * 1000.0).round() / 1000.0;
+                    if let Ok(next) = visit.words.story.set_pair_kern(
+                        left_start,
+                        seam_abs,
+                        right_end,
+                        Some(layer_core::authored::text::Length::em(next_em)),
+                    ) {
+                        visit.words.story = Arc::new(next);
+                        visit.pending_kern = None;
+                    }
+                } else {
+                    let delta = sign * step;
+                    match visit.pending_kern.as_mut() {
+                        Some(pk) if pk.left_start == left_start && pk.seam_abs == seam_abs && pk.right_end == right_end && pk.is_rtl == is_rtl => {
+                            pk.delta_em += delta;
+                        }
+                        _ => {
+                            visit.pending_kern = Some(PendingAutoKern { left_start, seam_abs, right_end, is_rtl, delta_em: delta });
+                        }
+                    }
+                    visit.step += 1;
+                    visit.revision += 1;
+                    visit.redo.clear();
+                    return Ok(());
+                }
+            }
+            TextAction::SetKern { em } => {
+                let Some((left_start, seam_abs, right_end, _, _, _)) = Self::visit_pair_kern_info(visit) else {
+                    return Ok(());
+                };
+                let len = em.map(|v| layer_core::authored::text::Length::em((v.clamp(-1.0, 1.0) * 1000.0).round() / 1000.0));
+                if let Ok(next) = visit.words.story.set_pair_kern(left_start, seam_abs, right_end, len) {
+                    visit.words.story = Arc::new(next);
+                    visit.pending_kern = None;
+                }
+            }
+            TextAction::New | TextAction::Edit | TextAction::AdjustLetters | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont => (),
+        }
+        visit.note(&before, kind, self.typing.trial.is_some());
+        Ok(())
+    }
+    fn remember_text(&mut self, action: &TextAction) -> Result<(), String> {
+        match action {
+            TextAction::Look { look } => {
+                let mut next = self.next_text()?;
+                look.apply(&mut next, &self.typing.shelf)?;
+                self.typing.next = Some(next);
+            }
+            TextAction::Font { pick, group } => {
+                self.typing.font = Some(pick.clone());
+                if let Some(trial) = &mut self.typing.trial { trial.picked = Some((pick.clone(), *group)); }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    pub(super) fn set_text_size(&mut self, size: f32) -> Result<UiChange, String> { self.text_action(TextAction::Look { look: TextLook::Size(size) }) }
+    pub(super) fn recolor_text(&mut self) -> Result<(), String> {
+        let paint = Arc::new(self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?);
+        let Some(visit) = &mut self.typing.visit else { return Ok(()) };
+        let before = visit.words.clone();
+        visit.words.restyle(|chars, _| chars.paint = Some(paint.clone()))?;
+        visit.note(&before, EditKind::Style, false);
+        Ok(())
+    }
+    fn text_now(&self) -> Option<TextNow> {
+        let (font, size) = (self.font_name(), self.text_size());
+        Some(match &self.typing.visit {
+            Some(visit) => TextNow::of(&visit.words, &self.typing.shelf, font, size, visit.frame.size.is_some()),
+            None => TextNow::of(&self.next_text().ok()?, &self.typing.shelf, font, size, true),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn typing_font(&self) -> Option<Arc<str>> { self.font_in_use() }
+    fn starting_font(&self) -> FontPick {
+        self.typing.font.clone().unwrap_or_else(|| self.typing.shelf.starting(&self.state.settings.fonts, self.localization().language()))
+    }
+    pub(super) fn choose_fonts_for(&mut self, layer: Option<u64>) {
+        self.typing.fonts_for = self.engine.document().working.occurrence.filter(|at| layer == Some(occurrence_token(*at)))
+            .map(|at| (at, self.texts_to_set(at).into_iter().map(|(item, _)| item).collect::<Vec<_>>())).filter(|(_, texts)| !texts.is_empty());
+    }
+    pub(super) fn tries_fonts(&self) -> bool { self.typing.fonts_for.is_some() }
+    fn words_to_dress(&self) -> Option<Words> {
+        if let Some(visit) = &self.typing.visit { return Some(visit.words.clone()); }
+        let (layer, texts) = self.typing.fonts_for.as_ref()?;
+        self.editable_text_with_transforms(*layer, *texts.first()?).map(|text| Words::new(text.story, 0))
+    }
+    fn dress_selected_text(&mut self, pick: FontPick, group: Option<FontGroup>) -> Result<(), String> {
+        let Some((layer, texts)) = self.typing.fonts_for.clone() else { return Ok(()) };
+        let changes = texts.into_iter().filter_map(|item| Some((item, self.editable_text_with_transforms(layer, item)?))).map(|(item, text)| {
+            let mut words = Words::new(text.story, 0);
+            words.restyle_words(|chars, fonts| self.typing.shelf.dress(&pick, chars, fonts))?;
+            Ok(TextChange { item, story: words.story, frame: text.frame, placement: text.placement, first_baseline: None })
+        }).collect::<Result<Vec<_>, String>>()?;
+        self.queue_text_edits(layer, changes, TextEditMode::Preview, true)?;
+        if let Some(trial) = &mut self.typing.trial { trial.picked = Some((pick, group)); }
+        Ok(())
+    }
+    fn font_in_use(&self) -> Option<Arc<str>> {
+        match self.words_to_dress() {
+            Some(words) => words.font().and_then(|font| self.typing.shelf.worn(font)),
+            None => Some(self.starting_font().font),
+        }
+    }
+    fn font_name(&self) -> Arc<str> {
+        let written = self.words_to_dress().and_then(|words| words.font()?.families.first().cloned());
+        self.font_in_use().map(|id| self.typing.shelf.name(&id, self.localization().language())).or(written).unwrap_or_else(|| "".into())
+    }
+
+    fn font_words(&self) -> FontWords {
+        let l = self.localization();
+        let Some(words) = self.words_to_dress() else { return FontWords::of("", 0..0, None, l) };
+        let (start, end) = words.selection.ordered();
+        FontWords::of(words.text(), start as usize..end as usize, Some(words.style()), l).worn(words.style(), words.fonts())
+    }
+    pub(super) fn open_fonts(&mut self) -> u32 {
+        let (words, was, language) = (self.font_words(), self.font_in_use(), self.localization().language());
+        self.typing.shelf.open(words);
+        let group = self.typing.shelf.place(was.as_deref(), &self.state.settings.fonts, language);
+        let undo = self.typing.visit.as_ref().map_or(0, |visit| visit.undo.len());
+        let view = self.lift_text();
+        let moved = if view.is_some() { regions::CAMERA } else { 0 };
+        self.typing.trial = Some(FontTrial { before: self.typing.visit.as_ref().map(|visit| visit.words.clone()), was, undo, picked: None, view });
+        self.show_fonts_of(group);
+        moved | self.update_settings_bar()
+    }
+    pub(super) fn close_fonts(&mut self) -> Result<u32, String> {
+        let Some(FontTrial { before, was, undo, picked, view }) = self.typing.trial.take() else { return Ok(0) };
+        if self.typing.fonts_for.take().is_some() { self.commit_pending_text_edit()?; }
+        let view = view.filter(|(before, revision)| self.state.camera.revision == *revision && self.state.camera.viewport == before.viewport);
+        let moved = self.update_settings_bar() | if view.is_some() { regions::CAMERA } else { 0 };
+        if let Some((before, _)) = view { self.move_view(before); }
+        let Some((pick, group)) = picked else { return Ok(moved) };
+        if was.as_ref() == Some(&pick.font) {
+            let unchanged = self.typing.visit.as_ref().zip(before.as_ref()).is_some_and(|(visit, before)| visit.words.story == before.story && visit.undo.len() > undo);
+            if unchanged && self.text_history(false)? && let Some(visit) = &mut self.typing.visit { visit.redo.clear(); }
+            self.refresh_document();
+            return Ok(moved | regions::DOCUMENT);
+        }
+        self.state.settings.fonts.used(pick, group);
+        self.request(HostRequestKind::SaveSettings { settings: Box::new(self.state.settings.clone()) })?;
+        Ok(moved | regions::HOST | regions::SETTINGS)
+    }
+    pub fn know_fonts(&mut self, fonts: &crate::fonts::KnownFonts) -> UiChange {
+        if !self.typing.shelf.know(fonts) { return UiChange::default(); }
+        self.fonts_arrived();
+        if self.typing.trial.is_some() {
+            let words = self.typing.shelf.words().clone();
+            self.typing.shelf.open(words);
+        }
+        self.refresh_commands();
+        if self.text_properties() == self.letters.shown_properties { return self.changed(regions::BRUSH | regions::COMMANDS, false); }
+        self.refresh_document();
+        self.changed(regions::BRUSH | regions::COMMANDS | regions::DOCUMENT, false)
+    }
+    pub fn wear_added_font(&mut self, id: Arc<str>) -> Result<UiChange, String> {
+        if self.typing.trial.is_none() { return Ok(UiChange::default()); }
+        self.show_fonts_of(FontGroup::Own);
+        self.text_action(TextAction::Font { pick: FontPick::plain(id), group: None })
+    }
+    pub fn show_device_fonts(&mut self) -> UiChange {
+        if self.typing.trial.is_none() || self.typing.shelf.count(FontGroup::Device, &self.state.settings.fonts) == 0 { return UiChange::default(); }
+        self.show_fonts_of(FontGroup::Device);
+        self.refresh_brush_settings();
+        self.changed(regions::BRUSH, false)
+    }
+    pub fn font_sample(&self, pick: &FontPick) -> Option<Arc<Story>> { self.typing.shelf.sample(pick) }
+    pub(super) fn show_fonts_of(&mut self, group: FontGroup) {
+        let shown = self.drawer_pickers.entry(DrawerPicker::Fonts).or_default();
+        shown.set = Some(DrawerPickerSetKey::FontGroup { group });
+        shown.query.clear();
+    }
+    pub(super) fn fonts_view(&self) -> DrawerPickerView {
+        let l = self.localization();
+        let (memory, shelf, language) = (&self.state.settings.fonts, &self.typing.shelf, l.language());
+        let shown = self.drawer_pickers.get(&DrawerPicker::Fonts);
+        let query = shown.map_or("", |shown| shown.query.trim());
+        let groups = shelf.groups(memory, language);
+        let group = match shown.and_then(|shown| shown.set.as_ref()) {
+            Some(DrawerPickerSetKey::FontGroup { group }) if groups.iter().any(|(known, _)| known == group) => *group,
+            _ => FontGroup::Comic,
+        };
+        let searching = !query.is_empty();
+        let in_use = self.font_in_use();
+        let rows = if searching { shelf.search(query, memory, l) } else { shelf.rows(group, memory, language) }.into_iter().map(|row| {
+            let chosen_from = (!searching && !matches!(group, FontGroup::Recent | FontGroup::Own | FontGroup::Device)).then_some(group);
+            let note = row.note.map(|note| note.text(l));
+            DrawerPickerRow {
+                key: DrawerPickerRowKey::Font { pick: row.pick.clone() }, location: note, section: 0, favorite: Some(row.favorite),
+                item: ToolSetItem {
+                    label: row.name, icon: "text", selected: in_use.as_ref() == Some(&row.pick.font),
+                    action: UiAction::Text { action: TextAction::Font { pick: row.pick, group: chosen_from } },
+                    tap_action: None, enabled: true, disabled_reason: None, tooltip: None, preview: None, changed: false,
+                },
+            }
+        }).collect();
+        let label = |group: FontGroup| if group == FontGroup::Device && shelf.asks_for_device() { MessageId::FONTS_USE_DEVICE } else { group.label() };
+        let sets = groups.into_iter().map(|(known, start)| DrawerPickerSet {
+            key: DrawerPickerSetKey::FontGroup { group: known }, label: l.text(label(known)), icon: known.icon(),
+            count: shelf.count(known, memory), selected: !searching && known == group,
+            start: match start {
+                crate::fonts::GroupStart::Joined => DrawerPickerSetStart::Joined,
+                crate::fonts::GroupStart::Line => DrawerPickerSetStart::Line,
+                crate::fonts::GroupStart::Latin => DrawerPickerSetStart::Caption { text: l.text(MessageId::FONTS_LATIN_STYLES) },
+            },
+        }).collect();
+        DrawerPickerView {
+            picker: DrawerPicker::Fonts, title: l.text(MessageId::FONTS_TITLE),
+            source: if searching { DrawerPickerSource::Search } else { DrawerPickerSource::Set { key: DrawerPickerSetKey::FontGroup { group } } },
+            set_title: l.text(if searching { MessageId::WORKSPACE_PICKER_SEARCH_HINT } else { group.label() }),
+            note: (!searching && group == FontGroup::Device).then(|| l.text(MessageId::FONTS_DEVICE_NOTE)),
+            sample: shelf.sample_serial(), sets, rows, search_query: shown.map_or_else(String::new, |shown| shown.query.clone()),
+        }
+    }
+
+    pub(super) fn typed_bounds(&self) -> Option<[f32; 4]> {
+        let visit = self.typing.visit.as_ref()?;
+        let [x0, y0, x1, y1] = visit.map().and_then(|map| map.text_bounds()).unwrap_or_else(|| visit.bounds());
+        let plane = self.typing_plane()?;
+        let corners: Vec<_> = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into_iter().filter_map(|corner| plane.map(corner)).collect();
+        let fold = |axis: usize, pick: fn(f64, f64) -> f64| corners.iter().map(|corner| corner[axis]).reduce(pick).unwrap_or_default() as f32;
+        Some([fold(0, f64::min), fold(1, f64::min), fold(0, f64::max), fold(1, f64::max)])
+    }
+    fn typed_view(&self) -> Option<Bounds> {
+        let [x0, y0, x1, y1] = self.typed_bounds().or_else(|| {
+            let (layer, texts) = self.typing.fonts_for.as_ref()?;
+            self.vector_items_bounds(*layer, &texts.iter().copied().collect())
+        })?;
+        let to_view = self.document_to_logical();
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| to_view(Point { x, y }));
+        let fold = |axis: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|corner| corner[axis]).reduce(pick).unwrap_or_default();
+        let (x, y) = (fold(0, f32::min), fold(1, f32::min));
+        Some(Bounds { x, y, width: (fold(0, f32::max) - x).max(1.), height: (fold(1, f32::max) - y).max(1.) })
+    }
+    pub(super) fn beside_text(&self) -> DrawerAnchor {
+        let [width, height] = self.workspace_viewport();
+        DrawerAnchor::button(self.typed_view().unwrap_or(Bounds { x: width * 0.5, y: height * 0.5, width: 1., height: 1. }))
+    }
+    pub(super) fn fonts_replace_keyboard(&self) -> bool { self.typing.trial.is_some() && self.phone_layout().is_some() }
+    fn lift_text(&mut self) -> Option<(Camera, u64)> {
+        let (phone, words) = (self.phone_layout()?, self.typed_view()?);
+        let sheet = phone.sheet_layout(false);
+        let (open, all, tiles) = (sheet.open, sheet.full_bounds, phone.grid);
+        let across = match sheet.edge {
+            Edge::Bottom => [all.x, all.x + all.width],
+            Edge::Left => [open.x + open.width, all.x + all.width],
+            _ => [all.x, open.x],
+        };
+        let down = if sheet.edge == Edge::Bottom { [tiles.y + tiles.height, open.y] } else { [all.y, all.y + all.height] };
+        let shift = [([words.x, words.width], across), ([words.y, words.height], down)].map(|([at, size], [start, end])| {
+            let (first, last) = (start + LIFTED_GAP, end - LIFTED_GAP - size);
+            if first <= last { at.clamp(first, last) - at } else { (first + last) * 0.5 - at }
+        });
+        if shift == [0.; 2] { return None; }
+        let (before, dpi) = (self.state.camera.clone(), self.surface_scale());
+        self.move_view(Camera { translation: [before.translation[0] + shift[0] * dpi, before.translation[1] + shift[1] * dpi], ..before.clone() });
+        Some((before, self.state.camera.revision))
+    }
+    fn move_view(&mut self, camera: Camera) {
+        self.state.camera = Camera { revision: self.state.camera.revision + 1, ..camera };
+        self.sync_camera();
+        self.canvas_bar_camera_moved();
+    }
+    fn offer_text_options(&mut self) {
+        let now = self.text_now();
+        if self.typing.offered != now { self.refresh_tools(); }
+    }
+    pub(super) fn text_settings(&mut self) -> Vec<ToolSetting> {
+        self.typing.offered = self.text_now();
+        self.typing.offered.as_ref().map(|now| text_look::size_setting(now, self.localization())).into_iter().collect()
+    }
+    pub(super) fn text_options(&mut self) -> Vec<ToolOption> {
+        self.text_now().map_or_else(Vec::new, |now| text_look::options(&now, self.localization()))
+    }
+    fn text_reach(&mut self, point: [f64; 2], reach: TextReach) -> Result<(), String> {
+        let Some(visit) = &mut self.typing.visit else { return Ok(()) };
+        visit.waiting.push_back(TextAction::Reach { point, reach });
+        self.run_text()
+    }
+
+    pub(super) fn settle_text(&mut self) -> Result<(), String> {
+        while self.typing.visit.as_ref().is_some_and(|visit| !visit.settled()) {
+            let (Some(visit), Some(layout)) = (&self.typing.visit, self.typing.layout.clone()) else { return Ok(()) };
+            let typed = visit.typed_text();
+            let laid = match typed.clone().lay_out(&*layout) {
+                Some(laid) => laid,
+                None if self.typing.visit.as_mut().is_some_and(Visit::keep_shown_look) => continue,
+                None => typed.lay_out_at_once(&*layout),
+            };
+            self.show_text(laid)?;
+            self.run_text()?;
+        }
+        Ok(())
+    }
+    fn show_text(&mut self, laid: Laid) -> Result<(), String> {
+        let Some(mut visit) = self.typing.visit.take() else { return Ok(()) };
+        let shown = self.write_text(&mut visit, laid);
+        self.typing.visit = Some(visit);
+        self.layer_interaction.changed = true;
+        shown
+    }
+    fn write_text(&mut self, visit: &mut Visit, laid: Laid) -> Result<(), String> {
+        let revision = laid.revision;
+        if visit.revision == revision {
+            (visit.words.story, visit.frame, visit.placement, visit.slip) = (laid.words.story.clone(), laid.frame.clone(), laid.placement, laid.slip);
+            (visit.pending_kern, visit.first_baseline) = (None, None);
+        }
+        let selection = if visit.revision == revision { visit.words.selection } else { laid.words.selection };
+        let unwritten = visit.place.is_none() && laid.words.text().is_empty();
+        let unchanged = |shown: &Shown| shown.revision == revision || shown.laid.same_text(&laid) || shown.laid.revision == 0 && laid.step == 0;
+        let Some(previous) = visit.shown.as_ref().filter(|shown| !unwritten && !unchanged(shown)) else {
+            visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision });
+            return Ok(());
+        };
+        if self.engine.undo_len() != visit.history {
+            visit.undo.clear();
+            visit.redo.clear();
+            visit.committed = None;
+        }
+        let joins = visit.committed == Some(laid.step);
+        match visit.place {
+            Some(place) => {
+                let edit = self.text_change(place, &laid, &previous.laid)?;
+                if joins { self.engine.amend_edit(edit).map_err(error)? } else { self.layer_edit(edit)? }
+            }
+            None => visit.place = Some(self.insert_text(&laid, visit.path)?),
+        }
+        if !joins { visit.undo.extend(visit.shown.take()); }
+        visit.history = self.engine.undo_len();
+        visit.undo.drain(..visit.undo.len().saturating_sub(visit.history));
+        visit.committed = Some(laid.step);
+        visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision });
+        Ok(())
+    }
+    fn text_layer_name(&self, words: &str) -> String {
+        text_name(words).unwrap_or_else(|| self.localization().text(MessageId::DOCUMENTS_TEXT_LAYER_NAME).to_string())
+    }
+    fn text_change(&self, place: Place, laid: &Laid, was: &Laid) -> Result<Edit, String> {
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(place.layer).ok_or("The vector layer was removed")?;
+        let shaped = object.text_item(place.item).is_some_and(|text| text.steps.is_some());
+        let laid_out = self.editable_text(place.layer, place.item).is_some_and(|(_, _, result, _)| result.is_some());
+        let before = if shaped && !laid_out && was.result.is_some() { Some(was.written_to(object, place.item)?) } else { None };
+        let object = before.as_ref().unwrap_or(object);
+        let moved = shaped.then(|| object.place_item(place.item, laid.placement.compose(translation(minus(was.slip, laid.slip))))).transpose()?;
+        let object = laid.written_to(moved.as_ref().unwrap_or(object), place.item)?;
+        let mut edits = vec![document.vector_object_edit(place.layer, object).map_err(error)?];
+        let (old, name) = (self.text_layer_name(was.words.text()), self.text_layer_name(laid.words.text()));
+        if let Some(mut layer) = document.scene().occurrence(place.layer).filter(|layer| old != name && *layer.name == *old).cloned() {
+            layer.name = name.into();
+            edits.push(self.occurrence_change(place.layer, layer)?);
+        }
+        Ok(Edit::Batch(edits))
+    }
+    fn words_over_picture(&self) -> Option<(Place, Arc<Laid>)> {
+        let visit = self.typing.visit.as_ref()?;
+        let (place, shown) = visit.place.zip(visit.shown.as_ref().filter(|shown| shown.laid.result.is_some() && !shown.laid.waits()))?;
+        let text = self.engine.document().scene().vector_layer(place.layer)?.text_item(place.item)?;
+        let picture = matches!(text.state(), TextState::Editable { result: Some(result), .. } if result.mode() == ResultMode::SourcePixels);
+        (picture && self.scene_preview_owner.is_none_or(|owner| owner == ScenePreviewOwner::OpenText)).then(|| (place, shown.laid.clone()))
+    }
+    pub(super) fn show_words_over_picture(&mut self) -> bool {
+        let (wanted, stamp) = (self.words_over_picture(), self.document_stamp());
+        if self.typing.over_picture.as_ref().map(|(at, laid)| (*at, Arc::as_ptr(laid))) == wanted.as_ref().map(|(_, laid)| (stamp, Arc::as_ptr(laid))) { return false; }
+        let preview = wanted.as_ref().and_then(|(Place { layer, item }, laid)| {
+            let mut candidate = self.engine.document().clone();
+            let handle = candidate.scene().vector_handle(*layer)?;
+            let object = candidate.artwork.vectors.get_mut(handle)?;
+            *object = laid.written_to(object, *item).ok()?;
+            Some(layer_engine::ScenePreview { above: *layer, scene: Arc::new(candidate.scene().snapshot()), full_replace: false })
+        });
+        self.typing.over_picture = wanted.map(|(_, laid)| (stamp, laid));
+        match preview {
+            Some(preview) => self.claim_scene_preview(ScenePreviewOwner::OpenText, preview),
+            None => self.release_scene_preview(ScenePreviewOwner::OpenText),
+        }
+        self.layer_interaction.changed = true;
+        true
+    }
+    fn insert_text(&mut self, laid: &Laid, path: Option<Place>) -> Result<Place, String> {
+        let result = laid.result.as_deref().ok_or("The words have no layout")?;
+        if let Some(Place { layer, item }) = path {
+            let document = self.engine.document();
+            let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+            let (object, item) = object.text_for_path(item, &laid.words.story, &laid.frame, result, &laid.pictures.images(), laid.placement)?;
+            self.layer_edit(document.vector_object_edit(layer, object).map_err(error)?)?;
+            return Ok(Place { layer, item });
+        }
+        let (object, item) = VectorObject::default().with_text(&laid.words.story, &laid.frame, result, &laid.pictures.images(), laid.placement)?;
+        let layer = self.new_vector_layer(object, self.text_layer_name(laid.words.text()))?;
+        Ok(Place { layer, item })
+    }
+    fn remove_text(&mut self, place: Place) -> Result<(), String> {
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(place.layer).ok_or("The vector layer was removed")?.remove_items(&BTreeSet::from([place.item]))?;
+        let edit = if object.records().next().is_some() { document.vector_object_edit(place.layer, object) } else { self.layer_deletion_edit(&BTreeSet::from([place.layer])) };
+        self.layer_edit(edit.map_err(error)?)
+    }
+
+    pub(super) fn text_history_ready(&self, redo: bool) -> Option<bool> {
+        let visit = self.typing.visit.as_ref()?;
+        Some(if redo { !visit.redo.is_empty() } else { !visit.undo.is_empty() || !visit.settled() })
+    }
+    pub(super) fn text_history(&mut self, redo: bool) -> Result<bool, String> {
+        if !self.typing.open() { return Ok(false); }
+        self.settle_text()?;
+        let Some(visit) = self.typing.visit.as_mut().filter(|visit| visit.history == self.engine.undo_len()) else { return Ok(true) };
+        let Some(target) = (if redo { visit.redo.pop() } else { visit.undo.pop() }) else { return Ok(true) };
+        if redo { self.engine.redo() } else { self.engine.undo() }.map_err(error)?;
+        visit.history = self.engine.undo_len();
+        if let Some(shown) = visit.shown.take() { if redo { visit.undo.push(shown) } else { visit.redo.push(shown) } }
+        visit.return_to(target);
+        self.layer_interaction.changed = true;
+        Ok(true)
+    }
+
+    pub fn keep_typed_words(&mut self) -> UiChange {
+        if self.typing.visit.as_ref().is_none_or(Visit::settled) { return UiChange::default(); }
+        if let Err(error) = self.settle_text() { self.notify(error); }
+        self.refresh_document();
+        self.changed(regions::DOCUMENT, true)
+    }
+
+    fn close_text(&mut self) -> Result<Option<Place>, String> {
+        self.settle_text()?;
+        let Some(visit) = self.typing.visit.take() else { return Ok(None) };
+        (self.typing.press, self.layer_interaction.changed) = (None, true);
+        self.typing.taps.clear();
+        let Some((shown, place)) = visit.shown.and_then(|shown| shown.place.map(|place| (shown, place))) else { return Ok(None) };
+        let laid = &shown.laid;
+        let blank = laid.words.blank();
+        let steps = if self.engine.undo_len() == visit.history { visit.undo.len() } else { 0 };
+        if steps < 1 + usize::from(!blank) {
+            if blank { self.remove_text(place)?; }
+            return Ok((!blank).then_some(place));
+        }
+        if self.engine.undo().is_err() { return Ok(Some(place)); }
+        for _ in 1..steps { self.engine.undo().map_err(error)?; }
+        let first = &visit.undo[0];
+        match first.place {
+            None if blank => Ok(None),
+            None => self.insert_text(laid, visit.path).map(Some),
+            Some(place) if blank => self.remove_text(place).map(|()| None),
+            Some(place) => {
+                if !first.laid.same_text(laid) {
+                    let edit = self.text_change(place, laid, &first.laid)?;
+                    self.layer_edit(edit)?;
+                }
+                Ok(Some(place))
+            }
+        }
+    }
+    pub(super) fn finish_text(&mut self) -> Result<(), String> { self.close_text().map(|_| ()) }
+    pub(super) fn leave_text(&mut self) -> Result<(), String> {
+        let place = self.close_text()?;
+        self.object_tool(LayerCanvasTool::Move)?;
+        if let Some(Place { layer, item }) = place { self.select_vector_items(layer, BTreeSet::from([item]))?; }
+        Ok(())
+    }
+
+    fn vector_item_under(&self, layer: OccurrenceHandle, point: [f64; 2], reach: f64) -> Option<(OccurrenceHandle, ItemId)> {
+        let document = self.engine.document();
+        let scene = document.scene();
+        let object = scene.vector_layer(layer).filter(|_| scene.visible(layer) && !document.is_locked(layer))?;
+        let [ox, oy] = scene.occurrence_offset64(layer);
+        self.vector_moves.index.borrow_mut().hit(object, [point[0] - ox, point[1] - oy], reach).map(|item| (layer, item))
+    }
+    pub(super) fn text_under(&self, point: [f64; 2], reach: f64) -> Option<(OccurrenceHandle, ItemId)> {
+        let document = self.engine.document();
+        let text = |found: &(OccurrenceHandle, ItemId)| self.is_text(found.0, found.1);
+        document.working.occurrence.and_then(|layer| self.vector_item_under(layer, point, reach)).filter(text)
+            .or_else(|| document.scene().order().iter().find_map(|layer| self.vector_item_under(*layer, point, reach)).filter(text))
+    }
+    pub(super) fn text_double_click(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
+        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints) { return Ok(false); }
+        let point = [f64::from(p.x), f64::from(p.y)];
+        let (device, position) = (Self::vector_tap_device(event.tool), self.vector_tap_pos(&event));
+        let opened = match event.phase {
+            PenPhase::Down => {
+                let (reach, spec, modifiers) = (self.vector_pick_reach(event.tool), self.vector_tap_spec(event.tool), self.interaction.modifiers);
+                let active = self.engine.document().working.occurrence;
+                let under = self.text_under(point, reach).filter(|(layer, _)| !modifiers.shift && !modifiers.alt && !self.choosing_text_path()
+                    && (Some(*layer) == active || active.and_then(|active| self.vector_item_under(active, point, reach)).is_none()));
+                if under.is_none() { self.typing.taps.clear(); }
+                under.filter(|_| self.typing.taps.down(under, device, event.device_id, position, event.timestamp_ns, spec).is_some())
+            }
+            PenPhase::Move => { self.typing.taps.moved(device, event.device_id, position, event.timestamp_ns); None }
+            PenPhase::Up => {
+                let pending = self.typing.taps.pending_key().copied().flatten();
+                let opened = pending.filter(|_| self.typing.taps.up(device, event.device_id, position, event.timestamp_ns, true).is_some());
+                let elsewhere = |text: &(OccurrenceHandle, ItemId)| self.typing.taps.seed_key() == Some(&Some(*text)) && self.engine.document().working.occurrence != Some(text.0);
+                if opened.is_none() && self.layer_interaction.tool == LayerCanvasTool::Move && !self.trying() && let Some(text) = pending.filter(elsewhere) {
+                    return self.pick_text(event, text).map(|()| true);
+                }
+                opened
+            }
+            PenPhase::Cancel => { self.typing.taps.clear(); None }
+            PenPhase::Hover => None,
+        };
+        let Some((layer, item)) = opened else { return Ok(false) };
+        self.layer_pen(PenEvent { phase: PenPhase::Cancel, ..event })?;
+        self.edit_text(layer, item, Some(point))?;
+        Ok(true)
+    }
+    fn pick_text(&mut self, event: PenEvent, (layer, item): (OccurrenceHandle, ItemId)) -> Result<(), String> {
+        let taps = std::mem::take(&mut self.typing.taps);
+        let released = self.layer_pen(PenEvent { phase: PenPhase::Cancel, ..event });
+        self.typing.taps = taps;
+        released?;
+        self.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?;
+        self.select_vector_items(layer, BTreeSet::from([item])).map(|_| ())
+    }
+    fn visit_pair_kern_info(visit: &Visit) -> Option<(u64, u64, u64, Option<f64>, bool, WritingMode)> {
+        if !visit.words.selection.is_empty() || visit.words.marked.is_some() { return None; }
+        let offset = visit.words.selection.focus as usize;
+        let story = &visit.words.story;
+        let result = visit.shown.as_ref().filter(|s| s.revision == visit.revision).and_then(|s| s.laid.result.as_deref());
+        let units = super::text_letters::atomic_story_ranges(story, result);
+        let right_idx = units.iter().position(|&(s, _)| s == offset)?;
+        if right_idx == 0 { return None; }
+        let (ls, le) = units[right_idx - 1];
+        let (rs, re) = units[right_idx];
+        if le != offset || rs != offset { return None; }
+        if story.text[ls..re].chars().any(|c| matches!(c, '\n' | '\r' | '\u{2028}')) { return None; }
+        let em_size = super::text_letters::char_style_at(story, ls).size.unwrap_or(16.0).max(1e-6);
+        let explicit_em = story.pair_kern_at(offset as u64).map(|len| layer_text::metrics::resolve_length(len, em_size) / em_size);
+        let is_rtl = result.and_then(|res| {
+            res.clusters.iter().find(|c| c.source.aux.is_none() && (c.source.base.start as usize) < re && (c.source.base.start + c.source.base.len) as usize > ls)
+        }).is_some_and(|c| c.bidi_level % 2 == 1);
+        let writing = story.writing.unwrap_or(WritingMode::HorizontalTb);
+        Some((ls as u64, offset as u64, re as u64, explicit_em, is_rtl, writing))
+    }
+
+    pub(super) fn typing_pair_kern_snapshot(&self) -> Option<super::text_letter_properties::PairKernSnapshot> {
+        let visit = self.typing.visit.as_ref()?;
+        let place = visit.place?;
+        let (left_start, seam_abs, right_end, explicit_em, _, _) = Self::visit_pair_kern_info(visit)?;
+        Some(super::text_letter_properties::PairKernSnapshot {
+            layer: place.layer,
+            left_start,
+            seam_abs,
+            right_end,
+            kern_em: explicit_em.unwrap_or(0.0),
+            explicit: explicit_em.is_some(),
+        })
+    }
+
+    pub(super) fn set_typing_pair_kern(&mut self, em: Option<f64>) -> Result<(), String> {
+        if !self.typing.open() { return Ok(()); }
+        let change = self.text_action(TextAction::SetKern { em })?;
+        self.defer_publication(change);
+        Ok(())
+    }
+
+    pub(super) fn font_shelf(&self) -> &FontShelf { &self.typing.shelf }
+
+    pub(super) fn typing_property_target(&self) -> Option<TypedProperties> {
+        let visit = self.typing.visit.as_ref()?;
+        let place = visit.place?;
+        let range = if visit.words.selection.is_empty() {
+            (0, visit.words.story.text.len())
+        } else {
+            let (s, e) = visit.words.selection.ordered();
+            (s as usize, e as usize)
+        };
+        Some(TypedProperties { layer: place.layer, story: visit.words.story.clone(), frame: visit.frame.clone(), range })
+    }
+
+    pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame) {
+        let Some(visit) = self.typing.visit.as_mut() else { return };
+        let before = visit.words.clone();
+        let frame_changed = *visit.frame != next_frame;
+        visit.words.story = Arc::new(next_story);
+        visit.words.style = None;
+        visit.frame = Arc::new(next_frame);
+        if visit.words.story != before.story {
+            visit.note(&before, EditKind::Style, self.typing.trial.is_some());
+        } else if frame_changed {
+            visit.step += 1;
+            visit.reframed();
+        }
+        self.layer_interaction.changed = true;
+        self.offer_text_options();
+        self.refresh_document();
+        self.refresh_commands();
+    }
+    pub(super) fn text_typing_view(&self) -> Option<TextTypingView> {
+        let visit = self.typing.visit.as_ref()?;
+        let ((words, selection), emphasis) = (visit.words.typed(), text_look::emphasis_of(&visit.words, &self.typing.shelf));
+        let (map, plane) = (self.document_to_logical(), self.typing_plane()?);
+        let caret = visit.map().map(|map| map.caret_at(visit.words.selection.focus_pos()));
+        let ends = caret.map_or([[0.; 2]; 2], |caret| [caret.start_point(), caret.end_point()]).map(|p| { let [x, y] = plane.map(p).unwrap_or_default(); map(Point { x: x as f32, y: y as f32 }) });
+        let (x, y) = (ends[0][0].min(ends[1][0]), ends[0][1].min(ends[1][1]));
+        Some(TextTypingView {
+            words, anchor: selection.anchor as u32, caret: selection.focus as u32,
+            caret_rect: [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)],
+            composing: visit.words.marked.is_some(), bold: emphasis.bold, italic: emphasis.italic,
+        })
+    }
+}

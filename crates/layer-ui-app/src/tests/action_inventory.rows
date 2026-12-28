@@ -30,14 +30,14 @@ CAN-15|canvas|divider and edge pointer press|drag:20,0|starts a workspace divide
 CAN-16|canvas|divider keyboard nudge|key:Right|moves a workspace divider by key|workspace.rs:3996|workspace>focus@id:divider-1|id:divider-1|A:Shortcut
 CAN-17|canvas|dock item drop on the workspace|drag:0,0|drops a dragged panel group or tab|workspace.rs:3958|-:GTK native drag-and-drop of dock items has no ctk counterpart; ctk drags panels with DragWorkspace, asserted by PNL-02 and PNL-05|-|-
 CAN-25|canvas|image drop onto a layer row or canvas|drag:0,0|imports or places the dropped image|files/drop.rs:100/197|-:needs host.file_drag with a presented scene handle, not synthesized by this harness|-|-
-TLB-01|toolbar|tool tile (Pen, Pencil, Paint Brush, Eraser, Airbrush, Blend, Liquify, Clone Stamp)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|id:tile-toolbar-34|*
-TLB-02|toolbar|tool tile (Lasso, Auto select, Fill, Gradient, Transform, Line, Straight, Hand, Zoom, Eyedropper)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|id:tile-toolbar-43|*
+TLB-01|toolbar|tool tile (Pen, Pencil, Paint Brush, Eraser, Airbrush, Blend, Liquify, Clone Stamp)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|tile:pen|*
+TLB-02|toolbar|tool tile (Lasso, Auto select, Fill, Gradient, Transform, Line, Straight, Hand, Zoom, Eyedropper)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|tile:manual_selection|*
 TLB-03|toolbar|toolbar toggle tile (checkable command)|tap|toggles the command|toolbar_components.rs:643|-:the default toolbars hold no checkable command tile|-|-
-TLB-04|toolbar|tool tile|hold|touch or pen hold opens the tile's tool menu|tool_panels.rs:133|workspace|id:tile-toolbar-34|M & O:id:menu-ink
-TLB-05|toolbar|tool tile|secondary|opens the tile's tool menu|tool_panels.rs:126|workspace|id:tile-toolbar-34|M & O:id:menu-ink
-TLB-06|toolbar|Brush color tile|tap|selects the tool tile for the colour well|toolbar_components.rs:611|workspace|id:tile-toolbar-54|*
-TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's value preview|toolbar_components.rs:1262/1031|workspace>tap@id:tile-toolbar:21-55|id:slider-bookmark|A:ToggleSliderBookmark
-TLB-08|toolbar|brush size toolbar slider|drag:30,0|sets the brush size by dragging|toolbar_components.rs:802/1196/1215/1232|workspace|id:toolbar-size-55-slider|*
+TLB-04|toolbar|tool tile|hold|touch or pen hold opens the tile's tool menu|tool_panels.rs:133|workspace|tile:pen|M & O:id:menu-ink
+TLB-05|toolbar|tool tile|secondary|opens the tile's tool menu|tool_panels.rs:126|workspace|tile:pen|M & O:id:menu-ink
+TLB-06|toolbar|Brush color tile|tap|selects the tool tile for the colour well|toolbar_components.rs:611|workspace|tile:color|*
+TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's value preview|toolbar_components.rs:1262/1031|workspace>tap@tile:brush_size_slider|id:slider-bookmark|A:ToggleSliderBookmark
+TLB-08|toolbar|brush size toolbar slider|drag:30,0|sets the brush size by dragging|toolbar_components.rs:802/1196/1215/1232|workspace|id:toolbar-size-*-slider|*
 TLB-09|toolbar|slider value preview popover outside press|tap|dismisses the slider value preview|toolbar_components.rs:1130|-:the slider value preview exists only in the phone toolbar, covered by TLB-10 and TLB-11|-|-
 TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool setting to its default|toolbar_components.rs:1386/1380|phone>tap@id:phone-slider-0|id:phone-slider-0|A:ResetToolSetting
 TLB-11|toolbar|compact number field (value, edit phase)|fdrag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|phone|id:phone-slider-0|A:ToolSettingContact
@@ -51,12 +51,12 @@ TPL-04|tool panel|subtool row|secondary|opens the brush menu|tool_panels.rs:126|
 TPL-05|tool panel|Brush size slider|drag:30,0|sets the tool setting while dragging|tool_panels.rs:334/336|workspace|id:tool-setting-size-slider|A:ToolSetting
 TPL-06|tool panel|Brush size number field|type:40|edits the value; Return applies it|number_control.rs:810/835/840;tool_panels.rs:866/869|workspace|id:tool-setting-size|A:Set
 TPL-08|tool panel|tool setting reset (double click on the label)|dtap|resets the setting to its default|tool_panels.rs:335|workspace|label:Brush size|*
-TPL-09|tool panel|tool panel choice dropdown|tap|selects an option and dispatches it|tool_panels.rs:682|workspace>tap@id:tile-toolbar-46|label:Radial|A:ChooseToolVariant
-TPL-10|tool panel|tool panel toggle button|tap|selects an option and dispatches it|tool_panels.rs:626|workspace>tap@id:tile-toolbar-45|label:Exact|*
-TPL-11|tool panel|tool panel check button|tap|toggles the option|tool_panels.rs:728|workspace>tap@id:tile-toolbar-45|label:Smooth edges|*
-TPL-12|tool panel|tool extra check button|tap|toggles the scoped option|tool_extra.rs:37|workspace>tap@id:tile-toolbar-43|label:Anti-aliasing|A:SelectionAntialias
-TPL-13|tool panel|tool extra choice dropdown|tap|selects the scoped option|tool_extra.rs:51|workspace>tap@id:tile-toolbar-45|label:All visible layers|A:SelectionVisible
-TPL-14|tool panel|tool extra toggle button|tap|selects the option|tool_extra.rs:101|workspace>tap@id:tile-toolbar-43|label:Add to selection|A:SelectionAdd
+TPL-09|tool panel|tool panel choice dropdown|tap|selects an option and dispatches it|tool_panels.rs:682|workspace>tap@tile:gradient|label:Radial|A:ChooseToolVariant
+TPL-10|tool panel|tool panel toggle button|tap|selects an option and dispatches it|tool_panels.rs:626|workspace>tap@tile:fill|label:Exact|*
+TPL-11|tool panel|tool panel check button|tap|toggles the option|tool_panels.rs:728|workspace>tap@tile:fill|label:Smooth edges|*
+TPL-12|tool panel|tool extra check button|tap|toggles the scoped option|tool_extra.rs:37|workspace>tap@tile:manual_selection|label:Anti-aliasing|A:SelectionAntialias
+TPL-13|tool panel|tool extra choice dropdown|tap|selects the scoped option|tool_extra.rs:51|workspace>tap@tile:fill|label:All visible layers|A:SelectionVisible
+TPL-14|tool panel|tool extra toggle button|tap|selects the option|tool_extra.rs:101|workspace>tap@tile:manual_selection|label:Add to selection|A:SelectionAdd
 TPL-15|tool panel|Edit Brush link|tap|opens Brush Settings|brush_settings.rs:882|workspace>scroll:0,3000@id:tool-setting-size-slider|label:Edit Brush…|O:id:floating-panel
 TPL-16|tool panel|panel tool-group popover drag scrubbing|drag:20,0|moves a setting from a popover surface|tool_panels.rs:1247/1280/1298|workspace|label:Color wheel|A:ColorContact
 TPL-17|tool panel|panel event router (outside press closes popups)|tap|dismisses an open popover on an outside press|tool_panels.rs:1314|workspace>tap@id:application-menu-file|id:title-bar+300,0|X:id:save_document
@@ -110,8 +110,8 @@ COL-09|colour|colour wheel|tap|picks a colour from the wheel|hdr_color_scale.rs:
 COL-10|colour|HDR intensity scale|drag:20,0|sets the HDR intensity|tool_panels.rs:1487;hdr_color_scale.rs:217/220|-:the HDR intensity scale shows only for an HDR colour, which the test document is not|-|-
 COL-11|colour|screen view chip|tap|shows screen details|screen_view.rs:91|-:the screen details chip shows only on a wide-gamut or HDR display|-|-
 COL-12|colour|show clipped colours check|tap|marks clipped colours on the canvas|screen_view.rs:105|-:the clipped colours check shows only on a wide-gamut or HDR display|-|-
-COL-13|colour|colour picker dropdown|tap|chooses the picker target|color_picker.rs:31|workspace>tap@id:tile-toolbar-53|button:Source|M
-COL-14|colour|colour picker button press|tap|opens the picker as a drawer or popover|color_picker.rs:82/93|workspace>tap@id:tile-toolbar-53|button:Sample size|M
+COL-13|colour|colour picker dropdown|tap|chooses the picker target|color_picker.rs:31|workspace>tap@tile:eyedropper|button:Source|M
+COL-14|colour|colour picker button press|tap|opens the picker as a drawer or popover|color_picker.rs:82/93|workspace>tap@tile:eyedropper|button:Sample size|M
 COL-15|colour|colour slot menu from toolbar|hold|opens the colour slot menu|workspace_customization.rs:1531|workspace|label:Foreground color|M
 COL-16|colour|palette selector button|tap|opens the palette chooser|color_library.rs:253|workspace>tap@id:panel-tab-palettes|id:palette-chooser|O:id:palette-choice-2
 COL-17|colour|palette search field|type:Pixel|filters the palette list|color_library.rs:258|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|label:Find a palette|X:id:palette-choice-37
@@ -179,10 +179,10 @@ PNL-05|panels|group grip (Move all tabs)|drag:120,40|moves or undocks the group|
 PNL-06|panels|group grip (Move all tabs)|secondary|opens the group's menu|workspace_customization.rs:1586|workspace|id:group-grip-6|M
 PNL-07|panels|group grip (Move all tabs)|hold|touch hold opens the group's menu|workspace_customization.rs:1531|workspace|id:group-grip-6|M
 PNL-08|panels|collapsed column icon|secondary|opens the column's menu|workspace_customization.rs:1586|workspace|id:column-icon-layers|M
-PNL-09|panels|menu key or Shift+F10 on a focused panel control|key:Menu|opens the focused element's context menu|workspace_customization.rs:1606|workspace>focus@id:tile-toolbar-35|id:tile-toolbar-35|M
+PNL-09|panels|menu key or Shift+F10 on a focused panel control|key:Menu|opens the focused element's context menu|workspace_customization.rs:1606|workspace>focus@tile:pencil|tile:pencil|M
 PNL-11|panels|context menu release after hold|hold|keeps the menu open past the touch release|workspace_customization.rs:1565|workspace|id:panel-tab-layers|M
-PNL-12|panels|margin double click on a Hand, Zoom or Rotate control|dtap|runs the control's double click command|workspace_customization.rs:66/78/84|workspace|id:tile-toolbar-51|A:DoubleClickTool
-PNL-13|panels|toolbar choice button in customise mode|tap|picks the toolbar choice|workspace_customization.rs:144|workspace|id:tile-toolbar-35|A:Control
+PNL-12|panels|margin double click on a Hand, Zoom or Rotate control|dtap|runs the control's double click command|workspace_customization.rs:66/78/84|workspace|tile:hand|A:DoubleClickTool
+PNL-13|panels|toolbar choice button in customise mode|tap|picks the toolbar choice|workspace_customization.rs:144|workspace|tile:pencil|A:Control
 CUS-01|customise|Manage Toolbars list row|tap|selects the toolbar|workspace_customization.rs:264|managetoolbars|label:Tools|*
 CUS-02|customise|Delete Toolbar button|tap|deletes the selected toolbar|workspace_customization.rs:282|managetoolbars>tap@label:Tools|label:Delete Toolbar…|*
 CUS-03|customise|toolbar dialog Cancel or Confirm|tap|confirms or cancels the new toolbar|workspace_customization.rs:481/546|newtoolbar>type:Mine@input:Toolbar name|button:Create Toolbar|A:ConfirmTools
@@ -190,11 +190,11 @@ CUS-04|customise|toolbar name field|type:Mine|names the toolbar|workspace_custom
 CUS-05|customise|tool picker name field|type:pen|names the tool picker draft|workspace_customization.rs:561|toolpicker|input:Search tools|A:Customize
 CUS-06|customise|tool picker search field|type:pen|searches the catalogue|workspace_customization.rs:584|newtoolbar|input:Search tools|O:label:Pen* & X:label:Sculpt*
 CUS-07|customise|control visibility check|tap|shows or hides the control|workspace_customization.rs:791|workspace>secondary@id:panel-tab-tool_settings>tap@id:menu-configure-tool-panel|id:panel-visible-ToolSettings|A:SetControlVisible
-CUS-08|customise|toolbar item radio check|tap|chooses the toolbar item|workspace_customization.rs:825|workspace>secondary@id:tile-toolbar-34|id:menu-ink|A:ChooseToolVariant
+CUS-08|customise|toolbar item radio check|tap|chooses the toolbar item|workspace_customization.rs:825|workspace>secondary@tile:pen|id:menu-ink|A:ChooseToolVariant
 CUS-09|customise|picker select check|tap|selects the control for the toolbar|workspace_customization.rs:1216|toolpicker|label:Pen pressure*|A:Customize
 CUS-10|customise|brush size editor in the customise preview|type:50|sets the brush size|workspace_customization.rs:1378/1381|workspace|id:tool-setting-size|A:"size", value: 50
 CUS-11|customise|opacity editor in the customise preview|type:40|sets the brush opacity|workspace_customization.rs:1396/1399|workspace|id:tool-setting-flow|A:"flow", value: 0.4
-CUS-12|customise|brush dropdown in the customise preview|tap|selects the brush|workspace_customization.rs:1421|workspace>secondary@id:tile-toolbar-34|id:menu-ink|A:ChooseToolVariant
+CUS-12|customise|brush dropdown in the customise preview|tap|selects the brush|workspace_customization.rs:1421|workspace>secondary@tile:pen|id:menu-ink|A:ChooseToolVariant
 CUS-13|customise|layer dropdown in the customise preview|tap|selects the layer|workspace_customization.rs:1436|workspace|id:layer-row-4|A:SelectRow
 CUS-14|customise|layer opacity editor in the customise preview|type:50|sets the layer opacity|workspace_customization.rs:1460|workspace|id:layer-opacity|A:Opacity
 WSM-01|workspaces|workspace switcher row|tap|switches to the workspace|workspace_switcher.rs:370;workspace_switcher_dialog.rs:213/260|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
@@ -435,7 +435,7 @@ NUM-15|number field|slider contact events|drag:20,0|routes slider touches|number
 NUM-16|number field|range control drag|drag:20,0|moves a range handle|range_control.rs:184/197/201|tonalcustom|slider:From|A:"tonal_lower"
 NUM-17|number field|range control inputs and handles|key:Right|sets a range bound|range_control.rs:130/131|tonalcustom>focus@slider:From|slider:From|A:SetToolSetting { id: "tonal_lower"
 NUM-18|number field|range control Escape|key:Escape|cancels the drag|range_control.rs:206|tonalcustom>mdown@slider:From>mmove:20,0@slider:From|-|A:Cancel
-NUM-19|number field|workspace brush size and opacity fields|drag:30,0|sets brush size or opacity|workspace.rs:1653/1661/1665|workspace|id:toolbar-size-55-slider|A:Set
+NUM-19|number field|workspace brush size and opacity fields|drag:30,0|sets brush size or opacity|workspace.rs:1653/1661/1665|workspace|id:toolbar-size-*-slider|A:Set
 WIN-01|window|window close button|tap|closes the window and asks about unsaved drawings|files.rs:33;files/launch.rs:163|-:the window close request comes from the compositor and needs the owner (unsaved-drawing prompt)|-|-
 CMD-01|command bar|command search Close button|tap|closes the command search|command_bar.rs:234|search|id:command-search-close|*
 CMD-02|command bar|command search field|type:fit|filters the commands; Return runs the first result|command_bar.rs:242/262/277/284/319|search|id:command-search|A:CommandSearch
@@ -453,6 +453,6 @@ MNU-08|menu bar|Window menu item (Customize Workspace UI)|tap|runs the command a
 PNL-14|panels|panel tab menu item (Hide Layers panel)|tap|runs the panel menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:panel-tab-layers|id:menu-hide-layers-panel|*
 PNL-15|panels|group grip menu item (Icons only)|tap|runs the group menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:group-grip-16|id:menu-icons-only|*
 PNL-16|panels|collapsed column icon menu item (Auto-hide)|tap|runs the column menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:column-icon-layers|id:menu-auto-hide|*
-TLB-15|toolbar|tool tile menu item (Ink set)|tap|selects that variant and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:tile-toolbar-34|id:menu-ink|*
+TLB-15|toolbar|tool tile menu item (Ink set)|tap|selects that variant and closes the menu|workspace_customization.rs:1954|workspace>secondary@tile:pen|id:menu-ink|*
 LAY-35|layers|blend mode menu item (Multiply)|tap|sets the layer blend mode and closes the menu|workspace_customization.rs:1954|document>tap@id:layer-blend|id:menu-multiply|*
 COL-27|colour|colour swatch menu item (Swap)|tap|runs the swatch menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@label:Foreground color|id:color-swatch-swap|*

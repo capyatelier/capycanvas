@@ -239,9 +239,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect()
     }
     pub(super) fn vector_path_tools(&self) -> Vec<ToolSetItem> {
-        if self.editing_vector_layer().is_none() { return Vec::new(); }
+        let Some(layer) = self.editing_vector_layer() else { return Vec::new() };
         let l = self.localization();
-        [(CommandId::Move, LayerCanvasTool::Move, l.text(MessageId::TOOL_SELECT_PATHS)),
+        [(CommandId::Move, LayerCanvasTool::Move, l.text(if self.texts_in_reach(layer).is_empty() { MessageId::TOOL_SELECT_PATHS } else { MessageId::TOOL_OPERATION_MOVE })),
             (CommandId::EditPoints, LayerCanvasTool::EditPoints, CommandId::EditPoints.localized_label(l))]
             .into_iter().map(|(command, tool, label)| {
                 let state = self.command(command);
@@ -356,10 +356,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn erase_queued_samples(&mut self) {
         let Some(erasing) = &mut self.vector_lines.erasing else { return };
+        let inverse = erasing.current.inverse_transform();
+        let radius = erasing.radius * inverse.max_scale();
         let erasers: Vec<Eraser> = std::mem::take(&mut erasing.pending).into_iter().flat_map(|local| {
-            let (from, radius) = (std::mem::replace(&mut erasing.last, local), erasing.radius);
+            let from = std::mem::replace(&mut erasing.last, local);
             SymmetryCopy::all(erasing.symmetry).map(move |copy| {
-                let place = |[x, y]: [f64; 2]| { let p = copy.point(Point { x: x as f32, y: y as f32 }); [p.x.into(), p.y.into()] };
+                let place = |[x, y]: [f64; 2]| {
+                    let p = copy.point(Point { x: x as f32, y: y as f32 });
+                    inverse.map([p.x.into(), p.y.into()])
+                };
                 Eraser { from: place(from), to: place(local), radius }
             })
         }).collect();
@@ -484,6 +489,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let owner = line.layer;
         let Ok(paths) = drawn_paths(&snapped_path(ItemId(1), &line.paint, width, set.current()), line.symmetry) else { return false };
+        let paths = match self.engine.document().scene().vector_layer(owner) {
+            Some(object) => {
+                let Ok(paths) = object.into_local_paths(paths) else { return false };
+                paths
+            }
+            None => paths,
+        };
         line.snapped = Some((set, width));
         line.snapped_shown = true;
         self.vector_lines.revision += 1;
@@ -510,9 +522,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if samples == line.shown { return; }
         let Some(preview) = layer_engine::polyline(&samples) else { return };
         let Ok(paths) = drawn_paths(&path(ItemId(1), &line.paint, preview), line.symmetry) else { return };
+        let owner = line.layer;
         line.shown = samples;
+        let paths = match self.engine.document().scene().vector_layer(owner) {
+            Some(object) => {
+                let Ok(paths) = object.into_local_paths(paths) else { return };
+                paths
+            }
+            None => paths,
+        };
         self.vector_lines.revision += 1;
-        let preview = layer_render::VectorPreview { owner: line.layer, paths: paths.into(), revision: self.vector_lines.revision };
+        let preview = layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_lines.revision };
         self.engine.backend_mut().set_vector_preview(Some(preview));
     }
     pub(super) fn cancel_vector_stroke(&mut self) -> bool {
@@ -565,7 +585,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let object = document.scene().vector_layer(snap.layer)?;
         let (_, path) = object.paths().find(|(_, p)| Some(&p.id) == snap.items.first())?;
         let [ox, oy] = document.scene().occurrence_offset64(snap.layer);
-        let [x0, y0, x1, y1] = path.bounds();
+        let [x0, y0, x1, y1] = object.transform().map_bounds(path.bounds());
         Some([(x0 + ox) as f32, (y0 + oy) as f32, (x1 + ox) as f32, (y1 + oy) as f32])
     }
     pub(super) fn clear_recent_snap(&mut self) -> bool {
@@ -588,6 +608,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let shapes = object.into_local_paths(shapes)?;
         let drawn = shapes.iter().map(|shape| shape.id).collect();
         let mut shapes = Some(shapes.into_iter().map(Record::Path).collect::<Vec<_>>());
         let changes = object.selected_paths(&items).into_iter().map(|(position, _)| (position, shapes.take().unwrap_or_default())).collect();

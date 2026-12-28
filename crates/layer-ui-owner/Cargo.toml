@@ -18,6 +18,7 @@ layer-build-info = { path = "../layer-build-info" }
 layer-host = { path = "../layer-host" }
 layer-psd = { path = "../layer-psd" }
 layer-canvas-host = { path = "../layer-canvas-host" }
+layer-text = { path = "../layer-text" }
 layer-ui = { path = "../layer-ui" }
 layer-workspace = { path = "../layer-workspace" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }

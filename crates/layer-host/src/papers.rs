@@ -475,7 +475,7 @@ fn work_native(
 }
 
 #[cfg(target_arch = "wasm32")]
-mod browser {
+pub(crate) mod browser {
     use super::{
         BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity,
         BrushAssetKey, BrushAssetKind, brush_asset_name, parse_brush_asset_name, MAX_PAPER_BYTES, PaperCapture, PaperEntry, PaperLibraryError,
@@ -488,10 +488,11 @@ mod browser {
     use wasm_bindgen::prelude::*;
 
     const DATABASE: &str = "capy-paper-library";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     pub(super) const PAPERS: &str = "papers";
     pub(super) const TIPS: &str = "tips";
     pub(super) const BRUSH_ASSETS: &str = "brush_assets";
+    const FONTS: &str = "fonts";
 
     async fn with_paper_lock<T: 'static, E: From<String> + 'static, F: std::future::Future<Output = Result<T, E>> + 'static>(work: F) -> Result<T, E> {
         let Some(locks) = web_sys::window().and_then(|w| js_sys::Reflect::get(&w.navigator(), &"locks".into()).ok()).filter(|l| !l.is_undefined() && !l.is_null()) else { return work.await; };
@@ -558,6 +559,7 @@ mod browser {
                 && names.contains(PAPERS)
                 && names.contains(TIPS)
                 && names.contains(BRUSH_ASSETS)
+                && names.contains(FONTS)
             {
                 return Ok(database);
             }
@@ -568,7 +570,7 @@ mod browser {
         let upgrading = request.clone();
         let upgrade = Closure::once(move || {
             let Ok(database) = upgrading.result().and_then(JsCast::dyn_into::<web_sys::IdbDatabase>) else { return };
-            for store in [PAPERS, TIPS, BRUSH_ASSETS] {
+            for store in [PAPERS, TIPS, BRUSH_ASSETS, FONTS] {
                 if !database.object_store_names().contains(store) {
                     let _ = database.create_object_store(store);
                 }
@@ -746,12 +748,45 @@ mod browser {
         Ok((id, list_store(TIPS, true).await.map_err(PaperLibraryError::Failed)?))
     }
 
+    pub(crate) async fn font_ids() -> Result<Vec<String>, String> {
+        let Some(database) = open_existing().await? else { return Ok(Vec::new()) };
+        if !database.object_store_names().contains(FONTS) { database.close(); return Ok(Vec::new()); }
+        let ids = async {
+            let (_, store) = begin_tx(&database, FONTS, "readonly")?;
+            let request = store.get_all_keys().map_err(describe)?;
+            settle(&request, "success", &["error"]).await?;
+            let keys: js_sys::Array = request.result().and_then(JsCast::dyn_into).map_err(describe)?;
+            Ok(keys.iter().filter_map(|key| key.as_string()).collect())
+        }.await;
+        database.close();
+        ids
+    }
+
+    pub(crate) async fn read_font(id: &str) -> Result<Vec<u8>, String> {
+        read_bytes(FONTS, id).await?.ok_or_else(|| "Unknown font".into())
+    }
+
+    pub(crate) async fn store_font(id: &str, font: &[u8]) -> Result<(), String> {
+        let database = open_for_write().await?;
+        let result = async {
+            let (transaction, store) = begin_tx(&database, FONTS, "readwrite")?;
+            store.put_with_key(&js_sys::Uint8Array::from(font), &id.into()).map_err(describe)?;
+            settle(&transaction, "complete", &["abort", "error"]).await
+        }.await;
+        database.close();
+        result
+    }
+
     async fn read_brush_asset_bytes(kind: Option<BrushAssetKind>, id: &str) -> Result<Option<Vec<u8>>, String> {
+        read_bytes(BRUSH_ASSETS, &brush_asset_name(kind, ':', id)).await
+    }
+
+    async fn read_bytes(store_name: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
         let Some(db) = open_existing().await? else { return Ok(None) };
-        if !db.object_store_names().contains(BRUSH_ASSETS) { db.close(); return Ok(None); }
+        if !db.object_store_names().contains(store_name) { db.close(); return Ok(None); }
         let res = async {
-            let (tx, store) = begin_tx(&db, BRUSH_ASSETS, "readonly")?;
-            let req = store.get(&brush_asset_name(kind, ':', id).into()).map_err(describe)?;
+            let (tx, store) = begin_tx(&db, store_name, "readonly")?;
+            let req = store.get(&key.into()).map_err(describe)?;
             let (reading, found) = (req.clone(), Rc::new(RefCell::new(None)));
             let slot = found.clone();
             let on_ok = Closure::once(move || {

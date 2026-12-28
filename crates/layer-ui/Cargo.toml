@@ -15,6 +15,8 @@ sha2 = "0.10"
 layer-build-info = { path = "../layer-build-info" }
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }
+layer-text = { path = "../layer-text" }
+font-library = { path = "../font-library" }
 layer-engine = { path = "../layer-engine" }
 layer-psd = { path = "../layer-psd" }
 layer-render = { path = "../layer-render" }
@@ -25,12 +27,13 @@ flate2.workspace = true
 quick-xml = "=0.41.0"
 web-time = "1.1.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+zeno = "0.3"
 
 [build-dependencies]
 fluent-syntax = "0.12"
 
 [dev-dependencies]
-layer-render-wgpu = { path = "../layer-render-wgpu" }
+layer-render-wgpu = { path = "../layer-render-wgpu", features = ["bake"] }
 pollster = "0.4"
 fluent-syntax = "0.12"
 layer-core = { path = "../layer-core", features = ["test-support"] }

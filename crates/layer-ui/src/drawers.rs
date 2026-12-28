@@ -48,11 +48,17 @@ pub enum DrawerAnchor {
         group: u32,
         origin: Panel,
     },
+    Button {
+        bounds: [i32; 4],
+    },
     QuickMenu {
         menu: u32,
     },
 }
 impl DrawerAnchor {
+    pub fn button(bounds: Bounds) -> Self {
+        Self::Button { bounds: [bounds.x, bounds.y, bounds.width, bounds.height].map(|side| side.round() as i32) }
+    }
     pub fn tile(self) -> Option<TileAnchor> {
         match self {
             Self::Tile { panel, tile } => Some(TileAnchor { panel, tile }),
@@ -84,6 +90,7 @@ pub enum DrawerDismissal {
 }
 
 pub const SELECT_DRAWER_WIDTH: f32 = 224.0;
+const BUTTON_DRAWER_HEIGHT: f32 = 560.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhoneSheetScale { Plain, List, Controls }
@@ -101,6 +108,7 @@ pub enum DrawerPicker {
     FillAndShape,
     Select,
     Filters,
+    Fonts,
 }
 
 impl DrawerPicker {
@@ -109,11 +117,22 @@ impl DrawerPicker {
     }
 
     pub const fn is_tool_picker(self) -> bool {
-        matches!(self, Self::FillAndShape | Self::Select | Self::Filters)
+        matches!(self, Self::FillAndShape | Self::Select | Self::Filters | Self::Fonts)
+    }
+    pub const fn adds(self) -> bool {
+        matches!(self, Self::Brush { .. } | Self::Fonts)
     }
 
     pub const fn has_search(self) -> bool {
         !self.is_single_column()
+    }
+
+    pub const fn search_hint(self) -> MessageId {
+        match self {
+            Self::Brush { .. } => MessageId::BRUSH_LIBRARY_SEARCH,
+            Self::Fonts => MessageId::FONTS_SEARCH,
+            Self::FillAndShape | Self::Select | Self::Filters => MessageId::WORKSPACE_PICKER_SEARCH_HINT,
+        }
     }
 
     pub const fn settings_bar_clearance(self, fixed_settings: bool, phone: bool) -> f32 {
@@ -895,6 +914,7 @@ impl ToolbarControl {
                         CommandId::ScaleRotate
                             | CommandId::Move
                             | CommandId::EditPoints
+                            | CommandId::Text
                             | CommandId::Hand
                             | CommandId::Eyedropper
                             | CommandId::Gradient
@@ -1003,7 +1023,7 @@ impl ContentDrawer {
                     .unwrap_or(TileStyle::Small);
                 Some(DrawerScale::from_tile_height(style.size()[1]))
             }
-            DrawerAnchor::Column { .. } | DrawerAnchor::QuickMenu { .. } => None,
+            DrawerAnchor::Column { .. } | DrawerAnchor::Button { .. } | DrawerAnchor::QuickMenu { .. } => None,
             DrawerAnchor::Phone { .. } => self.phone_scale().drawer_scale(),
         }
     }
@@ -1413,6 +1433,20 @@ impl ContentDrawer {
                 .find(|m| m.id == id)?
                 .bounds;
             (anchor, Some(Edge::Top), Axis::Horizontal)
+        } else if let DrawerAnchor::Button { bounds } = self.anchor {
+            let [x, y, width, height] = bounds.map(|side| side as f32);
+            let anchor = Bounds { x, y, width, height }.intersection(Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] })?;
+            let free = layout.free_area(viewport);
+            let (left, right) = (anchor.x - free.x, free.x + free.width - anchor.x - anchor.width);
+            let (above, below) = (anchor.y - free.y, free.y + free.height - anchor.y - anchor.height);
+            let wide = self.column_widths_scaled(viewport[0], None).iter().sum::<f32>() + WORKSPACE_SPACING;
+            if above.max(below) < BUTTON_DRAWER_HEIGHT && left.max(right) >= wide {
+                let room = (left.max(right) - wide).min(anchor.width * 0.5);
+                let x = if right >= left { anchor.x } else { anchor.x - room };
+                (Bounds { x, width: anchor.width + room, height: 0., ..anchor }, Some(if right >= left { Edge::Left } else { Edge::Right }), Axis::Vertical)
+            } else {
+                (Bounds { width: 0., ..anchor }, Some(if below >= above { Edge::Top } else { Edge::Bottom }), Axis::Horizontal)
+            }
         } else if let DrawerAnchor::Column {
             column,
             group,

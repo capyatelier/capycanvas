@@ -16,7 +16,7 @@ use crate::wheel_pinch::{PinchStep, RawWheelPinchEvent, WebWheelPinch, WheelDeci
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
-use crate::ime::{DomText, WebTextInput, input_mode};
+use crate::ime::{DomText, WebTextInput, keyboard_attributes};
 use ctk_runtime::ime::{ImeComposer, ImeFocus};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
@@ -318,7 +318,7 @@ fn layer(document: &web_sys::Document, root: &web_sys::HtmlElement, name: &str) 
 
 fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web_sys::HtmlTextAreaElement {
     let text: web_sys::HtmlTextAreaElement = document.create_element("textarea").expect("textarea").unchecked_into();
-    for (name, value) in [("autocapitalize", "off"), ("autocomplete", "off"), ("autocorrect", "off"), ("spellcheck", "false"), ("tabindex", "-1")] {
+    for (name, value) in [("autocomplete", "off"), ("autocorrect", "off"), ("spellcheck", "false"), ("tabindex", "-1")] {
         let _ = text.set_attribute(name, value);
     }
     let style = text.style();
@@ -1056,9 +1056,9 @@ impl WebShell {
         for (property, value) in [("left", rect.x), ("top", rect.y), ("height", rect.height.max(1.0))] {
             let _ = style.set_property(property, &format!("{value}px"));
         }
-        let (mode, hint) = input_mode(state.purpose);
-        let _ = self.text.set_attribute("inputmode", mode);
-        let _ = self.text.set_attribute("enterkeyhint", hint);
+        for (name, value) in keyboard_attributes(state.purpose) {
+            let _ = self.text.set_attribute(name, value);
+        }
         match self.ime.set_state(state) {
             Some(ImeFocus::Gained) => {
                 let canvas_bottom = self.root.get_bounding_client_rect().bottom();

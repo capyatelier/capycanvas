@@ -1,0 +1,453 @@
+use crate::analyze::{Paragraph, analyze_story};
+use crate::api::{
+    AssetTicket, ChoiceReason, ComposeError, FontSource, SubstitutionConsent, Work,
+};
+use crate::combine::is_punctuation_only_str;
+use crate::display::DisplayChar;
+use crate::fonts::FontSession;
+use crate::metrics::face_line_metrics;
+use crate::shape::{ShapeOutcome, Unit, UnitKind, shape_paragraph_inner};
+use layer_core::authored::text::{
+    CharStyle, EmphasisKind, EmphasisSide, ParagraphStyle, ReadingLayout, ReadingOverhang,
+    ReadingSide, SpanBody, Story, WritingMode,
+};
+use parley_engine::{Analysis, Analyzer};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct ShapedEmphasis {
+    pub unit: Unit,
+    pub display: Vec<DisplayChar>,
+    pub mark_size: f64,
+    pub is_over: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShapedReadingPair {
+    pub mark: u64,
+    pub pair_index: usize,
+    pub base_start: usize,
+    pub base_end: usize,
+    pub aux_start: usize,
+    pub aux_end: usize,
+    pub text: Arc<str>,
+    pub layout: ReadingLayout,
+    pub overhang: ReadingOverhang,
+    pub is_over: bool,
+    pub reading_style: CharStyle,
+    pub units: Vec<Unit>,
+    pub display: Vec<DisplayChar>,
+    pub natural_inline_len: f64,
+    pub reading_em: f64,
+    pub ascent: f64,
+    pub descent: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParagraphAnnotations {
+    pub reading_pairs: Vec<ShapedReadingPair>,
+    pub emphasis_by_style: HashMap<usize, ShapedEmphasis>,
+}
+
+pub enum AnnotationsOutcome {
+    Ready(ParagraphAnnotations),
+    Pending(Vec<AssetTicket>),
+    NeedChoice(Vec<ChoiceReason>),
+    Cancelled,
+}
+
+pub fn resolve_emphasis_over(side: EmphasisSide, lang: &str, writing: WritingMode) -> bool {
+    match side {
+        EmphasisSide::Over => true,
+        EmphasisSide::Under => false,
+        EmphasisSide::Auto => {
+            if writing == WritingMode::HorizontalTb {
+                let l = lang.to_ascii_lowercase();
+                !(l == "zh" || l.starts_with("zh-"))
+            } else {
+                true
+            }
+        }
+    }
+}
+
+pub fn unit_eligible_for_emphasis(unit: &Unit, story: &Story) -> bool {
+    if unit.is_whitespace || unit.is_default_ignorable {
+        return false;
+    }
+    match &unit.kind {
+        UnitKind::Tab | UnitKind::HardBreak => false,
+        UnitKind::Combined(comb) => !comb.is_punctuation_only,
+        UnitKind::Glyphs | UnitKind::MissingBox | UnitKind::Drawing(_, _) => {
+            let slice = story
+                .text
+                .get(unit.story_start..unit.story_end)
+                .unwrap_or("");
+            !slice.is_empty() && !is_punctuation_only_str(slice)
+        }
+    }
+}
+
+pub fn is_zhuyin_neutral_tone(ch: char) -> bool {
+    ch == '\u{02D9}'
+}
+
+pub fn is_zhuyin_side_tone(ch: char) -> bool {
+    matches!(ch, '\u{02CA}' | '\u{02C7}' | '\u{02CB}')
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_auxiliary_string(
+    base_story: &Story,
+    text: &str,
+    char_style: CharStyle,
+    writing: WritingMode,
+    shrink: f64,
+    fonts: &dyn FontSource,
+    session: &mut FontSession,
+    consent: SubstitutionConsent,
+    work: &mut Work<'_>,
+) -> Result<ShapeOutcome, ComposeError> {
+    let mini_story = Story {
+        text: Arc::from(text),
+        fonts: base_story.fonts.clone(),
+        chars: vec![char_style].into(),
+        paragraphs: vec![ParagraphStyle::default()].into(),
+        runs: vec![(text.len() as u64, 0)].into(),
+        para_rows: vec![(0, 0)].into(),
+        spans: Vec::new().into(),
+        writing: Some(writing),
+        next_mark: None,
+    };
+    let mut analyzer = Analyzer::new();
+    let mut analysis = Analysis::new();
+    let analyzed = analyze_story(&mini_story, &mut analyzer, &mut analysis)?;
+    let Some(para) = analyzed.paragraphs.first() else {
+        return Ok(ShapeOutcome::Ready(crate::shape::ShapedParagraph {
+            para_index: 0,
+            display: Vec::new(),
+            units: Vec::new(),
+            insertion_face: None,
+            insertion_base_size: 16.0,
+            insertion_face_size: 16.0,
+            annotations: ParagraphAnnotations::default(),
+        }));
+    };
+    shape_paragraph_inner(
+        &mini_story,
+        para,
+        shrink,
+        fonts,
+        session,
+        None,
+        consent,
+        work,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn shape_paragraph_annotations(
+    story: &Story,
+    para: &Paragraph,
+    shrink: f64,
+    fonts: &dyn FontSource,
+    session: &mut FontSession,
+    consent: SubstitutionConsent,
+    work: &mut Work<'_>,
+) -> Result<AnnotationsOutcome, ComposeError> {
+    let writing = story.writing.unwrap_or(WritingMode::HorizontalTb);
+    let mut pending: BTreeSet<AssetTicket> = BTreeSet::new();
+    let mut choices: Vec<ChoiceReason> = Vec::new();
+    let mut out = ParagraphAnnotations::default();
+
+    let used_styles: BTreeSet<usize> = para.scalars.iter().map(|s| s.char_style).collect();
+    for &c_idx in &used_styles {
+        let style = &story.chars[c_idx];
+        let Some(ref emph) = style.emphasis else {
+            continue;
+        };
+        let mark_str = match &emph.kind {
+            EmphasisKind::Dot => "\u{2022}",
+            EmphasisKind::Sesame => "\u{FE45}",
+            EmphasisKind::Own(s) => s.as_ref(),
+        };
+        if mark_str.is_empty() {
+            continue;
+        }
+        let base_size = style.size.unwrap_or(16.0) * shrink;
+        let mark_size = (base_size * 0.5).max(1.0);
+        let lang = style.language.as_deref().unwrap_or("und");
+        let is_over = resolve_emphasis_over(emph.side, lang, writing);
+
+        let mut em_style = style.clone();
+        em_style.size = Some(mark_size / shrink.max(1e-6));
+        em_style.decoration = None;
+        em_style.emphasis = None;
+        em_style.position = None;
+        em_style.leading = None;
+        em_style.baseline_shift = None;
+
+        match shape_auxiliary_string(
+            story,
+            mark_str,
+            em_style,
+            WritingMode::HorizontalTb,
+            shrink,
+            fonts,
+            session,
+            consent,
+            work,
+        )? {
+            ShapeOutcome::Ready(sp) => {
+                if let Some(unit) = sp.units.into_iter().next() {
+                    out.emphasis_by_style.insert(
+                        c_idx,
+                        ShapedEmphasis {
+                            unit,
+                            display: sp.display,
+                            mark_size,
+                            is_over,
+                        },
+                    );
+                }
+            }
+            ShapeOutcome::Pending(tickets) => {
+                for t in tickets {
+                    pending.insert(t);
+                }
+            }
+            ShapeOutcome::NeedChoice(rs) => choices.extend(rs),
+            ShapeOutcome::Cancelled => return Ok(AnnotationsOutcome::Cancelled),
+        }
+    }
+
+    for sp in story.spans.iter() {
+        let SpanBody::Reading(ref reading) = sp.body else {
+            continue;
+        };
+        let sp_start = sp.range.start as usize;
+        let sp_end = sp.range.end().unwrap_or(sp.range.start) as usize;
+        if sp_end <= para.story_start || sp_start >= para.story_end {
+            continue;
+        }
+
+        let layout = reading.layout.unwrap_or(ReadingLayout::Apart);
+        let side = reading.side.unwrap_or(ReadingSide::Auto);
+        let overhang = reading.overhang.unwrap_or(ReadingOverhang::Auto);
+        let is_over = side != ReadingSide::Under;
+
+        let mut b_cursor = sp_start;
+        let mut a_cursor = 0usize;
+        for (p_idx, pair) in reading.pairs.iter().enumerate() {
+            let b_start = b_cursor;
+            let b_end = b_cursor + pair.base_len as usize;
+            let a_start = a_cursor;
+            let a_end = a_cursor + pair.text.len();
+            b_cursor = b_end;
+            a_cursor = a_end;
+
+            if b_end <= para.story_start || b_start >= para.story_end {
+                continue;
+            }
+            if pair.text.is_empty() {
+                continue;
+            }
+
+            let reading_style = if let Some(explicit_idx) = reading.style {
+                story
+                    .chars
+                    .get(explicit_idx as usize)
+                    .cloned()
+                    .ok_or(ComposeError::InvalidStory("Reading style index out of bounds"))?
+            } else {
+                let first_base_style = para
+                    .scalars
+                    .iter()
+                    .find(|s| s.story_start >= b_start && s.story_start < b_end)
+                    .map_or(para.insertion_style, |s| s.char_style);
+                let mut inherited = story.chars[first_base_style].clone();
+                let b_sz = inherited.size.unwrap_or(16.0);
+                inherited.size = Some((b_sz * 0.5).max(1.0));
+                inherited.decoration = None;
+                inherited.emphasis = None;
+                inherited.position = None;
+                inherited.leading = None;
+                inherited.baseline_shift = None;
+                inherited
+            };
+
+            let reading_em = reading_style.size.unwrap_or(8.0) * shrink;
+            let reading_writing = match layout {
+                ReadingLayout::Zhuyin => WritingMode::HorizontalTb,
+                ReadingLayout::Apart | ReadingLayout::Together => writing,
+            };
+
+            match shape_auxiliary_string(
+                story,
+                &pair.text,
+                reading_style.clone(),
+                reading_writing,
+                shrink,
+                fonts,
+                session,
+                consent,
+                work,
+            )? {
+                ShapeOutcome::Ready(sp_read) => {
+                    let nat_len: f64 = match layout {
+                        ReadingLayout::Zhuyin => {
+                            let base_letters = sp_read
+                                .units
+                                .iter()
+                                .filter(|u| {
+                                    let ch = sp_read.display[u.display_range.0].original_ch;
+                                    !is_zhuyin_side_tone(ch)
+                                })
+                                .count()
+                                .max(1);
+                            base_letters as f64 * reading_em
+                        }
+                        ReadingLayout::Apart | ReadingLayout::Together => {
+                            sp_read.units.iter().map(Unit::natural_inline_px).sum()
+                        }
+                    };
+                    let first_face = sp_read.units.iter().find_map(|u| u.face.as_deref());
+                    let first_orient = sp_read
+                        .units
+                        .first()
+                        .map_or(crate::display::ResolvedOrientation::Horizontal, |u| {
+                            u.orientation
+                        });
+                    let fm = face_line_metrics(
+                        first_face,
+                        reading_em,
+                        reading_style.scale_x.unwrap_or(1.0),
+                        reading_style.scale_y.unwrap_or(1.0),
+                        reading_writing,
+                        first_orient,
+                    );
+                    out.reading_pairs.push(ShapedReadingPair {
+                        mark: sp.mark,
+                        pair_index: p_idx,
+                        base_start: b_start,
+                        base_end: b_end,
+                        aux_start: a_start,
+                        aux_end: a_end,
+                        text: Arc::clone(&pair.text),
+                        layout,
+                        overhang,
+                        is_over,
+                        reading_style,
+                        units: sp_read.units,
+                        display: sp_read.display,
+                        natural_inline_len: nat_len,
+                        reading_em,
+                        ascent: fm.ascent,
+                        descent: fm.descent,
+                    });
+                }
+                ShapeOutcome::Pending(tickets) => {
+                    for t in tickets {
+                        pending.insert(t);
+                    }
+                }
+                ShapeOutcome::NeedChoice(rs) => choices.extend(rs),
+                ShapeOutcome::Cancelled => return Ok(AnnotationsOutcome::Cancelled),
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        return Ok(AnnotationsOutcome::Pending(pending.into_iter().collect()));
+    }
+    if !choices.is_empty() {
+        return Ok(AnnotationsOutcome::NeedChoice(choices));
+    }
+    Ok(AnnotationsOutcome::Ready(out))
+}
+
+pub fn unit_zhuyin_extra_advance(
+    unit: &Unit,
+    annotations: &ParagraphAnnotations,
+    writing: WritingMode,
+) -> f64 {
+    if writing != WritingMode::HorizontalTb {
+        return 0.0;
+    }
+    for rp in &annotations.reading_pairs {
+        if rp.layout == ReadingLayout::Zhuyin && unit.story_end == rp.base_end {
+            return (unit.base_size * 0.5).max(rp.reading_em);
+        }
+    }
+    0.0
+}
+
+pub fn reading_pair_extra_width_for_unit(
+    unit_idx: usize,
+    units: &[Unit],
+    unit_advances: &[f64],
+    annotations: &ParagraphAnnotations,
+) -> (f64, f64) {
+    let u = &units[unit_idx];
+    for rp in &annotations.reading_pairs {
+        if rp.layout == ReadingLayout::Zhuyin {
+            continue;
+        }
+        if u.story_start < rp.base_start || u.story_end > rp.base_end {
+            continue;
+        }
+        let mut base_w = 0.0f64;
+        let mut first_u = usize::MAX;
+        let mut last_u = 0usize;
+        for (i, cand) in units.iter().enumerate() {
+            if cand.story_start >= rp.base_start && cand.story_end <= rp.base_end {
+                base_w += unit_advances[i];
+                first_u = first_u.min(i);
+                last_u = last_u.max(i);
+            }
+        }
+        let excess = (rp.natural_inline_len - base_w).max(0.0);
+        if excess <= 1e-6 {
+            return (0.0, 0.0);
+        }
+        let needed = match rp.overhang {
+            ReadingOverhang::None => excess,
+            ReadingOverhang::Auto => {
+                let max_per_side = 0.5 * rp.reading_em;
+                let left_avail = if first_u > 0 && !unit_has_same_side_reading(units[first_u - 1].story_start, rp.is_over, annotations) {
+                    max_per_side.min(unit_advances[first_u - 1] * 0.5)
+                } else {
+                    0.0
+                };
+                let right_avail = if last_u + 1 < units.len() && !unit_has_same_side_reading(units[last_u + 1].story_start, rp.is_over, annotations) {
+                    max_per_side.min(unit_advances[last_u + 1] * 0.5)
+                } else {
+                    0.0
+                };
+                (excess - (left_avail + right_avail)).max(0.0)
+            }
+        };
+        if needed <= 1e-6 {
+            return (0.0, 0.0);
+        }
+        let before = if unit_idx == first_u { needed * 0.5 } else { 0.0 };
+        let after = if unit_idx == last_u { needed * 0.5 } else { 0.0 };
+        return (before, after);
+    }
+    (0.0, 0.0)
+}
+
+fn unit_has_same_side_reading(
+    story_byte: usize,
+    is_over: bool,
+    annotations: &ParagraphAnnotations,
+) -> bool {
+    annotations.reading_pairs.iter().any(|rp| {
+        rp.layout != ReadingLayout::Zhuyin
+            && rp.is_over == is_over
+            && story_byte >= rp.base_start
+            && story_byte < rp.base_end
+    })
+}

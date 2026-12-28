@@ -19,6 +19,7 @@ use crate::widget::text_input::editor_line_rect;
 pub enum TextFieldKind {
     #[default]
     Text,
+    Multiline,
     Search,
     Number,
 }
@@ -215,7 +216,7 @@ impl TextField {
     }
 
     pub fn accessibility(&self, author_id: impl Into<String>, label: &str, bounds: Rect, invalid: bool) -> Node {
-        let role = match self.kind { TextFieldKind::Text => Role::TextInput, TextFieldKind::Search => Role::SearchInput, TextFieldKind::Number => Role::TextInput };
+        let role = match self.kind { TextFieldKind::Text => Role::TextInput, TextFieldKind::Multiline => Role::MultilineTextInput, TextFieldKind::Search => Role::SearchInput, TextFieldKind::Number => Role::TextInput };
         let mut node = labeled_node(role, author_id, label, Some(bounds));
         node.set_value(self.text());
         if invalid { node.set_invalid(Invalid::True); }

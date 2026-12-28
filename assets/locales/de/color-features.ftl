@@ -414,6 +414,24 @@ color-features-export-psd-new-changes-title = Neue Änderungen seit dem letzten 
 color-features-export-psd-kept-as-layers = Alles bleibt als Ebenen erhalten.
 color-features-export-psd-wet-paint = Nasse Farbe auf { $layer } wird als trockene Pixel gespeichert.
 color-features-export-psd-vector = Vektorformen auf { $layer } werden als Pixel gespeichert.
+color-features-export-psd-text = Text auf { $layer } wird als Pixel gespeichert.
+color-features-export-psd-text-edited = Beim Bearbeiten des Textes auf { $layer } in Photoshop geht verloren: { $settings }.
+color-features-export-psd-text-loss-readings = Lesehilfen neben den Buchstaben
+color-features-export-psd-text-loss-emphasis-marks = Betonungszeichen
+color-features-export-psd-text-loss-moved-letters = verschobene oder gedrehte Buchstaben
+color-features-export-psd-text-loss-vertical = Spaltenfolge und liegende Buchstaben
+color-features-export-psd-text-loss-line-rules = Regeln für Zeilenumbrüche
+color-features-export-psd-text-loss-font-axes = Schriftregler
+color-features-export-psd-text-loss-overline = Linien über den Buchstaben
+color-features-export-psd-text-loss-gradients = Verläufe
+color-features-export-psd-text-loss-outlines = zusätzliche Konturen
+color-features-export-psd-text-loss-bend = Verformungen
+color-features-export-psd-text-loss-perspective = Perspektive
+color-features-export-psd-text-loss-path-side = Seite des Pfads
+color-features-export-psd-text-loss-balloon-shape = Anpassung an die Sprechblase
+color-features-export-psd-text-loss-box-align = Position im Rahmen
+color-features-export-psd-text-loss-crop = Beschnitt
+color-features-export-psd-text-loss-filters = Filter
 color-features-export-psd-image-object = Das Bild auf { $layer } wird als Pixel gespeichert.
 color-features-export-psd-paper = { $layer } wird als Pixel gespeichert.
 color-features-export-psd-generator = { $effect } auf { $layer } wird als Pixel gespeichert.
@@ -449,3 +467,22 @@ color-features-export-psd-perspective-guides-dropped = { $count ->
     [one] 1 Perspektiv-Hilfslinie wird nicht in der PSD gespeichert.
    *[other] { $count } Perspektiv-Hilfslinien werden nicht in der PSD gespeichert.
 }
+
+color-features-export-svg-text = Text
+color-features-export-svg-text-keep = Text bleibt Text
+color-features-export-svg-text-shapes = Text als Formen
+color-features-export-svg-changes-title = Text in SVG
+color-features-export-svg-kept-as-text = Aller Text bleibt Text.
+color-features-export-svg-reason-as-shapes = Text auf { $layer } wird als Formen gespeichert.
+color-features-export-svg-reason-scaled-slanted = Skalierte oder geneigte Buchstaben auf { $layer } werden zu Formen.
+color-features-export-svg-reason-letter-order = Buchstaben auf { $layer }, die in eigener Reihenfolge übereinanderliegen, werden zu Formen.
+color-features-export-svg-reason-shared-outline = Text auf { $layer } mit einem gemeinsamen Umriss um alle Buchstaben wird zu Formen.
+color-features-export-svg-reason-bend = Gebogener Text auf { $layer } wird zu Formen.
+color-features-export-svg-reason-perspective = Perspektivischer Text auf { $layer } wird zu Formen.
+color-features-export-svg-reason-grid-warp = Verformter Text auf { $layer } wird zu Formen.
+color-features-export-svg-reason-settled = Text auf { $layer }, der nicht bearbeitet werden kann, wird zu Formen.
+color-features-export-svg-reason-hidden-or-faded = Verborgene oder durchscheinende Buchstaben auf { $layer } werden zu Formen.
+color-features-export-svg-reason-complex-paint = Text auf { $layer } mit mehrschichtigen oder Verlaufsfüllungen wird zu Formen.
+color-features-export-svg-reason-readings = Lesehilfen auf { $layer } werden zu Formen.
+color-features-export-svg-reason-emphasis = Betonungszeichen auf { $layer } werden zu Formen.
+color-features-export-svg-reason-optical-kerning = Text auf { $layer } mit optischem Abstand wird zu Formen.

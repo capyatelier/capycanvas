@@ -38,6 +38,7 @@ pub enum DrawerPickerSource {
 pub enum DrawerPickerSetKey {
     Slot { slot: ToolSlotId },
     FilterCategory { category: Arc<str> },
+    FontGroup { group: crate::fonts::FontGroup },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,10 +46,18 @@ pub enum DrawerPickerSetKey {
 pub enum DrawerPickerRowKey {
     Tool { variant: ToolVariant },
     Filter { id: Arc<str> },
+    Font { pick: crate::fonts::FontPick },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrawerPickerSetStart { Joined, Line, Caption { text: Arc<str> } }
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DrawerPickerSet { pub key: DrawerPickerSetKey, pub label: Arc<str>, pub icon: &'static str, pub count: usize, pub selected: bool }
+pub struct DrawerPickerSet {
+    pub key: DrawerPickerSetKey, pub label: Arc<str>, pub icon: &'static str, pub count: usize, pub selected: bool,
+    pub start: DrawerPickerSetStart,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DrawerPickerRow {
@@ -56,13 +65,52 @@ pub struct DrawerPickerRow {
     pub location: Option<String>,
     #[serde(default)]
     pub section: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
     pub item: ToolSetItem,
+}
+
+impl DrawerPickerSet {
+    pub fn accessible_name(&self, l: &Localizer) -> String {
+        if self.count == 0 || !matches!(self.key, DrawerPickerSetKey::FontGroup { .. }) { return self.label.to_string(); }
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("name", &*self.label);
+        args.set("note", self.count.to_string());
+        l.format(MessageId::FONTS_A11Y_NOTE, &args)
+    }
+}
+
+impl DrawerPickerRow {
+    pub fn favorite_action(&self, l: &Localizer) -> Option<crate::BrushSwipeAction> {
+        let (DrawerPickerRowKey::Font { pick }, Some(favorite)) = (&self.key, self.favorite) else { return None };
+        let (id, label, icon) = if favorite { ("unpin", MessageId::BRUSH_LIBRARY_UNPIN_SHORT, "layer-star-symbolic") } else { ("pin", MessageId::BRUSH_LIBRARY_PIN_SHORT, "layer-star-fill-symbolic") };
+        let action = UiAction::Text { action: crate::TextAction::FavoriteFont { pick: pick.clone(), favorite: !favorite } };
+        Some(crate::BrushSwipeAction { id, label: l.text(label), icon, tone: crate::BrushSwipeTone::Standard, enabled: true, action })
+    }
+    pub fn menu(&self, l: &Localizer) -> Option<crate::ContextMenu> {
+        let label = if self.favorite? { MessageId::BRUSH_LIBRARY_UNPIN } else { MessageId::BRUSH_LIBRARY_PIN };
+        let favorite = crate::ContextMenuItem::command(l.text(label).to_string(), self.favorite_action(l)?.action);
+        Some(crate::ContextMenu { title: self.item.label.to_string(), sections: vec![vec![favorite]] })
+    }
+    pub fn accessible_name(&self, l: &Localizer) -> String {
+        let named = |id: MessageId, name: &str, note: &str| {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("name", name);
+            args.set("note", note);
+            l.format(id, &args)
+        };
+        let name = if self.favorite == Some(true) { named(MessageId::FONTS_A11Y_FAVORITE, &self.item.label, "") } else { self.item.label.to_string() };
+        self.location.as_deref().filter(|_| self.favorite.is_some()).map_or(name.clone(), |note| named(MessageId::FONTS_A11Y_NOTE, &name, note))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DrawerPickerView {
     pub picker: DrawerPicker, pub title: Arc<str>, pub source: DrawerPickerSource,
     pub set_title: Arc<str>, pub sets: Vec<DrawerPickerSet>, pub rows: Vec<DrawerPickerRow>, pub search_query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<Arc<str>>,
+    pub sample: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,7 +171,7 @@ impl DrawerPicker {
             Self::Brush { family } => Some(ToolControlGroup::for_brush_family(family)),
             Self::FillAndShape => Some(ToolControlGroup::FillAndShape),
             Self::Select => Some(ToolControlGroup::Select),
-            Self::Filters => None,
+            Self::Filters | Self::Fonts => None,
         }
     }
 }
@@ -629,7 +677,7 @@ impl ToolVariant {
     }
     pub(crate) fn label_in(self, state: &UiState) -> String {
         match self {
-            Self::Command { command: CommandId::Move } => state.localization.text(if state.layer_tools.vector_editing {
+            Self::Command { command: CommandId::Move } => state.localization.text(if state.layer_tools.vector_editing && !state.layer_tools.texts_in_reach {
                 MessageId::TOOL_SELECT_PATHS
             } else {
                 MessageId::TOOL_OPERATION_MOVE
@@ -696,6 +744,7 @@ impl ToolVariant {
                 match tool {
                     LayerCanvasTool::Move => CommandId::Move,
                     LayerCanvasTool::EditPoints => CommandId::EditPoints,
+                    LayerCanvasTool::Text => CommandId::Text,
                     LayerCanvasTool::Transform => CommandId::ScaleRotate,
                     LayerCanvasTool::Region { fill: true, .. } => CommandId::Fill,
                     LayerCanvasTool::LassoFill => CommandId::LassoFill,
@@ -1338,6 +1387,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         key: DrawerPickerRowKey::Tool { variant },
                         location: None,
                         section: section as u8,
+                        favorite: None,
                         item,
                     });
                 }
@@ -1351,8 +1401,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 sets: Vec::new(),
                 rows,
                 search_query: String::new(),
+                note: None,
+                sample: 0,
             };
         }
+        if picker == DrawerPicker::Fonts { return self.fonts_view(); }
         if picker == DrawerPicker::Filters {
             let state = self.drawer_pickers.get(&picker);
             let active_cat = state
@@ -1393,6 +1446,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     icon: effects::category_icon(&cat.id),
                     count,
                     selected,
+                    start: DrawerPickerSetStart::Joined,
                 });
             }
             let filter_state = FilterPickerState {
@@ -1406,6 +1460,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     key: DrawerPickerRowKey::Filter { id: choice.id.clone() },
                     location: searching.then(|| choice.category_label.to_string()),
                     section: 0,
+                    favorite: None,
                     item: ToolSetItem {
                         label: choice.label,
                         icon: choice.category_icon,
@@ -1432,6 +1487,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 sets,
                 rows,
                 search_query: query.to_string(),
+                note: None,
+                sample: 0,
             };
         }
         let state = self.drawer_pickers.get(&picker);
@@ -1461,6 +1518,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 icon,
                 count: choices.len(),
                 selected: !searching && slot == active_set,
+                start: DrawerPickerSetStart::Joined,
             });
             let set_hit = searching && label.to_lowercase().contains(&needle);
             if searching || slot == active_set {
@@ -1470,6 +1528,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             key: DrawerPickerRowKey::Tool { variant },
                             location: searching.then(|| label.to_string()),
                             section: 0,
+                            favorite: None,
                             item,
                         });
                     }
@@ -1488,6 +1547,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             sets,
             rows,
             search_query: query.to_string(),
+            note: None,
+            sample: 0,
         }
     }
     pub(crate) fn update_slot_drawer(&mut self) -> bool {
@@ -1509,7 +1570,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         DrawerPicker::FillAndShape | DrawerPicker::Select => {
                             control.tool_group_in(fixed).is_none_or(|g| g.active(&self.state))
                         }
-                        DrawerPicker::Filters => true,
+                        DrawerPicker::Filters | DrawerPicker::Fonts => true,
                     };
                     if !active {
                         if !self.interaction.applying_hold && self.interaction.hold_base.is_none() {

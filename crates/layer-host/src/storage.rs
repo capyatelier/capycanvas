@@ -87,6 +87,9 @@ impl StorageRoots {
     pub fn workspaces(&self) -> PathBuf {
         self.data.join("workspaces")
     }
+    pub fn fonts(&self) -> PathBuf {
+        self.data.join("fonts")
+    }
     pub fn papers(&self) -> PathBuf {
         self.data.join("papers")
     }

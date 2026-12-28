@@ -1,8 +1,8 @@
-use super::vector_moves::VectorTapKey;
+use super::{text_layout_queue::TextEditMode, vector_moves::VectorTapKey};
 use super::*;
 use layer_core::{Point, authored::vector::{Anchor, AnchorKind, AnchorRef, ItemId, PathGeometry, PathItem, Position, Record, SegmentHit, VectorObject}};
 use layer_render::CursorSegment;
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PointRef { path: ItemId, at: AnchorRef }
@@ -50,6 +50,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn points_layer(&self) -> Option<OccurrenceHandle> {
         self.editing_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::EditPoints)
     }
+    fn points_object(&self, layer: OccurrenceHandle) -> Option<Cow<'_, VectorObject>> {
+        self.text_curve(layer).map(Cow::Owned).or_else(|| self.engine.document().scene().vector_layer(layer).map(Cow::Borrowed))
+    }
+    fn put_points(&mut self, layer: OccurrenceHandle, updated: VectorObject) -> Result<(), String> {
+        if self.text_curve(layer).is_some() { return self.reshape_text_curve(&updated, TextEditMode::Commit); }
+        let edit = self.engine.document().vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
+        self.layer_edit(edit)
+    }
     pub(super) fn hash_vector_points_hits(&self, state: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         (self.vector_points.layer, &self.vector_points.selected).hash(state);
@@ -69,7 +77,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let handles = self.vector_points.selected.iter()
             .filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r))
             .flat_map(|a| [(a.incoming(), a.in_handle()), (a.outgoing(), a.out_handle())])
-            .filter(|(_, offset)| *offset != [0.; 2]).map(|(at, _)| at).collect();
+            .filter(|(_, offset)| *offset != [0.; 2]).map(|(at, _)| object.map_local(at)).collect();
         (handles, self.edited_paths(object).into_iter().cloned().collect())
     }
     fn edited_paths<'a>(&'a self, object: &'a VectorObject) -> Vec<&'a PathItem> {
@@ -86,24 +94,29 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn point_selected(&self, object: &VectorObject, r: PointRef) -> bool {
         self.vector_points.layer == self.points_layer() && self.vector_points.selected.contains(&r)
             && self.selected_vector_items().is_some_and(|selection| selection.items.contains(&r.path))
-            && self.vector_points.geometries.get(&r.path).zip(path_of(object, r.path)).is_some_and(|(geometry, path)| Arc::ptr_eq(geometry, &path.geometry))
+            && self.vector_points.geometries.get(&r.path).zip(path_of(object, r.path)).is_some_and(|(geometry, path)| Arc::ptr_eq(geometry, &path.geometry) || *geometry == path.geometry)
     }
     fn remember_vector_points(&mut self, layer: OccurrenceHandle) {
         self.vector_points.layer = Some(layer);
-        self.vector_points.geometries = self.engine.document().scene().vector_layer(layer).map(|object| self.vector_points.selected.iter()
-            .filter_map(|r| path_of(object, r.path).map(|path| (r.path, path.geometry.clone()))).collect()).unwrap_or_default();
+        self.vector_points.geometries = self.points_object(layer).map(|object| self.vector_points.selected.iter()
+            .filter_map(|r| path_of(&object, r.path).map(|path| (r.path, path.geometry.clone()))).collect()).unwrap_or_default();
     }
     fn point_part(&self, object: &VectorObject, point: [f64; 2], reach: f64) -> Option<Part> {
         let handles = self.vector_points.selected.iter().filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r).map(|a| (*r, a)))
             .flat_map(|(r, a)| [(Part::Handle(r, false), a.incoming(), a.in_handle()), (Part::Handle(r, true), a.outgoing(), a.out_handle())])
-            .filter(|(_, _, offset)| *offset != [0.; 2]).map(|(part, at, _)| (part, at));
+            .filter(|(_, _, offset)| *offset != [0.; 2]).map(|(part, at, _)| (part, object.map_local(at)));
         let paths = self.edited_paths(object);
         let anchors = paths.iter().flat_map(|path| path.geometry.subpaths().iter().enumerate().flat_map(move |(s, subpath)| subpath.anchors().enumerate()
-            .map(move |(i, a)| (Part::Anchor(PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }), a.point()))));
+            .map(move |(i, a)| (Part::Anchor(PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }), object.map_local(a.point())))));
+        let local = object.unmap_layer(point);
+        let local_tol = (reach * 0.1 * object.inverse_transform().max_scale()).max(1e-6);
         handles.chain(anchors).map(|(part, at)| (distance(at, point), part)).filter(|(d, _)| *d <= reach)
             .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| part)
-            .or_else(|| paths.iter().filter_map(|path| path.nearest_segment(point, reach * 0.1).map(|hit| (path.id, hit)))
-                .filter(|(_, hit)| hit.distance <= reach).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).map(|(id, hit)| Part::Segment(id, hit)))
+            .or_else(|| paths.iter().filter_map(|path| path.nearest_segment(local, local_tol).map(|hit| {
+                let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
+                (path.id, distance(object.map_local(at), point), hit)
+            }))
+                .filter(|(_, d, _)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _, hit)| Part::Segment(id, hit)))
     }
     pub(super) fn remember_vector_points_after_commit(&mut self, layer: OccurrenceHandle) {
         self.remember_vector_points(layer);
@@ -118,14 +131,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 self.cancel_vector_points();
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
-                let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
+                let object = self.points_object(layer).ok_or("The vector layer was removed")?.into_owned();
                 let reach = self.vector_pick_reach(event.tool);
                 let selected: BTreeSet<_> = self.vector_points.selected.iter().copied().filter(|r| self.point_selected(&object, *r) && anchor_of(&object, *r).is_some()).collect();
                 if selected != self.vector_points.selected || self.vector_points.layer != Some(layer) { self.vector_taps.clear_sequence(); }
                 self.vector_points.selected = selected;
                 let Some(part) = self.point_part(&object, point, reach) else {
                     self.vector_taps.clear_sequence();
-                    let hit = self.vector_moves.index.borrow_mut().hit(&object, point, reach);
+                    let hit = self.engine.document().scene().vector_layer(layer).and_then(|object| self.vector_moves.index.borrow_mut().hit(object, point, reach));
                     if let Some(id) = hit {
                         self.vector_points.selected.clear();
                         self.select_vector_items(layer, [id].into())?;
@@ -195,6 +208,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.take_points_sample()? { return Ok(()); }
         let items = self.selected_vector_items().map(|selection| selection.items.clone()).unwrap_or_default();
         let Some(Gesture::Drag { layer, original, edited: Some(edited), .. }) = &self.vector_points.gesture else { return Ok(()) };
+        if self.text_curve(*layer).is_some() {
+            let curve = original.with_paths(edited.clone())?;
+            return self.reshape_text_curve(&curve, TextEditMode::Preview);
+        }
         let shown = original.selected_paths(&items).into_iter().map(|(position, path)| edited.get(&position).unwrap_or(path).clone()).collect();
         let layer = *layer;
         self.preview_vector_paths(layer, items, shown);
@@ -214,17 +231,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             delta = [f64::from(end.x), f64::from(end.y)];
         }
         if delta == [0.; 2] { *edited = Some(BTreeMap::new()); return Ok(true); }
+        let local_delta = original.inverse_transform().map_vector(delta);
         let mut changes: BTreeMap<ItemId, Vec<(AnchorRef, Anchor)>> = BTreeMap::new();
         match *part {
             Part::Anchor(_) => for r in &selected {
                 let Some(a) = anchor_of(original, *r) else { continue };
                 let p = a.point();
-                changes.entry(r.path).or_default().push((r.at, Anchor::new([p[0] + delta[0], p[1] + delta[1]], a.in_handle(), a.out_handle(), a.kind)));
+                changes.entry(r.path).or_default().push((r.at, Anchor::new([p[0] + local_delta[0], p[1] + local_delta[1]], a.in_handle(), a.out_handle(), a.kind)));
             },
             Part::Handle(r, outgoing) => {
                 let a = anchor_of(original, r).ok_or("The anchor was removed")?;
                 let p = a.point();
-                let handle = [point[0] - p[0], point[1] - p[1]];
+                let local_point = original.unmap_layer(point);
+                let handle = [local_point[0] - p[0], local_point[1] - p[1]];
                 let other = if outgoing { a.in_handle() } else { a.out_handle() };
                 let length = other[0].hypot(other[1]);
                 let (kind, other) = match a.kind {
@@ -242,7 +261,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let (a, b) = (hit.segment as usize, (hit.segment as usize + 1) % subpath.len());
                 let t = hit.t.clamp(0.1, 0.9);
                 let k = 1. / (3. * t * (1. - t));
-                let push = [delta[0] * k, delta[1] * k];
+                let push = [local_delta[0] * k, local_delta[1] * k];
                 let (first, second) = (*subpath.anchor(a), *subpath.anchor(b));
                 let at = |anchor| AnchorRef { subpath: hit.subpath, anchor: anchor as u32 };
                 changes.entry(id).or_default().extend([
@@ -260,10 +279,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
     fn commit_vector_points(&mut self, layer: OccurrenceHandle, original: VectorObject, edited: BTreeMap<Position, PathItem>) -> Result<(), String> {
+        if edited.iter().all(|(position, path)| original.record(*position).and_then(Record::path) == Some(path)) { self.end_points_preview(); return Ok(()); }
         self.end_path_preview();
-        if edited.iter().all(|(position, path)| original.record(*position).and_then(Record::path) == Some(path)) { return Ok(()); }
-        let edit = self.engine.document().vector_object_edit(layer, original.with_paths(edited).map_err(str::to_string)?).map_err(|e| e.to_string())?;
-        self.layer_edit(edit)?;
+        self.put_points(layer, original.with_paths(edited).map_err(str::to_string)?)?;
         self.remember_vector_points(layer);
         Ok(())
     }
@@ -278,8 +296,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.vector_taps.clear_sequence();
                 let path = path_of(&original, id).ok_or("The path was removed")?.with_anchor_inserted(hit.subpath, hit.segment, hit.t).map_err(str::to_string)?;
                 let position = original.find(id).ok_or("The path was removed")?;
-                let edit = self.engine.document().vector_object_edit(layer, original.replace([(position, Some(Record::Path(path)))])).map_err(|e| e.to_string())?;
-                self.layer_edit(edit)?;
+                self.put_points(layer, original.replace([(position, Some(Record::Path(path)))]))?;
                 self.vector_points.selected = [PointRef { path: id, at: AnchorRef { subpath: hit.subpath, anchor: hit.segment + 1 } }].into();
                 self.remember_vector_points(layer);
                 Ok(())
@@ -303,12 +320,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.vector_points.selected.clear();
                     return self.deselect_vector_items();
                 }
-                let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+                let object = self.points_object(layer).ok_or("The vector layer was removed")?;
                 let inside = |p: [f64; 2]| p[0] >= area[0] && p[0] <= area[2] && p[1] >= area[1] && p[1] <= area[3];
                 let mut found = Vec::new();
-                for path in self.edited_paths(object) {
+                for path in self.edited_paths(&object) {
                     for (s, subpath) in path.geometry.subpaths().iter().enumerate() {
-                        found.extend(subpath.anchors().enumerate().filter(|(_, a)| inside(a.point())).map(|(i, _)| PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }));
+                        found.extend(subpath.anchors().enumerate().filter(|(_, a)| inside(object.map_local(a.point()))).map(|(i, _)| PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }));
                     }
                 }
                 if !adding { self.vector_points.selected.clear(); }
@@ -326,6 +343,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let position = object.find(r.path).ok_or("The path was removed")?;
         self.end_path_preview();
         let updated = object.replace([(position, Some(Record::Path(path)))]);
+        if self.text_curve(layer).is_some() {
+            self.reshape_text_curve(&updated, TextEditMode::Commit)?;
+            self.remember_vector_points(layer);
+            return Ok(());
+        }
         let edit = self.engine.document().vector_object_edit(layer, updated.clone()).map_err(|e| e.to_string())?;
         if provisional {
             self.engine.preview_edit(edit).map_err(error)?;
@@ -339,16 +361,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn cancel_vector_points(&mut self) -> bool {
         let Some(gesture) = self.vector_points.gesture.take() else { return false };
         self.vector_taps.clear_sequence();
-        if matches!(gesture, Gesture::Drag { edited: Some(_), .. }) { self.end_path_preview(); }
+        if matches!(gesture, Gesture::Drag { edited: Some(_), .. }) { self.end_points_preview(); }
         self.layer_interaction.changed = true;
         true
+    }
+    fn end_points_preview(&mut self) {
+        self.end_path_preview();
+        if self.points_layer().is_some_and(|layer| self.text_curve(layer).is_some()) { self.cancel_pending_text_edit(); }
     }
     pub(super) fn selected_points(&self) -> BTreeMap<ItemId, BTreeSet<AnchorRef>> {
         let mut grouped: BTreeMap<ItemId, BTreeSet<AnchorRef>> = BTreeMap::new();
         if self.points_layer().is_none() { return grouped; }
         let edited = self.selected_vector_items().map(|selection| selection.items.clone()).unwrap_or_default();
-        let object = self.points_layer().and_then(|layer| self.engine.document().scene().vector_layer(layer));
-        for r in self.vector_points.selected.iter().filter(|r| edited.contains(&r.path) && object.is_some_and(|object| self.point_selected(object, **r))) { grouped.entry(r.path).or_default().insert(r.at); }
+        let object = self.points_layer().and_then(|layer| self.points_object(layer));
+        for r in self.vector_points.selected.iter().filter(|r| edited.contains(&r.path) && object.as_deref().is_some_and(|object| self.point_selected(object, **r))) { grouped.entry(r.path).or_default().insert(r.at); }
         grouped
     }
     pub(super) fn vector_points_split(&self) -> bool {
@@ -356,13 +382,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.selected_points().iter().any(|(id, anchors)| path_of(object, *id).is_some_and(|path| anchors.iter().any(|at| path.cuts_at(*at))))
     }
     pub(super) fn vector_point_anchor_kinds(&self) -> Option<(bool, bool)> {
-        let object = self.points_layer().and_then(|layer| self.engine.document().scene().vector_layer(layer))?;
+        let object = self.points_object(self.points_layer()?)?;
         let grouped = self.selected_points();
         if grouped.is_empty() { return None; }
         let (mut any, mut all_smooth, mut all_corner) = (false, true, true);
         for (id, anchors) in grouped {
             for at in anchors {
-                let Some(anchor) = anchor_of(object, PointRef { path: id, at }) else { continue };
+                let Some(anchor) = anchor_of(&object, PointRef { path: id, at }) else { continue };
                 any = true;
                 all_smooth &= anchor.kind != AnchorKind::CORNER;
                 all_corner &= anchor.kind == AnchorKind::CORNER;
@@ -373,19 +399,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn set_selected_vector_point_kind(&mut self, smooth: bool) -> Result<(), String> {
         let grouped = self.selected_points();
         let Some(layer) = self.points_layer().filter(|_| !grouped.is_empty()) else { return Ok(()) };
-        let document = self.engine.document();
-        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let object = self.points_object(layer).ok_or("The vector layer was removed")?;
         let mut changes = Vec::new();
         for (id, anchors) in grouped {
-            let (Some(position), Some(path)) = (object.find(id), path_of(object, id)) else { continue };
+            let (Some(position), Some(path)) = (object.find(id), path_of(&object, id)) else { continue };
             let updated = path.with_anchor_kind(anchors, smooth).map_err(str::to_string)?;
             if updated != *path {
                 changes.push((position, Some(Record::Path(updated))));
             }
         }
         if changes.is_empty() { return Ok(()); }
-        let edit = document.vector_object_edit(layer, object.replace(changes)).map_err(|e| e.to_string())?;
-        self.layer_edit(edit)?;
+        let updated = object.replace(changes);
+        self.put_points(layer, updated)?;
         self.remember_vector_points(layer);
         Ok(())
     }
@@ -398,38 +423,38 @@ impl<R: CanvasRenderer> UiSession<R> {
         let grouped = self.selected_points();
         if self.points_layer().is_some() && grouped.is_empty() && !self.vector_points.selected.is_empty() { self.vector_points.selected.clear(); return Ok(true); }
         let Some(layer) = self.points_layer().filter(|_| !grouped.is_empty()) else { return Ok(false) };
-        let document = self.engine.document();
-        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let object = self.points_object(layer).ok_or("The vector layer was removed")?;
         let mut changes = Vec::new();
         for (id, anchors) in grouped {
-            let (Some(position), Some(path)) = (object.find(id), path_of(object, id)) else { continue };
+            let (Some(position), Some(path)) = (object.find(id), path_of(&object, id)) else { continue };
             changes.push((position, path.without_anchors(&anchors).map_err(str::to_string)?.map(Record::Path)));
         }
-        let edit = document.vector_object_edit(layer, object.replace(changes)).map_err(|e| e.to_string())?;
+        let updated = object.replace(changes);
         self.vector_points.selected.clear();
-        self.layer_edit(edit)?;
+        self.put_points(layer, updated)?;
         Ok(true)
     }
     pub(super) fn append_vector_points_overlay(&self, segments: &mut Vec<CursorSegment>) {
         let Some(layer) = self.points_layer() else { return };
         let doc = self.engine.document();
-        let Some(object) = doc.scene().vector_layer(layer) else { return };
+        let Some(object) = self.points_object(layer) else { return };
         if self.vector_points.gesture.is_none() {
             self.append_hovered_vector_path(layer, segments);
         }
         let map = self.document_to_logical();
         let [ox, oy] = doc.scene().occurrence_offset64(layer);
-        let point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });
+        let layer_point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });
+        let point = |p: [f64; 2]| layer_point(object.map_local(p));
         let half = super::operation::HANDLE_HALF_SIZE;
         let mut handles = Vec::new();
-        for path in self.edited_paths(object) {
+        for path in self.edited_paths(&object) {
             let id = path.id;
             let simplified = self.vector_simplify.as_ref().and_then(|draft| draft.simplified(id));
             let path = simplified.unwrap_or(path);
             for (s, subpath) in path.geometry.subpaths().iter().enumerate() {
                 for (i, anchor) in subpath.anchors().enumerate() {
                     let r = PointRef { path: id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } };
-                    let selected = simplified.is_none() && self.point_selected(object, r);
+                    let selected = simplified.is_none() && self.point_selected(&object, r);
                     super::filter_handles::append_square_handle(segments, point(anchor.point()), half, selected);
                     if selected { handles.push(*anchor); }
                 }
@@ -444,7 +469,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if let Some(Gesture::Marquee { start, end, .. }) = &self.vector_points.gesture {
-            let corners = [[start[0], start[1]], [end[0], start[1]], [end[0], end[1]], [start[0], end[1]]].map(point);
+            let corners = [[start[0], start[1]], [end[0], start[1]], [end[0], end[1]], [start[0], end[1]]].map(layer_point);
             for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 0., scale: 1. }); }
         }
     }

@@ -1,0 +1,27 @@
+[package]
+name = "layer-text"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+description = "Text analysis, font selection, shaping and layout composer for Capy Canvas"
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+layer-core = { path = "../layer-core" }
+parley_engine = { version = "0.13", default-features = false, features = ["std", "complex-scripts"] }
+parlance = { version = "0.1.1", default-features = false, features = ["std"] }
+icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+harfrust = { version = "0.15.0", default-features = false, features = ["std"] }
+read-fonts = { version = "0.46.0", default-features = false, features = ["std"] }
+libm = "0.2.16"
+sha2 = "=0.11.0"
+
+[dev-dependencies]
+font-library = { path = "../font-library" }
+
+[[example]]
+name = "wasm_parity"
+crate-type = ["cdylib"]

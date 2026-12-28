@@ -13,6 +13,7 @@ layer-engine = { path = "../layer-engine" }
 layer-psd = { path = "../layer-psd" }
 layer-render = { path = "../layer-render" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }
+layer-text = { path = "../layer-text" }
 layer-ui = { path = "../layer-ui" }
 percent-encoding = "2"
 psd-format = { path = "../psd-format" }
@@ -49,9 +50,11 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontique = { version = "0.13", default-features = false, features = ["std", "system"] }
 pollster = "0.4"
 
 [dev-dependencies]
+font-library = { path = "../font-library" }
 layer-core = { path = "../layer-core", features = ["test-support"] }
 layer-psd = { path = "../layer-psd", features = ["test-support"] }
 layer-render-wgpu = { path = "../layer-render-wgpu", features = ["test-support"] }

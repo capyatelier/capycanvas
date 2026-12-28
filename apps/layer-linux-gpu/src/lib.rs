@@ -100,6 +100,10 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::storage::workspaces().and_then(|dir| layer_ui_owner::HostStore::shared(dir).ok())
     }
 
+    fn device_fonts(&self) -> Option<layer_ui_owner::DeviceFonts> {
+        Some(layer_ui_owner::DeviceFonts)
+    }
+
     fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
         let exe = std::env::current_exe().ok()?;
         let root = exe.parent()?.parent()?.join("share/capycanvas");

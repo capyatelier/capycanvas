@@ -150,6 +150,11 @@ pub fn paint_text<T, O>(
     paint_text_lines(ctx, theme, rect, text, role, align, Some(1));
 }
 
+pub fn paint_disabled_text<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, text: &str, role: TextRole, align: TextAlign) {
+    let (style, ink) = role.resolve(theme);
+    paint_text_styled(ctx, rect, text, style, ink.with_alpha(ink.0[3] * theme.metrics.form.disabled_opacity), align, None);
+}
+
 pub fn paint_text_lines<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -2574,7 +2579,7 @@ mod tests {
         let theme = CapyTheme::dark_default();
         let row = Rect::new(0.0, 0.0, 190.0, 44.0);
         let paint = |trailing| capture([200.0, 60.0], |ctx| {
-            paint_library_set_row(ctx, &theme, 1, row, "brush", "Rechteckige Auswahl mit Kanten", trailing, Interaction::SELECTED, false, false, false)
+            paint_library_set_row(ctx, &theme, 1, row, "brush", "Rechteckige Auswahl mit Kanten", 1, trailing, Interaction::SELECTED, false, false, false)
         });
         let name_end = |cmds: &[DrawCmd]| cmds.iter().find_map(|c| if let DrawCmd::TextRun(run) = c { Some(run.rect.max_x()) } else { None }).unwrap();
         let ((none, plain), (chevron, marked)) = (paint(RowTrailing::None), paint(RowTrailing::Chevron(Interaction::NONE)));
@@ -3451,6 +3456,7 @@ mod tests {
             curve: None,
             gradient: None,
             paper: None,
+            font: None,
             page: None,
             plot: Vec::new(),
             key: "gradient".into(),

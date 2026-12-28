@@ -6,7 +6,9 @@ pub mod owner_state;
 #[cfg(any(test, feature = "bench"))]
 pub mod bench;
 mod filter_previews;
+mod fonts;
 mod tile_images;
+mod text_layout;
 mod waveform;
 mod pixel_work;
 mod proof_work;
@@ -20,7 +22,7 @@ pub use app::BenchArgs;
 pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;
-pub use layer_host::{PackagedFileError, PackagedFiles, StorageRoots, photo_reader::{Decoder as PhotoDecoder, LayeredDecoder as PhotoLayeredDecoder, PreviewDecoder as PhotoPreviewDecoder}};
+pub use layer_host::{DeviceFonts, PackagedFileError, PackagedFiles, StorageRoots, photo_reader::{Decoder as PhotoDecoder, LayeredDecoder as PhotoLayeredDecoder, PreviewDecoder as PhotoPreviewDecoder}};
 pub use layer_host::SettingsStore;
 pub use layer_host::gallery::GalleryBackend;
 #[cfg(not(target_arch = "wasm32"))]

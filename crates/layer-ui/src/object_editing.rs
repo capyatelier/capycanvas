@@ -131,7 +131,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Affine64([max[0] - min[0], 0., 0., max[1] - min[1], min[0], min[1]])
         };
         unit.inverse()?;
-        Some(Frame { unit, pivot: unit.map([0.5, 0.5]) })
+        Some(Frame { unit, pivot: unit.map([0.5, 0.5]), corners: None })
     }
     fn selected_frame(&self) -> Option<Frame> {
         self.session_frame().filter(|_| !self.selected_objects().is_empty())
@@ -229,7 +229,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if objects.is_empty() || frame.is_none() || handle == ObjectHandle::Pivot {
             let pivot = hit == Some(ObjectHandle::Pivot) && setup.is_none() && frame.is_some();
             self.objects.gesture = Some(Gesture { handle: ObjectHandle::Pivot, nudge: None, press: point, setup, copy: false,
-                start: Vec::new(), frame: frame.unwrap_or(Frame { unit: Affine64::default(), pivot: point }), delta: Affine64::default(), snapping: None, moved: false, pivot });
+                start: Vec::new(), frame: frame.unwrap_or(Frame { unit: Affine64::default(), pivot: point, corners: None }), delta: Affine64::default(), snapping: None, moved: false, pivot });
             return Ok(());
         }
         let doc = self.engine.document();

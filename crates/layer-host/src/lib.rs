@@ -30,6 +30,10 @@ mod model_update;
 pub use model_update::{ModelLayout, ModelUpdates};
 #[cfg(not(target_arch="wasm32"))]
 pub mod open;
+pub mod device_fonts;
+pub use device_fonts::{DeviceFonts, DeviceList};
+pub mod font_store;
+pub use font_store::FontStore;
 pub mod papers;
 pub use papers::PaperStore;
 pub mod packaged_files;

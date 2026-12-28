@@ -16,7 +16,7 @@ fn property(value:&PropertyControl)->impl Serialize+'_ {
         curve.axes.iter().map(|axis|&axis.label).collect::<Vec<_>>()));
     let gradient=value.gradient.as_ref().map(|gradient|(&gradient.interpolation_label,&gradient.interpolations,&gradient.reverse_label));
     let paper=value.paper.as_ref().map(|paper|(paper.tiles.iter().map(|tile|(&tile.label,tile.actions.len())).collect::<Vec<_>>(),paper.import.is_some()));
-    (&value.key,&value.label,&value.page,&value.section,&value.section_id,&value.kind,value.color_action.is_some(),curve,gradient,paper)
+    (&value.key,&value.label,&value.page,&value.section,&value.section_id,&value.kind,value.color_action.is_some(),curve,gradient,paper,&value.font)
 }
 fn option(out:&mut Vec<u8>,value:&ToolOption) {
     match value {
@@ -185,7 +185,7 @@ mod tests {
     fn property_section_identity_changes_height_key_even_with_equal_heading_text() {
         use layer_core::{EffectValue,ResourceLabel};
         let mut state=state();
-        let mut control=PropertyControl {curve:None,gradient:None,paper:None,page:None,plot:Vec::new(),key:"example".into(),label:"Visible".into(),section:None,section_id:None,kind:PropertyKind::Toggle,value:EffectValue::Toggle(false),default:EffectValue::Toggle(false),modified:false,color_action:None,disabled:false};
+        let mut control=PropertyControl {curve:None,gradient:None,paper:None,font:None,page:None,plot:Vec::new(),key:"example".into(),label:"Visible".into(),section:None,section_id:None,kind:PropertyKind::Toggle,value:EffectValue::Toggle(false),default:EffectValue::Toggle(false),modified:false,color_action:None,disabled:false};
         control.section=Some("Same heading".into());control.section_id=Some(ResourceLabel::Literal("section-a".into()));
         state.layer_properties.controls=vec![control];let before=identity(&state,Panel::Properties);
         state.layer_properties.controls[0].section_id=Some(ResourceLabel::Literal("section-b".into()));

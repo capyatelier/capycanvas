@@ -180,6 +180,10 @@ mod host {
             storage().map(|roots| Some(layer_ui_owner::SettingsStore::file(roots.settings())))
         }
 
+        fn device_fonts(&self) -> Option<layer_ui_owner::DeviceFonts> {
+            Some(layer_ui_owner::DeviceFonts)
+        }
+
         fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
             let root = ctk_apple::bundle_resource_dir()?.join("packaged");
             Some(layer_ui_owner::PackagedFiles::from_directory(root))

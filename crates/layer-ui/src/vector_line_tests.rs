@@ -5112,3 +5112,126 @@ fn finger_off_mode_vector_edits_commit_on_up_and_restore_on_cancel() {
         assert!(!freehand.paint, "{mode:?}: Off mode must never enable freehand finger painting");
     }
 }
+
+#[test]
+fn vector_layer_with_outer_transform_supports_pick_handles_edit_points_align_paste_out_and_clear() {
+    use layer_core::authored::{Affine64, vector::{Anchor, Fill, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Style, Subpath, VectorObject}};
+    let (mut s, layer) = vector_session();
+    let w = Affine64([2., 0., 0., 1., 40., 10.]);
+    let square = PathItem::new(
+        ItemId(1),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[[10., 20.], [30., 20.], [30., 40.], [10., 40.]].map(Anchor::corner), true)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })])),
+    );
+    let anchored = VectorObject::from_records(vec![Record::Path(square)]).with_transform(w).unwrap();
+    let edit = s.engine.document().vector_object_edit(layer, anchored).unwrap();
+    s.layer_edit(edit).unwrap();
+    invoke(&mut s, CommandId::Move);
+
+    pen_at(&mut s, 1, PenPhase::Down, [20., 30.]);
+    pen_at(&mut s, 2, PenPhase::Up, [20., 30.]);
+    assert!(s.selected_vector_items().is_none());
+
+    pen_at(&mut s, 3, PenPhase::Down, [80., 40.]);
+    pen_at(&mut s, 4, PenPhase::Up, [80., 40.]);
+    assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([ItemId(1)].into()));
+    let bounds = s.selected_vector_bounds().unwrap();
+    assert!((bounds[0] - 60.).abs() < 0.5 && (bounds[1] - 30.).abs() < 0.5 && (bounds[2] - 100.).abs() < 0.5 && (bounds[3] - 50.).abs() < 0.5, "{bounds:?}");
+
+    pen_at(&mut s, 5, PenPhase::Down, [80., 40.]);
+    pen_at(&mut s, 6, PenPhase::Move, [90., 45.]);
+    pen_at(&mut s, 7, PenPhase::Up, [90., 45.]);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().transform(), w);
+    let moved_bounds = s.selected_vector_bounds().unwrap();
+    assert!((moved_bounds[0] - 70.).abs() < 0.5 && (moved_bounds[1] - 35.).abs() < 0.5, "{moved_bounds:?}");
+
+    invoke(&mut s, CommandId::EditPoints);
+    pen_at(&mut s, 8, PenPhase::Down, [70., 35.]);
+    pen_at(&mut s, 9, PenPhase::Move, [90., 45.]);
+    pen_at(&mut s, 10, PenPhase::Up, [90., 45.]);
+    let after_pt = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(0).point();
+    assert!((w.map(after_pt)[0] - 90.).abs() < 0.5 && (w.map(after_pt)[1] - 45.).abs() < 0.5, "{after_pt:?}");
+
+    invoke(&mut s, CommandId::Move);
+    invoke(&mut s, CommandId::AlignLeft);
+    let aligned_bounds = s.selected_vector_bounds().unwrap();
+    assert!(aligned_bounds[0].abs() < 0.5, "{aligned_bounds:?}");
+
+    invoke(&mut s, CommandId::Copy);
+    let copy_req = s.state.requests.iter().find_map(|r| matches!(&r.kind, HostRequestKind::Document { .. }).then_some(r.id)).unwrap();
+    let capture = s.capture_clipboard(copy_req).unwrap();
+    let extent = [capture.crop[2].max(1), capture.crop[3].max(1)];
+    let clip = capture.finish("paths".into(), layer_core::color::source::rgba8_source(extent, |_, _| [0; 4]), vec![]).unwrap();
+    s.complete_document_request(copy_req, Ok(true)).unwrap();
+    let (plain_layer, add_plain) = s.engine.document().create_vector_layer_edit("Plain", VectorObject::default(), None, 0).unwrap();
+    s.layer_edit(add_plain).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(plain_layer), extend: false, toggle: false } }).unwrap();
+    s.paste_clip(&clip, PasteMode::InPlace).unwrap();
+    let pasted_vec = s.engine.document().scene().vector_layer(plain_layer).unwrap();
+    assert_eq!(pasted_vec.transform(), Affine64::default());
+    let pasted_bounds = pasted_vec.bounds().unwrap();
+    assert!(((pasted_bounds[2] - pasted_bounds[0]) - (aligned_bounds[2] - aligned_bounds[0]) as f64).abs() < 1., "{pasted_bounds:?} vs {aligned_bounds:?}");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(layer), extend: false, toggle: false } }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(layer) } }).unwrap();
+    let cleared_vec = s.engine.document().scene().vector_layer(layer).unwrap();
+    assert_eq!(cleared_vec.transform(), w);
+    assert_eq!(cleared_vec.record_count(), 0);
+    assert_eq!(cleared_vec.next_item(), 2);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(plain_layer), extend: false, toggle: false } }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(plain_layer) } }).unwrap();
+    let cleared_plain = s.engine.document().scene().vector_layer(plain_layer).unwrap();
+    assert_eq!(cleared_plain, &VectorObject::default());
+    assert_eq!(cleared_plain.next_item(), 1);
+}
+
+#[test]
+fn pasting_slotted_vector_path_into_plain_layer_detaches_foreign_slots_and_reopens() {
+    use layer_core::{authored::vector::VectorObject, package::{ImmutableBacking, codec::{OpenOutcome, PreparedPackage, open}}};
+    use std::sync::atomic::AtomicBool;
+    let cancel = AtomicBool::new(false);
+    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-core/src/package/codec/fixtures/vector-future.capy")).unwrap();
+    let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+    let artwork = match open(backing, Default::default(), &cancel).unwrap() {
+        OpenOutcome::Candidate { artwork, .. } => artwork,
+        other => panic!("{other:?}"),
+    };
+    let mut doc = layer_core::Document::from_artwork(artwork).unwrap();
+    let source_layer = *doc.scene().order().iter().find(|h| doc.scene().vector_layer(**h).is_some()).unwrap();
+    let source_vec = doc.scene().vector_layer(source_layer).unwrap();
+    assert!(!source_vec.slots().is_empty());
+    let path_id = source_vec.paths().next().unwrap().1.id;
+    doc.apply(doc.select_occurrence_edit(source_layer).unwrap()).unwrap();
+    doc.working.vector_items = Some(layer_core::authored::VectorItemSelection { layer: source_layer, items: Arc::new([path_id].into()) });
+    let mut s = UiSession::new(Recorder { tiled_sources: true, ..Recorder::default() }, doc, [1024, 768], Platform::Gtk).unwrap();
+
+    invoke(&mut s, CommandId::Copy);
+    let copy_req = s.state.requests.iter().find_map(|r| matches!(&r.kind, HostRequestKind::Document { .. }).then_some(r.id)).unwrap();
+    let capture = s.capture_clipboard(copy_req).unwrap();
+    let extent = [capture.crop[2].max(1), capture.crop[3].max(1)];
+    let clip = capture.finish("slotted".into(), layer_core::color::source::rgba8_source(extent, |_, _| [0; 4]), vec![]).unwrap();
+    s.complete_document_request(copy_req, Ok(true)).unwrap();
+
+    s.paste_clip(&clip, PasteMode::InPlace).unwrap();
+    let same_layer_vec = s.engine.document().scene().vector_layer(source_layer).unwrap();
+    assert_eq!(same_layer_vec.path_count(), 2);
+    assert!(same_layer_vec.paths().all(|(_, p)| p.unknown.as_ref().is_some_and(|u| !u.is_empty())));
+
+    let (plain_layer, add_plain) = s.engine.document().create_vector_layer_edit("Plain", VectorObject::default(), None, 0).unwrap();
+    s.layer_edit(add_plain).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: occurrence_token(plain_layer), extend: false, toggle: false } }).unwrap();
+    s.paste_clip(&clip, PasteMode::InPlace).unwrap();
+    let plain_vec = s.engine.document().scene().vector_layer(plain_layer).unwrap();
+    assert_eq!(plain_vec.slots().len(), 0);
+    assert!(plain_vec.validate().is_ok());
+
+    let mut saved = Vec::new();
+    let cap = s.capture_artwork().unwrap();
+    PreparedPackage::prepare(&cap, None, &cancel).unwrap().write(&mut saved, &cancel).unwrap();
+    let reopen_backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
+    match open(reopen_backing, Default::default(), &cancel).unwrap() {
+        OpenOutcome::Candidate { artwork, .. } => assert_eq!(artwork.vectors.iter().count(), 2),
+        other => panic!("{other:?}"),
+    }
+}

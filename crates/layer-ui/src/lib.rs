@@ -37,6 +37,11 @@ mod localization_catalog_tests;
 mod localization_inventory;
 
 mod search;
+pub mod fonts;
+pub mod device_fonts;
+pub mod font_files;
+pub mod font_replacements;
+pub mod font_pictures;
 mod camera;
 mod zoom_tool;
 pub use zoom_tool::{ZoomDirection, ZoomDrag, ZoomToolAction, ZoomToolSettings};
@@ -117,6 +122,7 @@ pub use layer_render::{BRUSH_THUMB_SHAPE, BrushThumbShape};
 mod navigator;
 pub use navigator::NavigatorGeometry;
 pub use session::tonal_selection::{TonalAction, TonalOptions};
+pub use session::{TextAction, TextLayout, TextLayoutJob, TextLayoutReply, TextFlow, TextLook, TextMove, TextReach, TextSide, TextSpan, TextTypingView, TextWrite, Typesetter};
 pub use session::{CanvasNotice, LaunchMark, LaunchReadiness, LaunchView, LAUNCH_CAPTION_DELAY_MS, LAUNCH_REVEAL_MS,
     LAUNCH_MARK_SIZE, LAUNCH_MARK_MAX_FRACTION, LAUNCH_CAPTION_GAP, LAUNCH_CAPTION_SIZE, LAUNCH_CAPTION_COLOR_ROLE,
     LAUNCH_BAR_WIDTH_RATIO, LAUNCH_BAR_HEIGHT, LAUNCH_TRACK_ALPHA, LAUNCH_FILL_ALPHA, LAUNCH_DOWNLOAD_END, LAUNCH_WASM_END, LAUNCH_PROGRESS_CAP, launch_bar_fraction, launch_mark_size, ThumbnailRequests, occurrence_token, occurrence_handle, object_token, object_handle, SourceUse, FilterPreviewCache, FilterPreviewStatus, FilterPreviewUpdate};
@@ -222,7 +228,7 @@ mod session_gate;
 pub use session_gate::Gated;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
-pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
+pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerSetStart, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
 pub use session::{BRUSH_GUIDES_SETTING_ID, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon, COMMAND_SEARCH_RESULT_LIMIT, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 pub(crate) use session::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, short_label};
 pub mod keymaps;
@@ -255,7 +261,7 @@ pub use session::{
     DEFAULT_DOCUMENT_EXTENT,
     ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, GallerySaveToken, pending_close_confirm,
     FilterPickerAction, FilterPickerState, FilterScope, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
-    MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius, new_drawing, new_document_spec,
+    MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, FontRowView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius, new_drawing, new_document_spec,
 };
 pub use stats::{StatRow, StatsView, stroke_recording_label};
 
@@ -301,7 +307,7 @@ pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
 pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorFormView, ColorPickStrip, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, PaperRenameView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
-pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction};
+pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, TextShapeAction};
 pub use session::{DocumentSwitch, HdrView, LayerControls, PreparedWorkspace, ProofMode, StrokeLifecycle, UiSession, WorkspaceAccess, SelectionBrushOptions, EdgeSnapOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
     ChoicePresentation, DeviceClass, DrawingHand, FingerDrawing, HostRequest, HostRequestKind, Platform,
@@ -722,6 +728,16 @@ command_ids! {
     ResetBrush,
     AddLayer,
     NewVectorLayer,
+    Text,
+    NewText,
+    BendText,
+    TextOnPath,
+    FlipTextSide,
+    ConvertToPointText,
+    ConvertToTextBox,
+    ConvertToPaths,
+    DistortText,
+    AdjustLetters,
     DeleteLayer,
     RaiseLayer,
     EditPoints,
@@ -1040,6 +1056,14 @@ impl CommandId {
 
             Self::Move => "move",
             Self::EditPoints => "edit-points",
+            Self::Text | Self::NewText | Self::AdjustLetters => "text",
+            Self::BendText => "text-bend",
+            Self::TextOnPath => "text-path",
+            Self::FlipTextSide => "text-flip-side",
+            Self::ConvertToPointText => "text-to-point",
+            Self::ConvertToTextBox => "text-to-box",
+            Self::ConvertToPaths => "text-to-paths",
+            Self::DistortText => "distort",
             Self::JoinPaths => "join-paths",
             Self::ClosePath => "close-path",
             Self::SplitPath => "split-path",
@@ -1254,7 +1278,7 @@ impl CommandId {
             Self::EdgeRemoveFringe => "edge-keeping",
         })
     }
-    pub const TOOLS: [Self; 36] = [
+    pub const TOOLS: [Self; 37] = [
         Self::SelectionBrush,
         Self::TonalSelect,
         Self::DrawingBrush,
@@ -1288,13 +1312,15 @@ impl CommandId {
         Self::Eyedropper,
         Self::Gradient,
         Self::Figure,
+        Self::Text,
         Self::Ruler,
         Self::AutoSelect,
         Self::Fill,
     ];
-    pub const LAYERS: [Self; 5] = [
+    pub const LAYERS: [Self; 6] = [
         Self::AddLayer,
         Self::NewVectorLayer,
+        Self::NewText,
         Self::DeleteLayer,
         Self::RaiseLayer,
         Self::LowerLayer,
@@ -1387,6 +1413,16 @@ impl CommandId {
             Self::SelectionReference => MessageId::COMMAND_SELECTION_REFERENCE,
             Self::Move => MessageId::COMMAND_MOVE,
             Self::EditPoints => MessageId::COMMAND_EDIT_POINTS,
+            Self::Text => MessageId::COMMAND_TEXT,
+            Self::NewText => MessageId::COMMAND_NEW_TEXT,
+            Self::BendText => MessageId::COMMAND_BEND_TEXT,
+            Self::TextOnPath => MessageId::COMMAND_TEXT_ON_PATH,
+            Self::FlipTextSide => MessageId::COMMAND_FLIP_TEXT_SIDE,
+            Self::ConvertToPointText => MessageId::COMMAND_CONVERT_TO_POINT_TEXT,
+            Self::ConvertToTextBox => MessageId::COMMAND_CONVERT_TO_TEXT_BOX,
+            Self::ConvertToPaths => MessageId::COMMAND_CONVERT_TO_PATHS,
+            Self::DistortText => MessageId::COMMAND_DISTORT_TEXT,
+            Self::AdjustLetters => MessageId::COMMAND_ADJUST_LETTERS,
             Self::JoinPaths => MessageId::COMMAND_JOIN_PATHS,
             Self::ClosePath => MessageId::COMMAND_CLOSE_PATH,
             Self::SplitPath => MessageId::COMMAND_SPLIT_PATH,
@@ -1911,6 +1947,7 @@ pub struct UiState {
     #[serde(skip)]
     pub(crate) localization: std::sync::Arc<Localizer>,
     pub command_search: Option<CommandSearchView>,
+    pub text_typing: Option<TextTypingView>,
     /// Temporary viewing choices, excluded from document and workspace saving.
     pub soft_proof: bool,
     pub preview_sdr: bool,
@@ -2007,6 +2044,7 @@ pub enum UiAction {
     SetGalleryOrder { order: std::collections::BTreeMap<String, Vec<String>> },
     SetGalleryFiles { files: gallery::GalleryFiles },
     TextEdit { action: TextEditAction },
+    Text { action: TextAction },
     DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },
     ColorSlotMenu { slot: ColorSlot, library: bool },
@@ -2046,6 +2084,7 @@ pub enum UiAction {
     PaperPicker { action: PaperPickerAction },
     FrequencySeparation { id: u32, action: FrequencySeparationAction },
     SimplifyPaths { id: u32, action: SimplifyPathsAction },
+    TextShape { id: u32, action: TextShapeAction },
     ChooseSnappedShape { index: usize },
     Ruler { action: RulerAction },
     Tonal { action: TonalAction },
@@ -2431,7 +2470,7 @@ impl UiAction {
             }
             Self::Phone { .. } | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. }
             | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. }
-            | Self::SetGalleryFiles { .. } | Self::TextEdit { .. } | Self::DrawingTabOrder { .. } | Self::FileDrop { .. }
+            | Self::SetGalleryFiles { .. } | Self::TextEdit { .. } | Self::Text { .. } | Self::DrawingTabOrder { .. } | Self::FileDrop { .. }
             | Self::ColorSlotMenu { .. } | Self::LayerContextMenu { .. } | Self::LayerDropPreview { .. }
             | Self::LayerGesture { .. } | Self::LayerEdit { .. } | Self::PropertyColorMenu { .. } | Self::PropertyColorValue { .. }
             | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. }
@@ -2439,7 +2478,7 @@ impl UiAction {
             | Self::ChooseToolVariant { .. } | Self::Histogram { .. } | Self::PrintProof { .. } | Self::CommandSearch { .. }
             | Self::Selection { .. } | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. }
             | Self::ColorEditor { .. } | Self::PalettePrompt { .. } | Self::PaperPicker { .. }
-            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::ChooseSnappedShape { .. } | Self::Ruler { .. }
+            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::ChooseSnappedShape { .. } | Self::Ruler { .. }
             | Self::Tonal { .. } | Self::TransformReference { .. } | Self::ActivateHeaderItem { .. }
             | Self::MeasureHeader { .. } | Self::WorkspaceManager { .. } | Self::WindowFullscreen { .. }
             | Self::ShowClippedColors { .. } | Self::Navigator { .. } | Self::FilterPicker { .. } | Self::Layer { .. }
@@ -2495,7 +2534,7 @@ impl UiAction {
             | Self::SystemMotionChanged { .. } | Self::SystemContrastChanged { .. } | Self::SystemThemeChanged { .. } | Self::SetTheme { .. } | Self::PenInput { .. } | Self::FileDrop { .. }
             | Self::Notice { .. } | Self::RestoreSettings { .. } | Self::RestoreSavedSettings { .. } | Self::RestoreWorkspace { .. } | Self::CompleteRequest { .. } | Self::CompleteRequestFailure { .. }
             | Self::PrepareExport { .. } | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. } | Self::SetGalleryFiles { .. }
-            | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. } | Self::TextEdit { .. } | Self::DrawingTabOrder { .. } | Self::WorkspaceManager { .. }
+            | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. } | Self::TextEdit { .. } | Self::Text { .. } | Self::DrawingTabOrder { .. } | Self::WorkspaceManager { .. }
             | Self::Customize { .. } | Self::SelectPanelTab { .. } | Self::DragWorkspace { .. } | Self::BeginTabDrag { .. } | Self::ResizeFloating { .. } | Self::DoubleClickPanelHandle { .. }
             | Self::ResetColumnWidth { .. } | Self::MovePanel { .. } | Self::MoveGroup { .. } | Self::MoveColumn { .. } | Self::MoveTile { .. } | Self::DragDivider { .. } | Self::NudgeDivider { .. }
             | Self::Bubble { .. } | Self::ZoomTool { .. } | Self::SetZoom { .. } | Self::SetRotation { .. } | Self::SetRotationFromSlider { .. } | Self::SetZoomLocked { .. }
@@ -2506,7 +2545,7 @@ impl UiAction {
             | Self::LayerGesture { .. } | Self::Selection { .. } | Self::BrushLibrary { .. } | Self::FilterPicker { .. } | Self::Histogram { .. } | Self::PrintProof { .. }
             | Self::CommandSearch { .. } | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::CurveEditor { target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. }, .. }
             | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
-            | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
+            | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
             | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::QuickMenu { .. } => true,
             Self::LayerEdit { action, .. } => action.admitted_without_control_offer(),

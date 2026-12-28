@@ -731,6 +731,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn request_document_with_id(&mut self, id: u32, request: DocumentRequest) -> Result<(), String> {
         if !matches!(request, DocumentRequest::ImportLookup { .. }) {
             let _ = self.discard_trial_internal();
+            self.settle_pending_text_edit()?;
         }
         if matches!(request, DocumentRequest::Save { .. }) {
             self.require_raster_snapshot()?;

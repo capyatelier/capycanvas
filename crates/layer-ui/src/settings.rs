@@ -194,6 +194,8 @@ pub struct Settings {
     /// Per-preset slider values, shared by every placement of that slider.
     #[serde(deserialize_with = "crate::lenient::map")]
     pub slider_bookmarks: BTreeMap<String, SliderBookmarks>,
+    #[serde(skip_serializing_if = "crate::fonts::FontMemory::is_default")]
+    pub fonts: crate::fonts::FontMemory,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::quick_menus::deserialize_quick_menus")]
     pub quick_menus: Option<Vec<crate::QuickMenu>>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::quick_menus::deserialize_quick_menu_tabs", skip_serializing_if = "BTreeMap::is_empty")]
@@ -343,6 +345,7 @@ impl Default for Settings {
             guide_look: Default::default(),
             keymap: None,
             slider_bookmarks: BTreeMap::new(),
+            fonts: Default::default(),
             quick_menus: None,
             quick_menu_tabs: BTreeMap::new(),
         }
@@ -1214,6 +1217,8 @@ pub enum HostRequestKind {
     SaveSettings { settings: Box<Settings> },
     ExportKeymap { name: String, text: String },
     ImportKeymap,
+    AddFont,
+    UseDeviceFonts,
     LoadCredits,
     LoadSelectionModel,
     Paper { request: crate::paper_library::PaperRequest },

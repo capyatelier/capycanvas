@@ -414,6 +414,24 @@ color-features-export-psd-new-changes-title = Son dışa aktarmadan bu yana yeni
 color-features-export-psd-kept-as-layers = Her şey katman olarak korunur.
 color-features-export-psd-wet-paint = { $layer } üzerindeki ıslak boya kuru piksel olarak kaydedilir.
 color-features-export-psd-vector = { $layer } üzerindeki vektör şekilleri piksel olarak kaydedilir.
+color-features-export-psd-text = { $layer } üzerindeki metin piksel olarak kaydedilir.
+color-features-export-psd-text-edited = { $layer } üzerindeki metni Photoshop’ta düzenlerseniz kaybolanlar: { $settings }.
+color-features-export-psd-text-loss-readings = harflerin yanındaki okunuşlar
+color-features-export-psd-text-loss-emphasis-marks = vurgu işaretleri
+color-features-export-psd-text-loss-moved-letters = taşınmış veya döndürülmüş harfler
+color-features-export-psd-text-loss-vertical = sütun sırası ve yan yatan harfler
+color-features-export-psd-text-loss-line-rules = satır sonu kuralları
+color-features-export-psd-text-loss-font-axes = yazı tipi kaydırıcıları
+color-features-export-psd-text-loss-overline = harflerin üstündeki çizgiler
+color-features-export-psd-text-loss-gradients = gradyanlar
+color-features-export-psd-text-loss-outlines = ek dış çizgiler
+color-features-export-psd-text-loss-bend = bükmeler
+color-features-export-psd-text-loss-perspective = perspektif
+color-features-export-psd-text-loss-path-side = yolun tarafı
+color-features-export-psd-text-loss-balloon-shape = balona sığdırma
+color-features-export-psd-text-loss-box-align = kutudaki konum
+color-features-export-psd-text-loss-crop = kırpma
+color-features-export-psd-text-loss-filters = filtreler
 color-features-export-psd-image-object = { $layer } üzerindeki görsel piksel olarak kaydedilir.
 color-features-export-psd-paper = { $layer } piksel olarak kaydedilir.
 color-features-export-psd-generator = { $layer } üzerindeki { $effect } piksel olarak kaydedilir.
@@ -449,3 +467,22 @@ color-features-export-psd-perspective-guides-dropped = { $count ->
     [one] 1 perspektif kılavuzu PSD’ye kaydedilmeyecek.
    *[other] { $count } perspektif kılavuzu PSD’ye kaydedilmeyecek.
 }
+
+color-features-export-svg-text = Metin
+color-features-export-svg-text-keep = Metin olarak kalsın
+color-features-export-svg-text-shapes = Metin şekil olarak
+color-features-export-svg-changes-title = SVG’de metin
+color-features-export-svg-kept-as-text = Tüm metinler metin olarak kalır.
+color-features-export-svg-reason-as-shapes = { $layer } katmanındaki metin şekil olarak kaydedilir.
+color-features-export-svg-reason-scaled-slanted = { $layer } katmanındaki ölçeklenmiş veya eğik harfler şekle dönüşür.
+color-features-export-svg-reason-letter-order = { $layer } katmanında kendi sıranla üst üste binen harfler şekle dönüşür.
+color-features-export-svg-reason-shared-outline = { $layer } katmanında tüm harfleri saran tek bir dış çizgisi olan metin şekle dönüşür.
+color-features-export-svg-reason-bend = { $layer } katmanındaki eğilmiş metin şekle dönüşür.
+color-features-export-svg-reason-perspective = { $layer } katmanındaki perspektif metin şekle dönüşür.
+color-features-export-svg-reason-grid-warp = { $layer } katmanındaki bükülmüş metin şekle dönüşür.
+color-features-export-svg-reason-settled = { $layer } katmanındaki düzenlenemeyen metin şekle dönüşür.
+color-features-export-svg-reason-hidden-or-faded = { $layer } katmanındaki gizli veya saydam harfler şekle dönüşür.
+color-features-export-svg-reason-complex-paint = { $layer } katmanındaki katmanlı veya geçişli dolgulu metin şekle dönüşür.
+color-features-export-svg-reason-readings = { $layer } katmanındaki okuma kılavuzları şekle dönüşür.
+color-features-export-svg-reason-emphasis = { $layer } katmanındaki vurgu işaretleri şekle dönüşür.
+color-features-export-svg-reason-optical-kerning = { $layer } katmanındaki optik aralıklı metin şekle dönüşür.

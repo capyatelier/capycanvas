@@ -395,7 +395,7 @@ fn history_command(key: &KeyPress) -> Option<bool> {
     }
 }
 
-fn typed_text(key: &KeyPress) -> Option<String> {
+pub fn typed_text(key: &KeyPress) -> Option<String> {
     let modifiers = key.modifiers;
     if modifiers.chorded() { return None; }
     let text: String = key.utf8.chars().filter(|c| !c.is_control()).collect();

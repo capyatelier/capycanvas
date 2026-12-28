@@ -337,16 +337,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             .is_some_and(|object| object.selected_paths(items).into_iter().any(|(_, path)| path.style.strokes().next().is_some()))
     }
     pub(super) fn begin_vector_color_scrub(&mut self) {
+        if self.letters.open() {
+            self.begin_letter_color_scrub();
+            return;
+        }
         self.cancel_vector_color_scrub();
         let Some((layer, items)) = self.restyling_vector_paths() else { return };
         let Some(object) = self.engine.document().scene().vector_layer(layer).cloned() else { return };
         self.vector_moves.color_scrub = Some(VectorRestyleScrub::new(layer, items, object));
     }
     pub(super) fn commit_vector_color_scrub(&mut self) -> Result<bool, String> {
+        if self.letters.color_scrub_active() {
+            return self.commit_letter_color_scrub();
+        }
         let Some(scrub) = self.vector_moves.color_scrub.take() else { return Ok(false) };
         self.finish_vector_restyle_scrub(scrub)
     }
     pub(super) fn cancel_vector_color_scrub(&mut self) -> bool {
+        if self.letters.color_scrub_active() {
+            return self.cancel_letter_color_scrub();
+        }
         let Some(_) = self.vector_moves.color_scrub.take() else { return false };
         self.end_path_preview();
         true
@@ -373,6 +383,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
     pub(super) fn cancel_vector_width_scrub_for(&mut self, gesture_id: u64) -> bool {
+        if self.letters.size_scrub_matches(gesture_id) {
+            return self.cancel_letter_size_scrub();
+        }
         if !self.vector_moves.width_scrub.as_ref().is_some_and(|s| s.gesture_id == gesture_id) {
             return false;
         }
@@ -426,6 +439,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Ok((0, false));
         }
+        if self.typing.open() {
+            if fg_changed { self.recolor_text()?; }
+            return Ok((0, fg_changed));
+        }
+        if self.letters.open() {
+            if fg_changed {
+                let changed = self.recolor_picked_letters()?;
+                let doc = if changed && !self.letters.color_scrub_active() { regions::DOCUMENT } else { 0 };
+                return Ok((doc, changed));
+            }
+            return Ok((0, false));
+        }
         let Some((layer, items)) = self.restyling_vector_paths() else { return Ok((0, false)) };
         let fg = Paint::color(self.state.colors.foreground);
         let bg = Paint::color(self.state.colors.background);
@@ -449,6 +474,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok((if committed { regions::DOCUMENT } else { 0 }, committed))
     }
     pub(super) fn edit_selected_vector_width(&mut self, value: Option<f32>, phase: Option<ContactPhase>, gesture_id: u64) -> Result<Option<(u32, bool)>, String> {
+        if self.letters.open() || self.letters.size_scrub_active() {
+            return self.edit_picked_letter_size(value, phase, gesture_id);
+        }
         if self.selected_vector_outline_width().is_none() && self.vector_moves.width_scrub.is_none() {
             return Ok(None);
         }
@@ -530,11 +558,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_edit(edit)
     }
     pub(super) fn preview_vector_paths(&mut self, owner: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Arc<[PathItem]>) {
-        self.discard_simplify_paths();
+        self.discard_item_trial();
         self.show_path_preview(owner, items, paths);
     }
     pub(super) fn end_path_preview(&mut self) {
-        self.discard_simplify_paths();
+        self.discard_item_trial();
         self.clear_path_preview();
     }
     pub(super) fn show_path_preview(&mut self, owner: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Arc<[PathItem]>) {

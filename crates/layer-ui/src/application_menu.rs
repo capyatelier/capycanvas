@@ -1,5 +1,5 @@
 //! Menu identity and contents are shared policy. Hosts only project these models.
-use super::*;
+use super::{text_convert::CONVERSIONS, *};
 
 pub const NAVIGATOR_COMMANDS: [CommandId; 6] = [CommandId::ZoomOut, CommandId::ZoomIn,
     CommandId::RotateLeft, CommandId::RotateRight, CommandId::FlipHorizontal, CommandId::FlipVertical];
@@ -215,6 +215,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                             [CommandId::JoinPaths, CommandId::ClosePath, CommandId::SplitPath, CommandId::ReversePath].map(command).into(),
                             [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].map(command).into(),
                             vec![command(CommandId::SimplifyPaths)],
+                        ]),
+                        ContextMenuItem::submenu(&self.localization().text(MessageId::COMMAND_TEXT), vec![
+                            [CommandId::BendText, CommandId::DistortText, CommandId::TextOnPath, CommandId::FlipTextSide].map(command).into(),
+                            CONVERSIONS.map(command).into(),
                         ]),
                         ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_ARRANGE), vec![
                             [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),
@@ -436,7 +440,7 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Ios, Platform::Mac, Platform::Windows] {
             let session = session(platform);
             let edit = session.application_menu(ApplicationMenu::Edit);
-            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 20);
+            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 21);
             assert_eq!(edit.sections[0].iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
                 [CommandId::Undo, CommandId::Redo].map(|command| Some(UiAction::Invoke { command })));
             let mut commands = Vec::new();
@@ -446,9 +450,9 @@ mod tests {
             for command in [CommandId::ClearLayer, CommandId::RasterizeSource, CommandId::DiscardPaintEdits, CommandId::AssignProfile, CommandId::ConvertColorSpace, CommandId::ChangeBitDepth] {
                 assert!(!commands.contains(&command), "{platform:?}: {command:?} belongs outside Edit");
             }
-            assert!(commands.contains(&CommandId::SimplifyPaths));
+            assert!([CommandId::SimplifyPaths, CommandId::BendText, CommandId::DistortText, CommandId::TextOnPath, CommandId::FlipTextSide].iter().chain(&CONVERSIONS).all(|id| commands.contains(id)));
             check(&session, &session.application_menu(ApplicationMenu::Image).sections, &mut commands);
-            assert_eq!(commands.len(), 57, "{platform:?}: all remaining Edit/Image commands survive exactly once");
+            assert_eq!(commands.len(), 64, "{platform:?}: all remaining Edit/Image commands survive exactly once");
         }
     }
 

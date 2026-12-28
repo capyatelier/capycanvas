@@ -31,8 +31,8 @@ const SCENE_ALIASES: &[(&str, &str)] = &[
     ("feather", "workspace>tap@id:application-menu-select>tap@id:select_all>tap@id:application-menu-select>tap@id:feather_selection"),
     ("paletteprompt", "workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser>tap@label:New or import palette>tap@id:menu-new-palette"),
     ("newtoolbar", "workspace>tap@id:application-menu-window>tap@id:new_toolbar"),
-    ("toolpicker", "workspace>secondary@id:tile-toolbar-35>tap@id:menu-insert-tools"),
-    ("tonalcustom", "workspace>secondary@id:tile-toolbar-44>tap@id:menu-tonal-range>tap@label:Custom*"),
+    ("toolpicker", "workspace>secondary@tile:pencil>tap@id:menu-insert-tools"),
+    ("tonalcustom", "workspace>secondary@tile:automatic_selection>tap@id:menu-tonal-range>tap@label:Custom*"),
     ("sdrproof", "hdr>tap@id:panel-tab-proof>drag:0,350@id:divider-12"),
     ("proof", "workspace>tap@id:panel-tab-proof"),
     ("print", "workspace>tap@id:panel-tab-proof>tap@button:Print>tap@button:Proof profile>tap@id:menu-srgb"),
@@ -540,6 +540,7 @@ fn locate_node(host: &WorkspaceHost, locator: &str) -> Option<(accesskit::NodeId
     let inert = |node: &accesskit::Node| matches!(role(node).as_str(), "Group" | "GenericContainer" | "TabList" | "Toolbar" | "Label" | "TextRun" | "Image");
     tree.nodes.iter().filter(|(_, node)| node.bounds().is_some()).filter(|(_, node)| match kind {
         "id" => matches(node.author_id()),
+        "tile" => node.author_id().is_some_and(|author| is_tile(host, author, pattern)),
         "any" => matches(node.label()),
         "slider" => role(node) == "Slider" && matches(node.label()),
         "radio" => role(node) == "RadioButton" && matches(node.label()),
@@ -547,6 +548,17 @@ fn locate_node(host: &WorkspaceHost, locator: &str) -> Option<(accesskit::NodeId
         "button" => role(node) == "Button" && matches(node.label()),
         _ => !inert(node) && matches(node.label()),
     }).nth(nth).and_then(|(id, node)| node.bounds().map(|b| (*id, [((b.x0 + b.x1) * 0.5) as f32 + offset[0], ((b.y0 + b.y1) * 0.5) as f32 + offset[1]])))
+}
+
+fn tile_name(control: layer_ui::ToolbarControl) -> String {
+    let control = serde_json::to_value(control).unwrap();
+    ["slot", "command", "kind"].iter().find_map(|field| control[field].as_str()).unwrap().to_owned()
+}
+
+fn is_tile(host: &WorkspaceHost, author: &str, name: &str) -> bool {
+    let layout = host.latest_layout();
+    layout.hits.iter().any(|(_, hit)| matches!(layout.parts.panel(*hit), Some((panel, PanelPart::ToolbarTile { tile_id, control }))
+        if tile_name(control) == name && author == format!("tile-{}-{tile_id}", crate::a11y::panel_slug(panel))))
 }
 
 fn locate_bounds(host: &WorkspaceHost, locator: &str) -> Option<ctk_scene::Rect> {

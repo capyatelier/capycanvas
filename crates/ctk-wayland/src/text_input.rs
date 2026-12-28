@@ -7,6 +7,7 @@ const SURROUNDING_LIMIT: usize = 3800;
 pub(crate) fn content_type(purpose: TextFieldKind) -> (ContentHint, ContentPurpose) {
     match purpose {
         TextFieldKind::Text | TextFieldKind::Search => (ContentHint::None, ContentPurpose::Normal),
+        TextFieldKind::Multiline => (ContentHint::Multiline, ContentPurpose::Normal),
         TextFieldKind::Number => (ContentHint::None, ContentPurpose::Number),
     }
 }
@@ -105,5 +106,6 @@ mod tests {
     fn t14_wayland_number_fields_ask_for_a_number_keyboard() {
         assert_eq!(content_type(TextFieldKind::Number).1, ContentPurpose::Number);
         assert_eq!(content_type(TextFieldKind::Search).1, ContentPurpose::Normal);
+        assert_eq!(content_type(TextFieldKind::Multiline), (ContentHint::Multiline, ContentPurpose::Normal));
     }
 }

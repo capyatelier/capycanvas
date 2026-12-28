@@ -344,7 +344,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else { mode })
     }
     pub fn canvas_system_cursor(&self) -> crate::CanvasSystemCursor {
-        crate::CanvasSystemCursor::new(self.navigation_mode(), self.state.fill_gesture.as_ref().is_some_and(|g| g.resize_cursor))
+        let navigation = self.navigation_mode();
+        if navigation.is_none() && let Some(cursor) = self.text_cursor() { return cursor; }
+        crate::CanvasSystemCursor::new(navigation, self.state.fill_gesture.as_ref().is_some_and(|g| g.resize_cursor))
     }
     pub(super) fn begin_navigation(&mut self, button: PointerButton, origin: [f32; 2]) -> NavigationContact {
         self.interaction.navigation_tap = false;

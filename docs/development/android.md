@@ -22,7 +22,7 @@ The Gradle build tracks shared Rust, assets and Fluent catalogs as inputs.
 | Kind | Folder | Contents |
 | --- | --- | --- |
 | Config | `filesDir` | `settings.json`, `export-presets` |
-| Data | `filesDir` | `workspaces/` with palettes, `color-profiles/`, `papers/` |
+| Data | `filesDir` | `workspaces/` with palettes, `color-profiles/`, `papers/`, `fonts/` |
 | State | `noBackupFilesDir` | `sessions/` |
 | Cache | `cacheDir` | `shaders/`, `clipboard/` |
 | Temp | `cacheDir/temp` | package spools, parked tile spills, staged saves and imports |

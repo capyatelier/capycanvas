@@ -20,6 +20,7 @@ pub(crate) const PAINT_TOOLS_CONTROLS: &[ToolbarControl] = &[
     ToolbarControl::Divider,
     ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Operation },
     ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Figure },
+    ToolbarControl::Command { command: crate::CommandId::Text },
     ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Ruler },
     ToolbarControl::Command { command: crate::CommandId::Hand },
     ToolbarControl::Command { command: crate::CommandId::Zoom },
@@ -53,8 +54,12 @@ impl WorkspacePreset {
         let tools = |layout: &DockLayout| {
             layout.panel(Panel::Toolbar).ok().map(|panel| panel.tiles().iter().map(|tile| tile.control).collect::<Vec<_>>())
         };
-        let started = tools(baseline)?;
-        Self::ALL.into_iter().find(|preset| tools(&preset.layout(platform)).as_ref() == Some(&started))
+        tools(baseline)?;
+        Self::ALL.into_iter().find(|&preset| {
+            let mut upgraded = baseline.clone();
+            upgraded.upgrade(&crate::LayoutOrigin { preset, platform, included: Some(baseline) });
+            tools(&upgraded) == tools(&preset.layout(platform))
+        })
     }
 
     pub fn phone_grid_tiles(self) -> &'static [crate::PhoneTileKind] {
@@ -253,7 +258,7 @@ impl WorkspacePreset {
                 ToolSlot {slot:S::Operation}, Command {command:C::Crop}, Divider,
                 ToolSlot {slot:S::Marquee}, ToolSlot {slot:S::Lasso}, ToolSlot {slot:S::AutomaticSelection}, Command {command:C::SelectionBrush}, Divider,
                 ToolSlot {slot:S::Drawing}, Command {command:C::Eraser}, Command {command:C::Clone}, ToolSlot {slot:S::Healing},
-                Command {command:C::Blend}, Command {command:C::Liquify}, ToolSlot {slot:S::PhotoFill}, Divider,
+                Command {command:C::Blend}, Command {command:C::Liquify}, ToolSlot {slot:S::PhotoFill}, Command {command:C::Text}, Divider,
                 Command {command:C::Hand}, Command {command:C::Zoom}, Command {command:C::Eyedropper}, Color,
             ],
             Self::Illustrator => PAINT_TOOLS_CONTROLS,

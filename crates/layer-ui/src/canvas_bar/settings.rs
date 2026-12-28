@@ -1,4 +1,5 @@
 use super::*;
+use super::super::text_shape::Shaping;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,6 +253,8 @@ fn is_ordinary_slider(face: CanvasBarFace) -> bool {
     matches!(face, CanvasBarFace::ScalarGlyph | CanvasBarFace::ScalarName)
 }
 
+const NEEDS_FULL_WIDTH: &[&str] = &["text-style", "text-bend-reset"];
+
 pub fn fit_settings_bar_in(
     bar: &CanvasBarView,
     measure: &CanvasBarMeasure,
@@ -262,6 +265,8 @@ pub fn fit_settings_bar_in(
     struct UpperSlot<'a> { id: &'a str, face: CanvasBarFace, natural: f32 }
     let gap = measure.gap.max(0.);
     let bottom_height = measure.height.max(0.);
+    let opens_all_settings = bar.completion.iter().any(|item| item.setting_id() == Some("text-properties"));
+    let more_width = if phone && opens_all_settings { 0. } else { measure.more.max(0.) };
     let (mut scope_natural, mut slots, mut upper_slots, mut sliders_kept) = (None, Vec::new(), Vec::new(), 0usize);
     for (index, item) in bar.items.iter().enumerate() {
         let Some(setting) = item.setting.as_ref() else { continue };
@@ -309,13 +314,14 @@ pub fn fit_settings_bar_in(
         completion_w += completion_gap(item) + measure.completion.get(index).copied().unwrap_or(0.);
     }
     let scope_w_for = |compact: bool| scope_natural.map(|w| if compact { bottom_height.min(w) } else { w });
-    let reserved_for = |compact: bool| measure.more.max(0.) + completion_w + scope_w_for(compact).map_or(0., |w| w + gap);
+    let reserved_for = |compact: bool| more_width + completion_w + scope_w_for(compact).map_or(0., |w| w + gap);
     let total_w_for = |slots: &[Slot<'_>], compact: bool| {
         let reserved = reserved_for(compact);
         if slots.is_empty() { reserved } else {
             slots.iter().map(|s| s.width).sum::<f32>() + gap * (slots.len() - 1) as f32 + if reserved > 0. { gap + reserved } else { 0. }
         }
     };
+    if total_w_for(&slots, false) > inner_limit { slots.retain(|s| !NEEDS_FULL_WIDTH.contains(&s.id)); }
     let shed = |slots: &mut [Slot<'_>], excess: f32, floor_of: &dyn Fn(&Slot<'_>) -> f32| {
         let slack: f32 = slots.iter().map(|s| (s.width - floor_of(s)).max(0.)).sum();
         if slack > 0. {
@@ -448,7 +454,7 @@ pub fn fit_settings_bar_in(
         items.push(FittedBarRect { id: "filter-scope".into(), bounds: Bounds { x: right_cursor, y: bottom_y, width, height: bottom_height }, compact: scope_compact });
         right_cursor += width + gap;
     }
-    let more = Bounds { x: right_cursor, y: bottom_y, width: measure.more.max(0.), height: bottom_height };
+    let more = Bounds { x: right_cursor, y: bottom_y, width: more_width, height: bottom_height };
     right_cursor += more.width;
     let completion = bar.completion.iter().enumerate().filter_map(|(index, item)| {
         let id = item.setting_id()?;
@@ -473,7 +479,13 @@ pub fn settings_bar_area(resolved: &ResolvedLayout) -> Bounds {
     if resolved.status.height > 0. && resolved.status.y < area.y + area.height {
         area.height = (resolved.status.y - area.y).max(0.);
     }
-    area
+    above_keyboard(resolved, area)
+}
+
+fn above_keyboard(resolved: &ResolvedLayout, area: Bounds) -> Bounds {
+    let floor = resolved.viewport[1] - resolved.keyboard;
+    if resolved.keyboard <= 0. || area.y + area.height <= floor { return area; }
+    Bounds { height: (floor - area.y).max(TILE_SIZE), ..area }
 }
 
 fn canvas_info_pill_trailing_status_obstacle(resolved: &ResolvedLayout, position: SettingsBarPosition) -> Option<Bounds> {
@@ -598,7 +610,7 @@ pub fn settings_bar_slot_area(resolved: &ResolvedLayout) -> Bounds {
             _ => {}
         }
     }
-    area
+    above_keyboard(resolved, area)
 }
 
 pub fn place_settings_bar_box(size: [f32; 2], resolved: &ResolvedLayout) -> Bounds {
@@ -661,6 +673,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("gradient-interpolation", false), ("gradient-remove-stop", false), ("gradient-reset", false),
         ("grain_depth", false),
     ]),
+    ("text", &[("text-font", true), ("size", true), ("text-style", true), ("text-align", true), ("text-flow", false)]),
     ("figure/line", &[("size", true), ("opacity", true)]),
     ("figure/rectangle", &[
         ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
@@ -855,9 +868,9 @@ pub fn option_setting_id(option: &ToolOption) -> Option<&'static str> {
 
 pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
     match id {
-        "selection-source" => CanvasBarFace::ChoiceIcon,
+        "selection-source" | "text-align" => CanvasBarFace::ChoiceIcon,
         "close-gaps" | "straight-parallel" | "ellipse-circle" | "ellipse-rings" => CanvasBarFace::Toggle,
-        "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" => CanvasBarFace::ChoiceWord,
+        "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" | "text-font" => CanvasBarFace::ChoiceWord,
         "figure-mode" | "vector-eraser-mode" | "selection-mode" => CanvasBarFace::ChoiceMode,
         "tonal-tones" => CanvasBarFace::ToneStrip,
         "size" | "unfilled_size" | "figure_corner_radius" | "opacity" | "selection_brush_size" | "selection_brush_opacity" => {
@@ -971,6 +984,19 @@ fn bar_action_item(
     item
 }
 
+pub(super) fn text_completion(loc: &Localizer, properties_shown: bool) -> Vec<CanvasBarItem> {
+    let item = |id, label, icon, action, enabled, accent| bar_action_item(id, loc.text(label), icon, UiAction::Text { action }, enabled, accent);
+    let more = item("text-properties", MessageId::TEXT_MORE_SETTINGS, "text-settings", TextAction::Properties, !properties_shown, false);
+    let done = item("text-done", MessageId::COMMON_DONE, "check", TextAction::Done, true, true);
+    vec![CanvasBarItem { separated: true, ..more }, done]
+}
+
+const BEND_STYLE_NAMES: [MessageId; layer_core::authored::vector::BEND_STYLES as usize] = [
+    MessageId::TEXT_BEND_ARC, MessageId::TEXT_BEND_ARC_LOWER, MessageId::TEXT_BEND_ARC_UPPER, MessageId::TEXT_BEND_ARCH, MessageId::TEXT_BEND_BULGE,
+    MessageId::TEXT_BEND_SHELL_LOWER, MessageId::TEXT_BEND_SHELL_UPPER, MessageId::TEXT_BEND_FLAG, MessageId::TEXT_BEND_WAVE, MessageId::TEXT_BEND_FISH,
+    MessageId::TEXT_BEND_RISE, MessageId::TEXT_BEND_FISHEYE, MessageId::TEXT_BEND_INFLATE, MessageId::TEXT_BEND_SQUEEZE, MessageId::TEXT_BEND_TWIST,
+];
+
 fn trial_completion(loc: &Localizer, [cancel_id, apply_id]: [&'static str; 2], [cancel, apply]: [UiAction; 2], can_apply: bool) -> Vec<CanvasBarItem> {
     let cancel = bar_action_item(cancel_id, loc.text(MessageId::COMMON_CANCEL), "close", cancel, true, false);
     let apply = bar_action_item(apply_id, loc.text(MessageId::COMMON_APPLY), "check", apply, can_apply, true);
@@ -1073,6 +1099,7 @@ impl UiState {
             LayerCanvasTool::Figure { shape: FigureShape::Polygon, .. } => "figure/polygon",
             LayerCanvasTool::Figure { shape: FigureShape::Star, .. } => "figure/star",
             LayerCanvasTool::Ruler { .. } => "ruler",
+            LayerCanvasTool::Text => "text",
             LayerCanvasTool::Move => "move",
             LayerCanvasTool::Zoom => "zoom",
             tool if tool.selection_tool().is_some() => match tool.selection_tool().unwrap() {
@@ -1830,6 +1857,62 @@ impl<R: CanvasRenderer> UiSession<R> {
             ],
             entries: Vec::new(),
             completion: trial_completion(loc, ["simplify-cancel", "simplify-apply"], [SimplifyPathsAction::Cancel, SimplifyPathsAction::Apply].map(finish), draft.points_left.is_some()),
+            resettable: false,
+        })
+    }
+
+    pub(super) fn text_bend_ways(&self) -> Option<Vec<ToolSetItem>> {
+        let draft = self.text_shape.as_ref()?;
+        Some([(MessageId::TEXT_FLOW_HORIZONTAL, "text-horizontal", false), (MessageId::TEXT_FLOW_VERTICAL, "text-vertical", true)]
+            .map(|(name, icon, down)| bar_set_item(self.localization().text(name), icon, UiAction::TextShape { id: draft.id, action: TextShapeAction::Down { down } }, draft.bend.down == down, true, None)).into())
+    }
+    pub(super) fn text_shape_settings_bar(&self) -> Option<SettingsBarSource> {
+        let draft = self.text_shape.as_ref()?;
+        let loc = self.localization();
+        let act = |action| UiAction::TextShape { id: draft.id, action };
+        let choice = |label: MessageId, icon, action, selected| bar_set_item(loc.text(label), icon, act(action), selected, true, None);
+        let (bend, bends) = (draft.bend, draft.bends());
+        let modes = vec![
+            ToolSetItem {
+                enabled: bends, disabled_reason: (!bends).then(|| loc.text(MessageId::TEXT_PATH_BENDS_IT)),
+                ..choice(MessageId::TEXT_BEND, "text-bend", TextShapeAction::Bend, draft.shaping == Shaping::Bend)
+            },
+            choice(MessageId::COMMAND_TRANSFORM_DISTORT, "distort", TextShapeAction::Distort, draft.shaping == Shaping::Distort),
+        ];
+        let label = loc.text(MessageId::TEXT_SHAPE);
+        let mut items = vec![CanvasBarItem::plain(bar_choice_option("text-shape", label.clone(), true, false, modes), label.clone())
+            .with_setting("text-shape", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom)];
+        let reset = |id, label| bar_action_item(id, loc.text(label), "reset", act(TextShapeAction::Reset), draft.reshaped(), false);
+        match draft.shaping {
+            Shaping::Bend => {
+                let styles = (1u8..).zip(BEND_STYLE_NAMES).map(|(style, name)| choice(name, "", TextShapeAction::Style { style }, bend.style == style));
+                let label = loc.text(MessageId::TEXT_BEND_STYLE);
+                items.push(CanvasBarItem::plain(bar_choice_option("text-bend-style", label.clone(), false, false, styles.collect()), label)
+                    .with_setting("text-bend-style", CanvasBarFace::ChoiceWord, CanvasBarRow::Bottom));
+                let amount = self.text_bend_setting()?;
+                let (id, title) = (amount.id, amount.label.clone());
+                let amount = ToolOption::Numeric(amount);
+                let plan = self.option_reset_plan(&amount);
+                items.push(CanvasBarItem::plain(amount, title).with_setting(id, CanvasBarFace::ScalarName, CanvasBarRow::Bottom).with_reset_plan(plan));
+                items.push(reset("text-bend-reset", MessageId::TEXT_BEND_RESET));
+            }
+            Shaping::Distort => {
+                let commands = [Some(("text-perspective", CommandId::TransformPerspective)), self.text_shape_guide().map(|_| ("text-snap", CommandId::SnapRulers))];
+                items.extend(commands.into_iter().flatten().map(|(id, command)| {
+                    let state = self.published_command(command).into_owned();
+                    let (icon, label) = (state.resolved_icon(), state.label.clone());
+                    CanvasBarItem { icon, icon_only: true, ..CanvasBarItem::plain(ToolOption::Action { state, checkable: true, menu: None }, label) }
+                        .with_setting(id, CanvasBarFace::Toggle, CanvasBarRow::Bottom)
+                }));
+                items.push(reset("text-corners-reset", MessageId::TEXT_CORNERS_RESET));
+            }
+        }
+        Some(SettingsBarSource {
+            key: None,
+            label: label.to_string(),
+            items,
+            entries: Vec::new(),
+            completion: trial_completion(loc, ["text-shape-cancel", "text-shape-apply"], [TextShapeAction::Cancel, TextShapeAction::Apply].map(act), true),
             resettable: false,
         })
     }

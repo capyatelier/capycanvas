@@ -7,16 +7,24 @@ const UNIT_HANDLES: [[f64; 2]; 8] = [[0., 0.], [0.5, 0.], [1., 0.], [1., 0.5], [
 pub(super) enum FrameHandle { Move, Scale([f64; 2]), Rotate, Pivot }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Frame { pub unit: Affine64, pub pivot: [f64; 2] }
+pub(super) struct Frame {
+    pub unit: Affine64,
+    pub pivot: [f64; 2],
+    pub corners: Option<[[f64; 2]; 4]>,
+}
 impl Frame {
-    pub fn moved(self, delta: Affine64) -> Self { Self { unit: delta.compose(self.unit), pivot: delta.map(self.pivot) } }
+    pub fn moved(self, delta: Affine64) -> Self { Self { unit: delta.compose(self.unit), pivot: delta.map(self.pivot), corners: self.corners.map(|corners| corners.map(|p| delta.map(p))) } }
+    pub fn at(self, [u, v]: [f64; 2]) -> [f64; 2] {
+        let Some([a, b, c, d]) = self.corners else { return self.unit.map([u, v]) };
+        [0, 1].map(|axis| (a[axis] * (1. - u) + b[axis] * u) * (1. - v) + (d[axis] * (1. - u) + c[axis] * u) * v)
+    }
     pub fn handles(self, reach: f64) -> Vec<(FrameHandle, [f64; 2])> {
-        let top = self.unit.map([0.5, 0.]);
-        let centre = self.unit.map([0.5, 0.5]);
+        let top = self.at([0.5, 0.]);
+        let centre = self.at([0.5, 0.5]);
         let outward = [top[0] - centre[0], top[1] - centre[1]];
         let length = outward[0].hypot(outward[1]).max(f64::MIN_POSITIVE);
         let rotate = [top[0] + outward[0] / length * reach * 2.5, top[1] + outward[1] / length * reach * 2.5];
-        UNIT_HANDLES.into_iter().map(|unit| (FrameHandle::Scale(unit), self.unit.map(unit)))
+        UNIT_HANDLES.into_iter().map(|unit| (FrameHandle::Scale(unit), self.at(unit)))
             .chain([(FrameHandle::Rotate, rotate), (FrameHandle::Pivot, self.pivot)]).collect()
     }
     pub fn hit(self, point: [f64; 2], reach: f64) -> Option<FrameHandle> {
@@ -59,7 +67,7 @@ impl Frame {
     pub fn append_handles(self, reach: f64, point: impl Fn([f64; 2]) -> [f32; 2], pivot: bool, segments: &mut Vec<CursorSegment>) {
         let handles = self.handles(reach);
         if let Some((_, rotate)) = handles.iter().find(|(handle, _)| *handle == FrameHandle::Rotate) {
-            segments.push(CursorSegment { from: point(self.unit.map([0.5, 0.])), to: point(*rotate), distance: 0., marker: 1., scale: 1. });
+            segments.push(CursorSegment { from: point(self.at([0.5, 0.])), to: point(*rotate), distance: 0., marker: 1., scale: 1. });
         }
         for (handle, at) in handles.into_iter().filter(|(handle, _)| pivot || *handle != FrameHandle::Pivot) {
             let [x, y] = point(at);

@@ -114,9 +114,11 @@ fn the_layers_footer_lists_its_lowest_buttons_in_the_actions_menu_when_narrow() 
         assert_eq!(overflow.len() + shown.len(), footer.len());
         assert!(overflow.iter().all(|item| item.action.is_some() || !item.sections.is_empty() || !item.enabled));
     }
-    assert!(footer.iter().all(|slot| slot.shown(Panel::Layers.default_width(1600.))), "a wide Layers panel shows every button");
-    let narrow = layer_footer_overflow(&footer, crate::PANEL_MIN_WIDTH);
-    assert_eq!(narrow.iter().map(|item| item.label.clone()).collect::<Vec<_>>(), [s.localization().text(MessageId::COMMAND_NEW_SELECTION_LAYER).to_string()]);
+    let [text, selection] = [MessageId::COMMAND_NEW_TEXT, MessageId::COMMAND_NEW_SELECTION_LAYER].map(|label| s.localization().text(label).to_string());
+    let hidden = |width| layer_footer_overflow(&footer, width).into_iter().map(|item| item.label).collect::<Vec<_>>();
+    assert!(hidden(need(footer.len())).is_empty(), "a wide Layers panel shows every button");
+    assert_eq!(hidden(Panel::Layers.default_width(1600.)), std::slice::from_ref(&text));
+    assert_eq!(hidden(crate::PANEL_MIN_WIDTH), [text, selection]);
     let tight = footer.iter().filter(|slot| slot.shown(need(2))).map(|slot| slot.button).collect::<Vec<_>>();
     assert_eq!(tight, [LayerFooterButton::NewLayer, LayerFooterButton::NewVectorLayer], "New layer and New vector layer stay longest");
 }

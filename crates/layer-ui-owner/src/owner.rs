@@ -784,6 +784,8 @@ struct OwnerRuntime {
     pixel_work: JobLane,
     proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
+    text: crate::text_layout::TextWork,
+    fonts: crate::fonts::FontWork,
     navigator: NavigatorRequest,
     recording: crate::stroke_recording::RecordingWork,
     measurement_generation: u64,
@@ -2191,6 +2193,7 @@ impl OwnerRuntime {
             Canvas::ZoomOut => Icon::ZoomOut,
             Canvas::Crosshair => Icon::Crosshair,
             Canvas::EwResize => Icon::EwResize,
+            Canvas::Text => Icon::Text,
         };
         if self.last_canvas_cursor != next_cursor {
             self.last_canvas_cursor = next_cursor;
@@ -2244,6 +2247,12 @@ impl OwnerRuntime {
     fn request_brush_swatches(&mut self, requests: Vec<(u32, Option<u64>)>) {
         enqueue_brush_swatches(&mut self.pending_brush_swatches, requests);
         self.poll_brush_swatches();
+    }
+
+    fn note_change(&mut self, change: UiChange) {
+        self.pending_regions |= change.regions;
+        self.batch_regions |= change.regions;
+        self.needs_present |= change.needs_present();
     }
 
     fn poll_brush_swatches(&mut self) {
@@ -2573,9 +2582,9 @@ impl OwnerRuntime {
         if self.close_state != WindowCloseState::Open {
             return;
         }
-        let discarded = self.session.discard_trial();
-        if discarded.regions != 0 || discarded.needs_present() {
-            self.publish_snapshot(discarded, SnapshotSource::Action);
+        let ended = self.session.discard_trial().merged(self.session.keep_typed_words());
+        if ended.regions != 0 || ended.needs_present() {
+            self.publish_snapshot(ended, SnapshotSource::Action);
         }
         self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Quit);
         if self.has_pending_document_request()
@@ -2822,6 +2831,8 @@ impl OwnerRuntime {
             self.backgrounded = background;
             if self.close_state == WindowCloseState::Open {
                 if background {
+                    let kept = self.session.keep_typed_words();
+                    self.publish_snapshot(kept, SnapshotSource::Action);
                     self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Background);
                     self.checkpoint_recovery_soon();
                 } else {
@@ -3905,8 +3916,10 @@ impl OwnerRuntime {
         let pixel_work = init.loop_host.job_lane("capy-pixels")?;
         let file_work = init.loop_host.job_lane("capy-file-requests")?;
         let status_lane = init.loop_host.job_lane("capy-status")?;
+        let text_lane = init.loop_host.job_lane("capy-text")?;
+        let font_shop = crate::fonts::FontShop::new(init.services.as_ref(), init.loop_host.worker_lane("capy-fonts").ok());
         let mut requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
-            init.platform.clone(), init.memory_budget.clone())?;
+            init.platform.clone(), init.memory_budget.clone(), font_shop.clone())?;
         requests.note_settings_restored(&session.state().settings);
         let proof_worker = init.loop_host.worker_lane("capy-live-edit");
         let live_edit_worker = if cfg!(target_arch = "wasm32") {
@@ -3984,6 +3997,8 @@ impl OwnerRuntime {
             live_edit_dabs,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
+            text: crate::text_layout::TextWork::new(owner_tx.clone(), text_lane, init.platform.clone(), font_shop.fonts.clone()),
+            fonts: crate::fonts::FontWork::new(owner_tx.clone(), init.loop_host.job_lane("capy-font-files")?, init.loop_host.job_lane("capy-font-lists")?, init.loop_host.job_lane("capy-font-pictures")?, font_shop),
             navigator: NavigatorRequest::default(),
             system: init.platform.system_settings().current(),
             capture_language_key: init.capture_language_key,
@@ -4504,6 +4519,35 @@ impl OwnerLoopState {
                 if let Err(error) = self.rt.sync_navigator(now_ns) { self.rt.surface_host_error(error); }
             }
             OwnerMsg::WaveformPrepared { revision, pixels } => self.rt.waveform.prepared(revision, pixels),
+            OwnerMsg::TextLaidOut(reply) => {
+                self.rt.text.finished();
+                match self.rt.session.finish_text_layout(*reply) {
+                    Ok(change) => self.rt.note_change(change),
+                    Err(error) => self.rt.surface_host_error(error),
+                }
+            }
+            OwnerMsg::SetFontPictureDemand(demand) => {
+                let now = self.rt.now_ns();
+                self.rt.fonts.set_demand(demand, now);
+            }
+            OwnerMsg::FontPicturesReady { sample, pictures, waits } => {
+                let (now, active) = (self.rt.now_ns(), self.rt.session.engine().has_active_stroke());
+                for msg in self.rt.fonts.drawn(sample, pictures, waits, now) {
+                    self.rt.thumbnails.send_or_defer_upload(&self.rt.comp_tx, msg, active);
+                }
+            }
+            OwnerMsg::FontFileArrived => {
+                let now = self.rt.now_ns();
+                self.rt.fonts.file_arrived(&mut self.rt.session, now);
+            }
+            OwnerMsg::OwnFontsRead => {
+                self.rt.fonts.own_fonts_read();
+                self.rt.session.fonts_arrived();
+            }
+            OwnerMsg::DeviceFontsRead => {
+                self.rt.fonts.device_fonts_read();
+                self.rt.session.fonts_arrived();
+            }
             OwnerMsg::ProofPrepared(receipt) => {
                 let owner = self.rt.session.engine().backend().proof_owner;
                 match self.rt.proof.complete(&mut self.rt.session, owner, *receipt) {
@@ -5049,6 +5093,11 @@ impl ModelApp for OwnerLoopState {
         self.rt.publish_glass_prepared();
         self.rt.sync_canvas_cursor();
         self.rt.sync_status_activity();
+        if let Some(known) = self.rt.fonts.known_fonts() {
+            let change = self.rt.session.know_fonts(&known);
+            self.rt.note_change(change);
+        }
+        self.rt.text.poll(&mut self.rt.session);
         self.rt.poll_brush_swatches();
         if let Some(upload) = self.rt.waveform.poll(!self.rt.session.engine().has_active_stroke(), &self.rt.pixel_work) {
             let _ = self.rt.comp_tx.send(upload);
@@ -5114,6 +5163,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.flush_deferred_ui_snapshot(false);
         self.rt.sync_status_activity();
         self.rt.filter_previews.poll(&self.rt.session, now_wait);
+        self.rt.fonts.poll(&mut self.rt.session, now_wait);
         if self.rt.requests.adopting_color() { self.rt.poll_color_adoption(); }
         let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
@@ -5152,6 +5202,7 @@ impl ModelApp for OwnerLoopState {
             }
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
+        if let Some(deadline) = self.rt.fonts.deadline() { next.at(deadline); }
         #[cfg(any(test, feature = "bench"))]
         if let Some(poll) = self.rt.reply_bench_drain(now_wait) { next.at(poll); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
@@ -7300,6 +7351,32 @@ mod tests {
         turn_until(&mut owner, "the workspace resumes in the foreground", &|runtime| !runtime.session.workspace_read_only());
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn words_whose_font_is_still_on_its_way_are_in_the_drawing_when_the_app_hides_or_closes() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        use layer_core::authored::{text::TextState, vector::Record};
+        for leaves in [(|| OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden))) as fn() -> OwnerMsg, || OwnerMsg::RequestClose] {
+            let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+            owner.settle(64);
+            owner.hold_lane("capy-text", true);
+            let words = |owner: &super::fixture::OwnerFixture| -> Vec<String> {
+                let scene = owner.runtime().session.engine().document().scene();
+                let texts = scene.order().iter().filter_map(|&layer| scene.vector_layer(layer)).flat_map(|object| object.records().filter_map(|(_, record)| match record {
+                    Record::Text(text) => Some(text.state().clone()),
+                    _ => None,
+                }).collect::<Vec<_>>());
+                texts.filter_map(|state| match state { TextState::Editable { story, .. } => Some(story.text.to_string()), TextState::Settled { .. } => None }).collect()
+            };
+            owner.dispatch(UiAction::Text { action: layer_ui::TextAction::New });
+            owner.dispatch(UiAction::Text { action: layer_ui::TextAction::Write { write: layer_ui::TextWrite::text("Dear") } });
+            owner.settle(64);
+            assert!(words(&owner).is_empty(), "nothing is laid out yet");
+            owner.send(leaves());
+            owner.settle(64);
+            assert_eq!(words(&owner), ["Dear"]);
+        }
     }
 
     #[test]

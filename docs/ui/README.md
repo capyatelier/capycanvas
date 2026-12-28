@@ -209,9 +209,9 @@ uses the same icon.
 Its Add Filter button shares the other footer buttons' theme color and flat style,
 with a transparent resting background.
 A footer too narrow for every button hides the lowest-priority ones and lists them
-at the top of its actions menu: New selection layer goes first, then Import image,
-New group, Add Filter, Add mask and Delete; New layer and New vector layer stay
-longest. `LayersView::footer` publishes each button with the narrowest footer that
+at the top of its actions menu: New Text goes first, then New selection layer,
+Import image, New group, Add Filter, Add mask and Delete; New layer and New vector
+layer stay longest. `LayersView::footer` publishes each button with the narrowest footer that
 shows it, from the shared 26-unit buttons, 2-unit spacing and 6-unit insets.
 Long layer types, property labels and Tools list rows wrap to two lines before
 they ellipsize.

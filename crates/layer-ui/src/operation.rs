@@ -367,12 +367,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Invoke { command: CommandId::RefineEdge } if self.refining_edge() => false,
             UiAction::Layer { action: LayerAction::Tool { tool } } if *tool == self.layer_interaction.tool => false,
             action if super::held_actions::selects_tool(action) => true,
+            UiAction::Invoke { command } if self.typing.open() || self.letters.open() => super::text_typing::ends_typing(*command),
             UiAction::Invoke { command } => self.command_flags(*command).0 && (super::command_catalog::document_action(*command)
                 || matches!(command, CommandId::SaveDocument | CommandId::SaveDocumentAs | CommandId::CloseDocument | CommandId::QuickMask | CommandId::NewSelectionLayer | CommandId::MaskSelection)),
             UiAction::Selection { action } => !matches!(action, SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. }),
             UiAction::FileDrop { .. } | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. } => true,
-            UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } => self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting(),
-            UiAction::Layer { action } => (self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting()) && matches!(action, LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
+            UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } => self.layer_mode_open(),
+            UiAction::Layer { action } => self.layer_mode_open() && matches!(action, LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
                 | LayerAction::Select { .. } | LayerAction::SelectContent { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::SelectAllLayers { .. }
                 | LayerAction::GroupSelected | LayerAction::Ungroup { .. } | LayerAction::Flatten | LayerAction::DeleteSelected | LayerAction::DuplicateSelected
                 | LayerAction::Visibility { .. } | LayerAction::VisibilitySweep { .. } | LayerAction::Solo { .. } | LayerAction::Clear { .. } | LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. }
@@ -389,6 +390,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => false,
         }
     }
+    fn layer_mode_open(&self) -> bool {
+        self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting() || self.typing.open() || self.letters.open()
+    }
     pub(super) fn applying_mode(&self) -> bool {
         self.content_bounds.baking() || self.region_tools.applying_transform() || self.applying_edge()
     }
@@ -396,7 +400,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.operation.active() || self.objects.placing() || self.vector_paths.drafting()
     }
     pub fn prepare_document_action(&mut self) -> Result<(), String> {
-        if self.applying_mode() || !self.deferred_edits.is_empty() || !self.mode_open() { return Ok(()); }
+        if self.applying_mode() || !self.deferred_edits.is_empty() || !(self.mode_open() || self.typing.open() || self.letters.open() || self.text_edits.has_pending()) { return Ok(()); }
         if self.operation.active() || self.objects.placing() {
             let apply = UiAction::Invoke { command: CommandId::ApplyTransform };
             if !self.defer_document_action(&apply) {
@@ -405,6 +409,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if self.vector_paths.drafting() { self.apply_vector_path()?; }
+        self.finish_text()?;
+        self.settle_pending_text_edit()?;
+        self.finish_text_paths()?;
+        self.leave_letters()?;
         self.refresh_file_state();
         Ok(())
     }

@@ -414,6 +414,24 @@ color-features-export-psd-new-changes-title = New changes since last export
 color-features-export-psd-kept-as-layers = Everything is kept as layers.
 color-features-export-psd-wet-paint = Wet paint on { $layer } is saved as dry pixels.
 color-features-export-psd-vector = Vector shapes on { $layer } are saved as pixels.
+color-features-export-psd-text = Text on { $layer } is saved as pixels.
+color-features-export-psd-text-edited = Editing the text on { $layer } in Photoshop loses: { $settings }.
+color-features-export-psd-text-loss-readings = readings beside the letters
+color-features-export-psd-text-loss-emphasis-marks = emphasis marks
+color-features-export-psd-text-loss-moved-letters = moved or turned letters
+color-features-export-psd-text-loss-vertical = column order and sideways letters
+color-features-export-psd-text-loss-line-rules = line break rules
+color-features-export-psd-text-loss-font-axes = font sliders
+color-features-export-psd-text-loss-overline = lines above the letters
+color-features-export-psd-text-loss-gradients = gradients
+color-features-export-psd-text-loss-outlines = extra outlines
+color-features-export-psd-text-loss-bend = bends
+color-features-export-psd-text-loss-perspective = perspective
+color-features-export-psd-text-loss-path-side = side of the path
+color-features-export-psd-text-loss-balloon-shape = fit to the balloon
+color-features-export-psd-text-loss-box-align = position in the box
+color-features-export-psd-text-loss-crop = crop
+color-features-export-psd-text-loss-filters = filters
 color-features-export-psd-image-object = Image on { $layer } is saved as pixels.
 color-features-export-psd-paper = { $layer } is saved as pixels.
 color-features-export-psd-generator = { $effect } on { $layer } is saved as pixels.
@@ -449,3 +467,22 @@ color-features-export-psd-perspective-guides-dropped = { $count ->
     [one] 1 perspective guide won’t be saved in the PSD.
    *[other] { $count } perspective guides won’t be saved in the PSD.
 }
+
+color-features-export-svg-text = Text
+color-features-export-svg-text-keep = Text stays text
+color-features-export-svg-text-shapes = Text as shapes
+color-features-export-svg-changes-title = Text in SVG
+color-features-export-svg-kept-as-text = All text stays text.
+color-features-export-svg-reason-as-shapes = Text on { $layer } is saved as shapes.
+color-features-export-svg-reason-scaled-slanted = Scaled or slanted letters on { $layer } become shapes.
+color-features-export-svg-reason-letter-order = Letters on { $layer } that lie over each other in your own order become shapes.
+color-features-export-svg-reason-shared-outline = Text on { $layer } with one outline around all letters becomes shapes.
+color-features-export-svg-reason-bend = Bent text on { $layer } becomes shapes.
+color-features-export-svg-reason-perspective = Perspective text on { $layer } becomes shapes.
+color-features-export-svg-reason-grid-warp = Warped text on { $layer } becomes shapes.
+color-features-export-svg-reason-settled = Text on { $layer } that can’t be edited becomes shapes.
+color-features-export-svg-reason-hidden-or-faded = Hidden or transparent letters on { $layer } become shapes.
+color-features-export-svg-reason-complex-paint = Text on { $layer } with layered or gradient fills becomes shapes.
+color-features-export-svg-reason-readings = Reading guides on { $layer } become shapes.
+color-features-export-svg-reason-emphasis = Emphasis marks on { $layer } become shapes.
+color-features-export-svg-reason-optical-kerning = Optically spaced text on { $layer } becomes shapes.

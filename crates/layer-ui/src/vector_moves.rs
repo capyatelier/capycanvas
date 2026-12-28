@@ -1,8 +1,8 @@
 use super::*;
-use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathItem, Position, Record, VectorIndex, VectorObject}}};
+use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathGeometry, PathItem, Position, Record, VectorIndex, VectorObject}}};
 use layer_render::CursorSegment;
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, sync::Arc};
-use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, transform_frame::{Frame, FrameHandle, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
+use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, text_convert::CONVERSIONS, transform_frame::{Frame, FrameHandle, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
 
 pub(super) const JOIN_TOLERANCE_PX: f64 = 6.;
 pub(super) const PICK_FINGER_PT: f64 = 12.;
@@ -41,15 +41,16 @@ impl VectorTaps {
 enum Gesture {
     Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, narrowed_from: Option<BTreeSet<ItemId>> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
-    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Vec<Position>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, strayed: bool },
+    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, strayed: bool },
+    Bracket { end: bool, foot: [f64; 2], start: [f64; 2], moved: bool },
 }
 
 #[derive(Clone, Default)]
 pub(super) struct SelectedPaths { bounds: Option<[f64; 4]>, count: usize, closable: bool, joinable: usize, compound: bool, styles: Option<PathStyles> }
 impl SelectedPaths {
-    fn of(paths: &[(Position, &PathItem)]) -> Self {
+    fn of(paths: &[(Position, &PathItem)], transform: Affine64) -> Self {
         let facts = paths.iter().fold(Self::default(), |facts, (_, path)| Self {
-            bounds: Some(layer_core::authored::vector::union(facts.bounds, path.visual_bounds())),
+            bounds: Some(layer_core::authored::vector::union(facts.bounds, path.visual_bounds_transformed(transform))),
             count: facts.count + 1,
             closable: facts.closable || path.can_close(),
             joinable: facts.joinable + usize::from(path.joinable()),
@@ -93,9 +94,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let scene = doc.scene();
         let object = scene.vector_layer(layer)?.clone();
         let frame = move_layer.and_then(|_| self.vector_frame()).map(|f| (f, f64::from(self.ruler_reach())));
-        let (point_handles, edited_paths) = if points_layer.is_some() { self.vector_points_hit_data(&object) } else { (Vec::new(), Vec::new()) };
+        let offset = scene.occurrence_offset64(layer);
+        let (point_handles, edited_paths) = if points_layer.is_some() { self.vector_points_hit_data(&self.text_curve(layer).unwrap_or_else(|| object.clone())) } else {
+            (self.text_bracket_grips().into_iter().map(|at| [at[0] - offset[0], at[1] - offset[1]]).collect(), Vec::new())
+        };
         Some(super::canvas_hits::VectorHit {
-            object, offset: scene.occurrence_offset64(layer), reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
+            object, offset, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
             frame, point_handles, edited_paths,
         })
     }
@@ -117,7 +121,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let object = self.engine.document().scene().vector_layer(selection.layer)?;
         let mut cached = self.vector_moves.selected.borrow_mut();
         if !cached.as_ref().is_some_and(|(root, items, _)| root.same_root(object) && Arc::ptr_eq(items, &selection.items)) {
-            *cached = Some((object.clone(), selection.items.clone(), SelectedPaths::of(&object.selected_paths(&selection.items))));
+            *cached = Some((object.clone(), selection.items.clone(), SelectedPaths::of(&object.selected_paths(&selection.items), object.transform())));
         }
         cached.as_ref().map(|(_, _, facts)| facts.clone())
     }
@@ -129,25 +133,30 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn selected_vector_bounds(&self) -> Option<[f32; 4]> {
         let selection = self.selected_vector_items()?;
-        let [x0, y0, x1, y1] = self.selected_path_facts()?.bounds?;
-        let [ox, oy] = self.engine.document().scene().occurrence_offset64(selection.layer);
+        self.vector_items_bounds(selection.layer, &selection.items)
+    }
+    pub(super) fn vector_items_bounds(&self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> Option<[f32; 4]> {
+        let scene = self.engine.document().scene();
+        let [x0, y0, x1, y1] = self.selected_path_facts().filter(|_| self.selected_vector_items().is_some_and(|selection| selection.layer == layer && *selection.items == *items)).and_then(|f| f.bounds)
+            .or_else(|| scene.vector_layer(layer)?.items_bounds(items))?;
+        let [ox, oy] = scene.occurrence_offset64(layer);
         Some([(x0 + ox) as f32, (y0 + oy) as f32, (x1 + ox) as f32, (y1 + oy) as f32])
     }
     pub(super) fn vector_frame(&self) -> Option<Frame> {
         let selection = self.selected_vector_items()?;
-        let [x0, y0, x1, y1] = self.selected_path_facts()?.bounds?;
+        let [x0, y0, x1, y1] = self.selected_path_facts().and_then(|f| f.bounds)
+            .or_else(|| self.engine.document().scene().vector_layer(selection.layer)?.items_bounds(&selection.items))?;
         let [ox, oy] = self.engine.document().scene().occurrence_offset64(selection.layer);
         let (min, size) = ([x0 + ox, y0 + oy], [(x1 - x0).max(1e-3), (y1 - y0).max(1e-3)]);
-        Some(Frame { unit: Affine64([size[0], 0., 0., size[1], min[0], min[1]]), pivot: [min[0] + size[0] * 0.5, min[1] + size[1] * 0.5] })
+        Some(Frame { unit: Affine64([size[0], 0., 0., size[1], min[0], min[1]]), pivot: [min[0] + size[0] * 0.5, min[1] + size[1] * 0.5], corners: None })
     }
     fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap_item: Option<ItemId>) -> Option<Gesture> {
         let frame = self.vector_frame()?;
         let handle = frame.hit(point, f64::from(self.ruler_reach())).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
         let items = self.selected_vector_items()?.items.clone();
         let original = self.engine.document().scene().vector_layer(layer)?.clone();
-        let paths = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
         self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
-        Some(Gesture::Transform { layer, items, paths, frame, handle, press: point, original, latest: None, delta: None, tap_item, strayed: false })
+        Some(Gesture::Transform { layer, items, frame, handle, press: point, original, latest: None, delta: None, tap_item, strayed: false })
     }
     pub(super) fn sync_vector_transform(&mut self) {
         let Some(Gesture::Transform { latest, .. }) = &mut self.vector_moves.gesture else { return };
@@ -264,11 +273,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_vector_move();
                 let Some(layer) = self.vector_move_layer() else { return Ok(false) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
+                let reach = self.vector_pick_reach(event.tool);
+                if self.choose_text_path(point, reach)? {
+                    self.vector_taps.drained = Some((dev, event.device_id));
+                    return Ok(true);
+                }
+                if let Some((end, foot)) = self.text_bracket_at(point) {
+                    self.vector_taps.clear_sequence();
+                    self.vector_moves.gesture = Some(Gesture::Bracket { end, foot, start: point, moved: false });
+                    return Ok(true);
+                }
                 let doc = self.engine.document();
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
                 let offset = doc.scene().occurrence_offset64(layer);
                 let local = [point[0] - offset[0], point[1] - offset[1]];
-                let reach = self.vector_pick_reach(event.tool);
                 let hit = self.vector_moves.index.borrow_mut().hit(object, local, reach);
                 let adding = self.interaction.modifiers.shift;
                 let alt = self.interaction.modifiers.alt;
@@ -329,6 +347,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.vector_taps.sequence.moved(dev, event.device_id, tap_pos, event.timestamp_ns);
                 }
                 let Some(gesture) = &mut self.vector_moves.gesture else { return Ok(false) };
+                if let Gesture::Bracket { end, foot, start, moved } = gesture {
+                    *moved |= distance(*start, point) > drag_threshold;
+                    let slides = moved.then_some((*end, [point[0] + foot[0], point[1] + foot[1]]));
+                    if let Some((end, foot)) = slides { self.slide_selected_text(end, foot)?; }
+                    if event.phase == PenPhase::Up { self.finish_vector_move(None)?; }
+                    return Ok(true);
+                }
                 let mut motion = None;
                 let mut clear_click = false;
                 let mut apply_transform = false;
@@ -348,6 +373,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                     Gesture::Marquee { end, .. } => *end = point,
+                    Gesture::Bracket { .. } => (),
                     Gesture::Transform { press, latest, delta, tap_item, strayed, .. } => {
                         let mut active = true;
                         if tap_item.is_some() {
@@ -356,6 +382,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 clear_click = true;
                             }
                             active = *strayed || delta.is_some();
+                        } else if point == *press {
+                            active = delta.is_some();
                         }
                         if active {
                             if event.phase == PenPhase::Move { *latest = Some((point, modifiers)); } else { apply_transform = true; }
@@ -384,8 +412,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn preview_vector_copies(&mut self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> Result<(Arc<BTreeSet<ItemId>>, Option<VectorObject>), String> {
         let doc = self.engine.document();
         let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
-        let (copies, records) = object.copies(items, &object)?;
-        let edit = doc.vector_object_edit(layer, object.insert_front(records)).map_err(|e| e.to_string())?;
+        let (copies, updated) = object.copy_items_into(items, &object, None)?;
+        let edit = doc.vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
         self.engine.preview_edit(edit).map_err(|e| e.to_string())?;
         Ok((Arc::new(copies), Some(object)))
     }
@@ -397,9 +425,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_nudge(&mut self, key: &str, pressed: bool, allowed: bool, modifiers: Modifiers) -> Result<bool, String> {
         let held = match &self.vector_moves.gesture { Some(Gesture::Drag { nudge: Some(held), .. }) => Some(held.clone()), _ => None };
         if !pressed { return if held.as_deref() == Some(key) { self.finish_vector_move(None).map(|()| true) } else { Ok(false) }; }
+        if allowed && key == "escape" && self.cancel_text_path_choice() { self.refresh_tools(); return Ok(true); }
         if allowed && key == "escape" && held.is_some() { return Ok(self.cancel_vector_move()); }
         if allowed && !modifiers.command && !modifiers.alt && !modifiers.shift && self.vector_moves.gesture.is_none() && self.selected_vector_items().is_some() && self.editing_vector_layer().is_some() {
             match (key, self.layer_interaction.tool) {
+                ("enter", LayerCanvasTool::Move) if self.only_texts_selected() => return self.edit_selected_text().map(|()| true),
                 ("escape", LayerCanvasTool::EditPoints) | ("enter", LayerCanvasTool::Move) => {
                     let tool = if key == "enter" { LayerCanvasTool::EditPoints } else { LayerCanvasTool::Move };
                     return self.object_tool(tool).map(|()| true);
@@ -429,7 +459,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(gesture) = self.vector_moves.gesture.take() else { return false };
         self.vector_taps.clear_sequence();
         self.engine.backend_mut().set_vector_motion(None);
-        if let Gesture::Drag { layer, original, .. } = gesture { let _ = self.restore_vector_original(layer, original); }
+        match gesture {
+            Gesture::Drag { layer, original, .. } => { let _ = self.restore_vector_original(layer, original); }
+            Gesture::Bracket { moved: true, .. } => { self.cancel_pending_text_edit(); }
+            _ => (),
+        }
         self.layer_interaction.changed = true;
         true
     }
@@ -470,7 +504,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
                 }
                 let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
-                let moved = object.transform_items(&items, Affine64([1., 0., 0., 1., offset[0], offset[1]]), true).map_err(str::to_string)?;
+                let local = object.layer_to_local_delta(Affine64([1., 0., 0., 1., offset[0], offset[1]]));
+                let moved = object.transform_items(&items, local, true).map_err(str::to_string)?;
                 let copied = original.is_some();
                 self.restore_vector_original(layer, original)?;
                 let edit = self.engine.document().vector_object_edit(layer, moved).map_err(|e| e.to_string())?;
@@ -486,11 +521,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.complete_vector_move_tap(layer, release, tap_item, narrowed_from, true)
             })(),
-            Gesture::Transform { layer, paths, original, delta: Some(delta), .. } => (|| {
+            Gesture::Transform { layer, items, original, delta: Some(delta), .. } => (|| {
                 self.vector_taps.clear_sequence();
                 let [ox, oy] = self.engine.document().scene().occurrence_offset64(layer);
-                let local = translation([-ox, -oy]).compose(delta).compose(translation([ox, oy]));
-                let transformed = original.transform_paths(&paths, local, !self.state.settings.keep_outline_widths).map_err(str::to_string)?;
+                let local = original.layer_to_local_delta(translation([-ox, -oy]).compose(delta).compose(translation([ox, oy])));
+                let scale_widths = !self.state.settings.keep_outline_widths;
+                let transformed = original.transform_items(&items, local, scale_widths).map_err(str::to_string)?;
                 if transformed == original { return Ok(()); }
                 let edit = self.engine.document().vector_object_edit(layer, transformed).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)
@@ -503,6 +539,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.complete_vector_move_tap(layer, release, tap_item, None, false)
                 }
             }
+            Gesture::Bracket { moved, .. } => if moved { self.commit_pending_text_edit().map(|_| ()) } else { Ok(()) },
             Gesture::Marquee { layer, start, end, adding } => {
                 self.vector_taps.clear_sequence();
                 let reach = self.vector_drag_threshold();
@@ -521,20 +558,25 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn selected_open_lines(&self, layer: OccurrenceHandle, point: [f64; 2], reach: f64) -> impl Iterator<Item = OpenLine> + use<R> {
         let selection = self.selected_vector_items().filter(|selection| selection.layer == layer);
-        let selected = self.engine.document().scene().vector_layer(layer).zip(selection).map(|(object, selection)| object.selected(&selection.items));
-        let mut found: Vec<_> = selected.iter().flatten().flat_map(|path| path.geometry.subpaths().iter().enumerate().filter_map(move |(subpath, line)| {
+        let selected = self.engine.document().scene().vector_layer(layer).zip(selection)
+            .map(|(object, selection)| (object.transform(), object.selected(&selection.items)));
+        let mut found: Vec<_> = selected.iter().flat_map(|(transform, paths)| paths.iter().flat_map(move |path| path.geometry.subpaths().iter().enumerate().filter_map(move |(subpath, line)| {
             let [start, end] = line.open_ends()?;
+            let [start, end] = [transform.map(start), transform.map(end)];
             let at_end = distance(end, point) <= distance(start, point);
             let [near, far] = if at_end { [end, start] } else { [start, end] };
             if distance(near, point) > reach { return None; }
             Some(OpenLine { path: path.released().ok()?.swap_remove(subpath), subpath, at_end, near, far })
-        })).collect();
+        }))).collect();
         found.sort_by(|a, b| distance(a.near, point).total_cmp(&distance(b.near, point)));
         found.into_iter()
     }
     fn continued_paths(&self, layer: OccurrenceHandle, path: &PathItem, symmetry: Option<layer_core::Symmetry>, continues: OpenLine, close: bool) -> Result<(BTreeSet<ItemId>, Vec<PathItem>), String> {
         let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let inverse = object.inverse_transform();
+        let identity = object.transform().is_identity();
         let tolerance = JOIN_TOLERANCE_PX * self.document_per_surface_pixel();
+        let local_tolerance = tolerance * inverse.max_scale();
         let far = Point { x: continues.far[0] as f32, y: continues.far[1] as f32 };
         let mut continues = Some(continues);
         let (mut longer, mut added) = (BTreeMap::new(), Vec::new());
@@ -543,11 +585,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             let far = [far.x.into(), far.y.into()];
             let twin = || self.selected_open_lines(layer, path.open_ends()?[0], tolerance).filter(|line| !longer.contains_key(&(line.path.id, line.subpath)))
                 .min_by(|a, b| { let gap = |line: &OpenLine| distance(line.far, far); gap(a).total_cmp(&gap(b)) });
-            let Some(line) = continues.take().or_else(twin) else {
-                added.push((if close { path.reaching(far)? } else { path }, copy.mirrored()));
+            let line = continues.take().or_else(twin);
+            let local_path = if identity { path } else { path.transformed(inverse, true)? };
+            let Some(line) = line else {
+                let local_far = inverse.map(far);
+                added.push((if close { local_path.reaching(local_far)? } else { local_path }, copy.mirrored()));
                 continue;
             };
-            let whole = line.path.joined_ends(&path, line.at_end, false, tolerance)?;
+            let whole = line.path.joined_ends(&local_path, line.at_end, false, local_tolerance)?;
             longer.insert((line.path.id, line.subpath), (if close { whole.closed()? } else { whole }, copy.mirrored()));
         }
         let touched: BTreeSet<_> = longer.keys().map(|(id, _)| *id).collect();
@@ -561,7 +606,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn add_paths(&mut self, layer: OccurrenceHandle, path: PathItem, symmetry: Option<layer_core::Symmetry>, continues: Option<OpenLine>, close: bool) -> Result<BTreeSet<ItemId>, String> {
         let (touched, paths) = match continues {
             Some(line) => self.continued_paths(layer, &path, symmetry, line, close)?,
-            None => (BTreeSet::new(), drawn_paths(&path, symmetry)?),
+            None => {
+                let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+                let drawn = object.into_local_paths(drawn_paths(&path, symmetry)?)?;
+                (BTreeSet::new(), drawn)
+            }
         };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
@@ -587,12 +636,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let idle = self.require_document_idle().is_ok();
         let selected = self.selected_vector_items().is_some();
         Some(match id {
-            CommandId::SelectAll if self.engine.document().scene().vector_layer(layer).is_some_and(|object| object.paths().any(|(_, path)| path.pickable())) => idle,
+            CommandId::SelectAll if self.engine.document().scene().vector_layer(layer).is_some_and(|object| !object.pickable_topmost_items().is_empty()) => idle,
             CommandId::Deselect if selected => idle,
             CommandId::ClearSelected if selected => idle && self.vector_paths_editable(),
             CommandId::ScaleRotate => idle && !self.engine.document().is_position_locked(layer),
             CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical
             | CommandId::TransformRotateLeft | CommandId::TransformRotateRight => idle && self.vector_paths_editable() && !self.engine.document().is_position_locked(layer),
+            CommandId::BendText | CommandId::DistortText => idle && self.text_shape_enabled(id),
+            CommandId::TextOnPath | CommandId::FlipTextSide => idle && self.text_path_refusal(id).is_ok(),
+            CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => idle && self.text_convert_refusal(id).is_ok(),
+            CommandId::EditPoints if self.selected_text_on_path() => idle && self.text_curve(layer).is_some(),
             CommandId::ReversePath | CommandId::DuplicateVectorPaths | CommandId::SimplifyPaths => idle && self.vector_paths_editable(),
             CommandId::SmoothPoints | CommandId::CornerPoints => {
                 idle && self.vector_paths_editable() && self.vector_point_anchor_kinds().is_some()
@@ -632,6 +685,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.vector_command_enabled(id)? || self.require_document_idle().is_err() { return None; }
         let doc = self.engine.document();
         let l = self.localization();
+        if matches!(id, CommandId::BendText | CommandId::DistortText) { return self.text_shape_refusal(id).map(|reason| l.text(reason)); }
+        if id == CommandId::EditPoints { return Some(l.text(MessageId::TEXT_RESET_SHAPE_FIRST)); }
+        if matches!(id, CommandId::TextOnPath | CommandId::FlipTextSide) { return self.text_path_refusal(id).err().flatten().map(|reason| l.text(reason)); }
+        if CONVERSIONS.contains(&id) { return self.text_convert_refusal(id).err().flatten().map(|reason| l.text(reason)); }
         if matches!(id, CommandId::ScaleRotate | CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical | CommandId::TransformRotateLeft | CommandId::TransformRotateRight)
             && let Some((lock, holder)) = doc.position_lock_holder(layer)
         {
@@ -656,7 +713,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ClearSelected if self.selected_vector_items().is_some() => {
                 Some(self.localization().text(MessageId::COMMANDS_DELETE_SELECTED_PATHS))
             }
-            CommandId::ScaleRotate if self.editing_vector_layer().is_some() => {
+            CommandId::DuplicateVectorPaths if self.only_texts_selected() => {
+                Some(self.localization().text(MessageId::RESOURCES_LAYER_MENU_DUPLICATE))
+            }
+            CommandId::ScaleRotate if self.editing_vector_layer().is_some_and(|layer| self.texts_in_reach(layer).is_empty()) => {
                 Some(self.localization().text(MessageId::TOOL_SELECT_PATHS))
             }
             _ => None,
@@ -664,7 +724,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn pickable_vector_items(&self, layer: OccurrenceHandle) -> BTreeSet<ItemId> {
         self.engine.document().scene().vector_layer(layer)
-            .map(|object| object.paths().filter(|(_, path)| path.pickable()).map(|(_, path)| path.id).collect())
+            .map(VectorObject::pickable_topmost_items)
             .unwrap_or_default()
     }
     pub(super) fn vector_command(&mut self, id: CommandId) -> Option<Result<(), String>> {
@@ -686,8 +746,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let items = self.selected_vector_items().ok_or("Select paths first")?.items.clone();
                 let doc = self.engine.document();
                 let [ox, oy] = doc.scene().occurrence_offset64(layer);
-                let local = translation([-ox, -oy]).compose(turn(frame.pivot)).compose(translation([ox, oy]));
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+                let local = object.layer_to_local_delta(translation([-ox, -oy]).compose(turn(frame.pivot)).compose(translation([ox, oy])));
                 let turned = object.transform_items(&items, local, true).map_err(str::to_string)?;
                 if turned == *object { return Ok(()); }
                 let edit = doc.vector_object_edit(layer, turned).map_err(|e| e.to_string())?;
@@ -724,15 +784,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let items = self.selected_vector_items().ok_or("Select paths first")?.items.clone();
                 let doc = self.engine.document();
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-                let (copies, records) = object.copies(&items, object)?;
-                if records.is_empty() { return Ok(()); }
-                let edit = doc.vector_object_edit(layer, object.insert_front(records)).map_err(|e| e.to_string())?;
+                let (copies, updated) = object.copy_items_into(&items, object, None)?;
+                if copies.is_empty() { return Ok(()); }
+                let edit = doc.vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)?;
                 self.select_vector_items(layer, copies).map(|_| ())
             })(),
             (CommandId::SmoothPoints, _) => self.set_selected_vector_point_kind(true),
             (CommandId::CornerPoints, _) => self.set_selected_vector_point_kind(false),
             (CommandId::SimplifyPaths, _) => self.open_simplify_paths(),
+            (CommandId::BendText | CommandId::DistortText, _) => self.open_text_shape(id),
+            (CommandId::TextOnPath | CommandId::FlipTextSide, _) => self.text_path_command(id),
+            (CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths, _) => self.convert_text(id),
             (CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath, _) => self.vector_path_operation(layer, id),
             _ => return None,
         })
@@ -742,8 +805,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tolerance = JOIN_TOLERANCE_PX * self.document_per_surface_pixel();
         let cuts = if id == CommandId::SplitPath { self.take_selected_vector_points() } else { Default::default() };
         let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let join_tolerance = tolerance * object.inverse_transform().max_scale();
         let Some((changed, selection)) = (match id {
-            CommandId::JoinPaths => object.join_paths(&items, tolerance)?.map(|(o, id)| (o, BTreeSet::from([id]))),
+            CommandId::JoinPaths => object.join_paths(&items, join_tolerance)?.map(|(o, id)| (o, BTreeSet::from([id]))),
             CommandId::MakeCompoundPath => object.compound_paths(&items)?.map(|(o, id)| (o, BTreeSet::from([id]))),
             CommandId::ReleaseCompoundPath => object.release_paths(&items)?,
             CommandId::SplitPath => object.split_paths(&cuts)?,
@@ -778,9 +842,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(selection) = self.selected_vector_items().cloned() else { return Ok(false) };
         let doc = self.engine.document();
         let object = doc.scene().vector_layer(selection.layer).ok_or("The vector layer was removed")?;
-        let changes: Vec<_> = object.positions(&selection.items).into_iter()
-            .flat_map(|(chunk, indices)| indices.into_iter().map(move |index| (layer_core::authored::vector::Position { chunk: chunk as u32, index: index as u32 }, None))).collect();
-        let edit = doc.vector_object_edit(selection.layer, object.replace(changes)).map_err(|e| e.to_string())?;
+        let removed = object.remove_items(&selection.items).map_err(str::to_string)?;
+        let edit = doc.vector_object_edit(selection.layer, removed).map_err(|e| e.to_string())?;
         self.layer_edit(edit)?;
         Ok(true)
     }
@@ -794,10 +857,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let slop = self.vector_pick_reach(event.tool);
         let Some(pos) = self.vector_moves.index.borrow_mut().hit_position(object, local, slop) else { return };
         let Some(path) = object.record(pos).and_then(layer_core::authored::vector::Record::path) else { return };
+        self.append_lit_path(&path.geometry, translation([ox, oy]).compose(object.transform()), segments);
+    }
+    pub(super) fn append_lit_path(&self, geometry: &PathGeometry, to_canvas: Affine64, segments: &mut Vec<CursorSegment>) {
         let map = self.document_to_logical();
-        let point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });
-        let tolerance = 0.5 / f64::from(self.state.camera.zoom.max(1e-3));
-        for segment in path.geometry.segments() {
+        let point = |p: [f64; 2]| { let [x, y] = to_canvas.map(p); map(Point { x: x as f32, y: y as f32 }) };
+        let tolerance = 0.5 / (f64::from(self.state.camera.zoom.max(1e-3)) * to_canvas.max_scale().max(1e-3));
+        for segment in geometry.segments() {
             let mut last = point(segment.from);
             segment.flatten(tolerance, |p, _| {
                 let next = point(p);

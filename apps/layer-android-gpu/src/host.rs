@@ -319,6 +319,10 @@ impl HostServices for AndroidHostServices {
         Ok(Some(layer_ui_owner::SettingsStore::file_or_earlier(self.roots.settings(), self.earlier_settings.clone())))
     }
 
+    fn device_fonts(&self) -> Option<layer_ui_owner::DeviceFonts> {
+        Some(layer_ui_owner::DeviceFonts)
+    }
+
     fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
         Some(self.packaged_files.clone())
     }

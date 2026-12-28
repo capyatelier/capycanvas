@@ -12,6 +12,7 @@ pub enum CanvasSystemCursor {
     ZoomOut,
     Crosshair,
     EwResize,
+    Text,
 }
 impl CanvasSystemCursor {
     pub const fn new(navigation: Option<NavigationMode>, fill_threshold_drag: bool) -> Self {
@@ -33,6 +34,7 @@ impl CanvasSystemCursor {
             Self::ZoomOut => "zoom-out",
             Self::Crosshair => "crosshair",
             Self::EwResize => "ew-resize",
+            Self::Text => "text",
         }
     }
 }

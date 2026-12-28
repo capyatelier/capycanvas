@@ -270,6 +270,9 @@ pub fn wrapped_caption_lines(text: &str, max_width: f32, style: ctk::TypeStyle, 
         } else {
             line_w = if line_w > 0.0 { line_w + space_w + word_w } else { word_w };
         }
+        let broken = (line_w / max_width).ceil().max(1.0) - 1.0;
+        lines += broken as usize;
+        line_w -= broken * max_width;
     }
     lines.min(max_lines)
 }
@@ -359,9 +362,12 @@ impl<'a> PropertyPanelLayout<'a> {
         };
         let controls = Rect::new(content.x, controls_y, content.width, 0.);
         let content_height = properties_content_height(props, content.width, m, action_rows).max(viewport.height);
+        let max_choice_label = ((content.width - m.spacing.sm) * 0.45)
+            .max(m.control_height)
+            .min((content.width - m.control_height - m.spacing.sm).max(0.));
         let choice_label_width = props.controls.iter().filter(|c| matches!(c.kind, PropertyKind::Choice { .. }))
             .map(|c| super::controls::measure_text_width_shared(&c.label, m.typography.body).ceil())
-            .fold(0., f32::max).min((content.width - m.control_height - m.spacing.sm).max(0.));
+            .fold(0., f32::max).min(max_choice_label);
         Some(Self { viewport, title, layer_type, add_filter, actions, import_note, histogram, controls, choice_label_width, content_height })
     }
 }
@@ -401,6 +407,23 @@ impl PropertyControlRects {
     }
 }
 
+pub fn visit_font_notes<'a>(control: &'a layer_ui::PropertyControl, row: Rect, m: &CapyMetrics, mut visit: impl FnMut(&'a str, bool, Rect)) -> f32 {
+    let Some(font) = &control.font else { return 0. };
+    let (caption, top) = (m.typography.caption, row.y + properties_control_height(&control.kind, m));
+    let mut y = top;
+    for note in &font.notes {
+        let height = wrapped_caption_lines(note, row.width, caption, prm::FONT_NOTE_LINES) as f32 * caption.line_height;
+        visit(note, false, Rect::new(row.x, y, row.width, height));
+        y += height + m.spacing.sm;
+    }
+    if let Some(label) = &font.original {
+        let width = (super::controls::measure_text_width_shared(label, caption).ceil() + m.spacing.md * 2.).min(row.width);
+        visit(label, true, Rect::new(row.x, y, width, m.control_height));
+        y += m.control_height + m.spacing.sm;
+    }
+    y - top
+}
+
 pub fn properties_control_height(kind: &PropertyKind, m: &CapyMetrics) -> f32 {
     match kind {
         PropertyKind::Number { .. } => m.slider_row_height() + m.spacing.sm,
@@ -423,7 +446,8 @@ pub fn visit_property_controls(
             y += prm::SECTION_HEIGHT;
             (sec, r)
         });
-        let height = properties_control_height(&control.kind, m);
+        let field = properties_control_height(&control.kind, m);
+        let height = field + visit_font_notes(control, Rect::new(rect.x, y, rect.width, field), m, |_, _, _| {});
         visit(idx, control, Rect::new(rect.x, y, rect.width, height), section);
         y += height;
     }
@@ -440,7 +464,7 @@ fn properties_content_height(props: &LayerPropertiesView, content_width: f32, m:
         + (m.control_height + row_gap) * (usize::from(has_type) + action_rows) as f32
         + note_height
         + hist_height
-        + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {}) - trailing_gap
+        + visit_property_controls(props, m, Rect::new(0., 0., content_width, 0.), |_, _, _, _| {}) - trailing_gap
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -2689,7 +2713,7 @@ mod tests {
     #[test]
     fn properties_measurement_uses_the_same_section_and_row_geometry_as_paint() {
         let make = |section: Option<&str>, kind, value: layer_core::EffectValue| layer_ui::PropertyControl {
-            curve: None, gradient: None, paper: None, page: None, plot: Vec::new(),
+            curve: None, gradient: None, paper: None, font: None, page: None, plot: Vec::new(),
             key: String::new(), label: String::new(), section: section.map(str::to_owned),
             section_id: None, kind, default: value.clone(), value, modified: false, color_action: None, disabled: false,
         };
@@ -2726,7 +2750,7 @@ mod tests {
         use layer_ui::{DrawerScale, NumericControl, NumericKind};
 
         let control = |key: &str, label: &str, kind, value: layer_core::EffectValue| layer_ui::PropertyControl {
-            curve: None, gradient: None, paper: None, page: None, plot: Vec::new(),
+            curve: None, gradient: None, paper: None, font: None, page: None, plot: Vec::new(),
             key: key.into(), label: label.into(), section: None, section_id: None,
             kind, default: value.clone(), value, modified: false, color_action: None, disabled: false,
         };
@@ -2811,6 +2835,34 @@ mod tests {
                 rects.primary, blend_row
             );
         }
+    }
+
+    #[test]
+    fn long_choice_label_preserves_choice_button_room_in_narrow_panel() {
+        let choice = |key: &str, label: &str| layer_ui::PropertyControl {
+            curve: None, gradient: None, paper: None, font: None, page: None, plot: Vec::new(),
+            key: key.into(), label: label.into(), section: None, section_id: None,
+            kind: PropertyKind::Choice { options: vec!["Automatic".into()].into() },
+            default: layer_core::EffectValue::Choice(0), value: layer_core::EffectValue::Choice(0),
+            modified: false, color_action: None, disabled: false,
+        };
+        let props = LayerPropertiesView {
+            controls: vec![
+                choice("text_font", "Font"),
+                choice("text_punctuation_width", "Punctuation width (mixed)"),
+            ],
+            ..Default::default()
+        };
+        let theme = CapyTheme::default();
+        let layout = PropertyPanelLayout::compute(Rect::new(0., 0., 230., 400.), &props, &theme).unwrap();
+        let content_width = layout.controls.width;
+        let rects = PropertyControlRects::compute(
+            Rect::new(0., 0., content_width, theme.metrics.control_height),
+            &props.controls[0],
+            &theme.metrics,
+            layout.choice_label_width,
+        );
+        assert!(rects.primary.width >= content_width * 0.50);
     }
 
     struct TestComp<F>(Option<F>);

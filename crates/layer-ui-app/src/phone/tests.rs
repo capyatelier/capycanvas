@@ -214,6 +214,21 @@ impl SwitcherFixture {
     }
 }
 
+#[test]
+fn a_sheet_takes_the_place_of_the_keyboard_while_typing_on_the_canvas() {
+    let mut h = PhoneHarness::new(Platform::Android, [360., 780.], 2., WorkspacePreset::Illustrator);
+    let keyboard = |h: &mut PhoneHarness| {
+        crate::canvas_text::tests::typing(&mut h.snap, "words", 5);
+        h.host.update_snapshot(h.snap.clone(), h.now);
+        h.host.ime_state().enabled
+    };
+    assert!(keyboard(&mut h));
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Properties } }]);
+    assert!(h.snap.active_phone_sheet.is_some() && !keyboard(&mut h), "Aa shows its settings where the keyboard was");
+    h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+    assert!(h.snap.active_phone_sheet.is_none() && keyboard(&mut h), "the keyboard returns with the canvas");
+}
+
 fn to_bounds(r: ctk_scene::Rect) -> Bounds { Bounds { x: r.x, y: r.y, width: r.width, height: r.height } }
 
 fn text_runs(built: &crate::BuiltScene) -> Vec<String> {

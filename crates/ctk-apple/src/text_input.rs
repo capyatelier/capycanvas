@@ -50,6 +50,29 @@ pub(crate) fn insert_text(composer: &ImeComposer, text: String, replacement: Opt
     edits
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CaretSlide { at: [f64; 2] }
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+impl CaretSlide {
+    const LETTER: f64 = 10.;
+    const LINE: f64 = 28.;
+
+    pub(crate) fn new(at: [f64; 2]) -> Self { Self { at } }
+
+    pub(crate) fn moved(&mut self, to: [f64; 2]) -> Vec<TextInput> {
+        let mut keys = Vec::new();
+        for (axis, step, [back, on]) in [(1, Self::LINE, [KEYSYM_UP, KEYSYM_DOWN]), (0, Self::LETTER, [KEYSYM_LEFT, KEYSYM_RIGHT])] {
+            let steps = ((to[axis] - self.at[axis]) / step).trunc();
+            self.at[axis] += steps * step;
+            let key = KeyPress { keysym: if steps < 0. { back } else { on }, utf8: String::new(), modifiers: no_modifiers() };
+            keys.extend(std::iter::repeat_n(TextInput::Key(key.into()), steps.abs() as usize));
+        }
+        keys
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyCode {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -186,6 +209,19 @@ mod tests {
         assert_eq!(insert_text(&composer, "x".into(), Some(NOT_FOUND..NOT_FOUND)), [TextInput::Edit(ImeEdit::Commit("x".into()))]);
         assert!(matches!(insert_text(&composer, "\n".into(), None)[..], [TextInput::Key(KeyEvent::Press { key: KeyPress { keysym: KEYSYM_RETURN, .. }, .. })]));
         assert!(matches!(delete_backward(), TextInput::Key(KeyEvent::Press { key: KeyPress { keysym: KEYSYM_BACKSPACE, .. }, .. })));
+    }
+
+    #[test]
+    fn sliding_on_the_space_bar_walks_the_caret_by_letters_and_lines() {
+        let mut slide = CaretSlide::new([100., 40.]);
+        let mut keys = |to| slide.moved(to).into_iter().map(|input| match input {
+            TextInput::Key(KeyEvent::Press { key, .. }) => key.keysym,
+            other => panic!("{other:?}"),
+        }).collect::<Vec<_>>();
+        assert_eq!(keys([109., 40.]), []);
+        assert_eq!(keys([121., 42.]), [KEYSYM_RIGHT; 2]);
+        assert_eq!(keys([119., 69.]), [KEYSYM_DOWN]);
+        assert_eq!(keys([89., 40.]), [KEYSYM_UP, KEYSYM_LEFT, KEYSYM_LEFT, KEYSYM_LEFT]);
     }
 
     #[test]

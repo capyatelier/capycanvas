@@ -540,6 +540,7 @@ fn complete_settings()->Settings {
     value["gallery_order"]=json!({"art/":["art/Harbour.capy","/Studies"]});
     value["gallery_files"]="drawings".into();
     value["drawing_hand"]="left".into();
+    value["fonts"]=json!({"favorites":[{"font":"comic-neue","like":"Comic Sans MS"}],"recent":[{"font":"bangers"}],"groups":{"bangers":crate::fonts::FontGroup::Comic}});
     value["ignore_fingers_on_controls"]=true.into();
     let quick_menu = crate::QuickMenu {
         id: crate::STARTER_QUICK_MENU_ID,
@@ -616,6 +617,8 @@ const SETTINGS_STRUCTS:&[StructPair]=&[
     ("PaperSetup","/new_document/setups/0/setup/paper",struct_fields::<PaperSetup>),
     ("RgbColor","/new_document/last/paper/color",struct_fields::<layer_core::color::RgbColor>),
     ("RgbColor","/new_document/setups/0/setup/paper/color",struct_fields::<layer_core::color::RgbColor>),
+    ("FontMemory","/fonts",struct_fields::<crate::fonts::FontMemory>),
+    ("FontPick","/fonts/favorites/0",struct_fields::<crate::fonts::FontPick>),
 ];
 const EXPORT_STRUCTS:&[StructPair]=&[("ExportPresets","",struct_fields::<crate::ExportPresets>)];
 const SESSION_STRUCTS:&[StructPair]=&[("SessionDocumentState","",struct_fields::<SessionDocumentState>)];

@@ -50,6 +50,14 @@ pub fn filter_preview_pool() -> TexturePoolSpec {
     TexturePoolSpec::LruPool { pool_id: TextureNamespace::FilterPreview.id(), base_texture_id: TextureNamespace::FilterPreview.texture_base(), capacity: 64 }
 }
 
+pub fn font_picture_key(pick: &layer_ui::fonts::FontPick, sample: u64, [width, height]: [u32; 2]) -> TextureKey {
+    TextureKey { namespace: TextureNamespace::FontPicture.id(), id: ctk::hash_key(pick), sub_id: 0, revision: sample << 32 | u64::from(width) << 16 | u64::from(height) }
+}
+
+pub fn font_picture_pool() -> TexturePoolSpec {
+    TexturePoolSpec::LruPool { pool_id: TextureNamespace::FontPicture.id(), base_texture_id: TextureNamespace::FontPicture.texture_base(), capacity: 48 }
+}
+
 pub fn brush_swatch_key(brush_id: u32, width: u32, height: u32, rev: u64) -> TextureKey {
     TextureKey {
         namespace: TextureNamespace::BrushSwatch.id(),
@@ -283,6 +291,12 @@ pub trait HostServices: Send + Sync + 'static {
     }
     fn paper_store(&self) -> Result<Option<layer_host::PaperStore>, String> {
         self.storage_roots().map(layer_host::PaperStore::in_roots)
+    }
+    fn font_store(&self) -> Result<Option<layer_host::FontStore>, String> {
+        self.storage_roots().map(layer_host::FontStore::in_roots)
+    }
+    fn device_fonts(&self) -> Option<layer_host::DeviceFonts> {
+        None
     }
     fn packaged_files(&self) -> Option<layer_host::PackagedFiles> {
         None
@@ -1134,6 +1148,7 @@ pub struct CapyCtkApp {
     navigator: Option<(u64, NavigatorOverviewSpec)>,
     filter_preview_demand: FilterPreviewDemand,
     filter_preview_dirty: bool,
+    font_picture_demand: layer_ui_app::FontPictureDemand,
     chrome: Arc<CapyChrome>,
     owner: OwnerSender,
     env_dark_override: Option<bool>,
@@ -1174,6 +1189,7 @@ impl CapyCtkApp {
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
             filter_preview_dirty: false,
+            font_picture_demand: layer_ui_app::FontPictureDemand::default(),
             chrome,
             owner,
             env_dark_override: dark_theme_override_from_env(),
@@ -1650,6 +1666,7 @@ impl CtkApp for CapyCtkApp {
             AppEvent::TextureReleased { texture_id } => {
                 self.host.release_gallery_thumb(texture_id);
                 self.host.release_layer_thumbnail(texture_id);
+                self.host.release_font_picture(texture_id);
                 NotifyOutcome::default()
             }
             AppEvent::TextureReady { key, texture_id } => {
@@ -1670,6 +1687,10 @@ impl CtkApp for CapyCtkApp {
                     Some(TextureNamespace::StrokePad) if Some(key.id) == self.pad_token => self.host.set_brush_pad(Some(texture_id)),
                     Some(TextureNamespace::FilterPreview) => {
                         self.filter_preview_dirty |= self.host.set_filter_preview_texture(key.id, texture_id);
+                    }
+                    Some(TextureNamespace::FontPicture) => {
+                        let side = |shift: u32| (key.revision >> shift & 0xFFFF) as f32 / layer_ui::font_pictures::FONT_PICTURE_SCALE;
+                        self.host.set_font_picture(key.id, layer_ui_app::FontPictureTexture { sample: key.revision >> 32, texture: texture_id, size: [side(16), side(0)] });
                     }
                     Some(TextureNamespace::LayerThumb) => self.host.set_layer_thumbnail(
                         key.sub_id >> 1,
@@ -1939,6 +1960,11 @@ impl CtkApp for CapyCtkApp {
                 self.filter_preview_demand = demand.clone();
                 actions.push(CapyAction(OwnerMsg::SetFilterPreviewDemand(demand)));
             }
+        }
+        if self.font_picture_demand != built.panels.requested_font_pictures {
+            if built.panels.requested_font_pictures.rows.is_empty() { self.host.forget_font_pictures(); }
+            self.font_picture_demand = built.panels.requested_font_pictures;
+            actions.push(CapyAction(OwnerMsg::SetFontPictureDemand(self.font_picture_demand.clone())));
         }
         match built.panels.navigator_overviews.first().copied() {
             None => if self.navigator.take().is_some() {

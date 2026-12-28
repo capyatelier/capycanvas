@@ -193,7 +193,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let on_paint = self.vector_paths.draft.as_ref().is_some_and(|draft| draft.paint.is_some());
         let preview = self.drafted_path(self.vector_paths.closing)?.filter(|_| !on_paint).map(|(owner, path, symmetry)| {
             self.vector_paths.revision += 1;
-            drawn_paths(&path, symmetry).map(|paths| layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_paths.revision })
+            let object = self.engine.document().scene().vector_layer(owner);
+            let paths = drawn_paths(&path, symmetry)?;
+            let paths = match object { Some(object) => object.into_local_paths(paths)?, None => paths };
+            Ok::<_, &'static str>(layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_paths.revision })
         }).transpose()?;
         self.engine.backend_mut().set_vector_preview(preview);
         Ok(())

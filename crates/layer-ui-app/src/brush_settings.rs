@@ -697,20 +697,20 @@ fn paint_panel(
     let library_header = (view.page == LibraryPage::Library).then(|| {
         view.library
             .as_deref()
-            .map(|l| (l.eyebrow.as_ref(), Some(loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH)), true))
+            .map(|l| (l.eyebrow.as_ref(), Some(loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH)), Some(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU)))
             .or_else(|| {
                 view.drawer_picker.as_deref().map(|p| {
                     (
                         p.title.as_ref(),
-                        p.picker.has_search().then(|| loc.text(layer_ui::MessageId::WORKSPACE_PICKER_SEARCH_HINT)),
-                        false,
+                        p.picker.has_search().then(|| loc.text(p.picker.search_hint())),
+                        p.picker.adds().then_some(layer_ui::MessageId::FONTS_ADD),
                     )
                 })
             })
     }).flatten();
-    if let Some((title, lib_search, show_add)) = library_header {
+    if let Some((title, lib_search, add)) = library_header {
         let compact = view.narrow;
-        let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
+        let add_tip = add.map(|tip| loc.text(tip));
         let search_open = lib_search.is_some() && state.brush_settings.library.search_open;
         let search_clear = search_open.then(|| tool(
             BrushItem::SearchToggle,
@@ -722,8 +722,9 @@ fn paint_panel(
         if let Some(hint) = lib_search.as_deref().filter(|_| !search_open) {
             tools.push(tool(BrushItem::SearchToggle, hint, "system-search-symbolic", true));
         }
-        if show_add {
-            tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
+        let field_takes_its_place = search_open && view.drawer_picker.is_some();
+        if let Some(tip) = add_tip.as_ref().filter(|_| !field_takes_its_place) {
+            tools.push(tool(BrushItem::Add, tip, "layer-plus-symbolic", true));
         }
         if view.closes_from_header() {
             tools.push(close);
@@ -970,6 +971,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::EditLastStroke, _) => ui(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }),
         (B::ResetAll, _) => view.has_changes.then(|| scoped(BrushSettingsAction::ResetAll)).flatten(),
         (B::Add, _) => {
+            if view.drawer_picker.is_some() { return ui(UiAction::Text { action: layer_ui::TextAction::AddFont }); }
             let lib = view.library.as_ref()?;
             Some(Activation::Menu(lib.add_menu(&snap.settings.localization)))
         }
@@ -1067,9 +1069,13 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Undo, _) => return Some(if view.undo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_UNDO).to_string() } else { view.undo_tooltip.clone() }),
         (B::Redo, _) => return Some(if view.redo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_REDO).to_string() } else { view.redo_tooltip.clone() }),
         (B::Library(lib_item), _) => return crate::brush_library::tooltip(view, lib_item, loc),
-        (B::Add, _) => return Some(loc.text(M::BRUSH_LIBRARY_ADD_MENU).to_string()),
+        (B::Add, _) => return Some(loc.text(if view.drawer_picker.is_some() { M::FONTS_ADD } else { M::BRUSH_LIBRARY_ADD_MENU }).to_string()),
         (B::SearchToggle, _) => {
-            let msg = if view.page == LibraryPage::Library { M::BRUSH_LIBRARY_SEARCH } else { M::BRUSH_SETTINGS_SEARCH };
+            let msg = match view.drawer_picker.as_deref() {
+                Some(picker) => picker.picker.search_hint(),
+                None if view.page == LibraryPage::Library => M::BRUSH_LIBRARY_SEARCH,
+                None => M::BRUSH_SETTINGS_SEARCH,
+            };
             return Some(loc.text(msg).to_string());
         }
         (B::ResetAll, _) => &view.reset_label,

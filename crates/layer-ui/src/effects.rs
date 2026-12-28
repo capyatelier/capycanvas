@@ -586,6 +586,10 @@ impl LayerDrawerSizing {
         true
     }
 }
+pub(super) fn summary_pair(first: &str, second: &str, l: &Localizer) -> String {
+    let mut args = FluentArgs::new(); args.set("first", first); args.set("second", second);
+    l.format(MessageId::RESOURCES_PROPERTY_SUMMARY_PAIR, &args)
+}
 pub(super) fn property_disclosure(doc: &Document, view: &LayerPropertiesView, l: &Localizer) -> PropertyDisclosure {
     let layer = view.layer.and_then(|id| occurrence_handle(id).ok()).and_then(|id| doc.scene().occurrence(id));
     let label = if view.layer == Some(0) {
@@ -636,10 +640,7 @@ pub(super) fn property_disclosure(doc: &Document, view: &LayerPropertiesView, l:
         (note.summary.clone(), true)
     } else {
         let summary = match fields.as_slice() {
-            [first, second] => {
-                let mut args = FluentArgs::new(); args.set("first", first.as_str()); args.set("second", second.as_str());
-                l.format(MessageId::RESOURCES_PROPERTY_SUMMARY_PAIR, &args)
-            }
+            [first, second] => summary_pair(first, second, l),
             [first] => first.clone(),
             _ => String::new(),
         };
@@ -654,10 +655,19 @@ pub struct PropertyActionGroup { pub id: &'static str, pub label: String }
 #[derive(Clone,Debug,PartialEq,Serialize)]
 pub struct PropertyPageView { pub id:String, pub label:String }
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FontRowView { pub notes: Vec<Arc<str>>, pub original: Option<Arc<str>> }
+impl FontRowView {
+    pub fn choose(layer: u64) -> UiAction { UiAction::Text { action: TextAction::Fonts { beside: None, layer: Some(layer) } } }
+    pub fn use_original(layer: u64) -> UiAction {
+        UiAction::Effect { action: EffectAction::Set { layer, key: super::text_properties::TEXT_ORIGINAL_FONT.into(), value: EffectValue::Toggle(true) } }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PropertyControl {
     pub curve:Option<CurveControls>,
     pub gradient:Option<GradientControls>,
     pub paper:Option<PaperPickerView>,
+    pub font: Option<FontRowView>,
     pub page:Option<String>,
     pub plot: Vec<[f32; 2]>,
     pub key: String,
@@ -675,7 +685,7 @@ pub struct PropertyControl {
 impl PropertyControl {
     pub(super) fn new(key: &str, label: &str, kind: PropertyKind, value: EffectValue, default: EffectValue) -> Self {
         Self {
-            curve:None,gradient:None,paper:None,
+            curve:None,gradient:None,paper:None,font:None,
             page:None,
             plot: Vec::new(),
             key: key.into(),
@@ -1144,7 +1154,14 @@ pub(super) fn effect_properties(
     }
 }
 
-pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBehavior, papers: &crate::paper_library::PaperLibrary, paths: Option<&super::vector_properties::PathStyles>, l: &Localizer) -> LayerPropertiesView {
+pub(super) fn properties(
+    doc: &Document,
+    painting: layer_core::SelectionPaintBehavior,
+    papers: &crate::paper_library::PaperLibrary,
+    paths: Option<&super::vector_properties::PathStyles>,
+    text: Option<&super::text_letter_properties::TextPropertySnapshot>,
+    l: &Localizer,
+) -> LayerPropertiesView {
     let scene = doc.scene();
     let Some((handle, layer)) = doc.working.occurrence.and_then(|handle| scene.occurrence(handle).map(|layer| (handle, layer))) else {
         return LayerPropertiesView::default();
@@ -1152,6 +1169,7 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
     let vector = matches!(layer.content, OccurrenceContent::Vector(_));
     let layer_type = match layer.kind() {
         LayerKind::Paint => l.text(MessageId::RESOURCES_LAYER_TYPE_PAINT),
+        LayerKind::Object if vector && (text.is_some() || scene.vector_layer(handle).is_some_and(super::text_typing::holds_only_texts)) => l.text(MessageId::RESOURCES_LAYER_TYPE_TEXT),
         LayerKind::Object if vector => l.text(MessageId::RESOURCES_LAYER_TYPE_VECTOR),
         LayerKind::Object => Arc::from(""),
         LayerKind::Group => l.text(MessageId::RESOURCES_LAYER_TYPE_GROUP),
@@ -1205,6 +1223,7 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
         controls.extend(color_reduction::controls(layer.color_reduction, l));
     }
     controls.extend(paths.map(|paths| super::vector_properties::controls(paths, l)).unwrap_or_default());
+    controls.extend(text.map(|text| super::text_letter_properties::controls(text, l)).unwrap_or_default());
     LayerPropertiesView {
         layer: Some(token),
         description: String::new(),
@@ -1314,6 +1333,7 @@ enum PropertyBaseline {
     Trial {occurrence: OccurrenceHandle, serial: u64, value: EffectApplication},
     Occurrences {primary: OccurrenceHandle, values: Vec<(OccurrenceHandle, Occurrence)>},
     Paths {handle: OccurrenceHandle, value: layer_core::authored::vector::VectorObject},
+    Text {handle: OccurrenceHandle, value: layer_core::authored::vector::VectorObject},
     SelectionDisplay {occurrence: OccurrenceHandle, handle: SelectionHandle, value: Option<layer_core::SelectionMaskProperties>},
 }
 impl PropertyBaseline {
@@ -1326,6 +1346,8 @@ impl PropertyBaseline {
         }
         if super::vector_properties::is_path_property(key) {
             Ok(Self::Paths {handle, value: document.scene().vector_layer(handle).ok_or("Select a vector layer")?.clone()})
+        } else if super::text_letter_properties::is_text_property(key) {
+            Ok(Self::Text {handle, value: document.scene().vector_layer(handle).ok_or("Select a vector layer")?.clone()})
         } else if let Some(SourceTarget::Selection(selection)) = document.scene().source_target(handle) {
             let value = document.working.selection_overlays.properties.get(&selection).cloned();
             Ok(Self::SelectionDisplay {occurrence: handle, handle: selection, value})
@@ -1340,7 +1362,7 @@ impl PropertyBaseline {
             Self::Effect {value,..} => value.occurrence,
             Self::Trial {occurrence,..} => *occurrence,
             Self::Occurrences {primary,..} => *primary,
-            Self::Paths {handle,..} => *handle,
+            Self::Paths {handle,..} | Self::Text {handle,..} => *handle,
             Self::SelectionDisplay {occurrence,..} => *occurrence,
         }
     }
@@ -1358,7 +1380,7 @@ impl PropertyBaseline {
             Self::Occurrences {values,..} => Ok(Edit::Batch(values.iter().map(|(handle, value)| {
                 RecordChange::replace(&art.occurrences, *handle, Some(value.clone())).map(Edit::Occurrence).map_err(str::to_string)
             }).collect::<Result<Vec<_>, _>>()?)),
-            Self::Paths {handle, value} => document.vector_object_edit(*handle, value.clone()).map_err(|e| e.to_string()),
+            Self::Paths {handle, value} | Self::Text {handle, value} => document.vector_object_edit(*handle, value.clone()).map_err(|e| e.to_string()),
             Self::SelectionDisplay {handle, value, ..} => {
                 let mut working=document.working.clone();
                 match value {Some(value)=>{working.selection_overlays.properties.insert(*handle,value.clone());},None=>{working.selection_overlays.properties.remove(handle);}}
@@ -1462,6 +1484,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         match gesture.original {
             PropertyBaseline::Paths { .. } => self.end_path_preview(),
+            PropertyBaseline::Text { .. } => {
+                self.cancel_pending_text_edit();
+                return Ok(true);
+            }
             PropertyBaseline::Trial { serial, value, .. } => {
                 if self.filter_trial.as_ref().is_some_and(|trial| trial.serial == serial) {
                     let _ = self.patch_filter_trial_candidate(value, &[]);
@@ -1582,6 +1608,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         let is_trial = self.effect_gesture.as_ref().is_some_and(EffectGesture::is_trial);
+        let is_text_prop = matches!(
+            self.effect_gesture.as_ref().map(|g| &g.original),
+            Some(PropertyBaseline::Text { .. })
+        );
         match phase {
             ContactPhase::Cancel => {
                 self.cancel_effect_gesture()?;
@@ -1609,6 +1639,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContactPhase::Up if action.sets_path_property() => {
                 self.effect_gesture = None;
                 self.end_path_preview();
+                let committed = self.effect_action_ungated(action);
+                self.property_editor.commit_revision(self.engine.document().revision);
+                return committed;
+            }
+            ContactPhase::Up if is_text_prop => {
+                self.effect_gesture = None;
                 let committed = self.effect_action_ungated(action);
                 self.property_editor.commit_revision(self.engine.document().revision);
                 return committed;
@@ -2310,11 +2346,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             EffectAction::UseCurrentColor { layer, ref key }
             | EffectAction::Number { layer, ref key, .. }
             | EffectAction::Reset { layer, ref key } => {
+                if matches!(action, EffectAction::Reset { .. })
+                    && !self.is_filter_trial_target(layer)
+                    && super::text_letter_properties::is_text_property(key)
+                    && self.reset_text_property(occurrence_handle(layer)?, key)?
+                {
+                    return Ok(());
+                }
                 let value = if self.is_filter_trial_target(layer) {
                     let view = self.property_view_for(layer);
                     property_value(view, key, &action, self.state.colors.definition(), &self.state.localization)?
                 } else {
-                    let view = properties(self.engine.document(), self.state.settings.selection_painting, &self.papers, self.path_styles().as_ref(), &self.state.localization);
+                    let view = properties(
+                        self.engine.document(),
+                        self.state.settings.selection_painting,
+                        &self.papers,
+                        self.path_styles().as_ref(),
+                        self.text_properties().as_ref(),
+                        &self.state.localization,
+                    );
                     if view.layer != Some(layer) {
                         return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_SELECT_PROPERTY_LAYER).to_string());
                     }
@@ -2401,6 +2451,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if trial_serial.is_none() {
                     if super::vector_properties::is_path_property(&key) {
                         return self.set_path_property(handle, &key, &value);
+                    }
+                    if super::text_letter_properties::is_text_property(&key) {
+                        return self.set_text_property(handle, &key, &value);
                     }
                     if document.scene().effect(handle).is_none() {
                         let blends = blend_choices(layer);
@@ -2497,7 +2550,7 @@ mod resource_tests {
             let mut doc = Document::new(layer_core::authored::PortableId::random(), 32, 32, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
             let fill = occurrence_handle(2).unwrap();
             doc.apply(doc.select_occurrence_edit(fill).unwrap()).unwrap();
-            assert_eq!(properties(&doc, Default::default(), &Default::default(), None, &l).title, paper_title);
+            assert_eq!(properties(&doc, Default::default(), &Default::default(), None, None, &l).title, paper_title);
             for (kind, name, expected) in [
                 (LayerKind::Paint, "Paper", "Paper"),
                 (LayerKind::Object, "Photographs", "Photographs"),
@@ -2524,7 +2577,7 @@ mod resource_tests {
                     }
                 };
                 *selected.artwork.occurrences.get_mut(fill).unwrap() = layer_core::authored::Occurrence::new(content, name);
-                let view = properties(&selected, Default::default(), &Default::default(), None, &l);
+                let view = properties(&selected, Default::default(), &Default::default(), None, None, &l);
                 assert_eq!(view.title, expected);
                 assert_eq!(view.name, name);
                 let layer_type = match kind {

@@ -93,7 +93,7 @@ pub(crate) fn settings_bar_phone_bottom_extra(metrics: &layer_ui_kit::CapyMetric
 
 fn settings_bar_popover_options<'a>(
     snap: &layer_ui::UiSnapshot,
-    tool_key: &str,
+    bar: &CanvasBarView,
     has_position: bool,
     edit: Option<SettingsBarEditAction<'a>>,
     bottom_extra: f32,
@@ -101,7 +101,7 @@ fn settings_bar_popover_options<'a>(
     SettingsBarPopoverOptions {
         has_position,
         touch_targets: snap.settings.platform.touch_primary(),
-        has_toggle: !tool_key.starts_with("filter/"),
+        has_toggle: !bar.is_trial(),
         edit,
         bottom_extra,
     }
@@ -115,7 +115,7 @@ pub(crate) fn settings_bar_popover_spec(
     let bar = snap.bar_view(CanvasBarSlot::Settings)?;
     let tool_key = bar.key.as_deref()?;
     let count = applicable_bar_entries(bar).len();
-    Some((tool_key, count, settings_bar_popover_options(snap, tool_key, has_position, None, bottom_extra)))
+    Some((tool_key, count, settings_bar_popover_options(snap, bar, has_position, None, bottom_extra)))
 }
 
 fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -> Option<UiAction> {
@@ -437,14 +437,14 @@ impl ToolSettingsPanel {
             let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
             let bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
-            let options = settings_bar_popover_options(ctx.snapshot, tool_key, false, edit, bottom_extra);
+            let options = settings_bar_popover_options(ctx.snapshot, bar, false, edit, bottom_extra);
             let popup = SettingsBarPopover::paint_in(
                 &mut ctx.paint, ctx.theme, opener, pad, pad, [pad, 0.0], title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
         } else {
-            let options = settings_bar_popover_options(ctx.snapshot, tool_key, has_position, edit, 0.0);
+            let options = settings_bar_popover_options(ctx.snapshot, bar, has_position, edit, 0.0);
             let popup = SettingsBarPopover::paint(
                 &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(), options,
             );
@@ -545,7 +545,7 @@ impl ToolSettingsPanel {
                                     ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-prop-toggle", *layer, control.key.as_str())), on, prop.enabled, action, &control.label));
                                 }
                                 PropertyKind::Choice { options } => {
-                                    let (chosen, action) = prop.paper(options);
+                                    let (chosen, action) = prop.picker(options);
                                     let key = hash_key(("settings-bar-popover-paper", *layer, control.key.as_str()));
                                     let state = ctx.action_state(key, prop.enabled);
                                     ctx.with_inventory(|p, t, rec| {
@@ -582,8 +582,9 @@ impl ToolSettingsPanel {
                         ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Property { .. } => if let Some(d) = item.dropdown_in(true) {
                             let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
                             let (state, enabled) = Self::bind_published_bar_menu(ctx, row.control, key, bar.context, &d, &author, false);
+                            let both = item.both_choices(loc);
                             ctx.with_inventory(|p, t, rec| {
-                                paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, d.caption, state.with(Interaction::DISABLED, !enabled), rec);
+                                paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, both.as_deref().unwrap_or(d.caption), state.with(Interaction::DISABLED, !enabled), rec);
                             });
                         },
                         ToolOption::Action { .. } | ToolOption::Button { .. } => unreachable!(),
@@ -830,7 +831,7 @@ impl ToolSettingsPanel {
                             super::PanelButtonOptions { enabled, icon_only: true, author_id: Some(&author), ..Default::default() });
                     }
                     PropertyKind::Choice { options } => {
-                        let (chosen, action) = prop.paper(options);
+                        let (chosen, action) = prop.picker(options);
                         let key = hash_key(("settings-bar-paper", *layer, control.key.as_str()));
                         let author = format!("settings-bar-{entry_id}");
                         let rect = tile(false);
@@ -2706,6 +2707,58 @@ mod tests {
             actions.extend(host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, end, viewport, t + 16_000_000)).into_ui_actions());
             assert!(actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { key, .. } } if key == "fill")),
                 "{source:?}: the held grip drags and reorders: {actions:?}");
+        }
+    }
+
+    #[test]
+    fn the_menu_of_every_settings_bar_opens_with_live_controls() {
+        use layer_ui::{FigurePaint, FigureShape, LayerAction, LayerCanvasTool, SelectionTool, TextAction};
+        let viewport = [1440.0, 900.0];
+        let invoke = |command| UiAction::Invoke { command };
+        let tool = |tool| UiAction::Layer { action: LayerAction::Tool { tool } };
+        let figure = |shape| vec![tool(LayerCanvasTool::Figure { shape, paint: FigurePaint::Outline })];
+        let select = |kind: SelectionTool| vec![invoke(kind.command())];
+        let filter = |effect: &str| vec![UiAction::Effect { action: EffectAction::TryFilter { effect: effect.into() } }];
+        for (key, actions) in [
+            ("fill", vec![invoke(CommandId::Fill)]),
+            ("lasso_fill", vec![tool(LayerCanvasTool::LassoFill)]),
+            ("enclose_fill", vec![tool(LayerCanvasTool::EncloseFill { source: Default::default() })]),
+            ("paint_unfilled", vec![tool(LayerCanvasTool::PaintUnfilled { source: Default::default() })]),
+            ("gradient", vec![invoke(CommandId::Gradient)]),
+            ("figure/line", figure(FigureShape::Line)),
+            ("figure/rectangle", figure(FigureShape::Rectangle)),
+            ("figure/ellipse", figure(FigureShape::Ellipse)),
+            ("figure/polygon", figure(FigureShape::Polygon)),
+            ("figure/star", figure(FigureShape::Star)),
+            ("figure/path", figure(FigureShape::Path)),
+            ("ruler", vec![tool(LayerCanvasTool::Ruler { kind: Default::default() })]),
+            ("move", vec![invoke(CommandId::Move)]),
+            ("zoom", vec![invoke(CommandId::Zoom)]),
+            ("select/lasso", select(SelectionTool::Lasso)),
+            ("select/rectangle", select(SelectionTool::Rectangle)),
+            ("select/ellipse", select(SelectionTool::Ellipse)),
+            ("select/polygon", select(SelectionTool::Polygon)),
+            ("select/auto", select(SelectionTool::Wand)),
+            ("select/color", select(SelectionTool::Color)),
+            ("select/tonal", select(SelectionTool::Tonal)),
+            ("select/brush", select(SelectionTool::Brush)),
+            ("vector_eraser", vec![invoke(CommandId::NewVectorLayer), invoke(CommandId::Eraser)]),
+            ("brush/", vec![invoke(CommandId::DrawingBrush)]),
+            ("filter/levels", filter("levels")),
+            ("filter/gaussian_blur", filter("gaussian_blur")),
+            ("text", vec![invoke(CommandId::Text)]),
+            ("text", vec![UiAction::Text { action: TextAction::New }]),
+        ] {
+            let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, actions);
+            let bar = snap.bar_view(CanvasBarSlot::Settings).unwrap_or_else(|| panic!("{key}: no bar"));
+            assert!(bar.key.as_deref().is_some_and(|shown| shown == key || key.ends_with('/') && shown.starts_with(key)), "{key}: {:?}", bar.key);
+            let hides = !bar.is_trial();
+            let (_, more) = a11y_bounds(&mut host, "settings-bar-more").unwrap_or_else(|| panic!("{key}: no menu"));
+            assert!(click_center(&mut host, more, 100).needs_rebuild, "{key}");
+            let _ = host.build_scene(viewport, 1.0, Some(true), rev + 1);
+            assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "{key}: the menu is open");
+            assert_eq!(a11y_bounds(&mut host, "settings-bar-show-toggle").is_some(), hides, "{key}: only a bar that can be hidden offers it");
         }
     }
 
