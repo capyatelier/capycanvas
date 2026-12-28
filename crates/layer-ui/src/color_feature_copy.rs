@@ -316,6 +316,11 @@ pub struct ExportCopy {
     pub psd_changes_title: Arc<str>,
     pub psd_new_changes_title: Arc<str>,
     pub psd_kept_as_layers: Arc<str>,
+    pub svg_text: Arc<str>,
+    pub svg_text_keep: Arc<str>,
+    pub svg_text_shapes: Arc<str>,
+    pub svg_changes_title: Arc<str>,
+    pub svg_kept_as_text: Arc<str>,
 }
 impl ExportCopy {
     pub fn new(localizer: &Localizer) -> Self {
@@ -447,6 +452,11 @@ impl ExportCopy {
             psd_changes_title: localizer.text(MessageId::COLOR_FEATURES_EXPORT_PSD_CHANGES_TITLE),
             psd_new_changes_title: localizer.text(MessageId::COLOR_FEATURES_EXPORT_PSD_NEW_CHANGES_TITLE),
             psd_kept_as_layers: localizer.text(MessageId::COLOR_FEATURES_EXPORT_PSD_KEPT_AS_LAYERS),
+            svg_text: localizer.text(MessageId::COLOR_FEATURES_EXPORT_SVG_TEXT),
+            svg_text_keep: localizer.text(MessageId::COLOR_FEATURES_EXPORT_SVG_TEXT_KEEP),
+            svg_text_shapes: localizer.text(MessageId::COLOR_FEATURES_EXPORT_SVG_TEXT_SHAPES),
+            svg_changes_title: localizer.text(MessageId::COLOR_FEATURES_EXPORT_SVG_CHANGES_TITLE),
+            svg_kept_as_text: localizer.text(MessageId::COLOR_FEATURES_EXPORT_SVG_KEPT_AS_TEXT),
         }
     }
 }

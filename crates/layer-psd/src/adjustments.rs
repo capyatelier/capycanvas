@@ -2252,7 +2252,7 @@ fn convert_rgb_to_space(color: RgbColor, target: RgbSpace) -> [f32; 3] {
     }
 }
 
-fn rgb_descriptor(rgb: [f32; 3]) -> Descriptor {
+pub(crate) fn rgb_descriptor(rgb: [f32; 3]) -> Descriptor {
     Descriptor::new("RGBC")
         .with("Rd  ", DescriptorValue::Double(f64::from(rgb[0].clamp(0.0, 1.0)) * 255.0))
         .with("Grn ", DescriptorValue::Double(f64::from(rgb[1].clamp(0.0, 1.0)) * 255.0))

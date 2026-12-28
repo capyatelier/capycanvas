@@ -2,6 +2,7 @@ use layer_core::{
     Artwork, Attachment, EffectApplication, EffectInstance, EffectValue, LayerBlend, MaskUse,
     Occurrence, OccurrenceContent, OccurrenceHandle, PortableId, Reach, SceneIndex,
     SceneSnapshot, SceneView, StackHandle, bundled_effect_catalog,
+    authored::vector::VectorObject,
     color::{
         ColorProfile, DocumentColor, RgbColor, SampleDepth,
         source::{SourceBuilder, SourceChannels, SourceInterpretation},
@@ -98,7 +99,8 @@ pub enum BakePlan {
 pub fn bake_plan(scene: &Arc<SceneSnapshot>, kind: &PsdBakeKind) -> Result<BakePlan, String> {
     let canvas_size = scene.view().composition().size;
     match kind {
-        PsdBakeKind::SingleLayer { occurrence, canvas_only } => bake_single_layer(scene, *occurrence, *canvas_only, canvas_size),
+        PsdBakeKind::SingleLayer { occurrence, canvas_only } => bake_single_layer(scene, *occurrence, None, *canvas_only, canvas_size),
+        PsdBakeKind::VectorPart { occurrence, content } => bake_single_layer(scene, *occurrence, Some(content), false, canvas_size),
         PsdBakeKind::LayerWithAttached { owner, attached, bake_mask } => {
             bake_layer_with_attached(scene, *owner, attached, *bake_mask, canvas_size)
         }
@@ -287,11 +289,18 @@ fn support_window(
 fn bake_single_layer(
     scene: &Arc<SceneSnapshot>,
     occurrence: OccurrenceHandle,
+    part: Option<&VectorObject>,
     canvas_only: bool,
     canvas_size: [u32; 2],
 ) -> Result<BakePlan, String> {
     let world_origin = scene.view().layer_origin(Some(occurrence));
     let mut temp = scene.artwork.clone();
+    if let Some(part) = part
+        && let Some(OccurrenceContent::Vector(vector)) = temp.occurrences.get(occurrence).map(|o| &o.content)
+        && let Some(content) = temp.vectors.get_mut(*vector)
+    {
+        *content = part.clone();
+    }
     let root_stack = temp
         .compositions
         .get(temp.root)
@@ -1496,5 +1505,38 @@ mod tests {
         }
         let share = ink as f64 / total as f64;
         assert!((share - 0.30).abs() <= 0.02 && ink + paper == total, "exported PSD ink share={share:.4} paper={paper}");
+    }
+
+    #[test]
+    fn psd_export_bakes_vector_layer_with_outer_transform() {
+        use layer_core::authored::{Affine64, vector::{Anchor, Fill, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Style, Subpath, VectorObject}};
+        let mut art = Artwork::new([128, 128]).unwrap();
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        art.compositions.get_mut(art.root).unwrap().color = color;
+        let square = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[[10., 10.], [30., 10.], [30., 30.], [10., 30.]].map(Anchor::corner), true)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::new(RgbSpace::Srgb, [0.9, 0.2, 0.1, 1.0]).unwrap()), unknown: None })])),
+        );
+        let w = Affine64([0., 1., -2., 0., 110., 15.]);
+        let vh = art.vectors.insert(PortableId::random(), VectorObject::from_records(vec![Record::Path(square)]).with_transform(w).unwrap()).unwrap();
+        let occ = art.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Vector(vh), "TransformedVec")).unwrap();
+        let root = art.compositions.get(art.root).unwrap().result;
+        art.stacks.get_mut(root).unwrap().entries = vec![occ];
+        let doc = Document::from_artwork(art).unwrap();
+        let rasterizer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut renderer = capture_doc(&doc, &rasterizer);
+        let live = renderer.read_region([0, 0, 128, 128]).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        write_psd(&mut renderer, &mut out, &ExportRecipe::web_share()).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let imported = layer_psd::import_psd_bytes(&out.into_inner(), "transformed-vec.psd", &layer_psd::PsdImportLimits::default(), &cancel).unwrap();
+        let mut re_renderer = capture_doc(&imported.document, &rasterizer);
+        let baked = re_renderer.read_region([0, 0, 128, 128]).unwrap();
+        let max_diff = live.iter().zip(&baked).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0f32, f32::max);
+        assert!(max_diff < 0.02, "PSD export of outer-W vector layer diverged by {max_diff}");
+        let mapped = w.map([20., 20.]);
+        let p = baked[mapped[1].round() as usize * 128 + mapped[0].round() as usize];
+        assert!(p[0] > 0.7 && p[3] > 0.9, "expected red pixel at mapped center {mapped:?}, got {p:?}");
     }
 }

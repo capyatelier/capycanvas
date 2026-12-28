@@ -17,9 +17,10 @@
 //!   EXIF, XMP) from the start of a file, without the layers or pixels.
 //! * [`descriptor`] parses and writes ActionDescriptors.
 //! * [`engine_data`] parses and writes the text engine document of type layers.
-//! * [`text`], [`smart`] and [`adjust`] are read-only views of the blocks a viewer needs: a type
-//!   layer's text and style, a smart object's placement, warp and embedded file, an adjustment
-//!   layer's settings, a fill layer's colour and the layer effects.
+//! * [`text`] reads and writes type layers: words, styles, paragraphs, placement, bend and curve.
+//! * [`smart`] and [`adjust`] are read-only views of the blocks a viewer needs: a smart object's
+//!   placement, warp and embedded file, an adjustment layer's settings, a fill layer's colour and
+//!   the layer effects.
 //! * [`PsdFile::composite_f32`] and [`PsdFile::layer_f32`] decode to straight RGBA `f32` in
 //!   every colour mode and depth, within a memory budget; [`smart::SmartObject::render_placed`]
 //!   bakes a warped or perspective placement.

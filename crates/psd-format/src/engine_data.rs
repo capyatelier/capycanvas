@@ -6,9 +6,7 @@
 //!
 //! [`parse`] and [`fn@write`] keep the document as a tree of [`Value`]s; what was parsed is written
 //! back in Photoshop's layout, and strings stored as plain bytes stay plain bytes.
-//! [`first_style`] is a typed view of the first style run, for readers that show a type layer
-//! without editing it; [`parse_lossy`] reads what it can of a damaged document for them.
-//! Nesting is limited to 64 levels.
+//! [`crate::text`] reads the words and styles out of it. Nesting is limited to 64 levels.
 
 use std::fmt::Write as _;
 
@@ -128,8 +126,6 @@ const MAX_DEPTH: usize = 64;
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
-    /// Best effort: damage ends the value being read instead of failing the document.
-    lenient: bool,
 }
 
 /// Bytes that end a bare token or a `/Name`.
@@ -181,16 +177,9 @@ impl Parser<'_> {
                 }
                 Some(b'/') => {
                     let k = self.name();
-                    match self.value(depth + 1) {
-                        Ok(v) => items.push((k, v)),
-                        Err(_) if self.lenient => return Ok(Value::Dict(items)),
-                        Err(e) => return Err(e),
-                    }
+                    items.push((k, self.value(depth + 1)?));
                 }
-                None if self.lenient => return Ok(Value::Dict(items)),
                 None => return self.err("unterminated dictionary"),
-                // Lenient: skip the byte that is not a key.
-                _ if self.lenient => self.i += 1,
                 _ => return self.err("expected key"),
             }
         }
@@ -205,13 +194,8 @@ impl Parser<'_> {
                     self.i += 1;
                     return Ok(Value::Array(items));
                 }
-                None if self.lenient => return Ok(Value::Array(items)),
                 None => return self.err("unterminated array"),
-                _ => match self.value(depth + 1) {
-                    Ok(v) => items.push(v),
-                    Err(_) if self.lenient => return Ok(Value::Array(items)),
-                    Err(e) => return Err(e),
-                },
+                _ => items.push(self.value(depth + 1)?),
             }
         }
     }
@@ -220,7 +204,6 @@ impl Parser<'_> {
         let mut raw = Vec::new();
         loop {
             match self.b.get(self.i) {
-                None if self.lenient => break,
                 None => return self.err("unterminated string"),
                 Some(b'\\') => {
                     if let Some(&c) = self.b.get(self.i + 1) {
@@ -258,11 +241,7 @@ impl Parser<'_> {
             t if t.contains(['.', 'e', 'E']) => t.parse().ok().map(Value::Real),
             t => t.parse().map(Value::Int).ok().or_else(|| t.parse().ok().map(Value::Real)),
         };
-        match number {
-            Some(v) => Ok(v),
-            None if self.lenient => Ok(Value::Name(tok.to_string())),
-            None => self.err("bad token"),
-        }
+        number.map_or_else(|| self.err("bad token"), Ok)
     }
     fn name(&mut self) -> String {
         self.i += 1; // '/'
@@ -285,18 +264,8 @@ fn decode_string(raw: &[u8]) -> Value {
 
 /// Parses an EngineData document (the top-level dictionary).
 pub fn parse(data: &[u8]) -> Result<Value, ParseError> {
-    let mut p = Parser { b: data, i: 0, lenient: false };
+    let mut p = Parser { b: data, i: 0 };
     p.value(0)
-}
-
-/// Parses as much of a damaged EngineData document as can be read, for readers that only show
-/// the text: a truncated dictionary, array or string keeps what it has, a byte that starts no
-/// key is skipped, and a token that is no number becomes a [`Value::Name`]. Garbage gives an
-/// empty dictionary. What [`parse`] accepts comes out the same. The result is not meant to be
-/// written back.
-pub fn parse_lossy(data: &[u8]) -> Value {
-    let mut p = Parser { b: data, i: 0, lenient: true };
-    p.value(0).unwrap_or_else(|_| Value::dict())
 }
 
 /// Serializes in Photoshop's layout (tab-indented, one key per line).
@@ -443,97 +412,6 @@ fn format_real(r: f64) -> String {
     s
 }
 
-/// The character and paragraph attributes of a type layer's first style run: what a reader that
-/// shows the text in one style needs. Attributes the run leaves out come from the document's
-/// first (normal) style sheet.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TextStyle {
-    /// PostScript name of the font.
-    pub font: Option<String>,
-    /// Font size in points, at most 10 000.
-    pub size: Option<f64>,
-    /// Fill colour, RGB in 0..1.
-    pub color: Option<[f64; 3]>,
-    /// 0 left, 1 right, 2 centre, 3 and above the justified variants.
-    pub justification: Option<u8>,
-    /// Tracking in 1/1000 em, within ±100 000.
-    pub tracking: Option<f64>,
-    /// Leading in points, within ±100 000; `None` for automatic leading.
-    pub leading: Option<f64>,
-    /// Faux bold.
-    pub faux_bold: bool,
-    /// Faux italic.
-    pub faux_italic: bool,
-    /// Paragraph (box) text rather than point text.
-    pub box_text: bool,
-}
-
-/// Upper bound for a font size in points (Photoshop's own limit is 1296 pt).
-const MAX_FONT_SIZE: f64 = 10_000.0;
-/// Bound for tracking (1/1000 em) and leading (points).
-const MAX_SPACING: f64 = 100_000.0;
-
-/// The first style run of a parsed EngineData document (see [`TextStyle`]). Missing and
-/// non-finite values are `None`; sizes and spacings are clamped to sane bounds.
-pub fn first_style(ed: &Value) -> TextStyle {
-    let engine = ed.get("EngineDict").unwrap_or(ed);
-    let resources = ed.get("ResourceDict").or_else(|| ed.get("DocumentResources"));
-    let run = engine.path(&["StyleRun", "RunArray"]).and_then(|a| a.index(0)).and_then(|r| r.path(&["StyleSheet", "StyleSheetData"]));
-    let normal = resources.and_then(|r| r.get("StyleSheetSet")).and_then(|a| a.index(0)).and_then(|s| s.get("StyleSheetData"));
-    let attr = |k: &str| run.and_then(|r| r.get(k)).or_else(|| normal.and_then(|n| n.get(k)));
-    let num = |k: &str| attr(k).and_then(Value::as_f64);
-    let font = num("Font")
-        .and_then(|i| resources?.get("FontSet")?.index(i as usize)?.get("Name"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim_end_matches('\0').to_string());
-    let color = attr("FillColor").and_then(|c| c.get("Values")).and_then(Value::as_array).and_then(|a| match a {
-        [_, r, g, b, ..] => Some([r.as_f64()?, g.as_f64()?, b.as_f64()?]),
-        _ => None,
-    });
-    let para = engine.path(&["ParagraphRun", "RunArray"]).and_then(|a| a.index(0)).and_then(|r| r.path(&["ParagraphSheet", "Properties"]));
-    let para_normal = resources.and_then(|r| r.get("ParagraphSheetSet")).and_then(|a| a.index(0)).and_then(|s| s.get("Properties"));
-    let justification = para
-        .and_then(|p| p.get("Justification"))
-        .or_else(|| para_normal.and_then(|p| p.get("Justification")))
-        .and_then(Value::as_f64)
-        .map(|n| n as u8);
-    let auto_leading = attr("AutoLeading").is_none_or(|v| *v != Value::Bool(false));
-    let shape = engine.path(&["Rendered", "Shapes", "Children"]).and_then(|a| a.index(0)).and_then(|s| s.get("ShapeType"));
-    TextStyle {
-        font,
-        size: num("FontSize").filter(|s| *s > 0.0).map(|s| s.min(MAX_FONT_SIZE)),
-        color,
-        justification,
-        tracking: num("Tracking").map(|t| t.clamp(-MAX_SPACING, MAX_SPACING)),
-        leading: if auto_leading { None } else { num("Leading").map(|l| l.clamp(-MAX_SPACING, MAX_SPACING)) },
-        faux_bold: attr("FauxBold") == Some(&Value::Bool(true)),
-        faux_italic: attr("FauxItalic") == Some(&Value::Bool(true)),
-        box_text: shape.and_then(Value::as_f64) == Some(1.0),
-    }
-}
-
-/// A minimal EngineData document for a type layer with one style run: the text, one font, its
-/// size in points, an RGB fill in 0..1 and the justification ([`TextStyle::justification`]).
-pub fn minimal(text: &str, font: &str, size: f64, color: [f64; 3], justification: u8) -> Vec<u8> {
-    let dict = |items: Vec<(&str, Value)>| Value::Dict(items.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
-    let run = |sheet: Value| dict(vec![("RunArray", Value::Array(vec![sheet]))]);
-    let fill = Value::Array(vec![Value::Real(1.0), Value::Real(color[0]), Value::Real(color[1]), Value::Real(color[2])]);
-    let style = dict(vec![
-        ("Font", Value::Int(0)),
-        ("FontSize", Value::Real(size)),
-        ("FillColor", dict(vec![("Type", Value::Int(1)), ("Values", fill)])),
-        ("AutoLeading", Value::Bool(true)),
-    ]);
-    let paragraph = dict(vec![("Properties", dict(vec![("Justification", Value::Int(i64::from(justification)))]))]);
-    let engine = dict(vec![
-        ("Editor", dict(vec![("Text", Value::String(format!("{text}\r")))])),
-        ("ParagraphRun", run(dict(vec![("ParagraphSheet", paragraph)]))),
-        ("StyleRun", run(dict(vec![("StyleSheet", dict(vec![("StyleSheetData", style)]))]))),
-    ]);
-    let fonts = Value::Array(vec![dict(vec![("Name", Value::String(font.to_string())), ("Type", Value::Int(0))])]);
-    write(&dict(vec![("EngineDict", engine), ("ResourceDict", dict(vec![("FontSet", fonts)]))]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,81 +490,10 @@ mod tests {
     }
 
     #[test]
-    fn first_style_reads_a_minimal_document() {
-        let b = minimal("Hi (there)", "Arial-BoldMT", 36.0, [1.0, 0.5, 0.0], 2);
-        let v = parse(&b).unwrap();
-        assert_eq!(v.path(&["EngineDict", "Editor", "Text"]).and_then(Value::as_str), Some("Hi (there)\r"));
-        let st = first_style(&v);
-        assert_eq!(st.font.as_deref(), Some("Arial-BoldMT"));
-        assert_eq!(st.size, Some(36.0));
-        assert_eq!(st.color, Some([1.0, 0.5, 0.0]));
-        assert_eq!(st.justification, Some(2));
-        assert_eq!(st.leading, None);
-        assert!(!st.box_text && !st.faux_bold && !st.faux_italic);
-    }
-
-    #[test]
-    fn first_style_falls_back_to_the_normal_style_sheet_and_reads_box_text() {
-        let v = parse(
-            b"<< /EngineDict << /StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /FauxBold true >> >> >> ] >> \
-              /Rendered << /Shapes << /Children [ << /ShapeType 1 >> ] >> >> >> \
-              /ResourceDict << /FontSet [ << /Name (A) >> << /Name (B) >> ] \
-              /StyleSheetSet [ << /StyleSheetData << /Font 1 /FontSize 12.0 /Tracking 50 /AutoLeading false /Leading 14.5 >> >> ] \
-              /ParagraphSheetSet [ << /Properties << /Justification 1 >> >> ] >> >>",
-        )
-        .unwrap();
-        let st = first_style(&v);
-        assert_eq!(st.font.as_deref(), Some("B"));
-        assert_eq!((st.size, st.tracking, st.leading), (Some(12.0), Some(50.0), Some(14.5)));
-        assert_eq!(st.justification, Some(1));
-        assert!(st.faux_bold && !st.faux_italic && st.box_text);
-    }
-
-    /// Sizes and spacings are untrusted: non-finite values are dropped and huge ones clamped.
-    #[test]
-    fn first_style_drops_non_finite_numbers_and_clamps_the_rest() {
-        let sheet = |attrs: &str| {
-            let doc = format!("<< /EngineDict << /StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << {attrs} >> >> >> ] >> >> >>");
-            first_style(&parse(doc.as_bytes()).unwrap())
-        };
-        let st = sheet("/FontSize nan /Tracking inf /Leading -inf /AutoLeading false");
-        assert_eq!((st.size, st.tracking, st.leading), (None, None, None));
-        let st = sheet("/FontSize 1e300 /Tracking -1e300 /AutoLeading false /Leading 1e300");
-        assert_eq!((st.size, st.tracking, st.leading), (Some(MAX_FONT_SIZE), Some(-MAX_SPACING), Some(MAX_SPACING)));
-        assert_eq!(sheet("/FontSize -4").size, None);
-        assert_eq!(first_style(&Value::dict()), TextStyle::default());
-    }
-
-    #[test]
     fn nesting_deeper_than_the_limit_is_an_error() {
         let nested = |n: usize| [vec![b'['; n], vec![b']'; n]].concat();
         assert!(parse(&nested(MAX_DEPTH)).is_ok());
         assert!(parse(&nested(MAX_DEPTH + 2)).is_err());
-    }
-
-    #[test]
-    fn parse_lossy_keeps_what_a_damaged_document_holds() {
-        // What the strict parser accepts comes out the same.
-        assert_eq!(parse_lossy(SAMPLE), parse(SAMPLE).unwrap());
-        // Truncated inside a string inside an array inside a dictionary.
-        let v = parse_lossy(b"<< /A [ 1 2 << /B (unterminated");
-        assert_eq!(v.get("A").and_then(|a| a.index(1)).and_then(Value::as_i64), Some(2));
-        assert_eq!(v.get("A").and_then(|a| a.index(2)).and_then(|d| d.get("B")).and_then(Value::as_str), Some("unterminated"));
-        // A byte that starts no key is skipped; a bad token is a name, not a number.
-        let v = parse_lossy(b"<< ] /Size 12.0 /Bad 1.2.3 /After true >>");
-        assert_eq!(v.get("Size").and_then(Value::as_f64), Some(12.0));
-        assert_eq!(v.get("Bad"), Some(&Value::Name("1.2.3".into())));
-        assert_eq!(v.get("After"), Some(&Value::Bool(true)));
-        // Garbage and every truncation: no panic, no hang.
-        assert_eq!(parse_lossy(b""), Value::dict());
-        let _ = parse_lossy(b"]]]>>>> /x");
-        let _ = parse_lossy(&[0xFF; 64]);
-        for cut in 0..SAMPLE.len() {
-            let _ = parse_lossy(&SAMPLE[..cut]);
-        }
-        // Nesting past the limit ends there; the outer levels stay.
-        let deep = [b"<< /K ".as_slice(), &[b'['; 200]].concat();
-        assert!(matches!(parse_lossy(&deep).get("K"), Some(Value::Array(_))));
     }
 
     #[test]

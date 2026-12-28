@@ -29,8 +29,8 @@ pub use export::{
     BakedLayerPixels, PsdBaker, PsdExportOptions, export_psd_bytes, export_psd_to_writer,
 };
 pub use export_report::{
-    ExportChangeItem, ExportChangeKind, ExportReport, PSD_MAX_DIMENSION, PSD_MAX_EXTRA_CHANNELS,
-    PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeKind, PsdBakeRequest, PsdExportAnalysis, PsdExportError,
+    ExportChangeItem, ExportChangeKind, ExportReport, ExportTextLoss, PSD_MAX_DIMENSION,
+    PSD_MAX_EXTRA_CHANNELS, PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeKind, PsdBakeRequest, PsdExportAnalysis, PsdExportError,
     analyze_psd_export,
 };
 pub use clip::sniff_clip;

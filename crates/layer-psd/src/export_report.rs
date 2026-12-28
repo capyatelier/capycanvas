@@ -1,13 +1,17 @@
-use crate::adjustments::{ExportCloseMatch, ExportEffectClassification, classify_export_effect};
+use crate::{
+    adjustments::{ExportCloseMatch, ExportEffectClassification, classify_export_effect},
+    text::export::{SplitVector, TypeLayer, VectorPart, has_text, split_vector},
+};
 use layer_core::{
     Artwork, BlendSpace, CoverageHandle, OccurrenceContent, OccurrenceHandle, PortableId, Reach,
     RulerGeometry, SceneIndex, SceneView, StackHandle,
+    authored::vector::VectorObject,
     color::SampleDepth,
     output_support,
     raster::{RasterPlane, TILE_SIZE},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use thiserror::Error;
 
 pub const PSD_MAX_DIMENSION: u32 = 30_000;
@@ -40,11 +44,34 @@ pub enum PsdExportError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTextLoss {
+    Readings,
+    EmphasisMarks,
+    MovedLetters,
+    VerticalSettings,
+    LineRules,
+    FontAxes,
+    Overline,
+    Gradients,
+    Outlines,
+    Bend,
+    Perspective,
+    PathSide,
+    BalloonShape,
+    BoxAlign,
+    Crop,
+    Filters,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExportChangeKind {
     WetPaintDry,
     VectorAsPixels,
+    TextAsPixels,
+    TextLosesWhenEdited { settings: Vec<ExportTextLoss> },
     ImageObjectAsPixels,
     PaperAsPixels,
     PaperReliefMerged,
@@ -117,16 +144,21 @@ impl ExportReport {
 pub enum PsdBakeKey {
     Composite,
     Layer(OccurrenceHandle),
+    VectorPart(OccurrenceHandle, u32),
     AttachedStack(OccurrenceHandle),
     PrefixThrough(OccurrenceHandle),
     Mask(CoverageHandle),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PsdBakeKind {
     SingleLayer {
         occurrence: OccurrenceHandle,
         canvas_only: bool,
+    },
+    VectorPart {
+        occurrence: OccurrenceHandle,
+        content: VectorObject,
     },
     LayerWithAttached {
         owner: OccurrenceHandle,
@@ -143,7 +175,7 @@ pub enum PsdBakeKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PsdBakeRequest {
     pub key: PsdBakeKey,
     pub kind: PsdBakeKind,
@@ -162,6 +194,13 @@ pub enum PsdNode {
         clipping: bool,
         isolated_inner: bool,
         mask_merged: bool,
+        type_layer: Option<Arc<TypeLayer>>,
+    },
+    VectorGroup {
+        occurrence: OccurrenceHandle,
+        parts: Vec<PsdVectorPart>,
+        clipping: bool,
+        isolated_inner: bool,
     },
     Adjustment {
         occurrence: OccurrenceHandle,
@@ -196,6 +235,20 @@ pub enum PsdNode {
         name: String,
         children: Vec<PsdNode>,
         visible: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum PsdVectorPart {
+    Layer {
+        bake_key: PsdBakeKey,
+        type_layer: Option<Arc<TypeLayer>>,
+    },
+    Group {
+        name: Option<Arc<str>>,
+        opacity: f64,
+        visible: bool,
+        parts: Vec<PsdVectorPart>,
     },
 }
 
@@ -722,7 +775,10 @@ impl<'a> Analyzer<'a> {
             }
 
             if has_attached_non_psd {
-                self.report_owner_rasterization(h);
+                let type_layer = self.filtered_type_layer(h);
+                if type_layer.is_none() {
+                    self.report_owner_rasterization(h);
+                }
                 for (ah, (effect_id, effect_name)) in attached_all {
                     self.items.push(ExportChangeItem {
                         kind: ExportChangeKind::FilterMergedIntoLayer {
@@ -760,6 +816,7 @@ impl<'a> Analyzer<'a> {
                     clipping,
                     isolated_inner: false,
                     mask_merged: bake_mask,
+                    type_layer,
                 });
                 self.collect_subtree_members(h, &mut stack_members);
                 stack_members.extend(&attached);
@@ -878,6 +935,7 @@ impl<'a> Analyzer<'a> {
                                 clipping,
                                 isolated_inner: false,
                                 mask_merged: false,
+                                type_layer: None,
                             });
                             stack_members.push(h);
                         }
@@ -907,6 +965,7 @@ impl<'a> Analyzer<'a> {
                                 clipping,
                                 isolated_inner: false,
                                 mask_merged: false,
+                                type_layer: None,
                             });
                             stack_members.push(h);
                         }
@@ -1112,13 +1171,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
-            OccurrenceContent::Vector(_) => {
-                self.items.push(ExportChangeItem {
-                    kind: ExportChangeKind::VectorAsPixels,
-                    layer_id,
-                    layer_name,
-                });
-            }
+            OccurrenceContent::Vector(_) => self.report_vector_pixels(h),
             OccurrenceContent::Objects(_) => {
                 self.items.push(ExportChangeItem {
                     kind: ExportChangeKind::ImageObjectAsPixels,
@@ -1195,32 +1248,11 @@ impl<'a> Analyzer<'a> {
                         clipping,
                         isolated_inner,
                         mask_merged: false,
+                        type_layer: None,
                     })
                 }
             }
-            OccurrenceContent::Vector(_) => {
-                self.items.push(ExportChangeItem {
-                    kind: ExportChangeKind::VectorAsPixels,
-                    layer_id: self.layer_id(h),
-                    layer_name: Some(occ.name.to_string()),
-                });
-                self.account_layer_pixels(h)?;
-                let key = PsdBakeKey::Layer(h);
-                self.push_bake(
-                    key,
-                    PsdBakeKind::SingleLayer {
-                        occurrence: h,
-                        canvas_only: false,
-                    },
-                );
-                Ok(PsdNode::BakedLayer {
-                    occurrence: h,
-                    bake_key: key,
-                    clipping,
-                    isolated_inner,
-                    mask_merged: false,
-                })
-            }
+            OccurrenceContent::Vector(_) => self.analyze_vector(h, clipping, isolated_inner),
             OccurrenceContent::Objects(_) => {
                 self.items.push(ExportChangeItem {
                     kind: ExportChangeKind::ImageObjectAsPixels,
@@ -1242,6 +1274,7 @@ impl<'a> Analyzer<'a> {
                     clipping,
                     isolated_inner,
                     mask_merged: false,
+                    type_layer: None,
                 })
             }
             OccurrenceContent::Stack(child_stack) => {
@@ -1259,6 +1292,140 @@ impl<'a> Analyzer<'a> {
                 ))
             }
         }
+    }
+}
+
+impl Analyzer<'_> {
+    fn split_texts(&self, h: OccurrenceHandle) -> Option<SplitVector> {
+        let OccurrenceContent::Vector(vector) = self.scene.occurrence(h)?.content else {
+            return None;
+        };
+        let object = self.artwork.vectors.get(vector).filter(|object| has_text(object))?;
+        Some(split_vector(object, self.scene.layer_origin(Some(h)), self.doc_space))
+    }
+
+    fn report_layer(&mut self, h: OccurrenceHandle, kind: ExportChangeKind) {
+        self.items.push(ExportChangeItem {
+            kind,
+            layer_id: self.layer_id(h),
+            layer_name: self.scene.occurrence(h).map(|occ| occ.name.to_string()),
+        });
+    }
+
+    fn report_text_losses(&mut self, h: OccurrenceHandle, losses: BTreeSet<ExportTextLoss>) {
+        if !losses.is_empty() {
+            let settings = losses.into_iter().collect();
+            self.report_layer(h, ExportChangeKind::TextLosesWhenEdited { settings });
+        }
+    }
+
+    fn analyze_vector(
+        &mut self,
+        h: OccurrenceHandle,
+        clipping: bool,
+        isolated_inner: bool,
+    ) -> Result<PsdNode, PsdExportError> {
+        let split = self.split_texts(h).filter(|split| split.has_type());
+        let Some(split) = split else {
+            self.report_vector_pixels(h);
+            self.account_layer_pixels(h)?;
+            let bake_key = PsdBakeKey::Layer(h);
+            self.push_bake(
+                bake_key,
+                PsdBakeKind::SingleLayer {
+                    occurrence: h,
+                    canvas_only: false,
+                },
+            );
+            return Ok(PsdNode::BakedLayer {
+                occurrence: h,
+                bake_key,
+                clipping,
+                isolated_inner,
+                mask_merged: false,
+                type_layer: None,
+            });
+        };
+        if split.paths_as_pixels {
+            self.report_layer(h, ExportChangeKind::VectorAsPixels);
+        }
+        if split.texts_as_pixels {
+            self.report_layer(h, ExportChangeKind::TextAsPixels);
+        }
+        self.report_text_losses(h, split.losses);
+        let mut parts = self.plan_vector_parts(h, split.parts, &mut 0)?;
+        Ok(match (parts.len(), parts.pop()) {
+            (1, Some(PsdVectorPart::Layer { bake_key, type_layer })) => PsdNode::BakedLayer {
+                occurrence: h,
+                bake_key,
+                clipping,
+                isolated_inner,
+                mask_merged: false,
+                type_layer,
+            },
+            (_, last) => {
+                parts.extend(last);
+                PsdNode::VectorGroup { occurrence: h, parts, clipping, isolated_inner }
+            }
+        })
+    }
+
+    fn plan_vector_parts(
+        &mut self,
+        h: OccurrenceHandle,
+        parts: Vec<VectorPart>,
+        next: &mut u32,
+    ) -> Result<Vec<PsdVectorPart>, PsdExportError> {
+        let mut planned = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (content, type_layer) = match part {
+                VectorPart::Pixels(content) => (content, None),
+                VectorPart::Type(layer, content) => (content, Some(Arc::from(layer))),
+                VectorPart::Group { name, opacity, visible, parts } => {
+                    let parts = self.plan_vector_parts(h, parts, next)?;
+                    planned.push(PsdVectorPart::Group { name, opacity, visible, parts });
+                    continue;
+                }
+            };
+            let bake_key = PsdBakeKey::VectorPart(h, *next);
+            *next += 1;
+            self.account_layer_pixels(h)?;
+            self.push_bake(bake_key, PsdBakeKind::VectorPart { occurrence: h, content });
+            planned.push(PsdVectorPart::Layer { bake_key, type_layer });
+        }
+        Ok(planned)
+    }
+
+    fn report_vector_pixels(&mut self, h: OccurrenceHandle) {
+        let (paths, texts) = match self.scene.occurrence(h).map(|occ| &occ.content) {
+            Some(OccurrenceContent::Vector(vector)) => {
+                self.artwork.vectors.get(*vector).map_or((true, false), |object| {
+                    let texts = has_text(object);
+                    (!texts || object.path_count() > 0, texts)
+                })
+            }
+            _ => return,
+        };
+        if paths {
+            self.report_layer(h, ExportChangeKind::VectorAsPixels);
+        }
+        if texts {
+            self.report_layer(h, ExportChangeKind::TextAsPixels);
+        }
+    }
+
+    fn filtered_type_layer(&mut self, h: OccurrenceHandle) -> Option<Arc<TypeLayer>> {
+        let split = self.split_texts(h)?;
+        let Ok([VectorPart::Type(mut layer, _)]) = <[_; 1]>::try_from(split.parts) else {
+            return None;
+        };
+        let mut losses = split.losses;
+        losses.insert(ExportTextLoss::Filters);
+        if layer.outline.take().is_some() {
+            losses.insert(ExportTextLoss::Outlines);
+        }
+        self.report_text_losses(h, losses);
+        Some(Arc::from(layer))
     }
 }
 

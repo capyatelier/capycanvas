@@ -1,9 +1,21 @@
+pub(crate) mod export;
+pub(crate) mod import;
+#[cfg(test)]
+mod tests;
+
 use psd_format::{
     LayerRecord, PsdFile, VersionedDescriptor,
     descriptor::Value as DescriptorValue,
     engine_data::{self, Value},
 };
 use std::collections::BTreeSet;
+
+const FORCED_LINE: char = '\u{2028}';
+const PATH_REVERSED: u8 = 1;
+const SYNTHESIS_BOLD: u8 = 1;
+const SYNTHESIS_ITALIC: u8 = 2;
+const UNDERLINE: u8 = 1;
+const STRIKETHROUGH: u8 = 4;
 
 pub fn extract_text_fonts(rec: &LayerRecord, file: &PsdFile) -> Vec<String> {
     let mut fonts = BTreeSet::new();

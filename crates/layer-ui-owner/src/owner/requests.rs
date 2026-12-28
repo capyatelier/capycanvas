@@ -372,7 +372,7 @@ fn preset_store(services: &dyn HostServices, localization: &Localizer) -> Result
 async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, _worker: Option<WorkerLane>, _yielder: TurnYielder,
 ) -> Result<layer_host::export_worker::ExportOutput, ColorFeatureError> {
     let (bytes, _) = layer_host::delivery::deliver_bytes(gpu, capture, recipe, control).await?;
-    Ok(layer_host::export_worker::ExportOutput { bytes, reservations: Vec::new() })
+    Ok(layer_host::export_worker::ExportOutput { bytes, reservations: Vec::new(), svg_report: None })
 }
 
 #[cfg(target_arch = "wasm32")]

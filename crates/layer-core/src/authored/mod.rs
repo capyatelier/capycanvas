@@ -17,7 +17,7 @@ mod import_report;
 pub use import_report::{
     ImportDocumentExtras, ImportNoteRecord, ImportReportGroup, ImportReportItem, ImportReportKind,
     ImportReportRecord, ImportReportSummary, ImportStyleKind, ImportSubstitutedBlend,
-    MAX_REPORT_ITEM_LIST, bound_report_string,
+    ImportTextSetting, MAX_REPORT_ITEM_LIST, bound_report_string,
 };
 pub(crate) use import_report::{
     decode_import_note_items, decode_import_report_data, encode_import_note_data,

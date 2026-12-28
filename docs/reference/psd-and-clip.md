@@ -24,7 +24,8 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | An adjustment clipped to a run | Isolated groups: the base and members below it, then the adjustment, with later members clipped to the outer group. |
 | Pass Through with Fill below 100%, styles, Blend If, or as a clip base holding an adjustment | An isolated group. |
 | Fill layer as a clip base | Wrapped in an isolated group. |
-| Text, smart objects, 3D, video, frames | The stored pixels. A smart object's filter mask is mixed in from the file's `FEid` data. |
+| Text (`TySh`, `Txt2`) | Live text in its own vector layer: words, styles with the fill and outline of the letters, paragraphs, kerning, point, box and path shapes, vertical columns, placement and the 15 preset bends. It shows the saved picture until the words are edited. Text inside a drawn shape keeps the shape and can be moved, but its words can't be edited yet. A font Capy lacks keeps its name. Settings with no place in Capy text are reported; text whose data can't be read stays the stored pixels, as does text in `.clip` and `.procreate` files. |
+| Smart objects, 3D, video, frames | The stored pixels. A smart object's filter mask is mixed in from the file's `FEid` data. |
 | Drop shadow, color overlay and solid stroke on a pixel, text or shape layer (`lfx2`, `lmfx`) | Pixel layers drawn from the layer's transparency and raster mask, named after the layer and effect, with its visibility and the effect's color, opacity and blend mode. Sizes are used as saved, not multiplied by the style's scale. With Layer Mask Hides Effects (`lmgm`) the mask also hides them. Shadows and outside strokes sit below the layer at the effect's opacity times the layer's, and a shadow leaves out the layer's own shape unless Layer Knocks Out Drop Shadow is off; overlays and inside strokes sit above it, clipped to it (or, on a clipped layer, joining its clipping run); a center stroke splits into both halves. Groups' styles, other styles and gradient or pattern strokes are reported. |
 | Gradient overlay (`lfx2`, `lmfx`) | A live gradient fill clipped above the layer, with the overlay's opacity and blend mode, laid out on the layer's bounds with Align with Layer and on the canvas without it. An overlay with stop midpoints, smoothness below 100% or a shape a gradient fill can't draw is reported. |
 | Shapes with solid fill and centered stroke | Vector layers, including a lone path set to Exclude Overlapping Shapes when it is a rectangle or has no fill; other shapes become pixels. |
@@ -160,12 +161,12 @@ through the `layer-psd` importer, limits and cancellation path.
 - **Not imported (picture changes):** layer styles by name, Blend If, knockout,
   Transparency Shapes Layer off outside Linear Dodge and Color Dodge, Fill in
   the eight special modes, Dissolve and unknown modes (naming the substituted
-  mode), text without
-  stored pixels, adjustments Capy cannot evaluate, and unrecognized layer data
+  mode), text without a saved picture, adjustments Capy cannot evaluate, and unrecognized layer data
   (with or without pixels). A muted footer line counts document-level extras
   with no layer: layer comps, paths, slices, notes, samplers, timeline, spot
   channels, labels, pixel and position locks, and linked layers.
-- **Converted (kept in another form):** text, smart objects, unsupported shapes,
+- **Converted (kept in another form):** text that can't be read, text settings lost
+  when the words are edited, smart objects, unsupported shapes,
   gradient fills, vector masks, mask density and feather, 3D, video and frames
   saved as pixels; clipped adjustments, fill clip bases and isolated Pass
   Through groups; Fill opacity folded into Opacity in normal modes; artboards as
@@ -187,7 +188,12 @@ through the `layer-psd` importer, limits and cancellation path.
 - **Depth and PSB:** 16-bit float writes as 32-bit float. Drawings exceeding
   30,000 pixels on a side or an estimated 2 GB choose `.psb` before the save
   dialog opens so the suggested extension matches.
-- **Layer baking:** filters Photoshop lacks, vector layers, image layers
+- **Text:** each text writes as a Photoshop type layer beside Capy's own pixels,
+  and one plain outline as the layer's stroke. A layer that also holds shapes
+  becomes a group with its parts in order. **Changes in PSD** names what the text
+  loses once its words are edited in Photoshop. A bend shared by words and shapes
+  saves both as pixels.
+- **Layer baking:** filters Photoshop lacks, vector shapes, image layers
   (including content beyond the canvas), Paper layers and wet paint bake to
   pixel layers in place. A baked filter affecting layers below becomes a pixel
   layer of the composited result while the replaced layers stay hidden inside an

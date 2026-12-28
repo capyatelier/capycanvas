@@ -16,7 +16,7 @@ pub fn write_recipe(
     recipe.validate()?;
     match recipe.format {
         ExportFormat::Psd => crate::psd_export::write_psd(renderer, output, recipe).map(|(stats, _)| stats).map_err(ColorFeatureError::from),
-        ExportFormat::Svg => crate::svg_export::write_svg(renderer, output, recipe).map_err(ColorFeatureError::from),
+        ExportFormat::Svg => crate::svg_export::write_svg(renderer, output, recipe).map(|(stats, _)| stats).map_err(ColorFeatureError::from),
         _ => crate::export_worker::write_output(&mut renderer.output(), output, recipe),
     }
 }

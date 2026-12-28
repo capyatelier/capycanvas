@@ -673,3 +673,35 @@ fn encoded_replacement_refuses_changed_or_invalid_libraries() {
     assert_eq!(ExportPresets::replace_encoded(&next,&original,&next),Err(ColorFeatureError::PresetChanged));
     assert!(ExportPresets::replace_encoded(&original,&original,b"invalid").is_err());
 }
+
+#[test]
+fn saved_presets_default_missing_or_unknown_svg_text_and_roundtrip_as_shapes() {
+    let mut library = ExportPresets::default();
+    let svg_keep = ExportRecipe::web_share()
+        .draft_canonical(crate::ExportDraftAction::Format(crate::ExportFormat::Svg))
+        .recipe;
+    let mut svg_shapes = svg_keep.clone();
+    svg_shapes.svg_text = crate::SvgTextMode::AsShapes;
+    library.save("Vector Text", svg_keep.clone()).unwrap();
+    library.save("Vector Outlines", svg_shapes.clone()).unwrap();
+    let encoded = library.encode().unwrap();
+    let decoded = ExportPresets::decode(&encoded).unwrap();
+    assert_eq!(decoded.recipe(4, Default::default()).unwrap(), svg_keep);
+    assert_eq!(decoded.recipe(5, Default::default()).unwrap(), svg_shapes);
+
+    let (mut value, payloads) = ExportPresets::decode_envelope::<serde_json::Value>(&encoded).unwrap();
+    assert!(value["named"][0]["recipe"].get("svg_text").is_none());
+    assert_eq!(value["named"][1]["recipe"]["svg_text"], serde_json::json!("as_shapes"));
+
+    value["named"][1]["recipe"].as_object_mut().unwrap().remove("svg_text");
+    let legacy_bytes = binary_payload::encode(b"CAPYPRESETS\x01", &value, &payloads, ExportPresets::MAX_FILE_BYTES).unwrap();
+    let legacy = ExportPresets::decode(&legacy_bytes).unwrap();
+    assert_eq!(legacy.recipe(5, Default::default()).unwrap().svg_text, crate::SvgTextMode::KeepText);
+
+    value["named"][1]["recipe"]["svg_text"] = serde_json::json!("future_mode");
+    let future_bytes = binary_payload::encode(b"CAPYPRESETS\x01", &value, &payloads, ExportPresets::MAX_FILE_BYTES).unwrap();
+    let future = ExportPresets::decode(&future_bytes).unwrap();
+    assert_eq!(future.recipe(5, Default::default()).unwrap().svg_text, crate::SvgTextMode::KeepText);
+    let restored_future = ExportPresets::restore(&future_bytes);
+    assert_eq!(restored_future.recipe(5, Default::default()).unwrap().svg_text, crate::SvgTextMode::KeepText);
+}

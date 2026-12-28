@@ -38,9 +38,9 @@ pub enum DialogItem {
     CreditsSearch, CreditsFonts, CreditsOpenSource, CreditCopy, CreditMeta(u8), CreditLicenseText,
     ToolName, ToolSearch, ToolChoices, ToolPreview, Toolbars, DeleteToolbar,
     Relative, Anchor, Constrain, Resample, Radius,
-    ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
+    ExportOutput, ExportFormat, ExportSvgText, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
-    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportConversion, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName, ExportPsdChange(usize),
+    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportConversion, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName, ExportPsdChange(usize), ExportSvgChange(usize),
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, WorkspaceActions, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
@@ -1174,6 +1174,7 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
             other => Some(other),
         },
         (D::ExportFormat, _) => Some(choices(&copy.format, &view.formats, &view.fields.format, |value| edit(ExportDraftAction::Format(*value)))),
+        (D::ExportSvgText, _) => Some(choices(&copy.svg_text, &view.svg_text_choices, &view.fields.svg_text, |value| edit(ExportDraftAction::SvgText(*value)))),
         (D::ExportFlatten, _) => act(A::Flatten { enabled: !view.flatten }),
         (D::ExportMetadata, _) => Some(menu(&view.metadata.label, view.metadata.choices.iter().map(|choice| (choice.value, choice.label.to_string(), true)),
             view.fields.metadata.keep, |value| export_action(export, A::MetadataKeep { value }))),
@@ -1507,6 +1508,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let mut root_blocks = vec![
                 shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::MenuBelow(chosen(&view.outputs, &view.output)))),
                 shown(view.show_conversion, row(D::ExportFormat, &copy.format, FormControl::MenuBelow(chosen(&view.formats, &view.fields.format)))),
+                shown(view.show_svg_text, row(D::ExportSvgText, &copy.svg_text, FormControl::MenuBelow(chosen(&view.svg_text_choices, &view.fields.svg_text)))),
                 shown(view.show_flatten, row(D::ExportFlatten, &copy.flatten, FormControl::Switch(view.flatten))),
                 shown(view.show_metadata, row(D::ExportMetadata, &view.metadata.label,
                     FormControl::MenuBelow(view.metadata.choices.iter().find(|choice| choice.value == view.fields.metadata.keep).map_or("", |choice| &choice.label)))),
@@ -1533,6 +1535,30 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                     for (index, line) in view.psd_changes.iter().enumerate() {
                         root_blocks.push(Some(FormBlock::Row(FormRow {
                             id: D::ExportPsdChange(index),
+                            label: line,
+                            description: "",
+                            control: FormControl::WrappedValue(""),
+                            enabled: true,
+                        })));
+                    }
+                }
+                root_blocks.push(Some(FormBlock::Break));
+            }
+            if view.show_svg_changes {
+                root_blocks.push(Some(FormBlock::Break));
+                root_blocks.push(Some(FormBlock::Heading(&view.svg_changes_title)));
+                if let Some(empty) = view.svg_changes_empty.as_deref() {
+                    root_blocks.push(Some(FormBlock::Row(FormRow {
+                        id: D::ExportSvgChange(0),
+                        label: empty,
+                        description: "",
+                        control: FormControl::WrappedValue(""),
+                        enabled: true,
+                    })));
+                } else {
+                    for (index, line) in view.svg_changes.iter().enumerate() {
+                        root_blocks.push(Some(FormBlock::Row(FormRow {
+                            id: D::ExportSvgChange(index),
                             label: line,
                             description: "",
                             control: FormControl::WrappedValue(""),

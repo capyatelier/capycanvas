@@ -17,23 +17,23 @@ use crate::{
     },
     pixels::{
         decode_alpha_channels_as_selections, decode_flattened_paint_source, decode_layer_mask,
-        decode_layer_paint_source, decode_saved_composite, layer_has_stored_pixels,
+        decode_layer_paint_source, decode_layer_picture, decode_saved_composite, layer_has_stored_pixels,
     },
     report::{
         DocumentExtrasCounts, ImportReport, PsdImportOutcome, ReportKind, SavedComposite, StyleKind,
     },
     smart::{SmartFilterCache, SmartFilterMaskLookup},
     styles::{LayerEffectsAndBlendInfo, inspect_layer_effects_and_blending},
-    text::extract_text_fonts,
+    text::{extract_text_fonts, import::{live_text, settings_not_kept}},
     vector::{fill_shows_outside_path, is_shape_layer, parse_vector_mask, try_build_vector_shape},
 };
 use layer_core::{
     Artwork, Attachment, Document, EffectInstance, EffectValue, Guides, ImageResolution,
     LayerBlend, MAX_NAME_BYTES, Occurrence, OccurrenceContent, OccurrenceHandle, Point, PortableId,
     ResolutionUnit, Ruler, RulerGeometry, Stack,
-    authored::{Affine64, EffectApplication, EffectSpatialReference},
+    authored::{Affine64, EffectApplication, EffectSpatialReference, vector::VectorObject},
     bundled_effect_catalog,
-    color::{RgbColor, RgbSpace},
+    color::{RgbColor, RgbSpace, source::retained_source_bytes},
 };
 use psd_format::{
     BlockData, Compression, Head, HeadReadLimits, HeadView, Header, ImageData, ImageResource, LayerRecord, PsdFile,
@@ -41,6 +41,7 @@ use psd_format::{
     descriptor::Value as DescriptorValue,
     guides as psd_guides,
     resources::{ids as res_ids, is_resource_signature, next_resource_offset},
+    text::{GlobalText, TypeShape, read_type_layer},
 };
 use crate::procreate::SNIFF_PREFIX_BYTES;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -1599,12 +1600,14 @@ fn import_parsed_file_with_clip_extras(
             file,
             color_plan,
             smart_cache: &smart_cache,
+            shared_text: file.global_block(b"Txt2").and_then(|block| GlobalText::parse(&block.data)),
             artwork: &mut artwork,
             report: &mut report,
             clip_extras,
             linear_dodge: linear_dodge_blend(file),
             max_depth: max_kept_group_depth(limits),
             budget_bytes,
+            asset_headroom: limits.project.asset_bytes,
             max_dim,
             cancelled,
         };
@@ -1723,12 +1726,14 @@ struct TreeBuildContext<'a> {
     file: &'a PsdFile,
     color_plan: &'a PsdColorPlan,
     smart_cache: &'a SmartFilterCache,
+    shared_text: Option<GlobalText>,
     artwork: &'a mut Artwork,
     report: &'a mut ImportReport,
     clip_extras: &'a [Vec<crate::clip::map::ClipLayerExtra>],
     linear_dodge: LayerBlend,
     max_depth: usize,
     budget_bytes: u64,
+    asset_headroom: u64,
     max_dim: u32,
     cancelled: &'a AtomicBool,
 }
@@ -2063,6 +2068,24 @@ impl TreeBuildContext<'_> {
             || rec.block(b"pcFc").is_some();
         let is_shape = is_shape_layer(rec);
 
+        if let Some((vector, notes)) = self.live_text(rec, has_pixels)? {
+            for note in notes {
+                self.report.push_layer(note, Some(occ_id), name.clone(), hidden);
+            }
+            return self
+                .finish_vector_leaf(
+                    rec,
+                    occ_id,
+                    name,
+                    hidden,
+                    blend,
+                    opacity,
+                    &effects_info,
+                    vector,
+                    layer_idx,
+                )
+                .map(Some);
+        }
         if has_text {
             let fonts = extract_text_fonts(rec, self.file);
             if !has_pixels {
@@ -2373,6 +2396,50 @@ impl TreeBuildContext<'_> {
             layer_idx,
             false,
         )
+    }
+
+    fn live_text(
+        &mut self,
+        rec: &LayerRecord,
+        has_pixels: bool,
+    ) -> Result<Option<(VectorObject, Vec<ReportKind>)>, PsdImportError> {
+        let Some(text) = rec
+            .block(b"TySh")
+            .and_then(|block| read_type_layer(&block.data, self.shared_text.as_ref()))
+        else {
+            return Ok(None);
+        };
+        let picture = match decode_layer_picture(
+            rec,
+            self.file,
+            self.color_plan,
+            self.budget_bytes,
+            self.max_dim,
+            self.cancelled,
+        ) {
+            Err(err @ (PsdImportError::Cancelled | PsdImportError::MemoryLimitExceeded { .. })) => {
+                return Err(err);
+            }
+            Err(_) if has_pixels => return Ok(None),
+            picture => picture.ok().flatten(),
+        };
+        let picture_bytes = picture.as_ref().map_or(0, |picture| {
+            let image = &picture.image;
+            (retained_source_bytes([image.storage().as_ref()]) + image.owner_metadata_bytes()) as u64
+        });
+        let Some(headroom) = self.asset_headroom.checked_sub(picture_bytes) else { return Ok(None) };
+        let mut notes: Vec<ReportKind> = settings_not_kept(&text).collect();
+        if matches!(text.shape, TypeShape::Area(_)) {
+            notes.push(ReportKind::TextInShape);
+        }
+        if picture.is_none() && !text.text.trim().is_empty() {
+            notes.push(ReportKind::TextWithoutPixels);
+        }
+        let vector = live_text(&text, picture, self.color_plan);
+        if vector.is_some() {
+            self.asset_headroom = headroom;
+        }
+        Ok(vector.map(|vector| (vector, notes)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2703,7 +2770,7 @@ impl TreeBuildContext<'_> {
         blend: LayerBlend,
         opacity: f32,
         effects_info: &LayerEffectsAndBlendInfo,
-        vector: layer_core::authored::vector::VectorObject,
+        vector: VectorObject,
         layer_idx: usize,
     ) -> Result<BuiltNode, PsdImportError> {
         let vec_handle = self

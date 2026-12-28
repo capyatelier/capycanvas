@@ -59,7 +59,7 @@ These import looking right but lose the ability to edit something.
 
 | Gap | Capy today | Files | What parity needs |
 | --- | --- | ---: | --- |
-| Text layers (PSD and Clip) | Stored pixels, or missing and reported when none were saved | 49 / 211 | Live text, after the [text format](text-format-spec.md) ships; text without pixels then draws |
+| Text layers in `.clip` files | Stored pixels, or missing and reported when none were saved | 31 / 40 | Mapping Clip Studio text to live text, as Photoshop type layers already are |
 | Vector masks | Painted into the layer mask | 150 / 187 | Live vector masks |
 | Smart objects and smart filters | Stored pixels; filter masks mixed in | 4 / 86 | Embedded or linked sources with live filters |
 | Photoshop drop shadow, color overlay and solid stroke; Clip Studio Border | Pixel layers beside their layer, drawn at import, that don't follow later edits | 8 / – | Live layer effects |
@@ -88,7 +88,7 @@ they matter.
 
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
-| Filters Photoshop lacks, vector layers, image layers, Paper layers and wet paint | Baked to pixel layers, listed under Changes in PSD | Live equivalents where Photoshop has one |
+| Filters Photoshop lacks, vector shapes, image layers, Paper layers and wet paint | Baked to pixel layers, listed under Changes in PSD | Live equivalents where Photoshop has one |
 | Gradients whose opacity changes between stops | Guard stops keep each segment's ends exact; between them Photoshop draws a straight line where Capy's curve bends | More sample stops on segments where opacity changes |
 | Clip Studio export | None | Writing `.clip` if painters ask; PSD already opens in Clip Studio |
 

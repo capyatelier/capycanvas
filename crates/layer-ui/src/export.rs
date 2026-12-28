@@ -235,6 +235,8 @@ pub struct ExportRecipe<P = ExportProfile> {
     pub resolution: ExportResolution,
     #[serde(default)]
     pub metadata: ExportMetadata,
+    #[serde(default, skip_serializing_if = "crate::SvgTextMode::is_default", deserialize_with = "crate::lenient::or_default")]
+    pub svg_text: crate::SvgTextMode,
 }
 impl<P> ExportRecipe<P> {
     /// Storage can intern large ICC profiles without duplicating delivery policy.
@@ -249,6 +251,7 @@ impl<P> ExportRecipe<P> {
             size: self.size,
             resolution: self.resolution,
             metadata: self.metadata,
+            svg_text: self.svg_text,
         }
     }
 }
@@ -299,6 +302,7 @@ impl ExportRecipe {
             size: ExportSize::Original,
             resolution: ExportResolution::Master,
             metadata: ExportMetadata::default(),
+            svg_text: crate::SvgTextMode::KeepText,
         }
     }
     pub fn wide_color() -> Self {
@@ -318,6 +322,7 @@ impl ExportRecipe {
             size: ExportSize::Original,
             resolution: ExportResolution::Master,
             metadata: ExportMetadata::default(),
+            svg_text: crate::SvgTextMode::KeepText,
         }
     }
     pub fn for_color(self, color: DocumentColor) -> Self {
@@ -436,6 +441,7 @@ pub enum ExportDraftAction {
     Background(ExportBackground),
     Encoding(OutputEncoding),
     Metadata(ExportMetadata),
+    SvgText(crate::SvgTextMode),
 }
 #[derive(Debug, Serialize)]
 pub struct MetadataChoice {
@@ -559,6 +565,7 @@ impl ExportRecipe {
             ExportDraftAction::Background(v) => self.background = v,
             ExportDraftAction::Encoding(v) => self.encoding = v,
             ExportDraftAction::Metadata(v) => self.metadata = v,
+            ExportDraftAction::SvgText(v) => self.svg_text = v,
         }
         if self.format == ExportFormat::Exr {
             if !matches!(self.profile.profile, ColorProfile::Builtin(_)) { self.profile = ExportProfile::builtin(RgbSpace::Srgb); }
@@ -691,6 +698,14 @@ pub fn format_psd_export_change(
     match &item.kind {
         K::WetPaintDry => with_layer(M::COLOR_FEATURES_EXPORT_PSD_WET_PAINT),
         K::VectorAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_VECTOR),
+        K::TextAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_TEXT),
+        K::TextLosesWhenEdited { settings } => {
+            let settings: Vec<_> = settings.iter().map(|loss| localizer.text(text_loss_label(*loss))).collect();
+            let mut args = crate::FluentArgs::new();
+            args.set("layer", layer);
+            args.set("settings", settings.join(", "));
+            localizer.format(M::COLOR_FEATURES_EXPORT_PSD_TEXT_EDITED, &args)
+        }
         K::ImageObjectAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_IMAGE_OBJECT),
         K::PaperAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_PAPER),
         K::PaperReliefMerged => {
@@ -747,6 +762,29 @@ pub fn format_psd_export_change(
             };
             localizer.format(message, &args)
         }
+    }
+}
+
+fn text_loss_label(loss: layer_psd::ExportTextLoss) -> crate::MessageId {
+    use crate::MessageId as M;
+    use layer_psd::ExportTextLoss as L;
+    match loss {
+        L::Readings => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_READINGS,
+        L::EmphasisMarks => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_EMPHASIS_MARKS,
+        L::MovedLetters => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_MOVED_LETTERS,
+        L::VerticalSettings => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_VERTICAL,
+        L::LineRules => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_LINE_RULES,
+        L::FontAxes => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_FONT_AXES,
+        L::Overline => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_OVERLINE,
+        L::Gradients => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_GRADIENTS,
+        L::Outlines => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_OUTLINES,
+        L::Bend => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_BEND,
+        L::Perspective => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_PERSPECTIVE,
+        L::PathSide => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_PATH_SIDE,
+        L::BalloonShape => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_BALLOON_SHAPE,
+        L::BoxAlign => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_BOX_ALIGN,
+        L::Crop => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_CROP,
+        L::Filters => M::COLOR_FEATURES_EXPORT_PSD_TEXT_LOSS_FILTERS,
     }
 }
 

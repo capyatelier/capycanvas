@@ -9,6 +9,7 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+font-library = { path = "../font-library" }
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }
 lz4_flex = { version = "=0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }

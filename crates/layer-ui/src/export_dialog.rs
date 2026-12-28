@@ -127,6 +127,8 @@ pub struct ExportDialogState {
     psd_report: Option<layer_psd::ExportReport>,
     psd_new_losses: Option<Vec<layer_psd::ExportChangeItem>>,
     psd_repeat_location: Option<DocumentLocation>,
+    svg_keep_report: SvgExportReport,
+    svg_shapes_report: SvgExportReport,
 }
 
 #[derive(Debug)]
@@ -173,6 +175,12 @@ pub struct ExportDialogView {
     pub psd_changes_empty: Option<Arc<str>>,
     pub psd_changes: Vec<String>,
     pub psd_use_psb: bool,
+    pub svg_text_choices: [ExportChoice<SvgTextMode>; 2],
+    pub show_svg_text: bool,
+    pub show_svg_changes: bool,
+    pub svg_changes_title: Arc<str>,
+    pub svg_changes_empty: Option<Arc<str>>,
+    pub svg_changes: Vec<String>,
     pub show_size: bool,
     pub show_ppi: bool,
     pub show_color: bool,
@@ -228,6 +236,8 @@ impl ExportDialogState {
         let psd_report = layer_psd::analyze_psd_export(&context.source.capture.artwork)
             .ok()
             .map(|analysis| analysis.report);
+        let svg_keep_report = inspect_artwork_svg_text(&context.source.capture.artwork, SvgTextMode::KeepText);
+        let svg_shapes_report = inspect_artwork_svg_text(&context.source.capture.artwork, SvgTextMode::AsShapes);
         let recipe = library.recipe(0, context.source.composition().color)?;
         let extent = context.source.composition().size;
         let mut state = Self {
@@ -240,6 +250,8 @@ impl ExportDialogState {
             psd_report,
             psd_new_losses: None,
             psd_repeat_location: None,
+            svg_keep_report,
+            svg_shapes_report,
         };
         state.load(recipe);
         if state.context.source.composition().color.depth.is_float() && state.supports_output(ExportDialogOutput::Native) {
@@ -390,7 +402,7 @@ impl ExportDialogState {
         let mut preview = true;
         match action {
             A::Edit { action } => {
-                preview = match &action { ExportDraftAction::Metadata(_)|ExportDraftAction::Resolution(_)=>false,
+                preview = match &action { ExportDraftAction::Metadata(_)|ExportDraftAction::Resolution(_)|ExportDraftAction::SvgText(_)=>false,
                     ExportDraftAction::Quality(_)=>matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif), _=>true };
                 match action {
                     ExportDraftAction::ClipHdrRange(value)=>self.clip=value,
@@ -603,6 +615,23 @@ impl ExportDialogState {
         };
         let psd_changes_empty = (psd && psd_changes.is_empty()).then(|| copy.psd_kept_as_layers.clone());
         let psd_use_psb = self.psd_report.as_ref().is_some_and(|r| r.use_psb);
+        let svg_report = match self.fields.svg_text {
+            SvgTextMode::KeepText => &self.svg_keep_report,
+            SvgTextMode::AsShapes => &self.svg_shapes_report,
+        };
+        let show_svg_text = svg && svg_report.has_text;
+        let show_svg_changes = show_svg_text;
+        let svg_changes = if show_svg_changes {
+            format_svg_export_changes(svg_report, localizer)
+        } else {
+            Vec::new()
+        };
+        let svg_changes_empty = (show_svg_changes && svg_changes.is_empty()).then(|| copy.svg_kept_as_text.clone());
+        let svg_text_choices = [
+            ExportChoice { value: SvgTextMode::KeepText, label: copy.svg_text_keep.clone() },
+            ExportChoice { value: SvgTextMode::AsShapes, label: copy.svg_text_shapes.clone() },
+        ];
+        let svg_changes_title = copy.svg_changes_title.clone();
         ExportDialogView {
             dialog:copy.dialog,numeric:ExportNumericControls::default(),page:self.page,fields:self.fields.clone(),
             profile_revision:self.profile_revision,original_profiles,profiles,preview_revision:self.preview_revision,preview_ready:self.preview.ready,
@@ -613,6 +642,7 @@ impl ExportDialogState {
             resolutions:vec![ExportChoice {value:ExportResolution::Master,label:copy.keep_resolution.clone()},ExportChoice {value:ExportResolution::Ppi(self.ppi),label:copy.custom.clone()},ExportChoice {value:ExportResolution::Omit,label:copy.omit.clone()}],
             bounds:self.bounds,enlarge:self.enlarge,ppi:self.ppi,flatten:self.flatten,dither:self.dither,clip:self.clip,
             show_output,show_size_page:!psd,show_comparison:!psd,show_psd_changes:psd,psd_changes_title,psd_changes_empty,psd_changes,psd_use_psb,
+            svg_text_choices,show_svg_text,show_svg_changes,svg_changes_title,svg_changes_empty,svg_changes,
             show_size:!psd&&matches!(self.fields.size,ExportSize::Fit {..}),show_ppi:!psd&&matches!(self.fields.resolution,ExportResolution::Ppi(_)),
             show_color:(!hdr&&!svg&&!psd)||(jpeg&&(transparent||self.flatten)),show_background:(!hdr&&!svg&&!psd)||jpeg,show_depth:!hdr&&!svg&&!psd&&draft.depths.len()>1,depth_enabled:!svg&&!psd&&draft.depths.len()>1,show_conversion:self.output==ExportDialogOutput::Sdr,conversion_open:self.conversion,
             show_dither:!hdr&&!svg&&!psd&&draft.dithers.len()>1,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&!psd&&self.fields.format==ExportFormat::Jpeg),
@@ -946,5 +976,129 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("32-bit float"))
         );
+    }
+    #[test]
+    fn svg_text_controls_and_changes_appear_only_for_svg_with_text() {
+        use layer_core::authored::{
+            Affine64,
+            text::{
+                ActualFace, CaretAffinity, CaretStop, CharStyle, CoverageRef, FontDescriptor,
+                Frame, MatchReason, OutlineContour, OutlineSegment, ParagraphStyle, ResultCluster,
+                ResultDraw, ResultFragment, ResultInstance, ResultMode, ResultRef, ResultStamp,
+                Story, TextOutline, TextPlayback, TextRange, TextResult, WritingMode,
+            },
+            vector::{Fill, FillRule, Paint, PaintEntry, Style, VectorObject},
+        };
+        let seed = state(Default::default());
+        let mut caps = seed.context.capabilities.clone();
+        caps.formats.push(ExportFormat::Svg);
+
+        let mut blank_dialog = ExportDialogState::new(
+            ExportDialogContext::new(seed.context.source.clone(), caps.clone(), Vec::new()),
+            ExportPresets::default(),
+        )
+        .unwrap();
+        blank_dialog
+            .apply(ExportDialogAction::Edit { action: ExportDraftAction::Format(ExportFormat::Svg) })
+            .unwrap();
+        let blank_svg = view(&blank_dialog);
+        assert!(!blank_svg.show_svg_text);
+        assert!(!blank_svg.show_svg_changes);
+        assert!(blank_svg.svg_changes.is_empty());
+
+        let mut font = FontDescriptor::new(vec![Arc::from("Inter")]);
+        font.digest = Some([1; 32]);
+        font.face = Some(0);
+        let paint = Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+            paint: Paint::color(layer_core::color::RgbColor::new(RgbSpace::Srgb, [0., 0., 0., 1.]).unwrap()),
+            unknown: None,
+        })]));
+        let style = CharStyle { size: Some(24.0), paint: Some(paint.clone()), ..CharStyle::new(0) };
+        let story = Story::plain("Hi", font.clone(), style, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+        let result = TextResult {
+            consumed: TextRange { start: 0, len: 2 },
+            faces: vec![ActualFace { descriptor: font, axes: Box::default(), synthesis: 0, reason: MatchReason::Exact }].into(),
+            fragments: vec![ResultFragment {
+                source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+                origin: [10., 30.],
+                tangent: [1., 0.],
+                ascent: 18.,
+                descent: 4.,
+                row: 0,
+                region: 0,
+            }].into(),
+            clusters: vec![ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [10., 30.],
+                advance: [20., 0.],
+                stops: vec![
+                    CaretStop { offset: 0, caret: [10., 30.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: 2, caret: [30., 30.], affinity: CaretAffinity::Upstream },
+                ].into(),
+            }].into(),
+            playback: TextPlayback {
+                stamp: ResultStamp { mode: ResultMode::Native, composer: "test".into(), shaper: "test".into(), unicode: "15.1".into(), data_hash: None },
+                outlines: vec![TextOutline {
+                    rule: FillRule::NonZero,
+                    contours: vec![OutlineContour {
+                        start: [10., 12.],
+                        segments: vec![
+                            OutlineSegment::Line([30., 12.]),
+                            OutlineSegment::Line([30., 30.]),
+                            OutlineSegment::Line([10., 30.]),
+                            OutlineSegment::Line([10., 12.]),
+                        ].into(),
+                    }].into(),
+                }].into(),
+                instances: vec![ResultInstance { outline: 0, glyph: None, cluster: Some(0), transform: Affine64::default() }].into(),
+                ink: vec![ResultDraw::Shape { coverage: vec![CoverageRef::Instance(0)].into(), paints: paint }].into(),
+                silhouette: vec![CoverageRef::Instance(0)].into(),
+            },
+            fit: 1.0,
+            hints: Box::default(),
+            unknown_ignorable: Default::default(),
+        };
+        let (vec_obj, _) = VectorObject::default().with_text(&story, &Frame::point(), &result, &[], Affine64::default()).unwrap();
+        let mut source = seed.context.source.clone();
+        {
+            let art = Arc::make_mut(&mut source.capture.artwork);
+            let vh = art.vectors.insert(layer_core::PortableId::random(), vec_obj).unwrap();
+            let occ = art.occurrences.insert(
+                layer_core::PortableId::random(),
+                layer_core::Occurrence::new(layer_core::OccurrenceContent::Vector(vh), "Title"),
+            ).unwrap();
+            let root = art.compositions.get(art.root).unwrap().result;
+            art.stacks.get_mut(root).unwrap().entries.insert(0, occ);
+        }
+        let mut dialog = ExportDialogState::new(
+            ExportDialogContext::new(source, caps, Vec::new()),
+            ExportPresets::default(),
+        )
+        .unwrap();
+        let png = view(&dialog);
+        assert!(!png.show_svg_text && !png.show_svg_changes);
+
+        dialog
+            .apply(ExportDialogAction::Edit { action: ExportDraftAction::Format(ExportFormat::Svg) })
+            .unwrap();
+        let keep = view(&dialog);
+        assert!(keep.show_svg_text && keep.show_svg_changes);
+        assert_eq!(keep.fields.svg_text, SvgTextMode::KeepText);
+        assert_eq!(keep.svg_changes_empty.as_deref(), Some("All text stays text."));
+        assert!(keep.svg_changes.is_empty());
+
+        let rev = keep.preview_revision;
+        dialog
+            .apply(ExportDialogAction::Edit { action: ExportDraftAction::SvgText(SvgTextMode::AsShapes) })
+            .unwrap();
+        let shapes = view(&dialog);
+        assert_eq!(shapes.preview_revision, rev);
+        assert_eq!(shapes.fields.svg_text, SvgTextMode::AsShapes);
+        assert_eq!(dialog.recipe().unwrap().svg_text, SvgTextMode::AsShapes);
+        assert!(shapes.svg_changes_empty.is_none());
+        assert_eq!(shapes.svg_changes, vec!["Text on Title is saved as shapes.".to_string()]);
     }
 }

@@ -1,10 +1,11 @@
 use crate::{
-    adjustments::{serialize_adjustment_or_fill, solid_color_rgba},
+    adjustments::{rgb_descriptor, serialize_adjustment_or_fill, solid_color_rgba},
     export_report::{
         ExportChangeItem, ExportChangeKind, ExportReport, PSD_MAX_EXTRA_CHANNELS,
         PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeRequest, PsdExportAnalysis, PsdExportError,
-        PsdNode,
+        PsdNode, PsdVectorPart,
     },
+    text::export::{TypeLayer, TypeOutline},
 };
 use layer_color::photo::{DeliveryMetadata, ExportMetadata};
 use layer_core::{
@@ -20,14 +21,16 @@ use layer_core::{
 use psd_format::{
     BlendMode, ChannelData, ColorMode, Compression, GlobalLayerMask, Header, ImageData,
     ImageResource, LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData,
-    PsdFile, Rect, ResolutionInfo, TaggedBlock, Version,
+    PsdFile, Rect, ResolutionInfo, TaggedBlock, Version, VersionedDescriptor,
     channel_resources::{DisplayInfo, pascal_names},
     compression::{PlaneLayout, ZlibEncoder, packbits, predict},
+    descriptor::{Descriptor, Id, Value as DescriptorValue},
     guides::{GuideV1, header_v1},
     hdr,
     layer::{CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK},
     resources::{encode_legacy_name, ids as res_ids, version_info_resource},
     tagged,
+    text::{TypeText, write_global_text, write_type_layer},
     tiff::layered::alpha_identifiers,
     unicode_names,
 };
@@ -393,6 +396,7 @@ pub fn export_psd_to_writer<W: Write + Seek>(
         next_layer_id: 1,
         records: Vec::new(),
         layers: Vec::new(),
+        texts: Vec::new(),
         cancelled,
         tracker: &mut tracker,
     };
@@ -537,6 +541,9 @@ pub fn export_psd_to_writer<W: Write + Seek>(
         },
         _ => LayerInfoPlacement::Section,
     };
+    if let Some(texts) = write_global_text(&ctx.texts) {
+        global_blocks.push(global_block(version, *b"Txt2", &texts));
+    }
 
     let layer_info_align = match placement {
         LayerInfoPlacement::GlobalBlock { .. } => 1,
@@ -682,6 +689,7 @@ struct ExportCtx<'a> {
     next_layer_id: u32,
     records: Vec<LayerRecord>,
     layers: Vec<PlannedLayer>,
+    texts: Vec<TypeText>,
     cancelled: &'a AtomicBool,
     tracker: &'a mut MemoryTracker,
 }
@@ -714,13 +722,21 @@ impl ExportCtx<'_> {
                 clipping,
                 isolated_inner,
                 mask_merged,
+                type_layer,
             } => self.emit_baked_layer(
                 *occurrence,
                 *bake_key,
                 *clipping,
                 *isolated_inner,
                 *mask_merged,
+                type_layer.as_deref(),
             ),
+            PsdNode::VectorGroup {
+                occurrence,
+                parts,
+                clipping,
+                isolated_inner,
+            } => self.emit_vector_group(*occurrence, parts, *clipping, *isolated_inner),
             PsdNode::Adjustment {
                 occurrence,
                 clipping,
@@ -921,17 +937,97 @@ impl ExportCtx<'_> {
         clipping: bool,
         isolated_inner: bool,
         mask_merged: bool,
+        type_layer: Option<&TypeLayer>,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(h)?.clone();
         if !self.requests.contains_key(&bake_key) {
             return Err(PsdExportError::MissingBake);
         }
-        let rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
+        let mut rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
+        if let Some(layer) = type_layer {
+            self.add_type(&mut rec, layer)?;
+        }
         let pixels = LayerPixels::Baked {
             key: bake_key,
             trim_transparent: true,
         };
         self.plan_layer(rec, pixels, (!isolated_inner && !mask_merged).then_some(h))
+    }
+
+    fn add_type(&mut self, rec: &mut LayerRecord, layer: &TypeLayer) -> Result<(), PsdExportError> {
+        if !layer.visible {
+            rec.flags.0 |= 0x02;
+        }
+        let block = write_type_layer(&layer.text, self.texts.len())?;
+        rec.blocks.push(TaggedBlock::new(*b"TySh", block));
+        self.texts.push(layer.text.clone());
+        if let Some(outline) = &layer.outline {
+            rec.blocks.push(TaggedBlock::new(*b"lfx2", stroke_effect(outline, self.doc_space)?));
+        }
+        Ok(())
+    }
+
+    fn emit_vector_group(
+        &mut self,
+        h: OccurrenceHandle,
+        parts: &[PsdVectorPart],
+        clipping: bool,
+        isolated_inner: bool,
+    ) -> Result<(), PsdExportError> {
+        let occ = self.occurrence(h)?.clone();
+        self.push_group_closing_divider()?;
+        self.emit_vector_parts(&occ.name, parts)?;
+        let mut rec = self.base_layer_record(&occ, clipping, isolated_inner, true);
+        rec.blocks.push(section_divider_block(1, Some(rec.blend_mode)));
+        self.plan_layer(rec, LayerPixels::Empty, (!isolated_inner).then_some(h))
+    }
+
+    fn emit_vector_parts(
+        &mut self,
+        layer_name: &str,
+        parts: &[PsdVectorPart],
+    ) -> Result<(), PsdExportError> {
+        for part in parts {
+            match part {
+                PsdVectorPart::Layer { bake_key, type_layer } => {
+                    if !self.requests.contains_key(bake_key) {
+                        return Err(PsdExportError::MissingBake);
+                    }
+                    let name = type_layer.as_deref().map_or(layer_name, |layer| &layer.name);
+                    let mut rec = self.part_record(name, 1.0);
+                    if let Some(layer) = type_layer {
+                        self.add_type(&mut rec, layer)?;
+                    }
+                    let pixels = LayerPixels::Baked {
+                        key: *bake_key,
+                        trim_transparent: true,
+                    };
+                    self.plan_layer(rec, pixels, None)?;
+                }
+                PsdVectorPart::Group { name, opacity, visible, parts } => {
+                    self.push_group_closing_divider()?;
+                    self.emit_vector_parts(layer_name, parts)?;
+                    let mut rec = self.part_record(name.as_deref().unwrap_or(layer_name), *opacity);
+                    if !visible {
+                        rec.flags.0 |= 0x02;
+                    }
+                    rec.blocks.push(section_divider_block(1, Some(BlendMode::Normal)));
+                    self.plan_layer(rec, LayerPixels::Empty, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn part_record(&mut self, name: &str, opacity: f64) -> LayerRecord {
+        let id = self.alloc_layer_id();
+        LayerRecord {
+            blend_mode: BlendMode::Normal,
+            opacity: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+            name: encode_legacy_name(name),
+            blocks: standard_layer_blocks(name, id, 0),
+            ..LayerRecord::default()
+        }
     }
 
     fn emit_adjustment(
@@ -1274,6 +1370,38 @@ fn section_divider_block(section_type: u32, blend: Option<BlendMode>) -> TaggedB
         data.extend_from_slice(&mode.key());
     }
     TaggedBlock::new(*b"lsct", data)
+}
+
+fn stroke_effect(outline: &TypeOutline, space: RgbSpace) -> Result<Vec<u8>, PsdExportError> {
+    let [r, g, b, alpha] = outline.color.encoded_in(space).map_err(PsdExportError::ColorProfile)?;
+    let named = |kind: &str, value: &str| DescriptorValue::Enumerated {
+        type_id: Id::new(kind),
+        value: Id::new(value),
+    };
+    let unit = |unit: &[u8; 4], value: f64| DescriptorValue::UnitFloat { unit: *unit, value };
+    let (position, size) = if outline.over_letters {
+        ("CtrF", outline.width)
+    } else {
+        ("OutF", outline.width / 2.0)
+    };
+    let stroke = Descriptor::new("FrFX")
+        .with("enab", DescriptorValue::Boolean(true))
+        .with("present", DescriptorValue::Boolean(true))
+        .with("showInDialog", DescriptorValue::Boolean(true))
+        .with("Styl", named("FStl", position))
+        .with("PntT", named("FrFl", "SClr"))
+        .with("Md  ", named("BlnM", "Nrml"))
+        .with("Opct", unit(b"#Prc", f64::from(alpha) * 100.0))
+        .with("Sz  ", unit(b"#Pxl", size))
+        .with("Clr ", DescriptorValue::Descriptor(rgb_descriptor([r, g, b])))
+        .with("overprint", DescriptorValue::Boolean(false));
+    let effects = Descriptor::new("null")
+        .with("Scl ", unit(b"#Prc", 100.0))
+        .with("masterFXSwitch", DescriptorValue::Boolean(true))
+        .with("FrFX", DescriptorValue::Descriptor(stroke));
+    let mut block = 0u32.to_be_bytes().to_vec();
+    block.extend_from_slice(&VersionedDescriptor::new(effects).to_bytes());
+    Ok(block)
 }
 
 fn empty_rgba_channels() -> Vec<ChannelData> {

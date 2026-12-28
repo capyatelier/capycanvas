@@ -99,6 +99,7 @@ pub struct ExportRequest {
 pub struct ExportOutput {
     pub bytes: Vec<u8>,
     pub reservations: Vec<MemoryReservation>,
+    pub svg_report: Option<layer_ui::SvgExportReport>,
 }
 
 impl ExportOutput {
@@ -106,7 +107,7 @@ impl ExportOutput {
         let reservation = layer_core::MemoryBudget::process()
             .admit_import(bytes.len() as u64)
             .ok_or_else(too_large)?;
-        Ok(Self { bytes, reservations: vec![reservation] })
+        Ok(Self { bytes, reservations: vec![reservation], svg_report: None })
     }
 }
 
@@ -181,7 +182,7 @@ async fn export_svg_with_budget<Run: AsyncFnMut(Vec<u8>) -> Result<Vec<u8>, Colo
     let scene = layer_render_wgpu::snapshot::scene_from_capture(capture).map_err(|e| e.to_string())?;
     let plan = crate::svg_export::plan_svg(scene.view(), out_extent, metadata.resolution, &recipe);
     let (embed_recipe, embed_metadata) = (crate::svg_export::embedded_png_recipe(), crate::svg_export::embedded_png_metadata());
-    let (bytes, reservations) = crate::svg_export::emit_plan_async(&plan, &scene, &control, budget, async |picture| {
+    let (bytes, reservations, report) = crate::svg_export::emit_plan_async(&plan, &scene, &control, budget, async |picture| {
         crate::svg_export::check_cancelled(&control)?;
         let scoped_scene = crate::svg_export::scoped_picture_scene(&scene, picture.neutralize)?;
         let mut scoped = gpu.capture_scene_async(scoped_scene, SceneScope::Members(picture.members.clone().into()), control.clone()).await.map_err(|e| e.to_string())?;
@@ -192,7 +193,7 @@ async fn export_svg_with_budget<Run: AsyncFnMut(Vec<u8>) -> Result<Vec<u8>, Colo
         drop(req.reservations);
         encoded
     }, yield_turn).await?;
-    Ok(ExportOutput { bytes, reservations })
+    Ok(ExportOutput { bytes, reservations, svg_report: Some(report) })
 }
 
 async fn raster_request(renderer: &mut SnapshotRenderer, recipe: &ExportRecipe, request: &mut ExportRequest, svg_embed: bool) -> Result<(), ColorFeatureError> {
@@ -833,7 +834,7 @@ mod tests {
         let mut yields = 0usize;
         let mut last = web_time::Instant::now();
         let mut max_step = std::time::Duration::ZERO;
-        let (bytes, _res) = pollster::block_on(crate::svg_export::emit_plan_async(
+        let (bytes, _res, _rep) = pollster::block_on(crate::svg_export::emit_plan_async(
             &plan,
             &snap,
             &CaptureControl::default(),
@@ -869,7 +870,7 @@ mod tests {
             let elapsed = pic_last.get().elapsed();
             if elapsed > pic_max.get() { pic_max.set(elapsed); }
         };
-        let (pic_bytes, _pic_res) = pollster::block_on(crate::svg_export::emit_plan_async(
+        let (pic_bytes, _pic_res, _pic_rep) = pollster::block_on(crate::svg_export::emit_plan_async(
             &pic_plan,
             &pic_snap,
             &CaptureControl::default(),

@@ -68,6 +68,12 @@ pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, Docum
 mod document_sessions;
 pub use document_sessions::{DocumentSessionError, DocumentTransportRefusal, document_storage_retained, document_recovery_unavailable, DocumentAdmission, DocumentBudget, DocumentSessions, DocumentTabLabel, DrawingSelector, ParkedDocument, RetainedClipboard, TrimWait, StoragePressure};
 mod document_creation;
+pub mod svg_text;
+pub use svg_text::{
+    SvgExportReport, SvgShapeNotice, SvgShapeReason, SvgTextDecision, SvgTextMode,
+    decide_text_export, draw_is_emoji_only, emoji_cluster_set, format_svg_export_changes,
+    inspect_artwork_svg_text, inspect_svg_text,
+};
 mod new_drawing;
 pub use new_drawing::*;
 pub use document_creation::{BlendingChoice, DocumentBackground, MAX_NEW_DOCUMENT_RESOLUTION, NewDocumentAction, NewDocumentBlending, NewDocumentOptions, NewDocumentSettings, NewDocumentError};

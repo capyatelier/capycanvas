@@ -11,7 +11,8 @@ pub mod clipboard;
 pub mod export;
 pub mod psd_export;
 pub mod export_worker;
-mod svg_export;
+pub mod svg_export;
+mod svg_text;
 pub mod gallery;
 pub mod gpu;
 #[cfg(not(target_arch="wasm32"))]

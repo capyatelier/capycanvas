@@ -5,6 +5,7 @@ use layer_core::{
     authored::{
         ImportDocumentExtras, ImportNoteRecord, ImportReportGroup, ImportReportItem,
         ImportReportKind, ImportReportRecord, ImportStyleKind, ImportSubstitutedBlend,
+        ImportTextSetting,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -218,6 +219,22 @@ pub fn style_label(style: ImportStyleKind, l: &Localizer) -> Arc<str> {
             MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_PATTERN_OVERLAY
         }
         ImportStyleKind::Stroke => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_STROKE,
+    })
+}
+
+fn text_setting_label(setting: ImportTextSetting, l: &Localizer) -> Arc<str> {
+    l.text(match setting {
+        ImportTextSetting::Spacing => MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_SPACING,
+        ImportTextSetting::LineBreaks => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_LINE_BREAKS
+        }
+        ImportTextSetting::LineUp => MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_LINE_UP,
+        ImportTextSetting::HardEdges => MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_HARD_EDGES,
+        ImportTextSetting::Alternates => MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_ALTERNATES,
+        ImportTextSetting::NamedStyles => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_NAMED_STYLES
+        }
+        ImportTextSetting::Font => MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING_FONT,
     })
 }
 
@@ -634,6 +651,16 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             "border_as_layer".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_BORDER_AS_LAYER),
             String::new(),
+        ),
+        ImportReportKind::TextInShape => (
+            "text_in_shape".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_IN_SHAPE),
+            String::new(),
+        ),
+        ImportReportKind::TextSettingNotKept { setting } => (
+            "text_setting_not_kept".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_SETTING),
+            text_setting_label(*setting, l).to_string(),
         ),
         ImportReportKind::AnimationTimingNotKept => (
             "animation_timing_not_kept".into(),

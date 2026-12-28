@@ -121,6 +121,45 @@ impl ImportSubstitutedBlend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportTextSetting {
+    Spacing,
+    LineBreaks,
+    LineUp,
+    HardEdges,
+    Alternates,
+    NamedStyles,
+    Font,
+}
+
+impl ImportTextSetting {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Spacing => "spacing",
+            Self::LineBreaks => "line_breaks",
+            Self::LineUp => "line_up",
+            Self::HardEdges => "hard_edges",
+            Self::Alternates => "alternates",
+            Self::NamedStyles => "named_styles",
+            Self::Font => "font",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "spacing" => Self::Spacing,
+            "line_breaks" => Self::LineBreaks,
+            "line_up" => Self::LineUp,
+            "hard_edges" => Self::HardEdges,
+            "alternates" => Self::Alternates,
+            "named_styles" => Self::NamedStyles,
+            "font" => Self::Font,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImportReportKind {
@@ -170,6 +209,7 @@ pub enum ImportReportKind {
     ClippingDropped,
     ChannelRestrictions,
     TextAsPixels,
+    TextInShape,
     SmartObjectAsPixels,
     ShapeAsPixels,
     VectorMaskAsPixels,
@@ -229,6 +269,9 @@ pub enum ImportReportKind {
         style: ImportStyleKind,
     },
     BorderAsLayer,
+    TextSettingNotKept {
+        setting: ImportTextSetting,
+    },
     AnimationTimingNotKept,
     OnlyFirstFrameImported,
     OnlyPrimaryImageImported,
@@ -267,6 +310,7 @@ impl ImportReportKind {
             | Self::OnlyFirstFrameImported
             | Self::OnlyPrimaryImageImported => ImportReportGroup::NotImported,
             Self::TextAsPixels
+            | Self::TextInShape
             | Self::SmartObjectAsPixels
             | Self::ShapeAsPixels
             | Self::VectorMaskAsPixels
@@ -310,7 +354,8 @@ impl ImportReportKind {
             | Self::AdjustmentRangeClamped { .. }
             | Self::DamagedLayersSalvaged
             | Self::EffectAsLayer { .. }
-            | Self::BorderAsLayer => ImportReportGroup::Converted,
+            | Self::BorderAsLayer
+            | Self::TextSettingNotKept { .. } => ImportReportGroup::Converted,
         }
     }
 
@@ -437,6 +482,9 @@ impl ImportReportKind {
             }
             Self::TextWithoutPixels => {
                 map.insert("kind".into(), "text_without_pixels".into());
+            }
+            Self::TextInShape => {
+                map.insert("kind".into(), "text_in_shape".into());
             }
             Self::SmartObjectWithoutPixels => {
                 map.insert("kind".into(), "smart_object_without_pixels".into());
@@ -650,6 +698,10 @@ impl ImportReportKind {
             Self::BorderAsLayer => {
                 map.insert("kind".into(), "border_as_layer".into());
             }
+            Self::TextSettingNotKept { setting } => {
+                map.insert("kind".into(), "text_setting_not_kept".into());
+                map.insert("setting".into(), setting.as_wire().into());
+            }
             Self::AnimationTimingNotKept => {
                 map.insert("kind".into(), "animation_timing_not_kept".into());
             }
@@ -692,6 +744,7 @@ impl ImportReportKind {
                 original: ImportSubstitutedBlend::from_wire(&req_str("original")?),
             },
             "text_without_pixels" => Self::TextWithoutPixels,
+            "text_in_shape" => Self::TextInShape,
             "smart_object_without_pixels" => Self::SmartObjectWithoutPixels,
             "tone_effect" => Self::ToneEffect,
             "border_effect" => Self::BorderEffect,
@@ -790,6 +843,12 @@ impl ImportReportKind {
                 Self::EffectAsLayer { style }
             }
             "border_as_layer" => Self::BorderAsLayer,
+            "text_setting_not_kept" => {
+                let Some(setting) = ImportTextSetting::from_wire(&req_str("setting")?) else {
+                    return Ok(None);
+                };
+                Self::TextSettingNotKept { setting }
+            }
             "animation_timing_not_kept" => Self::AnimationTimingNotKept,
             "only_first_frame_imported" => Self::OnlyFirstFrameImported,
             "only_primary_image_imported" => Self::OnlyPrimaryImageImported,

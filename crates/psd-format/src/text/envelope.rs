@@ -1,7 +1,6 @@
 //! Editable PSD Type Tool Object Setting (`TySh`) envelope, extracted from PhotoCraft.
 //! App-specific text styles, layout, units and editing policy stay with the consumer.
 //! Parsing intentionally retains PhotoCraft's optional-warp and partial-bounds recovery.
-//! Existing read-only [`crate::text::TypeLayer`] behavior is unchanged.
 
 use crate::descriptor::{Class, Descriptor, Id, ReferenceItem, UnicodeString, Value as D, VersionedDescriptor};
 use crate::error::{PsdError, Result};
@@ -78,12 +77,8 @@ pub fn parse_tysh(data: &[u8]) -> Option<TySh> {
     let tail = rest.get(wused..).unwrap_or(&[]);
     let mut bounds = [0f32; 4];
     for (i, b) in bounds.iter_mut().enumerate() {
-        if let Some(x) = tail.get(i * 4..i * 4 + 4) {
-            *b = f32::from_be_bytes(x.try_into().unwrap_or([0; 4]));
-        }
-    }
-    if bounds.iter().any(|x| !x.is_finite()) {
-        return None;
+        let value = tail.get(i * 4..i * 4 + 4).map(|x| f32::from_be_bytes(x.try_into().unwrap_or([0; 4])));
+        *b = value.filter(|value| value.is_finite()).unwrap_or(0.0);
     }
     Some(TySh { transform: m, text: text.descriptor, warp, bounds })
 }

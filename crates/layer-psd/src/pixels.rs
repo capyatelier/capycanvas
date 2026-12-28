@@ -4,17 +4,18 @@ use crate::{
     limits::{check_cancelled, compute_mask_bounds, try_alloc_zeroed},
     report::{ReportKind, SavedComposite},
     smart::SmartFilterMix,
+    text::import::LayerPicture,
     vector::{
         ParsedVectorMask, apply_mask_density_and_feather, rasterize_vector_mask,
         vector_mask_default_coverage,
     },
 };
 use layer_core::{
-    Affine, CoverageSource, MaskUse, PaintSource, SavedSelection, Selection, SelectionPixels,
+    Affine, CoverageSource, Image, MaskUse, PaintSource, SavedSelection, Selection, SelectionPixels,
     SelectionShape,
     color::{
         ColorProfile, SampleDepth, rgb,
-        source::{SourceBuilder, SourceChannels, SourceInterpretation},
+        source::{SourceBuilder, SourceChannels, SourceImage, SourceInterpretation},
     },
     offsets,
     raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey},
@@ -83,7 +84,6 @@ pub fn decode_layer_paint_source(
 ) -> Result<DecodedLayerPixels, PsdImportError> {
     check_cancelled(cancelled)?;
     let canvas_size = [file.header.width, file.header.height];
-    let color_count = usize::from(plan.source_mode.color_channels().unwrap_or(3));
 
     let mut smart_filter_mask_unavailable = false;
     if let Some(mix) = smart_mix {
@@ -101,69 +101,19 @@ pub fn decode_layer_paint_source(
         smart_filter_mask_unavailable = true;
     }
 
-    let (w, h) = match rec.rect.size() {
-        Ok((w, h)) if w > 0 && h > 0 => (w, h),
-        _ => {
-            return Ok(DecodedLayerPixels {
-                paint: empty_paint_source(canvas_size),
-                offset: [0, 0],
-                had_pixels: false,
-                smart_filter_mask_unavailable,
-            });
-        }
-    };
-    if w > max_dim as usize || h > max_dim as usize {
-        return Err(PsdImportError::UnsupportedDimension {
-            width: u32::try_from(w).unwrap_or(u32::MAX),
-            height: u32::try_from(h).unwrap_or(u32::MAX),
-            max: max_dim,
-        });
-    }
-
-    let gray_in_rgb = plan.source_mode == ColorMode::Rgb
-        && rec.channels.len() == 2
-        && rec.channel(0).is_some()
-        && rec.channel(CHANNEL_TRANSPARENCY).is_some();
-    let stored_color_count = if gray_in_rgb { 1 } else { color_count };
-    let mut color_planes: Vec<Vec<u8>> = Vec::with_capacity(stored_color_count);
-    for c in 0..stored_color_count {
-        check_cancelled(cancelled)?;
-        if rec.channel(c as i16).is_none() {
-            return Err(PsdImportError::Parse(psd_format::PsdError::Invalid(
-                "layer missing required color channel".into(),
-            )));
-        }
-        let decoded = rec
-            .decode_channel(c as i16, file.header.depth, file.header.version)
-            .map_err(PsdImportError::Parse)?;
-        color_planes.push(decoded);
-    }
-    check_cancelled(cancelled)?;
-    let alpha_plane = if rec.channel(CHANNEL_TRANSPARENCY).is_some() {
-        Some(
-            rec.decode_channel(CHANNEL_TRANSPARENCY, file.header.depth, file.header.version)
-                .map_err(PsdImportError::Parse)?,
-        )
-    } else {
-        None
-    };
-
-    let offset = [i64::from(rec.rect.left), i64::from(rec.rect.top)];
-    if !offsets::admitted(offset) {
+    let Some(planes) = LayerPlanes::decode(rec, file, plan, max_dim, cancelled)? else {
         return Ok(DecodedLayerPixels {
             paint: empty_paint_source(canvas_size),
             offset: [0, 0],
             had_pixels: false,
             smart_filter_mask_unavailable,
         });
-    }
-
-    let color_slices: Vec<&[u8]> = color_planes.iter().map(Vec::as_slice).cycle().take(color_count).collect();
+    };
     let raster = encode_planes_to_raster(
-        &color_slices,
-        alpha_plane.as_deref(),
-        w,
-        h,
+        &planes.color(),
+        planes.alpha.as_deref(),
+        planes.size[0],
+        planes.size[1],
         plan,
         false,
         budget_bytes,
@@ -172,15 +122,141 @@ pub fn decode_layer_paint_source(
 
     Ok(DecodedLayerPixels {
         paint: PaintSource {
-            domain: [w as u32, h as u32],
+            domain: planes.size.map(|v| v as u32),
             raster,
             base: None,
             operations: Arc::default(),
         },
-        offset,
+        offset: planes.offset,
         had_pixels: true,
         smart_filter_mask_unavailable,
     })
+}
+
+struct LayerPlanes {
+    stored: Vec<Vec<u8>>,
+    color_count: usize,
+    alpha: Option<Vec<u8>>,
+    size: [usize; 2],
+    offset: [i64; 2],
+}
+
+impl LayerPlanes {
+    fn decode(
+        rec: &LayerRecord,
+        file: &PsdFile,
+        plan: &PsdColorPlan,
+        max_dim: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Self>, PsdImportError> {
+        let color_count = usize::from(plan.source_mode.color_channels().unwrap_or(3));
+        let (w, h) = match rec.rect.size() {
+            Ok((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => return Ok(None),
+        };
+        if w > max_dim as usize || h > max_dim as usize {
+            return Err(PsdImportError::UnsupportedDimension {
+                width: u32::try_from(w).unwrap_or(u32::MAX),
+                height: u32::try_from(h).unwrap_or(u32::MAX),
+                max: max_dim,
+            });
+        }
+
+        let gray_in_rgb = plan.source_mode == ColorMode::Rgb
+            && rec.channels.len() == 2
+            && rec.channel(0).is_some()
+            && rec.channel(CHANNEL_TRANSPARENCY).is_some();
+        let stored_count = if gray_in_rgb { 1 } else { color_count };
+        let mut stored: Vec<Vec<u8>> = Vec::with_capacity(stored_count);
+        for c in 0..stored_count {
+            check_cancelled(cancelled)?;
+            if rec.channel(c as i16).is_none() {
+                return Err(PsdImportError::Parse(psd_format::PsdError::Invalid(
+                    "layer missing required color channel".into(),
+                )));
+            }
+            let decoded = rec
+                .decode_channel(c as i16, file.header.depth, file.header.version)
+                .map_err(PsdImportError::Parse)?;
+            stored.push(decoded);
+        }
+        check_cancelled(cancelled)?;
+        let alpha = rec
+            .channel(CHANNEL_TRANSPARENCY)
+            .is_some()
+            .then(|| rec.decode_channel(CHANNEL_TRANSPARENCY, file.header.depth, file.header.version))
+            .transpose()
+            .map_err(PsdImportError::Parse)?;
+        let offset = [i64::from(rec.rect.left), i64::from(rec.rect.top)];
+        Ok(offsets::admitted(offset).then_some(Self { stored, color_count, alpha, size: [w, h], offset }))
+    }
+
+    fn color(&self) -> Vec<&[u8]> {
+        self.stored.iter().map(Vec::as_slice).cycle().take(self.color_count).collect()
+    }
+}
+
+pub(crate) fn decode_layer_picture(
+    rec: &LayerRecord,
+    file: &PsdFile,
+    plan: &PsdColorPlan,
+    budget_bytes: u64,
+    max_dim: u32,
+    cancelled: &AtomicBool,
+) -> Result<Option<LayerPicture>, PsdImportError> {
+    let Some(planes) = LayerPlanes::decode(rec, file, plan, max_dim, cancelled)? else {
+        return Ok(None);
+    };
+    let image = encode_planes_to_source(
+        &planes.color(),
+        planes.alpha.as_deref(),
+        planes.size,
+        plan,
+        false,
+        usize::try_from(budget_bytes).unwrap_or(usize::MAX),
+        cancelled,
+    )?;
+    Ok(Some(LayerPicture { image: Image::new(Arc::new(image)), offset: planes.offset }))
+}
+
+fn encode_planes_to_source(
+    color_planes: &[&[u8]],
+    alpha_plane: Option<&[u8]>,
+    [width, height]: [usize; 2],
+    plan: &PsdColorPlan,
+    unmatte_white: bool,
+    max_bytes: usize,
+    cancelled: &AtomicBool,
+) -> Result<SourceImage, PsdImportError> {
+    let interpretation = SourceInterpretation {
+        channels: SourceChannels::Rgba,
+        depth: plan.document_color.depth,
+        profile: ColorProfile::Builtin(plan.document_color.space),
+        profile_assumed: false,
+    };
+    let mut row = vec![0u8; width * interpretation.pixel_bytes()];
+    let mut builder = SourceBuilder::new([width, height].map(|v| v as u32), interpretation, max_bytes)
+        .map_err(PsdImportError::DocumentValidation)?;
+    let mut scratch_in = Vec::new();
+    let mut scratch_lin = Vec::new();
+    for y in 0..height {
+        if y % 64 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        convert_row_for_paint(
+            color_planes,
+            alpha_plane,
+            width,
+            y,
+            plan,
+            unmatte_white,
+            &mut row,
+            &mut scratch_in,
+            &mut scratch_lin,
+        )?;
+        builder.push_row(&row).map_err(PsdImportError::DocumentValidation)?;
+    }
+    builder.finish().map_err(PsdImportError::DocumentValidation)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1453,41 +1529,15 @@ pub fn decode_saved_composite(
     }
     let planes = split_merged_planes(file, merged, cc, plane_bytes, cancelled)?;
 
-    let interpretation = SourceInterpretation {
-        channels: SourceChannels::Rgba,
-        depth: plan.document_color.depth,
-        profile: ColorProfile::Builtin(plan.document_color.space),
-        profile_assumed: false,
-    };
-    let mut builder = SourceBuilder::new([file.header.width, file.header.height], interpretation, max_bytes)
-        .map_err(PsdImportError::DocumentValidation)?;
-
-    let rgba_bpp = plan.document_color.depth.bytes() * 4;
-    let mut row = vec![0u8; width * rgba_bpp];
-    let mut scratch_in = Vec::new();
-    let mut scratch_lin = Vec::new();
-
-    for y in 0..height {
-        if y % 64 == 0 {
-            check_cancelled(cancelled)?;
-        }
-        convert_row_for_paint(
-            &planes.color,
-            planes.alpha,
-            width,
-            y,
-            plan,
-            planes.unmatte_white,
-            &mut row,
-            &mut scratch_in,
-            &mut scratch_lin,
-        )?;
-        builder.push_row(&row).map_err(PsdImportError::DocumentValidation)?;
-    }
-
-    let image = builder
-        .finish()
-        .map_err(PsdImportError::DocumentValidation)?;
+    let image = encode_planes_to_source(
+        &planes.color,
+        planes.alpha,
+        [width, height],
+        plan,
+        planes.unmatte_white,
+        max_bytes,
+        cancelled,
+    )?;
     Ok(Some(SavedComposite {
         image: Arc::new(image),
         color: plan.document_color,

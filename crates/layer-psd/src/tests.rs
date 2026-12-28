@@ -24,7 +24,7 @@ use psd_format::{
 };
 use std::sync::atomic::AtomicBool;
 
-fn default_import(bytes: &[u8]) -> crate::PsdImportOutcome {
+pub(crate) fn default_import(bytes: &[u8]) -> crate::PsdImportOutcome {
     import_psd_bytes(
         bytes,
         "test.psd",
@@ -189,7 +189,7 @@ pub(crate) fn synthetic_cmyk_icc() -> Vec<u8> {
     profile
 }
 
-fn single_layer_file_with_blocks(
+pub(crate) fn single_layer_file_with_blocks(
     width: u32,
     height: u32,
     name: &str,
