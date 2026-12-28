@@ -502,7 +502,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 250., input_max: 1800., output_scale: -0.38, output_bias: 1., curve: BrushCurve { samples: [0., 0.08740129, 0.16309658, 0.2349238, 0.30434898, 0.37204105, 0.43838328, 0.5036236, 0.5679353, 0.6314459, 0.69425315, 0.75643444, 0.8180522, 0.8791579, 0.93979496, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.38, output_scale: -0.18, output_bias: 1.18, curve: BrushCurve { samples: [0., 0.10007427, 0.18038397, 0.25461003, 0.32514226, 0.3930492, 0.4589348, 0.52318555, 0.5860692, 0.64778155, 0.7084716, 0.7682564, 0.8272304, 0.88547087, 0.9430425, 1.] }, rule: None },
             ]),
-            shape: BrushShape { size_jitter: 0.045, rotation_jitter: 0.016, follow_direction: 1., follow_tilt: 0.24, follow_twist: 0.86, flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.045, rotation_jitter: 0.016, follow_direction: 1., follow_twist: 1., flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(THRUMPTON_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -585,7 +585,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 added(within(between(BrushTarget::Opacity, 0.25, 0.), 0.15, 0.45)),
             ]),
             path: BrushPath { spacing_jitter: 0.08, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.024, rotation_jitter: 0.007, follow_direction: 1., follow_tilt: 0.2, follow_twist: 0.9, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.024, rotation_jitter: 0.007, follow_direction: 1., follow_twist: 1., tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(BRIGHTLING_LOOSE_FRINGE_2_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -666,7 +666,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.18, output_bias: 0.91, curve: BrushCurve::LINEAR, rule: None },
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Add, input_min: 0.75, input_max: 0.9, output_scale: 0.3, output_bias: 0., curve: BrushCurve::LINEAR, rule: None },
             ]),
-            shape: BrushShape { size_jitter: 0.028, rotation_jitter: 0.008, follow_direction: 1., follow_tilt: 0.2, follow_twist: 0.9, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.028, rotation_jitter: 0.008, follow_direction: 1., follow_twist: 1., tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(GOUACHE_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -713,7 +713,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.18, output_bias: 0.91, curve: BrushCurve::LINEAR, rule: None },
             ]),
             path: BrushPath { spacing_jitter: 0.09, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.026, rotation_jitter: 0.014, follow_direction: 0.95, follow_tilt: 0.18, flip_x_probability: 0.5, tilt_gradation: 0.13, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.026, rotation_jitter: 0.014, follow_direction: 0.95, flip_x_probability: 0.5, tilt_gradation: 0.13, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(ACRYLIC_ROUND_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -805,7 +805,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 at_length(between(BrushTarget::GrainInteriorStreaks, 0.3, 1.), 0., 0.8),
             ]),
             path: BrushPath { spacing_jitter: 0.18, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.036, rotation_jitter: 0.012, follow_direction: 1., follow_tilt: 0.22, follow_twist: 0.88, flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.036, rotation_jitter: 0.012, follow_direction: 1., follow_twist: 1., flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(THICK_OIL_BODY_2_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -849,7 +849,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 added(within(between(BrushTarget::Opacity, 0.25, 0.), 0.15, 0.45)),
             ]),
             path: BrushPath { spacing_jitter: 0.08, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 0.014, follow_direction: 1., follow_tilt: 0.27, follow_twist: 0.85, flip_x_probability: 0.5, tilt_gradation: 0.13, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 0.014, follow_direction: 1., follow_twist: 1., flip_x_probability: 0.5, tilt_gradation: 0.13, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(OIL_PAINT_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -908,7 +908,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 added(within(between(BrushTarget::Opacity, 0.25, 0.), 0.15, 0.45)),
             ]),
             path: BrushPath { spacing_jitter: 0.09, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.025, rotation_jitter: 0.012, follow_direction: 1., follow_tilt: 0.26, follow_twist: 0.84, tilt_gradation: 0.13, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.025, rotation_jitter: 0.012, follow_direction: 1., follow_twist: 1., tilt_gradation: 0.13, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(MUNGRISDALE_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -954,7 +954,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.18, output_bias: 0.91, curve: BrushCurve::LINEAR, rule: None },
             ]),
             path: BrushPath { spacing_jitter: 0.09, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.021, follow_direction: 1., follow_tilt: 0.2, follow_twist: 0.95, flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.021, follow_direction: 1., follow_twist: 1., flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(SPOTT_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -1225,7 +1225,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.18, output_bias: 0.91, curve: BrushCurve::LINEAR, rule: None },
             ]),
             path: BrushPath { spacing_jitter: 0.08, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.027, rotation_jitter: 0.011, follow_direction: 1., follow_tilt: 0.24, follow_twist: 0.86, tilt_gradation: 0.13, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.027, rotation_jitter: 0.011, follow_direction: 1., follow_twist: 1., tilt_gradation: 0.13, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(SOFT_LAYERED_GOUACHE_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -1277,7 +1277,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.18, output_bias: 0.91, curve: BrushCurve::LINEAR, rule: None },
             ]),
             path: BrushPath { spacing_jitter: 0.08, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.022, rotation_jitter: 0.008, follow_direction: 1., follow_tilt: 0.23, follow_twist: 0.9, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.022, rotation_jitter: 0.008, follow_direction: 1., follow_twist: 1., tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(DOUBLE_LOADED_ACRYLIC_FLAT_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,

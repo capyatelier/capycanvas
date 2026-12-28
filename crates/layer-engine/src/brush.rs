@@ -4437,6 +4437,25 @@ mod tests {
     }
 
     #[test]
+    fn built_in_tips_turn_evenly_as_the_pen_passes_a_half_or_full_turn() {
+        for preset in layer_core::DefaultBrushPreset::ALL {
+            let brush = layer_core::default_brush(preset);
+            let rotation = |degrees: f32, twist: f32| {
+                let mut sample = point(20., 0.5, 0);
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                (sample.tilt, sample.twist) = ([0.5 * cos, 0.5 * sin], twist.to_radians());
+                let mut generator = DabGenerator::default();
+                generator.set_barrel_twist(true);
+                let pose = generator.characterize(sample);
+                generator.evaluate(pose, &brush).dab.rotation
+            };
+            let turned = |[a, b]: [[f32; 2]; 2]| (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).to_degrees().abs();
+            let (lean, roll) = (turned([179., -179.].map(|degrees| rotation(degrees, 0.))), turned([359., 1.].map(|twist| rotation(30., twist))));
+            assert!(lean < 3. && roll < 3., "{preset:?} jumps {lean}° with the lean and {roll}° with the roll");
+        }
+    }
+
+    #[test]
     fn dry_strength_scales_calibrated_material_pressure_without_changing_geometry() {
         use layer_core::{DefaultBrushPreset, StrokeTool};
         for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::PointyPencil,
