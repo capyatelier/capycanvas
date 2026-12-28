@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -179,21 +180,18 @@ static TABULAR_NUMS_FEATURE: std::sync::LazyLock<[FontFeature; 1]> = std::sync::
     [FontFeature::parse_css_list("'tnum' 1").next().unwrap().unwrap()]
 });
 
+pub type LetterFinder = Arc<dyn Fn(&Layout<()>, &str, FontFamilyKind) -> bool + Send + Sync>;
+
 #[derive(Default)]
 pub struct TextShaper {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
     locale: Option<Language>,
-    awaits_font: bool,
 }
 
 impl TextShaper {
     pub fn set_font_context(&mut self, font_cx: FontContext) {
         self.font_cx = font_cx;
-    }
-
-    pub fn set_awaits_font(&mut self, awaits_font: bool) {
-        self.awaits_font = awaits_font;
     }
 
     pub fn set_locale(&mut self, locale: Option<Language>) {
@@ -289,6 +287,7 @@ pub struct GlyphAtlas {
     color_view: wgpu::TextureView,
     color_allocator: AtlasAllocator,
     shaper: TextShaper,
+    find_letters: Option<LetterFinder>,
     zeno_scratch: Scratch,
     pen_commands: Vec<Command>,
     fonts: FontInstances,
@@ -328,6 +327,7 @@ impl GlyphAtlas {
             color_view,
             color_allocator,
             shaper: TextShaper::default(),
+            find_letters: None,
             zeno_scratch: Scratch::new(),
             pen_commands: Vec::with_capacity(64),
             fonts: FontInstances::default(),
@@ -353,8 +353,8 @@ impl GlyphAtlas {
         self.layouts.clear();
     }
 
-    pub fn set_awaits_font(&mut self, awaits_font: bool) {
-        self.shaper.set_awaits_font(awaits_font);
+    pub fn set_letter_finder(&mut self, find_letters: LetterFinder) {
+        self.find_letters = Some(find_letters);
         self.layouts.clear();
     }
 
@@ -390,8 +390,9 @@ impl GlyphAtlas {
     }
 
     fn compute_layout(&mut self, run: &TextRun, scale: f32, max_width: Option<f32>) -> ShapedText {
-        let style = run.style();
-        let mut layout = self.shaper.layout_fitting(run.text.as_ref(), style, scale, run.align, max_width);
+        let (style, family) = (run.style(), run.family);
+        let mut text = Cow::Borrowed(run.text.as_ref());
+        let mut layout = self.shaper.layout_fitting(&text, style, scale, run.align, max_width);
         let max_lines = run.max_lines.unwrap_or(u32::MAX) as usize;
         let max_y = (run.rect.height > 0.0 && run.rect.height.is_finite())
             .then_some(run.rect.height * scale + run.font_size * scale * 0.5);
@@ -410,14 +411,15 @@ impl GlyphAtlas {
             let overflows = layout.len() > allowed
                 || layout.lines().nth(allowed - 1).is_some_and(|line| line.metrics().advance > limit_w + OVERFLOW_TOLERANCE_PX);
             if overflows {
-                let truncated = truncate_with_ellipsis(&mut self.shaper, run.text.as_ref(), &layout, style, scale, limit_w, allowed);
-                layout = self.shaper.layout(&truncated, style, scale, run.align, max_width);
+                text = truncate_with_ellipsis(&mut self.shaper, &text, &layout, style, scale, limit_w, allowed).into();
+                layout = self.shaper.layout(&text, style, scale, run.align, max_width);
             }
         }
 
         let root = layout.root_span_metrics();
         let mut cap_height = None;
         let mut glyphs = Vec::new();
+        let (mut shaped, mut lacks_letter) = (0, false);
         for line in layout.lines().take(max_lines) {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
@@ -431,8 +433,9 @@ impl GlyphAtlas {
                 let font_id = self.fonts.intern(run.font(), run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())));
                 let size_px = glyph_run.run().font_size();
                 for glyph in glyph_run.positioned_glyphs() {
+                    shaped += 1;
+                    lacks_letter |= glyph.id == 0;
                     if glyph.id > u16::MAX as u32
-                        || self.shaper.awaits_font && glyph.id == 0
                         || max_width.is_some_and(|lx| glyph.x > lx)
                         || max_y.is_some_and(|ly| glyph.y > ly)
                     {
@@ -441,6 +444,10 @@ impl GlyphAtlas {
                     glyphs.push(ShapedGlyph { font_id, glyph_id: glyph.id as u16, size_px, x_px: glyph.x, y_px: glyph.y });
                 }
             }
+        }
+        let is_drawn_from_parts = shaped > text.chars().count();
+        if (lacks_letter || is_drawn_from_parts || text.contains('\u{FE0F}')) && self.find_letters.as_ref().is_some_and(|find| find(&layout, &text, family)) {
+            glyphs.retain(|glyph: &ShapedGlyph| glyph.glyph_id != 0);
         }
         let first = layout.lines().next().map(|line| *line.metrics());
         let baseline_px = first.map_or(0., |line| line.baseline);

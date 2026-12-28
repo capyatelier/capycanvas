@@ -26,7 +26,7 @@ pub use custom::{
 pub use shaders::{SRGB_TO_BT2020, SRGB_TO_DISPLAY_P3, SurfaceColorSpace};
 #[cfg(not(target_arch = "wasm32"))]
 pub use shaders::validate_ui_shaders;
-pub use text::TextShaper;
+pub use text::{LetterFinder, TextShaper};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

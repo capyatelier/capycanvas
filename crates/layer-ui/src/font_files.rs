@@ -1,8 +1,8 @@
-use crate::{device_fonts::{DeviceFace, DeviceFonts}, fonts::{AddedFont, KnownFonts, described}};
+use crate::{device_fonts::{DeviceFace, DeviceFonts}, fonts::{AddedFont, FontGroup, KnownFonts, described}};
 use font_library::{Letters, Packed, library};
 use sha2::{Digest, Sha256};
-use layer_core::authored::text::{FamilyClass, Tag4};
-use layer_text::{AssetTicket, AxisRange, Candidate, Candidates, FaceKey, FontDataSource, FontOrigin, FontSource, Load, Query, describe_font};
+use layer_core::authored::text::{FamilyClass, FontSlant, Tag4};
+use layer_text::{AssetTicket, AxisRange, Candidate, Candidates, FaceKey, FontDataSource, FontOrigin, FontSource, Load, Query, analyze::is_emoji_by_itself, describe_font};
 use unicode_normalization::UnicodeNormalization;
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError}};
 
@@ -62,6 +62,27 @@ impl FontData {
         }).unwrap_or_default();
         Some(Self { letters: Some(Letters::of(&bytes, face)?), bytes, face, digest: Some(digest) })
     }
+}
+
+impl Listed {
+    fn file(&self) -> String { self.packed.map_or_else(|| EAST_ASIAN_FONT_FILE.into(), |packed| format!("fonts/{}", packed.file)) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceFont { pub file: String, pub is_color: bool }
+
+pub fn interface_font(letter: char, is_emoji: bool) -> Option<InterfaceFont> {
+    let is_emoji = is_emoji || is_emoji_by_itself(letter);
+    let suits = |listed: &&Listed| {
+        let font = &listed.candidate.descriptor;
+        let id = font.catalog.as_deref().unwrap_or_default();
+        let helper = HELPERS.iter().position(|helper| *helper == id).unwrap_or(HELPERS.len());
+        let is_plain = FontGroup::Plain.library_fonts().iter().any(|plain| plain == id);
+        let distance = font.weight.map_or(0, |weight| (weight - 400.).abs() as u32);
+        (listed.candidate.is_color != is_emoji, helper, !is_plain, font.slant != Some(FontSlant::Upright), distance)
+    };
+    LISTED.iter().filter(|listed| listed.letters.contains(letter)).min_by_key(suits)
+        .map(|listed| InterfaceFont { file: listed.file(), is_color: listed.candidate.is_color })
 }
 
 pub fn unpack_font(file: Vec<u8>) -> Result<Vec<u8>, String> { library().unpack(&file).map_err(|error| format!("{error:?}")) }
@@ -129,12 +150,7 @@ impl LibraryFonts {
         } else if let Some(own) = shelf.own(key) {
             FontPlace::Own(own.descriptor.digest?)
         } else {
-            FontPlace::Packaged(
-                LISTED
-                    .get(key.0.checked_sub(1)? as usize)?
-                    .packed
-                    .map_or_else(|| EAST_ASIAN_FONT_FILE.into(), |packed| format!("fonts/{}", packed.file)),
-            )
+            FontPlace::Packaged(LISTED.get(key.0.checked_sub(1)? as usize)?.file())
         };
         Some(FontFile { key, place })
     }

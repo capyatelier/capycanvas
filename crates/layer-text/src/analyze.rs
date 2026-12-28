@@ -1,7 +1,7 @@
 use crate::api::ComposeError;
 use icu_properties::{
-    CodePointMapData, PropertyNamesShort,
-    props::{BidiClass, BidiMirroringGlyph, BidiPairedBracketType, GeneralCategory, Script},
+    CodePointMapData, CodePointSetData, PropertyNamesShort,
+    props::{BidiClass, BidiMirroringGlyph, BidiPairedBracketType, EmojiPresentation, GeneralCategory, Script},
 };
 use layer_core::authored::text::{
     BreakRules, KoreanBreaks, ParagraphStyle, Span, SpanBody, Story, Tag4, TextDirection, TextRange,
@@ -98,6 +98,8 @@ impl Boundaries {
         found
     }
 }
+
+pub fn is_emoji_by_itself(letter: char) -> bool { CodePointSetData::new::<EmojiPresentation>().contains(letter) }
 
 pub fn script_to_tag4(script: Script) -> Tag4 {
     let names = PropertyNamesShort::<Script>::new();

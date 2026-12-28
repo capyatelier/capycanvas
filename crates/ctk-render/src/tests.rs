@@ -1956,13 +1956,18 @@ fn a_letter_without_a_font_leaves_its_place_empty_while_a_font_is_awaited() {
     let mut atlas = crate::text::GlyphAtlas::new(&device);
     let run = TextRun::new("A\u{378}B", Rect::new(0.0, 0.0, 400.0, 40.0), 20.0, [1.0; 4], TransformId::ROOT, None, EffectId::ROOT);
     let mut shape = |awaits_font| {
-        atlas.set_awaits_font(awaits_font);
+        atlas.set_letter_finder(std::sync::Arc::new(move |_, text, _| { assert_eq!(text, "A\u{378}B"); awaits_font }));
         atlas.shape_text_run(&run, 1.0).glyphs.iter().map(|glyph| (glyph.glyph_id == 0, glyph.x_px)).collect::<Vec<_>>()
     };
     let boxed = shape(false);
     assert_eq!(boxed.iter().map(|(missing, _)| *missing).collect::<Vec<_>>(), [false, true, false]);
     assert_eq!(shape(true), [boxed[0], boxed[2]]);
     assert_eq!(shape(false), boxed);
+    let short = TextRun { rect: Rect::new(0.0, 0.0, 60.0, 40.0), truncate: ctk_scene::TextTruncate::Ellipsis, max_lines: Some(1), ..TextRun::new("A\u{378}B, a longer name", run.rect, 20.0, [1.0; 4], TransformId::ROOT, None, EffectId::ROOT) };
+    atlas.set_letter_finder(std::sync::Arc::new(|_, text, _| { assert!(text.starts_with("A\u{378}") && text.ends_with('…'), "{text}"); true }));
+    assert!(atlas.shape_text_run(&short, 1.0).glyphs.iter().all(|glyph| glyph.glyph_id != 0));
+    atlas.set_letter_finder(std::sync::Arc::new(|_, text, _| panic!("{text} has all its letters")));
+    atlas.shape_text_run(&TextRun { text: "Line art".into(), ..run }, 1.0);
 }
 
 #[test]

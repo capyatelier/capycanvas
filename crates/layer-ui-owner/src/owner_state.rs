@@ -256,7 +256,7 @@ pub enum OwnerMsg {
     FontPicturesReady { sample: u64, pictures: Vec<(layer_ui::fonts::FontPick, layer_ui::font_pictures::FontPicture)>, waits: Option<u64> },
     FontFileArrived,
     LatePictureRead(JobLane),
-    LateFontRead(JobLane, Option<Arc<[u8]>>),
+    LateFontRead(JobLane, layer_ui::font_files::InterfaceFont, Option<Arc<[u8]>>),
     OwnFontsRead,
     DeviceFontsRead,
     WaveformPrepared { revision: u64, pixels: Option<([u32; 2], Vec<u8>)> },

@@ -30,7 +30,7 @@ fn digest_of(id: &str) -> Option<[u8; 32]> {
 }
 
 #[derive(Clone)]
-pub(crate) struct FontShop { pub fonts: Arc<LibraryFonts>, pub store: Option<FontStore>, device: Option<DeviceFonts>, worker: Option<WorkerLane>, packaged: Option<PackagedFiles> }
+pub(crate) struct FontShop { pub fonts: Arc<LibraryFonts>, pub store: Option<FontStore>, pub device: Option<DeviceFonts>, pub worker: Option<WorkerLane>, pub packaged: Option<PackagedFiles> }
 
 impl FontShop {
     #[cfg(test)]
@@ -112,12 +112,21 @@ impl FontShop {
         .await
     }
 
+    async fn unpack(&self, name: &str, file: Arc<[u8]>) -> Option<Arc<[u8]>> {
+        if name == EAST_ASIAN_FONT_FILE { return Some(file); }
+        self.call(unpack_font, file.to_vec()).await.map(Into::into)
+    }
+
+    pub async fn read_late(&self, name: &str) -> Option<Arc<[u8]>> {
+        let file = self.packaged.as_ref()?.read_late(name).await?;
+        Some(self.unpack(name, file).await.unwrap_or_default())
+    }
+
     async fn read(&self, place: &FontPlace) -> Option<FontData> {
         match place {
-            FontPlace::Packaged(name) if name == EAST_ASIAN_FONT_FILE => self.packaged.as_ref()?.read(name).await.ok().map(FontData::from),
             FontPlace::Packaged(name) => {
                 let file = match &self.packaged { Some(packaged) => packaged.read(name).await.ok(), None => None };
-                self.call(unpack_font, file.map(|file| file.to_vec()).or_else(|| checked_in(name))?).await.map(FontData::from)
+                self.unpack(name, file.or_else(|| checked_in(name).map(Into::into))?).await.map(FontData::from)
             }
             FontPlace::Own(digest) => self.store.as_ref()?.read(&hex(digest)).await.ok().map(FontData::from),
             FontPlace::Device { file, .. } => {
@@ -153,7 +162,7 @@ impl FontShop {
 }
 
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
-fn checked_in(name: &str) -> Option<Vec<u8>> {
+pub(crate) fn checked_in(name: &str) -> Option<Vec<u8>> {
     std::fs::read(format!("{}/../../assets/{}", env!("CARGO_MANIFEST_DIR"), name.replacen("fonts/", "fonts/library/", 1))).ok()
 }
 #[cfg(not(all(debug_assertions, not(target_arch = "wasm32"))))]

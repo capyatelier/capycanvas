@@ -5,14 +5,14 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 
 pub use ctk_scene::TextMeasureCache;
 use ctk_scene::{FontFamilyKind, Size, TextMeasureRequest, TextMeasurer, TextStyle};
-pub use parley::fontique::{Blob, Script};
+pub use parley::fontique::{Blob, GenericFamily, Script};
 use parley::fontique::{
     Collection, CollectionOptions, FallbackKey, FamilyId, FamilyInfo, FontInfo, SourceCache,
     SourceId, SourceKind,
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontFeature,
-    FontFeatures, FontWeight, GenericFamily, Language, Layout, LayoutContext, LineHeight, StyleProperty,
+    FontFeatures, FontWeight, Language, Layout, LayoutContext, LineHeight, StyleProperty,
 };
 
 static TABULAR_NUMS_FEATURE: LazyLock<[FontFeature; 1]> = LazyLock::new(|| {
@@ -62,6 +62,13 @@ impl FontPackage {
 
     pub fn script_fallback(script: Script, blobs: Vec<Blob<u8>>) -> Self {
         Self { blobs, role: FontRole::Script(script) }
+    }
+
+    fn for_letter(self, letter: char) -> Self {
+        match self.role {
+            FontRole::Fallback(_) => Self { role: FontRole::Fallback(Some(letter)), ..self },
+            _ => self,
+        }
     }
 }
 
@@ -225,6 +232,12 @@ fn font_maps_char(font: &parley::FontData, ch: char) -> bool {
     skrifa::FontRef::from_index(font.data.as_ref(), font.index).is_ok_and(|font| font.charmap().map(ch).is_some())
 }
 
+fn font_has_colors(font: &parley::FontData) -> bool {
+    use skrifa::raw::TableProvider;
+    skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+        .is_ok_and(|font| font.colr().is_ok() || !skrifa::bitmap::BitmapStrikes::new(&font).is_empty())
+}
+
 fn empty_resident_collection() -> Collection {
     Collection::new(CollectionOptions { shared: false, system_fonts: false })
 }
@@ -282,14 +295,15 @@ fn push_unique(target: &mut Vec<FamilyId>, ids: &[FamilyId]) -> bool {
     changed
 }
 
-struct ExpectedFont {
+struct FontFinder {
     languages: &'static [&'static str],
-    ask: Arc<dyn Fn() + Send + Sync>,
-    asked: bool,
+    letter: char,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct StoreState {
-    expected: Option<ExpectedFont>,
+    finder: Option<FontFinder>,
+    wanted: Vec<FallbackQuery>,
     collection: Collection,
     blob_families: HashMap<u64, Vec<FamilyId>>,
     primary_families: [Vec<FamilyId>; 4],
@@ -312,13 +326,27 @@ impl StoreState {
             script_fallbacks: HashMap::new(),
             requested_fallbacks: HashSet::new(),
             bundled_sans: None,
-            expected: None,
+            finder: None,
+            wanted: Vec::new(),
             locale: None,
         }
     }
 
     fn has_fonts(&self) -> bool {
         !self.blob_families.is_empty()
+    }
+
+    fn letter_of_locale(&self) -> Option<FallbackQuery> {
+        let (finder, locale) = self.finder.as_ref().zip(self.locale.as_ref())?;
+        finder.languages.contains(&locale.language()).then_some(FallbackQuery { ch: finder.letter, family: GenericFamily::SansSerif, is_emoji: false })
+    }
+
+    fn has_letter(&mut self, query: FallbackQuery) -> bool {
+        let families: Vec<_> = if query.is_emoji { self.emoji_fallbacks.clone() } else {
+            let primary = generic_slot(query.family).map(|slot| &self.primary_families[slot]);
+            primary.into_iter().flatten().chain(&self.fallback_families).chain(&self.emoji_fallbacks).copied().collect()
+        };
+        families.into_iter().any(|family| self.family_maps_char(family, query.ch))
     }
 
     fn register_blobs(&mut self, blobs: Vec<Blob<u8>>) -> (Vec<FamilyId>, bool) {
@@ -497,6 +525,8 @@ impl StoreShared {
         (changed, new_epoch)
     }
 
+    fn renew(&self) { self.notify_change(self.epoch.fetch_add(1, Ordering::AcqRel) + 1); }
+
     fn notify_change(&self, epoch: u64) {
         let cb = self.on_change.lock().unwrap().clone();
         if let Some(callback) = cb {
@@ -553,10 +583,9 @@ impl FontWorker {
             }
             WorkerMsg::Fallback(query) => {
                 if !resident_covers_query(shared, &mut self.probe_layout_cx, query)
-                    && let Some(mut package) = self.source.load_fallback(query)
+                    && let Some(package) = self.source.load_fallback(query)
                 {
-                    if let FontRole::Fallback(target) = &mut package.role { *target = Some(query.ch); }
-                    shared.publish_packages(vec![package], false, false);
+                    shared.publish_packages(vec![package.for_letter(query.ch)], false, false);
                 }
             }
         }
@@ -614,37 +643,53 @@ impl ResidentFontStore {
             self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.shared.notify_change(epoch);
-        if self.locale_awaits_font() { self.ask_for_font(); }
+        self.want_letter_of_locale();
         true
     }
 
-    pub fn expect_font(&self, languages: &'static [&'static str], ask: Arc<dyn Fn() + Send + Sync>) {
-        self.shared.state.lock().unwrap().expected = Some(ExpectedFont { languages, ask, asked: false });
-        self.shared.notify_change(self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1);
-        if self.locale_awaits_font() { self.ask_for_font(); }
+    pub fn find_fonts(&self, languages: &'static [&'static str], letter: char, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.shared.state.lock().unwrap().finder = Some(FontFinder { languages, letter, wake });
+        self.shared.renew();
+        self.want_letter_of_locale();
     }
 
-    pub fn awaits_font(&self) -> bool { self.shared.state.lock().unwrap().expected.is_some() }
+    pub fn wanted_letter(&self) -> Option<FallbackQuery> { self.shared.state.lock().unwrap().wanted.first().copied() }
 
-    pub fn asked_for_font(&self) -> bool { self.shared.state.lock().unwrap().expected.as_ref().is_some_and(|font| font.asked) }
+    pub fn awaits_font(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.finder.is_some() && !state.wanted.is_empty()
+    }
 
     pub fn locale_awaits_font(&self) -> bool {
         let state = self.shared.state.lock().unwrap();
-        state.expected.as_ref().zip(state.locale.as_ref()).is_some_and(|(font, locale)| font.languages.contains(&locale.language()))
+        state.letter_of_locale().is_some_and(|letter| state.wanted.contains(&letter))
     }
 
-    fn ask_for_font(&self) {
-        let ask = self.shared.state.lock().unwrap().expected.as_mut().filter(|font| !font.asked).map(|font| {
-            font.asked = true;
-            font.ask.clone()
-        });
-        if let Some(ask) = ask { ask(); }
+    fn want_letter_of_locale(&self) {
+        let letter = self.shared.state.lock().unwrap().letter_of_locale();
+        if let Some(letter) = letter { self.want_letter(letter); }
     }
 
-    pub fn expected_font_arrived(&self, bytes: Arc<[u8]>, letter: char) {
-        self.shared.state.lock().unwrap().expected = None;
-        let package = FontPackage { blobs: vec![Blob::new(Arc::new(bytes))], role: FontRole::Fallback(Some(letter)) };
-        self.shared.publish_packages(vec![package], false, false);
+    fn want_letter(&self, query: FallbackQuery) -> bool {
+        let wake = {
+            let mut state = self.shared.state.lock().unwrap();
+            if !state.requested_fallbacks.insert(query) || state.has_letter(query) { return false; }
+            state.wanted.push(query);
+            state.finder.as_ref().map(|finder| finder.wake.clone())
+        };
+        wake.map(|wake| wake()).is_some()
+    }
+
+    pub fn find_letters(&self, layout: &Layout<()>, text: &str, family: FontFamilyKind) -> bool {
+        missing_glyphs(layout, text, generic_family(family), |query| self.request_fallback(query)) && self.awaits_font()
+    }
+
+    pub fn letters_delayed(&self, delayed: impl Fn(&FallbackQuery) -> bool) { self.shared.state.lock().unwrap().wanted.sort_by_key(delayed); }
+
+    pub fn letters_settled(&self, settled: impl Fn(&FallbackQuery) -> bool, font: Option<FontPackage>) {
+        let letters: Vec<_> = self.shared.state.lock().unwrap().wanted.extract_if(.., |query| settled(query)).collect();
+        let published = font.zip(letters.first()).is_some_and(|(font, letter)| self.shared.publish_packages(vec![font.for_letter(letter.ch)], false, false).0);
+        if !published { self.shared.renew(); }
     }
 
     pub fn primary_epoch(&self) -> u64 {
@@ -668,10 +713,7 @@ impl ResidentFontStore {
     }
 
     pub fn request_fallback(&self, query: FallbackQuery) -> bool {
-        let Some(loader) = &self.loader else {
-            self.ask_for_font();
-            return false;
-        };
+        let Some(loader) = &self.loader else { return self.want_letter(query) };
         {
             let mut state = self.shared.state.lock().unwrap();
             if !state.requested_fallbacks.insert(query) {
@@ -923,11 +965,12 @@ pub(crate) fn missing_glyphs(
                 };
                 let missing = cluster.glyphs().any(|g| g.id == 0);
                 let decomposed = !missing && cluster.glyphs().count() > slice.chars().count();
-                if !missing && !decomposed {
+                let is_emoji = cluster.is_emoji();
+                let colorless = is_emoji && slice.contains('\u{FE0F}') && !font_has_colors(run.font());
+                if !missing && !decomposed && !colorless {
                     continue;
                 }
                 unresolved |= missing;
-                let is_emoji = cluster.is_emoji();
                 for ch in slice.chars() {
                     if !needs_glyph_fallback(ch) || decomposed && font_maps_char(run.font(), ch) {
                         continue;
@@ -1615,29 +1658,58 @@ mod tests {
         let store = ResidentFontStore::from_packages(vec![
             FontPackage::generic(GenericFamily::SansSerif, vec![latin]), FontPackage::fallback(vec![thai]),
         ]);
-        let asked = Arc::new(AtomicUsize::new(0));
-        let count = asked.clone();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = woken.clone();
         store.set_locale("en");
-        store.expect_font(&["ja", "zh"], Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
+        store.find_fonts(&["ja", "zh"], '中', Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
         let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
         assert_eq!(measurer.measure("ก", 20.0, 400.0, None).width, 10.);
-        assert!(!store.asked_for_font() && !measurer.has_unresolved(), "letters that are here ask for nothing");
-        measurer.measure("中", 20.0, 400.0, None);
-        assert!(store.asked_for_font() && !store.locale_awaits_font() && measurer.has_unresolved());
+        assert!(!store.awaits_font() && !measurer.has_unresolved(), "letters that are here ask for nothing");
+        for _ in 0..2 { measurer.measure("中", 20.0, 400.0, None); }
+        assert!(store.awaits_font() && !store.locale_awaits_font() && measurer.has_unresolved());
         store.set_locale("zh-Hans");
         assert!(store.locale_awaits_font());
-        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(woken.load(Ordering::Relaxed), 1);
         let epoch = store.epoch();
-        store.expected_font_arrived(han.data().to_vec().into(), '中');
-        assert!(!store.awaits_font() && store.epoch() > epoch);
+        store.letters_settled(|query| query.ch == '中', Some(FontPackage::fallback(vec![han])));
+        assert!(!store.awaits_font() && !store.locale_awaits_font() && store.epoch() > epoch);
+        store.set_locale("ja");
+        assert!(!store.awaits_font(), "the font that is here serves every East Asian interface");
         let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
         assert_eq!([measurer.measure("中", 20.0, 400.0, None).width, measurer.measure("ก", 20.0, 400.0, None).width], [20., 20.]);
 
         let eastern = ResidentFontStore::from_packages(Vec::new());
-        let count = asked.clone();
+        let count = woken.clone();
         eastern.set_locale("ja");
-        eastern.expect_font(&["ja", "zh"], Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
-        assert_eq!(asked.load(Ordering::Relaxed), 2, "an East Asian interface asks before anything is measured");
+        eastern.find_fonts(&["ja", "zh"], '中', Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
+        assert_eq!(woken.load(Ordering::Relaxed), 2, "an East Asian interface asks before anything is measured");
+    }
+
+    #[test]
+    fn letters_wait_for_their_own_font_and_only_letters_without_one_show_a_box() {
+        let latin = build_synthetic_ttf("TestSans", "Regular", 400, 500, &[('A', 400), ('❤', 400)], &[]);
+        let emoji = build_synthetic_ttf("Emoji", "Regular", 400, 500, &[('✨', 1200), ('✅', 1200)], &[]);
+        let store = ResidentFontStore::from_packages(vec![FontPackage::generic(GenericFamily::SansSerif, vec![latin])]);
+        let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
+        measurer.measure("✨", 20.0, 400.0, None);
+        store.find_fonts(&["ja"], '一', Arc::new(|| {}));
+        assert!(store.awaits_font(), "a letter measured before the fonts can be read is not forgotten");
+        measurer.measure("Aক✅A\u{309}", 20.0, 400.0, None);
+        let is_emoji = |query: &FallbackQuery| query.is_emoji;
+        assert!(store.wanted_letter().is_some_and(|query| is_emoji(&query)));
+        store.letters_settled(is_emoji, Some(FontPackage::generic(GenericFamily::Emoji, vec![emoji])));
+        assert!(store.awaits_font() && store.wanted_letter().is_some_and(|query| query.ch == 'ক'));
+        let epoch = store.epoch();
+        store.letters_settled(|query| query.ch == 'ক', None);
+        assert_eq!(store.wanted_letter().map(|query| query.ch), Some('\u{309}'), "the A under the mark is here");
+        store.letters_settled(|query| query.ch == '\u{309}', None);
+        assert!(!store.awaits_font() && store.epoch() > epoch);
+        let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
+        assert_eq!(measurer.measure("✨✅", 20.0, 400.0, None).width, 48.);
+        measurer.measure("❤", 20.0, 400.0, None);
+        assert!(!store.awaits_font());
+        measurer.measure("❤\u{FE0F}", 20.0, 400.0, None);
+        assert!(store.wanted_letter().is_some_and(|query| query.ch == '❤' && query.is_emoji), "a heart asked for in color waits for the colors");
     }
 
     #[test]

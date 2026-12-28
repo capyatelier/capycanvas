@@ -1,9 +1,9 @@
-use crate::{owner::OwnerSender, owner_state::OwnerMsg};
-use ctk::style::text_measure::ResidentFontStore;
+use crate::{fonts::FontShop, owner::OwnerSender, owner_state::OwnerMsg};
+use ctk::style::text_measure::{Blob, FallbackQuery, FontPackage, GenericFamily, ResidentFontStore};
 use ctk_runtime::platform::{JobLane, LoopWaker, Outcome};
 use layer_core::{brush_pictures::BrushPictures, tip_masks::picture_file};
 use layer_host::PackagedFiles;
-use layer_ui::font_files::EAST_ASIAN_FONT_FILE;
+use layer_ui::font_files::{EAST_ASIAN_FONT_FILE, InterfaceFont, interface_font};
 use std::sync::Arc;
 
 pub(crate) const PICTURES_AT_ONCE: usize = 6;
@@ -14,6 +14,7 @@ pub(crate) struct LateFiles {
     owner: OwnerSender,
     pictures: &'static BrushPictures,
     interface: Arc<ResidentFontStore>,
+    shop: FontShop,
     idle: Vec<JobLane>,
     font_lane: Option<JobLane>,
     brush: Option<u32>,
@@ -21,18 +22,23 @@ pub(crate) struct LateFiles {
 }
 
 impl LateFiles {
-    pub fn new(files: PackagedFiles, owner: OwnerSender, waker: Arc<dyn LoopWaker>, pictures: &'static BrushPictures, interface: Arc<ResidentFontStore>, idle: Vec<JobLane>, font_lane: JobLane) -> Self {
+    pub fn new(shop: FontShop, owner: OwnerSender, waker: Arc<dyn LoopWaker>, pictures: &'static BrushPictures, interface: Arc<ResidentFontStore>, idle: Vec<JobLane>, font_lane: JobLane) -> Option<Self> {
+        let files = shop.packaged.clone()?;
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
         pictures.wake_fetcher(wake.clone());
-        interface.expect_font(EAST_ASIAN_LANGUAGES, wake);
-        Self { files, owner, pictures, interface, idle, font_lane: Some(font_lane), brush: None, rest_started: false }
+        interface.find_fonts(EAST_ASIAN_LANGUAGES, '一', wake);
+        Some(Self { files, owner, pictures, interface, shop, idle, font_lane: Some(font_lane), brush: None, rest_started: false })
     }
 
     pub fn picture_arrived(&mut self, lane: JobLane) { self.idle.push(lane); }
 
-    pub fn font_arrived(&mut self, lane: JobLane, font: Option<Arc<[u8]>>) {
+    pub fn font_arrived(&mut self, lane: JobLane, font: InterfaceFont, bytes: Option<Arc<[u8]>>) {
         self.font_lane = Some(lane);
-        if let Some(font) = font { self.interface.expected_font_arrived(font, '一'); }
+        let comes_from_it = |letter: &FallbackQuery| interface_font(letter.ch, letter.is_emoji).as_ref() == Some(&font);
+        let Some(bytes) = bytes else { return self.interface.letters_delayed(comes_from_it) };
+        let blobs = vec![Blob::new(Arc::new(bytes))];
+        let package = if font.is_color { FontPackage::generic(GenericFamily::Emoji, blobs) } else { FontPackage::fallback(blobs) };
+        self.interface.letters_settled(comes_from_it, Some(package));
     }
 
     pub fn poll(&mut self, brush: u32, brush_declared: bool, by_need: impl FnOnce() -> Vec<&'static str>) {
@@ -45,10 +51,15 @@ impl LateFiles {
                 owner.send(OwnerMsg::LatePictureRead(used));
             });
         }
-        if self.interface.asked_for_font() && let Some(lane) = self.font_lane.take() {
-            let (files, owner, used) = (self.files.clone(), self.owner.clone(), lane.clone());
-            lane.request_async(|| false, move || async move { files.read_late(EAST_ASIAN_FONT_FILE).await }, move |outcome| {
-                owner.send(OwnerMsg::LateFontRead(used, if let Outcome::Done(font) = outcome { font } else { None }));
+        while self.font_lane.is_some() && let Some(letter) = self.interface.wanted_letter() {
+            let Some(font) = interface_font(letter.ch, letter.is_emoji) else {
+                self.interface.letters_settled(|other| *other == letter, None);
+                continue;
+            };
+            let lane = self.font_lane.take().unwrap();
+            let (shop, file, owner, used) = (self.shop.clone(), font.file.clone(), self.owner.clone(), lane.clone());
+            lane.request_async(|| false, move || async move { shop.read_late(&file).await }, move |outcome| {
+                owner.send(OwnerMsg::LateFontRead(used, font, if let Outcome::Done(bytes) = outcome { bytes } else { None }));
             });
         }
         if !self.rest_started && brush_declared && !self.pictures.waits() && !self.interface.locale_awaits_font() {
@@ -62,7 +73,11 @@ impl LateFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk::style::text_measure::ParleyTextMeasurer;
+    use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+    use ctk_scene::TextMeasurer;
     use layer_core::tip_masks::{BRIGHTLING_STROKE_TEXTURE, SLAB_TIP_ASSET, builtin_picture_png};
+    use layer_ui::font_files::LibraryFonts;
     use layer_host::packaged_files::{PACKAGED_MANIFEST_NAME, PackagedFileError, PackagedSource};
     use std::{sync::{Mutex, mpsc::Receiver}, time::Duration};
 
@@ -90,9 +105,14 @@ mod tests {
     fn answer(late: &mut LateFiles, replies: &Receiver<OwnerMsg>) {
         match replies.recv_timeout(Duration::from_secs(10)).unwrap() {
             OwnerMsg::LatePictureRead(lane) => late.picture_arrived(lane),
-            OwnerMsg::LateFontRead(lane, font) => late.font_arrived(lane, font),
+            OwnerMsg::LateFontRead(lane, font, bytes) => late.font_arrived(lane, font, bytes),
             _ => panic!("an answer about a late file"),
         }
+    }
+
+    fn shop(line: &Arc<Line>) -> FontShop {
+        let worker = ThreadLoopHost::default().worker_lane("capy-fonts").ok();
+        FontShop { fonts: Arc::new(LibraryFonts::with_packaged_menu_font()), store: None, device: None, worker, packaged: Some(PackagedFiles::from_source(line.clone())) }
     }
 
     #[test]
@@ -106,7 +126,7 @@ mod tests {
         let pictures: &'static BrushPictures = Box::leak(Box::new(BrushPictures::new(|_| true)));
         let interface = ResidentFontStore::from_packages(Vec::new());
         let (owner, replies) = crate::owner::owner_channel(Arc::new(NoopWaker));
-        let mut late = LateFiles::new(PackagedFiles::from_source(line.clone()), owner, Arc::new(NoopWaker), pictures, interface.clone(), vec![crate::test_job_lane()], crate::test_job_lane());
+        let mut late = LateFiles::new(shop(&line), owner, Arc::new(NoopWaker), pictures, interface.clone(), vec![crate::test_job_lane()], crate::test_job_lane()).unwrap();
         let (first, second) = (pictures.want(BRIGHTLING_STROKE_TEXTURE), pictures.want(SLAB_TIP_ASSET));
         let nothing_yet = || -> Vec<&'static str> { panic!("the rest waits for the brush in use") };
         for _ in 0..3 {
@@ -127,5 +147,34 @@ mod tests {
         late.poll(1, true, || { rest = true; Vec::new() });
         assert!(rest);
         late.poll(1, true, nothing_yet);
+    }
+
+    #[test]
+    fn a_name_in_letters_the_interface_font_lacks_gets_them_from_the_library() {
+        let [emoji, hindi] = [('😀', true), ('न', false)].map(|(letter, is_emoji)| interface_font(letter, is_emoji).unwrap().file);
+        let line = Arc::new(Line {
+            files: [&emoji, &hindi].map(|name| (name.clone(), crate::fonts::checked_in(name).unwrap())).into(),
+            broken: Mutex::new(vec![emoji.clone()]), read: Mutex::default(),
+        });
+        let interface = ResidentFontStore::from_packages(Vec::new());
+        layer_ui_kit::UI_FONT.install_as_sans(&interface);
+        let (owner, replies) = crate::owner::owner_channel(Arc::new(NoopWaker));
+        let pictures = Box::leak(Box::new(BrushPictures::new(|_| true)));
+        let mut late = LateFiles::new(shop(&line), owner, Arc::new(NoopWaker), pictures, interface.clone(), Vec::new(), crate::test_job_lane()).unwrap();
+        let boxes = |name: &str| {
+            let mut measurer = ParleyTextMeasurer::with_fonts(interface.clone());
+            measurer.measure(name, 13., 400., None);
+            measurer.has_unresolved()
+        };
+        assert!(boxes("Sky 😀🎨 नभ"));
+        while interface.awaits_font() {
+            late.poll(1, false, Vec::new);
+            answer(&mut late, &replies);
+        }
+        assert!(!boxes("Sky 😀🎨 नभ"));
+        assert_eq!(*line.read.lock().unwrap(), [emoji.clone(), hindi, emoji]);
+        assert!(boxes("ক") && interface.awaits_font());
+        late.poll(1, false, Vec::new);
+        assert!(!interface.awaits_font(), "a letter no font has shows its box");
     }
 }

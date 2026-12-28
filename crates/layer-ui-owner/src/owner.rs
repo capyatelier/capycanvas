@@ -3995,14 +3995,11 @@ impl OwnerRuntime {
             None
         };
         let live_edit_dabs = LiveEditDabWorker::new(live_edit_worker, owner_tx.clone());
-        let late_files = match init.services.packaged_files().filter(|_| cfg!(target_arch = "wasm32")) {
-            Some(files) => {
-                let lanes = (0..PICTURES_AT_ONCE).map(|_| init.loop_host.job_lane("capy-brush-pictures")).collect::<Result<_, _>>()?;
-                Some(LateFiles::new(files, owner_tx.clone(), signals.waker.clone(), layer_core::brush_pictures::brush_pictures(),
-                    ctk::style::text_measure::shared_resident_fonts().clone(), lanes, init.loop_host.job_lane("capy-interface-font")?))
-            }
-            None => None,
-        };
+        let late_files = if cfg!(target_arch = "wasm32") {
+            let lanes = (0..PICTURES_AT_ONCE).map(|_| init.loop_host.job_lane("capy-brush-pictures")).collect::<Result<_, _>>()?;
+            LateFiles::new(font_shop.clone(), owner_tx.clone(), signals.waker.clone(), layer_core::brush_pictures::brush_pictures(),
+                ctk::style::text_measure::shared_resident_fonts().clone(), lanes, init.loop_host.job_lane("capy-interface-font")?)
+        } else { None };
         let (order_services, order_owner) = (init.services.clone(), owner_tx.clone());
         status_lane.request(|| false, move || order_services.window_control_order(), move |order| {
             if let Outcome::Done(Some(order)) = order { order_owner.send(OwnerMsg::WindowControlOrder(order)); }
@@ -4631,7 +4628,7 @@ impl OwnerLoopState {
                 self.rt.fonts.file_arrived(&mut self.rt.session, now);
             }
             OwnerMsg::LatePictureRead(lane) => if let Some(late) = &mut self.rt.late_files { late.picture_arrived(lane); },
-            OwnerMsg::LateFontRead(lane, font) => if let Some(late) = &mut self.rt.late_files { late.font_arrived(lane, font); },
+            OwnerMsg::LateFontRead(lane, font, bytes) => if let Some(late) = &mut self.rt.late_files { late.font_arrived(lane, font, bytes); },
             OwnerMsg::OwnFontsRead => {
                 self.rt.fonts.own_fonts_read();
                 self.rt.session.fonts_arrived();

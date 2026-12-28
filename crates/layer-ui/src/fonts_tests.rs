@@ -1,5 +1,5 @@
 use super::*;
-use crate::{font_files::{FontPlace, LibraryFonts, font_digest, unpack_font}, font_pictures::{FontPictureReply, draw_font_picture}, font_replacements::region_language};
+use crate::{font_files::{EAST_ASIAN_FONT_FILE, FontPlace, LibraryFonts, font_digest, interface_font, unpack_font}, font_pictures::{FontPictureReply, draw_font_picture}, font_replacements::region_language};
 use layer_text::{ComposeInput, Composer, Outcome, Work};
 
 fn words(text: &str) -> FontWords { FontWords { text: text.into(), typed: true, ..FontWords::default() } }
@@ -273,6 +273,16 @@ fn letters_a_font_lacks_come_from_the_library_without_loading_every_font() {
     assert!(used.contains(&"comic-neue") && used.contains(&"noto-kufi-arabic") && used.contains(&"sarabun"), "{used:?}");
     assert!(result.clusters.iter().all(|cluster| cluster.primary_face.is_some()));
     assert!(fetched.len() <= 6, "{fetched:?}");
+}
+
+#[test]
+fn a_letter_in_a_name_comes_from_a_plain_upright_font_that_has_it() {
+    let font = |letter, is_emoji| interface_font(letter, is_emoji).map(|font| (font.file.trim_start_matches("fonts/").to_owned(), font.is_color));
+    for (letter, is_emoji, file) in [
+        ('😀', true, "noto-color-emoji"), ('⭐', false, "noto-color-emoji"), ('ش', false, "noto-kufi-arabic"), ('न', false, "poppins-regular"), ('ש', false, "open-sans-regular"), ('漢', false, EAST_ASIAN_FONT_FILE),
+        ('❤', true, "noto-color-emoji"), ('❤', false, "noto-sans-symbols-2"), ('🇫', true, "eb-garamond-regular"),
+    ] { assert_eq!(font(letter, is_emoji).map(|(file, is_color)| (file.trim_end_matches(".woff2").to_owned(), is_color)), Some((file.into(), file == "noto-color-emoji")), "{letter}"); }
+    assert_eq!(font('ক', false), None);
 }
 
 #[test]

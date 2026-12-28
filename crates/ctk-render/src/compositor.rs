@@ -805,8 +805,8 @@ impl UiRenderer {
         self.glyph_atlas.set_text_locale(locale);
     }
 
-    pub fn set_awaits_font(&mut self, awaits_font: bool) {
-        self.glyph_atlas.set_awaits_font(awaits_font);
+    pub fn set_letter_finder(&mut self, find_letters: crate::LetterFinder) {
+        self.glyph_atlas.set_letter_finder(find_letters);
     }
 
     pub fn set_clips_window(&mut self, clips: bool) {
