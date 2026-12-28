@@ -2004,12 +2004,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.handled = true;
                     return Ok(reply);
                 }
-                if pressed && divider.is_none() && self.typing.open() && !self.shortcut_input_blocked(editing, false)
-                    && let Some(action) = TextAction::typed(&key, modifiers)
-                {
-                    reply.change = reply.change.merged(self.dispatch(UiAction::Text { action })?);
-                    reply.handled = true;
-                    return Ok(reply);
+                if pressed && divider.is_none() && self.typing.open() && !self.shortcut_input_blocked(editing, false) {
+                    let action = TextAction::typed(&key, modifiers);
+                    if action.is_some() || key == DEAD_KEY {
+                        if let Some(action) = action { reply.change = reply.change.merged(self.dispatch(UiAction::Text { action })?); }
+                        reply.handled = true;
+                        return Ok(reply);
+                    }
                 }
                 let key = shortcut_key(&key, latin.as_deref()).to_ascii_lowercase();
                 let name = KeyChord::new(&key, Modifiers::default()).key;

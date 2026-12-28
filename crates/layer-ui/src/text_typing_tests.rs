@@ -113,6 +113,20 @@ fn a_key_after_the_press_is_a_letter_before_the_interface_has_seen_the_text() {
 }
 
 #[test]
+fn a_key_that_types_nothing_leaves_an_open_text_alone() {
+    let mut s = typing_session();
+    start_text(&mut s);
+    let view = s.state.camera.view();
+    for (key, latin) in [("a", None), (DEAD_KEY, Some("H")), ("é", Some("e"))] {
+        let reply = s.input(UiInput::Key { key: key.into(), latin: latin.map(Into::into), pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+        assert!(reply.handled, "{key}");
+    }
+    lay_out(&mut s);
+    assert_eq!(typed(&s).0, "aé");
+    assert!(s.state.camera.view() == view, "the accent key ran a shortcut");
+}
+
+#[test]
 fn a_text_gets_its_own_named_layer_above_the_current_one_and_one_undo_step() {
     let mut s = typing_session();
     let (layers, steps, below) = (layer_count(&s), s.engine.undo_len(), s.engine.document().working.occurrence.unwrap());

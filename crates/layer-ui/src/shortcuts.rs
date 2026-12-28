@@ -71,8 +71,9 @@ pub struct KeyChord {
     #[serde(default)]
     pub alt: bool,
 }
+pub const DEAD_KEY: &str = "Dead";
 pub fn shortcut_key<'a>(key: &'a str, latin: Option<&'a str>) -> &'a str {
-    if key.is_ascii() { key } else { latin.unwrap_or(key) }
+    if key.is_ascii() && key != DEAD_KEY { key } else { latin.unwrap_or(key) }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutKeyInput {

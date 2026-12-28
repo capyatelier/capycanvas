@@ -939,8 +939,10 @@ pub(crate) fn key_press_to_ui_input(
     divider: Option<u32>,
 ) -> Option<layer_ui::UiInput> {
     let ctk::KeyName { name, latin } = key.name()?;
+    let types_nothing = pressed && key.utf8.is_empty() && !key.modifiers.chorded() && name.chars().count() == 1;
+    let (key, latin) = if types_nothing { (layer_ui::DEAD_KEY.into(), Some(name)) } else { (name, latin) };
     Some(layer_ui::UiInput::Key {
-        key: name,
+        key,
         latin,
         pressed,
         repeat: false,
@@ -2258,6 +2260,15 @@ mod tests {
                 _ => panic!("expected UiInput::Key"),
             }
         }
+
+        let pressed_key = |utf8: &str, pressed| {
+            let press = KeyPress { keysym: b'\'' as u32, utf8: utf8.into(), modifiers: none };
+            let Some(layer_ui::UiInput::Key { key, latin, .. }) = key_press_to_ui_input(&press, pressed, Default::default(), None) else { panic!() };
+            (key.clone(), shortcut_key(&key, latin.as_deref()).to_owned())
+        };
+        assert_eq!(pressed_key("", true), (layer_ui::DEAD_KEY.into(), "'".into()), "an accent key types nothing and stays a shortcut");
+        assert_eq!(pressed_key("'", true), ("'".into(), "'".into()));
+        assert_eq!(pressed_key("", false), ("'".into(), "'".into()));
 
         let shift_only = KeyPress {
             keysym: 0xffe1,

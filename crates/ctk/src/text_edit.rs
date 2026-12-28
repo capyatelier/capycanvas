@@ -242,6 +242,7 @@ impl KeyPress {
                 })
             }
             0x0100_0000..=0x0110_ffff => character(char::from_u32(self.keysym - 0x0100_0000)?),
+            0xfe01..=0xfe34 => None,
             keysym => self.utf8.chars().next().or_else(|| char::from_u32(keysym).filter(|_| keysym < 0xff00)).and_then(character),
         }
     }
@@ -858,6 +859,7 @@ mod context_menu_keys {
         assert_eq!(press(0x31, "!").name(), Some(KeyName { name: "!".into(), latin: Some("1".into()) }));
         assert_eq!(name(0x0100_0444, "").as_deref(), Some("ф"));
         assert_eq!(name(0xff61, ""), None, "an unnamed function key is not a stray character");
+        assert_eq!(name(0xfe03, ""), None, "AltGr is not a stray character");
     }
 
     #[test]
