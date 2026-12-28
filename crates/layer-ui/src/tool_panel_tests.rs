@@ -162,3 +162,24 @@ fn tool_setting_options_groups_published_modes_gradient_reverse_and_single_bar_i
     assert!(state.enabled);
     assert_eq!(state.tooltip, controls.reverse_label);
 }
+
+#[test]
+fn the_shown_select_menu_stays_bound_between_a_new_selection_and_its_frame() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::RectangleSelect);
+    let all = UiChange { revision: s.state.revision, regions: regions::ALL, ..Default::default() };
+    let shown = UiSnapshot::from_state(&s.state, all, 0).publish_session(&mut s, all, 0);
+    for (phase, at) in [(PenPhase::Down, [160., 180.]), (PenPhase::Up, [420., 250.])] {
+        let mut pen = event(&s, 1, phase, 0.5);
+        pen.surface_position = surface_at(&s, at);
+        s.pen(pen);
+    }
+    assert_ne!(s.engine.document().working.generation, shown.document.layer_tools.working_generation);
+    let quiet = UiChange { revision: s.state.revision, ..Default::default() };
+    let published = shown.publish_session(&mut s, quiet, 0);
+    assert!(published.tool_panel.rows.iter().any(|row| matches!(row, ToolPanelRow::SelectMenu { .. })));
+    let menu = published.application_menu(crate::ApplicationMenu::Select).unwrap();
+    control_offers::visit_enabled_menu_actions(&menu.sections, &mut |action| {
+        assert!(published.controls.wrap_action(ControlSurface::ToolPanel, action.clone()).is_some(), "{action:?}");
+    });
+}

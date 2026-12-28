@@ -456,7 +456,7 @@ impl OfferBuilder {
     }
 }
 
-fn visit_enabled_menu_actions(sections: &[Vec<ContextMenuItem>], f: &mut impl FnMut(&UiAction)) {
+pub(super) fn visit_enabled_menu_actions(sections: &[Vec<ContextMenuItem>], f: &mut impl FnMut(&UiAction)) {
     for item in sections.iter().flatten() {
         if item.enabled && let Some(action) = &item.action { f(action); }
         if !item.sections.is_empty() { visit_enabled_menu_actions(&item.sections, f); }
@@ -889,7 +889,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     for c in items.iter().filter(|c| c.enabled) { builder.push_action(target, c.action.clone()); }
                     if let Some(reset) = reset { builder.push_action(target, reset.action.clone()); }
                 }
-                ToolPanelRow::SelectMenu { .. } => builder.push_menu_sections(target, &self.selection_menu(SelectionMenu::Selection).sections),
+                ToolPanelRow::SelectMenu { .. } => if let Some(menu) = next.application_menu(ApplicationMenu::Select) { builder.push_menu_sections(target, &menu.sections); },
                 ToolPanelRow::Check(cmd) | ToolPanelRow::Button(cmd) => {
                     if cmd.enabled { builder.push_action(target, cmd.action.clone()); }
                     if let Some(menu) = &cmd.menu { builder.push_menu_sections(target, &menu.sections); }
