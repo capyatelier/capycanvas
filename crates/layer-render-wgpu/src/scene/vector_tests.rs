@@ -1480,7 +1480,7 @@ fn filters_on_vector_layers_read_past_tile_borders_like_on_painted_ink() {
 #[test]
 fn merging_a_filtered_layer_keeps_its_picture() {
     use layer_core::{Document, Edit, MergeKind, authored::{Artwork, ImageObject}};
-    let filters = ["gaussian_blur"];
+    let filters = ["gaussian_blur", "swirl"];
     let filtered = |content: &dyn Fn(&Document) -> (OccurrenceHandle, Edit)| {
         let mut artwork = Artwork::new([600; 2]).unwrap();
         let (paint, _) = crate::test_support::add_paint(&mut artwork, "Paint", [600; 2]);

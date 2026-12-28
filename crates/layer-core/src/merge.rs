@@ -159,6 +159,7 @@ pub fn output_support(scene: SceneView<'_>, reach: Reach) -> Result<SupportBound
             (EffectKind::Generator, _) => bounds = bounds.union(frame),
             (EffectKind::Adjustment, EffectAlpha::Filter) => {
                 bounds = bounds.outset([f64::from(effect.support_radius().ok_or(MergeRefusal::UnboundedSupport)?); 2]);
+                if !bounds.is_empty() && effect.program.passes.iter().any(|pass| pass.sampling == EffectSampling::Document) { bounds = bounds.union(frame); }
             }
             _ => {}
         }

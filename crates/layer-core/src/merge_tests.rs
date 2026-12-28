@@ -394,6 +394,9 @@ fn bake_bounds_follow_content_photos_and_effects() {
     assert_eq!(bounds(&doc, &["Levels", "Upper"]), expected);
     effect(&mut doc, "Levels", "gaussian_blur");
     assert_eq!(bounds(&doc, &["Levels", "Upper"]), Rect { min: Point { x: 246., y: 0. }, max: Point { x: 742., y: 396. } });
+    effect(&mut doc, "Levels", "swirl");
+    assert_eq!(bounds(&doc, &["Levels", "Upper"]), Rect { min: Point { x: 100., y: 0. }, max: Point { x: 1024., y: 768. } }, "a distortion can move ink anywhere on the canvas");
+    assert!(bounds(&doc, &["Levels"]).is_empty(), "a distortion of nothing draws nothing");
     effect(&mut doc, "Levels", "solid_color");
     assert_eq!(bounds(&doc, &["Levels", "Upper"]), Rect { min: Point { x: 100., y: 0. }, max: Point { x: 1024., y: 768. } }, "a fill reaches its authored frame, not the whole bake");
 }
