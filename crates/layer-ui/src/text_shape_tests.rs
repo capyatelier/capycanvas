@@ -606,9 +606,8 @@ fn a_picked_text_is_not_called_a_path() {
     assert!(s.command(CommandId::ScaleOutlineWidths).enabled);
 }
 
-#[test]
-fn words_in_an_imported_shape_stay_in_it_when_edited() {
-    use layer_core::authored::{text::{Frame, FrameKind, Operand, Padding, Region}, vector::{Anchor, AnchorKind, FillRule, PathGeometry, Subpath}};
+fn words_in_a_triangle() -> UiSession<Recorder> {
+    use layer_core::authored::{text::{Frame, Operand, Padding, Region}, vector::{Anchor, AnchorKind, FillRule, PathGeometry, Subpath}};
     let mut s = finished_text("Sea house", TextFlow::Horizontal);
     let corners = [[150., 0.], [300., 250.], [0., 250.]].map(|at| Anchor::new(at, [0.; 2], [0.; 2], AnchorKind::CORNER));
     let geometry = Arc::new(PathGeometry::new(vec![Subpath::new(&corners, true)]).unwrap());
@@ -617,6 +616,13 @@ fn words_in_an_imported_shape_stay_in_it_when_edited() {
     let (layer, item, ..) = saved_texts(&s).remove(0);
     s.edit_text(layer, item, None).unwrap();
     lay_out(&mut s);
+    s
+}
+
+#[test]
+fn words_in_an_imported_shape_stay_in_it_when_edited() {
+    use layer_core::authored::text::FrameKind;
+    let mut s = words_in_a_triangle();
     write(&mut s, " by the bay");
     text(&mut s, TextAction::Done);
     let (_, _, story, result) = saved_texts(&s).remove(0);

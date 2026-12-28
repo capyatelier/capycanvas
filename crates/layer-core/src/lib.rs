@@ -4343,14 +4343,17 @@ impl Editor {
             HistoryEntry::new(self.document.apply(edit)?, self.checkpoint)
         };
         self.undo.push(inverse.linked(&self.document));
-        self.redo.clear();
-        if let Some(next) = next {
-            self.checkpoint = self.next_checkpoint;
-            self.next_checkpoint = next;
+        match next {
+            Some(next) => self.enter_checkpoint(next),
+            None => self.redo.clear(),
         }
         self.trim_history(budget);
         self.update_memory();
         Ok(())
+    }
+    fn enter_checkpoint(&mut self, next: u64) {
+        self.redo.clear();
+        self.checkpoint = std::mem::replace(&mut self.next_checkpoint, next);
     }
     fn admission_charge(&self, document: &Document, entry: &HistoryEntry) -> usize {
         let mut ledger = self.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4456,10 +4459,7 @@ impl Editor {
             None
         };
         self.document = candidate;
-        if let Some(next) = next {
-            self.checkpoint = self.next_checkpoint;
-            self.next_checkpoint = next;
-        }
+        if let Some(next) = next { self.enter_checkpoint(next); }
         self.trim_history(self.document.memory.history_bytes());
         Ok(())
     }
@@ -4671,8 +4671,7 @@ impl Editor {
         if self.amends.last().is_some_and(|amend| amend.to != self.checkpoint) { self.amends.clear(); }
         release_inactive_vector_caches(&inverse, &self.document);
         self.amends.push(Amend { inverse, from: self.checkpoint, to: self.next_checkpoint });
-        self.checkpoint = self.next_checkpoint;
-        self.next_checkpoint = next;
+        self.enter_checkpoint(next);
         Ok(())
     }
     pub fn amend_backed(
@@ -4696,8 +4695,7 @@ impl Editor {
         let (document, _) = self.prepare_history_edit(edit, budget)?;
         self.document = document;
         self.amends.clear();
-        self.checkpoint = self.next_checkpoint;
-        self.next_checkpoint = next;
+        self.enter_checkpoint(next);
         self.trim_history(budget);
         self.update_memory();
         Ok(())

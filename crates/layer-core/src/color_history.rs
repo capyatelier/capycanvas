@@ -111,9 +111,7 @@ impl Editor {
         match prepared.direction {
             Direction::Apply => {
                 self.undo.push(prepared.inverse.linked(&self.document));
-                self.redo.clear();
-                self.checkpoint = self.next_checkpoint;
-                self.next_checkpoint = next_checkpoint.unwrap();
+                self.enter_checkpoint(next_checkpoint.unwrap());
                 self.trim_history(self.document.memory.history_bytes());
             }
             Direction::Undo => {

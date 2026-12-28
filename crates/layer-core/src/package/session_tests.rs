@@ -205,6 +205,20 @@ fn every_record_and_raster_edit_restores_semantics_across_undo_redo_and_branchin
     assert_eq!(original.allocate_stroke_id(),restored.allocate_stroke_id());
 }
 #[test]
+fn amending_after_an_undo_drops_redo_and_the_session_reopens() {
+    for backed in [false,true] {
+        let mut editor=fixture();
+        let target=SourceTarget::Paint(editor.document().artwork.paint.iter().next().unwrap().0);
+        for stroke in [1,2,3] {editor.perform(Edit::SetRaster {target,revision:raster(RasterPlane::Color,stroke,true)}).unwrap();}
+        assert!(editor.undo().unwrap());assert!(reopen(&editor).redo().unwrap());
+        let revision=raster(RasterPlane::Color,4,true);
+        if backed {editor.amend_backed(target,revision)}else {editor.amend(Edit::SetRaster {target,revision})}.unwrap();
+        assert!(!editor.can_redo());
+        let mut restored=reopen(&editor);
+        while editor.undo().unwrap() {assert!(restored.undo().unwrap());assert_editor(&editor,&restored);}
+    }
+}
+#[test]
 fn replayed_history_matches_validated_apply() {
     let mut editor=fixture();
     let paint=SourceTarget::Paint(editor.document().artwork.paint.iter().next().unwrap().0);

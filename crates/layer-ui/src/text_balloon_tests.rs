@@ -1911,3 +1911,45 @@ fn marquee_and_select_all_with_balloon_texts_keep_balloon_bar_and_link_commands(
     let TextState::Editable { story, .. } = free_after.state() else { panic!("editable free text") };
     assert_eq!(story.text.as_ref(), "Free");
 }
+
+#[test]
+fn a_drawing_with_finished_words_reopens_with_its_undo_steps() {
+    let mut drawings: Vec<(String, UiSession<Recorder>)> = Vec::new();
+    for shape in BalloonShape::ALL {
+        let mut s = typing_session();
+        invoke(&mut s, CommandId::Balloon);
+        s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape } }).unwrap();
+        drag_canvas(&mut s, 10, [180., 140.], [360., 240.]);
+        drawings.push((format!("{shape:?}"), s));
+    }
+    let mut plain = typing_session();
+    invoke(&mut plain, CommandId::Text);
+    click_text(&mut plain, 10, TEXT_AT);
+    let mut boxed = typing_session();
+    invoke(&mut boxed, CommandId::Text);
+    drag_canvas(&mut boxed, 10, [180., 140.], [360., 240.]);
+    let (mut path, _) = line_session();
+    invoke(&mut path, CommandId::Text);
+    click_text(&mut path, 10, [250., 402.]);
+    drawings.extend([("text".into(), plain), ("box".into(), boxed), ("path".into(), path), ("shape".into(), words_in_a_triangle())]);
+    let records = |document: &Document| {
+        let scene = document.scene();
+        scene.order().iter().filter_map(|&layer| scene.vector_layer(layer)).flat_map(|object| object.records().map(|(_, record)| record.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    for (name, mut s) in drawings {
+        write(&mut s, "Sea");
+        write(&mut s, " house");
+        text(&mut s, TextAction::Done);
+        let reopen = |s: &UiSession<Recorder>| crate::session_recovery::tests::checkpoint(s).load().editor;
+        let mut reopened = reopen(&s);
+        assert!(s.engine.undo_len() > 0 && s.engine.redo_len() == 0, "{name}: nothing is left to redo");
+        while s.engine.undo().unwrap() {
+            assert!(reopened.undo().unwrap() && records(reopened.document()) == records(s.engine.document()), "{name}");
+        }
+        let mut reopened = reopen(&s);
+        while s.engine.redo().unwrap() {
+            assert!(reopened.redo().unwrap() && records(reopened.document()) == records(s.engine.document()), "{name}");
+        }
+        assert_eq!((reopened.undo_len(), reopened.redo_len()), (s.engine.undo_len(), 0), "{name}");
+    }
+}
