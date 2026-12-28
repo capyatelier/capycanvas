@@ -371,6 +371,11 @@ define_class!(
             NOT_FOUND
         }
 
+        #[unsafe(method(drawsVerticallyForCharacterAtIndex:))]
+        fn draws_vertically_for_character_at_index(&self, _char_index: NSUInteger) -> bool {
+            with_state(|state| state.ime().state().vertical).unwrap_or(false)
+        }
+
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect_for_character_range(&self, _range: NSRange, _actual_range: *mut NSRange) -> NSRect {
             let caret = with_state(|state| state.ime().state().cursor_rect).unwrap_or_default();

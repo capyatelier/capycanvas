@@ -424,4 +424,27 @@ mod tests {
         let _ = field.ime(&repl);
         assert_eq!(field.value(), "とう みやこ");
     }
+
+    #[test]
+    fn geometry_only_state_updates_cursor_rect_and_vertical_without_clearing_preedit() {
+        let mut composer = ImeComposer::default();
+        let base = ImeCursorState {
+            enabled: true,
+            cursor_rect: Rect::new(100.0, 200.0, 2.0, 24.0),
+            ..ImeCursorState::default()
+        };
+        composer.set_state(base.clone());
+        let _ = composer.edit(ImeEdit::Preedit { text: "日本語".into(), cursor: Some(0..3) });
+        let laid_out = ImeCursorState {
+            cursor_rect: Rect::new(100.0, 200.0, 24.0, 72.0),
+            composing: true,
+            vertical: true,
+            ..base
+        };
+        let sync = composer.set_state(laid_out.clone());
+        assert_eq!(sync, ImeSync::default());
+        assert_eq!(composer.state().cursor_rect, laid_out.cursor_rect);
+        assert!(composer.state().vertical);
+        assert_eq!(composer.marked_range_utf16(), Some(0..3));
+    }
 }

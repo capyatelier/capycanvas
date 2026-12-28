@@ -330,7 +330,9 @@ fn drain_commands() {
                 let changed = with_state(|state| {
                     let before = state.ime.clone();
                     let sync = state.ime.set_state(ime);
-                    (Rc::clone(&state.native), sync, !before.same_document(&state.ime))
+                    let moved = !before.same_document(&state.ime)
+                        || before.state().vertical != state.ime.state().vertical;
+                    (Rc::clone(&state.native), sync, moved)
                 });
                 if let Some((native, sync, moved)) = changed
                     && (sync.keyboard.is_some() || sync.reset || moved)

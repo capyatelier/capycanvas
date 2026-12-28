@@ -376,6 +376,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         regions::CAMERA
     }
 
+    pub(super) fn range_screen_bounds(&self, edit: &EditMap, plane: &TextPlane, from: u64, to: u64) -> Option<[f32; 4]> {
+        let map = self.document_to_logical();
+        let logical = |[x, y]: Spot| map(Point { x: x as f32, y: y as f32 });
+        let mut bounds: Option<[f32; 4]> = None;
+        for quad in edit.selection_shapes(from, to) {
+            let [a, b, c, d] = quad.corners();
+            for t in parts(plane) {
+                for p in [between(a, b, t), between(d, c, t)] {
+                    if let Some(mapped) = plane.map(p) {
+                        let [x, y] = logical(mapped);
+                        bounds = Some(match bounds {
+                            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+                            None => [x, y, x, y],
+                        });
+                    }
+                }
+            }
+        }
+        let [x0, y0, x1, y1] = bounds?;
+        Some([x0, y0, (x1 - x0).max(1.), (y1 - y0).max(1.)])
+    }
+
     pub(in crate::session) fn append_text_overlay(&self, segments: &mut Vec<CursorSegment>) {
         let map = self.document_to_logical();
         let logical = |[x, y]: Spot| map(Point { x: x as f32, y: y as f32 });
@@ -435,6 +457,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((from, to)) = visit.words.marked {
             for quad in edit.selection_shapes(from, to) {
                 segments.extend(strip(quad.corners()).windows(2).map(|pair| CursorSegment { from: pair[0][1], to: pair[1][1], distance: 0., marker: 1., scale: 1. }));
+            }
+            if start < end && start >= from && end <= to {
+                for quad in edit.selection_shapes(start, end) {
+                    segments.extend(strip(quad.corners()).windows(2).map(|pair| CursorSegment { from: pair[0][1], to: pair[1][1], distance: 0., marker: 1., scale: 2.5 }));
+                }
             }
         }
         if visit.words.selection.is_empty() {

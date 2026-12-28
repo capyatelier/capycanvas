@@ -16,7 +16,7 @@ use crate::wheel_pinch::{PinchStep, RawWheelPinchEvent, WebWheelPinch, WheelDeci
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
-use crate::ime::{DomText, WebTextInput, keyboard_attributes};
+use crate::ime::{DomText, WebTextInput, composition_cursor, keyboard_attributes, textarea_layout};
 use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
@@ -166,6 +166,9 @@ struct WebShell {
     ime: ImeComposer,
     composing_dom: bool,
     suppressing_composition: bool,
+    composition_origin: usize,
+    composition_data: String,
+    composition_cursor: Option<std::ops::Range<usize>>,
     services: Arc<crate::services::WebServices>,
     drag: Option<DragSession>,
     gesture_rotation: f32,
@@ -264,6 +267,9 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             ime: ImeComposer::default(),
             composing_dom: false,
             suppressing_composition: false,
+            composition_origin: 0,
+            composition_data: String::new(),
+            composition_cursor: None,
             _resize: resize,
             leave_guard: None,
             back_history: crate::back_history::WebBackHistory::from_existing_entry(has_back_marker()),
@@ -327,6 +333,7 @@ fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web
     for (property, value) in [
         ("position", "absolute"), ("left", "0"), ("top", "0"), ("width", "1px"), ("height", "1px"), ("opacity", "0"),
         ("padding", "0"), ("border", "0"), ("margin", "0"), ("resize", "none"), ("overflow", "hidden"), ("font-size", "16px"),
+        ("line-height", "1"), ("white-space", "pre"), ("overflow-wrap", "normal"),
         ("pointer-events", "none"), ("caret-color", "transparent"), ("background", "transparent"), ("color", "transparent"),
     ] {
         let _ = style.set_property(property, value);
@@ -422,8 +429,16 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     }
     on(text, "beforeinput", WebShell::before_input);
     on(text, "input", |shell, event| {
-        if !event.dyn_into::<web_sys::InputEvent>().is_ok_and(|event| event.is_composing()) {
+        let composing = event.dyn_ref::<web_sys::InputEvent>().is_some_and(web_sys::InputEvent::is_composing);
+        if composing {
+            shell.sync_composition_selection(event.time_stamp());
+        } else {
             shell.text.set_value("");
+        }
+    });
+    on(document, "selectionchange", |shell, event| {
+        if shell.composing_dom {
+            shell.sync_composition_selection(event.time_stamp());
         }
     });
     on(document, "keyup", |shell, event| { shell.key(event, false); });
@@ -996,6 +1011,20 @@ impl WebShell {
         self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
     }
 
+    fn sync_composition_selection(&mut self, time_stamp: f64) {
+        if !self.composing_dom || self.suppressing_composition || self.composition_data.is_empty() {
+            return;
+        }
+        let start = self.text.selection_start().ok().flatten().unwrap_or(0) as usize;
+        let end = self.text.selection_end().ok().flatten().unwrap_or(start as u32) as usize;
+        let cursor = Some(composition_cursor(self.composition_origin, &self.composition_data, start, end));
+        if cursor != self.composition_cursor {
+            self.composition_cursor = cursor.clone();
+            let data = self.composition_data.clone();
+            self.text_input(DomText::CompositionUpdate { data: &data, cursor }.convert(), time_stamp);
+        }
+    }
+
     fn composition(&mut self, event: web_sys::Event) {
         if self.suppressing_composition {
             return;
@@ -1004,6 +1033,9 @@ impl WebShell {
         let kind = event.type_();
         if kind == "compositionstart" {
             self.composing_dom = true;
+            self.composition_origin = self.text.selection_start().ok().flatten().unwrap_or(0) as usize;
+            self.composition_data.clear();
+            self.composition_cursor = None;
             return;
         }
         let ended = kind == "compositionend";
@@ -1011,11 +1043,21 @@ impl WebShell {
             if !std::mem::replace(&mut self.composing_dom, false) {
                 return;
             }
+            self.composition_data.clear();
+            self.composition_cursor = None;
         } else {
             self.composing_dom = true;
         }
         let data = event.data().unwrap_or_default();
-        let dom = if ended { DomText::CompositionEnd(&data) } else { DomText::CompositionUpdate(&data) };
+        if !ended {
+            self.composition_data = data.clone();
+            self.composition_cursor = None;
+        }
+        let dom = if ended {
+            DomText::CompositionEnd(&data)
+        } else {
+            DomText::CompositionUpdate { data: &data, cursor: None }
+        };
         self.text_input(dom.convert(), event.time_stamp());
         if ended {
             self.text.set_value("");
@@ -1067,10 +1109,18 @@ impl WebShell {
     }
 
     fn set_ime(&mut self, state: ctk::ImeCursorState) {
-        let rect = state.cursor_rect;
+        let layout = textarea_layout(state.cursor_rect, state.vertical, [self.css_size[0] as f32, self.css_size[1] as f32]);
         let style = self.text.style();
-        for (property, value) in [("left", rect.x), ("top", rect.y), ("height", rect.height.max(1.0))] {
-            let _ = style.set_property(property, &format!("{value}px"));
+        for (property, value) in [
+            ("left", format!("{}px", layout.left)),
+            ("top", format!("{}px", layout.top)),
+            ("width", format!("{}px", layout.width)),
+            ("height", format!("{}px", layout.height)),
+            ("font-size", format!("{}px", layout.font_size)),
+            ("line-height", format!("{}px", layout.font_size)),
+            ("writing-mode", layout.writing_mode.to_owned()),
+        ] {
+            let _ = style.set_property(property, &value);
         }
         for (name, value) in keyboard_attributes(state.purpose) {
             let _ = self.text.set_attribute(name, value);

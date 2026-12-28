@@ -1,5 +1,6 @@
 use ctk::TextFieldKind;
 use ctk_runtime::ime::ImeEdit;
+use std::ops::Range;
 
 pub(crate) const WM_CHAR: u32 = 0x0102;
 pub(crate) const WM_DEADCHAR: u32 = 0x0103;
@@ -10,8 +11,11 @@ pub(crate) const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
 pub(crate) const WM_IME_COMPOSITION: u32 = 0x010F;
 pub(crate) const WM_IME_SETCONTEXT: u32 = 0x0281;
 pub(crate) const GCS_COMPSTR: u32 = 0x0008;
+pub(crate) const GCS_COMPATTR: u32 = 0x0010;
 pub(crate) const GCS_CURSORPOS: u32 = 0x0080;
 pub(crate) const GCS_RESULTSTR: u32 = 0x0800;
+pub(crate) const ATTR_TARGET_CONVERTED: u8 = 0x01;
+pub(crate) const ATTR_TARGET_NOTCONVERTED: u8 = 0x03;
 pub(crate) const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x8000_0000;
 pub(crate) const NI_COMPOSITIONSTR: u32 = 0x0015;
 pub(crate) const CPS_CANCEL: u32 = 0x0004;
@@ -61,7 +65,16 @@ pub(crate) struct CompositionMessage {
     pub(crate) flags: u32,
     pub(crate) result: Vec<u16>,
     pub(crate) composition: Vec<u16>,
+    pub(crate) attrs: Vec<u8>,
     pub(crate) cursor: Option<usize>,
+}
+
+fn active_clause(attrs: &[u8], len_utf16: usize) -> Option<Range<usize>> {
+    let attrs = &attrs[..attrs.len().min(len_utf16)];
+    let is_target = |attr: &u8| matches!(*attr, ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED);
+    let start = attrs.iter().position(is_target)?;
+    let end = start + attrs[start..].iter().take_while(|attr| is_target(attr)).count();
+    (start < end).then_some(start..end)
 }
 
 impl CompositionMessage {
@@ -71,7 +84,8 @@ impl CompositionMessage {
             edits.push(ImeEdit::Commit(String::from_utf16_lossy(&self.result)));
         }
         if self.flags & GCS_COMPSTR != 0 || self.flags & GCS_RESULTSTR == 0 {
-            let cursor = self.cursor.filter(|_| self.flags & GCS_CURSORPOS != 0).map(|at| at..at);
+            let cursor = active_clause(&self.attrs, self.composition.len())
+                .or_else(|| self.cursor.filter(|_| self.flags & GCS_CURSORPOS != 0).map(|at| at..at));
             edits.push(ImeEdit::Preedit { text: String::from_utf16_lossy(&self.composition), cursor });
         }
         edits
@@ -108,7 +122,7 @@ mod tests {
     fn t10_composition_messages_become_preedit_commit_and_end() {
         let typing = CompositionMessage { flags: GCS_COMPSTR | GCS_CURSORPOS, composition: utf16("𠀋か"), cursor: Some(2), ..Default::default() };
         assert_eq!(typing.edits(), [ImeEdit::Preedit { text: "𠀋か".into(), cursor: Some(2..2) }]);
-        let chosen = CompositionMessage { flags: GCS_RESULTSTR | GCS_COMPSTR, result: utf16("漢"), composition: utf16("じ"), cursor: None };
+        let chosen = CompositionMessage { flags: GCS_RESULTSTR | GCS_COMPSTR, result: utf16("漢"), composition: utf16("じ"), ..Default::default() };
         assert_eq!(chosen.edits(), [ImeEdit::Commit("漢".into()), ImeEdit::Preedit { text: "じ".into(), cursor: None }]);
         let done = CompositionMessage { flags: GCS_RESULTSTR, result: utf16("字"), ..Default::default() };
         assert_eq!(done.edits(), [ImeEdit::Commit("字".into())]);
@@ -145,6 +159,43 @@ mod tests {
         assert_eq!(translated_text(&[(WM_CHAR, 0xD83D), (WM_CHAR, 0xDE00)]), "😀");
         assert_eq!(translated_text(&[(WM_SYSCHAR, u16::from(b'f'))]), "f");
         assert_eq!(translated_text(&[]), "");
+    }
+
+    #[test]
+    fn active_clause_from_composition_attributes_sets_preedit_cursor_range() {
+        let converted = CompositionMessage {
+            flags: GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS,
+            composition: utf16("今日はいい天気"),
+            attrs: vec![2, 2, ATTR_TARGET_CONVERTED, ATTR_TARGET_CONVERTED, ATTR_TARGET_CONVERTED, 2, 2],
+            cursor: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(converted.edits(), [ImeEdit::Preedit { text: "今日はいい天気".into(), cursor: Some(2..5) }]);
+
+        let not_converted = CompositionMessage {
+            flags: GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS,
+            composition: utf16("𠀋か"),
+            attrs: vec![ATTR_TARGET_NOTCONVERTED, ATTR_TARGET_NOTCONVERTED, 0],
+            cursor: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(not_converted.edits(), [ImeEdit::Preedit { text: "𠀋か".into(), cursor: Some(0..2) }]);
+
+        let plain = CompositionMessage {
+            flags: GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS,
+            composition: utf16("かく"),
+            attrs: vec![0, 0],
+            cursor: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(plain.edits(), [ImeEdit::Preedit { text: "かく".into(), cursor: Some(2..2) }]);
+
+        let mut composer = ctk_runtime::ime::ImeComposer::default();
+        composer.set_state(ctk::ImeCursorState { enabled: true, ..Default::default() });
+        let first = composer.edit(converted.edits().pop().unwrap()).unwrap();
+        assert_eq!(first.preedit_cursor, Some((6, 15)));
+        let second = composer.edit(not_converted.edits().pop().unwrap()).unwrap();
+        assert_eq!(second.preedit_cursor, Some((0, 4)));
     }
 
     #[test]

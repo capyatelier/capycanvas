@@ -1966,3 +1966,46 @@ fn window_blur_background_and_save_finish_open_word_as_ordinary_text() {
     lay_out(&mut s);
     assert_eq!(typed(&s).0, "日本語かくよむ", "finished word is one undo step");
 }
+
+#[test]
+fn open_word_candidate_box_encloses_clause_or_word_across_vertical_turned_and_zoomed_views_and_underlines_active_clause() {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, TEXT_AT);
+    let sentence = "私は学校に行きます";
+    let clause1 = "私は".len() as u32;
+    let total = sentence.len() as u32;
+    text(&mut s, TextAction::Write { write: TextWrite { preedit: Some(sentence.into()), preedit_cursor: Some([0, clause1]), ..TextWrite::default() } });
+    let r1 = s.state.text_typing.as_ref().unwrap().caret_rect;
+    assert!(r1[2] > 10.0 && r1[3] > 10.0, "clause 1 box spans width and height: {r1:?}");
+
+    let mut segs = Vec::new();
+    s.append_text_overlay(&mut segs);
+    assert!(segs.iter().any(|seg| seg.marker == 1.0 && seg.scale == 1.0), "full preedit has thin underline");
+    assert!(segs.iter().any(|seg| seg.marker == 1.0 && seg.scale > 1.5), "active clause has thicker underline");
+
+    text(&mut s, TextAction::Write { write: TextWrite { preedit: Some(sentence.into()), preedit_cursor: Some([clause1, total]), ..TextWrite::default() } });
+    let r2 = s.state.text_typing.as_ref().unwrap().caret_rect;
+    assert!(r2[0] > r1[0], "moving to clause 2 moves candidate box right: r1={r1:?} r2={r2:?}");
+    assert!(r2[2] > r1[2], "clause 2 box is wider than clause 1: r1={r1:?} r2={r2:?}");
+
+    let zoom_before = r2;
+    s.dispatch(UiAction::Camera { action: CameraAction::SetZoom { zoom: 4.0 } }).unwrap();
+    let r_zoom = s.state.text_typing.as_ref().unwrap().caret_rect;
+    assert!(r_zoom[2] > zoom_before[2] * 3.0 && r_zoom[3] > zoom_before[3] * 3.0, "400% zoom scales candidate box: {zoom_before:?} -> {r_zoom:?}");
+
+    s.dispatch(UiAction::Camera { action: CameraAction::SetZoom { zoom: 1.0 } }).unwrap();
+    s.dispatch(UiAction::Camera { action: CameraAction::SetRotation { radians: std::f32::consts::FRAC_PI_6 } }).unwrap();
+    let r_turned = s.state.text_typing.as_ref().unwrap().caret_rect;
+    assert!(r_turned[3] > zoom_before[3] * 1.4, "turned canvas grows screen box vertically to enclose tilted word: {zoom_before:?} -> {r_turned:?}");
+
+    let mut sv = typing_session();
+    invoke(&mut sv, CommandId::Text);
+    text(&mut sv, TextAction::Look { look: TextLook::Flow(TextFlow::Vertical) });
+    click_text(&mut sv, 10, TEXT_AT);
+    let word = "日本語";
+    text(&mut sv, TextAction::Write { write: TextWrite { preedit: Some(word.into()), preedit_cursor: Some([word.len() as u32; 2]), ..TextWrite::default() } });
+    let vv = sv.state.text_typing.as_ref().unwrap();
+    assert!(vv.vertical && vv.composing);
+    assert!(vv.caret_rect[3] > vv.caret_rect[2] * 1.5, "vertical open word box spans the whole column height: {:?}", vv.caret_rect);
+}

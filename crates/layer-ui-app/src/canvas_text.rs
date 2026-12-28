@@ -25,7 +25,7 @@ impl CanvasText {
             && next.acked_action_seq < sent
             && shown.reset_seq <= local.reset_seq
         {
-            (local.caret_rect, local.taps) = (shown.caret_rect, shown.taps);
+            (local.caret_rect, local.vertical, local.taps) = (shown.caret_rect, shown.vertical, shown.taps);
             return;
         }
         (self.view, self.sent) = (shown.cloned(), None);
@@ -121,6 +121,7 @@ impl CanvasText {
             cursor_byte: view.caret,
             anchor_byte: view.anchor,
             composing: view.composing,
+            vertical: view.vertical,
             reset_seq: view.reset_seq,
             purpose: TextFieldKind::Multiline,
             keyboard_request: self.keyboard_request,
@@ -180,7 +181,7 @@ pub(crate) mod tests {
 
     pub(crate) fn typing(snapshot: &mut Arc<UiSnapshot>, words: &str, caret: u32) {
         Arc::make_mut(snapshot).text_typing = Arc::new(Some(TextTypingView {
-            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, reset_seq: 0, bold: false, italic: false, taps: 0, reading: None,
+            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, reading: None,
         }));
     }
 
@@ -192,6 +193,7 @@ pub(crate) mod tests {
                 caret,
                 caret_rect: [0.0; 4],
                 composing: false,
+                vertical: false,
                 reset_seq: 0,
                 bold: false,
                 italic: false,
@@ -330,7 +332,7 @@ pub(crate) mod tests {
         let mut r1 = shown.clone();
         Arc::make_mut(&mut r1).text_typing = Arc::new(Some(TextTypingView {
             words: "東京 台灣".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
-            composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
+            composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0,
             reading: Some(make_reading("東京", "", 1, [300., 300., 80., 32.], false, false, true)),
         }));
         host.update_snapshot(r1.clone(), 10);
@@ -406,7 +408,7 @@ pub(crate) mod tests {
         let mut r2 = shown.clone();
         Arc::make_mut(&mut r2).text_typing = Arc::new(Some(TextTypingView {
             words: "東京 台灣".into(), anchor: 7, caret: 13, caret_rect: [420., 300., 2., 24.],
-            composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
+            composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0,
             reading: Some(make_reading("台灣", "", 2, [420., 300., 32., 80.], true, true, false)),
         }));
         host.update_snapshot(r2.clone(), 31);
@@ -454,7 +456,7 @@ pub(crate) mod tests {
             let mut s = snap.clone();
             Arc::make_mut(&mut s).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
-                composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
+                composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0,
                 reading: Some(ReadingFieldView {
                     base: "東京".into(),
                     value: "とう きょ う".into(),
@@ -494,7 +496,7 @@ pub(crate) mod tests {
             let mut p_snap = snap_from(&mut ps, None, 0);
             Arc::make_mut(&mut p_snap).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京 今日".into(), anchor: 0, caret: 6, caret_rect: [120., 180., 2., 24.],
-                composing: false, reset_seq: 0, bold: false, italic: false, taps: 0,
+                composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0,
                 reading: Some(ReadingFieldView {
                     base: "東京".into(),
                     value: "とう きょう".into(),

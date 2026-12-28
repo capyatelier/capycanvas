@@ -92,7 +92,7 @@ use crate::clock::{
 };
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::ime::{
-    CompositionMessage, CompositionState, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
+    CompositionMessage, CompositionState, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
     ISC_SHOWUICOMPOSITIONWINDOW, WM_CHAR, WM_DEADCHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_SYSCHAR, WM_SYSDEADCHAR, ime_allowed, ime_owns,
     translated_text,
@@ -1063,17 +1063,41 @@ impl ShellState {
         if himc.is_null() {
             return CompositionMessage { flags, ..CompositionMessage::default() };
         }
-        let read = |index: u32| {
-            let bytes = if flags & index == 0 { 0 } else { unsafe { ImmGetCompositionStringW(himc, index, std::ptr::null_mut(), 0) } };
-            let mut units = vec![0u16; bytes.max(0) as usize / 2];
+        let read = |index: u32, want: bool| {
+            let bytes = if !want { 0 } else { unsafe { ImmGetCompositionStringW(himc, index, std::ptr::null_mut(), 0) } };
+            if bytes <= 0 {
+                return Vec::new();
+            }
+            let mut units = vec![0u16; bytes as usize / 2];
             let read = unsafe { ImmGetCompositionStringW(himc, index, units.as_mut_ptr().cast(), (units.len() * 2) as u32) };
             units.truncate(read.max(0) as usize / 2);
             units
         };
+        let want_comp = flags & GCS_COMPSTR != 0
+            || (flags & GCS_RESULTSTR == 0 && flags & (GCS_COMPATTR | GCS_CURSORPOS) != 0);
+        let attrs = if flags & (GCS_COMPSTR | GCS_COMPATTR) == 0 {
+            Vec::new()
+        } else {
+            let bytes = unsafe { ImmGetCompositionStringW(himc, GCS_COMPATTR, std::ptr::null_mut(), 0) };
+            if bytes <= 0 {
+                Vec::new()
+            } else {
+                let mut attrs = vec![0u8; bytes as usize];
+                let read = unsafe { ImmGetCompositionStringW(himc, GCS_COMPATTR, attrs.as_mut_ptr().cast(), attrs.len() as u32) };
+                attrs.truncate(read.max(0) as usize);
+                attrs
+            }
+        };
         let cursor = (flags & GCS_CURSORPOS != 0)
             .then(|| unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0) })
             .and_then(|at| usize::try_from(at).ok());
-        let message = CompositionMessage { flags, result: read(GCS_RESULTSTR), composition: read(GCS_COMPSTR), cursor };
+        let message = CompositionMessage {
+            flags,
+            result: read(GCS_RESULTSTR, flags & GCS_RESULTSTR != 0),
+            composition: read(GCS_COMPSTR, want_comp),
+            attrs,
+            cursor,
+        };
         unsafe { ImmReleaseContext(self.hwnd.0, himc) };
         message
     }

@@ -94,6 +94,8 @@ pub struct TextTypingView {
     pub caret_rect: [f32; 4],
     pub composing: bool,
     #[serde(default)]
+    pub vertical: bool,
+    #[serde(default)]
     pub reset_seq: u64,
     pub bold: bool,
     pub italic: bool,
@@ -1700,13 +1702,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         let visit = self.typing.visit.as_ref()?;
         let ((words, selection), emphasis) = (visit.words.typed(), text_look::emphasis_of(&visit.words, &self.typing.shelf));
         let (map, plane) = (self.document_to_logical(), self.typing_plane()?);
-        let caret = visit.map().map(|map| map.caret_at(visit.words.selection.focus_pos()));
-        let ends = caret.map_or([[0.; 2]; 2], |caret| [caret.start_point(), caret.end_point()]).map(|p| { let [x, y] = plane.map(p).unwrap_or_default(); map(Point { x: x as f32, y: y as f32 }) });
-        let (x, y) = (ends[0][0].min(ends[1][0]), ends[0][1].min(ends[1][1]));
+        let vertical = visit.words.story.writing.is_some_and(|writing| writing != WritingMode::HorizontalTb);
+        let marked_rect = visit.words.marked.zip(visit.map()).and_then(|((from, to), edit)| {
+            let (sel_start, sel_end) = visit.words.selection.ordered();
+            let (r_from, r_to) = if sel_start < sel_end && sel_start >= from && sel_end <= to {
+                (sel_start, sel_end)
+            } else {
+                (from, to)
+            };
+            self.range_screen_bounds(edit, &plane, r_from, r_to)
+        });
+        let caret_rect = marked_rect.unwrap_or_else(|| {
+            let caret = visit.map().map(|map| map.caret_at(visit.words.selection.focus_pos()));
+            let ends = caret.map_or([[0.; 2]; 2], |caret| [caret.start_point(), caret.end_point()])
+                .map(|p| { let [x, y] = plane.map(p).unwrap_or_default(); map(Point { x: x as f32, y: y as f32 }) });
+            let (x, y) = (ends[0][0].min(ends[1][0]), ends[0][1].min(ends[1][1]));
+            [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)]
+        });
         Some(TextTypingView {
             words, anchor: selection.anchor as u32, caret: selection.focus as u32,
-            caret_rect: [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)],
-            composing: visit.words.marked.is_some(), reset_seq: visit.ime_reset, bold: emphasis.bold, italic: emphasis.italic,
+            caret_rect,
+            composing: visit.words.marked.is_some(), vertical, reset_seq: visit.ime_reset, bold: emphasis.bold, italic: emphasis.italic,
             taps: self.typing.tapped,
             reading: self.reading_field_view(),
         })
