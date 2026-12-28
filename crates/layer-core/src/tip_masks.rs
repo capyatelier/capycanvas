@@ -1097,6 +1097,62 @@ fn widen_mip_chain<const SRC: usize, const DST: usize>(
         .collect()
 }
 
+fn premultiplied(kind: PictureKind, pixels: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; pixels.len()];
+    match kind {
+        PictureKind::Gray => out.copy_from_slice(pixels),
+        PictureKind::GrayAlpha => for (dst, &[g, a]) in out.as_chunks_mut::<2>().0.iter_mut().zip(pixels.as_chunks::<2>().0) {
+            if a > 0 { *dst = [a, premul_u8(g, a)]; }
+        },
+        PictureKind::Rgba => for (dst, &[r, g, b, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels.as_chunks::<4>().0) {
+            if a > 0 { *dst = [a, premul_u8(r, a), premul_u8(g, a), premul_u8(b, a)]; }
+        },
+    }
+    out
+}
+
+fn unpremul_u8(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 { 0 } else { ((u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8 }
+}
+
+pub fn resample_picture(
+    kind: PictureKind,
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let ch = kind.channels();
+    let src_len = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(ch);
+    let dst_len = (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(ch);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() < src_len {
+        return vec![0u8; dst_len];
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src[..dst_len].to_vec();
+    }
+    match kind {
+        PictureKind::Gray => resample_u8::<1>(&src[..src_len], src_w, src_h, dst_w, dst_h, true),
+        PictureKind::GrayAlpha => {
+            let down = resample_u8::<2>(&premultiplied(kind, &src[..src_len]), src_w, src_h, dst_w, dst_h, true);
+            let mut out = vec![0u8; dst_len];
+            for (dst, &[a, pg]) in out.as_chunks_mut::<2>().0.iter_mut().zip(down.as_chunks::<2>().0) {
+                if a > 0 { *dst = [unpremul_u8(pg, a), a]; }
+            }
+            out
+        }
+        PictureKind::Rgba => {
+            let down = resample_u8::<4>(&premultiplied(kind, &src[..src_len]), src_w, src_h, dst_w, dst_h, true);
+            let mut out = vec![0u8; dst_len];
+            for (dst, &[a, pr, pg, pb]) in out.as_chunks_mut::<4>().0.iter_mut().zip(down.as_chunks::<4>().0) {
+                if a > 0 { *dst = [unpremul_u8(pr, a), unpremul_u8(pg, a), unpremul_u8(pb, a), a]; }
+            }
+            out
+        }
+    }
+}
+
 pub fn build_tip_mip_chain(
     src_kind: PictureKind,
     src_w: u32,
@@ -1121,22 +1177,14 @@ pub fn build_tip_mip_chain(
             widen_mip_chain::<1, 4>(build_u8_mip_chain::<1>(base, src_w, src_h, dst_w, dst_h, true))
         }
         (PictureKind::GrayAlpha, PictureKind::GrayAlpha | PictureKind::Rgba) => {
-            let mut base = vec![0u8; count * 2];
-            for (dst, &[g, a]) in base.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
-                if a > 0 {
-                    *dst = [a, premul_u8(g, a)];
-                }
-            }
+            let mut base = premultiplied(PictureKind::GrayAlpha, &src[..src.len().min(count * 2)]);
+            base.resize(count * 2, 0);
             let mips = build_u8_mip_chain::<2>(std::borrow::Cow::Owned(base), src_w, src_h, dst_w, dst_h, true);
             if dst_kind == PictureKind::Rgba { widen_mip_chain::<2, 4>(mips) } else { mips }
         }
         (PictureKind::Rgba, PictureKind::Rgba) => {
-            let mut base = vec![0u8; count * 4];
-            for (dst, &[r, g, b, a]) in base.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                if a > 0 {
-                    *dst = [a, premul_u8(r, a), premul_u8(g, a), premul_u8(b, a)];
-                }
-            }
+            let mut base = premultiplied(PictureKind::Rgba, &src[..src.len().min(count * 4)]);
+            base.resize(count * 4, 0);
             build_u8_mip_chain::<4>(std::borrow::Cow::Owned(base), src_w, src_h, dst_w, dst_h, true)
         }
         (PictureKind::Rgba, PictureKind::GrayAlpha) => {
@@ -1794,6 +1842,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn resample_picture_keeps_premultiplied_edges_clean_for_color_and_gray_alpha() {
+        let rgba = [
+            255u8, 0, 0, 255, 0, 0, 0, 0,
+            255, 0, 0, 255, 0, 0, 0, 0,
+        ];
+        let down_rgba = resample_picture(PictureKind::Rgba, 2, 2, &rgba, 1, 1);
+        assert_eq!(down_rgba, [255, 0, 0, 128]);
+        assert_eq!(resample_picture(PictureKind::Rgba, 2, 2, &rgba, 2, 2), rgba);
+
+        let ga = [
+            200u8, 255, 0, 0,
+            200, 255, 0, 0,
+        ];
+        let down_ga = resample_picture(PictureKind::GrayAlpha, 2, 2, &ga, 1, 1);
+        assert_eq!(down_ga[1], 128);
+        assert!(down_ga[0].abs_diff(200) <= 1, "got {down_ga:?}");
+        assert_eq!(resample_picture(PictureKind::GrayAlpha, 2, 2, &ga, 2, 2), ga);
     }
 
     #[test]

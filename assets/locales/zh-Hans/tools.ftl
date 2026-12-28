@@ -808,6 +808,7 @@ brush-library-import-note-sut-mm-ppi = 毫米画笔大小已按 350 PPI 换算�
 brush-library-import-note-sut-preview-tips = 笔尖使用了 Clip Studio 文件中的预览图。
 brush-library-import-note-sut-watercolor-edges = 不支持水彩边缘效果，已关闭。
 brush-library-import-note-sut-dual-brush = Clip Studio 双重画笔仅导入主画笔。
+brush-library-import-note-sut-ribbon-color = 部分 Clip Studio 丝带无法保留颜色，将以单色绘制。
 brush-library-import-note-procreate-damaged-brushes = 已跳过 { $count } 支损坏的画笔。
 brush-library-import-note-procreate-unsupported-versions = 已跳过 { $count } 支使用不受支持的 Procreate 格式的画笔。
 brush-library-import-note-procreate-stock-assets = 未包含 Procreate 内置笔尖与纹理，已改用相近的笔尖或纹理。

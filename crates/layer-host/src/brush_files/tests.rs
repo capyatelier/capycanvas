@@ -1173,8 +1173,8 @@ fn sut_with_materials(layers: &[(&str, &[u8])], texture: bool) -> Vec<u8> {
 fn imported_tip(sut: &[u8], budget: &mut BrushJobBudget) -> (u32, Vec<u8>, bool) {
     let read = read_sut(sut, "full.sut", None, budget, &AtomicBool::new(false)).unwrap();
     let Some(SavedBrushTip::Image { asset, .. }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
-    let (side, _, mask) = decode_tip_png(&read.assets[&(BrushAssetKind::Tip, tip_id_from_asset(asset).unwrap().into())]).unwrap();
-    (side, mask, read.notes.contains(&BrushImportNote::SutPreviewTips))
+    let pic = layer_core::tip_masks::decode_tip_picture_png(&read.assets[&(BrushAssetKind::Tip, tip_id_from_asset(asset).unwrap().into())]).unwrap();
+    (pic.width, pic.alpha_mask(), read.notes.contains(&BrushImportNote::SutPreviewTips))
 }
 
 #[test]
@@ -1211,9 +1211,27 @@ fn clip_studio_materials_are_found_behind_many_metadata_rows() {
 #[test]
 fn clip_studio_materials_wider_than_a_texture_still_become_full_detail_tips() {
     let (side, mask, preview) = imported_tip(&sut_with_material(&clip_material_layer(4400, 8, 8, 0), false), &mut BrushJobBudget::for_process());
-    assert_eq!(side, 1024);
+    assert_eq!(side, 512);
     assert!(!preview);
-    assert!(mask[511 * 1024 + 10] > 0 && mask[511 * 1024 + 1010] > 0, "the thin line spans the reduced tip");
+    assert!(mask[255 * 512 + 10] > 0 && mask[255 * 512 + 500] > 0, "the thin line spans the reduced colored tip");
+
+    let (w, h) = (4400u32, 8u32);
+    let (grid_w, grid_h) = (w.div_ceil(256), h.div_ceil(256));
+    let mut ink_tiles: Vec<_> = (0..grid_w as usize).map(|tile| {
+        let mut plane = vec![0u8; 256 * 256];
+        let inked = (w as usize - tile * 256).min(256);
+        for y in 0..h as usize {
+            plane[y * 256..y * 256 + inked].fill(255);
+        }
+        Some(psd_format::compression::zip_compress(&plane))
+    }).collect();
+    ink_tiles.resize((grid_w * grid_h) as usize, None);
+    let ink_attr = layer_psd::clip::test_support::make_offscreen_attr(w, h, grid_w, grid_h, false, 1, 0, false);
+    let ink_layer = c2f_offscreen_layer(0, ink_attr, &ink_tiles);
+    let (ink_side, ink_mask, ink_preview) = imported_tip(&sut_with_material(&ink_layer, false), &mut BrushJobBudget::for_process());
+    assert_eq!(ink_side, 1024);
+    assert!(!ink_preview);
+    assert!(ink_mask[511 * 1024 + 10] > 0 && ink_mask[511 * 1024 + 1010] > 0, "the thin line spans the reduced ink tip");
 }
 
 #[test]
@@ -2351,7 +2369,7 @@ fn clip_studio_ribbons_run_along_the_stroke_as_one_strip() {
         assert_eq!((snap.diameter, snap.aspect, snap.angle_radians, snap.shape.follow_direction, grain.texture_width), (30.0, 1.0, 0.0, 1.0, 1.0), "{}", row.0);
         assert_eq!(snap.rendering.accumulation, layer_core::BrushAccumulation::Max, "{}", row.0);
         assert!(snap.spacing < 0.05 && grain.start_at_stroke_start && !grain.repeat_across, "{}", row.0);
-        let Some(SavedBrushTexture::Image { asset, .. }) = &brush.texture else { panic!("{} has no strip", row.0) };
+        let Some(SavedBrushTexture::Image { asset, color: None }) = &brush.texture else { panic!("{} has no one-ink strip", row.0) };
         let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
         let image = stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
         let (along, across, ink) = layer_ui::paper_library::texture_mask(&image).unwrap();
@@ -2365,8 +2383,11 @@ fn clip_studio_ribbons_run_along_the_stroke_as_one_strip() {
     let row_of = |y: usize| [a[y * 8..][..8].to_vec(), (0..8).map(|x| b[y / 2 * 4 + x / 2]).collect(), c[y * 8..][..8].to_vec()];
     assert_eq!(strips["Pair"], (16, 4, (0..4).flat_map(|y| row_of(y)[..2].concat()).collect()));
     assert_eq!(strips["Back"], (32, 4, (0..4).flat_map(|y| [&row_of(y)[..], &row_of(y)[1..2]].concat().concat()).collect()));
-    assert_eq!((strips["Thin"].0, strips["Thin"].1), (2, 8));
-    assert_eq!((strips["Long"].0, strips["Long"].1), (4090, 80));
+    let thin = ink((1, 8));
+    assert_eq!(strips["Thin"], (2, 8, (0..8).flat_map(|y| [thin[y], thin[y]]).collect()));
+    let long_tile = box_resize_gray(512, 100, &ink((512, 100)), 409, 80);
+    let long_strip: Vec<u8> = (0..80).flat_map(|y| std::iter::repeat_n(&long_tile[y * 409..(y + 1) * 409], 10).flatten().copied()).collect();
+    assert_eq!(strips["Long"], (4090, 80, long_strip));
 }
 
 #[test]
@@ -3195,6 +3216,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::SutPreviewTips,
         BrushImportNote::SutWatercolorEdgesLeftOff,
         BrushImportNote::SutDualBrushLeftOut,
+        BrushImportNote::SutRibbonColorLeftOff,
         BrushImportNote::ProcreateDamagedBrushes { count: 1 },
         BrushImportNote::ProcreateDamagedBrushes { count: 3 },
         BrushImportNote::ProcreateUnsupportedVersions { count: 1 },
@@ -5834,4 +5856,387 @@ fn procreate_64_mib_grain_threshold_caps_at_1024_with_notice() {
     let Some(SavedBrushTexture::Image { asset, .. }) = &over.manifest.brushes[0].texture else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &over.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [1024, 1024]);
+}
+
+fn c2f_typed_layer(width: u32, height: u32, packing: layer_psd::clip::tiles::Packing, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    use layer_psd::clip::tiles::Packing;
+    let (grid_w, grid_h) = (width.div_ceil(256), height.div_ceil(256));
+    let (first, second, bit_packed) = match packing {
+        Packing::Ink => (1, 0, false),
+        Packing::Gray => (1, 1, false),
+        Packing::Color => (1, 4, false),
+        Packing::Monochrome => (1, 1, true),
+        _ => panic!("unsupported test packing"),
+    };
+    let mut tiles = Vec::with_capacity((grid_w * grid_h) as usize);
+    for ty in 0..grid_h {
+        for tx in 0..grid_w {
+            let mut buf = match packing {
+                Packing::Ink => vec![0u8; 256 * 256],
+                Packing::Gray => vec![0u8; 2 * 256 * 256],
+                Packing::Color => vec![0u8; 5 * 256 * 256],
+                Packing::Monochrome => vec![0u8; 2 * 256 * 32],
+                _ => unreachable!(),
+            };
+            let rows = (height - ty * 256).min(256);
+            let cols = (width - tx * 256).min(256);
+            for y in 0..rows {
+                for x in 0..cols {
+                    let [r, g, b, a] = pixel(tx * 256 + x, ty * 256 + y);
+                    let at = (y * 256 + x) as usize;
+                    match packing {
+                        Packing::Ink => buf[at] = a,
+                        Packing::Gray => {
+                            buf[at] = a;
+                            buf[256 * 256 + at] = r;
+                        }
+                        Packing::Color => {
+                            buf[at] = a;
+                            let base = 256 * 256 + at * 4;
+                            buf[base..base + 4].copy_from_slice(&[b, g, r, 0]);
+                        }
+                        Packing::Monochrome => {
+                            let byte = (y * 32 + x / 8) as usize;
+                            let bit = 0x80 >> (x % 8);
+                            if a >= 128 { buf[byte] |= bit; }
+                            if r >= 128 { buf[256 * 32 + byte] |= bit; }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            tiles.push(Some(psd_format::compression::zip_compress(&buf)));
+        }
+    }
+    let attr = layer_psd::clip::test_support::make_offscreen_attr(width, height, grid_w, grid_h, false, first, second, bit_packed);
+    c2f_offscreen_layer(0, attr, &tiles)
+}
+
+type OffscreenEntry = (Vec<u8>, Vec<Option<Vec<u8>>>);
+
+fn c2f_multi_offscreen(entries: &[OffscreenEntry]) -> Vec<u8> {
+    let rows: Vec<_> = entries.iter().enumerate().map(|(idx, (attr, tiles))| {
+        vec![
+            SqlValue::Int(idx as i64 + 1),
+            SqlValue::Blob(attr.clone()),
+            SqlValue::Blob(layer_psd::clip::test_support::make_block_stream(tiles, true)),
+        ]
+    }).collect();
+    let mut database = test_database(&[(
+        "Offscreen",
+        "CREATE TABLE Offscreen(_PW_ID INTEGER PRIMARY KEY, Attribute BLOB, BlockData BLOB)",
+        rows,
+    )]);
+    database[..5120].fill(0xA5);
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let body = [&kind[..], data].concat();
+        [&(data.len() as u32).to_le_bytes()[..], &body, &layer_core::package::archive::crc32(&body).to_le_bytes()].concat()
+    };
+    [
+        &b"\x89C2F\r\n\x1a\n"[..],
+        &chunk(b"HEAD", &[]),
+        &chunk(b"dATA", &[&[1, 0][..], &[7; 8], &database[..5120]].concat()),
+        &chunk(b"dATA", &[&[0, 0][..], &database[5120..]].concat()),
+        &chunk(b"TAIL", &[]),
+    ].concat()
+}
+
+fn sut_pattern_blob(keys: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for key in keys {
+        out.extend([0u8; 6]);
+        out.extend(utf16le(key));
+        out.extend([0u8; 2]);
+    }
+    out
+}
+
+#[test]
+fn clip_studio_colored_tips_follow_packing_and_mixing_across_variants_and_empty_surfaces() {
+    use layer_core::PictureColor;
+    use layer_core::tip_masks::{PictureKind, decode_tip_picture_png};
+    use layer_psd::clip::tiles::Packing;
+
+    let ink_layer = c2f_typed_layer(16, 16, Packing::Ink, |_, _| [0, 0, 0, 210]);
+    let gray_11_layer = c2f_typed_layer(16, 16, Packing::Gray, |x, _| {
+        if x < 8 { [11, 11, 11, 191] } else { [255, 255, 255, 255] }
+    });
+    let gray_zero_layer = c2f_typed_layer(16, 16, Packing::Gray, |_, _| [0, 0, 0, 240]);
+    let black_rgb_layer = c2f_typed_layer(16, 16, Packing::Color, |_, _| [0, 0, 0, 255]);
+    let color_layer = c2f_typed_layer(600, 200, Packing::Color, |x, _| {
+        if x < 300 { [220, 40, 20, 255] } else { [0, 0, 0, 0] }
+    });
+    let empty_rgb_plus_ink = {
+        let empty_attr = layer_psd::clip::test_support::make_offscreen_attr(64, 64, 1, 1, false, 1, 4, false);
+        let ink_attr = layer_psd::clip::test_support::make_offscreen_attr(16, 16, 1, 1, false, 1, 0, false);
+        let mut ink_tile = vec![0u8; 256 * 256];
+        for y in 0..16 { ink_tile[y * 256..y * 256 + 16].fill(180); }
+        c2f_multi_offscreen(&[
+            (empty_attr, vec![None]),
+            (ink_attr, vec![Some(psd_format::compression::zip_compress(&ink_tile))]),
+        ])
+    };
+    let preview = layer_core::tip_masks::encode_tip_png(8, 8, &[200; 64]).unwrap();
+    let mat = |key: &str, layer: &[u8]| {
+        vec![SqlValue::Text(key.into()), SqlValue::Blob(make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", layer)]))]
+    };
+    let rand_eff = make_effector(0x80, [0, 0, 0, -100i32 as u32], &[]);
+    let variant_row = |id: i64, keys: &[&str], mix: i64, spray: i64, jitter: i64, tex: Option<&str>| {
+        vec![
+            SqlValue::Int(id),
+            SqlValue::Real(40.0),
+            SqlValue::Int(1),
+            SqlValue::Blob(sut_pattern_blob(keys)),
+            SqlValue::Int(mix),
+            SqlValue::Int(spray),
+            SqlValue::Real(30.0),
+            SqlValue::Int(jitter),
+            SqlValue::Real(if jitter != 0 { 40.0 } else { 0.0 }),
+            SqlValue::Blob(rand_eff.clone()),
+            SqlValue::Real(0.0),
+            SqlValue::Real(0.0),
+            tex.map_or(SqlValue::Null, |k| SqlValue::Blob(sut_pattern_blob(&[k]))),
+            SqlValue::Real(100.0),
+        ]
+    };
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", [
+            ("Ink", 1),
+            ("Gray11Dry", 2),
+            ("Gray11Mix", 3),
+            ("GrayZeroDry", 4),
+            ("BlackRgbDry", 5),
+            ("BlackRgbMix", 6),
+            ("ColorSprayJitterTexDry", 7),
+            ("ColorSprayJitterTexMix", 8),
+            ("EmptyRgbWithInk", 9),
+        ].into_iter().map(|(n, id)| vec![SqlValue::Text(n.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushUseWatercolor INTEGER, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushChangePatternColor INTEGER, BrushHueChange REAL, BrushHueChangeEffector BLOB, BrushSubColor REAL, BrushStrokeSubColor REAL, TextureImage BLOB, TextureDensity REAL)",
+            vec![
+                variant_row(1, &["0:data:ink"], 0, 0, 0, None),
+                variant_row(2, &["0:data:gray11"], 0, 0, 0, None),
+                variant_row(3, &["0:data:gray11"], 1, 0, 0, None),
+                variant_row(4, &["0:data:gray0"], 0, 0, 0, None),
+                variant_row(5, &["0:data:blackrgb"], 0, 0, 0, None),
+                variant_row(6, &["0:data:blackrgb"], 1, 0, 0, None),
+                variant_row(7, &["0:data:color"], 0, 1, 1, Some("0:data:gray11")),
+                variant_row(8, &["0:data:color"], 1, 1, 1, Some("0:data:gray11")),
+                variant_row(9, &["0:data:emptyrgb"], 0, 0, 0, None),
+            ],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![
+                mat("0:data:ink", &ink_layer),
+                mat("0:data:gray11", &gray_11_layer),
+                mat("0:data:gray0", &gray_zero_layer),
+                mat("0:data:blackrgb", &black_rgb_layer),
+                mat("0:data:color", &color_layer),
+                mat("0:data:emptyrgb", &empty_rgb_plus_ink),
+            ],
+        ),
+    ]);
+
+    let read = read_sut(&db, "typed.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(read.notes.contains(&BrushImportNote::TipsScaledDown));
+    let by_name: HashMap<&str, (&PackBrush, layer_core::recipe::Recipe, u64)> = read.manifest.brushes.iter()
+        .zip(read.imported.pack.brushes.iter())
+        .map(|(mb, pb)| {
+            let ver = serde_json::from_str::<serde_json::Value>(pb.recipe.text()).unwrap()["version"].as_u64().unwrap();
+            (mb.name.as_str(), (mb, pb.recipe.read("").unwrap(), ver))
+        })
+        .collect();
+
+    let tip_of = |name: &str| {
+        let (mb, recipe, ver) = &by_name[name];
+        let Some(SavedBrushTip::Image { asset, color, .. }) = &mb.tip else { panic!("{name}: {:?}", mb.tip) };
+        let id = tip_id_from_asset(asset).unwrap();
+        let pic = decode_tip_picture_png(&read.assets[&(BrushAssetKind::Tip, id.into())]).unwrap();
+        (asset.clone(), *color, pic, recipe.clone(), *ver)
+    };
+
+    let (_, ink_c, ink_p, _, ink_v) = tip_of("Ink");
+    assert_eq!((ink_c, ink_p.kind, ink_v), (None, PictureKind::Gray, 1));
+    assert_eq!(ink_p.pixels[0], 210);
+
+    let (g11_dry_a, g11_dry_c, g11_dry_p, g11_dry_r, g11_dry_v) = tip_of("Gray11Dry");
+    let (g11_mix_a, g11_mix_c, _, g11_mix_r, g11_mix_v) = tip_of("Gray11Mix");
+    assert_eq!(g11_dry_a, g11_mix_a, "dry and mixing variants reuse one cached asset");
+    assert_eq!((g11_dry_c, g11_mix_c), (Some(PictureColor::SecondColor), Some(PictureColor::Main)));
+    assert_eq!((g11_dry_p.kind, g11_dry_p.width, g11_dry_p.height), (PictureKind::GrayAlpha, 16, 16));
+    assert_eq!(&g11_dry_p.pixels[0..2], &[11, 191]);
+    assert_eq!(&g11_dry_p.pixels[8 * 2..8 * 2 + 2], &[255, 255]);
+    assert_eq!(g11_dry_r.main.tip.images[0].color, Some(PictureColor::SecondColor));
+    assert_eq!(g11_mix_r.main.tip.images[0].color, Some(PictureColor::Main));
+    assert_eq!((g11_dry_v, g11_mix_v), (2, 2));
+
+    let (_, g0_c, g0_p, g0_r, _) = tip_of("GrayZeroDry");
+    assert_eq!((g0_c, g0_p.kind, g0_r.main.tip.images[0].color), (Some(PictureColor::SecondColor), PictureKind::GrayAlpha, Some(PictureColor::SecondColor)));
+    assert_eq!(&g0_p.pixels[0..2], &[0, 240]);
+
+    let (blk_dry_a, blk_dry_c, blk_dry_p, blk_dry_r, _) = tip_of("BlackRgbDry");
+    let (blk_mix_a, blk_mix_c, _, blk_mix_r, _) = tip_of("BlackRgbMix");
+    assert_eq!(blk_dry_a, blk_mix_a);
+    assert_eq!((blk_dry_c, blk_mix_c, blk_dry_p.kind), (Some(PictureColor::Picture), Some(PictureColor::Main), PictureKind::Rgba));
+    assert_eq!(&blk_dry_p.pixels[0..4], &[0, 0, 0, 255]);
+    assert_eq!(blk_dry_r.main.tip.images[0].color, Some(PictureColor::Picture));
+    assert_eq!(blk_mix_r.main.tip.images[0].color, Some(PictureColor::Main));
+
+    let (col_dry_a, col_dry_c, col_dry_p, col_dry_r, _) = tip_of("ColorSprayJitterTexDry");
+    let (col_mix_a, col_mix_c, _, col_mix_r, _) = tip_of("ColorSprayJitterTexMix");
+    assert_eq!(col_dry_a, col_mix_a);
+    assert_eq!((col_dry_c, col_mix_c), (Some(PictureColor::Picture), Some(PictureColor::Main)));
+    assert_eq!((col_dry_p.kind, col_dry_p.width, col_dry_p.height), (PictureKind::Rgba, 512, 512));
+    assert_eq!(col_dry_r.main.tip.images[0].color, Some(PictureColor::Picture));
+    assert_eq!(col_mix_r.main.tip.images[0].color, Some(PictureColor::Main));
+    let mid_px = &col_dry_p.pixels[(256 * 512 + 100) * 4..(256 * 512 + 100) * 4 + 4];
+    assert_eq!(mid_px, &[220, 40, 20, 255], "scaled 600x200 RGB tip is centered in 512x512 without dark fringes");
+    let top_px = &col_dry_p.pixels[100 * 4..100 * 4 + 4];
+    assert_eq!(top_px, &[0, 0, 0, 0]);
+    let Some(SavedBrushTexture::Image { asset: tex_asset, color: tex_color }) = &by_name["ColorSprayJitterTexDry"].0.texture else { panic!() };
+    assert_eq!(*tex_color, None, "ordinary TextureImage stays one-ink even when sharing a Gray material");
+    let tex_id = layer_core::paper::paper_id_from_asset(tex_asset).unwrap();
+    assert!(stored_paper(tex_id, &read.assets[&(BrushAssetKind::Texture, tex_id.into())]).is_ok());
+
+    let (_, emp_c, emp_p, _, emp_v) = tip_of("EmptyRgbWithInk");
+    assert_eq!((emp_c, emp_p.kind, emp_v), (None, PictureKind::Gray, 1));
+    assert_eq!(emp_p.pixels[0], 180);
+}
+
+#[test]
+fn clip_studio_colored_ribbons_handle_rotation_mixed_kinds_bounds_and_budget() {
+    use layer_core::PictureColor;
+    use layer_core::tip_masks::{PictureKind, decode_strip_picture_png};
+    use layer_psd::clip::tiles::Packing;
+
+    let red_a = c2f_typed_layer(16, 16, Packing::Color, |_, _| [240, 20, 10, 255]);
+    let green_1px_b = c2f_typed_layer(16, 1, Packing::Color, |_, _| [20, 230, 30, 255]);
+    let blue_c = c2f_typed_layer(16, 8, Packing::Color, |_, _| [10, 40, 240, 255]);
+    let gray_piece = c2f_typed_layer(16, 16, Packing::Gray, |_, _| [200, 200, 200, 255]);
+    let ink_piece = c2f_typed_layer(16, 16, Packing::Ink, |_, _| [0, 0, 0, 220]);
+    let huge_piece = c2f_typed_layer(2048, 2048, Packing::Color, |_, _| [180, 90, 40, 255]);
+    let narrow_tall_piece = c2f_typed_layer(16384, 1, Packing::Color, |_, _| [180, 90, 40, 255]);
+
+    let preview = layer_core::tip_masks::encode_tip_png(8, 8, &[200; 64]).unwrap();
+    let mat = |key: &str, layer: &[u8]| {
+        vec![SqlValue::Text(key.into()), SqlValue::Blob(make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", layer)]))]
+    };
+    let ribbon_row = |id: i64, keys: &[&str], order: i64, rot: f64, mix: i64| {
+        vec![
+            SqlValue::Int(id),
+            SqlValue::Real(40.0),
+            SqlValue::Int(1),
+            SqlValue::Blob(sut_pattern_blob(keys)),
+            SqlValue::Int(1),
+            SqlValue::Int(order),
+            SqlValue::Real(rot),
+            SqlValue::Int(mix),
+        ]
+    };
+    let make_db = |nodes: Vec<(&str, i64)>, variants: Vec<Vec<SqlValue>>, mats: Vec<Vec<SqlValue>>| {
+        test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", nodes.into_iter().map(|(n, id)| vec![SqlValue::Text(n.into()), SqlValue::Int(id)]).collect()),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushPatternOrderType INTEGER, BrushRotation REAL, BrushUseWatercolor INTEGER)", variants),
+            ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", mats),
+        ])
+    };
+
+    let db_abcb = make_db(
+        vec![("AbcbDry", 1), ("AbcbMix", 2), ("GrayPlusInk", 3)],
+        vec![
+            ribbon_row(1, &["0:data:a", "0:data:b", "0:data:c"], 1, 0.0, 0),
+            ribbon_row(2, &["0:data:a", "0:data:b", "0:data:c"], 1, 0.0, 1),
+            ribbon_row(3, &["0:data:g", "0:data:i"], 0, 0.0, 0),
+        ],
+        vec![
+            mat("0:data:a", &red_a),
+            mat("0:data:b", &green_1px_b),
+            mat("0:data:c", &blue_c),
+            mat("0:data:g", &gray_piece),
+            mat("0:data:i", &ink_piece),
+        ],
+    );
+    let read = read_sut(&db_abcb, "ribbons.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(!read.notes.contains(&BrushImportNote::SutRibbonColorLeftOff));
+    let dry = &read.manifest.brushes[0];
+    let mix = &read.manifest.brushes[1];
+    let gi = &read.manifest.brushes[2];
+    assert_eq!(dry.settings["spacing"], 0.02);
+    assert_eq!(dry.settings["overlap"], layer_core::BrushAccumulation::Max as u8 as f32);
+    assert_eq!(dry.settings["grain_placement"], layer_core::GrainPlacement::FollowsStroke as u8 as f32);
+    assert_eq!(dry.settings["grain_start_at_stroke_start"], 1.0);
+    let Some(SavedBrushTexture::Image { asset: dry_tex, color: dry_c }) = &dry.texture else { panic!() };
+    let Some(SavedBrushTexture::Image { color: mix_c, .. }) = &mix.texture else { panic!() };
+    assert_eq!((*dry_c, *mix_c), (Some(PictureColor::Picture), Some(PictureColor::Main)));
+    let dry_id = layer_core::paper::paper_id_from_asset(dry_tex).unwrap();
+    let strip = decode_strip_picture_png(&read.assets[&(BrushAssetKind::Texture, dry_id.into())]).unwrap();
+    assert_eq!((strip.kind, strip.width, strip.height), (PictureKind::Rgba, 26, 16));
+    let px = |x: usize| &strip.pixels[(8 * strip.width as usize + x) * 4..(8 * strip.width as usize + x) * 4 + 4];
+    assert_eq!(px(0), &[240, 20, 10, 255], "A");
+    assert_eq!(px(16), &[20, 230, 30, 255], "B (1 px)");
+    assert_eq!(px(17), &[10, 40, 240, 255], "C");
+    assert_eq!(px(25), &[20, 230, 30, 255], "B repeated in A-B-C-B");
+
+    let Some(SavedBrushTexture::Image { asset: gi_tex, color: gi_c }) = &gi.texture else { panic!() };
+    assert_eq!(*gi_c, Some(PictureColor::SecondColor));
+    let gi_id = layer_core::paper::paper_id_from_asset(gi_tex).unwrap();
+    let gi_strip = decode_strip_picture_png(&read.assets[&(BrushAssetKind::Texture, gi_id.into())]).unwrap();
+    assert_eq!((gi_strip.kind, gi_strip.width, gi_strip.height), (PictureKind::GrayAlpha, 32, 16));
+    assert_eq!(&gi_strip.pixels[(8 * 32) * 2..(8 * 32) * 2 + 2], &[200, 255]);
+    assert_eq!(&gi_strip.pixels[(8 * 32 + 16) * 2..(8 * 32 + 16) * 2 + 2], &[0, 220], "Ink piece widens with weight 0");
+
+    let db_mixed = make_db(
+        vec![("Mixed", 1)],
+        vec![ribbon_row(1, &["0:data:a", "0:data:g"], 0, 0.0, 0)],
+        vec![mat("0:data:a", &red_a), mat("0:data:g", &gray_piece)],
+    );
+    let mixed = read_sut(&db_mixed, "mixed.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(mixed.notes.contains(&BrushImportNote::SutRibbonColorLeftOff));
+    let Some(SavedBrushTexture::Image { asset: mix_tex, color: None }) = &mixed.manifest.brushes[0].texture else {
+        panic!("{:?}", mixed.manifest.brushes[0].texture);
+    };
+    let mix_id = layer_core::paper::paper_id_from_asset(mix_tex).unwrap();
+    assert!(stored_paper(mix_id, &mixed.assets[&(BrushAssetKind::Texture, mix_id.into())]).is_ok());
+
+    let db_scaled = make_db(
+        vec![("Scaled", 1)],
+        vec![ribbon_row(1, &["0:data:h1", "0:data:h2"], 0, 0.0, 0)],
+        vec![mat("0:data:h1", &huge_piece), mat("0:data:h2", &huge_piece)],
+    );
+    let scaled = read_sut(&db_scaled, "scaled.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(scaled.notes.contains(&BrushImportNote::TipsScaledDown));
+    assert!(!scaled.notes.contains(&BrushImportNote::SutRibbonColorLeftOff));
+    let Some(SavedBrushTexture::Image { asset: sc_tex, color: Some(PictureColor::Picture) }) = &scaled.manifest.brushes[0].texture else {
+        panic!("{:?}", scaled.manifest.brushes[0].texture);
+    };
+    let sc_id = layer_core::paper::paper_id_from_asset(sc_tex).unwrap();
+    let sc_strip = decode_strip_picture_png(&scaled.assets[&(BrushAssetKind::Texture, sc_id.into())]).unwrap();
+    assert_eq!(sc_strip.kind, PictureKind::Rgba);
+    assert!(sc_strip.width <= 4096 && sc_strip.height <= 4096);
+    assert!(u64::from(sc_strip.width) * u64::from(sc_strip.height) <= layer_core::tip_masks::MAX_COLOR_STRIP_TEXELS);
+
+    let db_over = make_db(
+        vec![("TooManyRepeats", 1)],
+        vec![ribbon_row(1, &["0:data:tall"], 0, 0.0, 0)],
+        vec![mat("0:data:tall", &narrow_tall_piece)],
+    );
+    let over = read_sut(&db_over, "over.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(over.notes.contains(&BrushImportNote::SutRibbonColorLeftOff));
+    let Some(SavedBrushTexture::Image { asset: ov_tex, color: None }) = &over.manifest.brushes[0].texture else {
+        panic!("{:?}", over.manifest.brushes[0].texture);
+    };
+    let ov_id = layer_core::paper::paper_id_from_asset(ov_tex).unwrap();
+    assert!(stored_paper(ov_id, &over.assets[&(BrushAssetKind::Texture, ov_id.into())]).is_ok());
+
+    let rotated_pair = make_db(
+        vec![("RotBudget", 1)],
+        vec![ribbon_row(1, &["0:data:h1", "0:data:h2"], 0, 0.0, 0)],
+        vec![mat("0:data:h1", &huge_piece), mat("0:data:h2", &huge_piece)],
+    );
+    let tight = rotated_pair.len() as u64 + 28 * 1024 * 1024;
+    let err = read_sut(&rotated_pair, "budget.sut", None, &mut BrushJobBudget::for_process().with_max_bytes(tight), &AtomicBool::new(false));
+    assert_eq!(err.err(), Some(BrushImportRefusal::MemoryBudget));
 }

@@ -826,6 +826,7 @@ brush-library-import-note-sut-mm-ppi = Milimetre cinsinden fırça boyutları 35
 brush-library-import-note-sut-preview-tips = Fırça uçları Clip Studio dosyasındaki önizleme görsellerini kullanır.
 brush-library-import-note-sut-watercolor-edges = Sulu boya kenarları desteklenmiyor ve kapatıldı.
 brush-library-import-note-sut-dual-brush = Clip Studio çift fırçaları yalnızca ana fırçalarıyla içe aktarılır.
+brush-library-import-note-sut-ribbon-color = Bazı Clip Studio şeritleri renklerini koruyamadı ve tek renkle boyar.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Bir fırça hasarlı olduğu için atlandı.
    *[other] { $count } fırça hasarlı olduğu için atlandı.

@@ -15,7 +15,11 @@ use layer_core::color::SampleDepth;
 use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
 use layer_core::paper::{encode_png as encode_paper_png, is_builtin_paper_asset, paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{self, Curve, Effect, How, Input, Original, Recipe, Response, Source, built_in_picture_name, table::SOURCE_IMAGES};
-use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
+use layer_core::tip_masks::{
+    MAX_COLOR_STRIP_TEXELS, MAX_TIP_SIDE, PictureKind, encode_strip_picture_png,
+    encode_tip_picture_png, encode_tip_png, picture_identity, resample_picture, tip_asset_id,
+    tip_id_from_asset, tip_identity,
+};
 use layer_core::{BrushAccumulation, DefaultBrushPreset, GrainBlendMode, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
@@ -449,33 +453,56 @@ pub(super) fn store_square_tip_asset(
     Ok(tip_asset_id(&id))
 }
 
+pub(super) fn store_tip_picture_asset(
+    kind: PictureKind, w: u32, h: u32, pixels: &[u8], max_side: u32,
+    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    budget: &mut BrushJobBudget,
+) -> Result<(String, bool), BrushImportRefusal> {
+    let ch = kind.channels();
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(ch);
+    if w == 0 || h == 0 || pixels.len() < expected {
+        return Err(BrushImportRefusal::InvalidImage);
+    }
+    let cap = if kind == PictureKind::Gray { max_side } else { max_side.min(MAX_TIP_SIDE) };
+    let max_dim = w.max(h);
+    let downsampled = max_dim > cap;
+    let side = max_dim.min(cap);
+    let scale = f64::from(side) / f64::from(max_dim);
+    let sw = (f64::from(w) * scale).round().clamp(1.0, f64::from(side)) as u32;
+    let sh = (f64::from(h) * scale).round().clamp(1.0, f64::from(side)) as u32;
+    let scaled = if kind == PictureKind::Gray {
+        box_resize_gray(w, h, pixels, sw, sh)
+    } else {
+        resample_picture(kind, w, h, pixels, sw, sh)
+    };
+    let square = if sw == side && sh == side {
+        scaled
+    } else {
+        let (ox, oy) = ((side - sw) as usize / 2, (side - sh) as usize / 2);
+        let row_bytes = sw as usize * ch;
+        let mut buf = vec![0u8; (side as usize) * (side as usize) * ch];
+        for y in 0..sh as usize {
+            let dst = ((oy + y) * side as usize + ox) * ch;
+            buf[dst..dst + row_bytes].copy_from_slice(&scaled[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        buf
+    };
+    let id = picture_identity(kind, side, side, &square);
+    let key = (BrushAssetKind::Tip, id.clone());
+    if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
+        let png = encode_tip_picture_png(kind, side, side, &square).map_err(|_| BrushImportRefusal::InvalidImage)?;
+        budget.charge_assets(1, png.len() as u64)?;
+        e.insert(png);
+    }
+    Ok((tip_asset_id(&id), downsampled))
+}
+
 pub(super) fn store_tip_asset(
     w: u32, h: u32, pixels: &[u8], max_side: u32,
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
     budget: &mut BrushJobBudget,
 ) -> Result<(String, bool), BrushImportRefusal> {
-    if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize) {
-        return Err(BrushImportRefusal::InvalidImage);
-    }
-    let max_dim = w.max(h);
-    let downsampled = max_dim > max_side;
-    let side = max_dim.min(max_side);
-    let scale = f64::from(side) / f64::from(max_dim);
-    let sw = (f64::from(w) * scale).round().clamp(1.0, f64::from(side)) as u32;
-    let sh = (f64::from(h) * scale).round().clamp(1.0, f64::from(side)) as u32;
-    let scaled = box_resize_gray(w, h, pixels, sw, sh);
-    let square = if sw == side && sh == side {
-        scaled
-    } else {
-        let (ox, oy) = ((side - sw) as usize / 2, (side - sh) as usize / 2);
-        let mut buf = vec![0u8; (side as usize) * (side as usize)];
-        for y in 0..sh as usize {
-            let dst = (oy + y) * side as usize + ox;
-            buf[dst..dst + sw as usize].copy_from_slice(&scaled[y * sw as usize..(y + 1) * sw as usize]);
-        }
-        buf
-    };
-    Ok((store_square_tip_asset(side, &square, assets, budget)?, downsampled))
+    store_tip_picture_asset(PictureKind::Gray, w, h, pixels, max_side, assets, budget)
 }
 
 pub(super) fn paper_extent(w: u32, h: u32) -> (u32, u32) {
@@ -488,6 +515,32 @@ pub(super) fn paper_extent(w: u32, h: u32) -> (u32, u32) {
 
 pub(super) fn texture_scale_factor(source: (u32, u32), stored: (u32, u32)) -> f32 {
     source.0.max(source.1) as f32 / stored.0.max(stored.1).max(1) as f32
+}
+
+pub(super) fn store_texture_picture_asset(
+    kind: PictureKind, w: u32, h: u32, pixels: &[u8],
+    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    budget: &mut BrushJobBudget,
+) -> Result<String, BrushImportRefusal> {
+    if kind == PictureKind::Gray {
+        return store_texture_asset(w, h, pixels, assets, budget);
+    }
+    let ch = kind.channels();
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(ch);
+    let texels = u64::from(w).saturating_mul(u64::from(h));
+    if w == 0 || h == 0 || w > MAX_PAPER_IMAGE_EXTENT || h > MAX_PAPER_IMAGE_EXTENT
+        || texels > MAX_COLOR_STRIP_TEXELS || pixels.len() != expected
+    {
+        return Err(BrushImportRefusal::InvalidImage);
+    }
+    let id = picture_identity(kind, w, h, pixels);
+    let key = (BrushAssetKind::Texture, id.clone());
+    if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
+        let png = encode_strip_picture_png(kind, w, h, pixels).map_err(|_| BrushImportRefusal::InvalidImage)?;
+        budget.charge_assets(1, png.len() as u64)?;
+        e.insert(png);
+    }
+    Ok(paper_asset_id(&id))
 }
 
 pub(super) fn store_texture_asset(

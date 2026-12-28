@@ -3,17 +3,20 @@ use super::{
     Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, PictureNames, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
     finish_import, imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     FLATTEST_TIP, flatten_aspect_rules, sampled_effect,
-    paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
+    paper_extent, store_texture_asset, store_texture_picture_asset, store_tip_asset, store_tip_picture_asset, texture_scale_factor, values,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::recipe::{Curve, Effect, How, Input, Response, Rule, When};
-use layer_core::tip_masks::{MAX_STORED_TIP_SIDE, MAX_TIP_SIDE};
+use layer_core::tip_masks::{
+    MAX_COLOR_STRIP_TEXELS, MAX_STORED_TIP_SIDE, MAX_TIP_SIDE, PictureKind, TipPicture,
+    alpha_plane, resample_picture,
+};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, BrushWetMix, GrainBlendMode, GrainPlacement,
-    MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode, WetTransparency,
+    MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, PictureColor, TaperMode, WetTransparency,
 };
 use layer_psd::clip::container::parse_exta_blocks;
 use layer_psd::clip::strokes::curve_at;
@@ -267,10 +270,93 @@ impl<'a> Iterator for EmbeddedPngs<'a> {
 
 type InkImage = (u32, u32, Vec<u8>);
 type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
-type LayerPixels<P> = (u32, u32, Vec<P>);
-type ReadLayer<P> = (Option<(u32, u32)>, Option<LayerPixels<P>>);
+type MaterialPicture = (TipPicture, bool);
+type ReadLayer = (Option<(u32, u32)>, Option<DecodedLayer>);
 type TexCacheEntry = (String, f32, bool);
-type TipCacheEntry = (String, bool, bool, Rc<TipPrint>);
+type TipCacheEntry = (String, PictureKind, bool, bool, Rc<TipPrint>);
+
+fn layer_channels(packing: Packing) -> usize {
+    match packing {
+        Packing::Ink | Packing::Mask | Packing::MaskBits => 1,
+        Packing::Gray | Packing::Monochrome => 2,
+        Packing::Color => 4,
+    }
+}
+
+fn imported_picture_color(kind: PictureKind, mixing: bool) -> Option<PictureColor> {
+    match (kind, mixing) {
+        (PictureKind::Gray, _) => None,
+        (_, true) => Some(PictureColor::Main),
+        (PictureKind::GrayAlpha, false) => Some(PictureColor::SecondColor),
+        (PictureKind::Rgba, false) => Some(PictureColor::Picture),
+    }
+}
+
+struct DecodedLayer {
+    packing: Packing,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl DecodedLayer {
+    fn has_alpha(&self) -> bool {
+        match layer_channels(self.packing) {
+            1 => self.pixels.iter().any(|&a| a > 0),
+            2 => self.pixels.as_chunks::<2>().0.iter().any(|px| px[1] > 0),
+            _ => self.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+        }
+    }
+
+    fn into_ink(self) -> Option<InkImage> {
+        let (w, h) = (self.width, self.height);
+        match self.packing {
+            Packing::Ink | Packing::Mask | Packing::MaskBits => self.has_alpha().then_some((w, h, self.pixels)),
+            Packing::Gray | Packing::Monochrome => Ink(self.pixels.as_chunks::<2>().0.to_vec()).finish(w, h),
+            Packing::Color => {
+                let pairs = self.pixels.as_chunks::<4>().0.iter()
+                    .map(|&[r, g, b, a]| [luma(r.into(), g.into(), b.into()) as u8, a])
+                    .collect();
+                Ink(pairs).finish(w, h)
+            }
+        }
+    }
+
+    fn into_tip_picture(self) -> Option<TipPicture> {
+        if !self.has_alpha() { return None; }
+        match self.packing {
+            Packing::Ink => Some(TipPicture { kind: PictureKind::Gray, width: self.width, height: self.height, pixels: self.pixels }),
+            Packing::Gray => Some(TipPicture { kind: PictureKind::GrayAlpha, width: self.width, height: self.height, pixels: self.pixels }),
+            Packing::Color => Some(TipPicture { kind: PictureKind::Rgba, width: self.width, height: self.height, pixels: self.pixels }),
+            Packing::Monochrome | Packing::Mask | Packing::MaskBits => {
+                self.into_ink().map(|(width, height, pixels)| TipPicture { kind: PictureKind::Gray, width, height, pixels })
+            }
+        }
+    }
+
+    fn into_original_png(self) -> Option<Vec<u8>> {
+        if !self.has_alpha() { return None; }
+        match self.packing {
+            Packing::Color => lossless_png([self.width, self.height], SourceChannels::Rgba, SampleDepth::U8, &self.pixels),
+            Packing::Gray | Packing::Monochrome => {
+                lossless_png([self.width, self.height], SourceChannels::GrayAlpha, SampleDepth::U8, &self.pixels)
+            }
+            Packing::Ink | Packing::Mask | Packing::MaskBits => {
+                let gray: Vec<u8> = self.pixels.iter().flat_map(|&alpha| [0, alpha]).collect();
+                lossless_png([self.width, self.height], SourceChannels::GrayAlpha, SampleDepth::U8, &gray)
+            }
+        }
+    }
+}
+
+fn picture_to_one_ink(pic: &TipPicture) -> Option<InkImage> {
+    let packing = match pic.kind {
+        PictureKind::Gray => return Some((pic.width, pic.height, pic.pixels.clone())),
+        PictureKind::GrayAlpha => Packing::Gray,
+        PictureKind::Rgba => Packing::Color,
+    };
+    DecodedLayer { packing, width: pic.width, height: pic.height, pixels: pic.pixels.clone() }.into_ink()
+}
 
 fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
     if let (Some(path), Some(data)) = (table.col("OriginalPath"), table.col("FileData")) {
@@ -305,8 +391,8 @@ impl<'t> Material<'t> {
     fn ink(&self, headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<MaterialInk>, BrushImportRefusal> {
         let mut layer_size = None;
         for layer in self.layers() {
-            let (extent, ink) = layer_pixels(layer, headroom, full_headroom, cancelled, |[alpha, red, green, blue]| [luma(red.into(), green.into(), blue.into()) as u8, alpha])?;
-            if let Some((w, h, pixels)) = ink.and_then(|(w, h, pixels)| Ink(pixels).finish(w, h)) {
+            let (extent, decoded) = layer_pixels(layer, headroom, full_headroom, cancelled)?;
+            if let Some((w, h, pixels)) = decoded.and_then(DecodedLayer::into_ink) {
                 return Ok(Some((w, h, pixels, Some((w, h)), false)));
             }
             layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer));
@@ -316,15 +402,23 @@ impl<'t> Material<'t> {
         Ok(Some((w, h, pixels, layer_size, is_thumb)))
     }
 
+    fn tip_picture(&self, headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<MaterialPicture>, BrushImportRefusal> {
+        let mut layer_size = None;
+        for layer in self.layers() {
+            let (extent, decoded) = layer_pixels(layer, headroom, full_headroom, cancelled)?;
+            if let Some(picture) = decoded.and_then(DecodedLayer::into_tip_picture) {
+                return Ok(Some((picture, false)));
+            }
+            layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer));
+        }
+        let Some((png, is_thumb)) = self.png(layer_size) else { return Ok(None); };
+        let Some((width, height, pixels)) = decode_csp_ink(png, headroom, full_headroom, cancelled)? else { return Ok(None); };
+        Ok(Some((TipPicture { kind: PictureKind::Gray, width, height, pixels }, is_thumb)))
+    }
+
     fn original(&self, headroom: u64, cancelled: &AtomicBool) -> Option<(Vec<u8>, bool)> {
         let layer = self.layers().find_map(|layer| {
-            let (w, h, pixels) = layer_pixels(layer, headroom, headroom, cancelled, |[alpha, red, green, blue]| [red, green, blue, alpha]).ok()?.1?;
-            if pixels.iter().all(|[.., alpha]| *alpha == 0) { return None; }
-            if pixels.iter().any(|[red, green, blue, _]| red != green || green != blue) {
-                return lossless_png([w, h], SourceChannels::Rgba, SampleDepth::U8, pixels.as_flattened());
-            }
-            let gray: Vec<_> = pixels.iter().flat_map(|[gray, .., alpha]| [*gray, *alpha]).collect();
-            lossless_png([w, h], SourceChannels::GrayAlpha, SampleDepth::U8, &gray)
+            layer_pixels(layer, headroom, headroom, cancelled).ok()?.1?.into_original_png()
         });
         layer.map(|png| (png, true)).or_else(|| Some((self.png(None)?.0.to_vec(), self.layers().next().is_none())))
     }
@@ -332,6 +426,10 @@ impl<'t> Material<'t> {
 
 fn material_ink(table: &Table, key: &str, headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<MaterialInk>, BrushImportRefusal> {
     Material::find(table, key).ink(headroom, full_headroom, cancelled)
+}
+
+fn material_tip_picture(table: &Table, key: &str, headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<MaterialPicture>, BrushImportRefusal> {
+    Material::find(table, key).tip_picture(headroom, full_headroom, cancelled)
 }
 
 fn decode_csp_ink(png: &[u8], headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<InkImage>, BrushImportRefusal> {
@@ -433,13 +531,12 @@ fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenA
     Some((attr, blocks))
 }
 
-fn layer_pixels<P: Copy>(
+fn layer_pixels(
     layer: &[u8],
     headroom: u64,
     full_headroom: u64,
     cancelled: &AtomicBool,
-    pixel: impl Fn([u8; 4]) -> P,
-) -> Result<ReadLayer<P>, BrushImportRefusal> {
+) -> Result<ReadLayer, BrushImportRefusal> {
     let working = (layer.len() as u64).saturating_mul(3).saturating_add(MATERIAL_SCRATCH);
     if working > headroom {
         if layer.starts_with(C2F_MAGIC.as_slice()) && working <= full_headroom {
@@ -456,66 +553,179 @@ fn layer_pixels<P: Copy>(
     });
     let Some((attr, blocks)) = best.as_ref().and_then(|(_, row)| offscreen(row, cancelled)) else { return Ok((None, None)); };
     let Some(packing) = packing(&attr, false, true) else { return Ok((Some((attr.width, attr.height)), None)); };
+    let channels = layer_channels(packing);
     let pixels = u64::from(attr.width) * u64::from(attr.height);
-    let need = usize::try_from(pixels).ok().and_then(|_| pixels.checked_mul(size_of::<P>() as u64 + 1)?.checked_add(working));
+    let need = usize::try_from(pixels.saturating_mul(channels as u64)).ok()
+        .and_then(|_| pixels.checked_mul(channels as u64 + 1)?.checked_add(working));
     if need.is_none_or(|n| n > headroom) {
         if need.is_some_and(|n| n <= full_headroom) {
             return Err(BrushImportRefusal::MemoryBudget);
         }
         return Ok((Some((attr.width, attr.height)), None));
     }
-    let blank = if packing == Packing::Ink { 0 } else { attr.default_fill };
-    let mut image = vec![pixel([attr.default_fill, blank, blank, blank]); pixels as usize];
+    let mut image = vec![attr.default_fill; pixels as usize * channels];
     let stride = attr.width as usize;
     let decoded = decode_clip_tiles(&attr, &blocks, packing, cancelled, |x, y, cols, rows, planes| {
         let [alpha, red, green, blue] = planes else { return };
         for (row, col) in (0..rows).flat_map(|row| (0..cols).map(move |col| (row, col))) {
             let at = row * TILE_SIDE + col;
-            image[(y + row) * stride + x + col] = pixel([alpha[at], red[at], green[at], blue[at]]);
+            let dst = ((y + row) * stride + x + col) * channels;
+            match channels {
+                1 => image[dst] = alpha[at],
+                2 => {
+                    image[dst] = red[at];
+                    image[dst + 1] = alpha[at];
+                }
+                _ => {
+                    image[dst] = red[at];
+                    image[dst + 1] = green[at];
+                    image[dst + 2] = blue[at];
+                    image[dst + 3] = alpha[at];
+                }
+            }
         }
     });
-    Ok((Some((attr.width, attr.height)), decoded.ok().map(|()| (attr.width, attr.height, image))))
+    Ok((
+        Some((attr.width, attr.height)),
+        decoded.ok().map(|()| DecodedLayer { packing, width: attr.width, height: attr.height, pixels: image }),
+    ))
 }
 
-fn turned_ink((w, h, ink): &InkImage, turn: f32) -> InkImage {
+fn turned_picture(
+    pic: TipPicture,
+    turn: f32,
+    headroom: u64,
+    full_headroom: u64,
+) -> Result<Option<TipPicture>, BrushImportRefusal> {
+    if turn == 0.0 {
+        return Ok(Some(pic));
+    }
     let (sin, cos) = turn.sin_cos();
-    let (half_w, half_h) = (*w as f32 / 2.0, *h as f32 / 2.0);
+    let (w, h, ch) = (pic.width, pic.height, pic.kind.channels());
+    let (half_w, half_h) = (w as f32 / 2.0, h as f32 / 2.0);
     let side = |x: f32, y: f32| (2.0 * ((x * half_w).abs() + (y * half_h).abs())).round().max(1.0) as u32;
     let (along, across) = (side(cos, sin), side(sin, cos));
-    let mut turned = Vec::with_capacity(along as usize * across as usize);
+    let bytes = u64::from(along).saturating_mul(u64::from(across)).saturating_mul(ch as u64);
+    if usize::try_from(bytes).is_err() || bytes > headroom {
+        if bytes <= full_headroom {
+            return Err(BrushImportRefusal::MemoryBudget);
+        }
+        return Ok(None);
+    }
+    let mut turned = vec![0u8; bytes as usize];
     for y in 0..across {
         for x in 0..along {
-            let (x, y) = (x as f32 + 0.5 - along as f32 / 2.0, y as f32 + 0.5 - across as f32 / 2.0);
-            let (u, v) = (cos * x + sin * y + half_w, cos * y - sin * x + half_h);
-            let inside = u >= 0.0 && v >= 0.0 && u < *w as f32 && v < *h as f32;
-            turned.push(if inside { ink[v as usize * *w as usize + u as usize] } else { 0 });
+            let (fx, fy) = (x as f32 + 0.5 - along as f32 / 2.0, y as f32 + 0.5 - across as f32 / 2.0);
+            let (u, v) = (cos * fx + sin * fy + half_w, cos * fy - sin * fx + half_h);
+            if u >= 0.0 && v >= 0.0 && u < w as f32 && v < h as f32 {
+                let src = (v as usize * w as usize + u as usize) * ch;
+                let dst = (y as usize * along as usize + x as usize) * ch;
+                turned[dst..dst + ch].copy_from_slice(&pic.pixels[src..src + ch]);
+            }
         }
     }
-    (along, across, turned)
+    Ok(Some(TipPicture { kind: pic.kind, width: along, height: across, pixels: turned }))
 }
 
-fn ribbon_strip(tips: &[InkImage], there_and_back: bool) -> Option<InkImage> {
-    let across = tips.iter().map(|tip| tip.1).max()?;
-    let length = |tip: &InkImage| f64::from(tip.0) * f64::from(across) / f64::from(tip.1);
-    let mut order: Vec<usize> = (0..tips.len()).collect();
-    if there_and_back { order.extend((1..tips.len().max(1) - 1).rev()); }
-    let once: f64 = order.iter().map(|&tip| length(&tips[tip])).sum();
-    let order = order.repeat((SHORTEST_STRIP * f64::from(across) / once).ceil().max(1.0) as usize);
-    let total: f64 = order.iter().map(|&tip| length(&tips[tip])).sum();
-    let scale = (f64::from(layer_core::MAX_PAPER_IMAGE_EXTENT) / total.max(f64::from(across))).min(1.0);
-    let side = |length: f64| (length * scale).max(1.0) as u32;
-    let height = side(f64::from(across));
-    let scaled: Vec<InkImage> = tips.iter().map(|tip| {
-        let width = side(length(tip));
-        (width, height, box_resize_gray(tip.0, tip.1, &tip.2, width, height))
+struct RibbonStrip {
+    picture: TipPicture,
+    one_ink_fallback: bool,
+    downsampled: bool,
+}
+
+fn ribbon_strip(
+    tips: &[TipPicture],
+    there_and_back: bool,
+    headroom: u64,
+    full_headroom: u64,
+) -> Result<Option<RibbonStrip>, BrushImportRefusal> {
+    let Some(across) = tips.iter().map(|tip| tip.height).max() else { return Ok(None); };
+    let length = |tip: &TipPicture| f64::from(tip.width) * f64::from(across) / f64::from(tip.height);
+    let mut base_order: Vec<usize> = (0..tips.len()).collect();
+    if there_and_back { base_order.extend((1..tips.len().max(1) - 1).rev()); }
+    let once: f64 = base_order.iter().map(|&tip| length(&tips[tip])).sum();
+    if !(once.is_finite() && once > 0.0) { return Ok(None); }
+    let repeat_f = (SHORTEST_STRIP * f64::from(across) / once).ceil().max(1.0);
+    let repeat_count = if repeat_f >= u64::MAX as f64 { u64::MAX } else { repeat_f as u64 };
+    let total = once * repeat_f;
+    let max_side = layer_core::MAX_PAPER_IMAGE_EXTENT;
+    let strip_sizes = |colored: bool| {
+        let mut scale = (f64::from(max_side) / total.max(f64::from(across))).min(1.0);
+        if colored {
+            scale = scale.min((MAX_COLOR_STRIP_TEXELS as f64 / (total * f64::from(across))).sqrt().min(1.0));
+        }
+        let side = |v: f64| (v * scale).floor().max(1.0) as u32;
+        let height = side(f64::from(across));
+        let widths: Vec<u32> = tips.iter().map(|tip| side(length(tip))).collect();
+        let total_w = base_order.iter().map(|&i| u64::from(widths[i])).sum::<u64>().saturating_mul(repeat_count);
+        (scale, height, widths, total_w)
+    };
+    let any_rgba = tips.iter().any(|tip| tip.kind == PictureKind::Rgba);
+    let any_ga = tips.iter().any(|tip| tip.kind == PictureKind::GrayAlpha);
+    let any_gray = tips.iter().any(|tip| tip.kind == PictureKind::Gray);
+    let (mut kind, mut one_ink_fallback) = match (any_rgba, any_ga, any_gray) {
+        (true, false, false) => (PictureKind::Rgba, false),
+        (true, _, _) => (PictureKind::Gray, true),
+        (false, true, _) => (PictureKind::GrayAlpha, false),
+        (false, false, _) => (PictureKind::Gray, false),
+    };
+    let (mut scale, mut height, mut widths, mut total_w) = strip_sizes(kind != PictureKind::Gray);
+    if kind != PictureKind::Gray
+        && (height > max_side
+            || total_w > u64::from(max_side)
+            || u64::from(height).saturating_mul(total_w) > MAX_COLOR_STRIP_TEXELS)
+    {
+        kind = PictureKind::Gray;
+        one_ink_fallback = true;
+        (scale, height, widths, total_w) = strip_sizes(false);
+    }
+    if total_w == 0 || height == 0 || u32::try_from(total_w).is_err() {
+        return Ok(None);
+    }
+    let ch = kind.channels();
+    let scaled_bytes: u64 = widths.iter().map(|&w| u64::from(w).saturating_mul(u64::from(height)).saturating_mul(ch as u64)).sum();
+    let strip_bytes: u64 = total_w.saturating_mul(u64::from(height)).saturating_mul(ch as u64);
+    let need = scaled_bytes.saturating_add(strip_bytes);
+    if usize::try_from(strip_bytes).is_err() || need > headroom {
+        if need <= full_headroom {
+            return Err(BrushImportRefusal::MemoryBudget);
+        }
+        return Ok(None);
+    }
+    let scaled: Vec<(u32, Vec<u8>)> = tips.iter().zip(&widths).map(|(tip, &width)| {
+        let bytes = match kind {
+            PictureKind::Gray => {
+                let (w, h, ink) = picture_to_one_ink(tip).unwrap_or_else(|| (tip.width, tip.height, tip.alpha_mask()));
+                box_resize_gray(w, h, &ink, width, height)
+            }
+            PictureKind::GrayAlpha => {
+                if tip.kind == PictureKind::Gray {
+                    let widened: Vec<u8> = tip.pixels.iter().flat_map(|&a| [0u8, a]).collect();
+                    resample_picture(PictureKind::GrayAlpha, tip.width, tip.height, &widened, width, height)
+                } else {
+                    resample_picture(PictureKind::GrayAlpha, tip.width, tip.height, &tip.pixels, width, height)
+                }
+            }
+            PictureKind::Rgba => resample_picture(PictureKind::Rgba, tip.width, tip.height, &tip.pixels, width, height),
+        };
+        (width, bytes)
     }).collect();
-    let mut strip = Vec::new();
+    let mut strip = Vec::with_capacity(strip_bytes as usize);
     for y in 0..height as usize {
-        for (width, _, ink) in order.iter().map(|&tip| &scaled[tip]) {
-            strip.extend_from_slice(&ink[y * *width as usize..(y + 1) * *width as usize]);
+        for _ in 0..repeat_count {
+            for &tip in &base_order {
+                let (width, bytes) = &scaled[tip];
+                let row_bytes = *width as usize * ch;
+                strip.extend_from_slice(&bytes[y * row_bytes..(y + 1) * row_bytes]);
+            }
         }
     }
-    Some((order.iter().map(|&tip| scaled[tip].0).sum(), height, strip))
+    let downsampled = kind != PictureKind::Gray && scale < 1.0;
+    Ok(Some(RibbonStrip {
+        picture: TipPicture { kind, width: total_w as u32, height, pixels: strip },
+        one_ink_fallback,
+        downsampled,
+    }))
 }
 
 fn csp_texture(code: i64, density: f32, levels: GrainLevels, emphasize: bool, mixing_whole: bool) -> Option<(GrainBlendMode, f32, GrainLevels, f32)> {
@@ -887,7 +1097,7 @@ pub fn read_sut(
     let mut tip_cache: HashMap<String, Option<TipCacheEntry>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
     let (mut skipped_non_brush, mut missing_materials, mut budget_truncated) = (0usize, false, false);
-    let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
+    let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled, mut any_ribbon_one_ink) = (false, false, false, false);
 
     let col_node_name = nodes.col("NodeName");
     let col_node_vid = nodes.col("NodeVariantID");
@@ -926,15 +1136,15 @@ pub fn read_sut(
             budget_truncated = true;
             break;
         }
-        let saved_flags = (notes.len(), missing_materials, used_default_mm_ppi, any_thumb_tip, any_downsampled);
+        let saved_flags = (notes.len(), missing_materials, used_default_mm_ppi, any_thumb_tip, any_downsampled, any_ribbon_one_ink);
         macro_rules! fit_or_stop {
             ($expr:expr) => {
                 match $expr {
                     Ok(value) => value,
                     Err(BrushImportRefusal::MemoryBudget) if !manifest.brushes.is_empty() => {
                         notes.truncate(saved_flags.0);
-                        (missing_materials, used_default_mm_ppi, any_thumb_tip, any_downsampled) =
-                            (saved_flags.1, saved_flags.2, saved_flags.3, saved_flags.4);
+                        (missing_materials, used_default_mm_ppi, any_thumb_tip, any_downsampled, any_ribbon_one_ink) =
+                            (saved_flags.1, saved_flags.2, saved_flags.3, saved_flags.4, saved_flags.5);
                         budget_truncated = true;
                         break 'brushes;
                     }
@@ -1017,6 +1227,7 @@ pub fn read_sut(
             Some(3) => BrushTipOrder::Random,
             _ => BrushTipOrder::Repeat,
         };
+        let mixing = num("brushusewatercolor").is_some_and(|v| v != 0.0);
         let thickness = num("brushthickness").filter(|v| (1.0..=2000.0).contains(v)).map_or(1.0, |v| v as f32 / 100.0);
         let flat = thickness != 1.0 || effector("brushthicknesseffector").is_some_and(|e| e.drivers != 0);
         let vertical = (thickness > 1.0) != num("brushverticalthicknes").is_some_and(|v| v != 0.0);
@@ -1024,22 +1235,31 @@ pub fn read_sut(
         let mut ribbon = None;
         if num("brushribbon").is_some_and(|v| v != 0.0) && num("brushusespray").is_none_or(|v| v == 0.0) && let Some(mats) = materials.as_ref() {
             let turn = num("brushrotation").map_or(0.0, |v| (v as f32).to_radians()) - FRAC_PI_2;
-            let mut tips: Vec<InkImage> = Vec::new();
+            let mut tips: Vec<TipPicture> = Vec::new();
             for key in &keys {
-                let held = budget.used_bytes + tips.iter().map(|tip| tip.2.len() as u64).sum::<u64>();
-                let found = fit_or_stop!(material_ink(mats, key, budget.max_bytes.saturating_sub(held), full_headroom, cancelled));
+                let held = budget.used_bytes + tips.iter().map(|tip| tip.pixels.len() as u64).sum::<u64>();
+                let found = fit_or_stop!(material_tip_picture(mats, key, budget.max_bytes.saturating_sub(held), full_headroom, cancelled));
                 check_cancelled(cancelled)?;
-                if let Some((w, h, ink, _, is_thumb)) = found {
+                if let Some((pic, is_thumb)) = found {
                     any_thumb_tip |= is_thumb;
-                    tips.push(turned_ink(&(w, h, ink), turn));
+                    let held_with_pic = held.saturating_add(pic.pixels.len() as u64);
+                    if let Some(rotated) = fit_or_stop!(turned_picture(pic, turn, budget.max_bytes.saturating_sub(held_with_pic), full_headroom)) {
+                        tips.push(rotated);
+                    } else {
+                        missing_materials = true;
+                    }
                 } else {
                     missing_materials = true;
                 }
             }
-            if let Some((along, across, ink)) = ribbon_strip(&tips, order == BrushTipOrder::Reverse) {
-                let strip = fit_or_stop!(store_texture_asset(along, across, &ink, &mut assets, budget));
+            let held = budget.used_bytes + tips.iter().map(|tip| tip.pixels.len() as u64).sum::<u64>();
+            if let Some(strip_out) = fit_or_stop!(ribbon_strip(&tips, order == BrushTipOrder::Reverse, budget.max_bytes.saturating_sub(held), full_headroom)) {
+                any_ribbon_one_ink |= strip_out.one_ink_fallback;
+                any_downsampled |= strip_out.downsampled;
+                let (along, across, kind) = (strip_out.picture.width, strip_out.picture.height, strip_out.picture.kind);
+                let strip = fit_or_stop!(store_texture_picture_asset(kind, along, across, &strip_out.picture.pixels, &mut assets, budget));
                 let (bar, _) = fit_or_stop!(store_tip_asset(RIBBON_BAR.0, RIBBON_BAR.1, &[255; (RIBBON_BAR.0 * RIBBON_BAR.1) as usize], MAX_STORED_TIP_SIDE, &mut assets, budget));
-                ribbon = Some((bar, strip, along as f32 / across as f32));
+                ribbon = Some((bar, strip, imported_picture_color(kind, mixing), along as f32 / across as f32));
             }
         }
         let mut prints = Vec::new();
@@ -1047,21 +1267,26 @@ pub fn read_sut(
             SavedBrushTip::image(bar.clone())
         } else {
             let tip_cap = if keys.len() > LARGE_TIP_COUNT_LIMIT { MAX_TIP_SIDE } else { MAX_STORED_TIP_SIDE };
-            let mut tip_assets = Vec::new();
+            let (mut tip_assets, mut tip_colors) = (Vec::new(), Vec::new());
             for key in &keys {
                 let hit = fit_or_stop!(lookup_cached(&mut tip_cache, &format!("{turned} {tip_cap} {key}"), || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
-                    let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), full_headroom, cancelled)?;
+                    let found = material_tip_picture(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), full_headroom, cancelled)?;
                     check_cancelled(cancelled)?;
-                    let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
-                    let (w, h, pixels) = turned_ink(&(w, h, pixels), turned);
-                    let (asset, ds) = store_tip_asset(w, h, &pixels, tip_cap, &mut assets, budget)?;
-                    Ok(Some((asset, is_thumb, ds, Rc::new(TipPrint::of_image(w, h, &pixels)))))
+                    let Some((pic, is_thumb)) = found else { return Ok(None); };
+                    let held = budget.used_bytes.saturating_add(pic.pixels.len() as u64);
+                    let Some(pic) = turned_picture(pic, turned, budget.max_bytes.saturating_sub(held), full_headroom)? else {
+                        return Ok(None);
+                    };
+                    let (asset, ds) = store_tip_picture_asset(pic.kind, pic.width, pic.height, &pic.pixels, tip_cap, &mut assets, budget)?;
+                    let alpha = alpha_plane(pic.kind, pic.width, pic.height, &pic.pixels);
+                    Ok(Some((asset, pic.kind, is_thumb, ds, Rc::new(TipPrint::of_image(pic.width, pic.height, &alpha)))))
                 }));
-                if let Some((asset, is_thumb, ds, print)) = hit {
+                if let Some((asset, kind, is_thumb, ds, print)) = hit {
                     any_thumb_tip |= *is_thumb;
                     any_downsampled |= *ds;
                     tip_assets.push(asset.clone());
+                    tip_colors.push(imported_picture_color(*kind, mixing));
                     prints.push(print.clone());
                 } else {
                     missing_materials = true;
@@ -1069,8 +1294,11 @@ pub fn read_sut(
             }
             match tip_assets.len() {
                 0 => SavedBrushTip::Round,
-                1 => SavedBrushTip::image(tip_assets.remove(0)),
-                _ => SavedBrushTip::images(tip_assets, order),
+                1 => SavedBrushTip::Image { asset: tip_assets.remove(0), color: tip_colors[0], slot_id: None },
+                _ => {
+                    let colors = if tip_colors.iter().any(Option::is_some) { tip_colors } else { Vec::new() };
+                    SavedBrushTip::Images { assets: tip_assets, order, colors, slot_ids: Vec::new() }
+                }
             }
         };
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
@@ -1221,7 +1449,6 @@ pub fn read_sut(
         if num("usedualbrush").is_some_and(|v| v != 0.0) {
             push_note(&mut notes, BrushImportNote::SutDualBrushLeftOut);
         }
-        let mixing = num("brushusewatercolor").is_some_and(|v| v != 0.0);
         if mixing {
             let share = |column: &str| num(column).map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let mode = num("brushwatercolor").map_or(0, |v| v as i64);
@@ -1257,7 +1484,7 @@ pub fn read_sut(
         }
         let mut texture = Some(SavedBrushTexture::Off);
         let mut contact_rules = Vec::new();
-        if let Some((_, strip, repeat)) = ribbon {
+        if let Some((_, strip, strip_color, repeat)) = ribbon {
             let stamped = |key: &str| ["spacing", "roundness", "rotation_jitter"].iter().any(|own| key.starts_with(own));
             settings.retain(|key, _| !stamped(key));
             responses.retain(|response| !stamped(response.2));
@@ -1267,7 +1494,7 @@ pub fn read_sut(
                 ("grain_depth", 1.0), ("grain_mode", GrainBlendMode::Multiply as u8 as f32), ("grain_placement", GrainPlacement::FollowsStroke as u8 as f32),
                 ("grain_texture_width", 1.0), ("grain_repeat_length", repeat.clamp(0.25, 64.0)), ("grain_start_at_stroke_start", 1.0),
             ].map(|(key, value)| (key.to_string(), value)));
-            texture = Some(SavedBrushTexture::image(strip));
+            texture = Some(SavedBrushTexture::Image { asset: strip, color: strip_color });
         } else if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let placement = if num("textureforplot").is_some_and(|v| v != 0.0) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
             let (code, density, emphasize) = (num("texturecompositemode").map_or(0, |v| v as i64), percent("texturedensity", 0.0).unwrap_or(1.0), num("texturestressdensity").is_some_and(|v| v != 0.0));
@@ -1365,6 +1592,9 @@ pub fn read_sut(
     }
     if any_downsampled {
         push_note(&mut notes, BrushImportNote::TipsScaledDown);
+    }
+    if any_ribbon_one_ink {
+        push_note(&mut notes, BrushImportNote::SutRibbonColorLeftOff);
     }
     if budget_truncated {
         push_note(&mut notes, BrushImportNote::ProcreateMemoryBudgetPartial { count: manifest.brushes.len() });

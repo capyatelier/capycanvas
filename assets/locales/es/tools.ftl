@@ -826,6 +826,7 @@ brush-library-import-note-sut-mm-ppi = Los tamaños de pincel en milímetros se 
 brush-library-import-note-sut-preview-tips = Las puntas usan imágenes de vista previa del archivo de Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Los bordes de acuarela no son compatibles y se desactivaron.
 brush-library-import-note-sut-dual-brush = Los pinceles dobles de Clip Studio se importan solo con su pincel principal.
+brush-library-import-note-sut-ribbon-color = Algunas cintas de Clip Studio no pudieron conservar sus colores y pintan con un solo color.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Un pincel estaba dañado y se omitió.
    *[other] { $count } pinceles estaban dañados y se omitieron.

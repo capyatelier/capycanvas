@@ -971,6 +971,7 @@ brush-library-import-note-sut-mm-ppi = Ukuran kuas milimeter dikonversi pada 350
 brush-library-import-note-sut-preview-tips = Ujung kuas menggunakan gambar pratinjau dari file Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Tepi cat air tidak didukung dan dinonaktifkan.
 brush-library-import-note-sut-dual-brush = Kuas ganda Clip Studio hanya diimpor dengan kuas utamanya.
+brush-library-import-note-sut-ribbon-color = Beberapa pita Clip Studio tidak dapat mempertahankan warnanya dan melukis dengan satu warna.
 brush-library-import-note-procreate-damaged-brushes = { $count } kuas rusak dan dilewati.
 brush-library-import-note-procreate-unsupported-versions = { $count } kuas menggunakan format Procreate yang tidak didukung dan dilewati.
 brush-library-import-note-procreate-stock-assets = Ujung dan tekstur bawaan Procreate tidak disertakan, sehingga digunakan yang serupa.

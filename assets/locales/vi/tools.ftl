@@ -808,6 +808,7 @@ brush-library-import-note-sut-mm-ppi = Kích thước cọ theo milimét đã đ
 brush-library-import-note-sut-preview-tips = Đầu cọ sử dụng ảnh xem trước từ tệp Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Mép màu nước không được hỗ trợ và đã bị tắt.
 brush-library-import-note-sut-dual-brush = Cọ kép của Clip Studio chỉ được nhập với cọ chính.
+brush-library-import-note-sut-ribbon-color = Một số dải ruy-băng Clip Studio không thể giữ màu và vẽ bằng một màu.
 brush-library-import-note-procreate-damaged-brushes = Đã bỏ qua { $count } cọ bị hỏng.
 brush-library-import-note-procreate-unsupported-versions = Đã bỏ qua { $count } cọ dùng định dạng Procreate không được hỗ trợ.
 brush-library-import-note-procreate-stock-assets = Đầu cọ và họa tiết tích hợp sẵn của Procreate không đi kèm, nên đã dùng loại tương tự.

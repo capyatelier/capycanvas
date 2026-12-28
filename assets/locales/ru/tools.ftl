@@ -839,6 +839,7 @@ brush-library-import-note-sut-mm-ppi = Размеры кистей в милли
 brush-library-import-note-sut-preview-tips = В качестве отпечатков кистей использованы изображения предпросмотра из файла Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Акварельные края не поддерживаются и отключены.
 brush-library-import-note-sut-dual-brush = Двойные кисти Clip Studio импортируются только с основной кистью.
+brush-library-import-note-sut-ribbon-color = Некоторые ленты Clip Studio не смогли сохранить цвета и рисуют одним цветом.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] { $count } кисть повреждена и пропущена.
     [few] { $count } кисти повреждены и пропущены.

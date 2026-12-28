@@ -808,6 +808,7 @@ brush-library-import-note-sut-mm-ppi = 밀리미터 브러시 크기는 350 PPI 
 brush-library-import-note-sut-preview-tips = 브러시 끝에 Clip Studio 파일의 미리 보기 이미지를 사용합니다.
 brush-library-import-note-sut-watercolor-edges = 수채 경계는 지원되지 않아 껐습니다.
 brush-library-import-note-sut-dual-brush = Clip Studio 이중 브러시는 기본 브러시만 가져옵니다.
+brush-library-import-note-sut-ribbon-color = 일부 Clip Studio 리본은 색상을 유지할 수 없어 한 가지 색으로 그립니다.
 brush-library-import-note-procreate-damaged-brushes = 손상된 브러시 { $count }개를 건너뛰었습니다.
 brush-library-import-note-procreate-unsupported-versions = 지원되지 않는 Procreate 형식의 브러시 { $count }개를 건너뛰었습니다.
 brush-library-import-note-procreate-stock-assets = Procreate 내장 팁과 텍스처가 포함되어 있지 않아 비슷한 항목을 사용했습니다.

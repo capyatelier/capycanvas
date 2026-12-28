@@ -50,23 +50,29 @@ fn a_clip_studio_import_keeps_its_original_pictures_under_their_materials() {
     let supplied = lossless_png([3, 2], SourceChannels::Rgba, SampleDepth::U8, &(0..24).map(|v| v * 10).collect::<Vec<_>>()).unwrap();
     let preview = layer_core::tip_masks::encode_tip_png(16, 16, &[40; 256]).unwrap();
     let (drawn, color, mut damaged) = (clip_material_layer(300, 200, 100, 0), color_layer(), clip_material_layer(300, 200, 100, 0));
+    let black_rgb = c2f_typed_layer(2, 1, layer_psd::clip::tiles::Packing::Color, |_, _| [0, 0, 0, 255]);
+    let ink_only = c2f_typed_layer(2, 1, layer_psd::clip::tiles::Packing::Ink, |x, _| [0, 0, 0, if x == 0 { 180 } else { 0 }]);
     let width_at = damaged.windows(4).position(|w| w == 300u32.to_be_bytes()).unwrap();
     damaged[width_at + 3] = 40;
-    let file = clip_studio(&["0:data:supplied", "0:data:drawn", "0:data:damaged", "0:data:absent"], &[
+    let file = clip_studio(&["0:data:supplied", "0:data:drawn", "0:data:damaged", "0:data:absent", "0:data:blackrgb", "0:data:inkonly"], &[
         ("0:data:supplied", &[("data/material_0.png", &supplied)]),
         ("0:data:drawn", &[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", &drawn)]),
         ("0:data:damaged", &[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", &damaged)]),
         ("0:data:paper", &[("data/material_0.png", &supplied)]),
         ("0:data:second", &[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", &color)]),
+        ("0:data:blackrgb", &[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", &black_rgb)]),
+        ("0:data:inkonly", &[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", &ink_only)]),
     ]);
     let read = read_sut(&file, "kept.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let (images, missing) = originals(&read).remove(0);
     assert_eq!(missing, ["0:data:damaged", "0:data:absent"]);
-    assert_eq!(images.keys().collect::<Vec<_>>(), ["0:data:damaged", "0:data:drawn", "0:data:paper", "0:data:second", "0:data:supplied"]);
+    assert_eq!(images.keys().collect::<Vec<_>>(), ["0:data:blackrgb", "0:data:damaged", "0:data:drawn", "0:data:inkonly", "0:data:paper", "0:data:second", "0:data:supplied"]);
     assert_eq!([&images["0:data:supplied"], &images["0:data:paper"], &images["0:data:damaged"]], [&supplied, &supplied, &preview]);
     let ink: Vec<_> = (0..300 * 200).flat_map(|at| [0, if at < 300 * 100 { 255 } else { 0 }]).collect();
     assert_eq!(pixels(&images["0:data:drawn"]), ([300, 200], SourceChannels::GrayAlpha, SampleDepth::U8, ink));
     assert_eq!(pixels(&images["0:data:second"]), ([2, 1], SourceChannels::Rgba, SampleDepth::U8, vec![0, 0, 0, 0, 10, 20, 30, 200]));
+    assert_eq!(pixels(&images["0:data:blackrgb"]), ([2, 1], SourceChannels::Rgba, SampleDepth::U8, vec![0, 0, 0, 255, 0, 0, 0, 255]));
+    assert_eq!(pixels(&images["0:data:inkonly"]), ([2, 1], SourceChannels::GrayAlpha, SampleDepth::U8, vec![0, 180, 0, 0]));
 }
 
 #[test]

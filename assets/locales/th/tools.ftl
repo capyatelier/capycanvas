@@ -807,6 +807,7 @@ brush-library-import-note-sut-mm-ppi = แปลงขนาดแปรงห�
 brush-library-import-note-sut-preview-tips = ปลายแปรงใช้ภาพตัวอย่างจากไฟล์ Clip Studio
 brush-library-import-note-sut-watercolor-edges = ไม่รองรับขอบสีน้ำและได้ปิดไว้
 brush-library-import-note-sut-dual-brush = แปรงคู่ของ Clip Studio จะนำเข้าเฉพาะแปรงหลักเท่านั้น
+brush-library-import-note-sut-ribbon-color = ริบบอนของ Clip Studio บางรายการไม่สามารถเก็บสีไว้ได้ จึงระบายด้วยสีเดียว
 brush-library-import-note-procreate-damaged-brushes = ข้ามแปรงที่เสียหาย { $count } อัน
 brush-library-import-note-procreate-unsupported-versions = ข้ามแปรงที่ใช้รูปแบบ Procreate ที่ไม่รองรับ { $count } อัน
 brush-library-import-note-procreate-stock-assets = ไม่ได้รวมปลายแปรงและพื้นผิวในตัวของ Procreate จึงใช้แบบที่ใกล้เคียงแทน

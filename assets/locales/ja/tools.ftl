@@ -808,6 +808,7 @@ brush-library-import-note-sut-mm-ppi = ミリメートル単位のブラシサ�
 brush-library-import-note-sut-preview-tips = ブラシ先端には Clip Studio ファイル内のプレビュー画像を使用しています。
 brush-library-import-note-sut-watercolor-edges = 水彩境界は非対応のためオフにしました。
 brush-library-import-note-sut-dual-brush = Clip Studio のデュアルブラシはメインのブラシのみ読み込みます。
+brush-library-import-note-sut-ribbon-color = 一部の Clip Studio リボンは色を保持できず、単色で描きます。
 brush-library-import-note-procreate-damaged-brushes = { $count } 件の破損したブラシをスキップしました。
 brush-library-import-note-procreate-unsupported-versions = 未対応の Procreate 形式のブラシ { $count } 件をスキップしました。
 brush-library-import-note-procreate-stock-assets = Procreate 内蔵の先端とテクスチャは含まれていないため、似たものを使用しました。

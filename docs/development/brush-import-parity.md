@@ -53,7 +53,7 @@ the minimum in the file, and the tip turns up to half a turn either way.
 
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
-| Colour tips and main and sub colour channels | **Silent.** Collapsed to darkness times alpha, or alpha | Coloured tips and both colour channels |
+| Colour tips and main and sub colour channels | Color-layer tips and ribbons keep their own colours and Gray-layer ones mix main and second inks on dry brushes (capped at 512 px for tips and 4,096 px / 4,194,304 texels for strips); brushes with colour mixing on store them with main ink. Mixed RGB and recolorable ribbons, and oversized coloured strips, fall back to one ink and are reported | Mixed RGB and recolorable ribbons, and coloured paint pickup when mixing |
 | Tilt range | **Silent.** Tilt follows the curve over 0° to 90° with its stored maximum on size, spacing and count; thickness, flow, opacity, paint charge and texture density stop at 100% of their own range | Flow above its slider, and a check of tilt rotation |
 | Thickness and roundness that vary | **Silent.** Photoshop roundness and Clip Studio thickness flatten the tip inside its size, down to 2%, with every pen input they follow. Several inputs together multiply, and can't go below 2% in total | How several inputs combine in each app |
 | Auto spacing | **Silent.** The three automatic gaps become 25%, 10% or 5% of tip size. A fixed gap keeps its pressure, tilt, speed and random variation outside spray strokes | Clip Studio's spacing law |
