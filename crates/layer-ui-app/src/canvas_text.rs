@@ -129,7 +129,7 @@ impl CanvasText {
     }
 }
 
-pub(crate) fn ime_write(ime: &ImeEvent) -> TextWrite {
+pub(crate) fn ime_write(ime: &ImeEvent, ime_reset: Option<u64>) -> TextWrite {
     TextWrite {
         delete_before: ime.delete_before,
         delete_after: ime.delete_after,
@@ -137,7 +137,7 @@ pub(crate) fn ime_write(ime: &ImeEvent) -> TextWrite {
         preedit: ime.preedit.clone(),
         preedit_cursor: ime.preedit_cursor.map(|(from, to)| [from, to].map(|at| at.max(0) as u32)),
         selection: ime.selection.map(|(anchor, focus)| [anchor, focus]),
-        ime_reset: ime.reset_seq,
+        ime_reset,
     }
 }
 
@@ -617,13 +617,34 @@ pub(crate) mod tests {
         assert_eq!(host.ime_state().reset_seq, 2, "no-op FinishMarked leaves reset_seq to the session snapshot");
         assert!(host.finish_canvas_text_word(26_000_000).is_none());
         let late_commit = host.ime_event(&ImeEvent { commit: Some("かく".into()), reset_seq: Some(1), ..Default::default() }, 27_000_000);
-        assert_eq!(
-            sent(late_commit),
-            [TextAction::Write { write: TextWrite { commit: Some("かく".into()), ime_reset: Some(1), ..TextWrite::default() } }],
-            "shell reset_seq stays intact on late commits after FinishMarked",
-        );
+        assert!(sent(late_commit).is_empty(), "a late commit after FinishMarked is not written again");
         let _ = host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 30_000_000);
         assert!(host.finish_canvas_text_word(35_000_000).is_none());
+    }
+
+    #[test]
+    fn a_word_finished_by_leaving_the_window_is_written_once_in_every_text() {
+        let mut session = test_session_with_preset(Platform::Web, [1400, 900], WorkspacePreset::Illustrator);
+        let closed = snap_from(&mut session, None, 0);
+        let mut opened = closed.clone();
+        typing(&mut opened, "", 0);
+        let mut host = crate::WorkspaceHost::with_platform(Platform::Web);
+        let writes = |out: crate::host::UiEventOutcome| out.into_ui_actions().filter_map(|action| match action {
+            UiAction::Text { action: TextAction::Write { write } } => Some(write),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for text in 0..3 {
+            host.update_snapshot(closed.clone(), 0);
+            host.ime_state();
+            host.update_snapshot(opened.clone(), 0);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), 1);
+            let shell = Some(host.ime_state().reset_seq);
+            let open = host.ime_event(&ImeEvent { preedit: Some("글".into()), preedit_cursor: Some((3, 3)), reset_seq: shell, ..Default::default() }, 2);
+            assert_eq!(writes(open)[0].ime_reset, Some(0), "text {text}: a write carries the number its own text counts");
+            assert!(host.finish_canvas_text_word(3).is_some());
+            let late = host.ime_event(&ImeEvent { commit: Some("글".into()), reset_seq: shell, ..Default::default() }, 4);
+            assert!(writes(late).is_empty(), "text {text}: the browser's own commit comes after the word is finished");
+        }
     }
 
     #[test]
@@ -792,7 +813,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 sent(host.ime_event(&ImeEvent { commit: Some("語".into()), reset_seq: Some(closed_seq), ..Default::default() }, 13)),
-                [TextAction::Write { write: TextWrite { commit: Some("語".into()), ime_reset: Some(closed_seq), ..TextWrite::default() } }],
+                [TextAction::Write { write: TextWrite { commit: Some("語".into()), ime_reset: Some(0), ..TextWrite::default() } }],
                 "{primary:?}: fresh canvas input works after reading closes",
             );
         }

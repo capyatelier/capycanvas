@@ -1170,7 +1170,6 @@ pub struct WorkspaceHost {
     canvas_text: CanvasText,
     ime_owner: Option<ImeOwner>,
     ime_reset_seq: u64,
-    ime_epoch_start: u64,
     last_owner_reset: u64,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
@@ -1206,7 +1205,7 @@ impl WorkspaceHost {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
             pending_layer_context: None, text_edit_target: None, canvas_text: CanvasText::default(),
-            ime_owner: None, ime_reset_seq: 0, ime_epoch_start: 0, last_owner_reset: 0,
+            ime_owner: None, ime_reset_seq: 0, last_owner_reset: 0,
             key_modifiers: KeyModifiers::default(), repaint_panel: None,
             snapped_pointer_capture: false,
             edge_back: ctk::EdgeBackTrack::default(),
@@ -1521,13 +1520,11 @@ impl WorkspaceHost {
             let owner_changed = self.ime_owner == Some(next) && state.reset_seq != self.last_owner_reset;
             if switched {
                 self.ime_reset_seq = self.ime_reset_seq.max(state.reset_seq) + 1;
-                self.ime_epoch_start = self.ime_reset_seq;
             } else if self.ime_owner.is_none() {
                 if next == ImeOwner::Canvas && self.ime_reset_seq == 0 {
                     self.ime_reset_seq = state.reset_seq;
                 } else {
                     self.ime_reset_seq = self.ime_reset_seq.max(state.reset_seq) + 1;
-                    self.ime_epoch_start = self.ime_reset_seq;
                 }
             } else if owner_changed {
                 let prev = self.ime_reset_seq;
@@ -3083,7 +3080,7 @@ impl WorkspaceHost {
             let _ = self.ime_state();
         }
         if self.typing_on_canvas() {
-            if ime.reset_seq.is_some_and(|seq| seq < self.ime_epoch_start) {
+            if ime.reset_seq.is_some_and(|seq| seq < self.ime_reset_seq) {
                 return UiEventOutcome::default();
             }
             if ime.dropped {
@@ -3093,7 +3090,8 @@ impl WorkspaceHost {
                     UiEventOutcome::default()
                 };
             }
-            return self.send_canvas_text(layer_ui::TextAction::Write { write: ime_write(ime) }, now_ns);
+            let ime_reset = ime.reset_seq.map(|_| self.last_owner_reset);
+            return self.send_canvas_text(layer_ui::TextAction::Write { write: ime_write(ime, ime_reset) }, now_ns);
         }
         if !self.text_input_active() { return UiEventOutcome::default(); }
         if ime.reset_seq.is_some_and(|seq| seq != self.ime_reset_seq) {
