@@ -2,7 +2,7 @@ use ctk::{DragClaim, GestureAxis, GestureOffers, PointerSource};
 
 const fn slider_offers(vertical: bool) -> GestureOffers {
     let claim = if vertical { DragClaim::Vertical } else { DragClaim::Horizontal };
-    GestureOffers::TAP.with(GestureOffers::drag(claim))
+    GestureOffers::TAP.with(GestureOffers::adjust(claim))
 }
 
 pub const fn slider(source: PointerSource, vertical: bool) -> Option<GestureOffers> {
@@ -14,16 +14,16 @@ pub const fn scrub_slider(source: PointerSource, vertical: bool) -> Option<Gestu
 }
 
 pub const fn bar_slider(source: PointerSource) -> Option<GestureOffers> {
-    GestureOffers::drag_control(source, sheet_grip())
+    GestureOffers::drag_control(source, GestureOffers::TAP.with(GestureOffers::adjust(DragClaim::Both)))
 }
 
 pub const fn readout(source: PointerSource, bar: bool) -> Option<GestureOffers> {
     let claim = if bar { DragClaim::Horizontal } else { DragClaim::Vertical };
-    GestureOffers::drag_control(source, GestureOffers::TAP.with(GestureOffers::drag(claim)))
+    GestureOffers::drag_control(source, GestureOffers::TAP.with(GestureOffers::adjust(claim)))
 }
 
 pub const fn plot_x(source: PointerSource) -> Option<GestureOffers> {
-    GestureOffers::yielding_in_scroll(source, GestureOffers::TAP.with(GestureOffers::drag(DragClaim::Horizontal)))
+    GestureOffers::yielding_in_scroll(source, slider_offers(false))
 }
 
 pub const fn text_selection(source: PointerSource) -> Option<GestureOffers> {
@@ -35,7 +35,7 @@ pub const fn button_in_scroll(source: PointerSource) -> Option<GestureOffers> {
 }
 
 pub const fn sweep_toggle(source: PointerSource) -> Option<GestureOffers> {
-    if ctk::allows_hover(source) { Some(GestureOffers::TAP_YIELDING_DRAGS.with(slider_offers(true))) }
+    if ctk::allows_hover(source) { Some(GestureOffers::TAP_YIELDING_DRAGS.with(GestureOffers::drag(DragClaim::Vertical))) }
     else { button_in_scroll(source) }
 }
 

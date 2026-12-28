@@ -1022,7 +1022,7 @@ where
                 let before_cancel = components.interaction_snapshot();
                 let (cancel_upd, cancel_tr) = {
                     let mut ctx = make_ctx(state, scrolls);
-                    components.cancel_lane_now(ContactLane::Touch, &mut ctx, event.now_ns)
+                    components.interrupt_touch(&mut ctx, hits, scrolls, event.now_ns)
                 };
                 let shell = state.as_mut();
                 shell.apply_capture_transition(cancel_tr, None, &mut out);

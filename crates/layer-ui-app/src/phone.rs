@@ -2111,7 +2111,7 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &Point
         }
         PhonePart::Grid => (GestureOffers::HOLD | swipe).into(),
         PhonePart::Slider(index) | PhonePart::SliderTrack(index) => ctk::LeafOffers {
-            gestures: Some(GestureOffers::direct_surface()),
+            gestures: Some(GestureOffers::direct_slider(ctk::GestureAxis::Vertical)),
             tap: ctx.snapshot().and_then(|snap| {
                 crate::panels::brush_rail_tap(snap, snap.controls.resolve_phone_slider(index)?, ("phone-slider", index), true, ev.display_density)
             }),

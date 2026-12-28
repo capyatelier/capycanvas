@@ -59,6 +59,7 @@ impl GestureOffers {
     const PREFER_SCROLL: u16 = 1 << 10;
     const NEEDS_COMPETITOR: u16 = 1 << 11;
     const PRESS: u16 = 1 << 13;
+    const ADJUST: u16 = 1 << 15;
     pub const NONE: Self = Self(0);
     pub const TAP: Self = Self(1);
     pub const HOLD: Self = Self(2);
@@ -84,8 +85,15 @@ impl GestureOffers {
     pub const fn scroll(axis: Axis) -> Self {
         Self(match axis { Axis::Horizontal => Self::SCROLL_H, Axis::Vertical => Self::SCROLL_V })
     }
+    pub const fn adjust(claim: DragClaim) -> Self {
+        Self(Self::drag(claim).0 | Self::ADJUST)
+    }
     pub const fn direct_surface() -> Self {
-        Self::drag(DragClaim::Direct)
+        Self::adjust(DragClaim::Direct)
+    }
+    pub const fn direct_slider(axis: Axis) -> Self {
+        let claim = match axis { Axis::Horizontal => DragClaim::Horizontal, Axis::Vertical => DragClaim::Vertical };
+        Self(Self::adjust(claim).0 | Self::TAP.0 | Self::PRESS)
     }
     pub const fn yielding_in_scroll(source: PointerSource, offers: Self) -> Option<Self> {
         if crate::allows_drag_scroll(source) { Some(Self(offers.0 | Self::NEEDS_COMPETITOR)) } else { None }
@@ -149,6 +157,7 @@ impl GestureOffers {
             Axis::Vertical => Self::VERTICAL_BIT,
         } != 0
     }
+    pub(super) const fn adjusts(self) -> bool { self.0 & Self::ADJUST != 0 }
     pub const fn owns_drag(self) -> bool { self.0 & (Self::DRAG_BITS | Self::PRESS) != 0 }
     fn chords(self) -> bool { self.0 & Self::CHORDS != 0 }
     fn only_chords(self) -> Self { Self(self.0 & Self::CHORDS) }

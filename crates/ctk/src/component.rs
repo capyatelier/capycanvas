@@ -243,6 +243,16 @@ struct PressRecord {
     rect: Rect, mask: Option<ctk_scene::HitMask>, slop: f32,
     activate_on: crate::ActivateOn, eligible: bool, tap_live: bool,
     dismiss: Option<[f32; 2]>,
+    adjusts: Option<(GestureOffers, [f32; 2])>, adjusted_to: Option<[f32; 2]>,
+}
+
+impl PressRecord {
+    fn track_adjustment(&mut self, event: &PointerEvent) {
+        let started = self.adjusted_to.is_some() || self.adjusts.is_some_and(|(offers, origin)| {
+            Axis::motion(origin, event.pos, event.slop()).is_some_and(|axis| offers.admits_axis_drag(axis))
+        });
+        if started { self.adjusted_to = Some(event.pos); }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1469,6 +1479,25 @@ impl<C: Component> Components<C> {
         self.route_pointer_entry(ctx, Some((hits, scrolls)), true, event, current)
     }
 
+    fn dropped_adjustment(&self, event: &PointerEvent) -> Option<PointerEvent> {
+        let lane = ContactLane::of(event.source);
+        let captured = event.phase == PointerPhase::Cancel && self.dispatcher.matches_capture_in(lane, event.source);
+        let pos = self.interaction.press_record[lane.index()].filter(|_| captured)?.adjusted_to?;
+        let mut dropped = event.with_phase(PointerPhase::Up);
+        dropped.pos = pos;
+        Some(dropped)
+    }
+
+    pub(crate) fn interrupt_touch<'p>(
+        &mut self, ctx: &mut C::EventCtx<'p>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], now_ns: u64,
+    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        let cancel = self.dispatcher.lane_cancel_event(ContactLane::Touch, now_ns);
+        match cancel.and_then(|event| self.dropped_adjustment(&event)) {
+            Some(dropped) => self.route_mounted_pointer(ctx, hits, scrolls, dropped, None),
+            None => self.cancel_lane_now(ContactLane::Touch, ctx, now_ns),
+        }
+    }
+
     fn route_pointer_entry<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits_and_scrolls: Option<HitContext<'_, C>>, mounted: bool,
         event: PointerEvent, hit: Option<ComponentHit<C>>,
@@ -1478,6 +1507,7 @@ impl<C: Component> Components<C> {
         }
         let lane = ContactLane::of(event.source);
         let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
+        let event = self.dropped_adjustment(&event).unwrap_or(event);
         if let Some(drained) = self.consume_drained_tap(&event) { self.sync_contact(lane); return drained; }
         let raw = (event.source, event.phase, event.pos, event.device_ns);
         let mut pending_event = Some(event);
@@ -1709,6 +1739,11 @@ impl<C: Component> Components<C> {
                             eligible: !claimed_drag,
                             tap_live: primary && ev.gesture.is_none(),
                             dismiss: (ev.click_dismiss() && ev.source.is_primary() && !claimed_drag).then_some(ev.pos),
+                            adjusts: routed.filter(|_| crate::allows_drag_scroll(ev.source))
+                                .and_then(|r| C::gesture_offers(ctx, &r.target, ev, rect).gestures)
+                                .filter(|offers| offers.adjusts())
+                                .map(|offers| (offers, ev.pos)),
+                            adjusted_to: None,
                         });
                         let ev = &ev.delivered(
                             activate_on == crate::ActivateOn::Press,
@@ -1745,6 +1780,7 @@ impl<C: Component> Components<C> {
                         if !eligible { interaction.clicks[lane.index()].clear(); }
                         let is_up = ev.phase == PointerPhase::Up;
                         if let Some(press) = interaction.press_record[lane.index()].as_mut() {
+                            press.track_adjustment(ev);
                             if press.dismiss.is_some_and(|origin| ev.moved_past(origin)) {
                                 press.dismiss = None;
                             }

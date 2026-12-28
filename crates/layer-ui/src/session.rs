@@ -6745,9 +6745,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let layer_tool = self.layer_interaction.tool != LayerCanvasTool::Paint;
         if layer_tool {
             if event.phase == PenPhase::Down {
-                self.cancel_active_live_slider();
-                self.cancel_active_tool_slider();
-                self.cancel_active_live_curve();
+                if !self.drop_held_controls() { return Err(event); }
                 self.engine.invalidate_live_edit();
             }
             self.retire_paint_contact_if_held(&event);
@@ -6784,9 +6782,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn deliver_paint_event(&mut self, target: ruler_choosing::RechooseTarget, event: PenEvent) -> Result<(), PenEvent> {
         if target != ruler_choosing::RechooseTarget::Paint {
             if event.phase == PenPhase::Down {
-                self.cancel_active_live_slider();
-                self.cancel_active_tool_slider();
-                self.cancel_active_live_curve();
+                if !self.drop_held_controls() { return Err(event); }
                 self.engine.invalidate_live_edit();
             }
             self.retire_paint_contact_if_held(&event);
@@ -6801,12 +6797,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         if event.phase == PenPhase::Down {
-            if self.engine.live_edit_settle_pending() {
-                return Err(event);
-            }
-            self.cancel_active_live_slider();
-            self.cancel_active_tool_slider();
-            self.cancel_active_live_curve();
+            if !self.drop_held_controls() { return Err(event); }
             self.sync_live_contact_metadata();
             if let Some(session) = self.brush_settings.as_mut() {
                 session.focused = false;

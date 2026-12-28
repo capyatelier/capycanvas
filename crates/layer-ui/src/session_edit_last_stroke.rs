@@ -797,6 +797,41 @@ impl<R: CanvasRenderer> UiSession<R> {
         false
     }
 
+    fn shown_setting_value(&self, id: &str) -> Option<f32> {
+        self.state.tool_settings.iter().find(|s| s.id == id).map(|s| s.value).or_else(|| self.bound_setting(id).map(|s| s.value))
+    }
+
+    pub(super) fn drop_held_controls(&mut self) -> bool {
+        let held = self.controls.active_setting.as_ref().and_then(|edit| match edit.kind {
+            SettingEditKind::LiveBrush { before_value, latest_value, .. } => Some((before_value, latest_value)),
+            SettingEditKind::Setting { brush_preset: None, before_value, .. } if self.preference_setting(&edit.setting_id).is_none() => {
+                Some((before_value, self.shown_setting_value(&edit.setting_id)?))
+            }
+            _ => None,
+        });
+        match held {
+            Some((before, value)) if value != before => { let _ = self.step_setting_edit(true, Some(value)); }
+            Some(_) => { self.cancel_active_setting_edit(); }
+            None => {}
+        }
+        self.drop_held_curve();
+        !self.engine.live_edit_settle_pending()
+    }
+
+    fn drop_held_curve(&mut self) {
+        let moved = self.brush_settings.as_mut().and_then(|session| {
+            let drag = session.curve_drag.take_if(|drag| drag.moved)?;
+            session.curve_epoch = session.curve_epoch.wrapping_add(1);
+            Some(drag)
+        });
+        if let Some(drag) = moved {
+            let _ = self.commit_brush_curve(drag.preset, drag.key, drag.live_points);
+            self.refresh_brush_settings();
+        } else {
+            self.cancel_active_live_curve();
+        }
+    }
+
     pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> GateResult<UiChange> {
         let legacy_zero = gesture_id == 0;
         let cid = if legacy_zero { ContactId::new(u64::MAX, std::num::NonZeroU64::MIN) } else { ContactId::new(u64::MAX - (gesture_id >> 56), std::num::NonZeroU64::new(gesture_id).unwrap()) };
@@ -835,8 +870,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap: crate::control_offers::BarTap) -> GateResult<UiChange> {
         let _ = self.cancel_active_setting_edit();
-        let before = self.state.tool_settings.iter().find(|s| s.id == setting_id).map(|s| s.value)
-            .or_else(|| self.bound_setting(&setting_id).map(|s| s.value));
+        let before = self.shown_setting_value(&setting_id);
         let (kind, mut change) = if setting_id == "size" && (self.letters.open() || self.letters.size_scrub_active() || self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
             let gid = self.edit_last_stroke.alloc_gesture_id();
             let (r, wake) = self.edit_selected_vector_width(initial_value, Some(ContactPhase::Down), gid)?.unwrap_or((regions::BRUSH, false));

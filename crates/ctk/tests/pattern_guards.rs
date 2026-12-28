@@ -709,7 +709,7 @@ fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
 }
 
 const RAW_DRAG_ALLOW: [(&str, usize, &str); 1] = [
-    ("layer-ui-kit/src/drag_roles.rs", 27, "kit-defined named drag roles for Capy controls"),
+    ("layer-ui-kit/src/drag_roles.rs", 29, "kit-defined named drag roles for Capy controls"),
 ];
 
 const DIRECT_SURFACE_ALLOW: [(&str, usize, &str); 4] = [
@@ -720,11 +720,11 @@ const DIRECT_SURFACE_ALLOW: [(&str, usize, &str); 4] = [
 ];
 
 fn raw_drag_claim(line: &str) -> usize {
-    count(line, &["GestureOffers::drag(", "G::drag(", "DragClaim::"])
+    count(line, &["GestureOffers::drag(", "G::drag(", "GestureOffers::adjust(", "G::adjust(", "DragClaim::"])
 }
 
 fn direct_surface_claim(line: &str) -> usize {
-    count(line, &["direct_surface("])
+    count(line, &["direct_surface(", "direct_slider("])
 }
 
 #[test]
@@ -741,6 +741,7 @@ fn g22_drag_claims_use_named_roles() {
         assert!(raw_drag_claim(planted) > 0, "{planted}");
     }
     assert_eq!(direct_surface_claim("Some(G::direct_surface())"), 1);
+    assert_eq!(direct_surface_claim("Some(G::direct_slider(axis))"), 1);
     for allowed in [
         "R::slider(ev.source, *vertical)?",
         "R::readout(ev.source, bar_track.is_some())?",

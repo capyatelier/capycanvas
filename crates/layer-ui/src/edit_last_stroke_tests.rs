@@ -1308,22 +1308,24 @@ fn edit_last_stroke_cancelled_and_stale_gestures_cannot_mutate_or_cancel_active_
         tool: layer_engine::ToolKind::Pen,
         flags: layer_engine::SampleFlags::PRIMARY,
     });
-    assert_eq!(s.engine.configured_brush().diameter, origin);
+    assert_eq!(s.engine.configured_brush().diameter, 55.0, "a stroke that starts drops the slider where it is");
+    drain_live_settle(&mut s, 101_000_000);
+    assert_eq!(s.engine.live_edit_accepted_brush().map(|b| b.diameter), Some(55.0));
 
     s.dispatch(UiAction::ToolSettingContact {
         id: "size".into(),
         phase: ContactPhase::Up,
-        value: Some(55.0),
+        value: Some(70.0),
         gesture_id: gid1,
     })
     .unwrap();
     assert_eq!(
         s.engine.configured_brush().diameter,
-        origin,
-        "delayed Up from a gesture cancelled by PenDown must not become a discrete edit"
+        55.0,
+        "a late Up from a dropped slider must not become a discrete edit"
     );
 
-    for (seq, phase, x) in [(101, PenPhase::Move, 210.0), (102, PenPhase::Up, 240.0)] {
+    for (seq, phase, x) in [(201, PenPhase::Move, 210.0), (202, PenPhase::Up, 240.0)] {
         s.pen(PenEvent {
             device_id: 1,
             sequence: seq,
@@ -1339,8 +1341,8 @@ fn edit_last_stroke_cancelled_and_stale_gestures_cannot_mutate_or_cancel_active_
             flags: layer_engine::SampleFlags::PRIMARY,
         });
     }
-    live_frame(&mut s, 120_000_000);
-    live_frame(&mut s, 140_000_000);
+    live_frame(&mut s, 220_000_000);
+    live_frame(&mut s, 240_000_000);
 
     let gid2 = 0x02u64 << 56 | 2;
     let stale_other = 0x03u64 << 56 | 9;
@@ -1384,13 +1386,13 @@ fn edit_last_stroke_cancelled_and_stale_gestures_cannot_mutate_or_cancel_active_
         gesture_id: gid2,
     })
     .unwrap();
-    live_frame(&mut s, 160_000_000);
-    live_frame(&mut s, 180_000_000);
+    live_frame(&mut s, 260_000_000);
+    live_frame(&mut s, 280_000_000);
     assert_eq!(s.engine.live_edit_accepted_brush().map(|b| b.diameter), Some(44.0));
 }
 
 #[test]
-fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_pen_down() {
+fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_drops_on_pen_down() {
     let mut s = session(Platform::Gtk);
     select_dry_paintbrush(&mut s);
     s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.7 }).unwrap();
@@ -1468,11 +1470,10 @@ fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_pen_down() {
     });
     assert!(s.brush_settings.as_ref().unwrap().curve_drag.is_none());
     assert!(!s.engine.live_edit_preview_active());
-    assert_eq!(
-        s.engine.configured_brush().mappings,
-        committed_mappings,
-        "PenDown mid-curve-drag must rebuild committed mappings before snapshotting the stroke"
-    );
+    let dropped_mappings = s.engine.configured_brush().mappings.clone();
+    assert_ne!(dropped_mappings, committed_mappings, "a stroke that starts drops the curve point where it is");
+    drain_live_settle(&mut s, 201_000_000);
+    assert_eq!(s.engine.live_edit_accepted_brush().map(|b| b.mappings.clone()), Some(dropped_mappings));
 }
 
 #[test]

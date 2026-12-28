@@ -268,10 +268,8 @@ fn first_ts_dyn(h: &ReproHarness) -> SliderId { h.host.latest_layout().hits.iter
 
 struct Case { name: &'static str, setup: Setup, locate: fn(&ReproHarness) -> Located, expected: fn(&ReproHarness) -> Vec<String> }
 
-#[test]
-fn every_number_dragging_control_holds_value_until_acknowledged() {
-    let _font_lock = lock_font_epoch();
-    let cases: &[Case] = &[
+fn number_drags() -> &'static [Case] {
+    &[
         Case { name: "phone_size", setup: Setup::Phone, locate: |h| { let r = h.phone_part_rect(PhonePart::Slider(0)).unwrap(); let s = [r.x + r.width * 0.5, r.y + r.height * 0.5]; Located { drag: Drag::Touch(10, s, [s[0], s[1] - 40.0], [s[0], s[1] - 90.0]), text_area: Rect::ZERO, phone_a11y: Some(0), visual: Visual::PhoneRail(0) } }, expected: |h| { let b = h.snap.controls.resolve_phone_slider(0).unwrap(); fmt_variants(&b.field.numeric, b.field.value) } },
         Case { name: "phone_strength", setup: Setup::Phone, locate: |h| { let r = h.phone_part_rect(PhonePart::Slider(1)).unwrap(); let s = [r.x + r.width * 0.5, r.y + r.height * 0.5]; Located { drag: Drag::Touch(11, s, [s[0], s[1] - 40.0], [s[0], s[1] - 90.0]), text_area: Rect::ZERO, phone_a11y: Some(1), visual: Visual::PhoneRail(1) } }, expected: |h| { let b = h.snap.controls.resolve_phone_slider(1).unwrap(); fmt_variants(&b.field.numeric, b.field.value) } },
         Case { name: "phone_preview", setup: Setup::Phone, locate: |h| { let tr = h.phone_part_rect(PhonePart::SliderTrack(0)).unwrap(); Located { drag: Drag::TouchTap(25, [tr.x + tr.width * 0.5, tr.y + tr.height * 0.2]), text_area: h.phone_part_rect(PhonePart::SliderPreview).unwrap_or(Rect::ZERO).expand(4.0), phone_a11y: None, visual: Visual::PhoneRail(0) } }, expected: |h| { let b = h.snap.controls.resolve_phone_slider(0).unwrap(); fmt_variants(&b.field.numeric, b.field.value) } },
@@ -306,10 +304,48 @@ fn every_number_dragging_control_holds_value_until_acknowledged() {
         Case { name: "proof_highlight_color", setup: Setup::Proof, locate: |h| loc_panel(h, Panel::Proof, &SliderId::ProofNumber { key: "highlight_color", document_epoch: h.snap.document.document_file.epoch }, false), expected: |h| fmt_variants(&layer_ui::proof_panel::localized_number_controls(&h.snap.settings.localization)[1].0.numeric, h.snap.sdr_rendition.highlight_color) },
         Case { name: "proof_sdr_dial", setup: Setup::Proof, locate: |h| { let (dr, sz) = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit)? { (Panel::Proof, PanelPart::ProofDial { size, .. }) => Some((*r, size)), _ => None }).unwrap(); let g = ParameterDialGeometry::new(sz).unwrap(); let w = |p: [f32; 2]| [dr.x + p[0], dr.y + p[1]]; let exp = find_panel_slider(&h.host, Panel::Proof, &SliderId::ProofNumber { key: "exposure", document_epoch: h.snap.document.document_file.epoch }).unwrap().0; Located { drag: Drag::Mouse(w(g.arcs[0].point(0.5)), w(g.arcs[0].point(0.62)), w(g.arcs[0].point(0.75))), text_area: exp.expand(24.0), phone_a11y: None, visual: Visual::None } }, expected: |h| fmt_variants(&layer_ui::proof_panel::localized_number_controls(&h.snap.settings.localization)[0].0.numeric, h.snap.sdr_rendition.exposure) },
         Case { name: "preferences_prediction_horizon", setup: Setup::Prefs, locate: |h| loc_form(h, DialogItem::Preference(PreferenceId::PredictionHorizon), false), expected: |h| fmt_variants(&NumericControl { kind: NumericKind::Slider, ..NumericControl::number(0.0, 64.0, 1.0, 0).unit("ms") }, h.snap.settings.settings.prediction_ms) },
-    ];
+    ]
+}
 
+#[test]
+fn a_finger_drag_that_is_interrupted_leaves_every_number_where_it_was_dragged() {
+    let _font_lock = lock_font_epoch();
     let mut failures = Vec::new();
-    for case in cases {
+    for case in number_drags() {
+        let mut h = make_harness(case.setup);
+        let _ = h.build();
+        let (Drag::Mouse(from, via, to) | Drag::Touch(_, from, via, to)) = (case.locate)(&h).drag else { continue };
+        let mut send = |phase, pos| {
+            let _ = h.send_touch(41, phase, pos, 16);
+            let _ = h.apply_pending_up_to(None);
+            let _ = h.build();
+            ((case.expected)(&h), h.host.has_pointer_capture())
+        };
+        let (start, _) = send(PointerPhase::Cancel, from);
+        let _ = send(PointerPhase::Down, from);
+        let rested = send(PointerPhase::Cancel, from);
+        if rested != (start.clone(), false) { failures.push(format!("{} at rest: {rested:?} want {start:?}", case.name)); }
+        let _ = send(PointerPhase::Down, from);
+        let _ = send(PointerPhase::Move, via);
+        let mut end = to;
+        let (mut dragged, _) = send(PointerPhase::Move, end);
+        if dragged == start {
+            end = [from[0] * 2.0 - to[0], from[1] * 2.0 - to[1]];
+            dragged = send(PointerPhase::Move, end).0;
+        }
+        let kept = send(PointerPhase::Cancel, end);
+        if dragged == start || kept != (dragged.clone(), false) {
+            failures.push(format!("{} dragged: {start:?} -> {dragged:?}, interrupted {kept:?}", case.name));
+        }
+    }
+    assert!(failures.is_empty(), "interrupted drags ({}):\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn every_number_dragging_control_holds_value_until_acknowledged() {
+    let _font_lock = lock_font_epoch();
+    let mut failures = Vec::new();
+    for case in number_drags() {
         let mut h = make_harness(case.setup);
         let _ = h.build();
         let drag = (case.locate)(&h).drag;
@@ -361,16 +397,12 @@ fn slider_handoff_edge_cases() {
         let _ = h.build();
         let end = phone_a11y_value(&h.host, 0);
         if after1.as_deref() == Some("20 px") || mid != end { failures.push(format!("phone new_drag: after1={after1:?}, mid={mid:?}, end={end:?}")); }
-        h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 25.0 });
-        let _ = h.build();
-        let r3 = h.phone_part_rect(PhonePart::Slider(0)).unwrap();
-        let s3 = [r3.x + r3.width * 0.5, r3.y + r3.height * 0.5];
-        let _ = h.send_touch(3, PointerPhase::Down, s3, 2);
-        let _ = h.send_touch(3, PointerPhase::Move, [s3[0], s3[1] - 70.0], 16);
-        let _ = h.send_touch(3, PointerPhase::Cancel, [s3[0], s3[1] - 70.0], 16);
-        let _ = h.build();
-        if phone_a11y_value(&h.host, 0).as_deref() != Some("25 px") { failures.push(format!("phone cancel: got {:?}", phone_a11y_value(&h.host, 0))); }
+        for (phase, dx, dy) in [(PointerPhase::Down, 0.0, 0.0), (PointerPhase::Move, 60.0, -6.0), (PointerPhase::Cancel, 60.0, -6.0)] {
+            let _ = h.send_touch(3, phase, [s2[0] + dx, s2[1] + dy], 16);
+        }
         let _ = h.apply_pending_up_to(None);
+        let _ = h.build();
+        if phone_a11y_value(&h.host, 0) != end { failures.push(format!("phone sideways swipe: {:?} want {end:?}", phone_a11y_value(&h.host, 0))); }
     }
 
     {

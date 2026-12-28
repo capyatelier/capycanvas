@@ -243,6 +243,7 @@ pub(crate) struct BrushCurveDrag {
     pub index: Option<usize>,
     pub press: [f32; 2],
     pub extent: [f32; 2],
+    pub moved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

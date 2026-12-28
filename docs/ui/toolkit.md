@@ -63,7 +63,9 @@ application on one shell each.
   second finger cancels the press and makes the contacts a chord
   when it lands within the multi-tap window, or later when both fingers share
   a target that offers a pinch. What such a control does on press must be
-  undone by Cancel; commits belong to the release. A component that is shown
+  undone by Cancel; commits belong to the release. Declare a drag that sets a
+  value with `GestureOffers::adjust` or `direct_slider`: ctk then turns an
+  interruption into a release at the last position. A component that is shown
   but must not take input, such as the screen a switch is leaving, returns
   `Presence::Inert`: ctk paints its cached build and publishes no hits, focus,
   hover, tooltip or accessibility nodes for it.

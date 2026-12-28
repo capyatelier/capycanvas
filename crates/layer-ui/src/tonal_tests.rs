@@ -338,4 +338,28 @@ mod tonal_checks {
             }
         }
     }
+
+    #[test]
+    fn a_stroke_drops_the_tool_setting_a_finger_is_dragging() {
+        let mut s = start();
+        s.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
+        choose(&mut s, 7);
+        let lower = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "tonal_lower").unwrap().value;
+        let contact = |s: &mut UiSession<Recorder>, serial: u64, phase, value| {
+            s.dispatch(UiAction::ToolSettingContact { id: "tonal_lower".into(), phase, value: Some(value), gesture_id: 2 << 56 | serial }).unwrap();
+        };
+        let before = lower(&s);
+
+        contact(&mut s, 1, ContactPhase::Down, before);
+        s.pen(event(&s, 1, PenPhase::Down, 0.5));
+        s.pen(event(&s, 2, PenPhase::Cancel, 0.5));
+        assert_eq!(lower(&s), before, "a resting finger changes nothing");
+
+        contact(&mut s, 2, ContactPhase::Down, before);
+        contact(&mut s, 2, ContactPhase::Move, before - 2.0);
+        s.pen(event(&s, 3, PenPhase::Down, 0.5));
+        assert_eq!(lower(&s), before - 2.0);
+        contact(&mut s, 2, ContactPhase::Up, before - 3.0);
+        assert_eq!(lower(&s), before - 2.0, "the late release belongs to a dropped drag");
+    }
 }

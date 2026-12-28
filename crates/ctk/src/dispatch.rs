@@ -931,6 +931,10 @@ impl<K> InputDispatcher<K> {
         self.captures[lane.index()].is_some()
     }
 
+    pub(crate) fn lane_cancel_event(&self, lane: ContactLane, now_ns: u64) -> Option<PointerEvent> {
+        self.captures[lane.index()].as_ref().map(|capture| capture.cancel_event(now_ns))
+    }
+
     pub(crate) fn has_pointer_lane_capture(&self) -> bool {
         self.captures[ContactLane::Mouse.index()].is_some() || self.captures[ContactLane::Pen.index()].is_some()
     }

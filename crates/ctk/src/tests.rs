@@ -8315,3 +8315,74 @@ fn list_row_and_tile_holds_keep_400ms_and_cancel_at_8pt() {
         assert!(comps.tick_gesture(&mut (), 1_900 * ms).0.intents_vec().is_empty(), "{label}: 8 pt move never restarts hold");
     }
 }
+
+#[test]
+fn an_interrupted_drag_drops_a_value_and_puts_anything_else_back() {
+    use crate::*;
+    const RAIL: u8 = 1;
+    const TILE: u8 = 2;
+    const DIAL: u8 = 3;
+    const EDGE: u8 = 4;
+
+    #[derive(Default)]
+    struct Rig { ended: Vec<(u8, PointerPhase, [f32; 2])> }
+    impl Component for Rig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), target: &u8, event: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                RAIL => GestureOffers::yielding_in_scroll(event.source, GestureOffers::TAP | GestureOffers::adjust(DragClaim::Vertical)).into(),
+                TILE => (GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)).into(),
+                EDGE => GestureOffers::direct_slider(GestureAxis::Vertical).into(),
+                _ => GestureOffers::direct_surface().into(),
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            for target in [RAIL, TILE, DIAL, EDGE] {
+                paint.hit(Rect::new(f32::from(target) * 100.0, 0.0, 80.0, 200.0), target);
+            }
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let (Some(hit), ComponentInput::Pointer(event, _)) = (hit, input) else { return Update::ignored() };
+            match event.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    self.ended.push((hit.target, event.phase, event.pos));
+                    Update::consumed().with_release()
+                }
+                _ => Update::consumed(),
+            }
+        }
+    }
+
+    let vp = [500.0, 300.0];
+    let run = |target: u8, travel: [f32; 2]| {
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(Rig::default());
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let from = [f32::from(target) * 100.0 + 40.0, 100.0];
+        let to = [from[0] + travel[0], from[1] + travel[1]];
+        for (at, (phase, pos)) in [(PointerPhase::Down, from), (PointerPhase::Move, to), (PointerPhase::Cancel, [0.0, 0.0])].into_iter().enumerate() {
+            let now = (at as u64 + 1) * 16_000_000;
+            let event = PointerEvent::touch(7, phase, pos, vp, now).with_device_ns(now);
+            let _ = comps.route_pointer(&mut (), &assembly.hits, event);
+        }
+        assert!(!comps.has_capture());
+        let ended = comps.get(&1).unwrap().ended.clone();
+        assert!(ended.iter().all(|(owner, phase, pos)| *owner == target && (*phase == PointerPhase::Cancel || *pos == to)));
+        ended.into_iter().map(|(_, phase, _)| phase).collect::<Vec<_>>()
+    };
+
+    assert_eq!(run(RAIL, [0.0, -60.0]), [PointerPhase::Up]);
+    assert_eq!(run(EDGE, [0.0, -60.0]), [PointerPhase::Up]);
+    assert_eq!(run(DIAL, [30.0, 0.0]), [PointerPhase::Up]);
+    assert_eq!(run(RAIL, [0.0, 0.0]), [PointerPhase::Cancel], "a resting finger");
+    assert_eq!(run(RAIL, [60.0, 0.0]), [PointerPhase::Cancel], "a swipe across the slider");
+    assert_eq!(run(EDGE, [60.0, 4.0]), [PointerPhase::Cancel], "a swipe in from the screen edge");
+    assert_eq!(run(TILE, [0.0, -60.0]), [PointerPhase::Cancel], "a tile that was picked up");
+}

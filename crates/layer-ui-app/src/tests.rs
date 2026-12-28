@@ -4814,10 +4814,9 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     );
     assert!(cancel.consumed);
     assert!(!host.has_pointer_capture());
-    assert!(!host.has_active_drag());
     assert!(cancel.ui_actions().any(|a| matches!(
         a,
-        UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } }
+        UiAction::Control { input: layer_ui::ControlInput::Up { .. } }
     )));
 
     let size_slider = host.target_arr(TargetQuery::SizeSlider).expect("slider:size");

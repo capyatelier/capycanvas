@@ -1122,6 +1122,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    pub(super) fn commit_brush_curve(&mut self, preset: u32, key: crate::BrushCurveKey, points: Vec<[f32; 2]>) -> GateResult<()> {
+        self.edit_last_stroke.active_curve_gesture = None;
+        let live_points = points.clone();
+        self.try_mutate_session(|m| m.tools.set_curve(preset, key, points))?;
+        self.observe_brush_values(preset);
+        self.select_brush_preserving_use(preset)?;
+        self.on_live_brush_curve_edited(key, live_points, false, 0);
+        Ok(())
+    }
+
     pub(super) fn brush_input_curve_action(&mut self, key: crate::BrushCurveKey, action: crate::CurveEditorAction) -> GateResult<()> {
         if let crate::CurveEditorAction::Gesture { action, .. } = action {
             return self.brush_input_curve_action(key, *action);
@@ -1183,6 +1193,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 index: Some(index),
                                 press: point,
                                 extent,
+                                moved: false,
                             });
                         }
                     }
@@ -1215,10 +1226,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 live.remove(index);
                                 session.curve_selected.remove(&key);
                                 drag.index = None;
-                                transient_changed = true;
+                                (drag.moved, transient_changed) = (true, true);
                             } else if live[index] != next {
                                 live[index] = next;
-                                transient_changed = true;
+                                (drag.moved, transient_changed) = (true, true);
                             }
                         }
                         if phase == ContactPhase::Up
@@ -1345,12 +1356,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_brush_settings();
             }
         } else if let Some(next_points) = commit_points {
-            self.edit_last_stroke.active_curve_gesture = None;
-            let live_points = next_points.clone();
-            self.try_mutate_session(|m| m.tools.set_curve(preset, key, next_points))?;
-            self.observe_brush_values(preset);
-            self.select_brush_preserving_use(preset)?;
-            self.on_live_brush_curve_edited(key, live_points, false, 0);
+            self.commit_brush_curve(preset, key, next_points)?;
         } else if transient_changed {
             self.reconfigure_active_brush()?;
             if let Some(live_points) = self

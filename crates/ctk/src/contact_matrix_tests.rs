@@ -139,13 +139,14 @@ impl Component for MatrixComponent {
     fn gesture_offers(
         _ctx: &Self::EventCtx<'_>,
         target: &Self::Target,
-        _event: &PointerEvent,
+        event: &PointerEvent,
         _rect: Rect,
     ) -> crate::LeafOffers {
         match target {
             MatrixTarget::Tile => GestureOffers::TAP.into(),
             MatrixTarget::ScrollRow => GestureOffers::TAP_YIELDING_DRAGS.into(),
             MatrixTarget::ImmediateDrag => Pickup::Immediate.offers().into(),
+            MatrixTarget::SliderTrack => GestureOffers::yielding_in_scroll(event.source, GestureOffers::TAP | GestureOffers::adjust(crate::DragClaim::Horizontal)).into(),
             _ => crate::LeafOffers::NONE,
         }
     }
@@ -572,6 +573,22 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
                 Step::Ptr(touch1, Up, [slider[0] + 40.0, slider[1]], ms(70)),
             ],
             expected_events: &[SliderMoved(50), SliderCancelled, TabClicked],
+            expected_menu_clicks: &[],
+            expect_menu_open: false,
+            expect_capture_after: false,
+        },
+        MatrixRow {
+            name: "row 10: touch dragging slider then pen taps tab drops slider",
+            modal: false,
+            steps: vec![
+                Step::Ptr(touch1, Down, slider, ms(10)),
+                Step::Ptr(touch1, Move, [slider[0] + 30.0, slider[1]], ms(20)),
+                Step::Ptr(pen, Down, tab, ms(30)),
+                Step::Ptr(pen, Up, tab, ms(50)),
+                Step::Ptr(touch1, Move, [slider[0] - 30.0, slider[1]], ms(60)),
+                Step::Ptr(touch1, Up, [slider[0] - 30.0, slider[1]], ms(70)),
+            ],
+            expected_events: &[SliderMoved(50), SliderMoved(67), SliderFinished, TabClicked],
             expected_menu_clicks: &[],
             expect_menu_open: false,
             expect_capture_after: false,

@@ -1864,7 +1864,7 @@ fn review11_f2_delayed_drag_across_session_swap_and_inherit_window_state() {
 }
 
 #[test]
-fn review11_f3_filter_gradient_cancel_restores_baseline_and_releases_session() {
+fn review11_f3_filter_gradient_interruption_restores_or_drops_the_stop_and_releases_session() {
     let gradient_stops = |session: &UiSession<DummyRenderer>| -> Vec<f32> {
         session.state().settings_bar.as_ref().unwrap().items.iter().find_map(|item| match &item.option {
             ToolOption::Property { control, .. } | ToolOption::Gradient(control) => match &control.value {
@@ -1901,16 +1901,19 @@ fn review11_f3_filter_gradient_cancel_restores_baseline_and_releases_session() {
                 }
             };
             send(&mut h, PointerPhase::Down, mid);
+            send(&mut h, PointerPhase::Cancel, mid);
+            h.publish();
+            h.settle();
+            assert_eq!(gradient_stops(&h.session), initial, "{effect}/{platform:?}@{viewport:?}: an unmoved press");
+            send(&mut h, PointerPhase::Down, mid);
             send(&mut h, PointerPhase::Move, [mid[0] + 19.0, mid[1]]);
             send(&mut h, PointerPhase::Cancel, [mid[0] + 19.0, mid[1]]);
             h.publish();
             h.settle();
 
-            let after_cancel = gradient_stops(&h.session);
-            assert_eq!(
-                after_cancel, vec![0.0, 1.0],
-                "{effect}/{platform:?}@{viewport:?}: Cancel must restore [0, 1], got {after_cancel:?}"
-            );
+            let stops = gradient_stops(&h.session);
+            let dropped = stops.len() == 3 && stops[1] > 0.5;
+            assert!(if matches!(source, PointerSource::Mouse { .. }) { stops == initial } else { dropped }, "{effect}/{platform:?}@{viewport:?}: {stops:?}");
             assert_eq!(h.notice_text(), None, "{effect}/{platform:?}@{viewport:?}: Cancel notice");
 
             send(&mut h, PointerPhase::Down, mid);

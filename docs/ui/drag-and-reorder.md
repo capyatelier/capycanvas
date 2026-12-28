@@ -324,6 +324,10 @@ Default policy rules (`PalmPolicy::PenAware`):
   dismiss a popup, or hold a canvas operation open. Canvas navigation is
   undone when every contact that made it ended in a rollback cancel; contacts
   outside the zone cancelled by the pen landing keep their movement.
+- **Dropped values**: When the pen or the system interrupts a Touch or Pen drag
+  on a slider, dial, readout, curve point or color, the value stays where it
+  is, as if the contact had lifted. A contact that has not moved along the
+  control still cancels, and so do drags that carry a tile, row or panel.
 - **Palm during pen**: Touch contacts that arrive while Pen is down, or inside
   the palm zone while it hovers, are suppressed until they lift; they cannot
   capture UI, clear Pen hover, close tooltips, dismiss open popups or drawers,
@@ -352,7 +356,7 @@ Default policy rules (`PalmPolicy::PenAware`):
 | 7 | Touch × 2 / × 3 on canvas (no pen) | Canvas | Idle | None | Pan/pinch/rotate, 2-tap, 3-tap, 3-scrub | Canvas navigation / Undo / Redo / Clear (even after `pen_seen`) | Provisional finger stroke if any | Touch chord on canvas | No |
 | 8 | Touch × 1 on canvas (no pen) | Canvas | Idle | None | Drag / hold | Draws only if `finger_drawing()`; else no stroke (hold picker if no pen arrives) | None | Canvas touch | Only while drawing (`ContactHeld`) |
 | 9 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: button/tab/tile/tooltip; Pen: button/tab | Idle | Before pen | Pen <= slop | Pen button/tab on Pen Up | Resting touch gesture/hold/tooltip cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |
-| 10 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: slider or drag source; Pen: button/tab or slider | Idle | Before pen | Pen tap or drag | Pen target activates/drags | Resting touch capture cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |
+| 10 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: slider or drag source; Pen: button/tab or slider | Idle | Before pen | Pen tap or drag | Pen target activates/drags | Resting touch capture cancelled on Pen Down; a moving slider keeps its value | Pen (Pen lane); Touch suppressed | No |
 | 11 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: scroll area; Pen: button/tab | Idle | Before pen | Pen <= slop | Pen button/tab on Pen Up | Resting touch scroll/tap cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |
 | 12 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: canvas or nothing; Pen: button/tab (`Paint`) | Idle | Before pen | Pen <= slop | Pen button/tab activates; workspace switches | Resting canvas touch withdrawn & suppressed on Pen Down | Pen (UI); Touch suppressed | No (withdrawn on Pen Down) |
 | 13 | Touch Down on canvas -> Pen stroke -> Pen Up -> Pen tap `Paint` | Touch: canvas; Pen: canvas then `Paint` | Idle -> Stroke -> Committing | Before & across pen | Pen stroke, then <= slop tap | Stroke commits, then `Paint` activates and switches | Resting canvas touch stays suppressed until lift | Pen (canvas, then UI) | Held during stroke; Committing -> Idle after Up |
