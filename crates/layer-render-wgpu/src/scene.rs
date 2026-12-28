@@ -279,34 +279,34 @@ fn material_compute(jobs:&[Job],index:usize,unit_ends:&[usize])->bool {
         _=>false,
     }
 }
-fn material_conflicts(jobs:&[Job],start:usize,end:usize,next:usize,unit_ends:&[usize])->bool {
-    if unit_ends.is_empty() {return false;}
-    let next_write=jobs[next].material_write();
-    (start..end).any(|prev| {
-        if same_unit(unit_ends,prev,next) {return false;}
-        if let Some((pw,pr))=jobs[prev].material_write() {
-            if jobs[next].material_reads(pw) {return true;}
-            if let Some((nw,nr))=next_write && pw==nw && !pr.intersect(nr).is_empty() {return true;}
-        }
-        next_write.is_some_and(|(nw,_)|jobs[prev].material_reads(nw))
-    })
-}
+#[derive(Default)]
+struct Touched {first_read:Option<usize>,stamped:bool,writes:Vec<(usize,PixelRect)>}
+#[allow(clippy::mutable_key_type)]
 fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
-    let stamp_hazard = |index: usize| {
-        jobs[start..index].iter().any(|prev| matches!(prev, Job::StampResolve(sr) if jobs[index].material_reads(sr.output.texture())))
+    let mut touched=std::collections::BTreeMap::<&wgpu::Texture,Touched>::new();
+    let conflicts=|touched:&std::collections::BTreeMap<&wgpu::Texture,Touched>,index:usize| {
+        let unit=unit_ends[..unit_ends.partition_point(|&end|end<=index)].last().copied().unwrap_or(0);
+        jobs[index].material_sources().filter_map(|texture|touched.get(texture)).any(|earlier|earlier.stamped || earlier.writes.first().is_some_and(|(at,_)|*at<unit))
+            || jobs[index].material_write().is_some_and(|(texture,area)|touched.get(texture).is_some_and(|earlier|earlier.first_read.is_some_and(|at|at<unit)
+                || earlier.writes.iter().take_while(|(at,_)|*at<unit).any(|(_,written)|!written.intersect(area).is_empty())))
     };
-    (start+1..jobs.len()).find(|&index|match &jobs[index] {
-        Job::Publish {..}=>!unit_ends.is_empty(),
-        Job::DecodedTile(pending)=>jobs[start..index].iter().any(|job|job.material_reads(pending.texture.raw())),
-        Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..} | Job::StampResolve(_)))
-            || !same_unit(unit_ends,index,index+1)
-            || !material_compute(jobs,index+1,unit_ends)
-            || material_conflicts(jobs,start,index,index+1,unit_ends)
-            || stamp_hazard(index+1),
-        _=>!material_compute(jobs,index,unit_ends)
-            || material_conflicts(jobs,start,index,index,unit_ends)
-            || stamp_hazard(index),
-    }).unwrap_or(jobs.len())
+    let divided=unit_ends.get(unit_ends.partition_point(|&end|end<=start)).is_some_and(|&end|end<jobs.len());
+    for index in start..jobs.len() {
+        let ends=index>start && match &jobs[index] {
+            Job::Publish {..}=>!unit_ends.is_empty(),
+            Job::DecodedTile(pending)=>touched.get(pending.texture.raw()).is_some_and(|earlier|earlier.first_read.is_some()),
+            Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..} | Job::StampResolve(_)))
+                || !same_unit(unit_ends,index,index+1) || !material_compute(jobs,index+1,unit_ends) || conflicts(&touched,index+1),
+            _=>!material_compute(jobs,index,unit_ends) || conflicts(&touched,index),
+        };
+        if ends {return index;}
+        for texture in jobs[index].material_sources() {touched.entry(texture).or_default().first_read.get_or_insert(index);}
+        if let Some((texture,area))=jobs[index].material_write() {
+            let earlier=touched.entry(texture).or_default();
+            earlier.stamped|=matches!(jobs[index],Job::StampResolve(_));if divided {earlier.writes.push((index,area));}
+        }
+    }
+    jobs.len()
 }
 impl Job {
     fn material_write(&self)->Option<(&wgpu::Texture,PixelRect)> {
@@ -327,15 +327,16 @@ impl Job {
             _=>None,
         }
     }
-    fn material_reads(&self,texture:&wgpu::Texture)->bool {
-        match self {
-            Self::Placement(job)=>job.reads(texture),
-            Self::Reduce {sources,..}|Self::Compose {sources,..}=>sources.iter().any(|source|source.texture()==texture),
-            Self::Resample {views,..}=>views[0].texture()==texture,
-            Self::Watercolor {views,..}=>views.iter().any(|view|view.texture()==texture),
-            Self::StampResolve(job)=>job.base.texture()==texture,
-            _=>false,
-        }
+    fn material_sources(&self)->impl Iterator<Item=&wgpu::Texture> {
+        let (views,placed):(&[wgpu::TextureView],_)=match self {
+            Self::Placement(job)=>(&[],Some(job.source_views())),
+            Self::Reduce {sources,..}|Self::Compose {sources,..}=>(sources,None),
+            Self::Resample {views,..}=>(&views[..1],None),
+            Self::Watercolor {views,..}=>(views,None),
+            Self::StampResolve(job)=>(std::slice::from_ref(&job.base),None),
+            _=>(&[],None),
+        };
+        views.iter().chain(placed.into_iter().flatten()).map(|view|view.texture())
     }
     fn work(&self)->u64 {
         let area=|size:[u32;2]|size.into_iter().map(u64::from).product::<u64>();
@@ -3840,6 +3841,99 @@ mod prediction_tests;
 
 #[cfg(test)]
 mod fold_tests;
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn run_end_by_pairs(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
+        let reads=|job:usize,texture:&wgpu::Texture|jobs[job].material_sources().any(|source|source==texture);
+        let conflicts=|next:usize| {
+            let write=jobs[next].material_write();
+            (start..next).any(|earlier| {
+                let apart=!unit_ends.is_empty() && !same_unit(unit_ends,earlier,next);
+                jobs[earlier].material_write().is_some_and(|(texture,area)|reads(next,texture) && (apart || matches!(jobs[earlier],Job::StampResolve(_)))
+                    || apart && write.is_some_and(|(written,region)|written==texture && !area.intersect(region).is_empty()))
+                    || apart && write.is_some_and(|(written,_)|reads(earlier,written))
+            })
+        };
+        (start+1..jobs.len()).find(|&index|match &jobs[index] {
+            Job::Publish {..}=>!unit_ends.is_empty(),
+            Job::DecodedTile(pending)=>(start..index).any(|earlier|reads(earlier,pending.texture.raw())),
+            Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..} | Job::StampResolve(_)))
+                || !same_unit(unit_ends,index,index+1) || !material_compute(jobs,index+1,unit_ends) || conflicts(index+1),
+            _=>!material_compute(jobs,index,unit_ends) || conflicts(index),
+        }).unwrap_or(jobs.len())
+    }
+
+    #[test]
+    fn a_run_of_jobs_ends_before_the_first_job_that_needs_an_earlier_result() {
+        let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();let format=r.device.working_format();
+        let [x,y,other]=std::array::from_fn(|_|create_target(&r.device,[PAGE_SIZE;2],format,"job run").1);
+        let x_again=x.texture().create_view(&wgpu::TextureViewDescriptor {base_mip_level:0,mip_level_count:Some(1),..Default::default()});
+        let buffer=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("job run"),size:16,usage:wgpu::BufferUsages::STORAGE,mapped_at_creation:false});
+        let layout=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("job run"),entries:&[]});
+        let group=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("job run"),layout:&layout,entries:&[]});
+        let reduce=|from:&wgpu::TextureView,to:&wgpu::TextureView|{
+            let mut values=[0;24];values[2..4].fill(64);
+            Job::Reduce {output:to.clone(),sources:std::array::from_fn(|_|from.clone()),values,size:[64;2],kernel:Reduction::Pages,format}
+        };
+        let stamp=|from:&wgpu::TextureView,to:&wgpu::TextureView|Job::StampResolve(Box::new(crate::stamp::StampResolveJob::between(from,to,&buffer,&group)));
+        let check=|name:&str,jobs:&[Job],ends:&[(&[usize],usize)]|for &(units,end) in ends {assert_eq!(material_run_end(jobs,0,units),end,"{name}, units {units:?}");};
+
+        check("reads a stamped page",&[stamp(&other,&x),reduce(&x_again,&y)],&[(&[],1),(&[2],1),(&[1,2],1)]);
+        check("stamps a page read before",&[reduce(&x_again,&y),stamp(&other,&x)],&[(&[],2),(&[2],2),(&[1,2],1)]);
+
+        let source=layer_core::color::source::rgba8_source([PAGE_SIZE;2],|_,_|[17,31,63,255]);
+        let decoded=r.source_tiles.borrow_mut().plan_exact(&r,&source,[0;2]).unwrap().1.unwrap();
+        check("decodes a page read before",&[reduce(&decoded.view,&y),Job::DecodedTile(decoded.clone())],&[(&[],1),(&[2],1)]);
+        check("decodes another page",&[reduce(&x,&y),Job::DecodedTile(decoded)],&[(&[],2),(&[2],2)]);
+
+        let cleared=[reduce(&other,&x),Job::Clear(y.clone(),wgpu::Color::TRANSPARENT),
+            Job::Watercolor {coordinates:(group.clone(),0),target:y.clone(),views:vec![x_again.clone()],record:0}];
+        check("clears before a dependent job",&cleared,&[(&[3],3),(&[1,3],1)]);
+        check("places through written positions",&[reduce(&other,&x),Job::Placement(Box::new(placement::PlacementJob::positioned(&x_again,&y)))],&[(&[2],2),(&[1,2],1)]);
+
+        let composed=Job::Compose {format,values:[0;24],output:y.clone(),sources:[other.clone(),other.clone(),other.clone(),x_again.clone()],_leases:Vec::new()};
+        check("composes a written page from the last slot",&[reduce(&other,&x),composed],&[(&[2],2),(&[1,2],1)]);
+
+        let written=|left:u32,shift:u32,kernel:Reduction| {
+            let mut values=[0;24];values[0]=left;values[14]=shift;
+            Job::Reduce {output:x.clone(),sources:std::array::from_fn(|_|other.clone()),values,size:[64;2],kernel,format}
+        };
+        check("overlaps through its offset",&[written(64,0,Reduction::Pages),written(0,32,Reduction::Phased)],&[(&[2],2),(&[1,2],1)]);
+        check("touches without overlapping",&[written(64,0,Reduction::Pages),written(0,0,Reduction::Phased)],&[(&[2],2),(&[1,2],2)]);
+    }
+
+    #[test]
+    fn a_run_of_jobs_ends_where_comparing_every_pair_would_end_it() {
+        let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let views:Vec<_>=(0..7).map(|_|create_target(&r.device,[PAGE_SIZE;2],r.device.working_format(),"job run").1).collect();
+        let mut state=7_u32;
+        let mut pick=|count:u32| {state=state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);(state>>16)%count};
+        let mut lengths=std::collections::BTreeMap::<usize,usize>::new();
+        for _ in 0..4000 {
+            let jobs:Vec<_>=(0..1+pick(24)).map(|_| {
+                let output=views[pick(3) as usize].clone();let sources:[wgpu::TextureView;4]=std::array::from_fn(|_|views[if pick(12)==0 {pick(3)}else {3+pick(4)} as usize].clone());
+                let mut values=[0;24];values[..4].copy_from_slice(&[pick(4)*64,pick(4)*64,64,64]);let format=r.device.working_format();
+                match pick(16) {
+                    0=>Job::Clear(output,wgpu::Color::TRANSPARENT),
+                    1=>Job::Publish {target:SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),output:Default::default()},
+                    2=>{let [source,..]=sources;Job::Resample {values:[0;resample::UNIFORM_BYTES as usize],views:[source,output],size:[PAGE_SIZE;2]}},
+                    3..8=>Job::Compose {format,values,output,sources,_leases:Vec::new()},
+                    _=>Job::Reduce {output,sources,values,size:[64;2],kernel:Reduction::Pages,format},
+                }
+            }).collect();
+            let mut unit_ends:Vec<_>=(0..pick(6)).map(|_|1+pick(jobs.len() as u32) as usize).collect();unit_ends.sort_unstable();
+            for start in 0..jobs.len() {
+                let end=material_run_end(&jobs,start,&unit_ends);
+                assert_eq!(end,run_end_by_pairs(&jobs,start,&unit_ends),"start {start}, units {unit_ends:?}");
+                *lengths.entry(end-start).or_default()+=1;
+            }
+        }
+        assert!(lengths.range(1..4).map(|(_,count)|count).sum::<usize>()>1000 && lengths.range(8..).map(|(_,count)|count).sum::<usize>()>1000,"{lengths:?}");
+    }
+}
 
 #[cfg(test)]
 mod shader_tests {

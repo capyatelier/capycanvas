@@ -365,8 +365,6 @@ impl SourceThumbnails {
         ]);
         let result = create_page_surface(
             &r.device,
-            &r.float_texture_layout,
-            &r.sampler,
             [32, 32],
             r.device.working_format(),
             "photo layer thumbnail",

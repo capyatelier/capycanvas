@@ -231,18 +231,11 @@ impl FilterPreviews {
         }
         self.scene.encode_jobs(r, &mut encoder)?;
         let image_height = height * self.rendering.len() as u32;
-        let binding = create_texture_bind_group(
-            &r.device,
-            &r.float_texture_layout,
-            &atlas.1,
-            &r.sampler,
-            "filter preview export",
-        );
         let (tx, rx) = crate::frame_demand::Delivery::channel(r.device.loss());
         self.rx = Some(rx);
         r.submit_ui_readback(
             encoder,
-            &binding,
+            &atlas.1,
             [width, image_height],
             request.request_id,
             move |image| {

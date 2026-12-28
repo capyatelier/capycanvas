@@ -110,9 +110,7 @@ impl Output {
         let side=if matches!(self,Self::PreviewColor(_)) {PAGE_SIZE>>preview_level}else {PAGE_SIZE};
         u64::from(side).pow(2)*u64::from(format.block_copy_size(None).unwrap())*count
     }
-    fn same_storage(&self,other:&Self)->bool {match (self,other) {
-        (Self::Mask(a,_),Self::Mask(b,_))=>a==b,_=>self==other,
-    }}
+    fn storage(self)->Self {match self {Self::Mask(coordinate,_)=>Self::Mask(coordinate,0),other=>other}}
     fn preview_present(&self,r:&WgpuRasterizer,target:SourceTarget,level:u32)->bool {match self {
         Self::PreviewColor(c)=>r.preview_pages_at(target,*c).any(|page|page.primary.size().width==PAGE_SIZE>>level),
         Self::PreviewCoverage(c,slabs,rgba)=>r.preview_coverage_pages.all_at(*c).any(|page|page.shape()==(*slabs,*rgba)),
@@ -210,20 +208,21 @@ impl TargetRestore {
     #[allow(clippy::too_many_arguments)]
     fn add_outputs(&mut self,r:&WgpuRasterizer,outputs:&[(SourceTarget,Output)],fresh_starts:&[(SourceTarget,[u32;2],layer_core::StrokeId)],
         reset:bool,clear_starts:bool,commit:Option<&paint_transform::PreparedTransformCommit>,restored:&[(SourceTarget,TileKey)]) {
-        for (_,output) in outputs.iter().filter(|(target,_)|*target==self.target) {
-            if output.preview() {continue;}
-            if self.pending.iter().any(|source|source.output().same_storage(output)) {continue;}
+        let mut outputs=outputs.iter().filter(|(target,output)|*target==self.target && !output.preview()).peekable();
+        if outputs.peek().is_none() {return;}
+        let mut planned=self.pending.iter().map(|source|source.output().storage()).collect::<BTreeSet<_>>();
+        let layer=(!reset).then(||r.paint_layers.iter().find(|layer|layer.id==self.target)).flatten();
+        for (_,output) in outputs {
+            if planned.contains(&output.storage()) {continue;}
             let c=output.coordinate();
             let plane=match output {Output::Color(_)=>Some(RasterPlane::Color),Output::Wetness(_)=>Some(RasterPlane::WatercolorWetness),Output::Mask(..)=>Some(RasterPlane::Mask),_=>None};
             if plane.is_some_and(|plane|commit.is_some_and(|commit|commit.contains(self.target,plane,c)) || restored.binary_search(&(self.target,TileKey {plane,coordinate:c})).is_ok()) {continue;}
-            let rewritten=self.pending.iter().any(|source|matches!(source.output(),Output::Color(at) if at==c));
+            if let Output::StrokeStart(_,id,true)=output && planned.contains(&Output::StrokeStart(c,*id,false)) {continue;}
+            let rewritten=planned.contains(&Output::Color(c));
             let key=TileKey {plane:RasterPlane::Color,coordinate:c};
             let name=(!self.replace).then(||r.current_raster_version(self.target,key.plane,c).ok()).flatten()
                 .or_else(||self.selected.tiles.get(&key).map(RasterTile::content_version))
                 .unwrap_or_else(||super::contents::fallback(&self.defaults[0],c));
-            if let Output::StrokeStart(_,id,true)=output && self.pending.iter().any(|source|
-                matches!(source,SourcePage::Output(Output::StrokeStart(at,old,false)) if *at==c && old==id)) {continue;}
-            let layer=(!reset).then(||r.paint_layers.iter().find(|layer|layer.id==self.target)).flatten();
             let page=layer.and_then(|layer|layer.pages.at(c))
                 .filter(|page|!rewritten && (!self.replace || self.selected.tiles.contains_key(&key)) && page.active().has_name(&name));
             if matches!(output,Output::Companion(_)|Output::StrokeStart(_,_,false)) && page.is_none() && !rewritten {continue;}
@@ -246,7 +245,7 @@ impl TargetRestore {
                 if let Output::StrokeStart(_,id,false)=output && fresh_starts.binary_search(&(self.target,c,*id)).is_ok() && r.empty_page(self.target,RasterPlane::Color,c,&name) {
                     self.empty_starts.insert((c,*id));
                 }
-                self.pending.push(SourcePage::Output(*output));
+                planned.insert(output.storage());self.pending.push(SourcePage::Output(*output));
             }
         }
     }
@@ -566,7 +565,7 @@ impl WgpuRasterizer {
         };
         for (target,output) in missing {match output {
             Output::PreviewColor(coordinate)=>self.preview_layers.entry(target).or_default().pages.push(LayerPage {derived:None,coordinate,
-                primary:resident::Resident::unwritten(create_page_surface(&self.device,&self.float_texture_layout,&self.sampler,[PAGE_SIZE>>level;2],self.device.working_format(),"prepared preview color",&self.raster_tiers.paint)),
+                primary:resident::Resident::unwritten(create_page_surface(&self.device,[PAGE_SIZE>>level;2],self.device.working_format(),"prepared preview color",&self.raster_tiers.paint)),
                 secondary:None,active_secondary:false,primary_needs_clear:true,stroke_start:None}),
             Output::PreviewCoverage(coordinate,slabs,rgba)=>self.preview_coverage_pages.push(self.create_stroke_coverage_page(coordinate,slabs,rgba)),
             Output::PreviewCompanion(coordinate)=>{

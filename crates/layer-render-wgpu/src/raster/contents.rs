@@ -406,9 +406,7 @@ impl Contents {
     }
 
     pub fn modified_coordinates(&self)->BTreeSet<[u32;2]> {
-        let Some(fork) = &self.fork else { return BTreeSet::new(); };
-        let discarded = fork.submission.discarded();
-        self.edits.keys().chain(fork.prior.keys().filter(|_| discarded)).copied().filter(|coordinate| self.modified(*coordinate)).collect()
+        self.edits.keys().copied().filter(|coordinate| self.modified(*coordinate)).collect()
     }
 
     fn settle(&mut self) {
@@ -417,9 +415,6 @@ impl Contents {
                 match prior { Some(edit) => { self.edits.insert(coordinate, edit); }, None => { self.edits.remove(&coordinate); } }
             }
         }
-        let Some(pages) = self.current() else { return; };
-        let settled: Vec<_> = self.edits.iter().filter(|(_, edit)| **edit == Edit::Pending).map(|(coordinate, _)| (*coordinate, self.compare(pages, *coordinate))).collect();
-        self.edits.extend(settled);
     }
 
     pub fn restorable_data(&self)->RasterData {

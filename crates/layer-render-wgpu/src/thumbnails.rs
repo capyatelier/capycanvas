@@ -215,7 +215,7 @@ impl WgpuRasterizer {
         self.thumbnails.pending += 1;
         self.submit_ui_readback(
             encoder,
-            &source.texture_bind_group,
+            &source.view,
             [32, 32],
             id,
             move |image| {
@@ -230,7 +230,7 @@ impl WgpuRasterizer {
     pub(super) fn submit_ui_readback(
         &mut self,
         mut encoder: crate::submission::CommandEncoder,
-        source: &wgpu::BindGroup,
+        source: &wgpu::TextureView,
         [width, height]: [u32; 2],
         request_id: u64,
         reply: impl FnOnce(Result<ReadbackImage, GpuRasterError>) + Send + 'static,
@@ -241,7 +241,8 @@ impl WgpuRasterizer {
         } else {
             self.ui_preview_pipeline.as_ref().unwrap()
         };
-        target.encode(&mut encoder, pipeline, source);
+        let source = create_texture_bind_group(&self.device, &self.float_texture_layout, source, &self.sampler, "small UI image");
+        target.encode(&mut encoder, pipeline, &source);
         self.uploads.finish(&encoder);
         self.last_submission = encoder.submit(&self.queue);
         let wake = self.preparation_wake.clone();
@@ -690,7 +691,7 @@ impl PreviewPipeline {
                 contents: &bytes,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        let result = create_page_surface(&r.device, &r.float_texture_layout, &r.sampler, [32, 32],
+        let result = create_page_surface(&r.device, [32, 32],
             r.device.working_format(), "layer thumbnail", &r.raster_tiers.paint);
         PreparedPreview { id:target, revision: (r.artwork_revision, r.selection_paint_revision),
             rendition: r.ui_rendition_parameters(), measure: if full { sources.len() } else { 1 },

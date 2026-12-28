@@ -144,7 +144,7 @@ pub(crate) struct FinishSecondJob {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ResolveParams {
     pub page_origin_extent: [u32; 4],
     pub constant_color: [f32; 4],

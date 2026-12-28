@@ -866,7 +866,6 @@ struct PageSurface {
     preview: std::cell::Cell<Option<(SourceTarget,[u32;2])>>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    texture_bind_group: wgpu::BindGroup,
     material: Arc<bindings::MaterialBindings>,
     scene_output: std::cell::OnceCell<wgpu::BindGroup>,
     charge: Arc<residency::Charge>,
@@ -911,7 +910,7 @@ impl resident::TextureStorage for PageSurface {
 impl PageSurface {
     fn sharing(&self) -> Self {
         Self {
-            texture:self.texture.clone(),view:self.view.clone(),texture_bind_group:self.texture_bind_group.clone(),
+            texture:self.texture.clone(),view:self.view.clone(),
             preview:Default::default(),
             material:Default::default(),scene_output:Default::default(),
             charge:self.charge.clone(),
@@ -1514,10 +1513,10 @@ impl WgpuRasterizer {
         });
         let raster_tiers = memory::RasterTiers::new(memory.raster_owner());
         let zero_charge = raster_tiers.paint.charge(zero_pages.iter().map(texture_bytes).sum());
-        let empty_start = page_surface(&device, &float_texture_layout, &sampler,
+        let empty_start = page_surface(
             (zero_pages[0].clone(), zero_pages[0].create_view(&Default::default())), raster_tiers.paint.charge(0));
         let declared_scratch = [device.working_format(), device.scalar_format()]
-            .map(|format| create_page_surface(&device, &float_texture_layout, &sampler, [1, 1], format, "declared scratch page", &raster_tiers.paint));
+            .map(|format| create_page_surface(&device, [1, 1], format, "declared scratch page", &raster_tiers.paint));
         let dab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer dab instances"),
             size: INITIAL_DAB_BYTES,
@@ -2814,8 +2813,6 @@ impl WgpuRasterizer {
     fn create_page_surface(&self, tier: &Arc<residency::Tier>, label: &'static str) -> PageSurface {
         create_page_surface(
             &self.device,
-            &self.float_texture_layout,
-            &self.sampler,
             [PAGE_SIZE, PAGE_SIZE],
             self.device.working_format(),
             label,
@@ -2826,8 +2823,6 @@ impl WgpuRasterizer {
     fn create_scalar_page_surface(&self, tier: &Arc<residency::Tier>, label: &'static str) -> PageSurface {
         create_page_surface(
             &self.device,
-            &self.float_texture_layout,
-            &self.sampler,
             [PAGE_SIZE, PAGE_SIZE],
             self.device.scalar_format(),
             label,
@@ -2839,7 +2834,7 @@ impl WgpuRasterizer {
         let extent = [PAGE_SIZE, PAGE_SIZE * slabs];
         let format = if rgba { wgpu::TextureFormat::Rgba32Float } else { self.device.scalar_format() };
         let [primary, secondary] = ["layer stroke coverage page A", "layer stroke coverage page B"].map(|label|
-            resident::Resident::unwritten(create_page_surface(&self.device, &self.float_texture_layout, &self.sampler, extent, format, label, &self.raster_tiers.paint)));
+            resident::Resident::unwritten(create_page_surface(&self.device, extent, format, label, &self.raster_tiers.paint)));
         StrokeCoveragePage { coordinate, primary, secondary, active_secondary: false, owner: None,state:None }
     }
 
@@ -6924,8 +6919,6 @@ fn create_target(
 
 fn create_page_surface(
     device: &wgpu::Device,
-    texture_layout: &bindings::Layout,
-    sampler: &wgpu::Sampler,
     extent: [u32; 2],
     format: wgpu::TextureFormat,
     label: &'static str,
@@ -6933,17 +6926,14 @@ fn create_page_surface(
 ) -> PageSurface {
     let target = create_target(device, extent, format, label);
     let charge = tier.charge(texture_bytes(&target.0));
-    page_surface(device, texture_layout, sampler, target, charge)
+    page_surface(target, charge)
 }
 
-fn page_surface(device: &wgpu::Device, texture_layout: &bindings::Layout, sampler: &wgpu::Sampler,
-    (texture, view): (wgpu::Texture, wgpu::TextureView), charge: residency::Charge) -> PageSurface {
-    let texture_bind_group = create_texture_bind_group(device, texture_layout, &view, sampler, "layer sparse surface binding");
+fn page_surface((texture, view): (wgpu::Texture, wgpu::TextureView), charge: residency::Charge) -> PageSurface {
     PageSurface {
         preview: Default::default(),
         texture,
         view,
-        texture_bind_group,
         material: Default::default(),
         scene_output: Default::default(),
         charge: Arc::new(charge),

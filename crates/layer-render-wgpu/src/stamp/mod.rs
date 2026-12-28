@@ -935,6 +935,30 @@ impl StampResolveJob {
     }
 
     #[cfg(test)]
+    pub fn between(base: &wgpu::TextureView, output: &wgpu::TextureView, buffer: &wgpu::Buffer, group: &wgpu::BindGroup) -> Self {
+        Self {
+            target: SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+            storage: StorageMode::Scalar,
+            route: pipelines::ResolveRoute::Plain,
+            second: false,
+            edged: false,
+            mask_out: false,
+            half_out: false,
+            base: base.clone(),
+            output: output.clone(),
+            dispatch: [32; 2],
+            work_pixels: crate::PAGE_SIZE * crate::PAGE_SIZE,
+            params: ResolveParams { dirty_origin_size: [0, 0, crate::PAGE_SIZE, crate::PAGE_SIZE], ..Default::default() },
+            grain: base.clone(),
+            pool_buffer: buffer.clone(),
+            preview_buffer: buffer.clone(),
+            transfer_buffer: buffer.clone(),
+            group1: group.clone(),
+            seam_gather: None,
+        }
+    }
+
+    #[cfg(test)]
     fn page_origin(&self) -> [u32; 2] {
         let [x, y, ..] = self.params.page_origin_extent;
         [x, y]

@@ -137,7 +137,7 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
             std::array::from_fn(|i|if i==9 {coverage.as_ref().map_or(&r.empty_scalar_view,|read|&read.value().view).clone()}else {r.empty_view.clone()}) );
         prediction_color(&r,target,[0,0]).value().material.input.get(key,|_|panic!("{preset:?} {name} {blend:?}: actual contribution must bind empty paint"));
         let actual=crate::layer_tests::page_bytes(&r,&prediction_color(&r,target,[0,0]).value().texture);
-        let mut reference=resident::Resident::unwritten(create_page_surface(&r.device,&r.float_texture_layout,&r.sampler,[PAGE_SIZE>>r.preview_level;2],r.device.working_format(),"bound paint contribution oracle",&r.raster_tiers.paint));
+        let mut reference=resident::Resident::unwritten(create_page_surface(&r.device,[PAGE_SIZE>>r.preview_level;2],r.device.working_format(),"bound paint contribution oracle",&r.raster_tiers.paint));
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
         let receipt=encoder.submission();let write=reference.initialize(&receipt).unwrap();
         let output=crate::test_support::dry_output(&r,&write);

@@ -526,7 +526,7 @@ fn cropped_display_restores_hdr_blocks_at_partial_document_edges() {
             r.ensure_texture_set(&batch.style).unwrap();});
         r.queue.write_buffer(&r.target_buffer,0,target_bytes(&TargetGpu::new([0;2],extent,extent)));
         let size=[PAGE_SIZE/block;2];
-        let mut output=resident::Resident::unwritten(create_page_surface(&r.device,&r.float_texture_layout,&r.sampler,size,r.device.working_format(),"stale display HDR output",&r.raster_tiers.paint));
+        let mut output=resident::Resident::unwritten(create_page_surface(&r.device,size,r.device.working_format(),"stale display HDR output",&r.raster_tiers.paint));
         let output_name=layer_core::raster::ContentName::fresh();
         crate::test_support::submit_encoded(r,|r,encoder| {
             let receipt=encoder.submission();let write=output.initialize(&receipt).unwrap();
@@ -1197,7 +1197,7 @@ fn partial_analytic_display_averages_current_and_stroke_start_over_the_same_foot
                     r.prepare_records(std::iter::once(material_sources::dry_record(PixelRect::full(extent),0..1,[0;16])),encoder).unwrap();
                     r.ensure_texture_set(&batch.style).unwrap();});
                 r.queue.write_buffer(&r.target_buffer,0,target_bytes(&TargetGpu::new([0;2],extent,extent)));
-                let size=[PAGE_SIZE/block;2];let mut output=resident::Resident::unwritten(create_page_surface(&r.device,&r.float_texture_layout,&r.sampler,size,r.device.working_format(),"partial display reference output",&r.raster_tiers.paint));
+                let size=[PAGE_SIZE/block;2];let mut output=resident::Resident::unwritten(create_page_surface(&r.device,size,r.device.working_format(),"partial display reference output",&r.raster_tiers.paint));
                 let output_name=layer_core::raster::ContentName::fresh();
                 crate::test_support::submit_encoded(r,|r,encoder| {
                     let receipt=encoder.submission();let write=output.initialize(&receipt).unwrap();
@@ -1438,7 +1438,7 @@ fn cropped_compute_color_matches_full_page_for_stored_start_brushes() {
         let batch = DabBatch { kind, ..crate::test_support::dab_batch(canvas.base, style.clone(), dirty.to_rect()) };
         let run = |r: &mut WgpuRasterizer, dispatch_dirty: PixelRect| {
             let (size, name) = ([PAGE_SIZE / block; 2], layer_core::raster::ContentName::fresh());
-            let mut out = resident::Resident::unwritten(create_page_surface(&r.device, &r.float_texture_layout, &r.sampler, size, r.device.working_format(), "cropped output", &r.raster_tiers.paint));
+            let mut out = resident::Resident::unwritten(create_page_surface(&r.device, size, r.device.working_format(), "cropped output", &r.raster_tiers.paint));
             let stale: Vec<_> = (0..size[0] * size[1]).flat_map(|_| [9f32, -7., 3., 0.9].into_iter().flat_map(f32::to_le_bytes)).collect();
             let init = if kind == DabBatchKind::Persistent { &base_bytes[..] } else { &stale[..] };
             r.queue.write_buffer(&r.target_buffer, 0, target_bytes(&TargetGpu::new([0; 2], extent, extent)));

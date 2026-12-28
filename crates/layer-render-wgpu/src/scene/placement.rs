@@ -34,8 +34,11 @@ impl PlacementJob {
     pub(super) fn source_views(&self) -> impl Iterator<Item = &wgpu::TextureView> {
         self.sources.iter().map(|(_, view)| view).chain(self.positions.iter())
     }
-    pub(super) fn reads(&self, texture: &wgpu::Texture) -> bool {
-        self.source_views().any(|view| view.texture() == texture)
+    #[cfg(test)]
+    pub(super) fn positioned(positions: &wgpu::TextureView, target: &wgpu::TextureView) -> Self {
+        let page = PixelRect::full([PAGE_SIZE; 2]);
+        Self { scalar: false, clear: true, target: target.clone(), origin: [0; 2], region: page, bounds: page, transform: Default::default(), taps: 1,
+            background: 0., sources: Vec::new(), source_size: [PAGE_SIZE; 2], positions: Some(positions.clone()) }
     }
 }
 

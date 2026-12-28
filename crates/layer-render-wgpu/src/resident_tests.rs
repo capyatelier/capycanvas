@@ -160,6 +160,22 @@ fn unresolved_packing_keeps_the_authored_input_snapshot_without_an_edit() {
 }
 
 #[test]
+fn a_new_submission_compares_only_the_page_it_writes() {
+    let mut owner=contents();let mut write=|x:u32,submission:&Submission| {
+        let key=TileKey {plane:RasterPlane::Color,coordinate:[x,0]};let selected=owner.version(key);
+        let mut physical=Resident::unwritten(x);physical.initialize(submission).unwrap().publish(&selected);
+        let canonical=layer_core::raster::CanonicalWriter::new(&selected);
+        let before=crate::test_support::PassCounts::snapshot();
+        assert!(owner.written(physical.write(&owner.intent(key),submission).unwrap().publish(canonical.version())));
+        (canonical,crate::test_support::PassCounts::snapshot().delta(before).paint_page_visits)
+    };
+    let first=receipt(SubmissionState::Submitted);let mut unresolved:Vec<_>=(0..8).map(|x|write(x,&first)).collect();
+    let (_last,visits)=write(8,&receipt(SubmissionState::Submitted));assert_eq!(visits,1);
+    unresolved.remove(3).0.resolve(false).unwrap();
+    assert_eq!(owner.modified_coordinates(),(0..9).filter(|x|*x!=3).map(|x|[x,0]).collect());
+}
+
+#[test]
 fn page_edits_follow_canonical_resolution_and_discarded_writes() {
     let mut owner=contents();let selected=owner.version(key());
     let first=receipt(SubmissionState::Submitted);let mut physical=Resident::unwritten(31u32);

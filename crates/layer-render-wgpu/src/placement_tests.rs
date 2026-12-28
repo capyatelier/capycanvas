@@ -721,7 +721,7 @@ fn page_zero_copies_reclear_both_formats_and_reduced_extents() {
     assert_eq!(r.device.scalar_format(), wgpu::TextureFormat::R32Float);
     for format in [r.device.working_format(), r.device.scalar_format()] {
         for extent in [[PAGE_SIZE; 2], [PAGE_SIZE / 4; 2]] {
-            let page = create_page_surface(&r.device, &r.float_texture_layout, &r.sampler,
+            let page = create_page_surface(&r.device,
                 extent, format, "dirty zero page", &r.raster_tiers.paint);
             for _ in 0..2 {
                 let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
