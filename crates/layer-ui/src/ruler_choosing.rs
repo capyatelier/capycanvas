@@ -827,9 +827,9 @@ mod tests {
 
     #[test]
     fn perspective_rechoose_equals_lifting_and_pressing_again_across_all_modes() {
-        let run_pair = |setup: &dyn Fn(&mut UiSession<Recorder>)| -> (UiSession<Recorder>, UiSession<Recorder>) {
-            let mut a = page_session();
-            let mut b = page_session();
+        let run_pair = |setup: &dyn Fn(&mut UiSession<Recorder>)| -> (Box<UiSession<Recorder>>, Box<UiSession<Recorder>>) {
+            let mut a = Box::new(page_session());
+            let mut b = Box::new(page_session());
             put_perspective(&mut a, PerspectivePreset::TwoPoint);
             put_perspective(&mut b, PerspectivePreset::TwoPoint);
             setup(&mut a);
