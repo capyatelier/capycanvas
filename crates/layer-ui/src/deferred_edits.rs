@@ -16,7 +16,7 @@ fn stopped_copy(cause: &layer_engine::WetCaptureError) -> Option<DocumentHostErr
 
 pub(super) enum EditInput {
     Action(UiAction),
-    Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve, modifiers: Modifiers },
+    Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve, modifiers: Modifiers, outline_map: Option<Option<layer_render::OutlineMap>> },
 }
 pub(super) struct DeferredEdit {
     drawing: (u64, u64),
@@ -351,7 +351,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
     }
     fn pen_edit(&self, event: PenEvent) -> EditInput {
-        EditInput::Pen { event, camera: self.state.camera.clone(), pressure: self.engine.configured_pressure_curve().clone(), tilt: self.engine.configured_tilt_curve().clone(), modifiers: self.interaction.modifiers }
+        let outline_map = starts_contact(&event).then(|| self.lasso_snap_distance().and_then(|d| self.lasso_outline_map(d)));
+        EditInput::Pen { event, camera: self.state.camera.clone(), pressure: self.engine.configured_pressure_curve().clone(), tilt: self.engine.configured_tilt_curve().clone(), modifiers: self.interaction.modifiers, outline_map }
     }
     fn release_deferred(&mut self, edit: &DeferredEdit) {
         if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
@@ -1061,13 +1062,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         Err(error) => { if applying { self.deferred_edits.append(&mut deferred); self.discard_mode_actions(); } self.notify(error); changed |= regions::COMMANDS; }
                     }
                 },
-                EditInput::Pen { event, camera, pressure, tilt, modifiers } => {
+                EditInput::Pen { event, camera, pressure, tilt, modifiers, outline_map } => {
                     let refused = match edit.capture {
                         Some((capture, tool)) if tool != Some(self.layer_interaction.tool) => Some((Some(capture), None)),
                         Some((capture, _)) => self.engine.wet_capture(capture).and_then(Result::err).map(|cause| (Some(capture), Some(self.wet_capture_failure(cause)))),
                         None => match self.region_tap_capture(&event) {
                             Ok(Some(capture)) => {
-                                deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt, modifiers }, capture: Some((capture, Some(self.layer_interaction.tool))), ..edit });
+                                deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt, modifiers, outline_map }, capture: Some((capture, Some(self.layer_interaction.tool))), ..edit });
                                 break;
                             }
                             Ok(None) => None,
@@ -1085,14 +1086,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.engine.set_pressure_curve(pressure.clone());self.engine.set_tilt_curve(tilt.clone());
                     let current = std::mem::replace(&mut self.state.camera, camera);
                     let held = std::mem::replace(&mut self.interaction.modifiers, modifiers);
+                    let previous_map = std::mem::replace(&mut self.region_tools.replayed_outline_map, outline_map.clone());
                     self.sync_camera();
                     let result = self.pen_ready(event);
+                    self.region_tools.replayed_outline_map = previous_map;
                     self.interaction.modifiers = held;
                     self.engine.set_pressure_curve(current_pressure);self.engine.set_tilt_curve(current_tilt);
                     let camera = std::mem::replace(&mut self.state.camera, current);
                     self.sync_camera();
                     if let Err(event) = result {
-                        deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt, modifiers }, ..edit });
+                        deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt, modifiers, outline_map }, ..edit });
                         break;
                     }
                     if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }

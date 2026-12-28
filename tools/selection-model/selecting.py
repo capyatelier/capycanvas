@@ -60,6 +60,24 @@ def as_hint(selected):
     return torch.from_numpy(selected.astype(np.float32) * 2 - 1)[:, None] * CERTAIN
 
 
+def small_shape(image, size):
+    height, width = image.shape[:2]
+    return tuple(max(1, round(side * size / max(height, width))) for side in (width, height))
+
+
+@torch.inference_mode()
+def read_picture(model, image, size):
+    small = cv2.resize(image, small_shape(image, size), interpolation=cv2.INTER_AREA if size < max(image.shape) else cv2.INTER_LINEAR)
+    pixels = (torch.from_numpy(small).permute(2, 0, 1)[None].float() - MEAN) / STD
+    return model.image_encoder(functional.pad(pixels, (0, size - small.shape[1], 0, size - small.shape[0])))
+
+
+@torch.inference_mode()
+def outline_map(model, image, size):
+    width, height = small_shape(image, size)
+    return model.outline_decoder(read_picture(model, image, size))[0, :height, :width].sigmoid().numpy()
+
+
 class PaintedSelection:
     def __init__(self, model, image, size):
         self.model, self.image, self.size = model, image, size
@@ -68,21 +86,15 @@ class PaintedSelection:
         self.coverage = np.zeros(image.shape[:2], np.float32)
         self.painted = np.zeros((2, *image.shape[:2]), bool)
         self.points = []
-        small = cv2.resize(image, self.small_shape(size), interpolation=cv2.INTER_AREA if self.scale < 1 else cv2.INTER_LINEAR)
-        with torch.inference_mode():
-            pixels = (torch.from_numpy(small).permute(2, 0, 1)[None].float() - MEAN) / STD
-            self.reading = model.image_encoder(functional.pad(pixels, (0, size - small.shape[1], 0, size - small.shape[0])))
+        self.reading = read_picture(model, image, size)
 
     @property
     def selected(self):
         return self.coverage > 0.5
 
-    def small_shape(self, size):
-        return tuple(max(1, round(side * size / max(self.height, self.width))) for side in (self.width, self.height))
-
     def shrink(self, area):
         side = self.size // 4
-        small = cv2.resize(area.astype(np.float32), self.small_shape(side), interpolation=cv2.INTER_AREA)
+        small = cv2.resize(area.astype(np.float32), small_shape(self.image, side), interpolation=cv2.INTER_AREA)
         return np.pad(small, ((0, side - small.shape[0]), (0, side - small.shape[1])))
 
     def enlarge(self, guess):
@@ -100,7 +112,7 @@ class PaintedSelection:
         painted = torch.from_numpy(np.stack([self.shrink(area) > PAINTED_CELL for area in self.painted]).astype(np.float32))[None]
         previous = torch.from_numpy(self.shrink(self.coverage) * 2 - 1)[None, None] * CERTAIN
         guesses, ratings = self.model.decode(self.reading, where, kind, previous, self.size, painted)
-        width, height = self.small_shape(self.size // 4)
+        width, height = small_shape(self.image, self.size // 4)
         guesses, painted = guesses[..., :height, :width], painted[..., :height, :width]
         return self.enlarge(guesses[0, best_guess(guesses, ratings, painted)[0]].numpy())
 

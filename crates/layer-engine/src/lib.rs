@@ -18,7 +18,7 @@ mod symmetry;
 mod vector_stroke;
 #[cfg(test)]
 mod test_support;
-pub use edge_snap::{EdgeTrace, corner_strip, snapped_corner};
+pub use edge_snap::{EdgeMap, EdgeTrace, corner_strip, snapped_corner};
 pub use selection_stroke::SelectionStroke;
 pub use shape_snap::{SnappedCandidate, SnappedShapeKind, SnappedShapeSet, snap_stroke};
 pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, PathSimplify, PolylineFit, correct_line};

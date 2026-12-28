@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 from examples import Library, make_example
@@ -160,6 +161,8 @@ def fingerprint(path):
 
 def save(model, recipe, step):
     origin = {"license": NOTICE, "recipe": json.dumps(recipe), "step": str(step), "start": fingerprint(recipe["start"]), "pictures": fingerprint(Path(recipe["pictures"]) / "index.json")}
+    with safe_open(recipe["start"], "pt") as start:
+        origin["before"] = json.dumps(start.metadata() or {})
     save_file({name: (tensor.half() if tensor.is_floating_point() else tensor).contiguous().cpu() for name, tensor in settled(model).items()}, recipe["result"], metadata=origin)
 
 
@@ -174,6 +177,7 @@ def main():
     rng = np.random.default_rng(recipe["seed"])
     model = SelectionModel()
     model.load(recipe["start"])
+    model.outline_decoder = None
     if recipe["hidden"]:
         narrow(model, recipe["hidden"])
     if recipe["bits"]:

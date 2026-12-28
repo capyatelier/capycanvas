@@ -1119,4 +1119,1045 @@ mod snapped_line_checks {
         assert!(s.layer_interaction.path[0].x.abs() < 0.01, "{:?}", s.layer_interaction.path[0]);
         assert!((s.layer_interaction.path[1].x - w as f32).abs() < 0.01, "{:?}", s.layer_interaction.path[1]);
     }
+
+    fn rim_colors(strip: &layer_render::EdgeStrip) -> Vec<[f32; 4]> {
+        let side = strip.side as i32;
+        strip.rows.iter().flat_map(|&[x, y, nx, ny]| (-side..=side).map(move |column| {
+            let away = column as f32 * strip.spacing;
+            let r = (x + nx * away - CENTER).hypot(y + ny * away - CENTER);
+            let inside = if r > RADIUS { 0. } else if r > RADIUS - 8. { 0.28 } else { 1. };
+            [30. + 45. * inside, -10. + 35. * inside, 20. - 50. * inside, 100.]
+        })).collect()
+    }
+
+    fn answer_rim(s: &mut UiSession<Recorder>) -> Option<layer_render::EdgeStrip> {
+        let request = std::mem::take(&mut s.engine.backend_mut().strip_requests).pop()?;
+        s.engine.backend_mut().region_output = Some(layer_render::RegionOutput::EdgeStrip {
+            request_id: request.request_id,
+            colors: rim_colors(&request.strip),
+        });
+        frame(s);
+        Some(request.strip)
+    }
+
+    fn land_rim(s: &mut UiSession<Recorder>) -> bool {
+        if answer_rim(s).is_some() { return true; }
+        let refining = s.region_tools.requesting().then(|| s.engine.backend().region_requests.last().unwrap().request_id);
+        s.engine.backend_mut().region_reply = refining.map(|request_id| layer_render::RegionResult {
+            next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, request_id, tonal_sample: None,
+            pixels: Arc::new(layer_core::SelectionPixels::bytes([8, 1], [0, 0, 8, 1], vec![0xffffffff; 2]).unwrap()),
+            placement: layer_core::Affine::IDENTITY,
+        });
+        frame(s);
+        refining.is_some() || s.region_tools.publishing_edit() || !s.deferred_edits.is_empty()
+    }
+
+    fn land_all_rim(s: &mut UiSession<Recorder>) {
+        let steps = (0..100).take_while(|_| land_rim(s)).count();
+        assert!(steps < 100, "rim lines never landed");
+    }
+
+    fn rim_edge_map(region: [u32; 4], side: u32) -> std::sync::Arc<layer_engine::EdgeMap> {
+        let [rx, ry, rw, rh] = region;
+        let max_side = rw.max(rh).max(1);
+        let k = f64::from(side) / f64::from(max_side);
+        let mw = ((f64::from(rw) * k).round_ties_even().max(1.) as u32).min(side);
+        let mh = ((f64::from(rh) * k).round_ties_even().max(1.) as u32).min(side);
+        let scale = [mw as f32 / rw as f32, mh as f32 / rh as f32];
+        let mut cells = vec![0u8; (mw as usize) * (mh as usize)];
+        for cy in 0..mh {
+            let y = ry as f32 + (cy as f32 + 0.5) / scale[1] - 0.5;
+            for cx in 0..mw {
+                let x = rx as f32 + (cx as f32 + 0.5) / scale[0] - 0.5;
+                let d = ((x - CENTER).hypot(y - CENTER) - RADIUS).abs();
+                cells[(cy * mw + cx) as usize] = ((-(d * d) / (2. * 1.4 * 1.4)).exp() * 255.).round().clamp(0., 255.) as u8;
+            }
+        }
+        std::sync::Arc::new(layer_engine::EdgeMap::new(cells, mw, mh, [rx as f32, ry as f32], scale).unwrap())
+    }
+
+    fn deliver_rim_map(s: &mut UiSession<Recorder>) {
+        let wish = s.engine.backend().outline_map_wish.clone().expect("expected outline map wish");
+        let map = rim_edge_map(wish.region, 768);
+        s.engine.backend_mut().outline_map_reply = Some(layer_render::OutlineMap { source: wish.source, map });
+        frame(s);
+    }
+
+    fn mean_radius(points: &[Point]) -> f32 {
+        points.iter().map(|p| (p.x - CENTER).hypot(p.y - CENTER)).sum::<f32>() / points.len() as f32
+    }
+
+    fn draw_rim_hand(s: &mut UiSession<Recorder>, from: f32, to: f32) {
+        let stroke: Vec<[f32; 2]> = (0..=90)
+            .map(|step| on_disc(from + (to - from) * step as f32 / 90., -4.))
+            .collect();
+        send(s, PenPhase::Down, stroke[0]);
+        for &at in &stroke[1..] { pen_at(s, 1, PenPhase::Move, at); }
+        send(s, PenPhase::Up, stroke[stroke.len() - 1]);
+    }
+
+    #[test]
+    fn rapid_release_before_a_map_arrives_keeps_colors_and_next_lasso_uses_the_map() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        assert!(s.engine.backend().object_reading_preparation.is_none());
+        let wish = s.engine.backend().outline_map_wish.clone().expect("lasso requests outline map");
+        assert!(!wish.paused);
+
+        let stroke: Vec<[f32; 2]> = (0..=120).map(|step| on_disc(step as f32 * 1.5, -4.)).collect();
+        send(&mut s, PenPhase::Down, stroke[0]);
+        assert!(s.engine.backend().outline_map_wish.as_ref().is_some_and(|w| w.paused), "map pauses while pen is down");
+        for &at in &stroke[1..] { pen_at(&mut s, 1, PenPhase::Move, at); }
+        send(&mut s, PenPhase::Up, stroke[stroke.len() - 1]);
+        assert!(s.engine.backend().outline_map_wish.as_ref().is_some_and(|w| !w.paused), "map resumes after pen lifts");
+        assert!(s.region_tools.lines.waiting());
+
+        deliver_rim_map(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_none(), "cached map satisfies wish");
+        land_all_rim(&mut s);
+        let first = selection(&s).unwrap();
+        let arc_first: Vec<Point> = first.iter().copied().filter(|p| p.y > CENTER + 40.).collect();
+        assert!((mean_radius(&arc_first) - (RADIUS - 8.)).abs() < 2., "first lasso stayed colors-only: {}", mean_radius(&arc_first));
+
+        draw_rim_hand(&mut s, 0., 180.);
+        land_all_rim(&mut s);
+        let second = selection(&s).unwrap();
+        let arc_second: Vec<Point> = second.iter().copied().filter(|p| p.y > CENTER + 40.).collect();
+        assert!((mean_radius(&arc_second) - RADIUS).abs() < 2., "second lasso uses cached map: {}", mean_radius(&arc_second));
+    }
+
+    #[test]
+    fn a_queued_second_lasso_keeps_its_own_map_across_the_first_selection() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+
+        draw_rim_hand(&mut s, 0., 180.);
+        deliver_rim_map(&mut s);
+        invoke(&mut s, CommandId::SelectionAdd);
+        draw_rim_hand(&mut s, 180., 360.);
+        assert_eq!(s.region_tools.lines.closed(), 2);
+
+        while !selected(&s) { assert!(answer_rim(&mut s).is_some()); }
+        let first = selection(&s).unwrap();
+        let first_arc: Vec<Point> = first.iter().copied().filter(|p| p.y > CENTER + 40.).collect();
+        assert!((mean_radius(&first_arc) - (RADIUS - 8.)).abs() < 2., "first queued lasso had no map: {}", mean_radius(&first_arc));
+
+        while s.engine.backend().region_requests.is_empty() { assert!(answer_rim(&mut s).is_some()); }
+        let added = s.engine.backend().region_requests.last().unwrap().source.clone();
+        let layer_render::RegionSource::Selection(poly) = added else { panic!("expected polygon selection") };
+        let second_arc: Vec<Point> = poly.contours()[0].iter().copied().filter(|p| p.y < CENTER - 40.).collect();
+        assert!((mean_radius(&second_arc) - RADIUS).abs() < 2., "second queued lasso kept its map: {}", mean_radius(&second_arc));
+        land_all_rim(&mut s);
+
+        let mut both = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut both, CommandId::ActualPixels);
+        frame(&mut both);
+        deliver_rim_map(&mut both);
+        draw_rim_hand(&mut both, 0., 180.);
+        invoke(&mut both, CommandId::SelectionAdd);
+        draw_rim_hand(&mut both, 180., 360.);
+        while !selected(&both) { assert!(answer_rim(&mut both).is_some()); }
+        while both.engine.backend().region_requests.is_empty() { assert!(answer_rim(&mut both).is_some()); }
+        let layer_render::RegionSource::Selection(poly) = both.engine.backend().region_requests.last().unwrap().source.clone() else { panic!() };
+        let second_arc: Vec<Point> = poly.contours()[0].iter().copied().filter(|p| p.y < CENTER - 40.).collect();
+        assert!((mean_radius(&second_arc) - RADIUS).abs() < 2., "selection edit kept second lasso's map: {}", mean_radius(&second_arc));
+    }
+
+    #[test]
+    fn an_edit_in_the_middle_of_a_lasso_switches_the_rest_to_colors_only() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+
+        click(&mut s, on_disc(0., -4.));
+        click(&mut s, on_disc(30., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let first_side = placed(&s);
+        let settled_r = mean_radius(&first_side);
+        assert!((settled_r - RADIUS).abs() < 2., "settled first side used map: {settled_r}");
+
+        let owner = s.engine.document().working.occurrence.unwrap();
+        let mut moved = s.engine.document().scene().occurrence(owner).unwrap().clone();
+        moved.offset = [2, 0];
+        let edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(moved)).unwrap());
+        s.engine.apply_edit(edit).unwrap();
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_some(), "sampled edit invalidates cached map");
+        deliver_rim_map(&mut s);
+
+        click(&mut s, on_disc(60., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let all = placed(&s);
+        assert!(all.starts_with(&first_side), "already-settled part stays");
+        let second_side = &all[first_side.len()..];
+        assert!((mean_radius(second_side) - (RADIUS - 8.)).abs() < 2., "rest of polygon uses colors only without adopting new map midway: {}", mean_radius(second_side));
+    }
+
+    #[test]
+    fn an_unrelated_layer_edit_keeps_the_cached_map_and_the_in_progress_lasso() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        let first_layer = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Reference { id: occurrence_token(first_layer) } }).unwrap();
+        invoke(&mut s, CommandId::AddLayer);
+        let second_layer = s.engine.document().working.occurrence.unwrap();
+        assert_ne!(first_layer, second_layer);
+        invoke(&mut s, CommandId::SelectionReference);
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        let requests_before = s.engine.backend().outline_map_requests;
+
+        click(&mut s, on_disc(0., -4.));
+        click(&mut s, on_disc(30., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let first_side = placed(&s);
+        assert!((mean_radius(&first_side) - RADIUS).abs() < 2.);
+
+        let mut moved = s.engine.document().scene().occurrence(second_layer).unwrap().clone();
+        moved.offset = [5, 0];
+        let edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, second_layer, Some(moved)).unwrap());
+        s.engine.apply_edit(edit).unwrap();
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_none(), "unrelated layer edit keeps cached map");
+        assert_eq!(s.engine.backend().outline_map_requests, requests_before);
+
+        click(&mut s, on_disc(60., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let second_side = &placed(&s)[first_side.len()..];
+        assert!((mean_radius(second_side) - RADIUS).abs() < 2., "unrelated layer edit keeps pinned map: {}", mean_radius(second_side));
+    }
+
+    #[test]
+    fn an_off_center_non_square_crop_guides_inside_and_falls_back_past_its_edge() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        s.set_viewport([420., 240.], [420, 240]).unwrap();
+        s.state.camera.zoom_to(1.).unwrap();
+        s.state.camera.place([660., 500.], [210., 120.]);
+        s.state.camera.revision += 1;
+        frame(&mut s);
+        let wish = s.engine.backend().outline_map_wish.clone().expect("crop wish");
+        assert_eq!(wish.region, [450, 380, 420, 240]);
+        deliver_rim_map(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_none());
+
+        draw_rim_hand(&mut s, -20., 20.);
+        land_all_rim(&mut s);
+        let inside = selection(&s).unwrap();
+        let arc: Vec<Point> = inside.iter().copied().filter(|p| p.x > CENTER + 170.).collect();
+        assert!((mean_radius(&arc) - RADIUS).abs() < 2., "off-center non-square crop guides to rim: {}", mean_radius(&arc));
+
+        let crossing: Vec<[f32; 2]> = (0..=90).map(|step| on_disc(35. + 55. * step as f32 / 90., -4.)).collect();
+        send(&mut s, PenPhase::Down, crossing[0]);
+        for &at in &crossing[1..] { pen_at(&mut s, 1, PenPhase::Move, at); }
+        send(&mut s, PenPhase::Up, crossing[crossing.len() - 1]);
+        land_all_rim(&mut s);
+        let out = selection(&s).unwrap();
+        let below_crop: Vec<Point> = out.iter().copied().filter(|p| p.y > 640.).collect();
+        assert!(!below_crop.is_empty());
+        assert!((mean_radius(&below_crop) - (RADIUS - 8.)).abs() < 2., "rows past crop edge fall back to colors: {}", mean_radius(&below_crop));
+        assert!(out.iter().filter(|p| (p.y - 620.).abs() < 1.5).count() < out.len() / 5, "crop edge never acts as a border");
+    }
+
+    #[test]
+    fn outline_map_making_and_reusing_enforce_both_sides_of_every_limit() {
+        let mut big = session(Platform::Gtk);
+        big.discard_closed_document(layer_core::Document::new(
+            layer_core::PortableId::random(), 6000, 6000,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        ));
+        invoke(&mut big, CommandId::Lasso);
+        invoke(&mut big, CommandId::SelectionSnap);
+        big.set_viewport([6000., 6000.], [6000, 6000]).unwrap();
+        big.state.camera.zoom_to(1.).unwrap();
+        big.state.camera.place([3000., 3000.], [3000., 3000.]);
+        frame(&mut big);
+
+        big.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 7. }).unwrap();
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none(), "fresh cell 7.81 > 7 skips making a map");
+
+        big.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 8. }).unwrap();
+        frame(&mut big);
+        let full_wish = big.engine.backend().outline_map_wish.clone().expect("fresh cell 7.81 <= 8 makes a map");
+        assert_eq!(full_wish.region, [0, 0, 6000, 6000]);
+        let full_map = layer_render::OutlineMap {
+            source: full_wish.source.clone(),
+            map: rim_edge_map([0, 0, 6000, 6000], 768),
+        };
+        big.engine.backend_mut().outline_map_reply = Some(full_map.clone());
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none());
+
+        big.set_viewport([4200., 4200.], [4200, 4200]).unwrap();
+        big.state.camera.zoom_to(1.).unwrap();
+        big.state.camera.place([3000., 3000.], [2100., 2100.]);
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none(), "cached 7.81 <= 1.5 * 5.47 and <= 8 is reused");
+        assert!(big.lasso_outline_map(8.).is_some());
+
+        big.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 7. }).unwrap();
+        frame(&mut big);
+        assert!(big.lasso_outline_map(7.).is_none(), "cached 7.81 > 7 is not used");
+        assert_eq!(big.engine.backend().outline_map_wish.as_ref().map(|w| w.region), Some([900, 900, 4200, 4200]), "fresh 5.47 <= 7 requests a new map");
+
+        big.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 5. }).unwrap();
+        frame(&mut big);
+        assert!(big.lasso_outline_map(5.).is_none());
+        assert!(big.engine.backend().outline_map_wish.is_none(), "fresh 5.47 > 5 skips making a map");
+
+        big.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 16. }).unwrap();
+        big.set_viewport([3800., 3800.], [3800, 3800]).unwrap();
+        big.state.camera.zoom_to(1.).unwrap();
+        big.state.camera.place([3000., 3000.], [1900., 1900.]);
+        frame(&mut big);
+        assert!(big.lasso_outline_map(16.).is_none(), "cached 7.81 > 1.5 * 4.95 fails 1.5x limit");
+        assert_eq!(big.engine.backend().outline_map_wish.as_ref().map(|w| w.region), Some([1100, 1100, 3800, 3800]));
+
+        big.set_viewport([400., 400.], [400, 400]).unwrap();
+        big.state.camera.zoom_to(1.).unwrap();
+        big.state.camera.place([450., 450.], [200., 200.]);
+        frame(&mut big);
+        let source = big.snap_reading_source().unwrap();
+        big.engine.backend_mut().outline_map_reply = Some(layer_render::OutlineMap {
+            source: source.clone(),
+            map: rim_edge_map([200, 200, 500, 500], 768),
+        });
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none());
+        let requests = big.engine.backend().outline_map_requests;
+
+        big.state.camera.place([410., 410.], [200., 200.]);
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none(), "pan inside cached map reuses it");
+        assert_eq!(big.engine.backend().outline_map_requests, requests);
+
+        big.state.camera.place([390., 410.], [200., 200.]);
+        frame(&mut big);
+        assert_eq!(big.engine.backend().outline_map_wish.as_ref().map(|w| w.region), Some([190, 210, 400, 400]), "pan outside cached map starts a new one");
+        assert!(big.engine.backend().outline_map_requests > requests);
+
+        big.engine.backend_mut().outline_map_reply = Some(layer_render::OutlineMap {
+            source,
+            map: rim_edge_map([200, 200, 500, 500], 768),
+        });
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_some(), "late map for old view is dropped");
+
+        let _ = big.quick_pinch_from(big.state.camera.clone(), false, 10);
+        assert!(big.animating_view());
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none(), "moving view pauses/drops outline map wish");
+
+        big.navigation.pinch = None;
+        invoke(&mut big, CommandId::SelectionSnap);
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none(), "Snap off clears wish");
+
+        invoke(&mut big, CommandId::PolygonSelect);
+        invoke(&mut big, CommandId::SelectionSnap);
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_some());
+        invoke(&mut big, CommandId::SelectionConstrainAngles);
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none(), "constrain angles clears wish");
+
+        invoke(&mut big, CommandId::SelectionBrush);
+        invoke(&mut big, CommandId::SelectionSnap);
+        frame(&mut big);
+        assert!(big.engine.backend().outline_map_wish.is_none());
+        assert!(big.engine.backend().object_reading_preparation.is_some(), "Paint selection keeps its own reading");
+    }
+
+    #[test]
+    fn first_tap_held_while_a_map_arrives_keeps_that_lasso_without_it_and_next_uses_it() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.as_ref().is_some_and(|w| !w.paused));
+
+        send(&mut s, PenPhase::Down, on_disc(0., -4.));
+        assert!(s.engine.backend().outline_map_wish.as_ref().is_some_and(|w| w.paused), "first polygon press pauses map making");
+        deliver_rim_map(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_none(), "cached map satisfies wish");
+        send(&mut s, PenPhase::Up, on_disc(0., -4.));
+
+        click(&mut s, on_disc(30., -4.));
+        click(&mut s, on_disc(60., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let first_arc = placed(&s);
+        assert!((mean_radius(&first_arc) - (RADIUS - 8.)).abs() < 2., "first polygon stayed colors-only: {}", mean_radius(&first_arc));
+        click(&mut s, on_disc(0., -4.));
+        land_all_rim(&mut s);
+
+        click(&mut s, on_disc(0., -4.));
+        click(&mut s, on_disc(30., -4.));
+        click(&mut s, on_disc(60., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let second_arc = placed(&s);
+        assert!((mean_radius(&second_arc) - RADIUS).abs() < 2., "next polygon uses cached map: {}", mean_radius(&second_arc));
+        click(&mut s, on_disc(0., -4.));
+        land_all_rim(&mut s);
+    }
+
+    #[test]
+    fn a_subtract_stroke_queued_behind_an_edit_keeps_its_pen_down_map_and_undoes_cleanly() {
+        let mut without_map = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut without_map, CommandId::ActualPixels);
+        frame(&mut without_map);
+        draw_rim_hand(&mut without_map, 0., 180.);
+        invoke(&mut without_map, CommandId::InvertSelection);
+        invoke(&mut without_map, CommandId::SelectionSubtract);
+        draw_rim_hand(&mut without_map, 180., 360.);
+        assert!(!without_map.deferred_edits.is_empty());
+
+        deliver_rim_map(&mut without_map);
+        while !selected(&without_map) { assert!(answer_rim(&mut without_map).is_some()); }
+        while without_map.engine.backend().region_requests.is_empty() { assert!(land_rim(&mut without_map)); }
+        let layer_render::RegionSource::Selection(poly) = without_map.engine.backend().region_requests.last().unwrap().source.clone() else { panic!() };
+        let sub_arc: Vec<Point> = poly.contours()[0].iter().copied().filter(|p| p.y < CENTER - 40.).collect();
+        assert!((mean_radius(&sub_arc) - (RADIUS - 8.)).abs() < 2., "queued subtract stroke kept pen-down None: {}", mean_radius(&sub_arc));
+        land_all_rim(&mut without_map);
+        assert_eq!(without_map.engine.undo_len(), 3);
+        for left in [2, 1, 0] {
+            invoke(&mut without_map, CommandId::Undo);
+            assert_eq!(without_map.engine.undo_len(), left);
+        }
+        assert!(!selected(&without_map));
+
+        let mut with_map = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut with_map, CommandId::ActualPixels);
+        frame(&mut with_map);
+        deliver_rim_map(&mut with_map);
+        draw_rim_hand(&mut with_map, 0., 180.);
+        invoke(&mut with_map, CommandId::InvertSelection);
+        invoke(&mut with_map, CommandId::SelectionSubtract);
+        draw_rim_hand(&mut with_map, 180., 360.);
+        assert!(!with_map.deferred_edits.is_empty());
+
+        with_map.region_tools.outline_map = None;
+        while !selected(&with_map) { assert!(answer_rim(&mut with_map).is_some()); }
+        while with_map.engine.backend().region_requests.is_empty() { assert!(land_rim(&mut with_map)); }
+        let layer_render::RegionSource::Selection(poly) = with_map.engine.backend().region_requests.last().unwrap().source.clone() else { panic!() };
+        let sub_arc: Vec<Point> = poly.contours()[0].iter().copied().filter(|p| p.y < CENTER - 40.).collect();
+        assert!((mean_radius(&sub_arc) - RADIUS).abs() < 2., "queued subtract stroke kept pen-down map: {}", mean_radius(&sub_arc));
+        land_all_rim(&mut with_map);
+        assert_eq!(with_map.engine.undo_len(), 3);
+        for left in [2, 1, 0] {
+            invoke(&mut with_map, CommandId::Undo);
+            assert_eq!(with_map.engine.undo_len(), left);
+        }
+    }
+
+    #[test]
+    fn undo_of_a_layer_move_refuses_a_late_map_and_undo_of_a_selection_keeps_the_map() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+
+        let owner = s.engine.document().working.occurrence.unwrap();
+        let mut moved = s.engine.document().scene().occurrence(owner).unwrap().clone();
+        moved.offset = [12, 0];
+        let edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(moved)).unwrap());
+        s.engine.apply_edit(edit).unwrap();
+        frame(&mut s);
+        let moved_wish = s.engine.backend().outline_map_wish.clone().expect("wish for moved layer");
+
+        invoke(&mut s, CommandId::Undo);
+        s.engine.backend_mut().outline_map_reply = Some(layer_render::OutlineMap {
+            source: moved_wish.source,
+            map: rim_edge_map(moved_wish.region, 768),
+        });
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_none(), "late map for undone layer move is refused");
+        assert!(s.engine.backend().outline_map_wish.is_some());
+
+        deliver_rim_map(&mut s);
+        assert!(s.region_tools.outline_map.is_some());
+        assert!(s.engine.backend().outline_map_wish.is_none());
+        let requests_before = s.engine.backend().outline_map_requests;
+
+        let poly = layer_core::Selection::polygon(vec![
+            Point { x: 100., y: 100. },
+            Point { x: 200., y: 100. },
+            Point { x: 150., y: 200. },
+        ]).unwrap();
+        s.set_mask_coverage(layer_core::SelectionTarget::Current, poly).unwrap();
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_some());
+        invoke(&mut s, CommandId::Undo);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_some(), "undo of a selection only keeps the cached map");
+        assert!(s.engine.backend().outline_map_wish.is_none());
+        assert_eq!(s.engine.backend().outline_map_requests, requests_before);
+    }
+
+    #[test]
+    fn zooming_in_during_a_cornered_lasso_keeps_placed_sides_and_uses_colors_for_new_ones() {
+        let mut s = session(Platform::Gtk);
+        s.discard_closed_document(layer_core::Document::new(
+            layer_core::PortableId::random(), 6144, 6144,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        ));
+        invoke(&mut s, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 28. }).unwrap();
+        s.set_viewport([6144., 6144.], [6144, 6144]).unwrap();
+        s.state.camera.zoom_to(1.).unwrap();
+        s.state.camera.place([3072., 3072.], [3072., 3072.]);
+        frame(&mut s);
+
+        let center = 3072f32;
+        let radius = 200f32;
+        let at_angle = |deg: f32, away: f32| {
+            let a = deg.to_radians();
+            [center + (radius + away) * a.cos(), center + (radius + away) * a.sin()]
+        };
+        let rim_at = |strip: &layer_render::EdgeStrip| -> Vec<[f32; 4]> {
+            let side = strip.side as i32;
+            strip.rows.iter().flat_map(|&[x, y, nx, ny]| (-side..=side).map(move |column| {
+                let away = column as f32 * strip.spacing;
+                let d = ((x + nx * away) - center).hypot((y + ny * away) - center);
+                let inside = if d > radius { 0. } else if d > radius - 8. { 0.28 } else { 1. };
+                [30. + 45. * inside, -10. + 35. * inside, 20. - 50. * inside, 100.]
+            })).collect()
+        };
+        let answer_big = |s: &mut UiSession<Recorder>| -> bool {
+            let Some(request) = std::mem::take(&mut s.engine.backend_mut().strip_requests).pop() else { return false; };
+            s.engine.backend_mut().region_output = Some(layer_render::RegionOutput::EdgeStrip {
+                request_id: request.request_id,
+                colors: rim_at(&request.strip),
+            });
+            frame(s);
+            true
+        };
+
+        let wish = s.engine.backend().outline_map_wish.clone().expect("wish at zoom 1");
+        let [rx, ry, rw, rh] = wish.region;
+        let scale = [768. / rw as f32, 768. / rh as f32];
+        let mut cells = vec![0u8; 768 * 768];
+        for cy in 0..768u32 {
+            let y = ry as f32 + (cy as f32 + 0.5) / scale[1] - 0.5;
+            for cx in 0..768u32 {
+                let x = rx as f32 + (cx as f32 + 0.5) / scale[0] - 0.5;
+                let d = ((x - center).hypot(y - center) - radius).abs();
+                cells[(cy * 768 + cx) as usize] = ((-(d * d) / (2. * 3.6 * 3.6)).exp() * 255.).round().clamp(0., 255.) as u8;
+            }
+        }
+        s.engine.backend_mut().outline_map_reply = Some(layer_render::OutlineMap {
+            source: wish.source,
+            map: std::sync::Arc::new(layer_engine::EdgeMap::new(cells, 768, 768, [rx as f32, ry as f32], scale).unwrap()),
+        });
+        frame(&mut s);
+
+        click(&mut s, at_angle(0., -5.));
+        click(&mut s, at_angle(30., -5.));
+        while answer_big(&mut s) {}
+        let first_side = placed(&s);
+        let first_r = first_side.iter().map(|p| (p.x - center).hypot(p.y - center)).sum::<f32>() / first_side.len() as f32;
+        assert!((first_r - radius).abs() < 2.5, "first side at zoom 1 uses map: {first_r}");
+
+        s.state.camera.zoom_to(4.).unwrap();
+        s.state.camera.place([center, center], [3072., 3072.]);
+        s.state.camera.revision += 1;
+        frame(&mut s);
+        assert!(s.lasso_snap_distance().unwrap() < 8.);
+
+        click(&mut s, at_angle(60., -5.));
+        while answer_big(&mut s) {}
+        let all = placed(&s);
+        assert!(all.starts_with(&first_side), "placed side stays after 4x zoom");
+        let second_side = &all[first_side.len()..];
+        let second_r = second_side.iter().map(|p| (p.x - center).hypot(p.y - center)).sum::<f32>() / second_side.len() as f32;
+        assert!((second_r - (radius - 8.)).abs() < 2.5, "new side after 4x zoom uses colors only: {second_r}");
+        let corner = *all.last().unwrap();
+        let corner_r = (corner.x - center).hypot(corner.y - center);
+        assert!((corner_r - (radius - 8.)).abs() < 2.5, "new corner after 4x zoom uses colors only: {corner_r}");
+    }
+
+    #[test]
+    fn a_turned_off_center_view_wishes_a_region_covering_all_four_corners() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        s.set_viewport([400., 300.], [400, 300]).unwrap();
+        s.state.camera.zoom_to(1.5).unwrap();
+        s.state.camera.rotation = 37f32.to_radians();
+        s.state.camera.place([620., 430.], [200., 150.]);
+        s.state.camera.revision += 1;
+        frame(&mut s);
+
+        let wish = s.engine.backend().outline_map_wish.clone().expect("turned view wishes map");
+        let [rx, ry, rw, rh] = wish.region;
+        let extent = s.engine.document().composition().size;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for corner in [[0., 0.], [400., 0.], [0., 300.], [400., 300.]] {
+            let p = s.state.camera.surface_to_document64(corner);
+            let cx = p[0].clamp(0., f64::from(extent[0]));
+            let cy = p[1].clamp(0., f64::from(extent[1]));
+            assert!(cx >= f64::from(rx) && cx <= f64::from(rx + rw), "corner x {cx} inside [{rx}, {}]", rx + rw);
+            assert!(cy >= f64::from(ry) && cy <= f64::from(ry + rh), "corner y {cy} inside [{ry}, {}]", ry + rh);
+            min_x = min_x.min(cx);
+            min_y = min_y.min(cy);
+            max_x = max_x.max(cx);
+            max_y = max_y.max(cy);
+        }
+        assert!((f64::from(rx) - min_x.floor()).abs() < 1e-6);
+        assert!((f64::from(ry) - min_y.floor()).abs() < 1e-6);
+        assert!((f64::from(rx + rw) - max_x.ceil()).abs() < 1e-6);
+        assert!((f64::from(ry + rh) - max_y.ceil()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn losing_a_map_or_changing_artwork_drops_the_cached_hover_preview() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+
+        click(&mut s, on_disc(0., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let target = on_disc(35., -4.);
+        hover(&mut s, target);
+        while answer_rim(&mut s).is_some() {}
+        let guided_hover = s.selection_outline();
+        let guided_mid: Vec<Point> = guided_hover.iter().copied().filter(|p| p.y > CENTER + 20. && p.y < CENTER + 90.).collect();
+        assert!((mean_radius(&guided_mid) - RADIUS).abs() < 2., "hover used map: {}", mean_radius(&guided_mid));
+
+        let owner = s.engine.document().working.occurrence.unwrap();
+        let mut moved = s.engine.document().scene().occurrence(owner).unwrap().clone();
+        moved.offset = [2, 0];
+        let edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(moved)).unwrap());
+        s.engine.apply_edit(edit).unwrap();
+        frame(&mut s);
+        assert!(answer_rim(&mut s).is_some(), "artwork change invalidates cached hover and re-asks");
+        while answer_rim(&mut s).is_some() {}
+        let plain_hover = s.selection_outline();
+        let plain_mid: Vec<Point> = plain_hover.iter().copied().filter(|p| p.y > CENTER + 20. && p.y < CENTER + 90.).collect();
+        assert!((mean_radius(&plain_mid) - (RADIUS - 8.)).abs() < 2., "re-solved hover uses colors only: {}", mean_radius(&plain_mid));
+    }
+
+    #[test]
+    fn an_animated_drawing_asks_for_no_outline_map_and_keeps_paint_selection_source_unchanged() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        assert!(s.lasso_outline_map(16.).is_some());
+
+        s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "film_grain".into() } }).unwrap();
+        let effect = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Set { layer: occurrence_token(effect), key: "animate".into(), value: layer_core::EffectValue::Toggle(true) },
+        }).unwrap();
+        s.frame(1, 1).unwrap();
+        assert!(s.engine.document().has_animated_effects());
+        assert!(s.engine.backend().outline_map_wish.is_none(), "animated drawing asks for no outline map");
+        assert!(s.lasso_outline_map(16.).is_none(), "animated drawing uses colors alone");
+
+        let before = s.snap_reading_source().unwrap();
+        s.frame(5_000_000_000, 5_000_000_000).unwrap();
+        assert!(s.engine.animation_time() > 0.);
+        let after = s.snap_reading_source().unwrap();
+        assert_eq!(before, after, "Paint selection's reading source is unchanged across animation ticks");
+        assert!(s.engine.backend().outline_map_wish.is_none());
+    }
+
+    #[test]
+    fn hovering_on_a_large_document_skips_redundant_outline_map_syncs() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        for _ in 1..200 {
+            invoke(&mut s, CommandId::AddLayer);
+        }
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        let key_before = s.region_tools.outline_map_key;
+        let reqs_before = s.engine.backend().outline_map_requests;
+        for i in 0..50 {
+            hover(&mut s, on_disc(i as f32, -4.));
+            frame(&mut s);
+        }
+        assert_eq!(s.region_tools.outline_map_key, key_before);
+        assert_eq!(s.engine.backend().outline_map_requests, reqs_before);
+
+        click(&mut s, on_disc(0., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let snapshot_of = |source: &layer_render::RegionSource| -> *const layer_core::SceneSnapshot {
+            match source {
+                layer_render::RegionSource::Scene { snapshot, .. } => std::sync::Arc::as_ptr(snapshot),
+                _ => panic!("expected Scene region source"),
+            }
+        };
+        let mut first_snap = None;
+        for i in 1..=10 {
+            hover(&mut s, on_disc(i as f32 * 4., -4.));
+            let request = s.engine.backend().strip_requests.last().expect("hover strip requested").clone();
+            let ptr = snapshot_of(&request.source);
+            let first = *first_snap.get_or_insert(ptr);
+            assert_eq!(ptr, first, "hover strip {i} must reuse the same SceneSnapshot pointer");
+            assert!(answer_rim(&mut s).is_some());
+            while answer_rim(&mut s).is_some() {}
+            let map_ptr = snapshot_of(&s.region_tools.lines.open().unwrap().map.as_ref().unwrap().source);
+            assert_eq!(map_ptr, first, "open line map must keep the same SceneSnapshot pointer for O(1) checks");
+        }
+
+        let owner = s.engine.document().working.occurrence.unwrap();
+        let mut renamed = s.engine.document().scene().occurrence(owner).unwrap().clone();
+        renamed.name = "Renamed".into();
+        let rename_edit = layer_core::Edit::Occurrence(
+            layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(renamed)).unwrap(),
+        );
+        s.engine.apply_edit(rename_edit).unwrap();
+        frame(&mut s);
+        hover(&mut s, on_disc(50., -4.));
+        let after_rename = snapshot_of(&s.engine.backend().strip_requests.last().unwrap().source);
+        assert_ne!(after_rename, first_snap.unwrap());
+        while answer_rim(&mut s).is_some() {}
+        assert_eq!(snapshot_of(&s.region_tools.lines.open().unwrap().map.as_ref().unwrap().source), after_rename);
+        hover(&mut s, on_disc(56., -4.));
+        assert_eq!(snapshot_of(&s.engine.backend().strip_requests.last().unwrap().source), after_rename);
+        while answer_rim(&mut s).is_some() {}
+
+        let mut moved = s.engine.document().scene().occurrence(owner).unwrap().clone();
+        moved.offset = [6, 0];
+        let edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(moved)).unwrap());
+        s.engine.apply_edit(edit).unwrap();
+        frame(&mut s);
+        assert!(s.region_tools.lines.open().unwrap().map.is_none(), "artwork change invalidates open line map");
+    }
+
+    #[test]
+    fn constrained_first_polygon_tap_preserves_first_down_map_choice() {
+        let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_none());
+
+        send(&mut s, PenPhase::Down, on_disc(0., -4.));
+        s.interaction.modifiers.shift = true;
+        send(&mut s, PenPhase::Up, on_disc(0., -4.));
+        s.interaction.modifiers.shift = false;
+        frame(&mut s);
+        assert!(s.region_tools.lines.open().is_none(), "constrained first tap leaves no open SnappedLine yet");
+
+        deliver_rim_map(&mut s);
+        click(&mut s, on_disc(30., -4.));
+        click(&mut s, on_disc(60., -4.));
+        while answer_rim(&mut s).is_some() {}
+        let arc_without = placed(&s);
+        assert!(
+            (mean_radius(&arc_without) - (RADIUS - 8.)).abs() < 2.,
+            "polygon started without map must stay colors-only even after constrained first tap: {}",
+            mean_radius(&arc_without)
+        );
+        click(&mut s, on_disc(0., -4.));
+        land_all_rim(&mut s);
+
+        let mut s2 = snapping(Platform::Gtk, CommandId::PolygonSelect);
+        invoke(&mut s2, CommandId::ActualPixels);
+        frame(&mut s2);
+        deliver_rim_map(&mut s2);
+
+        send(&mut s2, PenPhase::Down, on_disc(0., -4.));
+        s2.interaction.modifiers.shift = true;
+        send(&mut s2, PenPhase::Up, on_disc(0., -4.));
+        s2.interaction.modifiers.shift = false;
+        s2.region_tools.outline_map = None;
+
+        click(&mut s2, on_disc(30., -4.));
+        click(&mut s2, on_disc(60., -4.));
+        while answer_rim(&mut s2).is_some() {}
+        let arc_with = placed(&s2);
+        assert!(
+            (mean_radius(&arc_with) - RADIUS).abs() < 2.,
+            "polygon started with map must keep first-down map even if cache drops during constrained first tap: {}",
+            mean_radius(&arc_with)
+        );
+    }
+
+    #[test]
+    fn inactive_outline_map_cache_releases_removed_artwork_while_queued_lines_keep_theirs() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        let source = layer_core::color::source::rgba8_source([64, 64], |_, _| [200, 80, 60, 255]);
+        let image = layer_core::Image::from(source);
+        let weak = std::sync::Arc::downgrade(image.storage());
+        let (_photo, edit) = s.engine.document().create_object_layer_edit(
+            "Photo",
+            layer_core::authored::ImageObject::new(image),
+            None,
+            0,
+        ).unwrap();
+        s.layer_edit(edit).unwrap();
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        assert!(s.region_tools.outline_map.is_some());
+        assert!(weak.upgrade().is_some());
+
+        invoke(&mut s, CommandId::Brush);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_some(), "switching away without editing keeps the cache");
+
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::AddLayer);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_none(), "artwork edit while tool is inactive drops cached outline map");
+        assert!(weak.upgrade().is_none(), "dropping idle cache releases old image artwork");
+
+        invoke(&mut s, CommandId::Lasso);
+        frame(&mut s);
+        let source2 = layer_core::color::source::rgba8_source([64, 64], |_, _| [180, 90, 50, 255]);
+        let image2 = layer_core::Image::from(source2);
+        let weak2 = std::sync::Arc::downgrade(image2.storage());
+        let (photo2, edit2) = s.engine.document().create_object_layer_edit(
+            "Photo2",
+            layer_core::authored::ImageObject::new(image2),
+            None,
+            0,
+        ).unwrap();
+        s.layer_edit(edit2).unwrap();
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        draw_rim_hand(&mut s, 0., 180.);
+        assert!(s.region_tools.lines.waiting());
+
+        s.select_brush(layer_core::DefaultBrushPreset::Paintbrush as u32).unwrap();
+        let extra_layer = s.engine.document().move_layers_edit(&[(photo2, [1, 0])]).unwrap();
+        s.engine.apply_edit(extra_layer).unwrap();
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_none(), "idle cache drops on edit");
+        assert!(weak2.upgrade().is_some(), "queued snapped line keeps its own map until settled");
+        land_all_rim(&mut s);
+        while s.engine.document().scene().occurrence(photo2).is_some() {
+            s.engine.undo().unwrap();
+        }
+        invoke(&mut s, CommandId::AddLayer);
+        frame(&mut s);
+        assert!(weak2.upgrade().is_none(), "once queued line finishes and history releases it, old image is released");
+    }
+
+    #[test]
+    fn moving_a_parent_group_invalidates_editing_outline_map_for_child_image_object() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        s.dispatch(UiAction::Layer { action: LayerAction::New { group: true, clipped: false } }).unwrap();
+        let group = s.engine.document().working.occurrence.unwrap();
+        let image = layer_core::authored::ImageObject::new(
+            layer_core::color::source::rgba8_source([64, 64], |_, _| [200, 60, 40, 255]).into(),
+        );
+        let (photo, edit) = s.engine.document().create_object_layer_edit("Photo", image, Some(group), 0).unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(photo), mask: false } }).unwrap();
+        invoke(&mut s, CommandId::SelectionEditing);
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_none());
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(group), mask: false } }).unwrap();
+        let move_edit = s.engine.document().move_layers_edit(&[(group, [24, 0])]).unwrap();
+        s.engine.apply_edit(move_edit).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(photo), mask: false } }).unwrap();
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_some(), "moving only the parent group must invalidate Editing outline map");
+    }
+
+    #[test]
+    fn active_reference_map_releases_removed_unrelated_artwork_and_animation_drops_kept_map() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        invoke(&mut s, CommandId::ActualPixels);
+        let base_layer = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Reference { id: crate::session::occurrence_token(base_layer) } }).unwrap();
+        invoke(&mut s, CommandId::SelectionReference);
+
+        let img1 = layer_core::Image::from(layer_core::color::source::rgba8_source([64, 64], |_, _| [200, 80, 60, 255]));
+        let weak1 = std::sync::Arc::downgrade(img1.storage());
+        let (_photo1, edit1) = s.engine.document().create_object_layer_edit(
+            "Unrelated1",
+            layer_core::authored::ImageObject::new(img1),
+            None,
+            0,
+        ).unwrap();
+        s.layer_edit(edit1).unwrap();
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        let map_ptr = std::sync::Arc::as_ptr(&s.region_tools.outline_map.as_ref().unwrap().2.map);
+        let reqs_before = s.engine.backend().outline_map_requests;
+        assert!(weak1.upgrade().is_some());
+
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::AddLayer);
+        frame(&mut s);
+        assert!(weak1.upgrade().is_none(), "equal kept Reference map must take over the new source and release removed unrelated artwork");
+        let (_, rev, kept) = s.region_tools.outline_map.as_ref().expect("equal Reference map stays cached");
+        assert_eq!(*rev, s.engine.document().revision);
+        assert_eq!(std::sync::Arc::as_ptr(&kept.map), map_ptr);
+        assert_eq!(s.engine.backend().outline_map_requests, reqs_before);
+
+        s.region_tools.outline_map = None;
+        s.region_tools.outline_map_key = None;
+        let img2 = layer_core::Image::from(layer_core::color::source::rgba8_source([64, 64], |_, _| [180, 90, 50, 255]));
+        let weak2 = std::sync::Arc::downgrade(img2.storage());
+        let (_photo2, edit2) = s.engine.document().create_object_layer_edit(
+            "Unrelated2",
+            layer_core::authored::ImageObject::new(img2),
+            None,
+            0,
+        ).unwrap();
+        s.layer_edit(edit2).unwrap();
+        frame(&mut s);
+        let old_wish = s.engine.backend().outline_map_wish.clone().expect("wish holds snapshot with Unrelated2");
+
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::AddLayer);
+        s.engine.backend_mut().outline_map_reply = Some(layer_render::OutlineMap {
+            source: old_wish.source,
+            map: rim_edge_map(old_wish.region, layer_render::OUTLINE_MAP_SIDE),
+        });
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_some());
+        assert!(weak2.upgrade().is_none(), "pickup must take over the current source instead of retaining an older snapshot");
+
+        s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "film_grain".into() } }).unwrap();
+        let effect = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Set {
+                layer: crate::session::occurrence_token(effect),
+                key: "animate".into(),
+                value: layer_core::EffectValue::Toggle(true),
+            },
+        }).unwrap();
+        frame(&mut s);
+        assert!(s.engine.document().has_animated_effects());
+        assert!(s.region_tools.outline_map.is_none(), "turning on animation must drop the unusable kept outline map");
+    }
+
+    #[test]
+    fn enabling_lasso_snap_after_model_load_failure_retries_load() {
+        for tool in [CommandId::Lasso, CommandId::PolygonSelect] {
+            let mut s = session(Platform::Gtk);
+            s.engine.backend_mut().object_weights_loaded = Some(false);
+            invoke(&mut s, tool);
+            invoke(&mut s, CommandId::SelectionSnap);
+            invoke(&mut s, CommandId::ActualPixels);
+            frame(&mut s);
+            let req_id = s.state.requests.iter()
+                .find(|req| matches!(req.kind, HostRequestKind::LoadSelectionModel))
+                .expect("initial load request")
+                .id;
+            s.complete_selection_model_load(req_id, None).unwrap();
+            assert!(s.region_tools.selection_model_failed);
+            frame(&mut s);
+            assert!(
+                !s.state.requests.iter().any(|req| matches!(req.kind, HostRequestKind::LoadSelectionModel)),
+                "{tool:?}: failed model load suppresses retries until Snap is turned on again"
+            );
+
+            invoke(&mut s, CommandId::SelectionSnap);
+            assert!(!s.command(CommandId::SelectionSnap).selected);
+            invoke(&mut s, CommandId::SelectionSnap);
+            assert!(s.command(CommandId::SelectionSnap).selected);
+            assert!(!s.region_tools.selection_model_failed, "{tool:?}: turning Snap on must clear selection_model_failed");
+            frame(&mut s);
+            assert!(
+                s.state.requests.iter().any(|req| matches!(req.kind, HostRequestKind::LoadSelectionModel)),
+                "{tool:?}: re-enabling Snap must request the selection model again"
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_tool_skips_outline_map_sync_after_clearing_previous_wish() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::Brush);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map_key.is_none(), "ordinary painting leaves outline_map_key unset");
+        assert_eq!(s.engine.backend().outline_map_requests, 0);
+
+        invoke(&mut s, CommandId::Lasso);
+        invoke(&mut s, CommandId::SelectionSnap);
+        invoke(&mut s, CommandId::ActualPixels);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map_key.is_some());
+        assert!(s.engine.backend().outline_map_wish.is_some());
+
+        invoke(&mut s, CommandId::Brush);
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_none(), "leaving snapping lasso clears backend wish");
+        assert!(s.region_tools.outline_map_key.is_none(), "leaving snapping lasso clears outline_map_key once");
+    }
+
+    #[test]
+    fn snap_becoming_unavailable_after_edit_cancels_running_outline_map_wish() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        s.set_viewport([400., 400.], [400, 400]).unwrap();
+        s.state.camera.zoom_to(1.).unwrap();
+        s.state.camera.place([300., 300.], [200., 200.]);
+        frame(&mut s);
+        deliver_rim_map(&mut s);
+        assert!(s.region_tools.outline_map.is_some());
+        assert!(s.engine.backend().outline_map_wish.is_none());
+
+        s.state.camera.place([750., 300.], [200., 200.]);
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_some());
+        assert!(s.engine.backend().outline_map_wish.is_some());
+
+        s.engine.backend_mut().region_pixels = Some(1000 * 1000);
+        invoke(&mut s, CommandId::CanvasSize);
+        let id = s.state.layer_tools.canvas_size.as_ref().unwrap().id;
+        s.dispatch(UiAction::CanvasSize { id, action: CanvasSizeAction::Width { value: 2000. } }).unwrap();
+        s.dispatch(UiAction::CanvasSize { id, action: CanvasSizeAction::Apply }).unwrap();
+        frame(&mut s);
+        assert!(s.region_tools.outline_map.is_none());
+        assert!(
+            s.engine.backend().outline_map_wish.is_none(),
+            "Snap becoming unavailable after resize must cancel the running outline map wish"
+        );
+    }
+
+    #[test]
+    fn a_moving_view_keeps_its_outline_map_and_asks_for_nothing() {
+        let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+        s.set_viewport([400., 400.], [400, 400]).unwrap();
+        s.state.camera.zoom_to(1.).unwrap();
+        s.state.camera.place([300., 300.], [200., 200.]);
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_some());
+
+        let _ = s.quick_pinch_from(s.state.camera.clone(), false, 10);
+        assert!(s.animating_view());
+        for step in 1..=5 {
+            s.state.camera.place([300. + step as f32 * 40., 300.], [200., 200.]);
+            frame(&mut s);
+            assert!(s.engine.backend().outline_map_wish.is_none());
+            assert!(s.region_tools.outline_map_key.is_none(), "a moving view compares no pictures");
+        }
+
+        s.navigation.pinch = None;
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_some());
+        deliver_rim_map(&mut s);
+        let map_ptr = std::sync::Arc::as_ptr(&s.region_tools.outline_map.as_ref().unwrap().2.map);
+
+        let _ = s.quick_pinch_from(s.state.camera.clone(), false, 10);
+        assert!(s.animating_view());
+        for step in 1..=5 {
+            s.state.camera.place([500. + step as f32 * 40., 300.], [200., 200.]);
+            frame(&mut s);
+            assert!(s.engine.backend().outline_map_wish.is_none());
+            assert!(s.region_tools.outline_map_key.is_none(), "a moving view compares no pictures");
+        }
+        assert_eq!(
+            std::sync::Arc::as_ptr(&s.region_tools.outline_map.as_ref().expect("cached map kept while moving").2.map),
+            map_ptr
+        );
+
+        s.navigation.pinch = None;
+        frame(&mut s);
+        assert!(s.engine.backend().outline_map_wish.is_some(), "stopping outside cached map requests a new wish");
+    }
 }

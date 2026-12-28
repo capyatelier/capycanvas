@@ -8578,6 +8578,169 @@ fn a_waiting_snap_stroke_outlives_a_failed_load_and_counts_its_shaders_after_a_g
 }
 
 #[test]
+fn outline_map_reply_demands_frame_work_and_session_holds_map_after_one_frame() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        256,
+        256,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    let (mut worker, commands, _chrome, reply) = channels(document.composition().color);
+    let report = worker.report.clone();
+    let in_flight = worker.in_flight.clone();
+    worker.snapshot_gpu = Some(
+        WgpuRasterizer::new_native_headless(document.composition().color)
+            .unwrap()
+            .snapshot_gpu(),
+    );
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
+    let mut session = layer_ui::UiSession::new(worker, document, [256, 256], layer_ui::Platform::Gtk).unwrap();
+    let doc_snap = session.engine().document().clone();
+    let brush_snap = session.engine().brush().clone();
+    session.renderer_mut().prepare_startup(doc_snap, brush_snap, false).unwrap();
+    session.renderer_mut().startup.brush_ready = true;
+
+    for command in [layer_ui::CommandId::Lasso, layer_ui::CommandId::SelectionSnap, layer_ui::CommandId::ActualPixels] {
+        session.dispatch(layer_ui::UiAction::Invoke { command }).unwrap();
+    }
+    session.frame(10_000_000, 10_000_000).unwrap();
+    for _ in commands.try_iter() {}
+    in_flight.store(0, Ordering::Release);
+    report.settled.store(true, Ordering::Release);
+
+    let wish = session.renderer_mut().outline_map_wish.clone().expect("lasso snap sets outline map wish");
+    let generation = session.renderer_mut().outline_map_generation;
+    assert_eq!(session.renderer_mut().next_frame(), FrameDemand::Wait);
+
+    let map = layer_render::OutlineMap {
+        source: wish.source,
+        map: Arc::new(
+            layer_render::EdgeMap::new(
+                vec![180; 768 * 768],
+                768,
+                768,
+                [wish.region[0] as f32, wish.region[1] as f32],
+                [768. / wish.region[2] as f32, 768. / wish.region[3] as f32],
+            )
+            .unwrap(),
+        ),
+    };
+    reply.send(Reply::OutlineMap(generation, map)).unwrap();
+    let _ = session.renderer_mut().ready();
+    assert_eq!(
+        session.renderer_mut().next_frame(),
+        FrameDemand::Work,
+        "an arrived outline map reply must demand a canvas frame while at rest"
+    );
+
+    session.frame(20_000_000, 20_000_000).unwrap();
+    in_flight.store(0, Ordering::Release);
+    assert!(
+        session.renderer_mut().outline_map_wish.is_none(),
+        "one frame later the session holds the map and clears its wish"
+    );
+    assert_eq!(session.renderer_mut().next_frame(), FrameDemand::Wait);
+}
+
+#[test]
+fn late_outline_map_for_old_wish_is_dropped_and_pause_keeps_generation() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        256,
+        256,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    let (mut worker, _commands, _chrome, reply) = channels(document.composition().color);
+    let source = layer_render::RegionSource::Scene {
+        snapshot: document.snapshot(),
+        scope: layer_core::SceneScope::All,
+    };
+    let wish_a = layer_render::OutlineMapWish { source: source.clone(), region: [0, 0, 256, 256], paused: false };
+    let wish_a_paused = layer_render::OutlineMapWish { paused: true, ..wish_a.clone() };
+    let wish_b = layer_render::OutlineMapWish { source: source.clone(), region: [16, 16, 200, 200], paused: false };
+
+    worker.prepare_outline_map(Some(&wish_a));
+    let gen_a = worker.outline_map_generation;
+    worker.prepare_outline_map(Some(&wish_a_paused));
+    assert_eq!(worker.outline_map_generation, gen_a, "pausing must preserve outline map generation");
+
+    worker.prepare_outline_map(Some(&wish_b));
+    let gen_b = worker.outline_map_generation;
+    assert_ne!(gen_b, gen_a, "changing wish target must advance generation");
+
+    let make_map = |region: [u32; 4]| layer_render::OutlineMap {
+        source: source.clone(),
+        map: Arc::new(
+            layer_render::EdgeMap::new(
+                vec![200; 16 * 16],
+                16,
+                16,
+                [region[0] as f32, region[1] as f32],
+                [16. / region[2] as f32, 16. / region[3] as f32],
+            )
+            .unwrap(),
+        ),
+    };
+    reply.send(Reply::OutlineMap(gen_a, make_map(wish_a.region))).unwrap();
+    let _ = worker.ready();
+    assert_eq!(worker.next_frame(), FrameDemand::Wait, "late map A must not demand frame work");
+    assert!(worker.take_outline_map().is_none(), "late map A after wish for B must not be delivered");
+
+    reply.send(Reply::OutlineMap(gen_b, make_map(wish_b.region))).unwrap();
+    let _ = worker.ready();
+    assert_eq!(worker.next_frame(), FrameDemand::Work, "current map B must demand frame work");
+    let delivered = worker.take_outline_map().expect("current map B is delivered");
+    assert!(delivered.map.covers_region(wish_b.region));
+    assert_eq!(worker.next_frame(), FrameDemand::Wait);
+}
+
+#[test]
+fn stopped_native_client_drops_outline_wish_and_reply() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        128,
+        128,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    let source = layer_render::RegionSource::Scene {
+        snapshot: document.snapshot(),
+        scope: layer_core::SceneScope::All,
+    };
+    let wish = layer_render::OutlineMapWish { source: source.clone(), region: [0, 0, 128, 128], paused: false };
+    let make_map = || layer_render::OutlineMap {
+        source: source.clone(),
+        map: Arc::new(
+            layer_render::EdgeMap::new(vec![200; 16 * 16], 16, 16, [0., 0.], [16. / 128., 16. / 128.]).unwrap(),
+        ),
+    };
+
+    for via_error in [false, true] {
+        let (mut worker, _commands, _chrome, reply) = channels(document.composition().color);
+        worker.prepare_outline_map(Some(&wish));
+        let generation = worker.outline_map_generation;
+        reply.send(Reply::OutlineMap(generation, make_map())).unwrap();
+        let _ = worker.ready();
+        assert!(worker.outline_map_wish.is_some());
+        assert!(worker.outline_map.is_some());
+        assert_eq!(worker.next_frame(), FrameDemand::Work);
+
+        if via_error {
+            reply.send(Reply::Error("device lost".into())).unwrap();
+            assert!(worker.ready().is_err());
+        } else {
+            drop(worker.stop());
+        }
+        assert!(worker.outline_map_wish.is_none(), "via_error={via_error}: stopped client must drop outline wish");
+        assert!(worker.outline_map.is_none(), "via_error={via_error}: stopped client must drop outline reply");
+        assert_ne!(
+            worker.next_frame(),
+            FrameDemand::Work,
+            "via_error={via_error}: stopped client must not demand a pickup frame for a retired outline map"
+        );
+    }
+}
+
+#[test]
 fn rotation_route_selection_and_rejected_present_preserve_all_commit_invariants() {
     #[derive(Default)]
     struct GateCounts {
@@ -9033,4 +9196,37 @@ fn android_placement_key_gating_and_pure_turn_buffer_reuse() {
     assert_eq!(presents.load(Ordering::Acquire), presents_after_dt7 + 2, "matching idle Gallery frame commits immediately");
     assert_eq!(chrome.committed.lock().unwrap().len(), committed_after_dt7 + 2);
     assert_eq!(worker.shown_chrome, f9_idle.revision);
+}
+
+#[test]
+fn command_waiting_checks_ready_deferred_head_when_inbox_is_empty() {
+    let (commands, receiver) = inbox();
+    let mut deferred = VecDeque::new();
+    assert!(!receiver.command_waiting(&deferred, true, false));
+
+    deferred.push_back(Command::OutlineMap(1, None));
+    assert!(
+        receiver.command_waiting(&deferred, true, false),
+        "empty inbox with a ready deferred command must count as a waiting command"
+    );
+    assert!(
+        !receiver.command_waiting(&deferred, false, false),
+        "held deferred queue must not count as ready"
+    );
+
+    deferred.clear();
+    deferred.push_back(Command::LaunchFrame(Some(LaunchRequest::new(7, 3))));
+    assert!(
+        !receiver.command_waiting(&deferred, true, true),
+        "deferred head not ready while frames are pending must return false"
+    );
+    assert!(
+        receiver.command_waiting(&deferred, true, false),
+        "deferred LaunchFrame becomes waiting once pending frames clear"
+    );
+
+    commands.send(Command::DisplayRate(60)).unwrap();
+    assert!(receiver.command_waiting(&deferred, false, true), "inbox command always counts as waiting");
+    deferred.clear();
+    assert!(receiver.command_waiting(&deferred, true, false));
 }

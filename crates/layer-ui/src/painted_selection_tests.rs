@@ -1466,4 +1466,61 @@ mod painted_selection_checks {
         s.frame(7, 7).unwrap();
         assert!(s.engine.document().working.selection.is_some());
     }
+
+    #[test]
+    fn editing_a_vector_shape_changes_paint_selection_reading_content() {
+        use layer_core::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+        let shape = {
+            let geometry = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([10., 10.]), Anchor::corner([50., 80.])], false)]).unwrap();
+            let paint = Paint::color(layer_core::color::RgbColor::BLACK);
+            VectorObject::from_records(vec![Record::Path(PathItem::new(
+                ItemId(1), std::sync::Arc::new(geometry), std::sync::Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(paint, 2.))])),
+            ))])
+        };
+        let mut s = session(Platform::Gtk);
+        let (layer, edit) = s.engine.document().create_vector_layer_edit("Shapes", shape, None, 0).unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        let handle = s.engine.document().scene().vector_handle(layer).unwrap();
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(1, 1).unwrap();
+        let before = s.engine.backend().object_reading_preparation.clone().unwrap();
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Clear { id: crate::session::occurrence_token(layer) } }).unwrap();
+        assert_eq!(s.engine.document().scene().vector_handle(layer), Some(handle));
+        s.frame(2, 2).unwrap();
+        let after = s.engine.backend().object_reading_preparation.clone().unwrap();
+        assert_ne!(before, after);
+        assert!(!before.same_content(&after), "same-handle vector shape edit must invalidate Paint selection reading");
+    }
+
+    #[test]
+    fn moving_a_parent_group_invalidates_editing_paint_selection_reading_for_an_image_object() {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::Layer { action: LayerAction::New { group: true, clipped: false } }).unwrap();
+        let group = s.engine.document().working.occurrence.unwrap();
+        let image = layer_core::authored::ImageObject::new(
+            layer_core::color::source::rgba8_source([16, 16], |_, _| [200, 60, 40, 255]).into(),
+        );
+        let (photo, edit) = s.engine.document().create_object_layer_edit("Photo", image, Some(group), 0).unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(photo), mask: false } }).unwrap();
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        invoke(&mut s, CommandId::SelectionEditing);
+        s.frame(1, 1).unwrap();
+        let before = s.engine.backend().object_reading_preparation.clone().unwrap();
+        assert!(matches!(before, layer_render::RegionSource::Scene { scope: layer_core::SceneScope::RawObjects(id), .. } if id == photo));
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(group), mask: false } }).unwrap();
+        let move_edit = s.engine.document().move_layers_edit(&[(group, [24, 0])]).unwrap();
+        s.engine.apply_edit(move_edit).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(photo), mask: false } }).unwrap();
+        s.frame(2, 2).unwrap();
+        let after = s.engine.backend().object_reading_preparation.clone().unwrap();
+        assert_ne!(before, after);
+        assert!(!before.same_content(&after), "moving the parent group must invalidate Editing reading for an image object child");
+    }
 }

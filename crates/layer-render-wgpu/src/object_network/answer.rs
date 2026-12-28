@@ -540,14 +540,7 @@ impl WgpuRasterizer {
         }
         let progress = {
             let refs: [&wgpu::Buffer; D_SLOTS] = std::array::from_fn(|i| &job.bufs[i]);
-            job.run.step_work(
-                &self.device,
-                &self.queue,
-                &self.compilation,
-                crate::compile::Class::Visible,
-                &refs,
-                "object network answer",
-            )?
+            job.run.step_work(self, crate::compile::Class::Visible, &refs, "object network answer", None)?
         };
         if let Some(p) = progress {
             self.metrics.command_passes += p.command_passes;

@@ -1107,7 +1107,10 @@ impl WgpuRasterizer {
                 return Some(state);
             }
         }
-        self.object_reading_outstanding()
+        if let Some(state) = self.object_prefetch_outstanding() {
+            return (state != frame_demand::Outstanding::Runnable).then_some(state);
+        }
+        None
     }
     pub(super) fn region_results_awaited(&self) -> bool {
         self.regions.as_ref().is_some_and(|r| r.pending.is_some() || r.running.is_some()

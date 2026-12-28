@@ -2,8 +2,10 @@
 
 Paint selection's **Snap to edges** uses a small neural network that runs on the
 device. It looks at the picture and at what you painted, and answers one question:
-which pixels belong to the thing you painted over. It never makes or changes
-pixels, and nothing leaves the device.
+which pixels belong to the thing you painted over. The lasso tools use the same
+network to find outlines: a small extra part marks where things in the picture end,
+and the line you draw follows those marks. It never makes or changes pixels, and
+nothing leaves the device.
 
 This folder holds everything needed to train it again: the scripts, the list of
 every training picture, and the weights it starts from.
@@ -15,6 +17,8 @@ every training picture, and the weights it starts from.
 | `outline_with_teacher.py`, `build_index.py` | Outline the pictures and collect usable ones |
 | `examples.py`, `strokes.py`, `selecting.py`, `edge.py` | Make examples, paint strokes, and pick and trace the answer as the app does |
 | `model.py`, `shrink.py`, `train.py`, `recipe.json` | The network, 4-bit rounding, training and its settings |
+| `train_outline.py`, `outline-recipe.json` | Training of the outline part and its settings |
+| `blend.py` | Averages the outline parts of two trainings |
 | `evaluate.py` | Scores a set of weights |
 | `export.py` | Packs weights into the file the app ships |
 | `weights/` | The weights training starts from, and the trained ones |
@@ -30,14 +34,22 @@ venv/bin/python download.py pictures
 venv/bin/python outline_with_teacher.py pictures
 venv/bin/python build_index.py pictures 8
 venv/bin/python train.py recipe.json
-venv/bin/python evaluate.py weights/trained.safetensors result.json
-venv/bin/python export.py weights/trained.safetensors
+venv/bin/python train_outline.py outline-recipe.json '{ "rough_moves": 0, "result": "weights/unmoved.safetensors" }'
+venv/bin/python train_outline.py outline-recipe.json
+venv/bin/python blend.py weights/unmoved.safetensors weights/with-outlines.safetensors 0.75 weights/blended.safetensors
+venv/bin/python evaluate.py weights/blended.safetensors result.json
+venv/bin/python export.py weights/blended.safetensors weights/blended.bin
 ```
 
-`weights/trained.safetensors` is the new network. The one the app ships is
-`weights/selection.safetensors`; its file records the recipe and the SHA-256 of the
-weights and picture list it was trained with. A new run comes out close to it, not
-identical: graphics cards round differently and each worker draws its own examples.
+`train.py` makes `weights/trained.safetensors`. `train_outline.py` adds the outline
+part and changes nothing else, so Paint selection gives the same answers with or
+without it. A new run comes out close to the shipped one, not identical: graphics
+cards round differently and each worker draws its own examples.
+
+The network the app ships is `weights/selection.safetensors`. The file records the
+recipe of each training and the SHA-256 of the weights and picture list it used. Both
+outline trainings started from this file as it was before it had an outline part
+(SHA-256 `35f8664cd786…`). `export.py` without a second name writes the app's file.
 
 Tests: `venv/bin/python -m unittest discover -s tests`.
 
@@ -67,11 +79,22 @@ venv/bin/python train.py recipe.json '{
   "steps": 2000, "rate": 0.00004 }'
 ```
 
+The result has no outline part, so the lassos would follow colors alone. To add one:
+
+```sh
+venv/bin/python train_outline.py outline-recipe.json '{
+  "pictures": "my-pictures", "mix": { "mine": 1, "composed": 0 },
+  "start": "weights/mine.safetensors", "result": "weights/mine-outlines.safetensors" }'
+```
+
 ## How it was trained
 
 The starting point is [MobileSAM](https://github.com/ChaoningZhang/MobileSAM), an
 open-weight model. We added inputs for the painted area, two connections that keep
-fine edges, and a smaller decoder, and rounded the weights to 4 bits.
+fine edges, and a smaller decoder. Most large layers are rounded to 4 bits, smaller
+ones and those that enlarge the picture to 8, and the smallest keep 16 or 32.
+
+### The selection part
 
 Strokes are always simulated. Nine pictures in ten are real photos and artwork; the
 rest are put together from cutouts.
@@ -86,6 +109,31 @@ rest are put together from cutouts.
 Training strokes add and remove. The examples with a part start from something already
 selected: the whole subject, the part alone, or the subject without it. That teaches
 taking a head off a figure and putting it back.
+
+### The outline part
+
+`train_outline.py` keeps the finished network as it is and trains 120,000 more
+weights (0.12 MB in the app) that read its inner layers. For each
+pixel of the picture, shrunk to 768 pixels, they answer how likely an outline passes
+there. The target is a thin line on the subject's rim, plus the rim of the whole
+subject when the example is a part. The pictures are the same, in other shares: 35 %
+cutouts, 25 % photos, 25 % paintings and 15 % parts. The average error 14 pixels or
+more inside the subject counts 2.5 times as much as the average error that far
+outside, to keep out stripes, folds and highlights.
+
+Outlines drawn by people or made by a model are often a pixel or two off. They count
+0.15 as much as the exact ones from cutouts. Training can also redraw them first, at
+most 3 pixels away (`rough_moves`), so that they separate the colors on both sides
+better and stay smooth. The idea of correcting outlines during training is from
+[STEAL](https://arxiv.org/abs/1904.07934); the method is our own. It gives finer
+lines on sharp edges and slightly worse ones where the edge is soft or drawn loosely.
+The shipped part is an average: a quarter from a training that doesn't redraw them,
+three quarters from one that does.
+
+When the view rests, the app reads the part of the drawing that is on screen, in the
+layers the lasso looks at, and keeps the map. The lasso then looks for the cheapest
+path near the pen: along color steps, where the map agrees, and not far from the
+hand. Without a map it uses the colors alone.
 
 ## Where the pictures come from
 
@@ -104,10 +152,12 @@ scores only pictures from that part.
 
 ## Scores
 
-On the 341 final test pictures, how closely the selection matches the right answer,
-where 1 is exact:
+### Paint selection
 
-| Selecting from nothing | Pictures | After 1 stroke | After 3 strokes |
+The final test has 341 subjects and parts in 308 pictures. How closely the selection
+matches the right answer, where 1 is exact:
+
+| Selecting from nothing | Subjects | After 1 stroke | After 3 strokes |
 | --- | ---: | ---: | ---: |
 | Art | 95 | 0.92 | 0.95 |
 | Nature and objects | 25 | 0.89 | 0.94 |
@@ -123,9 +173,31 @@ where 1 is exact:
 Taking a part off is the weakest and the first thing to improve.
 
 Strokes are simulated: each one is drawn inside the largest remaining mistake, which
-needs the right answer. Outlines of photos were drawn by people for Open Images; the
-others were made by the models above. `--set tuning` is what we compared versions on.
-`--set final` was scored once, with the shipped weights.
+needs the right answer. The photos' outlines were drawn by people for Open Images,
+except those of 33 parts; the rest were made by the models above. `--set tuning` is
+what we compared versions on. `--set final` was scored once, with the shipped weights.
+
+### Lassos
+
+How much of a snapped line lies within 1.5 screen pixels of the right outline, for a
+quick and a careful hand:
+
+| Tracing a subject | Pictures | App before | Colors alone, now | With the outline part |
+| --- | ---: | ---: | ---: | ---: |
+| Drawings and paintings | 100 | 71.9 / 74.4 % | 78.4 / 80.4 % | 89.7 / 91.5 % |
+| Photos, outlines drawn by hand | 200 | 71.2 / 74.4 % | 76.0 / 79.1 % | 85.0 / 87.7 % |
+| Photos, exact outlines | 400 | 81.7 / 85.3 % | 88.8 / 91.1 % | 95.1 / 96.6 % |
+
+Two targets were missed. With a careful hand, drawings had to reach 92 % and photos
+with outlines drawn by hand 88 %.
+
+Zoomed in four times, photos with outlines drawn by hand reach 65 %, against 56 % in
+the app before. In 30 of those 197 the line got worse by more than 2 points.
+
+The hand is simulated: it wavers about 5 pixels when quick and 1 pixel when careful.
+The pictures were scored once, with the shipped weights, and none were used in
+training. They come from research collections, some of which don't allow us to pass
+them on, so neither they nor this test's script are in this folder.
 
 ## License
 

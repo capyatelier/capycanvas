@@ -1,13 +1,13 @@
 use super::snap::{Dispatch as SnapDispatch, DispatchGrid};
 use super::steps::{
-    ACT_GELU, ACT_NONE, Builder, ConvOp, DenseOp, Dispatch, DwOp, EncodeCtx, LN2D_EPS, LN_EPS,
-    LnOp, PASS_OVERHEAD_SECS, PipeKey, Pipelines, RES_NONE, RES_POST_ACT, RES_PRE_ACT, SimpleOp,
-    Slot, Step, StepRunner, TARGET_SUB_SECS, WindowAttnOp, WorkKind, encode_steps, pad_to_window,
-    pipelines,
+    ACT_GELU, ACT_NONE, Builder, ConvOp, ConvTOp, DenseOp, Dispatch, DwOp, EncodeCtx, LN2D_EPS,
+    LN_EPS, LnOp, PASS_OVERHEAD_SECS, PipeKey, Pipelines, RES_NONE, RES_POST_ACT, RES_PRE_ACT,
+    SimpleOp, Slot, Step, StepRunner, TARGET_SUB_SECS, WindowAttnOp, WorkKind, encode_steps,
+    pad_to_window, pipelines,
 };
 use super::weights::{
-    EMB_DIM, IMG_SIZE, PATCH0_C, S2, S4, S8, S16, STAGE_DEPTHS, STAGE_HEADS, STAGE_WINS, UP0_C,
-    UP3_C, WIDTHS, Weights, small_shape,
+    EMB_DIM, IMG_SIZE, OUTLINE_CELLS_C, OUTLINE_FINE_C, OUTLINE_MEDIUM_C, PATCH0_C, S2, S4, S8,
+    S16, STAGE_DEPTHS, STAGE_HEADS, STAGE_WINS, UP0_C, UP3_C, WIDTHS, Weights, small_shape,
 };
 use crate::{
     FramePacket, GpuRasterError, PAGE_SIZE, PipelineDevice, PixelRect, SceneScope, WgpuRasterizer,
@@ -28,6 +28,8 @@ const R_EMB: Slot = 4;
 const R_PE: Slot = 5;
 const R_SKIP4: Slot = 6;
 const R_SKIP8: Slot = 7;
+const R_FINE: Slot = 8;
+const R_MEDIUM: Slot = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadingStatus {
@@ -55,6 +57,8 @@ pub(super) struct ReadingSizes {
     pub(super) emb: u64,
     pub(super) skip4: u64,
     pub(super) skip8: u64,
+    pub(super) fine: u64,
+    pub(super) medium: u64,
 }
 
 impl ReadingSizes {
@@ -66,11 +70,17 @@ impl ReadingSizes {
         let emb = u64::from(S16) * u64::from(S16) * u64::from(EMB_DIM) * eb;
         let skip4 = u64::from(S4) * u64::from(S4) * u64::from(UP3_C) * eb;
         let skip8 = u64::from(S8) * u64::from(S8) * u64::from(UP0_C) * eb;
-        Self { a, b, x, emb, skip4, skip8 }
+        let fine = u64::from(S4) * u64::from(S4) * u64::from(OUTLINE_FINE_C) * eb;
+        let medium = u64::from(S8) * u64::from(S8) * u64::from(OUTLINE_MEDIUM_C) * eb;
+        Self { a, b, x, emb, skip4, skip8, fine, medium }
     }
 
     pub(super) fn retained(&self) -> u64 {
         self.emb * 2 + self.skip4 + self.skip8
+    }
+
+    pub(super) fn outline_peak(&self) -> u64 {
+        self.a + self.b + self.x * 2 + self.emb + self.fine + self.medium
     }
 
     fn max_buffer(&self) -> u64 {
@@ -194,22 +204,24 @@ fn push_block(
     Ok(())
 }
 
-pub(super) fn push_neural_steps(b: &mut Builder<'_>) -> Result<(), GpuRasterError> {
+pub(super) fn push_neural_steps(b: &mut Builder<'_>, outline: bool, valid: [u32; 2]) -> Result<(), GpuRasterError> {
     let a_bytes = ReadingSizes::for_elem(b.elem_bytes).a;
-    b.simple(
-        SimpleOp {
-            key: PipeKey::PromptPeGrid,
-            size: [EMB_DIM / 4, S16, 0, 0],
-            aux: [b.get("prompt.pe_gaussian")?.data_v2(), 0, 0, 0],
-            values: [0.0; 4],
-            in0: None,
-            use_weights: true,
-            in2: None,
-            out: R_PE,
-            groups: [(EMB_DIM / 8).div_ceil(32), (S16 * S16).div_ceil(2)],
-        },
-        0.002,
-    );
+    if !outline {
+        b.simple(
+            SimpleOp {
+                key: PipeKey::PromptPeGrid,
+                size: [EMB_DIM / 4, S16, 0, 0],
+                aux: [b.get("prompt.pe_gaussian")?.data_v2(), 0, 0, 0],
+                values: [0.0; 4],
+                in0: None,
+                use_weights: true,
+                in2: None,
+                out: R_PE,
+                groups: [(EMB_DIM / 8).div_ceil(32), (S16 * S16).div_ceil(2)],
+            },
+            0.002,
+        );
+    }
     b.conv(ConvOp {
         pair: b.pair("image_encoder.patch_embed.seq.0")?, h_in: IMG_SIZE, w_in: IMG_SIZE,
         h_out: S2, w_out: S2, c_in: 3, c_out: PATCH0_C, ksz: 3, stride: 2,
@@ -226,7 +238,11 @@ pub(super) fn push_neural_steps(b: &mut Builder<'_>) -> Result<(), GpuRasterErro
         push_mbconv_strips(b, &format!("image_encoder.layers.0.blocks.{i}"), S4, WIDTHS[0], [cur, other])?;
         std::mem::swap(&mut cur, &mut other);
     }
-    b.linear("mask_decoder.skip4", [S4 * S4, UP3_C, WIDTHS[0]], ACT_NONE, cur, R_SKIP4)?;
+    if outline {
+        b.linear("outline_decoder.fine", [S4 * S4, OUTLINE_FINE_C, WIDTHS[0]], ACT_NONE, cur, R_FINE)?;
+    } else {
+        b.linear("mask_decoder.skip4", [S4 * S4, UP3_C, WIDTHS[0]], ACT_NONE, cur, R_SKIP4)?;
+    }
 
     push_merge(b, "image_encoder.layers.0.downsample", [S4, WIDTHS[0], WIDTHS[1], 2], [cur, other])?;
     std::mem::swap(&mut cur, &mut other);
@@ -244,7 +260,11 @@ pub(super) fn push_neural_steps(b: &mut Builder<'_>) -> Result<(), GpuRasterErro
             push_block(b, &format!("image_encoder.layers.{stage}.blocks.{i}"), [side, c, heads, win], [cur, other], a_bytes)?;
         }
         if emit_skip8 {
-            b.linear("mask_decoder.skip8", [S8 * S8, UP0_C, WIDTHS[1]], ACT_NONE, cur, R_SKIP8)?;
+            if outline {
+                b.linear("outline_decoder.medium", [S8 * S8, OUTLINE_MEDIUM_C, WIDTHS[1]], ACT_NONE, cur, R_MEDIUM)?;
+            } else {
+                b.linear("mask_decoder.skip8", [S8 * S8, UP0_C, WIDTHS[1]], ACT_NONE, cur, R_SKIP8)?;
+            }
         }
         if down_stride > 0 {
             let dst = if down_stride == 2 { other } else { cur };
@@ -263,6 +283,49 @@ pub(super) fn push_neural_steps(b: &mut Builder<'_>) -> Result<(), GpuRasterErro
         act: ACT_NONE, in0: R_B, out: R_A,
     });
     b.norm_same("image_encoder.neck.3", [S16, S16, EMB_DIM], ACT_NONE, LN2D_EPS, (R_A, None, R_EMB))?;
+    if outline {
+        b.conv_t(ConvTOp {
+            pair: b.pair("outline_decoder.widen")?, h_in: S16, w_in: S16,
+            c_in: EMB_DIM, c_out: OUTLINE_MEDIUM_C, act: ACT_GELU,
+            in0: R_EMB, skip: R_MEDIUM, out: R_A,
+        });
+        b.conv_t(ConvTOp {
+            pair: b.pair("outline_decoder.widen_again")?, h_in: S8, w_in: S8,
+            c_in: OUTLINE_MEDIUM_C, c_out: OUTLINE_FINE_C, act: ACT_GELU,
+            in0: R_A, skip: R_FINE, out: R_B,
+        });
+        b.conv(ConvOp {
+            pair: b.pair("outline_decoder.smooth.0")?, h_in: S4, w_in: S4, h_out: S4, w_out: S4,
+            c_in: OUTLINE_FINE_C, c_out: OUTLINE_FINE_C, ksz: 3, stride: 1,
+            act: ACT_GELU, in0: R_B, out: R_A,
+        });
+        b.conv(ConvOp {
+            pair: b.pair("outline_decoder.smooth.1")?, h_in: S4, w_in: S4, h_out: S4, w_out: S4,
+            c_in: OUTLINE_FINE_C, c_out: OUTLINE_FINE_C, ksz: 3, stride: 1,
+            act: ACT_GELU, in0: R_A, out: R_B,
+        });
+        b.conv(ConvOp {
+            pair: b.pair("outline_decoder.smooth.2")?, h_in: S4, w_in: S4, h_out: S4, w_out: S4,
+            c_in: OUTLINE_FINE_C, c_out: OUTLINE_FINE_C, ksz: 3, stride: 1,
+            act: ACT_GELU, in0: R_B, out: R_A,
+        });
+        b.linear("outline_decoder.cells", [S4 * S4, OUTLINE_CELLS_C, OUTLINE_FINE_C], ACT_NONE, R_A, R_B)?;
+        let n_words = (valid[0] * valid[1]).div_ceil(4);
+        b.simple(
+            SimpleOp {
+                key: PipeKey::OutlinePack,
+                size: [valid[0], valid[1], S4, 0],
+                aux: [0; 4],
+                values: [0.0; 4],
+                in0: Some(R_B),
+                use_weights: false,
+                in2: None,
+                out: R_A,
+                groups: [n_words.div_ceil(64), 1],
+            },
+            0.004,
+        );
+    }
     Ok(())
 }
 
@@ -289,47 +352,45 @@ pub(super) fn preprocess_dst_range(tx0: u32, tw: u32, src_len: u32, dst_len: u32
 
 fn reading_bufs<'a>(
     scratch: &'a [Option<wgpu::Buffer>; 4],
-    emb: &'a wgpu::Buffer,
-    pe: &'a wgpu::Buffer,
-    skip4: &'a wgpu::Buffer,
-    skip8: &'a wgpu::Buffer,
+    kept: &'a [Option<wgpu::Buffer>; 6],
     dummy: &'a wgpu::Buffer,
-) -> [&'a wgpu::Buffer; 8] {
-    [
-        scratch[R_A].as_ref().unwrap_or(dummy),
-        scratch[R_B].as_ref().unwrap_or(dummy),
-        scratch[R_X].as_ref().unwrap_or(dummy),
-        scratch[R_ALT].as_ref().unwrap_or(dummy),
-        emb,
-        pe,
-        skip4,
-        skip8,
-    ]
+) -> [&'a wgpu::Buffer; 10] {
+    std::array::from_fn(|i| {
+        let slot = if i < 4 { &scratch[i] } else { &kept[i - 4] };
+        slot.as_ref().unwrap_or(dummy)
+    })
+}
+
+pub(super) type ReservationHold = Arc<(layer_core::MemoryReservation, Arc<()>)>;
+
+pub(super) fn hold_reservation(reservation: layer_core::MemoryReservation) -> (ReservationHold, std::sync::Weak<()>) {
+    let marker = Arc::new(());
+    let retired = Arc::downgrade(&marker);
+    (Arc::new((reservation, marker)), retired)
 }
 
 pub(super) struct ReadingJob {
     pub(super) run: StepRunner,
+    outline: bool,
     revision: u64,
     region: [u32; 4],
     scope: Option<SceneScope>,
     source: Option<layer_render::RegionSource>,
     frame: Option<Arc<artwork::Frame>>,
     frame_eval: Option<Arc<artwork::Frame>>,
-    valid: [u32; 2],
+    pub(super) valid: [u32; 2],
     small_extent: [u32; 2],
     retained_bytes: u64,
     peak_bytes: u64,
     total_passes: usize,
-    completed_passes: usize,
+    pub(super) completed_passes: usize,
     capture: artwork::Capture,
     pub(super) wait: frame_demand::UnitWait,
+    pub(super) reservation: Option<ReservationHold>,
     pub(super) scratch: [Option<wgpu::Buffer>; 4],
     small_accum: Option<wgpu::Buffer>,
     small_rgb: Option<wgpu::Buffer>,
-    buf_emb: wgpu::Buffer,
-    buf_pe: wgpu::Buffer,
-    buf_skip4: wgpu::Buffer,
-    buf_skip8: wgpu::Buffer,
+    kept: [Option<wgpu::Buffer>; 6],
 }
 
 struct ReadingConfig {
@@ -339,6 +400,7 @@ struct ReadingConfig {
     source: Option<layer_render::RegionSource>,
     frame: Option<Arc<artwork::Frame>>,
     want_small_rgb: bool,
+    outline: bool,
 }
 
 impl ReadingJob {
@@ -353,7 +415,21 @@ impl ReadingJob {
         Self::new_with_config(
             device,
             weights,
-            ReadingConfig { revision, region, scope, source: None, frame, want_small_rgb: false },
+            ReadingConfig { revision, region, scope, source: None, frame, want_small_rgb: false, outline: false },
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_outline_normalized(
+        device: &PipelineDevice,
+        weights: Arc<Weights>,
+        revision: u64,
+        region: [u32; 4],
+    ) -> Result<Self, GpuRasterError> {
+        Self::new_with_config(
+            device,
+            weights,
+            ReadingConfig { revision, region, scope: None, source: None, frame: None, want_small_rgb: false, outline: true },
         )
     }
 
@@ -362,7 +438,7 @@ impl ReadingJob {
         weights: Arc<Weights>,
         cfg: ReadingConfig,
     ) -> Result<Self, GpuRasterError> {
-        let ReadingConfig { revision, region, scope, source, frame, want_small_rgb } = cfg;
+        let ReadingConfig { revision, region, scope, source, frame, want_small_rgb, outline } = cfg;
         let [_, _, src_w, src_h] = region;
         if src_w == 0 || src_h == 0 || src_w > 65535 || src_h > 65535 {
             return Err(GpuRasterError::InvalidExtent);
@@ -399,11 +475,11 @@ impl ReadingJob {
                 }
                 b.work(WorkKind::FinalizeImage { ww: valid[0], hh: valid[1], in0: R_A, out: R_B }, IMG_SIZE, 8, IMG_SIZE, 0.14);
             }
-            push_neural_steps(&mut b)?;
+            push_neural_steps(&mut b, outline, valid)?;
         }
         let total_passes = steps.iter().filter(|s| !matches!(s, Step::Clear { .. })).count();
         let mut run = StepRunner::new(device, weights, pipes.clone(), steps);
-        let (small_accum, small_rgb) = if want_small_rgb {
+        let (small_accum, small_rgb) = if want_small_rgb && !outline {
             run.needs.compute.extend(pipes.snap(device).small_rgb_pipes());
             let rgb = buffer(device, u64::from(small_extent[0]) * u64::from(small_extent[1]) * 4, "object reading small rgb");
             let accum = (src_w.max(src_h) > WORKING_SIDE).then(|| {
@@ -415,11 +491,16 @@ impl ReadingJob {
         };
         let small_rgb_bytes = small_rgb.as_ref().map_or(0, wgpu::Buffer::size);
         let small_accum_bytes = small_accum.as_ref().map_or(0, wgpu::Buffer::size);
-        let retained_bytes = sizes.retained() + small_rgb_bytes;
-        let peak_bytes = sizes.a + sizes.b + sizes.x * 2 + small_accum_bytes + retained_bytes;
+        let retained_bytes = if outline { 0 } else { sizes.retained() + small_rgb_bytes };
+        let peak_bytes = if outline {
+            sizes.outline_peak()
+        } else {
+            sizes.a + sizes.b + sizes.x * 2 + small_accum_bytes + retained_bytes
+        };
         let frame_eval = frame.clone();
         Ok(Self {
             run,
+            outline,
             revision,
             region,
             scope,
@@ -438,24 +519,31 @@ impl ReadingJob {
             ],
             small_accum,
             small_rgb,
-            buf_emb: buffer(device, sizes.emb, "object network emb"),
-            buf_pe: buffer(device, sizes.emb, "object network pe"),
-            buf_skip4: buffer(device, sizes.skip4, "object network skip4"),
-            buf_skip8: buffer(device, sizes.skip8, "object network skip8"),
+            kept: [
+                Some(buffer(device, sizes.emb, "object network emb")),
+                (!outline).then(|| buffer(device, sizes.emb, "object network pe")),
+                (!outline).then(|| buffer(device, sizes.skip4, "object network skip4")),
+                (!outline).then(|| buffer(device, sizes.skip8, "object network skip8")),
+                outline.then(|| buffer(device, sizes.fine, "object network outline fine")),
+                outline.then(|| buffer(device, sizes.medium, "object network outline medium")),
+            ],
             total_passes,
             completed_passes: 0,
             capture: artwork::Capture::default(),
             wait: frame_demand::UnitWait::default(),
+            reservation: None,
         })
     }
 
-    fn storage_bytes(&self) -> u64 {
+    pub(super) fn storage_bytes(&self) -> u64 {
         let scratch: u64 = self.scratch.iter().flatten().map(wgpu::Buffer::size).sum();
-        let accum = self.small_accum.as_ref().map_or(0, wgpu::Buffer::size);
-        scratch + accum + self.retained_bytes + self.capture.storage_bytes()
+        let kept: u64 = self.kept.iter().flatten().chain([&self.small_accum, &self.small_rgb].into_iter().flatten())
+            .map(wgpu::Buffer::size)
+            .sum();
+        scratch + kept + self.capture.storage_bytes()
     }
 
-    fn peak_bytes(&self) -> u64 {
+    pub(super) fn peak_bytes(&self) -> u64 {
         self.peak_bytes.max(self.storage_bytes())
     }
 
@@ -467,19 +555,37 @@ impl ReadingJob {
             self.capture = artwork::Capture::default();
         }
         let rem = self.run.steps.len();
-        if rem <= 3 {
-            self.scratch[R_X] = None;
-        }
-        if rem <= 2 {
-            self.scratch[R_ALT] = None;
-        }
-        if rem <= 1 {
-            self.scratch[R_B] = None;
+        if self.outline {
+            if rem <= 10 {
+                self.scratch[R_X] = None;
+                self.scratch[R_ALT] = None;
+            }
+            if rem <= 6 {
+                self.kept[R_EMB - 4] = None;
+                self.kept[R_MEDIUM - 4] = None;
+            }
+            if rem <= 5 {
+                self.kept[R_FINE - 4] = None;
+            }
+        } else {
+            if rem <= 3 {
+                self.scratch[R_X] = None;
+            }
+            if rem <= 2 {
+                self.scratch[R_ALT] = None;
+            }
+            if rem <= 1 {
+                self.scratch[R_B] = None;
+            }
         }
     }
 
-    fn finish(self, submission: Submission) -> Box<Reading> {
+    fn finish(mut self, submission: Submission) -> Box<Reading> {
         let peak_bytes = self.peak_bytes();
+        let emb = self.kept[R_EMB - 4].take().unwrap();
+        let pe = self.kept[R_PE - 4].take().unwrap();
+        let skip4 = self.kept[R_SKIP4 - 4].take().unwrap();
+        let skip8 = self.kept[R_SKIP8 - 4].take().unwrap();
         Box::new(Reading {
             weights: self.run.weights,
             pipelines: self.run.pipelines,
@@ -492,12 +598,39 @@ impl ReadingJob {
             small_rgb: self.small_rgb,
             encoder_passes: self.total_passes,
             peak_bytes,
-            emb: self.buf_emb,
-            pe: self.buf_pe,
-            skip4: self.buf_skip4,
-            skip8: self.buf_skip8,
+            emb,
+            pe,
+            skip4,
+            skip8,
             _submission: submission,
         })
+    }
+}
+
+pub(crate) struct OutlineJob {
+    frame_eval: Option<Arc<artwork::Frame>>,
+    pub(super) state: OutlineState,
+}
+
+pub(super) enum OutlineState {
+    Running(Box<ReadingJob>),
+    Readback([u32; 2], wgpu::Buffer, frame_demand::Delivery<Arc<[u8]>>),
+    Done,
+}
+
+impl OutlineJob {
+    fn done(frame_eval: Option<Arc<artwork::Frame>>) -> Self {
+        Self { frame_eval, state: OutlineState::Done }
+    }
+    fn storage_bytes(&self) -> u64 {
+        match &self.state {
+            OutlineState::Running(job) => job.storage_bytes(),
+            OutlineState::Readback(_, staging, _) => staging.size(),
+            OutlineState::Done => 0,
+        }
+    }
+    fn readback_ready(&self) -> bool {
+        matches!(&self.state, OutlineState::Readback(_, _, rx) if rx.arrived())
     }
 }
 
@@ -651,10 +784,29 @@ impl WgpuRasterizer {
         self.object_reading.as_ref().map_or(0, Runner::storage_bytes)
     }
 
+    pub fn outline_map_storage_bytes(&self) -> u64 {
+        self.outline_map_job.as_ref().map_or(0, OutlineJob::storage_bytes)
+    }
+
+    pub(crate) fn outline_map_in_flight(&self) -> bool {
+        match self.outline_map_job.as_ref().map(|job| &job.state) {
+            Some(OutlineState::Running(job)) => job.run.in_flight() > 0,
+            Some(OutlineState::Readback(..)) => true,
+            Some(OutlineState::Done) | None => !self.device_lost && self.outline_map_reservation.strong_count() > 0,
+        }
+    }
+
+    pub(crate) fn outline_map_readback_ready(&self) -> bool {
+        self.outline_map_ready.is_some()
+            || self.outline_map_job.as_ref().is_some_and(OutlineJob::readback_ready)
+    }
+
     pub(crate) fn refuse_failed_object_network(&mut self) -> bool {
-        let failed = pipelines(&self.device).failed();
+        let failed = pipelines(&self.device).paint_failed();
         if failed {
             self.object_reading = None;
+            self.outline_map_job = None;
+            self.outline_map_ready = None;
             self.factory.refuse_object_network();
         }
         failed
@@ -675,49 +827,77 @@ impl WgpuRasterizer {
             };
             return Ok(ReadingStatus::Stale);
         }
-        let mut job = match runner.0 {
+        let job = match runner.0 {
             RunnerState::Ready(r) => {
                 self.object_reading = Some(Runner(RunnerState::Ready(r)));
                 return Ok(ReadingStatus::Ready);
             }
             RunnerState::Running(job) => job,
         };
-
-        if matches!(job.run.steps.front(), Some(Step::Clear { .. } | Step::PreprocessTile { .. })) {
-            return self.step_reading_tiles(job, class);
+        let (job, outcome) = self.step_reading_job(job, class, "object network reading");
+        match outcome {
+            Ok(Some(submission)) => {
+                self.object_reading = Some(Runner(RunnerState::Ready(job.finish(submission))));
+                Ok(ReadingStatus::Ready)
+            }
+            Ok(None) => {
+                self.object_reading = Some(Runner(RunnerState::Running(job)));
+                Ok(ReadingStatus::Running)
+            }
+            Err(err) => {
+                self.object_reading = Some(Runner(RunnerState::Running(job)));
+                Err(err)
+            }
         }
+    }
 
+    pub(super) fn step_reading_job(
+        &mut self,
+        mut job: Box<ReadingJob>,
+        class: compile::Class,
+        label: &'static str,
+    ) -> (Box<ReadingJob>, Result<Option<Submission>, GpuRasterError>) {
+        if matches!(job.run.steps.front(), Some(Step::Clear { .. } | Step::PreprocessTile { .. })) {
+            return self.step_job_tiles(job, class, label);
+        }
         let progress = {
             let dummy = job.run.pipelines.dummy.clone();
-            let bufs = reading_bufs(&job.scratch, &job.buf_emb, &job.buf_pe, &job.buf_skip4, &job.buf_skip8, &dummy);
-            job.run.step_work(&self.device, &self.queue, &self.compilation, class, &bufs, "object network reading")?
+            let bufs = reading_bufs(&job.scratch, &job.kept, &dummy);
+            match job.run.step_work(self, class, &bufs, label, job.reservation.clone()) {
+                Ok(p) => p,
+                Err(err) => return (job, Err(err)),
+            }
         };
         if let Some(p) = progress {
             self.metrics.command_passes += p.command_passes;
             job.completed_passes += p.completed_steps;
             job.release_done_scratch();
             if p.done {
-                self.object_reading = Some(Runner(RunnerState::Ready(job.finish(p.submission))));
-                return Ok(ReadingStatus::Ready);
+                return (job, Ok(Some(p.submission)));
             }
         }
-        self.object_reading = Some(Runner(RunnerState::Running(job)));
-        Ok(ReadingStatus::Running)
+        (job, Ok(None))
     }
 
-    fn step_reading_tiles(&mut self, mut job: Box<ReadingJob>, class: compile::Class) -> Result<ReadingStatus, GpuRasterError> {
+    fn step_job_tiles(
+        &mut self,
+        mut job: Box<ReadingJob>,
+        class: compile::Class,
+        label: &'static str,
+    ) -> (Box<ReadingJob>, Result<Option<Submission>, GpuRasterError>) {
         let Some(allowance) = job.wait.eligible(self) else {
-            self.object_reading = Some(Runner(RunnerState::Running(job)));
-            return Ok(ReadingStatus::Running);
+            return (job, Ok(None));
         };
-        let Some(rate) = job.run.ready_to_step(&self.compilation, class)? else {
-            self.object_reading = Some(Runner(RunnerState::Running(job)));
-            return Ok(ReadingStatus::Running);
+        let rate = match job.run.ready_to_step(&self.compilation, class) {
+            Ok(Some(rate)) => rate,
+            Ok(None) => return (job, Ok(None)),
+            Err(err) => return (job, Err(err)),
         };
         let mut encoder = CommandEncoder::new(
             &self.device,
-            &wgpu::CommandEncoderDescriptor { label: Some("object network reading") },
+            &wgpu::CommandEncoderDescriptor { label: Some(label) },
         );
+        if let Some(reservation) = &job.reservation { encoder.hold(reservation.clone()); }
         if job.frame.is_some()
             && let Err(err) = self.drain_image_decodes(&mut encoder)
         {
@@ -725,8 +905,7 @@ impl WgpuRasterizer {
                 self.uploads.finish(&encoder);
                 encoder.submit(&self.queue);
             }
-            self.object_reading = Some(Runner(RunnerState::Running(job)));
-            return Err(err);
+            return (job, Err(err));
         }
 
         let mut encoded_work = 0.0f64;
@@ -741,7 +920,8 @@ impl WgpuRasterizer {
                 Step::Clear { dst, size } => {
                     let (dst, size) = (*dst, *size);
                     job.run.steps.pop_front();
-                    let bufs = reading_bufs(&job.scratch, &job.buf_emb, &job.buf_pe, &job.buf_skip4, &job.buf_skip8, &job.run.pipelines.dummy);
+                    let dummy = job.run.pipelines.dummy.clone();
+                    let bufs = reading_bufs(&job.scratch, &job.kept, &dummy);
                     encoder.clear_buffer(bufs[dst], 0, Some(size));
                     if let Some(accum) = &job.small_accum {
                         encoder.clear_buffer(accum, 0, None);
@@ -757,7 +937,10 @@ impl WgpuRasterizer {
                     if encoded_any && tile_secs > (TARGET_SUB_SECS - encoded_secs).max(0.0) {
                         break;
                     }
-                    let frame = job.frame.clone().ok_or(GpuRasterError::InvalidExtent)?;
+                    let frame = match job.frame.clone() {
+                        Some(frame) => frame,
+                        None => return (job, Err(GpuRasterError::InvalidExtent)),
+                    };
                     let view = frame.scene.view();
                     let scoped_view = match &job.scope {
                         Some(scope) => view.with_scope(scope),
@@ -787,8 +970,7 @@ impl WgpuRasterizer {
                                 self.uploads.finish(&encoder);
                                 encoder.submit(&self.queue);
                             }
-                            self.object_reading = Some(Runner(RunnerState::Running(job)));
-                            return Err(err);
+                            return (job, Err(err));
                         }
                     };
                     job.run.steps.pop_front();
@@ -884,7 +1066,8 @@ impl WgpuRasterizer {
         }
 
         if !has_tile && wait.is_none() {
-            let bufs = reading_bufs(&job.scratch, &job.buf_emb, &job.buf_pe, &job.buf_skip4, &job.buf_skip8, &job.run.pipelines.dummy);
+            let dummy = job.run.pipelines.dummy.clone();
+            let bufs = reading_bufs(&job.scratch, &job.kept, &dummy);
             let ctx = EncodeCtx { device: &self.device, pipelines: &job.run.pipelines, weights: &job.run.weights.buffer, bufs: &bufs };
             let stats = encode_steps(&ctx, &mut job.run.steps, &mut encoder, rate);
             encoded_work += stats.work;
@@ -895,16 +1078,15 @@ impl WgpuRasterizer {
         job.wait = wait.unwrap_or_default();
         if encoder.has_work() {
             self.uploads.finish(&encoder);
+            if let Some(reservation) = &job.reservation { encoder.hold(reservation.clone()); }
             let (submission, command_passes) = job.run.submit(&self.queue, encoder, encoded_work, dispatches, !has_tile);
             self.metrics.command_passes += command_passes;
             job.release_done_scratch();
             if job.run.steps.is_empty() && matches!(job.wait, frame_demand::UnitWait::Ready(_)) {
-                self.object_reading = Some(Runner(RunnerState::Ready(job.finish(submission))));
-                return Ok(ReadingStatus::Ready);
+                return (job, Ok(Some(submission)));
             }
         }
-        self.object_reading = Some(Runner(RunnerState::Running(job)));
-        Ok(ReadingStatus::Running)
+        (job, Ok(None))
     }
 
     pub(crate) fn resolve_snap_frame(
@@ -942,6 +1124,186 @@ impl WgpuRasterizer {
             _ => return None,
         };
         Some((resolved, frame, scope))
+    }
+
+    pub(crate) fn outline_map_device_lost(&mut self) -> bool {
+        if !(self.device_lost || self.device.loss().error().is_some()) { return false; }
+        self.outline_map_wish = None;
+        self.outline_map_job = None;
+        self.outline_map_ready = None;
+        true
+    }
+
+    fn selection_paint_active(&self) -> bool {
+        self.selection_painter.as_ref().is_some_and(|p| p.active.is_some())
+    }
+
+    pub(crate) fn set_outline_map_wish(&mut self, wish: Option<&layer_render::OutlineMapWish>) {
+        if self.outline_map_device_lost() { return; }
+        if !self.outline_map_wish.as_ref().zip(wish).is_some_and(|(old, new)| old.same_target(new)) {
+            self.outline_map_job = None;
+            self.outline_map_ready = None;
+        }
+        self.outline_map_wish = wish.cloned();
+    }
+
+    pub(crate) fn take_outline_map_ready(&mut self) -> Option<layer_render::OutlineMap> {
+        if self.outline_map_device_lost() { return None; }
+        self.poll_outline_readback();
+        self.outline_map_ready.take()
+    }
+
+    fn eval_matches(&self, frame_eval: Option<&Arc<artwork::Frame>>) -> bool {
+        frame_eval.zip(self.artwork_frame.as_ref()).is_none_or(|(old_f, new_f)| {
+            old_f.same_evaluation(new_f.packet(self.document_extent))
+        })
+    }
+
+    fn poll_outline_readback(&mut self) {
+        if !matches!(&self.outline_map_job, Some(OutlineJob { state: OutlineState::Readback(_, _, rx), .. }) if rx.arrived()) {
+            return;
+        }
+        let Some(OutlineJob { frame_eval, state: OutlineState::Readback(valid, staging, rx) }) = self.outline_map_job.take() else { return; };
+        drop(staging);
+        if let Some(Ok(bytes)) = rx.take()
+            && let Some(wish) = &self.outline_map_wish
+            && self.eval_matches(frame_eval.as_ref())
+        {
+            let ([rx0, ry0, rw, rh], [ww, hh]) = (wish.region, valid);
+            if let Some(map) = layer_render::EdgeMap::new(bytes, ww, hh, [rx0 as f32, ry0 as f32], [ww as f32 / rw as f32, hh as f32 / rh as f32]) {
+                self.outline_map_ready = Some(layer_render::OutlineMap { source: wish.source.clone(), map: Arc::new(map) });
+            }
+        }
+        self.outline_map_job = Some(OutlineJob::done(frame_eval));
+    }
+
+    fn outline_map_active_wish(&self) -> Option<&layer_render::OutlineMapWish> {
+        if self.device_lost || self.region_pending() || self.selection_paint_active()
+            || !self.compilation.is_idle() || self.compilation.check().is_err()
+            || matches!(&self.object_reading, Some(Runner(RunnerState::Running(_))))
+        {
+            return None;
+        }
+        let wish = self.outline_map_wish.as_ref()?;
+        let extent_matches = !matches!(&wish.source, layer_render::RegionSource::Scene { snapshot, .. } if snapshot.view().composition().size != self.document_extent);
+        (!wish.paused && extent_matches && self.factory.object_weights().is_some_and(|w| w.has_outline())
+            && self.factory.snap_selection_available(self.document_extent) && self.artwork_frame.is_some())
+            .then_some(wish)
+    }
+
+    fn outline_job_matches(&self) -> bool {
+        self.outline_map_job.as_ref().is_some_and(|job| self.eval_matches(job.frame_eval.as_ref()))
+    }
+
+    fn reading_job_demand(&self, job: &ReadingJob, class: compile::Class) -> Option<frame_demand::Outstanding> {
+        use frame_demand::{Input, Outstanding};
+        if matches!(job.run.pipelines_ready(&self.compilation, class), Ok(false)) {
+            return Some(Outstanding::Blocked(Input::Compile));
+        }
+        if job.run.saturated() {
+            if let Some(wake) = &self.preparation_wake { self.device.on_next_completion(wake); }
+            if job.run.saturated() { return Some(Outstanding::Blocked(Input::Gpu)); }
+        }
+        if !matches!(job.wait, frame_demand::UnitWait::Ready(_)) { return job.wait.demand(self); }
+        if self.image_decode_waiting() { return Some(Outstanding::Blocked(Input::Decode)); }
+        Some(Outstanding::Runnable)
+    }
+
+    pub(crate) fn outline_map_outstanding(&self) -> Option<frame_demand::Outstanding> {
+        use frame_demand::{Input, Outstanding};
+        if self.outline_map_ready.is_some() { return Some(Outstanding::Runnable); }
+        if self.outline_map_wish.is_none() && self.outline_map_job.is_none() { return None; }
+        if let Some(OutlineJob { state: OutlineState::Readback(_, _, rx), .. }) = &self.outline_map_job {
+            if rx.arrived() { return Some(Outstanding::Runnable); }
+            if let Some(wake) = &self.preparation_wake { self.device.on_next_completion(wake); }
+            return Some(if rx.arrived() { Outstanding::Runnable } else { Outstanding::Blocked(Input::Gpu) });
+        }
+        if pipelines(&self.device).outline_failed() {
+            return self.outline_map_job.as_ref().is_some_and(|job| !matches!(job.state, OutlineState::Done)).then_some(Outstanding::Runnable);
+        }
+        self.outline_map_active_wish()?;
+        if self.outline_map_job.is_none() && self.outline_map_reservation.strong_count() > 0 {
+            if let Some(wake) = &self.preparation_wake { self.device.on_next_completion(wake); }
+            return Some(if self.outline_map_reservation.strong_count() > 0 { Outstanding::Blocked(Input::Gpu) } else { Outstanding::Runnable });
+        }
+        if !self.outline_job_matches() { return Some(Outstanding::Runnable); }
+        match &self.outline_map_job.as_ref()?.state {
+            OutlineState::Done | OutlineState::Readback(..) => None,
+            OutlineState::Running(job) => self.reading_job_demand(job, startup::OTHER),
+        }
+    }
+
+    pub(crate) fn prefetch_outline_map(&mut self, busy_interactive: bool) -> Result<(), GpuRasterError> {
+        if self.outline_map_wish.is_none() && self.outline_map_job.is_none() { return Ok(()); }
+        self.poll_outline_readback();
+        if pipelines(&self.device).outline_failed() { self.outline_map_job = None; return Ok(()); }
+        if busy_interactive || self.object_reading_outstanding().is_some() || self.outline_map_ready.is_some() { return Ok(()); }
+        let Some(wish) = self.outline_map_active_wish().cloned() else { return Ok(()); };
+        let Some(weights) = self.factory.object_weights().filter(|w| w.has_outline()) else { return Ok(()); };
+        if !self.outline_job_matches() { self.outline_map_job = None; }
+        let (job, frame_eval) = match self.outline_map_job.take() {
+            Some(job @ OutlineJob { state: OutlineState::Readback(..) | OutlineState::Done, .. }) => {
+                self.outline_map_job = Some(job);
+                return Ok(());
+            }
+            Some(OutlineJob { frame_eval, state: OutlineState::Running(job) }) => (job, frame_eval),
+            None => {
+                if self.outline_map_reservation.strong_count() > 0 { return Ok(()); }
+                let ([rx0, ry0, rw, rh], [doc_w, doc_h]) = (wish.region, self.document_extent);
+                let sizes = ReadingSizes::for_elem(pipelines(&self.device).elem_bytes());
+                let capture_page = crate::texture_bytes_for(wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 }, 1, wgpu::TextureDimension::D2, self.device.working_format());
+                let budget = self.factory.memory_budget();
+                let reservation = (rw > 0 && rh > 0 && rx0.saturating_add(rw) <= doc_w && ry0.saturating_add(rh) <= doc_h)
+                    .then(|| budget.admit_covered_import(sizes.outline_peak() + capture_page)).flatten();
+                let Some(reservation) = reservation else {
+                    self.outline_map_job = Some(OutlineJob::done(self.artwork_frame.clone()));
+                    return Ok(());
+                };
+                let Some((resolved, frame, scope)) = self.resolve_snap_frame(&wish.source) else { return Ok(()); };
+                let cfg = ReadingConfig { revision: self.artwork_revision, region: wish.region, scope, source: Some(resolved), frame: Some(frame), want_small_rgb: false, outline: true };
+                match ReadingJob::new_with_config(&self.device, weights, cfg) {
+                    Ok(mut job) => {
+                        let (hold, retired) = hold_reservation(reservation);
+                        self.outline_map_reservation = retired;
+                        job.reservation = Some(hold);
+                        job.capture.image_limit = Some(budget.import_headroom_bytes().min(256 * 1024 * 1024));
+                        let eval = job.frame_eval.clone();
+                        (Box::new(job), eval)
+                    }
+                    Err(_) => { self.outline_map_job = Some(OutlineJob::done(self.artwork_frame.clone())); return Ok(()); }
+                }
+            }
+        };
+
+        let (mut job, outcome) = self.step_reading_job(job, startup::OTHER, "object network outline");
+        match outcome {
+            Ok(Some(_submission)) => {
+                let valid = job.valid;
+                let n_bytes = (valid[0] * valid[1]) as usize;
+                let copy_size = u64::from((valid[0] * valid[1]).div_ceil(4)) * 4;
+                let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("object network outline readback"), size: copy_size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+                });
+                let mut encoder = CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("object network outline copy") });
+                encoder.copy_buffer_to_buffer(job.scratch[R_A].as_ref().unwrap(), 0, &staging, 0, copy_size);
+                let readback_hold = job.reservation.take();
+                let (tx, rx) = frame_demand::Delivery::channel(self.device.loss());
+                crate::raster::map_then(&self.device, Some(&encoder), &staging, copy_size, move |bytes| Ok(Arc::from(&bytes[..n_bytes])), move |result| { drop(readback_hold); let _ = tx.send(result); });
+                encoder.submit(&self.queue);
+                self.outline_map_job = Some(OutlineJob { frame_eval, state: OutlineState::Readback(valid, staging, rx) });
+            }
+            Ok(None) if matches!(job.wait, frame_demand::UnitWait::Parked(_)) => {
+                self.outline_map_job = Some(OutlineJob::done(frame_eval));
+            }
+            Ok(None) | Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished) => {
+                self.outline_map_job = Some(OutlineJob { frame_eval, state: OutlineState::Running(job) });
+            }
+            Err(_) => {
+                if !self.refuse_failed_object_network() { self.outline_map_job = Some(OutlineJob::done(frame_eval)); }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_object_reading_source(&mut self, source: Option<&layer_render::RegionSource>) {
@@ -994,6 +1356,7 @@ impl WgpuRasterizer {
                 source: Some(resolved),
                 frame: Some(frame),
                 want_small_rgb: true,
+                outline: false,
             },
         )?;
         self.object_reading = Some(Runner(RunnerState::Running(Box::new(job))));
@@ -1036,7 +1399,7 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn object_reading_outstanding(&self) -> Option<frame_demand::Outstanding> {
-        if self.region_pending() || !self.compilation.is_idle() || self.compilation.check().is_err() {
+        if self.region_pending() || self.selection_paint_active() || !self.compilation.is_idle() || self.compilation.check().is_err() {
             return None;
         }
         let prepared = self.object_reading_prepared.as_ref()?;
@@ -1056,40 +1419,35 @@ impl WgpuRasterizer {
         class: compile::Class,
         active: bool,
     ) -> Option<frame_demand::Outstanding> {
-        use frame_demand::{Input, Outstanding};
-        if !self.factory.object_weights_loaded() {
-            return None;
-        }
+        if !self.factory.object_weights_loaded() { return None; }
         let (resolved, _, _) = self.resolve_snap_frame(source)?;
         match &self.object_reading {
             Some(runner) if runner.matches_source(self, &resolved, extent) => match &runner.0 {
-                RunnerState::Ready(_) => active.then_some(Outstanding::Runnable),
-                RunnerState::Running(job) => {
-                    if matches!(job.run.pipelines_ready(&self.compilation, class), Ok(false)) {
-                        return Some(Outstanding::Blocked(Input::Compile));
-                    }
-                    if job.run.saturated() {
-                        if let Some(wake) = &self.preparation_wake {
-                            self.device.on_next_completion(wake);
-                        }
-                        return Some(Outstanding::Blocked(Input::Gpu));
-                    }
-                    if !matches!(job.wait, frame_demand::UnitWait::Ready(_)) {
-                        return job.wait.demand(self);
-                    }
-                    if self.image_decode_waiting() {
-                        return Some(Outstanding::Blocked(Input::Decode));
-                    }
-                    Some(Outstanding::Runnable)
-                }
+                RunnerState::Ready(_) => active.then_some(frame_demand::Outstanding::Runnable),
+                RunnerState::Running(job) => self.reading_job_demand(job, class),
             },
-            _ => Some(Outstanding::Runnable),
+            _ => Some(frame_demand::Outstanding::Runnable),
         }
+    }
+
+    pub(crate) fn object_prefetch_outstanding(&self) -> Option<frame_demand::Outstanding> {
+        self.object_reading_outstanding().or_else(|| self.outline_map_outstanding())
+    }
+    pub fn object_prefetch_runnable(&self) -> bool {
+        self.object_prefetch_outstanding() == Some(frame_demand::Outstanding::Runnable)
+    }
+    pub fn step_object_prefetch(&mut self) -> Result<(), GpuRasterError> {
+        self.prefetch_object_reading(false)?;
+        self.prefetch_outline_map(false)?;
+        self.refresh_memory_limits();
+        self.refresh_storage_metrics();
+        Ok(())
     }
 
     pub(crate) fn prefetch_object_reading(&mut self, busy_interactive: bool) -> Result<(), GpuRasterError> {
         if busy_interactive
             || self.region_pending()
+            || self.selection_paint_active()
             || !self.compilation.is_idle()
             || self.compilation.check().is_err()
             || !self.factory.object_weights_loaded()
@@ -1115,7 +1473,7 @@ impl WgpuRasterizer {
 
 pub(super) fn pipeline_keys(weights: &Weights, elem_bytes: u64) -> Result<Vec<PipeKey>, GpuRasterError> {
     let mut steps = VecDeque::new();
-    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, elem_bytes))?;
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, elem_bytes), false, [IMG_SIZE, IMG_SIZE])?;
     let mut keys = vec![PipeKey::PreprocessTile, PipeKey::FinalizeImage];
     steps.iter().for_each(|step| step.push_keys(&mut keys));
     Ok(keys)

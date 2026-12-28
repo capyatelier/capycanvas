@@ -1,0 +1,20 @@
+{
+  "pictures": "pictures",
+  "start": "weights/trained.safetensors",
+  "result": "weights/with-outlines.safetensors",
+  "size": 768,
+  "batch": 16,
+  "workers": 7,
+  "rate": 0.002,
+  "mix": {
+    "composed": 0.35,
+    "photos": 0.25,
+    "paintings": 0.25,
+    "pieces": 0.15
+  },
+  "rough": 0.15,
+  "rough_moves": 3,
+  "seed": 1,
+  "report_every": 100,
+  "steps": 8700
+}

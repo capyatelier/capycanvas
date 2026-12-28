@@ -3,6 +3,7 @@ venv/
 __pycache__/
 *.json
 !recipe.json
+!outline-recipe.json
 weights/*
 !weights/start.safetensors
 !weights/selection.safetensors

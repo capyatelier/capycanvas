@@ -70,6 +70,9 @@ pub(crate) struct Recorder {
     pub(crate) region_request_refusal: bool,
     pub(crate) selection_cancels: usize,
     pub(crate) object_reading_preparation: Option<layer_render::RegionSource>,
+    pub(crate) outline_map_wish: Option<layer_render::OutlineMapWish>,
+    pub(crate) outline_map_reply: Option<layer_render::OutlineMap>,
+    pub(crate) outline_map_requests: usize,
     pub(crate) region_output: Option<layer_render::RegionOutput>,
     pub(crate) region_preparation: Option<layer_render::RegionPreparation>,
     pub(crate) region_reply: Option<layer_render::RegionResult>,
@@ -164,6 +167,16 @@ impl CanvasRenderer for Recorder {
     }
     fn prepare_regions(&mut self, preparation: Option<&layer_render::RegionPreparation>) { self.region_preparation=preparation.cloned(); }
     fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) { self.object_reading_preparation = source.cloned(); }
+    fn prepare_outline_map(&mut self, wish: Option<&layer_render::OutlineMapWish>) {
+        let changed = match (&self.outline_map_wish, wish) {
+            (Some(old), Some(new)) => !old.same_target(new),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed && wish.is_some() { self.outline_map_requests += 1; }
+        self.outline_map_wish = wish.cloned();
+    }
+    fn take_outline_map(&mut self) -> Option<layer_render::OutlineMap> { self.outline_map_reply.take() }
     fn object_weights_loaded(&self) -> bool { self.object_weights_loaded.unwrap_or(true) }
     fn load_object_weights(&mut self, bytes: std::sync::Arc<[u8]>) -> Result<(), Self::Error> {
         if self.object_weights_load_fails {

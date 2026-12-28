@@ -1309,6 +1309,10 @@ pub struct WgpuRasterizer {
     liquify_sources: Option<liquify_sources::LiquifySources>,
     object_reading: Option<object_network::Runner>,
     object_reading_prepared: Option<layer_render::RegionSource>,
+    outline_map_wish: Option<layer_render::OutlineMapWish>,
+    outline_map_job: Option<object_network::OutlineJob>,
+    outline_map_ready: Option<layer_render::OutlineMap>,
+    outline_map_reservation: std::sync::Weak<()>,
     watercolor_layout: bindings::Layout,
     style_buffer: wgpu::Buffer,
     style_bind_group: wgpu::BindGroup,
@@ -1739,6 +1743,10 @@ impl WgpuRasterizer {
             liquify_sources: None,
             object_reading: None,
             object_reading_prepared: None,
+            outline_map_wish: None,
+            outline_map_job: None,
+            outline_map_ready: None,
+            outline_map_reservation: std::sync::Weak::new(),
             watercolor_layout,
             style_buffer,
             style_bind_group,
@@ -3830,6 +3838,7 @@ impl WgpuRasterizer {
         self.stamp.cancel_all();
         self.stamp.force_reclaim_all();
         self.stamp_reservation = None;
+        self.outline_map_device_lost();
         self.device.post_completion();
     }
     fn gpu_results_pending(&self) -> bool { self.frame_results_pending() || self.thumbnails_pending() }
@@ -3841,6 +3850,7 @@ impl WgpuRasterizer {
         self.wash_work.is_some() || self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             || self.color_sample_pending() || self.selection_paint_pending() || self.region_pending()
             || self.object_reading_in_flight()
+            || self.outline_map_in_flight()
             || self.filter_previews_pending() || self.effect_validation_pending() || self.brush_stamp_pending() || self.fill_preview_in_flight()
             || self.scene.as_deref().is_some_and(scene::Scene::objects_in_flight)
     }
@@ -4357,6 +4367,8 @@ impl CanvasRenderer for WgpuRasterizer {
     fn prepare_liquify(&mut self, targets: Vec<SourceTarget>) { self.select_liquify_targets(targets); }
     fn prepare_regions(&mut self,regions:Option<&layer_render::RegionPreparation>) {self.prepare_region_cache(regions);}
     fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) { self.set_object_reading_source(source); }
+    fn prepare_outline_map(&mut self, wish: Option<&layer_render::OutlineMapWish>) { self.set_outline_map_wish(wish); }
+    fn take_outline_map(&mut self) -> Option<layer_render::OutlineMap> { self.take_outline_map_ready() }
     fn take_retouch_miss(&mut self) -> Option<StrokeId> {
         self.retouch.as_mut()?.take_miss()
     }
@@ -6355,6 +6367,7 @@ impl WgpuRasterizer {
         self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
         self.prefetch_object_reading(busy_interactive)?;
+        self.prefetch_outline_map(busy_interactive)?;
         self.compose_ink(changed);
         self.preview_producer = if reuse_preview {preview_producer}else {Some(publication)}.filter(|_| preview_retained);
         self.stamp.clear_display_dirty();

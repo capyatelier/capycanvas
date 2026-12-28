@@ -2091,6 +2091,48 @@ pub enum RegionSource {
     Modify(std::sync::Arc<SelectionModify>),
 }
 impl RegionSource {
+    pub fn dependencies(scene: SceneView<'_>, members: &[OccurrenceHandle]) -> Vec<OccurrenceHandle> {
+        fn include(scene: SceneView<'_>, id: OccurrenceHandle, required: &mut Vec<OccurrenceHandle>) {
+            if !required.contains(&id) { required.push(id); }
+            for &child in scene.children(Some(id)) { include(scene, child, required); }
+        }
+        let mut required = Vec::new();
+        for &id in members { include(scene, id, &mut required); }
+        let mut index = 0;
+        while index < required.len() {
+            let id = required[index];
+            index += 1;
+            if let Some(parent) = scene.parent(id) && !required.contains(&parent) { required.push(parent); }
+            if let Some(base) = scene.clipping_base(id) { include(scene, base, &mut required); }
+        }
+        required
+    }
+    pub fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scene { snapshot: a, scope: x }, Self::Scene { snapshot: b, scope: y }) if x == y => {
+                if std::sync::Arc::ptr_eq(a, b) { return true; }
+                let (a, b) = (a.view(), b.view());
+                if a.owner() != b.owner() || !a.same_composition(b) { return false; }
+                match x {
+                    SceneScope::Members(members) => {
+                        let required = Self::dependencies(a, members);
+                        required == Self::dependencies(b, members)
+                            && required.iter().all(|&id| a.children(Some(id)) == b.children(Some(id)) && a.same_occurrence(b, id, true))
+                    }
+                    SceneScope::Reference(leaf) => {
+                        let required = Self::dependencies(a, std::slice::from_ref(leaf));
+                        required == Self::dependencies(b, std::slice::from_ref(leaf))
+                            && required.iter().all(|&id| a.children(Some(id)) == b.children(Some(id)) && a.same_occurrence(b, id, true))
+                    }
+                    SceneScope::Raw(target) => a.target_offset(*target) == b.target_offset(*target)
+                        && a.source_owner(*target).is_some_and(|id| a.same_occurrence(b, id, true)),
+                    SceneScope::RawObjects(id) => a.occurrence_offset64(*id) == b.occurrence_offset64(*id) && a.same_occurrence(b, *id, true),
+                    _ => a.same_artwork(b),
+                }
+            }
+            _ => self == other && !matches!(self, Self::Composite | Self::Source(_) | Self::Objects(_)),
+        }
+    }
     pub fn valid_parameters(&self, reference_count: Option<usize>, tolerance: f32) -> bool {
         tolerance.is_finite() && (0.0..=1.0).contains(&tolerance)
             && reference_count.is_none_or(|count| count > 0 && count <= self.sources().len())
@@ -2375,6 +2417,90 @@ pub struct EdgeStrip {
 }
 impl EdgeStrip {
     pub fn columns(&self) -> u32 { 2 * self.side + 1 }
+}
+pub const OUTLINE_MAP_SIDE: u32 = 768;
+pub fn small_shape(w: u32, h: u32, target: u32) -> [u32; 2] {
+    let side = w.max(h);
+    if side == 0 { return [1, 1]; }
+    let k = f64::from(target) / f64::from(side);
+    let ww = (f64::from(w) * k).round_ties_even().max(1.0) as u32;
+    let hh = (f64::from(h) * k).round_ties_even().max(1.0) as u32;
+    [ww.min(target), hh.min(target)]
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeMap {
+    cells: std::sync::Arc<[u8]>,
+    width: u32,
+    height: u32,
+    origin: [f32; 2],
+    scale: [f32; 2],
+}
+impl EdgeMap {
+    pub fn new(
+        cells: impl Into<std::sync::Arc<[u8]>>,
+        width: u32,
+        height: u32,
+        origin: [f32; 2],
+        scale: [f32; 2],
+    ) -> Option<Self> {
+        let cells: std::sync::Arc<[u8]> = cells.into();
+        let valid = width > 0
+            && height > 0
+            && (width as usize).checked_mul(height as usize) == Some(cells.len())
+            && origin.iter().all(|v| v.is_finite())
+            && scale.iter().all(|v| v.is_finite() && *v > 0.)
+            && cells.iter().any(|&v| v != 0);
+        valid.then_some(Self { cells, width, height, origin, scale })
+    }
+    pub fn cell_size(&self) -> [f32; 2] { [1. / self.scale[0], 1. / self.scale[1]] }
+    pub fn fits_distance(&self, distance: f32) -> bool {
+        let [cw, ch] = self.cell_size();
+        cw <= distance && ch <= distance
+    }
+    pub fn covers_region(&self, region: [u32; 4]) -> bool {
+        let [rx, ry, rw, rh] = region;
+        if rw == 0 || rh == 0 { return false; }
+        let covered_w = self.width as f32 / self.scale[0];
+        let covered_h = self.height as f32 / self.scale[1];
+        self.origin[0] <= rx as f32 + 1e-3
+            && self.origin[1] <= ry as f32 + 1e-3
+            && self.origin[0] + covered_w + 1e-3 >= (rx + rw) as f32
+            && self.origin[1] + covered_h + 1e-3 >= (ry + rh) as f32
+    }
+    pub fn sample(&self, x: f32, y: f32) -> Option<f32> {
+        if !x.is_finite() || !y.is_finite() { return None; }
+        let ux = (x - self.origin[0] + 0.5) * self.scale[0];
+        let uy = (y - self.origin[1] + 0.5) * self.scale[1];
+        if ux < -1e-4 || ux > self.width as f32 + 1e-4 || uy < -1e-4 || uy > self.height as f32 + 1e-4 {
+            return None;
+        }
+        let u = (ux - 0.5).clamp(0., (self.width - 1) as f32);
+        let v = (uy - 0.5).clamp(0., (self.height - 1) as f32);
+        let (x0, y0) = (u.floor() as usize, v.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.width as usize - 1), (y0 + 1).min(self.height as usize - 1));
+        let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+        let w = self.width as usize;
+        let at = |cx: usize, cy: usize| f32::from(self.cells[cy * w + cx]) / 255.;
+        let top = at(x0, y0) * (1. - fx) + at(x1, y0) * fx;
+        let bottom = at(x0, y1) * (1. - fx) + at(x1, y1) * fx;
+        Some(top * (1. - fy) + bottom * fy)
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineMapWish {
+    pub source: RegionSource,
+    pub region: [u32; 4],
+    pub paused: bool,
+}
+impl OutlineMapWish {
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.region == other.region && self.source.same_content(&other.source)
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineMap {
+    pub source: RegionSource,
+    pub map: std::sync::Arc<EdgeMap>,
 }
 #[derive(Clone, Debug)]
 pub struct EdgeStripRequest {
@@ -2686,6 +2812,8 @@ pub trait CanvasRenderer {
     fn prepare_liquify(&mut self, _targets: Vec<SourceTarget>) {}
     fn prepare_regions(&mut self, _regions: Option<&RegionPreparation>) {}
     fn prepare_object_reading(&mut self, _source: Option<&RegionSource>) {}
+    fn prepare_outline_map(&mut self, _wish: Option<&OutlineMapWish>) {}
+    fn take_outline_map(&mut self) -> Option<OutlineMap> { None }
     fn set_fill_preview(&mut self, _preview: Option<FillPreview>) {}
     fn fill_preview_ready(&self)->Option<(u64,u64)> {None}
     fn set_fill_reveal(&mut self, _reveal: Option<FillReveal>) {}

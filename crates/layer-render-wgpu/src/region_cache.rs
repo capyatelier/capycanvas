@@ -32,8 +32,8 @@ impl Cache {
                 let scene=snapshot.view();
                 let members=match scope {
                     SceneScope::Raw(_)|SceneScope::RawObjects(_)=>return true,
-                    SceneScope::Members(members)=>dependencies(scene,members),
-                    SceneScope::Reference(leaf)=>dependencies(scene,std::slice::from_ref(leaf)),
+                    SceneScope::Members(members)=>RegionSource::dependencies(scene,members),
+                    SceneScope::Reference(leaf)=>RegionSource::dependencies(scene,std::slice::from_ref(leaf)),
                     _=>scene.order().to_vec(),
                 };
                 members.iter().all(|&id|scene.effect(id).is_none_or(|effect|layer_core::paper::is_paper(effect.program)))
@@ -59,9 +59,9 @@ fn reads(source:&RegionSource,frame:Option<SceneView<'_>>,target:SourceTarget)->
             match scope {
                 SceneScope::Raw(raw)=>*raw==target,
                 SceneScope::RawObjects(_)=>false,
-                SceneScope::Members(members)=>dependencies(scene,members).iter().any(|&id|scene.source_target(id)==Some(target)
+                SceneScope::Members(members)=>RegionSource::dependencies(scene,members).iter().any(|&id|scene.source_target(id)==Some(target)
                     || scene.occurrence(id).and_then(|node|node.mask.as_ref()).is_some_and(|mask|SourceTarget::Coverage(mask.source)==target)),
-                SceneScope::Reference(leaf)=>dependencies(scene,std::slice::from_ref(leaf)).iter().any(|&id|scene.source_target(id)==Some(target)
+                SceneScope::Reference(leaf)=>RegionSource::dependencies(scene,std::slice::from_ref(leaf)).iter().any(|&id|scene.source_target(id)==Some(target)
                     || scene.occurrence(id).and_then(|node|node.mask.as_ref()).is_some_and(|mask|SourceTarget::Coverage(mask.source)==target)),
                 _=>scene.source_owner(target).is_some(),
             }
@@ -120,42 +120,10 @@ pub(super) fn current(r:&WgpuRasterizer,request:&RegionRequest)->RegionRequest {
     }
     request
 }
-fn dependencies(scene:layer_core::authored::SceneView<'_>,members:&[OccurrenceHandle])->Vec<OccurrenceHandle> {
-    fn include(scene:layer_core::authored::SceneView<'_>,id:OccurrenceHandle,required:&mut Vec<OccurrenceHandle>) {
-        if !required.contains(&id) {required.push(id);}
-        for &child in scene.children(Some(id)) {include(scene,child,required);}
-    }
-    let mut required=Vec::new();
-    for &id in members {include(scene,id,&mut required);}
-    let mut index=0;
-    while index<required.len() {
-        let id=required[index];index+=1;
-        if let Some(parent)=scene.parent(id) && !required.contains(&parent) {required.push(parent);}
-        if let Some(base)=scene.clipping_base(id) {include(scene,base,&mut required);}
-    }
-    required
-}
-pub(crate) fn same_source(r:&WgpuRasterizer,old:&RegionSource,new:&RegionSource)->bool {
-    match (old,new) {
-        (RegionSource::Scene {snapshot:a,scope:x},RegionSource::Scene {snapshot:b,scope:y}) if x==y=>{
-            let a=a.view();let b=b.view();
-            if a.owner()!=b.owner() || !a.same_composition(b) {return false;}
-            match x {
-                SceneScope::Members(members)=>{
-                    let required=dependencies(a,members);
-                    required==dependencies(b,members) && required.iter().all(|&id|a.children(Some(id))==b.children(Some(id)) && a.same_occurrence(b,id,true))
-                },
-                SceneScope::Reference(leaf)=>{
-                    let required=dependencies(a,std::slice::from_ref(leaf));
-                    required==dependencies(b,std::slice::from_ref(leaf)) && required.iter().all(|&id|a.children(Some(id))==b.children(Some(id)) && a.same_occurrence(b,id,true))
-                },
-                SceneScope::Raw(target)=>a.target_offset(*target)==b.target_offset(*target) && a.source_owner(*target).is_some_and(|id|a.same_occurrence(b,id,true)),
-                SceneScope::RawObjects(id)=>a.occurrence_offset64(*id)==b.occurrence_offset64(*id) && a.same_occurrence(b,*id,true),
-                _=>a.same_artwork(b),
-            }
-        },
-        _=>old==new && !matches!(old,RegionSource::Composite|RegionSource::Source(_)|RegionSource::Objects(_))
-            && r.artwork_frame.is_some(),
+pub(crate) fn same_source(r: &WgpuRasterizer, old: &RegionSource, new: &RegionSource) -> bool {
+    match (old, new) {
+        (RegionSource::Scene { .. }, RegionSource::Scene { .. }) => old.same_content(new),
+        _ => old.same_content(new) && r.artwork_frame.is_some(),
     }
 }
 pub(super) fn source(r:&WgpuRasterizer,request:&RegionRequest)->RegionSource {

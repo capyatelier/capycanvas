@@ -575,6 +575,11 @@ impl CommandInbox {
         self.receive_queued();
         self.queued.borrow().iter().any(|command| matches!(command, Command::Frame(..)))
     }
+    fn command_waiting(&self, deferred: &VecDeque<Command>, deferred_open: bool, pending_frames: bool) -> bool {
+        self.receive_queued();
+        !self.queued.borrow().is_empty()
+            || (deferred_open && deferred.front().is_some_and(|command| command.ready_after_frames(pending_frames)))
+    }
 }
 fn submit_ready_frame<R: CanvasRenderer>(
     renderer: &mut R,
@@ -1179,6 +1184,7 @@ enum Command {
     WatercolorEvaporation(f32),
     Regions(Option<layer_render::RegionPreparation>),
     ObjectReading(Option<layer_render::RegionSource>),
+    OutlineMap(u64, Option<layer_render::OutlineMapWish>),
     LoadObjectWeights(Arc<[u8]>),
     StampDisplay(layer_render::StampDisplay),
     ExpeditePendingMerge,
@@ -1403,6 +1409,7 @@ enum Reply {
     SnapLoading(Option<(u16, u16)>),
     BrushSources(Vec<BrushSourceDelta>),
     Region(u64, Result<layer_render::RegionOutput, String>),
+    OutlineMap(u64, layer_render::OutlineMap),
     SelectionPaintAck(u64, Result<bool, String>),
     SelectionPaint(u64, Result<layer_render::SelectionPaintResult, String>),
     EffectValidation(layer_render::EffectValidationResult),
@@ -1534,6 +1541,9 @@ pub struct RenderWorker {
     liquify: Vec<SourceTarget>,
     regions:Option<layer_render::RegionPreparation>,
     object_reading: Option<layer_render::RegionSource>,
+    outline_map_generation: u64,
+    outline_map_wish: Option<layer_render::OutlineMapWish>,
+    outline_map: Option<layer_render::OutlineMap>,
     object_weights_sent: bool,
     object_weights_failed: bool,
     thread: Option<WorkerThread>,
@@ -1943,6 +1953,9 @@ impl RenderWorker {
             liquify: Vec::new(),
             regions:None,
             object_reading: None,
+            outline_map_generation: 0,
+            outline_map_wish: None,
+            outline_map: None,
             object_weights_sent: false,
             object_weights_failed: false,
             thread: None,
@@ -2121,6 +2134,11 @@ impl RenderWorker {
                         self.region = Some(result);
                     }
                 }
+                Reply::OutlineMap(generation, map) => {
+                    if generation == self.outline_map_generation {
+                        self.outline_map = Some(map);
+                    }
+                }
                 Reply::EffectValidation(result) => {
                     self.effect_validation_pending = false;
                     self.effect_validation = Some(result);
@@ -2232,6 +2250,7 @@ impl RenderWorker {
             self.analysis_candidate.take(), self.shader_activity.take(), std::mem::take(&mut self.brush_sources),
             std::mem::take(&mut self.thumbnails), std::mem::take(&mut self.brush_stamps),
             self.color_sample.take(), self.region.take(),
+            self.outline_map_wish.take(), self.outline_map.take(),
             std::mem::take(&mut self.overlays), self.startup_key.take());
         let retirement = if let Some(thread) = self.thread.take() {
             let wake = self.wake.clone();
@@ -2424,6 +2443,7 @@ impl CanvasRenderer for RenderWorker {
             || self.selection_paint.is_some()
             || self.effect_validation.is_some()
             || self.color_sample.is_some()
+            || self.outline_map.is_some()
             || self.object_weights_failed
             || !self.launch_presented.is_empty()
             || self.report.retouch_miss.load(Ordering::Acquire) != 0
@@ -2489,6 +2509,25 @@ impl CanvasRenderer for RenderWorker {
         if self.object_reading.as_ref() != source && self.send(Command::ObjectReading(source.cloned())).is_ok() {
             self.object_reading = source.cloned();
         }
+    }
+    fn prepare_outline_map(&mut self, wish: Option<&layer_render::OutlineMapWish>) {
+        let (same_target, same_pause) = match (&self.outline_map_wish, wish) {
+            (None, None) => return,
+            (Some(old), Some(new)) => (old.same_target(new), old.paused == new.paused),
+            _ => (false, false),
+        };
+        if same_target && same_pause { return; }
+        if !same_target {
+            self.outline_map_generation = self.outline_map_generation.wrapping_add(1);
+            self.outline_map = None;
+        }
+        if self.send(Command::OutlineMap(self.outline_map_generation, wish.cloned())).is_ok() {
+            self.outline_map_wish = wish.cloned();
+        }
+    }
+    fn take_outline_map(&mut self) -> Option<layer_render::OutlineMap> {
+        self.ready().ok()?;
+        self.outline_map.take()
     }
     fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> {
         let stroke = self.report.retouch_miss.swap(0, Ordering::AcqRel);
@@ -3232,6 +3271,7 @@ impl Worker {
         let mut deferred: VecDeque<Command> = VecDeque::new();
         let mut selection_generation = 0;
         let mut region_generation = 0;
+        let mut outline_map_generation = 0;
         let mut pending_thumbnails = VecDeque::new();
         let mut thumbnail_progress = false;
         let mut thumbnail_waiting = false;
@@ -3366,10 +3406,10 @@ impl Worker {
                 let request = context_capture.take().unwrap();
                 request.value.complete(Ok(self.renderer.evaluation_context()));
             }
+            let deferred_open = context_capture.is_none() && self.initial_completion.is_none() && document_drawn;
             let queued = if reserve {
                 None
-            } else if context_capture.is_none() && self.initial_completion.is_none() && document_drawn
-                && deferred.front().is_some_and(|command| command.ready_after_frames(!pending_frames.is_empty())) {
+            } else if deferred_open && deferred.front().is_some_and(|command| command.ready_after_frames(!pending_frames.is_empty())) {
                 Some(deferred.pop_front().unwrap())
             } else {
                 match receiver.try_recv() {
@@ -3428,6 +3468,9 @@ impl Worker {
                         .send(Reply::Region(region_generation, region.map_err(error)))
                         .map_err(error)?;
                 }
+                if let Some(map) = self.renderer.take_outline_map() {
+                    reply.send(Reply::OutlineMap(outline_map_generation, map)).map_err(error)?;
+                }
                 if let Some(result) = self.renderer.take_effect_validation() {
                     reply.send(Reply::EffectValidation(result)).map_err(error)?;
                 }
@@ -3445,13 +3488,13 @@ impl Worker {
                 &pending_frames,
                 &startup_progress,
             );
-            let thumbnail_ready = queued.is_none()
-                && !frame_admissible
+            let quiet_eligible = !frame_admissible
                 && self.initial_completion.is_none()
                 && context_capture.is_none()
-                && !self.renderer.has_pending_submission()
-                && !pending_thumbnails.is_empty()
-                && self.runtime.now_ns().saturating_sub(last_canvas_frame) >= CANVAS_QUIET.as_nanos() as u64;
+                && !self.renderer.has_pending_submission();
+            let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
+            let quiet_ready = queued.is_none() && quiet_eligible && self.runtime.now_ns() >= quiet;
+            let thumbnail_ready = quiet_ready && !pending_thumbnails.is_empty();
             let ready = !document_drawn
                 && frame_admissible
                 && self.renderer.raster_preparation_ready(preparation_progress);
@@ -3512,17 +3555,23 @@ impl Worker {
                             Err(failure) => return Err(error(failure)),
                         }
                     }
+                    if quiet_ready && !receiver.command_waiting(&deferred, deferred_open, !pending_frames.is_empty()) && self.renderer.object_prefetch_runnable() {
+                        self.renderer.step_object_prefetch().map_err(error)?;
+                        if let Some(map) = self.renderer.take_outline_map() {
+                            reply.send(Reply::OutlineMap(outline_map_generation, map)).map_err(error)?;
+                        }
+                        self.report_frame(report);
+                    }
                     self.clock.expire_presentations((self.platform.monotonic_ns)());
                     let stamp = self.stamp();
                     let mut outlook = self.publish_demand(report, stamp);
                     if outlook.quiet.is_some_and(|quiet| quiet.need.is_none() && quiet.at <= stamp.ns) { outlook = self.report_frame(report); }
                     let now = stamp.ns;
-                    let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
-                    let optional = !pending_thumbnails.is_empty() && !frame_admissible && quiet > now;
+                    let quiet_work = quiet_eligible
+                        && ((thumbnail_progress && !pending_thumbnails.is_empty()) || self.renderer.object_prefetch_runnable());
                     let frames_pending = !pending_frames.is_empty();
                     let facts = WorkerFacts {
-                        work: reserve || matches!(idle, PreparationCommand::Ready) || self.captures_runnable()
-                            || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty()
+                        work: reserve || matches!(idle, PreparationCommand::Ready) || receiver.command_waiting(&deferred, deferred_open, frames_pending) || self.captures_runnable()
                             || self.chrome_quiet_due_at(stamp)
                             || self.fade_tick_due_at(now, frames_pending),
                         submission: self.renderer.has_pending_submission(),
@@ -3530,7 +3579,7 @@ impl Worker {
                         visible: !self.hidden && self.host_frame().is_none_or(|frame| frame.visible),
                         presenting: (self.pending_present && !self.host_present_spent()) || if self.presenter.uses_glass() { !self.presenter.glass_ready() } else { !self.presenter.chrome_ready() } || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
-                        polls: [optional.then_some(quiet), self.revisit(stamp, frames_pending)],
+                        polls: [quiet_work.then_some(quiet), self.revisit(stamp, frames_pending)],
                     };
                     demand = layer_render_wgpu::classify(&DemandState::worker(now, outlook, facts));
                     command_streak = 0;
@@ -3658,6 +3707,10 @@ impl Worker {
                 Command::WatercolorEvaporation(evaporation) => self.renderer.set_watercolor_evaporation(evaporation),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
                 Command::ObjectReading(source) => self.renderer.prepare_object_reading(source.as_ref()),
+                Command::OutlineMap(generation, wish) => {
+                    outline_map_generation = generation;
+                    self.renderer.prepare_outline_map(wish.as_ref());
+                }
                 Command::LoadObjectWeights(bytes) => {
                     if let Err(err) = self.renderer.load_object_weights(bytes) {
                         ctk_loop::report_error(format_args!("Selection model load: {err}"));

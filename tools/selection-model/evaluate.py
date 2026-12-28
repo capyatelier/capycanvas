@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from model import SelectionModel
-from selecting import PaintedSelection
+from selecting import PaintedSelection, outline_map
 from sources import LISTS, records
 from strokes import REFERENCE_SIZE, next_stroke
 
@@ -21,6 +21,7 @@ BRUSH = 0.55
 GOOD = 0.95
 MOSTLY_FIXED = 0.25
 SMALLEST_PART, SMALLEST_BLOB = 300, 200
+SEARCHED, FOUND = 16, 1.5
 
 
 def find(folder, outline):
@@ -49,6 +50,21 @@ def outline_match(selected, wanted):
     return float(2 * exact * complete / max(1e-9, exact + complete))
 
 
+def outline_found(lines, wanted):
+    height, width = lines.shape
+    depth = cv2.resize(wanted.astype(np.float32), (width, height), interpolation=cv2.INTER_AREA)
+    rings, _ = cv2.findContours((depth > 0.5).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    rim = np.concatenate(rings)[:, 0].astype(np.float32)
+    smooth = cv2.GaussianBlur(depth, (0, 0), 3)
+    slope = np.stack([cv2.Sobel(smooth, cv2.CV_32F, 1, 0), cv2.Sobel(smooth, cv2.CV_32F, 0, 1)], -1)[rim[:, 1].astype(int), rim[:, 0].astype(int)]
+    length = np.hypot(*slope.T)
+    rim, across = rim[length > 1e-4], (slope / np.maximum(length, 1e-4)[:, None])[length > 1e-4]
+    away = np.arange(-SEARCHED, SEARCHED + 0.5, 0.5, np.float32)
+    x, y = (rim[:, axis, None] + across[:, axis, None] * away for axis in (0, 1))
+    seen = cv2.remap(lines, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return float((np.abs(away[seen.argmax(1)] + 0.5) <= FOUND).mean())
+
+
 def brushes(name):
     return np.random.default_rng(zlib.crc32(name.encode()))
 
@@ -61,7 +77,8 @@ def select_from_nothing(folder, model, size, test):
         if stroke:
             selection.paint(stroke)
         scores.append((overlap(selection.selected, wanted), outline_match(selection.selected, wanted)))
-    return dict(kind=test["kind"], outline_of=test["outline"], overlap=[score[0] for score in scores], outline=[score[1] for score in scores])
+    found = outline_found(outline_map(model(), image, size), wanted) if model().outline_decoder else math.nan
+    return dict(kind=test["kind"], outline_of=test["outline"], overlap=[score[0] for score in scores], outline=[score[1] for score in scores], found=found)
 
 
 def blob_at_outline(wanted, rng):
@@ -121,11 +138,11 @@ def corrections(tests):
 
 
 def report(selected, corrected):
-    lines = [f"{'From nothing':<20}{'pictures':>9}{'1 stroke':>10}{'3 strokes':>10}{'outline':>10}{'95 % by 3':>11}"]
+    lines = [f"{'From nothing':<20}{'pictures':>9}{'1 stroke':>10}{'3 strokes':>10}{'outline':>10}{'95 % by 3':>11}{'map finds it':>14}"]
     for kind in sorted({row["kind"] for row in selected}):
         rows = [row for row in selected if row["kind"] == kind]
         after = [np.mean([row[score][strokes - 1] for row in rows]) for score, strokes in (("overlap", 1), ("overlap", 3), ("outline", 3))]
-        lines.append(f"{kind:<20}{len(rows):>9}{after[0]:>10.3f}{after[1]:>10.3f}{after[2]:>10.3f}{np.mean([row['overlap'][2] >= GOOD for row in rows]):>11.0%}")
+        lines.append(f"{kind:<20}{len(rows):>9}{after[0]:>10.3f}{after[1]:>10.3f}{after[2]:>10.3f}{np.mean([row['overlap'][2] >= GOOD for row in rows]):>11.0%}{np.mean([row['found'] for row in rows]):>14.0%}")
     lines.append(f"\n{'Corrections':<20}{'pictures':>9}{'fixed by 1':>11}{'made worse':>11}{'error left after 1, 2, 3':>26}")
     for kind in sorted({row["kind"] for row in corrected}):
         left = np.array([row["left"] for row in corrected if row["kind"] == kind])

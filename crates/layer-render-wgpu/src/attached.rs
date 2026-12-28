@@ -163,6 +163,12 @@ impl CanvasRenderer for AttachedRenderer {
     fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) {
         if let Some(gpu) = self.0.as_mut() { gpu.prepare_object_reading(source); }
     }
+    fn prepare_outline_map(&mut self, wish: Option<&layer_render::OutlineMapWish>) {
+        if let Some(gpu) = self.0.as_mut() { gpu.prepare_outline_map(wish); }
+    }
+    fn take_outline_map(&mut self) -> Option<layer_render::OutlineMap> {
+        self.0.as_mut()?.take_outline_map()
+    }
     fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> {
         self.0.as_mut()?.take_retouch_miss()
     }

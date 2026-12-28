@@ -6,7 +6,7 @@ use wgpu::util::DeviceExt;
 pub(super) const MAGIC: [u8; 4] = *b"CMSW";
 pub(super) const FORMAT_VERSION: u32 = 4;
 
-pub(super) const IMG_SIZE: u32 = 768;
+pub(super) const IMG_SIZE: u32 = layer_render::OUTLINE_MAP_SIDE;
 pub(super) const S2: u32 = IMG_SIZE / 2;
 pub(super) const S4: u32 = IMG_SIZE / 4;
 pub(super) const S8: u32 = IMG_SIZE / 8;
@@ -33,17 +33,11 @@ pub(super) const MK0_C: u32 = 16;
 pub(super) const MK3_C: u32 = 48;
 pub(super) const UP0_C: u32 = 64;
 pub(super) const UP3_C: u32 = 32;
+pub(super) const OUTLINE_MEDIUM_C: u32 = 48;
+pub(super) const OUTLINE_FINE_C: u32 = 44;
+pub(super) const OUTLINE_CELLS_C: u32 = 16;
 
-pub(crate) fn small_shape(w: u32, h: u32, target: u32) -> [u32; 2] {
-    let side = w.max(h);
-    if side == 0 {
-        return [1, 1];
-    }
-    let k = f64::from(target) / f64::from(side);
-    let ww = (f64::from(w) * k).round_ties_even().max(1.0) as u32;
-    let hh = (f64::from(h) * k).round_ties_even().max(1.0) as u32;
-    [ww.min(target), hh.min(target)]
-}
+pub(crate) use layer_render::small_shape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeightsHeader {
@@ -183,11 +177,21 @@ impl TensorMap {
     }
 
     pub(super) fn verify_all_steps(&self) -> Result<(), GpuRasterError> {
-        use super::steps::{Step, WorkKind};
         let mut reading = VecDeque::new();
-        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2))?;
+        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), false, [IMG_SIZE, IMG_SIZE])?;
         let answer = super::answer::build_answer_steps(self, 1, 2, true, 0, true)?;
-        for step in reading.iter().chain(&answer) {
+        Self::verify_quant_kinds(reading.iter().chain(&answer))
+    }
+
+    pub(super) fn verify_outline_steps(&self) -> Result<(), GpuRasterError> {
+        let mut reading = VecDeque::new();
+        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), true, [IMG_SIZE, IMG_SIZE])?;
+        Self::verify_quant_kinds(reading.iter())
+    }
+
+    fn verify_quant_kinds<'a>(steps: impl Iterator<Item = &'a super::steps::Step>) -> Result<(), GpuRasterError> {
+        use super::steps::{Step, WorkKind};
+        for step in steps {
             let Step::Work(work) = step else { continue };
             match work.kind {
                 WorkKind::Dw3x3(op) if op.pair.w.qkind != 1 && op.pair.w.qkind != 2 => {
@@ -206,6 +210,7 @@ impl TensorMap {
 pub struct Weights {
     header: WeightsHeader,
     bit_counts: [usize; 4],
+    has_outline: bool,
     pub(super) tensors: TensorMap,
     pub(super) buffer: wgpu::Buffer,
 }
@@ -268,6 +273,10 @@ impl Weights {
         }
         let (tensors, bit_counts) = TensorMap::parse(bytes, &header)?;
         tensors.verify_all_steps()?;
+        let has_outline = tensors.0.keys().any(|name| name.starts_with("outline_decoder."));
+        if has_outline {
+            tensors.verify_outline_steps()?;
+        }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("object network weights"),
             contents: payload_bytes,
@@ -276,9 +285,14 @@ impl Weights {
         Ok(Arc::new(Self {
             header,
             bit_counts,
+            has_outline,
             tensors,
             buffer,
         }))
+    }
+
+    pub fn has_outline(&self) -> bool {
+        self.has_outline
     }
 
     pub fn header(&self) -> WeightsHeader {

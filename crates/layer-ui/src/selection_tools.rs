@@ -285,6 +285,7 @@ pub(super) struct SelectionTools {
     pub options: SelectionOptions,
     pub(super) hover: Option<Point>,
     pub(super) contact: bool,
+    pub(super) down_map: Option<layer_render::OutlineMap>,
     pub gesture_mode: Option<SelectionMode>,
     pub start_modifiers: Modifiers,
 }
@@ -297,6 +298,7 @@ impl SelectionTools {
         let active = self.contact || self.hover.is_some();
         self.contact = false;
         self.hover = None;
+        self.down_map = None;
         self.gesture_mode = None;
         self.start_modifiers = Modifiers::default();
         active
@@ -500,6 +502,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.layer_interaction.path = vec![start, start];
                 } else {
                     self.selection_tools.hover = Some(p);
+                    if self.layer_interaction.path.is_empty() {
+                        self.selection_tools.down_map = self.lasso_down_outline_map();
+                    }
+                    self.sync_outline_map();
                 }
             }
             PenPhase::Move | PenPhase::Hover => {
@@ -520,10 +526,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.finish_polygon_selection()?;
                     } else if placed == 0 || !self.near_polygon_point(placed - 1, p) {
                         let distance = self.lasso_snap_distance();
-                        self.region_tools.lines.add_point(&self.layer_interaction.path, p, distance, aimed, self.engine.document().composition().size);
+                        let map = (self.region_tools.lines.open().is_none() && distance.is_some())
+                            .then(|| self.selection_tools.down_map.take())
+                            .flatten();
+                        self.region_tools.lines.add_point(&self.layer_interaction.path, p, distance, aimed, self.engine.document().composition().size, map);
                         self.layer_interaction.path.push(p);
                         self.selection_tools.hover = Some(p);
                     }
+                    self.sync_outline_map();
                 } else if self.layer_interaction.path.len() == 2 {
                     self.layer_interaction.path[1] = p;
                     self.update_shape_drag(p, self.selection_geometry_modifiers().shift, true);

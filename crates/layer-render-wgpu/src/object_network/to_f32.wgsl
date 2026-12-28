@@ -10,6 +10,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> wbuf: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> in2: array<vec4<F>>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_u32: array<u32>;
 @group(0) @binding(5) var src_tex: texture_2d<f32>;
 
 fn w_f32(v2_off: u32, elem: u32) -> f32 {
@@ -378,4 +379,36 @@ fn scores_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     else if lane == 2u { val = v.z; }
     else if lane == 3u { val = v.w; }
     out[i] = val;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn outline_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ww = p.size.x;
+    let hh = p.size.y;
+    let s4 = p.size.z;
+    let n_bytes = ww * hh;
+    let n_words = (n_bytes + 3u) / 4u;
+    let word_idx = gid.x;
+    if word_idx >= n_words {
+        return;
+    }
+    var packed = 0u;
+    for (var lane = 0u; lane < 4u; lane = lane + 1u) {
+        let idx = (word_idx * 4u) + lane;
+        if idx < n_bytes {
+            let oy = idx / ww;
+            let ox = idx - (oy * ww);
+            let pos = ((oy >> 2u) * s4) + (ox >> 2u);
+            let v = vec4<f32>(in0[(pos * 4u) + (oy & 3u)]);
+            let ch = ox & 3u;
+            var logit = v.x;
+            if ch == 1u { logit = v.y; }
+            else if ch == 2u { logit = v.z; }
+            else if ch == 3u { logit = v.w; }
+            let prob = 1.0 / (1.0 + exp(-clamp(logit, -40.0, 40.0)));
+            let byte = u32(clamp(round(prob * 255.0), 0.0, 255.0));
+            packed = packed | (byte << (lane * 8u));
+        }
+    }
+    out_u32[word_idx] = packed;
 }

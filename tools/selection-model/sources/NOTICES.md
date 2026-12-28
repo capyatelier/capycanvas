@@ -1,6 +1,6 @@
 # Pictures and outlines
 
-The lists in this folder name every picture that training and scoring use. The
+The lists in this folder name every picture that training and `evaluate.py` use. The
 pictures are not in this repository. `download.py` fetches them from the addresses
 below and keeps license files next to them. If you share the pictures, or images
 made from them such as contact sheets, keep these credits with them.
@@ -38,6 +38,6 @@ the collection a picture comes from, but not its maker or its original page.
 
 ## `test.tsv` and `test-outlines/`
 
-The pictures used for scoring, all from the lists above and none used in training.
+The pictures `evaluate.py` scores, all from the lists above and none used in training.
 `test-outlines/` holds the outlines SAM 2.1 and Grounding DINO made for them, so
 that scores can be compared.

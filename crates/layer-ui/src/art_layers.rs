@@ -2376,7 +2376,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 self.layer_interaction.path.push(start);
                 if self.layer_interaction.tool == LayerCanvasTool::Select && let Some(distance) = self.lasso_snap_distance() {
-                    self.region_tools.lines.begin_hand(start, distance, self.engine.document().composition().size);
+                    let map = self.lasso_down_outline_map();
+                    self.region_tools.lines.begin_hand(start, distance, self.engine.document().composition().size, map);
+                    self.sync_outline_map();
                 }
             }
             PenPhase::Move | PenPhase::Up => {
@@ -2474,6 +2476,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.layer_interaction.path.clear();
                     self.layer_interaction.original = None;
                     self.layer_interaction.fill_texture = None;
+                    self.sync_outline_map();
                 }
             }
             PenPhase::Cancel => {

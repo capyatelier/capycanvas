@@ -244,12 +244,30 @@ class SelectionDecoder(nn.Module):
         return (weights @ x.flatten(2)).view(batch, GUESSES, height * 4, length * 4), self.iou_prediction_head(tokens[:, 0])
 
 
+class OutlineDecoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.widen, self.medium = nn.ConvTranspose2d(WIDTH, 48, 2, 2), nn.Conv2d(128, 48, 1)
+        self.widen_again, self.fine = nn.ConvTranspose2d(48, 44, 2, 2), nn.Conv2d(64, 44, 1)
+        self.smooth = nn.ModuleList(nn.Conv2d(44, 44, 3, padding=1) for _ in range(3))
+        self.cells = nn.Conv2d(44, 16, 1)
+
+    def forward(self, reading):
+        picture, fine, medium = reading
+        x = F.gelu(self.widen(picture) + self.medium(medium))
+        x = F.gelu(self.widen_again(x) + self.fine(fine))
+        for layer in self.smooth:
+            x = F.gelu(layer(x))
+        return F.pixel_shuffle(self.cells(x), 4)[:, 0]
+
+
 class SelectionModel(nn.Module):
     def __init__(self, hidden=2048):
         super().__init__()
         self.image_encoder = PictureEncoder()
         self.prompt_encoder = StrokeEncoder()
         self.mask_decoder = SelectionDecoder(hidden)
+        self.outline_decoder = OutlineDecoder()
 
     def load(self, path):
         weights = load_file(path)
@@ -257,9 +275,11 @@ class SelectionModel(nn.Module):
             hidden = weights[f"mask_decoder.transformer.layers.{number}.mlp.lin1.bias"].shape[0]
             layer.mlp.lin1, layer.mlp.lin2 = nn.Linear(WIDTH, hidden), nn.Linear(hidden, WIDTH)
         missing, _ = self.load_state_dict(weights, strict=False)
-        unexpected = [name for name in missing if not any(added in name for added in ("skip4", "skip8", "marks"))]
+        unexpected = [name for name in missing if not any(added in name for added in ("skip4", "skip8", "marks", "outline_decoder"))]
         if unexpected:
             raise ValueError(f"{path} lacks {unexpected}")
+        if any("outline_decoder" in name for name in missing):
+            self.outline_decoder = None
 
     def decode(self, reading, points, kinds, previous, size, painted, padding=None):
         side = reading[0].shape[-1]

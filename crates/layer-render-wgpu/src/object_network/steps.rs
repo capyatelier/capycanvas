@@ -52,6 +52,7 @@ pub(super) enum PipeKey {
     PromptEmbedPts,
     MaskLogits,
     ScoresOut,
+    OutlinePack,
 }
 
 impl PipeKey {
@@ -78,6 +79,7 @@ impl PipeKey {
             Self::PromptEmbedPts => "prompt_embed_pts",
             Self::MaskLogits => "mask_logits",
             Self::ScoresOut => "scores_out",
+            Self::OutlinePack => "outline_pack",
         }
     }
 
@@ -118,6 +120,7 @@ impl PipeKey {
                 | Self::AttnSoftmax
                 | Self::MaskLogits
                 | Self::ScoresOut
+                | Self::OutlinePack
         )
     }
 
@@ -147,7 +150,7 @@ pub(crate) struct Pipelines {
     pub(super) dummy: wgpu::Buffer,
     texture: wgpu::TextureView,
     pub(super) use_f16: bool,
-    cache: Mutex<HashMap<PipeKey, Deferred<wgpu::ComputePipeline>>>,
+    pub(super) cache: Mutex<HashMap<PipeKey, Deferred<wgpu::ComputePipeline>>>,
     measured_rate: Arc<Mutex<f64>>,
     snap_pipelines: std::sync::OnceLock<Arc<super::snap::SnapPipelines>>,
 }
@@ -234,9 +237,13 @@ impl Pipelines {
         self.snap_pipelines.get_or_init(|| Arc::new(super::snap::SnapPipelines::new(device)))
     }
 
-    pub(crate) fn failed(&self) -> bool {
-        self.cache.lock().unwrap().values().any(|pipe| pipe.error().is_some())
+    pub(crate) fn paint_failed(&self) -> bool {
+        self.cache.lock().unwrap().iter().any(|(key, pipe)| *key != PipeKey::OutlinePack && pipe.error().is_some())
             || self.snap_pipelines.get().is_some_and(|snap| snap.all().iter().any(|pipe| pipe.error().is_some()))
+    }
+
+    pub(crate) fn outline_failed(&self) -> bool {
+        self.cache.lock().unwrap().get(&PipeKey::OutlinePack).is_some_and(|pipe| pipe.error().is_some())
     }
 
     pub(super) fn elem_bytes(&self) -> u64 {
@@ -1127,20 +1134,20 @@ impl StepRunner {
 
     pub(super) fn step_work(
         &mut self,
-        device: &PipelineDevice,
-        queue: &wgpu::Queue,
-        compilation: &compile::Scope,
+        r: &crate::WgpuRasterizer,
         class: compile::Class,
         bufs: &[&wgpu::Buffer],
         label: &'static str,
+        hold: Option<super::reading::ReservationHold>,
     ) -> Result<Option<StepProgress>, GpuRasterError> {
-        let Some(rate) = self.ready_to_step(compilation, class)? else { return Ok(None); };
-        let mut encoder = CommandEncoder::new(device, &wgpu::CommandEncoderDescriptor { label: Some(label) });
-        let ctx = EncodeCtx { device, pipelines: &self.pipelines, weights: &self.weights.buffer, bufs };
+        let Some(rate) = self.ready_to_step(&r.compilation, class)? else { return Ok(None); };
+        let mut encoder = CommandEncoder::new(&r.device, &wgpu::CommandEncoderDescriptor { label: Some(label) });
+        if let Some(hold) = hold { encoder.hold(hold); }
+        let ctx = EncodeCtx { device: &r.device, pipelines: &self.pipelines, weights: &self.weights.buffer, bufs };
         let stats = encode_steps(&ctx, &mut self.steps, &mut encoder, rate);
         let done = self.steps.is_empty();
         Ok(if encoder.has_work() {
-            let (submission, command_passes) = self.submit(queue, encoder, stats.work, stats.dispatches, true);
+            let (submission, command_passes) = self.submit(&r.queue, encoder, stats.work, stats.dispatches, true);
             Some(StepProgress {
                 submission,
                 command_passes,
@@ -1150,7 +1157,7 @@ impl StepRunner {
             })
         } else if done {
             let submission = encoder.submission();
-            encoder.submit(queue);
+            encoder.submit(&r.queue);
             Some(StepProgress { submission, command_passes: 0, completed_steps: 0, dispatches: 0, done: true })
         } else {
             None

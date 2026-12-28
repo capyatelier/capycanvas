@@ -44,6 +44,9 @@ pub(super) struct RegionTools {
     target: Option<Target>,
     trace: Option<TraceJob>,
     pub(super) lines: snapped_lines::SnappedLines,
+    pub(super) outline_map: Option<(u64, u64, layer_render::OutlineMap)>,
+    pub(super) outline_map_key: Option<snapped_lines::OutlineMapKey>,
+    pub(super) replayed_outline_map: Option<Option<layer_render::OutlineMap>>,
     pub(super) selection_model_failed: bool,
 }
 pub(super) struct EnclosurePaint {
@@ -77,7 +80,7 @@ impl Target {
     fn current(&self,doc:&layer_core::Document)->bool {
         doc.owner==self.owner && doc.revision==self.revision && doc.working.occurrence==self.layer && doc.working.target==self.source
     }
-    fn reads_edges(&self) -> bool { matches!(self.purpose, Purpose::EdgeStrip(_)) }
+    fn reads_edges(&self) -> bool { matches!(self.purpose, Purpose::EdgeStrip { .. }) }
 }
 #[derive(Clone, Copy)]
 enum Lines { Tap, Enclosure, Flats }
@@ -101,7 +104,7 @@ enum Purpose {
     Transform,
     Refine,
     Snap { marks: painted_selections::SnapMarks },
-    EdgeStrip(snapped_lines::EdgeAsk),
+    EdgeStrip { ask: snapped_lines::EdgeAsk, source: layer_render::RegionSource },
     RefineEdge,
 }
 impl Default for RegionTools {
@@ -133,6 +136,9 @@ impl Default for RegionTools {
             target: None,
             trace: None,
             lines: Default::default(),
+            outline_map: None,
+            outline_map_key: None,
+            replayed_outline_map: None,
             selection_model_failed: false,
         }
     }
@@ -247,6 +253,9 @@ impl RegionTools {
     pub fn renderer_replaced(&mut self) {
         self.cancel();
         self.lines = Default::default();
+        self.outline_map = None;
+        self.outline_map_key = None;
+        self.replayed_outline_map = None;
         self.pending = false;
         self.selection_model_failed = false;
     }
@@ -518,7 +527,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         (!self.engine.backend().snap_selection_available(self.engine.document().composition().size))
             .then_some(MessageId::COMMANDS_SELECTION_SNAP_UNAVAILABLE)
     }
-    fn ensure_selection_model_requested(&mut self) {
+    pub(super) fn ensure_selection_model_requested(&mut self) {
         if self.engine.backend().object_weights_loaded()
             || self.region_tools.selection_model_failed
             || self.state.requests.iter().any(|req| matches!(req.kind, HostRequestKind::LoadSelectionModel))
@@ -546,6 +555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let loaded = bytes.is_some_and(|bytes| self.engine.backend_mut().load_object_weights(bytes).is_ok());
         if loaded {
             self.region_tools.selection_model_failed = false;
+            self.region_tools.outline_map_key = None;
             self.prepare_region_tools();
             Ok(self.changed(crate::regions::HOST, true))
         } else {
@@ -742,6 +752,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.ensure_selection_model_requested();
         }
         self.engine.backend_mut().prepare_object_reading(snap_prep.as_ref());
+        self.sync_outline_map();
         let tool=self.layer_interaction.tool;
         if tool.region().is_some_and(|(fill,_,_)|fill) {
             self.region_tools.last_fill=Some(if tool.encloses() {CommandId::EncloseFill}else{CommandId::Fill});
@@ -1006,8 +1017,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_region(request, Purpose::Refine);
     }
     pub(super) fn queue_edge_ask(&mut self, source: layer_render::RegionSource, ask: snapped_lines::EdgeAsk) {
-        let request = layer_render::EdgeStripRequest { request_id: 0, source, strip: ask.strip.clone() };
-        self.queue_region_task(RegionTask::EdgeStrip(request), Purpose::EdgeStrip(ask));
+        let request = layer_render::EdgeStripRequest { request_id: 0, source: source.clone(), strip: ask.strip.clone() };
+        self.queue_region_task(RegionTask::EdgeStrip(request), Purpose::EdgeStrip { ask, source });
     }
     fn region_refused(&mut self, cause: R::Error, snaps: bool) -> Result<u32, String> {
         let reason = if R::is_memory_refusal(&cause) {
@@ -1022,6 +1033,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.engine.backend_mut().take_object_weights_failure() {
             return Ok(self.fail_selection_model_load());
         }
+        self.poll_outline_map();
         if self.region_tools.trace.is_some() {return self.advance_vector_trace();}
         if self.region_tools.pending && !self.engine.raster_backing_pending()
             && let Some(result) = self.engine.backend_mut().take_region()
@@ -1051,8 +1063,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.insert_flat_areas(raster)?;self.notify_flats_added();return Ok(regions::DOCUMENT|regions::COMMANDS);
                     }
                     RegionOutput::EdgeStrip { colors, .. } => {
-                        let Purpose::EdgeStrip(ask) = &target.purpose else { return Err("Unexpected region result".into()); };
-                        self.answer_edge_ask(ask, &colors);
+                        let Purpose::EdgeStrip { ask, source } = &target.purpose else { return Err("Unexpected region result".into()); };
+                        self.answer_edge_ask(ask, source, &colors);
                         return self.poll_region_tool();
                     }
                     RegionOutput::RefineEdge(result)=> {
@@ -1066,7 +1078,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(0);
                 }
                 match target.purpose {
-                    Purpose::FlatAreas | Purpose::EdgeStrip(_)=>return Err("Unexpected region result".into()),
+                    Purpose::FlatAreas | Purpose::EdgeStrip { .. }=>return Err("Unexpected region result".into()),
                     Purpose::Trace {..}=> {
                         self.region_tools.trace=Some(TraceJob {target,marching:Some(ContourTrace::new((*result.pixels).clone())),contours:Default::default(),fitting:None,areas:Default::default()});
                         return Ok(0);

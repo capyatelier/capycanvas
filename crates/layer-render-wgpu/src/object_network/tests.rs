@@ -7,7 +7,7 @@ use crate::layer_tests::placement::{self, paint_document};
 use crate::local_tone::read_buffer_async;
 use crate::submission::CommandEncoder;
 use crate::test_support::{packet, submit_ready};
-use crate::{FramePacket, GpuRasterError, PAGE_SIZE, PixelRect, WgpuRasterizer, artwork};
+use crate::{FramePacket, GpuRasterError, PAGE_SIZE, PixelRect, SceneScope, WgpuRasterizer, artwork};
 use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -61,7 +61,7 @@ fn prepare_keys(r: &WgpuRasterizer, keys: &[PipeKey]) {
 fn prepare_for_weights(r: &WgpuRasterizer, weights: &Weights) {
     let eb = pipelines(&r.device).elem_bytes();
     let mut steps = VecDeque::new();
-    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb)).unwrap();
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), false, [IMG_SIZE, IMG_SIZE]).unwrap();
     steps.extend(build_answer_steps(&weights.tensors, 1, eb, true, 0, true).unwrap());
     steps.extend(build_answer_steps(&weights.tensors, 1, eb, false, 0, false).unwrap());
     let mut keys = vec![PipeKey::PreprocessTile, PipeKey::FinalizeImage];
@@ -323,16 +323,23 @@ fn header_validation_rejects_bad_magic_and_truncation() {
     assert!(map.verify_all_steps().is_err());
 }
 
+fn shipped_selection_weights() -> Vec<u8> {
+    let path = std::env::var("CAPY_MOBILESAM_Q4").unwrap_or_else(|_| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/selection.bin")
+            .to_string_lossy()
+            .into_owned()
+    });
+    std::fs::read(&path).unwrap_or_else(|err| panic!("read weights at {path}: {err}"))
+}
+
 #[test]
 fn every_step_tensor_exists_in_weights_file() {
-    let Ok(q4_path) = std::env::var("CAPY_MOBILESAM_Q4") else {
-        eprintln!("skipping every_step_tensor_exists_in_weights_file: CAPY_MOBILESAM_Q4 unset");
-        return;
-    };
-    let bytes = std::fs::read(&q4_path).expect("read weights");
+    let bytes = shipped_selection_weights();
     let header = Weights::parse_header(&bytes).unwrap();
     let (mut map, _) = TensorMap::parse(&bytes, &header).unwrap();
     map.verify_all_steps().unwrap();
+    map.verify_outline_steps().unwrap();
 
     for required in [
         "image_encoder.patch_embed.seq.0.w",
@@ -348,6 +355,28 @@ fn every_step_tensor_exists_in_weights_file() {
         assert!(map.verify_all_steps().is_err(), "dropping {required} should fail verification");
         map.0.insert(required.to_owned(), removed);
     }
+    for required in [
+        "outline_decoder.fine.w",
+        "outline_decoder.fine.b",
+        "outline_decoder.medium.w",
+        "outline_decoder.medium.b",
+        "outline_decoder.widen.w",
+        "outline_decoder.widen.b",
+        "outline_decoder.widen_again.w",
+        "outline_decoder.widen_again.b",
+        "outline_decoder.smooth.0.w",
+        "outline_decoder.smooth.0.b",
+        "outline_decoder.smooth.1.w",
+        "outline_decoder.smooth.1.b",
+        "outline_decoder.smooth.2.w",
+        "outline_decoder.smooth.2.b",
+        "outline_decoder.cells.w",
+        "outline_decoder.cells.b",
+    ] {
+        let removed = map.0.remove(required).expect("expected outline tensor in shipped file");
+        assert!(map.verify_outline_steps().is_err(), "dropping {required} should fail outline verification");
+        map.0.insert(required.to_owned(), removed);
+    }
     for (name, bad_qkind) in [
         ("mask_decoder.output_upscaling.0.w", 1),
         ("mask_decoder.output_upscaling.0.w", 3),
@@ -358,7 +387,23 @@ fn every_step_tensor_exists_in_weights_file() {
         assert!(map.verify_all_steps().is_err(), "{name} with qkind={bad_qkind} must be rejected");
         map.0.insert(name.to_owned(), orig);
     }
+    for (name, bad_qkind) in [
+        ("outline_decoder.widen.w", 1),
+        ("outline_decoder.widen.w", 3),
+        ("outline_decoder.widen_again.w", 1),
+        ("outline_decoder.widen_again.w", 3),
+    ] {
+        let orig = map.0[name];
+        map.0.get_mut(name).unwrap().qkind = bad_qkind;
+        assert!(map.verify_outline_steps().is_err(), "{name} with qkind={bad_qkind} must be rejected");
+        map.0.insert(name.to_owned(), orig);
+    }
     map.verify_all_steps().unwrap();
+    map.verify_outline_steps().unwrap();
+
+    map.0.retain(|name, _| !name.starts_with("outline_decoder."));
+    map.verify_all_steps().unwrap();
+    assert!(map.verify_outline_steps().is_err());
 }
 
 #[test]
@@ -885,6 +930,277 @@ fn cold_compile_runs_off_thread() {
     }
 }
 
+fn drive_outline_map(
+    r: &mut WgpuRasterizer,
+    doc: &layer_core::Document,
+    extent: [u32; 2],
+    wish: &layer_render::OutlineMapWish,
+) -> (layer_render::OutlineMap, u64) {
+    use layer_render::CanvasRenderer;
+    r.prepare_outline_map(Some(wish));
+    let mut peak = 0u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        submit_ready(r, packet(doc.scene(), extent)).unwrap();
+        peak = peak.max(r.outline_map_storage_bytes());
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(map) = r.take_outline_map() {
+            return (map, peak);
+        }
+        assert!(std::time::Instant::now() < deadline, "outline map timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn outline_map_matches_pytorch_reference() {
+    let Ok(ref_path) = std::env::var("CAPY_MOBILESAM_REF") else {
+        eprintln!("skipping outline_map_matches_pytorch_reference: CAPY_MOBILESAM_REF unset");
+        return;
+    };
+    let outline_ref_path = std::path::Path::new(&ref_path).with_file_name("outline-reference.bin");
+    let ref_bytes = std::fs::read(&outline_ref_path)
+        .unwrap_or_else(|err| panic!("read outline reference at {}: {err}", outline_ref_path.display()));
+    let ref_w = u32::from_le_bytes(ref_bytes[0..4].try_into().unwrap());
+    let ref_h = u32::from_le_bytes(ref_bytes[4..8].try_into().unwrap());
+    let ref_cells = &ref_bytes[8..];
+    assert_eq!(ref_cells.len(), (ref_w * ref_h) as usize);
+
+    let fixture = load_ref(&ref_path);
+    assert_eq!([ref_w, ref_h], [fixture.ww, fixture.hh]);
+
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    let weights = Weights::from_bytes(&r.device, &shipped_selection_weights()).unwrap();
+    assert!(weights.has_outline());
+    let eb = pipelines(&r.device).elem_bytes();
+    let mut steps = VecDeque::new();
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), true, [fixture.ww, fixture.hh]).unwrap();
+    let mut keys = vec![PipeKey::MaskInPack];
+    steps.iter().for_each(|step| step.push_keys(&mut keys));
+    prepare_keys(&r, &keys);
+
+    let mut job = Box::new(
+        ReadingJob::new_outline_normalized(&r.device, weights, r.artwork_revision, [0, 0, fixture.w, fixture.h]).unwrap(),
+    );
+    let x_bytes: Vec<u8> = fixture.x_pad.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let src_buf = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("outline test x_pad"),
+        contents: &x_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mut encoder = CommandEncoder::new(&r.device, &Default::default());
+    let pix = IMG_SIZE * IMG_SIZE;
+    pipelines(&r.device).encode(
+        &r.device,
+        &mut encoder,
+        Dispatch {
+            key: PipeKey::MaskInPack,
+            params: Params { size: [2, pix, 0, 0], ..Default::default() },
+            inputs: [Some(&src_buf), None, None],
+            output: job.scratch[1].as_ref().unwrap(),
+            texture: None,
+            groups: [pix.div_ceil(64), 1],
+        },
+    );
+    encoder.submit(&r.queue);
+    let _ = r.device.wait_queue();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        let (next, outcome) = r.step_reading_job(job, crate::compile::Class::Visible, "outline ref test");
+        job = next;
+        match outcome.unwrap() {
+            Some(_) => {
+                let _ = r.device.wait_queue();
+                break;
+            }
+            None => {
+                assert!(std::time::Instant::now() < deadline, "outline ref timed out");
+                r.compilation.drive();
+                if job.run.saturated() {
+                    let _ = r.device.wait_queue();
+                }
+            }
+        }
+    }
+    let n_bytes = (ref_w * ref_h) as usize;
+    let raw = pollster::block_on(read_buffer_async(&r.device, &r.queue, job.scratch[0].as_ref().unwrap())).unwrap();
+    let gpu_cells = &raw[..n_bytes];
+    let over_6 = gpu_cells.iter().zip(ref_cells).filter(|(a, b)| a.abs_diff(**b) > 6).count();
+    let max_diff = gpu_cells.iter().zip(ref_cells).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    let ratio = over_6 as f64 / n_bytes as f64;
+    assert!(
+        ratio <= 0.01,
+        "outline map differs by > 6/255 on {:.3}% of cells (max_diff={max_diff}, f16={})",
+        ratio * 100.0,
+        pipelines(&r.device).use_f16
+    );
+}
+
+#[test]
+fn outline_map_off_center_non_square_crop_lands_on_disc_rim() {
+    use layer_render::CanvasRenderer;
+    let extent = [400u32, 300u32];
+    let center = [250.0f32, 160.0f32];
+    let radius = 60.0f32;
+    let mut doc = paint_document(extent, "outline disc");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            let d = (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]);
+            if d <= radius { [220, 60, 40, 255] } else { [245, 245, 245, 255] }
+        }),
+    );
+
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
+
+    let region = [140u32, 80u32, 220u32, 160u32];
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region,
+        paused: false,
+    };
+    let (outline, peak) = drive_outline_map(&mut r, &doc, extent, &wish);
+    assert!(peak > 0);
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert!(outline.map.covers_region(region));
+    assert!(outline.map.sample(100.0, 160.0).is_none());
+    assert!(outline.map.sample(380.0, 160.0).is_none());
+
+    let mut max_err = 0.0f32;
+    let mut min_peak = f32::INFINITY;
+    for angle_deg in (0..360).step_by(30) {
+        let a = (angle_deg as f32).to_radians();
+        let mut best_val = -1.0f32;
+        let mut best_r = 0.0f32;
+        for step in 450..=750 {
+            let rr = step as f32 * 0.1;
+            let px = center[0] + rr * a.cos() - 0.5;
+            let py = center[1] + rr * a.sin() - 0.5;
+            let val = outline.map.sample(px, py).expect("inside crop");
+            if val > best_val {
+                best_val = val;
+                best_r = rr;
+            }
+        }
+        min_peak = min_peak.min(best_val);
+        max_err = max_err.max((best_r - radius).abs());
+    }
+    assert!(min_peak > 0.25, "disc rim response too weak: {min_peak}");
+    assert!(max_err <= 1.5, "disc rim peak error {max_err} > 1.5 px");
+}
+
+#[test]
+fn outline_map_drop_frees_buffers_and_leaves_paint_selection_reading_untouched() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "outline lifecycle");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if (x as f32 - 64.0).hypot(y as f32 - 48.0) <= 30.0 { [200, 80, 60, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
+
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let wish = layer_render::OutlineMapWish { source: source.clone(), region: [0, 0, extent[0], extent[1]], paused: false };
+
+    let (_before_map, peak_before) = drive_outline_map(&mut r, &doc, extent, &wish);
+    assert!(peak_before > 0);
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert_eq!(r.object_reading_status(), ReadingStatus::Empty);
+
+    r.prepare_outline_map(None);
+    r.prepare_object_reading(Some(&source));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while r.object_reading_status() != ReadingStatus::Ready {
+        crate::test_support::submit_settled(&mut r, packet(doc.scene(), extent));
+        r.compilation.drive();
+        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
+    }
+    let reading_info = r.object_reading_info().unwrap();
+    let reading_bytes = r.object_reading_storage_bytes();
+    assert!(reading_bytes > 0);
+
+    let crop_wish = layer_render::OutlineMapWish { source: source.clone(), region: [8, 8, 112, 80], paused: false };
+    let (_after_map, peak_after) = drive_outline_map(&mut r, &doc, extent, &crop_wish);
+    assert!(peak_after > 0);
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
+    assert_eq!(r.object_reading_info(), Some(reading_info));
+    assert_eq!(r.object_reading_storage_bytes(), reading_bytes);
+
+    let drop_wish = layer_render::OutlineMapWish { source: source.clone(), region: [4, 4, 120, 88], paused: false };
+    r.prepare_outline_map(Some(&drop_wish));
+    let mut saw_running = false;
+    for _ in 0..20 {
+        submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+        if r.outline_map_storage_bytes() > 0 {
+            saw_running = true;
+            break;
+        }
+        r.compilation.drive();
+    }
+    assert!(saw_running, "outline map job should allocate buffers while running");
+
+    let paused_wish = layer_render::OutlineMapWish { paused: true, ..drop_wish.clone() };
+    r.prepare_outline_map(Some(&paused_wish));
+    let paused_bytes = r.outline_map_storage_bytes();
+    assert!(paused_bytes > 0, "pausing keeps the outline job");
+    submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+    assert!(r.take_outline_map().is_none(), "paused wish does not advance or complete");
+
+    r.prepare_outline_map(None);
+    assert_eq!(r.outline_map_storage_bytes(), 0, "dropping wish halfway frees every outline buffer");
+    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
+    assert_eq!(r.object_reading_info(), Some(reading_info));
+
+    let stripped = strip_outline_tensors(&shipped_selection_weights());
+    let mut r_old = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r_old.load_object_weights(Arc::from(stripped)).unwrap();
+    assert!(r_old.object_weights_loaded());
+    assert!(!r_old.factory.object_weights().unwrap().has_outline());
+    submit_ready(&mut r_old, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
+    r_old.prepare_outline_map(Some(&wish));
+    for _ in 0..4 {
+        submit_ready(&mut r_old, packet(doc.scene(), extent)).unwrap();
+    }
+    assert_eq!(r_old.outline_map_storage_bytes(), 0);
+    assert!(r_old.take_outline_map().is_none());
+    assert!(r_old.snap_selection_available(extent));
+
+    r_old.prepare_object_reading(Some(&source));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while r_old.object_reading_status() != ReadingStatus::Ready {
+        crate::test_support::submit_settled(&mut r_old, packet(doc.scene(), extent));
+        r_old.compilation.drive();
+        assert!(std::time::Instant::now() < deadline, "paint reading with old weights timed out");
+    }
+}
+
 #[test]
 fn refused_paint_reading_tile_parks_without_asking_for_frames_or_submitting() {
     use layer_render::CanvasRenderer;
@@ -895,8 +1211,7 @@ fn refused_paint_reading_tile_parks_without_asking_for_frames_or_submitting() {
         depth: SampleDepth::F32,
     })
     .unwrap();
-    let weights = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/models/selection.bin")).unwrap();
-    r.load_object_weights(weights.into()).unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
     let _ = r.device.wait_queue();
     assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait, "settled terms={:?}", r.outstanding_terms());
@@ -905,7 +1220,7 @@ fn refused_paint_reading_tile_parks_without_asking_for_frames_or_submitting() {
         &mut doc,
         layer_core::color::source::rgba8_source(extent, |_, _| [200, 80, 60, 255]),
     );
-    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: layer_core::SceneScope::All };
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
     r.prepare_object_reading(Some(&source));
 
     let used = r.scene_tiers.display.used();
@@ -957,4 +1272,1024 @@ fn refused_paint_reading_tile_parks_without_asking_for_frames_or_submitting() {
         Some(crate::frame_demand::Outstanding::Runnable),
         "releasing display room wakes the parked reading"
     );
+}
+
+#[test]
+fn ready_outline_map_demands_frame_work_until_taken() {
+    use layer_render::CanvasRenderer;
+    let extent = [64u32, 64u32];
+    let mut doc = paint_document(extent, "ready outline demand");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, _| if x < 32 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while r.outline_map_ready.is_none() {
+        assert!(std::time::Instant::now() < deadline, "outline map never reached ready slot");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    assert_eq!(
+        r.next_frame(),
+        layer_render::FrameDemand::Work,
+        "in-process renderer must demand a frame while a finished map waits in outline_map_ready"
+    );
+    assert!(r.take_outline_map().is_some());
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait);
+}
+
+#[test]
+fn refused_outline_map_tile_ends_as_done_and_frees_buffers() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 128u32];
+    let mut doc = paint_document(extent, "refused outline tile");
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let _ = r.device.wait_queue();
+
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |_, _| [200, 80, 60, 255]),
+    );
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+
+    let used = r.scene_tiers.display.used();
+    r.scene_tiers.display.set_limit(used, 0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    for _ in 0..400 {
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.wait_queue();
+        if r.outline_map_storage_bytes() == 0 && r.outline_map_outstanding().is_none() {
+            break;
+        }
+        if r.outline_map_outstanding().is_none() && r.outline_map_storage_bytes() > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out reaching refused outline tile");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        r.outline_map_storage_bytes(),
+        0,
+        "hard tile refusal on optional outline map must end as Done and free buffers"
+    );
+    assert_eq!(r.outline_map_outstanding(), None);
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait);
+    r.step_object_prefetch().unwrap();
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+}
+
+#[test]
+fn outline_pack_compile_failure_disables_only_outline_map_not_paint_selection() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "outline pack fail");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if (x as f32 - 64.).hypot(y as f32 - 48.) <= 30. { [200, 80, 60, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    r.prepare_object_reading(Some(&source));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while r.object_reading_status() != ReadingStatus::Ready {
+        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let reading_info = r.object_reading_info().unwrap();
+    let reading_bytes = r.object_reading_storage_bytes();
+    assert!(reading_bytes > 0);
+
+    let broken = crate::Deferred::pipeline(|_| -> crate::Compilation<wgpu::ComputePipeline> {
+        crate::Compilation::Failed(crate::deferred::Failure {
+            message: "injected outline pack compile failure".into(),
+            transient: false,
+        })
+    });
+    pipelines(&r.device).cache.lock().unwrap().insert(PipeKey::OutlinePack, broken);
+
+    let wish = layer_render::OutlineMapWish {
+        source: source.clone(),
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+    let fail_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !(r.outline_map_outstanding().is_none() && r.outline_map_storage_bytes() == 0) {
+        assert!(std::time::Instant::now() < fail_deadline, "timed out settling outline pack compile failure");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    assert_eq!(r.outline_map_outstanding(), None);
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert!(r.take_outline_map().is_none());
+    assert_eq!(
+        r.object_reading_status(),
+        ReadingStatus::Ready,
+        "OutlinePack failure must keep Paint selection reading ready"
+    );
+    assert_eq!(r.object_reading_info(), Some(reading_info));
+    assert_eq!(r.object_reading_storage_bytes(), reading_bytes);
+    assert!(
+        r.snap_selection_available(extent),
+        "OutlinePack failure must not disable Paint selection or color snapping"
+    );
+    let answer = run_answer(
+        &mut r,
+        &DecodeRequest {
+            points: &[PromptPoint { x: 64., y: 48., label: 1 }],
+            marks: None,
+            previous_mask: None,
+        },
+    )
+    .unwrap();
+    assert!(!read_f32s(&r, &answer.scores).is_empty());
+
+    let other_wish = layer_render::OutlineMapWish {
+        source,
+        region: [8, 8, 112, 80],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&other_wish));
+    assert_eq!(r.outline_map_outstanding(), None, "failed OutlinePack must not retry outline maps in this session");
+    r.step_object_prefetch().unwrap();
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+}
+
+#[test]
+fn outline_map_admission_counts_capture_page_and_holds_reservation() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "outline memory admission");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, _| if x < 64 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    r.prepare_object_reading(Some(&source));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while r.object_reading_status() != ReadingStatus::Ready {
+        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+
+    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes());
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let required = sizes.outline_peak() + capture_page;
+    let budget = r.factory.memory_budget().clone();
+    let headroom = budget.import_headroom_bytes();
+    assert!(headroom > required, "test requires headroom > {required}, got {headroom}");
+    let pressure = budget.admit_import(headroom - (required - 4096)).unwrap();
+
+    let wish = layer_render::OutlineMapWish {
+        source: source.clone(),
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+    r.step_object_prefetch().unwrap();
+    assert_eq!(
+        r.outline_map_storage_bytes(),
+        0,
+        "headroom below outline_peak + capture_page must refuse starting the outline map"
+    );
+    assert_eq!(r.outline_map_outstanding(), None);
+    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
+
+    drop(pressure);
+    let wish2 = layer_render::OutlineMapWish {
+        source,
+        region: [4, 4, 120, 88],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish2));
+    r.step_object_prefetch().unwrap();
+    assert!(r.outline_map_storage_bytes() > 0, "with room restored, outline map allocates");
+    assert!(!r.outline_map_in_flight(), "first step before OutlinePack compiles submits nothing");
+    assert!(
+        budget.snapshot().reserved_bytes >= required,
+        "running outline map must hold its budget reservation of at least {required} bytes, got {}",
+        budget.snapshot().reserved_bytes
+    );
+    r.prepare_outline_map(None);
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert_eq!(
+        budget.snapshot().reserved_bytes,
+        0,
+        "cancelling before anything was submitted frees its budget reservation at once"
+    );
+
+    r.prepare_outline_map(Some(&wish2));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "outline map never submitted neural compute");
+        r.step_object_prefetch().unwrap();
+        let on_neural = matches!(
+            &r.outline_map_job,
+            Some(super::reading::OutlineJob {
+                state: super::reading::OutlineState::Running(job),
+                ..
+            }) if job.completed_passes > 1
+        );
+        if on_neural && r.outline_map_in_flight() {
+            if r.outline_map_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
+                r.step_object_prefetch().unwrap();
+            }
+            break;
+        }
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    r.prepare_outline_map(None);
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert!(
+        budget.snapshot().reserved_bytes >= required,
+        "cancelling with GPU work outstanding must hold its reservation until completion, got {}",
+        budget.snapshot().reserved_bytes
+    );
+    let _ = r.device.wait_queue();
+    let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while budget.snapshot().reserved_bytes != 0 {
+        assert!(
+            std::time::Instant::now() < release_deadline,
+            "completed cancelled GPU work must release its budget reservation, left {}",
+            budget.snapshot().reserved_bytes
+        );
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    r.prepare_outline_map(Some(&wish2));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "outline map never reached Readback");
+        r.step_object_prefetch().unwrap();
+        if matches!(
+            &r.outline_map_job,
+            Some(super::reading::OutlineJob { state: super::reading::OutlineState::Readback(..), .. })
+        ) {
+            break;
+        }
+        r.compilation.drive();
+        if !r.object_prefetch_runnable() {
+            let _ = r.device.poll(wgpu::PollType::Poll);
+        }
+    }
+    let reserved_in_readback = budget.snapshot().reserved_bytes;
+    let arrived_early = r.outline_map_readback_ready();
+    assert!(
+        arrived_early || reserved_in_readback >= required,
+        "readback must keep reservation counted until mapping ends, got {reserved_in_readback}"
+    );
+    let _ = r.device.wait_queue();
+    let finish_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !r.outline_map_readback_ready() {
+        assert!(std::time::Instant::now() < finish_deadline, "readback mapping did not end");
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        budget.snapshot().reserved_bytes,
+        0,
+        "mapping completion must release reservation before delivery"
+    );
+    assert!(r.take_outline_map().is_some());
+}
+
+#[test]
+fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishes() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "outline pan tight budget");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, _| if x < 64 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.set_preparation_wake(Arc::new(|| {}));
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    r.prepare_object_reading(Some(&source));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while r.object_reading_status() != ReadingStatus::Ready {
+        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes());
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let required = sizes.outline_peak() + capture_page;
+    let budget = r.factory.memory_budget().clone();
+    let headroom = budget.import_headroom_bytes();
+    assert!(headroom > required + required / 2);
+    let _pressure = budget.admit_import(headroom - (required + required / 2)).unwrap();
+
+    let wish_a = layer_render::OutlineMapWish {
+        source: source.clone(),
+        region: [4, 4, 120, 88],
+        paused: false,
+    };
+    let wish_b = layer_render::OutlineMapWish {
+        source,
+        region: [0, 0, 120, 88],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish_a));
+    loop {
+        assert!(std::time::Instant::now() < deadline, "wish A never submitted neural compute");
+        r.step_object_prefetch().unwrap();
+        let on_neural = matches!(
+            &r.outline_map_job,
+            Some(super::reading::OutlineJob {
+                state: super::reading::OutlineState::Running(job),
+                ..
+            }) if job.completed_passes > 1
+        );
+        if on_neural && r.outline_map_in_flight() {
+            if r.outline_map_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
+                r.step_object_prefetch().unwrap();
+            }
+            break;
+        }
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+
+    let Some(super::reading::OutlineJob { state: super::reading::OutlineState::Running(job), .. }) = &r.outline_map_job else { panic!("wish A is not running") };
+    let retiring = job.reservation.clone();
+    r.prepare_outline_map(Some(&wish_b));
+    assert_eq!(
+        r.outline_map_outstanding(),
+        Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Gpu)),
+        "new wish while cancelled job still holds reservation must wait on GPU"
+    );
+    assert!(
+        r.outline_map_in_flight(),
+        "retiring cancelled outline map reservation must count as in flight"
+    );
+    assert_eq!(
+        r.host_frame_demand(),
+        layer_render::FrameDemand::Wait,
+        "retiring cancelled outline map reservation must not demand host frames"
+    );
+    r.step_object_prefetch().unwrap();
+    assert!(
+        !matches!(&r.outline_map_job, Some(super::reading::OutlineJob { state: super::reading::OutlineState::Done, .. })),
+        "new wish behind our own retiring reservation must not be marked Done"
+    );
+    drop(retiring);
+
+    let map = loop {
+        assert!(std::time::Instant::now() < deadline, "wish B did not finish after wish A's reservation freed");
+        if let Some(map) = r.take_outline_map() {
+            break map;
+        }
+        assert!(
+            r.outline_map_outstanding().is_some(),
+            "wish B stopped without producing a map"
+        );
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if !r.object_prefetch_runnable() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    assert!(map.map.covers_region(wish_b.region));
+}
+
+#[test]
+fn outline_map_device_loss_clears_paused_running_and_readback_states() {
+    use layer_render::CanvasRenderer;
+    let extent = [64u32, 64u32];
+    let mut doc = paint_document(extent, "outline device loss");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, _| if x < 32 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let view = layer_render::ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let wish = layer_render::OutlineMapWish { source, region: [0, 0, extent[0], extent[1]], paused: false };
+
+    for mode in ["running", "paused", "readback"] {
+        let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+            space: RgbSpace::Srgb,
+            depth: SampleDepth::F32,
+        })
+        .unwrap();
+        r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+        r.prepare_outline_map(Some(&wish));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        if mode == "readback" {
+            while !r.outline_map_in_flight() || r.outline_map_storage_bytes() == 0 || r.outline_map_storage_bytes() > 1024 * 1024 {
+                assert!(std::time::Instant::now() < deadline, "did not reach readback state");
+                r.step_object_prefetch().unwrap();
+                r.compilation.drive();
+                let _ = r.device.poll(wgpu::PollType::Poll);
+            }
+        } else {
+            while r.outline_map_storage_bytes() == 0 {
+                assert!(std::time::Instant::now() < deadline, "did not reach running state");
+                r.step_object_prefetch().unwrap();
+                r.compilation.drive();
+            }
+            if mode == "paused" {
+                r.prepare_outline_map(Some(&layer_render::OutlineMapWish { paused: true, ..wish.clone() }));
+            }
+        }
+        assert!(r.outline_map_storage_bytes() > 0, "{mode}: expected allocated buffers before loss");
+
+        r.factory.on_device_lost()("Canvas GPU stopped (Unknown): test".into());
+        let _ = r.poll_pending(view);
+        assert_eq!(r.outline_map_storage_bytes(), 0, "{mode}: device loss must release outline map buffers");
+        assert_eq!(r.outline_map_outstanding(), None, "{mode}: device loss must leave demand quiet");
+        assert!(r.take_outline_map().is_none(), "{mode}: device loss must yield no reply");
+        assert!(r.outline_map_wish.is_none(), "{mode}: device loss must drop the wish");
+
+        r.prepare_outline_map(Some(&wish));
+        assert!(r.outline_map_wish.is_none(), "{mode}: lost device must ignore new wishes");
+        assert_eq!(r.outline_map_storage_bytes(), 0);
+        assert_eq!(r.outline_map_outstanding(), None);
+    }
+}
+
+#[test]
+fn outline_map_completes_from_frame_demand_and_completion_wakes_only() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "outline demand driven");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if (x as f32 - 64.).hypot(y as f32 - 48.) <= 30. { [220, 60, 40, 255] } else { [245, 245, 245, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = wake_tx.send(()); }));
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    while wake_rx.try_recv().is_ok() {}
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait);
+
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Work, "first wish must demand work");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut wakes = 0usize;
+    let map = loop {
+        assert!(std::time::Instant::now() < deadline, "demand-driven outline map timed out (wakes={wakes})");
+        if let Some(map) = r.take_outline_map() {
+            break map;
+        }
+        if r.next_frame() == layer_render::FrameDemand::Work {
+            r.step_object_prefetch().unwrap();
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            wake_rx.recv_timeout(remaining).is_ok(),
+            "renderer went quiet without a wake before outline map arrived"
+        );
+        wakes += 1;
+        while wake_rx.try_recv().is_ok() {}
+    };
+    assert!(wakes > 0, "expected completion/compile wakes to drive the outline map");
+    assert!(map.map.covers_region([0, 0, extent[0], extent[1]]));
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait);
+}
+
+#[test]
+fn paused_outline_map_keeps_step_cursor_across_frames_then_resumes() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "outline pause cursor");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if (x as f32 - 64.).hypot(y as f32 - 48.) <= 30. { [220, 60, 40, 255] } else { [245, 245, 245, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+
+    let running_cursor = |r: &WgpuRasterizer| match r.outline_map_job.as_ref().map(|j| &j.state) {
+        Some(super::reading::OutlineState::Running(job)) => Some(job.completed_passes),
+        _ => None,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while running_cursor(&r).is_none_or(|passes| passes == 0) {
+        assert!(std::time::Instant::now() < deadline, "did not reach running step");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let paused = layer_render::OutlineMapWish { paused: true, ..wish.clone() };
+    r.prepare_outline_map(Some(&paused));
+    let _ = r.device.wait_queue();
+    let cursor = running_cursor(&r).expect("paused job stays Running");
+    assert!(cursor > 0);
+    assert_eq!(r.outline_map_outstanding(), None);
+
+    for _ in 0..5 {
+        submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+        let _ = r.device.wait_queue();
+        assert_eq!(running_cursor(&r), Some(cursor), "paused job must not advance across frames with completions");
+        assert!(r.take_outline_map().is_none());
+    }
+
+    r.prepare_outline_map(Some(&wish));
+    let (map, _) = drive_outline_map(&mut r, &doc, extent, &wish);
+    assert!(map.map.covers_region([0, 0, extent[0], extent[1]]));
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+}
+
+#[test]
+fn outline_map_handles_tiny_1x3_and_3x1_crops_65536_refusal_and_f32_without_f16() {
+    use layer_render::CanvasRenderer;
+    let extent = [64u32, 64u32];
+    let mut doc = paint_document(extent, "tiny crops");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x == 10 && y == 10 { [20, 20, 20, 255] } else { [245, 245, 245, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    let weights_bytes: Arc<[u8]> = Arc::from(shipped_selection_weights());
+    r.load_object_weights(weights_bytes.clone()).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let weights = r.factory.object_weights().unwrap();
+    assert!(matches!(
+        ReadingJob::new_outline_normalized(&r.device, weights, 0, [0, 0, 65536, 16]),
+        Err(GpuRasterError::InvalidExtent)
+    ));
+    assert_eq!(layer_render::small_shape(1, 3, layer_render::OUTLINE_MAP_SIDE), [256, 768]);
+    assert_eq!(layer_render::small_shape(3, 1, layer_render::OUTLINE_MAP_SIDE), [768, 256]);
+    for region in [[10, 10, 1, 3], [10, 10, 3, 1]] {
+        let wish = layer_render::OutlineMapWish {
+            source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+            region,
+            paused: false,
+        };
+        r.prepare_outline_map(Some(&wish));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !matches!(r.outline_map_job.as_ref().map(|j| &j.state), Some(super::reading::OutlineState::Done)) {
+            assert!(std::time::Instant::now() < deadline, "tiny crop {region:?} timed out");
+            r.step_object_prefetch().unwrap();
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+        }
+        let _ = r.take_outline_map();
+        assert_eq!(r.outline_map_storage_bytes(), 0);
+    }
+
+    let disc_extent = [200u32, 160u32];
+    let center = [100.0f32, 80.0f32];
+    let radius = 45.0f32;
+    let mut disc_doc = paint_document(disc_extent, "f32 outline disc");
+    placement::set_source(
+        &mut disc_doc,
+        layer_core::color::source::rgba8_source(disc_extent, |x, y| {
+            if (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]) <= radius {
+                [220, 60, 40, 255]
+            } else {
+                [245, 245, 245, 255]
+            }
+        }),
+    );
+    let mut r_f32 = WgpuRasterizer::native_headless_without(
+        DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 },
+        wgpu::Features::SHADER_F16,
+    )
+    .unwrap();
+    assert!(!pipelines(&r_f32.device).use_f16);
+    r_f32.load_object_weights(weights_bytes).unwrap();
+    crate::test_support::submit_settled(&mut r_f32, FramePacket { reset_layers: true, ..packet(disc_doc.scene(), disc_extent) });
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: disc_doc.snapshot(), scope: SceneScope::All },
+        region: [20, 10, 160, 140],
+        paused: false,
+    };
+    let (outline, peak) = drive_outline_map(&mut r_f32, &disc_doc, disc_extent, &wish);
+    assert!(peak > 0);
+    assert_eq!(r_f32.outline_map_storage_bytes(), 0);
+    let mut best_val = -1.0f32;
+    let mut best_r = 0.0f32;
+    for step in 300..=600 {
+        let rr = step as f32 * 0.1;
+        let val = outline.map.sample(center[0] + rr - 0.5, center[1] - 0.5).unwrap();
+        if val > best_val { best_val = val; best_r = rr; }
+    }
+    assert!(best_val > 0.25, "f32 outline map rim too weak: {best_val}");
+    assert!((best_r - radius).abs() <= 1.5, "f32 outline map rim error: best_r={best_r}");
+}
+
+#[test]
+fn quiet_prefetch_steps_trim_decoded_tiles_without_demanding_display_retention_frames() {
+    use layer_render::CanvasRenderer;
+    let extent = [3072u32, 3072u32];
+    let mut doc = paint_document(extent, "quiet prefetch retention");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            let (dx, dy) = (x as i32 - 1536, y as i32 - 1536);
+            if dx * dx + dy * dy <= 700 * 700 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(512 << 20),
+        override_bytes: Some(512 << 20),
+        ..Default::default()
+    });
+    let mut r = crate::memory::memory_tests::renderer_in_budget(
+        DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 },
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(512 << 20), unified: true, ..Default::default() },
+        budget,
+    )
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    let mut frame = FramePacket { reset_layers: true, ..packet(doc.scene(), extent) };
+    let scale = 512.0 / extent[0] as f32;
+    frame.view.width_px = 512;
+    frame.view.height_px = 512;
+    frame.view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
+    crate::test_support::submit_settled(&mut r, frame);
+    let _ = r.device.wait_queue();
+
+    let decoded_tiles_bytes = u64::from((extent[0] / PAGE_SIZE) * (extent[1] / PAGE_SIZE))
+        * crate::scene::sources::NORMALIZED_PAGE_BYTES;
+    assert!(
+        r.memory.retention_limit() < decoded_tiles_bytes,
+        "display retention limit ({}) must be smaller than decoded tiles ({decoded_tiles_bytes})",
+        r.memory.retention_limit()
+    );
+
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut steps = 0usize;
+    let map = loop {
+        assert!(std::time::Instant::now() < deadline, "quiet prefetch retention test timed out after {steps} steps");
+        if let Some(map) = r.take_outline_map() {
+            break map;
+        }
+        assert!(
+            r.outline_map_outstanding().is_some(),
+            "outline map stopped without producing a map after {steps} steps"
+        );
+        r.step_object_prefetch().unwrap();
+        steps += 1;
+        let terms = r.outstanding_terms();
+        assert!(
+            !terms.contains(&("display retention", crate::frame_demand::Outstanding::Runnable)),
+            "step {steps}: quiet prefetch left display retention runnable: {terms:?}"
+        );
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if !r.object_prefetch_runnable() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    assert!(map.map.covers_region([0, 0, extent[0], extent[1]]));
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+}
+
+#[test]
+fn outline_map_waits_for_resized_canvas_frame_without_resending_wish() {
+    use layer_render::CanvasRenderer;
+    let initial = [512u32, 512u32];
+    let mut doc = paint_document(initial, "outline resize initial");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(initial, |x, _| if x < 256 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), initial) });
+
+    let enlarged = [640u32, 512u32];
+    let mut resized = paint_document(enlarged, "outline resize enlarged");
+    placement::set_source(
+        &mut resized,
+        layer_core::color::source::rgba8_source(enlarged, |x, _| if x < 320 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: resized.snapshot(), scope: SceneScope::All },
+        region: [0, 0, enlarged[0], enlarged[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+
+    assert_eq!(r.outline_map_outstanding(), None, "demand must wait until the renderer has the wished canvas size");
+    r.step_object_prefetch().unwrap();
+    assert!(r.outline_map_job.is_none(), "a wish waiting for a resized frame must not become Done");
+    assert_eq!(r.outline_map_storage_bytes(), 0);
+
+    submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(resized.scene(), enlarged) }).unwrap();
+    let _ = r.device.wait_queue();
+    assert!(
+        r.outline_map_outstanding().is_some() || r.outline_map_ready.is_some(),
+        "matching resized frame must make the pending wish eligible"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let map = loop {
+        assert!(std::time::Instant::now() < deadline, "outline map after resize timed out");
+        if let Some(map) = r.take_outline_map() {
+            break map;
+        }
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    };
+    assert!(map.map.covers_region([0, 0, enlarged[0], enlarged[1]]));
+
+    let invalid = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: resized.snapshot(), scope: SceneScope::All },
+        region: [0, 0, enlarged[0] + 64, enlarged[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&invalid));
+    r.step_object_prefetch().unwrap();
+    assert!(
+        matches!(&r.outline_map_job, Some(super::reading::OutlineJob { state: super::reading::OutlineState::Done, .. })),
+        "real out-of-bounds refusal with matching canvas size must stay Done"
+    );
+    assert_eq!(r.outline_map_outstanding(), None);
+}
+
+#[test]
+fn paint_selection_contact_pauses_quiet_reading_prefetch_while_pending_answer_stays_eligible() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 96u32];
+    let mut doc = paint_document(extent, "paint contact gate");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, _| if x < 64 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    r.prepare_object_reading(Some(&source));
+
+    let mut dab = crate::layer_tests::dab([1.; 4]);
+    dab.radii = [12.; 2];
+    dab.flow = 1.;
+    dab.hardness = 1.;
+    let contact = layer_render::SelectionPaint {
+        id: 1,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.,
+        gray: 0.5,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        gradient: None,
+        dabs: vec![dab],
+        enclosed: None,
+        finish: false,
+        restart: false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !r.paint_selection(&contact).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "selection_paint compilation timed out");
+        r.compilation.drive();
+    }
+    while !r.compilation.is_idle() {
+        assert!(std::time::Instant::now() < deadline, "compilation did not idle");
+        r.compilation.drive();
+    }
+
+    assert_eq!(r.object_reading_outstanding(), None, "held Paint selection contact must pause quiet prefetch");
+    r.step_object_prefetch().unwrap();
+    assert!(r.object_reading.is_none(), "step_object_prefetch must not start reading while Paint contact is held");
+    assert_eq!(
+        r.snap_reading_demand(&source, extent),
+        Some(crate::frame_demand::Outstanding::Runnable),
+        "an actual pending Snap answer stays eligible"
+    );
+
+    r.cancel_selection_paint();
+    assert_eq!(
+        r.object_reading_outstanding(),
+        Some(crate::frame_demand::Outstanding::Runnable),
+        "releasing Paint contact resumes quiet reading prefetch"
+    );
+}
+
+#[test]
+fn outline_map_is_not_handed_out_after_device_loss_before_poll_pending() {
+    use layer_render::CanvasRenderer;
+    let extent = [64u32, 64u32];
+    let mut doc = paint_document(extent, "outline loss before poll_pending");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, _| if x < 32 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let wish = layer_render::OutlineMapWish {
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [0, 0, extent[0], extent[1]],
+        paused: false,
+    };
+    r.prepare_outline_map(Some(&wish));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while r.outline_map_ready.is_none() {
+        assert!(std::time::Instant::now() < deadline, "outline map did not become ready");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+
+    r.factory.on_device_lost()("Canvas GPU stopped (Unknown): test".into());
+    assert!(
+        r.take_outline_map().is_none(),
+        "a ready outline map must not be handed out after device loss before poll_pending"
+    );
+    assert!(r.outline_map_ready.is_none());
+}
+
+fn strip_outline_tensors(bytes: &[u8]) -> Vec<u8> {
+    let header = Weights::parse_header(bytes).unwrap();
+    let names_off = header.names_offset();
+    let pool = &bytes[names_off..names_off + header.names_bytes];
+    let mut names = Vec::new();
+    let mut dir = Vec::new();
+    let mut kept = 0u32;
+    for i in 0..header.tensor_count {
+        let base = 24 + i * 24;
+        let u = |k: usize| u32::from_le_bytes(bytes[base + k * 4..base + k * 4 + 4].try_into().unwrap());
+        let (noff, nlen, bits, doff, soff, count) = (u(0), u(1), u(2), u(3), u(4), u(5));
+        let name = &pool[noff as usize..(noff + nlen) as usize];
+        if name.starts_with(b"outline_decoder.") {
+            continue;
+        }
+        let new_noff = names.len() as u32;
+        names.extend_from_slice(name);
+        for v in [new_noff, nlen, bits, doff, soff, count] {
+            dir.extend_from_slice(&v.to_le_bytes());
+        }
+        kept += 1;
+    }
+    let new_names_off = 24 + dir.len();
+    let new_payload_off = (new_names_off + names.len() + 7) & !7;
+    let pad = new_payload_off - (new_names_off + names.len());
+    let mut out = Vec::with_capacity(new_payload_off + header.payload_words * 4);
+    out.extend_from_slice(&MAGIC);
+    for v in [FORMAT_VERSION, kept, names.len() as u32, new_payload_off as u32, header.payload_words as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&names);
+    out.resize(out.len() + pad, 0);
+    out.extend_from_slice(&bytes[header.payload_offset..]);
+    out
+}
+
+#[test]
+fn retired_reservation_marker_clears_only_after_budget_can_readmit() {
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(256 << 20),
+        override_bytes: Some(256 << 20),
+        ..Default::default()
+    });
+    let size = budget.import_headroom_bytes();
+    assert!(size > 0);
+    let check = budget.admit_covered_import(size).expect("fits once");
+    assert!(budget.admit_covered_import(size).is_none(), "must not fit twice");
+    drop(check);
+
+    let (tx, rx) = std::sync::mpsc::channel::<super::reading::ReservationHold>();
+    let dropper = std::thread::spawn(move || {
+        while let Ok(hold) = rx.recv() {
+            drop(hold);
+        }
+    });
+    for round in 0..4000usize {
+        let reservation = budget.admit_covered_import(size).expect("budget free at start of round");
+        let (hold, retired) = super::reading::hold_reservation(reservation);
+        tx.send(hold).unwrap();
+        while retired.strong_count() > 0 {
+            std::hint::spin_loop();
+        }
+        let next = budget.admit_covered_import(size);
+        assert!(
+            next.is_some(),
+            "round {round}: marker cleared before reservation bytes were released back to budget"
+        );
+        drop(next);
+    }
+    drop(tx);
+    dropper.join().unwrap();
 }

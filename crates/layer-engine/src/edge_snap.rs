@@ -1,4 +1,5 @@
 use layer_core::Point;
+pub use layer_render::EdgeMap;
 use layer_render::EdgeStrip;
 
 const STEPS: f32 = 16.;
@@ -7,7 +8,9 @@ const ALONG: f32 = 1.5;
 const ACROSS: f32 = 0.7;
 const FAINTEST: f32 = 6.;
 const FAR: f32 = 0.35;
+const SIDE_MAP_FAR: f32 = 0.5;
 const HAND_FAR: f32 = 0.5;
+const HAND_MAP_FAR: f32 = 1.0;
 const FAINT_FAR: f32 = 1.5;
 const EVERY_STEP: f32 = 0.02;
 const BEND: f32 = 0.12;
@@ -18,6 +21,10 @@ const CLOSER_SMOOTHING: f64 = 2.;
 const CLOSER_REACH: f32 = 1.5;
 const MARGIN: usize = 14;
 const CORNER_FAR: f32 = 0.8;
+const CORNER_MAP_FAR: f32 = 1.5;
+const MAP_SURE: f32 = 0.3;
+const MAP_FLOOR: f32 = 0.15;
+const MAP_ADD: f32 = 0.8;
 const UNSETTLED: usize = 160;
 const SHORTEST: usize = 4;
 const WINDOW: usize = 2000;
@@ -156,28 +163,98 @@ fn border_near(x: f32, y: f32, extent: [u32; 2], spacing: f32) -> f32 {
     (-(inside / sigma).powi(2) / 2.).exp()
 }
 
-fn add_border(strength: &mut [f32], strip: &EdgeStrip, reach: usize, extent: [u32; 2]) {
-    let across = 2 * reach + 1;
-    for (&[x, y, nx, ny], row) in strip.rows.iter().zip(strength.chunks_exact_mut(across)) {
-        let strongest = row.iter().copied().fold(FAINTEST, f32::max);
-        for (column, cell) in row.iter_mut().enumerate() {
-            let away = (column as f32 - reach as f32) * strip.spacing;
-            let near = border_near(x + nx * away, y + ny * away, extent, strip.spacing);
-            *cell = cell.max(near * strongest);
-        }
-    }
+fn sample_map(map: &EdgeMap, x: f32, y: f32, extent: [u32; 2]) -> Option<f32> {
+    map.sample(x.clamp(-0.5, extent[0] as f32 - 0.5), y.clamp(-0.5, extent[1] as f32 - 0.5))
 }
 
-fn path_cost(mut strength: Vec<f32>, reach: usize, far: f32) -> Vec<f32> {
+fn map_strength(value: f32, q: f32, e: f32) -> f32 { value * (1. - q + q * e * e) }
+
+fn map_seen(seen: f32, q: f32, target: f32) -> f32 {
+    let add = MAP_ADD * q;
+    (1. - add) * seen + add * target
+}
+
+fn blur_row(values: &[f32], row: usize, reach: usize) -> f32 {
     let across = 2 * reach + 1;
-    let strongest: Vec<f32> = strength.chunks_exact(across).map(|row| row.iter().copied().fold(0., f32::max)).collect();
-    for (row, cells) in strength.chunks_exact_mut(across).enumerate() {
-        let nearby: f32 = (0..across).map(|i| strongest[mirrored(row as isize + i as isize - reach as isize, strongest.len())]).sum();
-        let typical = (nearby / across as f32).max(FAINTEST);
-        let faint = (1. - strongest[row] / FAINTEST).clamp(0., 1.);
+    let sum: f32 = (0..across)
+        .map(|i| values[mirrored(row as isize + i as isize - reach as isize, values.len())])
+        .sum();
+    sum / across as f32
+}
+
+struct StripMap { e: Vec<f32>, q: Vec<f32> }
+
+fn strip_map(strip: &EdgeStrip, reach: usize, extent: [u32; 2], map: Option<&EdgeMap>) -> Option<StripMap> {
+    let map = map?;
+    let across = 2 * reach + 1;
+    let rows = strip.rows.len();
+    let mut e = vec![0f32; rows * across];
+    let mut t = vec![0f32; rows];
+    for (row_idx, (&[x, y, nx, ny], e_row)) in strip.rows.iter().zip(e.chunks_exact_mut(across)).enumerate() {
+        let mut max_e = 0f32;
+        let mut ok = true;
+        for (column, slot) in e_row.iter_mut().enumerate() {
+            let away = (column as f32 - reach as f32) * strip.spacing;
+            match sample_map(map, x + nx * away, y + ny * away, extent) {
+                Some(value) => { *slot = value; max_e = max_e.max(value); }
+                None => { ok = false; break; }
+            }
+        }
+        if ok { t[row_idx] = max_e; } else { e_row.fill(0.); }
+    }
+    let mut q = vec![0f32; rows];
+    for (row_idx, e_row) in e.chunks_exact_mut(across).enumerate() {
+        q[row_idx] = (t[row_idx] / MAP_SURE).clamp(0., 1.);
+        if q[row_idx] > 0. {
+            let denom = blur_row(&t, row_idx, reach).max(MAP_FLOOR);
+            for slot in e_row { *slot = (*slot / denom).min(1.); }
+        }
+    }
+    Some(StripMap { e, q })
+}
+
+fn path_cost(
+    mut strength: Vec<f32>,
+    strip: &EdgeStrip,
+    reach: usize,
+    extent: [u32; 2],
+    far: f32,
+    map_far: f32,
+    map: Option<&EdgeMap>,
+) -> Vec<f32> {
+    let across = 2 * reach + 1;
+    let guided = strip_map(strip, reach, extent, map);
+    let mut border = Vec::with_capacity(strength.len());
+    let mut strongest = Vec::with_capacity(strip.rows.len());
+    for (row, (&[x, y, nx, ny], cells)) in strip.rows.iter().zip(strength.chunks_exact_mut(across)).enumerate() {
+        if let Some(guided) = &guided {
+            let qr = guided.q[row];
+            for (cell, &ev) in cells.iter_mut().zip(&guided.e[row * across..(row + 1) * across]) {
+                *cell = map_strength(*cell, qr, ev);
+            }
+        }
+        let peak = cells.iter().copied().fold(FAINTEST, f32::max);
+        let mut row_max = 0f32;
         for (column, cell) in cells.iter_mut().enumerate() {
+            let away = (column as f32 - reach as f32) * strip.spacing;
+            let near = border_near(x + nx * away, y + ny * away, extent, strip.spacing);
+            border.push(near);
+            *cell = cell.max(near * peak);
+            row_max = row_max.max(*cell);
+        }
+        strongest.push(row_max);
+    }
+    for (row, (cells, b_row)) in strength.chunks_exact_mut(across).zip(border.chunks_exact(across)).enumerate() {
+        let typical = blur_row(&strongest, row, reach).max(FAINTEST);
+        let qr = guided.as_ref().map_or(0., |g| g.q[row]);
+        let faint = (1. - strongest[row] / FAINTEST).clamp(0., 1.) * (1. - qr);
+        let row_far = far + (map_far - far) * qr;
+        let e_row = guided.as_ref().map(|g| &g.e[row * across..(row + 1) * across]);
+        for (column, (cell, &near)) in cells.iter_mut().zip(b_row).enumerate() {
+            let mut seen = (*cell / typical).min(1.);
+            if let Some(e_row) = e_row { seen = map_seen(seen, qr, e_row[column].max(near)); }
             let away = column.abs_diff(reach) as f32 / reach as f32;
-            *cell = 1. - (*cell / typical).min(1.) + far * away * away + FAINT_FAR * faint * away + EVERY_STEP;
+            *cell = 1. - seen + row_far * away * away + FAINT_FAR * faint * away + EVERY_STEP;
         }
     }
     strength
@@ -232,7 +309,7 @@ fn corner_center(strip: &EdgeStrip) -> Point {
     Point { x, y }
 }
 
-pub fn snapped_corner(strip: &EdgeStrip, colors: &[Color], extent: [u32; 2]) -> Point {
+pub fn snapped_corner(strip: &EdgeStrip, colors: &[Color], extent: [u32; 2], distance: f32, map: Option<&EdgeMap>) -> Point {
     let reach = strip.side as usize - MARGIN;
     let (width, across) = (strip.columns() as usize, 2 * reach + 1);
     let upright = blurred_across(&turned(&blurred_across(colors, width), width), width);
@@ -244,7 +321,7 @@ pub fn snapped_corner(strip: &EdgeStrip, colors: &[Color], extent: [u32; 2]) -> 
         differences(&sideways[row.clone()], reach, &mut sums, |scale, column, step| steps[line * across + column][scale] += step);
         differences(&upright[row], reach, &mut sums, |scale, column, step| steps[column * across + line][scale] += step);
     }
-    let mut strength: Vec<f32> = steps.iter().map(|steps| {
+    let strength: Vec<f32> = steps.iter().map(|steps| {
         steps.iter().zip(SCALES).map(|(step, (_, weight))| weight * step.sqrt()).sum::<f32>() / total_weight()
     }).collect();
     let inside = |cell: usize| {
@@ -252,21 +329,57 @@ pub fn snapped_corner(strip: &EdgeStrip, colors: &[Color], extent: [u32; 2]) -> 
         let away = x.hypot(y);
         (away <= 1.).then_some((away, [x, y]))
     };
-    let strongest = strength.iter().enumerate().filter(|(cell, _)| inside(*cell).is_some()).fold(FAINTEST, |most, (_, s)| most.max(*s));
+    let top = strength.iter().enumerate().filter(|(cell, _)| inside(*cell).is_some()).fold(FAINTEST, |most, (_, s)| most.max(*s));
     let center = corner_center(strip);
     let scale = reach as f32 * strip.spacing;
-    for (cell, strength) in strength.iter_mut().enumerate() {
-        if let Some((_, [dx, dy])) = inside(cell) {
-            let near = border_near(center.x + dx * scale, center.y + dy * scale, extent, strip.spacing);
-            *strength = strength.max(near * strongest);
+    let near: Vec<f32> = (0..across * across).map(|cell| {
+        inside(cell).map_or(0., |(_, [dx, dy])| border_near(center.x + dx * scale, center.y + dy * scale, extent, strip.spacing))
+    }).collect();
+    let map = map.filter(|m| m.fits_distance(distance));
+    let mut seen: Vec<f32> = strength.iter().map(|&s| (s / top).min(1.)).collect();
+    let mut trust = 0f32;
+    let mut map_values = None;
+    if let Some(map) = map {
+        let mut e = vec![0f32; across * across];
+        let mut ok = true;
+        let mut t = 0f32;
+        for (cell, slot) in e.iter_mut().enumerate() {
+            if let Some((_, [dx, dy])) = inside(cell) {
+                match sample_map(map, center.x + dx * scale, center.y + dy * scale, extent) {
+                    Some(v) => { *slot = v; t = t.max(v); }
+                    None => { ok = false; break; }
+                }
+            }
+        }
+        if ok {
+            let q = (t / MAP_SURE).min(1.);
+            if q > 0. {
+                trust = q;
+                let denom = t.max(MAP_FLOOR);
+                let mut seen_top = 1e-6f32;
+                for (cell, (s, slot)) in seen.iter_mut().zip(&mut e).enumerate() {
+                    if inside(cell).is_some() {
+                        *slot = (*slot / denom).min(1.);
+                        *s = map_strength(*s, q, *slot);
+                        seen_top = seen_top.max(*s);
+                    }
+                }
+                for (cell, (s, &ev)) in seen.iter_mut().zip(&e).enumerate() {
+                    if inside(cell).is_some() { *s = map_seen(*s / seen_top, q, ev); }
+                }
+                map_values = Some(e);
+            }
         }
     }
-    let best = strength.iter().enumerate().filter_map(|(cell, strength)| {
+    let cfar = CORNER_FAR + (CORNER_MAP_FAR - CORNER_FAR) * trust;
+    let best = seen.iter().enumerate().filter_map(|(cell, &s)| {
         let (away, offset) = inside(cell)?;
-        Some((1. - strength / strongest + CORNER_FAR * away * away, *strength, offset))
+        Some((1. - s.max(near[cell]) + cfar * away * away, cell, offset))
     }).min_by(|a, b| a.0.total_cmp(&b.0));
     match best {
-        Some((_, strength, [x, y])) if strength > FAINTEST / 2. => {
+        Some((_, cell, [x, y]))
+            if strength[cell].max(top * near[cell]).max(if map_values.as_ref().is_some_and(|e| e[cell] > 0.5) { top } else { 0. }) > FAINTEST / 2. =>
+        {
             Point { x: center.x + x * scale, y: center.y + y * scale }
         }
         _ => center,
@@ -276,7 +389,9 @@ pub fn snapped_corner(strip: &EdgeStrip, colors: &[Color], extent: [u32; 2]) -> 
 #[derive(Clone, Debug)]
 pub struct EdgeTrace {
     extent: [u32; 2],
+    distance: f32,
     far: f32,
+    map_far: f32,
     rows: Vec<[f32; 4]>,
     spacing: f32,
     reach: usize,
@@ -291,15 +406,15 @@ pub struct EdgeTrace {
 }
 
 impl EdgeTrace {
-    fn new(extent: [u32; 2], far: f32, rows: Vec<[f32; 4]>, (spacing, reach): (f32, usize)) -> Self {
+    fn new(extent: [u32; 2], distance: f32, far: f32, map_far: f32, rows: Vec<[f32; 4]>, (spacing, reach): (f32, usize)) -> Self {
         Self {
-            extent, far, rows, spacing, reach, fixed: true, open: false, rough: false,
+            extent, distance, far, map_far, rows, spacing, reach, fixed: true, open: false, rough: false,
             settled: Vec::new(), loose: Vec::new(), column: None, through: None, shown: Vec::new(),
         }
     }
     pub fn preview(first: Point, second: Point, distance: f32, extent: [u32; 2]) -> Self {
         let corridor = corridor(distance, (second.x - first.x).hypot(second.y - first.y));
-        let mut trace = Self::new(extent, FAR, guide(&[first, second], f64::from(corridor.0), 0.), corridor);
+        let mut trace = Self::new(extent, distance, FAR, SIDE_MAP_FAR, guide(&[first, second], f64::from(corridor.0), 0.), corridor);
         if trace.rows.len() < SHORTEST { trace.settle_rest(); }
         trace
     }
@@ -312,7 +427,7 @@ impl EdgeTrace {
         trace
     }
     pub fn hand(distance: f32, extent: [u32; 2]) -> Self {
-        Self { fixed: false, open: true, ..Self::new(extent, HAND_FAR, Vec::new(), corridor(distance, 0.)) }
+        Self { fixed: false, open: true, ..Self::new(extent, distance, HAND_FAR, HAND_MAP_FAR, Vec::new(), corridor(distance, 0.)) }
     }
     pub fn follow(&mut self, hand: &[Point]) {
         self.rows = guide(hand, f64::from(self.spacing), HAND_SMOOTHING);
@@ -351,7 +466,7 @@ impl EdgeTrace {
         if rest.is_empty() || self.open && (rest.len() < SHORTEST || self.through == rest.last().copied()) { return None; }
         Some(EdgeStrip { rows: rest[..rest.len().min(WINDOW)].into(), spacing: self.spacing, side: (self.reach + MARGIN) as u32 })
     }
-    pub fn solve(&mut self, strip: &EdgeStrip, colors: &[Color]) {
+    pub fn solve(&mut self, strip: &EdgeStrip, colors: &[Color], map: Option<&EdgeMap>) {
         let done = self.settled.len();
         let asked = self.rows.get(done..done + strip.rows.len().min(if self.fixed { WINDOW } else { 1 }));
         if strip.spacing != self.spacing || strip.side as usize != self.reach + MARGIN
@@ -359,9 +474,7 @@ impl EdgeTrace {
         let middle = self.fixed.then_some(self.reach);
         let ends = !self.open && done + strip.rows.len() == self.rows.len() && strip.rows.last() == self.rows.last();
         let across = 2 * self.reach + 1;
-        let mut strength = edge_across(colors, self.reach);
-        add_border(&mut strength, strip, self.reach, self.extent);
-        let cost = path_cost(strength, self.reach, self.far);
+        let cost = path_cost(edge_across(colors, self.reach), strip, self.reach, self.extent, self.far, self.map_far, map.filter(|m| m.fits_distance(self.distance)));
         let path = cheapest_path(&cost, across, if done == 0 { middle } else { self.column }, middle.filter(|_| ends));
         let mut found = strip.rows.iter().zip(&path).map(|([x, y, nx, ny], &column)| {
             let away = (column as f32 - self.reach as f32) * self.spacing;

@@ -470,13 +470,19 @@ impl WgpuRasterizer {
     }
     fn frame_results_ready(&self) -> bool {
         self.color_sample_ready() || self.selection_paint_ready() || self.region_results_awaited()
+            || self.outline_map_readback_ready()
             || self.filter_previews_ready() || self.effect_validation_pending() || self.brush_stamp_ready()
     }
     fn demand_with(&self, worker: bool) -> FrameDemand {
         let stamp = self.stamp();
         stamp.frame_demand(classify(&DemandState::host(stamp.ns, self.outlook_with(worker, worker, stamp))))
     }
-    pub(crate) fn frame_demand(&self) -> FrameDemand { self.demand_with(true) }
+    pub(crate) fn frame_demand(&self) -> FrameDemand {
+        if self.object_prefetch_runnable() {
+            return FrameDemand::Work;
+        }
+        self.demand_with(true)
+    }
     pub fn host_frame_demand(&self) -> FrameDemand { self.demand_with(false) }
     #[cfg(debug_assertions)]
     fn assert_blocked_inputs_outstanding(&self) {
@@ -496,7 +502,9 @@ impl WgpuRasterizer {
         debug_assert!(lost.is_empty(), "an idle renderer waits on inputs that are not outstanding: {lost:?}");
     }
     pub fn frame_preparation_pending(&self) -> bool {
-        self.region_step_runnable() || self.visit_outstanding(|_, _| std::ops::ControlFlow::Break(()))
+        self.region_step_runnable()
+            || self.object_prefetch_runnable()
+            || self.visit_outstanding(|_, _| std::ops::ControlFlow::Break(()))
     }
     pub fn settled(&self) -> bool { self.can_submit() && !self.frame_preparation_pending() }
 }

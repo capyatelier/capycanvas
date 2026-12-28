@@ -7888,7 +7888,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::SelectionSnap => {
                 let snap = self.selection_tools.options.snap_mut(self.layer_interaction.tool.selection_tool());
                 *snap = !*snap;
-                if self.snap_selection_active() {
+                if self.snap_active() {
                     self.region_tools.selection_model_failed = false;
                 }
                 self.refresh_tools();
@@ -9815,6 +9815,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if regions & regions::CAMERA != 0 {
             self.storage_activity.touch();self.canvas_bar_camera_moved();
+            self.sync_outline_map();
+            if std::mem::take(&mut self.host_requests_changed) { regions |= regions::HOST; }
         }
         if regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
             regions |= self.sync_brush_drawer();
