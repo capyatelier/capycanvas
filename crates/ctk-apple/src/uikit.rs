@@ -5,6 +5,7 @@ use crate::fingers::FingerInput;
 use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
 use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use crate::pencil::{self, PencilInput, PencilTouch};
+use crate::placement::{CanvasPlacement, Refresh, TurnOwner, animated_rotation_endpoint};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::system_overlays::{DeferredEdges, DeviceIdiom, StatusBarStyle, SystemOverlayPolicy};
 use crate::pacing::FALLBACK_PERIOD_NS;
@@ -29,7 +30,7 @@ use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSItemProvider, NSNumber, NSObject, NSObjectProtocol,
     NSRange, NSSet, NSString, NSURL,
 };
-use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CATransaction};
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use block2::RcBlock;
 use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, PhotoRepresentationPicker, ServiceError};
 use objc2::runtime::ProtocolObject;
@@ -68,6 +69,9 @@ pub(crate) struct ViewIvars {
     drops: RefCell<Option<Retained<DropTarget>>>,
     scribble: RefCell<Option<Retained<ScribbleGate>>>,
     pencil_gestures: RefCell<Option<Retained<PencilGestures>>>,
+    canvas_host: RefCell<Option<Retained<UIView>>>,
+    placed: Cell<Option<CanvasPlacement>>,
+    turn: RefCell<TurnOwner>,
 }
 
 define_class!(
@@ -647,6 +651,41 @@ impl TextInputView {
 }
 
 impl CtkView {
+    fn sample_canvas(&self, size: Option<[f64; 2]>) -> CanvasPlacement {
+        let size = size.unwrap_or_else(|| { let b = self.bounds(); [b.size.width, b.size.height] });
+        let scale = unsafe { self.traitCollection().displayScale() }.max(1.0);
+        let rotation = self.window().and_then(|w| w.windowScene())
+            .and_then(|s| interface_rotation(unsafe { msg_send![&*s, interfaceOrientation] }))
+            .or_else(|| self.ivars().placed.get().and_then(|p| p.rotation));
+        CanvasPlacement::new(size, scale, rotation)
+    }
+
+    fn end_turn(&self, token: Option<&Rc<()>>) -> bool { self.ivars().turn.borrow_mut().end(token) }
+
+    fn place_canvas(&self, layers: &crate::layers::LayerTree, p: CanvasPlacement, target_ab: Option<[f64; 2]>) {
+        self.ivars().placed.set(Some(p));
+        let Some(host) = self.ivars().canvas_host.borrow().clone() else { return };
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(p.bounds_size[0], p.bounds_size[1]));
+        let center = CGPoint::new(p.center[0], p.center[1]);
+        let sync = block2::StackBlock::new(|| {
+            if host.bounds() != bounds { host.setBounds(bounds); }
+            layers.resize(p.bounds_size, p.scale, p.quarter_turns());
+            if target_ab.is_none() {
+                host.setCenter(center);
+                let [a, b, c, d] = p.transform;
+                host.setTransform(CGAffineTransform { a, b, c, d, tx: 0.0, ty: 0.0 });
+            }
+        });
+        let _: () = unsafe { msg_send![objc2::class!(UIView), performWithoutAnimation: &*sync] };
+        if let Some(target_ab) = target_ab {
+            let key = NSString::from_str("transform.rotation.z");
+            let angle: Option<Retained<NSNumber>> = unsafe { msg_send![&host.layer(), valueForKeyPath: &*key] };
+            let end = animated_rotation_endpoint(angle.map_or(0.0, |n| n.doubleValue()), target_ab, p.quarter_turns());
+            host.setCenter(center);
+            let _: () = unsafe { msg_send![&host.layer(), setValue: &*NSNumber::numberWithDouble(end), forKeyPath: &*key] };
+        }
+    }
+
     fn new(mtm: MainThreadMarker, frame: CGRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars::default());
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -1083,38 +1122,25 @@ define_class!(
 
         #[unsafe(method(viewWillTransitionToSize:withTransitionCoordinator:))]
         fn view_will_transition_to_size(&self, size: CGSize, coordinator: &AnyObject) {
-            let target_transform: CGAffineTransform = unsafe { msg_send![coordinator, targetTransform] };
-            if !is_rotation_transform(target_transform) {
-                let _: () = unsafe { msg_send![super(self), viewWillTransitionToSize: size, withTransitionCoordinator: coordinator] };
-                return;
-            }
+            let target: CGAffineTransform = unsafe { msg_send![coordinator, targetTransform] };
+            let view = is_rotation_transform(target).then(|| self.ctk_view()).flatten();
+            let token = view.as_ref().map(|v| v.ivars().turn.borrow_mut().begin());
             let _: () = unsafe { msg_send![super(self), viewWillTransitionToSize: size, withTransitionCoordinator: coordinator] };
-            let view = self.viewIfLoaded();
-            let alongside_view = view.clone();
-            let alongside = RcBlock::new(move |_context: *mut AnyObject| {
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                if let Some(view) = &alongside_view {
-                    view.layer().removeAllAnimations();
+            let (Some(view), Some(token)) = (view, token) else { return };
+            let dest = [size.width, size.height];
+            let ab = [target.a, target.b];
+            let (v1, t1) = (view.clone(), Rc::clone(&token));
+            let alongside = RcBlock::new(move |_: *mut AnyObject| {
+                if !v1.ivars().turn.borrow().is_current(&t1) { return; }
+                if let Some(w) = shell::native_window() {
+                    v1.place_canvas(w.layers(), v1.sample_canvas(Some(dest)), Some(ab));
+                    with_state(|state| state.publish_layout(uptime_ns()));
                 }
-                shell::layout_changed();
-                CATransaction::commit();
             });
-            let completion = RcBlock::new(move |_context: *mut AnyObject| {
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                if let Some(view) = &view {
-                    view.layer().removeAllAnimations();
-                }
-                shell::layout_changed();
-                CATransaction::commit();
+            let completion = RcBlock::new(move |_: *mut AnyObject| {
+                if view.end_turn(Some(&token)) { shell::layout_changed(); }
             });
-            let scheduled: bool = unsafe {
-                msg_send![coordinator, animateAlongsideTransition: &*alongside, completion: &*completion]
-            };
-            if !scheduled {
-                shell::layout_changed();
-            }
+            let _: bool = unsafe { msg_send![coordinator, animateAlongsideTransition: &*alongside, completion: &*completion] };
         }
 
         #[unsafe(method(canBecomeFirstResponder))]
@@ -1149,6 +1175,10 @@ impl ImmersiveController {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ImmersiveIvars { system_bars: Cell::new(None) });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn ctk_view(&self) -> Option<Retained<CtkView>> {
+        self.viewIfLoaded().and_then(|v| v.downcast::<CtkView>().ok())
     }
 
     fn set_system_bars(&self, bars: SystemBars) -> Option<bool> {
@@ -1187,12 +1217,12 @@ impl ImmersiveController {
     }
 }
 
-fn refresh_window_scene_overlays(scene: &UIWindowScene) {
+fn for_each_scene_controller(scene: &UIWindowScene, mut apply: impl FnMut(&ImmersiveController)) {
     for window in scene.windows().iter() {
         if let Some(controller) = window.rootViewController()
             && let Ok(controller) = controller.downcast::<ImmersiveController>()
         {
-            controller.refresh_system_overlays();
+            apply(&controller);
         }
     }
 }
@@ -1278,7 +1308,6 @@ struct UIKitWindow {
     layers: crate::layers::LayerTree,
     view: Retained<CtkView>,
     window: Retained<UIWindow>,
-    last_rotation: Cell<Option<DisplayRotation>>,
     closed: Cell<bool>,
 }
 
@@ -1293,17 +1322,6 @@ fn interface_rotation(orientation: isize) -> Option<DisplayRotation> {
 }
 
 impl UIKitWindow {
-    fn interface_orientation(&self) -> Option<isize> {
-        self.window.windowScene().map(|scene| unsafe { msg_send![&*scene, interfaceOrientation] })
-    }
-
-    fn current_rotation(&self) -> Option<DisplayRotation> {
-        if let Some(rotation) = self.interface_orientation().and_then(interface_rotation) {
-            self.last_rotation.set(Some(rotation));
-        }
-        self.last_rotation.get()
-    }
-
     fn status_bar_height(&self) -> f32 {
         let Some(scene) = self.window.windowScene() else { return 0.0 };
         let manager: Option<Retained<AnyObject>> = unsafe { msg_send![&*scene, statusBarManager] };
@@ -1324,13 +1342,19 @@ impl Drop for UIKitWindow {
 impl NativeWindow for UIKitWindow {
     fn layers(&self) -> &crate::layers::LayerTree { &self.layers }
 
+    fn refresh_canvas(&self) -> bool {
+        let sampled = self.view.sample_canvas(None);
+        let action = self.view.ivars().turn.borrow().refresh(self.view.ivars().placed.get(), sampled);
+        if action == Refresh::Place { self.view.place_canvas(&self.layers, sampled, None); }
+        action != Refresh::Skip
+    }
+
     fn logical_size(&self) -> [f64; 2] {
-        let bounds = self.view.bounds();
-        [bounds.size.width, bounds.size.height]
+        self.view.ivars().placed.get().unwrap().size
     }
 
     fn scale(&self) -> f64 {
-        unsafe { self.view.traitCollection().displayScale() }.max(1.0)
+        self.view.ivars().placed.get().unwrap().scale
     }
 
     fn display_density(&self) -> ctk::DisplayDensity {
@@ -1347,32 +1371,30 @@ impl NativeWindow for UIKitWindow {
 
     fn window_state(&self) -> WindowState {
         let safe = self.view.safeAreaInsets();
-        let bounds = self.view.bounds();
-        let landscape = bounds.size.width > bounds.size.height;
+        let placed = self.view.ivars().placed.get().unwrap();
+        let (size, rotation) = (placed.size, placed.rotation);
+        let landscape = size[0] > size[1];
         let edges = |top: f64, right: f64, bottom: f64, left: f64| EdgeInsets { top: top as f32, right: right as f32, bottom: bottom as f32, left: left as f32 };
         let safe_area = edges(safe.top, safe.right, safe.bottom, safe.left);
         let keyboard = self.view.ivars().keyboard.get() as f32;
         let status_bar_h = self.status_bar_height();
-        let insets = match self.window.windowScene() {
+        let orientation = rotation.map_or(if landscape { 3 } else { 1 }, |r| [1, 3, 2, 4][r.quarter_turns() as usize]);
+        let smallest = match self.window.windowScene() {
             Some(scene) => {
                 let screen = scene.screen().bounds();
-                let phone = FormFactor::from_smallest_display_width(screen.size.width.min(screen.size.height) as f32) == FormFactor::Phone;
-                let orientation = self.interface_orientation().unwrap_or(1);
-                crate::insets::uikit_window_insets(phone, orientation, landscape, safe_area, keyboard, status_bar_h)
+                screen.size.width.min(screen.size.height) as f32
             }
-            None => {
-                let phone = FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) == FormFactor::Phone;
-                let orientation = if landscape { 3 } else { 1 };
-                crate::insets::uikit_window_insets(phone, orientation, landscape, safe_area, keyboard, status_bar_h)
-            }
+            None => size[0].min(size[1]) as f32,
         };
+        let phone = FormFactor::from_smallest_display_width(smallest) == FormFactor::Phone;
+        let insets = crate::insets::uikit_window_insets(phone, orientation, landscape, safe_area, keyboard, status_bar_h);
         WindowState {
             insets,
             maximized: false,
             fullscreen: true,
             tiled: NATIVE_FRAME,
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
-            rotation: self.current_rotation(),
+            rotation,
         }
     }
 
@@ -1399,10 +1421,12 @@ impl NativeWindow for UIKitWindow {
 
     fn close(&self) {
         if self.closed.replace(true) { return; }
+        self.view.end_turn(None);
         if let Some(updates) = &self.updates { updates.stop(); }
         self.view.stop_observing_keyboard();
         self.input.close();
         self.layers.detach();
+        if let Some(host) = self.view.ivars().canvas_host.take() { host.removeFromSuperview(); }
         self.window.setHidden(true);
         self.window.setRootViewController(None);
     }
@@ -1605,7 +1629,7 @@ impl PhotoPicker {
 fn refresh_scene_overlays() {
     SCENE.with(|slot| {
         if let Some(scene) = slot.borrow().as_ref() {
-            refresh_window_scene_overlays(scene);
+            for_each_scene_controller(scene, ImmersiveController::refresh_system_overlays);
         }
     });
 }
@@ -1655,10 +1679,16 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     let controller = ImmersiveController::new(mtm);
     controller.setView(Some(&view));
     window.setRootViewController(Some(&controller));
+    let canvas_host = UIView::initWithFrame(UIView::alloc(mtm), CGRect::ZERO);
+    canvas_host.setUserInteractionEnabled(false);
+    canvas_host.setAutoresizingMask(UIViewAutoresizing::empty());
+    view.addSubview(&canvas_host);
     let text = TextInputView::new(mtm, view.bounds());
     view.addSubview(&text);
     let input = NativeInput { controller, text };
-    let layers = crate::layers::LayerTree::new(mtm, &view.layer(), unsafe { view.traitCollection().displayScale() }.max(1.0));
+    let view_scale = unsafe { view.traitCollection().displayScale() }.max(1.0);
+    let layers = crate::layers::LayerTree::new(mtm, &canvas_host.layer(), &view.layer(), view_scale);
+    view.ivars().canvas_host.replace(Some(canvas_host));
     window.makeKeyAndVisible();
     input.controller.refresh_system_overlays();
     input.controller.becomeFirstResponder();
@@ -1677,9 +1707,9 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     let (screen_bounds, scale) = (screen.bounds(), screen.scale());
     let extent = [(screen_bounds.size.width * scale).round() as u32, (screen_bounds.size.height * scale).round() as u32];
     let initial_orientation: isize = unsafe { msg_send![&*scene, interfaceOrientation] };
-    let last_rotation = Cell::new(interface_rotation(initial_orientation));
+    view.ivars().placed.set(Some(CanvasPlacement::new([bounds.size.width, bounds.size.height], view_scale, interface_rotation(initial_orientation))));
     Ok(OpenedWindow {
-        native: Rc::new(UIKitWindow { updates, input, layers, view, window, last_rotation, closed: Cell::new(false) }),
+        native: Rc::new(UIKitWindow { updates, input, layers, view, window, closed: Cell::new(false) }),
         link,
         screen_extent: Some(extent),
         screen_ppi: None,
@@ -1724,8 +1754,9 @@ define_class!(
         #[unsafe(method(sceneDidBecomeActive:))]
         fn scene_did_become_active(&self, scene: &UIScene) {
             if let Ok(scene) = scene.retain().downcast::<UIWindowScene>() {
-                refresh_window_scene_overlays(&scene);
+                for_each_scene_controller(&scene, ImmersiveController::refresh_system_overlays);
             }
+            shell::layout_changed();
             shell::lifecycle_changed(Lifecycle::Active);
         }
 
@@ -1735,12 +1766,16 @@ define_class!(
         }
 
         #[unsafe(method(sceneDidEnterBackground:))]
-        fn scene_did_enter_background(&self, _scene: &UIScene) {
+        fn scene_did_enter_background(&self, scene: &UIScene) {
+            if let Ok(scene) = scene.retain().downcast::<UIWindowScene>() {
+                for_each_scene_controller(&scene, |c| { if let Some(v) = c.ctk_view() { v.end_turn(None); } });
+            }
             flush_in_background(MainThreadMarker::from(self));
         }
 
         #[unsafe(method(sceneWillEnterForeground:))]
         fn scene_will_enter_foreground(&self, _scene: &UIScene) {
+            shell::layout_changed();
             shell::lifecycle_changed(Lifecycle::Inactive);
         }
 

@@ -3,7 +3,7 @@ use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
-use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+use layer_canvas_host::surface::{CanvasParent, CanvasSurface, DrawableTarget, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
 use layer_core::color::RgbSpace;
 use layer_core::color::hdr::REFERENCE_WHITE_NITS;
@@ -37,6 +37,7 @@ pub fn platform() -> CanvasPlatform {
 
 pub struct MetalCanvasParent {
     layer: usize,
+    drawable_target: Arc<Mutex<DrawableTarget>>,
     presented: Arc<PresentationFeedback>,
     timing: Arc<DisplayTiming>,
     display: Arc<DisplayColor>,
@@ -49,6 +50,7 @@ impl MetalCanvasParent {
         }
         Ok(Self {
             layer: embedded.canvas_layer as usize,
+            drawable_target: Arc::clone(&embedded.canvas_target),
             presented: Arc::clone(&embedded.canvas_presented),
             timing: Arc::clone(&embedded.display_timing),
             display: Arc::clone(&embedded.display_color),
@@ -80,6 +82,7 @@ impl CanvasParent for MetalCanvasParent {
         }));
         Ok(Box::new(MetalCanvasSurface {
             layer: self.layer,
+            drawable_target: Arc::clone(&self.drawable_target),
             presented: Arc::clone(&self.presented),
             display: Arc::clone(&self.display),
             clock,
@@ -94,6 +97,7 @@ impl CanvasParent for MetalCanvasParent {
 
 struct MetalCanvasSurface {
     layer: usize,
+    drawable_target: Arc<Mutex<DrawableTarget>>,
     presented: Arc<PresentationFeedback>,
     display: Arc<DisplayColor>,
     clock: Arc<Mutex<Arc<FrameClock>>>,
@@ -107,6 +111,10 @@ struct MetalCanvasSurface {
 impl CanvasSurface for MetalCanvasSurface {
     fn compositor_gpu(&mut self) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    fn drawable_target(&self) -> Option<DrawableTarget> {
+        Some(*self.drawable_target.lock().unwrap())
     }
 
     fn target(&self) -> wgpu::SurfaceTargetUnsafe {

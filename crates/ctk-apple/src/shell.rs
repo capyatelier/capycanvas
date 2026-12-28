@@ -36,6 +36,7 @@ use std::sync::{Arc, mpsc};
 
 pub struct AppleEmbeddedSurface {
     pub canvas_layer: *mut c_void,
+    pub canvas_target: Arc<std::sync::Mutex<ctk_scene::DrawableTarget>>,
     pub canvas_presented: Arc<PresentationFeedback>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub display_timing: Arc<DisplayTiming>,
@@ -132,6 +133,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         let ready = ShellReady {
             embedded: AppleEmbeddedSurface {
                 canvas_layer: opened.layers.canvas(),
+                canvas_target: opened.layers.canvas_target(),
                 canvas_presented,
                 surface_lease: Arc::new(opened.layers),
                 display_timing: Arc::clone(&compositor.vsync.timing),
@@ -207,7 +209,7 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         router_deadline_ns: None,
     };
     SHELL.with(|cell| *cell.borrow_mut() = Some(state));
-    with_state(|state| state.publish_layout(uptime_ns()));
+    layout_changed();
     Ok(opened)
 }
 
@@ -228,7 +230,7 @@ pub(crate) fn native_window() -> Option<Rc<dyn NativeWindow>> {
 }
 
 pub(crate) fn layout_changed() {
-    with_state(|state| state.publish_layout(uptime_ns()));
+    with_state(|state| state.sync_layout(uptime_ns()));
 }
 
 fn titlebar_band_changed() {
@@ -441,21 +443,29 @@ impl ShellState {
         let Some(band) = self.router.caption_band().filter(|band| Some(*band) != self.titlebar_band) else { return };
         self.titlebar_band = Some(band);
         self.native.set_titlebar_band(band);
-        self.publish_layout(uptime_ns());
+        self.sync_layout(uptime_ns());
+    }
+
+    fn sync_layout(&mut self, input_ns: u64) {
+        #[cfg(target_os = "ios")]
+        if !self.native.refresh_canvas() { return; }
+        self.publish_layout(input_ns);
     }
 
     pub(crate) fn publish_layout(&mut self, input_ns: u64) {
         self.display.observe(self.native.display_sample());
         let size = self.native.logical_size();
         let scale = self.native.scale().max(0.5);
-        let physical = [(size[0] * scale).round().max(1.0) as u32, (size[1] * scale).round().max(1.0) as u32];
+        let physical = crate::placement::physical_extent(size, scale);
         let window = self.native.window_state();
         let key = (SurfaceSize::Physical(physical), scale.to_bits(), window);
-        if self.published == Some(key) {
+        let previous_key = self.published;
+        if previous_key == Some(key) {
             return;
         }
         self.published = Some(key);
-        self.native.layers().resize(size, scale);
+        #[cfg(not(target_os = "ios"))]
+        self.native.layers().resize(size, scale, 0);
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
         let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {
@@ -479,6 +489,17 @@ impl ShellState {
             rotation: window.rotation(),
             screen: None,
         };
+        #[cfg(target_os = "ios")]
+        if let Some(target) = crate::placement::target_for_publish(
+            previous_key.map(|(s, sc, w)| (s, sc, w.rotation().unwrap_or_default().quarter_turns())),
+            (layout.size, scale.to_bits(), layout.rotation.unwrap_or_default().quarter_turns()),
+            layout.geometry_epoch,
+        ) {
+            *self.native.layers().handles().canvas_target().lock().unwrap() = target;
+        }
+        if layout.next_turned_at(&previous).0 {
+            self.close_popup(PopupSlot::Tooltip, None, true);
+        }
         let sink = self.content_sink.as_ref();
         let layout = self.router.store_layout(layout, input_ns, |action| {
             ctk_runtime::router::dispatch_content_action(sink, action);

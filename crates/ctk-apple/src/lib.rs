@@ -33,6 +33,8 @@ mod insets;
 mod pencil;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod pacing;
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod placement;
 #[cfg(target_vendor = "apple")]
 mod presented;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]

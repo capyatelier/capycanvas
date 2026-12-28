@@ -1027,7 +1027,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
     view.addTrackingArea(&area);
     view.registerForDraggedTypes(&objc2_foundation::NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
     let host_layer = view.layer().ok_or("The AppKit view has no backing layer")?;
-    let layers = crate::layers::LayerTree::new(mtm, &host_layer, window.backingScaleFactor());
+    let layers = crate::layers::LayerTree::new(mtm, &host_layer, &host_layer, window.backingScaleFactor());
     let target = VsyncTarget::new(Arc::clone(vsync));
     let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
     let screen_extent = window.screen().map(|screen| {

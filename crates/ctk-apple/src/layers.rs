@@ -1,12 +1,13 @@
 use ctk_runtime::state::PopupSlot;
+use ctk_scene::DrawableTarget;
 use crate::presented::{ObservedMetalLayer, PresentationFeedback};
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use std::cell::Cell;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_quartz_core::{CALayer, CATransaction, kCAGravityBottomLeft, kCAGravityTopLeft};
+use objc2_quartz_core::{CALayer, CALayerContentsGravity, CATransaction, kCAGravityBottomLeft, kCAGravityBottomRight, kCAGravityTopLeft, kCAGravityTopRight};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct LayerTree {
     lease: Arc<LayerLease>,
@@ -17,6 +18,7 @@ pub(crate) struct LayerTree {
 struct LayerLease {
     canvas: Retained<ObservedMetalLayer>,
     tooltip: Retained<ObservedMetalLayer>,
+    target: Arc<Mutex<DrawableTarget>>,
 }
 
 unsafe impl Send for LayerLease {}
@@ -28,6 +30,10 @@ pub(crate) struct LayerHandles(Arc<LayerLease>);
 impl LayerHandles {
     pub(crate) fn canvas(&self) -> *mut c_void {
         Retained::as_ptr(&self.0.canvas).cast_mut().cast()
+    }
+
+    pub(crate) fn canvas_target(&self) -> Arc<Mutex<DrawableTarget>> {
+        Arc::clone(&self.0.target)
     }
 
     pub(crate) fn popup(&self, slot: PopupSlot) -> *mut c_void {
@@ -47,22 +53,27 @@ fn rect(origin: [f64; 2], size: [f64; 2]) -> CGRect {
     CGRect::new(CGPoint::new(origin[0], origin[1]), CGSize::new(size[0], size[1]))
 }
 
+fn layer_gravity(layer: &CALayer, quarter_turns: u32) -> &'static CALayerContentsGravity {
+    let corners = unsafe { [kCAGravityTopLeft, kCAGravityTopRight, kCAGravityBottomRight, kCAGravityBottomLeft] };
+    corners[crate::placement::gravity_corner(quarter_turns, layer.contentsAreFlipped())]
+}
+
 impl LayerTree {
-    pub(crate) fn new(main: MainThreadMarker, host: &CALayer, scale: f64) -> Self {
-        let make = |depth: f64, hidden: bool| {
+    pub(crate) fn new(main: MainThreadMarker, canvas_host: &CALayer, root: &CALayer, scale: f64) -> Self {
+        let make = |parent: &CALayer, depth: f64, hidden: bool| {
             let layer = ObservedMetalLayer::new(Arc::default());
             layer.setMasksToBounds(true);
             layer.setContentsScale(scale);
             layer.setZPosition(depth);
             layer.setHidden(hidden);
-            host.addSublayer(&layer);
-            let visual_top_left = unsafe { if layer.contentsAreFlipped() { kCAGravityBottomLeft } else { kCAGravityTopLeft } };
-            layer.setContentsGravity(visual_top_left);
+            parent.addSublayer(&layer);
+            layer.setContentsGravity(layer_gravity(&layer, 0));
             layer
         };
         let tree = without_animation_returning(|| LayerLease {
-            canvas: make(0.0, false),
-            tooltip: make(3.0, true),
+            canvas: make(canvas_host, 0.0, false),
+            tooltip: make(root, 3.0, true),
+            target: Arc::default(),
         });
         tree.canvas.setOpaque(true);
         Self { lease: Arc::new(tree), attached: Cell::new(true), _main: main }
@@ -85,12 +96,14 @@ impl LayerTree {
         });
     }
 
-    pub(crate) fn resize(&self, size: [f64; 2], scale: f64) {
+    pub(crate) fn resize(&self, size: [f64; 2], scale: f64, quarter_turns: u32) {
         without_animation(|| {
-            self.lease.canvas.setFrame(rect([0.0, 0.0], size));
+            let bounds = rect([0.0, 0.0], size);
+            if self.lease.canvas.frame() != bounds { self.lease.canvas.setFrame(bounds); }
             for layer in [&self.lease.canvas, &self.lease.tooltip] {
                 layer.setContentsScale(scale);
             }
+            self.lease.canvas.setContentsGravity(layer_gravity(&self.lease.canvas, quarter_turns));
         });
     }
 
@@ -127,6 +140,7 @@ mod tests {
             let lease = Arc::new(LayerLease {
                 canvas: ObservedMetalLayer::new(Arc::default()),
                 tooltip: ObservedMetalLayer::new(Arc::default()),
+                target: Arc::default(),
             });
             let handles = LayerHandles(Arc::clone(&lease));
             let weak = Arc::downgrade(&lease);

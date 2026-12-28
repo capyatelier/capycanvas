@@ -14,6 +14,8 @@ use std::rc::Rc;
 
 pub(crate) trait NativeWindow {
     fn layers(&self) -> &LayerTree;
+    #[cfg(target_os = "ios")]
+    fn refresh_canvas(&self) -> bool;
     fn logical_size(&self) -> [f64; 2];
     fn scale(&self) -> f64;
     fn window_state(&self) -> WindowState;
