@@ -2033,8 +2033,7 @@ fn configure_forces_full_redraw(prev: Option<SurfaceConfigure>, cfg: SurfaceConf
         prev.generation != cfg.generation
             && (prev.size != cfg.size
                 || prev.scale.to_bits() != cfg.scale.to_bits()
-                || prev.rotation != cfg.rotation
-                || prev.placement != cfg.placement)
+                || prev.rotation != cfg.rotation)
     })
 }
 
@@ -2320,7 +2319,6 @@ mod tests {
         let cfg = |generation, serial, logical_size, scale| SurfaceConfigure {
             generation, serial, size: SurfaceSize::Logical(logical_size), scale, resizing: true, input_ns: generation,
             chrome: ctk::WindowChromeState::default(), rotation: Some(crate::state::DisplayRotation::R0),
-            placement: None,
         };
         let scene = |w, h, scale| SceneTransaction::empty(ctk_scene::Size::new(w, h), scale);
         let first = cfg(1, 100, [640, 480], 1.0);
@@ -3587,7 +3585,7 @@ mod tests {
 
     #[test]
     fn inset_only_generation_publishes_one_partial_frame_and_skips_unaccepted_repeats() {
-        use crate::state::{DisplayPlacement, DisplayRotation, ShellLayout, SurfaceSize};
+        use crate::state::{DisplayRotation, ShellLayout, SurfaceSize};
 
         let mut layout = ShellLayout {
             geometry_epoch: 1,
@@ -3595,7 +3593,6 @@ mod tests {
             scale: 2.0,
             configured: true,
             rotation: Some(DisplayRotation::R0),
-            placement: Some(DisplayPlacement { natural_extent: [400, 800], drawable_origin: [0, 0] }),
             ..ShellLayout::default()
         };
         let cfg1 = SurfaceConfigure::from_layout(&layout, 1, false, 10);
@@ -3716,10 +3713,57 @@ mod tests {
         size_layout.geometry_epoch = 3;
         size_layout.size = SurfaceSize::Physical([420, 800]);
         assert!(configure_forces_full_redraw(tracker.presented, SurfaceConfigure::from_layout(&size_layout, 3, false, 30)));
-        let mut place_layout = layout;
-        place_layout.geometry_epoch = 3;
-        place_layout.placement = Some(DisplayPlacement { natural_extent: [400, 800], drawable_origin: [20, 0] });
-        assert!(configure_forces_full_redraw(tracker.presented, SurfaceConfigure::from_layout(&place_layout, 3, false, 30)));
+
+        let mut move_layout = layout;
+        move_layout.geometry_epoch = 3;
+        let move_cfg = SurfaceConfigure::from_layout(&move_layout, 0, false, 30);
+        assert!(!configure_forces_full_redraw(tracker.presented, move_cfg));
+        assert!(tracker.receive(move_cfg));
+        assert_eq!(tracker.ready(3, Some(&idle_scene)), Some(move_cfg));
+        let move_configuring = tracker.presented.is_none_or(|p| p.generation != move_cfg.generation);
+        let move_serial = move_configuring.then_some(if tracker.presented.is_some_and(|p| p.serial == move_cfg.serial) { 0 } else { move_cfg.serial });
+        assert_eq!(move_serial, Some(0));
+        assert!(scene_needs_present(
+            true,
+            false,
+            false,
+            should_publish_for_configure(move_serial.is_some(), true, false),
+            false,
+            false,
+            &idle_scene,
+            &damage,
+        ));
+        tracker.presented(move_cfg);
+
+        router.store_layout(ShellLayout { geometry_epoch: 3, configured: true, rotation: Some(DisplayRotation::R90), ..ShellLayout::default() }, 30, |_| {});
+        let frame_move = crate::state::Frame {
+            content_gesture: None,
+            editor_edge_back: None,
+            platform: Arc::default(),
+            scene_seq: 3,
+            configure_generation: 3,
+            chrome_backdrop: None,
+            glass_still: None,
+            hides_content: false,
+            covers_canvas: false,
+            scene: idle_scene,
+            direct_scroll_targets: Vec::new(),
+        };
+        let leased_move = shared.ui.sample_frame_with_motion(&frame_move, &scrolls, &transforms, |_| false, None).unwrap();
+        assert!(shared.ui.install_presented(leased_move));
+        assert_eq!(shared.ui.presented_hits().geometry_generation, 3);
+        let mut move_actions = Vec::new();
+        router.handle(crate::router::RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![crate::router::TouchInput {
+                slot: 2,
+                phase: ctk::PointerPhase::Down,
+                position_logical: Some([40.0, 120.0]),
+                press_grant: None,
+                time: crate::router::InputTimestamp::same(40),
+            }],
+        }, |a| move_actions.push(a));
+        assert!(move_actions.iter().any(|a| matches!(a, crate::router::RouterAction::ContentTouch(_))));
     }
 
     #[test]

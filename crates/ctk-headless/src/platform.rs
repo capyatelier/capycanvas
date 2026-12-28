@@ -677,7 +677,6 @@ impl ShellBridge {
                 insets: self.window.insets,
                 display_id: 0,
                 rotation: Some(self.window.rotation),
-                placement: None,
                 screen: None,
             },
             input_ns,

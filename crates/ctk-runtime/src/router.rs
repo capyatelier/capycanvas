@@ -9250,7 +9250,7 @@ mod tests {
     #[test]
     fn stale_geometry_swallows_all_new_presses_without_palm_cancel_and_admits_after_match() {
         use content_input::{Estimate, PressButton};
-        use crate::state::{DisplayPlacement, DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
+        use crate::state::{DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
 
         let mut f = RouterFixture::new();
         let ui_regions = f.shared.ui.presented_hits().regions.as_ref().clone();
@@ -9265,18 +9265,16 @@ mod tests {
                 direct_scroll_targets: Vec::new(),
             });
         };
-        let layout_with = |epoch: u64, rot: Option<DisplayRotation>, placement: Option<DisplayPlacement>| ShellLayout {
+        let layout_with = |epoch: u64, rot: Option<DisplayRotation>| ShellLayout {
             geometry_epoch: epoch,
             display_id: 1,
             rotation: rot,
             size: SurfaceSize::Logical([800, 600]),
             scale: 1.0,
             configured: true,
-            placement,
             ..ShellLayout::default()
         };
-        let android = Some(DisplayPlacement { natural_extent: [800, 600], drawable_origin: [0, 0] });
-        f.router.store_layout(layout_with(1, Some(DisplayRotation::R0), android), 5, |_| {});
+        f.router.store_layout(layout_with(1, Some(DisplayRotation::R0)), 5, |_| {});
         set_hits(&f.shared, 1, 1);
 
         let content_down = f.send(RouterInput::Touch {
@@ -9286,7 +9284,7 @@ mod tests {
         assert!(content_down.iter().any(|a| matches!(a, RouterAction::ContentTouch(v) if v.len() == 1 && v[0].phase == PointerPhase::Down)));
         let pinned_gen1 = PinnedPresentation::pin(&f.shared);
 
-        let unknown_android = layout_with(2, None, android);
+        let unknown_android = layout_with(2, None);
         let mut unk_turn = Vec::new();
         f.router.store_layout(unknown_android, 11, |a| unk_turn.push(a));
         assert!(
@@ -9303,7 +9301,7 @@ mod tests {
             contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([80.0, 80.0]), press_grant: None, time: InputTimestamp::same(14) }],
         });
 
-        f.router.store_layout(layout_with(3, Some(DisplayRotation::R90), android), 18, |_| {});
+        f.router.store_layout(layout_with(3, Some(DisplayRotation::R90)), 18, |_| {});
         let mods = KeyModifiers::default();
 
         for (slot, use_pin) in [(2, false), (3, true)] {
@@ -9389,16 +9387,15 @@ mod tests {
     #[test]
     fn orientation_change_cancels_active_ui_holds_and_pinch_while_resize_preserves_them() {
         use content_input::PressButton;
-        use crate::state::{DisplayPlacement, DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
+        use crate::state::{DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
 
-        let make_layout = |epoch, display_id, rot, size, origin| ShellLayout {
+        let make_layout = |epoch, display_id, rot, size| ShellLayout {
             geometry_epoch: epoch,
             display_id,
             rotation: Some(rot),
             size: SurfaceSize::Logical(size),
             scale: 1.0,
             configured: true,
-            placement: Some(DisplayPlacement { natural_extent: [800, 600], drawable_origin: origin }),
             ..ShellLayout::default()
         };
         let ui_phases = |rx: &mpsc::Receiver<ShellUiMsg>| -> Vec<PointerPhase> {
@@ -9413,13 +9410,13 @@ mod tests {
                 direct_scroll_targets: Vec::new(),
             });
         };
-        let l1 = make_layout(1, 1, DisplayRotation::R0, [800, 600], [0, 0]);
+        let l1 = make_layout(1, 1, DisplayRotation::R0, [800, 600]);
         f.router.store_layout(l1.clone(), 5, |_| {});
         set_hits(&f.shared, 1, 1);
 
         let _ = f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([80.0, 80.0]), press_grant: None, time: InputTimestamp::same(10) }] });
         assert_eq!(ui_phases(&f.ui_rx), [PointerPhase::Down]);
-        let l_split = make_layout(2, 1, DisplayRotation::R0, [400, 600], [400, 0]);
+        let l_split = make_layout(2, 1, DisplayRotation::R0, [400, 600]);
         let mut split_actions = Vec::new();
         f.router.store_layout(l_split.clone(), 15, |a| split_actions.push(a));
         assert!(split_actions.is_empty() && ui_phases(&f.ui_rx).is_empty(), "split resize must not cancel active hold");
@@ -9439,7 +9436,7 @@ mod tests {
         let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(40) });
         assert_eq!(ui_phases(&f.ui_rx), [PointerPhase::Up]);
 
-        let l_pre = make_layout(5, 1, DisplayRotation::R0, [800, 600], [0, 0]);
+        let l_pre = make_layout(5, 1, DisplayRotation::R0, [800, 600]);
         f.router.store_layout(l_pre, 45, |_| {});
         set_hits(&f.shared, 3, 5);
         let _ = f.send(RouterInput::Pinch { phase: GesturePhase::Begin, origin_logical: Some([500.0, 300.0]), delta_logical: [0.0; 2], scale_factor: 1.0, gesture_scale: Some(1.0), rotation_radians: 0.0, time_ns: 50, explicit_end: true });
@@ -9450,7 +9447,7 @@ mod tests {
         assert!(f.send(RouterInput::Contact(ContactInput { batch: canvas_pen_down, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
         let _ = f.ui_rx.try_iter().count();
 
-        let l_180 = make_layout(6, 1, DisplayRotation::R180, [800, 600], [0, 0]);
+        let l_180 = make_layout(6, 1, DisplayRotation::R180, [800, 600]);
         let mut turn_actions = Vec::new();
         f.router.store_layout(l_180, 60, |a| turn_actions.push(a));
         assert!(turn_actions.iter().any(|a| matches!(a, RouterAction::ContentPinch { phase: GesturePhase::Cancel, .. })), "180 turn must cancel active pinch");
@@ -9585,7 +9582,7 @@ mod tests {
     #[test]
     fn turn_ends_all_content_contacts_swallows_until_up_and_cancel_uses_last_accepted_position() {
         use content_input::PressButton;
-        use crate::state::{DisplayPlacement, DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
+        use crate::state::{DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
 
         let layout = |epoch, rot, size| ShellLayout {
             geometry_epoch: epoch,
@@ -9594,7 +9591,6 @@ mod tests {
             size: SurfaceSize::Logical(size),
             scale: 1.0,
             configured: true,
-            placement: Some(DisplayPlacement { natural_extent: [1080, 2280], drawable_origin: [0, 0] }),
             ..ShellLayout::default()
         };
         let mut f = RouterFixture::new();

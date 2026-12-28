@@ -401,6 +401,68 @@ mod navigation_controls {
     }
 
     #[test]
+    fn a_turn_that_shrinks_or_rescales_the_window_keeps_the_canvas_in_view() {
+        let setup = || {
+            let mut s = UiSession::new(
+                Recorder::default(),
+                Document::new(
+                    layer_core::PortableId::random(),
+                    100,
+                    100,
+                    layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+                ),
+                [400, 800],
+                Platform::Android,
+            )
+            .unwrap();
+            s = launched(s);
+            let _ = s.set_device_class(crate::DeviceClass::Phone);
+            s.set_viewport([400., 800.], [400, 800]).unwrap();
+            s.dispatch(UiAction::Phone { action: crate::PhoneAction::Capy }).unwrap();
+            assert_eq!(s.state.camera.work_area, [0., 0., 400., 800.]);
+            s.dispatch(UiAction::SetZoom { zoom: 1.0 }).unwrap();
+            let before = layer_core::Affine64(s.state.camera.document_to_surface().map(f64::from)).map([50., 50.]);
+            s.gesture([before[0] as f32, before[1] as f32], [200., 700.], 1., 0.).unwrap();
+            let centre = layer_core::Affine64(s.state.camera.document_to_surface().map(f64::from)).map([50., 50.]);
+            assert!((centre[0] - 200.).abs() < 0.1 && (centre[1] - 700.).abs() < 0.1, "setup centre {centre:?}");
+            s
+        };
+
+        let mut direct = setup();
+        let angle_before = direct.state.camera.rotation;
+        direct.set_viewport_rotated([300., 400.], [300, 400], 1).unwrap();
+        let expected_angle = angle_before - std::f32::consts::FRAC_PI_2;
+        assert!((direct.state.camera.rotation - expected_angle).abs() < 1e-4, "direct turn angle");
+        assert_canvas_shown(&direct, "direct q0->1 shrink into 300x400");
+
+        let mut two_step = setup();
+        two_step.set_viewport_rotated([800., 400.], [800, 400], 1).unwrap();
+        let exact_centre = layer_core::Affine64(two_step.state.camera.document_to_surface().map(f64::from)).map([50., 50.]);
+        assert!((exact_centre[0] - 700.).abs() < 0.1 && (exact_centre[1] - 200.).abs() < 0.1, "exact turn skips clamp {exact_centre:?}");
+        two_step.set_viewport([300., 400.], [300, 400]).unwrap();
+        assert!((two_step.state.camera.rotation - expected_angle).abs() < 1e-4, "two-step turn angle");
+        assert_canvas_shown(&two_step, "two-step q0->1 800x400 then 300x400");
+        same_view(&direct.state.camera, &two_step.state.camera);
+
+        let mut rescaled = setup();
+        rescaled.set_viewport_rotated([200., 100.], [800, 400], 1).unwrap();
+        assert!((rescaled.state.camera.rotation - expected_angle).abs() < 1e-4, "rescaled turn angle");
+        assert_eq!(
+            rescaled.state.camera,
+            rescaled.state.camera.bounded(rescaled.view_bounds(), [400., 200.]),
+            "turn with scale change must enforce view bounds",
+        );
+
+        let mut after_err = setup();
+        let before_err = after_err.state.camera.clone();
+        assert!(after_err.set_viewport_rotated([300., 400.], [0, 0], 1).is_err());
+        assert_eq!(after_err.state.camera, before_err);
+        after_err.set_viewport_rotated([300., 400.], [300, 400], 1).unwrap();
+        assert!((after_err.state.camera.rotation - expected_angle).abs() < 1e-4);
+        assert_canvas_shown(&after_err, "success after failed rotated resize");
+    }
+
+    #[test]
     fn a_turned_screen_keeps_the_cursor_over_the_same_artwork_and_ends_a_trackpad_pinch() {
         for platform in Platform::ALL {
             for (turns, size) in [(1, [600, 1000]), (2, [1000, 600]), (3, [600, 1000])] {

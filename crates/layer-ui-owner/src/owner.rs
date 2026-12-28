@@ -3883,7 +3883,6 @@ impl OwnerRuntime {
             size: SurfaceSize::Logical(init.initial_logical),
             scale: f64::from(scale.factor()),
             rotation: None,
-            placement: None,
             ..(**shared.shell.layout.load()).clone()
         });
         let initial_corner_radius = initial_layout.outer_corner_radius();
@@ -4298,7 +4297,7 @@ impl OwnerLoopState {
                 let physical = layout.physical_extent();
                 let first_configure = !prev.configured;
                 let size_or_scale_changed = first_configure || prev.size != layout.size || prev_scale != scale;
-                let delta_turns = if prev.configured { layout.pure_turn_from(&prev).unwrap_or(0) } else { 0 };
+                let delta_turns = if prev.configured { layout.quarter_turns_since(&prev) } else { 0 };
                 let rotation_changed = delta_turns != 0;
                 let mut regions = sync_shell_fullscreen(&mut self.rt.session, &layout)
                     .map_or(0, |change| change.regions);
@@ -14215,6 +14214,242 @@ mod tests {
         assert!(angle_matches(owner.state().camera.rotation, returned_camera.rotation - std::f32::consts::FRAC_PI_2));
     }
 
+    fn assert_owner_turn_walk(label: &str, center_in_viewport: bool, steps: &[(DisplayRotation, [u32; 2], f64)]) {
+        let (first_rot, first_logical, first_scale) = steps[0];
+        let mut owner = super::fixture::OwnerFixture::unconfigured(first_logical);
+        let send_step = |owner: &mut super::fixture::OwnerFixture, epoch: u64, rot: DisplayRotation, logical: [u32; 2], scale: f64| {
+            owner.send(OwnerMsg::CanvasGeometry {
+                layout: Arc::new(ctk_runtime::state::ShellLayout {
+                    geometry_epoch: epoch,
+                    display_id: 1,
+                    rotation: Some(rot),
+                    size: SurfaceSize::Logical(logical),
+                    scale,
+                    configured: true,
+                    ..Default::default()
+                }),
+            });
+        };
+        send_step(&mut owner, 1, first_rot, first_logical, first_scale);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        if center_in_viewport {
+            let doc = owner.session().engine().document().composition().size.map(|n| n as f64);
+            let xform = layer_core::Affine64(owner.state().camera.document_to_surface().map(f64::from));
+            let doc_center = xform.map([doc[0] * 0.5, doc[1] * 0.5]);
+            let vp_center = owner.state().camera.viewport.map(|n| n as f32 * 0.5);
+            let _ = owner.app_mut().rt.session.gesture(
+                [doc_center[0] as f32, doc_center[1] as f32],
+                vp_center,
+                1.0,
+                0.0,
+            );
+            owner.turn();
+        }
+        let first_camera = owner.state().camera.clone();
+        let doc_vec = |cam: &layer_ui::Camera| {
+            let xform = layer_core::Affine64(cam.document_to_surface().map(f64::from));
+            let a = xform.map([40.0, 25.0]);
+            let b = xform.map([310.0, 145.0]);
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        let to_panel = |[dx, dy]: [f64; 2], q: u32| match q % 4 {
+            1 => [-dy, dx],
+            2 => [-dx, -dy],
+            3 => [dy, -dx],
+            _ => [dx, dy],
+        };
+        let base_panel = to_panel(doc_vec(&first_camera), first_rot.quarter_turns());
+        let base_len = base_panel[0].hypot(base_panel[1]);
+
+        for (index, &(rot, logical, scale)) in steps.iter().enumerate().skip(1) {
+            send_step(&mut owner, (index + 1) as u64, rot, logical, scale);
+            owner.deliver();
+            let cam = owner.state().camera.clone();
+            let panel = to_panel(doc_vec(&cam), rot.quarter_turns());
+            let len = panel[0].hypot(panel[1]);
+            let cos = (panel[0] * base_panel[0] + panel[1] * base_panel[1]) / (len * base_len);
+            let sin = (base_panel[0] * panel[1] - base_panel[1] * panel[0]) / (len * base_len);
+            assert!(
+                (cos - 1.0).abs() < 1e-4 && sin.abs() < 1e-4,
+                "{label} step {index} ({rot:?}, {logical:?}, scale={scale}): panel direction turned (cos={cos}, sin={sin}, base={base_panel:?}, got={panel:?})",
+            );
+        }
+
+        let last_camera = owner.state().camera.clone();
+        let angle_delta = last_camera.rotation - first_camera.rotation;
+        assert_eq!(last_camera.viewport, first_camera.viewport, "{label}: final viewport");
+        assert!((last_camera.zoom - first_camera.zoom).abs() < 1e-4, "{label}: final zoom");
+        assert!(
+            (angle_delta.cos() - 1.0).abs() < 1e-4 && angle_delta.sin().abs() < 1e-4,
+            "{label}: final rotation drifted from {} to {}",
+            first_camera.rotation,
+            last_camera.rotation,
+        );
+        assert!(
+            (last_camera.translation[0] - first_camera.translation[0]).abs() < 1e-2
+                && (last_camera.translation[1] - first_camera.translation[1]).abs() < 1e-2,
+            "{label}: final translation drifted from {:?} to {:?}",
+            first_camera.translation,
+            last_camera.translation,
+        );
+    }
+
+    #[test]
+    fn browser_tab_turns_keep_drawing_direction_and_return_to_first_camera() {
+        use DisplayRotation::*;
+        let portrait = [411, 674];
+        let landscape = [786, 275];
+        assert_owner_turn_walk("browser 0->1->3->0", false, &[
+            (R0, portrait, 1.0),
+            (R90, landscape, 1.0),
+            (R270, landscape, 1.0),
+            (R0, portrait, 1.0),
+        ]);
+        assert_owner_turn_walk("browser 0->3->1->0", false, &[
+            (R0, portrait, 1.0),
+            (R270, landscape, 1.0),
+            (R90, landscape, 1.0),
+            (R0, portrait, 1.0),
+        ]);
+        assert_owner_turn_walk("browser 0->1->0", false, &[
+            (R0, portrait, 1.0),
+            (R90, landscape, 1.0),
+            (R0, portrait, 1.0),
+        ]);
+    }
+
+    #[test]
+    fn split_window_turns_with_changing_footprint_keep_drawing_direction_and_return_to_first_camera() {
+        use DisplayRotation::*;
+        assert_owner_turn_walk("split 0->1->3->2->0", true, &[
+            (R0, [500, 1000], 1.0),
+            (R90, [900, 420], 1.0),
+            (R270, [860, 440], 1.0),
+            (R180, [520, 960], 1.0),
+            (R0, [500, 1000], 1.0),
+        ]);
+    }
+
+    #[test]
+    fn turn_with_scale_change_keeps_drawing_direction_and_returns_to_first_camera() {
+        use DisplayRotation::*;
+        assert_owner_turn_walk("scale 0->1->3->0", false, &[
+            (R0, [411, 674], 2.0),
+            (R90, [786, 275], 3.0),
+            (R270, [786, 275], 2.5),
+            (R0, [411, 674], 2.0),
+        ]);
+    }
+
+    #[test]
+    fn staged_and_combined_turns_preserve_mirrored_angled_panned_view_and_recover_from_failure_and_unknown() {
+        use DisplayRotation::*;
+        let mut owner = super::fixture::OwnerFixture::unconfigured([411, 674]);
+        let send_cfg = |owner: &mut super::fixture::OwnerFixture, epoch: u64, rot: Option<DisplayRotation>, size: SurfaceSize, scale: f64| {
+            owner.send(OwnerMsg::CanvasGeometry {
+                layout: Arc::new(ctk_runtime::state::ShellLayout {
+                    geometry_epoch: epoch,
+                    display_id: 1,
+                    rotation: rot,
+                    size,
+                    scale,
+                    configured: true,
+                    ..Default::default()
+                }),
+            });
+            owner.deliver();
+        };
+        send_cfg(&mut owner, 1, Some(R0), SurfaceSize::Logical([411, 674]), 2.0);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::FlipHorizontal });
+        owner.dispatch(UiAction::SetRotation { rotation: 0.45 });
+        let vp0 = owner.state().camera.viewport.map(|n| n as f32);
+        let c0 = [vp0[0] * 0.5, vp0[1] * 0.5];
+        let _ = owner.app_mut().rt.session.gesture(c0, [c0[0] + 18.0, c0[1] - 12.0], 1.0, 0.0);
+        owner.turn();
+
+        let to_panel = |[dx, dy]: [f64; 2], q: u32| match q % 4 {
+            1 => [-dy, dx],
+            2 => [-dx, -dy],
+            3 => [dy, -dx],
+            _ => [dx, dy],
+        };
+        let doc_panel_state = |cam: &layer_ui::Camera, q: u32| {
+            let xform = layer_core::Affine64(cam.document_to_surface().map(f64::from));
+            let a = xform.map([40.0, 25.0]);
+            let b = xform.map([310.0, 145.0]);
+            let center = [f64::from(cam.viewport[0]) * 0.5, f64::from(cam.viewport[1]) * 0.5];
+            let dir = to_panel([b[0] - a[0], b[1] - a[1]], q);
+            let rel = to_panel([a[0] - center[0], a[1] - center[1]], q);
+            (dir, rel)
+        };
+        let (base_dir, base_rel) = doc_panel_state(&owner.state().camera, 0);
+        let base_len = base_dir[0].hypot(base_dir[1]);
+        let mut epoch = 1u64;
+        for (label, rot, size, scale) in [
+            ("q-first q", R90, SurfaceSize::Logical([411, 674]), 2.0),
+            ("q-first bounds", R90, SurfaceSize::Logical([786, 275]), 2.0),
+            ("bounds-first bounds", R90, SurfaceSize::Logical([411, 674]), 2.0),
+            ("bounds-first q", R0, SurfaceSize::Logical([411, 674]), 2.0),
+            ("fold+scale", R90, SurfaceSize::Logical([900, 420]), 3.0),
+            ("shrink+flip", R270, SurfaceSize::Logical([786, 275]), 2.5),
+            ("return", R0, SurfaceSize::Logical([411, 674]), 2.0),
+        ] {
+            epoch += 1;
+            send_cfg(&mut owner, epoch, Some(rot), size, scale);
+            let cam = owner.state().camera.clone();
+            let (dir, rel) = doc_panel_state(&cam, rot.quarter_turns());
+            let len = dir[0].hypot(dir[1]);
+            let cos = (dir[0] * base_dir[0] + dir[1] * base_dir[1]) / (len * base_len);
+            let sin = (base_dir[0] * dir[1] - base_dir[1] * dir[0]) / (len * base_len);
+            assert!((cos - 1.0).abs() < 1e-4 && sin.abs() < 1e-4, "{label}: direction drifted (cos={cos}, sin={sin})");
+            assert!(
+                (rel[0] - base_rel[0]).abs() < 1.0 && (rel[1] - base_rel[1]).abs() < 1.0,
+                "{label}: centre-relative physical point drifted from {base_rel:?} to {rel:?}",
+            );
+        }
+
+        let before_skip_turns = owner.runtime().applied_quarter_turns;
+        let before_skip_rot = owner.state().camera.rotation;
+        owner.send(OwnerMsg::CanvasGeometry {
+            layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch: epoch + 1,
+                display_id: 1,
+                rotation: Some(R90),
+                size: SurfaceSize::Logical([786, 275]),
+                scale: 2.0,
+                configured: false,
+                ..Default::default()
+            }),
+        });
+        owner.deliver();
+        assert_eq!(owner.runtime().applied_quarter_turns, before_skip_turns, "unconfigured sample must not advance quarter turns");
+        assert!((owner.state().camera.rotation - before_skip_rot).abs() < 1e-5, "unconfigured sample must not rotate camera");
+
+        epoch += 2;
+        send_cfg(&mut owner, epoch, Some(R90), SurfaceSize::Logical([786, 275]), 2.0);
+        assert_eq!(owner.runtime().applied_quarter_turns, (before_skip_turns + 1) % 4, "valid sample after skipped one applies delta from last good sample");
+        let after_recover = owner.state().camera.rotation;
+        let d_recover = (after_recover - (before_skip_rot - std::f32::consts::FRAC_PI_2)).rem_euclid(std::f32::consts::TAU);
+        assert!(d_recover < 1e-3 || (std::f32::consts::TAU - d_recover) < 1e-3);
+
+        epoch += 1;
+        send_cfg(&mut owner, epoch, None, SurfaceSize::Logical([786, 275]), 2.0);
+        assert!((owner.state().camera.rotation - after_recover).abs() < 1e-5, "unknown rotation leaves camera unchanged");
+        epoch += 1;
+        send_cfg(&mut owner, epoch, Some(R0), SurfaceSize::Logical([411, 674]), 2.0);
+        assert!((owner.state().camera.rotation - after_recover).abs() < 1e-5, "rebaseline from unknown must not invent a turn");
+        epoch += 1;
+        send_cfg(&mut owner, epoch, Some(R90), SurfaceSize::Logical([786, 275]), 2.0);
+        let d_rebased = (owner.state().camera.rotation - (after_recover - std::f32::consts::FRAC_PI_2)).rem_euclid(std::f32::consts::TAU);
+        assert!(d_rebased < 1e-3 || (std::f32::consts::TAU - d_rebased) < 1e-3, "turn after rebaseline rotates from new baseline");
+    }
+
     #[test]
     fn canvas_geometry_forwards_shell_mouse_double_click_interval_to_session() {
         let size = [800u32, 600];
@@ -19538,7 +19773,7 @@ mod tests {
     fn turn_ends_recorded_android_pen_strokes_and_mouse_at_last_good_point_with_one_undo_step() {
         use ctk_runtime::platform::LoopWaker;
         use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput};
-        use ctk_runtime::state::{CompSender, DisplayPlacement, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
+        use ctk_runtime::state::{CompSender, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
 
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
@@ -19552,7 +19787,6 @@ mod tests {
             size: SurfaceSize::Physical(size),
             scale: 1.0,
             configured: true,
-            placement: Some(DisplayPlacement { natural_extent: portrait, drawable_origin: [0, 0] }),
             ..ShellLayout::default()
         };
         let make_snap = |generation| {
@@ -19793,7 +20027,7 @@ mod tests {
     fn turn_keeps_finger_stroke_and_pan_pins_keep_view_and_rejects_resting_contacts() {
         use ctk_runtime::platform::LoopWaker;
         use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput};
-        use ctk_runtime::state::{CompSender, DisplayPlacement, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
+        use ctk_runtime::state::{CompSender, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
 
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
@@ -19807,7 +20041,6 @@ mod tests {
             size: SurfaceSize::Physical(size),
             scale: 1.0,
             configured: true,
-            placement: Some(DisplayPlacement { natural_extent: portrait, drawable_origin: [0, 0] }),
             ..ShellLayout::default()
         };
         let make_snap = |generation| {
@@ -19994,8 +20227,8 @@ mod tests {
 
     #[test]
     fn withheld_document_turn_projects_shown_snapshot_without_releasing_incoming_and_handles_aba() {
-        let portrait = [390u32, 844];
-        let landscape = [844u32, 390];
+        let portrait = [411u32, 674];
+        let landscape = [786u32, 275];
         let cfg = |epoch, rot, size: [u32; 2]| OwnerMsg::CanvasGeometry {
             layout: Arc::new(ctk_runtime::state::ShellLayout {
                 geometry_epoch: epoch,
@@ -20018,29 +20251,48 @@ mod tests {
         let shown_a = Arc::clone(&owner.runtime().shown_snapshot);
         let a_rot = shown_a.camera.rotation;
         let a_doc_id = shown_a.document_id;
-        let mut b_doc_id = a_doc_id;
-        b_doc_id[0] = b_doc_id[0].wrapping_add(1);
-        owner.app_mut().rt.withhold_document_snapshot = true;
-        owner.app_mut().rt.snapshot.document_id = b_doc_id;
-        Arc::make_mut(&mut owner.app_mut().rt.snapshot.camera).zoom = 3.5;
+        owner.app_mut().rt.set_awaiting_document_frame(Some(u64::MAX));
+        owner.dispatch(UiAction::SetZoom { zoom: 3.5 });
+        owner.turn();
+        assert_eq!(owner.runtime().shown_snapshot.camera.zoom, shown_a.camera.zoom, "withheld B zoom must not leak into shown A");
 
         owner.send(cfg(2, DisplayRotation::R90, landscape));
         owner.deliver();
-        assert!(owner.runtime().withhold_document_snapshot, "turning must not release withheld document B");
+        assert!(owner.runtime().withhold_document_snapshot, "non-swapped turn must not release withheld document B");
         let projected = Arc::clone(&owner.runtime().shown_snapshot);
         assert_eq!(projected.geometry_epoch, 2, "projected shown snapshot carries new geometry epoch");
+        assert_eq!(projected.applied_quarter_turns, 1);
         assert_eq!(projected.document_id, a_doc_id, "projected shown snapshot keeps document A");
+        assert_eq!(projected.camera.viewport, landscape);
         assert_eq!(projected.camera.zoom, shown_a.camera.zoom, "must not copy B's camera into A");
         let delta = (projected.camera.rotation - (a_rot - std::f32::consts::FRAC_PI_2)).rem_euclid(std::f32::consts::TAU);
-        assert!(delta < 1e-3 || (std::f32::consts::TAU - delta) < 1e-3, "shown A camera rotates cleanly");
+        assert!(delta < 1e-3 || (std::f32::consts::TAU - delta) < 1e-3, "shown A camera rotates cleanly on non-swapped turn");
         assert!(owner.ui_messages().iter().any(|m| matches!(m, UiMsg::Snapshot(s) if s.geometry_epoch == 2 && s.document_id == a_doc_id)));
 
         owner.send(cfg(3, DisplayRotation::R0, portrait));
         owner.deliver();
         let back_a = Arc::clone(&owner.runtime().shown_snapshot);
         assert_eq!(back_a.geometry_epoch, 3);
+        assert_eq!(back_a.applied_quarter_turns, 0);
+        assert_eq!(back_a.camera.viewport, portrait);
         let delta_back = (back_a.camera.rotation - a_rot).rem_euclid(std::f32::consts::TAU);
         assert!(delta_back < 1e-3 || (std::f32::consts::TAU - delta_back) < 1e-3, "A->B->A restores shown A orientation");
+
+        owner.send(cfg(4, DisplayRotation::R90, landscape));
+        owner.deliver();
+        assert!(owner.runtime().withhold_document_snapshot);
+        let ready_baseline = owner.session().engine().metrics().frames.saturating_sub(1);
+        owner.app_mut().rt.set_awaiting_document_frame(Some(ready_baseline));
+        owner.worker.show_drawing();
+        owner.settle(32);
+        assert!(!owner.runtime().withhold_document_snapshot, "presented frame releases withheld document B");
+        let released = Arc::clone(&owner.runtime().shown_snapshot);
+        assert_eq!(released.geometry_epoch, 4);
+        assert_eq!(released.applied_quarter_turns, 1);
+        assert_eq!(released.camera.viewport, landscape);
+        assert!((released.camera.zoom - 3.5).abs() < 1e-3, "released B keeps its own zoom");
+        let delta_b = (released.camera.rotation - (a_rot - std::f32::consts::FRAC_PI_2)).rem_euclid(std::f32::consts::TAU);
+        assert!(delta_b < 1e-3 || (std::f32::consts::TAU - delta_b) < 1e-3, "released B carries turned orientation");
     }
 
     #[test]

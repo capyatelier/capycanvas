@@ -2724,7 +2724,7 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = presented_menu().unwrap();
         assert_ne!(before_resize.generation, menu_a.generation);
-        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), rotation: Some(ctk_runtime::state::DisplayRotation::R0), placement: None })).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), rotation: Some(ctk_runtime::state::DisplayRotation::R0) })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");

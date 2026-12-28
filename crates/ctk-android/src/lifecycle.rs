@@ -2,7 +2,7 @@ use crate::insets::{RawInsets, window_insets};
 use crate::placement::{TwoParentPlacement, compute_two_parent_placement};
 use ctk::{TiledEdges, WindowCapabilities};
 use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure};
-use ctk_runtime::state::{DisplayPlacement, DisplayRotation, ScreenMetrics, ShellLayout, SurfaceSize};
+use ctk_runtime::state::{DisplayRotation, ScreenMetrics, ShellLayout, SurfaceSize};
 use ctk_scene::physical_to_buffer_extent;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -163,10 +163,6 @@ impl PublishedView {
             configured: true,
             display_id: p.display_id as u64,
             rotation: Some(rotation),
-            placement: Some(DisplayPlacement {
-                natural_extent: physical_to_buffer_extent(p.display_bounds, p.rotation),
-                drawable_origin: p.screen_origin,
-            }),
             insets: window_insets(self.sample.insets, scale),
             screen: Some(ScreenMetrics { extent: p.physical, ppi: None, physical_ppi: None }),
             display_density: ctk::DisplayDensity::from_android_dpi(self.sample.xdpi, self.sample.ydpi, scale),
@@ -521,7 +517,7 @@ mod tests {
         assert!(!attachment.present_if_permitted(target1, &mut || panic!("pre-rebind target must be refused")));
 
         let l2 = router.store_layout(pub2.to_shell_layout(true), 2, |_| {});
-        assert_eq!(l2.pure_turn_from(&l1), None, "identical rebind must not rotate camera");
+        assert_eq!(l2.quarter_turns_since(&l1), 0, "identical rebind must not rotate camera");
         assert_eq!(l2.turned_at, pub2.generation, "identical rebind must raise hit bound to fresh generation");
 
         let mut content_downs = 0usize;
@@ -612,7 +608,7 @@ mod tests {
         let pub_b = expect_published(tracker.commit_placement(&attachment, cmd3.generation, true));
         let layout_b = router.store_layout(pub_b.to_shell_layout(true), 3, |_| {});
 
-        assert_eq!(layout_b.pure_turn_from(&layout_a), Some(1), "detach in portrait -> turn -> attach in landscape must stay a pure turn (A -> B, never A -> unknown -> B)");
+        assert_eq!(layout_b.quarter_turns_since(&layout_a), 1, "detach in portrait -> turn -> attach in landscape must keep delta 1 (A -> B, never A -> unknown -> B)");
         assert_eq!(layout_b.turned_at, pub_b.generation);
     }
 

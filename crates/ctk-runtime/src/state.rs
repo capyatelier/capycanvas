@@ -110,12 +110,6 @@ impl DisplayRotation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DisplayPlacement {
-    pub natural_extent: [u32; 2],
-    pub drawable_origin: [i32; 2],
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenMetrics {
     pub extent: [u32; 2],
@@ -153,7 +147,6 @@ pub struct ShellLayout {
     pub insets: WindowInsets,
     pub display_id: u64,
     pub rotation: Option<DisplayRotation>,
-    pub placement: Option<DisplayPlacement>,
     pub screen: Option<ScreenMetrics>,
 }
 
@@ -162,44 +155,14 @@ impl ShellLayout {
 
     pub fn physical_extent(&self) -> [u32; 2] { self.size.physical_extent(ctk::OutputScale::new(self.scale)) }
 
-    pub fn natural_footprint(&self) -> Option<[i32; 4]> {
-        let (Some(p), Some(q)) = (self.placement, self.rotation) else {
-            return None;
-        };
-        if p.natural_extent.contains(&0) {
-            return None;
+    pub fn quarter_turns_since(&self, prev: &Self) -> u32 {
+        if self.display_id != prev.display_id {
+            return 0;
         }
-        let [ox, oy] = p.drawable_origin;
-        let [w, h] = self.physical_extent().map(|n| n as i32);
-        let [nw, nh] = p.natural_extent.map(|n| n as i32);
-        let map = |[x, y]: [i32; 2]| match q {
-            DisplayRotation::R0 => [x, y],
-            DisplayRotation::R90 => [nw.saturating_sub(y), x],
-            DisplayRotation::R180 => [nw.saturating_sub(x), nh.saturating_sub(y)],
-            DisplayRotation::R270 => [y, nh.saturating_sub(x)],
-        };
-        let a = map([ox, oy]);
-        let b = map([ox.saturating_add(w), oy.saturating_add(h)]);
-        Some([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])])
-    }
-
-    pub fn pure_turn_from(&self, prev: &Self) -> Option<u32> {
-        if self.display_id != prev.display_id || self.scale.to_bits() != prev.scale.to_bits() {
-            return None;
+        match (prev.rotation, self.rotation) {
+            (Some(from), Some(to)) => from.delta_to(to),
+            _ => 0,
         }
-        let delta = prev.rotation?.delta_to(self.rotation?);
-        let matches = delta != 0 && match (prev.placement, self.placement) {
-            (Some(p0), Some(p1)) => {
-                p0.natural_extent == p1.natural_extent
-                    && prev.natural_footprint().is_some_and(|a| Some(a) == self.natural_footprint())
-            }
-            (None, None) => {
-                let [w, h] = prev.physical_extent();
-                self.physical_extent() == if delta % 2 == 1 { [h, w] } else { [w, h] }
-            }
-            _ => false,
-        };
-        matches.then_some(delta)
     }
 
     pub fn next_turned_at(&self, prev: &Self) -> (bool, u64) {
@@ -261,7 +224,6 @@ impl Default for ShellLayout {
             insets: WindowInsets::default(),
             display_id: 0,
             rotation: Some(DisplayRotation::R0),
-            placement: None,
             screen: None,
         }
     }
@@ -1186,7 +1148,6 @@ pub struct SurfaceConfigure {
     pub input_ns: u64,
     pub chrome: WindowChromeState,
     pub rotation: Option<DisplayRotation>,
-    pub placement: Option<DisplayPlacement>,
 }
 
 impl SurfaceConfigure {
@@ -1197,7 +1158,7 @@ impl SurfaceConfigure {
     pub fn from_layout(layout: &ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> Self {
         Self { generation: layout.geometry_epoch, serial, size: layout.size,
             scale: layout.scale, resizing, input_ns, chrome: layout.window_chrome(),
-            rotation: layout.rotation, placement: layout.placement }
+            rotation: layout.rotation }
     }
 }
 
@@ -1863,76 +1824,43 @@ mod present_count_tests {
     }
 
     #[test]
-    fn pure_turn_classifier_distinguishes_pure_turns_from_resizes_moves_and_unknown_states() {
-        use super::{DisplayPlacement, DisplayRotation::*, ShellLayout, SurfaceSize};
-        let android = |display_id, rotation, physical, scale, natural_extent, drawable_origin, insets| ShellLayout {
+    fn quarter_turns_since_tracks_known_rotation_delta_on_same_display() {
+        use super::{DisplayRotation::*, ShellLayout, SurfaceSize};
+        let layout = |display_id, rotation, physical, scale, insets| ShellLayout {
             geometry_epoch: 1,
             display_id,
             rotation,
             size: SurfaceSize::Physical(physical),
             scale,
             configured: true,
-            placement: Some(DisplayPlacement { natural_extent, drawable_origin }),
             insets,
-            ..ShellLayout::default()
-        };
-        let host_t0 = |display_id, rotation, physical, scale| ShellLayout {
-            geometry_epoch: 1,
-            display_id,
-            rotation,
-            size: SurfaceSize::Physical(physical),
-            scale,
-            configured: true,
-            placement: None,
             ..ShellLayout::default()
         };
         let base_insets = ctk::WindowInsets::default();
         let diff_insets = ctk::WindowInsets { safe_area: ctk::EdgeInsets { top: 48.0, bottom: 24.0, left: 0.0, right: 0.0 }, ..Default::default() };
 
-        let p0 = android(1, Some(R0), [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
-        let p90 = android(1, Some(R90), [2280, 1080], 2.5, [1080, 2280], [0, 0], diff_insets);
-        let p180 = android(1, Some(R180), [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
-        let p270 = android(1, Some(R270), [2280, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(p90.pure_turn_from(&p0), Some(1), "90 deg pure turn with changed insets");
-        assert_eq!(p180.pure_turn_from(&p0), Some(2), "180 deg pure turn");
-        assert_eq!(p270.pure_turn_from(&p0), Some(3), "270 deg pure turn");
-        assert_eq!(p0.pure_turn_from(&p90), Some(3), "reverse 90->0 pure turn");
+        let p0 = layout(1, Some(R0), [411, 674], 2.5, base_insets);
+        let p90 = layout(1, Some(R90), [786, 275], 2.5, diff_insets);
+        let p180 = layout(1, Some(R180), [411, 674], 2.5, base_insets);
+        let p270 = layout(1, Some(R270), [786, 275], 2.5, base_insets);
+        assert_eq!(p90.quarter_turns_since(&p0), 1, "90 deg turn with changed size and insets");
+        assert_eq!(p180.quarter_turns_since(&p0), 2, "180 deg turn");
+        assert_eq!(p270.quarter_turns_since(&p0), 3, "270 deg turn");
+        assert_eq!(p0.quarter_turns_since(&p90), 3, "reverse 90->0 turn");
+        assert_eq!(p270.quarter_turns_since(&p90), 2, "90->270 flip");
+        assert_eq!(layout(1, Some(R0), [786, 275], 2.5, diff_insets).quarter_turns_since(&p0), 0, "same rotation");
 
-        let q_first = android(1, Some(R90), [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(q_first.pure_turn_from(&p0), None, "q changed before bounds");
-        let bounds_first = android(1, Some(R0), [2280, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(bounds_first.pure_turn_from(&p0), None, "bounds changed before q");
-        let inset_only = android(1, Some(R0), [1080, 2280], 2.5, [1080, 2280], [0, 0], diff_insets);
-        assert_eq!(inset_only.pure_turn_from(&p0), None, "inset-only change");
-        let unknown = android(1, None, [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(unknown.pure_turn_from(&p0), None, "known->unknown");
-        assert_eq!(p90.pure_turn_from(&unknown), None, "unknown->known");
-        let other_display = android(2, Some(R90), [2280, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(other_display.pure_turn_from(&p0), None, "another display");
-        let density_change = android(1, Some(R90), [2280, 1080], 3.0, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(density_change.pure_turn_from(&p0), None, "density change");
+        let with_scale = layout(1, Some(R90), [786, 275], 3.0, base_insets);
+        assert_eq!(with_scale.quarter_turns_since(&p0), 1, "turn with scale change");
+        let q_first = layout(1, Some(R90), [411, 674], 2.5, base_insets);
+        assert_eq!(q_first.quarter_turns_since(&p0), 1, "rotation changed before bounds");
 
-        let nat_land0 = android(1, Some(R0), [2560, 1600], 2.0, [2560, 1600], [0, 0], base_insets);
-        let nat_land90 = android(1, Some(R90), [1600, 2560], 2.0, [2560, 1600], [0, 0], base_insets);
-        assert_eq!(nat_land90.pure_turn_from(&nat_land0), Some(1), "natural landscape tablet turn");
-        let sq0 = android(1, Some(R0), [1200, 1200], 2.0, [1200, 1200], [0, 0], base_insets);
-        let sq90 = android(1, Some(R90), [1200, 1200], 2.0, [1200, 1200], [0, 0], base_insets);
-        assert_eq!(sq90.pure_turn_from(&sq0), Some(1), "square display turn");
+        let other_display = layout(2, Some(R90), [786, 275], 2.5, base_insets);
+        assert_eq!(other_display.quarter_turns_since(&p0), 0, "another display");
 
-        let split_top = android(1, Some(R0), [1080, 1100], 2.5, [1080, 2280], [0, 0], base_insets);
-        let split_same_phys_moved = android(1, Some(R180), [1080, 1100], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(split_same_phys_moved.pure_turn_from(&split_top), None, "split window at rotated (0,0) occupies opposite physical half");
-        let split_same_glass_180 = android(1, Some(R180), [1080, 1100], 2.5, [1080, 2280], [0, 1180], base_insets);
-        assert_eq!(split_same_glass_180.pure_turn_from(&split_top), Some(2), "split window occupying identical glass footprint under 180 flip");
-        let q_plus_resize = android(1, Some(R90), [2000, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
-        assert_eq!(q_plus_resize.pure_turn_from(&p0), None, "q plus true resize");
-
-        let h0 = host_t0(1, Some(R0), [844, 390], 1.0);
-        let h90 = host_t0(1, Some(R90), [390, 844], 1.0);
-        let h180 = host_t0(1, Some(R180), [844, 390], 1.0);
-        let h90_bad = host_t0(1, Some(R90), [400, 844], 1.0);
-        assert_eq!(h90.pure_turn_from(&h0), Some(1), "t=0 host quarter turn");
-        assert_eq!(h180.pure_turn_from(&h0), Some(2), "t=0 host 180 flip");
-        assert_eq!(h90_bad.pure_turn_from(&h0), None, "t=0 host resize with turn");
+        let unknown = layout(1, None, [411, 674], 2.5, base_insets);
+        assert_eq!(unknown.quarter_turns_since(&p0), 0, "known->unknown");
+        assert_eq!(p90.quarter_turns_since(&unknown), 0, "unknown->known");
+        assert_eq!(unknown.quarter_turns_since(&unknown), 0, "unknown->unknown");
     }
 }

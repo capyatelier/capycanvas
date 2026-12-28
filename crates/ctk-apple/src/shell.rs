@@ -477,7 +477,6 @@ impl ShellState {
             insets: window.insets,
             display_id: 0,
             rotation: window.rotation(),
-            placement: None,
             screen: None,
         };
         let sink = self.content_sink.as_ref();

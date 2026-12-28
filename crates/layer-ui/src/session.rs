@@ -6927,6 +6927,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let phone_transition = before != after || (rotated && (before.is_some() || after.is_some()));
         let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
+        let swap = turns % 2 == 1;
+        let expected_physical = if swap { [self.state.camera.viewport[1], self.state.camera.viewport[0]] } else { self.state.camera.viewport };
+        let expected_logical = self.logical_viewport.map(|[w, h]| if swap { [h, w] } else { [w, h] });
+        let window_changed = !rotated || physical != expected_physical || expected_logical != Some(logical);
         let resized = self.state.camera.viewport != physical;
         if resized {
             self.engine
@@ -6961,8 +6965,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             event.surface_position.x *= new_scale / old_scale;
             event.surface_position.y *= new_scale / old_scale;
         }
-        let (bounds_changed, followed) = self.sync_work_area_inner(!rotated);
-        let followed = (!rotated && self.keep_canvas_in_view()) || followed;
+        let (bounds_changed, followed) = self.sync_work_area_inner(window_changed);
+        let followed = (window_changed && self.keep_canvas_in_view()) || followed;
         let brush_resized = self.brush_settings.is_some();
         if brush_resized {
             self.refresh_brush_settings();

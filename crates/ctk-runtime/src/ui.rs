@@ -1531,7 +1531,7 @@ pub(crate) mod tests {
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
             UiMsg::Snapshot(Arc::new(2)),
-            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), rotation: Some(DisplayRotation::R0), placement: None }),
+            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), rotation: Some(DisplayRotation::R0) }),
             UiMsg::Snapshot(Arc::new(3)),
             touch_move(1, 1.0, 10),
             touch_move(2, 2.0, 11),
@@ -2672,7 +2672,6 @@ pub(crate) mod tests {
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure { generation, serial: generation as u32,
                 size: SurfaceSize::Logical([640, 480]), scale: 1.0, resizing: false, input_ns: 0,
                 chrome: WindowChromeState::default(), rotation: Some(DisplayRotation::R0),
-                placement: None,
             })).unwrap();
             let _ = sync_ui_barrier(&ui_tx);
             scenes.extend(comp_rx.try_iter().filter_map(|msg| match msg {
