@@ -281,7 +281,7 @@ impl TypedText {
 struct Place { layer: OccurrenceHandle, item: ItemId }
 
 #[derive(Clone)]
-struct Shown { place: Option<Place>, laid: Arc<Laid>, selection: SelectionRange, revision: u64 }
+struct Shown { place: Option<Place>, laid: Arc<Laid>, selection: SelectionRange, revision: u64, foreign: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditKind { Type, Erase, Style, Font, Whole }
@@ -338,6 +338,17 @@ impl Visit {
         self.redo.clear();
         self.pending_kern = None;
         self.burst = Some(Burst { kind, at: now, caret: self.words.selection });
+    }
+    fn absorb_foreign(&mut self, undo_len: usize) {
+        if undo_len <= self.history { return; }
+        if let Some(shown) = self.shown.clone() {
+            for _ in self.history..undo_len {
+                self.undo.push(Shown { foreign: true, ..shown.clone() });
+            }
+        }
+        self.history = undo_len;
+        self.redo.clear();
+        self.committed = None;
     }
     fn return_to(&mut self, shown: Shown) {
         self.revision += 1;
@@ -451,7 +462,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (map, laid_out) = result.as_ref().map_or_else(|| (EditMap::empty(words.story.writing.unwrap_or(WritingMode::HorizontalTb)), 0),
             |result| (EditMap::from_result_for_frame(&words.story, &frame, result), revision));
         let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
-        let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out });
+        let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
             place, path: None, outer, words, frame, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
@@ -992,11 +1003,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let selection = if visit.revision == revision { visit.words.selection } else { laid.words.selection };
         let unwritten = visit.place.is_none() && laid.words.text().is_empty();
         let unchanged = |shown: &Shown| shown.revision == revision || shown.laid.same_text(&laid) || shown.laid.revision == 0 && laid.step == 0;
-        let Some(previous) = visit.shown.as_ref().filter(|shown| !unwritten && !unchanged(shown)) else {
-            visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision });
+        let Some(previous) = visit.shown.as_ref().filter(|shown| !unwritten && !unchanged(shown)).map(|shown| shown.laid.clone()) else {
+            visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision, foreign: false });
             return Ok(());
         };
-        if self.engine.undo_len() != visit.history {
+        let undo_len = self.engine.undo_len();
+        if undo_len > visit.history {
+            visit.absorb_foreign(undo_len);
+        } else if undo_len < visit.history {
             visit.undo.clear();
             visit.redo.clear();
             visit.committed = None;
@@ -1004,7 +1018,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let joins = visit.committed == Some(laid.step);
         match visit.place {
             Some(place) => {
-                let edit = self.text_change(place, &laid, &previous.laid)?;
+                let edit = self.text_change(place, &laid, &previous)?;
                 if joins { self.engine.amend_edit(edit).map_err(error)? } else { self.layer_edit(edit)? }
             }
             None => visit.place = Some(self.insert_text(&laid, visit.path)?),
@@ -1013,7 +1027,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         visit.history = self.engine.undo_len();
         visit.undo.drain(..visit.undo.len().saturating_sub(visit.history));
         visit.committed = Some(laid.step);
-        visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision });
+        visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision, foreign: false });
         Ok(())
     }
     fn text_layer_name(&self, words: &str) -> String {
@@ -1083,17 +1097,29 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn text_history_ready(&self, redo: bool) -> Option<bool> {
         let visit = self.typing.visit.as_ref()?;
-        Some(if redo { !visit.redo.is_empty() } else { !visit.undo.is_empty() || !visit.settled() })
+        let undo_len = self.engine.undo_len();
+        Some(if redo {
+            !visit.redo.is_empty() && undo_len == visit.history
+        } else {
+            !visit.undo.is_empty() || !visit.settled() || (undo_len > visit.history && visit.shown.is_some())
+        })
     }
     pub(super) fn text_history(&mut self, redo: bool) -> Result<bool, String> {
         if !self.typing.open() { return Ok(false); }
         self.settle_text()?;
-        let Some(visit) = self.typing.visit.as_mut().filter(|visit| visit.history == self.engine.undo_len()) else { return Ok(true) };
+        let undo_len = self.engine.undo_len();
+        let Some(visit) = self.typing.visit.as_mut() else { return Ok(true) };
+        if undo_len > visit.history { visit.absorb_foreign(undo_len); }
+        if visit.history != undo_len { return Ok(true); }
         let Some(target) = (if redo { visit.redo.pop() } else { visit.undo.pop() }) else { return Ok(true) };
         if redo { self.engine.redo() } else { self.engine.undo() }.map_err(error)?;
         visit.history = self.engine.undo_len();
-        if let Some(shown) = visit.shown.take() { if redo { visit.undo.push(shown) } else { visit.redo.push(shown) } }
-        visit.return_to(target);
+        let foreign = target.foreign;
+        if let Some(shown) = visit.shown.take() {
+            let entry = Shown { foreign, ..shown };
+            if redo { visit.undo.push(entry) } else { visit.redo.push(entry) }
+        }
+        visit.return_to(Shown { foreign: false, ..target });
         self.layer_interaction.changed = true;
         Ok(true)
     }
@@ -1113,7 +1139,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some((shown, place)) = visit.shown.and_then(|shown| shown.place.map(|place| (shown, place))) else { return Ok(None) };
         let laid = &shown.laid;
         let blank = laid.words.blank();
-        let steps = if self.engine.undo_len() == visit.history { visit.undo.len() } else { 0 };
+        let steps = if self.engine.undo_len() == visit.history && !visit.undo.iter().any(|shown| shown.foreign) { visit.undo.len() } else { 0 };
         if steps < 1 + usize::from(!blank) {
             if blank { self.remove_text(place)?; }
             return Ok((!blank).then_some(place));

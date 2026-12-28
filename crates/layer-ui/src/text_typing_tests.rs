@@ -1049,3 +1049,34 @@ fn typing_a_letter_publishes_once_when_layout_arrives() {
     assert_ne!(on_finish.regions & regions::DOCUMENT, 0, "layout arrival publishes once");
     assert_eq!(saved_words(&s), ["a"]);
 }
+
+#[test]
+fn layer_opacity_changes_while_typing_undo_and_redo_with_words() {
+    let mut s = typing_session();
+    start_text(&mut s);
+    write(&mut s, "Boom");
+    let (layer, ..) = saved_texts(&s).remove(0);
+    let tok = occurrence_token(layer);
+    let opacity = |s: &UiSession<Recorder>| s.engine.document().scene().occurrence(layer).map(|occ| occ.opacity);
+
+    s.dispatch(UiAction::Effect { action: EffectAction::LayerOpacity { layer: tok, opacity: 0.7 } }).unwrap();
+    for (phase, v) in [(ContactPhase::Down, 0.5), (ContactPhase::Move, 0.4), (ContactPhase::Up, 0.3)] {
+        let action = Box::new(EffectAction::LayerOpacity { layer: tok, opacity: v });
+        s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+    }
+    write(&mut s, "!");
+    assert_eq!((typed(&s).0.as_str(), opacity(&s)), ("Boom!", Some(0.3)));
+
+    let expect_undo = [("Boom", Some(0.3)), ("Boom", Some(0.7)), ("Boom", Some(1.0)), ("", None)];
+    for (words, op) in expect_undo {
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!((typed(&s).0.as_str(), opacity(&s)), (words, op));
+    }
+    let expect_redo = [("Boom", Some(1.0)), ("Boom", Some(0.7)), ("Boom", Some(0.3)), ("Boom!", Some(0.3))];
+    for (words, op) in expect_redo {
+        invoke(&mut s, CommandId::Redo);
+        assert_eq!((typed(&s).0.as_str(), opacity(&s)), (words, op));
+    }
+    text(&mut s, TextAction::Done);
+    assert_eq!((saved_words(&s), opacity(&s)), (vec!["Boom!".to_owned()], Some(0.3)));
+}
