@@ -1566,6 +1566,11 @@ impl Composer {
     pub fn last_shaped_paragraphs(&self) -> usize {
         self.state.last_shaped_paragraphs()
     }
+
+    #[cfg(test)]
+    pub fn cache_lens(&self) -> (usize, usize) {
+        self.state.cache_lens()
+    }
 }
 
 pub fn check_supported(story: &Story, frame: &Frame) -> Result<(), ComposeError> {

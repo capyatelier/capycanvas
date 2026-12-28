@@ -208,9 +208,30 @@ pub fn rect_outline(x0: f32, y0: f32, x1: f32, y1: f32) -> TextOutline {
     }
 }
 
+pub fn outline_key(o: &TextOutline) -> Arc<[u8]> {
+    let mut out = vec![u8::from(matches!(o.rule, FillRule::EvenOdd))];
+    out.extend_from_slice(&(o.contours.len() as u32).to_le_bytes());
+    let pt = |out: &mut Vec<u8>, p: [f32; 2]| {
+        out.extend_from_slice(&canon_f32(p[0]).to_bits().to_le_bytes());
+        out.extend_from_slice(&canon_f32(p[1]).to_bits().to_le_bytes());
+    };
+    for c in o.contours.iter() {
+        pt(&mut out, c.start);
+        out.extend_from_slice(&(c.segments.len() as u32).to_le_bytes());
+        for s in c.segments.iter() {
+            match *s {
+                OutlineSegment::Line(p) => { out.push(0); pt(&mut out, p); }
+                OutlineSegment::Cubic(a, b, p) => { out.push(1); pt(&mut out, a); pt(&mut out, b); pt(&mut out, p); }
+            }
+        }
+    }
+    Arc::from(out)
+}
+
+type CachedOutline = (Arc<TextOutline>, Arc<[u8]>);
 #[derive(Default)]
 pub struct OutlineCache {
-    entries: HashMap<OutlineKey, Option<Arc<TextOutline>>>,
+    entries: HashMap<OutlineKey, Option<CachedOutline>>,
     scratch: Vec<u8>,
 }
 
@@ -219,14 +240,14 @@ impl OutlineCache {
         Self::default()
     }
 
-    pub fn get_or_extract(
+    pub fn get_or_extract_with_key(
         &mut self,
         font_id: u64,
         face_index: u32,
         font: &Font,
         synthesis_bold: bool,
         gid: GlyphId,
-    ) -> Option<Arc<TextOutline>> {
+    ) -> Option<(Arc<TextOutline>, Arc<[u8]>)> {
         let coords: Vec<i16> = font
             .normalized_coords()
             .iter()
@@ -248,10 +269,23 @@ impl OutlineCache {
             } else {
                 o
             };
-            Arc::new(final_o)
+            let k = outline_key(&final_o);
+            (Arc::new(final_o), k)
         });
         self.entries.insert(key, outline.clone());
         outline
+    }
+
+    pub fn get_or_extract(
+        &mut self,
+        font_id: u64,
+        face_index: u32,
+        font: &Font,
+        synthesis_bold: bool,
+        gid: GlyphId,
+    ) -> Option<Arc<TextOutline>> {
+        self.get_or_extract_with_key(font_id, face_index, font, synthesis_bold, gid)
+            .map(|(o, _)| o)
     }
 
     pub fn clear(&mut self) {

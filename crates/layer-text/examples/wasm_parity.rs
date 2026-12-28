@@ -181,15 +181,21 @@ pub fn build_parity_corpus() -> Vec<u8> {
     ];
 
     for (story, frame) in cases {
-        let mut work = Work::default();
-        let Outcome::Ready(prop) = composer.compose(
-            &ComposeInput::new(Arc::new(story), Arc::new(frame)),
-            &fonts,
-            &mut work,
-        ) else {
+        let input = ComposeInput::new(Arc::new(story), Arc::new(frame));
+        let Outcome::Ready(first) = composer.compose(&input, &fonts, &mut Work::default()) else {
             panic!("parity case failed");
         };
-        let encoded = encode_text_result(&prop.result);
+        let Outcome::Ready(warm) = composer.compose(&input, &fonts, &mut Work::default()) else {
+            panic!("warm parity case failed");
+        };
+        let Outcome::Ready(cold) = Composer::new().compose(&input, &fonts, &mut Work::default()) else {
+            panic!("cold parity case failed");
+        };
+        let encoded = encode_text_result(&first.result);
+        assert_eq!(encoded, encode_text_result(&warm.result));
+        assert_eq!(encoded, encode_text_result(&cold.result));
+        assert_eq!(first.edit_map, warm.edit_map);
+        assert_eq!(first.edit_map, cold.edit_map);
         all_bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
         all_bytes.extend_from_slice(&encoded);
     }
