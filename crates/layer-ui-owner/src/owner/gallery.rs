@@ -467,6 +467,9 @@ async fn gallery_package_writer(
 }
 
 pub struct GalleryReply(pub(crate) GalleryDone);
+impl GalleryReply {
+    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, GalleryDone::Opened { .. } | GalleryDone::OpenChecked { .. } | GalleryDone::SingleImported { .. }) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DocumentIdentity {
@@ -8819,6 +8822,7 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed
         }));
+        owner.hold_backing(false);
         create_named_drawing(&mut owner, "First", None);
         let first_tab = owner.runtime().drawing_tabs.selected();
         create_named_drawing(&mut owner, "Second", None);
@@ -8861,13 +8865,16 @@ mod tests {
             settle_until(&mut owner, |owner| deferred_namespaces(owner).is_superset(&HashSet::from([TextureNamespace::BrushSwatch.id(), TextureNamespace::TileImage.id()]))),
             "the decoded swatch and paper wait for the stroke",
         );
-        let _ = owner.ui_messages();
+        let _ = owner.compositor_messages();
         owner.send(OwnerMsg::SelectDrawingTab(second_tab.clone()));
         assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected().to_string() == second_tab));
-        assert_eq!(
-            handed_back(&owner),
-            HashSet::from([(TextureNamespace::BrushSwatch.id(), u64::from(deferred)), (TextureNamespace::TileImage.id(), paper.key())]),
-            "uploads the tab change drops go back to the UI",
+        let delivered: HashSet<_> = owner.compositor_messages().into_iter().filter_map(|msg| match msg {
+            CompMsg::UploadTexture { key, .. } => Some((key.namespace, key.id)),
+            _ => None,
+        }).collect();
+        assert!(
+            delivered.is_superset(&HashSet::from([(TextureNamespace::BrushSwatch.id(), u64::from(deferred)), (TextureNamespace::TileImage.id(), paper.key())])),
+            "the stroke finishes before the tab change, so the uploads it held arrive",
         );
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

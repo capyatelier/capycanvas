@@ -1540,6 +1540,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn poll_document_close(&mut self) -> u32 {
         if self.files.close_after
             && self.files.pending.is_none()
+            && !self.finishing_paint()
             && self.require_document_snapshot_idle().is_ok()
         {
             self.files.close_after = false;

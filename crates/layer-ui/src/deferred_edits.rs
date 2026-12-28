@@ -34,6 +34,7 @@ pub(super) struct WetWaits {
 
 /// Keeps a drawing switch open. Contacts that start while one is open belong
 /// to the drawing that is active when it closes, if that drawing can paint.
+#[derive(Clone)]
 pub struct DocumentSwitch {
     _request: std::sync::Arc<()>,
 }
@@ -270,7 +271,7 @@ fn mode_command(action: &UiAction) -> Option<CommandId> {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    pub(super) fn open_document_switch(&mut self) -> DocumentSwitch {
+    pub fn open_document_switch(&mut self) -> DocumentSwitch {
         let request = self.switch_contacts.request.upgrade().unwrap_or_else(|| {
             let request = std::sync::Arc::new(());
             self.switch_contacts.request = std::sync::Arc::downgrade(&request);
@@ -311,7 +312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let oldest = held[0].0;
         held.retain(|(id, _)| *id != oldest);
     }
-    pub(super) fn release_switch_contacts(&mut self) {
+    pub fn release_switch_contacts(&mut self) {
         if self.switch_contacts.request.strong_count() > 0 { return; }
         let SwitchContacts { contacts, held, carried, .. } = std::mem::take(&mut self.switch_contacts);
         self.switch_contacts.carried = carried;

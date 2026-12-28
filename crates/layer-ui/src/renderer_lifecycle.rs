@@ -253,6 +253,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn can_park_document_after(&self, retired: &[u32]) -> bool {
         self.parkable(retired, self.state.document_file.close_ready)
     }
+    pub fn finishing_paint(&self) -> bool {
+        !self.rendering_suspended && (self.holding_input() && self.files.pending.is_none()
+            || self.engine.has_pending_input() || self.engine.has_active_stroke() || self.engine.raster_backing_pending())
+    }
+    pub fn painted_for_switch(&self) -> bool {
+        !self.finishing_paint() && (self.rendering_suspended || self.parking_capture_fresh())
+    }
     pub fn can_close_session(&self) -> bool {
         self.parkable(&[], true)
     }

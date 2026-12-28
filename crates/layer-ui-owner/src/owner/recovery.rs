@@ -45,6 +45,9 @@ pub(crate) enum Done {
 }
 
 pub struct RecoveryReply(pub(crate) Done);
+impl RecoveryReply {
+    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored(..)) }
+}
 
 enum Prompt { Drawing(String), SetAside(PathBuf) }
 

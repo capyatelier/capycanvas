@@ -2427,6 +2427,17 @@ impl UiAction {
         }
     }
 
+    pub fn leaves_drawing(&self) -> bool {
+        match self.unscoped() {
+            Self::Invoke { command: CommandId::CloseDocument }
+            | Self::Gallery { action: gallery::GalleryAction::OpenScreen | gallery::GalleryAction::OpenDrawing { .. }
+                | gallery::GalleryAction::OpenImportReport { .. } | gallery::GalleryAction::ImportSummaryOpenDrawing { .. } } => true,
+            Self::Control { input } => input.inner_action().is_some_and(Self::leaves_drawing),
+            Self::Phone { action: PhoneAction::MenuActivate { action, .. } } => action.leaves_drawing(),
+            _ => false,
+        }
+    }
+
     pub fn same_control(&self, offered: &Self) -> bool {
         use BrushSettingsAction as B;
         use EffectAction as E;

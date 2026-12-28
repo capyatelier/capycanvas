@@ -35,6 +35,7 @@ pub(super) struct DetachedWorkerPool {
     hold_glass: AtomicBool,
     hold_newest_frame: AtomicBool,
     presents_launches: AtomicBool,
+    publishes_backing: AtomicBool,
     disconnect_next_before_startup: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
     startup_progress: Mutex<layer_render_wgpu::StartupProgress>,
@@ -50,6 +51,7 @@ impl DetachedWorkerPool {
             hold_glass: AtomicBool::new(false),
             hold_newest_frame: AtomicBool::new(false),
             presents_launches: AtomicBool::new(false),
+            publishes_backing: AtomicBool::new(false),
             disconnect_next_before_startup: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
             startup_progress: Mutex::new(layer_render_wgpu::StartupProgress::COMPLETE),
@@ -139,12 +141,20 @@ impl DetachedWorkerPool {
         if self.presents_launches.load(Ordering::Acquire) {
             worker.present_launches();
         }
+        if self.publishes_backing.load(Ordering::Acquire) {
+            worker.publish_backing();
+        }
         if let Some(w) = disconnect_waker {
             *w.0.lock().unwrap() = Some(worker);
         } else {
             self.workers.lock().unwrap().push(worker);
         }
         renderer
+    }
+
+    fn hold_backing(&self, held: bool) {
+        self.publishes_backing.store(true, Ordering::Release);
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_backing(held); }
     }
 
     pub(super) fn handle_commands(&self) {
@@ -658,6 +668,11 @@ impl OwnerFixture {
 
     pub(super) fn with_clock(initial_logical: [u32; 2], runtime_clock: Arc<dyn ctk_runtime::platform::RuntimeClock>) -> Self {
         Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, None, StartOptions { runtime_clock: Some(runtime_clock), ..Default::default() })
+    }
+
+    pub(super) fn hold_backing(&mut self, held: bool) {
+        self.worker.hold_backing(held);
+        if let Some(pool) = &self.detached_pool { pool.hold_backing(held); }
     }
 
     pub(super) fn set_hold_presented(&self, held: bool) {

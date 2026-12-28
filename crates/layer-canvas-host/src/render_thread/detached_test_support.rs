@@ -37,8 +37,22 @@ impl LoggedPacket {
     }
 }
 
+fn back(frame: &Frame) {
+    for root in frame.pending_rasters.0.iter().map(|(root, _)| root).chain(frame.stamp_publication.iter().map(|(_, root)| root)) {
+        let _ = root.publish(Ok(Default::default()));
+    }
+}
+
 impl DetachedWorker {
     pub fn publish_backing(&mut self) { self.publishes_backing = true; }
+    pub fn hold_backing(&mut self, held: bool) {
+        if held {
+            self.held_backing.get_or_insert_with(Vec::new);
+        } else {
+            for frame in self.held_backing.take().unwrap_or_default() { back(&frame); }
+            self.wake.wake_canvas();
+        }
+    }
     pub fn record_live_frames(&mut self) { self.live_frames.get_or_insert_with(Vec::new); }
     pub fn hold_frames(&mut self, held: bool) {
         if held {
@@ -82,11 +96,7 @@ impl DetachedWorker {
     pub(super) fn finish_frame(&mut self, frame: Frame) {
         let doc = (frame.scene.view().owner(), frame.scene.view().artwork().id);
         *self.last_document.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(doc);
-        if self.publishes_backing {
-            for root in frame.pending_rasters.0.iter().map(|(root, _)| root).chain(frame.stamp_publication.iter().map(|(_, root)| root)) {
-                let _ = root.publish(Ok(Default::default()));
-            }
-        }
+        if self.publishes_backing && self.held_backing.is_none() { back(&frame); }
         if let Some(log) = &mut self.live_frames {
             log.push(LoggedPacket::of(&frame));
         }
@@ -95,6 +105,7 @@ impl DetachedWorker {
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.wake.canvas_frames_submitted(1);
         self.frames += 1;
+        if let Some(held) = &mut self.held_backing { held.push(frame); }
     }
     pub fn take_live_frames(&mut self) -> Vec<(Option<(u64, u64)>, usize)> {
         self.take_packets().into_iter().map(|packet| (packet.live.map(|live| (live.attempt.0, live.candidate)), packet.restores)).collect()

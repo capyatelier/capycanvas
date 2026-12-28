@@ -740,6 +740,9 @@ struct OwnerRuntime {
     close_state: WindowCloseState,
     window_close_queued: bool,
     backgrounded: bool,
+    background_save_due: bool,
+    switch: Option<layer_ui::DocumentSwitch>,
+    held_switches: std::collections::VecDeque<OwnerMsg>,
     queued_opens: std::collections::VecDeque<Vec<ctk_runtime::services::FileHandle>>,
     brush_assets_swept: bool,
     snapshot: UiSnapshot,
@@ -1999,7 +2002,7 @@ impl OwnerRuntime {
     }
 
     fn sync_acked_seq(&mut self) -> u64 {
-        self.action_seq.reconcile(self.session.earliest_deferred_action_seq());
+        self.action_seq.reconcile(self.earliest_deferred_action_seq());
         self.action_seq.get()
     }
 
@@ -2326,7 +2329,7 @@ impl OwnerRuntime {
         seq: u64,
         accepted_ns: u64,
     ) {
-        self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
+        self.action_seq.acknowledge(seq, self.earliest_deferred_action_seq());
         match layer_ui::proof_panel::apply(&mut self.session, action) {
             Ok(change) => {
                 self.pending_regions |= change.regions;
@@ -2415,14 +2418,14 @@ impl OwnerRuntime {
             if document_epoch == self.session.state().document_file.epoch && drawing.as_deref() == Some(active.as_str()) {
                 self.proof.edit(&self.session, owner, edit);
             }
-            self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
+            self.action_seq.acknowledge(seq, self.earliest_deferred_action_seq());
             self.batch_regions |= layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS;
             self.batch_force_notify = true;
             self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
             return;
         }
         if !self.workspace_admits(&action) {
-            self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
+            self.action_seq.acknowledge(seq, self.earliest_deferred_action_seq());
             self.batch_force_notify = true;
             self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
             return;
@@ -2445,7 +2448,7 @@ impl OwnerRuntime {
         );
         let restores_settings = matches!(action, UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. });
         let result = self.session.dispatch_user_action_with_seq(action, seq);
-        self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
+        self.action_seq.acknowledge(seq, self.earliest_deferred_action_seq());
         match result {
             Ok(mut change) => {
                 if restores_settings {
@@ -2586,6 +2589,11 @@ impl OwnerRuntime {
         if ended.regions != 0 || ended.needs_present() {
             self.publish_snapshot(ended, SnapshotSource::Action);
         }
+        if self.switch.is_some() || self.session.finishing_paint() {
+            self.hold_switch();
+            self.window_close_queued = true;
+            return;
+        }
         self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Quit);
         if self.has_pending_document_request()
             || self.requests.busy()
@@ -2609,6 +2617,7 @@ impl OwnerRuntime {
     fn drain_queued_requests(&mut self) {
         self.settle_background();
         if self.close_state != WindowCloseState::Open
+            || self.switch.is_some()
             || self.has_pending_document_request()
             || self.requests.busy()
             || self.gallery_has_pending_flush_writes()
@@ -2628,6 +2637,32 @@ impl OwnerRuntime {
                 Err(error) => self.surface_host_error(error),
             }
         }
+    }
+
+    fn hold_switch(&mut self) {
+        if self.switch.is_some() { return; }
+        self.release_canvas_input();
+        self.switch = Some(self.session.open_document_switch());
+        self.needs_present = true;
+    }
+
+    fn painted_for_held(&self) -> bool {
+        if self.held_switches.is_empty() { !self.session.finishing_paint() } else { self.session.painted_for_switch() }
+    }
+
+    fn hold_until_painted(&mut self, message: OwnerMsg) -> Option<OwnerMsg> {
+        if !leaves_drawing(&message) || self.switch.is_none() && self.session.painted_for_switch() { return Some(message); }
+        self.hold_switch();
+        self.held_switches.push_back(message);
+        None
+    }
+
+    fn earliest_deferred_action_seq(&self) -> Option<u64> {
+        let held = self.held_switches.iter().filter_map(|message| match message {
+            OwnerMsg::DispatchAsync { seq, .. } => Some(*seq),
+            _ => None,
+        });
+        held.chain(self.session.earliest_deferred_action_seq()).min()
     }
 
     fn has_queued_requests(&self) -> bool { self.window_close_queued || !self.queued_opens.is_empty() }
@@ -2830,11 +2865,12 @@ impl OwnerRuntime {
         if let Some(background) = background_change(self.backgrounded, state) {
             self.backgrounded = background;
             if self.close_state == WindowCloseState::Open {
+                self.background_save_due = false;
                 if background {
                     let kept = self.session.keep_typed_words();
                     self.publish_snapshot(kept, SnapshotSource::Action);
-                    self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Background);
-                    self.checkpoint_recovery_soon();
+                    self.background_save_due = self.session.finishing_paint();
+                    self.save_for_background();
                 } else {
                     self.on_gallery_watched();
                     self.fill_gallery_thumbs();
@@ -2848,8 +2884,21 @@ impl OwnerRuntime {
         self.settle_background();
     }
 
+    fn save_for_background(&mut self) {
+        self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Background);
+        self.checkpoint_recovery_soon();
+    }
+
+    fn save_painted_for_background(&mut self) {
+        if !self.background_save_due || self.session.finishing_paint() { return; }
+        self.background_save_due = false;
+        self.save_for_background();
+        self.settle_background();
+    }
+
     fn settle_background(&self) {
-        let settled = !self.requests.busy()
+        let settled = !self.background_save_due
+            && !self.requests.busy()
             && !self.gallery_has_pending_flush_writes()
             && self.workspaces.as_ref().is_none_or(WorkspaceController::suspend_settled)
             && self.recovery.as_ref().is_none_or(|recovery| recovery.checkpointed(web_time::Instant::now()));
@@ -3951,6 +4000,9 @@ impl OwnerRuntime {
             signals,
             close_state: WindowCloseState::Open,
             window_close_queued: false,
+            background_save_due: false,
+            switch: None,
+            held_switches: Default::default(),
             backgrounded: false,
             queued_opens: std::collections::VecDeque::new(),
             brush_assets_swept: false,
@@ -4192,6 +4244,16 @@ impl OwnerLoopState {
             self.rt.paint_contact(PenEvent { phase: PenPhase::Cancel, ..event });
         }
         self.rt.update_cursor();
+    }
+
+    fn run_held_switches(&mut self) {
+        while self.rt.switch.is_some() && self.rt.painted_for_held() {
+            if let Some(message) = self.rt.held_switches.pop_front() { self.handle_other_msg(message, &mut false); }
+            self.rt.switch = None;
+            self.rt.session.release_switch_contacts();
+            if self.rt.held_switches.is_empty() { self.rt.drain_queued_requests(); } else { self.rt.hold_switch(); }
+            self.urgency.expedite = true;
+        }
     }
 
     fn handle_other_msg(&mut self, msg: OwnerMsg, immediate_expedite: &mut bool) {
@@ -4968,6 +5030,7 @@ impl OwnerLoopState {
             }
         }
         for msg in coalesce(post_batch) {
+            let Some(msg) = self.rt.hold_until_painted(msg) else { continue };
             match msg {
                 OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
                     self.rt.handle_dispatch_async(action, seq, accepted_ns);
@@ -4985,6 +5048,18 @@ impl OwnerLoopState {
         if inbox.has_carried() {
             inbox.wake();
         }
+    }
+}
+
+fn leaves_drawing(message: &OwnerMsg) -> bool {
+    match message {
+        OwnerMsg::SelectDrawingTab(_) | OwnerMsg::CloseDrawingTab(_) | OwnerMsg::OpenedPath(_) => true,
+        #[cfg(any(test, feature = "bench"))]
+        OwnerMsg::OpenProject(..) => true,
+        OwnerMsg::Gallery(reply) => reply.opens_drawing(),
+        OwnerMsg::Recovery(reply) => reply.opens_drawing(),
+        OwnerMsg::Dispatch(action, _) | OwnerMsg::DispatchAsync { action, .. } => action.leaves_drawing(),
+        _ => false,
     }
 }
 
@@ -5058,6 +5133,7 @@ impl TurnHandler for OwnerTurn<'_> {
     }
 
     fn other(&mut self, msg: OwnerMsg) {
+        let Some(msg) = self.state.rt.hold_until_painted(msg) else { return };
         self.state.handle_other_msg(msg, &mut self.immediate_expedite);
     }
 }
@@ -5153,6 +5229,8 @@ impl ModelApp for OwnerLoopState {
         if self.rt.close_state == WindowCloseState::AwaitingSessionCapture {
             self.rt.advance_window_close();
         }
+        self.rt.save_painted_for_background();
+        self.run_held_switches();
         self.rt.brush_preview.poll(&mut self.rt.session, &mut self.rt.brush_textures);
         self.rt.brush_pad.poll(&mut self.rt.session, &mut self.rt.brush_textures);
         self.rt.poll_brush_swatches();
@@ -13278,19 +13356,208 @@ mod tests {
         );
     }
 
+    fn owner_finishing_a_stroke(storage: Option<layer_host::StorageRoots>) -> super::fixture::OwnerFixture {
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], storage), layer_core::DefaultBrushPreset::Paintbrush);
+        finish_a_stroke_slowly(&mut owner);
+        owner
+    }
+
+    fn finish_a_stroke_slowly(owner: &mut super::fixture::OwnerFixture) {
+        let revision = owner.session().engine().document().revision;
+        owner.hold_backing(true);
+        pen_stroke(owner, [200.0, 40.0, 800.0]);
+        owner.settle(64);
+        assert_eq!(owner.session().engine().document().revision, revision, "the stroke is accepted but not yet saved");
+        assert!(owner.session().finishing_paint());
+    }
+
+    fn open_blank(owner: &mut super::fixture::OwnerFixture) {
+        let blank = layer_ui::startup_drawing(None, &owner.runtime().localization, crate::test_memory_budget());
+        owner.send(OwnerMsg::OpenProject(Box::new(blank), mpsc::channel().0));
+        for _ in 0..8 { owner.turn(); }
+    }
+
+    #[test]
+    fn a_finishing_stroke_survives_opening_and_switching_drawings() {
+        let mut owner = owner_finishing_a_stroke(None);
+        let painted = owner.runtime().drawing_tabs.selected();
+        let strokes = |owner: &super::fixture::OwnerFixture| owner.session().engine().document().revision;
+        open_blank(&mut owner);
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.order().len() == 2), "the other drawing opens beside the painted one");
+        let blank = owner.runtime().drawing_tabs.selected();
+        owner.send(OwnerMsg::SelectDrawingTab(painted.to_string()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == painted));
+        assert!(owner.session().engine().can_undo(), "the stroke is in the drawing with its undo step");
+
+        owner.settle(64);
+        let before = strokes(&owner);
+        finish_a_stroke_slowly(&mut owner);
+        owner.send(OwnerMsg::SelectDrawingTab(blank.to_string()));
+        for _ in 0..8 { owner.turn(); }
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == blank));
+        owner.send(OwnerMsg::SelectDrawingTab(painted.to_string()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == painted));
+        assert!(strokes(&owner) > before, "the second stroke is in the drawing too");
+    }
+
+    #[test]
+    fn two_quick_strokes_both_survive_switching_drawings() {
+        for (switches, brush_ready) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut owner = owner_finishing_a_stroke(None);
+            let painted = owner.runtime().drawing_tabs.selected();
+            if !brush_ready { owner.report_startup(layer_render_wgpu::StartupProgress { brush_ready: false, complete: false, ..layer_render_wgpu::StartupProgress::COMPLETE }); }
+            pen_stroke(&mut owner, [300.0, 40.0, 700.0]);
+            if switches { open_blank(&mut owner); }
+            for _ in 0..8 { owner.turn(); }
+            owner.hold_backing(false);
+            for _ in 0..8 { owner.turn(); }
+            if !brush_ready { owner.report_startup(layer_render_wgpu::StartupProgress::COMPLETE); }
+            if switches {
+                assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.order().len() == 2));
+                owner.send(OwnerMsg::SelectDrawingTab(painted.to_string()));
+                assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == painted));
+            }
+            owner.settle(64);
+            let strokes = (0..4).filter(|_| {
+                let undoes = owner.session().engine().can_undo();
+                owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+                owner.settle(16);
+                undoes
+            }).count();
+            assert_eq!(strokes, 2, "switches {switches}, brush ready {brush_ready}");
+        }
+    }
+
+    #[test]
+    fn a_wet_wash_survives_switching_drawings() {
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), layer_core::DefaultBrushPreset::WatercolorWash);
+        let painted = owner.runtime().drawing_tabs.selected();
+        let before = owner.session().engine().document().revision;
+        pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        assert!(settle_until(&mut owner, |owner| owner.session().engine().is_wet()));
+        open_blank(&mut owner);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.order().len() == 2));
+        owner.send(OwnerMsg::SelectDrawingTab(painted.to_string()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == painted));
+        assert!(owner.session().engine().can_undo() && owner.session().engine().document().revision > before, "the wash is in the drawing with its undo step");
+    }
+
+    #[test]
+    fn closing_a_drawing_with_a_finishing_stroke_asks_about_the_stroke() {
+        let mut owner = owner_finishing_a_stroke(None);
+        let painted = owner.runtime().drawing_tabs.selected();
+        let notice = owner.session().last_notice_id();
+        owner.send(OwnerMsg::CloseDrawingTab(painted.to_string()));
+        for _ in 0..8 { owner.turn(); }
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |owner| layer_ui::pending_close_confirm(&owner.session().state().requests).is_some()), "closing asks before it drops the stroke");
+        assert!(owner.session().engine().can_undo());
+        assert_eq!((owner.session().last_notice_id(), &owner.session().state().host_error), (notice, &None), "closing waits without a notice");
+    }
+
+    #[test]
+    fn closing_a_drawing_waits_for_a_stroke_whose_brush_is_not_ready() {
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::new([1200, 800]), layer_core::DefaultBrushPreset::Paintbrush);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress { brush_ready: false, complete: false, ..layer_render_wgpu::StartupProgress::COMPLETE });
+        owner.settle(16);
+        pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        assert!(owner.session().holding_input(), "the stroke waits for its brush");
+        let painted = owner.runtime().drawing_tabs.selected();
+        owner.send(OwnerMsg::CloseDrawingTab(painted.to_string()));
+        for _ in 0..8 { owner.turn(); }
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        assert!(settle_until(&mut owner, |owner| layer_ui::pending_close_confirm(&owner.session().state().requests).is_some()), "closing asks before it drops the stroke");
+        assert!(owner.session().engine().can_undo());
+    }
+
+    #[test]
+    fn a_save_that_closes_the_drawing_asks_about_a_stroke_painted_meanwhile() {
+        let directory = std::env::temp_dir().join(format!("capy-close-after-save-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let _ = layer_core::temp_files::set_directory(directory.clone());
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(directory.join("drawing.capy"))]));
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_platform([1200, 800], None, Arc::new(chooser)), layer_core::DefaultBrushPreset::Paintbrush);
+        owner.hold_lane("capy-file-requests", true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| owner.session().state().document_file.busy), "the save is in flight");
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::CloseDocument });
+        owner.hold_backing(true);
+        pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        owner.hold_lane("capy-file-requests", false);
+        assert!(settle_answering_contexts(&mut owner, |owner| !owner.session().state().document_file.busy), "the save lands");
+        assert!(owner.session().state().document_file.location.is_some());
+        for _ in 0..8 { owner.turn(); }
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |owner| layer_ui::pending_close_confirm(&owner.session().state().requests).is_some()), "closing asks before it drops the stroke");
+        assert!(owner.session().state().document_file.modified);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_canvas_that_stops_while_a_stroke_finishes_lets_its_drawing_and_window_close() {
+        for replacement_starts in [true, false] {
+            let fixture = if replacement_starts { super::fixture::OwnerFixture::with_storage_detached([1200, 800], None) } else { super::fixture::OwnerFixture::new([1200, 800]) };
+            let mut owner = ready_to_paint(fixture, layer_core::DefaultBrushPreset::Paintbrush);
+            finish_a_stroke_slowly(&mut owner);
+            let painted = owner.runtime().drawing_tabs.selected();
+            owner.send(OwnerMsg::CloseDrawingTab(painted.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert!(owner.runtime().switch.is_some(), "closing waits for the stroke");
+            owner.worker.fail("Canvas GPU stopped (Lost): test");
+            assert!(settle_until(&mut owner, |owner| owner.runtime().switch.is_none()), "replacement {replacement_starts}: the wait ends with the canvas");
+            owner.send(OwnerMsg::RequestClose);
+            assert!(settle_until(&mut owner, |owner| owner.closing()), "the window closes");
+        }
+    }
+
+    #[test]
+    fn quitting_and_leaving_for_the_background_wait_for_a_finishing_stroke() {
+        let mut owner = owner_finishing_a_stroke(None);
+        let released = Arc::new(AtomicBool::new(false));
+        let hold = Arc::clone(&released);
+        owner.background().hold(Box::new(move || hold.store(true, Ordering::SeqCst)));
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
+        for _ in 0..8 { owner.turn(); }
+        assert!(!released.load(Ordering::SeqCst), "the process stays awake for the stroke");
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |_| released.load(Ordering::SeqCst)));
+        assert!(owner.session().engine().can_undo());
+
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        owner.settle(64);
+        let before = owner.session().engine().document().revision;
+        finish_a_stroke_slowly(&mut owner);
+        let notice = owner.session().last_notice_id();
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..8 { owner.turn(); }
+        assert!(!owner.closing(), "the window waits for the stroke");
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |owner| owner.closing()));
+        assert_eq!((owner.session().last_notice_id(), &owner.session().state().host_error), (notice, &None), "quitting waits without a notice");
+        assert!(owner.session().engine().document().revision > before, "the stroke is in the drawing that recovery keeps");
+    }
+
     fn editable_owner(preset: layer_core::DefaultBrushPreset, lane: Option<&ctk_runtime::platform::ThreadLoopHost>) -> super::fixture::OwnerFixture {
         stroke_owner(preset, lane, [200.0, 40.0, 800.0])
     }
 
-    fn stroke_owner(preset: layer_core::DefaultBrushPreset, lane: Option<&ctk_runtime::platform::ThreadLoopHost>, [down, step, up]: [f32; 3]) -> super::fixture::OwnerFixture {
-        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
-        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+    fn ready_to_paint(mut owner: super::fixture::OwnerFixture, preset: layer_core::DefaultBrushPreset) -> super::fixture::OwnerFixture {
         owner.worker.publish_backing();
         owner.turn();
         owner.dispatch(UiAction::SelectBrush { id: preset as u32 });
         owner.settle(16);
         owner.report_launch_presented();
         owner.settle(64);
+        owner
+    }
+
+    fn pen_stroke(owner: &mut super::fixture::OwnerFixture, [down, step, up]: [f32; 3]) {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
         let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
         let pen_info = crate::capy_app::headless_pen_device_info(&device);
         let mut normalizer = ContactNormalizer::new();
@@ -13304,6 +13571,11 @@ mod tests {
             for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
             owner.turn();
         }
+    }
+
+    fn stroke_owner(preset: layer_core::DefaultBrushPreset, lane: Option<&ctk_runtime::platform::ThreadLoopHost>, stroke: [f32; 3]) -> super::fixture::OwnerFixture {
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::new([1200, 800]), preset);
+        pen_stroke(&mut owner, stroke);
         owner.settle(64);
         assert!(matches!(owner.session().engine().live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
         owner.app_mut().rt.live_edit_dabs.worker = lane.map(|host| host.worker_lane("test-live-edit").unwrap());
