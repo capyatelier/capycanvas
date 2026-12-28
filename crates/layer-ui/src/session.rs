@@ -7539,7 +7539,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn invoke(&mut self, command: CommandId) -> GateResult<(u32, bool)> {
         use regions::*;
-        self.settle_text()?;
+        if !(command == CommandId::Undo && self.typing.composing()) {
+            self.settle_text()?;
+        }
         let settles = text_layout_queue::command_settles_pending_text_edit(command);
         if settles { self.settle_pending_text_edit()?; }
         if settles || command == CommandId::AdjustLetters { self.finish_text_paths()?; }

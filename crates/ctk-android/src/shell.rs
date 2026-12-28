@@ -341,8 +341,11 @@ impl ShellState {
                 | ShellCmd::SetTitle(_)
                 | ShellCmd::SetUnsavedWork(_) => {}
                 ShellCmd::SetImeState(state) => {
+                    let purpose_changed = self.ime.state().purpose != state.purpose;
                     let sync = self.ime.set_state(state);
-                    self.host.set_text_input(&EditorState::of(&self.ime, sync.reset), sync.keyboard);
+                    if sync.keyboard.is_some() || sync.reset || sync.changed || purpose_changed {
+                        self.host.set_text_input(&EditorState::of(&self.ime, sync.reset), sync.keyboard);
+                    }
                 }
             }
         }

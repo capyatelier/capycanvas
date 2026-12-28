@@ -136,6 +136,7 @@ pub(crate) fn ime_write(ime: &ImeEvent) -> TextWrite {
         commit: ime.commit.clone(),
         preedit: ime.preedit.clone(),
         preedit_cursor: ime.preedit_cursor.map(|(from, to)| [from, to].map(|at| at.max(0) as u32)),
+        ime_reset: Some(ime.reset_seq),
     }
 }
 
@@ -274,10 +275,11 @@ pub(crate) mod tests {
         host.update_snapshot(shown.clone(), 4);
         assert_eq!(host.ime_state().surrounding_text, "abb\n", "an older frame doesn't take typed words back");
 
-        let composed = TextWrite { preedit: Some("にほ".into()), preedit_cursor: Some([6, 6]), ..TextWrite::default() };
+        let composed = TextWrite { preedit: Some("にほ".into()), preedit_cursor: Some([6, 6]), ime_reset: Some(0), ..TextWrite::default() };
         assert_eq!(sent(host.ime_event(&ImeEvent { preedit: Some("にほ".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 5)), [TextAction::Write { write: composed }]);
         assert!(host.ime_state().composing);
-        assert_eq!(sent(host.ime_event(&ImeEvent { commit: Some("日本".into()), ..Default::default() }, 6)), written("日本"));
+        let committed = TextWrite { commit: Some("日本".into()), ime_reset: Some(0), ..TextWrite::default() };
+        assert_eq!(sent(host.ime_event(&ImeEvent { commit: Some("日本".into()), ..Default::default() }, 6)), [TextAction::Write { write: committed }]);
         assert_eq!(host.ime_state().surrounding_text, "abb\n日本");
 
         let paste = host.key_event(&press(0x76, "", ctrl), 7);
@@ -586,6 +588,10 @@ pub(crate) mod tests {
         assert!(host.finish_canvas_text_word(1).is_none());
         let _ = host.ime_event(&ImeEvent { preedit: Some("かく".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 2);
         assert!(host.ime_state().composing);
+        let ctrl = KeyModifiers { ctrl: true, ..KeyModifiers::default() };
+        assert!(!host.control_takes_key(&KeyPress { keysym: u32::from(b'z'), utf8: String::new(), modifiers: ctrl }));
+        assert!(!host.control_takes_key(&KeyPress { keysym: u32::from(b's'), utf8: String::new(), modifiers: ctrl }));
+        assert!(host.control_takes_key(&KeyPress { keysym: u32::from(b'b'), utf8: "b".into(), modifiers: KeyModifiers::default() }));
         let dropped = host.ime_event(&ImeEvent { dropped: true, ..Default::default() }, 3);
         assert_eq!(sent(dropped), [TextAction::FinishMarked]);
         assert!(!host.ime_state().composing);
@@ -604,6 +610,12 @@ pub(crate) mod tests {
         assert_eq!(sent(press_after_drop), [TextAction::FinishMarked]);
         assert_eq!(host.ime_state().reset_seq, 2, "no-op FinishMarked leaves reset_seq to the session snapshot");
         assert!(host.finish_canvas_text_word(26_000_000).is_none());
+        let late_commit = host.ime_event(&ImeEvent { commit: Some("かく".into()), reset_seq: 1, ..Default::default() }, 27_000_000);
+        assert_eq!(
+            sent(late_commit),
+            [TextAction::Write { write: TextWrite { commit: Some("かく".into()), ime_reset: Some(1), ..TextWrite::default() } }],
+            "shell reset_seq stays intact on late commits after FinishMarked",
+        );
         let _ = host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 30_000_000);
         assert!(host.finish_canvas_text_word(35_000_000).is_none());
     }

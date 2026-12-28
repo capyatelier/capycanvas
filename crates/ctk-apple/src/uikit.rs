@@ -27,7 +27,7 @@ use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSItemProvider, NSNumber, NSObject, NSObjectProtocol,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSItemProvider, NSNumber, NSObject, NSObjectProtocol,
     NSRange, NSSet, NSString, NSURL,
 };
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
@@ -325,7 +325,10 @@ define_class!(
 
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
-            with_state(|state| state.text_input([text_input::delete_backward()]));
+            with_state(|state| {
+                let input = text_input::delete_backward(state.ime());
+                state.text_input([input]);
+            });
         }
     }
 
@@ -366,6 +369,23 @@ define_class!(
             let text = text.map(NSString::to_string).unwrap_or_default();
             with_state(|state| {
                 let inputs = text_input::marked_text(state.ime(), text, selected.location..selected.end(), None);
+                state.text_input(inputs);
+            });
+        }
+
+        #[unsafe(method(setAttributedMarkedText:selectedRange:))]
+        fn set_attributed_marked_text(&self, marked_text: Option<&NSAttributedString>, selected: NSRange) {
+            let (text, active) = match marked_text {
+                Some(attributed) => {
+                    let text = attributed.string().to_string();
+                    let runs = text_input::attributed_marked_runs(attributed);
+                    let active = text_input::active_clause_range(selected.location..selected.end(), ctk_runtime::ime::utf16_len(&text), &runs);
+                    (text, active)
+                }
+                None => (String::new(), 0..0),
+            };
+            with_state(|state| {
+                let inputs = text_input::marked_text(state.ime(), text, active, None);
                 state.text_input(inputs);
             });
         }
@@ -569,9 +589,21 @@ fn editing() -> bool {
 
 fn press_key(mtm: MainThreadMarker, press: &UIPress, pressed: bool) -> bool {
     let Some(key) = press.key(mtm) else { return false };
-    let code = KeyCode::Hid(key.keyCode().0 as i64);
+    let usage = key.keyCode().0 as i64;
+    let code = KeyCode::Hid(usage);
     let (text, base) = (key.characters().to_string(), key.charactersIgnoringModifiers().to_string());
-    with_state(|state| state.key(code, &text, &base, key_modifiers(key.modifierFlags()), pressed, false)).unwrap_or(false)
+    let flags = key.modifierFlags();
+    let modifiers = text_input::hid_key_modifiers(
+        [
+            flags.contains(UIKeyModifierFlags::Control),
+            flags.contains(UIKeyModifierFlags::Shift),
+            flags.contains(UIKeyModifierFlags::Alternate),
+            flags.contains(UIKeyModifierFlags::Command),
+        ],
+        usage,
+        pressed,
+    );
+    with_state(|state| state.key(code, &text, &base, modifiers, pressed, false)).unwrap_or(false)
 }
 
 fn route_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool) -> bool {
@@ -629,14 +661,21 @@ impl TextInputView {
         });
     }
 
-    fn notify_text_changed(&self, reset: bool) {
+    fn notify_text_will_change(&self, text_changed: bool) {
         let Some(delegate) = self.ivars().input_delegate.borrow().as_ref().and_then(Weak::load) else { return };
         let input = ProtocolObject::<dyn UITextInput>::from_ref(self);
-        if reset {
+        delegate.selectionWillChange(Some(input));
+        if text_changed {
             delegate.textWillChange(Some(input));
+        }
+    }
+
+    fn notify_text_did_change(&self, text_changed: bool) {
+        let Some(delegate) = self.ivars().input_delegate.borrow().as_ref().and_then(Weak::load) else { return };
+        let input = ProtocolObject::<dyn UITextInput>::from_ref(self);
+        if text_changed {
             delegate.textDidChange(Some(input));
         }
-        delegate.selectionWillChange(Some(input));
         delegate.selectionDidChange(Some(input));
     }
 
@@ -1241,8 +1280,16 @@ struct NativeInput {
 }
 
 impl NativeInput {
-    fn request(&self, keyboard: Option<KeyboardRequest>, reset: bool) {
-        if keyboard != Some(KeyboardRequest::Hide) && self.text.isFirstResponder() { self.text.notify_text_changed(reset); }
+    fn will_change(&self, text_changed: bool) {
+        if self.text.isFirstResponder() {
+            self.text.notify_text_will_change(text_changed);
+        }
+    }
+
+    fn request(&self, keyboard: Option<KeyboardRequest>, reset: bool, document_changed: bool, text_changed: bool) {
+        if keyboard != Some(KeyboardRequest::Hide) && self.text.isFirstResponder() && (reset || document_changed) {
+            self.text.notify_text_did_change(text_changed);
+        }
         if let Some(request) = keyboard {
             let editing = request == KeyboardRequest::Show;
             self.text.set_editing(editing);
@@ -1439,8 +1486,12 @@ impl NativeWindow for UIKitWindow {
         self.window.setRootViewController(None);
     }
 
-    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>, reset: bool) {
-        self.input.request(keyboard, reset);
+    fn text_input_will_change(&self, text_changed: bool) {
+        self.input.will_change(text_changed);
+    }
+
+    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>, reset: bool, document_changed: bool, text_changed: bool) {
+        self.input.request(keyboard, reset, document_changed, text_changed);
     }
 
     fn display_sample(&self) -> crate::display::DisplaySample {

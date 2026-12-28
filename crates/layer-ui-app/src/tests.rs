@@ -8477,7 +8477,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
             commit: None,
             preedit: Some("か".into()),
             preedit_cursor: Some((0, 3)),
-            dropped: false,
+            ..ImeEvent::default()
         },
         11_000_000,
     );

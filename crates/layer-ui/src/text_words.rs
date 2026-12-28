@@ -11,6 +11,8 @@ pub struct TextWrite {
     pub commit: Option<String>,
     pub preedit: Option<String>,
     pub preedit_cursor: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ime_reset: Option<u64>,
 }
 
 impl TextWrite {

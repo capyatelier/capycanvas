@@ -458,7 +458,7 @@ impl FocusManager {
     }
 
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
-        if self.ime_composing {
+        if self.ime_composing && !key.modifiers.primary() {
             return true;
         }
         let active = self.active_scope_kind();
@@ -502,6 +502,19 @@ impl FocusManager {
 mod tests {
     use super::*;
     use crate::text_edit::{KeyModifiers, KEYSYM_SPACE};
+
+    #[test]
+    fn ime_composing_takes_plain_keys_but_allows_primary_shortcuts() {
+        let mut focus = FocusManager::new();
+        focus.set_ime_composing(true);
+        let plain = KeyModifiers::default();
+        let ctrl = KeyModifiers { ctrl: true, ..plain };
+        let press = |keysym, modifiers| KeyPress { keysym, utf8: String::new(), modifiers };
+        assert!(focus.control_takes_key(&press(u32::from(b'b'), plain)));
+        assert!(focus.control_takes_key(&press(KEYSYM_SPACE, plain)));
+        assert!(!focus.control_takes_key(&press(u32::from(b'z'), ctrl)));
+        assert!(!focus.control_takes_key(&press(u32::from(b's'), ctrl)));
+    }
 
     #[test]
     fn touch_modal_does_not_focus_its_initial_text_field_until_selected() {

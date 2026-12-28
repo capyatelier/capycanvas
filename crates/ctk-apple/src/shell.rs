@@ -327,17 +327,26 @@ fn drain_commands() {
             ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) | ShellCmd::SetSystemGestureExclusions(_) => {}
             ShellCmd::CloseWindow => close_window(),
             ShellCmd::SetImeState(ime) => {
-                let changed = with_state(|state| {
-                    let before = state.ime.clone();
-                    let sync = state.ime.set_state(ime);
-                    let moved = !before.same_document(&state.ime)
-                        || before.state().vertical != state.ime.state().vertical;
-                    (Rc::clone(&state.native), sync, moved)
+                let planned = with_state(|state| {
+                    let plan = state.ime.inspect_state(&ime);
+                    let text_changed = plan.reset || state.ime.state().surrounding_text != ime.surrounding_text;
+                    let rect_changed = state.ime.state().cursor_rect != ime.cursor_rect
+                        || state.ime.state().vertical != ime.vertical;
+                    (Rc::clone(&state.native), plan, text_changed, rect_changed)
                 });
-                if let Some((native, sync, moved)) = changed
-                    && (sync.keyboard.is_some() || sync.reset || moved)
+                if let Some((native, plan, text_changed, _)) = &planned
+                    && plan.keyboard != Some(ctk_runtime::ime::KeyboardRequest::Hide)
+                    && (plan.reset || plan.changed)
                 {
-                    native.text_input_changed(sync.keyboard, sync.reset);
+                    native.text_input_will_change(*text_changed);
+                }
+                let applied = with_state(|state| (Rc::clone(&state.native), state.ime.set_state(ime)));
+                let text_changed = planned.as_ref().is_some_and(|(_, _, changed, _)| *changed);
+                let rect_changed = planned.as_ref().is_some_and(|(_, _, _, changed)| *changed);
+                if let Some((native, sync)) = applied
+                    && (sync.keyboard.is_some() || sync.reset || sync.changed || rect_changed)
+                {
+                    native.text_input_changed(sync.keyboard, sync.reset, sync.changed, text_changed);
                 }
             }
             command => {

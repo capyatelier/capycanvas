@@ -40,12 +40,88 @@ pub(crate) fn document_substring(composer: &ImeComposer, proposed: Range<usize>)
     Some((composer.document_text(start..end), start..end))
 }
 
+pub(crate) fn active_clause_range(selected: Range<usize>, len: usize, runs: &[(Range<usize>, i64, bool)]) -> Range<usize> {
+    let clamp = |range: &Range<usize>| {
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        start..end
+    };
+    if !runs.is_empty() {
+        let max_style = runs.iter().map(|(_, style, _)| *style).max().unwrap_or(0);
+        let min_style = runs.iter().map(|(_, style, _)| *style).min().unwrap_or(0);
+        if max_style >= 2 && (runs.len() == 1 || max_style > min_style)
+            && let Some((range, _, _)) = runs.iter().find(|(_, style, _)| *style == max_style)
+        {
+            return clamp(range);
+        }
+        if runs.len() > 1
+            && runs.iter().any(|(_, _, accented)| *accented)
+            && runs.iter().any(|(_, _, accented)| !*accented)
+            && let Some((range, _, _)) = runs.iter().find(|(_, _, accented)| *accented)
+        {
+            return clamp(range);
+        }
+    }
+    clamp(&selected)
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn attributed_marked_runs(attributed: &objc2_foundation::NSAttributedString) -> Vec<(Range<usize>, i64, bool)> {
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSNumber, NSRange, NSString};
+
+    #[cfg(target_os = "ios")]
+    fn color_is_accented(color: &AnyObject) -> bool {
+        let (mut r, mut g, mut b, mut a) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let ok: bool = unsafe { objc2::msg_send![color, getRed: &mut r, green: &mut g, blue: &mut b, alpha: &mut a] };
+        ok && a > 0.05 && (r.max(g).max(b) - r.min(g).min(b)) > 0.1
+    }
+    #[cfg(not(target_os = "ios"))]
+    fn color_is_accented(_color: &AnyObject) -> bool {
+        false
+    }
+
+    let total = attributed.length();
+    let underline_key = NSString::from_str("NSUnderline");
+    let bg_key = NSString::from_str("NSBackgroundColor");
+    let underline_color_key = NSString::from_str("NSUnderlineColor");
+    let mut runs = Vec::new();
+    let mut at = 0usize;
+    while at < total {
+        let mut effective = NSRange::new(0, 0);
+        let attrs = unsafe { attributed.attributesAtIndex_effectiveRange(at, &mut effective) };
+        let style = attrs
+            .objectForKey(&underline_key)
+            .and_then(|value| value.downcast_ref::<NSNumber>().map(|n| (n.integerValue() as i64) & 0xff))
+            .unwrap_or(0);
+        let has_bg = attrs.objectForKey(&bg_key).is_some();
+        let accented_underline = attrs
+            .objectForKey(&underline_color_key)
+            .is_some_and(|color| color_is_accented(&color));
+        let start = effective.location.min(total);
+        let end = effective.end().min(total).max(at + 1);
+        runs.push((start..end, style, has_bg || accented_underline));
+        at = end;
+    }
+    runs
+}
+
 pub(crate) fn unmark_text() -> TextInput {
     TextInput::Edit(ImeEdit::EndComposition)
 }
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
-pub(crate) fn delete_backward() -> TextInput {
+pub(crate) fn delete_backward(composer: &ImeComposer) -> TextInput {
+    if composer.marked_range_utf16().is_none() {
+        let selected = composer.selected_range_utf16();
+        if !selected.is_empty() {
+            return TextInput::Edit(ImeEdit::Commit(String::new()));
+        }
+        let before = composer.prev_char_utf16_len();
+        if before > 0 {
+            return TextInput::Edit(ImeEdit::DeleteSurrounding { before, after: 0 });
+        }
+    }
     TextInput::Key(KeyPress { keysym: KEYSYM_BACKSPACE, utf8: String::new(), modifiers: KeyModifiers::default() }.into())
 }
 
@@ -167,6 +243,19 @@ impl KeyCode {
     }
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn hid_key_modifiers(mut flags: [bool; 4], usage: i64, pressed: bool) -> KeyModifiers {
+    match usage {
+        0xE0 | 0xE4 => flags[0] = pressed,
+        0xE1 | 0xE5 => flags[1] = pressed,
+        0xE2 | 0xE6 => flags[2] = pressed,
+        0xE3 | 0xE7 => flags[3] = pressed,
+        _ => {}
+    }
+    let [ctrl, shift, alt, logo] = flags;
+    KeyModifiers { ctrl, shift, alt, logo, ..no_modifiers() }
+}
+
 pub(crate) fn key_event(code: KeyCode, text: &str, base: &str, modifiers: KeyModifiers, pressed: bool, repeat: bool) -> Option<KeyEvent> {
     if code.modifier() {
         return Some(KeyEvent::Modifiers(modifiers));
@@ -175,7 +264,10 @@ pub(crate) fn key_event(code: KeyCode, text: &str, base: &str, modifiers: KeyMod
     let keysym = |ch: char| if u32::from(ch) < 0x100 { u32::from(ch) } else { 0x0100_0000 | u32::from(ch) };
     let (keysym, utf8) = match code.named(modifiers) {
         Some(keysym) => (keysym, String::new()),
-        None if modifiers.shortcut() => (u32::from(printable(base)?.to_ascii_lowercase()), String::new()),
+        None if modifiers.shortcut() => (
+            u32::from(printable(base).filter(char::is_ascii).or_else(|| code.physical())?.to_ascii_lowercase()),
+            String::new(),
+        ),
         None if modifiers.alt => (keysym(code.physical().or_else(|| printable(text))?), String::new()),
         None => (keysym(printable(text)?), text.to_owned()),
     };
@@ -233,7 +325,25 @@ mod tests {
         assert_eq!(composer.state().surrounding_text, "café é日本");
         assert_eq!(insert_text(&composer, "x".into(), Some(NOT_FOUND..NOT_FOUND)), [TextInput::Edit(ImeEdit::Commit("x".into()))]);
         assert!(matches!(insert_text(&composer, "\n".into(), None)[..], [TextInput::Key(KeyEvent::Press { key: KeyPress { keysym: KEYSYM_RETURN, .. }, .. })]));
-        assert!(matches!(delete_backward(), TextInput::Key(KeyEvent::Press { key: KeyPress { keysym: KEYSYM_BACKSPACE, .. }, .. })));
+        assert_eq!(delete_backward(&composer), TextInput::Edit(ImeEdit::DeleteSurrounding { before: 1, after: 0 }));
+        let mut empty = ImeComposer::default();
+        empty.set_state(ImeCursorState { enabled: true, ..Default::default() });
+        assert!(matches!(delete_backward(&empty), TextInput::Key(KeyEvent::Press { key: KeyPress { keysym: KEYSYM_BACKSPACE, .. }, .. })));
+        let mut selected = ImeComposer::default();
+        selected.set_state(ImeCursorState { enabled: true, surrounding_text: "하".into(), cursor_byte: 3, anchor_byte: 0, ..Default::default() });
+        assert_eq!(delete_backward(&selected), TextInput::Edit(ImeEdit::Commit(String::new())));
+        let mut emoji = ImeComposer::default();
+        emoji.set_state(ImeCursorState { enabled: true, surrounding_text: "a😀".into(), cursor_byte: 5, anchor_byte: 5, ..Default::default() });
+        assert_eq!(delete_backward(&emoji), TextInput::Edit(ImeEdit::DeleteSurrounding { before: 2, after: 0 }));
+    }
+
+    #[test]
+    fn active_clause_range_reads_thick_or_accented_runs_from_attributed_marked_text() {
+        assert_eq!(active_clause_range(4..4, 4, &[(0..4, 1, false)]), 4..4);
+        assert_eq!(active_clause_range(3..3, 3, &[(0..3, 2, false)]), 0..3);
+        assert_eq!(active_clause_range(9..9, 9, &[(0..2, 1, false), (2..5, 2, false), (5..9, 1, false)]), 2..5);
+        assert_eq!(active_clause_range(9..9, 9, &[(0..5, 1, false), (5..9, 1, true)]), 5..9);
+        assert_eq!(active_clause_range(2..5, 9, &[]), 2..5);
     }
 
     #[test]
@@ -259,12 +369,18 @@ mod tests {
         assert_eq!(key_event(KeyCode::Mac(0x0B), "b", "b", plain, false, false), Some(KeyEvent::End(KeyEnd::Released(u32::from(b'b')))));
         let command = KeyModifiers { logo: true, ..plain };
         assert_eq!(key_event(KeyCode::Hid(0x1D), "z", "Z", command, true, false), press(u32::from(b'z'), "", command));
+        assert_eq!(key_event(KeyCode::Hid(0x19), "ㅍ", "ㅍ", command, true, false), press(u32::from(b'v'), "", command));
+        assert_eq!(key_event(KeyCode::Mac(0x09), "ㅍ", "ㅍ", command, true, false), press(u32::from(b'v'), "", command));
         let option = KeyModifiers { alt: true, ..plain };
         assert_eq!(key_event(KeyCode::Mac(0x13), "™", "2", option, true, false), press(u32::from(b'2'), "", option));
         assert_eq!(key_event(KeyCode::Mac(0x7A), "\u{f704}", "\u{f704}", plain, true, false), press(0xffbe, "", plain));
         assert_eq!(key_event(KeyCode::Mac(0x7F), "\u{f72c}", "\u{f72c}", plain, true, false), None);
         assert_eq!(key_event(KeyCode::Hid(0xE1), "", "", KeyModifiers { shift: true, ..plain }, true, false),
             Some(KeyEvent::Modifiers(KeyModifiers { shift: true, ..plain })));
+        let apple_plain = no_modifiers();
+        assert_eq!(hid_key_modifiers([false, true, false, false], 0xE1, false), apple_plain);
+        assert_eq!(hid_key_modifiers([false, false, false, true], 0xE3, false), apple_plain);
+        assert_eq!(hid_key_modifiers([false, false, false, false], 0xE1, true), KeyModifiers { shift: true, ..apple_plain });
     }
 
     #[test]
@@ -378,5 +494,27 @@ mod tests {
         assert_eq!(composer.document_text(0..5), "にほんです");
         let _ = routed(&mut composer, vec![unmark_text()]);
         assert_eq!(composer.state().surrounding_text, "にほんです");
+
+        let mut flag_composer = ImeComposer::default();
+        flag_composer.set_state(ImeCursorState { enabled: true, surrounding_text: "日本です".into(), anchor_byte: 0, cursor_byte: 6, ..Default::default() });
+        for (text, sel, repl) in [
+            (" ", 0..1, 0..2),
+            ("", 0..0, NOT_FOUND..NOT_FOUND),
+            ("日本", 0..2, NOT_FOUND..NOT_FOUND),
+            ("日本", 0..2, NOT_FOUND..NOT_FOUND),
+        ] {
+            let inputs = marked_text(&flag_composer, text.into(), sel, Some(repl));
+            let _ = routed(&mut flag_composer, inputs);
+        }
+        for composing in [true, false, true, true] {
+            let echo = ImeCursorState { enabled: true, surrounding_text: "です".into(), anchor_byte: 0, cursor_byte: 0, composing, ..Default::default() };
+            assert!(!flag_composer.set_state(echo).changed);
+        }
+        assert_eq!((flag_composer.document_text(0..4), flag_composer.marked_range_utf16()), ("日本です".into(), Some(0..2)));
+        let flag_mark = marked_text(&flag_composer, "🇯🇵".into(), 0..4, Some(NOT_FOUND..NOT_FOUND));
+        let _ = routed(&mut flag_composer, flag_mark);
+        let flag_commit = insert_text(&flag_composer, "🇯🇵".into(), Some(NOT_FOUND..NOT_FOUND));
+        let _ = routed(&mut flag_composer, flag_commit);
+        assert_eq!((flag_composer.state().surrounding_text.as_str(), flag_composer.marked_range_utf16()), ("🇯🇵です", None));
     }
 }

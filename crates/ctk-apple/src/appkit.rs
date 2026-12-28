@@ -347,8 +347,18 @@ define_class!(
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected_range: NSRange, replacement_range: NSRange) {
             let replacement = replacement_range.location..replacement_range.end();
+            let text = plain_text(string);
+            let runs = string
+                .downcast_ref::<NSAttributedString>()
+                .map(text_input::attributed_marked_runs)
+                .unwrap_or_default();
+            let active = text_input::active_clause_range(
+                selected_range.location..selected_range.end(),
+                ctk_runtime::ime::utf16_len(&text),
+                &runs,
+            );
             with_state(|state| {
-                let inputs = text_input::marked_text(state.ime(), plain_text(string), selected_range.location..selected_range.end(), Some(replacement));
+                let inputs = text_input::marked_text(state.ime(), text, active, Some(replacement));
                 state.text_input(inputs);
             });
         }
@@ -360,16 +370,22 @@ define_class!(
 
         #[unsafe(method_id(validAttributesForMarkedText))]
         fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
-            NSArray::new()
+            NSArray::from_retained_slice(&[
+                NSString::from_str("NSUnderline"),
+                NSString::from_str("NSMarkedClauseSegment"),
+                NSString::from_str("NSBackgroundColor"),
+                NSString::from_str("NSUnderlineColor"),
+            ])
         }
 
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         fn attributed_substring_for_proposed_range(&self, range: NSRange, actual_range: *mut NSRange) -> Option<Retained<NSAttributedString>> {
-            let (text, actual) = with_state(|state| text_input::document_substring(state.ime(), range.location..range.end())).flatten()?;
-            if !actual_range.is_null() {
-                unsafe { *actual_range = ns_range(actual); }
-            }
-            Some(NSAttributedString::from_nsstring(&NSString::from_str(&text)))
+            with_state(|state| text_input::document_substring(state.ime(), range.location..range.end())).flatten().map(|(text, actual)| {
+                if !actual_range.is_null() {
+                    unsafe { *actual_range = ns_range(actual); }
+                }
+                NSAttributedString::from_nsstring(&NSString::from_str(&text))
+            })
         }
 
         #[unsafe(method(characterIndexForPoint:))]
@@ -849,7 +865,7 @@ impl NativeWindow for AppKitWindow {
         self.window.close();
     }
 
-    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>, reset: bool) {
+    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>, reset: bool, _document_changed: bool, _text_changed: bool) {
         let Some(context) = self.view.inputContext() else { return };
         if keyboard == Some(KeyboardRequest::Hide) || reset {
             context.discardMarkedText();

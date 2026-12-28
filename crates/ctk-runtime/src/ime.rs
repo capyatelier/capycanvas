@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 
 use ctk::{ImeCursorState, ImeEvent};
@@ -22,6 +22,22 @@ pub enum KeyboardRequest {
 pub struct ImeSync {
     pub keyboard: Option<KeyboardRequest>,
     pub reset: bool,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DocEcho {
+    text: String,
+    selection: (usize, usize),
+    composing: bool,
+}
+
+impl DocEcho {
+    fn of(state: &ImeCursorState, composing: bool) -> Self {
+        let at = |byte: u32| floor_boundary(&state.surrounding_text, byte as usize);
+        let (cursor, anchor) = (at(state.cursor_byte), at(state.anchor_byte));
+        Self { text: state.surrounding_text.clone(), selection: (cursor.min(anchor), cursor.max(anchor)), composing }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,34 +61,85 @@ pub struct ImeComposer {
     preedit: String,
     preedit_cursor: Option<Range<usize>>,
     composed_again: Option<Range<usize>>,
+    settled: DocEcho,
+    pending: VecDeque<DocEcho>,
 }
+
+const MAX_PENDING_ECHOES: usize = 64;
 
 impl ImeComposer {
     pub fn state(&self) -> &ImeCursorState { &self.state }
     pub fn enabled(&self) -> bool { self.state.enabled }
     pub fn preedit(&self) -> &str { &self.preedit }
 
-    pub fn set_state(&mut self, state: ImeCursorState) -> ImeSync {
+    pub fn prev_char_utf16_len(&self) -> usize {
+        let (start, _) = self.selection();
+        self.state.surrounding_text[..start].chars().next_back().map_or(0, char::len_utf16)
+    }
+
+    pub fn inspect_state(&self, state: &ImeCursorState) -> ImeSync {
         let keyboard = match (self.state.enabled, state.enabled) {
             (true, false) => Some(KeyboardRequest::Hide),
             (shown, true) if !shown || self.state.keyboard_request != state.keyboard_request => Some(KeyboardRequest::Show),
             _ => None,
         };
         let reset = state.reset_seq != self.state.reset_seq;
-        if !state.enabled || reset {
+        if self.state.enabled != state.enabled || reset {
+            return ImeSync { keyboard, reset, changed: true };
+        }
+        if !state.enabled {
+            return ImeSync::default();
+        }
+        let incoming = DocEcho::of(state, state.composing);
+        let changed = if !self.pending.is_empty() {
+            incoming != self.settled && !self.pending.iter().any(|echo| echo == &incoming)
+        } else {
+            incoming != DocEcho::of(&self.state, !self.preedit.is_empty())
+        };
+        ImeSync { keyboard, reset: false, changed }
+    }
+
+    pub fn set_state(&mut self, state: ImeCursorState) -> ImeSync {
+        let sync = self.inspect_state(&state);
+        if self.state.enabled != state.enabled || sync.reset || !state.enabled {
+            if !state.enabled || sync.reset {
+                self.clear_preedit();
+                self.composed_again = None;
+            }
+            self.pending.clear();
+            self.settled = DocEcho::of(&state, state.composing);
+            self.state = state;
+            return sync;
+        }
+        let incoming = DocEcho::of(&state, state.composing);
+        if !sync.changed {
+            if let Some(index) = self.pending.iter().position(|echo| echo == &incoming)
+                && (incoming != self.settled || index == 0)
+            {
+                for _ in 0..=index {
+                    if let Some(popped) = self.pending.pop_front() {
+                        self.settled = popped;
+                    }
+                }
+            }
+            self.state.cursor_rect = state.cursor_rect;
+            self.state.vertical = state.vertical;
+            self.state.purpose = state.purpose;
+            self.state.keyboard_request = state.keyboard_request;
+            return sync;
+        }
+        self.pending.clear();
+        self.composed_again = None;
+        if !state.composing {
             self.clear_preedit();
-            self.composed_again = None;
         }
-        let document = |state: &ImeCursorState| (state.enabled, state.cursor_byte, state.anchor_byte);
-        if document(&self.state) != document(&state) || self.state.surrounding_text != state.surrounding_text {
-            self.composed_again = None;
-        }
+        self.settled = incoming;
         self.state = state;
-        ImeSync { keyboard, reset }
+        sync
     }
 
     pub fn edit(&mut self, edit: ImeEdit) -> Option<ImeEvent> {
-        let event = match edit {
+        let mut event = match edit {
             ImeEdit::Preedit { text, cursor } => {
                 let cursor = cursor.map(|range| utf16_to_byte(&text, range.start)..utf16_to_byte(&text, range.end));
                 self.over_composed_again(preedit_event(text, cursor))
@@ -102,7 +169,15 @@ impl ImeComposer {
             }
             ImeEdit::EndComposition => ImeEvent { commit: Some(self.preedit.clone()), ..ImeEvent::default() },
         };
+        event.reset_seq = self.state.reset_seq;
+        if self.pending.is_empty() {
+            self.settled = DocEcho::of(&self.state, !self.preedit.is_empty());
+        }
         self.apply(&event);
+        if self.pending.len() >= MAX_PENDING_ECHOES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(DocEcho::of(&self.state, !self.preedit.is_empty()));
         Some(event)
     }
 
@@ -269,7 +344,7 @@ mod tests {
     #[test]
     fn ime_model_turns_utf16_edits_into_byte_transactions() {
         let mut composer = ImeComposer::default();
-        assert_eq!(composer.set_state(focused("日本x", 6)), ImeSync { keyboard: Some(KeyboardRequest::Show), reset: false });
+        assert_eq!(composer.set_state(focused("日本x", 6)), ImeSync { keyboard: Some(KeyboardRequest::Show), reset: false, changed: true });
         let preedit = composer.edit(ImeEdit::Preedit { text: "😀か".into(), cursor: Some(2..2) }).unwrap();
         assert_eq!((preedit.preedit.as_deref(), preedit.preedit_cursor), (Some("😀か"), Some((4, 4))));
         assert_eq!(composer.marked_range_utf16(), Some(2..5));
@@ -285,15 +360,75 @@ mod tests {
         assert_eq!(composer.selected_range_utf16(), 4..4);
         let cleared = composer.edit(ImeEdit::Preedit { text: String::new(), cursor: None }).unwrap();
         assert_eq!(cleared, ImeEvent::default());
-        assert_eq!(composer.set_state(ImeCursorState::default()), ImeSync { keyboard: Some(KeyboardRequest::Hide), reset: false });
+        assert_eq!(composer.set_state(ImeCursorState::default()), ImeSync { keyboard: Some(KeyboardRequest::Hide), reset: false, changed: true });
 
         composer.set_state(focused("ab", 2));
         composer.edit(ImeEdit::Preedit { text: "か".into(), cursor: None });
         assert_eq!(composer.preedit(), "か");
         let synced = composer.set_state(ImeCursorState { reset_seq: 1, ..focused("abか", 5) });
-        assert_eq!(synced, ImeSync { keyboard: None, reset: true });
+        assert_eq!(synced, ImeSync { keyboard: None, reset: true, changed: true });
         assert_eq!(composer.preedit(), "");
         assert_eq!(composer.marked_range_utf16(), None);
+        let after_reset = composer.edit(ImeEdit::Commit("x".into())).unwrap();
+        assert_eq!(after_reset.reset_seq, 1);
+    }
+
+    #[test]
+    fn korean_syllable_growth_keeps_local_text_across_late_echoes_and_only_notifies_outside_changes() {
+        let mut composer = ImeComposer::default();
+        assert_eq!(composer.set_state(focused("", 0)), ImeSync { keyboard: Some(KeyboardRequest::Show), reset: false, changed: true });
+        let mut app = String::new();
+        let mut apply_to_app = |event: ImeEvent| {
+            let end = app.len();
+            let start = floor_boundary(&app, end.saturating_sub(event.delete_before as usize));
+            app.replace_range(start..end, "");
+            if let Some(commit) = event.commit {
+                app.push_str(&commit);
+            }
+            focused(&app, app.len())
+        };
+        let mut in_flight: VecDeque<ImeCursorState> = VecDeque::new();
+        let steps: &[(Option<&str>, bool, &str)] = &[
+            (Some("ㅎ"), false, "ㅎ"),
+            (Some("하"), true, "하"),
+            (Some("한"), true, "한"),
+            (Some("ㄱ"), false, "한ㄱ"),
+            (Some("그"), true, "한그"),
+            (Some("글"), true, "한글"),
+            (Some(" "), false, "한글 "),
+            (Some("ㅎ"), false, "한글 ㅎ"),
+            (Some("하"), true, "한글 하"),
+            (Some("한"), true, "한글 한"),
+        ];
+        for (index, &(text, replace_prev, expected)) in steps.iter().enumerate() {
+            if replace_prev {
+                let del = composer.edit(ImeEdit::DeleteSurrounding { before: composer.prev_char_utf16_len(), after: 0 }).unwrap();
+                in_flight.push_back(apply_to_app(del));
+            }
+            if let Some(commit) = text {
+                let ev = composer.edit(ImeEdit::Commit(commit.into())).unwrap();
+                in_flight.push_back(apply_to_app(ev));
+            }
+            assert_eq!(composer.document_text(0..composer.document_utf16_len()), expected, "step {index} before echo");
+            if index % 2 == 1 && let Some(late_echo) = in_flight.pop_front() {
+                let sync = composer.set_state(late_echo);
+                assert_eq!(sync, ImeSync { keyboard: None, reset: false, changed: false }, "late echo must not notify delegate");
+                assert_eq!(composer.document_text(0..composer.document_utf16_len()), expected, "late echo must not roll back local text");
+            }
+        }
+        while let Some(echo) = in_flight.pop_front() {
+            assert_eq!(composer.set_state(echo), ImeSync { keyboard: None, reset: false, changed: false });
+        }
+        assert_eq!(composer.document_text(0..composer.document_utf16_len()), "한글 한");
+        assert_eq!(composer.selected_range_utf16(), 4..4);
+
+        let moved = composer.set_state(focused("한글 한", 0));
+        assert_eq!(moved, ImeSync { keyboard: None, reset: false, changed: true });
+        assert_eq!(composer.selected_range_utf16(), 0..0);
+
+        let undone = composer.set_state(focused("한글 ", 7));
+        assert_eq!(undone, ImeSync { keyboard: None, reset: false, changed: true });
+        assert_eq!(composer.document_text(0..composer.document_utf16_len()), "한글 ");
     }
 
     #[test]
@@ -339,6 +474,85 @@ mod tests {
         composer.edit(ImeEdit::ComposeAgain(0..2));
         composer.set_state(focused("né à", 5));
         assert_eq!(composer.marked_range_utf16(), None);
+    }
+
+    #[test]
+    fn reconversion_empty_preedit_echo_never_wipes_newer_marked_text() {
+        let state = |text: &str, anchor: usize, cursor: usize, composing: bool| ImeCursorState {
+            enabled: true,
+            cursor_rect: Rect::new(10.0, 20.0, 2.0, 18.0),
+            surrounding_text: text.into(),
+            anchor_byte: anchor as u32,
+            cursor_byte: cursor as u32,
+            composing,
+            ..ImeCursorState::default()
+        };
+        let run_reconversion = |composer: &mut ImeComposer| -> Vec<ImeCursorState> {
+            let mut app_text = "日本です".to_owned();
+            let mut app_sel = (0usize, "日本".len());
+            let mut app_composing = false;
+            composer.set_state(state(&app_text, app_sel.0, app_sel.1, app_composing));
+            let mut echoes = Vec::new();
+            let mut apply_edit = |edit: ImeEdit| {
+                if let Some(ev) = composer.edit(edit) {
+                    let (start, end) = (app_sel.0.min(app_sel.1), app_sel.0.max(app_sel.1));
+                    let after = floor_boundary(&app_text, end + ev.delete_after as usize);
+                    let before = floor_boundary(&app_text, start.saturating_sub(ev.delete_before as usize));
+                    app_text.replace_range(end..after, "");
+                    app_text.replace_range(before..start, "");
+                    let mut sel = before..before + (end - start);
+                    let composing = ev.preedit.as_ref().is_some_and(|p| !p.is_empty());
+                    if ev.commit.is_some() || composing {
+                        let commit = ev.commit.as_deref().unwrap_or("");
+                        app_text.replace_range(sel.clone(), commit);
+                        let at = sel.start + commit.len();
+                        sel = at..at;
+                    }
+                    app_sel = (sel.start, sel.end);
+                    app_composing = composing;
+                    echoes.push(state(&app_text, app_sel.0, app_sel.1, app_composing));
+                }
+            };
+            apply_edit(ImeEdit::ComposeAgain(0..2));
+            apply_edit(ImeEdit::Preedit { text: " ".into(), cursor: Some(0..1) });
+            apply_edit(ImeEdit::Preedit { text: String::new(), cursor: Some(0..0) });
+            apply_edit(ImeEdit::Preedit { text: "日本".into(), cursor: Some(0..2) });
+            apply_edit(ImeEdit::Preedit { text: "日本".into(), cursor: Some(0..2) });
+            assert_eq!((composer.document_text(0..4), composer.marked_range_utf16()), ("日本です".into(), Some(0..2)));
+            echoes
+        };
+
+        let mut one_by_one = ImeComposer::default();
+        let echoes = run_reconversion(&mut one_by_one);
+        assert_eq!(echoes.len(), 4);
+        for echo in &echoes {
+            let sync = one_by_one.set_state(echo.clone());
+            assert!(!sync.changed && !sync.reset, "late echo {echo:?} must not disturb newer preedit");
+            assert_eq!((one_by_one.document_text(0..4), one_by_one.marked_range_utf16()), ("日本です".into(), Some(0..2)));
+        }
+        let flag = one_by_one.edit(ImeEdit::Preedit { text: "🇯🇵".into(), cursor: Some(0..4) }).unwrap();
+        assert_eq!(flag.preedit.as_deref(), Some("🇯🇵"));
+        let committed = one_by_one.edit(ImeEdit::Commit("🇯🇵".into())).unwrap();
+        assert_eq!(committed.commit.as_deref(), Some("🇯🇵"));
+        assert_eq!((one_by_one.state().surrounding_text.as_str(), one_by_one.marked_range_utf16()), ("🇯🇵です", None));
+
+        let mut duplicated_first = ImeComposer::default();
+        let echoes = run_reconversion(&mut duplicated_first);
+        assert!(!duplicated_first.set_state(echoes[0].clone()).changed);
+        assert!(!duplicated_first.set_state(echoes[0].clone()).changed);
+        for echo in &echoes[1..] {
+            assert!(!duplicated_first.set_state(echo.clone()).changed);
+            assert_eq!(duplicated_first.marked_range_utf16(), Some(0..2));
+        }
+
+        let mut coalesced = ImeComposer::default();
+        let echoes = run_reconversion(&mut coalesced);
+        assert!(!coalesced.set_state(echoes.last().unwrap().clone()).changed);
+        assert_eq!((coalesced.document_text(0..4), coalesced.marked_range_utf16()), ("日本です".into(), Some(0..2)));
+        let _ = coalesced.edit(ImeEdit::Preedit { text: "🇯🇵".into(), cursor: Some(0..4) });
+        let _ = coalesced.edit(ImeEdit::Commit("🇯🇵".into()));
+        assert_eq!(coalesced.state().surrounding_text, "🇯🇵です");
+        assert!(!coalesced.set_state(state("🇯🇵です", "🇯🇵".len(), "🇯🇵".len(), false)).changed);
     }
 
     #[test]

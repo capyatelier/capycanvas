@@ -325,6 +325,7 @@ pub struct ImeEvent {
     pub preedit: Option<String>,
     pub preedit_cursor: Option<(i32, i32)>,
     pub dropped: bool,
+    pub reset_seq: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

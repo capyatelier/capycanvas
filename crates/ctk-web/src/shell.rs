@@ -161,6 +161,7 @@ struct WebShell {
     pointer_down_kind: SurfacePointerKind,
     published: Option<LayoutPublishKey>,
     layout_frame: Option<AnimationFrameCallback>,
+    refocus_frame: Option<AnimationFrameCallback>,
     serial: u32,
     pointers: WebPointerNormalizer,
     has_coalesced: bool,
@@ -259,6 +260,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             pointer_down_kind: SurfacePointerKind::Mouse,
             published: None,
             layout_frame: None,
+            refocus_frame: None,
             serial: 0,
             pointers: WebPointerNormalizer::new(pen),
             has_coalesced,
@@ -453,6 +455,10 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     on(document, "keyup", |shell, event| { shell.key(event, false); });
     on(&window, "focus", |shell, _| {
         shell.input.route(RouterInput::WindowFocus { focused: true, scale: shell.scale as f32, time: InputTimestamp::same(now_ns()) });
+        if shell.ime.enabled() {
+            shell.focus_text();
+            shell.sync_textarea_from_ime();
+        }
     });
     on(&window, "blur", |shell, _| {
         let now = now_ns();
@@ -561,6 +567,11 @@ impl Drop for WebShell {
         {
             let _ = window.cancel_animation_frame(handle);
         }
+        if let Some((handle, _)) = self.refocus_frame.take()
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.cancel_animation_frame(handle);
+        }
         for canvas in &self.layers {
             canvas.remove();
         }
@@ -623,6 +634,11 @@ impl WebShell {
             return;
         }
         if let Some((handle, _)) = self.layout_frame.take()
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.cancel_animation_frame(handle);
+        }
+        if let Some((handle, _)) = self.refocus_frame.take()
             && let Some(window) = web_sys::window()
         {
             let _ = window.cancel_animation_frame(handle);
@@ -1101,6 +1117,46 @@ impl WebShell {
         }
     }
 
+    fn cancel_refocus(&mut self) {
+        if let Some((handle, _)) = self.refocus_frame.take()
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.cancel_animation_frame(handle);
+        }
+    }
+
+    fn focus_text(&mut self) {
+        self.cancel_refocus();
+        let options = web_sys::FocusOptions::new();
+        options.set_prevent_scroll(true);
+        let _ = self.text.focus_with_options(&options);
+    }
+
+    fn schedule_refocus(&mut self, frames: u8) {
+        self.cancel_refocus();
+        let Some(window) = web_sys::window() else { return };
+        let closure = Closure::<dyn FnMut(f64)>::new(move |_| {
+            with_shell(|shell| {
+                shell.refocus_frame = None;
+                if !shell.ime.enabled() {
+                    return;
+                }
+                if frames > 1 {
+                    shell.schedule_refocus(frames - 1);
+                } else if web_sys::window()
+                    .and_then(|window| window.document())
+                    .is_none_or(|document| document.has_focus().unwrap_or(true))
+                {
+                    shell.focus_text();
+                    shell.sync_textarea_from_ime();
+                }
+            });
+        });
+        if let Ok(handle) = window.request_animation_frame(closure.as_ref().unchecked_ref()) {
+            self.refocus_frame = Some((handle, closure));
+        }
+    }
+
     fn before_input(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::InputEvent>() else { return };
         self.handled_before_input = false;
@@ -1108,13 +1164,15 @@ impl WebShell {
         let data = event.data().or_else(|| {
             event.data_transfer().and_then(|dt| dt.get_data("text/plain").ok()).filter(|s| !s.is_empty())
         });
-        let target_range = input_target_range(&event, ctk_runtime::ime::utf16_len(&self.synced_field.text));
+        let field_len = ctk_runtime::ime::utf16_len(&self.synced_field.text);
+        let target_range = input_target_range(&event, field_len);
         let cancelable = event.cancelable();
         let edits = DomText::BeforeInput {
             input_type: &input_type,
             data: data.as_deref(),
             target_range,
             selection: self.synced_field.selection.clone(),
+            field_len,
             composing: event.is_composing(),
             cancelable,
             primary_modifier: self.keyboard.primary_modifier(),
@@ -1123,9 +1181,8 @@ impl WebShell {
         if !edits.is_empty() {
             if cancelable {
                 event.prevent_default();
-            } else {
-                self.handled_before_input = true;
             }
+            self.handled_before_input = true;
             self.text_inputs(edits, event.time_stamp());
             self.sync_textarea_from_ime();
         }
@@ -1158,6 +1215,9 @@ impl WebShell {
 
     fn key(&mut self, event: web_sys::Event, pressed: bool) -> bool {
         let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else { return false };
+        if pressed {
+            self.handled_before_input = false;
+        }
         let key = event.key();
         let code = event.code();
         let ended = self.wheel_pinch.on_key(&key, &code, pressed, event.ctrl_key());
@@ -1214,9 +1274,11 @@ impl WebShell {
             }
             self.synced_purpose = Some(state.purpose);
         }
-        let window = (state.enabled && !state.composing)
-            .then(|| paragraph_window(&state.surrounding_text, state.cursor_byte, state.anchor_byte));
         let sync = self.ime.set_state(state);
+        let window = (self.ime.enabled() && !self.ime.state().composing).then(|| {
+            let s = self.ime.state();
+            paragraph_window(&s.surrounding_text, s.cursor_byte, s.anchor_byte)
+        });
         match sync.keyboard {
             Some(KeyboardRequest::Show) => {
                 let canvas_bottom = self.root.get_bounding_client_rect().bottom();
@@ -1232,11 +1294,10 @@ impl WebShell {
                 if let Some(window) = window {
                     self.sync_textarea(window);
                 }
-                let options = web_sys::FocusOptions::new();
-                options.set_prevent_scroll(true);
-                let _ = self.text.focus_with_options(&options);
+                self.focus_text();
             }
             Some(KeyboardRequest::Hide) => {
+                self.cancel_refocus();
                 self.composing_dom = false;
                 self.handled_before_input = false;
                 self.schedule_layout_sample();
@@ -1250,10 +1311,8 @@ impl WebShell {
                 self.handled_before_input = false;
                 let _ = self.text.blur();
                 self.sync_textarea(window.unwrap_or_default());
-                let options = web_sys::FocusOptions::new();
-                options.set_prevent_scroll(true);
-                let _ = self.text.focus_with_options(&options);
                 self.suppressing_composition = false;
+                self.schedule_refocus(2);
             }
             None => {
                 if self.ime.enabled() && !self.composing_dom

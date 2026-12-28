@@ -36,10 +36,21 @@ mod board {
 
     pub(crate) fn read(accept: DataKinds, app: Option<&'static str>) -> Option<DataPayload> {
         let board = NSPasteboard::generalPasteboard();
-        payload(accept, app, |kind| board.dataForType(&NSString::from_str(kind)).map(|data| data.to_vec()), || {
-            board.pasteboardItems().map_or_else(Vec::new, |items| items.iter()
-                .filter_map(|item| item.stringForType(&NSString::from_str(FILE_URL_TYPE)).map(|url| url.to_string())).collect())
-        })
+        payload(
+            accept,
+            app,
+            |kind| {
+                board.dataForType(&NSString::from_str(kind)).map(|data| data.to_vec()).or_else(|| {
+                    (kind == TEXT_TYPE)
+                        .then(|| board.stringForType(&NSString::from_str(TEXT_TYPE)).map(|text| text.to_string().into_bytes()))
+                        .flatten()
+                })
+            },
+            || {
+                board.pasteboardItems().map_or_else(Vec::new, |items| items.iter()
+                    .filter_map(|item| item.stringForType(&NSString::from_str(FILE_URL_TYPE)).map(|url| url.to_string())).collect())
+            },
+        )
     }
 
     pub(crate) fn write(payload: &DataPayload) -> Result<(), ServiceError> {
@@ -62,15 +73,32 @@ mod board {
     use objc2_ui_kit::UIPasteboard;
 
     pub(crate) fn types() -> Vec<String> {
-        unsafe { UIPasteboard::generalPasteboard().pasteboardTypes() }.iter().map(|kind| kind.to_string()).collect()
+        let board = UIPasteboard::generalPasteboard();
+        let mut offered: Vec<String> = unsafe { board.pasteboardTypes() }.iter().map(|kind| kind.to_string()).collect();
+        if unsafe { board.hasStrings() } && !offered.iter().any(|kind| kind == TEXT_TYPE) {
+            offered.push(TEXT_TYPE.to_owned());
+        }
+        offered
     }
 
     pub(crate) fn read(accept: DataKinds, app: Option<&'static str>) -> Option<DataPayload> {
         let board = UIPasteboard::generalPasteboard();
-        payload(accept, app, |kind| board.dataForPasteboardType(&NSString::from_str(kind)).map(|data| data.to_vec()), || {
-            unsafe { board.URLs() }.map_or_else(Vec::new, |urls| urls.iter()
-                .filter(|url| url.isFileURL()).filter_map(|url| crate::services::accessed_url(&url)).collect())
-        })
+        payload(
+            accept,
+            app,
+            |kind| {
+                if kind == TEXT_TYPE
+                    && let Some(text) = unsafe { board.string() }
+                {
+                    return Some(text.to_string().into_bytes());
+                }
+                board.dataForPasteboardType(&NSString::from_str(kind)).map(|data| data.to_vec())
+            },
+            || {
+                unsafe { board.URLs() }.map_or_else(Vec::new, |urls| urls.iter()
+                    .filter(|url| url.isFileURL()).filter_map(|url| crate::services::accessed_url(&url)).collect())
+            },
+        )
     }
 
     pub(crate) fn write(payload: &DataPayload) -> Result<(), ServiceError> {

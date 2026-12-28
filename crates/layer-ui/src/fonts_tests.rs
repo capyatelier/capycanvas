@@ -138,9 +138,11 @@ fn search_finds_names_in_any_script_stand_ins_and_groups_in_that_order() {
     assert!(ids(&english("serif")).contains(&"tinos"));
     assert!(ids(&find("手書き", UiLanguage::Japanese)).contains(&"caveat"));
     for language in [UiLanguage::Japanese, UiLanguage::English] {
-        let mincho = ids(&find("みんちょう", language));
+        let mincho_rows = find("みんちょう", language);
+        let mincho = ids(&mincho_rows);
         assert!(mincho.contains(&"tinos") && mincho.contains(&"eb-garamond"), "{language:?}: {mincho:?}");
-        let gothic = ids(&find("ごしっく", language));
+        let gothic_rows = find("ごしっく", language);
+        let gothic = ids(&gothic_rows);
         assert!(gothic.contains(&"arimo") && gothic.contains(&"noto-sans-cjk") && gothic.contains(&"dotgothic16"), "{language:?}: {gothic:?}");
     }
     assert!(english("バタン").is_empty() || !english("바탕").is_empty());
@@ -362,7 +364,7 @@ fn chinese_characters_inside_korean_text_fall_back_uniformly_to_matching_weight(
     let noto_weight = result.faces[noto_index].axes.iter().find(|(tag, _)| tag.0 == *b"wght").map(|(_, w)| *w);
     assert_eq!(noto_weight, Some(400.0));
     let hanja_start = story.text.find('言').unwrap() as u64;
-    for cluster in result.clusters.iter().filter(|c| c.text.start >= hanja_start) {
-        assert_eq!(cluster.primary_face, Some(noto_index as u32), "every Hanja character uses the same face: {cluster:?}");
+    for cluster in result.clusters.iter().filter(|c| c.source.base.start >= hanja_start) {
+        assert_eq!(cluster.primary_face, Some(noto_index as u64), "every Hanja character uses the same face: {cluster:?}");
     }
 }

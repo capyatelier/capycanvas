@@ -28,6 +28,7 @@ pub(crate) enum DomText<'a> {
         data: Option<&'a str>,
         target_range: Option<Range<usize>>,
         selection: Range<usize>,
+        field_len: usize,
         composing: bool,
         cancelable: bool,
         primary_modifier: PrimaryModifier,
@@ -139,7 +140,7 @@ pub(crate) fn diff_field_edit(before: &FieldWindow, after_text: &str, after_sele
     edits
 }
 
-pub(crate) fn textarea_layout(rect: Rect, vertical: bool, viewport: [f32; 2]) -> TextareaBox {
+pub(crate) fn textarea_layout(rect: Rect, _vertical: bool, viewport: [f32; 2]) -> TextareaBox {
     let vw = viewport[0].max(1.0);
     let vh = viewport[1].max(1.0);
     let x0 = if rect.x.is_finite() { rect.x } else { 0.0 };
@@ -152,9 +153,8 @@ pub(crate) fn textarea_layout(rect: Rect, vertical: bool, viewport: [f32; 2]) ->
     let bottom = (y0 + h).clamp(top + 1.0, vh);
     let width = (right - left).max(1.0);
     let height = (bottom - top).max(1.0);
-    let font_size = (if vertical { width } else { height }).clamp(1.0, 240.0);
-    let writing_mode = if vertical { "vertical-rl" } else { "horizontal-tb" };
-    TextareaBox { left, top, width, height, font_size, writing_mode }
+    let font_size = height.clamp(1.0, vh);
+    TextareaBox { left, top, width, height, font_size, writing_mode: "horizontal-tb" }
 }
 
 impl DomText<'_> {
@@ -165,14 +165,25 @@ impl DomText<'_> {
             Self::CompositionEnd("") => vec![WebTextInput::Edit(ImeEdit::Preedit { text: String::new(), cursor: None })],
             Self::CompositionEnd(data) => vec![WebTextInput::Edit(ImeEdit::Commit((*data).into()))],
             Self::BeforeInput { composing: true, .. } => Vec::new(),
-            Self::BeforeInput { input_type, data, target_range, selection, cancelable, primary_modifier, .. } => match *input_type {
+            Self::BeforeInput { input_type, data, target_range, selection, field_len, cancelable, primary_modifier, .. } => match *input_type {
                 "insertText" if *cancelable => data.map(|text| WebTextInput::Edit(ImeEdit::Commit(text.into()))).into_iter().collect(),
                 "insertReplacementText" if *cancelable && (target_range.is_some() || !selection.is_empty()) => data
                     .map(|text| replacement_edits(selection.clone(), target_range.clone(), text).into_iter().map(WebTextInput::Edit).collect())
                     .unwrap_or_default(),
                 "insertLineBreak" | "insertParagraph" => press(KEYSYM_RETURN, KeyModifiers::default()),
-                "deleteContentBackward" if *cancelable => press(KEYSYM_BACKSPACE, KeyModifiers::default()),
-                "deleteContentForward" if *cancelable => press(KEYSYM_DELETE, KeyModifiers::default()),
+                "deleteContentBackward"
+                    if *cancelable && selection.start == 0 && selection.end == 0 && target_range.as_ref().is_none_or(|r| r.is_empty()) =>
+                {
+                    press(KEYSYM_BACKSPACE, KeyModifiers::default())
+                }
+                "deleteContentForward"
+                    if *cancelable
+                        && selection.start == *field_len
+                        && selection.end == *field_len
+                        && target_range.as_ref().is_none_or(|r| r.is_empty()) =>
+                {
+                    press(KEYSYM_DELETE, KeyModifiers::default())
+                }
                 "deleteWordBackward" => press(KEYSYM_BACKSPACE, KeyModifiers::press_word(*primary_modifier)),
                 "deleteWordForward" => press(KEYSYM_DELETE, KeyModifiers::press_word(*primary_modifier)),
                 _ => Vec::new(),
@@ -285,11 +296,11 @@ mod tests {
         let events = [
             DomText::Key { key: "Process", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
             DomText::CompositionUpdate { data: "ㅎ", cursor: None },
-            DomText::BeforeInput { input_type: "insertCompositionText", data: Some("하"), target_range: None, selection: 1..1, composing: true, cancelable: false, primary_modifier: PrimaryModifier::Control },
+            DomText::BeforeInput { input_type: "insertCompositionText", data: Some("하"), target_range: None, selection: 1..1, field_len: 1, composing: true, cancelable: false, primary_modifier: PrimaryModifier::Control },
             DomText::CompositionUpdate { data: "한", cursor: None },
             DomText::Key { key: "Enter", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
             DomText::CompositionEnd("한"),
-            DomText::BeforeInput { input_type: "insertText", data: Some("!"), target_range: None, selection: 2..2, composing: false, cancelable: true, primary_modifier: PrimaryModifier::Control },
+            DomText::BeforeInput { input_type: "insertText", data: Some("!"), target_range: None, selection: 2..2, field_len: 2, composing: false, cancelable: true, primary_modifier: PrimaryModifier::Control },
             DomText::CompositionUpdate { data: "´", cursor: None },
             DomText::CompositionEnd(""),
         ];
@@ -329,8 +340,8 @@ mod tests {
         assert_eq!(DomText::Key { key: "s", code: "KeyS", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b's'), "", ctrl));
         assert_eq!(DomText::Key { key: "Process", code: "KeyS", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b's'), "", ctrl));
         assert_eq!(DomText::Key { key: "Process", code: "KeyZ", pressed: true, repeat: false, composing: true, editing: true, modifiers: ctrl }.convert(), press(u32::from(b'z'), "", ctrl));
-        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, target_range: None, selection: 0..0, composing: false, cancelable: true, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
-        assert!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, target_range: None, selection: 0..0, composing: true, cancelable: true, primary_modifier: PrimaryModifier::Control }.convert().is_empty());
+        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, target_range: None, selection: 0..0, field_len: 0, composing: false, cancelable: true, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
+        assert!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, target_range: None, selection: 0..0, field_len: 0, composing: true, cancelable: true, primary_modifier: PrimaryModifier::Control }.convert().is_empty());
     }
 
     #[test]
@@ -339,7 +350,7 @@ mod tests {
         for (primary_modifier, word) in [(PrimaryModifier::Control, KeyModifiers { ctrl: true, ..KeyModifiers::default() }),
             (PrimaryModifier::Command, KeyModifiers { alt: true, ..KeyModifiers::default() })] {
             let word = KeyModifiers { primary_modifier, ..word };
-            let delete = |input_type| DomText::BeforeInput { input_type, data: None, target_range: None, selection: 0..0, composing: false, cancelable: true, primary_modifier }.convert();
+            let delete = |input_type| DomText::BeforeInput { input_type, data: None, target_range: None, selection: 0..0, field_len: 0, composing: false, cancelable: true, primary_modifier }.convert();
             assert_eq!(delete("deleteWordBackward"), press(KEYSYM_BACKSPACE, word), "{primary_modifier:?}");
             assert_eq!(delete("deleteWordForward"), press(KEYSYM_DELETE, word), "{primary_modifier:?}");
             assert!(word.word() && !KeyModifiers { primary_modifier, ..KeyModifiers::default() }.word());
@@ -389,9 +400,9 @@ mod tests {
         let horiz = textarea_layout(Rect::new(100.0, 200.0, 120.0, 48.0), false, [1200.0, 800.0]);
         assert_eq!((horiz.width, horiz.height, horiz.font_size, horiz.writing_mode), (120.0, 48.0, 48.0, "horizontal-tb"));
         let vert = textarea_layout(Rect::new(870.0, 560.0, 52.0, 180.0), true, [1200.0, 800.0]);
-        assert_eq!((vert.width, vert.height, vert.font_size, vert.writing_mode), (52.0, 180.0, 52.0, "vertical-rl"));
+        assert_eq!((vert.width, vert.height, vert.font_size, vert.writing_mode), (52.0, 180.0, 180.0, "horizontal-tb"));
         let zoomed = textarea_layout(Rect::new(900.0, 500.0, 600.0, 400.0), false, [1200.0, 800.0]);
-        assert_eq!((zoomed.left, zoomed.top, zoomed.width, zoomed.height, zoomed.font_size), (900.0, 500.0, 300.0, 300.0, 240.0));
+        assert_eq!((zoomed.left, zoomed.top, zoomed.width, zoomed.height, zoomed.font_size), (900.0, 500.0, 300.0, 300.0, 300.0));
     }
 
     #[test]
@@ -426,6 +437,7 @@ mod tests {
             data: Some("é"),
             target_range: Some(5..6),
             selection: 6..6,
+            field_len: 6,
             composing: false,
             cancelable: true,
             primary_modifier: PrimaryModifier::Control,
@@ -447,6 +459,7 @@ mod tests {
             data: Some("the"),
             target_range: None,
             selection: 0..3,
+            field_len: 3,
             composing: false,
             cancelable: true,
             primary_modifier: PrimaryModifier::Control,
@@ -459,12 +472,51 @@ mod tests {
             data: Some("the"),
             target_range: None,
             selection: 3..3,
+            field_len: 3,
             composing: false,
             cancelable: true,
             primary_modifier: PrimaryModifier::Control,
         }
         .convert();
         assert!(no_range_empty_sel.is_empty());
+
+        let gboard_before = FieldWindow { text: "Hello teh".into(), selection: 9..9 };
+        assert!(DomText::BeforeInput {
+            input_type: "deleteContentBackward",
+            data: None,
+            target_range: None,
+            selection: 9..9,
+            field_len: 9,
+            composing: false,
+            cancelable: true,
+            primary_modifier: PrimaryModifier::Control,
+        }
+        .convert()
+        .is_empty());
+        let mut gboard_composer = ImeComposer::default();
+        gboard_composer.set_state(ctk::ImeCursorState { enabled: true, surrounding_text: "Hello teh".into(), cursor_byte: 9, anchor_byte: 9, ..Default::default() });
+        for input in diff_field_edit(&gboard_before, "Hello t", 7..7) {
+            if let WebTextInput::Edit(edit) = input {
+                gboard_composer.edit(edit);
+            }
+        }
+        for input in (DomText::BeforeInput {
+            input_type: "insertText",
+            data: Some("he "),
+            target_range: None,
+            selection: 7..7,
+            field_len: 7,
+            composing: false,
+            cancelable: true,
+            primary_modifier: PrimaryModifier::Control,
+        })
+        .convert()
+        {
+            if let WebTextInput::Edit(edit) = input {
+                gboard_composer.edit(edit);
+            }
+        }
+        assert_eq!(gboard_composer.state().surrounding_text, "Hello the ");
 
         let before = FieldWindow { text: "café e".into(), selection: 6..6 };
         assert_eq!(diff_field_edit(&before, "café é", 6..6), [
@@ -497,6 +549,7 @@ mod tests {
             data: None,
             target_range: None,
             selection: 3..3,
+            field_len: 3,
             composing: false,
             cancelable: false,
             primary_modifier: PrimaryModifier::Control,

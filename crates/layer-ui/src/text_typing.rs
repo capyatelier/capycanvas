@@ -475,6 +475,7 @@ impl TextTyping {
     pub(super) fn open(&self) -> bool { self.visit.is_some() }
     pub(super) fn reading_allowed(&self) -> bool { self.open() && self.trial.is_none() && self.fonts_for.is_none() }
     pub(super) fn editing_placed(&self) -> bool { self.visit.as_ref().is_some_and(|v| v.place.is_some() || v.balloon.is_some_and(|b| !b.created_path)) }
+    pub(super) fn composing(&self) -> bool { self.visit.as_ref().is_some_and(|visit| visit.words.marked.is_some()) }
     pub(super) fn preview_replaced(&mut self) { self.over_picture = None; }
 }
 
@@ -825,6 +826,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(UiChange::default());
                 }
                 self.run_text()?;
+                self.refresh_commands();
+                return Ok(self.changed(regions::DOCUMENT | regions::COMMANDS, true));
             }
             TextAction::Properties => return self.reveal_panel(crate::Panel::Properties),
             TextAction::Font { pick, group } if self.typing.fonts_for.is_some() => self.dress_selected_text(pick, group)?,
@@ -869,12 +872,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             TextAction::Font { .. } => EditKind::Font, TextAction::Look { look: TextLook::Size(_) } => EditKind::Style, _ => EditKind::Whole };
         match action {
             TextAction::Write { write } => {
-                let empty_drop = before.marked.is_some()
-                    && write.commit.is_none()
+                if write.ime_reset.is_some_and(|seq| seq < visit.ime_reset) {
+                    return Ok(());
+                }
+                let empty_write = write.commit.is_none()
                     && write.preedit.as_deref().is_none_or(str::is_empty)
                     && write.delete_before == 0
                     && write.delete_after == 0;
-                visit.dropped = empty_drop.then(|| DroppedWord { words: before.clone(), at: Instant::now() });
+                if empty_write {
+                    if before.marked.is_some() {
+                        visit.dropped = Some(DroppedWord { words: before.clone(), at: Instant::now() });
+                    }
+                } else {
+                    visit.dropped = None;
+                }
                 visit.words.write(&write, app_lang)?;
             }
             TextAction::Paste { text } => {
@@ -1200,10 +1211,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.move_view(Camera { translation: [before.translation[0] + shift[0] * dpi, before.translation[1] + shift[1] * dpi], ..before.clone() });
         Some((before, self.state.camera.revision))
     }
-    fn move_view(&mut self, camera: Camera) {
+    pub(super) fn move_view(&mut self, camera: Camera) {
         self.state.camera = Camera { revision: self.state.camera.revision + 1, ..camera };
         self.sync_camera();
         self.canvas_bar_camera_moved();
+        self.state.text_typing = self.text_typing_view();
     }
     fn typing_steady_key(&mut self) -> Option<TypingSteadyKey> {
         let v = self.typing.visit.as_ref()?;

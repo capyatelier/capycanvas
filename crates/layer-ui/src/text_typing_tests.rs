@@ -1847,6 +1847,9 @@ fn clicking_elsewhere_in_text_finishes_open_word_and_moves_caret_on_first_click(
     assert!(!view.composing && view.reset_seq == 1, "first click finishes the open syllable and requests an IME reset");
     assert_eq!(typed(&s).0, "한글 한");
     assert_eq!(typed(&s).1, [0, 0], "caret moves to the clicked start on the very first click");
+    text(&mut s, TextAction::Write { write: TextWrite { commit: Some("한".into()), ime_reset: Some(0), ..TextWrite::default() } });
+    assert_eq!(typed(&s).0, "한글 한", "stale commit from before reset is ignored instead of duplicating at offset 0");
+    assert_eq!(typed(&s).1, [0, 0]);
     write(&mut s, "!");
     assert_eq!(typed(&s).0, "!한글 한");
 }
@@ -1870,10 +1873,11 @@ fn open_word_survives_click_outside_tool_switch_font_drawer_and_platform_drop_bu
     click_text(&mut s, 10, TEXT_AT);
     text(&mut s, TextAction::Write { write: preedit("日本語") });
     s.dispatch(UiAction::Text { action: TextAction::Write { write: empty_drop.clone() } }).unwrap();
+    s.dispatch(UiAction::Text { action: TextAction::Write { write: empty_drop.clone() } }).unwrap();
     text(&mut s, TextAction::FinishMarked);
     invoke(&mut s, CommandId::Pencil);
     assert!(s.state.text_typing.is_none());
-    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語", "tool click keeps the word");
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語", "tool click keeps the word even after two empty platform drops");
 
     let mut s = typing_session();
     invoke(&mut s, CommandId::Text);
@@ -1906,7 +1910,8 @@ fn undo_while_composing_drops_only_the_open_word_and_next_undo_undoes_previous_w
     text(&mut s, TextAction::Write { write: preedit("にほんご") });
     text(&mut s, TextAction::Write { write: TextWrite::text("日本語") });
     text(&mut s, TextAction::Write { write: preedit("かく") });
-    assert_eq!(typed(&s).0, "日本語かく");
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かく");
+    assert_eq!(typed(&s).0, "日本語", "surrounding text excludes the open preedit");
     let before_reset = s.state.text_typing.as_ref().unwrap().reset_seq;
 
     invoke(&mut s, CommandId::Undo);
@@ -1921,7 +1926,7 @@ fn undo_while_composing_drops_only_the_open_word_and_next_undo_undoes_previous_w
     assert_eq!(typed(&s).0, "", "second Ctrl+Z undoes the accepted word before it");
 
     text(&mut s, TextAction::Write { write: preedit("ん") });
-    assert_eq!(typed(&s).0, "ん");
+    assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "ん");
 
     let mut s_fast = typing_session();
     invoke(&mut s_fast, CommandId::Text);
@@ -1947,6 +1952,9 @@ fn window_blur_background_and_save_finish_open_word_as_ordinary_text() {
     let view = s.state.text_typing.as_ref().unwrap();
     assert!(!view.composing && view.reset_seq == 1);
     assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かく", "Ctrl+S saves with the open word finished in the drawing");
+    if let Some((id, _)) = s.files.pending {
+        let _ = s.complete_document_request(id, Ok(false));
+    }
 
     s.dispatch(UiAction::Text { action: TextAction::Write { write: preedit("よむ") } }).unwrap();
     let _ = s.keep_typed_words();
@@ -1960,7 +1968,7 @@ fn window_blur_background_and_save_finish_open_word_as_ordinary_text() {
     assert!(!view.composing && view.reset_seq == 3);
     assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かくよむみる");
     let noop = s.dispatch(UiAction::Text { action: TextAction::FinishMarked }).unwrap();
-    assert_eq!(noop, UiChange::default(), "FinishMarked with nothing to finish changes no region and wakes nothing");
+    assert!(noop.regions == 0 && !noop.canvas_wake && !noop.presentation_wake, "FinishMarked with nothing to finish changes no region and wakes nothing: {noop:?}");
     assert_eq!(s.state.text_typing.as_ref().unwrap().reset_seq, 3);
     invoke(&mut s, CommandId::Undo);
     lay_out(&mut s);
@@ -1990,12 +1998,11 @@ fn open_word_candidate_box_encloses_clause_or_word_across_vertical_turned_and_zo
     assert!(r2[2] > r1[2], "clause 2 box is wider than clause 1: r1={r1:?} r2={r2:?}");
 
     let zoom_before = r2;
-    s.dispatch(UiAction::Camera { action: CameraAction::SetZoom { zoom: 4.0 } }).unwrap();
+    s.move_view(Camera { zoom: 4.0, ..s.state.camera.clone() });
     let r_zoom = s.state.text_typing.as_ref().unwrap().caret_rect;
     assert!(r_zoom[2] > zoom_before[2] * 3.0 && r_zoom[3] > zoom_before[3] * 3.0, "400% zoom scales candidate box: {zoom_before:?} -> {r_zoom:?}");
 
-    s.dispatch(UiAction::Camera { action: CameraAction::SetZoom { zoom: 1.0 } }).unwrap();
-    s.dispatch(UiAction::Camera { action: CameraAction::SetRotation { radians: std::f32::consts::FRAC_PI_6 } }).unwrap();
+    s.move_view(Camera { zoom: 1.0, rotation: std::f32::consts::FRAC_PI_6, ..s.state.camera.clone() });
     let r_turned = s.state.text_typing.as_ref().unwrap().caret_rect;
     assert!(r_turned[3] > zoom_before[3] * 1.4, "turned canvas grows screen box vertically to enclose tilted word: {zoom_before:?} -> {r_turned:?}");
 
