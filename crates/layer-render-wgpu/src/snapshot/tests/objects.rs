@@ -119,6 +119,31 @@ fn photo_objects(extent: [u32; 2], objects: &[([u32; 2], [f64; 6])]) -> Document
 }
 
 #[test]
+fn shrunk_opaque_pictures_on_transparent_ground_export_as_png_jpeg_and_tiff() {
+    let extent = [195, 56];
+    let shrunk = 40. / 406.;
+    let mut document = photo_objects(extent, &[([406; 2], [shrunk, 0., 0., shrunk, 77.5, 8.])]);
+    let picture = document.artwork.objects.iter().next().unwrap().0;
+    document.artwork.objects.get_mut(picture).unwrap().image = Image::new(layer_core::color::source::rgba8_source([406; 2], |_, _| [255; 4]));
+    let mut reader = capture(document).unwrap();
+    let target = |channels| SourceInterpretation {
+        channels, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false,
+    };
+    let mut files = [(); 3].map(|()| Cursor::new(Vec::new()));
+    let [png, jpeg, tiff] = &mut files;
+    let failed = [
+        ("PNG", reader.output().write_png(png, &target(SourceChannels::Rgba), Default::default(), None)),
+        ("JPEG", reader.output().write_jpeg(jpeg, &target(SourceChannels::Rgb), Default::default(), [1.; 3], 95)),
+        ("TIFF", reader.output().write_tiff(tiff, &target(SourceChannels::Rgba), Default::default(), None)),
+    ].into_iter().filter_map(|(format, written)| written.err().map(|error| format!("{format}: {error}"))).collect::<Vec<_>>();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(files.into_iter().all(|file| decode(file.into_inner()).extent == extent));
+    let pixels = reader.read_region([0, 0, extent[0], extent[1]]).unwrap();
+    assert!(pixels.iter().any(|pixel| pixel[3] == 0.) && pixels.iter().any(|pixel| pixel[3] == 1.));
+    assert!(pixels.iter().all(|[r, g, b, a]| *a <= 1. && r.max(*g).max(*b) <= *a), "no color above its coverage");
+}
+
+#[test]
 fn export_sources_fit_one_aligned_capture_window_instead_of_the_whole_document() {
     let extent=[1024;2];
     let doc=photo_objects(extent,&vec![(extent,[1.,0.,0.,1.,0.,0.]);28]);

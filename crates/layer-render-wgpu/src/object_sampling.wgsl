@@ -90,5 +90,8 @@ fn weight(p: vec2<i32>, q: vec2<f32>) -> f32 {
     if any(id.xy>=parameters.work.zw) { return; }
     let position=id.xy+parameters.work.xy;
     let value = accumulation[position.y*parameters.window.x+position.x];
-    textureStore(output,vec2<i32>(position),value.color/max(value.weight.x,1e-30));
+    let color = value.color/max(value.weight.x,1e-30);
+    let coverage = min(color.a,1.);
+    let within = value.color.rgb<=vec3(value.color.a);
+    textureStore(output,vec2<i32>(position),vec4(select(color.rgb,min(color.rgb,vec3(coverage)),within),coverage));
 }
