@@ -29,6 +29,18 @@ pub(crate) fn marked_text(composer: &ImeComposer, text: String, selected: Range<
     edits
 }
 
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn marked_clauses(
+    composer: &ImeComposer, text: String, selected: Range<usize>, runs: &[(Range<usize>, i64, bool)], replacement: Option<Range<usize>>,
+) -> Vec<TextInput> {
+    let clause = active_clause_range(selected.clone(), ctk_runtime::ime::utf16_len(&text), runs);
+    let mut edits = marked_text(composer, text, clause.clone(), replacement);
+    if clause != selected {
+        edits.push(TextInput::Edit(ImeEdit::SelectPreedit(selected)));
+    }
+    edits
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn document_substring(composer: &ImeComposer, proposed: Range<usize>) -> Option<(String, Range<usize>)> {
     if proposed.start == NOT_FOUND {
@@ -364,6 +376,24 @@ mod tests {
         assert_eq!(active_clause_range(9..9, 9, &[(0..2, 1, false), (2..5, 2, false), (5..9, 1, false)]), 2..5);
         assert_eq!(active_clause_range(9..9, 9, &[(0..5, 1, false), (5..9, 1, true)]), 5..9);
         assert_eq!(active_clause_range(2..5, 9, &[]), 2..5);
+    }
+
+    #[test]
+    fn stepping_through_clauses_answers_with_the_caret_the_input_method_set() {
+        let mut composer = ImeComposer::default();
+        composer.set_state(ImeCursorState { enabled: true, surrounding_text: "あ".into(), cursor_byte: 3, anchor_byte: 3, ..Default::default() });
+        let mut step = |caret: usize, clause: Range<usize>| {
+            let runs = [(0..clause.start, 1, false), (clause.clone(), 2, false), (clause.end..9, 1, false)];
+            let inputs = marked_clauses(&composer, "私は学校に行きます".into(), caret..caret, &runs, None);
+            let drawn = routed(&mut composer, inputs).remove(0).preedit_cursor;
+            let echo = ImeCursorState { composing: true, ..composer.state().clone() };
+            assert!(!composer.set_state(echo).changed);
+            assert_eq!((composer.selected_range_utf16(), composer.marked_range_utf16()), (caret + 1..caret + 1, Some(1..10)));
+            assert_eq!(drawn, Some((3 * clause.start as i32, 3 * clause.end as i32)), "the active clause is still drawn");
+        };
+        for (caret, clause) in [(9, 5..9), (5, 2..5), (2, 0..2), (5, 2..5)] { step(caret, clause); }
+        let _ = routed(&mut composer, vec![unmark_text()]);
+        assert_eq!(composer.selected_range_utf16(), 10..10);
     }
 
     #[test]

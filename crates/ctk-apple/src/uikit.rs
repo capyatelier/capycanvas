@@ -393,17 +393,9 @@ define_class!(
 
         #[unsafe(method(setAttributedMarkedText:selectedRange:))]
         fn set_attributed_marked_text(&self, marked_text: Option<&NSAttributedString>, selected: NSRange) {
-            let (text, active) = match marked_text {
-                Some(attributed) => {
-                    let text = attributed.string().to_string();
-                    let runs = text_input::attributed_marked_runs(attributed);
-                    let active = text_input::active_clause_range(selected.location..selected.end(), ctk_runtime::ime::utf16_len(&text), &runs);
-                    (text, active)
-                }
-                None => (String::new(), 0..0),
-            };
+            let (text, runs) = marked_text.map(|marked| (marked.string().to_string(), text_input::attributed_marked_runs(marked))).unwrap_or_default();
             with_state(|state| {
-                let inputs = text_input::marked_text(state.ime(), text, active, None);
+                let inputs = text_input::marked_clauses(state.ime(), text, selected.location..selected.end(), &runs, None);
                 state.text_input(inputs);
             });
         }

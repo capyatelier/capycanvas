@@ -6,6 +6,7 @@ use ctk::{ImeCursorState, ImeEvent};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImeEdit {
     Preedit { text: String, cursor: Option<Range<usize>> },
+    SelectPreedit(Range<usize>),
     Commit(String),
     DeleteSurrounding { before: usize, after: usize },
     ComposeAgain(Range<usize>),
@@ -61,6 +62,7 @@ pub struct ImeComposer {
     state: ImeCursorState,
     preedit: String,
     preedit_cursor: Option<Range<usize>>,
+    preedit_selection: Option<Range<usize>>,
     composed_again: Option<Range<usize>>,
     settled: DocEcho,
     pending: VecDeque<DocEcho>,
@@ -145,6 +147,11 @@ impl ImeComposer {
                 let cursor = cursor.map(|range| utf16_to_byte(&text, range.start)..utf16_to_byte(&text, range.end));
                 self.over_composed_again(preedit_event(text, cursor))
             }
+            ImeEdit::SelectPreedit(range) => {
+                let at = |offset| utf16_to_byte(&self.preedit, offset);
+                self.preedit_selection = Some(at(range.start)..at(range.end));
+                return None;
+            }
             ImeEdit::Commit(text) => self.over_composed_again(ImeEvent { commit: Some(text), ..ImeEvent::default() }),
             ImeEdit::DeleteSurrounding { before, after } => {
                 let (start, end) = self.selection();
@@ -208,7 +215,7 @@ impl ImeComposer {
     pub fn selected_range_utf16(&self) -> Range<usize> {
         let (start, end) = self.selection();
         let text = &self.state.surrounding_text;
-        match (&self.preedit_cursor, self.preedit.is_empty()) {
+        match (self.preedit_selection.as_ref().or(self.preedit_cursor.as_ref()), self.preedit.is_empty()) {
             (Some(cursor), false) => {
                 let base = utf16_len(&text[..start]);
                 base + utf16_len(&self.preedit[..cursor.start])..base + utf16_len(&self.preedit[..cursor.end])
@@ -255,6 +262,7 @@ impl ImeComposer {
     fn clear_preedit(&mut self) {
         self.preedit.clear();
         self.preedit_cursor = None;
+        self.preedit_selection = None;
     }
 
     fn apply(&mut self, event: &ImeEvent) {

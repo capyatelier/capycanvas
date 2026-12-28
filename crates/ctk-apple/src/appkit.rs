@@ -352,13 +352,8 @@ define_class!(
                 .downcast_ref::<NSAttributedString>()
                 .map(text_input::attributed_marked_runs)
                 .unwrap_or_default();
-            let active = text_input::active_clause_range(
-                selected_range.location..selected_range.end(),
-                ctk_runtime::ime::utf16_len(&text),
-                &runs,
-            );
             with_state(|state| {
-                let inputs = text_input::marked_text(state.ime(), text, active, Some(replacement));
+                let inputs = text_input::marked_clauses(state.ime(), text, selected_range.location..selected_range.end(), &runs, Some(replacement));
                 state.text_input(inputs);
             });
         }
