@@ -762,15 +762,9 @@ impl<P: Parked> DocumentWindow<P> {
             next.initialize_document_location(open.location)?;
         }
         next.set_document_replacement(false);
-        let inherited = next.inherit_window_state(&host.session)?;
+        let inherited = next.inherit_window_and_tools(&host.session)?;
         host.publish_change(inherited);
-        if restored {
-            let editing = next.restore_editing(host.session.editing_state())?;
-            host.publish_change(editing);
-        } else {
-            next.inherit_initial_drawing_tools(&host.session)?;
-            next.inherit_new_drawing_name(&host.session);
-        }
+        if !restored { next.inherit_new_drawing_name(&host.session); }
         if !begin_commit() {
             return Err("Document operation cancelled".into());
         }

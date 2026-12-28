@@ -354,7 +354,7 @@ fn portable_colors_follow_documents_workspaces_brushes_and_samples() {
     let encoded = serde_json::to_vec(&capture).unwrap();
     for space in RgbSpace::ALL {
         let mut c = make(space);
-        c.inherit_initial_drawing_tools(&s).unwrap();
+        c.inherit_window_and_tools(&s).unwrap();
         let revision = c.engine.document().revision;
         assert_eq!(c.state.colors.definition(), definition);
         assert_eq!(c.state.colors.rgb_space(), space);

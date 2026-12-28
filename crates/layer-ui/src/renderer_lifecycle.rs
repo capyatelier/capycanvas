@@ -459,31 +459,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(transition.merged(self.changed(regions::ALL, true)))
     }
 
-    pub fn inherit_restored_window_state(&mut self, previous: &Self) -> Result<UiChange, String> {
+    pub fn inherit_window_and_tools(&mut self, previous: &Self) -> Result<UiChange, String> {
         self.papers.inherit(&previous.papers);
         let editing = self.restore_editing(previous.editing_state())?;
-        let change = editing.merged(self.inherit_window_state(previous)?);
-        self.switch_contacts = Default::default();
-        Ok(change)
+        Ok(editing.merged(self.inherit_window_state(previous)?))
     }
 
-    /// Initialize a newly opened drawing from the current painting tools. Do
-    /// not call when reactivating a parked drawing: it owns its existing tools.
-    pub fn inherit_initial_drawing_tools(&mut self, previous: &Self) -> Result<(), String> {
-        let destination = self.engine.document().composition().color.space;
-        let transform = previous.engine.document().composition().color.space.linear_transform(destination);
-        let mut brush = previous.engine.configured_brush().clone();
-        let secondary = &mut brush.color_dynamics.secondary_color_rgba_linear;
-        let rgb = layer_core::color::rgb::apply(transform, [secondary[0],secondary[1],secondary[2]].map(f64::from));
-        secondary[..3].copy_from_slice(&rgb.map(|v|v as f32));
-        previous.state.colors.load_paint(&mut brush, destination)?;
-        self.engine.set_brush(brush).map_err(error)?;
-        self.state.brush = previous.state.brush.clone();
-        self.state.colors = previous.state.colors.clone();
-        self.state.color_library = previous.state.color_library.clone();
-        self.state.colors.set_rgb_space(destination)?;
-        self.state.colors.set_document_depth(self.engine.document().composition().color.depth)?;
-        self.apply_brush()
+    pub fn inherit_restored_window_state(&mut self, previous: &Self) -> Result<UiChange, String> {
+        let change = self.inherit_window_and_tools(previous)?;
+        self.switch_contacts = Default::default();
+        Ok(change)
     }
 
     pub fn rendering_suspended(&self) -> bool {

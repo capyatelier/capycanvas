@@ -4224,6 +4224,34 @@ mod tests {
     }
 
     #[test]
+    fn a_new_drawing_starts_with_the_current_brush_color_and_palette() {
+        let dir = std::env::temp_dir().join(format!("capy-new-drawing-tools-{}", layer_core::PortableId::random()));
+        let mut owner = Fixture::web_with_services(layer_host::StorageRoots::within(&dir), Arc::new(ctk_headless::HeadlessServices::default()), false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        let red = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.8, 0.1, 0.2, 1.]).unwrap();
+        let pen = layer_core::DefaultBrushPreset::GPen as u32;
+        owner.dispatch(UiAction::SelectBrush { id: pen });
+        owner.dispatch(UiAction::SetBrushSize { value: 47. });
+        owner.dispatch(UiAction::Color { action: layer_ui::ColorAction::Definition { color: red } });
+        owner.dispatch(UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::SelectPalette { id: 2 } } });
+        settle(&mut owner, "brush, color and palette chosen", |o| {
+            let chosen = o.runtime().session.editing_state();
+            (chosen.preset, chosen.colors.definition(), chosen.color_library.active) == (pen, red, 2)
+        });
+        let current = owner.runtime().session.editing_state();
+
+        let drawing = layer_core::Document::new(
+            layer_core::PortableId::random(), 64, 64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        owner.app_mut().rt.adopt_project(drawing, None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_eq!(owner.runtime().session.editing_state(), current);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_as_writes_provisional_fallback_without_gpu_or_on_loss_and_replaces_it_on_next_gpu_save() {
         use layer_core::authored::{Affine64, vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject}};
         use layer_core::package::{ImmutableBacking, archive::Directory, codec::{OpenOutcome, PreparedPackage}};
