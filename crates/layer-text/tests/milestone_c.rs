@@ -2646,3 +2646,78 @@ fn vertical_column_middle_sideways_and_mixed_size_alignments() {
     assert!((p_jp_mid - 170.0).abs() < 0.1, "vertical path upright centered at 170, got {p_jp_mid}");
     assert!((p_v_band_mid - 170.0).abs() < 0.1, "vertical path sideways centered at 170, got {p_v_band_mid}");
 }
+
+#[test]
+fn explicit_default_16px_reading_style_uses_16px_em_room_and_overhang() {
+    let mut specs = Vec::new();
+    for ch in ['あ', '東', '台', 'と', 'う', 'き', 'ㄊ', 'ㄞ', 'ˊ'] {
+        specs.push(SyntheticGlyphSpec {
+            ch,
+            h_adv: 1000,
+            v_adv: 1000,
+            rect: Some([100, 0, 900, 800]),
+        });
+    }
+    let ttf = build_synthetic_ttf(
+        &SyntheticFontOpts {
+            family: "Ruby16".into(),
+            include_vmtx: true,
+            ..Default::default()
+        },
+        &specs,
+    );
+    let mut fonts = MemoryFontSource::new();
+    fonts.add_font_bytes(ttf, 0, Some("ruby16"), FontOrigin::Library, false);
+
+    let make_story = |text: &str, range: TextRange, pair_text: &str, layout: ReadingLayout, explicit_size: Option<f64>| {
+        Story {
+            text: Arc::from(text),
+            fonts: vec![FontDescriptor::new(vec![Arc::from("Ruby16")])].into(),
+            chars: vec![
+                CharStyle { face: 0, size: Some(20.0), language: Some(Arc::from("ja")), ..CharStyle::default() },
+                CharStyle { face: 0, size: explicit_size, language: Some(Arc::from("ja")), ..CharStyle::default() },
+            ].into(),
+            paragraphs: vec![ParagraphStyle::default()].into(),
+            runs: vec![(text.len() as u64, 0)].into(),
+            para_rows: vec![(0, 0)].into(),
+            spans: vec![Span {
+                mark: 1,
+                range,
+                body: SpanBody::Reading(ReadingSpan {
+                    pairs: Box::from([ReadingPair { base_len: range.len, text: Arc::from(pair_text) }]),
+                    layout: Some(layout),
+                    style: Some(1),
+                    side: None,
+                    overhang: None,
+                }),
+            }].into(),
+            writing: Some(WritingMode::HorizontalTb),
+            next_mark: Some(2),
+        }
+    };
+
+    let mut composer = Composer::new();
+    let mut work = Work::default();
+    let compose = |composer: &mut Composer, work: &mut Work<'_>, story: Story| {
+        let Outcome::Ready(prop) = composer.compose(&ComposeInput::new(Arc::new(story), Arc::new(Frame::point())), &fonts, work) else {
+            panic!("expected Ready");
+        };
+        prop.result
+    };
+
+    let zh_omitted = compose(&mut composer, &mut work, make_story("台あ", TextRange::new(0, 3), "ㄊㄞˊ", ReadingLayout::Zhuyin, None));
+    let zh_explicit = compose(&mut composer, &mut work, make_story("台あ", TextRange::new(0, 3), "ㄊㄞˊ", ReadingLayout::Zhuyin, Some(16.0)));
+    assert_eq!(zh_omitted, zh_explicit, "omitted S3 size on Zhuyin reading must match explicit 16 px");
+    let base_a = zh_omitted.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == 3).unwrap();
+    assert!((base_a.origin[0] - 36.0).abs() < 0.1, "Zhuyin reserved room must be 20 + 16 = 36 px, got {}", base_a.origin[0]);
+    let zh_aux: Vec<_> = zh_omitted.clusters.iter().filter(|c| c.source.aux.is_some()).collect();
+    assert!(zh_aux.len() >= 2);
+    let pitch = (zh_aux[1].origin[1] - zh_aux[0].origin[1]).abs();
+    assert!((pitch - 16.0).abs() < 0.1, "Zhuyin stack step must be 16 px, got {pitch}");
+
+    let ap_omitted = compose(&mut composer, &mut work, make_story("あ東あ", TextRange::new(3, 3), "とうき", ReadingLayout::Apart, None));
+    let ap_explicit = compose(&mut composer, &mut work, make_story("あ東あ", TextRange::new(3, 3), "とうき", ReadingLayout::Apart, Some(16.0)));
+    assert_eq!(ap_omitted, ap_explicit, "omitted S3 size on Apart reading must match explicit 16 px");
+    let ap_a2 = ap_omitted.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == 6).unwrap();
+    assert!((ap_a2.origin[0] - 52.0).abs() < 0.1, "Apart overhang at 16 px borrows 8 px per side (20 + 32 = 52 px), got {}", ap_a2.origin[0]);
+}

@@ -278,7 +278,7 @@ pub fn shape_paragraph_annotations(
                 inherited
             };
 
-            let reading_em = reading_style.size.unwrap_or(8.0) * shrink;
+            let reading_em = reading_style.size.unwrap_or(16.0) * shrink;
             let reading_writing = match layout {
                 ReadingLayout::Zhuyin => WritingMode::HorizontalTb,
                 ReadingLayout::Apart | ReadingLayout::Together => writing,
