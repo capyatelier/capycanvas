@@ -1953,3 +1953,376 @@ fn a_drawing_with_finished_words_reopens_with_its_undo_steps() {
         assert_eq!((reopened.undo_len(), reopened.redo_len()), (s.engine.undo_len(), 0), "{name}");
     }
 }
+
+fn steady_balloon(shape: BalloonShape, keep_fit: bool) -> (UiSession<Recorder>, OccurrenceHandle, ItemId, ItemId) {
+    let mut s = typing_session_sized(900, 600);
+    invoke(&mut s, CommandId::Balloon);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape } }).unwrap();
+    drag_canvas(&mut s, 10, [180.0, 140.0], [460.0, 280.0]);
+    write(&mut s, "Hello there my friend");
+    text(&mut s, TextAction::Done);
+    let (layer, pid, _) = balloon_paths(&s).remove(0);
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let tid = super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap();
+    if keep_fit {
+        s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+        lay_out(&mut s);
+    }
+    (s, layer, pid, tid)
+}
+
+fn balloon_result_matches_live_outline(s: &UiSession<Recorder>, layer: OccurrenceHandle, pid: ItemId, tid: ItemId, tag: &str) {
+    let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+    let text = obj.text_item(tid).unwrap();
+    let TextState::Editable { story, frame, result: Some(shown_res) } = text.state() else { panic!("{tag}: missing editable balloon text") };
+    let area = super::text_balloon::area_sources_for(obj, tid, frame, text.placement, &text.links, None);
+    let layout = s.text_layout_ref().unwrap();
+    let layer_text::Outcome::Ready(expected) = super::text_balloon::compose_with_area(&**layout, story, frame, area.as_ref(), text.placement, 0, false) else {
+        panic!("{tag}: expected layout ready");
+    };
+    assert_eq!(shown_res.clusters.len(), expected.result.clusters.len(), "{tag}: cluster count mismatch");
+    for (i, (a, b)) in shown_res.clusters.iter().zip(&expected.result.clusters).enumerate() {
+        let dx = (a.origin[0] - b.origin[0]).abs();
+        let dy = (a.origin[1] - b.origin[1]).abs();
+        assert!(dx < 0.25 && dy < 0.25, "{tag}: cluster {i} belongs to another outline: shown={:?} expected={:?}", a.origin, b.origin);
+    }
+    if s.selected_single_balloon().is_some_and(|(l, p, ..)| l == layer && p == pid) {
+        let path = obj.path_item(pid).unwrap();
+        let recipe = path.balloon.as_deref().unwrap();
+        let body = recipe.body(1).unwrap();
+        let scene = s.engine.document().scene();
+        let to_canvas = super::transform_frame::translation(scene.occurrence_offset64(layer))
+            .compose(obj.outer_placement(pid).unwrap());
+        let to_logical = s.document_to_logical();
+        let [x, y, w, h] = [
+            body.pin[0] + (body.frame[0] - body.pin[0]) * body.scale,
+            body.pin[1] + (body.frame[1] - body.pin[1]) * body.scale,
+            body.frame[2] * body.scale,
+            body.frame[3] * body.scale,
+        ];
+        let expected_corners: Vec<[f32; 2]> = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+            .into_iter()
+            .map(|q| {
+                let [cx, cy] = to_canvas.map(q);
+                to_logical(Point { x: cx as f32, y: cy as f32 })
+            })
+            .collect();
+        let mut segs = Vec::new();
+        s.append_balloon_overlay(&mut segs);
+        let frame_segs: Vec<_> = segs.iter().filter(|seg| seg.marker == 0.0).collect();
+        assert_eq!(frame_segs.len(), 4, "{tag}: overlay frame has 4 edges");
+        for (i, seg) in frame_segs.iter().enumerate() {
+            let exp_from = expected_corners[i];
+            let exp_to = expected_corners[(i + 1) % 4];
+            assert!(
+                (seg.from[0] - exp_from[0]).abs() < 0.5
+                    && (seg.from[1] - exp_from[1]).abs() < 0.5
+                    && (seg.to[0] - exp_to[0]).abs() < 0.5
+                    && (seg.to[1] - exp_to[1]).abs() < 0.5,
+                "{tag}: overlay edge {i} disagrees with live outline"
+            );
+        }
+    }
+}
+
+fn send_balloon_pen(s: &mut UiSession<Recorder>, tick: u64, phase: PenPhase, doc: [f64; 2], pressure: f32) {
+    let mut e = event(s, tick, phase, pressure);
+    e.surface_position = surface_at(s, doc);
+    s.pen(e);
+    s.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
+}
+
+#[test]
+fn balloon_handle_and_reshape_drags_keep_words_and_outline_from_one_layout() {
+    for (keep_fit, fit_tag) in [(true, "keep"), (false, "grow")] {
+        for (handle_corner, drag_dx, drag_dy, handle_tag) in [([1, 0], -130.0, 0.0, "right"), ([1, 1], -110.0, 45.0, "corner")] {
+            for delay in [0usize, 1, 3] {
+                let (mut s, layer, pid, tid) = steady_balloon(BalloonShape::Oval, keep_fit);
+                let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+                let steps0 = s.engine.undo_len();
+                let (_, _, path, to_canvas) = s.selected_single_balloon().unwrap();
+                let start = super::text_balloon::balloon_handles(&path, 1, to_canvas)
+                    .into_iter()
+                    .find(|h| h.kind == super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: handle_corner })
+                    .unwrap()
+                    .canvas_point;
+
+                let mut inflight: std::collections::VecDeque<(usize, TextLayoutJob)> = std::collections::VecDeque::new();
+                let total_moves = 8usize;
+                send_balloon_pen(&mut s, 100, PenPhase::Down, start, 0.5);
+                let body_width = |obj: &VectorObject| {
+                    let b = obj.path_item(pid).unwrap().balloon.as_deref().unwrap().body(1).unwrap();
+                    b.frame[2] * b.scale
+                };
+                let mut seen_first_update_during_drag = false;
+                let mut last_width = body_width(&before);
+
+                for step in 1..=total_moves {
+                    let t = step as f64 / total_moves as f64;
+                    let pt = [start[0] + drag_dx * t, start[1] + drag_dy * t];
+                    send_balloon_pen(&mut s, 100 + step as u64, PenPhase::Move, pt, 0.5);
+                    balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("{fit_tag}/{handle_tag}/d{delay}/move{step}"));
+
+                    if inflight.is_empty() && let Some(job) = s.take_text_layout() {
+                        inflight.push_back((step + delay, job));
+                    }
+                    while inflight.front().is_some_and(|(due, _)| *due <= step) {
+                        let (_, job) = inflight.pop_front().unwrap();
+                        s.finish_text_layout(job.run()).unwrap();
+                        balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("{fit_tag}/{handle_tag}/d{delay}/reply{step}"));
+                        let live_w = body_width(s.engine.document().scene().vector_layer(layer).unwrap());
+                        if (live_w - last_width).abs() > 0.5 {
+                            seen_first_update_during_drag = true;
+                        }
+                        assert!(live_w <= last_width + 0.5, "{fit_tag}/{handle_tag}/d{delay}: width jumped backwards {last_width} -> {live_w}");
+                        last_width = live_w;
+                        if let Some(job) = s.take_text_layout() {
+                            inflight.push_back((step + delay.max(1), job));
+                        }
+                    }
+                }
+                assert!(seen_first_update_during_drag, "{fit_tag}/{handle_tag}/d{delay}: drag must update while pen is still moving");
+
+                let end_pt = [start[0] + drag_dx, start[1] + drag_dy];
+                send_balloon_pen(&mut s, 100 + total_moves as u64 + 1, PenPhase::Up, end_pt, 0.5);
+                balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("{fit_tag}/{handle_tag}/d{delay}/up"));
+                while let Some((_, job)) = inflight.pop_front() {
+                    s.finish_text_layout(job.run()).unwrap();
+                    balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("{fit_tag}/{handle_tag}/d{delay}/drain"));
+                }
+                lay_out(&mut s);
+                balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("{fit_tag}/{handle_tag}/d{delay}/final"));
+                assert_eq!(s.engine.undo_len(), steps0 + 1, "{fit_tag}/{handle_tag}/d{delay}: one undo step");
+                invoke(&mut s, CommandId::Undo);
+                assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+            }
+        }
+    }
+
+    for delay in [1usize, 3] {
+        let (mut s, layer, pid, tid) = steady_balloon(BalloonShape::Oval, true);
+        let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let steps0 = s.engine.undo_len();
+        invoke(&mut s, CommandId::EditPoints);
+        let curve = s.balloon_body_curve(layer).unwrap();
+        let anchor_local = curve.path_item(pid).unwrap().geometry.subpaths()[0].anchor(0).point();
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        let anchor = curve.transform().map(anchor_local);
+        let start = [anchor[0] + ox, anchor[1] + oy];
+        let mut inflight: std::collections::VecDeque<(usize, TextLayoutJob)> = std::collections::VecDeque::new();
+        send_balloon_pen(&mut s, 300, PenPhase::Down, start, 0.5);
+        for step in 1..=6usize {
+            let pt = [start[0] - 12.0 * step as f64, start[1]];
+            send_balloon_pen(&mut s, 300 + step as u64, PenPhase::Move, pt, 0.5);
+            balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("reshape/d{delay}/move{step}"));
+            if inflight.is_empty() && let Some(job) = s.take_text_layout() {
+                inflight.push_back((step + delay, job));
+            }
+            while inflight.front().is_some_and(|(due, _)| *due <= step) {
+                let (_, job) = inflight.pop_front().unwrap();
+                s.finish_text_layout(job.run()).unwrap();
+                balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("reshape/d{delay}/reply{step}"));
+            }
+        }
+        send_balloon_pen(&mut s, 307, PenPhase::Up, [start[0] - 72.0, start[1]], 0.5);
+        balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("reshape/d{delay}/up"));
+        while let Some((_, job)) = inflight.pop_front() {
+            s.finish_text_layout(job.run()).unwrap();
+            balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("reshape/d{delay}/drain"));
+        }
+        lay_out(&mut s);
+        assert_eq!(s.engine.undo_len(), steps0 + 1, "reshape/d{delay}: one undo step");
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+    }
+}
+
+#[test]
+fn balloon_property_scrub_keeps_words_and_outline_from_one_layout() {
+    for delay in [1usize, 3] {
+        let (mut s, layer, pid, tid) = steady_balloon(BalloonShape::Rounded, true);
+        let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let steps0 = s.engine.undo_len();
+        let tok = occurrence_token(layer);
+        let mut inflight: std::collections::VecDeque<(usize, TextLayoutJob)> = std::collections::VecDeque::new();
+        for (i, radius) in [8.0f32, 18.0, 28.0, 38.0, 48.0, 56.0].into_iter().enumerate() {
+            let phase = if i == 0 { ContactPhase::Down } else if i == 5 { ContactPhase::Up } else { ContactPhase::Move };
+            let action = Box::new(EffectAction::Set { layer: tok, key: "balloon_corner_radius".into(), value: layer_core::EffectValue::Number(radius) });
+            s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+            balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("prop/d{delay}/step{i}"));
+            if inflight.is_empty() && let Some(job) = s.take_text_layout() {
+                inflight.push_back((i + delay, job));
+            }
+            while inflight.front().is_some_and(|(due, _)| *due <= i) {
+                let (_, job) = inflight.pop_front().unwrap();
+                s.finish_text_layout(job.run()).unwrap();
+                balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("prop/d{delay}/reply{i}"));
+            }
+        }
+        while let Some((_, job)) = inflight.pop_front() {
+            s.finish_text_layout(job.run()).unwrap();
+            balloon_result_matches_live_outline(&s, layer, pid, tid, &format!("prop/d{delay}/drain"));
+        }
+        lay_out(&mut s);
+        assert_eq!(s.engine.undo_len(), steps0 + 1, "prop/d{delay}: one undo step");
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+    }
+}
+
+#[test]
+fn balloon_resize_waits_for_pending_font_on_release_and_commits_old_words_if_layout_fails() {
+    let (seeded, _, _, _) = steady_balloon(BalloonShape::Oval, true);
+
+    let pending_fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+    let mut pending = reopened_with(&seeded, &pending_fonts);
+    let (layer, pid, _) = balloon_paths(&pending).remove(0);
+    let tid = super::text_balloon::linked_text_for_body(pending.engine.document().scene().vector_layer(layer).unwrap(), pid, 1).unwrap();
+    pending.dispatch(UiAction::SelectLayer { id: occurrence_token(layer) }).unwrap();
+    invoke(&mut pending, CommandId::Move);
+    pending.select_vector_items(layer, std::collections::BTreeSet::from([pid])).unwrap();
+    let before_obj = pending.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let before_res = saved_texts(&pending)[0].3.clone();
+    let steps0 = pending.engine.undo_len();
+    let (_, _, path, to_canvas) = pending.selected_single_balloon().unwrap();
+    let start = super::text_balloon::balloon_handles(&path, 1, to_canvas)
+        .into_iter()
+        .find(|h| h.kind == super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] })
+        .unwrap()
+        .canvas_point;
+    let old_w = path.balloon.as_deref().unwrap().body(1).unwrap().frame[2];
+
+    let mut saw_font_wait = false;
+    for (clock, (phase, pt)) in (500u64..).zip([
+        (PenPhase::Down, start),
+        (PenPhase::Move, [start[0] - 50.0, start[1]]),
+        (PenPhase::Move, [start[0] - 110.0, start[1]]),
+        (PenPhase::Up, [start[0] - 110.0, start[1]]),
+    ]) {
+        send_balloon_pen(&mut pending, clock, phase, pt, 0.5);
+        while let Some(job) = pending.take_text_layout() {
+            let reply = job.run();
+            saw_font_wait |= reply.waits_for_fonts();
+            pending.finish_text_layout(reply).unwrap();
+        }
+    }
+    assert!(saw_font_wait, "pending font reply signals wait");
+    let preview_w = pending.engine.document().scene().vector_layer(layer).unwrap()
+        .path_item(pid).unwrap().balloon.as_deref().unwrap().body(1).unwrap().frame[2];
+    assert!(preview_w < old_w - 90.0, "outline followed handle while font was pending: {old_w} -> {preview_w}");
+    assert_eq!(saved_texts(&pending)[0].3, before_res, "old words stay while font is pending");
+    assert_eq!(pending.engine.undo_len(), steps0, "commit stays pending until font arrives");
+    assert!(pending.text_edits.has_pending_commit(), "pending commit waits for font");
+    assert!(pending.take_text_layout().is_none(), "does not spin before font arrives");
+
+    fetch_all(&pending_fonts);
+    pending.fonts_arrived();
+    lay_out_with(&mut pending, &pending_fonts);
+    assert_eq!(pending.engine.undo_len(), steps0 + 1, "arriving font commits outline and words in one step");
+    assert!(!pending.text_edits.has_pending(), "pending edit clears after commit");
+    assert_ne!(saved_texts(&pending)[0].3, before_res, "words are freshly laid out for the resized balloon");
+    balloon_result_matches_live_outline(&pending, layer, pid, tid, "pending-font/committed");
+    invoke(&mut pending, CommandId::Undo);
+    assert_eq!(pending.engine.document().scene().vector_layer(layer).unwrap(), &before_obj);
+
+    let document = package_roundtrip(seeded.engine.document());
+    let mut failing = launched(UiSession::from_project(Recorder::default(), document, None, [800, 600], Platform::Gtk).unwrap());
+    let failing_layout = Answering(Typesetter::new(FONTS.clone()), |_| Some(layer_text::Outcome::Failed(layer_text::ComposeError::InvalidStory("unavailable"))));
+    failing.install_text_layout(&(Arc::new(failing_layout) as Arc<dyn TextLayout>));
+    let (f_layer, f_pid, _) = balloon_paths(&failing).remove(0);
+    failing.dispatch(UiAction::SelectLayer { id: occurrence_token(f_layer) }).unwrap();
+    invoke(&mut failing, CommandId::Move);
+    failing.select_vector_items(f_layer, std::collections::BTreeSet::from([f_pid])).unwrap();
+    let f_before_res = saved_texts(&failing)[0].3.clone();
+    let f_steps = failing.engine.undo_len();
+    let (_, _, f_path, f_to_canvas) = failing.selected_single_balloon().unwrap();
+    let f_start = super::text_balloon::balloon_handles(&f_path, 1, f_to_canvas)
+        .into_iter()
+        .find(|h| h.kind == super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] })
+        .unwrap()
+        .canvas_point;
+    let f_old_w = f_path.balloon.as_deref().unwrap().body(1).unwrap().frame[2];
+    for (clock, (phase, pt)) in (600u64..).zip([
+        (PenPhase::Down, f_start),
+        (PenPhase::Move, [f_start[0] - 50.0, f_start[1]]),
+        (PenPhase::Move, [f_start[0] - 90.0, f_start[1]]),
+        (PenPhase::Up, [f_start[0] - 90.0, f_start[1]]),
+    ]) {
+        send_balloon_pen(&mut failing, clock, phase, pt, 0.5);
+        while let Some(job) = failing.take_text_layout() {
+            let reply = job.run();
+            assert!(!reply.waits_for_fonts(), "failed layout does not wait for fonts");
+            failing.finish_text_layout(reply).unwrap();
+        }
+    }
+    let f_new_w = failing.engine.document().scene().vector_layer(f_layer).unwrap()
+        .path_item(f_pid).unwrap().balloon.as_deref().unwrap().body(1).unwrap().frame[2];
+    assert_eq!(failing.engine.undo_len(), f_steps + 1, "unlayoutable words commit resized outline in one step");
+    assert_eq!(saved_texts(&failing)[0].3, f_before_res, "unlayoutable words keep old result");
+    assert!(f_new_w < f_old_w - 70.0, "outline followed handle when layout failed: {f_old_w} -> {f_new_w}");
+}
+
+#[test]
+fn balloon_drag_back_to_start_adds_no_step_and_never_flickers_undo() {
+    let (seeded, _, _, _) = steady_balloon(BalloonShape::Oval, true);
+    let mut back = reopened(&seeded);
+    let (b_layer, b_pid, _) = balloon_paths(&back).remove(0);
+    back.dispatch(UiAction::SelectLayer { id: occurrence_token(b_layer) }).unwrap();
+    invoke(&mut back, CommandId::Move);
+    back.select_vector_items(b_layer, std::collections::BTreeSet::from([b_pid])).unwrap();
+    let (_, _, b_path, b_to_canvas) = back.selected_single_balloon().unwrap();
+    let b_start = super::text_balloon::balloon_handles(&b_path, 1, b_to_canvas)
+        .into_iter()
+        .find(|h| h.kind == super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] })
+        .unwrap()
+        .canvas_point;
+    let b_steps = back.engine.undo_len();
+    let mut undo_changes = 0usize;
+    let mut last_undo = back.command(CommandId::Undo).enabled;
+    let mut check_undo = |s: &UiSession<Recorder>| {
+        let now = s.command(CommandId::Undo).enabled;
+        if now != last_undo {
+            undo_changes += 1;
+            last_undo = now;
+        }
+    };
+    for (i, (phase, pt)) in [
+        (PenPhase::Down, b_start),
+        (PenPhase::Move, [b_start[0] - 60.0, b_start[1]]),
+        (PenPhase::Move, [b_start[0] - 60.0, b_start[1]]),
+        (PenPhase::Move, b_start),
+        (PenPhase::Up, b_start),
+    ].into_iter().enumerate() {
+        send_balloon_pen(&mut back, 700 + i as u64, phase, pt, 0.5 + 0.1 * (i as f32 % 2.0));
+        check_undo(&back);
+    }
+    lay_out(&mut back);
+    check_undo(&back);
+    assert_eq!(back.engine.undo_len(), b_steps, "back to start commits no undo step");
+    assert!(undo_changes <= 1, "back to start never flickers Undo: {undo_changes}");
+}
+
+#[test]
+fn balloon_late_out_of_order_layout_reply_never_reverts_newer_outline() {
+    let (mut ooo, o_layer, o_pid, o_tid) = steady_balloon(BalloonShape::Oval, true);
+    let (_, _, o_path, o_to_canvas) = ooo.selected_single_balloon().unwrap();
+    let o_start = super::text_balloon::balloon_handles(&o_path, 1, o_to_canvas)
+        .into_iter()
+        .find(|h| h.kind == super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] })
+        .unwrap()
+        .canvas_point;
+    send_balloon_pen(&mut ooo, 900, PenPhase::Down, o_start, 0.5);
+    send_balloon_pen(&mut ooo, 901, PenPhase::Move, [o_start[0] - 40.0, o_start[1]], 0.5);
+    let job1 = ooo.take_text_layout().expect("job 1");
+    send_balloon_pen(&mut ooo, 902, PenPhase::Move, [o_start[0] - 110.0, o_start[1]], 0.5);
+    let job2 = ooo.take_text_layout().expect("job 2");
+    ooo.finish_text_layout(job2.run()).unwrap();
+    let after_job2 = ooo.engine.document().scene().vector_layer(o_layer).unwrap().clone();
+    balloon_result_matches_live_outline(&ooo, o_layer, o_pid, o_tid, "out-of-order/job2");
+    ooo.finish_text_layout(job1.run()).unwrap();
+    assert_eq!(ooo.engine.document().scene().vector_layer(o_layer).unwrap(), &after_job2, "stale reply never reverts newer balloon");
+    balloon_result_matches_live_outline(&ooo, o_layer, o_pid, o_tid, "out-of-order/stale-job1");
+    send_balloon_pen(&mut ooo, 903, PenPhase::Up, [o_start[0] - 110.0, o_start[1]], 0.5);
+    lay_out(&mut ooo);
+    balloon_result_matches_live_outline(&ooo, o_layer, o_pid, o_tid, "out-of-order/final");
+}

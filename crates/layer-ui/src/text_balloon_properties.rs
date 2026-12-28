@@ -5,16 +5,16 @@ use super::text_balloon::{
     default_corner_px, default_flow_px, default_margin_px,
     linked_text_for_body, story_em,
 };
-use super::text_layout_queue::{BalloonPendingEdit, TextEditMode};
+use super::text_layout_queue::TextEditMode;
 use layer_core::{
     EffectValue,
     authored::{
         OccurrenceHandle,
         text::{
             BalloonBodyKind, BalloonRecipe, BalloonTailKind, BlockAlign, Exclusion, Frame,
-            FrameKind, LineBreaks, Padding, TextState, WritingMode, canon_f64,
+            FrameKind, LineBreaks, Padding, WritingMode, canon_f64,
         },
-        vector::{ItemId, Record},
+        vector::ItemId,
     },
 };
 use std::sync::Arc;
@@ -452,48 +452,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         mutate: impl FnOnce(&BalloonRecipe) -> Result<BalloonRecipe, &'static str>,
     ) -> Result<(), String> {
         let base_obj = self
-            .balloons
-            .prop_preview
-            .as_ref()
-            .filter(|(l, _)| *l == layer)
-            .map(|(_, o)| o.clone())
+            .text_edits
+            .pending_balloon_base(layer)
+            .cloned()
+            .or_else(|| self.balloons.prop_preview.as_ref().filter(|(l, _)| *l == layer).map(|(_, o)| o.clone()))
             .or_else(|| self.engine.document().scene().vector_layer(layer).cloned())
             .ok_or("The vector layer was removed")?;
         let path = base_obj.path_item(pid).ok_or("Balloon missing")?;
-        let recipe = path.balloon.as_deref().ok_or("Not a balloon")?;
+        let recipe = self
+            .text_edits
+            .pending_balloon_recipe(layer, pid)
+            .or(path.balloon.as_deref())
+            .ok_or("Not a balloon")?;
         let next_recipe = mutate(recipe)?;
-        if let Some(tid) = linked_text_for_body(&base_obj, pid, body_key)
-            && !self.typing.open()
-            && let Some(Record::Text(text)) = base_obj.find(tid).and_then(|at| base_obj.record(at))
-            && let TextState::Editable { story, frame, result } = text.state()
-        {
-            let preview_upd: Vec<layer_core::authored::vector::TextUpdate> = result
-                .as_ref()
-                .map(|r| layer_core::authored::vector::TextUpdate {
-                    id: tid,
-                    story: None,
-                    frame: None,
-                    result: r.clone(),
-                    media: None,
-                    placement: None,
-                })
-                .into_iter()
-                .collect();
-            if let Ok(preview_obj) = base_obj.edit_balloon(pid, next_recipe.clone(), &preview_upd)
-                && let Ok(edit) = self.engine.document().vector_object_edit(layer, preview_obj)
-            {
-                let _ = self.engine.preview_edit(edit);
+        if !self.typing.open() {
+            let linked: Vec<_> = linked_text_for_body(&base_obj, pid, body_key).into_iter().collect();
+            if self.queue_balloon_recipe_edit(layer, pid, &linked, next_recipe.clone(), base_obj.clone(), mode, false, true)? {
+                return Ok(());
             }
-            let _ = self.queue_text_edit_with_balloon(
-                (layer, tid),
-                (**story).clone(),
-                frame.clone(),
-                text.placement,
-                mode,
-                true,
-                Some((BalloonPendingEdit::Recipe(pid, next_recipe), base_obj)),
-            )?;
-            return Ok(());
         }
         let updated = base_obj.edit_balloon(pid, next_recipe, &[])?;
         match mode {

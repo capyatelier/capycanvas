@@ -889,6 +889,19 @@ mod text_properties_tests {
     }
 
     #[test]
+    fn a_picked_color_that_a_text_already_has_still_colors_the_shape_beside_it() {
+        let [teal, rose] = [[0.1, 0.6, 0.6, 1.0], [0.95, 0.3, 0.5, 1.0]].map(|rgba| RgbColor::new(RgbSpace::Srgb, rgba).unwrap());
+        let mut s = props_session();
+        let (layer, items) = texts_beside_a_shape(&mut s);
+        for (picked, color) in [(vec![1], teal), (vec![2], rose), (vec![0, 1], teal)] {
+            s.select_vector_items(layer, picked.iter().map(|at| items[*at]).collect()).unwrap();
+            s.dispatch(pick_color(color)).unwrap();
+            lay_out(&mut s);
+        }
+        assert_eq!(colors_of(&s, layer)[..3], [Some(teal), Some(teal), Some(rose)]);
+    }
+
+    #[test]
     fn a_picked_color_replaces_the_colors_of_single_letters_and_keeps_an_edit_still_being_laid_out() {
         let teal = RgbColor::new(RgbSpace::Srgb, [0.1, 0.6, 0.6, 1.0]).unwrap();
         let mut s = props_session();

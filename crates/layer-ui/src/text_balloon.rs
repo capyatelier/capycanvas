@@ -13,7 +13,7 @@ use layer_core::{
         text::{
             BalloonBody, BalloonBodyKind, BalloonRecipe, BalloonTailKind, BlockAlign,
             Exclusion, FitMode, Frame, FrameFit, FrameKind, LineBreaks, Operand,
-            Padding, ParagraphStyle, Region, Story, TextAlign, TextResult, TextState,
+            Padding, ParagraphStyle, Region, Story, TextAlign, TextState,
         },
         vector::{
             Anchor, AnchorKind, AreaCut, BalloonLinkSpec, Cap, Fill, FillRule, ItemId, Join, Paint,
@@ -1196,6 +1196,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.balloons.last_tail = Some((layer, path_id, tail_key));
                 }
                 self.vector_taps.clear_sequence();
+                if !linked_texts.is_empty() {
+                    self.preload_text_fonts(layer, &linked_texts);
+                }
                 self.balloons.handle_drag = Some(BalloonHandleDrag {
                     layer,
                     path_id,
@@ -1303,57 +1306,62 @@ impl<R: CanvasRenderer> UiSession<R> {
                 drag.original_recipe.resize_body(body_key, final_frame)?
             }
         };
+        if drag.latest_recipe.as_ref().unwrap_or(&drag.original_recipe) == &next_recipe {
+            return Ok(());
+        }
         let layer = drag.layer;
         let path_id = drag.path_id;
         let linked = drag.linked_texts.clone();
         let preview_base = drag.original_object.clone();
         drag.latest_recipe = Some(next_recipe.clone());
-        let preview_updates: Vec<TextUpdate> = linked
-            .iter()
-            .filter_map(|&tid| {
-                let Record::Text(text) = preview_base.find(tid).and_then(|at| preview_base.record(at))? else {
-                    return None;
-                };
-                let TextState::Editable { frame, result: Some(result), .. } = text.state() else {
-                    return None;
-                };
-                let is_grow = frame.fit.is_some_and(|f| f.mode == FitMode::Grow);
-                Some(TextUpdate {
-                    id: tid,
-                    story: None,
-                    frame: is_grow.then(|| Arc::new(Frame { fit: None, ..(**frame).clone() })),
-                    result: if is_grow { Arc::new(TextResult { fit: 1.0, ..(**result).clone() }) } else { result.clone() },
-                    media: None,
-                    placement: None,
-                })
-            })
-            .collect();
-        let Ok(preview_obj) = preview_base.edit_balloon(path_id, next_recipe.clone(), &preview_updates) else {
-            return Ok(());
-        };
-        let edit = self.engine.document().vector_object_edit(layer, preview_obj).map_err(error)?;
-        self.engine.preview_edit(edit).map_err(error)?;
-        if let Some(&tid) = linked.first()
-            && let Some(Record::Text(text)) = preview_base.find(tid).and_then(|at| preview_base.record(at))
-            && let TextState::Editable { story, frame, .. } = text.state()
+        if !self.queue_balloon_recipe_edit(layer, path_id, &linked, next_recipe.clone(), preview_base.clone(), TextEditMode::Preview, true, false)?
+            && let Ok(preview_obj) = preview_base.edit_balloon(path_id, next_recipe, &[])
         {
-            let next_frame = if frame.fit.is_some_and(|f| f.mode == FitMode::Grow) {
+            let edit = self.engine.document().vector_object_edit(layer, preview_obj).map_err(error)?;
+            self.engine.preview_edit(edit).map_err(error)?;
+        }
+        self.layer_interaction.changed = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_balloon_recipe_edit(
+        &mut self,
+        layer: OccurrenceHandle,
+        path_id: ItemId,
+        linked: &[ItemId],
+        next_recipe: BalloonRecipe,
+        base_obj: VectorObject,
+        mode: TextEditMode,
+        clear_grow: bool,
+        refresh_tools: bool,
+    ) -> Result<bool, String> {
+        if self.text_layout_ref().is_none() { return Ok(false); }
+        let changes: Vec<_> = linked.iter().filter_map(|&tid| {
+            let text = base_obj.text_item(tid)?;
+            let TextState::Editable { story, frame, result: Some(_) } = text.state() else { return None };
+            let next_frame = if clear_grow && frame.fit.is_some_and(|f| f.mode == FitMode::Grow) {
                 Arc::new(Frame { fit: None, ..(**frame).clone() })
             } else {
                 frame.clone()
             };
-            self.queue_text_edit_with_balloon(
-                (layer, tid),
-                (**story).clone(),
-                next_frame,
-                text.placement,
-                TextEditMode::Preview,
-                false,
-                Some((BalloonPendingEdit::Recipe(path_id, next_recipe), preview_base)),
-            )?;
-        }
-        self.layer_interaction.changed = true;
-        Ok(())
+            Some(super::text_layout_queue::TextChange {
+                item: tid,
+                story: story.clone(),
+                frame: next_frame,
+                placement: text.placement,
+                first_baseline: None,
+            })
+        }).collect();
+        if changes.is_empty() { return Ok(false); }
+        self.queue_text_edits_with_balloon(
+            layer,
+            changes,
+            mode,
+            refresh_tools,
+            Some((BalloonPendingEdit::Recipe(path_id, next_recipe), base_obj)),
+        )?;
+        Ok(true)
     }
 
     fn finish_balloon_handle_drag(&mut self) -> Result<(), String> {
@@ -1364,15 +1372,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(&tid) = drag.linked_texts.first()
             && self.text_edits.pending_for(drag.layer, tid).is_some()
         {
-            self.commit_pending_text_edit()?;
+            if final_recipe == drag.original_recipe {
+                self.cancel_pending_text_edit();
+            } else {
+                self.commit_pending_text_edit()?;
+            }
             self.layer_interaction.changed = true;
             return Ok(());
         }
         let restore = self.engine.document().vector_object_edit(drag.layer, drag.original_object.clone()).map_err(error)?;
         self.engine.preview_edit(restore).map_err(error)?;
-        let updated = drag.original_object.edit_balloon(drag.path_id, final_recipe, &[])?;
-        let edit = self.engine.document().vector_object_edit(drag.layer, updated).map_err(error)?;
-        self.layer_edit(edit)?;
+        if final_recipe != drag.original_recipe {
+            let updated = drag.original_object.edit_balloon(drag.path_id, final_recipe, &[])?;
+            if updated != drag.original_object {
+                let edit = self.engine.document().vector_object_edit(drag.layer, updated).map_err(error)?;
+                self.layer_edit(edit)?;
+            }
+        }
         self.layer_interaction.changed = true;
         Ok(())
     }
@@ -2065,11 +2081,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         };
         let base_obj = self
-            .balloons
-            .prop_preview
-            .as_ref()
-            .filter(|(l, _)| *l == layer)
-            .map(|(_, o)| o.clone())
+            .text_edits
+            .pending_balloon_base(layer)
+            .cloned()
+            .or_else(|| self.balloons.prop_preview.as_ref().filter(|(l, _)| *l == layer).map(|(_, o)| o.clone()))
             .or_else(|| self.engine.document().scene().vector_layer(layer).cloned())
             .ok_or("The vector layer was removed")?;
         let orig_path = base_obj.path_item(pid).ok_or("Balloon missing")?;
@@ -2114,39 +2129,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Ok(r) = res { next_recipe = r; }
             }
         }
-        let linked = linked_text_for_body(&base_obj, pid, body_key);
-        if let Some(tid) = linked
-            && let Some(Record::Text(text)) = base_obj.find(tid).and_then(|at| base_obj.record(at))
-            && let TextState::Editable { story, frame, result: Some(result) } = text.state()
-        {
-            let is_grow = frame.fit.is_some_and(|f| f.mode == FitMode::Grow);
-            let next_frame = if is_grow {
-                Arc::new(Frame { fit: None, ..(**frame).clone() })
-            } else {
-                frame.clone()
-            };
-            let preview_upd = vec![TextUpdate {
-                id: tid,
-                story: None,
-                frame: is_grow.then(|| next_frame.clone()),
-                result: if is_grow { Arc::new(TextResult { fit: 1.0, ..(**result).clone() }) } else { result.clone() },
-                media: None,
-                placement: None,
-            }];
-            if let Ok(preview_obj) = base_obj.edit_balloon(pid, next_recipe.clone(), &preview_upd)
-                && let Ok(edit) = self.engine.document().vector_object_edit(layer, preview_obj)
-            {
-                let _ = self.engine.preview_edit(edit);
-            }
-            let _ = self.queue_text_edit_with_balloon(
-                (layer, tid),
-                (**story).clone(),
-                next_frame,
-                text.placement,
-                mode,
-                false,
-                Some((BalloonPendingEdit::Recipe(pid, next_recipe), base_obj)),
-            )?;
+        let linked: Vec<_> = linked_text_for_body(&base_obj, pid, body_key).into_iter().collect();
+        if self.queue_balloon_recipe_edit(layer, pid, &linked, next_recipe.clone(), base_obj.clone(), mode, true, false)? {
             return Ok(());
         }
         let updated = base_obj.edit_balloon(pid, next_recipe, &[])?;
