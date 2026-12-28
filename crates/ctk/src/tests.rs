@@ -3599,6 +3599,61 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
 }
 
 #[test]
+fn tooltip_reconcile_never_shows_a_tooltip_for_a_gone_target() {
+    use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
+    let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let mut comps = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(ToyComponent::Button(ToyButton {
+        tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
+    }));
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    let empty_hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    let sample = Some([20.0, 20.0]);
+    let mk_ctx = || ToyCtx {
+        button_radius: 1,
+        slider_radius: 1,
+        slider: crate::Presence::Hidden,
+        label: "Go",
+        button_offset: [0.0; 2],
+        root_a11y: accesskit::NodeId(1),
+        routed_events: 0,
+    };
+
+    shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &hits, false, sample, Some(mouse),
+        crate::KeyModifiers::default(), &[], 1, 10, &style, |_| Some("Tip".into()));
+    let due = shell.popups.next_timer_ns().unwrap();
+    assert!(!shell.reconcile_tooltip(&comps, &hits));
+    assert_eq!(shell.popups.next_timer_ns(), Some(due));
+    assert!(!shell.reconcile_tooltip(&comps, &empty_hits));
+    assert!(shell.popups.next_timer_ns().is_none());
+    let ticked = crate::dispatch_timers(&mut comps, &mut shell, due, &style, |_| mk_ctx());
+    assert!(!ticked.popup_changed && shell.popups.tooltip().is_none());
+
+    assert!(shell.open_tooltip(ToyTarget::ButtonHit(7), "Held".into(), rect, &style, due + 1));
+    assert!(shell.popups.tooltip().is_some());
+    assert!(!shell.reconcile_tooltip(&comps, &hits));
+    assert!(shell.reconcile_tooltip(&comps, &empty_hits));
+    assert!(shell.popups.tooltip().is_none());
+
+    let mut item = crate::PopupItemSpec::command("Dry media", Some(1u32));
+    item.tooltip = Some(crate::TooltipContent::titled("Dry media", "Graphite simulation."));
+    let menu_style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
+    shell.popups.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
+    shell.popups.open_menu("Type", "Type".into(), vec![vec![item]], rect, &menu_style, due + 10);
+    let pane = shell.popups.root_menu().unwrap().placed_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
+    let row = shell.popups.root_menu().unwrap().items[0].rect;
+    shell.popup_pointer_motion([pane.x + row.x + row.width * 0.5, pane.y + row.y + row.height * 0.5], &style, due + 20);
+    assert!(shell.popups.tick_tooltip(due + 20 + crate::TOOLTIP_DELAY_NS, &style));
+    assert!(!shell.reconcile_tooltip(&comps, &empty_hits));
+    assert!(shell.popups.tooltip().is_some());
+}
+
+#[test]
 fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() {
     use crate::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(

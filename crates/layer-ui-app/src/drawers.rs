@@ -3464,4 +3464,207 @@ mod tests {
         assert_ne!(session.state().brush.tool, tool_before, "next click on the docked tool works normally");
     }
 
+    #[test]
+    fn tooltip_never_outlives_or_appears_after_its_button_disappears() {
+        use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
+        use ctk::{KeyModifiers, MouseButton, PointerSource};
+        use ctk_scene::Rect;
+        use layer_ui::{
+            CommandId, CustomizationAction, Panel, QuickMenuAction, QuickMenuNewTab,
+            STARTER_QUICK_MENU_ID, ToolbarControl, UiAction,
+        };
+
+        let vp = [1280.0, 800.0];
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        let sample = |pt: [f32; 2]| Some((pt, mouse, KeyModifiers::default()));
+
+        let build_present = |host: &mut WorkspaceHost, seq: &mut u64, t: u64| {
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            *seq += 1;
+            host.record_submitted_scene(*seq);
+            host.ack_scene_presented(*seq);
+        };
+
+        let find_add_tools = |host: &WorkspaceHost| -> Option<Rect> {
+            let layout = host.latest_layout();
+            layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(_)))
+                    && matches!(
+                        layout.parts.panel(*hit),
+                        Some((_, PanelPart::Action { action: UiAction::Customize { action: CustomizationAction::InsertTools { .. } }, .. }))
+                    ))
+                .then_some(*r)
+            })
+        };
+
+        for armed_only in [true, false] {
+            let mut session = make_session();
+            session.set_viewport(vp, [1280, 800]).unwrap();
+            let mut host = WorkspaceHost::new();
+            let mut snap_seq = 0u64;
+            let mut scene_seq = 0u64;
+            let mut snapshot = snap(&mut session, None, snap_seq);
+            host.update_snapshot(snapshot.clone(), 0);
+            build_present(&mut host, &mut scene_seq, 0);
+
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::AddTab { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuNewTab::NewToolbar },
+            }).unwrap();
+            let empty_tab = session.state().settings
+                .effective_quick_menus(session.localization())
+                .iter()
+                .find(|m| m.id == STARTER_QUICK_MENU_ID)
+                .unwrap()
+                .tabs
+                .last()
+                .unwrap()
+                .key();
+            let toolbar_id = match empty_tab {
+                layer_ui::QuickMenuTabKey::Toolbar { id } => id,
+                _ => panic!("expected toolbar tab"),
+            };
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(empty_tab), origin: Some([640.0, 400.0]) },
+            }).unwrap();
+            snap_seq += 1;
+            snapshot = snap(&mut session, Some(&snapshot), snap_seq);
+            host.update_snapshot(snapshot.clone(), 10_000_000);
+            build_present(&mut host, &mut scene_seq, 10_000_000);
+
+            let add_rect = find_add_tools(&host).expect("Add Tools button");
+            let rest_pt = [add_rect.x + add_rect.width * 0.5, add_rect.y + add_rect.height * 0.5];
+            let _ = host.presented_hover(sample(rest_pt), 20_000_000);
+            let due = host.next_timer_ns().expect("Add Tools arms tooltip");
+            if !armed_only {
+                let _ = host.tick_timers(due);
+                assert!(host.active_tooltip_popup().is_some());
+            }
+
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::InsertControl {
+                    menu: STARTER_QUICK_MENU_ID,
+                    toolbar: toolbar_id,
+                    before: None,
+                    control: ToolbarControl::Command { command: CommandId::Hand },
+                },
+            }).unwrap();
+            let t_insert = if armed_only { due - 10_000_000 } else { due + 10_000_000 };
+            snap_seq += 1;
+            snapshot = snap(&mut session, Some(&snapshot), snap_seq);
+            host.update_snapshot(snapshot.clone(), t_insert);
+            let _ = host.build_scene(vp, 1.0, Some(true), t_insert);
+            assert!(find_add_tools(&host).is_none(), "Add Tools button replaced by inserted tool");
+            if armed_only {
+                let _ = host.tick_timers(due);
+                assert!(
+                    host.active_tooltip_popup().is_none(),
+                    "insert_control_armed: tooltip opened after Add Tools vanished"
+                );
+            } else {
+                assert!(
+                    host.active_tooltip_popup().is_none(),
+                    "insert_control_visible: tooltip outlived vanished Add Tools"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_default_workspace_tooltip_stays_up_across_presented_frames() {
+        use ctk::{KeyModifiers, MouseButton, PointerSource};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let vp = [1600.0_f32, 1000.0_f32];
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+
+        for (name, preset) in [("Paint", WorkspacePreset::Illustrator), ("Sketch", WorkspacePreset::Painter)] {
+            let mut session = UiSession::blank_localized(
+                StubRenderer,
+                [1600, 1000],
+                Platform::Gtk,
+                Localizer::shared(UiLanguage::English),
+            )
+            .unwrap();
+            let layout = preset.layout(Platform::Gtk);
+            session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.set_host_attention(true);
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+
+            let mut host = WorkspaceHost::new();
+            let mut snap_seq = 0u64;
+            let mut scene_seq = 0u64;
+            let mut t = 1_000_000_000u64;
+            let mut snapshot = snap(&mut session, None, snap_seq);
+            host.update_snapshot(snapshot.clone(), t);
+            let built0 = host.build_scene(vp, 1.0, Some(true), t);
+            for a in built0.actions {
+                snap_seq = host.next_action_seq();
+                let _ = session.dispatch(a);
+            }
+            snapshot = snap(&mut session, Some(&snapshot), snap_seq);
+            host.update_snapshot(snapshot.clone(), t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            scene_seq += 1;
+            host.record_submitted_scene(scene_seq);
+            host.ack_scene_presented(scene_seq);
+
+            let loc = snapshot.settings.localization.clone();
+            let targets: Vec<([f32; 2], ctk::TooltipContent)> = {
+                let laid = host.latest_layout();
+                let mut seen = Vec::new();
+                for (rect, hit) in laid.hits.iter() {
+                    if rect.width <= 1.0 || rect.height <= 1.0 {
+                        continue;
+                    }
+                    let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                    let Some((routed, _)) = laid.hits.routed_hit_scrolled(center, &[]) else {
+                        continue;
+                    };
+                    if routed.target != *hit {
+                        continue;
+                    }
+                    let Some(tip) = crate::targets::tooltip_for(&laid.parts, Some(&snapshot), *hit, &loc, laid.maximized) else {
+                        continue;
+                    };
+                    if !tip.is_empty() {
+                        seen.push((center, tip));
+                    }
+                }
+                seen
+            };
+            assert!(targets.len() >= 10, "{name}: expected tipped targets in default workspace, found {}", targets.len());
+
+            for (center, expected) in targets {
+                t += 10_000_000;
+                let _ = host.pointer_hover(None, t);
+                t += ctk::TOOLTIP_DELAY_NS + 10_000_000;
+                let _ = host.tick_timers(t);
+                assert!(host.active_tooltip_popup().is_none(), "{name}: cleared prior tooltip before {center:?}");
+                let _ = host.pointer_hover(Some(center), t);
+                t += ctk::TOOLTIP_DELAY_NS;
+                let _ = host.tick_timers(t);
+                let opened = host.active_tooltip_popup().unwrap_or_else(|| panic!("{name}: target at {center:?} ({:?}) did not open tooltip", expected.text));
+                let (id, anchor) = (opened.id, opened.anchor_rect);
+                assert!(matches!(&opened.kind, ctk::PopupKind::Tooltip(cur) if *cur == expected), "{name}: unexpected tooltip for {:?}", expected.text);
+                assert!(!anchor.is_empty(), "{name}: empty anchor for {:?}", expected.text);
+
+                for frame in 1..=3 {
+                    t += 16_666_667;
+                    let _ = host.build_scene(vp, 1.0, Some(true), t);
+                    scene_seq += 1;
+                    host.record_submitted_scene(scene_seq);
+                    host.ack_scene_presented(scene_seq);
+                    let _ = host.presented_hover(Some((center, mouse, KeyModifiers::default())), t + 1_000_000);
+                    let still = host.active_tooltip_popup().unwrap_or_else(|| {
+                        panic!("{name} frame {frame}: tooltip {:?} disappeared while its button stayed at {center:?}", expected.text)
+                    });
+                    assert_eq!(still.id, id, "{name} frame {frame}: tooltip {:?} re-armed or changed id", expected.text);
+                    assert_eq!(still.anchor_rect, anchor, "{name} frame {frame}: tooltip {:?} anchor moved", expected.text);
+                    assert!(matches!(&still.kind, ctk::PopupKind::Tooltip(cur) if *cur == expected), "{name} frame {frame}: tooltip {:?} content changed", expected.text);
+                }
+            }
+        }
+    }
+
 }

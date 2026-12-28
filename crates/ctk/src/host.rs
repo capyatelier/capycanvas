@@ -171,7 +171,7 @@ pub struct WindowShell<PK, PM, T, O> {
     resting_cursors: Vec<(CursorDevice, Option<CursorIcon>)>,
     capture_cursor: Option<CaptureCursor>,
     hover_sample: Option<HoverSample>,
-    last_tooltip_key: Option<(T, u64)>,
+    last_tooltip_key: Option<(T, Option<u64>)>,
     header_key: O,
     popup_key: O,
     window_controls: [T; 3],
@@ -466,6 +466,21 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         self.popups.close_tooltip()
     }
 
+    pub fn open_tooltip(&mut self, target: T, content: crate::TooltipContent, anchor_rect: Rect, style: &TooltipStyle, now_ns: u64) -> bool {
+        let opened = self.popups.open_tooltip(content, anchor_rect, style, now_ns);
+        if opened { self.last_tooltip_key = Some((target, None)); }
+        opened
+    }
+
+    fn reconcile_tooltip_with(&mut self, live: impl FnOnce(&T) -> bool) -> bool {
+        !self.popups.has_menu_tooltip() && self.popups.has_active_tooltip()
+            && !self.last_tooltip_key.as_ref().is_some_and(|(target, _)| live(target)) && self.close_tooltip()
+    }
+
+    pub fn reconcile_tooltip<C: Component<Target = T, Key = O>>(&mut self, components: &Components<C>, hits: &OwnedHits<T, O>) -> bool where T: PartialEq {
+        self.reconcile_tooltip_with(|t| components.target_is_live(t) && hits.iter().any(|(_, hit)| hit == t))
+    }
+
     pub fn dismiss_all_popups<C: Component<Key = O>>(&mut self, components: &mut Components<C>) -> bool {
         let (menu, tip) = self.popups.dismiss_all();
         self.last_tooltip_key = None;
@@ -612,10 +627,10 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         } else if let Some((hit, rect, _)) = next {
             let target = &hit.target;
             let same_target = self.last_tooltip_key.as_ref().is_some_and(|(prev, _)| prev == target);
-            if same_target && self.last_tooltip_key.as_ref().is_some_and(|(_, ep)| *ep == tooltip_epoch) {
+            if same_target && self.last_tooltip_key.as_ref().is_some_and(|(_, ep)| *ep == Some(tooltip_epoch)) {
                 self.popups.reanchor_tooltip(rect)
             } else {
-                self.last_tooltip_key = Some((target.clone(), tooltip_epoch));
+                self.last_tooltip_key = Some((target.clone(), Some(tooltip_epoch)));
                 self.popups.derive_tooltip(tooltip_for(target).filter(|tip| !tip.is_empty()).map(|tip| (tip, rect)), same_target, tooltip_style, now_ns)
             }
         } else {
@@ -888,7 +903,9 @@ where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK
     let mut out = WindowOutcome::default();
     let prev_cursor = {
         let shell = state.as_mut();
-        if shell.popups.tick_tooltip(now_ns, tooltip_style) { out.popup_changed = true; out.a11y_changed = true; }
+        if shell.reconcile_tooltip_with(|t| components.target_is_live(t)) || shell.popups.tick_tooltip(now_ns, tooltip_style) {
+            (out.popup_changed, out.a11y_changed) = (true, true);
+        }
         shell.cursor_decision()
     };
     let before = components.interaction_snapshot();

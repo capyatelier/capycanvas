@@ -3618,9 +3618,9 @@ impl WorkspaceHost {
                             self.merge_outcome(nested, now_ns, out);
                         }
                     }
-                    AppIntent::ShowTooltip { content, anchor } => {
+                    AppIntent::ShowTooltip { target, content, anchor } => {
                         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
-                        if self.state.popups.open_tooltip(content, anchor, &style, now_ns) {
+                        if self.state.shell.open_tooltip(target, content, anchor, &style, now_ns) {
                             out.popup_changed = true;
                             out.a11y_changed = true;
                         }

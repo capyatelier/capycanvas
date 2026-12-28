@@ -752,6 +752,10 @@ impl<M, A> PopupStack<M, A> {
         self.tooltip_from_menu
     }
 
+    pub fn has_active_tooltip(&self) -> bool {
+        matches!(self.tooltip, TooltipPhase::Armed { .. } | TooltipPhase::Visible(_))
+    }
+
     pub fn next_timer_ns(&self) -> Option<u64> {
         let tip = match &self.tooltip {
             TooltipPhase::Armed { due_ns, .. } => Some(*due_ns),

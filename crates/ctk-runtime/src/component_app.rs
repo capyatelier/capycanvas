@@ -139,6 +139,7 @@ where
         let (scene, hits) = assembly.finalize(vp, 0, false, now_ns, &mut self.damage, &mut motion);
         self.hits = hits;
         self.components.reconcile_long_press_target(&self.hits);
+        let tip_closed = self.shell.reconcile_tooltip(&self.components, &self.hits);
         BuiltAppScene {
             content_gesture: None,
             chrome_backdrop: None,
@@ -152,7 +153,7 @@ where
             hides_content: false,
             covers_canvas: false,
             ime_active: false,
-            a11y_changed: false,
+            a11y_changed: tip_closed,
         }
     }
 

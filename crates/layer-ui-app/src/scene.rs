@@ -773,7 +773,7 @@ impl Component for CapyComponent {
                     let loc = snap.map(|s| s.settings.localization.clone())
                         .unwrap_or_else(|| layer_ui::Localizer::shared(layer_ui::UiLanguage::English));
                     let content = crate::targets::tooltip_for(&layout.parts, snap, hit, &loc, layout.maximized)?;
-                    Some(Update::intent(AppIntent::ShowTooltip { content, anchor: hit_rect }))
+                    Some(Update::intent(AppIntent::ShowTooltip { target: hit, content, anchor: hit_rect }))
                 }).flatten())
                 .unwrap_or(update),
             _ => update,
@@ -2219,6 +2219,9 @@ pub(crate) fn build_scene_inner(
         semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal, gallery_texture_gen,
     });
     components.reconcile_long_press_target(&state.layout.hits);
+    if state.shell.reconcile_tooltip(components, &state.layout.hits) {
+        unmount_out.a11y_changed = true;
+    }
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
         state, &[], components.focused_node(), now_ns,
     ));
