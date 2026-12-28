@@ -275,6 +275,7 @@ pub(crate) fn cursor_shape_for_icon(icon: CursorIcon) -> Option<CursorShape> {
         CursorIcon::SeResize => Some(CursorShape::SeResize),
         CursorIcon::SwResize => Some(CursorShape::SwResize),
         CursorIcon::NotAllowed => Some(CursorShape::NotAllowed),
+        CursorIcon::Progress => Some(CursorShape::Progress),
     }
 }
 
@@ -308,7 +309,7 @@ const FALLBACK_CURSOR_SIZE: u32 = 24;
 const FALLBACK_CURSOR_DARK: u32 = 0xFF14_1418;
 const FALLBACK_CURSOR_LIGHT: u32 = 0xFFFF_FFFF;
 
-const VISIBLE_CURSOR_ICONS: [CursorIcon; 24] = [
+const VISIBLE_CURSOR_ICONS: [CursorIcon; 25] = [
     CursorIcon::Default,
     CursorIcon::Pointer,
     CursorIcon::Text,
@@ -333,6 +334,7 @@ const VISIBLE_CURSOR_ICONS: [CursorIcon; 24] = [
     CursorIcon::SeResize,
     CursorIcon::SwResize,
     CursorIcon::NotAllowed,
+    CursorIcon::Progress,
 ];
 
 fn visible_cursor_index(icon: CursorIcon) -> Option<usize> {
@@ -650,6 +652,12 @@ pub(crate) fn fallback_cursor_image(icon: CursorIcon) -> Option<CursorImage> {
         CursorIcon::NotAllowed => {
             canvas.ring(12, 12, 36, 64);
             canvas.thick_line(7, 7, 17, 17);
+            [12, 12]
+        }
+        CursorIcon::Progress => {
+            canvas.ring(12, 12, 36, 64);
+            canvas.thick_line(12, 7, 12, 12);
+            canvas.thick_line(12, 12, 15, 14);
             [12, 12]
         }
     };
@@ -4401,6 +4409,7 @@ mod tests {
             (CursorIcon::SeResize, CursorShape::SeResize),
             (CursorIcon::SwResize, CursorShape::SwResize),
             (CursorIcon::NotAllowed, CursorShape::NotAllowed),
+            (CursorIcon::Progress, CursorShape::Progress),
         ];
         for (icon, expected) in mapped {
             assert_eq!(cursor_shape_for_icon(icon), Some(expected));

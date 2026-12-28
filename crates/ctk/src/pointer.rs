@@ -78,7 +78,9 @@ pub const fn resolve_cursor(
     canvas_hint: CursorIcon,
 ) -> CursorIcon {
     match (os_edge, capture, hovered) {
-        (Some(icon), _, _) | (_, Some(icon), _) | (_, _, Some(icon)) => icon,
+        (Some(icon), _, _) | (_, Some(icon), _) => icon,
+        (_, _, Some(CursorIcon::Default | CursorIcon::Pointer)) if matches!(canvas_hint, CursorIcon::Progress) => canvas_hint,
+        (_, _, Some(icon)) => icon,
         _ => canvas_hint,
     }
 }
@@ -168,6 +170,9 @@ mod tests {
             resolve_cursor(None, None, None, CursorIcon::Hidden),
             CursorIcon::Hidden
         );
+        for (hovered, shown) in [(CursorIcon::Default, CursorIcon::Progress), (CursorIcon::Pointer, CursorIcon::Progress), (CursorIcon::Text, CursorIcon::Text)] {
+            assert_eq!(resolve_cursor(None, None, Some(hovered), CursorIcon::Progress), shown);
+        }
 
         let mouse = PointerSource::Mouse { button: MouseButton::Primary };
         let touch = PointerSource::Touch { id: 1 };

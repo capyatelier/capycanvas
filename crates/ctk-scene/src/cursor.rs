@@ -26,6 +26,7 @@ pub enum CursorIcon {
     SeResize,
     SwResize,
     NotAllowed,
+    Progress,
 }
 
 impl CursorIcon {
@@ -56,6 +57,7 @@ impl CursorIcon {
             Self::SeResize => "se-resize",
             Self::SwResize => "sw-resize",
             Self::NotAllowed => "not-allowed",
+            Self::Progress => "progress",
         }
     }
 }

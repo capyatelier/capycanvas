@@ -1761,6 +1761,9 @@ impl OwnerRuntime {
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
         snap.progress = self.requests.progress(self.drawing_tabs.selected());
         self.drawing_tabs.sync_snapshot(&self.session, snap, Some(&self.snapshot));
+        if snap.document.opening_tab.as_ref() != self.opening_tab() {
+            Arc::make_mut(&mut snap.document).opening_tab = self.opening_tab().cloned();
+        }
         snap.phone_menu = self.drawing_tabs.phone_menu(&self.session).map(Arc::new);
         let menu = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_menu);
         if snap.workspace_switcher_menu.as_deref() != menu {
@@ -2191,7 +2194,7 @@ impl OwnerRuntime {
 
     fn sync_canvas_cursor(&mut self) {
         use {ctk_scene::CursorIcon as Icon, layer_ui::CanvasSystemCursor as Canvas};
-        let next_cursor = match self.session.canvas_system_cursor() {
+        let next_cursor = if self.switch.is_some() { Icon::Progress } else { match self.session.canvas_system_cursor() {
             Canvas::Hidden => Icon::Hidden,
             Canvas::Grab => Icon::Grab,
             Canvas::ZoomIn => Icon::ZoomIn,
@@ -2199,7 +2202,7 @@ impl OwnerRuntime {
             Canvas::Crosshair => Icon::Crosshair,
             Canvas::EwResize => Icon::EwResize,
             Canvas::Text => Icon::Text,
-        };
+        } };
         if self.last_canvas_cursor != next_cursor {
             self.last_canvas_cursor = next_cursor;
             let _ = self.ui_tx.send(UiMsg::App(
@@ -2655,8 +2658,20 @@ impl OwnerRuntime {
     fn hold_until_painted(&mut self, message: OwnerMsg) -> Option<OwnerMsg> {
         if !leaves_drawing(&message) || self.switch.is_none() && self.session.painted_for_switch() { return Some(message); }
         self.hold_switch();
+        if let (OwnerMsg::SelectDrawingTab(_), Some(OwnerMsg::SelectDrawingTab(_))) = (&message, self.held_switches.back()) { self.held_switches.pop_back(); }
         self.held_switches.push_back(message);
+        self.publish_opening_tab();
         None
+    }
+
+    fn opening_tab(&self) -> Option<&String> {
+        self.held_switches.iter().rev().find_map(|message| match message { OwnerMsg::SelectDrawingTab(tab) => Some(tab), _ => None })
+    }
+
+    fn publish_opening_tab(&mut self) {
+        if self.snapshot.document.opening_tab.as_ref() != self.opening_tab() {
+            self.publish_snapshot(UiChange { revision: self.session.state().revision, ..Default::default() }, SnapshotSource::Action);
+        }
     }
 
     fn earliest_deferred_action_seq(&self) -> Option<u64> {
@@ -4263,6 +4278,7 @@ impl OwnerLoopState {
             self.rt.switch = None;
             self.rt.session.release_switch_contacts();
             if self.rt.held_switches.is_empty() { self.rt.drain_queued_requests(); } else { self.rt.hold_switch(); }
+            self.rt.publish_opening_tab();
             self.urgency.expedite = true;
         }
     }
@@ -13436,10 +13452,22 @@ mod tests {
         owner.settle(64);
         let before = strokes(&owner);
         finish_a_stroke_slowly(&mut owner);
-        owner.send(OwnerMsg::SelectDrawingTab(blank.to_string()));
-        for _ in 0..8 { owner.turn(); }
+        let shown = |owner: &super::fixture::OwnerFixture| {
+            let document = &owner.runtime().snapshot.document;
+            let active = document.tabs.iter().find(|tab| tab.active).map(|tab| tab.id.clone());
+            (active, document.opening_tab.clone(), owner.runtime().last_canvas_cursor == ctk_scene::CursorIcon::Progress)
+        };
+        assert_eq!(shown(&owner), (Some(painted.to_string()), None, false));
+        for tab in [blank, painted, blank] {
+            owner.send(OwnerMsg::SelectDrawingTab(tab.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(shown(&owner), (Some(painted.to_string()), Some(tab.to_string()), true), "the chosen drawing shows at once while the stroke finishes");
+            assert_eq!(owner.runtime().held_switches.len(), 1, "only the last chosen drawing opens");
+        }
         owner.hold_backing(false);
         assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == blank));
+        owner.settle(16);
+        assert_eq!(shown(&owner), (Some(blank.to_string()), None, false));
         owner.send(OwnerMsg::SelectDrawingTab(painted.to_string()));
         assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == painted));
         assert!(strokes(&owner) > before, "the second stroke is in the drawing too");
@@ -13579,6 +13607,7 @@ mod tests {
         owner.send(OwnerMsg::RequestClose);
         for _ in 0..8 { owner.turn(); }
         assert!(!owner.closing(), "the window waits for the stroke");
+        assert_eq!(owner.runtime().last_canvas_cursor, ctk_scene::CursorIcon::Progress, "the pointer shows that the close is taken");
         owner.hold_backing(false);
         assert!(settle_until(&mut owner, |owner| owner.closing()));
         assert_eq!((owner.session().last_notice_id(), &owner.session().state().host_error), (notice, &None), "quitting waits without a notice");

@@ -164,7 +164,10 @@ impl HeaderComponent {
         };
         let drag = self.tab_drag();
         let now_ns = drag.map_or(0, |_| inputs.read(|ctx| ctx.frame().now_ns));
-        let tabs = inputs.read_ref(|ctx| ctx.frame().snapshot.map(|s| &s.document.tabs)).unwrap_or_default();
+        let mut tabs = inputs.read_ref(|ctx| ctx.frame().snapshot.map(|s| &s.document.tabs)).unwrap_or_default();
+        if let Some(opening) = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.document.opening_tab.clone())) {
+            for tab in &mut tabs { tab.active = tab.id == opening; }
+        }
         let tools = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.header_items.clone()).unwrap_or_default());
         let header_offers = inputs.read_ref(|ctx| ctx.frame().snapshot.and_then(|s| s.controls.surface(layer_ui::ControlSurface::WorkspaceTiles)));
         let color_pair = if tools.iter().any(|v| v.resolved_control == Some(layer_ui::ToolbarControl::Color)) {
@@ -1096,6 +1099,25 @@ mod tests {
         assert!(closed.popup_changed);
         assert_eq!(host.focused_a11y_node(), Some(menu_node_id(ApplicationMenu::Edit)));
         assert!(host.active_menu_popup().is_none());
+    }
+
+    #[test]
+    fn a_drawing_shows_as_chosen_while_it_waits_to_open() {
+        let selected = layer_ui::Localizer::shared(layer_ui::UiLanguage::English).text(MessageId::NATIVE_SEARCH_SELECTED);
+        for count in [3, 10] {
+            let (mut host, snap) = make_host_with_tabs(count);
+            let mut waiting = (*snap).clone();
+            Arc::make_mut(&mut waiting.document).opening_tab = Some("tab-2".into());
+            host.update_snapshot(Arc::new(waiting), 2_000);
+            let built = host.build_scene([1400.0, 800.0], 1.0, Some(true), 2_000);
+            let titles: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.contains("Drawing ") => Some(run.text.to_string()), _ => None }).collect();
+            if count == 10 { assert_eq!(titles, ["Drawing 2"], "the compact selector names the drawing that opens"); continue; }
+            let tree = host.build_accessibility_tree();
+            let chosen: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.author_id().is_some_and(|id| id.starts_with("drawing-tab-tab-"))
+                && node.state_description() == Some(selected.as_ref())).filter_map(|(_, node)| node.author_id()).collect();
+            assert_eq!(chosen, ["drawing-tab-tab-2"]);
+        }
     }
 
     #[test]

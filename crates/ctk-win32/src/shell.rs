@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
-    HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    HTTOP, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowArranged, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
@@ -693,6 +693,7 @@ struct Win32CursorCache {
     size_nwse: HCURSOR,
     size_nesw: HCURSOR,
     no: HCURSOR,
+    progress: HCURSOR,
     zoom_in: Option<HCURSOR>,
     zoom_out: Option<HCURSOR>,
     cursor_px: u32,
@@ -713,6 +714,7 @@ impl Win32CursorCache {
             size_nwse: load(IDC_SIZENWSE),
             size_nesw: load(IDC_SIZENESW),
             no: load(IDC_NO),
+            progress: load(IDC_APPSTARTING),
             zoom_in: load_cur_bytes(ZOOM_IN_CUR, cursor_px),
             zoom_out: load_cur_bytes(ZOOM_OUT_CUR, cursor_px),
             cursor_px,
@@ -746,6 +748,7 @@ impl Win32CursorCache {
             NwseResize | NwResize | SeResize => Some(self.size_nwse),
             NeswResize | NeResize | SwResize => Some(self.size_nesw),
             NotAllowed => Some(self.no),
+            Progress => Some(self.progress),
         }
     }
 
@@ -2520,7 +2523,7 @@ mod tests {
             (ColResize, IDC_SIZEWE), (EwResize, IDC_SIZEWE), (EResize, IDC_SIZEWE), (WResize, IDC_SIZEWE),
             (RowResize, IDC_SIZENS), (NsResize, IDC_SIZENS), (NResize, IDC_SIZENS), (SResize, IDC_SIZENS),
             (NwseResize, IDC_SIZENWSE), (NwResize, IDC_SIZENWSE), (SeResize, IDC_SIZENWSE),
-            (NeswResize, IDC_SIZENESW), (NeResize, IDC_SIZENESW), (SwResize, IDC_SIZENESW), (NotAllowed, IDC_NO)] {
+            (NeswResize, IDC_SIZENESW), (NeResize, IDC_SIZENESW), (SwResize, IDC_SIZENESW), (NotAllowed, IDC_NO), (Progress, IDC_APPSTARTING)] {
             assert_eq!(bank.handle(icon), Some(load(native)), "{icon:?}");
         }
         assert_eq!(bank.handle(Hidden), None);
