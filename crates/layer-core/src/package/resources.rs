@@ -993,7 +993,7 @@ impl<'a> ResourceReader<'a> {
         if object.chunks().iter().any(|c| c.summary().newer_required && c.records().iter().any(|r| matches!(r, crate::authored::vector::Record::Text(_)))) {
             let mut resolved_chunks = object.chunks().to_vec();
             let mut resolved_slots = object.slots().to_vec();
-            super::text_frame::resolve_vector_texts_with_reader(&mut resolved_chunks, &mut resolved_slots, Some(self))?;
+            super::text_frame::resolve_vector_texts_with_reader(&mut resolved_chunks, &mut resolved_slots, Some(self), None)?;
             object = object.with_remapped_resources(Some(resolved_chunks), None, Some(resolved_slots.into()), None);
         }
         Ok((object, reading.anchor.map(|anchor| (anchor, anchor_resource))))

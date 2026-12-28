@@ -1651,13 +1651,16 @@ impl VectorObject {
         next
     }
     pub(crate) fn resolve_texts(&self) -> Result<Self, &'static str> {
+        self.resolve_texts_with_frame(None)
+    }
+    pub(crate) fn resolve_texts_with_frame(&self, pre_frame: Option<crate::package::text_frame::PreFrame>) -> Result<Self, &'static str> {
         if !self.chunks().iter().any(|c| c.summary().newer_required && c.records().iter().any(|r| matches!(r, Record::Text(_)))) {
             return Ok(self.clone());
         }
         let mut chunks = self.chunks().to_vec();
         let mut slots = self.slots().to_vec();
         let changed = crate::package::text_frame::resolve_vector_texts_with_reader(
-            &mut chunks, &mut slots, None,
+            &mut chunks, &mut slots, None, pre_frame,
         ).map_err(|_| "Vector text cannot be resolved")?;
         if !changed { return Ok(self.clone()); }
         Ok(self.with_remapped_resources(Some(chunks), None, Some(slots.into()), None))

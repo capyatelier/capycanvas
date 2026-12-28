@@ -584,6 +584,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.layer_interaction.changed = true;
                 if refresh_tools { self.refresh_tools(); }
+                if !refresh_tools
+                    && !self.state.layers.is_empty()
+                    && !self.selection_masks.quick()
+                    && self.brush_settings.is_none()
+                    && self.state.document_file.modified == self.files_modified()
+                {
+                    self.bump_layer_preview_revision(layer);
+                    if self.text_properties() != self.letters.shown_properties {
+                        self.refresh_layer_properties();
+                    }
+                    return Ok(self.changed(regions::DOCUMENT | regions::CANVAS_BAR, true));
+                }
                 self.refresh_document();
                 self.refresh_commands();
                 let mut flags = regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR;

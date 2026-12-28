@@ -1,5 +1,5 @@
 use super::text_frame::{decode_balloon, encode_balloon, encode_frame};
-use super::text_result::encode_result;
+use super::text_result::{decode_result_independent, encode_result, validate_result_in_memory};
 use super::text_story::{decode_font_descriptor, encode_font_descriptor, encode_story};
 use super::text_tests::{decode_frame, decode_result, decode_story};
 use super::text_wire::{SetReader, WireWriter, decode_gradient, decode_step_op, encode_gradient, encode_step_op};
@@ -534,6 +534,28 @@ fn all_13_drawings_independent_bytes_roundtrip() {
         assert_eq!(encode_story(&story), sb, "{name} S roundtrip");
         assert_eq!(encode_frame(&frame), fb, "{name} F roundtrip");
         assert_eq!(encode_result(&full), rb, "{name} R roundtrip");
+        let (mut st_m, mut st_w) = (CheckState::default(), CheckState::default());
+        let dm = validate_result_in_memory(&full, &mut st_m).unwrap_or_else(|e| panic!("{name} mem err: {e:?}"));
+        let dw = decode_result_independent(rb, &mut st_w).unwrap_or_else(|e| panic!("{name} wire err: {e:?}"));
+        assert_eq!((st_m.resolve(), dm.full, dm.playback, dm.fit, dm.paint_max_media, dm.image_media_keys),
+            (st_w.resolve(), dw.full, dw.playback, dw.fit, dw.paint_max_media, dw.image_media_keys), "{name} mem vs wire");
+        if links == 0 {
+            let imgs: Vec<Image> = media.iter().filter_map(|&si| match slots.get(si) { Some(Slot::Image(im)) => Some(im.clone()), _ => None }).collect();
+            let (vo, tid) = VectorObject::default().with_text(&story, &frame, &full, &imgs, Affine64::default()).unwrap_or_else(|e| panic!("{name} with_text: {e}"));
+            let vo = vo.replace_text(tid, &story, &frame, &full, &imgs, Affine64::default()).unwrap_or_else(|e| panic!("{name} replace_text: {e}"));
+            let t_fast = vo.text_item(tid).unwrap();
+            let raw_slots: Vec<Slot> = vo.slots().iter().map(|s| match s {
+                Slot::TextStory(r) => Slot::TextStory(Resource::from(r.to_vec())),
+                Slot::TextResult(r) => Slot::TextResult(Resource::from(r.to_vec())),
+                other => other.clone(),
+            }).collect();
+            let mut stripped = t_fast.clone();
+            stripped.state = TextState::Settled { playback: None };
+            let vo_cold = VectorObject::with_slots(VectorObject::from_records(vec![Record::Text(Box::new(stripped))]).chunks().to_vec(), Arc::from(raw_slots)).resolve_texts().unwrap();
+            let t_cold = vo_cold.text_item(tid).unwrap();
+            assert_eq!(t_fast.frame_bytes, t_cold.frame_bytes, "{name} frame_bytes");
+            assert_eq!(t_fast.state, t_cold.state, "{name} TextState");
+        }
         (story, frame, full)
     };
 
@@ -1053,4 +1075,134 @@ fn done_means_3_truncation_and_seeded_mutation_sweep() {
         let b = super::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(mp))).unwrap();
         let _ = super::codec::open(b, Default::default(), &cancel);
     }
+}
+
+#[test]
+fn in_memory_result_validation_matches_wire_decode_on_samples_and_refusals() {
+    let assert_same = |label: &str, r: &TextResult| {
+        let bytes = encode_result(r);
+        let (mut st_m, mut st_w) = (CheckState::default(), CheckState::default());
+        let rm = validate_result_in_memory(r, &mut st_m);
+        let rw = decode_result_independent(&bytes, &mut st_w);
+        match (rm, rw) {
+            (Ok(dm), Ok(dw)) => {
+                assert_eq!((st_m.resolve(), st_m.primary.map(|e| e.rule)), (st_w.resolve(), st_w.primary.map(|e| e.rule)), "{label} state");
+                assert_eq!((dm.full, dm.playback, dm.fit, dm.paint_max_media, dm.image_media_keys),
+                    (dw.full, dw.playback, dw.fit, dw.paint_max_media, dw.image_media_keys), "{label} decoded");
+            }
+            (Err(em), Err(ew)) => assert_eq!((em.outcome, em.rule), (ew.outcome, ew.rule), "{label} err"),
+            (m, w) => panic!("{label} verdict mismatch: mem={m:?} (st={st_m:?}) vs wire={w:?} (st={st_w:?})"),
+        }
+    };
+
+    let base_res = || -> TextResult {
+        let mut st = CheckState::default();
+        let mut r = (*decode_result_independent(&min_result_bytes(2), &mut st).unwrap().full.unwrap()).clone();
+        r.faces = Box::from([ActualFace {
+            descriptor: FontDescriptor { families: Box::from([Arc::from("Sans")]), digest: Some([0x22; 32]), ..FontDescriptor::default() },
+            axes: Box::from([(Tag4(*b"wght"), 400.0), (Tag4(*b"wdth"), 100.0)]),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]);
+        r
+    };
+
+    let mut canon = base_res();
+    canon.faces[0].descriptor.weight = Some(400.0);
+    canon.faces[0].descriptor.slant = Some(FontSlant::Oblique(-0.0));
+    canon.faces[0].axes = Box::from([(Tag4(*b"wght"), -0.0), (Tag4(*b"wdth"), 100.0)]);
+    canon.fragments[0].origin = [-0.0, 16.0];
+    canon.clusters[0].stops = Box::from([CaretStop { offset: 0, caret: [-0.0, 16.0], affinity: CaretAffinity::Downstream }]);
+    canon.playback.outlines[0].contours[0].start = [-0.0, 0.0];
+    canon.playback.instances[0].transform = Affine64([1., -0.0, 0., 1., -0.0, 0.]);
+    canon.playback.ink = Box::from([ResultDraw::Shape {
+        coverage: Box::from([CoverageRef::Instance(0)]),
+        paints: Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(RgbColor::BLACK), 1.0001))])),
+    }]);
+    canon.hints = Box::from([
+        FaceHint { digest: [0x22; 32], face: 0, axes: Box::from([(Tag4(*b"wght"), -0.0), (Tag4(*b"wdth"), 100.0)]), class: FamilyClass::Sans, x_height: Some(0.5), scripts: Box::from([Tag4(*b"Zyyy"), Tag4(*b"Latn")]) },
+        FaceHint { digest: [0x22; 32], face: 0, axes: Box::from([(Tag4(*b"wdth"), 100.0), (Tag4(*b"wght"), 0.0)]), class: FamilyClass::Serif, x_height: Some(0.6), scripts: Box::default() },
+        FaceHint { digest: [0x99; 32], face: 0, axes: Box::default(), class: FamilyClass::Sans, x_height: Some(0.5), scripts: Box::default() },
+    ]);
+    canon.unknown_ignorable = Box::from([(30, Arc::from(&[1u8, 2][..])), (20, Arc::from(&[3u8][..]))]);
+    assert_same("canonicalize-axes-hints-stroke-negzero-unknown", &canon);
+
+    type ResultMutation = (&'static str, Box<dyn FnOnce(&mut TextResult)>);
+    let cases: Vec<ResultMutation> = vec![
+        ("r1-overflow", Box::new(|r| r.consumed = TextRange::new(u64::MAX, 1))),
+        ("r2-empty-native", Box::new(|r| { r.playback.stamp.mode = ResultMode::Native; r.playback.stamp.composer = Arc::from(""); })),
+        ("r3-empty-families", Box::new(|r| r.faces[0].descriptor.families = Box::default())),
+        ("r3-empty-family-str", Box::new(|r| r.faces[0].descriptor.families = Box::from([Arc::from("")]))),
+        ("r3-empty-subfamily", Box::new(|r| r.faces[0].descriptor.subfamily = Some(Arc::from("")))),
+        ("r3-weight-range", Box::new(|r| r.faces[0].descriptor.weight = Some(0.5))),
+        ("r3-weight-nan", Box::new(|r| r.faces[0].descriptor.weight = Some(f64::NAN))),
+        ("r3-width-zero", Box::new(|r| r.faces[0].descriptor.width = Some(0.0))),
+        ("r3-oblique-range", Box::new(|r| r.faces[0].descriptor.slant = Some(FontSlant::Oblique(2.0)))),
+        ("r3-bad-catalog", Box::new(|r| r.faces[0].descriptor.catalog = Some(Arc::from("BAD CAT")))),
+        ("r3-dup-axis", Box::new(|r| r.faces[0].axes = Box::from([(Tag4(*b"wght"), 400.0), (Tag4(*b"wght"), 700.0)]))),
+        ("r3-invalid-tag4", Box::new(|r| r.faces[0].axes = Box::from([(Tag4([0, 0, 0, 0]), 1.0)]))),
+        ("r3-nan-axis", Box::new(|r| r.faces[0].axes = Box::from([(Tag4(*b"wght"), f32::NAN)]))),
+        ("r3-synth-mask", Box::new(|r| r.faces[0].synthesis = 4)),
+        ("r4-neg-ascent", Box::new(|r| r.fragments[0].ascent = -1.0)),
+        ("r4-nonunit-tangent", Box::new(|r| r.fragments[0].tangent = [2.0, 0.0])),
+        ("r4-first-row-nonzero", Box::new(|r| r.fragments[0].row = 1)),
+        ("r4-row-jump", Box::new(|r| { let mut f2 = r.fragments[0]; f2.row = 2; r.fragments = Box::from([r.fragments[0], f2]); })),
+        ("r4-nan-origin", Box::new(|r| r.fragments[0].origin = [f64::NAN, 0.0])),
+        ("r5-frag-oob", Box::new(|r| r.clusters[0].fragment = 5)),
+        ("r5-frag-decrease", Box::new(|r| {
+            let mut f2 = r.fragments[0]; f2.row = 1; r.fragments = Box::from([r.fragments[0], f2]);
+            let mut c0 = r.clusters[0].clone(); c0.fragment = 1;
+            let mut c1 = r.clusters[0].clone(); c1.fragment = 0;
+            r.clusters = Box::from([c0, c1]);
+        })),
+        ("r5-face-oob", Box::new(|r| r.clusters[0].primary_face = Some(9))),
+        ("r5-bidi-127", Box::new(|r| r.clusters[0].bidi_level = 127)),
+        ("r5-nan-stop", Box::new(|r| r.clusters[0].stops = Box::from([CaretStop { offset: 0, caret: [f64::NAN, 0.], affinity: CaretAffinity::Downstream }]))),
+        ("r6-empty-contours", Box::new(|r| r.playback.outlines[0].contours = Box::default())),
+        ("r6-empty-segments", Box::new(|r| r.playback.outlines[0].contours[0].segments = Box::default())),
+        ("r6-nan-point", Box::new(|r| r.playback.outlines[0].contours[0].start = [f32::NAN, 0.0])),
+        ("r7-outline-oob", Box::new(|r| r.playback.instances[0].outline = 9)),
+        ("r7-glyph-face-oob", Box::new(|r| r.playback.instances[0].glyph = Some(GlyphProv { face: 9, gid: 1 }))),
+        ("r7-glyph-gid-max", Box::new(|r| r.playback.instances[0].glyph = Some(GlyphProv { face: 0, gid: MAX_GLYPH_ID as u32 + 1 }))),
+        ("r7-cluster-oob", Box::new(|r| r.playback.instances[0].cluster = Some(9))),
+        ("r7-nan-matrix", Box::new(|r| r.playback.instances[0].transform = Affine64([f64::NAN, 0., 0., 1., 0., 0.]))),
+        ("r8-inst-oob", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Shape { coverage: Box::from([CoverageRef::Instance(9)]), paints: Arc::new(Style::new(vec![])) }]))),
+        ("r8-img-oob", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Shape { coverage: Box::from([CoverageRef::Image(9)]), paints: Arc::new(Style::new(vec![])) }]))),
+        ("r8-img-points-shape", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Shape { coverage: Box::from([CoverageRef::Image(0)]), paints: Arc::new(Style::new(vec![])) }]))),
+        ("r8-bad-alpha", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Shape { coverage: Box::from([CoverageRef::Instance(0)]), paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::Color { color: RgbColor { space: crate::color::RgbSpace::Srgb, rgba: [0., 0., 0., 2.0], linear_rgb: None }, unknown: None }, unknown: None })])) }]))),
+        ("r8-bad-grad-box", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Shape { coverage: Box::from([CoverageRef::Instance(0)]), paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::Gradient { gradient: Arc::new(Gradient { kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] }, box_mode: GradientBox::Run, spread: GradientSpread::Pad, mix: GradientMix::Srgb, transform: Affine64::default(), stops: Box::from([(0., RgbColor::BLACK), (1., RgbColor::WHITE)]) }), unknown: None }, unknown: None })])) }]))),
+        ("r8-img-cluster-oob", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Image { media_key: 0, transform: Affine64::default(), sampling: ImageSampling::Linear, cluster: Some(9), glyph: None }]))),
+        ("r8-img-face-oob", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Image { media_key: 0, transform: Affine64::default(), sampling: ImageSampling::Linear, cluster: None, glyph: Some(GlyphProv { face: 9, gid: 1 }) }]))),
+        ("r8-group-opacity-hi", Box::new(|r| r.playback.ink = Box::from([ResultDraw::Group { opacity: 1.5, children: Box::default() }]))),
+        ("r8-group-depth", Box::new(|r| {
+            let mut d = ResultDraw::Group { opacity: 1.0, children: Box::default() };
+            for _ in 0..=MAX_TEXT_DEPTH { d = ResultDraw::Group { opacity: 1.0, children: Box::from([d]) }; }
+            r.playback.ink = Box::from([d]);
+        })),
+        ("r9-inst-oob", Box::new(|r| r.playback.silhouette = Box::from([CoverageRef::Instance(9)]))),
+        ("r9-img-points-shape", Box::new(|r| r.playback.silhouette = Box::from([CoverageRef::Image(0)]))),
+        ("r10-zero", Box::new(|r| r.fit = 0.0)),
+        ("r10-nan", Box::new(|r| r.fit = f64::NAN)),
+        ("unknown-num-le-11", Box::new(|r| r.unknown_ignorable = Box::from([(5, Arc::from(&[0u8][..]))]))),
+        ("unknown-dup", Box::new(|r| r.unknown_ignorable = Box::from([(20, Arc::from(&[0u8][..])), (20, Arc::from(&[1u8][..]))]))),
+    ];
+    for (label, mutate) in cases {
+        let mut r = base_res();
+        mutate(&mut r);
+        assert_same(label, &r);
+    }
+
+    let story = Story::plain("Hi", FontDescriptor::new(vec![Arc::from("Sans")]), CharStyle::new(0), ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+    let frame = Frame::box_frame(100., 40.);
+    let good = base_res();
+    let (vo, tid) = VectorObject::default().with_text(&story, &frame, &good, &[], Affine64::default()).unwrap();
+    assert!(vo.replace_text(tid, &story, &frame, &TextResult { consumed: TextRange::new(0, 99), ..good.clone() }, &[], Affine64::default()).is_err());
+    assert!(vo.replace_text(tid, &story, &frame, &TextResult { fit: 1.2, ..good.clone() }, &[], Affine64::default()).is_err());
+    let mut bad_img = good.clone();
+    bad_img.playback.ink = Box::from([ResultDraw::Image { media_key: 0, transform: Affine64::default(), sampling: ImageSampling::Linear, cluster: None, glyph: None }]);
+    assert!(vo.replace_text(tid, &story, &frame, &bad_img, &[], Affine64::default()).is_err());
+    assert!(vo.replace_text(tid, &story, &Frame::box_frame(-1., 20.), &good, &[], Affine64::default()).is_err());
+    let mut bad_story = story.clone();
+    bad_story.chars = Box::from([CharStyle { size: Some(-5.0), ..CharStyle::new(0) }]);
+    assert!(vo.replace_text(tid, &bad_story, &frame, &good, &[], Affine64::default()).is_err());
 }

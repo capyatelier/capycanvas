@@ -393,6 +393,7 @@ pub(super) struct TextTyping {
     lifted: Option<Lift>,
     taps: contact_gestures::TapSequence<Option<(OccurrenceHandle, ItemId)>>,
     copied: Option<Arc<str>>,
+    pub(super) steady_key: Option<TypingSteadyKey>,
     pub(super) waiting: WaitingTexts,
     pub(super) to_paths: Option<TextToPaths>,
 }
@@ -406,6 +407,19 @@ pub(super) fn ends_typing(command: CommandId) -> bool {
     command == CommandId::CloseDocument
         || !matches!(command, CommandId::Undo | CommandId::Redo | CommandId::NewText | CommandId::AdjustLetters)
             && matches!(shortcuts::command_section(command), S::Edit | S::Select | S::Transform | S::Layer | S::Tools)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TypingSteadyKey {
+    place: Place,
+    empty: bool,
+    selected: bool,
+    text_undo: bool,
+    text_redo: bool,
+    engine_undo: bool,
+    engine_redo: bool,
+    modified: bool,
+    name: Option<Arc<str>>,
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -449,11 +463,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         let wanted = self.typing.visit.as_ref().is_some_and(|visit| Arc::ptr_eq(&laid.token, &visit.token)
             && visit.shown.as_ref().is_none_or(|shown| laid.revision > shown.revision || laid.revision == shown.revision && shown.laid.waits()));
         if !wanted { return Ok(UiChange::default()); }
+        let synced = self.typing.steady_key.clone();
         self.show_text(laid)?;
         self.run_text()?;
-        self.offer_text_options();
+        let options_changed = self.offer_text_options();
+        let now = self.typing_steady_key();
+        if !options_changed
+            && !self.state.layers.is_empty()
+            && !self.selection_masks.quick()
+            && self.brush_settings.is_none()
+            && let Some(key) = synced
+            && now.as_ref() == Some(&key)
+        {
+            self.bump_layer_preview_revision(key.place.layer);
+            if self.text_properties() != self.letters.shown_properties {
+                self.refresh_layer_properties();
+            }
+            let followed = self.show_caret();
+            return Ok(self.changed(regions::DOCUMENT | regions::CANVAS_BAR | followed, true));
+        }
         self.refresh_document();
         self.refresh_commands();
+        self.typing.steady_key = self.typing_steady_key();
         let followed = self.show_caret();
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
     }
@@ -956,9 +987,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_camera();
         self.canvas_bar_camera_moved();
     }
-    fn offer_text_options(&mut self) {
+    fn typing_steady_key(&mut self) -> Option<TypingSteadyKey> {
+        let v = self.typing.visit.as_ref()?;
+        let place = v.place?;
+        let name = self.engine.document().scene().occurrence(place.layer).map(|o| o.name.clone());
+        Some(TypingSteadyKey {
+            place,
+            empty: v.words.text().is_empty(),
+            selected: !v.words.selection.is_empty(),
+            text_undo: self.text_history_ready(false).unwrap_or(false),
+            text_redo: self.text_history_ready(true).unwrap_or(false),
+            engine_undo: self.engine.can_undo(),
+            engine_redo: self.engine.can_redo(),
+            modified: self.files_modified(),
+            name,
+        })
+    }
+    fn offer_text_options(&mut self) -> bool {
         let now = self.text_now();
-        if self.typing.offered != now { self.refresh_tools(); }
+        let changed = self.typing.offered != now;
+        if changed { self.refresh_tools(); }
+        changed
     }
     pub(super) fn text_settings(&mut self) -> Vec<ToolSetting> {
         self.typing.offered = self.text_now();

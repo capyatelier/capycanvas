@@ -9959,6 +9959,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         0
     }
     fn refresh_commands(&mut self) -> bool {
+        self.typing.steady_key = None;
         #[cfg(test)]
         test_support::COMMAND_REFRESHES.with(|count| count.set(count.get() + 1));
         let canvas_idle = self.canvas_idle();
@@ -10294,56 +10295,43 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(crate) fn refresh_layer_rows(&mut self, handles: &[layer_core::authored::OccurrenceHandle]) {
-        if self.selection_masks.quick() || self.state.layers.is_empty() {
-            self.refresh_document();
-            return;
+    pub(super) fn bump_layer_preview_revision(&mut self, handle: layer_core::authored::OccurrenceHandle) -> Option<LayerState> {
+        self.refresh_file_state();
+        self.layer_preview_revisions.update_handle(self.engine.document(), handle);
+        let ui_rendition = self.effective_sdr_rendition();
+        let doc = self.engine.document();
+        let target = doc.drawing_target();
+        let owner = self.selection_masks.target().is_none().then(|| target.and_then(|id| doc.target_owner(id))).flatten();
+        let row = self.build_layer_state(handle, ui_rendition, target, owner);
+        if let Some(i) = self.layer_row_index(handle) { self.state.layers[i] = row.clone(); }
+        self.state.layer_tools.working_generation = doc.working.generation;
+        if doc.working.occurrence == Some(handle) {
+            self.state.layer_tools.editing_layer = Some(row.clone());
+            return Some(row);
         }
-        if handles.iter().any(|&h| self.engine.document().scene().occurrence(h).is_none()) {
+        None
+    }
+
+    pub(crate) fn refresh_layer_rows(&mut self, handles: &[layer_core::authored::OccurrenceHandle]) {
+        if self.selection_masks.quick() || self.state.layers.is_empty()
+            || handles.iter().any(|&h| self.engine.document().scene().occurrence(h).is_none())
+        {
             self.refresh_document();
             return;
         }
         self.prune_stale_pending_text_edit();
-        self.refresh_file_state();
+        let mut edited = false;
         for &handle in handles {
-            self.layer_preview_revisions.update_handle(self.engine.document(), handle);
+            if self.bump_layer_preview_revision(handle).is_some() { edited = true; }
         }
-        let ui_rendition = self.effective_sdr_rendition();
-        let doc = self.engine.document();
-        let drawing_target = doc.drawing_target();
-        let drawing_owner = if self.selection_masks.target().is_some() {
-            None
-        } else {
-            drawing_target.and_then(|id| doc.target_owner(id))
-        };
-        let active = doc.working.occurrence;
-        let mut editing_row = None;
-        for &handle in handles {
-            let row = self.build_layer_state(handle, ui_rendition, drawing_target, drawing_owner);
-            if let Some(index) = self.layer_row_index(handle) {
-                self.state.layers[index] = row.clone();
-            }
-            if active == Some(handle) {
-                editing_row = Some(row);
-            }
-        }
-        if let Some(row) = editing_row {
-            self.state.layer_tools.editing_layer = Some(row);
+        if edited {
             let doc = self.engine.document();
-            let active = active.unwrap();
-            self.state.layer_tools.controls = doc
-                .scene()
-                .occurrence(active)
-                .map(|l| art_layers::LayerControls::for_layer(doc, active, l))
-                .unwrap_or_default();
-            self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(
-                doc,
-                doc.working.occurrence,
-                self.localization(),
-            );
+            let active = doc.working.occurrence.unwrap();
+            self.state.layer_tools.controls = doc.scene().occurrence(active)
+                .map(|l| art_layers::LayerControls::for_layer(doc, active, l)).unwrap_or_default();
+            self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(doc, doc.working.occurrence, self.localization());
             self.refresh_layer_properties();
         }
-        self.state.layer_tools.working_generation = self.engine.document().working.generation;
         self.state.layer_tools.can_delete = self.can_delete_layer_rows(self.selected_layers());
         self.state.layer_tools.footer = self.layer_footer();
     }
@@ -10354,6 +10342,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_document(&mut self) {
+        self.typing.steady_key = None;
         self.prune_stale_pending_text_edit();
         self.sync_object_session();
         self.reconcile_selection_mask();

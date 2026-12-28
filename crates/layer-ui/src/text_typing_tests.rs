@@ -1080,3 +1080,163 @@ fn layer_opacity_changes_while_typing_undo_and_redo_with_words() {
     text(&mut s, TextAction::Done);
     assert_eq!((saved_words(&s), opacity(&s)), (vec!["Boom!".to_owned()], Some(0.3)));
 }
+
+#[test]
+fn steady_state_text_layout_matches_full_refresh_at_every_step() {
+    let assert_matches_full = |s: &mut UiSession<Recorder>, step: &str| {
+        let saved_steady = s.typing.steady_key.clone();
+        let mut got = serde_json::to_value(s.state()).unwrap();
+        got["revision"] = serde_json::Value::Null;
+        s.refresh_document();
+        s.refresh_commands();
+        let _ = s.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR, true);
+        let mut full = serde_json::to_value(s.state()).unwrap();
+        full["revision"] = serde_json::Value::Null;
+        s.typing.steady_key = saved_steady;
+        if got != full {
+            let mut diffs = Vec::new();
+            if let (Some(go), Some(fo)) = (got.as_object(), full.as_object()) {
+                for (k, gv) in go {
+                    if fo.get(k) != Some(gv) {
+                        diffs.push(format!("{k}: got={gv} vs full={:?}", fo.get(k)));
+                    }
+                }
+            }
+            panic!("UiState mismatch at step '{step}':\n{}", diffs.join("\n"));
+        }
+    };
+    let cmd_refreshes = || test_support::COMMAND_REFRESHES.with(std::cell::Cell::get);
+
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    drag_text(&mut s, 10, layer_engine::ToolKind::Mouse, &[[200., 200.], [300., 260.], [500., 320.]]);
+    assert_matches_full(&mut s, "box_opened");
+
+    for (i, ch) in "Hello world".chars().enumerate() {
+        text(&mut s, TextAction::Write { write: TextWrite::text(ch) });
+        assert_matches_full(&mut s, &format!("type_{i}_{ch}"));
+    }
+
+    step(&mut s, TextMove::Left, TextSpan::Word, true);
+    assert_matches_full(&mut s, "select_word");
+    for (i, ch) in "there".chars().enumerate() {
+        text(&mut s, TextAction::Write { write: TextWrite::text(ch) });
+        assert_matches_full(&mut s, &format!("type_over_selection_{i}_{ch}"));
+    }
+
+    text(&mut s, TextAction::SelectAll);
+    assert_matches_full(&mut s, "select_all_for_delete");
+    text(&mut s, TextAction::Erase { forward: false, span: TextSpan::Letter });
+    assert_matches_full(&mut s, "delete_to_empty");
+
+    text(&mut s, TextAction::Write { write: TextWrite::text("a") });
+    assert_matches_full(&mut s, "retype_single_char");
+    text(&mut s, TextAction::Erase { forward: false, span: TextSpan::Letter });
+    assert_matches_full(&mut s, "delete_last_single_char");
+
+    for (i, ch) in "one two".chars().enumerate() {
+        text(&mut s, TextAction::Write { write: TextWrite::text(ch) });
+        assert_matches_full(&mut s, &format!("retype_words_{i}_{ch}"));
+    }
+    text(&mut s, TextAction::Write { write: TextWrite::text("\n") });
+    assert_matches_full(&mut s, "line_break");
+    for (i, ch) in "next".chars().enumerate() {
+        let before_cmds = cmd_refreshes();
+        text(&mut s, TextAction::Write { write: TextWrite::text(ch) });
+        if i >= 1 {
+            assert_eq!(cmd_refreshes(), before_cmds, "steady letter '{ch}' on line 2 must use the fast path");
+        }
+        assert_matches_full(&mut s, &format!("after_line_break_{i}_{ch}"));
+    }
+
+    step(&mut s, TextMove::Left, TextSpan::Word, true);
+    assert_matches_full(&mut s, "select_word_line2");
+    for (i, ch) in "word".chars().enumerate() {
+        let before_cmds = cmd_refreshes();
+        text(&mut s, TextAction::Write { write: TextWrite::text(ch) });
+        if i >= 1 {
+            assert_eq!(cmd_refreshes(), before_cmds, "steady letter '{ch}' after line-2 replacement must use the fast path");
+        }
+        assert_matches_full(&mut s, &format!("type_over_line2_{i}_{ch}"));
+    }
+
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    assert_matches_full(&mut s, "undo_in_text");
+    invoke(&mut s, CommandId::Redo);
+    lay_out(&mut s);
+    assert_matches_full(&mut s, "redo_in_text");
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    assert_matches_full(&mut s, "undo_before_retype");
+    text(&mut s, TextAction::Write { write: TextWrite::text("!") });
+    assert_matches_full(&mut s, "type_clearing_redo");
+
+    step(&mut s, TextMove::Left, TextSpan::Word, true);
+    text(&mut s, TextAction::Copy);
+    assert_matches_full(&mut s, "copy_selection");
+    step(&mut s, TextMove::End, TextSpan::All, false);
+    text(&mut s, TextAction::Paste { text: " pasted".into() });
+    assert_matches_full(&mut s, "paste_text");
+
+    step(&mut s, TextMove::Left, TextSpan::Word, true);
+    text(&mut s, TextAction::Look { look: TextLook::Bold(true) });
+    assert_matches_full(&mut s, "toggle_bold_selection");
+    step(&mut s, TextMove::End, TextSpan::All, false);
+    text(&mut s, TextAction::Write { write: TextWrite::text("b") });
+    assert_matches_full(&mut s, "type_after_bold");
+    text(&mut s, TextAction::Look { look: TextLook::Bold(false) });
+    assert_matches_full(&mut s, "toggle_bold_off_at_caret");
+    text(&mut s, TextAction::Write { write: TextWrite::text("c") });
+    assert_matches_full(&mut s, "type_after_bold_off");
+
+    let [_x0, y0, x1, y1] = s.typed_bounds().unwrap().map(f64::from);
+    let side = [x1 + 3., (y0 + y1) * 0.5];
+    drag_text(&mut s, 100, layer_engine::ToolKind::Mouse, &[side, [side[0] - 80., side[1]], [side[0] - 120., side[1]]]);
+    assert_matches_full(&mut s, "drag_box_side");
+    let [bx0, by0, bx1, _] = s.typed_bounds().unwrap().map(f64::from);
+    let top = [(bx0 + bx1) * 0.5, by0 - 3.];
+    drag_text(&mut s, 140, layer_engine::ToolKind::Mouse, &[top, [top[0] + 40., top[1] + 25.], [top[0] + 60., top[1] + 40.]]);
+    assert_matches_full(&mut s, "drag_box_border");
+    text(&mut s, TextAction::Write { write: TextWrite::text("x") });
+    assert_matches_full(&mut s, "type_after_drag_box");
+
+    s.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+    let saving = s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).unwrap().id;
+    s.capture_project_save(saving, DocumentLocation { uri: "file:///typed.capy".into(), name: "typed.capy".into() }).unwrap();
+    s.complete_document_request(saving, Ok(true)).unwrap();
+    assert!(!s.state.document_file.modified);
+    assert_matches_full(&mut s, "after_save");
+
+    text(&mut s, TextAction::Write { write: TextWrite::text("1") });
+    assert!(s.state.document_file.modified);
+    assert_matches_full(&mut s, "first_letter_after_save");
+    let before_cmds = cmd_refreshes();
+    text(&mut s, TextAction::Write { write: TextWrite::text("2") });
+    assert_eq!(cmd_refreshes(), before_cmds, "second letter after save returns to fast path");
+    assert_matches_full(&mut s, "second_letter_after_save");
+
+    text(&mut s, TextAction::Done);
+    assert_matches_full(&mut s, "done_typing");
+
+    text(&mut s, TextAction::AdjustLetters);
+    let [lx0, ly0, lx1, ly1] = s.selected_vector_bounds().unwrap().map(f64::from);
+    let pick = [lx0 + (lx1 - lx0) * 0.1, ly0 + (ly1 - ly0) * 0.3];
+    let mut e = event(&s, 200, PenPhase::Down, 0.5);
+    e.surface_position = surface_at(&s, pick);
+    s.pen(e);
+    s.frame(200 * 10_000_000, 200 * 10_000_000).unwrap();
+    lay_out(&mut s);
+    let mut e = event(&s, 201, PenPhase::Move, 0.5);
+    e.surface_position = surface_at(&s, [pick[0] + 24., pick[1] + 12.]);
+    s.pen(e);
+    s.frame(201 * 10_000_000, 201 * 10_000_000).unwrap();
+    lay_out(&mut s);
+    assert_matches_full(&mut s, "adjust_letters_live_preview");
+    let mut e = event(&s, 202, PenPhase::Up, 0.5);
+    e.surface_position = surface_at(&s, [pick[0] + 24., pick[1] + 12.]);
+    s.pen(e);
+    s.frame(202 * 10_000_000, 202 * 10_000_000).unwrap();
+    lay_out(&mut s);
+    assert_matches_full(&mut s, "adjust_letters_commit");
+}

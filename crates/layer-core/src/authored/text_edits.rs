@@ -164,13 +164,17 @@ pub fn canonical_frame(f: &Frame) -> Frame {
 }
 
 impl Frame {
-    pub fn canonical_encode(&self) -> Result<Vec<u8>, &'static str> {
+    pub(crate) fn canonical_encode_parsed(&self) -> Result<(Vec<u8>, Frame, Option<u64>), &'static str> {
         let bytes = encode_frame(&canonical_frame(self));
         if bytes.len() > MAX_FRAME_BYTES { return Err("Text frame exceeds 16 MiB admission"); }
         let mut st = CheckState::default();
-        let (parsed, _) = decode_frame_parsed(&bytes, &mut st);
+        let (parsed, max_link) = decode_frame_parsed(&bytes, &mut st);
         if st.is_settled() || parsed.is_none() { return Err(st.primary.map_or("Invalid text frame", |e| e.message)); }
-        Ok(bytes)
+        Ok((bytes, parsed.unwrap(), max_link))
+    }
+
+    pub fn canonical_encode(&self) -> Result<Vec<u8>, &'static str> {
+        Ok(self.canonical_encode_parsed()?.0)
     }
 }
 
@@ -221,6 +225,8 @@ fn paragraph_bounds(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+type CanonStory = (Story, Option<u64>, CheckState, Vec<u8>);
+
 fn canonicalize_story(
     text: Arc<str>,
     tables: (&[FontDescriptor], &[CharStyle], &[ParagraphStyle]),
@@ -229,7 +235,7 @@ fn canonicalize_story(
     mut spans: Vec<Span>,
     writing: Option<WritingMode>,
     next_mark: Option<u64>,
-) -> Result<(Story, Vec<u8>), &'static str> {
+) -> Result<CanonStory, &'static str> {
     let (src_fonts, src_chars, src_paras) = tables;
     let mut intern = Interner::default();
     let bounds = paragraph_bounds(&text);
@@ -287,9 +293,9 @@ fn canonicalize_story(
     let bytes = encode_story(&story);
     if bytes.len() > MAX_STORY_BYTES { return Err("Story exceeds 16 MiB admission"); }
     let mut st = CheckState::default();
-    let (decoded, _) = decode_story_parsed(&bytes, &mut st);
+    let (decoded, max_media) = decode_story_parsed(&bytes, &mut st);
     if st.is_settled() || decoded.is_none() { return Err(st.primary.map_or("Edited story violates admission rules", |e| e.message)); }
-    Ok((story, bytes))
+    Ok((decoded.unwrap(), max_media, st, bytes))
 }
 
 fn para_of(text: &str, at: usize) -> usize { text[..at].bytes().filter(|&b| b == b'\n').count() }
@@ -497,8 +503,15 @@ impl Story {
         self.next_mark.unwrap_or(1).max(self.spans.iter().map(|s| s.mark.saturating_add(1)).max().unwrap_or(1))
     }
 
+    pub(crate) fn canonical_encode_resource(&self) -> Result<crate::authored::Resource<[u8]>, &'static str> {
+        let (story, max_media, st, bytes) = canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, self.spans.to_vec(), self.writing, self.next_mark)?;
+        let res = crate::authored::Resource::from(bytes);
+        res.set_parsed::<crate::package::text_frame::CachedStory>((Some(Arc::new(story)), max_media, st));
+        Ok(res)
+    }
+
     pub fn canonical_encode(&self) -> Result<Vec<u8>, &'static str> {
-        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.1)
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.3)
     }
 
     pub fn encoded_style_tables(&self) -> [Vec<Vec<u8>>; 3] {

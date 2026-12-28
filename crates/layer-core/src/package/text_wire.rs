@@ -149,37 +149,62 @@ pub fn check_flags(flags: u8, expected: u8) -> CheckResult<()> {
     if flags == expected { Ok(()) } else { Err(CheckError::invalid(4, "altered flags on known attribute")) }
 }
 
+fn check_outline_header(count: usize, contours_total: &mut usize, outcome: CheckOutcome, rule_id: u8) -> CheckResult<()> {
+    if count == 0 { return Err(CheckError { outcome, rule: rule_id, message: "empty outline" }); }
+    *contours_total = contours_total.saturating_add(count);
+    if count > MAX_LIST || *contours_total > MAX_LIST { return Err(CheckError::picture(6, "contour count exceeds admission limit")); }
+    Ok(())
+}
+
+fn check_contour_count(seg_count: usize, segments_total: &mut usize, outcome: CheckOutcome, rule_id: u8) -> CheckResult<()> {
+    if seg_count == 0 { return Err(CheckError { outcome, rule: rule_id, message: "empty contour" }); }
+    *segments_total = segments_total.saturating_add(seg_count);
+    if seg_count > MAX_LIST || *segments_total > MAX_LIST { return Err(CheckError::picture(6, "stored segment count exceeds admission limit")); }
+    Ok(())
+}
+
+pub fn outline_cost(o: &TextOutline) -> usize {
+    o.contours.iter().map(|c| c.segments.len().saturating_add(1)).sum()
+}
+
 pub fn decode_outline(
-    wire: &mut WireReader<'_>,
-    contours_total: &mut usize,
-    segments_total: &mut usize,
-    outcome: CheckOutcome,
-    rule_id: u8,
+    wire: &mut WireReader<'_>, contours_total: &mut usize, segments_total: &mut usize,
+    outcome: CheckOutcome, rule_id: u8,
 ) -> CheckResult<TextOutline> {
     let bad = |msg: &'static str| CheckError { outcome, rule: rule_id, message: msg };
-    let rule = wire.rule(outcome, rule_id)?;
-    let count = wire.list_count(9, MAX_LIST)?;
-    if count == 0 { return Err(bad("empty outline")); }
-    *contours_total = contours_total.saturating_add(count);
-    if *contours_total > MAX_LIST { return Err(CheckError::picture(6, "contour count exceeds admission limit")); }
+    let (rule, count) = (wire.rule(outcome, rule_id)?, wire.list_count(9, MAX_LIST)?);
+    check_outline_header(count, contours_total, outcome, rule_id)?;
     let mut contours = Vec::with_capacity(count);
     for _ in 0..count {
-        let start = [wire.h()?, wire.h()?];
-        let seg_count = wire.list_count(1, MAX_LIST)?;
-        if seg_count == 0 { return Err(bad("empty contour")); }
-        *segments_total = segments_total.saturating_add(seg_count);
-        if *segments_total > MAX_LIST { return Err(CheckError::picture(6, "stored segment count exceeds admission limit")); }
-        let mut segments = Vec::with_capacity(seg_count);
-        for _ in 0..seg_count {
-            match wire.byte()? {
-                0 => segments.push(OutlineSegment::Line([wire.h()?, wire.h()?])),
-                1 => segments.push(OutlineSegment::Cubic([wire.h()?, wire.h()?], [wire.h()?, wire.h()?], [wire.h()?, wire.h()?])),
-                _ => return Err(bad("unknown outline segment")),
-            }
-        }
+        let (start, seg_count) = ([wire.h()?, wire.h()?], wire.list_count(1, MAX_LIST)?);
+        check_contour_count(seg_count, segments_total, outcome, rule_id)?;
+        let segments: Vec<_> = (0..seg_count).map(|_| match wire.byte()? {
+            0 => Ok(OutlineSegment::Line([wire.h()?, wire.h()?])),
+            1 => Ok(OutlineSegment::Cubic([wire.h()?, wire.h()?], [wire.h()?, wire.h()?], [wire.h()?, wire.h()?])),
+            _ => Err(bad("unknown outline segment")),
+        }).collect::<CheckResult<_>>()?;
         contours.push(OutlineContour { start, segments: segments.into() });
     }
     Ok(TextOutline { rule, contours: contours.into() })
+}
+
+pub fn check_outline(
+    o: &mut TextOutline, contours_total: &mut usize, segments_total: &mut usize,
+    outcome: CheckOutcome, rule_id: u8,
+) -> CheckResult<usize> {
+    let fin = |p: &mut [f32; 2]| -> CheckResult<()> {
+        for v in p { if !v.is_finite() { return Err(CheckError::invalid(2, "nonfinite f32")); } *v = canon_f32(*v); }
+        Ok(())
+    };
+    check_outline_header(o.contours.len(), contours_total, outcome, rule_id)?;
+    for c in o.contours.iter_mut() {
+        fin(&mut c.start)?;
+        check_contour_count(c.segments.len(), segments_total, outcome, rule_id)?;
+        for s in c.segments.iter_mut() {
+            match s { OutlineSegment::Line(p) => fin(p)?, OutlineSegment::Cubic(a, b, p) => { fin(a)?; fin(b)?; fin(p)?; } }
+        }
+    }
+    Ok(outline_cost(o))
 }
 
 #[allow(dead_code)]

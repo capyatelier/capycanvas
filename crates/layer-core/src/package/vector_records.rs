@@ -1155,6 +1155,16 @@ pub(super) fn encode_style(style: &Style) -> Vec<u8> {
     for entry in style.entries.iter() { encode_paint_entry(&mut out, entry); }
     out
 }
+pub(crate) fn validate_style_in_memory(style: &Style, ctx: PaintStreamContext, state: &mut CheckState) -> CheckResult<(Option<Style>, Option<u64>)> {
+    if style.entries.len().saturating_mul(2) <= MAX_RECORDS
+        && style.entries.iter().all(|e| matches!(e, PaintEntry::Fill(Fill { paint: Paint::Color { color, unknown: None }, unknown: None })
+            if color.linear_rgb.is_none() && (0.0..=1.0).contains(&color.rgba[3]) && color.rgba.iter().all(|v| v.is_finite() && v.to_bits() != (-0.0f32).to_bits())))
+    {
+        return Ok((None, None));
+    }
+    let (decoded, max_slot) = decode_paint_stream(&encode_style(style), 0, ctx, usize::MAX, state)?;
+    Ok((Some(decoded), max_slot))
+}
 pub(crate) fn validate_steps(steps: &StepList, is_text: bool, media_len: usize) -> Result<(), &'static str> {
     let bytes = encode_steps(steps);
     let mut state = crate::authored::text::CheckState::default();

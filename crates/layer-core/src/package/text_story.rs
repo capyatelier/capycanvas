@@ -24,6 +24,19 @@ fn pos_q(data: &[u8], rule: u8) -> CheckResult<f64> {
     Ok(v)
 }
 
+pub(crate) fn check_font_descriptor(d: &mut FontDescriptor, state: &mut CheckState) -> CheckResult<()> {
+    let fin = |v: &mut f64| -> CheckResult<f64> { if !v.is_finite() { return Err(CheckError::invalid(2, "nonfinite f64")); } *v = canon_f64(*v); Ok(*v) };
+    if d.families.len() > MAX_LIST { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+    if d.families.is_empty() { state.settle(29, "D1 empty"); }
+    if d.families.iter().any(|f| f.is_empty()) { state.settle(34, "empty family"); }
+    if [d.subfamily.as_deref(), d.postscript.as_deref(), d.version.as_deref()].into_iter().flatten().any(str::is_empty) { state.settle(34, "empty font string"); }
+    if let Some(v) = &mut d.weight && !(1.0..=1000.0).contains(&fin(v)?) { state.settle(34, "D5 weight range"); }
+    if let Some(v) = &mut d.width && fin(v)? <= 0. { state.settle(34, "nonpositive D6"); }
+    if let Some(FontSlant::Oblique(a)) = &mut d.slant { let a = fin(a)?; if a <= -FRAC_PI_2 || a >= FRAC_PI_2 { state.settle(34, "D7 angle range"); } }
+    if let Some(s) = d.catalog.as_deref() && !is_valid_catalog_id(s) { state.settle(34, "D10 catalog syntax"); }
+    Ok(())
+}
+
 pub(crate) fn decode_font_descriptor(data: &[u8], state: &mut CheckState) -> CheckResult<Option<FontDescriptor>> {
     let (mut set, mut d, mut has_d1) = (SetReader::new(data), FontDescriptor::default(), false);
     while let Some((num, flags, val)) = set.next_attr()? {
@@ -32,34 +45,33 @@ pub(crate) fn decode_font_descriptor(data: &[u8], state: &mut CheckState) -> Che
             1 => {
                 d.families = exact(val, |w| {
                     let n = w.list_count(1, MAX_LIST)?;
-                    if n == 0 { state.settle(29, "D1 empty"); }
-                    (0..n).map(|_| { let s = w.str()?; if s.is_empty() { state.settle(34, "empty family"); } Ok(Arc::from(s)) }).collect::<CheckResult<Vec<_>>>()
+                    (0..n).map(|_| Ok(Arc::from(w.str()?))).collect::<CheckResult<Vec<_>>>()
                 })?.into();
                 has_d1 = true;
             }
             2..=4 => {
                 let s = WireReader::raw_str(val)?;
-                if s.is_empty() { state.settle(34, "empty font string"); }
                 match num { 2 => d.subfamily = Some(s.into()), 3 => d.postscript = Some(s.into()), _ => d.version = Some(s.into()) }
             }
-            5 => { let v = exact(val, WireReader::q)?; if !(1.0..=1000.0).contains(&v) { state.settle(34, "D5 weight range"); } d.weight = Some(v); }
-            6 => { let v = exact(val, WireReader::q)?; if v <= 0. { state.settle(34, "nonpositive D6"); } d.width = Some(v); }
+            5 => d.weight = Some(exact(val, WireReader::q)?),
+            6 => d.width = Some(exact(val, WireReader::q)?),
             7 => {
                 let mut w = WireReader::new(val);
                 match w.byte()? {
                     0 => { w.finish()?; d.slant = Some(FontSlant::Upright); }
                     1 => { w.finish()?; d.slant = Some(FontSlant::Italic); }
-                    2 => { let a = w.q()?; w.finish()?; if a <= -FRAC_PI_2 || a >= FRAC_PI_2 { state.settle(34, "D7 angle range"); } d.slant = Some(FontSlant::Oblique(a)); }
+                    2 => { let a = w.q()?; w.finish()?; d.slant = Some(FontSlant::Oblique(a)); }
                     _ => state.settle(8, "unknown D7 slant"),
                 }
             }
             8 => d.face = Some(exact(val, WireReader::u)?),
             9 => d.digest = Some(exact(val, WireReader::hash)?),
-            10 => { let s = WireReader::raw_str(val)?; if !is_valid_catalog_id(s) { state.settle(34, "D10 catalog syntax"); } d.catalog = Some(s.into()); }
+            10 => d.catalog = Some(WireReader::raw_str(val)?.into()),
             _ => state.settle(8, "unknown D attribute"),
         }
     }
     if !has_d1 { state.settle(29, "D1 missing"); return Ok(None); }
+    check_font_descriptor(&mut d, state)?;
     Ok(Some(d))
 }
 

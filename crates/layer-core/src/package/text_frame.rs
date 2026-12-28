@@ -388,10 +388,13 @@ pub(crate) fn link_chain(tree: &crate::authored::vector::ItemTree, text_id: crat
     Some((valid_affine(ta.inverse()?.compose(pa))?, ta, pa_b, lca))
 }
 
+pub(crate) type PreFrame = (Arc<[u8]>, Arc<Frame>, Option<u64>);
+
 pub(crate) fn resolve_vector_texts_with_reader(
     chunks: &mut [crate::authored::Resource<crate::authored::vector::VectorChunk>],
     slots: &mut [crate::authored::vector::Slot],
     mut reader: Option<&mut super::resources::ResourceReader<'_>>,
+    pre_frame: Option<PreFrame>,
 ) -> Result<bool, super::resources::VectorFault> {
     use super::resources::{WRAPPERS, VectorFault};
     use super::text_result::{check_result_links, check_result_media, decode_result_independent};
@@ -436,6 +439,9 @@ pub(crate) fn resolve_vector_texts_with_reader(
     }
     let mut pending = Vec::with_capacity(texts.len());
     let mut local_cache = TextParseCache::default();
+    if let Some((fb, f, max_link)) = pre_frame {
+        local_cache.frames.insert(fb, (Some(f), max_link, CheckState::default()));
+    }
 
     for (ci, ri) in texts {
         let Record::Text(t) = &chunks[ci].records()[ri] else { unreachable!() };
@@ -827,7 +833,7 @@ pub(crate) fn resolve_vector_texts(
     slots: &[crate::authored::vector::Slot],
 ) -> super::values::DecodeResult<()> {
     let mut slots = slots.to_vec();
-    resolve_vector_texts_with_reader(chunks, &mut slots, None)
+    resolve_vector_texts_with_reader(chunks, &mut slots, None, None)
         .map(|_| ())
         .map_err(super::resources::VectorFault::into_decode_error)
 }

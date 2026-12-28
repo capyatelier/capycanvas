@@ -1,5 +1,5 @@
-use super::text_story::{decode_font_descriptor, encode_font_descriptor};
-use super::text_wire::{SetReader, WireReader, WireWriter, check_flags, decode_outline, encode_outline, exact};
+use super::text_story::{check_font_descriptor, decode_font_descriptor, encode_font_descriptor};
+use super::text_wire::{SetReader, WireReader, WireWriter, check_flags, check_outline, decode_outline, encode_outline, exact, outline_cost};
 use super::vector_records::{self, PaintStreamContext};
 use crate::authored::{
     text::*,
@@ -46,11 +46,19 @@ fn write_ref(w: &mut WireWriter, r: ResultRef) {
     }
 }
 
-fn read_glyph(w: &mut WireReader<'_>, r3_len: Option<usize>, state: &mut CheckState) -> CheckResult<Option<GlyphProv>> {
+fn read_glyph(w: &mut WireReader<'_>) -> CheckResult<Option<GlyphProv>> {
     let Some((face, gid)) = w.opt(|w| Ok((w.u()?, w.u()?)))? else { return Ok(None); };
-    if r3_len.is_some_and(|n| face >= n as u64) { return Err(CheckError::invalid(50, "glyph face index outside R3")); }
-    if gid > MAX_GLYPH_ID { state.settle(49, "glyph provenance gid exceeds 16,777,215"); }
-    Ok(Some(GlyphProv { face, gid: gid.min(MAX_GLYPH_ID) as u32 }))
+    Ok(Some(GlyphProv { face, gid: gid.min(u64::from(u32::MAX)) as u32 }))
+}
+
+fn check_glyph(g: &mut Option<GlyphProv>, r3_len: Option<usize>, state: &mut CheckState) -> CheckResult<()> {
+    let Some(g) = g.as_mut() else { return Ok(()); };
+    if r3_len.is_some_and(|n| g.face >= n as u64) { return Err(CheckError::invalid(50, "glyph face index outside R3")); }
+    if u64::from(g.gid) > MAX_GLYPH_ID {
+        state.settle(49, "glyph provenance gid exceeds 16,777,215");
+        g.gid = MAX_GLYPH_ID as u32;
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -61,10 +69,14 @@ fn write_glyph(w: &mut WireWriter, g: Option<GlyphProv>) {
     }
 }
 
+fn cq(v: &mut f64) -> CheckResult<()> { if !v.is_finite() { return Err(CheckError::invalid(2, "nonfinite f64")); } *v = canon_f64(*v); Ok(()) }
+fn cxy(p: &mut [f64; 2]) -> CheckResult<()> { cq(&mut p[0])?; cq(&mut p[1]) }
+fn cm(m: &mut crate::authored::Affine64) -> CheckResult<()> { for v in &mut m.0 { cq(v)?; } Ok(()) }
+
 struct InkCtx<'a> {
     r3_len: Option<usize>,
     r5_len: Option<usize>,
-    r7_outlines: &'a [u64],
+    instances: &'a [ResultInstance],
     outline_costs: &'a [usize],
     draws_total: usize,
     shape_refs_total: usize,
@@ -77,92 +89,149 @@ struct InkCtx<'a> {
     state: &'a mut CheckState,
 }
 
+fn check_cov_count(n: usize, total: &mut usize) -> CheckResult<()> {
+    *total = total.saturating_add(n);
+    if n > MAX_LIST || *total > MAX_LIST { return Err(CheckError::picture(6, "coverage reference count exceeds admission")); }
+    Ok(())
+}
+
+fn check_cov_ref(
+    r: CoverageRef, instances: &[ResultInstance], outline_costs: &[usize],
+    expanded_ink: &mut usize, image_refs: &mut Vec<u64>,
+) -> CheckResult<()> {
+    *expanded_ink = expanded_ink.saturating_add(1);
+    match r {
+        CoverageRef::Instance(index) => {
+            let inst = usize::try_from(index).ok().and_then(|i| instances.get(i))
+                .ok_or_else(|| CheckError::invalid(50, "CoverageRef instance outside R7"))?;
+            if let Some(&c) = outline_costs.get(inst.outline as usize) { *expanded_ink = expanded_ink.saturating_add(c); }
+        }
+        CoverageRef::Image(index) => image_refs.push(index),
+    }
+    if *expanded_ink > MAX_EXPANDED_INK { return Err(CheckError::picture(6, "expanded ink exceeds 4,194,304")); }
+    Ok(())
+}
+
 fn decode_cov_refs(
-    w: &mut WireReader<'_>,
-    total: &mut usize,
-    r7_outlines: &[u64],
-    outline_costs: &[usize],
-    expanded_ink: &mut usize,
-    image_refs: &mut Vec<u64>,
+    w: &mut WireReader<'_>, total: &mut usize, instances: &[ResultInstance], outline_costs: &[usize],
+    expanded_ink: &mut usize, image_refs: &mut Vec<u64>,
 ) -> CheckResult<Box<[CoverageRef]>> {
     let n = w.list_count(2, MAX_LIST)?;
-    *total = total.saturating_add(n);
-    if *total > MAX_LIST { return Err(CheckError::picture(6, "coverage reference count exceeds admission")); }
+    check_cov_count(n, total)?;
     let mut cov = Vec::with_capacity(n);
     for _ in 0..n {
-        let (kind, index) = (w.byte()?, w.u()?);
-        *expanded_ink = expanded_ink.saturating_add(1);
-        match kind {
-            0 => {
-                if index >= r7_outlines.len() as u64 { return Err(CheckError::invalid(50, "CoverageRef instance outside R7")); }
-                if let Some(&c) = outline_costs.get(r7_outlines[index as usize] as usize) {
-                    *expanded_ink = expanded_ink.saturating_add(c);
-                }
-                cov.push(CoverageRef::Instance(index));
-            }
-            1 => {
-                image_refs.push(index);
-                cov.push(CoverageRef::Image(index));
-            }
+        let r = match (w.byte()?, w.u()?) {
+            (0, i) => CoverageRef::Instance(i),
+            (1, i) => CoverageRef::Image(i),
             _ => return Err(CheckError::picture(58, "unknown CoverageRef kind")),
-        }
-        if *expanded_ink > MAX_EXPANDED_INK { return Err(CheckError::picture(6, "expanded ink exceeds 4,194,304")); }
+        };
+        check_cov_ref(r, instances, outline_costs, expanded_ink, image_refs)?;
+        cov.push(r);
     }
     Ok(cov.into())
 }
 
-fn decode_draw_list(w: &mut WireReader<'_>, depth: u32, ctx: &mut InkCtx<'_>) -> CheckResult<Box<[ResultDraw]>> {
-    let n = w.list_count(2, MAX_LIST)?;
+fn check_cov_refs(
+    refs: &[CoverageRef], total: &mut usize, instances: &[ResultInstance], outline_costs: &[usize],
+    expanded_ink: &mut usize, image_refs: &mut Vec<u64>,
+) -> CheckResult<()> {
+    check_cov_count(refs.len(), total)?;
+    for &r in refs {
+        check_cov_ref(r, instances, outline_costs, expanded_ink, image_refs)?;
+    }
+    Ok(())
+}
+
+fn check_draw_list_header(n: usize, ctx: &mut InkCtx<'_>) -> CheckResult<()> {
     ctx.draws_total = ctx.draws_total.saturating_add(n);
-    if ctx.draws_total > MAX_LIST { return Err(CheckError::picture(6, "R8 draw count exceeds admission")); }
+    if n > MAX_LIST || ctx.draws_total > MAX_LIST { return Err(CheckError::picture(6, "R8 draw count exceeds admission")); }
     ctx.expanded_ink = ctx.expanded_ink.saturating_add(n);
     if ctx.expanded_ink > MAX_EXPANDED_INK { return Err(CheckError::picture(6, "expanded ink exceeds 4,194,304")); }
+    Ok(())
+}
+
+fn check_r8_image_cluster(cluster: Option<u64>, r5_len: Option<usize>) -> CheckResult<()> {
+    if let Some(c) = cluster && r5_len.is_some_and(|l| c >= l as u64) {
+        return Err(CheckError::invalid(50, "R8 image cluster outside R5"));
+    }
+    Ok(())
+}
+
+fn check_r8_group(opacity: &mut f64, depth: u32) -> CheckResult<()> {
+    cq(opacity)?;
+    if !(0.0..=1.0).contains(opacity) { return Err(CheckError::picture(56, "R8 group opacity out of range")); }
+    if depth >= MAX_TEXT_DEPTH { return Err(CheckError::picture(6, "R8 group nesting exceeds 64")); }
+    Ok(())
+}
+
+fn decode_draw_list(w: &mut WireReader<'_>, depth: u32, ctx: &mut InkCtx<'_>) -> CheckResult<Box<[ResultDraw]>> {
+    let n = w.list_count(2, MAX_LIST)?;
+    check_draw_list_header(n, ctx)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let op = w.byte()?;
-        let body = w.blob()?;
+        let (op, body) = (w.byte()?, w.blob()?);
         ctx.draw_kinds.push(op);
-        match op {
+        let mut bw = WireReader::new(body);
+        let draw = match op {
             0 => {
-                let mut bw = WireReader::new(body);
-                let coverage = decode_cov_refs(&mut bw, &mut ctx.shape_refs_total, ctx.r7_outlines, ctx.outline_costs, &mut ctx.expanded_ink, &mut ctx.image_refs)?;
+                let coverage = decode_cov_refs(&mut bw, &mut ctx.shape_refs_total, ctx.instances, ctx.outline_costs, &mut ctx.expanded_ink, &mut ctx.image_refs)?;
                 let paints_blob = bw.blob()?;
                 bw.finish()?;
                 let (paints, max_slot) = vector_records::decode_paint_stream(paints_blob, 0, PaintStreamContext::ResultPaint, usize::MAX, ctx.state)?;
                 ctx.paint_max_media = ctx.paint_max_media.max(max_slot);
-                out.push(ResultDraw::Shape { coverage, paints: Arc::new(paints) });
+                ResultDraw::Shape { coverage, paints: Arc::new(paints) }
             }
             1 => {
-                let mut bw = WireReader::new(body);
-                let key = bw.u()?;
-                let transform = bw.matrix()?;
-                let sampling = match bw.byte()? {
-                    0 => ImageSampling::Nearest,
-                    1 => ImageSampling::Linear,
-                    _ => return Err(CheckError::picture(56, "unknown R8 image sampling")),
-                };
+                let (media_key, transform) = (bw.u()?, bw.matrix()?);
+                let sampling = match bw.byte()? { 0 => ImageSampling::Nearest, 1 => ImageSampling::Linear, _ => return Err(CheckError::picture(56, "unknown R8 image sampling")) };
                 let cluster = bw.opt(WireReader::u)?;
-                if let Some(c) = cluster && ctx.r5_len.is_some_and(|l| c >= l as u64) {
-                    return Err(CheckError::invalid(50, "R8 image cluster outside R5"));
-                }
-                let glyph = read_glyph(&mut bw, ctx.r3_len, ctx.state)?;
+                check_r8_image_cluster(cluster, ctx.r5_len)?;
+                let mut glyph = read_glyph(&mut bw)?;
+                check_glyph(&mut glyph, ctx.r3_len, ctx.state)?;
                 bw.finish()?;
-                if ctx.seen_image_media.insert(key) { ctx.image_media_keys.push(key); }
-                out.push(ResultDraw::Image { media_key: key, transform, sampling, cluster, glyph });
+                if ctx.seen_image_media.insert(media_key) { ctx.image_media_keys.push(media_key); }
+                ResultDraw::Image { media_key, transform, sampling, cluster, glyph }
             }
             2 => {
-                let mut bw = WireReader::new(body);
-                let opacity = bw.q()?;
-                if !(0.0..=1.0).contains(&opacity) { return Err(CheckError::picture(56, "R8 group opacity out of range")); }
-                if depth >= MAX_TEXT_DEPTH { return Err(CheckError::picture(6, "R8 group nesting exceeds 64")); }
+                let mut opacity = bw.q()?;
+                check_r8_group(&mut opacity, depth)?;
                 let children = decode_draw_list(&mut bw, depth + 1, ctx)?;
                 bw.finish()?;
-                out.push(ResultDraw::Group { opacity, children });
+                ResultDraw::Group { opacity, children }
             }
             _ => return Err(CheckError::picture(59, "unknown R8 draw opcode")),
-        }
+        };
+        out.push(draw);
     }
     Ok(out.into())
+}
+
+fn check_draw_list(draws: &mut [ResultDraw], depth: u32, ctx: &mut InkCtx<'_>) -> CheckResult<()> {
+    check_draw_list_header(draws.len(), ctx)?;
+    for d in draws.iter_mut() {
+        match d {
+            ResultDraw::Shape { coverage, paints } => {
+                ctx.draw_kinds.push(0);
+                check_cov_refs(coverage, &mut ctx.shape_refs_total, ctx.instances, ctx.outline_costs, &mut ctx.expanded_ink, &mut ctx.image_refs)?;
+                let (norm, max_slot) = vector_records::validate_style_in_memory(paints, PaintStreamContext::ResultPaint, ctx.state)?;
+                ctx.paint_max_media = ctx.paint_max_media.max(max_slot);
+                if let Some(style) = norm { *paints = Arc::new(style); }
+            }
+            ResultDraw::Image { media_key, transform, cluster, glyph, .. } => {
+                ctx.draw_kinds.push(1);
+                cm(transform)?;
+                check_r8_image_cluster(*cluster, ctx.r5_len)?;
+                check_glyph(glyph, ctx.r3_len, ctx.state)?;
+                if ctx.seen_image_media.insert(*media_key) { ctx.image_media_keys.push(*media_key); }
+            }
+            ResultDraw::Group { opacity, children } => {
+                ctx.draw_kinds.push(2);
+                check_r8_group(opacity, depth)?;
+                check_draw_list(children, depth + 1, ctx)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_hints(data: &[u8], r3_keys: &HashSet<HintKey>, state: &mut CheckState) -> Vec<FaceHint> {
@@ -357,6 +426,184 @@ pub fn check_result_media(r: &DecodedResult, media: &[usize], slots: &[Slot]) ->
     Ok(())
 }
 
+fn check_r1(r1: TextRange, state: &mut CheckState) {
+    if r1.end().is_none() { state.settle(47, "R1 range overflow"); }
+}
+
+fn check_r2(stamp: &ResultStamp, state: &mut CheckState) {
+    if stamp.mode == ResultMode::Native && stamp.composer.is_empty() { state.settle(49, "native R2 empty composer"); }
+}
+
+fn check_r3_axis(seen: &mut HashSet<Tag4>, tag: Tag4, v: &mut f32, state: &mut CheckState) -> CheckResult<()> {
+    if !v.is_finite() { return Err(CheckError::invalid(2, "nonfinite f32")); }
+    *v = canon_f32(*v);
+    if !seen.insert(tag) { return Err(CheckError::invalid(50, "duplicate R3 axis tag")); }
+    if !tag.valid() { state.settle(49, "invalid R3 axis Tag4"); }
+    Ok(())
+}
+
+fn check_r3_synthesis(synthesis: u8, state: &mut CheckState) {
+    if synthesis & !3 != 0 { state.settle(49, "unknown R3 synthesis mask"); }
+}
+
+fn record_r3_key(desc: Option<&FontDescriptor>, axes: &[(Tag4, f32)], r3_keys: &mut HashSet<HintKey>) {
+    if let Some(d) = desc && let Some(digest) = d.digest {
+        r3_keys.insert((digest, d.face.unwrap_or(0), canonical_axes(axes)));
+    }
+}
+
+fn check_r4_fragment(f: &mut ResultFragment, prev_row: &mut Option<u64>, state: &mut CheckState) -> CheckResult<()> {
+    cxy(&mut f.origin)?; cxy(&mut f.tangent)?; cq(&mut f.ascent)?; cq(&mut f.descent)?;
+    if f.ascent < 0. || f.descent < 0. { state.settle(51, "negative R4 ascent or descent"); }
+    let len2 = f.tangent[0] * f.tangent[0] + f.tangent[1] * f.tangent[1];
+    if !len2.is_finite() || (len2 - 1.0).abs() > 1e-6 { state.settle(51, "R4 tangent not unit"); }
+    match *prev_row {
+        None if f.row != 0 => state.settle(51, "first R4 row not zero"),
+        Some(pr) if f.row != pr && Some(f.row) != pr.checked_add(1) => state.settle(51, "R4 row progression invalid"),
+        _ => {}
+    }
+    *prev_row = Some(f.row);
+    Ok(())
+}
+
+fn check_r5_fragment(fragment: u64, r4_len: Option<usize>, prev_frag: &mut u64, state: &mut CheckState) -> CheckResult<()> {
+    if r4_len.is_some_and(|l| fragment >= l as u64) { return Err(CheckError::invalid(50, "R5 fragment index outside R4")); }
+    if fragment < *prev_frag { state.settle(52, "R5 fragment indices decrease"); }
+    *prev_frag = fragment;
+    Ok(())
+}
+
+fn check_r5_primary_face(primary_face: Option<u64>, r3_len: Option<usize>) -> CheckResult<()> {
+    if let Some(f) = primary_face && r3_len.is_some_and(|l| f >= l as u64) {
+        return Err(CheckError::invalid(50, "R5 primary face outside R3"));
+    }
+    Ok(())
+}
+
+fn check_r5_bidi(bidi_level: u8, state: &mut CheckState) {
+    if bidi_level > 126 { state.settle(52, "R5 bidi level > 126"); }
+}
+
+fn check_r5_stops(stop_n: usize, total_stops: &mut usize) -> CheckResult<()> {
+    *total_stops = total_stops.saturating_add(stop_n);
+    if stop_n > MAX_LIST || *total_stops > MAX_LIST { return Err(CheckError::picture(6, "caret stop count exceeds admission")); }
+    Ok(())
+}
+
+fn check_r7_outline(outline: u64, outlines_len: usize) -> CheckResult<()> {
+    if outline >= outlines_len as u64 { return Err(CheckError::invalid(50, "R7 outline index outside R6")); }
+    Ok(())
+}
+
+fn check_r7_cluster(cluster: Option<u64>, r5_len: Option<usize>) -> CheckResult<()> {
+    if let Some(c) = cluster && r5_len.is_some_and(|l| c >= l as u64) {
+        return Err(CheckError::invalid(50, "R7 cluster index outside R5"));
+    }
+    Ok(())
+}
+
+fn check_r10(v: &mut f64, state: &mut CheckState) -> CheckResult<()> {
+    cq(v)?;
+    if *v <= 0. { state.settle(53, "R10 nonpositive"); }
+    Ok(())
+}
+
+pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) -> CheckResult<DecodedResult> {
+    let mut res = r.clone();
+    check_r1(res.consumed, state);
+    check_r2(&res.playback.stamp, state);
+
+    let r3_len = Some(res.faces.len());
+    if res.faces.len() > MAX_SMALL_TABLE { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+    let mut r3_keys = HashSet::new();
+    for f in res.faces.iter_mut() {
+        check_font_descriptor(&mut f.descriptor, state)?;
+        if f.axes.len() > MAX_LIST { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+        let mut seen = HashSet::with_capacity(f.axes.len());
+        for (tag, v) in f.axes.iter_mut() { check_r3_axis(&mut seen, *tag, v, state)?; }
+        check_r3_synthesis(f.synthesis, state);
+        record_r3_key(Some(&f.descriptor), &f.axes, &mut r3_keys);
+        if !f.axes.is_sorted_by_key(|(t, _)| t.0) { f.axes.sort_by_key(|(t, _)| t.0); }
+    }
+
+    let r4_len = Some(res.fragments.len());
+    if res.fragments.len() > MAX_LIST { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+    let mut prev_row = None;
+    for f in res.fragments.iter_mut() { check_r4_fragment(f, &mut prev_row, state)?; }
+
+    let r5_len = Some(res.clusters.len());
+    if res.clusters.len() > MAX_LIST { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+    let (mut prev_frag, mut total_stops) = (0u64, 0usize);
+    for c in res.clusters.iter_mut() {
+        check_r5_fragment(c.fragment, r4_len, &mut prev_frag, state)?;
+        check_r5_primary_face(c.primary_face, r3_len)?;
+        check_r5_bidi(c.bidi_level, state);
+        cxy(&mut c.origin)?; cxy(&mut c.advance)?;
+        check_r5_stops(c.stops.len(), &mut total_stops)?;
+        for s in c.stops.iter_mut() { cxy(&mut s.caret)?; }
+    }
+
+    if res.playback.outlines.len() > MAX_LIST { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+    let (mut tc, mut ts, mut outline_costs) = (0usize, 0usize, Vec::with_capacity(res.playback.outlines.len()));
+    for o in res.playback.outlines.iter_mut() {
+        outline_costs.push(check_outline(o, &mut tc, &mut ts, CheckOutcome::Picture, 56)?);
+    }
+
+    if res.playback.instances.len() > MAX_LIST { return Err(CheckError::picture(6, "list count exceeds admission limit")); }
+    for inst in res.playback.instances.iter_mut() {
+        check_r7_outline(inst.outline, res.playback.outlines.len())?;
+        check_glyph(&mut inst.glyph, r3_len, state)?;
+        check_r7_cluster(inst.cluster, r5_len)?;
+        cm(&mut inst.transform)?;
+    }
+
+    let (paint_max_media, image_media_keys) = {
+        let mut ctx = InkCtx {
+            r3_len, r5_len, instances: &res.playback.instances, outline_costs: &outline_costs,
+            draws_total: 0, shape_refs_total: 0, expanded_ink: 0, draw_kinds: Vec::new(),
+            image_refs: Vec::new(), paint_max_media: None, image_media_keys: Vec::new(),
+            seen_image_media: HashSet::new(), state,
+        };
+        check_draw_list(&mut res.playback.ink, 0, &mut ctx)?;
+        check_image_refs(&ctx.image_refs, &ctx.draw_kinds)?;
+        let (mut r9_total, mut r9_image_refs) = (0usize, Vec::new());
+        check_cov_refs(&res.playback.silhouette, &mut r9_total, ctx.instances, ctx.outline_costs, &mut ctx.expanded_ink, &mut r9_image_refs)?;
+        check_image_refs(&r9_image_refs, &ctx.draw_kinds)?;
+        (ctx.paint_max_media, ctx.image_media_keys.into_boxed_slice())
+    };
+
+    check_r10(&mut res.fit, state)?;
+    res.hints = filter_usable_hints(&res.hints, &r3_keys).into();
+    if !res.unknown_ignorable.is_empty() {
+        let mut extras = res.unknown_ignorable.to_vec();
+        extras.sort_by_key(|(n, _)| *n);
+        if (10 + usize::from(!res.hints.is_empty())).saturating_add(extras.len()) > MAX_LIST {
+            return Err(CheckError::picture(6, "set attribute count exceeds admission limit"));
+        }
+        let mut prev = 11u64;
+        for (n, _) in &extras {
+            if *n <= prev { return Err(CheckError::invalid(4, "set attribute numbers must be positive and strictly increasing")); }
+            prev = *n;
+            state.record(CheckError::ignore(9, "unknown ignorable top-level R attribute"));
+        }
+        res.unknown_ignorable = extras.into();
+    }
+    let fit = Some(res.fit);
+    let playback = Arc::new(res.playback.clone());
+    let full = (!state.is_settled()).then(|| Arc::new(res));
+    Ok(DecodedResult { full, playback, fit, paint_max_media, image_media_keys })
+}
+
+pub(crate) fn encode_validated_result(r: &TextResult) -> Result<crate::authored::Resource<[u8]>, &'static str> {
+    let bytes = encode_result(r);
+    if bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
+    let mut st = CheckState::default();
+    let dec = validate_result_in_memory(r, &mut st).map_err(|e| e.message)?;
+    let res = crate::authored::Resource::from(bytes);
+    res.set_parsed::<super::text_frame::CachedResult>((Arc::new(dec), st));
+    Ok(res)
+}
+
 pub fn decode_result_independent(data: &[u8], state: &mut CheckState) -> CheckResult<DecodedResult> {
     if data.len() > MAX_RESULT_BYTES { return Err(CheckError::picture(6, "R exceeds 64 MiB")); }
     let mut set = SetReader::new(data);
@@ -366,63 +613,42 @@ pub fn decode_result_independent(data: &[u8], state: &mut CheckState) -> CheckRe
         match num {
             1..=10 => { check_flags(flags, 0)?; raw[num as usize] = Some(val); }
             11 => { check_flags(flags, 1)?; raw[11] = Some(val); }
-            _ if flags == 1 => {
-                state.record(CheckError::ignore(9, "unknown ignorable top-level R attribute"));
-                unknown_ignorable.push((num, Arc::from(val)));
-            }
-            _ => { state.settle(10, "unknown required top-level R attribute"); }
+            _ if flags == 1 => { state.record(CheckError::ignore(9, "unknown ignorable top-level R attribute")); unknown_ignorable.push((num, Arc::from(val))); }
+            _ => state.settle(10, "unknown required top-level R attribute"),
         }
     }
 
-    let consumed = if let Some(val) = raw[1] {
-        let r1 = exact(val, WireReader::range)?;
-        if r1.end().is_none() { state.settle(47, "R1 range overflow"); }
-        Some(r1)
-    } else {
-        state.settle(46, "R1 missing");
-        None
+    let consumed = match raw[1] {
+        Some(v) => { let r1 = exact(v, WireReader::range)?; check_r1(r1, state); Some(r1) }
+        None => { state.settle(46, "R1 missing"); None }
     };
-
-    let Some(val) = raw[2] else { return Err(CheckError::picture(56, "R2 missing")); };
-    let stamp = exact(val, |w| {
-        let mode_b = w.byte()?;
+    let stamp = exact(raw[2].ok_or_else(|| CheckError::picture(56, "R2 missing"))?, |w| {
         let mode = [ResultMode::Native, ResultMode::SourceOutlines, ResultMode::SourcePixels]
-            .get(usize::from(mode_b)).copied().ok_or_else(|| CheckError::picture(11, "unknown R2 mode"))?;
-        let (composer, shaper, unicode) = (Arc::<str>::from(w.str()?), Arc::<str>::from(w.str()?), Arc::<str>::from(w.str()?));
-        let data_hash = w.opt(WireReader::hash)?;
-        if mode == ResultMode::Native && composer.is_empty() { state.settle(49, "native R2 empty composer"); }
-        Ok(ResultStamp { mode, composer, shaper, unicode, data_hash })
+            .get(usize::from(w.byte()?)).copied().ok_or_else(|| CheckError::picture(11, "unknown R2 mode"))?;
+        let s = ResultStamp { mode, composer: w.str()?.into(), shaper: w.str()?.into(), unicode: w.str()?.into(), data_hash: w.opt(WireReader::hash)? };
+        check_r2(&s, state);
+        Ok(s)
     })?;
 
-    let mut faces: Option<Vec<ActualFace>> = None;
-    let mut r3_len: Option<usize> = None;
-    let mut r3_keys: HashSet<HintKey> = HashSet::new();
-    if let Some(val) = raw[3] {
-        exact(val, |w| {
+    let (mut faces, mut r3_len, mut r3_keys) = (None, None, HashSet::new());
+    if let Some(v) = raw[3] {
+        exact(v, |w| {
             let n = w.list_count(4, MAX_SMALL_TABLE)?;
             r3_len = Some(n);
-            let mut list = Vec::with_capacity(n);
-            let mut ok = true;
+            let (mut list, mut ok) = (Vec::with_capacity(n), true);
             for _ in 0..n {
-                let d_blob = w.blob()?;
-                let desc = decode_font_descriptor(d_blob, state)?;
-                let axis_n = w.list_count(8, MAX_LIST)?;
+                let (desc, axis_n) = (decode_font_descriptor(w.blob()?, state)?, w.list_count(8, MAX_LIST)?);
                 let (mut axes, mut seen) = (Vec::with_capacity(axis_n), HashSet::with_capacity(axis_n));
                 for _ in 0..axis_n {
-                    let tag = Tag4(w.take(4)?.try_into().unwrap());
-                    let v = w.h()?;
-                    if !seen.insert(tag) { return Err(CheckError::invalid(50, "duplicate R3 axis tag")); }
-                    if !tag.valid() { state.settle(49, "invalid R3 axis Tag4"); }
-                    axes.push((tag, v));
+                    let (tag, mut val) = (Tag4(w.take(4)?.try_into().unwrap()), w.h()?);
+                    check_r3_axis(&mut seen, tag, &mut val, state)?;
+                    axes.push((tag, val));
                 }
                 let synthesis = w.byte()?;
-                if synthesis & !3 != 0 { state.settle(49, "unknown R3 synthesis mask"); }
-                let reason_b = w.byte()?;
-                let reason = [MatchReason::Exact, MatchReason::Catalog, MatchReason::Name, MatchReason::Substitute, MatchReason::ScriptFallback].get(usize::from(reason_b)).copied();
+                check_r3_synthesis(synthesis, state);
+                let reason = [MatchReason::Exact, MatchReason::Catalog, MatchReason::Name, MatchReason::Substitute, MatchReason::ScriptFallback].get(usize::from(w.byte()?)).copied();
                 if reason.is_none() { state.settle(49, "unknown R3 match reason"); }
-                if let Some(d) = &desc && let Some(digest) = d.digest {
-                    r3_keys.insert((digest, d.face.unwrap_or(0), canonical_axes(&axes)));
-                }
+                record_r3_key(desc.as_ref(), &axes, &mut r3_keys);
                 if let (Some(descriptor), Some(reason)) = (desc, reason) {
                     list.push(ActualFace { descriptor, axes: axes.into(), synthesis, reason });
                 } else { ok = false; }
@@ -430,71 +656,45 @@ pub fn decode_result_independent(data: &[u8], state: &mut CheckState) -> CheckRe
             if ok { faces = Some(list); }
             Ok(())
         })?;
-    } else {
-        state.settle(46, "R3 missing");
-    }
+    } else { state.settle(46, "R3 missing"); }
 
-    let mut fragments: Option<Vec<ResultFragment>> = None;
-    let mut r4_len: Option<usize> = None;
-    if let Some(val) = raw[4] {
-        exact(val, |w| {
+    let (mut fragments, mut r4_len) = (None, None);
+    if let Some(v) = raw[4] {
+        exact(v, |w| {
             let n = w.list_count(53, MAX_LIST)?;
             r4_len = Some(n);
-            let mut list = Vec::with_capacity(n);
-            let mut prev_row: Option<u64> = None;
+            let (mut list, mut prev_row) = (Vec::with_capacity(n), None);
             for _ in 0..n {
-                let source = read_ref(w)?;
-                let (origin, tangent, ascent, descent, row, region) = (w.xy()?, w.xy()?, w.q()?, w.q()?, w.u()?, w.u()?);
-                if ascent < 0. || descent < 0. { state.settle(51, "negative R4 ascent or descent"); }
-                let len2 = tangent[0] * tangent[0] + tangent[1] * tangent[1];
-                if !len2.is_finite() || (len2 - 1.0).abs() > 1e-6 { state.settle(51, "R4 tangent not unit"); }
-                match prev_row {
-                    None => if row != 0 { state.settle(51, "first R4 row not zero"); },
-                    Some(pr) => {
-                        if row != pr && Some(row) != pr.checked_add(1) {
-                            state.settle(51, "R4 row progression invalid");
-                        }
-                    }
-                }
-                prev_row = Some(row);
-                list.push(ResultFragment { source, origin, tangent, ascent, descent, row, region });
+                let mut f = ResultFragment { source: read_ref(w)?, origin: w.xy()?, tangent: w.xy()?, ascent: w.q()?, descent: w.q()?, row: w.u()?, region: w.u()? };
+                check_r4_fragment(&mut f, &mut prev_row, state)?;
+                list.push(f);
             }
             fragments = Some(list);
             Ok(())
         })?;
-    } else {
-        state.settle(46, "R4 missing");
-    }
+    } else { state.settle(46, "R4 missing"); }
 
-    let mut clusters: Option<Vec<ResultCluster>> = None;
-    let mut r5_len: Option<usize> = None;
-    if let Some(val) = raw[5] {
-        exact(val, |w| {
+    let (mut clusters, mut r5_len) = (None, None);
+    if let Some(v) = raw[5] {
+        exact(v, |w| {
             let n = w.list_count(39, MAX_LIST)?;
             r5_len = Some(n);
-            let mut list = Vec::with_capacity(n);
-            let (mut prev_frag, mut total_stops) = (0u64, 0usize);
-            let mut ok = true;
+            let (mut list, mut prev_frag, mut total_stops, mut ok) = (Vec::with_capacity(n), 0u64, 0usize, true);
             for _ in 0..n {
                 let fragment = w.u()?;
-                if r4_len.is_some_and(|l| fragment >= l as u64) { return Err(CheckError::invalid(50, "R5 fragment index outside R4")); }
-                if fragment < prev_frag { state.settle(52, "R5 fragment indices decrease"); }
-                prev_frag = fragment;
+                check_r5_fragment(fragment, r4_len, &mut prev_frag, state)?;
                 let source = read_ref(w)?;
                 let primary_face = w.opt(WireReader::u)?;
-                if let Some(f) = primary_face && r3_len.is_some_and(|l| f >= l as u64) {
-                    return Err(CheckError::invalid(50, "R5 primary face outside R3"));
-                }
+                check_r5_primary_face(primary_face, r3_len)?;
                 let bidi_level = w.byte()?;
-                if bidi_level > 126 { state.settle(52, "R5 bidi level > 126"); }
+                check_r5_bidi(bidi_level, state);
                 let (origin, advance) = (w.xy()?, w.xy()?);
                 let stop_n = w.list_count(18, MAX_LIST)?;
-                total_stops = total_stops.saturating_add(stop_n);
-                if total_stops > MAX_LIST { return Err(CheckError::picture(6, "caret stop count exceeds admission")); }
+                check_r5_stops(stop_n, &mut total_stops)?;
                 let mut stops = Vec::with_capacity(stop_n);
                 for _ in 0..stop_n {
-                    let (offset, caret, aff_b) = (w.u()?, w.xy()?, w.byte()?);
-                    let affinity = match aff_b { 0 => Some(CaretAffinity::Upstream), 1 => Some(CaretAffinity::Downstream), _ => { state.settle(52, "unknown caret affinity"); ok = false; None } };
+                    let (offset, caret, aff) = (w.u()?, w.xy()?, w.byte()?);
+                    let affinity = match aff { 0 => Some(CaretAffinity::Upstream), 1 => Some(CaretAffinity::Downstream), _ => { state.settle(52, "unknown caret affinity"); ok = false; None } };
                     if let Some(affinity) = affinity { stops.push(CaretStop { offset, caret, affinity }); }
                 }
                 if ok { list.push(ResultCluster { fragment, source, primary_face, bidi_level, origin, advance, stops: stops.into() }); }
@@ -502,77 +702,63 @@ pub fn decode_result_independent(data: &[u8], state: &mut CheckState) -> CheckRe
             if ok { clusters = Some(list); }
             Ok(())
         })?;
-    } else {
-        state.settle(46, "R5 missing");
-    }
+    } else { state.settle(46, "R5 missing"); }
 
-    let Some(val) = raw[6] else { return Err(CheckError::picture(56, "R6 missing")); };
-    let (outlines, outline_costs) = exact(val, |w| {
-        let n = w.list_count(2, MAX_LIST)?;
-        let (mut total_c, mut total_s) = (0usize, 0usize);
+    let (outlines, outline_costs) = exact(raw[6].ok_or_else(|| CheckError::picture(56, "R6 missing"))?, |w| {
+        let (n, mut tc, mut ts) = (w.list_count(2, MAX_LIST)?, 0usize, 0usize);
         let (mut list, mut costs) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for _ in 0..n {
-            let o = decode_outline(w, &mut total_c, &mut total_s, CheckOutcome::Picture, 56)?;
-            costs.push(o.contours.iter().map(|c| c.segments.len().saturating_add(1)).sum::<usize>());
+            let o = decode_outline(w, &mut tc, &mut ts, CheckOutcome::Picture, 56)?;
+            costs.push(outline_cost(&o));
             list.push(o);
         }
         Ok((list, costs))
     })?;
 
-    let Some(val) = raw[7] else { return Err(CheckError::picture(56, "R7 missing")); };
-    let (instances, r7_outlines) = exact(val, |w| {
+    let instances = exact(raw[7].ok_or_else(|| CheckError::picture(56, "R7 missing"))?, |w| {
         let n = w.list_count(51, MAX_LIST)?;
-        let (mut list, mut o_idx) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut list = Vec::with_capacity(n);
         for _ in 0..n {
             let outline = w.u()?;
-            if outline >= outlines.len() as u64 { return Err(CheckError::invalid(50, "R7 outline index outside R6")); }
-            let glyph = read_glyph(w, r3_len, state)?;
+            check_r7_outline(outline, outlines.len())?;
+            let mut glyph = read_glyph(w)?;
+            check_glyph(&mut glyph, r3_len, state)?;
             let cluster = w.opt(WireReader::u)?;
-            if let Some(c) = cluster && r5_len.is_some_and(|l| c >= l as u64) {
-                return Err(CheckError::invalid(50, "R7 cluster index outside R5"));
-            }
+            check_r7_cluster(cluster, r5_len)?;
             let transform = w.matrix()?;
-            o_idx.push(outline);
             list.push(ResultInstance { outline, glyph, cluster, transform });
         }
-        Ok((list, o_idx))
+        Ok(list)
     })?;
 
-    let Some(val) = raw[8] else { return Err(CheckError::picture(56, "R8 missing")); };
     let (ink, draw_kinds, mut expanded_ink, paint_max_media, image_media_keys) = {
         let mut ctx = InkCtx {
-            r3_len, r5_len, r7_outlines: &r7_outlines, outline_costs: &outline_costs,
+            r3_len, r5_len, instances: &instances, outline_costs: &outline_costs,
             draws_total: 0, shape_refs_total: 0, expanded_ink: 0, draw_kinds: Vec::new(),
             image_refs: Vec::new(), paint_max_media: None, image_media_keys: Vec::new(),
             seen_image_media: HashSet::new(), state,
         };
-        let ink = exact(val, |w| decode_draw_list(w, 0, &mut ctx))?;
+        let ink = exact(raw[8].ok_or_else(|| CheckError::picture(56, "R8 missing"))?, |w| decode_draw_list(w, 0, &mut ctx))?;
         check_image_refs(&ctx.image_refs, &ctx.draw_kinds)?;
         (ink, ctx.draw_kinds, ctx.expanded_ink, ctx.paint_max_media, ctx.image_media_keys.into_boxed_slice())
     };
 
-    let Some(val) = raw[9] else { return Err(CheckError::picture(56, "R9 missing")); };
     let silhouette = {
         let (mut r9_total, mut r9_image_refs) = (0usize, Vec::new());
-        let cov = exact(val, |w| decode_cov_refs(w, &mut r9_total, &r7_outlines, &outline_costs, &mut expanded_ink, &mut r9_image_refs))?;
+        let cov = exact(raw[9].ok_or_else(|| CheckError::picture(56, "R9 missing"))?, |w| {
+            decode_cov_refs(w, &mut r9_total, &instances, &outline_costs, &mut expanded_ink, &mut r9_image_refs)
+        })?;
         check_image_refs(&r9_image_refs, &draw_kinds)?;
         cov
     };
 
-    let fit = if let Some(val) = raw[10] {
-        let v = exact(val, WireReader::q)?;
-        if v <= 0. { state.settle(53, "R10 nonpositive"); }
-        Some(v)
-    } else {
-        state.settle(46, "R10 missing");
-        None
+    let fit = match raw[10] {
+        Some(v) => { let mut val = exact(v, WireReader::q)?; check_r10(&mut val, state)?; Some(val) }
+        None => { state.settle(46, "R10 missing"); None }
     };
 
     let hints = raw[11].map_or_else(Vec::new, |val| decode_hints(val, &r3_keys, state));
-
-    let playback = Arc::new(TextPlayback {
-        stamp, outlines: outlines.into(), instances: instances.into(), ink, silhouette,
-    });
+    let playback = Arc::new(TextPlayback { stamp, outlines: outlines.into(), instances: instances.into(), ink, silhouette });
     let full = if !state.is_settled() {
         match (consumed, faces, fragments, clusters, fit) {
             (Some(consumed), Some(faces), Some(fragments), Some(clusters), Some(fit)) => Some(Arc::new(TextResult {
@@ -769,8 +955,30 @@ pub fn encode_result(r: &TextResult) -> Vec<u8> {
         let digest = f.descriptor.digest?;
         Some((digest, f.descriptor.face.unwrap_or(0), canonical_axes(&f.axes)))
     }).collect();
-    let mut usable_hints: BTreeMap<HintKey, &FaceHint> = BTreeMap::new();
-    for h in r.hints.iter() {
+    let usable_hints = filter_usable_hints(&r.hints, &r3_keys);
+    if !usable_hints.is_empty() {
+        w.attr_with(11, 1, |b| {
+            b.u(usable_hints.len() as u64);
+            for h in usable_hints {
+                b.raw(&h.digest); b.u(h.face);
+                b.u(h.axes.len() as u64);
+                for &(t, v) in h.axes.iter() { b.tag4(t); b.h(v); }
+                b.byte(h.class as u8);
+                match h.x_height { Some(x) => { b.bool(true); b.h(x); } None => b.bool(false) }
+                b.u(h.scripts.len() as u64);
+                for &s in h.scripts.iter() { b.tag4(s); }
+            }
+        });
+    }
+    let mut extras: Vec<_> = r.unknown_ignorable.iter().collect();
+    extras.sort_by_key(|(n, _)| *n);
+    for (n, v) in extras { w.attr(*n, 1, v); }
+    w.into_bytes()
+}
+
+fn filter_usable_hints(hints: &[FaceHint], r3_keys: &HashSet<HintKey>) -> Vec<FaceHint> {
+    let mut usable: BTreeMap<HintKey, FaceHint> = BTreeMap::new();
+    for h in hints {
         let mut seen_axes = HashSet::with_capacity(h.axes.len());
         let axes_ok = h.axes.iter().all(|&(t, v)| t.valid() && v.is_finite() && seen_axes.insert(t));
         let x_ok = h.x_height.is_none_or(|x| x.is_finite() && x > 0.);
@@ -779,29 +987,14 @@ pub fn encode_result(r: &TextResult) -> Vec<u8> {
         if !axes_ok || !x_ok || !scripts_ok { continue; }
         let key = (h.digest, h.face, canonical_axes(&h.axes));
         if r3_keys.contains(&key) {
-            usable_hints.entry(key).or_insert(h);
-        }
-    }
-    if !usable_hints.is_empty() {
-        w.attr_with(11, 1, |b| {
-            b.u(usable_hints.len() as u64);
-            for (_, h) in usable_hints {
-                b.raw(&h.digest); b.u(h.face);
-                let mut axes = h.axes.to_vec();
+            usable.entry(key).or_insert_with(|| {
+                let mut axes: Vec<_> = h.axes.iter().map(|&(t, v)| (t, canon_f32(v))).collect();
                 axes.sort_by_key(|(t, _)| t.0);
-                b.u(axes.len() as u64);
-                for (t, v) in axes { b.tag4(t); b.h(v); }
-                b.byte(h.class as u8);
-                match h.x_height { Some(x) => { b.bool(true); b.h(x); } None => b.bool(false) }
                 let mut scripts = h.scripts.to_vec();
                 scripts.sort_by_key(|s| s.0);
-                b.u(scripts.len() as u64);
-                for s in scripts { b.tag4(s); }
-            }
-        });
+                FaceHint { digest: h.digest, face: h.face, axes: axes.into(), class: h.class, x_height: h.x_height.map(canon_f32), scripts: scripts.into() }
+            });
+        }
     }
-    let mut extras: Vec<_> = r.unknown_ignorable.iter().collect();
-    extras.sort_by_key(|(n, _)| *n);
-    for (n, v) in extras { w.attr(*n, 1, v); }
-    w.into_bytes()
+    usable.into_values().collect()
 }

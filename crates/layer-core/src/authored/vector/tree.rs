@@ -142,14 +142,30 @@ fn close_geometry(geo: &PathGeometry) -> Result<Arc<PathGeometry>, &'static str>
 }
 
 fn finalize_tree(previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64) -> Result<VectorObject, &'static str> {
+    finalize_tree_with_frame(previous, records, slots, counter, None)
+}
+
+fn finalize_tree_with_frame(
+    previous: &VectorObject, records: Vec<Record>, slots: Vec<Slot>, counter: u64,
+    pre_frame: Option<crate::package::text_frame::PreFrame>,
+) -> Result<VectorObject, &'static str> {
     if records.len() > MAX_RECORDS { return Err("Vector object exceeds record admission"); }
     let next = VectorObject::with_slots(pack(records), Arc::from(slots))
         .with_next_item(counter.max(previous.next_item()))
         .with_loaded_anchor(previous.transform(), None, previous.anchor_unknown().clone(), None)?
-        .resolve_texts()?;
+        .resolve_texts_with_frame(pre_frame)?;
     next.validate_changed(previous)?;
     validate_edited_texts(previous, &next)?;
     Ok(next)
+}
+
+type PreparedText = (Resource<[u8]>, crate::package::text_frame::PreFrame, Resource<[u8]>);
+
+fn prepare_text_parts(story: &Story, frame: &Frame, result: &TextResult) -> Result<PreparedText, &'static str> {
+    let story_res = story.canonical_encode_resource()?;
+    let (frame_bytes, parsed_frame, max_link) = frame.canonical_encode_parsed()?;
+    let result_res = crate::package::text_result::encode_validated_result(result)?;
+    Ok((story_res, (frame_bytes.into(), Arc::new(parsed_frame), max_link), result_res))
 }
 
 fn detach_texts(src: &VectorObject, records: &mut [Record], targets: &IdSet, slots: &mut Vec<Slot>, drop_links: bool) -> Result<(), &'static str> {
@@ -416,17 +432,14 @@ impl VectorObject {
     fn add_text(&self, path: Option<ItemId>, story: &Story, frame: &Frame, result: &TextResult, media: &[Image], placement: Affine64) -> Result<(Self, ItemId), &'static str> {
         let placement = valid_affine(placement).ok_or("Invalid text placement")?;
         if self.next_item() == u64::MAX { return Err("No vector item identities remain"); }
-        let story_bytes = story.canonical_encode()?;
-        let frame_bytes = frame.canonical_encode()?;
-        let result_bytes = encode_result(result);
-        if result_bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
+        let (story_res, pre_frame, result_res) = prepare_text_parts(story, frame, result)?;
         let id = self.allocate_id();
         let mut slots = self.slots().to_vec();
         let story_slot = slots.len();
-        slots.push(Slot::TextStory(Resource::from(story_bytes)));
+        slots.push(Slot::TextStory(story_res));
         let result_slot = slots.len();
-        slots.push(Slot::TextResult(Resource::from(result_bytes)));
-        let mut text = TextItem::new(id, story_slot, result_slot, frame_bytes.into());
+        slots.push(Slot::TextResult(result_res));
+        let mut text = TextItem::new(id, story_slot, result_slot, pre_frame.0.clone());
         text.placement = placement;
         text.media = (slots.len()..slots.len() + media.len()).collect();
         slots.extend(media.iter().cloned().map(Slot::Image));
@@ -439,7 +452,7 @@ impl VectorObject {
             let at = records.iter().position(|record| record.path().is_some_and(|other| other.id == path)).ok_or("Item not found")?;
             records[at] = text;
         }
-        let next = finalize_tree(self, records, slots, id.0 + 1)?;
+        let next = finalize_tree_with_frame(self, records, slots, id.0 + 1, Some(pre_frame))?;
         if next.find(id).and_then(|p| next.record(p)).and_then(Record::text).is_none_or(|t| t.state.is_settled()) {
             return Err("Text story, frame and result do not match");
         }
@@ -448,10 +461,7 @@ impl VectorObject {
 
     pub fn replace_text(&self, id: ItemId, story: &Story, frame: &Frame, result: &TextResult, media: &[Image], placement: Affine64) -> Result<Self, &'static str> {
         let placement = valid_affine(placement).ok_or("Invalid text placement")?;
-        let story_bytes = story.canonical_encode()?;
-        let frame_bytes = frame.canonical_encode()?;
-        let result_bytes = encode_result(result);
-        if result_bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
+        let (story_res, pre_frame, result_res) = prepare_text_parts(story, frame, result)?;
         let mut flat = FlatTree::from_object(self);
         if flat.opaque_contained.contains(&id) { return Err("Cannot edit text inside an opaque container"); }
         let idx = flat.spans.get(&id).ok_or("Text item not found")?.0;
@@ -461,19 +471,19 @@ impl VectorObject {
             .filter(|&slot| slot != old_s && slot != old_r && !slot_referenced_elsewhere(&flat.records, idx, self.anchor_unknown(), slot)).collect();
         let mut slots = self.slots().to_vec();
         let story_slot = if !slot_referenced_elsewhere(&flat.records, idx, self.anchor_unknown(), old_s) {
-            slots[old_s] = Slot::TextStory(Resource::from(story_bytes));
+            slots[old_s] = Slot::TextStory(story_res);
             old_s
         } else {
             let s = slots.len();
-            slots.push(Slot::TextStory(Resource::from(story_bytes)));
+            slots.push(Slot::TextStory(story_res));
             s
         };
         let result_slot = if old_r != story_slot && !slot_referenced_elsewhere(&flat.records, idx, self.anchor_unknown(), old_r) {
-            slots[old_r] = Slot::TextResult(Resource::from(result_bytes));
+            slots[old_r] = Slot::TextResult(result_res);
             old_r
         } else {
             let r = slots.len();
-            slots.push(Slot::TextResult(Resource::from(result_bytes)));
+            slots.push(Slot::TextResult(result_res));
             r
         };
         let pictures = media.iter().map(|image| {
@@ -486,7 +496,7 @@ impl VectorObject {
             t.story_slot = story_slot;
             t.result_slot = result_slot;
             t.media = pictures;
-            t.frame_bytes = frame_bytes.into();
+            t.frame_bytes = pre_frame.0.clone();
             let by = super::shape::origin_shift(t.placement, placement);
             t.placement = placement;
             t.steps = super::shape::steps_for_words(t, by, frame, result);
@@ -494,7 +504,7 @@ impl VectorObject {
             t.unknown = retained(&t.unknown, true);
         }
         if self.holds_only_known_items() { drop_slots(&mut flat.records, &mut slots, &spare); }
-        let next = finalize_tree(self, flat.records, slots, self.next_item())?;
+        let next = finalize_tree_with_frame(self, flat.records, slots, self.next_item(), Some(pre_frame))?;
         if next.find(id).and_then(|p| next.record(p)).and_then(Record::text).is_none_or(|t| t.state.is_settled()) {
             return Err("Text story, frame and result do not match");
         }
