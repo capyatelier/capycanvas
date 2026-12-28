@@ -30,7 +30,7 @@ fn fullscreen_prediction_with_wide_brushes_and_independent_clocks() {
                         diameter: width / zoom,
                         spacing: 0.1,
                         stabilization: layer_core::BrushStabilization { strength: 0., ..Default::default() },
-                        ..Default::default()
+                        ..default_brush(DefaultBrushPreset::GPen)
                     })
                     .unwrap();
                 let position = |t: f64| Point {

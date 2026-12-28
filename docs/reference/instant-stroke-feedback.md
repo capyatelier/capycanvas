@@ -63,8 +63,10 @@ For every display frame:
    prediction otherwise.
 3. Generate the best provisional smoothed tail and smoothly constrain its
    endpoint to that tip estimate.
-4. Force terminal brush coverage at the endpoint so contact spacing cannot
-   leave a small hole.
+4. For a brush that sweeps one contact along the path, force terminal coverage
+   at the endpoint so contact spacing cannot leave a small hole. A brush that
+   lays separate stamps shows only the stamps the stroke will paint there, at
+   their own place, size and turn.
 5. Restore the previous preview from finalized GPU state and rasterize the new
    tail. Dirty damage is the union of the old and new tail bounds.
 
@@ -111,8 +113,8 @@ brush semantics.
   or time-based paint accumulation.
 - Dab spacing, texture randomness, pressure, tilt, and twist remain continuous
   across the finalized/provisional frontier.
-- The displayed mark ends at the presentation-time tip estimate, so the preview
-  itself adds no tip gap.
+- A swept mark ends at the presentation-time tip estimate, so the preview
+  itself adds no tip gap. Separate stamps end within one spacing step of it.
 - Provisional-to-final position, tangent, opacity, and color corrections are
   measured at p95/p99 and visually tested for swimming and texture flicker.
 - Preview plus composition remains inside the 8.33 ms 120 Hz frame budget on
@@ -195,8 +197,8 @@ losing support, restores the saved prediction time.
 
 ## Native lead and impending lift
 
-Native samples are drawn like real input, except that a predicted tip from either
-source narrows to 75% of its width at its far end
+Native samples are drawn like real input, except that a swept contact's predicted
+tip from either source narrows to 75% of its width at its far end
 (`native_and_engine_predicted_tips_share_one_taper`). When they end before the
 requested time, Smooth Motion's trajectory fit continues from the last native sample, within
 its confidence, braking and stop limits. The native samples and the continuation

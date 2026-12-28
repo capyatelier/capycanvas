@@ -13284,7 +13284,7 @@ mod tests {
 
     #[test]
     fn prediction_taper_changes_only_predicted_width_and_preserves_swept_joins() {
-        let render = |prediction, contact| {
+        let render = |prediction| {
             let (mut input, mut engine) = engine("taper", 256, 128);
             engine
                 .set_instant_feedback(InstantFeedbackConfig {
@@ -13293,11 +13293,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            let mut brush = if contact {
-                layer_core::default_brush(layer_core::DefaultBrushPreset::GPen)
-            } else {
-                BrushSnapshot::default()
-            };
+            let mut brush = default_brush(DefaultBrushPreset::GPen);
             brush.diameter = 10.;
             brush.stabilization.strength = 0.;
             engine.set_brush(brush).unwrap();
@@ -13335,31 +13331,99 @@ mod tests {
                 .unwrap();
             (preview, engine.backend().persistent.clone(), expected)
         };
-        for contact in [false, true] {
-            let (plain, plain_ink, _) = render(false, contact);
-            let (tapered, tapered_ink, expected) = render(true, contact);
-            assert_eq!(plain_ink, tapered_ink);
-            let tip = tapered.last().unwrap();
-            assert!(surface_distance(tip.center, expected, [1., 0., 0., 1., 0., 0.]) < 0.01);
-            for (tip_radius, plain_radius) in tip.radii.into_iter().zip(plain.last().unwrap().radii) {
-                assert!((tip_radius / plain_radius - 0.75).abs() < 0.001);
+        let (plain, plain_ink, _) = render(false);
+        let (tapered, tapered_ink, expected) = render(true);
+        assert_eq!(plain_ink, tapered_ink);
+        let tip = tapered.last().unwrap();
+        assert!(surface_distance(tip.center, expected, [1., 0., 0., 1., 0., 0.]) < 0.01);
+        for (tip_radius, plain_radius) in tip.radii.into_iter().zip(plain.last().unwrap().radii) {
+            assert!((tip_radius / plain_radius - 0.75).abs() < 0.001);
+        }
+        for dab in &tapered {
+            if let Some(original) = plain.iter().find(|p| p.center == dab.center) {
+                assert_eq!(original.contact, dab.contact);
+                assert_eq!(original.color_rgba_linear, dab.color_rgba_linear);
+                if dab.center.x <= 180. {
+                    assert_eq!(original.radii, dab.radii, "measured tail keeps normal width");
+                }
             }
-            for dab in &tapered {
-                if let Some(original) = plain.iter().find(|p| p.center == dab.center) {
-                    assert_eq!(original.contact, dab.contact);
-                    assert_eq!(original.color_rgba_linear, dab.color_rgba_linear);
-                    if dab.center.x <= 180. {
-                        assert_eq!(
-                            original.radii, dab.radii,
-                            "measured tail keeps normal width"
-                        );
+        }
+        for pair in tapered.windows(2) {
+            assert_eq!(&pair[1].previous[..2], &pair[0].radii, "swept join width");
+        }
+    }
+
+    #[test]
+    fn stamps_shown_ahead_of_the_pen_are_the_stamps_the_stroke_paints_there() {
+        use DefaultBrushPreset as P;
+        let charcoal = default_brush(P::BroadCharcoal);
+        let tapered = BrushSnapshot {
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [1.5, 0.], ..Default::default() },
+            mappings: charcoal.mappings.iter().cloned().chain([layer_core::BrushMapping::pressure_size()]).collect(),
+            ..charcoal.clone()
+        };
+        assert!(crate::brush::tapers(&tapered));
+        let mut ordered = charcoal.clone();
+        ordered.stabilization.filter = layer_core::InputFilter::Ordered;
+        let brushes = [P::BroadCharcoal, P::Rake, P::SprayCan, P::PavementChalk, P::GrainySumi, P::SoftBlender]
+            .map(|preset| (format!("{preset:?}"), default_brush(preset)));
+        for (name, brush) in brushes.into_iter().chain([("tapered".into(), tapered), ("ordered".into(), ordered)]) {
+            for smoothing in [0., 0.3] {
+                let (mut input, mut engine) = engine("previewed stamps", 1024, 256);
+                engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+                let mut brush = brush.clone();
+                brush.stabilization.strength = smoothing;
+                engine.set_brush(brush).unwrap();
+                let pen = |i: u64, phase| PenEvent {
+                    phase, sequence: i + 1, timestamp_ns: 1_000_000_000 + i * 4_166_667, pressure: 0.35,
+                    surface_position: Point { x: 100. + 400. * (i as f32 / 240.).min(0.6), y: 128. },
+                    tilt_radians: [0.45, 0.35], flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::MEASURED_TILT.0),
+                    ..event(i + 1, phase, 0.)
+                };
+                let mut frames = Vec::new();
+                for i in 0..208 {
+                    input.push(pen(i, if i == 0 { PenPhase::Down } else { PenPhase::Move })).unwrap();
+                    if i % 4 == 3 {
+                        let now = pen(i, PenPhase::Move).timestamp_ns;
+                        engine.render_frame_for(now, now + 16_666_667).unwrap();
+                        frames.push((engine.backend.persistent.len(), engine.backend.preview.clone()));
                     }
                 }
-            }
-            if contact {
-                for pair in tapered.windows(2) {
-                    assert_eq!(&pair[1].previous[..2], &pair[0].radii, "swept join width");
+                input.push(pen(208, PenPhase::Up)).unwrap();
+                for frame in 1..=6 {
+                    let now = pen(208, PenPhase::Up).timestamp_ns + frame * 16_666_667;
+                    engine.render_frame_for(now, now + 16_666_667).unwrap();
                 }
+                assert!(engine.backend.preview.is_empty());
+                let painted = &engine.backend.persistent;
+                let mut ahead = 0;
+                for second in [false, true] {
+                    let of = |dabs: &[Dab]| dabs.iter().filter(|dab| dab.is_second_tip() == second).copied().collect::<Vec<_>>();
+                    let stroke = of(painted);
+                    for (frame, (settled, preview)) in frames.iter().enumerate() {
+                        let first = of(&painted[..*settled]).len();
+                        let shown = of(preview);
+                        for (index, shown) in shown.iter().enumerate() {
+                            let Some(stamp) = stroke.get(first + index) else { continue };
+                            let label = format!("{name}, smoothing {smoothing}, frame {frame}, stamp {}, second tip {second}", first + index);
+                            let width = 2. * stamp.radii[0];
+                            let moved = (shown.center.x - stamp.center.x).hypot(shown.center.y - stamp.center.y);
+                            assert!(moved <= 0.05 + 0.02 * width, "{label} is shown {moved} px away, it is {width} px wide");
+                            let start_grows = crate::brush::tapers(engine.brush()) && *settled == 0;
+                            for (shown, stamp) in shown.radii.iter().zip(stamp.radii).filter(|_| !start_grows) {
+                                assert!((shown - stamp).abs() <= 0.02 * stamp, "{label} is shown {shown} px wide and painted {stamp}");
+                            }
+                            let along = shown.rotation[0] * stamp.rotation[0] + shown.rotation[1] * stamp.rotation[1];
+                            assert!(along >= 1f32.to_radians().cos(), "{label} is shown turned by {}°", along.clamp(-1., 1.).acos().to_degrees());
+                            assert_eq!((shown.texture_sign, shown.previous[3]), (stamp.texture_sign, stamp.previous[3]), "{label} shows its own picture");
+                            ahead += 1;
+                        }
+                        if frame + 4 >= frames.len() {
+                            assert!(first + shown.len() <= stroke.len(), "{name}: a resting pen shows {} of {} stamps", first + shown.len(), stroke.len());
+                        }
+                    }
+                }
+                assert!(ahead > 5, "{name}: {ahead} stamps were compared");
             }
         }
     }
@@ -13416,7 +13480,7 @@ mod tests {
     fn native_lift_prediction_uses_raw_pressure_and_never_changes_commit_or_next_contact() {
         for floor in [0., 0.5] {
             let (mut producer, mut engine) = engine("lift", 128, 128);
-            let mut brush = engine.settings.brush.clone();
+            let mut brush = default_brush(DefaultBrushPreset::GPen);
             brush.stabilization.strength = 0.;
             engine.set_brush(brush).unwrap();
             engine.set_pressure_curve(layer_core::PressureResponse::try_from(vec![[0., floor], [1., 1.]]).unwrap().into());

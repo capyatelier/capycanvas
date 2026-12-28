@@ -320,7 +320,7 @@ pub(crate) fn can_paint(brush: &BrushSnapshot) -> bool {
     }
 }
 
-fn is_swept_contact(brush: &BrushSnapshot) -> bool {
+pub(crate) fn is_swept_contact(brush: &BrushSnapshot) -> bool {
     brush.contact.is_some() && brush.execution != layer_core::BrushExecution::Watercolor
 }
 
@@ -1942,28 +1942,9 @@ impl DabGenerator {
         } else {
             self.modeled_position().unwrap_or(endpoint)
         };
-        if brush.is_stamp() && endpoint == dab.center {
-            return;
-        }
         dab.center = endpoint;
         dab.motion = [endpoint.x - modeled.x, endpoint.y - modeled.y];
-        if dab.motion == [0.; 2] && is_swept_contact(brush) { return; }
-        if brush.stamp_grain_eligibility().follows_stroke() {
-            let resolved_diameter = self.diameters(brush).1.max(0.01);
-            let (base_arc, base_dir) = self.last.map_or(
-                (dab.contact[2] * resolved_diameter, dab.previous_contact[2]),
-                |last| (last.stroke_distance, last.direction_unwrapped * std::f32::consts::TAU),
-            );
-            let step = dab.motion[0].hypot(dab.motion[1]);
-            dab.contact[2] = (base_arc + step) / resolved_diameter;
-            dab.previous_contact[2] = if step > f32::EPSILON {
-                dab.motion[1].atan2(dab.motion[0])
-            } else {
-                base_dir
-            };
-            dab.previous[1] = 0.0;
-            dab.previous[2] = 0.0;
-        }
+        if dab.motion == [0.; 2] { return; }
         if linked && self.contact_heading {
             extend_strands(incoming, &mut dab, contact_diameter(brush, self.diameter_scale));
         }
@@ -3103,7 +3084,7 @@ pub(crate) fn lock_dab_tail(dabs: &mut [Dab], modeled_endpoint: Point, target: P
     }
 }
 
-pub(crate) fn taper_prediction(dabs: &mut [Dab], origin: Point, amount: f32, scale_previous: bool) {
+pub(crate) fn taper_prediction(dabs: &mut [Dab], origin: Point, amount: f32) {
     if amount <= 0. { return; }
     let Some(first) = dabs.iter().find(|dab| dab.motion != [0.; 2]) else {
         return;
@@ -3127,10 +3108,8 @@ pub(crate) fn taper_prediction(dabs: &mut [Dab], origin: Point, amount: f32, sca
 
         dab.radii[0] *= size;
         dab.radii[1] *= size;
-        if scale_previous {
-            dab.previous[0] *= previous_size;
-            dab.previous[1] *= previous_size;
-        }
+        dab.previous[0] *= previous_size;
+        dab.previous[1] *= previous_size;
     }
 }
 
@@ -3954,8 +3933,8 @@ mod tests {
         let mut prefixed = vec![dab.completion([0.; 2], [1., 0.], 1.)];
         prefixed.extend_from_slice(&ordinary);
         let origin = Point { x: 10., y: 0. };
-        taper_prediction(&mut ordinary, origin, 1., true);
-        taper_prediction(&mut prefixed, origin, 1., true);
+        taper_prediction(&mut ordinary, origin, 1.);
+        taper_prediction(&mut prefixed, origin, 1.);
         assert_eq!(&prefixed[1..], ordinary);
     }
 
@@ -3968,8 +3947,8 @@ mod tests {
         generator.finish(&brush, &mut dabs);
         let mut alternate = dabs.clone();
         for d in &mut alternate { d.contact[2] = 19.; d.previous_contact[2] = 37.; }
-        taper_prediction(&mut dabs, Point::default(), 1., true);
-        taper_prediction(&mut alternate, Point::default(), 1., true);
+        taper_prediction(&mut dabs, Point::default(), 1.);
+        taper_prediction(&mut alternate, Point::default(), 1.);
         for (a, b) in dabs.iter().zip(&alternate) {
             assert_eq!(a.radii, b.radii);
             assert_eq!(a.previous, b.previous);
@@ -5935,30 +5914,6 @@ mod tests {
         let moving_dabs = run(&moving, 200.0, 0.0);
         assert!((moving_dabs.last().unwrap().previous[1] - 0.11).abs() < 1e-5);
 
-        let mut generator = DabGenerator::default();
-        generator.reset_for_stroke(StrokeId(99), &brush);
-        let mut live = Vec::new();
-        generator.append(crate::test_support::point(0.0, 0.0, 0.8, 0), &brush, &mut live);
-        generator.append(crate::test_support::point(30.0, 0.0, 0.8, 4_000), &brush, &mut live);
-        generator.append(crate::test_support::point(35.0, 0.0, 0.8, 6_000), &brush, &mut live);
-        let rng_before = generator.rng;
-        let mut at_end = live.clone();
-        generator.reach_endpoint(Point { x: 35.0, y: 0.0 }, 0, true, &brush, &mut at_end);
-        assert_eq!(generator.rng, rng_before);
-        let modeled_end = at_end.last().unwrap();
-        assert!((modeled_end.contact[2] - 35.0 / 40.0).abs() < 1e-4, "modeled end arc lost residual: {}", modeled_end.contact[2]);
-        assert!(modeled_end.previous_contact[2].abs() < 1e-4);
-
-        let mut preview = live.clone();
-        generator.reach_endpoint(Point { x: 55.0, y: 20.0 }, 0, true, &brush, &mut preview);
-        assert_eq!(generator.rng, rng_before);
-        let reached = preview.last().unwrap();
-        assert_eq!(reached.previous[0], 0.0);
-        assert_eq!(reached.previous[1], 0.0);
-        assert_eq!(reached.previous[2], 0.0);
-        assert!(reached.contact[2] > modeled_end.contact[2]);
-        assert!((reached.previous_contact[2] - std::f32::consts::FRAC_PI_4).abs() < 1e-3);
-
         let mut wet = layer_core::default_brush(layer_core::DefaultBrushPreset::Spotter);
         wet.diameter = 40.0;
         wet.spacing = 0.25;
@@ -6073,24 +6028,6 @@ mod tests {
             moving_taper_dabs[0].previous_contact[3],
             moving_taper_dabs.last().unwrap().previous_contact[3],
         );
-
-        let mut pred = dabs_40.clone();
-        taper_prediction(&mut pred, Point::default(), 0.5, !brush.stamp_grain_eligibility().preserves_previous_lanes);
-        for (before, after) in dabs_40.iter().zip(&pred) {
-            assert_eq!(after.previous[0], 0.0);
-            assert_eq!(after.previous[1], before.previous[1]);
-            assert_eq!(after.previous[2], before.previous[2]);
-        }
-
-        let mut ordered_moving = moving.clone();
-        ordered_moving.stabilization.filter = layer_core::InputFilter::Ordered;
-        assert!(!ordered_moving.stamp_grain_eligibility().preserves_previous_lanes);
-        let mut ord_pred = vec![
-            Dab { center: Point { x: 10.0, y: 0.0 }, motion: [10.0, 0.0], previous: [10.0, 4.0, -6.0, 0.0], ..dabs_40[0] },
-            Dab { center: Point { x: 20.0, y: 0.0 }, motion: [10.0, 0.0], previous: [10.0, 4.0, -6.0, 0.0], ..dabs_40[0] },
-        ];
-        taper_prediction(&mut ord_pred, Point::default(), 1.0, !ordered_moving.stamp_grain_eligibility().preserves_previous_lanes);
-        assert!((ord_pred[1].previous[1] - 3.5).abs() < 1e-4 && (ord_pred[1].previous[2] + 6.0).abs() < 1e-5);
 
         let mut a = dabs_40[0];
         let mut b = dabs_40[0];

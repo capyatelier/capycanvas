@@ -1,7 +1,7 @@
 use super::{InstantFeedbackConfig, PredictionState, TipSource};
 use crate::brush::{
-    CurvePreview, DabGenerator, HeldStroke, LiftPreview, PositionField, has_completions, lock_dab_tail,
-    sharpens, taper_prediction,
+    CurvePreview, DabGenerator, HeldStroke, LiftPreview, PositionField, has_completions, is_swept_contact,
+    lock_dab_tail, sharpens, taper_prediction,
 };
 use layer_core::{BrushSnapshot, StrokePoint};
 use layer_render::Dab;
@@ -134,6 +134,7 @@ impl PreviewTip {
             self.curve_preview.is_present()
         } else { false };
         let field = has_field.then_some(&self.curve_preview as &dyn PositionField);
+        let swept = is_swept_contact(input.brush);
         let prediction_start = output.len();
         for point in input.pending.iter().copied() {
             tip.append_preview(point, input.brush, field, output);
@@ -149,16 +150,11 @@ impl PreviewTip {
                 tip.append_continuation(point, input.brush, &self.curve_preview, output);
             }
             tip.flush_contact(input.brush, output);
-            if let Some(endpoint) = tip.modeled_position() {
+            if swept && let Some(endpoint) = tip.modeled_position() {
                 tip.reach_endpoint(endpoint, start, self.preview_taper, input.brush, output);
             }
-            if self.preview_taper && input.ending.is_none() {
-                taper_prediction(
-                    &mut output[extra_start..],
-                    taper_start,
-                    1.,
-                    !input.brush.stamp_grain_eligibility().preserves_previous_lanes,
-                );
+            if swept && self.preview_taper && input.ending.is_none() {
+                taper_prediction(&mut output[extra_start..], taper_start, 1.);
             }
             return estimate.filter(|_| input.ending.is_none()).map(|estimate| estimate.source);
         }
@@ -177,17 +173,12 @@ impl PreviewTip {
         tip.flush_contact(input.brush, output);
         let modeled_endpoint = tip.modeled_position().unwrap_or(latest.position);
         let endpoint = estimate.point.position;
-        if input.brush.stabilization.strength == 0. {
+        if swept && input.brush.stabilization.strength == 0. {
             lock_dab_tail(&mut output[prediction_start..], modeled_endpoint, endpoint);
             tip.reach_endpoint(endpoint, start, taper, input.brush, output);
         }
-        if taper {
-            taper_prediction(
-                &mut output[predicted_dab_start..],
-                taper_start,
-                1.,
-                !input.brush.stamp_grain_eligibility().preserves_previous_lanes,
-            );
+        if swept && taper {
+            taper_prediction(&mut output[predicted_dab_start..], taper_start, 1.);
         }
         (output.len() > start).then_some(estimate.source)
     }

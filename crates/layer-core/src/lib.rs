@@ -1548,7 +1548,6 @@ pub struct StampGrainEligibility {
     pub sharp: bool,
     pub ceiling_rule: bool,
     pub fractional_ceiling: bool,
-    pub preserves_previous_lanes: bool,
     pub restriction: Option<StampGrainRestriction>,
 }
 
@@ -1575,7 +1574,6 @@ impl StampGrainEligibility {
         Self {
             native, placement, contact, paper_tooth, sharp: sharp_grain && !follows_stroke, ceiling_rule,
             fractional_ceiling: per_dab && contact && ceiling_rule && (g.interior_streaks > 0.0 || ceiling_mapped),
-            preserves_previous_lanes: follows_stroke || (contact && placement == RGP::Moving),
             restriction,
         }
     }
