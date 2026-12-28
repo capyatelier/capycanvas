@@ -804,7 +804,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         });
         match held {
-            Some((before, value)) if value != before => { let _ = self.step_setting_edit(true, Some(value)); }
+            Some((before, value)) if value != before => {
+                if let Ok(released) = self.step_setting_edit(true, Some(value)) { self.defer_publication(released); }
+            }
             Some(_) => { self.cancel_active_setting_edit(); }
             None => {}
         }
