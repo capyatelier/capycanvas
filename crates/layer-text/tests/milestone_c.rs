@@ -2709,7 +2709,7 @@ fn explicit_default_16px_reading_style_uses_16px_em_room_and_overhang() {
     let zh_explicit = compose(&mut composer, &mut work, make_story("台あ", TextRange::new(0, 3), "ㄊㄞˊ", ReadingLayout::Zhuyin, Some(16.0)));
     assert_eq!(zh_omitted, zh_explicit, "omitted S3 size on Zhuyin reading must match explicit 16 px");
     let base_a = zh_omitted.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == 3).unwrap();
-    assert!((base_a.origin[0] - 36.0).abs() < 0.1, "Zhuyin reserved room must be 20 + 16 = 36 px, got {}", base_a.origin[0]);
+    assert!((base_a.origin[0] - (20.0 + 16.0 * 5.0 / 3.0)).abs() < 0.1, "Zhuyin reserved room must be 20 + 16*5/3 = 46.67 px, got {}", base_a.origin[0]);
     let zh_aux: Vec<_> = zh_omitted.clusters.iter().filter(|c| c.source.aux.is_some()).collect();
     assert!(zh_aux.len() >= 2);
     let pitch = (zh_aux[1].origin[1] - zh_aux[0].origin[1]).abs();
@@ -2720,4 +2720,259 @@ fn explicit_default_16px_reading_style_uses_16px_em_room_and_overhang() {
     assert_eq!(ap_omitted, ap_explicit, "omitted S3 size on Apart reading must match explicit 16 px");
     let ap_a2 = ap_omitted.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == 6).unwrap();
     assert!((ap_a2.origin[0] - 52.0).abs() < 0.1, "Apart overhang at 16 px borrows 8 px per side (20 + 32 = 52 px), got {}", ap_a2.origin[0]);
+}
+
+#[test]
+fn zhuyin_clreq_size_tones_room_and_vertical_layout_table() {
+    use layer_core::authored::Affine64;
+    use layer_core::authored::text::{
+        BalloonBody, BalloonBodyKind, Operand, OutlineSegment, Padding, ReadingSide, Region,
+        TextOutline,
+    };
+    use layer_core::authored::vector::FillRule;
+
+    let mut specs = Vec::new();
+    for ch in ['一', '台', '灣', '轉', '的', 'ㄧ', 'ㄊ', 'ㄞ', 'ㄨ', 'ㄢ', 'ㄓ', 'ㄉ', 'ㄜ', '\u{2022}'] {
+        specs.push(SyntheticGlyphSpec { ch, h_adv: 1000, v_adv: 1000, rect: Some([100, 0, 900, 800]) });
+    }
+    for ch in ['ˊ', 'ˇ', 'ˋ'] {
+        specs.push(SyntheticGlyphSpec { ch, h_adv: 500, v_adv: 1000, rect: Some([100, 500, 500, 800]) });
+    }
+    specs.push(SyntheticGlyphSpec { ch: '˙', h_adv: 500, v_adv: 1000, rect: Some([150, 620, 350, 800]) });
+    let ttf = build_synthetic_ttf(
+        &SyntheticFontOpts { family: "ZhCLREQ".into(), include_vmtx: true, ..Default::default() },
+        &specs,
+    );
+    let mut fonts = MemoryFontSource::new();
+    fonts.add_font_bytes(ttf, 0, Some("zhclreq"), FontOrigin::Library, false);
+
+    let mut composer = Composer::new();
+    let mut work = Work::default();
+    let compose = |composer: &mut Composer, work: &mut Work<'_>, story: Story, frame: Frame| {
+        let input = ComposeInput::new(Arc::new(story), Arc::new(frame));
+        let Outcome::Ready(prop) = composer.compose(&input, &fonts, work) else { panic!("expected Ready"); };
+        prop.result
+    };
+    let make_story = |text: &str, writing: WritingMode, base: CharStyle, read_size: Option<f64>, leading: Option<f64>, spans: Vec<Span>| {
+        let mut chars = vec![CharStyle { leading: leading.map(Length::px), ..base }];
+        if let Some(rs) = read_size {
+            chars.push(CharStyle { face: 0, size: Some(rs), language: Some(Arc::from("zh-hant-tw")), ..CharStyle::default() });
+        }
+        let para_count = text.split('\n').count();
+        Story {
+            text: Arc::from(text),
+            fonts: vec![FontDescriptor::new(vec![Arc::from("ZhCLREQ")])].into(),
+            chars: chars.into(),
+            paragraphs: vec![ParagraphStyle::default()].into(),
+            runs: vec![(text.len() as u64, 0)].into(),
+            para_rows: vec![(0, 0); para_count].into(),
+            spans: spans.into(),
+            writing: Some(writing),
+            next_mark: Some(10),
+        }
+    };
+    let zh_span = |mark: u64, start: u64, pairs: &[(&str, u64)], style: Option<u64>, side: Option<ReadingSide>| Span {
+        mark,
+        range: TextRange::new(start, pairs.iter().map(|(_, l)| *l).sum()),
+        body: SpanBody::Reading(ReadingSpan {
+            pairs: pairs.iter().map(|&(t, l)| ReadingPair { base_len: l, text: Arc::from(t) }).collect(),
+            layout: Some(ReadingLayout::Zhuyin),
+            style,
+            side,
+            overhang: None,
+        }),
+    };
+    let inst_box = |outline: &TextOutline, m: Affine64| -> [f64; 4] {
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut add = |p: [f32; 2]| {
+            let (px, py) = (f64::from(p[0]), f64::from(p[1]));
+            let (x, y) = (m.0[0] * px + m.0[2] * py + m.0[4], m.0[1] * px + m.0[3] * py + m.0[5]);
+            x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+        };
+        for c in outline.contours.iter() {
+            add(c.start);
+            for s in c.segments.iter() {
+                match *s {
+                    OutlineSegment::Line(p) => add(p),
+                    OutlineSegment::Cubic(a, b, c) => { add(a); add(b); add(c); }
+                }
+            }
+        }
+        [x0, y0, x1, y1]
+    };
+    let boxes_overlap = |a: [f64; 4], b: [f64; 4]| {
+        a[0] + 1e-4 < b[2] && b[0] + 1e-4 < a[2] && a[1] + 1e-4 < b[3] && b[1] + 1e-4 < a[3]
+    };
+
+    let base_plain = CharStyle { face: 0, size: Some(20.0), language: Some(Arc::from("zh-hant-tw")), ..CharStyle::default() };
+
+    for &(wm, own_size, expected_em) in &[
+        (WritingMode::HorizontalTb, None, 6.0),
+        (WritingMode::HorizontalTb, Some(12.0), 12.0),
+        (WritingMode::VerticalRl, None, 6.0),
+        (WritingMode::VerticalRl, Some(12.0), 12.0),
+        (WritingMode::VerticalLr, None, 6.0),
+        (WritingMode::VerticalLr, Some(12.0), 12.0),
+    ] {
+        let room_w = expected_em * (5.0 / 3.0);
+        let neutral_h = expected_em * (2.0 / 9.0);
+        let style_idx = own_size.map(|_| 1);
+        let pairs_row = [("ㄧ", 3), ("ㄊㄞˊ", 3), ("ㄓㄨㄢˇ", 3), ("˙ㄉㄜ", 3)];
+        let res = compose(
+            &mut composer,
+            &mut work,
+            make_story(
+                "一台轉的\n一台轉的",
+                wm,
+                base_plain.clone(),
+                own_size,
+                Some(20.0),
+                vec![
+                    zh_span(1, 0, &pairs_row, style_idx, Some(ReadingSide::Under)),
+                    zh_span(2, 13, &pairs_row, style_idx, None),
+                ],
+            ),
+            Frame::point(),
+        );
+        let aux_boxes: Vec<(usize, u64, [f64; 4])> = res.playback.instances.iter().enumerate().filter_map(|(i, inst)| {
+            let cl_idx = inst.cluster? as usize;
+            let cl = &res.clusters[cl_idx];
+            cl.source.aux.map(|_| (i, cl.source.base.start, inst_box(&res.playback.outlines[inst.outline as usize], inst.transform)))
+        }).collect();
+        assert_eq!(aux_boxes.len(), 22, "{wm:?} own={own_size:?}: 11 Zhuyin glyphs per row x 2 rows");
+        for i in 0..aux_boxes.len() {
+            for j in (i + 1)..aux_boxes.len() {
+                assert!(!boxes_overlap(aux_boxes[i].2, aux_boxes[j].2),
+                    "{wm:?} own={own_size:?}: Zhuyin glyphs {i} ({:?}) and {j} ({:?}) overlap", aux_boxes[i].2, aux_boxes[j].2);
+            }
+        }
+        let base_clusters: Vec<_> = res.clusters.iter().filter(|c| c.source.aux.is_none() && c.source.base.len == 3).collect();
+        for b in &base_clusters {
+            let b_start = b.source.base.start;
+            let cl_ids: Vec<usize> = res.clusters.iter().enumerate()
+                .filter(|(_, c)| c.source.aux.is_some() && c.source.base.start == b_start)
+                .map(|(idx, _)| idx)
+                .collect();
+            let main_cls: Vec<_> = cl_ids.iter().map(|&idx| &res.clusters[idx]).filter(|c| c.advance[1] > 0.0).collect();
+            let stack_top = main_cls.first().unwrap().origin[1];
+            let stack_bot = main_cls.last().unwrap().origin[1] + main_cls.last().unwrap().advance[1];
+            let expected_mid = if wm == WritingMode::HorizontalTb {
+                let frag = &res.fragments[b.fragment as usize];
+                (b.origin[1] - frag.ascent + b.origin[1] + frag.descent) * 0.5
+            } else {
+                b.origin[1] + b.advance[1] * 0.5
+            };
+            assert!(((stack_top + stack_bot) * 0.5 - expected_mid).abs() < 1e-4,
+                "{wm:?} own={own_size:?} byte {b_start}: stack mid {} != base mid {expected_mid}", (stack_top + stack_bot) * 0.5);
+
+            let room_x0 = if wm == WritingMode::HorizontalTb {
+                b.origin[0] + b.advance[0] - room_w
+            } else {
+                b.origin[0] + 10.0
+            };
+            let room_x1 = room_x0 + room_w;
+            for &ci in &cl_ids {
+                let inst = res.playback.instances.iter().find(|ins| ins.cluster == Some(ci as u64)).unwrap();
+                let ib = inst_box(&res.playback.outlines[inst.outline as usize], inst.transform);
+                assert!(ib[0] >= room_x0 - 1e-4 && ib[2] <= room_x1 + 1e-4,
+                    "{wm:?} own={own_size:?} byte {b_start}: glyph box {ib:?} left room [{room_x0}, {room_x1}]");
+                let cl = &res.clusters[ci];
+                if cl.advance[1] == 0.0 {
+                    let last_sym = main_cls.last().unwrap();
+                    assert!(ib[0] >= room_x0 + expected_em - 1e-4, "side tone must stand outside right edge of last symbol");
+                    assert!(((ib[1] + ib[3]) * 0.5 - last_sym.origin[1]).abs() < 1e-4,
+                        "half of side tone must sit above top of last symbol: box={ib:?} top={}", last_sym.origin[1]);
+                } else if (cl.advance[1] - neutral_h).abs() < 1e-4 {
+                    assert!(((ib[2] - ib[0]) - 0.2 * expected_em).abs() < 1e-4, "light tone keeps its full width");
+                    assert!(((ib[1] + ib[3]) * 0.5 - (cl.origin[1] + neutral_h * 0.5)).abs() < 1e-4, "light tone centered in 1/15 band");
+                }
+            }
+        }
+    }
+
+    let decorated = CharStyle {
+        decoration: Some(1),
+        underline_side: Some(UnderlineSide::Right),
+        emphasis: Some(Emphasis { kind: EmphasisKind::Dot, side: EmphasisSide::Auto }),
+        ..base_plain.clone()
+    };
+    let dec_res = compose(&mut composer, &mut work, make_story(
+        "台", WritingMode::VerticalRl, decorated, None, None,
+        vec![zh_span(1, 0, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::point());
+    let dec_base = dec_res.clusters.iter().find(|c| c.source.aux.is_none()).unwrap();
+    let dec_aux = dec_res.clusters.iter().find(|c| c.source.aux.is_some()).unwrap();
+    assert!((dec_aux.origin[0] - (dec_base.origin[0] + 10.0 + 1.2 + 6.0 + 3.0)).abs() < 1e-6, "Zhuyin stands right of underline (1.2) and emphasis (6.0), got {}", dec_aux.origin[0]);
+
+    let ul_only = CharStyle { decoration: Some(1), underline_side: Some(UnderlineSide::Right), ..base_plain.clone() };
+    let ul_res = compose(&mut composer, &mut work, make_story(
+        "台", WritingMode::VerticalRl, ul_only, None, None,
+        vec![zh_span(1, 0, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::point());
+    let ul_base = ul_res.clusters.iter().find(|c| c.source.aux.is_none()).unwrap();
+    let ul_aux = ul_res.clusters.iter().find(|c| c.source.aux.is_some()).unwrap();
+    assert!((ul_aux.origin[0] - (ul_base.origin[0] + 10.0 + 1.2 + 3.0)).abs() < 1e-6, "Zhuyin alone preserves right underline lane");
+
+    let two_cols_rl = compose(&mut composer, &mut work, make_story(
+        "台\n台", WritingMode::VerticalRl, base_plain.clone(), None, Some(24.0),
+        vec![zh_span(1, 0, &[("ㄊㄞˊ", 3)], None, None), zh_span(2, 4, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::box_frame(160.0, 60.0));
+    let rl_frags: Vec<_> = two_cols_rl.fragments.iter().filter(|f| f.source.aux.is_none()).collect();
+    assert_eq!(rl_frags.len(), 2);
+    assert!((rl_frags[0].origin[0] - (160.0 - 10.0 - 10.0)).abs() < 1e-6, "VerticalRl first col reserves 0.5 em Zhuyin room: {:?}", rl_frags[0].origin);
+    assert!(((rl_frags[0].origin[0] - rl_frags[1].origin[0]) - (10.0 + 10.0 + 10.0)).abs() < 1e-6, "VerticalRl col step clears Zhuyin room");
+
+    let two_cols_lr = compose(&mut composer, &mut work, make_story(
+        "台\n台", WritingMode::VerticalLr, base_plain.clone(), None, Some(24.0),
+        vec![zh_span(1, 0, &[("ㄊㄞˊ", 3)], None, None), zh_span(2, 4, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::box_frame(160.0, 60.0));
+    let lr_frags: Vec<_> = two_cols_lr.fragments.iter().filter(|f| f.source.aux.is_none()).collect();
+    assert_eq!(lr_frags.len(), 2);
+    assert!((lr_frags[0].origin[0] - 10.0).abs() < 1e-6);
+    assert!(((lr_frags[1].origin[0] - lr_frags[0].origin[0]) - (10.0 + 10.0 + 10.0)).abs() < 1e-6, "VerticalLr col step clears col 0 Zhuyin room");
+    let lr_tight_miss = compose(&mut composer, &mut work, make_story(
+        "台\n台", WritingMode::VerticalLr, base_plain.clone(), None, Some(24.0),
+        vec![zh_span(1, 0, &[("ㄊㄞˊ", 3)], None, None), zh_span(2, 4, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::box_frame(58.0, 60.0));
+    assert_eq!(lr_tight_miss.fragments.iter().filter(|f| f.source.aux.is_none()).count(), 1, "VerticalLr last column respects right Zhuyin room");
+    let lr_tight_fit = compose(&mut composer, &mut work, make_story(
+        "台\n台", WritingMode::VerticalLr, base_plain.clone(), None, Some(24.0),
+        vec![zh_span(1, 0, &[("ㄊㄞˊ", 3)], None, None), zh_span(2, 4, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::box_frame(61.0, 60.0));
+    assert_eq!(lr_tight_fit.fragments.iter().filter(|f| f.source.aux.is_none()).count(), 2, "VerticalLr last column fits with 61px >= 60px");
+
+    let mixed_line = compose(&mut composer, &mut work, make_story(
+        "一台灣", WritingMode::VerticalRl, base_plain.clone(), None, None,
+        vec![zh_span(1, 3, &[("ㄊㄞˊ", 3)], None, None)],
+    ), Frame::box_frame(160.0, 100.0));
+    let ml_frag = mixed_line.fragments.iter().find(|f| f.source.aux.is_none()).unwrap();
+    assert!((ml_frag.origin[0] - (160.0 - 10.0 - 10.0)).abs() < 1e-6, "mixed column where only middle letter has Zhuyin still reserves room");
+    let ml_aux: Vec<_> = mixed_line.clusters.iter().filter(|c| c.source.aux.is_some()).collect();
+    assert_eq!(ml_aux.len(), 3);
+    assert!((ml_aux[0].origin[1] - 24.0).abs() < 1e-6 && (ml_aux[1].origin[1] - 30.0).abs() < 1e-6, "Zhuyin centered on middle letter 台 (y=20..40)");
+
+    let (cx, cy, rx, ry, pad) = (100.0, 130.0, 100.0, 130.0, 10.0);
+    let oval = Arc::new(BalloonBody { key: 1, frame: [0.0, 0.0, 200.0, 260.0], rotation: 0.0, pin: [cx, cy], scale: 1.0, kind: BalloonBodyKind::Ellipse }.outline().unwrap().0);
+    let balloon_frame = Frame::area(vec![Region {
+        operands: vec![Operand::Owned { geometry: oval, rule: FillRule::NonZero, transform: Affine64::default() }].into(),
+        padding: Padding::Disk(pad),
+    }]);
+    for wm in [WritingMode::VerticalRl, WritingMode::VerticalLr] {
+        let b_res = compose(&mut composer, &mut work, make_story(
+            "一台\n灣轉", wm, base_plain.clone(), None, Some(24.0),
+            vec![zh_span(1, 3, &[("ㄊㄞˊ", 3)], None, None), zh_span(2, 7, &[("ㄨㄢ", 3), ("ㄓㄨㄢˇ", 3)], None, None)],
+        ), balloon_frame.clone());
+        let b_base: Vec<_> = b_res.fragments.iter().filter(|f| f.source.aux.is_none()).collect();
+        assert_eq!(b_base.len(), 2, "{wm:?} balloon places both columns");
+        for inst in b_res.playback.instances.iter() {
+            if inst.cluster.is_some_and(|ci| b_res.clusters[ci as usize].source.aux.is_some()) {
+                let ib = inst_box(&b_res.playback.outlines[inst.outline as usize], inst.transform);
+                for [x, y] in [[ib[0], ib[1]], [ib[2], ib[1]], [ib[0], ib[3]], [ib[2], ib[3]]] {
+                    let nx = (x - cx) / (rx - pad + 1.5);
+                    let ny = (y - cy) / (ry - pad + 1.5);
+                    assert!(nx * nx + ny * ny <= 1.0, "{wm:?} balloon Zhuyin corner ({x:.2}, {y:.2}) poked outside inset oval");
+                }
+            }
+        }
+    }
 }

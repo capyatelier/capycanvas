@@ -269,6 +269,15 @@ pub struct PenSpan { pub x: Option<f64>, pub y: Option<f64>, pub dx: Option<Leng
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UprightMode { Combine = 0, Separate = 1 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct UprightSpan { pub mode: UprightMode }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ReadingLayout { Apart = 0, Together = 1, Zhuyin = 2 }
+pub const READING_DEFAULT_SIZE_RATIO: f64 = 0.5;
+pub const ZHUYIN_DEFAULT_SIZE_RATIO: f64 = 0.3;
+pub fn default_reading_size_px(base_size_px: f64, layout: ReadingLayout) -> f64 {
+    let ratio = match layout {
+        ReadingLayout::Zhuyin => ZHUYIN_DEFAULT_SIZE_RATIO,
+        ReadingLayout::Apart | ReadingLayout::Together => READING_DEFAULT_SIZE_RATIO,
+    };
+    (base_size_px * ratio).max(1.0)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ReadingSide { Auto = 0, Over = 1, Under = 2 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ReadingOverhang { Auto = 0, None = 1 }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct ReadingPair { pub base_len: u64, pub text: Arc<str> }

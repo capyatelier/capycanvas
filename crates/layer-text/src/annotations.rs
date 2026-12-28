@@ -89,12 +89,47 @@ pub fn unit_eligible_for_emphasis(unit: &Unit, story: &Story) -> bool {
     }
 }
 
+pub const ZHUYIN_ROOM_OVER_EM: f64 = 5.0 / 3.0;
+pub const ZHUYIN_NEUTRAL_HEIGHT_OVER_EM: f64 = 2.0 / 9.0;
+
 pub fn is_zhuyin_neutral_tone(ch: char) -> bool {
     ch == '\u{02D9}'
 }
 
 pub fn is_zhuyin_side_tone(ch: char) -> bool {
     matches!(ch, '\u{02CA}' | '\u{02C7}' | '\u{02CB}')
+}
+
+pub fn zhuyin_room_px(reading_em: f64) -> f64 {
+    reading_em * ZHUYIN_ROOM_OVER_EM
+}
+
+pub fn zhuyin_stack_metrics(units: &[Unit], display: &[DisplayChar], reading_em: f64) -> (f64, f64) {
+    let mut body_h = 0.0f64;
+    let mut letter_count = 0usize;
+    let mut has_neutral = false;
+    let mut has_side = false;
+    for u in units {
+        let ch = display[u.display_range.0].original_ch;
+        if is_zhuyin_side_tone(ch) {
+            has_side = true;
+        } else if is_zhuyin_neutral_tone(ch) {
+            has_neutral = true;
+            body_h += reading_em * ZHUYIN_NEUTRAL_HEIGHT_OVER_EM;
+        } else {
+            letter_count += 1;
+            body_h += reading_em;
+        }
+    }
+    if body_h == 0.0 {
+        body_h = reading_em;
+    }
+    let top_tone_over = if letter_count == 1 && !has_neutral && has_side {
+        reading_em * 0.5
+    } else {
+        0.0
+    };
+    (body_h, body_h + top_tone_over * 2.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +304,7 @@ pub fn shape_paragraph_annotations(
                     .map_or(para.insertion_style, |s| s.char_style);
                 let mut inherited = story.chars[first_base_style].clone();
                 let b_sz = inherited.size.unwrap_or(16.0);
-                inherited.size = Some((b_sz * 0.5).max(1.0));
+                inherited.size = Some(layer_core::authored::text::default_reading_size_px(b_sz, layout));
                 inherited.decoration = None;
                 inherited.emphasis = None;
                 inherited.position = None;
@@ -298,16 +333,7 @@ pub fn shape_paragraph_annotations(
                 ShapeOutcome::Ready(sp_read) => {
                     let nat_len: f64 = match layout {
                         ReadingLayout::Zhuyin => {
-                            let base_letters = sp_read
-                                .units
-                                .iter()
-                                .filter(|u| {
-                                    let ch = sp_read.display[u.display_range.0].original_ch;
-                                    !is_zhuyin_side_tone(ch)
-                                })
-                                .count()
-                                .max(1);
-                            base_letters as f64 * reading_em
+                            zhuyin_stack_metrics(&sp_read.units, &sp_read.display, reading_em).1
                         }
                         ReadingLayout::Apart | ReadingLayout::Together => {
                             sp_read.units.iter().map(Unit::natural_inline_px).sum()
@@ -378,7 +404,7 @@ pub fn unit_zhuyin_extra_advance(
     }
     for rp in &annotations.reading_pairs {
         if rp.layout == ReadingLayout::Zhuyin && unit.story_end == rp.base_end {
-            return (unit.base_size * 0.5).max(rp.reading_em);
+            return zhuyin_room_px(rp.reading_em);
         }
     }
     0.0
@@ -389,10 +415,12 @@ pub fn reading_pair_extra_width_for_unit(
     units: &[Unit],
     unit_advances: &[f64],
     annotations: &ParagraphAnnotations,
+    writing: WritingMode,
 ) -> (f64, f64) {
+    let is_vert = writing != WritingMode::HorizontalTb;
     let u = &units[unit_idx];
     for rp in &annotations.reading_pairs {
-        if rp.layout == ReadingLayout::Zhuyin {
+        if !is_vert && rp.layout == ReadingLayout::Zhuyin {
             continue;
         }
         if u.story_start < rp.base_start || u.story_end > rp.base_end {
@@ -412,16 +440,17 @@ pub fn reading_pair_extra_width_for_unit(
         if excess <= 1e-6 {
             return (0.0, 0.0);
         }
+        let rp_is_over = rp.layout == ReadingLayout::Zhuyin || rp.is_over;
         let needed = match rp.overhang {
             ReadingOverhang::None => excess,
             ReadingOverhang::Auto => {
                 let max_per_side = 0.5 * rp.reading_em;
-                let left_avail = if first_u > 0 && !unit_has_same_side_reading(units[first_u - 1].story_start, rp.is_over, annotations) {
+                let left_avail = if first_u > 0 && !unit_has_same_side_reading(units[first_u - 1].story_start, rp_is_over, is_vert, annotations) {
                     max_per_side.min(unit_advances[first_u - 1] * 0.5)
                 } else {
                     0.0
                 };
-                let right_avail = if last_u + 1 < units.len() && !unit_has_same_side_reading(units[last_u + 1].story_start, rp.is_over, annotations) {
+                let right_avail = if last_u + 1 < units.len() && !unit_has_same_side_reading(units[last_u + 1].story_start, rp_is_over, is_vert, annotations) {
                     max_per_side.min(unit_advances[last_u + 1] * 0.5)
                 } else {
                     0.0
@@ -442,11 +471,12 @@ pub fn reading_pair_extra_width_for_unit(
 fn unit_has_same_side_reading(
     story_byte: usize,
     is_over: bool,
+    is_vert: bool,
     annotations: &ParagraphAnnotations,
 ) -> bool {
     annotations.reading_pairs.iter().any(|rp| {
-        rp.layout != ReadingLayout::Zhuyin
-            && rp.is_over == is_over
+        (is_vert || rp.layout != ReadingLayout::Zhuyin)
+            && (rp.layout == ReadingLayout::Zhuyin || rp.is_over) == is_over
             && story_byte >= rp.base_start
             && story_byte < rp.base_end
     })

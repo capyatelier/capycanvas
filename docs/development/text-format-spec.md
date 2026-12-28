@@ -645,7 +645,7 @@ nesting are independent. A fit and a treatment can cross.
 | Upright 1 mode | E combine/separate | Required. Combine makes one horizontal cell. Separate suppresses automatic combination. |
 | Reading 1 pairs | List(U base byte length, Str reading), at least one | Required. Positive base lengths partition the range exactly on S1 scalar boundaries. A reading may be empty. |
 | Reading 2 layout | E apart/together/Zhuyin | Apart. Place each reading on its own base, space a continuous reading across consecutive pairs on this line, or place phonetic signs vertically beside their base, respectively. |
-| Reading 3 style | U S3 index | Inherit the first base letter's style **per pair** at half C2. A present index, even 0, supplies the full explicit style including size. |
+| Reading 3 style | U S3 index | Inherit the first base letter's style **per pair** at half C2, or three tenths of C2 for Zhuyin. A present index, even 0, supplies the full explicit style including size. |
 | Reading 4 side | E auto/over/under | Auto, over for ordinary readings, right for Zhuyin. |
 | Reading 5 overhang | E auto/none | Auto. Allow extension into unused neighbor space only when clear. None reserves the full advance. |
 

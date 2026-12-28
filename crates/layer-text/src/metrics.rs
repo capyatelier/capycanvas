@@ -402,7 +402,7 @@ pub fn apply_annotation_unit_widths(
     let raw_advances: Vec<f64> = unit_metrics.iter().map(|m| m.inline_advance).collect();
     for (i, um) in unit_metrics.iter_mut().enumerate().take(units.len()) {
         let (before, after) =
-            reading_pair_extra_width_for_unit(i, units, &raw_advances, annotations);
+            reading_pair_extra_width_for_unit(i, units, &raw_advances, annotations, writing);
         if before > 0.0 || after > 0.0 {
             um.reading_pad_before = before;
             um.reading_pad_after = after;
@@ -534,10 +534,19 @@ pub fn compute_band_metrics(
     let line_start_b = units[start].story_start;
     let line_end_b = units[end - 1].story_end;
     for rp in &annotations.reading_pairs {
-        if rp.layout == ReadingLayout::Zhuyin {
-            continue;
-        }
         if rp.base_start >= line_start_b && rp.base_end <= line_end_b {
+            if rp.layout == ReadingLayout::Zhuyin {
+                if is_vert {
+                    over_reading = over_reading.max(crate::annotations::zhuyin_room_px(rp.reading_em));
+                } else {
+                    let excess = (rp.natural_inline_len - (ascent + descent)).max(0.0);
+                    if excess > 0.0 {
+                        over_reading = over_reading.max(excess * 0.5);
+                        under_reading = under_reading.max(excess * 0.5);
+                    }
+                }
+                continue;
+            }
             let rh = (rp.ascent + rp.descent).max(rp.reading_em);
             if rp.is_over {
                 over_reading = over_reading.max(rh);

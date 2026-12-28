@@ -1,6 +1,7 @@
 use crate::analyze::{Boundaries, Paragraph};
 use crate::annotations::{
-    ShapedReadingPair, is_zhuyin_neutral_tone, is_zhuyin_side_tone, unit_eligible_for_emphasis,
+    ShapedReadingPair, ZHUYIN_NEUTRAL_HEIGHT_OVER_EM, is_zhuyin_neutral_tone,
+    is_zhuyin_side_tone, unit_eligible_for_emphasis, zhuyin_room_px, zhuyin_stack_metrics,
 };
 use crate::api::{
     COMPOSER_STAMP, CaretGeometry, ClusterEditInfo, ComposeError, EditMap, LineEditInfo, Proposal,
@@ -97,6 +98,31 @@ impl FaceInternKey {
             reason: inst.reason as u8,
         }
     }
+}
+
+fn outline_ink_bounds(outline: &TextOutline, sx: f64, sy: f64) -> [f64; 4] {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut visit = |p: [f32; 2]| {
+        let (x, y) = (f64::from(p[0]) * sx, f64::from(p[1]) * sy);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    };
+    for c in outline.contours.iter() {
+        visit(c.start);
+        for seg in c.segments.iter() {
+            match *seg {
+                OutlineSegment::Line(p) => visit(p),
+                OutlineSegment::Cubic(p1, p2, p3) => {
+                    visit(p1);
+                    visit(p2);
+                    visit(p3);
+                }
+            }
+        }
+    }
+    if x0.is_finite() { [x0, y0, x1, y1] } else { [0.0, -sy, sx, 0.0] }
 }
 
 #[derive(Clone)]
@@ -1584,15 +1610,32 @@ fn assemble_lines_into(
                         let r_stacked = r_style.overlap == Some(OverlapMode::Stacked);
 
                         if first_rp.layout == ReadingLayout::Zhuyin {
-                            let z_w = if base_zhuyin_extra > 0.0 {
-                                base_zhuyin_extra
-                            } else {
-                                first_rp.reading_em
-                            };
-                            let base_body_w = (base_high - base_low - z_w).max(0.0);
-                            let col_x = first_base_orig[0] + base_body_w + z_w * 0.5;
-                            let col_top = first_base_orig[1] - line.band.ascent;
+                            let is_vert = writing != WritingMode::HorizontalTb;
                             let r_em = first_rp.reading_em;
+                            let room_w = zhuyin_room_px(r_em);
+                            let (room_x0, col_top, base_span) = if is_vert {
+                                let x0 = base_origin[0]
+                                    + line.band.ascent
+                                    + line.band.over_underline
+                                    + line.band.over_emphasis;
+                                (x0, base_origin[1] + base_low, base_high - base_low)
+                            } else {
+                                let z_w = if base_zhuyin_extra > 0.0 {
+                                    base_zhuyin_extra
+                                } else {
+                                    room_w
+                                };
+                                let base_body_w = (base_high - base_low - z_w).max(0.0);
+                                (
+                                    first_base_orig[0] + base_body_w,
+                                    first_base_orig[1] - line.band.ascent,
+                                    line.band.ascent + line.band.descent,
+                                )
+                            };
+                            let col_x = room_x0 + r_em * 0.5;
+                            let tone_x0 = room_x0 + r_em;
+                            let tone_x1 = room_x0 + room_w;
+                            let neutral_h = r_em * ZHUYIN_NEUTRAL_HEIGHT_OVER_EM;
 
                             let aux_frag_idx = fragments.len() as u64;
                             fragments.push(ResultFragment {
@@ -1618,32 +1661,30 @@ fn assemble_lines_into(
                             });
                             frag_line_idx.push(local_li);
 
-                            let main_count = first_rp
-                                .units
-                                .iter()
-                                .filter(|u| {
-                                    let ch = first_rp.display[u.display_range.0].original_ch;
-                                    !is_zhuyin_side_tone(ch)
-                                })
-                                .count()
-                                .max(1);
-                            let stack_h = main_count as f64 * r_em;
-                            let base_h = (line.band.ascent + line.band.descent).max(stack_h);
-                            let mut cur_y = col_top + (base_h - stack_h) * 0.5;
+                            let (body_h, _) =
+                                zhuyin_stack_metrics(&first_rp.units, &first_rp.display, r_em);
+                            let mut cur_y = col_top + (base_span - body_h) * 0.5;
                             let mut last_letter_y = cur_y;
 
                             for ru in &first_rp.units {
                                 let ch = first_rp.display[ru.display_range.0].original_ch;
                                 let is_side = is_zhuyin_side_tone(ch);
                                 let is_neutral = is_zhuyin_neutral_tone(ch);
+                                let step_h = if is_side {
+                                    0.0
+                                } else if is_neutral {
+                                    neutral_h
+                                } else {
+                                    r_em
+                                };
                                 let (cl_x, cl_y) = if is_side {
-                                    (col_x + r_em * 0.55, last_letter_y)
+                                    ((tone_x0 + tone_x1) * 0.5, last_letter_y)
                                 } else {
                                     let y = cur_y;
                                     if !is_neutral {
                                         last_letter_y = y;
                                     }
-                                    cur_y += r_em;
+                                    cur_y += step_h;
                                     (col_x, y)
                                 };
                                 let u_aux_s = first_rp.aux_start + ru.story_start;
@@ -1653,7 +1694,7 @@ fn assemble_lines_into(
                                     None => None,
                                 };
                                 let cl_orig = [canon_f64(cl_x), canon_f64(cl_y)];
-                                let cl_adv = if is_side { [0.0, 0.0] } else { [0.0, canon_f64(r_em)] };
+                                let cl_adv = [0.0, canon_f64(step_h)];
                                 let cl_stops = build_unit_stops(
                                     u_aux_s as u64,
                                     u_aux_e as u64,
@@ -1706,8 +1747,27 @@ fn assemble_lines_into(
                                         ) {
                                             let gx = f64::from(g.x_offset) / upem;
                                             let gy = f64::from(g.y_offset) / upem;
-                                            let tx = cl_x - r_em * 0.5 + (pen_x + gx) * sx;
-                                            let ty = cl_y + r_em * 0.8 - gy * sy;
+                                            let (tx, ty) = if is_neutral {
+                                                let [ox0, oy0, ox1, oy1] =
+                                                    outline_ink_bounds(&outline, sx, sy);
+                                                (
+                                                    col_x - (ox0 + ox1) * 0.5,
+                                                    (cl_y + neutral_h * 0.5) - (oy0 + oy1) * 0.5,
+                                                )
+                                            } else if is_side {
+                                                let [ox0, oy0, ox1, oy1] =
+                                                    outline_ink_bounds(&outline, sx, sy);
+                                                let mid_x = (tone_x0 + tone_x1) * 0.5;
+                                                (
+                                                    (mid_x - (ox0 + ox1) * 0.5).max(tone_x0 - ox0),
+                                                    last_letter_y - (oy0 + oy1) * 0.5,
+                                                )
+                                            } else {
+                                                (
+                                                    room_x0 + (pen_x + gx) * sx,
+                                                    cl_y + r_em * 0.85 - gy * sy,
+                                                )
+                                            };
                                             let m = Affine64([sx, 0.0, 0.0, sy, tx, ty]).canonical();
                                             let pid = pending_instances.len();
                                             pending_instances.push(PendingInstance {
