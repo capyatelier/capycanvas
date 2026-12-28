@@ -323,6 +323,7 @@ image_tips! {
     TOOTHBRUSH_MIST_DROPS_05_TIP_ASSET = "toothbrush-mist-drops-05";
     WORN_STICK_2_TIP_ASSET = "worn-stick-2";
     WASH_PUDDLE_2_TIP_ASSET = "wash-puddle-2";
+    POROUS_FELT_TIP_ASSET = "porous-felt";
 }
 
 macro_rules! stroke_textures {
