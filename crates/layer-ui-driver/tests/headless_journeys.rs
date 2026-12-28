@@ -1305,6 +1305,32 @@ fn opening_a_drawing_from_the_gallery_keeps_the_arrow_until_the_canvas_is_live()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn double_clicking_a_drawing_in_the_gallery_opens_it_without_painting_on_it() {
+    let timeout = Duration::from_secs(10);
+    let directory = unique_workspaces_dir("gallery-double-click");
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]).with_storage_roots(roots)).unwrap();
+    headless.open_new_drawing_from_gallery(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    headless.wait_settled(timeout).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+    headless.wait_gallery_ready(timeout).unwrap();
+    let tile = rect_center(app.target_rect(TargetQuery::GalleryItem(0)).unwrap());
+    headless.pointer_click(tile);
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(8);
+        app.sync_ui();
+        headless.sync_shell();
+        app.shared.ui.presented_hits().opaque_hit_at(tile, false).is_none()
+    }));
+    headless.pointer_click(tile);
+    headless.wait_settled(timeout).unwrap();
+    assert!(!snapshot(&headless).commands.iter().any(|command| command.id == CommandId::Undo && command.enabled), "the second click painted on the drawing");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn unique_workspaces_dir(tag: &str) -> std::path::PathBuf {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -3757,7 +3757,7 @@ mod tests {
         );
         shared.ui.present_frame(&hits_c);
         sync_only();
-        let post_zen = click(blend_pixel, 400);
+        let post_zen = click(blend_pixel, 400 + 2 * ctk::DEFAULT_DOUBLE_CLICK_NS);
         assert!(
             post_zen.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
             "after Zen scene C is presented, blend pixel must route to canvas content"
@@ -3781,7 +3781,7 @@ mod tests {
             hit.is_some_and(|h| h.contains("ToolbarSize(")).then_some(pos)
         ).expect("real mounted brush wedge hit");
         let _ = action_rx.try_iter().count();
-        let _ = click(wedge, 500);
+        let _ = click(wedge, 500 + 2 * ctk::DEFAULT_DOUBLE_CLICK_NS);
         sync_only();
         for msg in action_rx.try_iter() {
             if let CapyAction(OwnerMsg::DispatchAsync { action, .. }) = msg {
@@ -3796,7 +3796,7 @@ mod tests {
         assert!(hits_moved.scene.hit_regions.1.is_none(), "a track click moves the knob without the preview");
         shared.ui.present_frame(&hits_moved);
         sync_only();
-        let mut content = click(wedge, 500 + 2 * ctk::DEFAULT_DOUBLE_CLICK_NS);
+        let mut content = click(wedge, 500 + 4 * ctk::DEFAULT_DOUBLE_CLICK_NS);
         sync_only();
         let (_seq_preview, hits_preview) = take_latest_scene();
         let transient = hits_preview.scene.hit_regions.1.expect("actual stationary wedge opens the nonmodal preview");
@@ -4117,7 +4117,7 @@ mod tests {
         }
         sync_only();
 
-        let post_zen_actions = stage_click(blend_pixel, 600);
+        let post_zen_actions = stage_click(blend_pixel, 600 + 2 * ctk::DEFAULT_DOUBLE_CLICK_NS);
         assert!(
             post_zen_actions.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
             "fresh Down after Zen presentation must route to canvas content"
