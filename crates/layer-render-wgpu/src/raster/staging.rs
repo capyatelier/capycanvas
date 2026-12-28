@@ -1397,17 +1397,16 @@ impl WgpuRasterizer {
         for (target,output) in outputs {
             let coordinate=output.coordinate();
             let layer=self.paint_layers.iter().find(|layer|layer.id==*target);
-            let page=layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
+            let color=||layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
             let ready=match output {
-                Output::Color(_)=>page.is_some(),
-                Output::Companion(_)=>page.is_some_and(|page|page.secondary.is_some()),
+                Output::Color(_)=>color().is_some(),
+                Output::Companion(_)=>color().is_some_and(|page|page.secondary.is_some()),
                 Output::Coverage(_,slabs,rgba)=>layer.is_some_and(|layer|layer.coverage_pages.iter().any(|page|
                     page.coordinate==coordinate && page.primary.size().height==PAGE_SIZE*slabs
                         && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==*rgba)),
                 Output::Wetness(_)=>layer.is_some_and(|layer|layer.watercolor_wetness_pages.iter().any(|page|page.coordinate==coordinate)),
                 Output::Mask(..)=>self.layer_masks.pages.contains_key(&(*target,coordinate)),
-                Output::StrokeStart(_,stroke,preview)=>!*preview && page.is_none()
-                    || page.is_some_and(|page|page.stroke_start.as_ref().is_some_and(|start|start.state.stroke==*stroke))
+                Output::StrokeStart(_,stroke,preview)=>color().map_or(!*preview,|page|page.stroke_start.as_ref().is_some_and(|start|start.state.stroke==*stroke))
                     || restore.starts.iter().any(|(id,c,s,p,_)|id==target && *c==coordinate && s==stroke && (*preview || p==preview)),
                 output if output.preview()=>output.preview_present(self,*target,self.preview_level),
                 _=>unreachable!(),

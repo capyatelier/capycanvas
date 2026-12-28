@@ -1,6 +1,21 @@
 use super::*;
 use crate::test_support::max_error;
 
+#[test]
+fn an_area_touches_the_pages_it_overlaps() {
+    let tiles=[[1,1],[2,1],[5,4],[9,9]].into_iter().collect::<std::collections::BTreeSet<_>>();
+    let edges=[0,1,255,256,257,512,767,768,1281,2559,2560];
+    for tiles in [Default::default(),tiles] {
+        for area in edges.iter().flat_map(|x|edges.iter().map(move |y|[*x,*y])).flat_map(|[x,y]|[1,256,2000].map(|side|PixelRect::new(x,y,x+side,y+side))).chain([PixelRect::EMPTY]) {
+            assert_eq!(super::super::contact::touches_any(area,&tiles),tiles.iter().any(|tile|!page_rect(*tile).intersect(area).is_empty()),"{area:?} {tiles:?}");
+        }
+    }
+    let changed=page_coordinates(PixelRect::new(1024,0,16_384,16_384)).collect::<std::collections::BTreeSet<_>>();
+    let mut probes=0;
+    assert!(!super::super::contact::touches_where(PixelRect::new(3,3,200,200),&changed,|tile| {probes+=1;changed.contains(&tile)}));
+    assert_eq!(probes,1);
+}
+
 fn stroke_batch(target:SourceTarget,dab:&layer_render::Dab,start:bool,end:bool)->layer_render::DabBatch {
     layer_render::DabBatch {stroke_start:start,stroke_end:end,..dab_batch(target,crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds())}
 }

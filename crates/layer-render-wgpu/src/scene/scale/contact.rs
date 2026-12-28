@@ -145,6 +145,12 @@ fn reads(node:&graph::Node,target:SourceTarget,tainted:&mut crate::IdSet<usize>)
     })
 }
 
+pub(super) fn touches_any(area:PixelRect,tiles:&BTreeSet<[u32;2]>)->bool {touches_where(area,tiles,|tile|tiles.contains(&tile))}
+pub(super) fn touches_where(area:PixelRect,tiles:&BTreeSet<[u32;2]>,holds:impl FnMut([u32;2])->bool)->bool {
+    let span=|low:u32,high:u32|u64::from(high.div_ceil(PAGE_SIZE)-low/PAGE_SIZE);
+    if span(area.min_x(),area.max_x())*span(area.min_y(),area.max_y())>tiles.len() as u64 {tiles.iter().any(|tile|!page_rect(*tile).intersect(area).is_empty())}
+    else {page_coordinates(area).any(holds)}
+}
 fn phased_tiles(tile:[u32;2],phase:[u32;2])->impl Iterator<Item=[u32;2]> {page_coordinates(page_rect(tile).translated(phase))}
 fn reductions<'a>(source:&'a sources::Source,r:&'a WgpuRasterizer,target:SourceTarget,level:u32,tiles:&'a BTreeSet<[u32;2]>)->impl Iterator<Item=(pages::Key,PixelRect,[u32;2])>+'a {
     let valid=PixelRect::full(source.valid_extent(level));
@@ -474,7 +480,7 @@ impl Cache {
         let contact=self.gesture.as_mut().expect("live contact");
         let newly_stale:Vec<usize>=if contact.stamp_stroke.is_some() {
             contact.next.as_ref().map_or_else(Vec::new,|(_,changed,..)| {
-                readers.iter().filter(|(local,_)|changed.iter().any(|tile|!page_rect(*tile).intersect(*local).is_empty()))
+                readers.iter().filter(|(local,_)|touches_any(*local,changed))
                     .flat_map(|(_,indices)|indices.iter().copied()).collect()
             })
         }else {Vec::new()};
@@ -667,7 +673,7 @@ impl Cache {
             Some((now_committed,now_preview,sig))
         }else {None};
         contact.diverged|=!changed.is_empty();
-        let stale=contact.footprints.iter().filter(|(local,_)|changed.iter().any(|tile|!page_rect(*tile).intersect(*local).is_empty()))
+        let stale=contact.footprints.iter().filter(|(local,_)|touches_any(*local,&changed))
             .flat_map(|(_,cells)|cells.iter().copied()).collect::<Vec<_>>();
         let (level,extent)=(contact.plan.level,contact.plan.extent);
         let all=pages::coordinates(contact.plan.bounds,level).collect::<Vec<_>>();

@@ -175,10 +175,23 @@ impl LaidByStartPose {
         }))
     }
 
-    fn rest(&self, area: PixelRect) -> PixelRect {
+    fn holds_every_part(&self, area: PixelRect) -> bool {
+        if self.rectangular { return self.holds(area); }
+        let most = |metric: [f32; 4], weigh: &dyn Fn([f32; 2]) -> [f32; 2]| area.to_rect().corners().iter()
+            .map(|p| weigh(Self::map(metric, [p.x - self.start[0], p.y - self.start[1]])))
+            .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]).map_or(f32::INFINITY, |[x, y]| x + y);
+        let squares = |metric| most(metric, &|[x, y]| [x * x, y * y]);
+        self.solid_middle.is_some_and(|metric| squares(metric) <= 1.) || self.behind_travel.is_some_and(|(metric, travel)|
+            most(metric, &|[x, y]| [x * travel[0], y * travel[1]]) + self.growth * squares(metric) <= 0.)
+    }
+
+    fn rest(&self, area: PixelRect) -> PixelRect { self.rest_unless(area, |cell| self.holds(cell)) }
+
+    fn rest_unless(&self, area: PixelRect, mut holds: impl FnMut(PixelRect) -> bool) -> PixelRect {
+        if self.holds_every_part(area) { return PixelRect::EMPTY; }
         let cells = |low: u32, high: u32| (low / Self::CELL..high.div_ceil(Self::CELL)).map(move |i| [low.max(i * Self::CELL), high.min((i + 1) * Self::CELL)]);
         cells(area.min_y(), area.max_y()).flat_map(|y| cells(area.min_x(), area.max_x()).map(move |x| PixelRect::new(x[0], y[0], x[1], y[1])))
-            .filter(|&cell| !self.holds(cell)).fold(PixelRect::EMPTY, PixelRect::union)
+            .filter(|&cell| !holds(cell)).fold(PixelRect::EMPTY, PixelRect::union)
     }
 }
 
@@ -754,6 +767,34 @@ mod tests {
         let right = binned.touched_slots.iter().filter(|s| s[0] >= 12).count();
         assert!(left > 0 && right > 0);
         assert!(binned.touched_slots.iter().all(|s| s[0] < 4 || s[0] >= 12));
+    }
+
+    #[test]
+    fn a_page_is_left_out_whole_only_when_all_its_cells_are_laid() {
+        let style = layer_render::DabStyle { full_contacts_cover_end_pose: true, ..crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen) };
+        let laid = |center: [f32; 2], radius: f32, motion: [f32; 2], grown: f32, rotation: [f32; 2]| LaidByStartPose::new(Dab {
+            center: layer_core::Point { x: center[0], y: center[1] }, radii: [radius; 2], rotation, motion,
+            previous: [radius / grown, radius / grown, rotation[0], rotation[1]], ..crate::layer_tests::dab([0.2, 0.4, 0.6, 1.])
+        }, &style).unwrap();
+        let (mut at_once, mut partly) = (0, 0);
+        for motion in [[300., 0.], [-90., 210.], [0., -640.]] {
+            for grown in [0.8, 1., 1.3] {
+                for turn in [0_f32, 0.19, 1.1, 2.6] {
+                    let laid = laid([2060., 2030.], 1500., motion, grown, [turn.cos(), turn.sin()]);
+                    for page in page_coordinates(PixelRect::full([4096; 2])).map(page_rect) {
+                        let cells = (0..64).map(|i| [page.min_x() + i % 8 * 32, page.min_y() + i / 8 * 32]).map(|[x, y]| PixelRect::new(x, y, x + 32, y + 32));
+                        let open = cells.filter(|&cell| !laid.holds(cell)).fold(PixelRect::EMPTY, PixelRect::union);
+                        let mut visits = 0;
+                        assert_eq!(laid.rest_unless(page, |cell| { visits += 1; laid.holds(cell) }), open, "{motion:?} {grown} {turn} {page:?}");
+                        assert_eq!(visits, if laid.holds_every_part(page) { 0 } else { 64 }, "{motion:?} {grown} {turn} {page:?}");
+                        if visits == 0 { at_once += 1; } else if !open.is_empty() && open != page { partly += 1; }
+                    }
+                }
+            }
+        }
+        assert!(at_once > 400 && partly > 80, "{at_once} pages left out at once, {partly} in part");
+        let rim = laid([281., 0.], 4096., [25., 0.], 1., [0.9820042, 0.1888589]);
+        assert_eq!(rim.rest(page_rect([0, 15])), PixelRect::new(224, 4064, 256, 4096));
     }
 
     #[test]

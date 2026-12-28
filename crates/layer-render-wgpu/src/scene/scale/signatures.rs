@@ -450,6 +450,7 @@ impl Prepared {
         let memo=self.memo.lock().unwrap();
         let roots:IdMap<Request,[u32;2]>=cells.iter().map(|(coordinate,region)|(Request::new(node,(*region).into(),level,input_level,false,false),*coordinate))
             .filter(|(request,_)|memo.entries.contains_key(request)).collect();
+        if roots.is_empty() {return IdMap::default();}
         let mut reads:IdMap<[u32;2],Vec<PixelRect>>=roots.values().map(|cell|(*cell,Vec::new())).collect();
         for (request,local) in memo.readers.get(&target).into_iter().flatten() {
             let mut seen=IdSet::default();let mut stack=vec![request];
