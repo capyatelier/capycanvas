@@ -341,8 +341,8 @@ impl ShellState {
                 | ShellCmd::SetTitle(_)
                 | ShellCmd::SetUnsavedWork(_) => {}
                 ShellCmd::SetImeState(state) => {
-                    self.ime.set_state(state);
-                    self.host.set_text_input(&EditorState::of(&self.ime));
+                    let keyboard = self.ime.set_state(state);
+                    self.host.set_text_input(&EditorState::of(&self.ime), keyboard);
                 }
             }
         }
@@ -358,7 +358,7 @@ impl ShellState {
                 ShellEvent::Ime(edit) => {
                     match self.ime.edit(edit) {
                         Some(ime) => self.route_input(RouterInput::Ime { ime, time_ns: ctk_runtime::linux::monotonic_ns() }),
-                        None => self.host.set_text_input(&EditorState::of(&self.ime)),
+                        None => self.host.set_text_input(&EditorState::of(&self.ime), None),
                     }
                 }
                 ShellEvent::Key(key) => self.route_input(RouterInput::Key { key, time_ns: ctk_runtime::linux::monotonic_ns() }),

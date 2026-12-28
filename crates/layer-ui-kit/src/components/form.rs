@@ -3707,7 +3707,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             PointerPhase::Up | PointerPhase::Cancel => {
                 let press = self.press.take()?;
                 if press.drag.moved() { return Some(Update::intent(scrub(press.item, event.phase, press.drag.pixels(event.pos[1]))).with_release()); }
-                let node = self.fields.get(&press.item).and_then(TextField::node);
+                let node = self.fields.get_mut(&press.item).and_then(TextField::request_typing);
                 Some(node.map_or_else(Update::consumed, |node| Update::consumed().with_focus(node)).with_release())
             }
             PointerPhase::Down | PointerPhase::Leave => Some(Update::consumed()),
@@ -4420,9 +4420,11 @@ mod tests {
         assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { item: 0, phase: PointerPhase::Move, pixels, .. }) if *pixels == 12.));
         let ended = host.pointer(None, &primary(PointerPhase::Up, [10., 8.], 3), None);
         assert!(matches!(ended.intents_iter().next(), Some(FormEvent::Scrub { phase: PointerPhase::Up, .. })));
+        let request = host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request;
         let _ = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], 4), None);
         let clicked = host.pointer(None, &primary(PointerPhase::Up, [10., 21.], 5), None);
         assert!(clicked.intents_iter().next().is_none() && clicked.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(focus) if *focus == node)));
+        assert_ne!(host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request, request);
         let up = KeyPress { keysym: KEYSYM_UP, utf8: String::new(), modifiers: KeyModifiers { shift: true, ..Default::default() } };
         assert!(matches!(host.key(Some(node), None, &up).intents_iter().next(), Some(FormEvent::Step { item: 0, steps: 1., modifiers }) if modifiers.shift));
 

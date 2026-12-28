@@ -664,7 +664,7 @@ object CtkShell {
     @JvmStatic
     fun setTextInput(
         enabled: Boolean, inputType: Int, imeOptions: Int, text: String,
-        selStart: Int, selEnd: Int, composeStart: Int, composeEnd: Int,
+        selStart: Int, selEnd: Int, composeStart: Int, composeEnd: Int, showKeyboard: Boolean, hideKeyboard: Boolean,
     ) {
         val view = host ?: return
         view.post {
@@ -675,10 +675,11 @@ object CtkShell {
                 enabled != previous.enabled || inputType != previous.inputType || imeOptions != previous.imeOptions -> {
                     if (enabled) view.requestFocus()
                     methods.restartInput(view)
-                    if (enabled) methods.showSoftInput(view, 0) else methods.hideSoftInputFromWindow(view.windowToken, 0)
                 }
                 enabled -> methods.updateSelection(view, selStart, selEnd, composeStart, composeEnd)
             }
+            if (showKeyboard) methods.showSoftInput(view, 0)
+            if (hideKeyboard) methods.hideSoftInputFromWindow(view.windowToken, 0)
         }
     }
 

@@ -13,9 +13,9 @@ pub enum ImeEdit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImeFocus {
-    Gained,
-    Lost,
+pub enum KeyboardRequest {
+    Show,
+    Hide,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,10 +46,10 @@ impl ImeComposer {
     pub fn enabled(&self) -> bool { self.state.enabled }
     pub fn preedit(&self) -> &str { &self.preedit }
 
-    pub fn set_state(&mut self, state: ImeCursorState) -> Option<ImeFocus> {
-        let focus = match (self.state.enabled, state.enabled) {
-            (false, true) => Some(ImeFocus::Gained),
-            (true, false) => Some(ImeFocus::Lost),
+    pub fn set_state(&mut self, state: ImeCursorState) -> Option<KeyboardRequest> {
+        let request = match (self.state.enabled, state.enabled) {
+            (true, false) => Some(KeyboardRequest::Hide),
+            (shown, true) if !shown || self.state.keyboard_request != state.keyboard_request => Some(KeyboardRequest::Show),
             _ => None,
         };
         if !state.enabled {
@@ -60,7 +60,7 @@ impl ImeComposer {
             self.composed_again = None;
         }
         self.state = state;
-        focus
+        request
     }
 
     pub fn edit(&mut self, edit: ImeEdit) -> Option<ImeEvent> {
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn ime_model_turns_utf16_edits_into_byte_transactions() {
         let mut composer = ImeComposer::default();
-        assert_eq!(composer.set_state(focused("日本x", 6)), Some(ImeFocus::Gained));
+        assert_eq!(composer.set_state(focused("日本x", 6)), Some(KeyboardRequest::Show));
         let preedit = composer.edit(ImeEdit::Preedit { text: "😀か".into(), cursor: Some(2..2) }).unwrap();
         assert_eq!((preedit.preedit.as_deref(), preedit.preedit_cursor), (Some("😀か"), Some((4, 4))));
         assert_eq!(composer.marked_range_utf16(), Some(2..5));
@@ -277,7 +277,24 @@ mod tests {
         assert_eq!(composer.selected_range_utf16(), 4..4);
         let cleared = composer.edit(ImeEdit::Preedit { text: String::new(), cursor: None }).unwrap();
         assert_eq!(cleared, ImeEvent::default());
-        assert_eq!(composer.set_state(ImeCursorState::default()), Some(ImeFocus::Lost));
+        assert_eq!(composer.set_state(ImeCursorState::default()), Some(KeyboardRequest::Hide));
+    }
+
+    #[test]
+    fn the_keyboard_shows_for_a_new_field_and_for_each_new_request_and_hides_with_the_last_field() {
+        let mut composer = ImeComposer::default();
+        let field = |request, cursor| ImeCursorState { keyboard_request: request, ..focused("née", cursor) };
+        for (state, request, why) in [
+            (field(1, 4), Some(KeyboardRequest::Show), "a field opens"),
+            (field(1, 0), None, "the caret moves"),
+            (field(2, 0), Some(KeyboardRequest::Show), "the open field is tapped"),
+            (field(2, 0), None, "nothing changes"),
+            (field(3, 0), Some(KeyboardRequest::Show), "another field takes over"),
+            (ImeCursorState::default(), Some(KeyboardRequest::Hide), "the field closes"),
+            (field(3, 0), Some(KeyboardRequest::Show), "the field comes back"),
+        ] {
+            assert_eq!(composer.set_state(state), request, "{why}");
+        }
     }
 
     #[test]

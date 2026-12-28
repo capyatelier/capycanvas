@@ -6,6 +6,7 @@ use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarge
 use crate::motion::{EventQueue, MotionEvent};
 use crate::placement::pack_placement_command;
 use crate::services::{ChooserIntent, ClipContents};
+use ctk_runtime::ime::KeyboardRequest;
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
 use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
 use jni::objects::{GlobalRef, JClass, JFloatArray, JIntArray, JLongArray, JObject, JObjectArray, JString, JValue, JValueOwned};
@@ -476,13 +477,13 @@ impl Host {
         }).unwrap_or_default()
     }
 
-    pub(crate) fn set_text_input(&self, editor: &EditorState) {
+    pub(crate) fn set_text_input(&self, editor: &EditorState, keyboard: Option<KeyboardRequest>) {
         let Ok(env) = self.vm.attach_current_thread_permanently() else { return };
         let Ok(text) = env.new_string(&editor.text) else {
             let _ = env.exception_clear();
             return;
         };
-        self.call_static("setTextInput", "(ZIILjava/lang/String;IIII)V", &[
+        self.call_static("setTextInput", "(ZIILjava/lang/String;IIIIZZ)V", &[
             JValue::Bool(editor.enabled.into()),
             JValue::Int(editor.input_type),
             JValue::Int(editor.ime_options),
@@ -491,6 +492,8 @@ impl Host {
             JValue::Int(editor.selection[1]),
             JValue::Int(editor.composing[0]),
             JValue::Int(editor.composing[1]),
+            JValue::Bool((keyboard == Some(KeyboardRequest::Show)).into()),
+            JValue::Bool((keyboard == Some(KeyboardRequest::Hide)).into()),
         ]);
     }
 

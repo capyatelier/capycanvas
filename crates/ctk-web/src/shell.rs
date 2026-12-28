@@ -17,7 +17,7 @@ use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
 use crate::ime::{DomText, WebTextInput, keyboard_attributes};
-use ctk_runtime::ime::{ImeComposer, ImeFocus};
+use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, RuntimePlatform, SHELL_STAGE, SharedFonts, ShellHandle,
@@ -1057,20 +1057,21 @@ impl WebShell {
             let _ = self.text.set_attribute(name, value);
         }
         match self.ime.set_state(state) {
-            Some(ImeFocus::Gained) => {
+            Some(KeyboardRequest::Show) => {
                 let canvas_bottom = self.root.get_bounding_client_rect().bottom();
                 if opens_a_virtual_keyboard(self.pointer_down_kind) && visible_bottom(canvas_bottom, visual_viewport()) >= canvas_bottom - 0.5 {
                     let _ = self.root.style().remove_property("height");
                     let root = self.root.get_bounding_client_rect();
                     self.pinned_width = Some(root.width());
                     let _ = self.root.style().set_property("height", &format!("{}px", root.height()));
+                    if self.ime.preedit().is_empty() { let _ = self.text.blur(); }
                 }
                 apply_editable_text_surface(&self.text.style());
                 let options = web_sys::FocusOptions::new();
                 options.set_prevent_scroll(true);
                 let _ = self.text.focus_with_options(&options);
             }
-            Some(ImeFocus::Lost) => {
+            Some(KeyboardRequest::Hide) => {
                 self.schedule_layout_sample();
                 let _ = self.text.blur();
                 self.text.set_value("");

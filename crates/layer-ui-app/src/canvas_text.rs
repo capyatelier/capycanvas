@@ -4,7 +4,7 @@ use ctk_scene::Rect;
 use layer_ui::{TextAction, TextLook, TextMove, TextSpan, TextTypingView, TextWrite, UiSnapshot};
 
 #[derive(Default)]
-pub(crate) struct CanvasText { view: Option<TextTypingView>, sent: Option<u64> }
+pub(crate) struct CanvasText { view: Option<TextTypingView>, sent: Option<u64>, keyboard_request: u64 }
 
 pub(crate) enum CanvasTextKey { Action(TextAction), Paste }
 
@@ -13,8 +13,9 @@ impl CanvasText {
 
     pub(crate) fn sync(&mut self, next: &UiSnapshot) {
         let shown = Option::as_ref(&next.text_typing);
+        if shown.is_some_and(|shown| self.view.as_ref().is_none_or(|view| view.taps != shown.taps)) { self.keyboard_request = text_edit::next_keyboard_request(); }
         if let (Some(local), Some(shown), Some(sent)) = (&mut self.view, shown, self.sent) && next.acked_action_seq < sent {
-            local.caret_rect = shown.caret_rect;
+            (local.caret_rect, local.taps) = (shown.caret_rect, shown.taps);
             return;
         }
         (self.view, self.sent) = (shown.cloned(), None);
@@ -101,6 +102,7 @@ impl CanvasText {
             anchor_byte: view.anchor,
             composing: view.composing,
             purpose: TextFieldKind::Multiline,
+            keyboard_request: self.keyboard_request,
         })
     }
 }
@@ -149,7 +151,7 @@ pub(crate) mod tests {
 
     pub(crate) fn typing(snapshot: &mut Arc<UiSnapshot>, words: &str, caret: u32) {
         Arc::make_mut(snapshot).text_typing = Arc::new(Some(TextTypingView {
-            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, bold: false, italic: false,
+            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, bold: false, italic: false, taps: 0,
         }));
     }
 
@@ -163,8 +165,10 @@ pub(crate) mod tests {
                 composing: false,
                 bold: false,
                 italic: false,
+                taps: 0,
             }),
             sent: None,
+            keyboard_request: 0,
         }
     }
 
@@ -182,6 +186,33 @@ pub(crate) mod tests {
         assert!(matches!(ct.key(&press(KEYSYM_LEFT, mac_opt)), Some(CanvasTextKey::Action(TextAction::Kern { to: TextMove::Left, big: false }))));
         let ct_sel = canvas_with_caret("AV", 0, 2);
         assert!(matches!(ct_sel.key(&press(KEYSYM_LEFT, mac_opt)), Some(CanvasTextKey::Action(TextAction::Step { to: TextMove::Left, span: TextSpan::Word, extend: false }))));
+    }
+
+    #[test]
+    fn a_tap_in_the_words_on_the_canvas_asks_for_the_keyboard_again_also_before_typed_words_are_laid_out() {
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Illustrator);
+        let mut host = crate::WorkspaceHost::with_platform(Platform::Gtk);
+        let mut shown = snap_from(&mut session, None, 0);
+        typing(&mut shown, "ab", 2);
+        host.update_snapshot(shown.clone(), 0);
+        let opened = host.ime_state();
+        host.update_snapshot(shown.clone(), 1);
+        assert_eq!(host.ime_state(), opened);
+        let tap = |shown: &mut Arc<UiSnapshot>| {
+            let mut view = Option::clone(&shown.text_typing).unwrap();
+            view.taps += 1;
+            Arc::make_mut(shown).text_typing = Arc::new(Some(view));
+        };
+        tap(&mut shown);
+        host.update_snapshot(shown.clone(), 2);
+        let tapped = host.ime_state();
+        assert_ne!(tapped.keyboard_request, opened.keyboard_request);
+        let _ = host.key_event(&KeyPress { keysym: 0x63, utf8: "c".into(), modifiers: KeyModifiers::default() }, 3);
+        assert_eq!(host.ime_state().keyboard_request, tapped.keyboard_request);
+        tap(&mut shown);
+        host.update_snapshot(shown, 4);
+        assert_eq!(host.ime_state().surrounding_text, "abc");
+        assert_ne!(host.ime_state().keyboard_request, tapped.keyboard_request);
     }
 
     #[test]

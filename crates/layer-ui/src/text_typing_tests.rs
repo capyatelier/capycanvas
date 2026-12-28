@@ -318,6 +318,24 @@ fn a_click_with_move_selects_a_text_on_another_layer_and_a_drag_does_not() {
 }
 
 #[test]
+fn a_tap_in_the_words_is_counted_and_a_drag_through_them_is_not() {
+    for tool in CLICKERS {
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "one two");
+        let [x, y, _, height] = s.state.text_typing.as_ref().unwrap().caret_rect;
+        let view = s.state.camera.input_transform();
+        let at = |back: f32| view.map(Point { x: (x - back) * s.surface_scale(), y: (y + height * 0.5) * s.surface_scale() });
+        let [end, middle] = [at(2.), at(30.)].map(|at| [at.x, at.y].map(f64::from));
+        let taps = |s: &UiSession<Recorder>| s.state.text_typing.as_ref().unwrap().taps;
+        let before = taps(&s);
+        click_with(&mut s, tool, 1_000, 1, end);
+        assert_eq!(taps(&s), before + 1, "{tool:?}");
+        drag_text(&mut s, 3_000, tool, &[end, middle, middle]);
+        assert_eq!(taps(&s), before + 1, "{tool:?}");
+    }
+}
+#[test]
 fn while_typing_two_clicks_take_a_word_and_three_a_paragraph() {
     for tool in CLICKERS {
         let mut s = typing_session();

@@ -13138,6 +13138,31 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
 }
 
 #[test]
+fn every_tap_in_a_dialog_field_asks_for_the_keyboard_also_in_the_field_that_is_open() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+    session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap_from(&mut session, None, 1), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let mut last = host.ime_state();
+    for (item, taps) in [(D::Name, 3), (D::Width, 2), (D::Height, 1)] {
+        let at = node_center(&mut host, dialog_node(item, T::Field));
+        for tap in 0..taps {
+            let now = last.keyboard_request * 10_000_000_000 + tap * 2_000_000_000;
+            let _ = host.pointer_click(at, [1200.0, 900.0], now);
+            host.build_scene([1200.0, 900.0], 1.0, Some(true), now + 1_000_000);
+            let next = host.ime_state();
+            assert!(next.enabled && next.keyboard_request != last.keyboard_request, "{item:?} tap {tap}");
+            last = next;
+        }
+    }
+}
+
+#[test]
 fn dlg_1_paper_tiles_share_one_width_like_gtks_homogeneous_box() {
     use crate::dialogs::DialogItem as D;
     use layer_ui_kit::components::form::FormTarget as T;

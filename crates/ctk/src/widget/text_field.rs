@@ -10,7 +10,7 @@ use crate::paint::PaintCtx;
 use crate::style::{TextInputCatalog, TextInputStyle};
 use crate::text_edit::{
     ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineTextEditor, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB,
-    KeyPress, clipboard_command,
+    KeyPress, clipboard_command, next_keyboard_request,
 };
 use crate::update::Update;
 use crate::widget::text_input::editor_line_rect;
@@ -41,6 +41,7 @@ pub struct TextField {
     clear_inset: Cell<Option<Rect>>,
     scale: f32,
     revision: u64,
+    keyboard_request: u64,
     selecting: bool,
     clearing: bool,
 }
@@ -53,7 +54,7 @@ impl TextField {
     pub fn new(kind: TextFieldKind) -> Self {
         Self {
             kind, editor: None, node: Cell::new(None), rect: Cell::new(None), line_inset: Cell::new(None), clear_inset: Cell::new(None),
-            scale: 1.0, revision: 0, selecting: false, clearing: false,
+            scale: 1.0, revision: 0, keyboard_request: 0, selecting: false, clearing: false,
         }
     }
 
@@ -80,9 +81,15 @@ impl TextField {
     pub fn open(&mut self, text: &str, font_size: f32, scale: f32) -> Option<NodeId> {
         self.scale = scale;
         self.selecting = false;
+        if !self.is_open() { self.keyboard_request = next_keyboard_request(); }
         self.editor = Some(Box::new(InlineTextEditor::new(text, font_size, scale)));
         self.sync();
         self.bump();
+        self.node()
+    }
+
+    pub fn request_typing(&mut self) -> Option<NodeId> {
+        self.keyboard_request = next_keyboard_request();
         self.node()
     }
 
@@ -105,7 +112,7 @@ impl TextField {
 
     pub fn ime_state(&mut self) -> Option<ImeCursorState> {
         self.sync();
-        Some(ImeCursorState { purpose: self.kind, ..self.editor.as_mut()?.ime_state() })
+        Some(ImeCursorState { purpose: self.kind, keyboard_request: self.keyboard_request, ..self.editor.as_mut()?.ime_state() })
     }
 
     pub fn pointer(&mut self, event: &PointerEvent, over: bool) -> Update<TextFieldEvent> {
@@ -140,7 +147,7 @@ impl TextField {
                 }
                 self.selecting = true;
                 let out = self.changed().with_capture();
-                match self.node() { Some(node) => out.with_focus(node), None => out }
+                match self.request_typing() { Some(node) => out.with_focus(node), None => out }
             }
             PointerPhase::Move if self.selecting => {
                 editor.extend_to_point(event.pos);
@@ -343,6 +350,31 @@ impl<C: Copy> TextFieldView<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_or_tapping_a_field_asks_for_the_keyboard_and_dragging_typing_or_refilling_it_does_not() {
+        let mut field = TextField::default();
+        field.set_node(NodeId(7));
+        field.open("name", 14.0, 1.0);
+        field.place(Some(Rect::new(0.0, 0.0, 200.0, 24.0)));
+        let request = |field: &mut TextField| field.ime_state().unwrap().keyboard_request;
+        let touch = |phase, x| PointerEvent::touch(1, phase, [x, 12.0], [400.0, 300.0], 1_000_000);
+        let opened = request(&mut field);
+        let _ = field.pointer(&touch(PointerPhase::Down, 190.0), true);
+        let tapped = request(&mut field);
+        assert_ne!(tapped, opened);
+        let _ = field.pointer(&touch(PointerPhase::Move, 20.0), true);
+        let _ = field.pointer(&touch(PointerPhase::Up, 20.0), true);
+        let _ = field.ime(&ImeEvent { commit: Some("x".into()), ..ImeEvent::default() });
+        field.open("other", 14.0, 1.0);
+        assert_eq!(request(&mut field), tapped);
+        let mut next = TextField::default();
+        next.open("other", 14.0, 1.0);
+        assert_ne!(request(&mut next), tapped, "another field asks for itself");
+        field.close();
+        field.open("other", 14.0, 1.0);
+        assert_ne!(request(&mut field), tapped, "a field that opens again asks again");
+    }
 
     #[test]
     fn ime_preedit_shows_in_the_field_and_a_search_field_reports_it_as_its_query() {

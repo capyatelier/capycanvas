@@ -2,7 +2,7 @@ use crate::pacing::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::text_input::{self, KeyCode, NOT_FOUND};
-use ctk_runtime::ime::ImeFocus;
+use ctk_runtime::ime::KeyboardRequest;
 use crate::vsync::{Vsync, VsyncTarget};
 use ctk::{DoubleClickPolicy, EdgeInsets, KeyModifiers, MouseButton, PointerPhase, WindowCapabilities, WindowInsets};
 use ctk_runtime::lifecycle::Lifecycle;
@@ -838,9 +838,9 @@ impl NativeWindow for AppKitWindow {
         self.window.close();
     }
 
-    fn text_input_changed(&self, focus: Option<ImeFocus>) {
+    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>) {
         let Some(context) = self.view.inputContext() else { return };
-        if focus == Some(ImeFocus::Lost) {
+        if keyboard == Some(KeyboardRequest::Hide) {
             context.discardMarkedText();
         }
         context.invalidateCharacterCoordinates();

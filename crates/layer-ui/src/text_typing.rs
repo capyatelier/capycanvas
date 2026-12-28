@@ -79,6 +79,7 @@ pub struct TextTypingView {
     pub composing: bool,
     pub bold: bool,
     pub italic: bool,
+    pub taps: u64,
 }
 
 pub trait TextLayout: Send + Sync {
@@ -390,6 +391,7 @@ pub(super) struct TextTyping {
     next: Option<Words>,
     press: Option<canvas::Press>,
     touched: bool,
+    tapped: u64,
     lifted: Option<Lift>,
     taps: contact_gestures::TapSequence<Option<(OccurrenceHandle, ItemId)>>,
     copied: Option<Arc<str>>,
@@ -1369,6 +1371,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             words, anchor: selection.anchor as u32, caret: selection.focus as u32,
             caret_rect: [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)],
             composing: visit.words.marked.is_some(), bold: emphasis.bold, italic: emphasis.italic,
+            taps: self.typing.tapped,
         })
     }
 }

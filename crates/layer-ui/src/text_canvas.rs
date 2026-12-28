@@ -238,7 +238,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     fn release_text(&mut self, point: [f64; 2], reach: f64) -> Result<(), String> {
-        match self.typing.press.take() {
+        let press = self.typing.press.take();
+        self.typing.tapped += u64::from(matches!(press, Some(Press::Select { dragged: false, .. } | Press::Edge { dragged: false, .. })));
+        match press {
             Some(Press::Draw { start, .. }) => {
                 let size = [(point[0] - start[0]).abs(), (point[1] - start[1]).abs()];
                 if size[0].max(size[1]) <= self.vector_drag_threshold() {

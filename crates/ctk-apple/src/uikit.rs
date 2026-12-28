@@ -10,7 +10,7 @@ use crate::system_overlays::{DeferredEdges, DeviceIdiom, StatusBarStyle, SystemO
 use crate::pacing::FALLBACK_PERIOD_NS;
 use crate::text_input::{self, CaretSlide, KeyCode};
 use ctk::{KeyModifiers, TextFieldKind};
-use ctk_runtime::ime::ImeFocus;
+use ctk_runtime::ime::KeyboardRequest;
 use std::ops::Range;
 use crate::vsync::{Vsync, VsyncTarget};
 use content_input::{PenPhase, PenSwitch};
@@ -1203,13 +1203,12 @@ struct NativeInput {
 }
 
 impl NativeInput {
-    fn request(&self, focus: Option<ImeFocus>) {
-        if let Some(focus) = focus {
-            let editing = focus == ImeFocus::Gained;
+    fn request(&self, keyboard: Option<KeyboardRequest>) {
+        if keyboard != Some(KeyboardRequest::Hide) && self.text.isFirstResponder() { self.text.notify_text_changed(); }
+        if let Some(request) = keyboard {
+            let editing = request == KeyboardRequest::Show;
             self.text.set_editing(editing);
             if !editing { self.controller.becomeFirstResponder(); }
-        } else if self.text.isFirstResponder() {
-            self.text.notify_text_changed();
         }
     }
 
@@ -1408,8 +1407,8 @@ impl NativeWindow for UIKitWindow {
         self.window.setRootViewController(None);
     }
 
-    fn text_input_changed(&self, focus: Option<ImeFocus>) {
-        self.input.request(focus);
+    fn text_input_changed(&self, keyboard: Option<KeyboardRequest>) {
+        self.input.request(keyboard);
     }
 
     fn display_sample(&self) -> crate::display::DisplaySample {

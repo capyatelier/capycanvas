@@ -335,6 +335,12 @@ pub struct ImeCursorState {
     pub anchor_byte: u32,
     pub composing: bool,
     pub purpose: crate::TextFieldKind,
+    pub keyboard_request: u64,
+}
+
+pub fn next_keyboard_request() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -730,6 +736,7 @@ impl InlineTextEditor {
             anchor_byte,
             composing: self.editor.is_composing(),
             purpose: crate::TextFieldKind::Text,
+            keyboard_request: 0,
         }
     }
 
