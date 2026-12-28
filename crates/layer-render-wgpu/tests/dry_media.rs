@@ -774,8 +774,11 @@ fn every_dry_medium_preserves_committed_pressure_and_tilt_with_prediction_and_zo
 
 #[test]
 fn pressure_recruits_contacts_without_forcing_the_rim_or_zero_force_to_paint() {
-    for preset in PRESETS {
-        let mut brush = default_brush(preset);
+    let block = light_brush(120., 0.85, 1.45, 1., BrushDryMedia { softness: 0.05, loading: 0.6, corner: 0.3, relief_offset: 0., poses: [
+        BrushDryPose { radii: [0.55; 2], relief: [0.08, 0.65, 0.] }, BrushDryPose { radii: [1., 0.65], relief: [0.10, 0.65, 0.] },
+        BrushDryPose { radii: [3.2, 0.55], relief: [0.14, 0.65, 0.] }] });
+    let library = PRESETS.into_iter().filter(|&preset| preset != DefaultBrushPreset::PastelBlock).map(|preset| (format!("{preset:?}"), default_brush(preset)));
+    for (tip, mut brush) in library.chain([("raised block".into(), block)]) {
         brush.diameter = 120.;
         brush.mappings = Arc::from([]);
         let mut previous = vec![0; (EXTENT[0]*EXTENT[1]*4) as usize];
@@ -783,11 +786,11 @@ fn pressure_recruits_contacts_without_forcing_the_rim_or_zero_force_to_paint() {
             let image = line(brush.clone(), pressure, 0.85, Run::default());
             let mut recruited = 0;
             for (before, after) in previous.as_chunks::<4>().0.iter().zip(image.rgba.as_chunks::<4>().0.iter()) {
-                assert!(after[3] >= before[3], "{preset:?} pressure={pressure} loses contact: {} -> {}", before[3], after[3]);
+                assert!(after[3] >= before[3], "{tip} pressure={pressure} loses contact: {} -> {}", before[3], after[3]);
                 recruited += usize::from(before[3] == 0 && after[3] > 0);
             }
-            if pressure == 0. { assert!(image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0), "{preset:?}: zero pressure paints"); }
-            if pressure == 1. { assert!(recruited > 0, "{preset:?}: pressure must recruit empty contacts"); }
+            if pressure == 0. { assert!(image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0), "{tip}: zero pressure paints"); }
+            if pressure == 1. { assert!(recruited > 0, "{tip}: pressure must recruit empty contacts"); }
             previous = image.rgba;
         }
     }
@@ -1691,8 +1694,9 @@ fn frozen_dry_ending_preserves_overlapping_committed_grip() {
 
 #[test]
 fn dry_press_then_draw_preserves_the_raised_start_imprint() {
-    let mut brush = default_brush(DefaultBrushPreset::Pencil);
-    brush.diameter = 36.;
+    let mut brush = light_brush(36., 0.7, 1.1, 0.75, BrushDryMedia { softness: 0.05, loading: 0.7, corner: 0., relief_offset: 0., poses: [
+        BrushDryPose { radii: [0.65; 2], relief: [0., 0.7, 0.] }, BrushDryPose { radii: [1., 0.65], relief: [0., 0.5, 0.25] },
+        BrushDryPose { radii: [4.8, 1.2], relief: [0.04, 0.25, 0.5] }] });
     brush.stabilization.strength = 0.;
     let mut renderer =
         layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
