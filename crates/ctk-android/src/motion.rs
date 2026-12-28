@@ -122,12 +122,12 @@ pub(crate) fn mouse_inputs(
     }
 }
 
-pub(crate) fn button_changes(previous: i32, current: i32) -> Vec<(MouseButton, bool)> {
-    MOUSE_BUTTONS.iter().filter(|(bit, _)| (previous ^ current) & bit != 0).map(|&(bit, button)| (button, current & bit != 0)).collect()
-}
-
 pub(crate) fn is_trackpad_gesture(classification: i32) -> bool {
     matches!(classification, CLASSIFICATION_TWO_FINGER_SWIPE | CLASSIFICATION_PINCH)
+}
+
+pub(crate) fn rotation_matches(event_rotation: i32, published_rotation: u32) -> bool {
+    u32::try_from(event_rotation).is_ok_and(|rotation| rotation == published_rotation)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -321,7 +321,6 @@ impl<E> Default for EventQueue<E> {
 impl<E> EventQueue<E> {
     pub(crate) fn connect(&mut self, shared: Arc<RuntimeCore>) -> Vec<E> { self.shared = Some(shared); std::mem::take(&mut self.events) }
     pub(crate) fn disconnect(&mut self) -> Vec<E> { self.shared = None; std::mem::take(&mut self.events) }
-    pub(crate) fn last(&self) -> Option<&E> { self.events.last() }
     pub(crate) fn push(&mut self, event: E) -> bool { self.shared.is_some() && { self.events.push(event); true } }
     pub(crate) fn push_motion(&mut self, finger_down: bool, build: impl FnOnce(Option<PinnedPresentation>) -> E) -> bool {
         let Some(shared) = self.shared.as_ref() else { return false };
@@ -389,6 +388,7 @@ mod event {
         pub(crate) receipt_ns: u64,
         pub(crate) predicted: bool,
         pub(crate) prediction_available: bool,
+        pub(crate) display_rotation: i32,
     }
 
     unsafe impl Send for MotionEvent {}
@@ -400,9 +400,17 @@ mod event {
     }
 
     impl MotionEvent {
-        pub(crate) fn from_java(env: &jni::JNIEnv, event: &jni::objects::JObject, classification: i32, receipt_ns: u64, predicted: bool, prediction_available: bool) -> Option<Self> {
+        pub(crate) fn from_java(
+            env: &jni::JNIEnv,
+            event: &jni::objects::JObject,
+            classification: i32,
+            receipt_ns: u64,
+            predicted: bool,
+            prediction_available: bool,
+            display_rotation: i32,
+        ) -> Option<Self> {
             let raw = unsafe { ndk_sys::AMotionEvent_fromJava(env.get_native_interface().cast(), event.as_raw().cast()) };
-            NonNull::new(raw.cast_mut()).map(|raw| Self { raw, classification, receipt_ns, predicted, prediction_available })
+            NonNull::new(raw.cast_mut()).map(|raw| Self { raw, classification, receipt_ns, predicted, prediction_available, display_rotation })
         }
 
         fn ptr(&self) -> *const ndk_sys::AInputEvent {
@@ -558,8 +566,18 @@ mod tests {
         assert_eq!(mouse_buttons(Contact::Down, 0), 0x01, "a press without a reported button is the primary button");
         assert_eq!(mouse_buttons(Contact::Move, 0x03), 0x03);
         assert_eq!(mouse_buttons(Contact::Cancel, 0x02), 0);
-        assert_eq!(button_changes(0x01, 0x03), [(MouseButton::Secondary, true)]);
-        assert_eq!(button_changes(0x05, 0x00), [(MouseButton::Primary, false), (MouseButton::Middle, false)]);
+        let changes = |mut held: i32, next: i32| {
+            let mut out = Vec::new();
+            mouse_inputs(&mut held, Contact::Move, next, [0.0, 0.0], 1.0, KeyModifiers::default(), 1, |input| {
+                if let RouterInput::PointerButton { button, pressed, .. } = input {
+                    out.push((button, pressed));
+                }
+            });
+            assert_eq!(held, next);
+            out
+        };
+        assert_eq!(changes(0x01, 0x03), [(MouseButton::Secondary, true)]);
+        assert_eq!(changes(0x05, 0x00), [(MouseButton::Primary, false), (MouseButton::Middle, false)]);
     }
 
     #[test]
@@ -893,18 +911,6 @@ mod tests {
             assert!(content.is_empty());
             assert!(!router.has_pointer_capture());
         }
-
-        let mut q: EventQueue<(u8, u32)> = EventQueue::default();
-        let _ = q.connect(shared);
-        let push_view = |q: &mut EventQueue<(u8, u32)>, v: u32| {
-            if !matches!(q.last(), Some((0, prev)) if *prev == v) { let _ = q.push((0, v)); }
-        };
-        push_view(&mut q, 1);
-        push_view(&mut q, 1);
-        let _ = q.push_motion(true, |_| (1, 10));
-        push_view(&mut q, 2);
-        push_view(&mut q, 1);
-        assert_eq!(q.take(), [(0, 1), (1, 10), (0, 2), (0, 1)]);
     }
 
     #[test]
@@ -960,5 +966,90 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(ui_phases, [ctk::PointerPhase::Down], "synthesized Down must hit pinned scene 1 button: {ui_phases:?}");
+    }
+
+    #[test]
+    fn android_ingress_rotation_mismatch_cancels_contacts_leaves_hover_and_keeps_mouse_buttons_synced() {
+        use ctk_runtime::platform::LoopWaker;
+        use ctk_runtime::router::{InputRouter, RouterAction, TouchCancelReason};
+        use ctk_runtime::state::{CompSender, DisplayRotation, PresentedHitSnapshot, ShellLayout, ShellUiSender, SurfaceSize};
+        use std::sync::mpsc;
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+
+        assert!(rotation_matches(0, 0) && rotation_matches(3, 3));
+        assert!(!rotation_matches(1, 0) && !rotation_matches(-1, 0) && !rotation_matches(4, 0));
+
+        let shared = Arc::new(RuntimeCore::default());
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(comp_tx, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+        let layout = |epoch, rot| ShellLayout {
+            geometry_epoch: epoch,
+            display_id: 0,
+            rotation: Some(rot),
+            size: SurfaceSize::Physical([1080, 2280]),
+            scale: 1.0,
+            configured: true,
+            ..ShellLayout::default()
+        };
+        let snap = |generation| {
+            let mut s = PresentedHitSnapshot::default();
+            s.geometry_generation = generation;
+            Arc::new(s)
+        };
+        router.store_layout(layout(1, DisplayRotation::R0), 1, |_| {});
+
+        let mut held_mouse = 0i32;
+        let mods = KeyModifiers::default();
+
+        let mut feed_mouse = |router: &mut InputRouter, published_rot: u32, event_rot: i32, action: i32, raw_buttons: i32, pos: [f32; 2], t: u64, pin: Option<&Arc<PresentedHitSnapshot>>| {
+            let mut out = Vec::new();
+            let c = mouse_contact(action, 0, 0).unwrap();
+            let b = mouse_buttons(c, raw_buttons);
+            if !rotation_matches(event_rot, published_rot) {
+                held_mouse = b;
+                if router.has_live_contacts() {
+                    router.end_contacts_for_turn(t, |a| out.push(a));
+                }
+                return out;
+            }
+            mouse_inputs(&mut held_mouse, c, b, pos, 1.0, mods, t, |input| router.handle_pinned(input, pin, |a| out.push(a)));
+            out
+        };
+
+        let s1 = snap(1);
+        let hover = feed_mouse(&mut router, 0, 0, ACTION_HOVER_MOVE, 0, [500.0, 500.0], 10, None);
+        assert!(hover.iter().any(|a| matches!(a, RouterAction::ContentPointerHover(Some(([500.0, 500.0], _))))));
+        let hover_mismatch = feed_mouse(&mut router, 0, 1, ACTION_HOVER_MOVE, 0, [63.0, 556.0], 20, None);
+        assert!(hover_mismatch.iter().any(|a| matches!(a, RouterAction::ContentPointerHover(None))), "rotation mismatch must withdraw hover");
+
+        let _ = feed_mouse(&mut router, 0, 0, ACTION_DOWN, 0x01, [500.0, 1017.0], 30, Some(&s1));
+        let _ = feed_mouse(&mut router, 0, 0, ACTION_MOVE, 0x01, [556.0, 1017.0], 40, None);
+        let mismatch = feed_mouse(&mut router, 0, 1, ACTION_MOVE, 0x01, [63.0, 556.0], 50, None);
+        assert!(
+            mismatch.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Cancel, position_physical, .. } if *position_physical == [556.0, 1017.0])),
+            "mismatch must cancel held mouse at last good point (556,1017), not (63,556): {mismatch:?}",
+        );
+        assert!(feed_mouse(&mut router, 0, 1, ACTION_CANCEL, 0, [63.0, 556.0], 60, None).is_empty());
+
+        router.store_layout(layout(2, DisplayRotation::R90), 70, |_| {});
+        let s2 = snap(2);
+        let next_down = feed_mouse(&mut router, 1, 1, ACTION_DOWN, 0x01, [300.0, 300.0], 80, Some(&s2));
+        assert!(next_down.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. })), "next press after mismatch cancel must draw normally");
+        let _ = feed_mouse(&mut router, 1, 1, ACTION_UP, 0, [300.0, 300.0], 90, None);
+
+        let down_touch = RouterInput::touch_frame(1.0, finger_touch_inputs(ACTION_DOWN, 0, &[(0, 1, [556.0, 1017.0], 100)])).unwrap();
+        router.handle_pinned(down_touch, Some(&s2), |_| {});
+        let mut touch_mismatch = Vec::new();
+        assert!(!rotation_matches(3, 1));
+        router.end_contacts_for_turn(110, |a| touch_mismatch.push(a));
+        let cancels: Vec<_> = touch_mismatch.iter().flat_map(|a| match a {
+            RouterAction::ContentTouch(v) => v.clone(),
+            _ => Vec::new(),
+        }).collect();
+        assert_eq!(cancels.len(), 1);
+        assert_eq!((cancels[0].phase, cancels[0].cancel_reason, cancels[0].position_physical), (ctk::PointerPhase::Cancel, TouchCancelReason::Turn, [556.0, 1017.0]));
     }
 }

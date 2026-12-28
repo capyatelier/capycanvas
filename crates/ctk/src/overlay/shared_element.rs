@@ -19,11 +19,45 @@ pub enum ScreenTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeroPose {
+    pub rect: Rect,
+    pub degrees: f32,
+}
+
+impl From<Rect> for HeroPose {
+    fn from(rect: Rect) -> Self {
+        Self { rect, degrees: 0.0 }
+    }
+}
+
+impl HeroPose {
+    pub const fn new(rect: Rect, degrees: f32) -> Self {
+        Self { rect, degrees }
+    }
+
+    pub fn turn_quarters(self, [w, h]: [f32; 2], turns: u32) -> Self {
+        let q = turns % 4;
+        if q == 0 {
+            return self;
+        }
+        let (cx, cy) = (self.rect.x + self.rect.width * 0.5, self.rect.y + self.rect.height * 0.5);
+        let (nx, ny) = match q {
+            1 => (cy, w - cx),
+            2 => (w - cx, h - cy),
+            _ => (h - cy, cx),
+        };
+        let rect = Rect::new(nx - self.rect.width * 0.5, ny - self.rect.height * 0.5, self.rect.width, self.rect.height);
+        Self { rect, degrees: wrap_degrees(self.degrees - 90.0 * q as f32) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenSwitchSample {
     pub active: bool,
     pub target: ScreenTarget,
     pub hero_key: Option<u64>,
     pub hero_rect: Option<Rect>,
+    pub hero_angle: f32,
     pub hero_radius: f32,
     pub hero_opacity: f32,
     pub hero_progress: f32,
@@ -57,6 +91,10 @@ impl ScreenSwitchSample {
         }
     }
 
+    pub fn hero_pose(&self) -> Option<HeroPose> {
+        self.hero_rect.map(|rect| HeroPose::new(rect, self.hero_angle))
+    }
+
     pub fn has_layout_motion(&self) -> bool {
         self.active
             && (self.target == ScreenTarget::Secondary
@@ -72,6 +110,7 @@ impl ScreenSwitchSample {
                 target,
                 hero_key: None,
                 hero_rect: None,
+                hero_angle: 0.0,
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 0.0,
@@ -89,6 +128,7 @@ impl ScreenSwitchSample {
                 target,
                 hero_key: None,
                 hero_rect: None,
+                hero_angle: 0.0,
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 1.0,
@@ -130,7 +170,7 @@ impl HeroElement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RevealState {
     key: u64,
-    canvas: Rect,
+    canvas: HeroPose,
     reveal_ns: u64,
     reduced_motion: bool,
     hides_tile: bool,
@@ -145,7 +185,8 @@ impl RevealState {
         ScreenSwitchSample {
             active: true,
             hero_key: Some(self.key),
-            hero_rect: Some(self.canvas),
+            hero_rect: Some(self.canvas.rect),
+            hero_angle: self.canvas.degrees,
             hero_opacity: stand_in_opacity(q, self.reduced_motion, motion),
             hides_tile: !self.reduced_motion && self.hides_tile,
             ..ScreenSwitchSample::settled(ScreenTarget::Primary)
@@ -197,7 +238,7 @@ enum SwitchState {
     Settled(ScreenTarget),
     Opening {
         element: Option<HeroElement>,
-        canvas: Rect,
+        canvas: HeroPose,
         start_p: f32,
         start_v: f32,
         start_ns: u64,
@@ -208,7 +249,7 @@ enum SwitchState {
     Revealing(RevealState),
     Closing {
         element: Option<HeroElement>,
-        canvas: Rect,
+        canvas: HeroPose,
         start_p: f32,
         start_v: f32,
         start_ns: u64,
@@ -218,7 +259,7 @@ enum SwitchState {
     },
     Scrubbing {
         element: Option<HeroElement>,
-        canvas: Rect,
+        canvas: HeroPose,
         p: f32,
         velocity: f32,
         last_ns: Option<u64>,
@@ -228,7 +269,7 @@ enum SwitchState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Glide {
-    from: Rect,
+    from: HeroPose,
     start_ns: u64,
 }
 
@@ -365,15 +406,16 @@ impl ScreenSwitch {
     pub fn begin_open(
         &mut self,
         element: Option<(u64, Option<Rect>)>,
-        canvas_rect: Rect,
+        canvas: impl Into<HeroPose>,
         reduced_motion: bool,
         chrome_ready: bool,
         now_ns: u64,
         motion: SharedElementMotion,
     ) {
+        let canvas = canvas.into();
         let now_ns = self.motion_now(now_ns);
         let current = self.sample_at(now_ns, motion);
-        let element = HeroElement::from_input(element, canvas_rect, motion);
+        let element = HeroElement::from_input(element, canvas.rect, motion);
         let (start_p, start_v, start_ns, start_fades, chrome_shown) = match self.state {
             SwitchState::Closing { element: prev, .. }
             | SwitchState::Scrubbing { element: prev, .. }
@@ -387,7 +429,7 @@ impl ScreenSwitch {
         self.glide = None;
         self.state = SwitchState::Opening {
             element,
-            canvas: canvas_rect,
+            canvas,
             start_p: start_p.clamp(0.0, 1.0),
             start_v: if reduced_motion { 0.0 } else { start_v },
             start_ns,
@@ -400,14 +442,15 @@ impl ScreenSwitch {
     pub fn begin_close(
         &mut self,
         element: Option<(u64, Option<Rect>)>,
-        canvas_rect: Rect,
+        canvas: impl Into<HeroPose>,
         reduced_motion: bool,
         now_ns: u64,
         motion: SharedElementMotion,
     ) {
+        let canvas = canvas.into();
         let now_ns = self.motion_now(now_ns);
         let current = self.sample_at(now_ns, motion);
-        let element = HeroElement::from_input(element, canvas_rect, motion);
+        let element = HeroElement::from_input(element, canvas.rect, motion);
         let continues = match self.state {
             SwitchState::Opening { element: prev, .. } => HeroElement::matches(prev, element),
             SwitchState::Closing { element: None, .. } => element.is_none(),
@@ -421,10 +464,10 @@ impl ScreenSwitch {
             (1.0, 0.0, Fades::PRIMARY)
         };
         self.glide = (continues && !reduced_motion && element.is_some() && self.glide.is_some_and(|g| now_ns < g.start_ns.saturating_add(dur_ns(motion.retarget_glide))))
-            .then_some(current.hero_rect).flatten().map(|from| Glide { from, start_ns: now_ns });
+            .then(|| current.hero_pose()).flatten().map(|from| Glide { from, start_ns: now_ns });
         self.state = SwitchState::Closing {
             element,
-            canvas: canvas_rect,
+            canvas,
             start_p: start_p.clamp(0.0, 1.0),
             start_v: if reduced_motion { 0.0 } else { start_v },
             start_ns: now_ns,
@@ -456,13 +499,14 @@ impl ScreenSwitch {
     pub fn scrub_close(
         &mut self,
         element: Option<(u64, Option<Rect>)>,
-        canvas_rect: Rect,
+        canvas: impl Into<HeroPose>,
         sample: ScrubSample,
         reduced_motion: bool,
         motion: SharedElementMotion,
     ) {
+        let canvas = canvas.into();
         let ScrubSample { progress, now_ns } = sample;
-        let element = HeroElement::from_input(element, canvas_rect, motion);
+        let element = HeroElement::from_input(element, canvas.rect, motion);
         let next_p = (1.0 - progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let velocity = match self.state {
             SwitchState::Scrubbing { element: prev, p: prev_p, velocity: prev_v, last_ns: Some(prev_ns), .. }
@@ -473,7 +517,7 @@ impl ScreenSwitch {
             }
             _ => 0.0,
         };
-        self.state = SwitchState::Scrubbing { element, canvas: canvas_rect, p: next_p, velocity, last_ns: Some(now_ns), reduced_motion };
+        self.state = SwitchState::Scrubbing { element, canvas, p: next_p, velocity, last_ns: Some(now_ns), reduced_motion };
     }
 
     pub fn commit_scrub(&mut self, now_ns: u64, motion: SharedElementMotion) {
@@ -515,25 +559,28 @@ impl ScreenSwitch {
     pub fn retarget(
         &mut self,
         tile_rect: Option<Rect>,
-        canvas_rect: Rect,
+        canvas_pose: impl Into<HeroPose>,
         now_ns: u64,
         motion: SharedElementMotion,
-        remap_from: impl FnOnce(Rect) -> Rect,
+        remap_from: impl FnOnce(HeroPose, f32) -> HeroPose,
     ) {
+        let canvas_pose = canvas_pose.into();
         let now_ns = self.clock.at(now_ns);
-        let unmapped = self.sample_at(now_ns, motion).hero_rect;
-        let from = unmapped.map(remap_from);
+        let sample = self.sample_at(now_ns, motion);
+        let unmapped = sample.hero_pose();
+        let from = unmapped.map(|pose| remap_from(pose, sample.hero_progress));
         let rect_same = |a: Rect, b: Rect| {
             (a.x - b.x).abs() <= 0.01
                 && (a.y - b.y).abs() <= 0.01
                 && (a.width - b.width).abs() <= 0.01
                 && (a.height - b.height).abs() <= 0.01
         };
-        let remapped = matches!((unmapped, from), (Some(a), Some(b)) if !rect_same(a, b));
+        let pose_same = |a: HeroPose, b: HeroPose| rect_same(a.rect, b.rect) && wrap_degrees(a.degrees - b.degrees).abs() <= 0.01;
+        let remapped = matches!((unmapped, from), (Some(a), Some(b)) if !pose_same(a, b));
         let (moved, reduced) = match &mut self.state {
             SwitchState::Settled(_) => (false, false),
             SwitchState::Revealing(reveal) => {
-                reveal.canvas = canvas_rect;
+                reveal.canvas = canvas_pose;
                 self.glide = None;
                 (false, reveal.reduced_motion)
             }
@@ -541,38 +588,39 @@ impl ScreenSwitch {
             | SwitchState::Closing { element, canvas, reduced_motion, .. }
             | SwitchState::Scrubbing { element, canvas, reduced_motion, .. } => {
                 let previous_canvas = *canvas;
-                *canvas = canvas_rect;
+                *canvas = canvas_pose;
                 if let Some(el) = element {
                     let previous_tile = el.tile;
-                    el.tile = tile_rect.unwrap_or_else(|| canvas_rect.scale_about_center(motion.grid_scale));
+                    el.tile = tile_rect.unwrap_or_else(|| canvas_pose.rect.scale_about_center(motion.grid_scale));
                     el.on_screen = tile_rect.is_some();
-                    (remapped || !rect_same(previous_tile, el.tile) || !rect_same(previous_canvas, *canvas), *reduced_motion)
+                    (remapped || !rect_same(previous_tile, el.tile) || !pose_same(previous_canvas, *canvas), *reduced_motion)
                 } else {
                     (false, false)
                 }
             }
         };
         if moved && !reduced && let Some(from) = from {
-            let target = self.sample_at_target(now_ns, motion).hero_rect;
-            self.glide = (!target.is_some_and(|next| rect_same(from, next))).then_some(Glide { from, start_ns: now_ns });
+            let target = self.sample_at_target(now_ns, motion).hero_pose();
+            self.glide = (!target.is_some_and(|next| pose_same(from, next))).then_some(Glide { from, start_ns: now_ns });
         }
     }
 
-    pub fn rebind_open(&mut self, next_key: u64, canvas_rect: Rect, now_ns: u64, motion: SharedElementMotion) {
+    pub fn rebind_open(&mut self, next_key: u64, canvas_pose: impl Into<HeroPose>, now_ns: u64, motion: SharedElementMotion) {
         if let SwitchState::Opening { element: Some(el), .. } = &mut self.state {
             el.key = next_key;
         }
-        self.retarget_open_canvas(canvas_rect, now_ns, motion);
+        self.retarget_open_canvas(canvas_pose, now_ns, motion);
     }
 
-    pub fn retarget_open_canvas(&mut self, canvas_rect: Rect, now_ns: u64, motion: SharedElementMotion) {
+    pub fn retarget_open_canvas(&mut self, canvas_pose: impl Into<HeroPose>, now_ns: u64, motion: SharedElementMotion) {
+        let canvas_pose = canvas_pose.into();
         let now_ns = self.clock.at(now_ns);
-        let from = self.sample_at(now_ns, motion).hero_rect;
+        let from = self.sample_at(now_ns, motion).hero_pose();
         let SwitchState::Opening { element, canvas, .. } = &mut self.state else { return };
-        if *canvas == canvas_rect {
+        if *canvas == canvas_pose {
             return;
         }
-        *canvas = canvas_rect;
+        *canvas = canvas_pose;
         if element.is_some() && let Some(from) = from {
             self.glide = Some(Glide { from, start_ns: now_ns });
         }
@@ -685,10 +733,12 @@ impl ScreenSwitch {
 
     fn sample_at(&self, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
         let mut sample = self.sample_at_target(now_ns, motion);
-        if let (Some(glide), Some(rect)) = (self.glide, sample.hero_rect) {
+        if let (Some(glide), Some(pose)) = (self.glide, sample.hero_pose()) {
             let elapsed_ns = now_ns.saturating_sub(glide.start_ns);
             let t = motion.curve.sample(fraction(elapsed_ns, dur_ns(motion.retarget_glide)));
-            sample.hero_rect = Some(lerp_rect(glide.from, rect, t));
+            let blended = lerp_pose(glide.from, pose, t);
+            sample.hero_rect = Some(blended.rect);
+            sample.hero_angle = blended.degrees;
         }
         sample
     }
@@ -770,7 +820,7 @@ impl ScreenSwitch {
 
     fn pose(
         element: Option<HeroElement>,
-        canvas: Rect,
+        canvas: HeroPose,
         p: f32,
         fades: Fades,
         reduced_motion: bool,
@@ -782,17 +832,18 @@ impl ScreenSwitch {
         } else {
             (lerp(motion.grid_scale, 1.0, secondary_opacity), lerp(motion.chrome_scale, 1.0, primary_chrome_opacity))
         };
-        let (hero_key, hero_rect, hero_radius, hero_opacity, hero_progress, hides_tile) = match element {
-            None => (None, None, 0.0, 0.0, 0.0, false),
+        let (hero_key, hero_rect, hero_angle, hero_radius, hero_opacity, hero_progress, hides_tile) = match element {
+            None => (None, None, 0.0, 0.0, 0.0, 0.0, false),
             Some(el) => {
-                let (rect, radius, opacity, progress) = if reduced_motion {
-                    (canvas, 0.0, 1.0 - secondary_opacity, 0.0)
+                let (rect, angle, radius, opacity, progress) = if reduced_motion {
+                    (canvas.rect, canvas.degrees, 0.0, 1.0 - secondary_opacity, 0.0)
                 } else if !el.on_screen {
-                    (canvas.scale_about_center(lerp(motion.grid_scale, 1.0, p)), 0.0, 1.0 - secondary_opacity, 1.0 - p)
+                    (canvas.rect.scale_about_center(lerp(motion.grid_scale, 1.0, p)), canvas.degrees, 0.0, 1.0 - secondary_opacity, 1.0 - p)
                 } else {
-                    (lerp_rect(el.tile, canvas, p), lerp(motion.corner_radius, 0.0, p), 1.0, 1.0 - p)
+                    let pose = lerp_pose(HeroPose::from(el.tile), canvas, p);
+                    (pose.rect, pose.degrees, lerp(motion.corner_radius, 0.0, p), 1.0, 1.0 - p)
                 };
-                (Some(el.key), Some(rect), radius, opacity, progress.clamp(0.0, 1.0), !reduced_motion && el.on_screen)
+                (Some(el.key), Some(rect), angle, radius, opacity, progress.clamp(0.0, 1.0), !reduced_motion && el.on_screen)
             }
         };
 
@@ -801,6 +852,7 @@ impl ScreenSwitch {
             target: ScreenTarget::Secondary,
             hero_key,
             hero_rect,
+            hero_angle,
             hero_radius,
             hero_opacity,
             hero_progress,
@@ -813,6 +865,18 @@ impl ScreenSwitch {
             show_primary: primary_chrome_opacity > 0.0,
             hide_live_canvas: element.is_some(),
         }
+    }
+}
+
+fn wrap_degrees(deg: f32) -> f32 {
+    let d = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if d <= -180.0 { 180.0 } else { d }
+}
+
+fn lerp_pose(a: HeroPose, b: HeroPose, t: f32) -> HeroPose {
+    HeroPose {
+        rect: lerp_rect(a.rect, b.rect, t),
+        degrees: wrap_degrees(a.degrees + wrap_degrees(b.degrees - a.degrees) * t),
     }
 }
 
@@ -1310,7 +1374,7 @@ mod tests {
 
         let rotated_canvas = Rect::new(0.0, 0.0, 900.0, 1200.0);
         let rotated_tile = Rect::new(20.0, 120.0, 160.0, 120.0);
-        sw.retarget(Some(rotated_tile), rotated_canvas, rev_t + 90_000_000, motion, |r| r);
+        sw.retarget(Some(rotated_tile), rotated_canvas, rev_t + 90_000_000, motion, |r, _| r);
         let after_rotate = sw.sample(rev_t + 100_000_000, motion);
         assert!(after_rotate.active);
 
@@ -1342,7 +1406,7 @@ mod tests {
         let retarget_ns = travel_end_ns - glide_ns / 3;
         let _ = sw.advance(retarget_ns, motion, false, false);
         let before = sw.sample(retarget_ns, motion).hero_rect.expect("hero before retarget");
-        sw.retarget(Some(slot_one), canvas, retarget_ns, motion, |r| r);
+        sw.retarget(Some(slot_one), canvas, retarget_ns, motion, |r, _| r);
         assert_eq!(sw.sample(retarget_ns, motion).hero_rect, Some(before), "retarget starts continuously where hero was");
 
         let repeat_ns = retarget_ns + glide_ns / 2;
@@ -1350,7 +1414,7 @@ mod tests {
         let mid_before_repeat = sw.sample(repeat_ns, motion);
         assert!(mid_before_repeat.active, "close must stay active past travel_end while glide finishes");
         let probe = sw;
-        sw.retarget(Some(slot_one), canvas, repeat_ns, motion, |r| r);
+        sw.retarget(Some(slot_one), canvas, repeat_ns, motion, |r, _| r);
         assert_eq!(
             sw.sample(repeat_ns + glide_ns / 4, motion).hero_rect,
             probe.sample(repeat_ns + glide_ns / 4, motion).hero_rect,
@@ -1666,7 +1730,7 @@ mod tests {
             for step in 0..=250 {
                 let t = step * SAMPLE_NS;
                 if step == 8 {
-                    sw.retarget(Some(first_card), resized, t, motion, |r| r);
+                    sw.retarget(Some(first_card), resized, t, motion, |r, _| r);
                     assert_eq!(sw.hero_key(), None);
                 }
                 let s = sw.advance(t, motion, false, false);
@@ -1702,7 +1766,7 @@ mod tests {
 
             let mut scrub = ScreenSwitch::new(ScreenTarget::Primary);
             scrub.scrub_close(None, canvas, ScrubSample { progress: 0.4, now_ns: 0 }, reduced, motion);
-            scrub.retarget(Some(first_card), resized, 16_000_000, motion, |r| r);
+            scrub.retarget(Some(first_card), resized, 16_000_000, motion, |r, _| r);
             let mid = scrub.sample(16_000_000, motion);
             assert!(mid.active && mid.hero_rect.is_none() && !mid.hides_tile && !mid.hide_live_canvas);
             let mut cancelled = scrub;
@@ -1840,37 +1904,37 @@ mod tests {
     fn retarget_with_remaps_opening_closing_scrub_reverse_and_revealing_poses() {
         let motion = MotionTokens::DEFAULT.shared_element();
         let vp = [800.0f32, 800.0];
-        let flip180 = |r: Rect| Rect::new(vp[0] - r.x - r.width, vp[1] - r.y - r.height, r.width, r.height);
-        let rot90 = |r: Rect| Rect::new(r.y, vp[0] - r.x - r.width, r.height, r.width);
+        let flip180 = |p: HeroPose, _: f32| p.turn_quarters(vp, 2);
+        let rot90 = |p: HeroPose, _: f32| p.turn_quarters(vp, 1);
         let tile_a = Rect::new(40.0, 100.0, 200.0, 160.0);
         let canvas_a = Rect::new(0.0, 0.0, 800.0, 800.0);
         let tile_b = Rect::new(560.0, 540.0, 200.0, 160.0);
         let canvas_b = Rect::new(20.0, 20.0, 760.0, 760.0);
-        let near = |a: Rect, b: Rect| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5 && (a.width - b.width).abs() < 0.5 && (a.height - b.height).abs() < 0.5;
+        let near = |a: HeroPose, b: HeroPose| (a.rect.x - b.rect.x).abs() < 0.5 && (a.rect.y - b.rect.y).abs() < 0.5 && (a.rect.width - b.rect.width).abs() < 0.5 && (a.rect.height - b.rect.height).abs() < 0.5 && wrap_degrees(a.degrees - b.degrees).abs() < 0.5;
 
         for reduced in [false, true] {
             let mut opening = ScreenSwitch::new(ScreenTarget::Secondary);
             opening.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
-            let before = opening.advance(40_000_000, motion, false, false).hero_rect.unwrap();
+            let before = opening.advance(40_000_000, motion, false, false).hero_pose().unwrap();
             opening.retarget(Some(tile_b), canvas_b, 40_000_000, motion, flip180);
-            let after = opening.sample(40_000_000, motion).hero_rect.unwrap();
-            assert!(near(after, if reduced { canvas_b } else { flip180(before) }), "opening reduced={reduced}: got {after:?} vs {:?}", flip180(before));
+            let after = opening.sample(40_000_000, motion).hero_pose().unwrap();
+            assert!(near(after, if reduced { HeroPose::from(canvas_b) } else { flip180(before, 0.0) }), "opening reduced={reduced}: got {after:?} vs {:?}", flip180(before, 0.0));
             let settled = opening.advance(2_000_000_000, motion, true, false);
             assert!(settled.target == ScreenTarget::Primary);
 
             let mut same_ep = ScreenSwitch::new(ScreenTarget::Secondary);
             same_ep.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
-            let before_same = same_ep.advance(40_000_000, motion, false, false).hero_rect.unwrap();
+            let before_same = same_ep.advance(40_000_000, motion, false, false).hero_pose().unwrap();
             same_ep.retarget(Some(tile_a), canvas_a, 40_000_000, motion, flip180);
-            let after_same = same_ep.sample(40_000_000, motion).hero_rect.unwrap();
-            assert!(near(after_same, if reduced { canvas_a } else { flip180(before_same) }), "same-endpoint flip reduced={reduced}: got {after_same:?} vs {:?}", flip180(before_same));
+            let after_same = same_ep.sample(40_000_000, motion).hero_pose().unwrap();
+            assert!(near(after_same, if reduced { HeroPose::from(canvas_a) } else { flip180(before_same, 0.0) }), "same-endpoint flip reduced={reduced}: got {after_same:?} vs {:?}", flip180(before_same, 0.0));
 
             let mut closing = ScreenSwitch::new(ScreenTarget::Primary);
             closing.begin_close(Some((7, Some(tile_a))), canvas_a, reduced, 0, motion);
-            let before_c = closing.advance(40_000_000, motion, true, false).hero_rect.unwrap();
+            let before_c = closing.advance(40_000_000, motion, true, false).hero_pose().unwrap();
             closing.retarget(Some(tile_b), canvas_b, 40_000_000, motion, rot90);
-            let after_c = closing.sample(40_000_000, motion).hero_rect.unwrap();
-            assert!(near(after_c, if reduced { canvas_b } else { rot90(before_c) }), "closing reduced={reduced}: got {after_c:?} vs {:?}", rot90(before_c));
+            let after_c = closing.sample(40_000_000, motion).hero_pose().unwrap();
+            assert!(near(after_c, if reduced { HeroPose::from(canvas_b) } else { rot90(before_c, 0.0) }), "closing reduced={reduced}: got {after_c:?} vs {:?}", rot90(before_c, 0.0));
             assert!(!closing.advance(2_000_000_000, motion, true, false).active);
 
             let mut scrub = ScreenSwitch::new(ScreenTarget::Primary);
@@ -1885,10 +1949,10 @@ mod tests {
             rev.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
             let _ = rev.advance(50_000_000, motion, false, false);
             rev.begin_close(Some((7, Some(tile_a))), canvas_a, reduced, 50_000_000, motion);
-            let before_r = rev.advance(70_000_000, motion, true, false).hero_rect.unwrap();
+            let before_r = rev.advance(70_000_000, motion, true, false).hero_pose().unwrap();
             rev.retarget(Some(tile_b), canvas_b, 70_000_000, motion, flip180);
-            let after_r = rev.sample(70_000_000, motion).hero_rect.unwrap();
-            assert!(near(after_r, if reduced { canvas_b } else { flip180(before_r) }), "reverse reduced={reduced}: got {after_r:?}");
+            let after_r = rev.sample(70_000_000, motion).hero_pose().unwrap();
+            assert!(near(after_r, if reduced { HeroPose::from(canvas_b) } else { flip180(before_r, 0.0) }), "reverse reduced={reduced}: got {after_r:?}");
 
             let mut revealing = ScreenSwitch::new(ScreenTarget::Secondary);
             revealing.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);

@@ -12,7 +12,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.hardware.display.DisplayManager
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +35,7 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
@@ -57,12 +58,20 @@ import java.util.TimeZone
 
 object CtkShell {
     private val layerNames = arrayOf("ctk-canvas", "ctk-tooltip")
+    private const val OUTER_PARENT_NAME = "ctk-picture-outer"
+    private const val INNER_PARENT_NAME = "ctk-picture-inner"
+    private const val PICTURE_PARENT_Z = 2
+    private const val TOOLTIP_Z = 3
+    private const val FLAG_ATTACH_HIERARCHY = 1L
+    private const val FLAG_RESIZE_CANVAS = 2L
     private const val CHOOSER_REQUEST = 0x4300
     private const val CHOOSER_IDS = 256
     private const val APP_TYPE = "ctk.app.type"
     private const val APP_DATA = "ctk.app.data"
     private const val URI_GRANTS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
+    @Volatile private var pictureOuter: SurfaceControl? = null
+    @Volatile private var pictureInner: SurfaceControl? = null
     @Volatile private var layers: Array<SurfaceControl>? = null
     private var rootView: FrameLayout? = null
     @Volatile private var exclusionCoords = IntArray(0)
@@ -134,42 +143,20 @@ object CtkShell {
         host = view
         reportTouchSettings(view)
         reportAppearance(view)
-        val publishInsets = { insets: WindowInsets ->
-            val systemBars = insets.getInsets(WindowInsets.Type.systemBars())
-            val statusBarTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-            val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
-            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
-            val corners = roundedCorners(activity, insets)
-            val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
-            val barsVisible = insets.isVisible(WindowInsets.Type.navigationBars()) ||
-                insets.isVisible(WindowInsets.Type.ime())
-            nativeInsets(
-                presence,
-                safe.top.toFloat(), safe.right.toFloat(), safe.bottom.toFloat(), safe.left.toFloat(),
-                cutout.top.toFloat(), cutout.right.toFloat(), cutout.bottom.toFloat(), cutout.left.toFloat(),
-                systemBars.top.toFloat(), systemBars.right.toFloat(), systemBars.bottom.toFloat(), systemBars.left.toFloat(),
-                keyboard.toFloat(),
-                corners[0], corners[1], corners[2], corners[3],
-                gestures.top.toFloat(), gestures.right.toFloat(), gestures.bottom.toFloat(), gestures.left.toFloat(),
-                barsVisible,
-                statusBarTop.toFloat(),
-            )
-        }
-        var keyboardMoving = false
         val root = FrameLayout(activity).apply {
+            setWillNotDraw(false)
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             setOnApplyWindowInsetsListener { _, insets ->
-                if (!keyboardMoving) publishInsets(insets)
+                view.onInsetsApplied(insets)
                 WindowInsets.CONSUMED
             }
             setWindowInsetsAnimationCallback(object : WindowInsetsAnimation.Callback(WindowInsetsAnimation.Callback.DISPATCH_MODE_STOP) {
                 override fun onPrepare(animation: WindowInsetsAnimation) {
-                    if (animation.typeMask and WindowInsets.Type.ime() != 0) keyboardMoving = true
+                    if (animation.typeMask and WindowInsets.Type.ime() != 0) view.setKeyboardMoving(true)
                 }
 
                 override fun onStart(animation: WindowInsetsAnimation, bounds: WindowInsetsAnimation.Bounds): WindowInsetsAnimation.Bounds {
-                    if (keyboardMoving) rootWindowInsets?.let(publishInsets)
+                    if (view.isKeyboardMoving()) rootWindowInsets?.let { view.onImeInsets(it) }
                     return bounds
                 }
 
@@ -177,8 +164,8 @@ object CtkShell {
 
                 override fun onEnd(animation: WindowInsetsAnimation) {
                     if (animation.typeMask and WindowInsets.Type.ime() == 0) return
-                    keyboardMoving = false
-                    rootWindowInsets?.let(publishInsets)
+                    view.setKeyboardMoving(false)
+                    rootWindowInsets?.let { view.onImeInsets(it) }
                 }
             })
         }
@@ -201,7 +188,7 @@ object CtkShell {
             }
             attributes = attributes.apply {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS
+                rotationAnimation = rotationAnimationForSdk(Build.VERSION.SDK_INT)
             }
         }
         applySystemBars(activity)
@@ -348,39 +335,16 @@ object CtkShell {
     fun back() = nativeBack()
 
     private class InputView(context: Context, val presence: Int) : SurfaceView(context), SurfaceHolder.Callback {
-        private var surfaceAlive = false
-        private var surfaceSize = intArrayOf(0, 0)
-        private var lastRotation = Surface.ROTATION_0
-        private var lastTransformHint = 0
-        private var lastPublishedWidth = 0
-        private var lastPublishedHeight = 0
-        private var lastPublishedRotation = -1
-        private var lastPublishedDensity = 0f
-        private var lastPublishedXdpi = 0f
-        private var lastPublishedYdpi = 0f
-        private var lastPublishedRefreshHz = 0f
-        private var pendingDisplayCheck = false
-        private var transformListening = false
-        private val displayListener = object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = Unit
-            override fun onDisplayRemoved(displayId: Int) = Unit
-            override fun onDisplayChanged(displayId: Int) {
-                if (display?.displayId != displayId) return
-                if (!surfaceAlive || pendingDisplayCheck) return
-                pendingDisplayCheck = true
-                post {
-                    pendingDisplayCheck = false
-                    if (!surfaceAlive) return@post
-                    val w = width.takeIf { it > 0 } ?: surfaceSize[0]
-                    val h = height.takeIf { it > 0 } ?: surfaceSize[1]
-                    if (w <= 0 || h <= 0) return@post
-                    val nextRotation = displayRotation(this@InputView)
-                    if (nextRotation != lastRotation) {
-                        surfaceSize = intArrayOf(w, h)
-                        configure(w, h, bufferTransformHint(this@InputView), nextRotation)
-                    }
-                }
-            }
+        private var surfaceRotation = -1
+        private var keyboardMoving = false
+        private var appliedInsets: WindowInsets? = null
+        private val screenOrigin = IntArray(2)
+        private val rootOrigin = IntArray(2)
+        private val sampleInts = IntArray(10)
+        private val sampleFloats = FloatArray(26)
+        private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
+            sampleAndPlace()
+            true
         }
         private var predictor: MotionPredictor? = null
         private var predictorDevice: Int? = null
@@ -405,29 +369,47 @@ object CtkShell {
             holder.addCallback(this)
         }
 
+        fun setKeyboardMoving(moving: Boolean) {
+            keyboardMoving = moving
+        }
+
+        fun isKeyboardMoving(): Boolean = keyboardMoving
+
+        fun onInsetsApplied(insets: WindowInsets) {
+            if (!keyboardMoving) {
+                appliedInsets = insets
+            }
+        }
+
+        fun onImeInsets(insets: WindowInsets) {
+            appliedInsets = insets
+            rootView?.invalidate()
+        }
+
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            context.getSystemService(DisplayManager::class.java)?.registerDisplayListener(displayListener, handler)
+            viewTreeObserver.addOnPreDrawListener(preDrawListener)
         }
 
         override fun onDetachedFromWindow() {
-            context.getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener)
+            if (viewTreeObserver.isAlive) {
+                viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+            }
+            nativeRevoke(presence, false)
             super.onDetachedFromWindow()
         }
 
         override fun surfaceCreated(holder: SurfaceHolder) {
-            val parent = surfaceControl ?: return
+            if (pictureOuter == null) {
+                pictureOuter = SurfaceControl.Builder().setName(OUTER_PARENT_NAME).build()
+            }
+            if (pictureInner == null) {
+                pictureInner = SurfaceControl.Builder().setName(INNER_PARENT_NAME).build()
+            }
             val existing = layers
             val created = existing ?: Array(layerNames.size) { index ->
                 SurfaceControl.Builder().setName(layerNames[index]).setBufferSize(1, 1).setOpaque(index == 0).build()
             }
-            SurfaceControl.Transaction().apply {
-                created.forEachIndexed { index, layer ->
-                    reparent(layer, parent)
-                    setLayer(layer, index + 1)
-                    if (existing == null) setVisibility(layer, index == 0)
-                }
-            }.apply()
             if (existing == null) {
                 layers = created
                 nativeAttach(Array(created.size) { Surface(created[it]) })
@@ -435,68 +417,155 @@ object CtkShell {
                 reportAppearance(this)
                 activity?.window?.decorView?.requestApplyInsets()
             }
+            nativeRevoke(presence, false)
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            surfaceAlive = width > 0 && height > 0
-            surfaceSize = intArrayOf(width, height)
+            val display = if (width > 0 && height > 0) this.display else null
+            surfaceRotation = display?.rotation ?: -1
+            sampleInts[0] = display?.displayId ?: -1
             reportDisplay(this)
             reportTouchSettings(this)
             reportAppearance(this)
-            listenForTransform()
-            configure(width, height, bufferTransformHint(this), displayRotation(this))
-            onFirstSurface?.also { onFirstSurface = null }?.invoke()
+            rootView?.invalidate()
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            surfaceAlive = false
-            surfaceSize = intArrayOf(0, 0)
-            lastPublishedWidth = 0
-            lastPublishedHeight = 0
-            lastPublishedRotation = -1
-            lastPublishedDensity = 0f
-            lastPublishedXdpi = 0f
-            lastPublishedYdpi = 0f
-            lastPublishedRefreshHz = 0f
-            val metrics = resources.displayMetrics
-            val current = nativeConfigure(presence, 0, 0, metrics.density, metrics.xdpi, metrics.ydpi, smallestDisplayDp(this), display?.refreshRate ?: 60f, false, lastTransformHint, lastRotation)
-            if (current) layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
+            surfaceRotation = -1
+            sampleInts[0] = -1
+            val current = nativeRevoke(presence, true)
+            if (current) {
+                SurfaceControl.Transaction().apply {
+                    pictureOuter?.let { reparent(it, null) }
+                    layers?.getOrNull(1)?.let {
+                        setVisibility(it, false)
+                        reparent(it, null)
+                    }
+                }.apply()
+            }
         }
 
-        private fun configure(w: Int, h: Int, transformHint: Int, rotation: Int) {
-            if (!surfaceAlive || w <= 0 || h <= 0) return
-            val metrics = resources.displayMetrics
-            val density = metrics.density
-            val xdpi = metrics.xdpi
-            val ydpi = metrics.ydpi
-            val refreshHz = display?.refreshRate ?: 60f
-            if (w == lastPublishedWidth && h == lastPublishedHeight && rotation == lastPublishedRotation
-                && transformHint == lastTransformHint && density == lastPublishedDensity
-                && xdpi == lastPublishedXdpi && ydpi == lastPublishedYdpi && refreshHz == lastPublishedRefreshHz
-            ) {
+        private fun sampleAndPlace() {
+            val display = this.display
+            if (surfaceRotation < 0 || !isAttachedToWindow || display == null) {
+                nativeRevoke(presence, false)
                 return
             }
-            lastPublishedWidth = w
-            lastPublishedHeight = h
-            lastPublishedRotation = rotation
-            lastPublishedDensity = density
-            lastPublishedXdpi = xdpi
-            lastPublishedYdpi = ydpi
-            lastPublishedRefreshHz = refreshHz
-            lastTransformHint = transformHint
-            lastRotation = rotation
-            nativeConfigure(presence, w, h, density, xdpi, ydpi, smallestDisplayDp(this), refreshHz, true, transformHint, rotation)
+            surfaceRotation = resolvedSurfaceRotation(surfaceRotation, sampleInts[0], display.displayId, display.rotation)
+            val maxBounds = context.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+            val maxW = maxBounds?.width() ?: 0
+            val maxH = maxBounds?.height() ?: 0
+            getLocationOnScreen(screenOrigin)
+            getLocationInSurface(rootOrigin)
+            val metrics = resources.displayMetrics
+            val insets = if (keyboardMoving) appliedInsets ?: rootView?.rootWindowInsets else rootView?.rootWindowInsets ?: appliedInsets
+
+            sampleInts[0] = display.displayId
+            sampleInts[1] = surfaceRotation
+            sampleInts[2] = width
+            sampleInts[3] = height
+            sampleInts[4] = maxW
+            sampleInts[5] = maxH
+            sampleInts[6] = screenOrigin[0]
+            sampleInts[7] = screenOrigin[1]
+            sampleInts[8] = rootOrigin[0]
+            sampleInts[9] = rootOrigin[1]
+
+            sampleFloats[0] = metrics.density
+            sampleFloats[1] = metrics.xdpi
+            sampleFloats[2] = metrics.ydpi
+            sampleFloats[3] = display.refreshRate
+            if (insets != null) {
+                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+                val systemBars = insets.getInsets(WindowInsets.Type.systemBars())
+                val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
+                val corners = (context as? Activity)?.let { roundedCorners(it, insets) } ?: FloatArray(4)
+                val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
+                val statusBarTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+                sampleFloats[4] = safe.top.toFloat()
+                sampleFloats[5] = safe.right.toFloat()
+                sampleFloats[6] = safe.bottom.toFloat()
+                sampleFloats[7] = safe.left.toFloat()
+                sampleFloats[8] = cutout.top.toFloat()
+                sampleFloats[9] = cutout.right.toFloat()
+                sampleFloats[10] = cutout.bottom.toFloat()
+                sampleFloats[11] = cutout.left.toFloat()
+                sampleFloats[12] = systemBars.top.toFloat()
+                sampleFloats[13] = systemBars.right.toFloat()
+                sampleFloats[14] = systemBars.bottom.toFloat()
+                sampleFloats[15] = systemBars.left.toFloat()
+                sampleFloats[16] = keyboard.toFloat()
+                sampleFloats[17] = corners[0]
+                sampleFloats[18] = corners[1]
+                sampleFloats[19] = corners[2]
+                sampleFloats[20] = corners[3]
+                sampleFloats[21] = gestures.top.toFloat()
+                sampleFloats[22] = gestures.right.toFloat()
+                sampleFloats[23] = gestures.bottom.toFloat()
+                sampleFloats[24] = gestures.left.toFloat()
+                sampleFloats[25] = statusBarTop.toFloat()
+            } else {
+                sampleFloats.fill(0f, 4, 26)
+            }
+            val barsVisible = insets != null &&
+                (insets.isVisible(WindowInsets.Type.navigationBars()) || insets.isVisible(WindowInsets.Type.ime()))
+
+            val cmd = nativeSample(presence, sampleInts, sampleFloats, barsVisible) ?: return
+            val applied = applyTwoParentTransaction(cmd)
+            if (nativeCommitPlacement(presence, cmd[0], applied)) {
+                onFirstSurface?.also { onFirstSurface = null }?.invoke()
+            }
         }
 
-        private fun listenForTransform() {
-            if (transformListening || Build.VERSION.SDK_INT < 33) return
-            val root = rootSurfaceControl ?: return
-            root.addOnBufferTransformHintChangedListener { hint ->
-                if (surfaceAlive && surfaceSize[0] > 0 && surfaceSize[1] > 0) {
-                    configure(surfaceSize[0], surfaceSize[1], hint, lastRotation)
+        private fun applyTwoParentTransaction(cmd: LongArray): Boolean {
+            val outer = pictureOuter ?: return false
+            val inner = pictureInner ?: return false
+            val created = layers ?: return false
+            val root = rootSurfaceControl ?: return false
+            val flags = cmd[1]
+            val natW = cmd[2].toInt()
+            val natH = cmd[3].toInt()
+            if ((flags and FLAG_RESIZE_CANVAS) != 0L) {
+                SurfaceControl.Transaction().use {
+                    it.setBufferSize(created[0], natW.coerceAtLeast(1), natH.coerceAtLeast(1))
+                    it.apply()
                 }
             }
-            transformListening = true
+            val tx = if ((flags and FLAG_ATTACH_HIERARCHY) != 0L) {
+                val base = root.buildReparentTransaction(outer) ?: return false
+                val tipTx = root.buildReparentTransaction(created[1]) ?: run {
+                    base.close()
+                    return false
+                }
+                base.merge(tipTx)
+                tipTx.close()
+                base.setLayer(outer, PICTURE_PARENT_Z)
+                base.setVisibility(outer, true)
+                base.reparent(inner, outer)
+                base.setLayer(inner, 0)
+                base.setVisibility(inner, true)
+                base.reparent(created[0], inner)
+                base.setLayer(created[0], 0)
+                base.setVisibility(created[0], true)
+                base.setLayer(created[1], TOOLTIP_Z)
+                base
+            } else {
+                SurfaceControl.Transaction()
+            }
+            tx.setVisibility(created[1], false)
+            @Suppress("DEPRECATION")
+            tx.setGeometry(inner, Rect(0, 0, natW, natH), Rect(cmd[5].toInt(), cmd[6].toInt(), cmd[7].toInt(), cmd[8].toInt()), cmd[4].toInt())
+            @Suppress("DEPRECATION")
+            tx.setGeometry(outer, Rect(0, 0, width, height), Rect(cmd[10].toInt(), cmd[11].toInt(), cmd[12].toInt(), cmd[13].toInt()), cmd[9].toInt())
+            val applied = root.applyTransactionOnDraw(tx)
+            if (applied) {
+                rootView?.invalidate()
+                invalidate()
+            } else {
+                tx.close()
+            }
+            return applied
         }
 
         override fun onCheckIsTextEditor(): Boolean = textInput.enabled
@@ -532,20 +601,21 @@ object CtkShell {
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
+            val rotation = display?.rotation ?: -1
             val predictor = predictorFor(event)
-            nativeMotion(event, event.classification, false, predictor != null)
-            if (predictor != null) predict(predictor, event)
+            nativeMotion(event, event.classification, false, predictor != null, rotation)
+            if (predictor != null) predict(predictor, event, rotation)
             return true
         }
 
         override fun onHoverEvent(event: MotionEvent): Boolean {
             if (accessibilityManager.isTouchExplorationEnabled && nativeAccessibilityHover(this, event.action, event.x, event.y)) return true
-            nativeMotion(event, event.classification, false, false)
+            nativeMotion(event, event.classification, false, false, display?.rotation ?: -1)
             return true
         }
 
         override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-            nativeMotion(event, event.classification, false, false)
+            nativeMotion(event, event.classification, false, false, display?.rotation ?: -1)
             return true
         }
 
@@ -572,13 +642,13 @@ object CtkShell {
             return predictor
         }
 
-        private fun predict(predictor: MotionPredictor, event: MotionEvent) {
+        private fun predict(predictor: MotionPredictor, event: MotionEvent, rotation: Int) {
             try {
                 predictor.record(event)
                 if (event.actionMasked != MotionEvent.ACTION_MOVE) return
                 val target = System.nanoTime() + (1_000_000_000 / (display?.refreshRate ?: 60f)).toLong()
                 predictor.predict(target)?.let { predicted ->
-                    try { nativeMotion(predicted, predicted.classification, true, true) } finally { predicted.recycle() }
+                    try { nativeMotion(predicted, predicted.classification, true, true, rotation) } finally { predicted.recycle() }
                 }
             } catch (_: IllegalArgumentException) {
                 this.predictor = null
@@ -587,19 +657,9 @@ object CtkShell {
         }
     }
 
-    private fun smallestDisplayDp(view: SurfaceView): Float {
-        val bounds = view.context.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
-        return minOf(bounds.width(), bounds.height()) / view.resources.displayMetrics.density
-    }
-
-    private fun bufferTransformHint(view: SurfaceView): Int =
-        if (Build.VERSION.SDK_INT >= 33) view.rootSurfaceControl?.bufferTransformHint ?: 0 else 0
-
-    private fun displayRotation(view: SurfaceView): Int = view.display?.rotation ?: Surface.ROTATION_0
-
     @JvmStatic
-    fun placeLayer(layer: Int, x: Int, y: Int, width: Int, height: Int, visible: Boolean) {
-        val control = layers?.getOrNull(layer) ?: return
+    fun placeTooltip(x: Int, y: Int, width: Int, height: Int, visible: Boolean) {
+        val control = layers?.getOrNull(1) ?: return
         SurfaceControl.Transaction().apply {
             if (visible) {
                 setBufferSize(control, width, height)
@@ -946,8 +1006,10 @@ object CtkShell {
     }
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
-    @JvmStatic private external fun nativeConfigure(presence: Int, width: Int, height: Int, density: Float, xdpi: Float, ydpi: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int, rotation: Int): Boolean
-    @JvmStatic private external fun nativeMotion(event: MotionEvent, classification: Int, predicted: Boolean, predictionAvailable: Boolean)
+    @JvmStatic private external fun nativeRevoke(presence: Int, detached: Boolean): Boolean
+    @JvmStatic private external fun nativeSample(presence: Int, ints: IntArray, floats: FloatArray, barsVisible: Boolean): LongArray?
+    @JvmStatic private external fun nativeCommitPlacement(presence: Int, generation: Long, applied: Boolean): Boolean
+    @JvmStatic private external fun nativeMotion(event: MotionEvent, classification: Int, predicted: Boolean, predictionAvailable: Boolean, displayRotation: Int)
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
     @JvmStatic private external fun nativeAccessibilityNode(view: View, virtualViewId: Int): AccessibilityNodeInfo?
     @JvmStatic private external fun nativeAccessibilityFocus(view: View, focus: Int): AccessibilityNodeInfo?
@@ -962,7 +1024,6 @@ object CtkShell {
     @JvmStatic private external fun nativeLocalesChanged()
     @JvmStatic private external fun nativeLifecycle(presence: Int, callback: Int)
     @JvmStatic private external fun nativeTrimMemory(level: Int)
-    @JvmStatic private external fun nativeInsets(presence: Int, safeTop: Float, safeRight: Float, safeBottom: Float, safeLeft: Float, cutoutTop: Float, cutoutRight: Float, cutoutBottom: Float, cutoutLeft: Float, barsTop: Float, barsRight: Float, barsBottom: Float, barsLeft: Float, keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float, gestureTop: Float, gestureRight: Float, gestureBottom: Float, gestureLeft: Float, barsVisible: Boolean, statusBarTop: Float)
     @JvmStatic private external fun nativeBack()
     @JvmStatic private external fun nativeFocusChanged(presence: Int, focused: Boolean)
     @JvmStatic private external fun nativeBackGesture(phase: Int, progress: Float)
@@ -971,3 +1032,10 @@ object CtkShell {
     @JvmStatic private external fun nativeTouchSettings(presence: Int, scaledTouchSlopPx: Float, density: Float, longPressMs: Int, doubleTapMs: Int)
     @JvmStatic private external fun nativeAppearance(presence: Int, uiMode: Int)
 }
+
+internal fun rotationAnimationForSdk(sdkInt: Int): Int =
+    if (sdkInt >= 35) WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT
+    else WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS
+
+internal fun resolvedSurfaceRotation(surfaceRotation: Int, surfaceDisplayId: Int, displayId: Int, displayRotation: Int): Int =
+    if (displayId != surfaceDisplayId) displayRotation else surfaceRotation

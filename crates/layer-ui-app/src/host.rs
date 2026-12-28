@@ -493,17 +493,21 @@ pub(crate) struct ClosingDocument {
 
 impl ClosingDocument {
     pub(crate) fn overlay_live(&mut self, next: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
-        let prev = std::mem::replace(&mut self.latest, next);
-        if self.latest.geometry_epoch != prev.geometry_epoch
-            || self.latest.phone_turn_generation != prev.phone_turn_generation
-            || self.latest.camera.viewport != prev.camera.viewport
+        self.latest = next;
+        let turns = u32::from(self.latest.applied_quarter_turns.wrapping_sub(self.shown.applied_quarter_turns) % 4);
+        if self.latest.geometry_epoch != self.shown.geometry_epoch
+            || turns != 0
+            || self.latest.camera.viewport != self.shown.camera.viewport
         {
-            let turns = layer_ui::Camera::quarter_turns_between(prev.camera.rotation, self.latest.camera.rotation);
-            Arc::make_mut(&mut Arc::make_mut(&mut self.shown).camera).resize_rotated(self.latest.camera.viewport, turns);
+            let shown = Arc::make_mut(&mut self.shown);
+            Arc::make_mut(&mut shown.camera).resize_rotated(self.latest.camera.viewport, turns);
+            shown.geometry_epoch = self.latest.geometry_epoch;
+            shown.applied_quarter_turns = self.latest.applied_quarter_turns;
         }
         let mut presented = (*self.shown).clone();
         presented.revision = self.latest.revision;
         presented.geometry_epoch = self.latest.geometry_epoch;
+        presented.applied_quarter_turns = self.latest.applied_quarter_turns;
         presented.phone_turn_generation = self.latest.phone_turn_generation;
         presented.change = self.latest.change;
         presented.acked_action_seq = self.latest.acked_action_seq;
@@ -874,7 +878,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) transition_backdrop: ctk::Presence,
     pub(crate) transition_backdrop_fill: bool,
     pub(crate) gallery_hidden_hero_index: Option<usize>,
-    pub(crate) hero_frame: Option<(Rect, f32)>,
+    pub(crate) hero_frame: Option<(ctk::HeroPose, f32)>,
     pub(crate) hero_progress: f32,
     pub(crate) hero_doc_aspect: Option<f32>,
     pub(crate) hero_effect: EffectId,
@@ -2032,7 +2036,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 let scrub_element = install_scrub_flight(&mut self.state);
-                self.state.screen_switch.scrub_close(scrub_element, bounds.hero_rect(has_presented), ctk::ScrubSample { progress, now_ns }, reduced, motion);
+                self.state.screen_switch.scrub_close(scrub_element, bounds.hero_pose(has_presented), ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -2059,10 +2063,10 @@ impl WorkspaceHost {
                 if !immediate && self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else if reversing_open && let Some(prev) = self.state.gallery_flight {
-                    self.state.screen_switch.begin_close(element, prev.canvas_bounds.hero_rect(prev.presented.is_some()), reduced || immediate, now_ns, motion);
+                    self.state.screen_switch.begin_close(element, prev.canvas_bounds.hero_pose(prev.presented.is_some()), reduced || immediate, now_ns, motion);
                 } else {
                     let close_element = install_scrub_flight(&mut self.state);
-                    self.state.screen_switch.begin_close(close_element, bounds.hero_rect(has_presented), reduced || immediate, now_ns, motion);
+                    self.state.screen_switch.begin_close(close_element, bounds.hero_pose(has_presented), reduced || immediate, now_ns, motion);
                 }
                 let dispatch_seq = self.peek_action_seq();
                 let clean_fallback = self.state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);

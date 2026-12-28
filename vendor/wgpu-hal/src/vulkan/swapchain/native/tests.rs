@@ -215,6 +215,7 @@ impl HeadlessSwapchainHarness {
             })
             .expect("Vulkan adapter supporting headless surface");
         let caps = unsafe { exposed.adapter.surface_capabilities(&surface) }.expect("surface caps");
+        assert!(surface.supports_identity_transform(&exposed.adapter).unwrap(), "headless Vulkan surface supports identity pre-transform");
         let format_caps = caps
             .formats
             .iter()

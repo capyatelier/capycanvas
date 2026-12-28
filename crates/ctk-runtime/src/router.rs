@@ -154,6 +154,7 @@ pub enum RoutedContentEvent {
     PenSurfaceContact { batch: ContentBatch },
     PenSwitch(content_input::PenSwitch),
     Blur,
+    EndHeldPens,
     ContentGeometry { layout: Arc<crate::state::ShellLayout> },
     RequestClose,
 }
@@ -449,6 +450,7 @@ pub enum RouterAction {
     ContentContact { batch: ContentBatch, route: ContactRoute },
     PenSurfaceContact { batch: ContentBatch },
     ContentBlur,
+    ContentEndHeldPens,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +477,7 @@ pub enum TouchCancelReason {
     #[default]
     Rollback,
     KeepView,
+    Turn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -716,15 +719,36 @@ impl InputRouter {
         active
     }
 
-    fn cancel_active_touches(
+    fn cancel_palm_touches(
         &mut self,
         actions: &[(u64, ctk::PenTouchAction)],
         scale: f32,
         time: InputTimestamp,
         emit: &mut (impl FnMut(RouterAction) + ?Sized),
     ) {
+        let cancels: Vec<_> = actions
+            .iter()
+            .map(|&(id, action)| {
+                let reason = match action {
+                    ctk::PenTouchAction::Continue => None,
+                    ctk::PenTouchAction::Cancel => Some(TouchCancelReason::Rollback),
+                    ctk::PenTouchAction::CancelKeepView => Some(TouchCancelReason::KeepView),
+                };
+                (id, reason)
+            })
+            .collect();
+        self.cancel_active_touches(&cancels, scale, time, emit);
+    }
+
+    fn cancel_active_touches(
+        &mut self,
+        actions: &[(u64, Option<TouchCancelReason>)],
+        scale: f32,
+        time: InputTimestamp,
+        emit: &mut (impl FnMut(RouterAction) + ?Sized),
+    ) {
         let mut content = Vec::new();
-        for &(id, action) in actions {
+        for &(id, cancel_reason) in actions {
             let Some(slot) = self
                 .touch_contacts
                 .iter()
@@ -748,11 +772,7 @@ impl InputRouter {
                 }
                 continue;
             }
-            let cancel_reason = match action {
-                ctk::PenTouchAction::Continue => continue,
-                ctk::PenTouchAction::Cancel => TouchCancelReason::Rollback,
-                ctk::PenTouchAction::CancelKeepView => TouchCancelReason::KeepView,
-            };
+            let Some(cancel_reason) = cancel_reason else { continue };
             if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
                 c.target = CaptureTarget::Suppressed;
                 c.deferred = PendingDismissal::NONE;
@@ -786,10 +806,15 @@ impl InputRouter {
                 && let Some((contact_id, ContactCapture { pos: last_pos, .. })) = self.touch_contacts.remove(&sample.contact.slot)
             {
                 let retire_phase = if force_cancel { PointerPhase::Cancel } else { phase };
+                let retire_pos = if retire_phase == PointerPhase::Cancel {
+                    last_pos
+                } else {
+                    sample.contact.position_logical.unwrap_or(last_pos)
+                };
                 self.retire_touch_in_arbiter(
                     contact_id,
                     retire_phase,
-                    sample.contact.position_logical.or(Some(last_pos)),
+                    Some(retire_pos),
                 );
             }
         }
@@ -831,15 +856,86 @@ impl InputRouter {
         layout.turned_at = turned_at;
         let next = Arc::new(layout);
         if turned {
-            self.flush_touch(&mut emit);
-            self.end_active_pinch(input_ns, &mut emit);
-            self.retire_non_content_captures(input_ns, true);
-            if let Some((menu, _)) = self.active_menu() {
-                self.dismiss_menu(menu.generation, input_ns);
-            }
+            self.suspend_contacts(TouchCancelReason::Turn, prev.scale as f32, InputTimestamp::same(input_ns), &mut emit);
         }
         self.shared.shell.layout.store(Arc::clone(&next));
         next
+    }
+
+    pub fn has_live_contacts(&self) -> bool {
+        self.pointer_capture.is_some_and(|(target, _)| !target.is_ignored())
+            || self.touch_contacts.values().any(|(_, c)| !c.target.is_ignored())
+            || !self.pending_touch.is_empty()
+            || self.pen_captures.values().any(|c| !c.target.is_ignored())
+            || !self.trackpad_touches.is_empty()
+            || self.pinch_scale.is_some()
+            || self.content_hover.is_some()
+            || self.pointer_over_chrome
+            || self.pen_over_chrome
+            || self.pen_side_button != content_input::PressButton::Primary
+            || self.has_active_menu()
+    }
+
+    pub fn end_contacts_for_turn(&mut self, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
+        let scale = self.shared.shell.layout.load().scale as f32;
+        self.suspend_contacts(TouchCancelReason::Turn, scale, InputTimestamp::same(input_ns), &mut emit);
+    }
+
+    fn suspend_contacts(
+        &mut self,
+        reason: TouchCancelReason,
+        scale: f32,
+        time: InputTimestamp,
+        emit: &mut impl FnMut(RouterAction),
+    ) {
+        self.stop_canvas_scroll(&mut *emit);
+        let pending = std::mem::take(&mut self.pending_touch);
+        let active: Vec<_> = self
+            .active_touch_positions()
+            .into_iter()
+            .map(|(id, _)| {
+                self.arbiter.suppress_touch(id);
+                (id, Some(reason))
+            })
+            .collect();
+        self.cancel_active_touches(&active, scale, time, emit);
+        self.retire_buffered_touch_terminals(pending, true);
+        self.cancel_pointer_and_pens(scale, time, emit);
+        if self.pen_side_button != content_input::PressButton::Primary {
+            self.pen_side_button = content_input::PressButton::Primary;
+            self.ui_tx.send(ShellUiMsg::PenButton {
+                button: content_input::PressButton::Primary,
+                position_logical: [0.0, 0.0],
+                canceled: true,
+                input_ns: time.event_ns,
+            });
+        }
+        if reason == TouchCancelReason::Turn {
+            self.withdraw_content_hover(&mut *emit);
+            self.shared.shell.remember_hover(None);
+            if std::mem::take(&mut self.pointer_over_chrome) {
+                self.ui_tx.send(ShellUiMsg::PointerHover {
+                    position_logical: None,
+                    source: Some(MOUSE_HOVER),
+                    modifiers: KeyModifiers::default(),
+                    input_ns: time.event_ns,
+                });
+            }
+            if std::mem::take(&mut self.pen_over_chrome) {
+                self.ui_tx.send(ShellUiMsg::PointerHover {
+                    position_logical: None,
+                    source: None,
+                    modifiers: KeyModifiers::default(),
+                    input_ns: time.event_ns,
+                });
+            }
+            if let Some((menu, _)) = self.active_menu() {
+                self.dismiss_menu(menu.generation, time.event_ns);
+            }
+            emit(RouterAction::ContentEndHeldPens);
+        } else {
+            emit(RouterAction::ContentBlur);
+        }
     }
 
     fn cancel_pointer_and_pens(&mut self, scale: f32, time: InputTimestamp, emit: &mut dyn FnMut(RouterAction)) {
@@ -1168,7 +1264,43 @@ impl InputRouter {
     }
 
     pub fn cancel_ui_captures(&mut self, input_ns: u64) -> (Vec<i32>, Vec<u64>) {
-        self.retire_non_content_captures(input_ns, false)
+        let retires = |target: CaptureTarget| {
+            target.is_ui() || matches!(target, CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss)
+        };
+        if let Some((target, button)) = self.pointer_capture
+            && retires(target)
+        {
+            self.pointer_capture = None;
+            self.cancel_capture(target, PointerSource::Mouse { button }, self.pointer_logical, input_ns);
+        }
+        let mut ui_touch_slots = Vec::new();
+        let cancel_slots: Vec<_> = self
+            .touch_contacts
+            .iter()
+            .filter_map(|(&slot, &(id, capture))| retires(capture.target).then_some((slot, id, capture.target, capture.pos)))
+            .collect();
+        for (slot, id, target, pos) in cancel_slots {
+            self.touch_contacts.remove(&slot);
+            self.retire_touch_in_arbiter(id, PointerPhase::Cancel, Some(pos));
+            if target.is_ui() { ui_touch_slots.push(slot); }
+            if matches!(target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
+                self.cancel_pending_slot(slot);
+            } else {
+                self.cancel_capture(target, PointerSource::Touch { id }, pos, input_ns);
+            }
+        }
+        let pen_entries: Vec<_> = self
+            .pen_captures
+            .iter()
+            .filter_map(|(&tool_id, &capture)| retires(capture.target).then_some((tool_id, capture.target, capture.pos)))
+            .collect();
+        let mut pen_tools = Vec::new();
+        for (tool_id, target, pos) in pen_entries {
+            self.pen_captures.remove(&tool_id);
+            if target == CaptureTarget::Ui { pen_tools.push(tool_id); }
+            self.cancel_capture(target, PointerSource::Pen { tool_id }, pos, input_ns);
+        }
+        (ui_touch_slots, pen_tools)
     }
 
     fn cancel_capture(
@@ -1210,68 +1342,6 @@ impl InputRouter {
             CaptureTarget::EdgeBack => self.cancel_edge_back(input_ns),
             _ => {}
         }
-    }
-
-    fn retire_non_content_captures(&mut self, input_ns: u64, on_turn: bool) -> (Vec<i32>, Vec<u64>) {
-        let retires = |target: CaptureTarget| {
-            if on_turn {
-                !matches!(target, CaptureTarget::Content | CaptureTarget::ContentNav) && !target.is_ignored()
-            } else {
-                target.is_ui() || matches!(target, CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss)
-            }
-        };
-        if let Some((target, button)) = self.pointer_capture
-            && retires(target)
-        {
-            self.pointer_capture = on_turn.then_some((CaptureTarget::Swallowed, button));
-            self.cancel_capture(target, PointerSource::Mouse { button }, self.pointer_logical, input_ns);
-        }
-        let mut ui_touch_slots = Vec::new();
-        let cancel_slots: Vec<_> = self
-            .touch_contacts
-            .iter_mut()
-            .filter_map(|(&slot, (id, capture))| {
-                if on_turn { capture.deferred = PendingDismissal::NONE; }
-                let target = capture.target;
-                retires(target).then(|| {
-                    if on_turn { capture.target = CaptureTarget::Swallowed; }
-                    (slot, *id, target, capture.pos)
-                })
-            })
-            .collect();
-        for (slot, id, target, pos) in cancel_slots {
-            if !on_turn {
-                self.touch_contacts.remove(&slot);
-                self.retire_touch_in_arbiter(id, PointerPhase::Cancel, None);
-                if target.is_ui() { ui_touch_slots.push(slot); }
-            }
-            if matches!(target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
-                self.cancel_pending_slot(slot);
-            } else {
-                self.cancel_capture(target, PointerSource::Touch { id }, pos, input_ns);
-            }
-        }
-        let pen_entries: Vec<_> = self
-            .pen_captures
-            .iter_mut()
-            .filter_map(|(&tool_id, capture)| {
-                if on_turn { capture.deferred = PendingDismissal::NONE; }
-                let target = capture.target;
-                retires(target).then(|| {
-                    if on_turn { capture.target = CaptureTarget::Swallowed; }
-                    (tool_id, target, capture.pos)
-                })
-            })
-            .collect();
-        let mut pen_tools = Vec::new();
-        for (tool_id, target, pos) in pen_entries {
-            if !on_turn {
-                self.pen_captures.remove(&tool_id);
-                if target == CaptureTarget::Ui { pen_tools.push(tool_id); }
-            }
-            self.cancel_capture(target, PointerSource::Pen { tool_id }, pos, input_ns);
-        }
-        (ui_touch_slots, pen_tools)
     }
 
     pub fn set_popup_generation(&mut self, slot: PopupSlot, generation: Option<u64>) {
@@ -2024,11 +2094,16 @@ impl InputRouter {
                 else {
                     return;
                 };
-                self.retire_touch_in_arbiter(contact_id, phase, position.or(Some(capture.pos)));
+                let pos = if phase == PointerPhase::Cancel {
+                    capture.pos
+                } else {
+                    position.unwrap_or(capture.pos)
+                };
+                self.retire_touch_in_arbiter(contact_id, phase, Some(pos));
                 if capture.target.is_ignored() {
                     return;
                 }
-                capture.pos = position.unwrap_or(capture.pos);
+                capture.pos = pos;
                 if capture.target == CaptureTarget::EdgeBack {
                     let fell_through = self.advance_edge_back(slot, contact_id, phase, capture.pos, scale, time, content);
                     if phase == PointerPhase::Up && fell_through {
@@ -2579,26 +2654,7 @@ impl InputRouter {
             }
             RouterInput::WindowFocus { focused, scale, time } => {
                 if !focused {
-                    self.stop_canvas_scroll(&mut emit);
-                    let pending = std::mem::take(&mut self.pending_touch);
-                    let active = self.active_touch_positions();
-                    let actions: Vec<_> = active.iter().map(|&(id, _)| {
-                        self.arbiter.suppress_touch(id);
-                        (id, ctk::PenTouchAction::Cancel)
-                    }).collect();
-                    self.cancel_active_touches(&actions, scale, time, &mut emit);
-                    self.retire_buffered_touch_terminals(pending, true);
-                    self.cancel_pointer_and_pens(scale, time, &mut emit);
-                    if self.pen_side_button != content_input::PressButton::Primary {
-                        self.pen_side_button = content_input::PressButton::Primary;
-                        self.ui_tx.send(ShellUiMsg::PenButton {
-                            button: content_input::PressButton::Primary,
-                            position_logical: [0.0, 0.0],
-                            canceled: true,
-                            input_ns: time.event_ns,
-                        });
-                    }
-                    emit(RouterAction::ContentBlur);
+                    self.suspend_contacts(TouchCancelReason::Rollback, scale, time, &mut emit);
                 }
                 self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
             }
@@ -2676,6 +2732,9 @@ impl InputRouter {
                 }
             }
             BatchKind::Correction => {
+                if self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored()) {
+                    return;
+                }
                 let mut saw_content = false;
                 let mut saw_non_content = false;
                 for sample in batch.samples() {
@@ -2778,29 +2837,34 @@ impl InputRouter {
                     let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Cancel, None, None);
                     return PenRoute::Consumed;
                 }
+                let capture = self.pen_captures.remove(&tool_id);
+                let pos = if phase == PenPhase::Cancel {
+                    capture.map_or(position_logical, |c| c.pos)
+                } else {
+                    position_logical
+                };
                 let _ = self.arbiter.on_pen_event(
                     tool_id,
                     if phase == PenPhase::Up { PointerPhase::Up } else { PointerPhase::Cancel },
-                    Some(position_logical),
+                    Some(pos),
                     Some(tilt),
                 );
                 if phase == PenPhase::Up {
-                    self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
+                    self.remember_hover(pos, PointerSource::Pen { tool_id }, modifiers);
                 } else {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                 }
-                let capture = self.pen_captures.remove(&tool_id);
                 if phase == PenPhase::Up && let Some(c) = capture {
                     self.commit_pending_dismissal(c.deferred, input_ns);
                 }
                 let Some(target) = capture.map(|c| c.target).filter(|t| *t != CaptureTarget::Content) else {
-                    let over_chrome = self.hits_ui(position_logical);
+                    let over_chrome = self.hits_ui(pos);
                     self.content_hover = (phase == PenPhase::Up && !over_chrome)
                         .then_some(PointerSource::Pen { tool_id });
                     if phase == PenPhase::Up && over_chrome {
                         self.pen_over_chrome = true;
                         self.ui_tx.send(ShellUiMsg::PointerHover {
-                            position_logical: Some(position_logical), source: Some(PointerSource::Pen { tool_id }), modifiers, input_ns,
+                            position_logical: Some(pos), source: Some(PointerSource::Pen { tool_id }), modifiers, input_ns,
                         });
                     }
                     return PenRoute::Content;
@@ -2816,7 +2880,7 @@ impl InputRouter {
                         self.deliver_ui_pointer(
                             contact_phase,
                             PointerSource::Pen { tool_id },
-                            position_logical,
+                            pos,
                             modifiers,
                             None,
                             None,
@@ -2832,7 +2896,7 @@ impl InputRouter {
                             row,
                             PointerSource::Pen { tool_id },
                             contact_phase,
-                            position_logical,
+                            pos,
                             input_ns,
                             PalmTouch::NONE,
                         );
@@ -2849,7 +2913,7 @@ impl InputRouter {
                 let geometry = self.shared.shell.layout.load().palm_geometry();
                 let active = self.active_touch_positions();
                 let actions = self.arbiter.on_pen_down(tool_id, position_logical, Some(tilt), geometry, &active);
-                self.cancel_active_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
+                self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 let content_deferred = match self.classify_press(pinned, position_logical, false, true, true, false) {
@@ -2935,7 +2999,7 @@ impl InputRouter {
                 let geometry = self.shared.shell.layout.load().palm_geometry();
                 let active = self.active_touch_positions();
                 let actions = self.arbiter.observe_pen_hover_with_touches(position_logical, Some(tilt), geometry, &active);
-                self.cancel_active_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
+                self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
                 if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                     if self.pen_over_chrome {
@@ -3040,6 +3104,7 @@ pub fn dispatch_content_action(
         RouterAction::ContentContact { batch, route } => RoutedContentEvent::Contact { batch, route },
         RouterAction::PenSurfaceContact { batch } => RoutedContentEvent::PenSurfaceContact { batch },
         RouterAction::ContentBlur => RoutedContentEvent::Blur,
+        RouterAction::ContentEndHeldPens => RoutedContentEvent::EndHeldPens,
         RouterAction::ContentTouch(contacts) => RoutedContentEvent::Touch(contacts),
         RouterAction::ContentPinch {
             phase,
@@ -9222,7 +9287,12 @@ mod tests {
         let pinned_gen1 = PinnedPresentation::pin(&f.shared);
 
         let unknown_android = layout_with(2, None, android);
-        f.router.store_layout(unknown_android, 11, |_| {});
+        let mut unk_turn = Vec::new();
+        f.router.store_layout(unknown_android, 11, |a| unk_turn.push(a));
+        assert!(
+            unk_turn.iter().any(|a| matches!(a, RouterAction::ContentTouch(v) if v.len() == 1 && v[0].phase == PointerPhase::Cancel && v[0].cancel_reason == TouchCancelReason::Turn)),
+            "turn to unknown rotation must cancel active content touch with Turn",
+        );
         let unk_touch = f.send(RouterInput::Touch {
             scale: 1.0,
             contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([80.0, 80.0]), press_grant: None, time: InputTimestamp::same(12) }],
@@ -9262,12 +9332,17 @@ mod tests {
             assert!(acts.is_empty(), "stale pen {label} must not emit content or palm-cancel active touch: {acts:?}");
             assert!(f.ui_rx.try_iter().next().is_none(), "stale pen {label} must not emit UI");
         }
-        let still_alive = f.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput { slot: 9, phase: PointerPhase::Move, position_logical: Some([510.0, 300.0]), press_grant: None, time: InputTimestamp::same(52) }],
-        });
-        assert!(still_alive.iter().any(|a| matches!(a, RouterAction::ContentTouch(v) if v.len() == 1 && v[0].phase == PointerPhase::Move)), "swallowed pen Down must not trigger palm cancellation");
-        let _ = f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 9, phase: PointerPhase::Up, position_logical: Some([510.0, 300.0]), press_grant: None, time: InputTimestamp::same(54) }] });
+        assert!(
+            f.send(RouterInput::Touch {
+                scale: 1.0,
+                contacts: vec![TouchInput { slot: 9, phase: PointerPhase::Move, position_logical: Some([510.0, 300.0]), press_grant: None, time: InputTimestamp::same(52) }],
+            }).is_empty(),
+            "slot 9 ended by turn must swallow later Move",
+        );
+        assert!(
+            f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 9, phase: PointerPhase::Up, position_logical: Some([510.0, 300.0]), press_grant: None, time: InputTimestamp::same(54) }] }).is_empty(),
+            "slot 9 ended by turn must swallow later Up",
+        );
 
         assert!(f.send(RouterInput::PointerMove { buttons: None, position_logical: [80.0, 80.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(60) }).is_empty());
         assert!(f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(62) }).is_empty());
@@ -9379,6 +9454,10 @@ mod tests {
         let mut turn_actions = Vec::new();
         f.router.store_layout(l_180, 60, |a| turn_actions.push(a));
         assert!(turn_actions.iter().any(|a| matches!(a, RouterAction::ContentPinch { phase: GesturePhase::Cancel, .. })), "180 turn must cancel active pinch");
+        assert!(
+            turn_actions.iter().any(|a| matches!(a, RouterAction::ContentEndHeldPens)),
+            "180 turn must end active content pens via ContentEndHeldPens: {turn_actions:?}",
+        );
         let cancelled = ui_phases(&f.ui_rx);
         assert!(cancelled.contains(&PointerPhase::Cancel), "180 turn must cancel held UI contacts: {cancelled:?}");
 
@@ -9388,8 +9467,8 @@ mod tests {
 
         let canvas_pen_move = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Move, [520.0, 310.0], 68)]);
         let canvas_pen_up = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [530.0, 320.0], 70)]);
-        assert!(f.send(RouterInput::Contact(ContactInput { batch: canvas_pen_move, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "admitted pen ink continues across turn");
-        assert!(f.send(RouterInput::Contact(ContactInput { batch: canvas_pen_up, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: canvas_pen_move, scale: 1.0, modifiers: mods, press_grant: None })).is_empty(), "held pen Move after 180 turn must be swallowed");
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: canvas_pen_up, scale: 1.0, modifiers: mods, press_grant: None })).is_empty(), "held pen Up after 180 turn must be swallowed");
 
         set_hits(&f.shared, 4, 6);
         let _ = f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 3, phase: PointerPhase::Down, position_logical: Some([80.0, 80.0]), press_grant: None, time: InputTimestamp::same(80) }] });
@@ -9501,5 +9580,116 @@ mod tests {
             f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Drop { input, .. } if input.phase == DropPhase::Drop)),
             "file dropped during a turn must be delivered"
         );
+    }
+
+    #[test]
+    fn turn_ends_all_content_contacts_swallows_until_up_and_cancel_uses_last_accepted_position() {
+        use content_input::PressButton;
+        use crate::state::{DisplayPlacement, DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
+
+        let layout = |epoch, rot, size| ShellLayout {
+            geometry_epoch: epoch,
+            display_id: 1,
+            rotation: Some(rot),
+            size: SurfaceSize::Logical(size),
+            scale: 1.0,
+            configured: true,
+            placement: Some(DisplayPlacement { natural_extent: [1080, 2280], drawable_origin: [0, 0] }),
+            ..ShellLayout::default()
+        };
+        let mut f = RouterFixture::new();
+        let regions = f.shared.ui.presented_hits().regions.as_ref().clone();
+        let set_hits = |shared: &RuntimeCore, seq, generation| {
+            let _ = shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot { scene_seq: seq, regions: Arc::new(regions.clone()), geometry_generation: generation, ..Default::default() },
+                direct_scroll_targets: Vec::new(),
+            });
+        };
+        f.router.store_layout(layout(1, DisplayRotation::R0, [1080, 2280]), 1, |_| {});
+        set_hits(&f.shared, 1, 1);
+
+        let mods = KeyModifiers::default();
+        let mut pen = ContactNormalizer::new();
+        let p_down = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Down, [500.0, 1017.0], 10)]);
+        let p_move = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Move, [556.0, 1017.0], 20)]);
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: p_down, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: p_move, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+
+        let mut turn_actions = Vec::new();
+        f.router.store_layout(layout(2, DisplayRotation::R270, [2280, 1080]), 30, |a| turn_actions.push(a));
+        assert!(
+            turn_actions.iter().any(|a| matches!(a, RouterAction::ContentEndHeldPens)),
+            "turn must end held content pen contacts via ContentEndHeldPens: {turn_actions:?}",
+        );
+
+        for (step, pos) in [(40, [63.0, 556.0]), (50, [64.0, 557.0]), (60, [65.0, 558.0])] {
+            let stale = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Move, pos, step)]);
+            assert!(
+                f.send(RouterInput::Contact(ContactInput { batch: stale, scale: 1.0, modifiers: mods, press_grant: None })).is_empty(),
+                "post-turn Move #{step} must reach nothing",
+            );
+        }
+        let stale_up = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [66.0, 559.0], 70)]);
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: stale_up, scale: 1.0, modifiers: mods, press_grant: None })).is_empty(), "post-turn Up must reach nothing");
+
+        set_hits(&f.shared, 2, 2);
+        let next_down = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Down, [400.0, 400.0], 80)]);
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: next_down, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        let next_up = test_batch_with(&mut pen, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [420.0, 400.0], 90)]);
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: next_up, scale: 1.0, modifiers: mods, press_grant: None })).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [500.0, 500.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(100) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(102) });
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [540.0, 520.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(104) });
+        let mut mouse_turn = Vec::new();
+        f.router.store_layout(layout(3, DisplayRotation::R90, [2280, 1080]), 110, |a| mouse_turn.push(a));
+        assert!(
+            mouse_turn.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: PointerPhase::Cancel, position_physical, .. } if *position_physical == [540.0, 520.0])),
+            "turn must cancel held content mouse button at last accepted position: {mouse_turn:?}",
+        );
+        assert!(f.send(RouterInput::PointerMove { buttons: None, position_logical: [900.0, 900.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(114) }).is_empty());
+        assert!(f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(118) }).is_empty());
+
+        set_hits(&f.shared, 3, 3);
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![
+                TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([400.0, 500.0]), press_grant: None, time: InputTimestamp::same(130) },
+                TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([600.0, 500.0]), press_grant: None, time: InputTimestamp::same(130) },
+            ],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![
+                TouchInput { slot: 1, phase: PointerPhase::Move, position_logical: Some([430.0, 520.0]), press_grant: None, time: InputTimestamp::same(136) },
+                TouchInput { slot: 2, phase: PointerPhase::Move, position_logical: Some([630.0, 520.0]), press_grant: None, time: InputTimestamp::same(136) },
+            ],
+        });
+        let mut pan_turn = Vec::new();
+        f.router.store_layout(layout(4, DisplayRotation::R0, [1080, 2280]), 140, |a| pan_turn.push(a));
+        let pan_cancels: Vec<_> = pan_turn.iter().flat_map(|a| match a {
+            RouterAction::ContentTouch(v) => v.clone(),
+            _ => Vec::new(),
+        }).collect();
+        assert_eq!(pan_cancels.len(), 2, "turn must cancel both content pan touches: {pan_cancels:?}");
+        assert!(pan_cancels.iter().all(|c| c.phase == PointerPhase::Cancel && c.cancel_reason == TouchCancelReason::Turn));
+        assert!(f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![
+                TouchInput { slot: 1, phase: PointerPhase::Move, position_logical: Some([900.0, 900.0]), press_grant: None, time: InputTimestamp::same(146) },
+                TouchInput { slot: 2, phase: PointerPhase::Up, position_logical: Some([920.0, 900.0]), press_grant: None, time: InputTimestamp::same(148) },
+            ],
+        }).is_empty());
+        assert!(f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([900.0, 900.0]), press_grant: None, time: InputTimestamp::same(150) }],
+        }).is_empty());
+
+        set_hits(&f.shared, 4, 4);
+        let _ = f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 9, phase: PointerPhase::Down, position_logical: Some([809.0, 1101.0]), press_grant: None, time: InputTimestamp::same(160) }] });
+        let touch_cancel = f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 9, phase: PointerPhase::Cancel, position_logical: Some([791.0, 1459.0]), press_grant: None, time: InputTimestamp::same(168) }] });
+        let tc = content(&touch_cancel);
+        assert_eq!(tc.len(), 1);
+        assert_eq!((tc[0].phase, tc[0].position_physical), (PointerPhase::Cancel, [809.0, 1101.0]), "touch Cancel must use last accepted position");
     }
 }

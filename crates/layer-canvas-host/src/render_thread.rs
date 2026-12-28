@@ -5,7 +5,7 @@ use crate::{
     frame_clock::{FrameClock, PresentTiming},
     pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
-    surface::{CanvasParent, CanvasSurface, Geometry, HdrOutput, LaunchCompletion, OutputScale},
+    surface::{CanvasParent, CanvasSurface, DrawableTarget, Geometry, HdrOutput, LaunchCompletion, OutputScale},
 };
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
 use layer_render::{
@@ -1067,7 +1067,6 @@ impl AcquiredCanvasTarget {
 }
 
 struct NativeTransition {
-    extent: [u32; 2],
     surface: WorkerSurface,
     instance: wgpu::Instance,
     child: Box<dyn CanvasSurface>,
@@ -1140,7 +1139,7 @@ impl TransitionReply {
         if let Some(native) = &mut value && let Some(parent) = self.1.take() { native.parents.push(parent); }
         if let Some(native) = value.as_mut() {
             native.intent = self.0.intent;
-            if (!self.0.intent.captures_held() || native.extent != self.0.extent)
+            if !self.0.intent.captures_held()
                 && let Some(held) = native.held.take()
             {
                 ctk_loop::run_detached("capy-transition-drop", move || drop(held));
@@ -3120,7 +3119,6 @@ struct Worker {
     compile_pacer: Option<Rc<CompilePacerState>>,
     transition: Option<CanvasTransition>,
     awaiting_switch_handoff: bool,
-    inherited_extent: Option<[u32; 2]>,
     last_fade_present_ns: Option<u64>,
     display_rate_hz: u32,
     preparation: Option<Arc<PreparationSignal>>,
@@ -3866,16 +3864,10 @@ impl Worker {
                 else { state.forward = Some(reply); }
             } else {
                 let intent = reply.0.intent;
-                let extent = if self.surface_configured {
-                    [self.config.width, self.config.height]
-                } else {
-                    self.inherited_extent.unwrap_or([self.config.width, self.config.height])
-                };
                 let held = intent.captures_held()
                     .then(|| self.presenter.capture_held(self.renderer.device(), self.renderer.queue()))
                     .flatten();
                 reply.finish(Some(NativeTransition {
-                    extent,
                     surface: self.surface,
                     instance: self.instance,
                     child: self.child,
@@ -3902,15 +3894,13 @@ impl Worker {
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
         let requested_intent = transition.as_ref().map(CanvasTransition::intent);
-        let requested_extent = transition.as_ref().map(|t| t.extent).filter(|[w, h]| *w > 0 && *h > 0);
         let requested_reduced_motion = transition.as_ref().is_some_and(CanvasTransition::reduced_motion);
-        let (mut child, inherited, held, transition, presented_serial, awaiting_switch_handoff, inherited_extent) =
+        let (mut child, inherited, held, transition, presented_serial, awaiting_switch_handoff) =
             match transition.as_ref().map(CanvasTransition::take) {
-                Some(Some(Some(NativeTransition { extent, surface, mut child, held, intent, presented_serial, .. }))) => {
+                Some(Some(Some(NativeTransition { surface, mut child, held, intent, presented_serial, .. }))) => {
                     child.set_clock(clock.clone());
-                    let inherited_extent = Some(extent).filter(|[w, h]| *w > 0 && *h > 0).or(requested_extent);
                     let held = held.map(|h| h.with_crossfade_distinct(intent == CanvasSwitchIntent::TabSwitch));
-                    (child, Some(surface), held, None, presented_serial, intent.captures_held(), inherited_extent)
+                    (child, Some(surface), held, None, presented_serial, intent.captures_held())
                 }
                 Some(None) => (
                     parent.create_surface(clock.clone())?,
@@ -3919,7 +3909,6 @@ impl Worker {
                     transition,
                     None,
                     requested_intent.is_some_and(CanvasSwitchIntent::captures_held),
-                    requested_extent,
                 ),
                 Some(Some(None)) | None => (
                     parent.create_surface(clock.clone())?,
@@ -3928,7 +3917,6 @@ impl Worker {
                     None,
                     None,
                     false,
-                    None,
                 ),
             };
         layer_host::gpu::release_failed_process_gpu(|| {
@@ -3979,6 +3967,7 @@ impl Worker {
                 let gpu = layer_host::gpu::process_gpu(&instance, &surface, localization,
                     layer_host::gpu::AdapterChoice::Prefer(&preferred), &|caps| platform.surface_refusal(caps)).await?;
                 let adapter = gpu.factory.adapter();
+                child.check_identity_transform(&surface, adapter)?;
                 let caps = surface.get_capabilities(adapter);
                 let mut config = surface
                     .get_default_config(adapter, 1, 1)
@@ -4041,6 +4030,8 @@ impl Worker {
         renderer.set_tab_switch_fading(presenter.tab_switch_fading());
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));
         report.presenter_generation.fetch_add(1, Ordering::AcqRel);
+        let wake_canvas = Arc::clone(&wake);
+        child.set_wake(Arc::new(move || wake_canvas.wake_canvas()));
         let worker = Self {
             clock,
             runtime,
@@ -4048,7 +4039,6 @@ impl Worker {
             compile_pacer,
             transition,
             awaiting_switch_handoff,
-            inherited_extent,
             last_fade_present_ns: None,
             display_rate_hz: 0,
             watch: gpu.watch,
@@ -4195,21 +4185,24 @@ impl Worker {
                 && !self.launch_frame.waiting()
                 && !self.chrome.needs_publication())
     }
-    fn target_quarter_turns(&self) -> Option<u32> {
-        self.child.attached().then(|| self.child.buffer_quarter_turns() % 4)
+    fn drawable_target(&self) -> Option<DrawableTarget> {
+        self.child.drawable_target()
     }
 
-    fn camera_matches_chrome(&self, frame: &ComposedFrame, view: ViewState) -> bool {
+    fn camera_matches_chrome(&self, frame: &ComposedFrame, view: ViewState, min_generation: u64) -> bool {
         self.geometry.is_some_and(|geom| {
-            frame.turned_at <= geom.epoch
+            frame.turned_at.max(min_generation) <= geom.epoch
                 && geom.epoch <= frame.geometry
                 && [view.width_px, view.height_px] == frame.physical
                 && geom.scale == OutputScale::new(frame.scale)
         })
     }
 
-    fn select_composed_route(&self, chrome: &dyn ComposedLayer, frame: &ComposedFrame, quarter_turns: Option<u32>) -> ComposedRoute {
-        let Some(quarter_turns) = quarter_turns else { return ComposedRoute::Hold };
+    fn select_composed_route(&self, chrome: &dyn ComposedLayer, frame: &ComposedFrame, target: Option<DrawableTarget>) -> ComposedRoute {
+        let Some(target) = target else { return ComposedRoute::Hold };
+        if frame.geometry < target.generation {
+            return ComposedRoute::Hold;
+        }
         if self.uses_idle_or_gallery_ui_route(chrome, frame) {
             return if frame.revision == self.shown_chrome {
                 ComposedRoute::Hold
@@ -4222,7 +4215,7 @@ impl Worker {
                 && self.presenter.pipelines_ready(&self.renderer)
                 && self.presenter.chrome_ready()
         }) {
-            return if self.camera_matches_chrome(frame, view) {
+            return if self.camera_matches_chrome(frame, view, target.generation) {
                 ComposedRoute::Canvas(view)
             } else {
                 ComposedRoute::Geometry
@@ -4240,7 +4233,7 @@ impl Worker {
             && self.presenter.has_compatible_held(
                 &self.renderer,
                 frame.physical,
-                quarter_turns,
+                target.quarter_turns,
                 frame.turned_at,
             )
         {
@@ -4253,9 +4246,9 @@ impl Worker {
         &mut self,
         chrome: &dyn ComposedLayer,
         frame: &ComposedFrame,
-        quarter_turns: Option<u32>,
+        target: Option<DrawableTarget>,
     ) -> ComposedRoute {
-        match self.select_composed_route(chrome, frame, quarter_turns) {
+        match self.select_composed_route(chrome, frame, target) {
             ComposedRoute::Canvas(view) => {
                 let (has_still, _, has_elevated) = frame_chrome_flags(frame);
                 if self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated) {
@@ -4303,14 +4296,14 @@ impl Worker {
     fn composed_canvas_presentable(&self) -> bool {
         let Some(chrome) = self.composed_chrome() else { return true; };
         let Some(frame) = chrome.latest() else { return false; };
-        matches!(self.select_composed_route(chrome.as_ref(), &frame, self.target_quarter_turns()), ComposedRoute::Canvas(_))
+        matches!(self.select_composed_route(chrome.as_ref(), &frame, self.drawable_target()), ComposedRoute::Canvas(_))
     }
     fn settle_actionable(&self, frames_pending: bool) -> bool {
         !frames_pending
             && !self.pending_present
             && !self.hidden
             && self.host_frame().is_none_or(|frame| frame.visible)
-            && self.child.attached()
+            && self.drawable_target().is_some()
             && self.canvas_shown()
             && self.live_view().is_some()
             && !self.live_preview_invalidated()
@@ -4369,14 +4362,14 @@ impl Worker {
     }
     fn sync_compilation_hidden(&self) {
         let host_hidden = self.host_frame().is_some_and(|frame| !frame.visible);
-        self.renderer.set_compilation_hidden(self.hidden || host_hidden || !self.child.attached());
+        self.renderer.set_compilation_hidden(self.hidden || host_hidden || self.drawable_target().is_none());
     }
     #[cfg(any(target_arch = "wasm32", test))]
     fn present_blocked_for_compile(&mut self) -> bool {
-        if self.hidden || !self.child.attached() || self.transition.is_some() || self.host_present_spent() {
+        if self.hidden || self.transition.is_some() || self.host_present_spent() {
             return false;
         }
-        let Some(quarter_turns) = self.target_quarter_turns() else { return false; };
+        let Some(target) = self.drawable_target() else { return false; };
         let Some(chrome) = self.composed_chrome() else {
             return self.pending_present
                 && self.live_view().is_some()
@@ -4384,7 +4377,7 @@ impl Worker {
                 && self.presenter.chrome_ready();
         };
         let Some(frame) = chrome.latest() else { return false; };
-        match self.prepare_composed_route(chrome.as_ref(), &frame, Some(quarter_turns)) {
+        match self.prepare_composed_route(chrome.as_ref(), &frame, Some(target)) {
             ComposedRoute::Canvas(_) => self.pending_present || frame.revision != self.shown_chrome,
             ComposedRoute::Ui { .. } => true,
             ComposedRoute::Geometry | ComposedRoute::Hold => false,
@@ -4424,7 +4417,7 @@ impl Worker {
             self.present(self.pending_aim, #[cfg(any(test, feature = "bench"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
             if !self.pending_present { self.pending_aim = FrameAim::default(); }
         } else {
-            self.deferred_chrome_deadline = (!self.hidden && self.child.attached() && chrome_unshown && !chrome_alone)
+            self.deferred_chrome_deadline = (!self.hidden && self.drawable_target().is_some() && chrome_unshown && !chrome_alone)
                 .then_some(chrome_quiet_at)
                 .flatten();
             self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
@@ -4860,8 +4853,8 @@ impl Worker {
         self.renderer
             .resize_surface(frame.view.width_px, frame.view.height_px)
             .map_err(error)?;
-        if let Some(quarter_turns) = self.target_quarter_turns() {
-            let expected = ViewportPresenter::buffer_extent(frame.view, quarter_turns);
+        if let Some(target) = self.drawable_target() {
+            let expected = ViewportPresenter::buffer_extent(frame.view, target.quarter_turns);
             self.presenter.charge_surface(self.target_extent(expected), self.config.format);
         }
         let ink_draw = frame_requests_ink(&frame.dabs, self.overlays.as_deref(), &frame.overlays);
@@ -4949,13 +4942,13 @@ impl Worker {
     fn chrome_quiet_due_at(&self, stamp: Stamp) -> bool {
         !self.host_present_spent()
             && self.deferred_chrome_deadline.is_some_and(|due| {
-                !self.hidden && self.child.attached() && self.chrome_unshown() && due <= stamp.instant
+                !self.hidden && self.drawable_target().is_some() && self.chrome_unshown() && due <= stamp.instant
             })
     }
 
     fn chrome_quiet_deadline(&self, stamp: Stamp) -> Option<u64> {
         self.deferred_chrome_deadline
-            .filter(|&due| !self.hidden && self.child.attached() && self.chrome_unshown() && due > stamp.instant)
+            .filter(|&due| !self.hidden && self.drawable_target().is_some() && self.chrome_unshown() && due > stamp.instant)
             .map(|due| stamp.ns(due))
     }
 
@@ -4965,7 +4958,7 @@ impl Worker {
         if frame.revision == self.shown_chrome {
             return false;
         }
-        match self.select_composed_route(chrome.as_ref(), &frame, self.target_quarter_turns()) {
+        match self.select_composed_route(chrome.as_ref(), &frame, self.drawable_target()) {
             ComposedRoute::Canvas(_) | ComposedRoute::Ui { .. } => true,
             ComposedRoute::Geometry => false,
             ComposedRoute::Hold => self.transition.is_some(),
@@ -5105,7 +5098,6 @@ impl Worker {
         self.clock
             .set_present_timing(PresentTiming::for_surface(self.config.present_mode, self.platform.ink));
         self.surface_configured = true;
-        self.inherited_extent = None;
         self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
     }
 
@@ -5141,6 +5133,8 @@ impl Worker {
             if let Some(mut native) = native {
                 self.clock.release_presentations();
                 native.child.set_clock(self.clock.clone());
+                let wake_canvas = Arc::clone(&self.wake);
+                native.child.set_wake(Arc::new(move || wake_canvas.wake_canvas()));
                 if self.hdr.output.is_some() { let _ = native.child.describe_hdr()?; }
                 else if self.sdr_described { let _ = native.child.describe_sdr()?; }
                 self.surface = native.surface;
@@ -5148,7 +5142,6 @@ impl Worker {
                 self.child = native.child;
                 self.surface_configured = false;
                 self.awaiting_switch_handoff = native.intent.captures_held();
-                self.inherited_extent = Some(native.extent).filter(|[w, h]| *w > 0 && *h > 0).or(self.inherited_extent);
                 self.presenter.adopt_held(
                     native.held.map(|h| h.with_crossfade_distinct(native.intent == CanvasSwitchIntent::TabSwitch)),
                 );
@@ -5157,14 +5150,13 @@ impl Worker {
                 self.presented_serial = self.presented_serial.max(native.presented_serial);
             } else {
                 self.awaiting_switch_handoff = false;
-                self.inherited_extent = None;
                 self.sync_tab_switch_fading();
             }
         }
         if self.host_present_spent() || self.drop_invalidated_live_preview() {
             return Ok(());
         }
-        let Some(quarter_turns) = self.target_quarter_turns() else {
+        let Some(target) = self.drawable_target() else {
             return Ok(());
         };
         if let Some(chrome) = self.composed_chrome() {
@@ -5175,11 +5167,11 @@ impl Worker {
             if self.uses_idle_or_gallery_ui_route(chrome.as_ref(), &frame) {
                 self.cancel_held_for_hidden_or_idle(chrome.canvas_idle());
             }
-            match self.prepare_composed_route(chrome.as_ref(), &frame, Some(quarter_turns)) {
+            match self.prepare_composed_route(chrome.as_ref(), &frame, Some(target)) {
                 ComposedRoute::Canvas(view) => {
-                    self.present_to_surface(view, quarter_turns, Some((chrome, frame)), aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                    self.present_to_surface(view, target, Some((chrome, frame)), aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
-                ComposedRoute::Ui { draw_held_base } => self.present_ui_alone(&chrome, &frame, quarter_turns, draw_held_base)?,
+                ComposedRoute::Ui { draw_held_base } => self.present_ui_alone(&chrome, &frame, target, draw_held_base)?,
                 ComposedRoute::Geometry => self.pending_present = false,
                 ComposedRoute::Hold => {}
             }
@@ -5187,19 +5179,21 @@ impl Worker {
         }
         if !self.chrome.can_present() { return Ok(()); }
         if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
+        if self.geometry.is_none_or(|g| g.epoch < target.generation) { return Ok(()); }
         let Some(view) = self.live_view() else { return Ok(()); };
-        self.present_to_surface(view, quarter_turns, None, aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        self.present_to_surface(view, target, None, aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         Ok(())
     }
 
     fn present_if_permitted(
         child: &mut dyn CanvasSurface,
+        expected: DrawableTarget,
         mut handoff: impl FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
     ) -> Result<bool, String> {
-        if let Some(res) = child.present_if_permitted(&mut handoff) {
+        if let Some(res) = child.present_if_permitted(expected, &mut handoff) {
             return res;
         }
-        if !child.attached() {
+        if child.drawable_target() != Some(expected) {
             return Ok(false);
         }
         handoff(child)?;
@@ -5234,13 +5228,13 @@ impl Worker {
         &mut self,
         chrome: &Arc<dyn ComposedLayer>,
         frame: &ComposedFrame,
-        quarter_turns: u32,
+        drawable: DrawableTarget,
         draw_held_base: bool,
     ) -> Result<(), String> {
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let present_mode = self.presentation.ui_mode(self.canvas_shown());
-        let Some(target) = self.acquire_target(view, quarter_turns, present_mode)? else { return Ok(()) };
-        self.presenter.set_surface_rotation(quarter_turns);
+        let Some(target) = self.acquire_target(view, drawable.quarter_turns, present_mode)? else { return Ok(()) };
+        self.presenter.set_surface_rotation(drawable.quarter_turns);
         self.presenter.set_min_held_generation(frame.turned_at);
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
@@ -5253,7 +5247,7 @@ impl Worker {
         self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, draw_held_base, &frame.glass_fallbacks).map_err(error)?;
         let (mut commands, mut target) = (Some(encoder.finish()), Some(target));
         drop(target_view);
-        let presented = Self::present_if_permitted(self.child.as_mut(), |child| {
+        let presented = Self::present_if_permitted(self.child.as_mut(), drawable, |child| {
             if let Some(commands) = commands.take() {
                 self.renderer.submit_commands([commands]);
             }
@@ -5274,7 +5268,7 @@ impl Worker {
             if let Some(pacer) = &self.compile_pacer {
                 pacer.note_present();
             }
-        } else if !self.child.attached() {
+        } else if self.drawable_target().is_none() {
             self.shown_chrome = 0;
             self.surface_configured = false;
         }
@@ -5285,7 +5279,7 @@ impl Worker {
     fn present_to_surface(
         &mut self,
         view: ViewState,
-        quarter_turns: u32,
+        drawable: DrawableTarget,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
         aim: FrameAim,
         #[cfg(any(test, feature = "bench"))] mut timing: Option<&mut crate::timing::Timing>,
@@ -5294,21 +5288,21 @@ impl Worker {
         if composed.as_ref().is_some_and(|(_, frame)| frame.revision != self.shown_chrome) {
             self.presentation.redraw_ui(web_time::Instant::now(), !self.cursor.is_empty());
         }
-        let mode_changed = quarter_turns != self.presenter.quarter_turns()
+        let mode_changed = drawable.quarter_turns != self.presenter.quarter_turns()
             || composed.as_ref().is_some_and(|(_, f)| f.turned_at > self.presenter.committed_generation());
         let present_mode = self.presentation.mode(self.presented_view, view, self.canvas_shown(), mode_changed);
         #[cfg(any(test, feature = "bench"))]
         let acquired = match timing.as_deref_mut() {
-            Some(timing) => timing.acquire(|| self.acquire_target(view, quarter_turns, present_mode))?,
-            None => self.acquire_target(view, quarter_turns, present_mode)?,
+            Some(timing) => timing.acquire(|| self.acquire_target(view, drawable.quarter_turns, present_mode))?,
+            None => self.acquire_target(view, drawable.quarter_turns, present_mode)?,
         };
         #[cfg(not(any(test, feature = "bench")))]
-        let acquired = self.acquire_target(view, quarter_turns, present_mode)?;
+        let acquired = self.acquire_target(view, drawable.quarter_turns, present_mode)?;
         let Some(surface) = acquired else {
             self.pending_present = true;
             return Ok(false);
         };
-        self.publish_inner(surface, quarter_turns, composed, aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
+        self.publish_inner(surface, drawable, composed, aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
     }
 
     fn desired_usage(&self, present_mode: wgpu::PresentMode) -> wgpu::TextureUsages {
@@ -5338,7 +5332,7 @@ impl Worker {
         quarter_turns: u32,
         present_mode: wgpu::PresentMode,
     ) -> Result<Option<AcquiredCanvasTarget>, String> {
-        if !self.child.attached() {
+        if self.drawable_target().is_none() {
             return Ok(None);
         }
         let expected = ViewportPresenter::buffer_extent(view, quarter_turns);
@@ -5366,8 +5360,12 @@ impl Worker {
                     None
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
-                    surface.reopen(&self.instance, self.child.target())?;
                     self.shown_chrome = 0;
+                    self.presented_view = None;
+                    self.presenter.commit_present(false);
+                    self.presenter.set_target_retention(TargetRetention::Discarded);
+                    surface.reopen(&self.instance, self.child.target())?;
+                    self.child.check_identity_transform(surface, self.renderer.adapter())?;
                     self.configure_surface();
                     None
                 }
@@ -5398,14 +5396,14 @@ impl Worker {
     fn publish_inner(
         &mut self,
         target: AcquiredCanvasTarget,
-        quarter_turns: u32,
+        drawable: DrawableTarget,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
         aim: FrameAim,
         #[cfg(any(test, feature = "bench"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
-        self.presenter.set_surface_rotation(quarter_turns);
+        self.presenter.set_surface_rotation(drawable.quarter_turns);
         match &composed {
             Some((chrome, frame)) => self.show_chrome(chrome, frame),
             None => {
@@ -5455,7 +5453,7 @@ impl Worker {
         let mut target = Some(target);
         let mut ticket = None;
         let mut readiness = None;
-        let presented = Self::present_if_permitted(self.child.as_mut(), |child| {
+        let presented = Self::present_if_permitted(self.child.as_mut(), drawable, |child| {
             if self.chrome.first == FirstChrome::Granted {
                 child.synchronize()?;
                 child.initial_commit();
@@ -5516,7 +5514,7 @@ impl Worker {
         self.presenter.commit_present(presented);
         self.sync_tab_switch_fading();
         if !presented {
-            if !self.child.attached() {
+            if self.drawable_target().is_none() {
                 self.surface_configured = false;
                 self.shown_chrome = 0;
             }

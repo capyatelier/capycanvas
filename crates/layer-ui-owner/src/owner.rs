@@ -295,6 +295,7 @@ impl ModelMsg for OwnerMsg {
             | OwnerMsg::Pointer { .. }
             | OwnerMsg::PointerHover(_)
             | OwnerMsg::StopScroll
+            | OwnerMsg::EndHeldPens
             | OwnerMsg::CanvasGeometry { .. } => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
@@ -310,6 +311,7 @@ impl ModelMsg for OwnerMsg {
             OwnerMsg::Touch(touches) => touches.iter().any(|t| t.phase == ContactPhase::Down),
             OwnerMsg::Pointer { phase: ContactPhase::Down, .. }
             | OwnerMsg::StopScroll
+            | OwnerMsg::EndHeldPens
             | OwnerMsg::CanvasGeometry { .. } => true,
             _ => false,
         }
@@ -745,6 +747,7 @@ struct OwnerRuntime {
     cursor: CanvasCursor,
     cursor_dirty: bool,
     applied_geometry: Arc<ctk_runtime::state::ShellLayout>,
+    applied_quarter_turns: u8,
     needs_present: bool,
     pending_regions: u32,
     waiting_for_worker: bool,
@@ -1803,6 +1806,7 @@ impl OwnerRuntime {
         self.withhold_document_snapshot = false;
         let mut snap = self.snapshot.clone();
         snap.geometry_epoch = self.applied_geometry.geometry_epoch;
+        snap.applied_quarter_turns = self.applied_quarter_turns;
         snap.acked_action_seq = self.sync_acked_seq();
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
@@ -2028,8 +2032,10 @@ impl OwnerRuntime {
         }
         let epoch = self.applied_geometry.geometry_epoch;
         self.snapshot.geometry_epoch = epoch;
+        self.snapshot.applied_quarter_turns = self.applied_quarter_turns;
         let mut shown = (*self.shown_snapshot).clone();
         shown.geometry_epoch = epoch;
+        shown.applied_quarter_turns = self.applied_quarter_turns;
         if camera_changed {
             Arc::make_mut(&mut shown.camera).resize_rotated(self.physical_extent(), delta_turns);
             let turn_gen = self.session.state().phone.turn_generation;
@@ -2081,6 +2087,7 @@ impl OwnerRuntime {
         }
         let mut next = self.publish_acked_session(change, true);
         next.geometry_epoch = self.applied_geometry.geometry_epoch;
+        next.applied_quarter_turns = self.applied_quarter_turns;
         next.launch.progress = if next.launch.finished { 1.0 } else { self.launch_progress };
         self.sync_tabs_snapshot(&mut next);
         self.snapshot = next;
@@ -3277,6 +3284,7 @@ impl OwnerRuntime {
             ack,
         );
         snap.geometry_epoch = self.applied_geometry.geometry_epoch;
+        snap.applied_quarter_turns = self.applied_quarter_turns;
         snap.recording_button = self.snapshot.recording_button;
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
@@ -3939,6 +3947,7 @@ impl OwnerRuntime {
             cursor: CanvasCursor::default(),
             cursor_dirty: false,
             applied_geometry: initial_layout,
+            applied_quarter_turns: 0,
             needs_present: true,
             pending_regions: 0,
             waiting_for_worker: false,
@@ -4265,6 +4274,18 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::StopScroll => self.rt.stop_pan_momentum(),
+            OwnerMsg::EndHeldPens => {
+                self.rt.painting_pen = None;
+                if let Ok((ended, change)) = self.rt.session.end_held_pens() {
+                    if ended {
+                        self.rt.cursor_dirty = true;
+                        self.rt.needs_present = true;
+                    }
+                    if change.regions != 0 || change.needs_present() {
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                    }
+                }
+            }
             OwnerMsg::CanvasGeometry { layout } => {
                 self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.session.rendering_suspended());
                 self.rt.session.set_mouse_double_click_ns(layout.double_click.interval_ns);
@@ -4286,6 +4307,9 @@ impl OwnerLoopState {
                     let Ok(resized) = self.rt.session.set_viewport_rotated(logical, physical, delta_turns) else {
                         return;
                     };
+                    if delta_turns != 0 {
+                        self.rt.applied_quarter_turns = (self.rt.applied_quarter_turns + delta_turns as u8) % 4;
+                    }
                     if prev_scale != scale {
                         let _ = self.rt.session.set_touch_policy(session_touch_policy(&self.rt.system, scale.factor()));
                     }
@@ -11774,6 +11798,7 @@ mod tests {
                             cancel_reason: match t.cancel_reason {
                                 ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
                                 ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
+                                ctk_runtime::router::TouchCancelReason::Turn => layer_ui::TouchCancelReason::Turn,
                             },
                             navigation_only: t.navigation_only,
                         }).collect()));
@@ -19509,42 +19534,85 @@ mod tests {
     }
 
     #[test]
-    fn pen_stroke_across_quarter_turn_keeps_one_continuous_stroke_at_glass_points() {
+    fn turn_ends_recorded_android_pen_strokes_and_mouse_at_last_good_point_with_one_undo_step() {
         use ctk_runtime::platform::LoopWaker;
-        use ctk_runtime::router::{ContactInput, InputRouter, RouterAction, RouterInput};
+        use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput};
         use ctk_runtime::state::{CompSender, DisplayPlacement, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
 
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
 
-        let size_a = [390u32, 844];
-        let size_b = [844u32, 390];
-        let layout = |epoch, rot, size: [u32; 2]| ShellLayout {
+        let portrait = [1080u32, 2280];
+        let landscape = [2280u32, 1080];
+        let make_layout = |epoch, rot, size: [u32; 2]| ShellLayout {
             geometry_epoch: epoch,
             display_id: 1,
             rotation: Some(rot),
             size: SurfaceSize::Physical(size),
             scale: 1.0,
             configured: true,
-            placement: Some(DisplayPlacement { natural_extent: size_a, drawable_origin: [0, 0] }),
+            placement: Some(DisplayPlacement { natural_extent: portrait, drawable_origin: [0, 0] }),
             ..ShellLayout::default()
         };
-        let l1 = layout(1, DisplayRotation::R0, size_a);
-        let l2 = layout(2, DisplayRotation::R90, size_b);
+        let make_snap = |generation| {
+            let mut s = PresentedHitSnapshot::default();
+            s.geometry_generation = generation;
+            Arc::new(s)
+        };
+        let forward_actions = |owner: &mut super::fixture::OwnerFixture, pen_info: &Arc<layer_ui::PenDeviceInfo>, actions: Vec<RouterAction>| -> usize {
+            let mut forwarded = 0;
+            for act in actions {
+                match act {
+                    RouterAction::ContentContact { batch, .. } => {
+                        forwarded += 1;
+                        owner.send(OwnerMsg::Contact { batch, info: Arc::clone(pen_info) });
+                    }
+                    RouterAction::ContentPointer { id, phase, button, position_physical, time_ns } => {
+                        forwarded += 1;
+                        owner.send(OwnerMsg::Pointer {
+                            id,
+                            phase: match phase {
+                                ctk::PointerPhase::Down => ContactPhase::Down,
+                                ctk::PointerPhase::Move => ContactPhase::Move,
+                                ctk::PointerPhase::Up => ContactPhase::Up,
+                                ctk::PointerPhase::Cancel | ctk::PointerPhase::Leave => ContactPhase::Cancel,
+                            },
+                            button: match button {
+                                ctk::MouseButton::Primary => layer_ui::PointerButton::Primary,
+                                ctk::MouseButton::Secondary => layer_ui::PointerButton::Secondary,
+                                ctk::MouseButton::Middle => layer_ui::PointerButton::Pan,
+                                ctk::MouseButton::Other => layer_ui::PointerButton::Other,
+                            },
+                            position_physical,
+                            time_ns,
+                        });
+                    }
+                    RouterAction::ContentEndHeldPens => {
+                        forwarded += 1;
+                        owner.send(OwnerMsg::EndHeldPens);
+                    }
+                    RouterAction::ContentBlur => {
+                        forwarded += 1;
+                        owner.send(OwnerMsg::Blur);
+                    }
+                    RouterAction::ContentPointerHover(None) => owner.send(OwnerMsg::PointerHover(None)),
+                    _ => {}
+                }
+            }
+            forwarded
+        };
+
         let shared = Arc::new(RuntimeCore::default());
-        shared.shell.layout.store(Arc::new(l1.clone()));
-        let mut s1 = PresentedHitSnapshot::default();
-        s1.geometry_generation = 1;
-        let mut s2 = PresentedHitSnapshot::default();
-        s2.geometry_generation = 2;
-        let (snap1, snap2) = (Arc::new(s1), Arc::new(s2));
         let (comp_tx, _comp_rx) = mpsc::channel();
         let (ui_tx, _ui_rx) = mpsc::channel();
         let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(comp_tx, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+        let l1 = make_layout(1, DisplayRotation::R0, portrait);
+        router.store_layout(l1.clone(), 1, |_| {});
+        let mut active_snap = make_snap(1);
 
-        let mut owner = super::fixture::OwnerFixture::unconfigured(size_a);
+        let mut owner = super::fixture::OwnerFixture::unconfigured(portrait);
         owner.worker.publish_backing();
-        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l1.clone()) });
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l1) });
         owner.turn();
         owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
@@ -19553,60 +19621,374 @@ mod tests {
         owner.worker.show_drawing();
         owner.settle(64);
 
+        let vector_layer = owner.session().engine().document().working.occurrence.expect("vector layer");
         let pen_device = Arc::new(content_input::InputDevice::pen(17, content_input::Axes::PRESSURE, content_input::DeviceFeatures::HOVER, 1));
         let pen_info = Arc::new(crate::capy_app::headless_pen_device_info(&pen_device));
-        let to_surface = |cam: &layer_ui::Camera, doc: [f32; 2]| {
-            let p = layer_core::Affine(cam.document_to_surface()).map(layer_core::Point { x: doc[0], y: doc[1] });
-            [p.x, p.y]
-        };
-        let [dw, dh] = owner.session().engine().document().composition().size.map(|v| v as f32);
-        let docs = [[dw * 0.2, dh * 0.25], [dw * 0.35, dh * 0.3], [dw * 0.72, dh * 0.6], [dw * 0.8, dh * 0.75]];
-        let cam_a = owner.session().state().camera.clone();
         let mut norm = content_input::ContactNormalizer::new();
-        let mut route_pen = |router: &mut InputRouter, owner: &mut super::fixture::OwnerFixture, phase, pos, t, snap: Option<&Arc<PresentedHitSnapshot>>| {
-            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 17, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
-            let s = content_input::Sample { position: pos, pressure: 0.7, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
-            let batch = norm.normalize_real(meta, &[s]).pop().unwrap();
-            let mut routed = Vec::new();
-            router.handle_pinned(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), snap, |a| routed.push(a));
-            assert!(routed.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "pen {phase:?} must route to content");
-            for act in routed {
-                if let RouterAction::ContentContact { batch, .. } = act {
-                    owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+        let mut t = owner.clock.now_ns() + 10_000_000;
+        let mut next_t = || { t += 8_000_000; t };
+
+        let send_pen = |router: &mut InputRouter, norm: &mut content_input::ContactNormalizer, owner: &mut super::fixture::OwnerFixture, phase, pos: [f32; 2], ts: u64, snap: &Arc<PresentedHitSnapshot>| -> usize {
+            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 17, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, ts);
+            let s = content_input::Sample { position: pos, pressure: 0.7, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: ts, phase, estimate: None };
+            let mut forwarded = 0;
+            for batch in norm.normalize_real(meta, &[s]) {
+                let mut actions = Vec::new();
+                let pin = (phase == PenPhase::Down).then_some(snap);
+                router.handle_pinned(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), pin, |a| actions.push(a));
+                forwarded += forward_actions(owner, &pen_info, actions);
+            }
+            forwarded
+        };
+        let path_endpoints = |owner: &super::fixture::OwnerFixture| -> Vec<([f64; 2], [f64; 2])> {
+            let layer = owner.session().engine().document().scene().vector_layer(vector_layer).unwrap();
+            layer.paths().map(|(_, p)| {
+                let anchors: Vec<_> = p.geometry.subpaths()[0].anchors().map(|a| a.point()).collect();
+                (*anchors.first().unwrap(), *anchors.last().unwrap())
+            }).collect()
+        };
+        let to_doc = |cam: &layer_ui::Camera, s: [f32; 2]| {
+            let p = cam.input_transform().map(layer_core::Point { x: s[0], y: s[1] });
+            [f64::from(p.x), f64::from(p.y)]
+        };
+
+        let cam0 = owner.session().state().camera.clone();
+        let want_end_12 = to_doc(&cam0, [556.0, 1017.0]);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Down, [500.0, 1017.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, [556.0, 1017.0], next_t(), &active_snap), 1);
+        owner.turn();
+        let mut mismatch_12 = Vec::new();
+        router.end_contacts_for_turn(next_t(), |a| mismatch_12.push(a));
+        norm.reset();
+        assert_eq!(forward_actions(&mut owner, &pen_info, mismatch_12), 1, "Android 12 0->1 mismatch cancels pen at (556,1017)");
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Cancel, [63.0, 556.0], next_t(), &active_snap), 0);
+        let l2 = make_layout(2, DisplayRotation::R90, landscape);
+        let mut turn_12 = Vec::new();
+        router.store_layout(l2.clone(), next_t(), |a| turn_12.push(a));
+        forward_actions(&mut owner, &pen_info, turn_12);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l2) });
+        owner.settle(32);
+        let eps = path_endpoints(&owner);
+        assert_eq!(eps.len(), 1, "Android 12 0->1 keeps stroke");
+        assert!((eps[0].1[0] - want_end_12[0]).abs() < 2.0 && (eps[0].1[1] - want_end_12[1]).abs() < 2.0, "Android 12 0->1 ended at {:?} instead of {:?}", eps[0].1, want_end_12);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert!(path_endpoints(&owner).is_empty(), "one Undo removes the whole Android 12 stroke");
+
+        let l3 = make_layout(3, DisplayRotation::R0, portrait);
+        router.store_layout(l3.clone(), next_t(), |_| {});
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l3) });
+        owner.turn();
+        active_snap = make_snap(3);
+        let cam3 = owner.session().state().camera.clone();
+        let want_end_13_02 = to_doc(&cam3, [809.0, 1101.0]);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Down, [740.0, 1101.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, [809.0, 1101.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Cancel, [791.0, 1459.0], next_t(), &active_snap), 1);
+        owner.settle(32);
+        let eps = path_endpoints(&owner);
+        assert_eq!(eps.len(), 1, "Android 13 0->2 Cancel keeps stroke");
+        assert!((eps[0].1[0] - want_end_13_02[0]).abs() < 2.0 && (eps[0].1[1] - want_end_13_02[1]).abs() < 2.0, "Android 13 0->2 Cancel must end at (809,1101), not (791,1459): {:?} vs {:?}", eps[0].1, want_end_13_02);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert!(path_endpoints(&owner).is_empty());
+
+        let l4 = make_layout(4, DisplayRotation::R90, landscape);
+        router.store_layout(l4.clone(), next_t(), |_| {});
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l4) });
+        owner.turn();
+        active_snap = make_snap(4);
+        let cam4 = owner.session().state().camera.clone();
+        let want_end_13_13 = to_doc(&cam4, [1100.0, 520.0]);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Down, [980.0, 520.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, [1100.0, 520.0], next_t(), &active_snap), 1);
+        owner.turn();
+        let l5 = make_layout(5, DisplayRotation::R270, landscape);
+        let mut turn_13 = Vec::new();
+        router.store_layout(l5.clone(), next_t(), |a| turn_13.push(a));
+        assert_eq!(forward_actions(&mut owner, &pen_info, turn_13), 1);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l5) });
+        owner.turn();
+        for stale in [[1120.0, 520.0], [1140.0, 520.0], [1160.0, 520.0]] {
+            assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, stale, next_t(), &active_snap), 0, "Android 13 1->3 stale Move must reach nothing");
+        }
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Cancel, [1160.0, 520.0], next_t(), &active_snap), 0, "Android 13 1->3 trailing Cancel must reach nothing");
+        owner.settle(32);
+        let eps = path_endpoints(&owner);
+        assert_eq!(eps.len(), 1);
+        assert!((eps[0].1[0] - want_end_13_13[0]).abs() < 2.0 && (eps[0].1[1] - want_end_13_13[1]).abs() < 2.0);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert!(path_endpoints(&owner).is_empty());
+
+        active_snap = make_snap(5);
+        let cam5 = owner.session().state().camera.clone();
+        let want_end_15 = to_doc(&cam5, [1050.0, 500.0]);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Down, [900.0, 500.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, [1050.0, 500.0], next_t(), &active_snap), 1);
+        owner.turn();
+        let l6 = make_layout(6, DisplayRotation::R0, portrait);
+        let mut turn_15 = Vec::new();
+        router.store_layout(l6.clone(), next_t(), |a| turn_15.push(a));
+        assert_eq!(forward_actions(&mut owner, &pen_info, turn_15), 1);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l6) });
+        owner.turn();
+        for stale in [[1070.0, 500.0], [1090.0, 500.0], [500.0, 1200.0], [500.0, 1240.0]] {
+            assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, stale, next_t(), &active_snap), 0, "Android 15 stale and switched Moves must reach nothing");
+        }
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Up, [500.0, 1240.0], next_t(), &active_snap), 0, "Android 15 trailing Up must reach nothing");
+        owner.settle(32);
+        let eps = path_endpoints(&owner);
+        assert_eq!(eps.len(), 1);
+        assert!((eps[0].1[0] - want_end_15[0]).abs() < 2.0 && (eps[0].1[1] - want_end_15[1]).abs() < 2.0);
+        active_snap = make_snap(6);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Down, [450.0, 1000.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Move, [580.0, 1000.0], next_t(), &active_snap), 1);
+        assert_eq!(send_pen(&mut router, &mut norm, &mut owner, PenPhase::Up, [580.0, 1000.0], next_t(), &active_snap), 1);
+        owner.settle(32);
+        assert_eq!(path_endpoints(&owner).len(), 2, "next Down after Android 15 swallow draws normally");
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert!(path_endpoints(&owner).is_empty());
+
+        let cam6 = owner.session().state().camera.clone();
+        let want_end_mouse = to_doc(&cam6, [600.0, 1100.0]);
+        let mods = ctk::KeyModifiers::default();
+        let mouse = |router: &mut InputRouter, owner: &mut super::fixture::OwnerFixture, input: RouterInput, snap: Option<&Arc<PresentedHitSnapshot>>| -> usize {
+            let mut actions = Vec::new();
+            router.handle_pinned(input, snap, |a| actions.push(a));
+            forward_actions(owner, &pen_info, actions)
+        };
+        let _ = mouse(&mut router, &mut owner, RouterInput::PointerMove { buttons: None, position_logical: [460.0, 1100.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(next_t()) }, None);
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(next_t()) }, Some(&active_snap)), 1);
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerMove { buttons: None, position_logical: [600.0, 1100.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(next_t()) }, None), 1);
+        owner.turn();
+        let l7 = make_layout(7, DisplayRotation::R90, landscape);
+        let mut mouse_turn = Vec::new();
+        router.store_layout(l7.clone(), next_t(), |a| mouse_turn.push(a));
+        assert!(forward_actions(&mut owner, &pen_info, mouse_turn) >= 1);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l7) });
+        owner.turn();
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerMove { buttons: None, position_logical: [1600.0, 200.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(next_t()) }, None), 0);
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(next_t()) }, None), 0);
+        owner.settle(32);
+        let eps = path_endpoints(&owner);
+        assert_eq!(eps.len(), 1, "mouse stroke ended by turn stays in drawing");
+        assert!((eps[0].1[0] - want_end_mouse[0]).abs() < 2.0 && (eps[0].1[1] - want_end_mouse[1]).abs() < 2.0);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert!(path_endpoints(&owner).is_empty(), "one Undo removes the mouse stroke");
+        active_snap = make_snap(7);
+        let _ = mouse(&mut router, &mut owner, RouterInput::PointerMove { buttons: None, position_logical: [900.0, 500.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(next_t()) }, None);
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(next_t()) }, Some(&active_snap)), 1);
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerMove { buttons: None, position_logical: [1050.0, 500.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(next_t()) }, None), 1);
+        assert_eq!(mouse(&mut router, &mut owner, RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(next_t()) }, None), 1);
+        owner.settle(32);
+        assert_eq!(path_endpoints(&owner).len(), 1, "next mouse Down draws normally");
+    }
+
+    #[test]
+    fn turn_keeps_finger_stroke_and_pan_pins_keep_view_and_rejects_resting_contacts() {
+        use ctk_runtime::platform::LoopWaker;
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput};
+        use ctk_runtime::state::{CompSender, DisplayPlacement, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+
+        let portrait = [390u32, 844];
+        let landscape = [844u32, 390];
+        let make_layout = |epoch, rot, size: [u32; 2]| ShellLayout {
+            geometry_epoch: epoch,
+            display_id: 1,
+            rotation: Some(rot),
+            size: SurfaceSize::Physical(size),
+            scale: 1.0,
+            configured: true,
+            placement: Some(DisplayPlacement { natural_extent: portrait, drawable_origin: [0, 0] }),
+            ..ShellLayout::default()
+        };
+        let make_snap = |generation| {
+            let mut s = PresentedHitSnapshot::default();
+            s.geometry_generation = generation;
+            Arc::new(s)
+        };
+        let forward_touches = |owner: &mut super::fixture::OwnerFixture, actions: Vec<RouterAction>| -> usize {
+            let mut count = 0;
+            for act in actions {
+                if let RouterAction::ContentTouch(touches) = act {
+                    count += touches.len();
+                    owner.send(OwnerMsg::Touch(touches.into_iter().map(|t| crate::owner_state::CanvasTouch {
+                        route: t.route,
+                        id: t.id,
+                        phase: match t.phase {
+                            ctk::PointerPhase::Down => ContactPhase::Down,
+                            ctk::PointerPhase::Move => ContactPhase::Move,
+                            ctk::PointerPhase::Up => ContactPhase::Up,
+                            ctk::PointerPhase::Cancel | ctk::PointerPhase::Leave => ContactPhase::Cancel,
+                        },
+                        position_physical: t.position_physical,
+                        time: t.time,
+                        cancel_reason: match t.cancel_reason {
+                            ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
+                            ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
+                            ctk_runtime::router::TouchCancelReason::Turn => layer_ui::TouchCancelReason::Turn,
+                        },
+                        navigation_only: t.navigation_only,
+                    }).collect()));
                 }
             }
+            count
         };
 
-        let t0 = owner.clock.now_ns() + 10_000_000;
-        route_pen(&mut router, &mut owner, PenPhase::Down, to_surface(&cam_a, docs[0]), t0, Some(&snap1));
-        route_pen(&mut router, &mut owner, PenPhase::Move, to_surface(&cam_a, docs[1]), t0 + 8_000_000, None);
-        owner.turn();
-        router.store_layout(l2.clone(), t0 + 12_000_000, |_| {});
-        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l2.clone()) });
-        owner.turn();
-        let cam_b = owner.session().state().camera.clone();
-        route_pen(&mut router, &mut owner, PenPhase::Move, to_surface(&cam_b, docs[2]), t0 + 16_000_000, None);
-        route_pen(&mut router, &mut owner, PenPhase::Up, to_surface(&cam_b, docs[3]), t0 + 24_000_000, None);
-        owner.settle(32);
+        let shared = Arc::new(RuntimeCore::default());
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(comp_tx, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+        let l1 = make_layout(1, DisplayRotation::R0, portrait);
+        router.store_layout(l1.clone(), 1, |_| {});
+        let mut active_snap = make_snap(1);
 
-        let vector_layer = owner.session().engine().document().working.occurrence.expect("vector layer active");
-        let vec_layer = owner.session().engine().document().scene().vector_layer(vector_layer).unwrap();
-        assert_eq!(vec_layer.path_count(), 1, "pen stroke across quarter turn must stay one continuous stroke");
-        let anchors: Vec<_> = vec_layer.paths().next().unwrap().1.geometry.subpaths()[0].anchors().map(|a| a.point()).collect();
-        let first = anchors.first().unwrap();
-        let last = anchors.last().unwrap();
-        assert!((first[0] as f32 - docs[0][0]).abs() < 2.0 && (first[1] as f32 - docs[0][1]).abs() < 2.0, "start drifted: {first:?} vs {:?}", docs[0]);
-        assert!((last[0] as f32 - docs[3][0]).abs() < 2.0 && (last[1] as f32 - docs[3][1]).abs() < 2.0, "end drifted: {last:?} vs {:?}", docs[3]);
+        let mut owner = super::fixture::OwnerFixture::unconfigured(portrait);
+        owner.worker.publish_backing();
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l1) });
+        owner.turn();
+        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit { id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(1) } });
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
+        owner.settle(16);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let vector_layer = owner.session().engine().document().working.occurrence.expect("vector layer");
+        let path_count = |owner: &super::fixture::OwnerFixture| {
+            owner.session().engine().document().scene().vector_layer(vector_layer).unwrap().path_count()
+        };
 
-        let t1 = owner.clock.now_ns() + 40_000_000;
-        route_pen(&mut router, &mut owner, PenPhase::Down, to_surface(&cam_b, docs[0]), t1, Some(&snap2));
-        route_pen(&mut router, &mut owner, PenPhase::Move, to_surface(&cam_b, docs[1]), t1 + 8_000_000, None);
-        route_pen(&mut router, &mut owner, PenPhase::Cancel, to_surface(&cam_b, docs[1]), t1 + 16_000_000, None);
+        let mut t = owner.clock.now_ns() + 10_000_000;
+        let mut next_t = || { t += 12_000_000; t };
+        let send_touches = |router: &mut InputRouter, owner: &mut super::fixture::OwnerFixture, list: &[(i32, ctk::PointerPhase, [f32; 2])], ts: u64, snap: &Arc<PresentedHitSnapshot>| -> usize {
+            let mut actions = Vec::new();
+            let has_down = list.iter().any(|&(_, phase, _)| phase == ctk::PointerPhase::Down);
+            let contacts = list.iter().map(|&(slot, phase, pos)| TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(ts) }).collect();
+            router.handle_pinned(RouterInput::Touch { scale: 1.0, contacts }, has_down.then_some(snap), |a| actions.push(a));
+            forward_touches(owner, actions)
+        };
+
+        assert_eq!(send_touches(&mut router, &mut owner, &[(1, ctk::PointerPhase::Down, [120.0, 300.0])], next_t(), &active_snap), 1);
+        assert_eq!(send_touches(&mut router, &mut owner, &[(1, ctk::PointerPhase::Move, [240.0, 360.0])], next_t(), &active_snap), 1);
+        owner.turn();
+        let l2 = make_layout(2, DisplayRotation::R90, landscape);
+        let mut turn_actions = Vec::new();
+        router.store_layout(l2.clone(), next_t(), |a| turn_actions.push(a));
+        assert_eq!(forward_touches(&mut owner, turn_actions), 1);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l2) });
+        owner.turn();
+        assert_eq!(send_touches(&mut router, &mut owner, &[(1, ctk::PointerPhase::Move, [400.0, 200.0])], next_t(), &active_snap), 0);
+        assert_eq!(send_touches(&mut router, &mut owner, &[(1, ctk::PointerPhase::Up, [400.0, 200.0])], next_t(), &active_snap), 0);
         owner.settle(32);
-        assert_eq!(owner.session().engine().document().scene().vector_layer(vector_layer).unwrap().path_count(), 2, "OS Cancel ends and commits provisional stroke");
-        let after_cancel_meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 17, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t1 + 24_000_000);
-        let after_cancel_s = content_input::Sample { position: to_surface(&cam_b, docs[3]), pressure: 0.7, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t1 + 24_000_000, phase: PenPhase::Move, estimate: None };
-        assert!(norm.normalize_real(after_cancel_meta, &[after_cancel_s]).is_empty(), "OS Cancel must retire the pen contact");
+        assert_eq!(path_count(&owner), 1, "finger stroke ended by turn must stay in drawing");
+
+        active_snap = make_snap(2);
+        assert_eq!(send_touches(&mut router, &mut owner, &[(2, ctk::PointerPhase::Down, [300.0, 180.0])], next_t(), &active_snap), 1);
+        owner.turn();
+        let l3 = make_layout(3, DisplayRotation::R0, portrait);
+        let mut rest_turn = Vec::new();
+        router.store_layout(l3.clone(), next_t(), |a| rest_turn.push(a));
+        assert_eq!(forward_touches(&mut owner, rest_turn), 1);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l3) });
+        owner.turn();
+        assert_eq!(send_touches(&mut router, &mut owner, &[(2, ctk::PointerPhase::Up, [300.0, 180.0])], next_t(), &active_snap), 0);
+        owner.settle(32);
+        assert_eq!(path_count(&owner), 1, "resting single finger at a turn must not leave a tap dot");
+
+        active_snap = make_snap(3);
+        assert_eq!(send_touches(&mut router, &mut owner, &[(3, ctk::PointerPhase::Down, [140.0, 400.0]), (4, ctk::PointerPhase::Down, [260.0, 400.0])], next_t(), &active_snap), 2);
+        owner.turn();
+        let l4 = make_layout(4, DisplayRotation::R180, portrait);
+        let mut two_rest_turn = Vec::new();
+        router.store_layout(l4.clone(), next_t(), |a| two_rest_turn.push(a));
+        assert_eq!(forward_touches(&mut owner, two_rest_turn), 2);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l4) });
+        owner.turn();
+        assert_eq!(send_touches(&mut router, &mut owner, &[(3, ctk::PointerPhase::Up, [140.0, 400.0]), (4, ctk::PointerPhase::Up, [260.0, 400.0])], next_t(), &active_snap), 0);
+        owner.settle(32);
+        assert_eq!(path_count(&owner), 1, "resting two fingers at a turn must not trigger two-finger undo");
+
+        active_snap = make_snap(4);
+        let before_pan = owner.session().camera().translation;
+        assert_eq!(send_touches(&mut router, &mut owner, &[(5, ctk::PointerPhase::Down, [140.0, 400.0]), (6, ctk::PointerPhase::Down, [240.0, 400.0])], next_t(), &active_snap), 2);
+        assert_eq!(send_touches(&mut router, &mut owner, &[(5, ctk::PointerPhase::Move, [190.0, 460.0]), (6, ctk::PointerPhase::Move, [290.0, 460.0])], next_t(), &active_snap), 2);
+        owner.turn();
+        let after_pan_pre_turn = owner.session().camera().translation;
+        assert!((after_pan_pre_turn[0] - before_pan[0]).hypot(after_pan_pre_turn[1] - before_pan[1]) > 20.0, "two-finger pan moved camera");
+        let m_before = owner.session().camera().document_to_surface();
+        let doc_origin_glass_before = [m_before[4], m_before[5]];
+        let l5 = make_layout(5, DisplayRotation::R0, portrait);
+        let mut pan_turn = Vec::new();
+        router.store_layout(l5.clone(), next_t(), |a| pan_turn.push(a));
+        assert_eq!(forward_touches(&mut owner, pan_turn), 2);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l5) });
+        owner.turn();
+        assert_eq!(send_touches(&mut router, &mut owner, &[(5, ctk::PointerPhase::Move, [300.0, 700.0]), (6, ctk::PointerPhase::Up, [350.0, 700.0])], next_t(), &active_snap), 0);
+        assert_eq!(send_touches(&mut router, &mut owner, &[(5, ctk::PointerPhase::Up, [300.0, 700.0])], next_t(), &active_snap), 0);
+        owner.settle(32);
+        let m_after = owner.session().camera().document_to_surface();
+        let doc_origin_glass_after = [m_after[4], m_after[5]];
+        let expected_180 = [portrait[0] as f32 - doc_origin_glass_before[0], portrait[1] as f32 - doc_origin_glass_before[1]];
+        assert!((doc_origin_glass_after[0] - expected_180[0]).abs() < 2.0 && (doc_origin_glass_after[1] - expected_180[1]).abs() < 2.0, "two-finger pan must be kept across turn (not rolled back)");
+
+        active_snap = make_snap(5);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert_eq!(path_count(&owner), 0, "one Undo removes the kept finger stroke");
+
+        let keep_view_t = next_t();
+        owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+            route: ctk_runtime::router::ContactRoute::Direct,
+            id: 91,
+            phase: ContactPhase::Down,
+            position_physical: [120.0, 300.0],
+            time: InputTimestamp::same(keep_view_t),
+            cancel_reason: layer_ui::TouchCancelReason::Rollback,
+            navigation_only: false,
+        }]));
+        owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+            route: ctk_runtime::router::ContactRoute::Direct,
+            id: 91,
+            phase: ContactPhase::Move,
+            position_physical: [220.0, 360.0],
+            time: InputTimestamp::same(next_t()),
+            cancel_reason: layer_ui::TouchCancelReason::Rollback,
+            navigation_only: false,
+        }]));
+        owner.turn();
+        owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+            route: ctk_runtime::router::ContactRoute::Direct,
+            id: 91,
+            phase: ContactPhase::Cancel,
+            position_physical: [220.0, 360.0],
+            time: InputTimestamp::same(next_t()),
+            cancel_reason: layer_ui::TouchCancelReason::KeepView,
+            navigation_only: false,
+        }]));
+        owner.settle(32);
+        assert_eq!(path_count(&owner), 0, "KeepView (pen landing outside palm zone) must still roll back finger stroke");
+
+        let color_before = owner.session().state().brush.color;
+        let hold_t = next_t();
+        assert_eq!(send_touches(&mut router, &mut owner, &[(7, ctk::PointerPhase::Down, [195.0, 420.0])], hold_t, &active_snap), 1);
+        owner.turn();
+        let l6 = make_layout(6, DisplayRotation::R90, landscape);
+        let mut hold_turn = Vec::new();
+        router.store_layout(l6.clone(), hold_t + 300_000_000, |a| hold_turn.push(a));
+        assert_eq!(forward_touches(&mut owner, hold_turn), 1);
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l6) });
+        owner.clock.advance_ms(600);
+        owner.settle(32);
+        assert_eq!(owner.session().state().brush.color, color_before, "resting finger cancelled by turn must not pick eyedropper color");
+        assert!(owner.session().state().color_picker.preview.is_none(), "resting finger cancelled by turn must not open eyedropper");
     }
 
     #[test]

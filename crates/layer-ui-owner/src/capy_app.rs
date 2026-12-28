@@ -861,6 +861,7 @@ fn to_touch_cancel_reason(reason: ctk_runtime::router::TouchCancelReason) -> lay
     match reason {
         ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
         ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
+        ctk_runtime::router::TouchCancelReason::Turn => layer_ui::TouchCancelReason::Turn,
     }
 }
 
@@ -1102,6 +1103,9 @@ impl ContentEventSink for CapyContentSink {
             })),
             RoutedContentEvent::Blur => {
                 self.owner.send(OwnerMsg::Blur);
+            }
+            RoutedContentEvent::EndHeldPens => {
+                self.owner.send(OwnerMsg::EndHeldPens);
             }
             RoutedContentEvent::ContentGeometry { layout } => {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
@@ -2720,7 +2724,7 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = presented_menu().unwrap();
         assert_ne!(before_resize.generation, menu_a.generation);
-        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(ctk_runtime::state::DisplayRotation::R0), placement: None })).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), rotation: Some(ctk_runtime::state::DisplayRotation::R0), placement: None })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");

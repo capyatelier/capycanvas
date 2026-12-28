@@ -154,7 +154,6 @@ pub struct ShellLayout {
     pub display_id: u64,
     pub rotation: Option<DisplayRotation>,
     pub placement: Option<DisplayPlacement>,
-    pub buffer_transform: DisplayRotation,
     pub screen: Option<ScreenMetrics>,
 }
 
@@ -207,10 +206,11 @@ impl ShellLayout {
         let initial = !prev.configured && prev.geometry_epoch == 0;
         let turned = !initial && (prev.display_id != self.display_id || prev.rotation != self.rotation);
         let scale_changed = !initial && ctk::OutputScale::new(prev.scale) != ctk::OutputScale::new(self.scale);
+        let base = prev.turned_at.max(self.turned_at);
         let turned_at = if turned || scale_changed {
-            prev.turned_at.max(self.geometry_epoch)
+            base.max(self.geometry_epoch)
         } else {
-            prev.turned_at
+            base
         };
         (turned, turned_at)
     }
@@ -262,7 +262,6 @@ impl Default for ShellLayout {
             display_id: 0,
             rotation: Some(DisplayRotation::R0),
             placement: None,
-            buffer_transform: DisplayRotation::R0,
             screen: None,
         }
     }
@@ -756,7 +755,7 @@ impl UiOwned {
         scrolls: &ctk_scene::ScrollTree,
         transforms: &ctk_scene::TransformTree,
     ) -> bool {
-        self.present_frame_with_motion(frame, scrolls, transforms, |_| false, frame.configure_generation)
+        self.present_frame_with_motion(frame, scrolls, transforms, |_| false)
     }
 
     pub(crate) fn sample_frame_with_motion(
@@ -765,9 +764,9 @@ impl UiOwned {
         scrolls: &ctk_scene::ScrollTree,
         transforms: &ctk_scene::TransformTree,
         coasting: impl Fn(ScrollAreaKey) -> bool,
-        geometry_generation: u64,
         prev: Option<&PresentedHitSnapshot>,
     ) -> Option<SampledPresentation> {
+        let geometry_generation = frame.configure_generation;
         let sampled = || frame.direct_scroll_targets.iter().map(|target| ctk::PresentedScroll {
             key: target.key,
             offset_y: scrolls.get(target.scroll_id).map_or(target.offset_y, |node| target.axis.along(node.offset.current())),
@@ -846,7 +845,6 @@ impl UiOwned {
         scrolls: &ctk_scene::ScrollTree,
         transforms: &ctk_scene::TransformTree,
         coasting: impl Fn(ScrollAreaKey) -> bool,
-        geometry_generation: u64,
     ) -> bool {
         let prev = self.presented_hits.load();
         self.sample_frame_with_motion(
@@ -854,7 +852,6 @@ impl UiOwned {
             scrolls,
             transforms,
             coasting,
-            geometry_generation,
             Some(&prev),
         )
         .is_some_and(|sampled| self.install_presented(sampled))
@@ -1188,7 +1185,6 @@ pub struct SurfaceConfigure {
     pub resizing: bool,
     pub input_ns: u64,
     pub chrome: WindowChromeState,
-    pub display_id: u64,
     pub rotation: Option<DisplayRotation>,
     pub placement: Option<DisplayPlacement>,
 }
@@ -1201,7 +1197,7 @@ impl SurfaceConfigure {
     pub fn from_layout(layout: &ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> Self {
         Self { generation: layout.geometry_epoch, serial, size: layout.size,
             scale: layout.scale, resizing, input_ns, chrome: layout.window_chrome(),
-            display_id: layout.display_id, rotation: layout.rotation, placement: layout.placement }
+            rotation: layout.rotation, placement: layout.placement }
     }
 }
 
@@ -1809,7 +1805,6 @@ mod tests {
         assert_eq!(R270.delta_to(R0), 1);
         let layout = ShellLayout { display_id: 42, rotation: Some(R270), ..ShellLayout::default() };
         let cfg = SurfaceConfigure::from_layout(&layout, 7, false, 99);
-        assert_eq!(cfg.display_id, 42);
         assert_eq!(cfg.rotation, Some(R270));
         let unknown = ShellLayout { display_id: 43, rotation: None, ..ShellLayout::default() };
         assert_eq!(SurfaceConfigure::from_layout(&unknown, 8, false, 100).rotation, None);

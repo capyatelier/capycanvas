@@ -2,7 +2,7 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ash::{khr, vk};
 use parking_lot::{Mutex, MutexGuard};
@@ -39,7 +39,6 @@ pub(crate) struct NativeSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
-    pre_transform: AtomicU32,
     retain_contents: AtomicBool,
     use_present_queue: AtomicBool,
     #[cfg(windows)]
@@ -59,7 +58,6 @@ impl NativeSurface {
             raw,
             functor,
             instance: Arc::clone(&instance.shared),
-            pre_transform: AtomicU32::new(vk::SurfaceTransformFlagsKHR::IDENTITY.as_raw()),
             retain_contents: AtomicBool::new(false),
             use_present_queue: AtomicBool::new(false),
             #[cfg(windows)]
@@ -79,22 +77,11 @@ impl NativeSurface {
         self.raw
     }
 
-    pub fn pre_rotate(&self, adapter: &crate::vulkan::Adapter) -> Result<u32, vk::Result> {
+    pub fn supports_identity_transform(&self, adapter: &crate::vulkan::Adapter) -> Result<bool, vk::Result> {
         let caps = unsafe {
             self.functor.get_physical_device_surface_capabilities(adapter.raw, self.raw)?
         };
-        let turns = match caps.current_transform {
-            vk::SurfaceTransformFlagsKHR::ROTATE_90 => 1,
-            vk::SurfaceTransformFlagsKHR::ROTATE_180 => 2,
-            vk::SurfaceTransformFlagsKHR::ROTATE_270 => 3,
-            _ => 0,
-        };
-        self.set_pre_rotation(turns);
-        Ok(turns)
-    }
-
-    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
-        self.pre_transform.store(1 << (clockwise_quarter_turns % 4), Ordering::Relaxed);
+        Ok(caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY))
     }
 }
 
@@ -293,7 +280,7 @@ impl Surface for NativeSurface {
             .image_array_layers(config.extent.depth_or_array_layers)
             .image_usage(conv::map_texture_usage(config.usage))
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(vk::SurfaceTransformFlagsKHR::from_raw(self.pre_transform.load(Ordering::Relaxed)))
+            .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
             .composite_alpha(conv::map_composite_alpha_mode(config.composite_alpha_mode))
             .present_mode(conv::map_present_mode(config.present_mode))
             .clipped(true)

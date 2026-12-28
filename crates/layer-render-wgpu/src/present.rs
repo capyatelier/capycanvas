@@ -87,6 +87,27 @@ impl OverviewPlacement {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+pub fn surface_supports_identity_transform(
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+) -> Result<bool, String> {
+    match unsafe { (surface.as_hal::<wgpu::hal::api::Vulkan>(), adapter.as_hal::<wgpu::hal::api::Vulkan>()) } {
+        (Some(surface), Some(adapter)) => surface
+            .supports_identity_transform(&adapter)
+            .map_err(|error| error.to_string()),
+        _ => Ok(true),
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+pub fn surface_supports_identity_transform(
+    _surface: &wgpu::Surface<'_>,
+    _adapter: &wgpu::Adapter,
+) -> Result<bool, String> {
+    Ok(true)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TargetRetention {
     #[default]
@@ -1775,21 +1796,20 @@ impl ViewportPresenter {
         self.min_held_generation = generation;
     }
 
-    pub fn has_compatible_held(&self, renderer: &WgpuRasterizer, physical: [u32; 2], quarter_turns: u32, min_generation: u64) -> bool {
-        let view = ViewState {
-            width_px: physical[0].max(1),
-            height_px: physical[1].max(1),
-            document_to_surface: [1., 0., 0., 1., 0., 0.],
-        };
-        let size = Self::buffer_extent(view, quarter_turns);
+    fn eligible_held(&self, renderer: &WgpuRasterizer, physical: [u32; 2], quarter_turns: u32, min_generation: u64) -> Option<&crate::HeldCanvas> {
+        let size = display_geometry::physical_to_buffer_extent(physical, quarter_turns);
         let presented = self.presented_drawing.is_some_and(|drawing| {
             drawing.showing && drawing.document == renderer.presentation.document
         });
-        self.held.as_ref().is_some_and(|held| {
+        self.held.as_ref().filter(|held| {
             held.canvas.is_some()
                 && held.compatible(&renderer.device, size, self.format, self.color, quarter_turns, min_generation)
                 && held.covers(renderer.presentation.document, presented)
         })
+    }
+
+    pub fn has_compatible_held(&self, renderer: &WgpuRasterizer, physical: [u32; 2], quarter_turns: u32, min_generation: u64) -> bool {
+        self.eligible_held(renderer, physical.map(|n| n.max(1)), quarter_turns, min_generation).is_some()
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) -> bool {
@@ -2710,8 +2730,8 @@ impl ViewportPresenter {
         }
         Ok(Some(texture))
     }
-    pub fn buffer_extent(view:ViewState, quarter_turns:u32)->[u32;2] {
-        if quarter_turns.is_multiple_of(2) {[view.width_px,view.height_px]} else {[view.height_px,view.width_px]}
+    pub fn buffer_extent(view: ViewState, quarter_turns: u32) -> [u32; 2] {
+        display_geometry::physical_to_buffer_extent([view.width_px, view.height_px], quarter_turns)
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_glass(&mut self, renderer: &WgpuRasterizer, encoder: &mut wgpu::CommandEncoder, view: ViewState, artwork: Option<&wgpu::RenderPipeline>,
@@ -3179,24 +3199,24 @@ impl ViewportPresenter {
         Ok(())
     }
     fn prepare_held(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, view:ViewState)->Result<Option<Option<crate::pixel_rect::PixelRect>>,GpuRasterError> {
-        let presented=self.presented_drawing.is_some_and(|drawing|drawing.showing && drawing.document==renderer.presentation.document);
-        let size = Self::buffer_extent(view, self.quarter_turns);
-        if self.held_fade_started_ns.is_some() {
+        if self.held_fade_started_ns.is_some() || !self.recipes.transition.pipeline.ready() {
             return Ok(None);
         }
         let margin = self.backdrop_margin().unwrap_or(0) as f32;
-        let Some(held)=self.held.as_ref().filter(|held| {
-            held.canvas.is_some()
-                && held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns, self.min_held_generation)
-                && held.covers(renderer.presentation.document, presented)
-                && self.recipes.transition.pipeline.ready()
-        }) else {return Ok(None);};
-        let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
-        let uploaded=draw.update(&mut self.uploads,encoder,layer_render::CanvasFade {drawing:Some(1.),navigator:held.navigator.as_ref().map(|_|1.)},margin);
+        let Some(held) = self.eligible_held(renderer, [view.width_px, view.height_px], self.quarter_turns, self.min_held_generation) else {
+            return Ok(None);
+        };
+        let navigator = held.navigator.as_ref().map(|(_, rect)| *rect);
+        let new_draw = self.held_draw.is_none().then(|| crate::present_transition::TransitionDraw::new(&renderer.device, &self.recipes.transition, held));
+        let draw = match new_draw {
+            Some(new) => self.held_draw.insert(new),
+            None => self.held_draw.as_mut().unwrap(),
+        };
+        let uploaded = draw.update(&mut self.uploads, encoder, layer_render::CanvasFade { drawing: Some(1.), navigator: navigator.map(|_| 1.) }, margin);
         self.uploads.finish_raw(encoder);
         uploaded?;
-        held.retain_until_complete(&renderer.device,encoder);
-        Ok(Some(held.navigator.as_ref().map(|(_,rect)|*rect)))
+        self.held.as_ref().unwrap().retain_until_complete(&renderer.device, encoder);
+        Ok(Some(navigator))
     }
     pub fn adopt_held(&mut self, held:Option<crate::HeldCanvas>) {
         self.held=held.filter(|held|held.device==*self.transition_device && held.format==self.format && held.encoding==self.color);
@@ -3610,11 +3630,7 @@ impl ViewportPresenter {
             )?;
         }
         self.overviews_changed = false;
-        let extent = if self.quarter_turns.is_multiple_of(2) {
-            [view.width_px, view.height_px]
-        } else {
-            [view.height_px, view.width_px]
-        };
+        let extent = Self::buffer_extent(view, self.quarter_turns);
         let reveal_damage=crate::present_damage::fill_reveal(self.fill_reveal,renderer.fill_reveal,view,self.quarter_turns);
         let target_displayed = !overview_only && self.retention == TargetRetention::Kept && self.target_displayed;
         let (mut regions, full, content_damage, moved, base_chrome_damage, elevated_chrome_damage) = if !overview_only {

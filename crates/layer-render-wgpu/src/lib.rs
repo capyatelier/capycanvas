@@ -8,7 +8,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 #![cfg_attr(test, allow(unused_must_use))]
 
-pub use display_geometry::OutputScale;
+pub use display_geometry::{DrawableTarget, OutputScale};
 
 pub mod native_tiles;
 pub mod snapshot;
@@ -196,6 +196,7 @@ mod source_thumbnails;
 pub use present::{
     OverviewPlacement, PaperCopyRegion, PresentedCanvasFrame, PresentedPaperCopy, TargetRetention,
     ViewportPresenter, copy_presented_paper, presented_paper_copy_region,
+    surface_supports_identity_transform,
 };
 pub use present_screen::ScreenCheck;
 

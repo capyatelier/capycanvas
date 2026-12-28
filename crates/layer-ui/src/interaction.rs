@@ -369,6 +369,7 @@ pub enum TouchCancelReason {
     #[default]
     Rollback,
     KeepView,
+    Turn,
 }
 
 #[derive(Clone)]

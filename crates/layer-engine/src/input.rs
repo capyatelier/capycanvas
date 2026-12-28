@@ -103,10 +103,16 @@ impl PenInput {
                     }
                     self.contacts[slot]=Some(event);
                 },
-                PenPhase::Up|PenPhase::Cancel => if let Some(slot)=contact
+                PenPhase::Up => if let Some(slot)=contact
                     && let Some(previous)=self.contacts[slot].take()
                 {
                     event.timestamp_ns=event.timestamp_ns.max(previous.timestamp_ns);
+                },
+                PenPhase::Cancel => if let Some(slot)=contact
+                    && let Some(previous)=self.contacts[slot].take()
+                {
+                    event=PenEvent {phase:PenPhase::Cancel,sequence:event.sequence,
+                        timestamp_ns:event.timestamp_ns.max(previous.timestamp_ns),..previous};
                 },
                 PenPhase::Hover=>{},
             }
@@ -593,6 +599,28 @@ mod tests {
         let cancel=input.filter(release).unwrap();
         assert_eq!(cancel,PenEvent {phase:PenPhase::Cancel,sequence:release.sequence,timestamp_ns:release.timestamp_ns,..down});
         assert!(input.filter(release).is_none());
+    }
+
+    #[test]
+    fn finite_cancel_uses_last_accepted_position_not_incoming_coordinates() {
+        let mut input = PenInput::default();
+        let down = PenEvent {
+            surface_position: Point { x: 780.0, y: 1101.0 },
+            ..crate::test_support::event(1, PenPhase::Down, 780.0)
+        };
+        let moved = PenEvent {
+            surface_position: Point { x: 809.0, y: 1101.0 },
+            ..crate::test_support::event(2, PenPhase::Move, 809.0)
+        };
+        assert_eq!(input.filter(down), Some(down));
+        assert_eq!(input.filter(moved), Some(moved));
+        let bogus_cancel = PenEvent {
+            surface_position: Point { x: 791.0, y: 1459.0 },
+            ..crate::test_support::event(3, PenPhase::Cancel, 791.0)
+        };
+        let filtered = input.filter(bogus_cancel).unwrap();
+        assert_eq!(filtered.phase, PenPhase::Cancel);
+        assert_eq!(filtered.surface_position, moved.surface_position);
     }
 
     #[test]

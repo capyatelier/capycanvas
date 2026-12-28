@@ -250,14 +250,11 @@ impl Surface {
         )
     }
 
-    /// Select the native surface's current rotation for the next configure.
-    /// Returns clockwise quarter turns. The caller must rotate its rendering
-    /// and swap the configured width/height for odd quarter turns.
-    /// Non-native swapchains retain the identity transform.
-    pub fn pre_rotate(&self, adapter: &Adapter) -> Result<u32, vk::Result> {
+    /// Returns whether the native surface supports the identity pre-transform.
+    pub fn supports_identity_transform(&self, adapter: &Adapter) -> Result<bool, vk::Result> {
         match self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
-            Some(surface) => surface.pre_rotate(adapter),
-            None => Ok(0),
+            Some(surface) => surface.supports_identity_transform(adapter),
+            None => Ok(true),
         }
     }
 
@@ -271,12 +268,6 @@ impl Surface {
         self.swapchain.read().as_ref()
             .and_then(|swapchain| swapchain.as_any().downcast_ref::<swapchain::NativeSwapchain>())
             .map_or_else(Vec::new, |swapchain| swapchain.past_presentation_timings())
-    }
-
-    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
-        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
-            surface.set_pre_rotation(clockwise_quarter_turns);
-        }
     }
 
     pub fn set_retain_contents(&self, retain: bool) {

@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub use layer_render_wgpu::OutputScale;
+pub use layer_render_wgpu::{DrawableTarget, OutputScale};
 use layer_render_wgpu::SdrSurfaceColor;
 
 use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::FrameFeedback};
@@ -142,11 +142,20 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     ) {}
     fn on_offscreen_present(&mut self, _extent: [u32; 2]) {}
     fn on_surface_configured(&mut self) {}
-    fn attached(&self) -> bool {
-        true
+    fn drawable_target(&self) -> Option<DrawableTarget> {
+        Some(DrawableTarget::default())
+    }
+    fn set_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+    fn check_identity_transform(
+        &self,
+        _surface: &wgpu::Surface<'_>,
+        _adapter: &wgpu::Adapter,
+    ) -> Result<(), String> {
+        Ok(())
     }
     fn present_if_permitted(
         &mut self,
+        _expected: DrawableTarget,
         _handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
     ) -> Option<Result<bool, String>> {
         None
@@ -174,9 +183,6 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     fn watching_display(&self) -> bool;
     fn set_clock(&mut self, clock: Arc<FrameClock>);
     fn has_viewport(&self) -> bool;
-    fn buffer_quarter_turns(&self) -> u32 {
-        0
-    }
     fn geometry(&mut self, geometry: Geometry) -> bool;
     fn initial_commit(&self);
     fn launch_frame(&self, completion: Arc<LaunchCompletion>);

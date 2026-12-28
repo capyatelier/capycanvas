@@ -1531,7 +1531,7 @@ pub(crate) mod tests {
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
             UiMsg::Snapshot(Arc::new(2)),
-            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0), placement: None }),
+            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), rotation: Some(DisplayRotation::R0), placement: None }),
             UiMsg::Snapshot(Arc::new(3)),
             touch_move(1, 1.0, 10),
             touch_move(2, 2.0, 11),
@@ -2230,10 +2230,10 @@ pub(crate) mod tests {
         assert!(shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
         assert!(!shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
-        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5), 0));
-        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5), 0));
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5)));
+        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5)));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: true }]);
-        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |_| false, 0));
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |_| false));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
         ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -2671,7 +2671,7 @@ pub(crate) mod tests {
         for generation in 1..=2 {
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure { generation, serial: generation as u32,
                 size: SurfaceSize::Logical([640, 480]), scale: 1.0, resizing: false, input_ns: 0,
-                chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0),
+                chrome: WindowChromeState::default(), rotation: Some(DisplayRotation::R0),
                 placement: None,
             })).unwrap();
             let _ = sync_ui_barrier(&ui_tx);

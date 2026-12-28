@@ -575,10 +575,9 @@ cargo test --manifest-path vendor/wgpu-hal/Cargo.toml --features vulkan --lib \
   --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"'
 ```
 
-`wgpu-vulkan-shell-pre-rotation.patch` lets a host set a Vulkan surface's
-pre-transform from the shell's buffer transform instead of querying
-`currentTransform`. The next swapchain is created in that orientation, so the
-compositor can show it without a rotation pass.
+`wgpu-vulkan-shell-pre-rotation.patch` is retained as the historical context
+for `wgpu-vulkan-past-presentation-timing.patch` and is reversed by
+`wgpu-vulkan-identity-transform.patch`.
 
 `wgpu-vulkan-past-presentation-timing.patch` lets a host tag the next present
 with a `VK_GOOGLE_display_timing` id and read back the actual present times of
@@ -601,6 +600,11 @@ presentation credit. Discarding after submission latches `Outdated` while
 preserving any stronger error; unsubmitted shared-present acquires stay on
 their once-acquired path. The swapchain tests above cover both state
 transitions and a real headless buffered acquire/drop loop.
+
+`wgpu-vulkan-identity-transform.patch` removes the mutating Vulkan pre-rotation
+query/setter, keeps swapchain `pre_transform` at `IDENTITY`, and exposes a
+read-only `supports_identity_transform` capability check on `NativeSurface` so
+Android can require identity pre-transform without mutating surface state.
 
 Android uses shared presentation for retained SDR and HDR ink when the driver
 supports it; other drivers use FIFO ink with a frame latency of one. Camera

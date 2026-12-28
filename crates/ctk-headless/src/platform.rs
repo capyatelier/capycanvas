@@ -678,7 +678,6 @@ impl ShellBridge {
                 display_id: 0,
                 rotation: Some(self.window.rotation),
                 placement: None,
-                buffer_transform: Default::default(),
                 screen: None,
             },
             input_ns,

@@ -4,11 +4,11 @@ use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
-use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+use layer_canvas_host::surface::{CanvasParent, CanvasSurface, DrawableTarget, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
 use layer_core::color::RgbSpace;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub fn platform() -> CanvasPlatform {
@@ -39,7 +39,6 @@ pub fn platform() -> CanvasPlatform {
 pub struct AndroidCanvasParent {
     pub window: Arc<NativeWindow>,
     pub frame_timeline: Arc<FrameTimeline>,
-    pub buffer_quarter_turns: Arc<AtomicU32>,
 }
 
 impl CanvasParent for AndroidCanvasParent {
@@ -47,7 +46,6 @@ impl CanvasParent for AndroidCanvasParent {
         let surface = AndroidCanvasSurface {
             window: Arc::clone(&self.window),
             frame_timeline: Arc::clone(&self.frame_timeline),
-            buffer_quarter_turns: Arc::clone(&self.buffer_quarter_turns),
             clock,
             last_geometry: None,
             initial_commit_requested: AtomicBool::new(false),
@@ -62,7 +60,6 @@ impl CanvasParent for AndroidCanvasParent {
 struct AndroidCanvasSurface {
     window: Arc<NativeWindow>,
     frame_timeline: Arc<FrameTimeline>,
-    buffer_quarter_turns: Arc<AtomicU32>,
     clock: Arc<FrameClock>,
     last_geometry: Option<Geometry>,
     initial_commit_requested: AtomicBool,
@@ -87,16 +84,33 @@ impl CanvasSurface for AndroidCanvasSurface {
         self.window.target()
     }
 
-    fn attached(&self) -> bool {
-        self.window.attached()
+    fn drawable_target(&self) -> Option<DrawableTarget> {
+        self.window.drawable_target()
+    }
+
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.window.set_wake(wake);
+    }
+
+    fn check_identity_transform(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        adapter: &wgpu::Adapter,
+    ) -> Result<(), String> {
+        if layer_render_wgpu::surface_supports_identity_transform(surface, adapter)? {
+            Ok(())
+        } else {
+            Err("Canvas surface does not support identity pre-transform".into())
+        }
     }
 
     fn present_if_permitted(
         &mut self,
+        expected: DrawableTarget,
         handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
     ) -> Option<Result<bool, String>> {
         let mut result = Ok(());
-        let ok = Arc::clone(&self.window).present_attached(&mut || {
+        let ok = Arc::clone(&self.window).present_if_permitted(expected, &mut || {
             result = handoff(self);
         });
         Some(result.map(|()| ok))
@@ -160,10 +174,6 @@ impl CanvasSurface for AndroidCanvasSurface {
 
     fn has_viewport(&self) -> bool {
         false
-    }
-
-    fn buffer_quarter_turns(&self) -> u32 {
-        self.buffer_quarter_turns.load(Ordering::Acquire)
     }
 
     fn geometry(&mut self, geometry: Geometry) -> bool {

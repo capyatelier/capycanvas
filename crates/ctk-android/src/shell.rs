@@ -1,13 +1,14 @@
 use crate::a11y::AccessibilityState;
-use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
+use crate::host::{Host, Layer, NativeWindow, ShellEvent, host};
 use crate::ime::EditorState;
+use crate::lifecycle::{PublishKind, PublishedView, ViewEvent};
 use ctk_runtime::ime::ImeComposer;
 use crate::looper::{FrameClock, FrameRequests, Looper};
 use crate::pacing::FrameTimeline;
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use crate::services::AndroidServices;
 use content_input::PenPhase;
-use ctk::{KeyModifiers, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities};
+use ctk::{KeyModifiers, OutputScale, PhysicalPx, Point, PointerPhase};
 use ctk_runtime::linux::thread_cpu_ms;
 use ctk_runtime::shell::{AccessibilitySource, ContentSinkSlot, InWindowPopups, InactiveAccessibility, PopupLayers};
 use ctk_runtime::platform::{
@@ -18,19 +19,18 @@ use ctk_runtime::router::{
     ContactInput, InputRouter, InputTimestamp, RouterInput, ScrollMotion, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, DisplayRotation, PinnedPresentation, PopupOpenSpec, PopupSlot, RuntimeCore,
-    ScreenMetrics, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
+    CompMsg, CompSender, PinnedPresentation, PopupOpenSpec, PopupSlot, RuntimeCore,
+    ShellCmd, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::Rect;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 
 pub struct AndroidEmbeddedSurface {
     pub canvas: Arc<NativeWindow>,
     pub frame_timeline: Arc<FrameTimeline>,
-    pub buffer_quarter_turns: Arc<AtomicU32>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
 }
 
@@ -72,7 +72,7 @@ struct AndroidAccessibility {
 
 impl AndroidAccessibility {
     fn new(host: &'static Host, initial: accesskit::TreeUpdate, action: AccessibilityAction, activated: AccessibilityActivated) -> Self {
-        let state = AccessibilityState::new(initial, action, activated, f64::from(host.view().density));
+        let state = AccessibilityState::new(initial, action, activated, f64::from(host.density()));
         let source = state.source();
         let state = Arc::new(Mutex::new(state));
         host.serve_accessibility(&state);
@@ -86,7 +86,7 @@ impl AccessibilityPlatform for AndroidAccessibility {
     }
 
     fn update_tree(&mut self, update: accesskit::TreeUpdate) {
-        let density = f64::from(self.host.view().density);
+        let density = f64::from(self.host.density());
         if self.state.lock().unwrap().update(update, density) {
             self.host.raise_accessibility_events();
         }
@@ -157,10 +157,11 @@ struct AndroidPopupLayers(&'static Host);
 
 impl PopupLayers for AndroidPopupLayers {
     fn place(&self, slot: PopupSlot, rect_logical: Rect, scale: f64) {
+        let PopupSlot::Tooltip = slot;
         let size = [rect_logical.width as u32, rect_logical.height as u32];
         let physical = SurfaceSize::Logical(size).physical_extent(OutputScale::new(scale));
         let origin = [(f64::from(rect_logical.x) * scale).round() as i32, (f64::from(rect_logical.y) * scale).round() as i32];
-        self.0.place(popup_layer(slot), origin, physical, true);
+        self.0.place_tooltip(origin, physical, true);
     }
 }
 
@@ -177,11 +178,9 @@ struct ShellState {
     content: ContentSinkSlot,
     cmd_rx: mpsc::Receiver<ShellCmd>,
     stopped: Arc<AtomicBool>,
-    view: ViewState,
+    visible: bool,
     activity: ctk_runtime::lifecycle::Lifecycle,
     window_focus: crate::lifecycle::WindowFocusState,
-    buffer_quarter_turns: Arc<AtomicU32>,
-    configure_serial: u32,
     popups: InWindowPopups,
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
@@ -197,7 +196,11 @@ struct ShellState {
 
 impl ShellState {
     fn scale(&self) -> f64 {
-        f64::from(self.view.density).max(0.5)
+        self.shared.shell.layout.load().scale
+    }
+
+    fn rotation(&self) -> u32 {
+        self.shared.shell.layout.load().rotation.map_or(0, |r| r.quarter_turns())
     }
 
     fn logical(&self, physical: [f32; 2]) -> [f32; 2] {
@@ -220,73 +223,62 @@ impl ShellState {
         });
     }
 
-    fn apply_view(&mut self, view: ViewState, input_ns: u64) {
-        let previous = std::mem::replace(&mut self.view, view);
-        self.buffer_quarter_turns.store(view.buffer_quarter_turns, Ordering::Release);
-        if previous.visible != view.visible {
-            self.publish_lifecycle();
-        }
-        if crate::lifecycle::publishes_layout(previous != view, view.visible, view.physical) {
-            self.publish_layout(input_ns);
+    fn apply_view(&mut self, event: ViewEvent, input_ns: u64) {
+        match event {
+            ViewEvent::Revoked { bound, detached } => {
+                let prev = self.shared.shell.layout.load_full();
+                if prev.turned_at < bound {
+                    let mut fenced = (*prev).clone();
+                    fenced.turned_at = bound;
+                    self.shared.shell.layout.store(Arc::new(fenced));
+                }
+                if detached {
+                    if std::mem::replace(&mut self.visible, false) {
+                        self.publish_lifecycle(self.scale());
+                    }
+                    self.close_popup(PopupSlot::Tooltip, None, true);
+                }
+            }
+            ViewEvent::Published(published) => {
+                let incoming_scale = f64::from(published.sample.density).max(0.5);
+                if !std::mem::replace(&mut self.visible, true) {
+                    self.publish_lifecycle(incoming_scale);
+                }
+                self.publish_layout(published, input_ns);
+            }
         }
     }
 
-    fn publish_lifecycle(&mut self) {
-        let state = crate::lifecycle::presented(self.activity, self.view.visible);
+    fn publish_lifecycle(&mut self, scale: f64) {
+        let state = crate::lifecycle::presented(self.activity, self.visible);
         let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
-        let scale = self.scale() as f32;
+        let scale = scale as f32;
         self.route_input(RouterInput::Lifecycle { state, scale, time });
         if let Some(focused) = self.window_focus.sync(state) {
             self.route_input(RouterInput::WindowFocus { focused, scale, time });
         }
     }
 
-    fn publish_layout(&mut self, input_ns: u64) {
-        let physical = self.view.physical;
-        let scale = self.scale();
-        if !self.last_exclusions.is_empty() && scale.to_bits() != self.last_exclusion_scale.to_bits() {
-            self.last_exclusion_scale = scale;
-            self.host.set_system_gesture_exclusions(&self.last_exclusions, scale);
+    fn publish_layout(&mut self, published: PublishedView, input_ns: u64) {
+        let prev = self.shared.shell.layout.load_full();
+        let layout = published.to_shell_layout(self.visible);
+        if !self.last_exclusions.is_empty() && layout.scale.to_bits() != self.last_exclusion_scale.to_bits() {
+            self.last_exclusion_scale = layout.scale;
+            self.host.set_system_gesture_exclusions(&self.last_exclusions, layout.scale);
         }
-        self.host.place(Layer::Canvas, [0, 0], physical, true);
-        self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
-        let previous = self.shared.shell.layout.load();
-        let layout = ShellLayout {
-            geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
-            size: SurfaceSize::Physical(physical),
-            scale,
-            refresh_hz: f64::from(self.view.refresh_hz).max(1.0),
-            maximized: true,
-            fullscreen: true,
-            tiled: TiledEdges::default(),
-            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
-            activated: self.view.visible,
-            configured: true,
-            rotation: Some(DisplayRotation::from_quarter_turns(self.view.rotation_quarter_turns)),
-            buffer_transform: DisplayRotation::from_quarter_turns(self.view.buffer_quarter_turns),
-            insets: crate::insets::window_insets(
-                crate::insets::RawInsets {
-                    safe_area_px: self.view.safe_area_px,
-                    cutout_px: self.view.cutout_px,
-                    system_bars_px: self.view.system_bars_px,
-                    keyboard_px: self.view.keyboard_px,
-                    corners_px: self.view.corners_px,
-                    system_gestures_px: self.view.system_gestures_px,
-                    system_bars_visible: self.view.system_bars_visible,
-                    status_bar_top_px: self.view.status_bar_top_px,
-                },
-                scale,
-            ),
-            screen: Some(ScreenMetrics { extent: physical, ppi: None, physical_ppi: None }),
-            display_density: ctk::DisplayDensity::from_android_dpi(self.view.xdpi, self.view.ydpi, scale),
-            ..ShellLayout::default()
-        };
         self.content.sync(&self.shared);
         let sink = self.content.sink();
         let layout = self.router.store_layout(layout, input_ns, |action| {
             ctk_runtime::router::dispatch_content_action(sink, action);
         });
-        let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
+        if layout.turned_at > prev.turned_at {
+            self.pen_normalizer.reset();
+            self.trackpad.reset();
+        }
+        if published.kind != PublishKind::Metrics {
+            self.close_popup(PopupSlot::Tooltip, None, true);
+        }
+        let configure = SurfaceConfigure::from_layout(&layout, 0, false, input_ns);
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         self.content.send_geometry(&self.shared);
@@ -306,7 +298,7 @@ impl ShellState {
         }
         let previous = popup.take();
         self.popups.close(slot);
-        self.host.place(popup_layer(slot), [0, 0], [1, 1], false);
+        self.host.place_tooltip([0, 0], [1, 1], false);
         if let Some(previous) = previous {
             let _ = self.comp_tx.send(CompMsg::PopupClose { slot, generation: previous.generation });
             if notify_ui {
@@ -377,7 +369,7 @@ impl ShellState {
                 ShellEvent::TouchSettings => self.services.touch_settings_changed(),
                 ShellEvent::Appearance => self.services.appearance_changed(),
                 ShellEvent::Focus(focused) => {
-                    let state = crate::lifecycle::presented(self.activity, self.view.visible);
+                    let state = crate::lifecycle::presented(self.activity, self.visible);
                     if let Some(effective) = self.window_focus.set_focus(focused, state) {
                         if !effective { self.trackpad.reset(); }
                         let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
@@ -391,16 +383,39 @@ impl ShellState {
                 }),
                 ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)) => {
                     self.activity = state;
-                    self.publish_lifecycle();
+                    self.publish_lifecycle(self.scale());
                 }
                 ShellEvent::Platform(event) => event.publish(&self.shared, &self.comp_tx, &self.ui_tx),
             }
         }
     }
 
+    fn end_contacts_for_turn(&mut self, receipt_ns: u64) {
+        self.content.sync(&self.shared);
+        let sink = self.content.sink();
+        self.router.end_contacts_for_turn(receipt_ns, |action| {
+            ctk_runtime::router::dispatch_content_action(sink, action);
+        });
+        self.pen_normalizer.reset();
+        self.trackpad.reset();
+    }
+
     fn route_motion(&mut self, event: &MotionEvent, pinned: Option<PinnedPresentation>) {
         let action = event.action();
         let flags = event.flags();
+        if !motion::rotation_matches(event.display_rotation, self.rotation()) {
+            for pointer in 0..event.pointer_count() {
+                if motion::tool(event.tool_type(pointer)) == Tool::Mouse
+                    && let Some(contact) = motion::mouse_contact(action, flags, pointer)
+                {
+                    self.mouse_buttons = motion::mouse_buttons(contact, event.button_state());
+                }
+            }
+            if self.router.has_live_contacts() || self.pen_normalizer.is_active() || self.trackpad.is_active() {
+                self.end_contacts_for_turn(event.receipt_ns);
+            }
+            return;
+        }
         let modifiers = motion::modifiers(event.meta_state());
         let scale = self.scale() as f32;
         if motion::is_trackpad_gesture(event.classification) || self.trackpad.is_active() {
@@ -534,6 +549,8 @@ impl ShellState {
     ) {
         let pos = self.logical(sample.position);
         let scale = self.scale() as f32;
+        self.content.sync(&self.shared);
+        let sink = self.content.sink();
         motion::mouse_inputs(
             &mut self.mouse_buttons,
             contact,
@@ -542,7 +559,11 @@ impl ShellState {
             scale,
             modifiers,
             sample.time_ns,
-            |input| self.route_input_pinned(input, pinned),
+            |input| {
+                self.router.handle_pinned(input, pinned, |action| {
+                    ctk_runtime::router::dispatch_content_action(sink, action);
+                });
+            },
         );
     }
 }
@@ -567,8 +588,14 @@ fn spawn_shell_thread(
             };
             let requests = Arc::new(FrameRequests::new(Arc::clone(&looper)));
             let timeline = Arc::new(FrameTimeline::default());
-            let view = host.connect(looper.clone(), Arc::clone(&shared));
-            let clock = match FrameClock::new(Arc::clone(&shared), comp_tx.clone(), Arc::clone(&requests), Arc::clone(&timeline), view.refresh_hz) {
+            let (initial, bound, attached) = match host.connect(looper.clone(), Arc::clone(&shared)) {
+                Ok(initial) => initial,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let clock = match FrameClock::new(Arc::clone(&shared), comp_tx.clone(), Arc::clone(&requests), Arc::clone(&timeline), initial.sample.refresh_hz) {
                 Ok(clock) => clock,
                 Err(error) => {
                     host.disconnect();
@@ -579,20 +606,18 @@ fn spawn_shell_thread(
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let stopped = Arc::new(AtomicBool::new(false));
             let canvas = host.window(Layer::Canvas);
-            let buffer_quarter_turns = Arc::new(AtomicU32::new(view.buffer_quarter_turns));
             let services = Arc::new(AndroidServices::new(host));
             let ready = ShellReady {
                 embedded: AndroidEmbeddedSurface {
                     surface_lease: Arc::clone(&canvas) as Arc<dyn std::any::Any + Send + Sync>,
                     canvas,
                     frame_timeline: timeline,
-                    buffer_quarter_turns: Arc::clone(&buffer_quarter_turns),
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),
                 shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
                 services: Arc::clone(&services) as Arc<dyn ctk_runtime::services::PlatformServices>,
-                initial_scale: f64::from(view.density).max(0.5),
-                form_factor: FormFactor::from_smallest_display_width(view.smallest_display_dp),
+                initial_scale: f64::from(initial.sample.density).max(0.5),
+                form_factor: FormFactor::from_smallest_display_width(initial.sample.smallest_display_dp()),
             };
             let activity = shared.shell.lifecycle();
             let mut state = ShellState {
@@ -604,11 +629,9 @@ fn spawn_shell_thread(
                 content,
                 cmd_rx,
                 stopped,
-                view: ViewState::default(),
+                visible: false,
                 activity,
                 window_focus: crate::lifecycle::WindowFocusState::default(),
-                buffer_quarter_turns,
-                configure_serial: 0,
                 popups: InWindowPopups::new(Arc::new(AndroidPopupLayers(host))),
                 tooltip: None,
                 pens: HashMap::new(),
@@ -621,7 +644,15 @@ fn spawn_shell_thread(
                 last_exclusion_scale: 0.0,
                 services,
             };
-            state.apply_view(view, ctk_runtime::linux::monotonic_ns());
+            let now = ctk_runtime::linux::monotonic_ns();
+            if attached {
+                state.apply_view(ViewEvent::Published(initial), now);
+            } else {
+                state.publish_layout(initial, now);
+                if bound > initial.generation {
+                    state.apply_view(ViewEvent::Revoked { bound, detached: false }, now);
+                }
+            }
             if ready_tx.send(Ok(ready)).is_err() {
                 host.disconnect();
                 return;
@@ -635,7 +666,7 @@ fn spawn_shell_thread(
                 state.route_input(RouterInput::Tick { time_ns: ctk_runtime::linux::monotonic_ns() });
                 state.drain_commands();
                 state.content.sync(&state.shared);
-                clock.service(state.view.visible);
+                clock.service(state.visible);
             }
             host.disconnect();
             drop(clock);

@@ -3,6 +3,20 @@
 pub mod curve;
 pub use curve::CornerCurve;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawableTarget {
+    pub generation: u64,
+    pub quarter_turns: u32,
+}
+
+pub fn physical_to_buffer_extent(physical: [u32; 2], quarter_turns: u32) -> [u32; 2] {
+    if quarter_turns.is_multiple_of(2) {
+        physical
+    } else {
+        [physical[1], physical[0]]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputScale(f64);
 

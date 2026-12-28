@@ -1,13 +1,15 @@
 use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
-use crate::lifecycle::{Attachment, CurrentActivity};
+use crate::insets::RawInsets;
+use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarget, PlacementGeometry, PublishedView, SampleAction, SampleTracker, ViewEvent};
 use crate::motion::{EventQueue, MotionEvent};
+use crate::placement::pack_placement_command;
 use crate::services::{ChooserIntent, ClipContents};
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
 use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue, JValueOwned};
-use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint};
+use jni::objects::{GlobalRef, JClass, JFloatArray, JIntArray, JLongArray, JObject, JObjectArray, JString, JValue, JValueOwned};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
@@ -44,12 +46,16 @@ impl NativeWindow {
         }
     }
 
-    pub fn attached(&self) -> bool {
-        self.attachment.attached()
+    pub fn drawable_target(&self) -> Option<DrawableTarget> {
+        self.attachment.drawable_target()
     }
 
-    pub fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
-        self.attachment.present(present)
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.attachment.set_wake(wake);
+    }
+
+    pub fn present_if_permitted(&self, expected: DrawableTarget, present: &mut dyn FnMut()) -> bool {
+        self.attachment.present_if_permitted(expected, present)
     }
 }
 
@@ -59,29 +65,8 @@ impl Drop for NativeWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ViewState {
-    pub(crate) physical: [u32; 2],
-    pub(crate) density: f32,
-    pub(crate) xdpi: f32,
-    pub(crate) ydpi: f32,
-    pub(crate) smallest_display_dp: f32,
-    pub(crate) refresh_hz: f32,
-    pub(crate) visible: bool,
-    pub(crate) buffer_quarter_turns: u32,
-    pub(crate) rotation_quarter_turns: u32,
-    pub(crate) safe_area_px: [f32; 4],
-    pub(crate) cutout_px: [f32; 4],
-    pub(crate) system_bars_px: [f32; 4],
-    pub(crate) keyboard_px: f32,
-    pub(crate) corners_px: [f32; 4],
-    pub(crate) system_gestures_px: [f32; 4],
-    pub(crate) system_bars_visible: bool,
-    pub(crate) status_bar_top_px: f32,
-}
-
 pub(crate) enum ShellEvent {
-    View(ViewState),
+    View(ViewEvent),
     Motion(MotionEvent, Option<PinnedPresentation>),
     Drop { drag: DragSession, phase: DropPhase, physical: [f32; 2], files: Option<Vec<FileHandle>> },
     Ime(ctk_runtime::ime::ImeEdit),
@@ -101,7 +86,7 @@ pub(crate) trait Wake: Send + Sync {
 
 #[derive(Default)]
 struct Inbox {
-    view: ViewState,
+    tracker: SampleTracker,
     touch_settings: crate::services::TouchSettingsSnapshot,
     dark: Option<bool>,
     drag: DragSession,
@@ -355,11 +340,11 @@ impl Host {
     }
 
     pub(crate) fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
-        self.attachment.present(present)
+        self.attachment.present_attached(present)
     }
 
-    pub(crate) fn view(&self) -> ViewState {
-        self.inbox.lock().unwrap().view
+    pub(crate) fn density(&self) -> f32 {
+        self.inbox.lock().unwrap().tracker.last_published().map_or(1.0, |sample| sample.density)
     }
 
     pub(crate) fn touch_settings(&self) -> crate::services::TouchSettingsSnapshot {
@@ -390,14 +375,17 @@ impl Host {
         }
     }
 
-    pub(crate) fn connect(&self, wake: Arc<dyn Wake>, shared: Arc<RuntimeCore>) -> ViewState {
+    pub(crate) fn connect(&self, wake: Arc<dyn Wake>, shared: Arc<RuntimeCore>) -> Result<(PublishedView, u64, bool), String> {
         let mut inbox = self.inbox.lock().unwrap();
+        let initial = inbox
+            .tracker
+            .initial_view(&self.attachment)
+            .ok_or_else(|| "The Android shell has no published view yet".to_owned())?;
         inbox.wake = Some(wake);
         let dropped = inbox.queue.connect(shared);
-        let view = inbox.view;
         drop(inbox);
         drop(dropped);
-        view
+        Ok(initial)
     }
 
     pub(crate) fn disconnect(&self) {
@@ -412,15 +400,8 @@ impl Host {
         self.inbox.lock().unwrap().queue.take()
     }
 
-    fn update_view(&self, update: impl FnOnce(&mut ViewState)) {
-        let mut inbox = self.inbox.lock().unwrap();
-        update(&mut inbox.view);
-        let next = inbox.view;
-        let same_adjacent = matches!(inbox.queue.last(), Some(ShellEvent::View(prev)) if *prev == next);
-        if !same_adjacent && let Some(wake) = inbox.wake.clone() && inbox.queue.push(ShellEvent::View(next)) {
-            drop(inbox);
-            wake.wake();
-        }
+    fn push_view_event(inbox: &mut Inbox, event: ViewEvent) -> Option<Arc<dyn Wake>> {
+        inbox.wake.clone().filter(|_| inbox.queue.push(ShellEvent::View(event)))
     }
 
     fn post(&self, event: ShellEvent) {
@@ -477,9 +458,8 @@ impl Host {
         }
     }
 
-    pub(crate) fn place(&self, layer: Layer, origin: [i32; 2], size: [u32; 2], visible: bool) {
-        self.call_static("placeLayer", "(IIIIIZ)V", &[
-            JValue::Int(layer.index() as jint),
+    pub(crate) fn place_tooltip(&self, origin: [i32; 2], size: [u32; 2], visible: bool) {
+        self.call_static("placeTooltip", "(IIIIZ)V", &[
             JValue::Int(origin[0]),
             JValue::Int(origin[1]),
             JValue::Int(size[0].max(1) as jint),
@@ -751,53 +731,117 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAttach<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeRevoke(
     _: JNIEnv,
     _: JClass,
     activity: jint,
-    width: jint,
-    height: jint,
-    density: jfloat,
-    xdpi: jfloat,
-    ydpi: jfloat,
-    smallest_display_dp: jfloat,
-    refresh_hz: jfloat,
-    visible: jboolean,
-    transform_hint: jint,
-    rotation: jint,
+    detached: jboolean,
 ) -> jboolean {
     crate::jni_entry(JNI_FALSE, || {
         let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) else {
             return JNI_FALSE;
         };
-        host.attachment.set(visible != 0);
-        host.update_view(|view| {
-            if width > 0 && height > 0 {
-                view.physical = [width as u32, height as u32];
-            }
-            view.density = density;
-            view.xdpi = xdpi;
-            view.ydpi = ydpi;
-            view.smallest_display_dp = smallest_display_dp;
-            view.refresh_hz = refresh_hz;
-            view.visible = visible != 0;
-            view.buffer_quarter_turns = buffer_quarter_turns(transform_hint);
-            view.rotation_quarter_turns = (rotation.max(0) as u32) % 4;
-        });
+        let wake = {
+            let mut inbox = host.inbox.lock().unwrap();
+            inbox
+                .tracker
+                .revoke(&host.attachment, detached != JNI_FALSE)
+                .and_then(|event| Host::push_view_event(&mut inbox, event))
+        };
+        if let Some(wake) = wake { wake.wake(); }
         JNI_TRUE
     })
 }
 
-fn buffer_quarter_turns(transform_hint: jint) -> u32 {
-    const ROTATE_90: jint = 4;
-    const ROTATE_180: jint = 3;
-    const ROTATE_270: jint = 7;
-    match transform_hint {
-        ROTATE_90 => 1,
-        ROTATE_180 => 2,
-        ROTATE_270 => 3,
-        _ => 0,
-    }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeSample<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+    activity: jint,
+    ints: JIntArray<'local>,
+    floats: JFloatArray<'local>,
+    bars_visible: jboolean,
+) -> JLongArray<'local> {
+    crate::jni_entry(JObject::null().into(), || {
+        let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) else {
+            return JObject::null().into();
+        };
+        let mut raw_ints = [0i32; 10];
+        let mut raw_floats = [0f32; 26];
+        if env.get_int_array_region(&ints, 0, &mut raw_ints).is_err()
+            || env.get_float_array_region(&floats, 0, &mut raw_floats).is_err()
+        {
+            return JObject::null().into();
+        }
+        let sample = AndroidSample {
+            placement: PlacementGeometry {
+                display_id: raw_ints[0],
+                rotation: raw_ints[1] as u32,
+                physical: [raw_ints[2].max(0) as u32, raw_ints[3].max(0) as u32],
+                display_bounds: [raw_ints[4].max(0) as u32, raw_ints[5].max(0) as u32],
+                screen_origin: [raw_ints[6], raw_ints[7]],
+                root_origin: [raw_ints[8], raw_ints[9]],
+            },
+            density: raw_floats[0],
+            xdpi: raw_floats[1],
+            ydpi: raw_floats[2],
+            refresh_hz: raw_floats[3],
+            insets: RawInsets {
+                safe_area_px: [raw_floats[4], raw_floats[5], raw_floats[6], raw_floats[7]],
+                cutout_px: [raw_floats[8], raw_floats[9], raw_floats[10], raw_floats[11]],
+                system_bars_px: [raw_floats[12], raw_floats[13], raw_floats[14], raw_floats[15]],
+                keyboard_px: raw_floats[16],
+                corners_px: [raw_floats[17], raw_floats[18], raw_floats[19], raw_floats[20]],
+                system_gestures_px: [raw_floats[21], raw_floats[22], raw_floats[23], raw_floats[24]],
+                system_bars_visible: bars_visible != JNI_FALSE,
+                status_bar_top_px: raw_floats[25],
+            },
+        };
+        let (action, wake) = {
+            let mut inbox = host.inbox.lock().unwrap();
+            let action = inbox.tracker.begin_sample(&host.attachment, sample);
+            let wake = match action {
+                SampleAction::Event(event) => Host::push_view_event(&mut inbox, event),
+                SampleAction::Unchanged | SampleAction::Place(_) => None,
+            };
+            (action, wake)
+        };
+        if let Some(wake) = wake { wake.wake(); }
+        let SampleAction::Place(cmd) = action else {
+            return JObject::null().into();
+        };
+        let packed = pack_placement_command(cmd.generation, cmd.attach_hierarchy, cmd.resize_canvas, cmd.placement);
+        let Ok(out) = env.new_long_array(packed.len() as jint) else {
+            return JObject::null().into();
+        };
+        if env.set_long_array_region(&out, 0, &packed).is_err() {
+            return JObject::null().into();
+        }
+        out
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeCommitPlacement(
+    _: JNIEnv,
+    _: JClass,
+    activity: jint,
+    generation: jlong,
+    applied: jboolean,
+) -> jboolean {
+    crate::jni_entry(JNI_FALSE, || {
+        let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) else { return JNI_FALSE };
+        let generation = generation.max(0) as u64;
+        let (committed, wake) = {
+            let mut inbox = host.inbox.lock().unwrap();
+            let event = inbox.tracker.commit_placement(&host.attachment, generation, applied != JNI_FALSE);
+            let committed = matches!(event, Some(ViewEvent::Published(_)));
+            let wake = event.and_then(|event| Host::push_view_event(&mut inbox, event));
+            (committed, wake)
+        };
+        if let Some(wake) = wake { wake.wake(); }
+        if committed { JNI_TRUE } else { JNI_FALSE }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -808,11 +852,20 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     classification: jint,
     predicted: jboolean,
     prediction_available: jboolean,
+    display_rotation: jint,
 ) {
     crate::jni_entry((), || {
         let Some(host) = HOST.get() else { return };
         let receipt_ns = ctk_runtime::linux::monotonic_ns();
-        if let Some(event) = MotionEvent::from_java(&env, &event, classification, receipt_ns, predicted != 0, prediction_available != 0) {
+        if let Some(event) = MotionEvent::from_java(
+            &env,
+            &event,
+            classification,
+            receipt_ns,
+            predicted != 0,
+            prediction_available != 0,
+            display_rotation,
+        ) {
             host.post_motion(event);
         }
     })
@@ -951,52 +1004,6 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeTrimMemory(_: JNIE
     crate::jni_entry((), || {
         if let (Some(host), Some(pressure)) = (HOST.get(), crate::lifecycle::from_trim(level)) {
             host.post(ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::MemoryPressure(pressure)));
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
-    _: JNIEnv,
-    _: JClass,
-    activity: jint,
-    safe_top: jfloat,
-    safe_right: jfloat,
-    safe_bottom: jfloat,
-    safe_left: jfloat,
-    cutout_top: jfloat,
-    cutout_right: jfloat,
-    cutout_bottom: jfloat,
-    cutout_left: jfloat,
-    bars_top: jfloat,
-    bars_right: jfloat,
-    bars_bottom: jfloat,
-    bars_left: jfloat,
-    keyboard: jfloat,
-    top_left: jfloat,
-    top_right: jfloat,
-    bottom_right: jfloat,
-    bottom_left: jfloat,
-    gesture_top: jfloat,
-    gesture_right: jfloat,
-    gesture_bottom: jfloat,
-    gesture_left: jfloat,
-    bars_visible: jboolean,
-    status_bar_top: jfloat,
-) {
-    crate::jni_entry((), || {
-        if let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) {
-            host.update_view(|view| {
-                view.safe_area_px = [safe_top, safe_right, safe_bottom, safe_left];
-                view.cutout_px = [cutout_top, cutout_right, cutout_bottom, cutout_left];
-                view.system_bars_px = [bars_top, bars_right, bars_bottom, bars_left];
-                view.keyboard_px = keyboard;
-                view.corners_px = [top_left, top_right, bottom_right, bottom_left];
-                view.system_gestures_px = [gesture_top, gesture_right, gesture_bottom, gesture_left];
-                view.system_bars_visible = bars_visible != 0;
-                view.status_bar_top_px = status_bar_top;
-            });
         }
     })
 }

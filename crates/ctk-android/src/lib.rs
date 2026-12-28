@@ -8,6 +8,7 @@ mod insets;
 mod lifecycle;
 mod motion;
 mod pacing;
+mod placement;
 mod services;
 
 #[cfg(target_os = "android")]
@@ -18,6 +19,7 @@ mod looper;
 mod shell;
 
 pub use display::{DisplayColor, current_display_color};
+pub use lifecycle::DrawableTarget;
 #[cfg(feature = "test-support")]
 pub use motion::finger_touch_inputs;
 #[cfg(target_os = "android")]

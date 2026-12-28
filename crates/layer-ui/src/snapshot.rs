@@ -173,6 +173,7 @@ pub struct NavigatorHandoff {
 pub struct UiSnapshot {
     pub revision: u64,
     pub geometry_epoch: u64,
+    pub applied_quarter_turns: u8,
     pub document_id: [u8; 16],
     pub edge_workspace_revision: u64,
     pub phone_sheet_edge_revision: Option<u64>,
@@ -531,6 +532,7 @@ impl UiSnapshot {
         Self {
             revision: state.revision,
             geometry_epoch: 0,
+            applied_quarter_turns: 0,
             document_id: [0; 16],
             edge_workspace_revision: crate::layout::edge_workspace_revision(None, 0),
             phone_sheet_edge_revision: None,
@@ -735,6 +737,7 @@ impl UiSnapshot {
         Self {
             revision: state.revision,
             geometry_epoch: self.geometry_epoch,
+            applied_quarter_turns: self.applied_quarter_turns,
             edge_workspace_revision: self.edge_workspace_revision,
             phone_sheet_edge_revision: self.phone_sheet_edge_revision,
             canvas_object_hits: self.canvas_object_hits.clone(),

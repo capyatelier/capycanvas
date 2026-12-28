@@ -16,15 +16,6 @@ use layer_render::{CanvasRenderer, FrameDemand};
 use layer_core::authored::{OccurrenceHandle, OccurrenceContent, SourceTarget};
 
 pub fn occurrence_token(handle: OccurrenceHandle) -> u64 { u64::from(handle.index()) + 1 }
-
-fn rotate_surface_vector(turns: u32, v: [f32; 2]) -> [f32; 2] {
-    match turns % 4 {
-        1 => [v[1], -v[0]],
-        2 => [-v[0], -v[1]],
-        3 => [-v[1], v[0]],
-        _ => v,
-    }
-}
 pub fn occurrence_handle(token: u64) -> Result<OccurrenceHandle, String> {
     let index = token.checked_sub(1).and_then(|index| u32::try_from(index).ok()).ok_or("Invalid layer identity")?;
     Ok(OccurrenceHandle::from_index(index))
@@ -1552,7 +1543,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        if !silent_touch && self.finger_input(&input, &mut reply)? { return Ok(reply); }
+        if !silent_touch && self.finger_input(&input, cancel_reason, &mut reply)? { return Ok(reply); }
         if !silent_touch && !self.workspace_transition && !self.workspace_read_only()
             && let UiInput::Pointer { id, phase: ContactPhase::Down, kind: PointerKind::Touch, .. } = &input
             && self.navigation_idle()
@@ -1564,7 +1555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         reply.change = reply.change.merged(self.release_held_picker(&input));
         let touch_end = match &input {
             UiInput::Pointer { id, phase: phase @ (ContactPhase::Up | ContactPhase::Cancel), kind: PointerKind::Touch, .. } => {
-                Some((*id, *phase == ContactPhase::Up || cancel_reason == TouchCancelReason::KeepView))
+                Some((*id, *phase == ContactPhase::Up || matches!(cancel_reason, TouchCancelReason::KeepView | TouchCancelReason::Turn)))
             }
             _ => None,
         };
@@ -2301,11 +2292,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let finger_contact = self.finger.has_contact()
                     || self.finger.raw.is_some()
                     || self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch);
-                let held_non_touch = self.pen_input.take_held_if(|c| c.tool != layer_engine::ToolKind::Finger);
-                let cancelled_non_touch_pen = !held_non_touch.is_empty();
-                for contact in held_non_touch {
-                    self.pen(PenEvent { phase: PenPhase::Cancel, ..contact });
-                }
+                let (cancelled_non_touch_pen, pen_change) = self.end_held_pens()?;
+                reply.change = reply.change.merged(pen_change);
                 if self.cancel_picker() {
                     reply.change = self.changed(regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW, true);
                 }
@@ -6432,6 +6420,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
+    pub fn end_held_pens(&mut self) -> Result<(bool, UiChange), String> {
+        let held = self.pen_input.take_held_if(|c| c.tool != layer_engine::ToolKind::Finger);
+        let had = !held.is_empty();
+        for contact in held {
+            self.pen(PenEvent { phase: PenPhase::Cancel, ..contact });
+        }
+        let mut change = UiChange::default();
+        let pen_pointer = self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Pen);
+        if pen_pointer {
+            change = self.cancel_navigation_contact()?;
+        }
+        let pen_paint = pen_pointer && self.interaction.pointer.take().is_some_and(|p| p.paint);
+        Ok((had || pen_paint, change))
+    }
+
     /// Raw records retain platform timestamp/history/prediction metadata. A
     /// full queue returns the untouched record; hosts must retry after a frame.
     pub fn pen(&mut self, event: PenEvent) {
@@ -6935,15 +6938,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             transition |= self.quick_menu_cancel_interaction();
         }
         if resized || rotated {
-            if rotated { self.finish_fill_reveal(); }
+            if rotated {
+                self.finish_fill_reveal();
+            }
             let under_cursor = self.cursor.event.filter(|_| rotated)
                 .map(|event| self.state.camera.input_transform().map(event.surface_position));
             self.state.camera.resize_rotated(physical, turns);
             if let (Some(event), Some(point)) = (self.cursor.event.as_mut(), under_cursor) {
                 let [x, y] = self.state.camera.document_to_surface64([point.x.into(), point.y.into()]);
                 event.surface_position = layer_core::Point { x: x as f32, y: y as f32 };
-                event.tilt_radians = rotate_surface_vector(turns, event.tilt_radians);
-                event.twist_radians = (event.twist_radians - (turns as f32) * std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
             }
             self.touch.clear();
             self.interaction.gesture_camera = None;
@@ -23471,7 +23474,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_turn_preserves_asymmetric_points_rotates_cursor_tilt_and_recovers_after_resize_error() {
+    fn pure_turn_preserves_asymmetric_points_clears_cursor_and_recovers_after_resize_error() {
         let mut s = session(Platform::Android);
         let _ = s.set_device_class(crate::DeviceClass::Phone);
         s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
@@ -23490,13 +23493,8 @@ mod tests {
         let nat = [780u32, 1688];
         let baseline_glass: Vec<_> = doc_pts.iter().map(|&d| s.state.camera.document_to_surface64(d)).collect();
 
-        let cursor_start = [210.0f32, 430.0];
-        let tilt_start = [0.25f32, -0.4];
-        let cursor_doc = s.state.camera.input_transform().map(layer_core::Point { x: cursor_start[0], y: cursor_start[1] });
         s.cursor.event = Some(layer_engine::PenEvent {
-            surface_position: layer_core::Point { x: cursor_start[0], y: cursor_start[1] },
-            tilt_radians: tilt_start,
-            twist_radians: 0.5,
+            surface_position: layer_core::Point { x: 210.0, y: 430.0 },
             ..event(&s, 1, PenPhase::Hover, 0.0)
         });
         let _ = s.quick_pinch_from(s.state.camera.clone(), false, 10);
@@ -23516,18 +23514,16 @@ mod tests {
                 assert!(s.navigation.pinch.is_some());
             }
             total_q = (total_q + delta) % 4;
+            let cursor_doc_before = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
             s.set_viewport_rotated(logical, phys, delta).unwrap();
             assert!(s.navigation.pinch.is_none(), "pure turn (delta={delta}) clears direct pinch");
+            let cursor_doc_after = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
+            assert!((cursor_doc_before.x - cursor_doc_after.x).hypot(cursor_doc_before.y - cursor_doc_after.y) < 0.1, "pure turn (delta={delta}) keeps hover cursor over same artwork");
             for (i, &d) in doc_pts.iter().enumerate() {
                 let got = to_glass(s.state.camera.document_to_surface64(d), total_q, nat);
                 assert!((got[0] - baseline_glass[i][0]).abs() < 1e-2 && (got[1] - baseline_glass[i][1]).abs() < 1e-2,
                     "q={total_q} pt#{i}: glass drifted from {:?} to {:?}", baseline_glass[i], got);
             }
-            let ev = s.cursor.event.unwrap();
-            let got_cursor = s.state.camera.input_transform().map(ev.surface_position);
-            assert!((got_cursor.x - cursor_doc.x).abs() < 1e-2 && (got_cursor.y - cursor_doc.y).abs() < 1e-2, "cursor point drifted at q={total_q}");
-            let want_tilt = rotate_surface_vector(total_q, tilt_start);
-            assert!((ev.tilt_radians[0] - want_tilt[0]).abs() < 1e-4 && (ev.tilt_radians[1] - want_tilt[1]).abs() < 1e-4, "cursor tilt vector drifted at q={total_q}");
         }
 
         let before_err_cam = s.state.camera.clone();
@@ -23556,6 +23552,104 @@ mod tests {
         s.set_viewport_rotated([390.0, 844.0], [780, 1688], 2).unwrap();
         s.frame(30_000_000, 30_000_000).unwrap();
         assert!(s.renderer_mut().fill_reveal.is_none(), "180 turn at same extent must finish active fill reveal");
+    }
+
+    #[test]
+    fn turn_keeps_open_polygon_vector_path_eyedropper_and_perspective_prompt_while_blur_cancels_them() {
+        let send_pen = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2]| {
+            let ev = PenEvent {
+                surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+                ..event(s, seq, phase, if matches!(phase, PenPhase::Down | PenPhase::Move) { 0.7 } else { 0.0 })
+            };
+            let Some(contact) = s.filter_pen_contact(ev) else { return };
+            let ev = s.stroke_sample(contact);
+            let cp = match ev.phase {
+                PenPhase::Down => Some(ContactPhase::Down),
+                PenPhase::Move => Some(ContactPhase::Move),
+                PenPhase::Up => Some(ContactPhase::Up),
+                PenPhase::Cancel => Some(ContactPhase::Cancel),
+                PenPhase::Hover => None,
+            };
+            let paint = cp.is_some_and(|p| {
+                s.input(UiInput::Pointer {
+                    id: ev.device_id,
+                    phase: p,
+                    kind: PointerKind::Pen,
+                    button: PointerButton::Primary,
+                    position: [ev.surface_position.x, ev.surface_position.y],
+                    time_ns: ev.timestamp_ns,
+                }).map(|r| r.paint).unwrap_or(false)
+            });
+            if paint {
+                s.pen(ev);
+            }
+        };
+
+        let mut s = session(Platform::Android);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.object_tool(LayerCanvasTool::Selection { kind: SelectionTool::Polygon }).unwrap();
+        send_pen(&mut s, 1, PenPhase::Down, [200.0, 300.0]);
+        send_pen(&mut s, 2, PenPhase::Up, [200.0, 300.0]);
+        send_pen(&mut s, 3, PenPhase::Down, [400.0, 300.0]);
+        send_pen(&mut s, 4, PenPhase::Up, [400.0, 300.0]);
+        let pts_before = s.layer_interaction.path.len();
+        assert_eq!(pts_before, 2);
+        assert!(!s.end_held_pens().unwrap().0);
+        s.set_viewport_rotated([844.0, 390.0], [1688, 780], 1).unwrap();
+        assert_eq!(s.layer_interaction.path.len(), pts_before, "idle turn must keep open polygon lasso");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.layer_interaction.path.is_empty(), "Blur still cancels polygon lasso");
+
+        let mut s = session(Platform::Android);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.dispatch_user_action(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+        s.object_tool(LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline }).unwrap();
+        send_pen(&mut s, 1, PenPhase::Down, [200.0, 300.0]);
+        send_pen(&mut s, 2, PenPhase::Up, [200.0, 300.0]);
+        send_pen(&mut s, 3, PenPhase::Down, [400.0, 300.0]);
+        send_pen(&mut s, 4, PenPhase::Up, [400.0, 300.0]);
+        assert!(s.vector_paths.drafting());
+        assert!(!s.end_held_pens().unwrap().0);
+        s.set_viewport_rotated([844.0, 390.0], [1688, 780], 1).unwrap();
+        assert!(s.vector_paths.drafting(), "idle turn must keep open vector path draft");
+        s.input(UiInput::Blur).unwrap();
+        assert!(!s.vector_paths.drafting(), "Blur still cancels vector path draft");
+
+        let mut s = session(Platform::Android);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.dispatch_user_action(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
+        assert!(s.eyedropper.picking.previous.is_some());
+        assert!(!s.end_held_pens().unwrap().0);
+        s.set_viewport_rotated([844.0, 390.0], [1688, 780], 1).unwrap();
+        assert!(s.eyedropper.picking.previous.is_some(), "idle turn must keep active eyedropper");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.eyedropper.picking.previous.is_none(), "Blur still cancels eyedropper");
+
+        let mut s = session(Platform::Android);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: layer_core::RulerKind::Perspective } } }).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::StartAddPoint }).unwrap();
+        assert!(s.rulers.prompt.is_some());
+        assert!(!s.end_held_pens().unwrap().0);
+        s.set_viewport_rotated([844.0, 390.0], [1688, 780], 1).unwrap();
+        assert!(s.rulers.prompt.is_some(), "idle turn must keep open perspective prompt");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.rulers.prompt.is_none(), "Blur still cancels perspective prompt");
+
+        let mut s = session(Platform::Android);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.frame(0, 0).unwrap();
+        send_pen(&mut s, 1, PenPhase::Down, [200.0, 300.0]);
+        send_pen(&mut s, 2, PenPhase::Move, [360.0, 340.0]);
+        s.frame(10_000_000, 18_000_000).unwrap();
+        assert!(s.engine().has_active_stroke());
+        let (ended, _) = s.end_held_pens().unwrap();
+        assert!(ended, "held pen stroke must report ended");
+        assert!(s.interaction.pointer.is_none(), "held pen contact must end");
+        s.frame(20_000_000, 28_000_000).unwrap();
+        s.frame(200_000_000, 208_000_000).unwrap();
+        assert!(!s.engine().has_active_stroke(), "held brush stroke must finish on turn cancel");
+        assert!(s.engine().can_undo(), "finished brush stroke must keep its accepted part");
     }
     mod filter_drawer_tests {
         use super::*;

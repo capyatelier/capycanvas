@@ -156,7 +156,7 @@ mod tests {
             .join("../../apps/layer-android/gpu/src/main/java/art/capycanvas/ctk/CtkShell.kt");
         let shell_src = std::fs::read_to_string(shell_path).expect("read CtkShell.kt");
         let start = shell_src.find("val barsVisible =").expect("barsVisible declaration");
-        let end = shell_src[start..].find("nativeInsets(").expect("nativeInsets call") + start;
+        let end = shell_src[start..].find("nativeSample(").expect("nativeSample call") + start;
         let expr = &shell_src[start..end];
         assert!(expr.contains("navigationBars()"), "barsVisible must check navigationBars(): {expr}");
         assert!(expr.contains("ime()"), "barsVisible must check ime(): {expr}");

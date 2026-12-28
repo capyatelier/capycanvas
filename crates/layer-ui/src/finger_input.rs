@@ -166,7 +166,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA | bubbles, true));
         Ok(())
     }
-    pub(super) fn finger_input(&mut self, input: &UiInput, reply: &mut InputReply) -> Result<bool, String> {
+    pub(super) fn finger_input(&mut self, input: &UiInput, cancel_reason: TouchCancelReason, reply: &mut InputReply) -> Result<bool, String> {
         match *input {
             UiInput::Pointer { id, phase, kind: PointerKind::Touch, position, time_ns, .. } => {
                 let rejected = self.finger.rejected.contains(&id);
@@ -208,8 +208,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
                 if self.finger.owns(id) {
-                    if phase == ContactPhase::Cancel { self.withdraw_finger(reply)?; }
-                    else if phase == ContactPhase::Up { self.finger.contact = None; self.release_finger_cursor(); }
+                    if phase == ContactPhase::Cancel {
+                        if cancel_reason == TouchCancelReason::Turn && !self.touch.contacts.stationary() {
+                            self.finger.contact = None;
+                            self.release_finger_cursor();
+                        } else {
+                            self.withdraw_finger(reply)?;
+                        }
+                    } else if phase == ContactPhase::Up {
+                        self.finger.contact = None;
+                        self.release_finger_cursor();
+                    }
                 }
             }
             UiInput::Pointer { id, phase, kind, .. } if kind != PointerKind::Touch => {

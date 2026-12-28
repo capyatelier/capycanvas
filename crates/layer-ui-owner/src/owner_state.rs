@@ -288,6 +288,7 @@ pub enum OwnerMsg {
     StylusAction(layer_ui::StylusAction),
     ShowDrawings,
     Blur,
+    EndHeldPens,
     SelectDrawingTab(String),
     CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },

@@ -1764,7 +1764,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.latest_scene_presented = true;
             self.tick_gate.clear_deferred();
             if !basis_pending {
-                present_hits(&self.shared, &self.ui_tx, &self.motion, render_frame, active_scene, cfg.generation, false);
+                present_hits(&self.shared, &self.ui_tx, &self.motion, render_frame, active_scene, false);
             }
             self.pending_damage.clear();
             self.dirty_input_ns = 0;
@@ -1793,11 +1793,12 @@ impl<App: CtkApp> CompositorLoop<App> {
             .collect();
 
         let incoming_hides_content = render_frame.is_some_and(|frame| frame.hides_content);
-        let crossed_turn = self.configure.presented.map_or(0, |prev| prev.generation) < turned_at;
+        if self.configure.presented.map_or(0, |prev| prev.generation) < turned_at {
+            self.cross_fade.cancel(&mut self.motion);
+        }
         let cross_fade = self.cross_fade.prepare_frame(
             &mut self.motion,
             incoming_hides_content,
-            crossed_turn,
             base_scene,
             frame_start_ns,
             period_ns,
@@ -1917,7 +1918,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             cross_fade,
         );
         let on_commit = basis_pending
-            .then(|| present_hits(&self.shared, &self.ui_tx, &self.motion, render_frame, active_scene, cfg.generation, true))
+            .then(|| present_hits(&self.shared, &self.ui_tx, &self.motion, render_frame, active_scene, true))
             .flatten();
         let previous_presented = self.shared.composed_chrome.publish(
             &target_texture,
@@ -1946,7 +1947,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.has_presented_once = true;
         self.configure.presented(cfg);
         if !basis_pending {
-            present_hits(&self.shared, &self.ui_tx, &self.motion, render_frame, active_scene, cfg.generation, false);
+            present_hits(&self.shared, &self.ui_tx, &self.motion, render_frame, active_scene, false);
         }
         if let Some(frame) = render_frame
             && let Some(scene_seq) = self.tick_gate.on_publish(
@@ -1983,7 +1984,6 @@ fn present_hits<S: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static, Q: ctk_l
     motion: &CompositorMotionState,
     frame: Option<&Arc<crate::state::Frame>>,
     active_scene: &SceneTransaction,
-    generation: u64,
     defer: bool,
 ) -> Option<ctk_render::ChromeAcceptance> {
     let prev = (!defer).then(|| shared.ui.presented_hits.load());
@@ -1992,7 +1992,6 @@ fn present_hits<S: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static, Q: ctk_l
         &active_scene.scrolls,
         &active_scene.transforms,
         |key| motion.is_scroll_coasting(key),
-        generation,
         prev.as_deref().map(|p| &**p),
     )?;
     let install = |shared: &SharedState<S>, ui_tx: &UiSender<S, Q>, sampled: crate::state::SampledPresentation| {
@@ -2171,27 +2170,24 @@ impl CrossFadeState {
         self.outgoing_scene = Some(scene);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cancel(&mut self, motion: &mut CompositorMotionState) {
+        self.outgoing_scene = None;
+        motion.cancel_cross_fade();
+        self.outgoing_masks.clear();
+        self.active_hides_content = false;
+    }
+
     pub(crate) fn prepare_frame(
         &mut self,
         motion: &mut CompositorMotionState,
         incoming_hides_content: bool,
-        crossed_turn: bool,
         base_scene: &SceneTransaction,
         frame_start_ns: u64,
         period_ns: u64,
         capture: impl FnOnce(&SceneTransaction) -> Vec<ctk_render::BackdropMask>,
     ) -> Option<f32> {
-        if crossed_turn {
-            self.outgoing_scene = None;
-            motion.cancel_cross_fade();
-            self.outgoing_masks.clear();
-            self.active_hides_content = false;
-            return None;
-        }
         if incoming_hides_content && self.outgoing_scene.is_some() && !self.outgoing_hides_content {
-            self.outgoing_scene = None;
-            motion.cancel_cross_fade();
+            self.cancel(motion);
         }
         if let Some(outgoing) = self.outgoing_scene.take()
             && outgoing.display_list.viewport == base_scene.display_list.viewport
@@ -2205,7 +2201,7 @@ impl CrossFadeState {
             && !self.active_hides_content
             && motion.cross_fade_opacity(frame_start_ns).is_some()
         {
-            motion.cancel_cross_fade();
+            self.cancel(motion);
         }
         let cross_fade = motion.cross_fade_opacity(frame_start_ns);
         if cross_fade.is_none() {
@@ -2323,7 +2319,7 @@ mod tests {
         let mut tracker = MainConfigureTracker::default();
         let cfg = |generation, serial, logical_size, scale| SurfaceConfigure {
             generation, serial, size: SurfaceSize::Logical(logical_size), scale, resizing: true, input_ns: generation,
-            chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(crate::state::DisplayRotation::R0),
+            chrome: ctk::WindowChromeState::default(), rotation: Some(crate::state::DisplayRotation::R0),
             placement: None,
         };
         let scene = |w, h, scale| SceneTransaction::empty(ctk_scene::Size::new(w, h), scale);
@@ -3380,7 +3376,7 @@ mod tests {
         assert!(comp_motion.sync_from(&ui_motion));
         state.queue_outgoing(scene(), false);
         let mut captures = 0usize;
-        let paint_fade = state.prepare_frame(&mut comp_motion, false, false, &scene(), 120_000_000, period, |_| {
+        let paint_fade = state.prepare_frame(&mut comp_motion, false, &scene(), 120_000_000, period, |_| {
             captures += 1;
             vec![mask()]
         });
@@ -3389,7 +3385,7 @@ mod tests {
         assert_eq!(state.published_coverage(false, false, paint_fade), (false, false));
 
         let gallery_during_paint_fade =
-            state.prepare_frame(&mut comp_motion, true, false, &scene(), 140_000_000, period, |_| {
+            state.prepare_frame(&mut comp_motion, true, &scene(), 140_000_000, period, |_| {
                 captures += 1;
                 vec![mask()]
             });
@@ -3405,7 +3401,7 @@ mod tests {
         assert!(comp_motion.sync_from(&ui_motion));
         state.queue_outgoing(scene(), false);
         let paint_to_gallery =
-            state.prepare_frame(&mut comp_motion, true, false, &scene(), 320_000_000, period, |_| {
+            state.prepare_frame(&mut comp_motion, true, &scene(), 320_000_000, period, |_| {
                 captures += 1;
                 vec![mask()]
             });
@@ -3420,7 +3416,7 @@ mod tests {
         assert!(comp_motion.sync_from(&ui_motion));
         state.queue_outgoing(scene(), true);
         let gallery_to_gallery =
-            state.prepare_frame(&mut comp_motion, true, false, &scene(), 520_000_000, period, |_| {
+            state.prepare_frame(&mut comp_motion, true, &scene(), 520_000_000, period, |_| {
                 captures += 1;
                 Vec::new()
             });
@@ -3549,7 +3545,7 @@ mod tests {
         let mut scrolls = ctk_scene::ScrollTree::new();
         let scroll_id = crate::state::push_test_scroll(&mut scrolls, ctk_scene::TransformId::ROOT);
         let mut transforms = ctk_scene::TransformTree::new();
-        let frame = crate::state::Frame {
+        let mut frame = crate::state::Frame {
             content_gesture: None,
             editor_edge_back: None,
             platform: Arc::default(),
@@ -3570,18 +3566,19 @@ mod tests {
             }],
         };
 
-        let s1 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 1, None).unwrap();
+        let s1 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
         assert!(shared.ui.install_presented(s1));
         assert_eq!(shared.ui.presented_hits().geometry_generation, 1);
         assert_eq!(shared.ui.presented_hits().scroll_offsets[0].offset_y, 0.0);
 
         scrolls.scroll_by(scroll_id, [0.0, 42.0], &mut transforms);
-        let s1_moved = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 1, None).unwrap();
+        let s1_moved = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
         assert!(shared.ui.install_presented(s1_moved), "changed scroll offset at equal scene_seq must install");
         assert_eq!(shared.ui.presented_hits().scroll_offsets[0].offset_y, 42.0);
         assert_eq!(shared.ui.presented_hits().geometry_generation, 1);
 
-        let s2 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 2, None).unwrap();
+        frame.configure_generation = 2;
+        let s2 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
         let basis_pending = shared.ui.presented_hits.load().geometry_generation != 2;
         assert!(basis_pending, "pending generation 2 must block early hit installation before acceptance");
         assert!(shared.ui.install_presented(s2), "same scene_seq at new generation 2 must install at acceptance");
@@ -3669,13 +3666,13 @@ mod tests {
             scene: idle_scene.clone(),
             direct_scroll_targets: Vec::new(),
         };
-        let leased_b1 = shared.ui.sample_frame_with_motion(&frame_b1, &scrolls, &transforms, |_| false, 2, None).unwrap();
+        let leased_b1 = shared.ui.sample_frame_with_motion(&frame_b1, &scrolls, &transforms, |_| false, None).unwrap();
         let frame_b2 = crate::state::Frame {
             editor_edge_back: None,
             scene_seq: 2,
             ..frame_b1
         };
-        let leased_b2 = shared.ui.sample_frame_with_motion(&frame_b2, &scrolls, &transforms, |_| false, 2, None).unwrap();
+        let leased_b2 = shared.ui.sample_frame_with_motion(&frame_b2, &scrolls, &transforms, |_| false, None).unwrap();
         assert!(shared.ui.install_presented(leased_b1));
         assert!(shared.ui.presented_hits().editor_edge_back.is_some());
         assert!(shared.ui.install_presented(leased_b2), "B2 must supersede B1 hits when accepted");
@@ -3752,16 +3749,16 @@ mod tests {
             }],
         };
 
-        let b1 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 2, None).unwrap();
+        let b1 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
         scrolls.scroll_by(scroll_id, [0.0, 10.0], &mut transforms);
-        let b2 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 2, None).unwrap();
+        let b2 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
 
         assert!(shared.ui.install_presented(b1));
         assert_eq!(shared.ui.presented_hits().scroll_offsets[0].offset_y, 0.0);
 
         scrolls.scroll_by(scroll_id, [0.0, 10.0], &mut transforms);
         let prev = shared.ui.presented_hits.load();
-        let b3 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 2, Some(&prev)).unwrap();
+        let b3 = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, Some(&prev)).unwrap();
         assert!(shared.ui.install_presented(b3));
         assert_eq!(shared.ui.presented_hits().scroll_offsets[0].offset_y, 20.0);
 
@@ -3769,10 +3766,10 @@ mod tests {
         assert_eq!(shared.ui.presented_hits().scroll_offsets[0].offset_y, 20.0);
 
         scrolls.scroll_by(scroll_id, [0.0, 10.0], &mut transforms);
-        let b4_deferred = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 2, None).unwrap();
+        let b4_deferred = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
         scrolls.scroll_by(scroll_id, [0.0, -10.0], &mut transforms);
         let prev = shared.ui.presented_hits.load();
-        let b5_back = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, 2, Some(&prev))
+        let b5_back = shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, Some(&prev))
             .expect("return to previous offset while a deferred sample is in flight must advance sample_seq");
         assert!(shared.ui.install_presented(b5_back));
         assert!(!shared.ui.install_presented(b4_deferred), "late B4 at offset 30 must not overwrite B5 back at offset 20");
@@ -3806,7 +3803,8 @@ mod tests {
         assert!(motion.sync_from(&ui_motion));
         cf.queue_outgoing(scene_a.clone(), false);
         let mut captured = false;
-        let alpha = cf.prepare_frame(&mut motion, false, true, &scene_b, 20_000_000, 16_000_000, |_| {
+        cf.cancel(&mut motion);
+        let alpha = cf.prepare_frame(&mut motion, false, &scene_b, 20_000_000, 16_000_000, |_| {
             captured = true;
             vec![mask()]
         });
@@ -3815,9 +3813,10 @@ mod tests {
         ui_motion.request_cross_fade(transition, 100_000_000);
         assert!(motion.sync_from(&ui_motion));
         cf.queue_outgoing(scene_a, false);
-        let active = cf.prepare_frame(&mut motion, false, false, &scene_b, 120_000_000, 16_000_000, |_| vec![mask()]);
+        let active = cf.prepare_frame(&mut motion, false, &scene_b, 120_000_000, 16_000_000, |_| vec![mask()]);
         assert!(active.is_some() && !cf.outgoing_masks().is_empty(), "same-bound workspace cross-fade runs normally");
-        let after_turn = cf.prepare_frame(&mut motion, false, true, &scene_b, 140_000_000, 16_000_000, |_| vec![mask()]);
+        cf.cancel(&mut motion);
+        let after_turn = cf.prepare_frame(&mut motion, false, &scene_b, 140_000_000, 16_000_000, |_| vec![mask()]);
         assert!(after_turn.is_none() && cf.outgoing_masks().is_empty() && motion.cross_fade_opacity(140_000_000).is_none(), "turn at equal extent must cancel active cross-fade and clear outgoing masks");
     }
 }

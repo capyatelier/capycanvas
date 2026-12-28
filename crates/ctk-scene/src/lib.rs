@@ -8,7 +8,7 @@ pub mod geometry;
 pub mod property;
 
 pub use cursor::CursorIcon;
-pub use display_geometry::{CornerCurve, PointHitTest, SharedHitTest};
+pub use display_geometry::{CornerCurve, DrawableTarget, PointHitTest, SharedHitTest, physical_to_buffer_extent};
 pub use damage::DamageTracker;
 pub use display::{
     BackgroundClip, Color, ContrastSide, ContrastStep, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DEFAULT_BACKDROP_BLUR_LEVELS,

@@ -1,0 +1,111 @@
+diff --git a/vendor/wgpu-hal/src/vulkan/mod.rs b/vendor/wgpu-hal/src/vulkan/mod.rs
+index 67a6295d20..48efd17246 100644
+--- a/vendor/wgpu-hal/src/vulkan/mod.rs
++++ b/vendor/wgpu-hal/src/vulkan/mod.rs
+@@ -250,14 +250,11 @@ impl Surface {
+         )
+     }
+ 
+-    /// Select the native surface's current rotation for the next configure.
+-    /// Returns clockwise quarter turns. The caller must rotate its rendering
+-    /// and swap the configured width/height for odd quarter turns.
+-    /// Non-native swapchains retain the identity transform.
+-    pub fn pre_rotate(&self, adapter: &Adapter) -> Result<u32, vk::Result> {
++    /// Returns whether the native surface supports the identity pre-transform.
++    pub fn supports_identity_transform(&self, adapter: &Adapter) -> Result<bool, vk::Result> {
+         match self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+-            Some(surface) => surface.pre_rotate(adapter),
+-            None => Ok(0),
++            Some(surface) => surface.supports_identity_transform(adapter),
++            None => Ok(true),
+         }
+     }
+ 
+@@ -273,12 +270,6 @@ impl Surface {
+             .map_or_else(Vec::new, |swapchain| swapchain.past_presentation_timings())
+     }
+ 
+-    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
+-        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+-            surface.set_pre_rotation(clockwise_quarter_turns);
+-        }
+-    }
+-
+     pub fn set_retain_contents(&self, retain: bool) {
+         if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+             surface.set_retain_contents(retain);
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+index 442c4673f9..93b965b44c 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -2,7 +2,7 @@
+ 
+ use alloc::{boxed::Box, sync::Arc, vec::Vec};
+ use core::any::Any;
+-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use core::sync::atomic::{AtomicBool, Ordering};
+ 
+ use ash::{khr, vk};
+ use parking_lot::{Mutex, MutexGuard};
+@@ -39,7 +39,6 @@ pub(crate) struct NativeSurface {
+     raw: vk::SurfaceKHR,
+     functor: khr::surface::Instance,
+     instance: Arc<InstanceShared>,
+-    pre_transform: AtomicU32,
+     retain_contents: AtomicBool,
+     use_present_queue: AtomicBool,
+     #[cfg(windows)]
+@@ -59,7 +58,6 @@ impl NativeSurface {
+             raw,
+             functor,
+             instance: Arc::clone(&instance.shared),
+-            pre_transform: AtomicU32::new(vk::SurfaceTransformFlagsKHR::IDENTITY.as_raw()),
+             retain_contents: AtomicBool::new(false),
+             use_present_queue: AtomicBool::new(false),
+             #[cfg(windows)]
+@@ -79,22 +77,11 @@ impl NativeSurface {
+         self.raw
+     }
+ 
+-    pub fn pre_rotate(&self, adapter: &crate::vulkan::Adapter) -> Result<u32, vk::Result> {
++    pub fn supports_identity_transform(&self, adapter: &crate::vulkan::Adapter) -> Result<bool, vk::Result> {
+         let caps = unsafe {
+             self.functor.get_physical_device_surface_capabilities(adapter.raw, self.raw)?
+         };
+-        let turns = match caps.current_transform {
+-            vk::SurfaceTransformFlagsKHR::ROTATE_90 => 1,
+-            vk::SurfaceTransformFlagsKHR::ROTATE_180 => 2,
+-            vk::SurfaceTransformFlagsKHR::ROTATE_270 => 3,
+-            _ => 0,
+-        };
+-        self.set_pre_rotation(turns);
+-        Ok(turns)
+-    }
+-
+-    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
+-        self.pre_transform.store(1 << (clockwise_quarter_turns % 4), Ordering::Relaxed);
++        Ok(caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY))
+     }
+ }
+ 
+@@ -293,7 +280,7 @@ impl Surface for NativeSurface {
+             .image_array_layers(config.extent.depth_or_array_layers)
+             .image_usage(conv::map_texture_usage(config.usage))
+             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+-            .pre_transform(vk::SurfaceTransformFlagsKHR::from_raw(self.pre_transform.load(Ordering::Relaxed)))
++            .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+             .composite_alpha(conv::map_composite_alpha_mode(config.composite_alpha_mode))
+             .present_mode(conv::map_present_mode(config.present_mode))
+             .clipped(true)
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs b/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs
+index ad2204e988..69e4accac7 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs
+@@ -215,6 +215,7 @@ impl HeadlessSwapchainHarness {
+             })
+             .expect("Vulkan adapter supporting headless surface");
+         let caps = unsafe { exposed.adapter.surface_capabilities(&surface) }.expect("surface caps");
++        assert!(surface.supports_identity_transform(&exposed.adapter).unwrap(), "headless Vulkan surface supports identity pre-transform");
+         let format_caps = caps
+             .formats
+             .iter()
