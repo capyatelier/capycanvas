@@ -3640,30 +3640,65 @@ fn live_motion_whole_text_group_and_child_under_cut_opacity_and_interleaved() {
         assert!(err <= tol, "{label}: child drag in cut+opacity group differs from commit by {err}");
     }
 
-    let (st2, fr2, res2) = make_text([0.9, 0.1, 0.1, 1.]);
-    let (st3, fr3, res3) = make_text([0.1, 0.8, 0.1, 1.]);
-    let (obj_i, id_t3) = VectorObject::default().with_text(&st3, &fr3, &res3, &[], Affine64([1., 0., 0., 1., 100., 80.])).unwrap();
-    let (obj_i, id_t2) = obj_i.with_text(&st2, &fr2, &res2, &[], Affine64([1., 0., 0., 1., 60., 80.])).unwrap();
-    let obj_i = obj_i.insert_back(vec![shape(40, [60., 80., 110., 120.], [0.1, 0.2, 0.9, 1.])]);
-    let _ = id_t3;
-    let artwork_i = layer_core::authored::Artwork::new(extent).unwrap();
-    let mut editor_i = layer_core::Editor::new(layer_core::Document::from_artwork(artwork_i).unwrap());
-    let (layer_i, edit_i) = editor_i.document().create_vector_layer_edit("Interleaved", obj_i, None, 0).unwrap();
-    editor_i.perform(edit_i).unwrap();
-    let mut ri = WgpuRasterizer::new_native_headless(editor_i.document().composition().color).unwrap();
-    submit_ready(&mut ri, FramePacket { view, ..packet(editor_i.document().scene(), extent) });
-    let inter_sel = Arc::new(std::collections::BTreeSet::from([id_t2, ItemId(40)]));
-    let shift_i = translation([40., 0.]);
-    ri.set_vector_motion(Some(layer_render::VectorMotion { owner: layer_i, items: inter_sel.clone(), transform: shift_i }));
-    submit_ready(&mut ri, FramePacket { view, composite_all: false, ..packet(editor_i.document().scene(), extent) });
-    let during_i = presented(&ri, view);
-    let committed_i = editor_i.document().scene().vector_layer(layer_i).unwrap().transform_items(&inter_sel, shift_i, false).unwrap();
-    editor_i.perform(editor_i.document().vector_object_edit(layer_i, committed_i).unwrap()).unwrap();
-    ri.set_vector_motion(None);
-    submit_ready(&mut ri, FramePacket { view, composite_all: true, ..packet(editor_i.document().scene(), extent) });
-    let after_i = presented(&ri, view);
-    let err_i = during_i.iter().zip(&after_i).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-    assert!(err_i <= 2, "interleaved noncontiguous text+path drag must preserve middle static sibling order (err {err_i})");
+    let turned = |x: f64, y: f64| Affine64([0.96, 0.28, -0.28, 0.96, x, y]);
+    for ((label, upper_blend, split), (arrangement, copies_layer)) in [("presented", None, true), ("composed", Some(layer_core::LayerBlend::Multiply), false)].into_iter().flat_map(|route| {
+        [("loose", false), ("turned layer", false), ("in a turned group", false), ("in a see-through group", true), ("beside a see-through group", false)].map(|arrangement| (route, arrangement))
+    }) {
+        let label = format!("{label}, {arrangement}");
+        let mut object = VectorObject::from_records(vec![shape(40, [50., 70., 190., 130.], [0.1, 0.2, 0.9, 1.])]);
+        let mut texts = Vec::new();
+        for (at, color) in [([60., 80.], [0.9, 0.1, 0.1, 1.]), ([84., 88.], [0.1, 0.8, 0.1, 1.]), ([106., 76.], [0.9, 0.8, 0.1, 0.6])] {
+            let (story, frame, result) = make_text(color);
+            let (next, id) = object.with_text(&story, &frame, &result, &[], translation(at)).unwrap();
+            object = next;
+            texts.push(id);
+        }
+        let mut items = std::collections::BTreeSet::from([texts[0], texts[2]]);
+        if arrangement == "turned layer" {
+            object = object.with_transform(turned(30., -20.)).unwrap();
+        } else if arrangement != "loose" {
+            let beside = arrangement == "beside a see-through group";
+            let (grouped, group) = object.group_items(&texts[if beside { 1 } else { 0 }..].iter().copied().collect()).unwrap();
+            object = grouped.transform_items(&[group].into(), turned(30., -20.), true).unwrap();
+            if arrangement != "in a turned group" { object = object.set_group_opacity(group, 0.5).unwrap(); }
+            if beside { items = [group, ItemId(40)].into(); }
+        }
+        let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        let (layer, edit) = editor.document().create_vector_layer_edit("Scattered", object.clone(), None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        if let Some(blend) = upper_blend {
+            let cover = VectorObject::from_records(vec![shape(50, [20., 20., 230., 210.], [0.85, 0.75, 0.55, 0.6])]);
+            let (upper, edit) = editor.document().create_vector_layer_edit("Upper", cover, None, 0).unwrap();
+            editor.perform(edit).unwrap();
+            let mut occurrence = editor.document().scene().occurrence(upper).unwrap().clone();
+            occurrence.blend = blend;
+            editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&editor.document().artwork.occurrences, upper, Some(occurrence)).unwrap())).unwrap();
+        }
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        let shown = |r: &WgpuRasterizer| -> Vec<f32> {
+            if split { presented(r, view).into_iter().map(|v| f32::from(v) / 255.).collect() } else { display(r).into_iter().flatten().collect() }
+        };
+        let items = Arc::new(items);
+        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+        let shift = translation([40.3, 12.6]);
+        for transform in [translation([9., -7.5]), shift] {
+            r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform }));
+            submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        }
+        assert_eq!(r.display_motion().is_some(), split, "{label}: route selection");
+        let drawn = r.vector_motion_rebuilt.as_ref().and_then(|motion| motion.layer.as_ref()).expect("scattered shapes are drawn again");
+        assert_eq!(!drawn.same_root(&object), copies_layer, "{label}: a plain shift draws from the layer as it is");
+        let during_drag = shown(&r);
+        let moved = object.transform_items(&items, object.layer_to_local_delta(shift), false).unwrap();
+        editor.perform(editor.document().vector_object_edit(layer, moved).unwrap()).unwrap();
+        r.set_vector_motion(None);
+        r.set_vector_selection(None);
+        submit_ready(&mut r, FramePacket { view, composite_all: true, ..packet(editor.document().scene(), extent) });
+        let error = during_drag.iter().zip(shown(&r)).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+        assert!(error <= if split { 2.5 / 255. } else { HALF_FLOAT_ROUNDING }, "{label}: scattered shapes differ from the finished move by {error}");
+    }
 }
 
 fn make_image_text_object(

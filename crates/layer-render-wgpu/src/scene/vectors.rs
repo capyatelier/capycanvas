@@ -1175,19 +1175,25 @@ pub(crate) fn motion_needs_rebuild(scene: SceneView<'_>, owner: OccurrenceHandle
 }
 struct MotionUnits { between: Vec<ItemId>, changing: BTreeSet<ItemId>, nested: bool, resting: DocRect }
 #[derive(Clone)]
-pub(crate) struct RebuiltMotion { layer: Option<VectorObject>, units: Arc<MotionUnits> }
+pub(crate) struct RebuiltMotion { layer: Option<VectorObject>, shift: [f64; 2], units: Arc<MotionUnits> }
 impl RebuiltMotion {
     pub(crate) fn at_rest(scene: SceneView<'_>, motion: &layer_render::VectorMotion) -> Option<Self> {
         let MotionPlan { mut units, between, nested } = plan_motion(scene.vector_layer(motion.owner)?, &motion.items);
         units.retain(|id| !between.contains(id));
         let resting = motion_bounds(scene, motion.owner, &motion.items);
-        Some(Self { layer: None, units: Arc::new(MotionUnits { between: between.into_iter().collect(), changing: units, nested, resting }) })
+        Some(Self { layer: None, shift: [0.; 2], units: Arc::new(MotionUnits { between: between.into_iter().collect(), changing: units, nested, resting }) })
     }
     pub(crate) fn following(self, scene: SceneView<'_>, motion: &layer_render::VectorMotion, paths: Option<&[PathItem]>) -> Option<Self> {
         let object = scene.vector_layer(motion.owner)?;
+        let [a, b, c, d, x, y] = motion.transform.0;
+        let mut shift = [0.; 2];
         let layer = match paths {
             Some(paths) if !self.units.nested && paths.iter().all(|path| path.clip.is_none()) => None,
             Some(paths) => Some(object.replace_paths(paths)),
+            None if !self.units.nested && [a, b, c, d] == [1., 0., 0., 1.] => {
+                shift = [x, y];
+                Some(Ok(object.clone()))
+            }
             None => {
                 let offset = scene.occurrence_offset64(motion.owner);
                 let delta = object.inverse_transform()
@@ -1198,11 +1204,12 @@ impl RebuiltMotion {
                 Some(object.transform_items(&motion.items, delta, false))
             }
         };
-        Some(Self { layer: layer.map(|layer| layer.unwrap_or_else(|_| object.clone())), ..self })
+        Some(Self { layer: layer.map(|layer| layer.unwrap_or_else(|_| object.clone())), shift, ..self })
     }
+    fn shifted(&self, offset: [f64; 2]) -> [f64; 2] { [offset[0] + self.shift[0], offset[1] + self.shift[1]] }
     pub(crate) fn bounds(&self, scene: SceneView<'_>, owner: OccurrenceHandle, paths: Option<&[PathItem]>) -> DocRect {
         self.units.resting.union(match &self.layer {
-            Some(layer) => layer.items_bounds(&self.units.changing).map_or(DocRect::default(), |bounds| offset_bounds(scene.occurrence_offset64(owner), bounds)),
+            Some(layer) => layer.items_bounds(&self.units.changing).map_or(DocRect::default(), |bounds| offset_bounds(self.shifted(scene.occurrence_offset64(owner)), bounds)),
             None => replaced_bounds(scene, owner, paths.unwrap_or_default()),
         })
     }
@@ -2141,7 +2148,7 @@ impl Vectors {
         let clip = window_clip(origin, level, size, extent);
         let changed: BTreeSet<ItemId> = match &rebuilt.layer {
             Some(layer) => {
-                self.derive_rebuilt(layer, &rebuilt.units.changing, handle, offset, level, clip, palette);
+                self.derive_rebuilt(layer, &rebuilt.units.changing, handle, rebuilt.shifted(offset), level, clip, palette);
                 rebuilt.units.changing.clone()
             }
             None => {
