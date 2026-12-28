@@ -342,7 +342,7 @@ impl ImportedDocument {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn package_backing_in<E: std::fmt::Display>(
+fn package_spool_in<E: std::fmt::Display>(
     input: &mut impl Read,
     directory: &std::path::Path,
     limit: u64,
@@ -352,7 +352,7 @@ fn package_backing_in<E: std::fmt::Display>(
         &std::path::Path,
     ) -> Result<layer_core::package::storage_budget::StorageFacts, E>,
     cancelled: &AtomicBool,
-) -> Result<layer_core::package::ImmutableBacking, String> {
+) -> Result<layer_core::package::spool::SpooledFile, String> {
     layer_core::package::spool::BoundedSpool::new(
         layer_core::package::spool::SpoolDestination::Temporary {
             directory,
@@ -365,8 +365,7 @@ fn package_backing_in<E: std::fmt::Display>(
     )
     .map_err(|err| err.to_string())?
     .copy(input, cancelled)
-    .map_err(|err| err.to_string())?
-    .into_backing()
+    .map_err(|err| err.to_string())
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn package_backing(
@@ -374,7 +373,7 @@ fn package_backing(
     limit: u64,
     cancelled: &AtomicBool,
 ) -> Result<layer_core::package::ImmutableBacking, String> {
-    package_backing_in(
+    package_spool_in(
         input,
         layer_core::temp_files::directory()?,
         limit,
@@ -382,7 +381,8 @@ fn package_backing(
         layer_core::package::storage_budget::StorageBudget::process(),
         layer_core::package::storage_budget::storage_facts_for_path,
         cancelled,
-    )
+    )?
+    .into_backing()
 }
 #[cfg(target_arch = "wasm32")]
 fn package_backing(input: &mut impl Read, limit: u64, cancelled: &AtomicBool) -> Result<layer_core::package::ImmutableBacking, String> {
@@ -1885,7 +1885,10 @@ mod tests {
         use layer_core::package::storage_budget::{
             RESERVE_HEADROOM, STORAGE_UNAVAILABLE, StorageBudget, StorageFacts,
         };
+        use layer_core::package::spool::SpooledFile;
+        use layer_core::tile_io::{RangeReader, ReadCache, ReadCompletion, verify_crc};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
 
         struct CountingStream {
             inner: std::io::Cursor<Vec<u8>>,
@@ -1906,6 +1909,20 @@ mod tests {
         impl Seek for CountingStream {
             fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
                 self.inner.seek(pos)
+            }
+        }
+        struct OpenFile {
+            file: std::sync::Mutex<SpooledFile>,
+            _closed: mpsc::Sender<()>,
+        }
+        impl RangeReader for OpenFile {
+            fn read(&self, offset: u64, length: usize, crc: Option<u32>, completion: ReadCompletion) {
+                let mut bytes = vec![0; length];
+                let mut file = self.file.lock().unwrap();
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                file.read_exact(&mut bytes).unwrap();
+                drop(file);
+                completion.complete(verify_crc(&bytes, crc).map(|()| bytes.into()));
             }
         }
 
@@ -1971,7 +1988,7 @@ mod tests {
             &AtomicBool::new(false),
             |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
             |reader, limit, cancel| {
-                package_backing_in(
+                package_spool_in(
                     reader,
                     &dir,
                     limit,
@@ -1985,7 +2002,8 @@ mod tests {
                         })
                     },
                     cancel,
-                )
+                )?
+                .into_backing()
             },
             |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
         )
@@ -2004,6 +2022,7 @@ mod tests {
 
         let roomy_budget = StorageBudget::default();
         let roomy_scope = "vol-native-capy-open-ok".to_string();
+        let (closing, closed) = mpsc::channel();
         let ok_outcome = read_import_input(
             ImportInput {
                 reader: std::io::Cursor::new(capy_bytes.clone()),
@@ -2018,7 +2037,7 @@ mod tests {
             &AtomicBool::new(false),
             |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
             |reader, limit, cancel| {
-                package_backing_in(
+                let file = package_spool_in(
                     reader,
                     &dir,
                     limit,
@@ -2034,7 +2053,10 @@ mod tests {
                         })
                     },
                     cancel,
-                )
+                )?;
+                let open = OpenFile { file: file.into(), _closed: closing };
+                let source = ReadCache::process().source(capy_bytes.len() as u64, Arc::new(open));
+                layer_core::package::ImmutableBacking::new(Arc::new(source)).map_err(str::to_owned)
             },
             |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
         )
@@ -2045,6 +2067,11 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         drop(imported);
+        assert_eq!(
+            closed.recv_timeout(std::time::Duration::from_secs(60)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the closed drawing still holds its file"
+        );
         assert_eq!(roomy_budget.removal(&roomy_scope).0, capy_bytes.len() as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
