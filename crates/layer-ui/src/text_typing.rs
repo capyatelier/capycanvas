@@ -331,6 +331,7 @@ struct Visit {
     placement: Affine64,
     first_baseline: Option<[f64; 2]>,
     slip: [f64; 2],
+    pulled_sides: [bool; 2],
     token: Arc<()>,
     revision: u64,
     step: u64,
@@ -355,6 +356,17 @@ impl Visit {
         TypedText { token: self.token.clone(), words: self.words.clone(), frame: self.frame.clone(), links: self.links.clone(), area_sources, placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, pictures, kern, revision: self.revision, step: self.step }
     }
     fn settled(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.revision == self.revision) }
+    fn has_pending_edit(&self) -> bool {
+        !self.settled()
+            && !(self.place.is_none() && self.words.text().is_empty())
+            && self.shown.as_ref().is_none_or(|shown| {
+                shown.laid.words.story != self.words.story
+                    || shown.laid.frame != self.frame
+                    || shown.laid.links != self.links
+                    || shown.laid.placement != self.placement
+                    || self.pending_kern.is_some()
+            })
+    }
     fn waits(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.laid.waits()) }
     fn map(&self) -> Option<&Arc<EditMap>> { self.shown.as_ref().map(|shown| &shown.laid.map) }
     fn note(&mut self, before: &Words, kind: EditKind, trying_fonts: bool) {
@@ -444,7 +456,7 @@ impl Visit {
         (self.burst, self.committed, self.first_baseline) = (None, None, None);
         self.place = shown.place;
         self.words = Words { selection: shown.selection, marked: None, goal: None, ..shown.laid.words.clone() };
-        (self.frame, self.links, self.placement, self.slip) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip);
+        (self.frame, self.links, self.placement, self.slip, self.pulled_sides) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, [false; 2]);
         self.shown = Some(Shown { revision: if laid_out { self.revision } else { 0 }, ..shown });
     }
     fn keep_shown_look(&mut self) -> bool {
@@ -454,11 +466,10 @@ impl Visit {
                 && !shown.laid.waits()
         }) else { return false };
         self.words = Words { selection: self.words.selection, marked: self.words.marked, ..shown.laid.words.clone() };
-        (self.frame, self.links, self.placement, self.slip, self.first_baseline) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, None);
+        (self.frame, self.links, self.placement, self.slip, self.first_baseline, self.pulled_sides) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, None, [false; 2]);
         shown.revision = self.revision;
         true
     }
-    fn to_canvas(&self) -> Affine64 { self.outer.compose(self.placement) }
 }
 
 struct Lift { before: [f32; 2], after: u64 }
@@ -610,7 +621,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
         let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
-            place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], token, revision, step: 0, burst: None, shown,
+            place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], pulled_sides: [false; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
             pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None,
         });
@@ -697,7 +708,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn typing_path(&self) -> Option<(Arc<Frame>, TextPlane, bool)> {
         let visit = self.typing.visit.as_ref().filter(|visit| visit.on_path())?;
-        let cut = visit.shown.as_ref().and_then(|shown| shown.laid.result.as_ref()).is_some_and(|result| cut_off(result, visit.words.text()));
+        let cut = visit.shown.as_ref().and_then(|shown| Some((shown.laid.result.as_ref()?, shown.laid.words.text()))).is_some_and(|(result, words)| cut_off(result, words));
         Some((visit.frame.clone(), self.typing_plane()?, cut))
     }
     pub(super) fn typing_area_cut(&self) -> Option<(OccurrenceHandle, ItemId, u64, bool)> {
@@ -705,8 +716,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if visit.frame.kind != layer_core::authored::text::FrameKind::Area {
             return None;
         }
-        let result = visit.shown.as_ref()?.laid.result.as_ref()?;
-        if !cut_off(result, visit.words.text()) {
+        let laid = &visit.shown.as_ref()?.laid;
+        let result = laid.result.as_ref()?;
+        if !cut_off(result, laid.words.text()) {
             return None;
         }
         let vertical = visit.words.story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb;
@@ -726,20 +738,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             .last()?;
         Some((place.layer, pid, key, vertical))
     }
+    fn shown_laid(&self) -> Option<&Arc<Laid>> {
+        let preview = self.typing.reading.as_ref().and_then(|draft| draft.preview_laid.as_ref());
+        preview.map(|(_, laid)| laid).or_else(|| self.typing.visit.as_ref()?.shown.as_ref().map(|shown| &shown.laid))
+    }
     fn typing_plane(&self) -> Option<TextPlane> {
         let visit = self.typing.visit.as_ref()?;
-        let shaped = visit.place.zip(visit.shown.as_ref()).and_then(|(Place { layer, item }, shown)| {
+        let shown = self.shown_laid()?;
+        let to_canvas = visit.outer.compose(shown.placement);
+        let doc_slip = visit.shown.as_ref().map_or(shown.slip, |s| s.laid.slip);
+        let shaped = visit.place.and_then(|Place { layer, item }| {
             let object = self.engine.document().scene().vector_layer(layer)?;
             let text = object.text_item(item)?;
             if let Some(maps) = text.maps_under_picture() {
-                let ([x0, y0, x1, y1], [x, y]) = (visit.bounds(), visit.slip);
-                return Some((maps, [x0 + x, y0 + y, x1 + x, y1 + y], visit.slip));
+                let ([x0, y0, x1, y1], [x, y]) = (visit.shown_bounds(shown, false), shown.slip);
+                return Some((maps, [x0 + x, y0 + y, x1 + x, y1 + y], shown.slip));
             }
             let maps = Some(text.maps()).filter(|maps| !maps.is_empty())?;
-            Some((maps, object.text_room(item)?, minus(visit.slip, shown.laid.slip)))
+            Some((maps, object.text_room(item)?, minus(shown.slip, doc_slip)))
         });
         let (maps, room, by) = shaped.unwrap_or_default();
-        Some(TextPlane::new(maps, room, visit.to_canvas()).from_corner(by))
+        Some(TextPlane::new(maps, room, to_canvas).from_corner(by))
     }
     pub(super) fn new_text(&mut self) -> Result<(), String> {
         let view = self.state.camera.input_transform();
@@ -1188,9 +1207,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn typed_bounds(&self) -> Option<[f32; 4]> {
-        let visit = self.typing.visit.as_ref()?;
-        let [x0, y0, x1, y1] = visit.map().and_then(|map| map.text_bounds()).unwrap_or_else(|| visit.bounds());
-        let plane = self.typing_plane()?;
+        let (visit, shown, plane) = (self.typing.visit.as_ref()?, self.shown_laid()?, self.typing_plane()?);
+        let [x0, y0, x1, y1] = shown.map.text_bounds().unwrap_or_else(|| visit.shown_bounds(shown, true));
         let corners: Vec<_> = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into_iter().filter_map(|corner| plane.map(corner)).collect();
         let fold = |axis: usize, pick: fn(f64, f64) -> f64| corners.iter().map(|corner| corner[axis]).reduce(pick).unwrap_or_default() as f32;
         Some([fold(0, f64::min), fold(1, f64::min), fold(0, f64::max), fold(1, f64::max)])
@@ -1308,7 +1326,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let revision = laid.revision;
         if visit.revision == revision {
             (visit.words.story, visit.frame, visit.placement, visit.slip) = (laid.words.story.clone(), laid.frame.clone(), laid.placement, laid.slip);
-            (visit.pending_kern, visit.first_baseline) = (None, None);
+            (visit.pending_kern, visit.first_baseline, visit.pulled_sides) = (None, None, [false; 2]);
         }
         let selection = if visit.revision == revision { visit.words.selection } else { laid.words.selection };
         let unwritten = visit.place.is_none() && laid.words.text().is_empty();
@@ -1433,7 +1451,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(if redo {
             !visit.redo.is_empty() && undo_len == visit.history
         } else {
-            self.typing.reading.is_some() || visit.words.marked.is_some() || !visit.undo.is_empty() || !visit.settled() || (undo_len > visit.history && visit.shown.is_some())
+            self.typing.reading.is_some()
+                || visit.words.marked.is_some()
+                || !visit.undo.is_empty()
+                || (self.typing.press.is_none() && visit.has_pending_edit())
+                || (undo_len > visit.history && visit.shown.is_some())
         })
     }
     pub(super) fn text_history(&mut self, redo: bool) -> Result<bool, String> {
@@ -1715,6 +1737,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         visit.words.story = Arc::new(next_story);
         visit.words.style = None;
         visit.frame = Arc::new(next_frame);
+        if frame_changed || visit.words.story.writing != before.story.writing { visit.pulled_sides = [false; 2]; }
         if visit.words.story != before.story {
             visit.note(&before, EditKind::Style, self.typing.trial.is_some() || preview);
         } else if frame_changed {
@@ -1736,8 +1759,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let ((words, selection), emphasis) = (visit.words.typed(), text_look::emphasis_of(&visit.words, &self.typing.shelf));
         let (map, plane) = (self.document_to_logical(), self.typing_plane()?);
         let vertical = visit.words.story.writing.is_some_and(|writing| writing != WritingMode::HorizontalTb);
-        let marked_rect = visit.words.marked.zip(visit.map()).and_then(|((from, to), edit)| {
-            let (sel_start, sel_end) = visit.words.selection.ordered();
+        let edit = self.shown_laid().map(|shown| &shown.map);
+        let shown_selection = visit.shown_selection();
+        let marked_rect = visit.shown_marked().zip(edit).and_then(|((from, to), edit)| {
+            let (sel_start, sel_end) = shown_selection.ordered();
             let (r_from, r_to) = if sel_start < sel_end && sel_start >= from && sel_end <= to {
                 (sel_start, sel_end)
             } else {
@@ -1746,7 +1771,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.range_screen_bounds(edit, &plane, r_from, r_to)
         });
         let caret_rect = marked_rect.unwrap_or_else(|| {
-            let caret = visit.map().map(|map| map.caret_at(visit.words.selection.focus_pos()));
+            let caret = edit.map(|map| map.caret_at(shown_selection.focus_pos()));
             let ends = caret.map_or([[0.; 2]; 2], |caret| [caret.start_point(), caret.end_point()])
                 .map(|p| { let [x, y] = plane.map(p).unwrap_or_default(); map(Point { x: x as f32, y: y as f32 }) });
             let (x, y) = (ends[0][0].min(ends[1][0]), ends[0][1].min(ends[1][1]));

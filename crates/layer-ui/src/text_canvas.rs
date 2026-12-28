@@ -14,9 +14,9 @@ pub(super) enum Edge { Border, Side { end: bool } }
 
 pub(super) enum Press {
     Draw { start: [f64; 2], end: [f64; 2] },
-    Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool },
+    Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool, changed: bool },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool },
-    Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool },
+    Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool, changed: bool },
     ReadingTap { start: [f64; 2], dragged: bool },
     Outside,
 }
@@ -55,26 +55,46 @@ struct Grip { ball: [f64; 2], stem: [[f64; 2]; 2], end: bool }
 fn far(from: [f64; 2], to: [f64; 2]) -> f64 { (to[0] - from[0]).hypot(to[1] - from[1]) }
 
 impl Visit {
-    pub(super) fn bounds(&self) -> [f64; 4] {
-        let bounds = self.map().and_then(|map| map.text_bounds());
-        match (self.frame.size, bounds) {
+    pub(super) fn shown_selection(&self) -> SelectionRange {
+        if self.settled() { self.words.selection } else { self.shown.as_ref().map_or(self.words.selection, |shown| shown.selection) }
+    }
+    pub(super) fn shown_marked(&self) -> Option<(u64, u64)> {
+        if self.settled() { self.words.marked } else { self.shown.as_ref().and_then(|shown| shown.laid.words.marked) }
+    }
+    pub(super) fn shown_bounds(&self, shown: &Laid, include_pulled: bool) -> [f64; 4] {
+        let mut bounds = match (shown.frame.size, shown.map.text_bounds()) {
             (Some([width, height]), _) => [0., 0., width, height],
             (None, Some(bounds)) => bounds,
-            (None, None) => self.map().map_or([0.; 4], |map| map.caret_at(self.words.selection.focus_pos()).bounds()),
+            (None, None) => shown.map.caret_at(self.shown_selection().focus_pos()).bounds(),
+        };
+        if include_pulled && let Some(req) = self.frame.size {
+            let axis = self.line_axis();
+            let rel = origin_shift(shown.placement, self.placement);
+            if self.pulled_sides[0] { bounds[axis] = rel[axis]; }
+            if self.pulled_sides[1] { bounds[2 + axis] = rel[axis] + req[axis]; }
         }
+        bounds
+    }
+    pub(super) fn bounds(&self) -> [f64; 4] {
+        self.shown.as_ref().map_or([0.; 4], |shown| self.shown_bounds(&shown.laid, false))
     }
     pub(super) fn on_path(&self) -> bool { self.frame.kind == FrameKind::Path }
     pub(super) fn is_area(&self) -> bool { self.frame.kind == FrameKind::Area }
     fn wraps(&self) -> bool { !self.is_area() && (self.frame.size.is_some() || !self.on_path() && !self.words.blank()) }
     fn held(&self, edge: Edge, plane: TextPlane) -> Held {
-        if edge == Edge::Border || self.frame.size.is_some() { return Held { frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, plane }; }
-        let [x0, y0, x1, y1] = self.bounds();
-        let first_baseline = self.map().and_then(|map| map.lines.first()).map(|line| minus(line.baseline_origin, [x0, y0]));
-        Held { frame: Arc::new(text_box([x1 - x0, y1 - y0])), placement: self.placement.compose(translation([x0, y0])), first_baseline, slip: plus(self.slip, [x0, y0]), plane }
+        if edge == Edge::Border || self.frame.size.is_some() {
+            return Held { frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, plane };
+        }
+        let Some(shown) = self.shown.as_ref().map(|s| &s.laid) else {
+            return Held { frame: self.frame.clone(), placement: self.placement, first_baseline: self.first_baseline, slip: self.slip, plane };
+        };
+        let [x0, y0, x1, y1] = self.shown_bounds(shown, false);
+        let first_baseline = shown.map.lines.first().map(|line| minus(line.baseline_origin, [x0, y0]));
+        Held { frame: Arc::new(text_box([x1 - x0, y1 - y0])), placement: shown.placement.compose(translation([x0, y0])), first_baseline, slip: plus(shown.slip, [x0, y0]), plane }
     }
-    fn outline(&self, logical_point: f64) -> [f64; 4] {
-        let gap = if self.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * logical_point / self.to_canvas().max_scale().max(1e-9) };
-        let [x0, y0, x1, y1] = self.bounds();
+    fn shown_outline(&self, shown: &Laid, logical_point: f64) -> [f64; 4] {
+        let gap = if shown.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * logical_point / self.outer.compose(shown.placement).max_scale().max(1e-9) };
+        let [x0, y0, x1, y1] = self.shown_bounds(shown, true);
         [x0 - gap, y0 - gap, x1 + gap, y1 + gap]
     }
     fn side_handles(&self, outline: [f64; 4]) -> [(Spot, bool); 2] {
@@ -87,25 +107,21 @@ impl Visit {
     }
     fn line_axis(&self) -> usize { usize::from(self.words.story.writing.is_some_and(|writing| writing != WritingMode::HorizontalTb)) }
 
-    fn drag_edge(&mut self, edge: Edge, [from, to]: [Spot; 2], Held { frame, placement, first_baseline, slip, plane }: &Held, least: f64) {
-        match (edge, frame.size, plane.unmap(from).zip(plane.unmap(to))) {
-            (Edge::Border, ..) => {
-                let Some(inverse) = self.outer.inverse() else { return };
-                self.placement = inverse.compose(translation(minus(to, from))).compose(self.outer).compose(*placement);
-            }
-            (Edge::Side { end }, Some(mut size), Some((from, to))) => {
-                let axis = self.line_axis();
-                let along = to[axis] - from[axis];
-                let was = size[axis];
-                size[axis] = (was + if end { along } else { -along }).max(least);
-                let mut shift = [0.; 2];
-                if !end { shift[axis] = was - size[axis]; }
-                self.frame = Arc::new(Frame { size: Some(size), ..(**frame).clone() });
-                (self.placement, self.first_baseline, self.slip) = (placement.compose(translation(shift)), *first_baseline, plus(*slip, shift));
-            }
-            _ => return,
-        }
+    fn drag_side(&mut self, end: bool, [from, to]: [Spot; 2], Held { frame, placement, first_baseline, slip, plane }: &Held, least: f64) -> bool {
+        let (Some(mut size), Some((from, to))) = (frame.size, plane.unmap(from).zip(plane.unmap(to))) else { return false };
+        let axis = self.line_axis();
+        let along = to[axis] - from[axis];
+        let was = size[axis];
+        let next = (was + if end { along } else { -along }).max(least);
+        if (self.frame.size.map_or(was, |cur| cur[axis]) - next).abs() <= 1e-6 { return false; }
+        size[axis] = next;
+        let mut shift = [0.; 2];
+        if !end { shift[axis] = was - size[axis]; }
+        self.frame = Arc::new(Frame { size: Some(size), ..(**frame).clone() });
+        (self.placement, self.first_baseline, self.slip) = (placement.compose(translation(shift)), *first_baseline, plus(*slip, shift));
+        self.pulled_sides[usize::from(end)] = true;
         self.reframed();
+        true
     }
     pub(super) fn reframed(&mut self) {
         self.revision += 1;
@@ -116,7 +132,8 @@ impl Visit {
 
 impl<R: CanvasRenderer> UiSession<R> {
     fn text_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
-        let (visit, plane) = (self.typing.visit.as_ref()?, self.typing_plane()?);
+        let (visit, shown, plane) = (self.typing.visit.as_ref()?, self.shown_laid()?, self.typing_plane()?);
+        let bounds @ [x0, y0, x1, y1] = visit.shown_bounds(shown, true);
         if visit.is_area() {
             if let Some(bv) = visit.balloon
                 && self.balloon_body_under(point).is_some_and(|(l, p, k)| l == bv.layer && p == bv.path_id && (bv.body_key == 0 || k == bv.body_key))
@@ -129,14 +146,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             {
                 return Some(None);
             }
-            let [x0, y0, x1, y1] = visit.bounds();
             if plane.unmap(point).is_some_and(|[x, y]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y)) {
                 return Some(None);
             }
             return None;
         }
-        let bounds @ [x0, y0, x1, y1] = visit.bounds();
-        let handles = visit.wraps().then(|| visit.side_handles(visit.outline(self.document_per_logical_point())));
+        let handles = visit.wraps().then(|| visit.side_handles(visit.shown_outline(shown, self.document_per_logical_point())));
         let grabbed = handles.into_iter().flatten().filter_map(|(at, end)| Some((far(plane.map(at)?, point), end)))
             .filter(|(far, _)| *far <= reach).min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, end)) = grabbed { return Some(Some(Edge::Side { end })); }
@@ -147,21 +162,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(Some(if side { Edge::Side { end: matches!(near.side, 1 | 2) } } else { Edge::Border }))
     }
     pub(super) fn typed_spot(&self, point: Spot) -> Option<Spot> {
-        let (visit, plane) = (self.typing.visit.as_ref()?, self.typing_plane()?);
-        plane.unmap(point).or_else(|| NearSide::of(&plane, visit.bounds(), point).map(|near| near.at))
+        let (visit, shown, plane) = (self.typing.visit.as_ref()?, self.shown_laid()?, self.typing_plane()?);
+        plane.unmap(point).or_else(|| NearSide::of(&plane, visit.shown_bounds(shown, false), point).map(|near| near.at))
     }
 
-    fn shown_map(&self) -> Option<&Arc<EditMap>> {
-        let preview = self.typing.reading.as_ref().and_then(|draft| draft.preview_laid.as_ref());
-        preview.map(|(_, laid)| &laid.map).or_else(|| self.typing.visit.as_ref()?.map())
-    }
     fn text_grips(&self) -> Vec<Grip> {
-        let Some(visit) = self.typing.visit.as_ref().filter(|visit| self.typing.touched && visit.settled() && !visit.words.selection.is_empty()) else { return Vec::new() };
-        let (Some(map), Some(plane)) = (self.shown_map(), self.typing_plane()) else { return Vec::new() };
-        let (start, end) = visit.words.selection.ordered();
+        let Some(visit) = self.typing.visit.as_ref().filter(|visit| self.typing.touched && !visit.shown_selection().is_empty()) else { return Vec::new() };
+        let (Some(shown), Some(plane)) = (self.shown_laid().filter(|shown| shown.revision > 0), self.typing_plane()) else { return Vec::new() };
+        let (start, end) = visit.shown_selection().ordered();
         let radius = f64::from(GRIP_RADIUS) * self.document_per_logical_point();
         [(CaretPos::downstream(start), false), (CaretPos::upstream(end), true)].into_iter().filter_map(|(pos, end)| {
-            let caret = map.caret_at(pos);
+            let caret = shown.map.caret_at(pos);
             let stem = [plane.map(caret.start_point())?, plane.map(caret.end_point())?];
             let (near, away) = if end { (stem[1], stem[0]) } else { (stem[0], stem[1]) };
             let length = far(away, near).max(1e-9);
@@ -219,7 +230,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finish_open_word(true);
         if taps == 1 && self.grab_text_grip(point) { return Ok(()); }
         if let Some((end, foot)) = self.text_bracket_at(point) {
-            self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false });
+            self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false, changed: false });
             return Ok(());
         }
         let Some(edge) = self.text_edge(point, reach) else {
@@ -229,7 +240,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let extend = self.interaction.modifiers.shift;
         let tap = match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret };
         if let (Some(edge), Some(visit), Some(plane)) = (edge, &self.typing.visit, self.typing_plane()) {
-            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), tap, dragged: false });
+            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), tap, dragged: false, changed: false });
             return Ok(());
         }
         self.text_reach(point, tap)?;
@@ -238,12 +249,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn drag_text(&mut self, point: [f64; 2]) -> Result<(), String> {
         let (threshold, least) = (self.vector_drag_threshold(), self.text_size());
-        if let Some(Press::Slide { end, start, foot, dragged }) = &self.typing.press && (*dragged || far(*start, point) > threshold) {
-            let first = !dragged;
-            let frame = self.text_slid(*end, [point[0] + foot[0], point[1] + foot[1]]);
+        if let Some(Press::Slide { end, start, foot, dragged, changed }) = &self.typing.press && (*dragged || far(*start, point) > threshold) {
+            let (end, foot, already_changed) = (*end, *foot, *changed);
+            let frame = self.text_slid(end, [point[0] + foot[0], point[1] + foot[1]]);
             if let Some(Press::Slide { dragged, .. }) = &mut self.typing.press { *dragged = true; }
-            if let (Some(visit), Some(frame)) = (&mut self.typing.visit, frame) {
-                visit.step += u64::from(first);
+            if let (Some(visit), Some(frame)) = (&mut self.typing.visit, frame) && frame != visit.frame {
+                if !already_changed {
+                    visit.step += 1;
+                    if let Some(Press::Slide { changed, .. }) = &mut self.typing.press { *changed = true; }
+                }
                 visit.frame = frame;
                 visit.reframed();
             }
@@ -256,10 +270,38 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let to = [point[0] + grip[0], point[1] + grip[1]];
                 if *dragged { self.text_reach(to, TextReach::Extend)?; }
             }
-            Some(Press::Edge { edge, start, held, dragged, .. }) if *dragged || far(*start, point) > threshold => {
-                if let Some(visit) = &mut self.typing.visit {
-                    if !std::mem::replace(dragged, true) { visit.step += 1; }
-                    visit.drag_edge(*edge, [*start, point], held, least);
+            Some(Press::Edge { edge: Edge::Border, start, held, dragged, changed, .. }) if *dragged || far(*start, point) > threshold => {
+                *dragged = true;
+                let (from, held_placement, already_changed) = (*start, held.placement, *changed);
+                let moved = self.typing.visit.as_mut().and_then(|visit| {
+                    let next = if point == from {
+                        held_placement.canonical()
+                    } else {
+                        visit.outer.inverse()?.compose(translation(minus(point, from))).compose(visit.outer).compose(held_placement).canonical()
+                    };
+                    if next.0.iter().zip(visit.placement.0).all(|(a, b)| (a - b).abs() <= 1e-9) { return None; }
+                    if !already_changed { visit.step += 1; }
+                    visit.placement = next;
+                    if visit.settled() && !visit.waits()
+                        && let Some(laid) = visit.shown.as_ref().filter(|s| s.laid.result.is_some() || visit.place.is_none()).map(|s| (*s.laid).clone())
+                    {
+                        visit.reframed();
+                        visit.asked = visit.revision;
+                        return Some(Some(Laid { placement: next, revision: visit.revision, step: visit.step, ..laid }));
+                    }
+                    visit.pulled_sides = [false; 2];
+                    visit.reframed();
+                    Some(None)
+                });
+                if let Some(immediate) = moved {
+                    if let Some(Press::Edge { changed, .. }) = &mut self.typing.press { *changed = true; }
+                    if let Some(laid) = immediate { self.show_text(laid)?; }
+                }
+            }
+            Some(Press::Edge { edge: Edge::Side { end }, start, held, dragged, changed, .. }) if *dragged || far(*start, point) > threshold => {
+                *dragged = true;
+                if let Some(visit) = &mut self.typing.visit && visit.drag_side(*end, [*start, point], held, least) && !std::mem::replace(changed, true) {
+                    visit.step += 1;
                 }
             }
             Some(Press::ReadingTap { start, dragged }) => *dragged |= far(*start, point) > threshold,
@@ -419,23 +461,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(Press::Draw { start, end }) = self.typing.press.as_ref().filter(|press| matches!(press, Press::Draw { start, end } if start != end)) {
             outline(&TextPlane::new(Vec::new(), [0.; 4], Affine64::default()), [start[0], start[1], end[0], end[1]], segments);
         }
-        let (Some(visit), Some(plane)) = (&self.typing.visit, self.typing_plane()) else { return };
-        let active_map = self.shown_map();
+        let (Some(visit), Some(shown), Some(plane)) = (&self.typing.visit, self.shown_laid(), self.typing_plane()) else { return };
         if visit.wraps() {
-            let gap = if visit.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * self.document_per_logical_point() / visit.to_canvas().max_scale().max(1e-9) };
-            let [x0, y0, x1, y1] = match (visit.frame.size, active_map.and_then(|m| m.text_bounds())) {
-                (Some([w, h]), _) => [0., 0., w, h],
-                (None, Some(b)) => b,
-                (None, None) => visit.bounds(),
-            };
-            let bounds = [x0 - gap, y0 - gap, x1 + gap, y1 + gap];
+            let bounds = visit.shown_outline(shown, self.document_per_logical_point());
             outline(&plane, bounds, segments);
             for (middle, _) in visit.side_handles(bounds) {
                 if let Some(middle) = place(&plane, middle) { append_handle_marker(segments, middle, false); }
             }
         }
-        let (Some(edit), true) = (active_map, visit.settled()) else { return };
-        let (start, end) = visit.words.selection.ordered();
+        if shown.revision == 0 { return; }
+        let edit = &shown.map;
+        let selection = visit.shown_selection();
+        let (start, end) = selection.ordered();
         let strip = |[a, b, c, d]: [Spot; 4]| parts(&plane).filter_map(|t| Some([place(&plane, between(a, b, t))?, place(&plane, between(d, c, t))?])).collect::<Vec<_>>();
         let mut paint_band = |from: u64, to: u64, tint: [u8; 3], opacity: f32| {
             for quad in edit.selection_shapes(from, to) {
@@ -457,7 +494,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             paint_band(start, end, SELECTION_TINT, SELECTION_OPACITY);
         }
-        if let Some((from, to)) = visit.words.marked {
+        if let Some((from, to)) = visit.shown_marked() {
             for quad in edit.selection_shapes(from, to) {
                 segments.extend(strip(quad.corners()).windows(2).map(|pair| CursorSegment { from: pair[0][1], to: pair[1][1], distance: 0., marker: 1., scale: 1. }));
             }
@@ -467,8 +504,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        if visit.words.selection.is_empty() {
-            let caret = edit.caret_at(visit.words.selection.focus_pos());
+        if selection.is_empty() {
+            let caret = edit.caret_at(selection.focus_pos());
             if let (Some(from), Some(to)) = (place(&plane, caret.start_point()), place(&plane, caret.end_point())) {
                 segments.push(CursorSegment { from, to, distance: 0., marker: 1., scale: 1. });
             }

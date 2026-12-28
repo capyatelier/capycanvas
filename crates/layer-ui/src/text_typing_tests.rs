@@ -2176,3 +2176,622 @@ fn ipad_korean_recorded_calls_compose_hangul_on_canvas_without_doubling() {
     lay_out(&mut s);
     assert_eq!(typed(&s).0, "한글 안녕");
 }
+
+fn overlay_frame_doc_bounds(s: &UiSession<Recorder>) -> Option<[f64; 4]> {
+    let mut segs = Vec::new();
+    s.append_text_overlay(&mut segs);
+    let scale = s.surface_scale();
+    let to_doc = s.state.camera.input_transform();
+    let mut bounds: Option<[f64; 4]> = None;
+    for seg in segs.iter().filter(|seg| seg.marker == 0.0) {
+        for p in [seg.from, seg.to] {
+            let d = to_doc.map(Point { x: p[0] * scale, y: p[1] * scale });
+            let (x, y) = (f64::from(d.x), f64::from(d.y));
+            bounds = Some(match bounds {
+                Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+                None => [x, y, x, y],
+            });
+        }
+    }
+    bounds
+}
+
+fn overlay_has_caret(s: &UiSession<Recorder>) -> bool {
+    let mut segs = Vec::new();
+    s.append_text_overlay(&mut segs);
+    segs.iter().any(|seg| seg.marker == 1.0 && seg.scale == 1.0 && (seg.from[0] - seg.to[0]).hypot(seg.from[1] - seg.to[1]) > 1.0)
+}
+
+fn send_open_text_pen(s: &mut UiSession<Recorder>, tick: u64, phase: PenPhase, doc: [f64; 2], pressure: f32) {
+    let mut e = event(s, tick, phase, pressure);
+    e.surface_position = surface_at(s, doc);
+    s.pen(e);
+    s.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
+}
+
+fn open_box_for_steady_test(words: &str, flow: TextFlow, box_from: [f64; 2], box_to: [f64; 2], size: f32) -> UiSession<Recorder> {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    if flow != TextFlow::Horizontal {
+        text(&mut s, TextAction::Look { look: TextLook::Flow(flow) });
+    }
+    let a = surface_at(&s, box_from);
+    let mid = surface_at(&s, [0.5 * (box_from[0] + box_to[0]), 0.5 * (box_from[1] + box_to[1])]);
+    let b = surface_at(&s, box_to);
+    press(&mut s, 10, &[a, mid, b]);
+    lay_out(&mut s);
+    text(&mut s, TextAction::Look { look: TextLook::Size(size) });
+    write(&mut s, words);
+    text(&mut s, TextAction::Done);
+    let mut opened = reopened(&s);
+    let (layer, item, ..) = saved_texts(&opened).remove(0);
+    opened.edit_text(layer, item, None).unwrap();
+    lay_out(&mut opened);
+    opened.frame(50_000_000, 50_000_000).unwrap();
+    opened
+}
+
+fn open_point_for_steady_test(words: &str, size: f32) -> UiSession<Recorder> {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, [220.0, 260.0]);
+    text(&mut s, TextAction::Look { look: TextLook::Size(size) });
+    write(&mut s, words);
+    text(&mut s, TextAction::Done);
+    let mut opened = reopened(&s);
+    let (layer, item, ..) = saved_texts(&opened).remove(0);
+    opened.edit_text(layer, item, None).unwrap();
+    lay_out(&mut opened);
+    opened.frame(50_000_000, 50_000_000).unwrap();
+    opened
+}
+
+fn open_bent_for_steady_test() -> UiSession<Recorder> {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    let (a, mid, b) = (surface_at(&s, [180.0, 220.0]), surface_at(&s, [350.0, 270.0]), surface_at(&s, [520.0, 320.0]));
+    press(&mut s, 10, &[a, mid, b]);
+    lay_out(&mut s);
+    text(&mut s, TextAction::Look { look: TextLook::Size(36.0) });
+    write(&mut s, "wide bent words wrap here");
+    text(&mut s, TextAction::Done);
+    invoke(&mut s, CommandId::BendText);
+    shape(&mut s, TextShapeAction::Apply);
+    lay_out(&mut s);
+    let mut opened = reopened(&s);
+    let (layer, item, ..) = saved_texts(&opened).remove(0);
+    opened.edit_text(layer, item, None).unwrap();
+    lay_out(&mut opened);
+    opened.frame(50_000_000, 50_000_000).unwrap();
+    opened
+}
+
+fn open_turned_for_steady_test() -> UiSession<Recorder> {
+    let mut s = typing_session();
+    invoke(&mut s, CommandId::Text);
+    let (a, mid, b) = (surface_at(&s, [220.0, 240.0]), surface_at(&s, [380.0, 290.0]), surface_at(&s, [540.0, 340.0]));
+    press(&mut s, 10, &[a, mid, b]);
+    lay_out(&mut s);
+    text(&mut s, TextAction::Look { look: TextLook::Size(36.0) });
+    write(&mut s, "turned box words wrap cleanly");
+    text(&mut s, TextAction::Done);
+    let (layer, item, ..) = saved_texts(&s).remove(0);
+    let doc = s.engine.document();
+    let obj = doc.scene().vector_layer(layer).unwrap();
+    let angle = std::f64::consts::FRAC_PI_6;
+    let (sn, cs) = angle.sin_cos();
+    let pivot = [380.0, 290.0];
+    let turn = Affine64([cs, sn, -sn, cs, pivot[0] - cs * pivot[0] + sn * pivot[1], pivot[1] - sn * pivot[0] - cs * pivot[1]]);
+    let rotated = obj.transform_items(&std::collections::BTreeSet::from([item]), turn, true).unwrap();
+    let edit = doc.vector_object_edit(layer, rotated).unwrap();
+    s.layer_edit(edit).unwrap();
+    let mut opened = reopened(&s);
+    let (layer, item, ..) = saved_texts(&opened).remove(0);
+    opened.edit_text(layer, item, None).unwrap();
+    lay_out(&mut opened);
+    opened.frame(50_000_000, 50_000_000).unwrap();
+    opened
+}
+
+fn open_path_for_steady_test() -> UiSession<Recorder> {
+    let (mut s, _) = line_session();
+    invoke(&mut s, CommandId::Text);
+    click_text(&mut s, 10, [140.0, 400.0]);
+    text(&mut s, TextAction::Look { look: TextLook::Size(32.0) });
+    write(&mut s, "words on a steady path");
+    text(&mut s, TextAction::Done);
+    let mut opened = reopened(&s);
+    let (layer, item, ..) = saved_texts(&opened).remove(0);
+    opened.edit_text(layer, item, None).unwrap();
+    lay_out(&mut opened);
+    opened.frame(50_000_000, 50_000_000).unwrap();
+    opened
+}
+
+#[test]
+fn steady_open_text_frame_caret_and_undo_across_every_drag_and_late_layout() {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        BoxRight,
+        BoxLeft,
+        BoxBorder,
+        PointRight,
+        PointLeft,
+        VerticalBottom,
+        VerticalTop,
+        RtlRight,
+        RtlLeft,
+        PathBracket,
+        BentRight,
+        BentBorder,
+        TurnedRight,
+        TurnedBorder,
+        RestingAndAlongEdge,
+        SmallestWidth,
+        BackToStart,
+    }
+
+    let cases: &[(&str, Kind)] = &[
+        ("box-right", Kind::BoxRight),
+        ("box-left", Kind::BoxLeft),
+        ("box-border", Kind::BoxBorder),
+        ("point-right", Kind::PointRight),
+        ("point-left", Kind::PointLeft),
+        ("vertical-bottom", Kind::VerticalBottom),
+        ("vertical-top", Kind::VerticalTop),
+        ("rtl-right", Kind::RtlRight),
+        ("rtl-left", Kind::RtlLeft),
+        ("path-bracket", Kind::PathBracket),
+        ("bent-right", Kind::BentRight),
+        ("bent-border", Kind::BentBorder),
+        ("turned-right", Kind::TurnedRight),
+        ("turned-border", Kind::TurnedBorder),
+        ("resting-along-edge", Kind::RestingAndAlongEdge),
+        ("smallest-width", Kind::SmallestWidth),
+        ("back-to-start", Kind::BackToStart),
+    ];
+
+    for &(name, kind) in cases {
+        for delay in [0usize, 1, 3] {
+            let mut s = match kind {
+                Kind::BoxRight | Kind::BoxLeft | Kind::BoxBorder | Kind::RestingAndAlongEdge | Kind::SmallestWidth | Kind::BackToStart => {
+                    open_box_for_steady_test("wide words wrap nicely here", TextFlow::Horizontal, [180.0, 220.0], [560.0, 300.0], 36.0)
+                }
+                Kind::PointRight | Kind::PointLeft => open_point_for_steady_test("wide point words wrap here", 36.0),
+                Kind::VerticalBottom | Kind::VerticalTop => {
+                    open_box_for_steady_test("縦書きの文字が折り返す場所", TextFlow::Vertical, [460.0, 120.0], [560.0, 480.0], 32.0)
+                }
+                Kind::RtlRight | Kind::RtlLeft => {
+                    open_box_for_steady_test("مرحبا بالعالم الجميل هنا", TextFlow::Horizontal, [180.0, 220.0], [560.0, 300.0], 36.0)
+                }
+                Kind::PathBracket => open_path_for_steady_test(),
+                Kind::BentRight | Kind::BentBorder => open_bent_for_steady_test(),
+                Kind::TurnedRight | Kind::TurnedBorder => open_turned_for_steady_test(),
+            };
+
+            let (layer, item, ..) = saved_texts(&s).remove(0);
+            let before_obj = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+            let before_place = before_obj.text_item(item).unwrap().placement;
+            let steps0 = s.engine.undo_len();
+            let init_frame = overlay_frame_doc_bounds(&s);
+            let mut last_settled_frame = init_frame;
+
+            let (start, points, expect_no_layout, expect_border, expect_change): ([f64; 2], Vec<[f64; 2]>, bool, bool, bool) = match kind {
+                Kind::BoxRight | Kind::RtlRight => {
+                    let b = init_frame.unwrap();
+                    let start = [b[2], 0.5 * (b[1] + b[3])];
+                    let pts = (1..=8).map(|i| [start[0] - 25.0 * i as f64, start[1]]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::BoxLeft | Kind::RtlLeft => {
+                    let b = init_frame.unwrap();
+                    let start = [b[0], 0.5 * (b[1] + b[3])];
+                    let pts = (1..=8).map(|i| [start[0] + 25.0 * i as f64, start[1]]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::BoxBorder | Kind::BentBorder | Kind::TurnedBorder => {
+                    let b = init_frame.unwrap();
+                    let start = if matches!(kind, Kind::TurnedBorder) {
+                        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+                        let p = before_place.map([160.0, -3.0]);
+                        [p[0] + ox, p[1] + oy]
+                    } else {
+                        [0.5 * (b[0] + b[2]), b[1] - 3.0]
+                    };
+                    let pts = (1..=6).map(|i| [start[0] + 10.0 * i as f64, start[1] + 8.0 * i as f64]).collect();
+                    (start, pts, true, true, true)
+                }
+                Kind::PointRight => {
+                    let b = init_frame.unwrap();
+                    let start = [b[2], 0.5 * (b[1] + b[3])];
+                    let pts = (1..=8).map(|i| [start[0] - 24.0 * i as f64, start[1]]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::PointLeft => {
+                    let b = init_frame.unwrap();
+                    let start = [b[0], 0.5 * (b[1] + b[3])];
+                    let pts = (1..=8).map(|i| [start[0] + 24.0 * i as f64, start[1]]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::VerticalBottom => {
+                    let b = init_frame.unwrap();
+                    let start = [0.5 * (b[0] + b[2]), b[3]];
+                    let pts = (1..=8).map(|i| [start[0], start[1] - 24.0 * i as f64]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::VerticalTop => {
+                    let b = init_frame.unwrap();
+                    let start = [0.5 * (b[0] + b[2]), b[1]];
+                    let pts = (1..=8).map(|i| [start[0], start[1] + 24.0 * i as f64]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::PathBracket => {
+                    let grips = s.text_bracket_grips();
+                    assert_eq!(grips.len(), 2, "path brackets present");
+                    let start = grips[1];
+                    let pts = vec![
+                        [start[0] - 40.0, start[1]],
+                        [start[0] - 80.0, start[1]],
+                        [start[0] - 120.0, start[1]],
+                        [start[0] - 160.0, start[1]],
+                        [start[0] - 160.0, start[1]],
+                        [start[0] - 200.0, start[1]],
+                    ];
+                    (start, pts, false, false, true)
+                }
+                Kind::BentRight => {
+                    let mut segs = Vec::new();
+                    s.append_text_overlay(&mut segs);
+                    let scale = s.surface_scale();
+                    let to_doc = s.state.camera.input_transform();
+                    let right_handle = segs.iter().filter(|seg| seg.marker == 2.0).map(|seg| {
+                        let mid = [(seg.from[0] + seg.to[0]) * 0.5, (seg.from[1] + seg.to[1]) * 0.5];
+                        let d = to_doc.map(Point { x: mid[0] * scale, y: mid[1] * scale });
+                        [f64::from(d.x), f64::from(d.y)]
+                    }).max_by(|a, b| a[0].total_cmp(&b[0])).unwrap();
+                    let pts = (1..=6).map(|i| [right_handle[0] - 22.0 * i as f64, right_handle[1]]).collect();
+                    (right_handle, pts, false, false, true)
+                }
+                Kind::TurnedRight => {
+                    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+                    let TextState::Editable { frame, .. } = before_obj.text_item(item).unwrap().state() else { panic!() };
+                    let [w, h] = frame.size.unwrap();
+                    let right = before_place.map([w, h * 0.5]);
+                    let start = [right[0] + ox, right[1] + oy];
+                    let [ax, ay] = [before_place.0[0], before_place.0[1]];
+                    let pts = (1..=6).map(|i| [start[0] - ax * 22.0 * i as f64, start[1] - ay * 22.0 * i as f64]).collect();
+                    (start, pts, false, false, true)
+                }
+                Kind::RestingAndAlongEdge => {
+                    let b = init_frame.unwrap();
+                    let start = [b[2], 0.5 * (b[1] + b[3])];
+                    let pts = vec![
+                        start,
+                        start,
+                        [start[0], start[1] + 20.0],
+                        [start[0], start[1] - 20.0],
+                        [start[0], start[1] + 35.0],
+                        [start[0], start[1] - 35.0],
+                        [start[0], start[1]],
+                    ];
+                    (start, pts, true, false, false)
+                }
+                Kind::SmallestWidth => {
+                    let b = init_frame.unwrap();
+                    let start = [b[2], 0.5 * (b[1] + b[3])];
+                    let pts = vec![
+                        [start[0] - 360.0, start[1]],
+                        [start[0] - 420.0, start[1]],
+                        [start[0] - 480.0, start[1]],
+                        [start[0] - 540.0, start[1]],
+                        [start[0] - 540.0, start[1]],
+                        [start[0] - 600.0, start[1]],
+                    ];
+                    (start, pts, false, false, true)
+                }
+                Kind::BackToStart => {
+                    let b = init_frame.unwrap();
+                    let start = [b[2], 0.5 * (b[1] + b[3])];
+                    let pts = vec![
+                        [start[0] - 80.0, start[1]],
+                        [start[0] - 40.0, start[1]],
+                        start,
+                        start,
+                    ];
+                    (start, pts, false, false, false)
+                }
+            };
+
+            let mut undo_changes = 0usize;
+            let mut redo_changes = 0usize;
+            let mut last_undo = s.command(CommandId::Undo).enabled;
+            let mut last_redo = s.command(CommandId::Redo).enabled;
+            let mut observe_history = |s: &UiSession<Recorder>| {
+                let u = s.command(CommandId::Undo).enabled;
+                let r = s.command(CommandId::Redo).enabled;
+                if u != last_undo { undo_changes += 1; last_undo = u; }
+                if r != last_redo { redo_changes += 1; last_redo = r; }
+            };
+
+            let mut inflight: std::collections::VecDeque<(usize, TextLayoutJob)> = std::collections::VecDeque::new();
+            let mut clock = 100u64;
+            send_open_text_pen(&mut s, clock, PenPhase::Down, start, 0.5);
+            clock += 1;
+            observe_history(&s);
+            assert!(overlay_has_caret(&s), "{name}/d{delay}/down: caret vanished");
+
+            let mut clamped_jobs_after_min = 0usize;
+            for (idx, &pt) in points.iter().enumerate() {
+                let step = idx + 1;
+                let pressure = 0.4 + 0.3 * ((idx % 2) as f32);
+                send_open_text_pen(&mut s, clock, PenPhase::Move, pt, pressure);
+                clock += 1;
+                observe_history(&s);
+                assert!(overlay_has_caret(&s), "{name}/d{delay}/move{step}: caret vanished");
+
+                if expect_no_layout {
+                    assert!(s.take_text_layout().is_none(), "{name}/d{delay}/move{step}: must not queue layout");
+                }
+                if expect_border {
+                    let live_place = s.engine.document().scene().vector_layer(layer).unwrap().text_item(item).unwrap().placement;
+                    let dx_letters = live_place.0[4] - before_place.0[4];
+                    let dy_letters = live_place.0[5] - before_place.0[5];
+                    let expected_dx = pt[0] - start[0];
+                    let expected_dy = pt[1] - start[1];
+                    assert!(
+                        (dx_letters - expected_dx).abs() < 1.0 && (dy_letters - expected_dy).abs() < 1.0,
+                        "{name}/d{delay}/move{step}: letters lagged behind border move: got=({dx_letters},{dy_letters}) want=({expected_dx},{expected_dy})"
+                    );
+                    if let (Some(f0), Some(f1)) = (init_frame, overlay_frame_doc_bounds(&s)) {
+                        assert!(
+                            ((f1[0] - f0[0]) - expected_dx).abs() < 1.5 && ((f1[1] - f0[1]) - expected_dy).abs() < 1.5,
+                            "{name}/d{delay}/move{step}: frame lagged behind border move: {f0:?} -> {f1:?}"
+                        );
+                    }
+                } else if let (Some(settled), Some(live)) = (last_settled_frame, overlay_frame_doc_bounds(&s)) {
+                    let pad = 1.5;
+                    match kind {
+                        Kind::BoxRight | Kind::RtlRight | Kind::PointRight | Kind::SmallestWidth | Kind::BackToStart => {
+                            assert!(
+                                (live[0] - settled[0]).abs() <= pad
+                                    && (live[1] - settled[1]).abs() <= pad
+                                    && (live[3] - settled[3]).abs() <= pad,
+                                "{name}/d{delay}/move{step}: non-dragged sides jumped: settled={settled:?} live={live:?}"
+                            );
+                            let lo = settled[2].min(pt[0]).min(settled[0]) - 20.0;
+                            let hi = settled[2].max(pt[0]) + 20.0;
+                            assert!(live[2] >= lo && live[2] <= hi, "{name}/d{delay}/move{step}: right edge out of range: settled={settled:?} live={live:?} pen={pt:?}");
+                        }
+                        Kind::BoxLeft | Kind::RtlLeft | Kind::PointLeft => {
+                            assert!(
+                                (live[1] - settled[1]).abs() <= pad
+                                    && (live[2] - settled[2]).abs() <= pad
+                                    && (live[3] - settled[3]).abs() <= pad,
+                                "{name}/d{delay}/move{step}: non-dragged sides jumped: settled={settled:?} live={live:?}"
+                            );
+                            let lo = settled[0].min(pt[0]) - 20.0;
+                            let hi = settled[0].max(pt[0]).max(settled[2]) + 20.0;
+                            assert!(live[0] >= lo && live[0] <= hi, "{name}/d{delay}/move{step}: left edge out of range: settled={settled:?} live={live:?} pen={pt:?}");
+                        }
+                        Kind::VerticalBottom => {
+                            assert!(
+                                (live[0] - settled[0]).abs() <= pad
+                                    && (live[1] - settled[1]).abs() <= pad
+                                    && (live[2] - settled[2]).abs() <= pad,
+                                "{name}/d{delay}/move{step}: vertical non-dragged sides jumped: settled={settled:?} live={live:?}"
+                            );
+                        }
+                        Kind::VerticalTop => {
+                            assert!(
+                                (live[0] - settled[0]).abs() <= pad
+                                    && (live[2] - settled[2]).abs() <= pad
+                                    && (live[3] - settled[3]).abs() <= pad,
+                                "{name}/d{delay}/move{step}: vertical non-dragged sides jumped: settled={settled:?} live={live:?}"
+                            );
+                        }
+                        Kind::RestingAndAlongEdge => {
+                            for side in 0..4 {
+                                assert!((live[side] - settled[side]).abs() <= 0.5, "{name}/d{delay}/move{step}: resting frame moved: {settled:?} -> {live:?}");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !expect_no_layout {
+                    if inflight.is_empty() && let Some(job) = s.take_text_layout() {
+                        if matches!(kind, Kind::SmallestWidth) && step >= 3 {
+                            clamped_jobs_after_min += 1;
+                        }
+                        inflight.push_back((step + delay, job));
+                    }
+                    while inflight.front().is_some_and(|(due, _)| *due <= step) {
+                        let (_, job) = inflight.pop_front().unwrap();
+                        s.finish_text_layout(job.run()).unwrap();
+                        observe_history(&s);
+                        assert!(overlay_has_caret(&s), "{name}/d{delay}/reply{step}: caret vanished");
+                        last_settled_frame = overlay_frame_doc_bounds(&s);
+                        if let Some(job) = s.take_text_layout() {
+                            if matches!(kind, Kind::SmallestWidth) && step >= 3 {
+                                clamped_jobs_after_min += 1;
+                            }
+                            inflight.push_back((step + delay.max(1), job));
+                        }
+                    }
+                }
+            }
+            if matches!(kind, Kind::SmallestWidth) && delay == 0 {
+                assert_eq!(clamped_jobs_after_min, 0, "smallest-width must not queue extra layouts once clamped");
+            }
+
+            let end_pt = *points.last().unwrap();
+            let before_up_frame = overlay_frame_doc_bounds(&s);
+            send_open_text_pen(&mut s, clock, PenPhase::Up, end_pt, 0.5);
+            observe_history(&s);
+            assert!(overlay_has_caret(&s), "{name}/d{delay}/up: caret vanished");
+            let pulled_side = match kind {
+                Kind::BoxLeft | Kind::RtlLeft | Kind::PointLeft => Some(0),
+                Kind::VerticalTop => Some(1),
+                Kind::BoxRight | Kind::RtlRight | Kind::PointRight => Some(2),
+                Kind::VerticalBottom => Some(3),
+                _ => None,
+            };
+            if let Some(side) = pulled_side && delay > 0
+                && let (Some(before_up), Some(after_up)) = (before_up_frame, overlay_frame_doc_bounds(&s))
+            {
+                assert!(
+                    (after_up[side] - before_up[side]).abs() <= 0.5,
+                    "{name}/d{delay}/up: dragged side jumped back on Up: before={before_up:?} after={after_up:?}"
+                );
+            }
+            if matches!(kind, Kind::BoxRight | Kind::BoxLeft)
+                && let Some(drawn) = overlay_frame_doc_bounds(&s)
+            {
+                let mut hover = event(&s, clock + 1, PenPhase::Hover, 0.0);
+                hover.surface_position = surface_at(&s, [0.5 * (drawn[0] + drawn[2]), drawn[1] - 3.0]);
+                s.cursor_input(Some(hover));
+                assert_eq!(s.text_cursor(), Some(CanvasSystemCursor::Grab), "{name}/d{delay}/up: hit test matches drawn top border");
+            }
+            while let Some((_, job)) = inflight.pop_front() {
+                s.finish_text_layout(job.run()).unwrap();
+                observe_history(&s);
+                assert!(overlay_has_caret(&s), "{name}/d{delay}/drain: caret vanished");
+            }
+            lay_out(&mut s);
+            observe_history(&s);
+            assert!(overlay_has_caret(&s), "{name}/d{delay}/final: caret vanished");
+
+            assert!(undo_changes <= 1, "{name}/d{delay}: Undo changed {undo_changes} times");
+            assert!(redo_changes <= 1, "{name}/d{delay}: Redo changed {redo_changes} times");
+            if matches!(kind, Kind::RestingAndAlongEdge) {
+                assert_eq!((undo_changes, redo_changes), (0, 0), "{name}/d{delay}: resting/along-edge changed Undo/Redo");
+                assert_eq!(s.engine.undo_len(), steps0);
+            } else if expect_change {
+                assert_eq!(s.engine.undo_len(), steps0 + 1, "{name}/d{delay}: one undo step per drag");
+                invoke(&mut s, CommandId::Undo);
+                lay_out(&mut s);
+                assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before_obj, "{name}/d{delay}: Undo restores pre-drag state");
+            }
+        }
+    }
+
+    for (area_tag, mut s) in [
+        ("shape", words_in_a_triangle()),
+        ("balloon", {
+            let mut s = typing_session();
+            invoke(&mut s, CommandId::Balloon);
+            let (a, mid, b) = (surface_at(&s, [180.0, 140.0]), surface_at(&s, [300.0, 200.0]), surface_at(&s, [420.0, 260.0]));
+            press(&mut s, 10, &[a, mid, b]);
+            lay_out(&mut s);
+            s
+        }),
+    ] {
+        write(&mut s, "Start");
+        let mut undo_changes = 0usize;
+        let mut last_undo = s.command(CommandId::Undo).enabled;
+        for delay in [1usize, 3] {
+            let mut inflight: std::collections::VecDeque<(usize, TextLayoutJob)> = std::collections::VecDeque::new();
+            for (i, ch) in " words".chars().enumerate() {
+                s.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text(ch) } }).unwrap();
+                assert!(overlay_has_caret(&s), "{area_tag}/type/d{delay}/ch{i}: caret vanished while typing");
+                let u = s.command(CommandId::Undo).enabled;
+                if u != last_undo { undo_changes += 1; last_undo = u; }
+                if inflight.is_empty() && let Some(job) = s.take_text_layout() {
+                    inflight.push_back((i + delay, job));
+                }
+                while inflight.front().is_some_and(|(due, _)| *due <= i) {
+                    let (_, job) = inflight.pop_front().unwrap();
+                    s.finish_text_layout(job.run()).unwrap();
+                    assert!(overlay_has_caret(&s), "{area_tag}/type/d{delay}/reply{i}: caret vanished");
+                }
+            }
+            while let Some((_, job)) = inflight.pop_front() {
+                s.finish_text_layout(job.run()).unwrap();
+                assert!(overlay_has_caret(&s), "{area_tag}/type/d{delay}/drain: caret vanished");
+            }
+            lay_out(&mut s);
+        }
+        assert!(undo_changes <= 1, "{area_tag}: typing Undo changed {undo_changes} times");
+    }
+
+    let mut path_move = open_path_for_steady_test();
+    text(&mut path_move, TextAction::Done);
+    let mut path_reopened = reopened(&path_move);
+    let (pl, pi, ..) = saved_texts(&path_reopened).remove(0);
+    path_reopened.dispatch(UiAction::SelectLayer { id: occurrence_token(pl) }).unwrap();
+    invoke(&mut path_reopened, CommandId::Move);
+    path_reopened.select_vector_items(pl, std::collections::BTreeSet::from([pi])).unwrap();
+    let p_grips = path_reopened.text_bracket_grips();
+    let mut p_undo_changes = 0usize;
+    let mut p_last_undo = path_reopened.command(CommandId::Undo).enabled;
+    for (i, (phase, pt)) in [
+        (PenPhase::Down, p_grips[1]),
+        (PenPhase::Move, [p_grips[1][0] + 30.0, p_grips[1][1]]),
+        (PenPhase::Move, [p_grips[1][0] + 60.0, p_grips[1][1]]),
+        (PenPhase::Up, [p_grips[1][0] + 60.0, p_grips[1][1]]),
+    ].into_iter().enumerate() {
+        send_open_text_pen(&mut path_reopened, 800 + i as u64, phase, pt, 0.5);
+        let u = path_reopened.command(CommandId::Undo).enabled;
+        if u != p_last_undo { p_undo_changes += 1; p_last_undo = u; }
+    }
+    lay_out(&mut path_reopened);
+    let u = path_reopened.command(CommandId::Undo).enabled;
+    if u != p_last_undo { p_undo_changes += 1; }
+    assert_eq!(p_undo_changes, 0, "clamped Move-tool path bracket never flickers Undo");
+
+    let mut redo_s = open_box_for_steady_test("redo check words here", TextFlow::Horizontal, [180.0, 220.0], [560.0, 300.0], 36.0);
+    write(&mut redo_s, " extra");
+    invoke(&mut redo_s, CommandId::Undo);
+    lay_out(&mut redo_s);
+    assert!(redo_s.command(CommandId::Redo).enabled, "Redo starts enabled");
+    let rb = overlay_frame_doc_bounds(&redo_s).unwrap();
+    let r_start = [rb[2], 0.5 * (rb[1] + rb[3])];
+    send_open_text_pen(&mut redo_s, 900, PenPhase::Down, r_start, 0.5);
+    send_open_text_pen(&mut redo_s, 901, PenPhase::Move, [r_start[0], r_start[1] + 25.0], 0.6);
+    send_open_text_pen(&mut redo_s, 902, PenPhase::Move, [r_start[0], r_start[1] - 25.0], 0.4);
+    assert!(redo_s.command(CommandId::Redo).enabled, "moving along edge keeps Redo enabled");
+    send_open_text_pen(&mut redo_s, 903, PenPhase::Move, [r_start[0] - 60.0, r_start[1]], 0.5);
+    assert!(!redo_s.command(CommandId::Redo).enabled, "first real resize clears Redo once");
+    send_open_text_pen(&mut redo_s, 904, PenPhase::Up, [r_start[0] - 60.0, r_start[1]], 0.5);
+    lay_out(&mut redo_s);
+    assert!(!redo_s.command(CommandId::Redo).enabled);
+
+    let mut ime_s = open_box_for_steady_test("前", TextFlow::Horizontal, [180.0, 220.0], [560.0, 300.0], 36.0);
+    let preedit = |w: &str| TextWrite { preedit: Some(w.into()), preedit_cursor: Some([w.len() as u32; 2]), ..TextWrite::default() };
+    text(&mut ime_s, TextAction::Write { write: preedit("にほん") });
+    ime_s.dispatch(UiAction::Text { action: TextAction::Write { write: preedit("にほんご") } }).unwrap();
+    assert!(overlay_has_caret(&ime_s), "preedit underline and caret stay visible before layout arrives");
+    lay_out(&mut ime_s);
+    assert!(overlay_has_caret(&ime_s));
+
+    let mut cancel_s = open_box_for_steady_test("wide words wrap nicely here", TextFlow::Horizontal, [180.0, 220.0], [560.0, 300.0], 36.0);
+    let cb = overlay_frame_doc_bounds(&cancel_s).unwrap();
+    let c_right = [cb[2], 0.5 * (cb[1] + cb[3])];
+    send_open_text_pen(&mut cancel_s, 1000, PenPhase::Down, c_right, 0.5);
+    send_open_text_pen(&mut cancel_s, 1001, PenPhase::Move, [c_right[0] - 90.0, c_right[1]], 0.5);
+    let before_cancel = overlay_frame_doc_bounds(&cancel_s).unwrap();
+    send_open_text_pen(&mut cancel_s, 1002, PenPhase::Cancel, [c_right[0] - 90.0, c_right[1]], 0.5);
+    let after_cancel = overlay_frame_doc_bounds(&cancel_s).unwrap();
+    assert!((after_cancel[2] - before_cancel[2]).abs() <= 0.5, "Cancel keeps dragged side on pen until layout arrives: {before_cancel:?} -> {after_cancel:?}");
+    let first_job = cancel_s.take_text_layout().expect("pending layout after first drag");
+    let c_left = [after_cancel[0], 0.5 * (after_cancel[1] + after_cancel[3])];
+    send_open_text_pen(&mut cancel_s, 1003, PenPhase::Down, c_left, 0.5);
+    send_open_text_pen(&mut cancel_s, 1004, PenPhase::Move, [c_left[0] + 60.0, c_left[1]], 0.5);
+    let both_dragged = overlay_frame_doc_bounds(&cancel_s).unwrap();
+    assert!(
+        (both_dragged[0] - (c_left[0] + 60.0)).abs() <= 1.0 && (both_dragged[2] - before_cancel[2]).abs() <= 1.0,
+        "second drag of other side before first reply keeps both sides on pen: {both_dragged:?} vs left={} right={}",
+        c_left[0] + 60.0,
+        before_cancel[2]
+    );
+    send_open_text_pen(&mut cancel_s, 1005, PenPhase::Up, [c_left[0] + 60.0, c_left[1]], 0.5);
+    cancel_s.finish_text_layout(first_job.run()).unwrap();
+    let after_first_reply = overlay_frame_doc_bounds(&cancel_s).unwrap();
+    assert!(
+        (after_first_reply[0] - (c_left[0] + 60.0)).abs() <= 1.0 && (after_first_reply[2] - before_cancel[2]).abs() <= 1.0,
+        "first reply does not pull second side back while second reply is pending: {after_first_reply:?}"
+    );
+    lay_out(&mut cancel_s);
+    let final_b = overlay_frame_doc_bounds(&cancel_s).unwrap();
+    assert!((final_b[0] - (c_left[0] + 60.0)).abs() <= 1.5 && (final_b[2] - before_cancel[2]).abs() <= 1.5, "settled frame matches both drags: {final_b:?}");
+}
