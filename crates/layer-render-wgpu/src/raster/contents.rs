@@ -2,6 +2,7 @@ use super::*;
 use layer_core::raster::{ContentTree, ContentVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 struct Fork {
     pages: [ContentTree; 3],
     before: [ContentTree; 3],
@@ -12,6 +13,7 @@ struct Fork {
 #[derive(Clone, Copy, PartialEq)]
 enum Edit { Modified, Pending, Unchanged }
 
+#[derive(Clone)]
 pub(crate) struct Contents {
     selected: Arc<RasterData>,
     fork: Option<Fork>,
@@ -284,7 +286,12 @@ impl WgpuRasterizer {
             return Ok(saved.and_then(|page| page.read(&selected, receipt).ok()));
         }
         let read=self.layer_masks.pages.get(&(target,coordinate)).and_then(|page|page.read(&selected,receipt).ok());
-        if read.is_none() && self.stamp.display_base_data(target).is_none() && selected.matches(&command_mask(source,None,coordinate)?)!=Some(true) {return Err(GpuRasterError::NotReady);}
+        if read.is_none() && self.stamp.display_base_data(target).is_none() {
+            let data=self.mask_data(target,source)?;
+            let cold=data.tiles.get(&TileKey {plane:RasterPlane::Mask,coordinate})
+                .map_or_else(||mask_default(source.domain,source.default_coverage,coordinate),RasterTile::content_version);
+            if selected.matches(&cold)!=Some(true) {return Err(GpuRasterError::NotReady);}
+        }
         Ok(read)
     }
     pub(crate) fn reconcile_mask_previews(&mut self) {

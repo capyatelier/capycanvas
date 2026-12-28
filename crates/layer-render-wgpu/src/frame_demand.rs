@@ -168,6 +168,18 @@ impl Producer {
             Self::Budget(seen) => r.factory.memory_budget().wait_ram_update(*seen, wake),
         }
     }
+    fn observe(&self, r: &WgpuRasterizer, wake: Option<&crate::residency::Wake>, allowance: Allowance) -> Turn {
+        match self {
+            Self::Decode(keys) => r.source_decode_wait(Some(keys), wake).unwrap_or(Turn::Enter(allowance)),
+            Self::DecodeProgress(progress, receipt) => {
+                let waiting = r.preparation_progress() == *progress
+                    && receipt.as_ref().is_none_or(|receipt| r.moving_decode.as_ref().is_some_and(|(_, queue)| queue.waits_on(receipt)));
+                if waiting { r.source_decode_wait(None, wake).unwrap_or(Turn::Enter(allowance)) } else { Turn::Enter(allowance) }
+            }
+            other if other.pending(r, wake) => Turn::Sleep(other.input()),
+            _ => Turn::Enter(allowance),
+        }
+    }
 }
 impl PartialEq for Producer {
     fn eq(&self, other: &Self) -> bool {
@@ -255,8 +267,7 @@ impl UnitWait {
             Self::Reclaim(need, _) if need.waiting().is_some_and(|batch| batch.pending_with(wake)) => Turn::Sleep(Input::Residency),
             Self::Reclaim(_, allowance) => Turn::Enter(*allowance),
             Self::Input(Producer::RequestCompile(needs), _) if needs.failed() => Turn::Deliver,
-            Self::Input(producer, _) if producer.pending(r, wake) => Turn::Sleep(producer.input()),
-            Self::Input(_, allowance) => Turn::Enter(*allowance),
+            Self::Input(producer, allowance) => producer.observe(r, wake, *allowance),
             Self::Parked(need) => {
                 let releasable = wake.is_none_or(|wake| r.device.on_release(need, wake));
                 if releasable { Turn::parked(need) } else { Turn::Dormant }
@@ -316,9 +327,16 @@ impl WgpuRasterizer {
         let held = self.held_frame.is_some();
         let restore = self.restore_preparation();
         let display_selection = || self.pending_display_selection.as_ref().and_then(|(_, wait)| wait.demand(self));
-        let settling = || self.settling.as_ref().map(|pending| if !self.settling_ready() { Blocked(Input::Gpu) }
+        let settling = || self.settling.as_ref().map(|pending| {
+            if let Some(demand) = self.stamp_display_turn_demand() { demand }
+            else if let Some(input) = self.stamp_merge_wait() { Blocked(input) }
+            else if !self.settling_ready() {
+                if let Some(wake) = &self.preparation_wake { self.device.on_next_completion(wake); }
+                Blocked(Input::Gpu)
+            }
             else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || self.stamp.merge_pending() || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
-            else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), restore).unwrap_or(Runnable) });
+            else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), restore).unwrap_or(Runnable) }
+        });
         let display_retention = || if self.retention_above_grant() || self.reclaim_due() || self.victims_marked() { Some(Runnable) }
             else { self.memory.reclaim_unanswered().then_some(Blocked(Input::Residency)) };
         let mut emit = |term: &'static str, state: Option<Outstanding>| -> ControlFlow<()> {
@@ -374,7 +392,7 @@ impl WgpuRasterizer {
             emit("pen-down tiles", gated(self.pen_down_warm_due()))?;
             emit("liquify sources", self.liquify_sources_due().then_some(Runnable))?;
             emit("watercolor", self.wet.demand())?;
-            emit("stamp display", self.stamp.display_dirty().then_some(Runnable))?;
+            emit("stamp display", self.stamp_display_demand())?;
             emit("raster backing", (!self.raster_ready()).then_some(Blocked(Input::Name)))?;
             emit("stamp backing", self.stamp.backing_pending().then_some(Blocked(Input::Name)))
         })().is_break()

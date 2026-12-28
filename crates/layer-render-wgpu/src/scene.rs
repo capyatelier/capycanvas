@@ -738,6 +738,7 @@ impl Scene {
         let mut views=evicted.iter().map(|page|&page.view).collect::<Vec<_>>();views.sort_unstable();
         self.scale_pages.lock().unwrap().drop_work_reading(&views);
     }
+    pub(crate) fn drop_work_of(&self,target:SourceTarget) {self.scale_pages.lock().unwrap().drop_work_of(target);}
     pub(crate) fn advance_demand_epoch(&self) {self.scale_pages.lock().unwrap().advance_epoch();}
     pub(crate) fn retained_scale_bytes(&self)->[u64;2] {
         let pages=self.scale_pages.lock().unwrap();[pages.bytes(),pages.pinned_bytes()]

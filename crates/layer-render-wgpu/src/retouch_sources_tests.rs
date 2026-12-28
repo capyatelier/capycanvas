@@ -1034,6 +1034,7 @@ fn a_clone_stroke_over_more_pages_than_its_room_keeps_its_retouch_pages_charged_
     }
     draw(&mut engine, &mut input, pen(sequence + 1, PenPhase::Up, [40., 1080.], SampleFlags::PRIMARY));
     flush(&mut engine);
+    engine.backend().device.retirement_handle().flush().unwrap();
     admitted(&engine);
     assert!(counts(&engine).misses > 0, "a stroke-start page without room is a miss the stroke replays");
 }

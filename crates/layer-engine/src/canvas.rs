@@ -3698,8 +3698,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         } else {
             None
         };
-        let commit_rasters = step.as_ref().is_none_or(|(_, _, next)| next.is_none());
+        let next_step = step.as_ref().and_then(|(_, _, next)| *next);
         let dab_batches: &[DabBatch] = step.as_ref().map_or(&self.batches, |(batches, _, _)| batches);
+        let stamp_end_split = next_step.is_some()
+            && dab_batches.last().is_some_and(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end);
+        let commit_rasters = next_step.is_none() || stamp_end_split;
         let (ink, credited, settled) = self.published_ink(dab_batches, frame.ink, commit_rasters);
         let live_tag = self.live_edit.frame_tag.map(|mut tag| {
             let plan = step.as_ref().map(|(_, plan, _)| *plan);
@@ -3826,10 +3829,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
 
         self.metrics.frames = self.metrics.frames.saturating_add(1);
-        if result.is_ok() && !commit_rasters {
+        if result.is_ok() && next_step.is_some() {
             self.restore_rasters.clear();
             self.pending_frame = Some(PreparedFrame {
-                reset: false, time: frame.time, steps: step.unwrap().2, held: false, shared_dabs, live_work: 0, ink: frame.ink, waiting_up: frame.waiting_up,
+                reset: false, time: frame.time, steps: next_step, held: false, shared_dabs, live_work: 0, ink: frame.ink, waiting_up: frame.waiting_up,
             });
             if let Some(live) = self.live_edit.frame_tag {
                 if live.mode == layer_render::LiveEditFrameMode::Preview {
@@ -7565,6 +7568,11 @@ mod tests {
 
     const MEMORY_REFUSED: &str = "stroke memory refused";
 
+    struct RecordedPacket {
+        commit_rasters: bool,
+        batches: Vec<(StrokeId, bool, bool, bool)>,
+    }
+
     #[derive(Default)]
     pub(crate) struct RecordingRenderer {
         color: layer_core::color::DocumentColor,
@@ -7592,6 +7600,7 @@ mod tests {
         persistent_dabs: usize,
         persistent: Vec<Dab>,
         persistent_batches: Vec<(StrokeId, bool, bool, u32)>,
+        packet_batches: Vec<RecordedPacket>,
         mixed_stroke_end: bool,
         frame_cells: u64,
         timing_model: Option<(f64, f64)>,
@@ -7785,6 +7794,13 @@ mod tests {
             self.inks.push(self.ink);
             let preview_dabs = packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Preview).map(|b| b.dab_count as usize).sum();
             self.packets.push((self.live_edit_frame, packet.commit_rasters, preview_dabs));
+            self.packet_batches.push(RecordedPacket {
+                commit_rasters: packet.commit_rasters,
+                batches: packet.dab_batches.iter()
+                    .filter(|b| b.kind == DabBatchKind::Persistent)
+                    .map(|b| (b.stroke_id, b.style.is_stamp(), b.stroke_start, b.stroke_end))
+                    .collect(),
+            });
             self.restored_rasters = packet.restore_rasters.iter().map(|(target, raster)| (*target, raster.identity())).collect();
             self.time_seconds = packet.time_seconds;
             self.submitted_contexts.push(packet.scene.evaluation_context().cloned());
@@ -10892,6 +10908,87 @@ mod tests {
         assert!(engine.undo().unwrap());
         assert!(engine.undo().unwrap());
         assert!(!engine.undo().unwrap());
+    }
+
+    #[test]
+    fn queued_ink_stroke_brush_change_and_stamp_stroke_never_share_a_packet() {
+        for (split_steps, hold_captures) in [(false, false), (true, false), (true, true)] {
+            let (mut input, mut engine) = engine("ink then stamp queued", 512, 512);
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            if split_steps {
+                engine.paint_grant.cells = 1;
+            }
+            engine.backend_mut().hold_captures = hold_captures;
+
+            let mut ink = default_brush(DefaultBrushPreset::GPen);
+            ink.diameter = 48.;
+            assert!(!ink.is_stamp());
+            engine.set_brush(ink).unwrap();
+            let ink_events = [
+                event(1, PenPhase::Down, 40.),
+                event(2, PenPhase::Move, 180.),
+                event(3, PenPhase::Move, 360.),
+                event(4, PenPhase::Up, 360.),
+            ];
+            for ev in ink_events {
+                input.push(ev).unwrap();
+                engine.capture_queued_contact(ev);
+            }
+
+            let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
+            stamp.diameter = 48.;
+            assert!(stamp.is_stamp());
+            engine.set_brush(stamp).unwrap();
+            let stamp_events = [
+                event(5, PenPhase::Down, 80.),
+                event(6, PenPhase::Move, 240.),
+                event(7, PenPhase::Up, 240.),
+            ];
+            for ev in stamp_events {
+                input.push(ev).unwrap();
+                engine.capture_queued_contact(ev);
+            }
+
+            for _ in 0..32 {
+                if hold_captures && engine.backend().settling.is_some() {
+                    engine.backend_mut().hold_captures = false;
+                }
+                engine.render_frame().unwrap();
+                if !engine.has_pending_input()
+                    && engine.pending_frame.is_none()
+                    && engine.backend().settling.is_none()
+                    && !engine.has_pending_document_edits()
+                {
+                    break;
+                }
+            }
+
+            assert!(!engine.backend().mixed_stroke_end, "split={split_steps} hold={hold_captures}: ending stroke shared packet with another stroke");
+            let mut ink_committed = false;
+            let mut saw_ink = false;
+            let mut saw_stamp = false;
+            for RecordedPacket { commit_rasters, batches } in &engine.backend().packet_batches {
+                if batches.is_empty() {
+                    continue;
+                }
+                let has_ink = batches.iter().any(|&(_, is_stamp, _, _)| !is_stamp);
+                let has_stamp = batches.iter().any(|&(_, is_stamp, _, _)| is_stamp);
+                assert!(!(has_ink && has_stamp), "split={split_steps} hold={hold_captures}: ink and stamp shared a packet: {batches:?}");
+                if has_ink {
+                    assert!(!saw_stamp, "ink batch appeared after stamp started");
+                    saw_ink = true;
+                    if *commit_rasters && batches.iter().any(|&(_, _, _, end)| end) {
+                        ink_committed = true;
+                    }
+                }
+                if has_stamp {
+                    assert!(ink_committed, "split={split_steps} hold={hold_captures}: stamp started before ink committed");
+                    saw_stamp = true;
+                }
+            }
+            assert!(saw_ink && saw_stamp && ink_committed, "split={split_steps} hold={hold_captures}: both strokes must run");
+            assert_eq!(engine.undo_len(), 2, "split={split_steps} hold={hold_captures}: both strokes must commit");
+        }
     }
 
     fn assert_next_stroke_restores(canvas: &mut CanvasEngine<RecordingRenderer>, amended: &layer_core::raster::RasterRevision) {

@@ -399,6 +399,7 @@ pub(crate) struct RestorePreflight {
     targets:Vec<Option<TargetRestore>>,
     failure:Option<GpuRasterError>,
     consumed:bool,
+    dependencies_retired:bool,
     #[allow(clippy::type_complexity)]
     starts:Vec<(SourceTarget,[u32;2],layer_core::StrokeId,bool,resident::Resident<PageSurface>)>,
     transforms:Vec<((SourceTarget,u32),paint_transform::Plan)>,
@@ -431,19 +432,13 @@ impl RestorePreflight {
         self.growth.is_some()
     }
     pub(crate) fn resolves_stroke_prefix(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,submitted:bool)->bool {
+        if !submitted {return false;}
         let operation=packet.operation();
-        let stamp=|batch:&DabBatch|batch.kind==DabBatchKind::Persistent && crate::is_stamp_batch(batch);
-        if !submitted && !packet.dab_batches.iter().all(stamp) {return false;}
-        let owned=|target,output:Output|packet.dab_batches.iter().any(|batch|batch.stroke_id==operation && batch.target==target
-            && batch.kind==DabBatchKind::Persistent && if stamp(batch) {
-                matches!(output,Output::Color(_)|Output::Companion(_)|Output::Mask(..))
-                    && r.stamp.committed_pages(target,operation).is_some_and(|pages|pages.contains(&output.coordinate()))
-            } else {submitted});
+        let owned=|target|packet.dab_batches.iter().any(|batch|batch.stroke_id==operation && batch.target==target
+            && batch.kind==DabBatchKind::Persistent);
         matches!(&self.key,Key::Frame {atlases:0,..})
-            && self.outputs().iter().filter(|(target,_)|packet.dab_batches.iter().any(|batch|stamp(batch) && batch.target==*target))
-                .all(|&(target,output)|owned(target,output))
             && self.targets.iter().flatten().all(|target|target.pending[target.next..].iter().all(|source|
-                owned(target.target,source.output()) || self.growth_keys().binary_search(&(target.target,source.output().coordinate())).is_ok()))
+                owned(target.target) || self.growth_keys().binary_search(&(target.target,source.output().coordinate())).is_ok()))
             && r.unreserved_preview_bytes(self)==0
     }
     pub(crate) fn dependencies(&self)->&[(SourceTarget,Vec<[u32;2]>)] {
@@ -451,6 +446,9 @@ impl RestorePreflight {
             Key::Frame {required,..}=>required,
             _=>&[],
         }
+    }
+    pub(crate) fn active_dependencies(&self)->&[(SourceTarget,Vec<[u32;2]>)] {
+        if self.dependencies_retired {&[]}else {self.dependencies()}
     }
     fn new(r:&mut WgpuRasterizer,key:Key,requests:Vec<Request>,originals:Vec<TargetRestore>,commit:Option<paint_transform::PreparedTransformCommit>,transforms:Vec<((SourceTarget,u32),paint_transform::Plan)>)->Self {
         let mut targets=Vec::new();let mut failure=None;
@@ -464,7 +462,7 @@ impl RestorePreflight {
         }
         if let Key::Frame {outputs,fresh_starts,reset,clear_starts,..}=&key {for target in targets.iter_mut().flatten() {target.add_outputs(r,outputs,fresh_starts,*reset,*clear_starts,commit.as_ref(),restored);}}
         targets.extend(originals.into_iter().map(Some));
-        Self {key,commit,native:None,awaits_capture,targets,failure,consumed:false,starts:Vec::new(),transforms,preview:None,originals:None,growth:None,refused:None,wait:Default::default(),prefix:None,footprint:0}
+        Self {key,commit,native:None,awaits_capture,targets,failure,consumed:false,dependencies_retired:false,starts:Vec::new(),transforms,preview:None,originals:None,growth:None,refused:None,wait:Default::default(),prefix:None,footprint:0}
     }
     fn complete(&self)->bool {self.failure.is_some() || self.targets.iter().flatten().all(TargetRestore::complete)}
     fn waiting(&self)->bool {!self.complete() || self.failure.is_none() && (self.refused.is_some() || matches!(self.key,Key::Originals {..}))}
@@ -590,7 +588,7 @@ impl WgpuRasterizer {
         let from_persistent=self.preview_from_persistent(packet.dab_batches);
         let rectangular=from_persistent && !Self::sparse_preview(packet.dab_batches);
         let previews:Vec<_>=packet.dab_batches.iter().zip(plans).map(|(batch,tiles)|Self::preview_pages(packet.dab_batches,batch,tiles,packet.scene.target_extent(batch.target))).collect();
-        for (batch_index, ((batch,tiles),coordinates)) in packet.dab_batches.iter().zip(plans).zip(&previews).enumerate() {
+        for ((batch,tiles),coordinates) in packet.dab_batches.iter().zip(plans).zip(&previews) {
             let target=batch.target;
             let coverage=target.is_coverage().then(||packet.scene.mask(packet.scene.source_owner(target).unwrap()).unwrap().1);
             if let DabBatchKind::RasterOperation(index)=batch.kind && let Some(operation)=packet.scene.operations(target).and_then(|operations|operations.get(index as usize))
@@ -604,41 +602,6 @@ impl WgpuRasterizer {
                 transforms.push(((target,index),plan));continue;
             }
             if is_stamp_batch(batch) {
-                if batch.kind == DabBatchKind::Persistent && (batch.stroke_end || !batch.style.is_stamp()) {
-                    let extent = packet.scene.target_extent(target);
-                    let pages = self.stamp.stroke_pages_for_batches(
-                        target,
-                        batch.stroke_id,
-                        &packet.dab_batches[..=batch_index],
-                        packet.dabs,
-                        extent,
-                    );
-                    if let Some(source) = coverage {
-                        for c in pages {
-                            outputs.insert((target, Output::Mask(c, source.default_coverage.to_bits())));
-                        }
-                    } else {
-                        let existing = self.content_pages(packet, target, RasterPlane::Color, &outputs);
-                        let base = packet.scene.paint_base(target);
-                        for c in pages {
-                            let planned_earlier = outputs.contains(&(target, Output::Color(c)));
-                            outputs.insert((target, Output::Color(c)));
-                            let non_empty_existing = planned_earlier
-                                || (existing.contains(&c)
-                                    && !self
-                                        .raster_intent(target, RasterPlane::Color, c)
-                                        .ok()
-                                        .is_some_and(|intent| {
-                                            self.empty_page(target, RasterPlane::Color, c, intent.version())
-                                        }));
-                            if non_empty_existing
-                                || base.is_some_and(|b| source_access::paint_base_contains(b, c))
-                            {
-                                outputs.insert((target, Output::Companion(c)));
-                            }
-                        }
-                    }
-                }
                 continue;
             }
             if let Some(source)=coverage {
@@ -996,8 +959,16 @@ impl WgpuRasterizer {
         Some(match restore.wait.observe(self) {
             Turn::Sleep(input)=>Outstanding::Blocked(input),
             Turn::Dormant=>Outstanding::Blocked(Input::Residency),
-            Turn::Enter(_) if restore.refused.is_none() && self.image_decode_waiting()
-                && restore.targets.iter().flatten().find(|target|!target.complete()).is_some_and(|target|target.decoding(self))=>Outstanding::Blocked(Input::Decode),
+            Turn::Enter(_)
+                if restore.refused.is_none()
+                    && restore.targets.iter().flatten().find(|target| !target.complete()).is_some_and(|target| target.decoding(self)) =>
+            {
+                match self.source_decode_wait(None, self.preparation_wake.as_ref()) {
+                    Some(Turn::Sleep(input)) => Outstanding::Blocked(input),
+                    Some(Turn::Dormant) => Outstanding::Blocked(Input::Residency),
+                    Some(Turn::Enter(_) | Turn::Deliver) | None => Outstanding::Runnable,
+                }
+            }
             Turn::Enter(_)|Turn::Deliver=>Outstanding::Runnable,
         })
     }
@@ -1026,8 +997,9 @@ impl WgpuRasterizer {
             let target=self.restore_preflight.as_ref().unwrap().targets[index].as_ref().unwrap();
             let Some(inputs)=target.pending[at].inputs(self.document_color().space)? else {break;};
             if at<target.allocated && target.inputs.contains(&inputs) {continue;}
+            let required=at==first;
             let step=target.step_end(at);
-            let last=if stepping {step}else {target.pending.len()};
+            let last=if stepping || !required {step}else {target.pending.len()};
             let [least,most]=[step,last].map(|end|target.step_bytes(self,end));
             let growth=self.restore_preflight.as_ref().unwrap().growth_keys();
             let [least_growth,most_growth]=[step,last].map(|end|target.prepaid_growth(self,end,growth));
@@ -1037,15 +1009,20 @@ impl WgpuRasterizer {
             let accepted=inputs.accept(self,&mut selected,|selected,r,inputs| {
                 let bytes=inputs.additional_bytes(&r.source_tiles.borrow());
                 let growth_source=if prepaid_source {bytes}else {0};
-                let preview=r.restore_preflight.as_ref().map_or(0,|restore|r.unreserved_preview_bytes(restore));
-                let admitted=r.admit_group_within(least.saturating_add(preview),most.saturating_add(preview),bytes-growth_source,crate::frame_demand::Allowance::Fresh).map(|(source,mut held)| {
+                let preview=if required {r.restore_preflight.as_ref().map_or(0,|restore|r.unreserved_preview_bytes(restore))}else {0};
+                let admitted=if required {
+                    let admitted=r.admit_group_within(least.saturating_add(preview),most.saturating_add(preview),bytes-growth_source,crate::frame_demand::Allowance::Fresh);
+                    r.note_restore_admission(&admitted);
+                    admitted
+                } else {
+                    r.admit_optional_group(least,bytes-growth_source,&mut Vec::new())
+                };
+                admitted.map(|(source,mut held)| {
                     if preview!=0 {r.restore_preflight.as_mut().unwrap().preview=held.split(preview);}
                     let whole=held.bytes()!=least || least==most;
                     *selected=(if whole {last}else {step},if whole {most_growth}else {least_growth},growth_source);
                     (source,(held.bytes()!=0).then_some(held))
-                });
-                r.note_restore_admission(&admitted);
-                admitted.ok()
+                }).ok()
             },|selected,r| {
                 let (end,growth_raster,growth_source)=*selected;
                 let allocated=r.restore_preflight.as_ref().unwrap().targets[index].as_ref().unwrap().allocated;
@@ -1266,7 +1243,7 @@ impl WgpuRasterizer {
                 }
             }
         }
-        for batch in packet.dab_batches.iter().filter(|batch|batch.target.is_coverage()) {
+        for batch in packet.dab_batches.iter().filter(|batch|batch.target.is_coverage() && !is_stamp_batch(batch)) {
             required.entry(batch.target).or_default().extend(page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(batch.target))));
         }
         for &(target,c) in &self.wet_plan.required {required.entry(target).or_default().insert(c);}
@@ -1285,12 +1262,9 @@ impl WgpuRasterizer {
                 required.entry(SourceTarget::Paint(*low)).or_default().extend(page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(batch.target))));
             }
         }
+        let private=self.non_stamp_publication(packet);
         let roots=retained.iter().filter_map(|(target,scene)| {
-            let root = packet
-                .stamp_publication
-                .filter(|(t, pub_rev)| *t == *target && pub_rev.try_data().is_none())
-                .map(|(_, pub_rev)| pub_rev)
-                .or_else(|| scene.raster(*target))?;
+            let root=private.filter(|(t,_)|*t==*target).map(|(_,r)|r).or_else(||scene.raster(*target))?;
             Some(FrameRoot {target:*target,revision:root.identity(),published:root.try_data().and_then(Result::ok).map(|data|Arc::as_ptr(&data) as usize),
                 restore:packet.restore_rasters.iter().find(|(id,_)|id==target).map(|(_,root)|root.identity()),extent:scene.target_extent(*target)})
         }).collect();
@@ -1316,7 +1290,7 @@ impl WgpuRasterizer {
         let optional=matches!(&key,Key::Frame {growth,..} if !growth.is_empty());
         if !optional {self.retire_restore();}
         let commit=match self.transforms.as_ref().unwrap().prepare_commit(self,packet) {
-            Ok(commit)=>commit,Err(error)=>{self.retire_restore();self.restore_preflight=Some(RestorePreflight {key,commit:None,native:None,awaits_capture:false,targets:Vec::new(),failure:Some(error),consumed:false,starts:Vec::new(),transforms,preview:None,originals:None,growth:None,refused:None,wait:Default::default(),prefix:None,footprint:0});return Some(true);},
+            Ok(commit)=>commit,Err(error)=>{self.retire_restore();self.restore_preflight=Some(RestorePreflight {key,commit:None,native:None,awaits_capture:false,targets:Vec::new(),failure:Some(error),consumed:false,dependencies_retired:false,starts:Vec::new(),transforms,preview:None,originals:None,growth:None,refused:None,wait:Default::default(),prefix:None,footprint:0});return Some(true);},
         };
         let mut requests=Vec::new();
         for (target,scene) in retained {
@@ -1374,12 +1348,15 @@ impl WgpuRasterizer {
         self.refresh_memory_limits();self.restore_ready();
         self.restore_preflight.as_ref().is_some_and(|restore|restore.failure.is_some())
     }
+    pub(crate) fn non_stamp_publication<'a>(&self,packet:FramePacket<'a>)->Option<(SourceTarget,&'a RasterRevision)> {
+        packet.stamp_publication.filter(|(t,r)|r.try_data().is_none() && self.stamp.merging_target()!=Some(*t) && !packet.dab_batches.iter().any(|b|b.kind==DabBatchKind::Persistent && is_stamp_batch(b) && b.stroke_end && b.target==*t))
+    }
     fn prepare_native_admission_for_frame(&mut self,packet:FramePacket<'_>)->bool {
         if self.native_edit.is_none() || self.restore_preflight.as_ref().is_some_and(|restore|restore.native.is_some() || !restore.awaits_capture) {return true;}
         let outputs=match self.restore_preflight.as_ref().map(|restore|&restore.key) {
             Some(Key::Frame {outputs,..})=>outputs.clone(),_=>return true,
         };
-        match self.prepare_native_admission(packet.scene,&outputs,packet.stamp_publication) {
+        match self.prepare_native_admission(packet.scene,&outputs,self.non_stamp_publication(packet)) {
             Ok(admission)=>{self.restore_preflight.as_mut().unwrap().native=Some(admission);true},
             Err(error) if error.is_preparation_pending()=>false,
             Err(error)=>{self.restore_preflight.as_mut().unwrap().failure=Some(error);true},
@@ -1392,6 +1369,15 @@ impl WgpuRasterizer {
     pub(crate) fn has_transform_commit(&self)->bool {self.restore_preflight.as_ref().is_some_and(|restore|restore.commit.is_some())}
     pub(crate) fn take_transform_commit(&mut self)->Option<paint_transform::PreparedTransformCommit> {self.restore_preflight.as_mut()?.commit.take()}
     pub(super) fn consume_restore_preflight(&mut self) {if let Some(restore)=&mut self.restore_preflight {restore.consumed=true;}}
+    pub(crate) fn retire_consumed_restore_dependencies(&mut self) {
+        if self.wash_work.is_none()
+            && let Some(restore)=self.restore_preflight.as_mut().filter(|restore|restore.consumed && !restore.dependencies_retired)
+        {
+            restore.dependencies_retired=true;
+            self.memory.forget_evictable_paint();
+            self.memory.invalidate_limits();
+        }
+    }
     pub(crate) fn take_restore_failure(&mut self)->Option<GpuRasterError> {self.restore_preflight.as_mut().and_then(|restore|restore.failure.take())}
     pub(super) fn validate_restore_publication(&self)->Result<(),GpuRasterError> {
         if let Some(restore)=&self.restore_preflight {
@@ -1854,10 +1840,14 @@ mod tests {
         let (filler,victim)=restore_pressure(&r,room-2*page-page/2);
         assert!(!r.restore_ready(),"four pages do not fit beside the held room");
         assert!(victim.evicted(),"the restore marks the reservation that holds its room");
-        assert_eq!(r.restore_preparation(),Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Residency)));
+        assert!(matches!(r.restore_preparation(),Some(crate::frame_demand::Outstanding::Runnable|crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Decode))),"the admitted sources go on without waiting for room");
         let staged=r.staged_restore_bytes();
         assert!(staged!=0 && staged<4*page && staged%page==0,"the restore stages the pages of the sources it admitted, not all four or none: {staged}");
         assert_eq!(r.projected_restore_bytes(),4*page-staged,"the restore still asks for the pages of the sources that wait");
+        prepare_restore_prefix(&mut r,(staged/page) as usize);
+        assert!(!r.restore_ready(),"the admitted prefix commits while the remaining pages still need room");
+        assert!(!r.restore_ready(),"the next required page blocks on residency");
+        assert_eq!(r.restore_preparation(),Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Residency)));
         retire_restore_pressure(&r,filler,victim);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
         while !r.restore_ready() {
@@ -2013,5 +2003,40 @@ mod tests {
         restore.add_outputs(&r,&[(target,Output::Wetness(coordinate))],&[],false,false,None,&[]);
         assert_eq!(restore.pending.len(),1);
         assert!(matches!(&restore.pending[0],SourcePage::Raster(key,_) if key.plane==RasterPlane::WatercolorWetness));
+    }
+
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn restore_lookahead_miss_stops_without_refusal_or_reclaim_on_claimed_lane() {
+        let (mut r,data)=restore_request(4,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
+            required:vec![(target,(0..4).map(|x|[x,0]).collect())],outputs:Vec::new(),growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
+        let page=r.projected_restore_bytes()/4;
+        assert!(r.admit_raster_working(u64::MAX/2,crate::frame_demand::Allowance::Fresh).is_err());
+        let room=r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
+        let filler=r.raster_tiers.admitted.admit(crate::residency::Class::Authored,room-2*page-page/2).unwrap();
+        let stroke=layer_core::StrokeId(77);
+        r.memory.claim(Some(stroke));
+        assert!(r.accept_restore_inputs().unwrap());
+        assert_eq!(r.staged_restore_bytes(),2*page);
+        assert!(!r.lane_waits() && !r.lane_exhausted(),"lookahead miss must not hold or end the lane");
+        assert!(r.restore_preflight.as_ref().unwrap().refused.is_none(),"lookahead miss must not record a restore refusal");
+        prepare_restore_prefix(&mut r,2);
+        assert!(!r.restore_ready());
+        assert_eq!(r.restore_preflight.as_ref().unwrap().targets[0].as_ref().unwrap().next,2);
+        assert!(r.take_lane_failure(stroke).is_none());
+        drop(filler);
+        r.publish_memory();r.factory.memory_budget().flush_reports();r.refresh_memory_limits();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        while !r.restore_ready() {
+            let inputs=r.restore_preflight.as_ref().unwrap().targets[0].as_ref().unwrap().inputs.clone();
+            inputs.prepare(&mut r).unwrap();
+            r.record_restore_uploads(|r,encoder|r.drain_image_decodes(encoder)).unwrap();
+            crate::test_support::complete(&r);
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        r.memory.claim(None);
+        assert!(r.restore_preflight.as_ref().unwrap().failure.is_none());
+        assert_restore_pixels(&r,&data);
     }
 }

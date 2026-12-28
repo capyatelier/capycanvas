@@ -125,6 +125,54 @@ impl NativeCapture {
         Self {outputs:std::mem::take(&mut self.outputs),pool:self.pool.clone(),device:self.device.clone(),queue:self.queue.clone(),
             readback:self.readback.take(),comparisons:self.comparisons.take(),allocation:self.allocation.split(0).unwrap(),returning:Some(returning),owner:self.owner.clone()}
     }
+    pub(crate) fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+    pub(crate) fn window_capacity(&self, tile_bytes: u64) -> usize {
+        if self.readback.is_none() || tile_bytes == 0 {
+            0
+        } else {
+            self.comparisons
+                .as_ref()
+                .map_or(usize::MAX, |c| c.len().saturating_sub(self.outputs.len()))
+                .min((self.allocation.bytes() / tile_bytes) as usize)
+        }
+    }
+    pub(crate) fn available_bytes(&self, returned: &Mutex<crate::residency::Reservation>) -> u64 {
+        self.allocation.bytes().saturating_add(returned.lock().unwrap().bytes())
+    }
+    pub(crate) fn extend_stamp_window(&mut self, room: crate::residency::Reservation) {
+        self.allocation.merge(room);
+    }
+    pub(crate) fn flush_stamp_window(&mut self, returning: &Arc<Mutex<crate::residency::Reservation>>) -> Self {
+        self.take_window(Arc::downgrade(returning))
+    }
+    pub(crate) fn restore_stamp_window(&mut self, mut h: Self) {
+        (self.outputs, self.readback, self.comparisons) =
+            (std::mem::take(&mut h.outputs), h.readback.take(), h.comparisons.take());
+    }
+    pub(crate) fn rollback_outputs(&mut self, keep: usize) {
+        debug_assert!(keep <= self.outputs.len());
+        for o in self.outputs.drain(keep..) {
+            drop(o.resource.retire());
+            self.allocation.absorb(o.charge);
+        }
+    }
+    pub(crate) fn reclaim_into(
+        &mut self,
+        target: &mut crate::residency::Reservation,
+        returned: &Mutex<crate::residency::Reservation>
+    ) {
+        self.rollback_outputs(0);
+        self.recycle_window(returned);
+        {
+            let mut b = returned.lock().unwrap();
+            let n = b.bytes();
+            target.merge(b.split(n).unwrap());
+        }
+        let left = self.allocation.bytes();
+        target.merge(self.allocation.split(left).unwrap());
+    }
     pub fn append(&mut self,mut other:Self) {
         if self.readback.as_ref().map_or(0,|readback|readback.buffer.size())<other.readback.as_ref().map_or(0,|readback|readback.buffer.size()) {
             std::mem::swap(&mut self.readback,&mut other.readback);

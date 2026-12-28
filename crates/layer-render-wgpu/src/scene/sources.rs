@@ -116,6 +116,7 @@ impl Decisions {
     fn reads_any(&self,views:&[&wgpu::TextureView])->bool {
         self.0.values().flat_map(|(_,choices)|choices.iter().flatten()).any(|choice|matches!(choice,Selected::Resident(tile,_) if views.binary_search(&&tile.view).is_ok()))
     }
+    fn reads_target(&self,target:SourceTarget)->bool {self.0.keys().any(|(id,..)|*id==target)}
     fn insert(&mut self,address:Address,raw:bool,selected:[Option<Selected>;2])->Result<(),GpuRasterError> {
         if let Some((kind,held))=self.0.get(&address) {
             let compatible=*kind==raw && held.iter().zip(&selected).all(|(a,b)|match (a,b) {(None,None)=>true,(Some(a),Some(b))=>a.matches(b),_=>false});
@@ -265,6 +266,7 @@ pub(crate) struct Inputs {
 }
 impl Inputs {
     pub(in crate::scene) fn reads_any(&self,views:&[&wgpu::TextureView])->bool {self.decisions.reads_any(views)}
+    pub(in crate::scene) fn reads_target(&self,target:SourceTarget)->bool {self.decisions.reads_target(target)}
     pub(crate) fn for_unit(mut self,unit:InputUnit)->Result<Self,GpuRasterError> {merge_unit(&mut self.unit,Some(unit))?;Ok(self)}
     pub(crate) fn unit(&self)->Option<InputUnit> {self.unit}
     pub(crate) fn extend(&mut self,other:Self)->Result<(),GpuRasterError> {
@@ -310,6 +312,18 @@ impl Inputs {
             r.admit_group(0,bytes,allowance).map(|(source,_)|source).map_err(|blocked|*refused=Some(blocked)).ok()
         },|_,_|Ok(()),|_,_,_|Ok(()))?
             .map(|((),inputs)|inputs).ok_or_else(||refused_wait(refused))
+    }
+    pub(crate) fn accept_optional_lane(&self,r:&mut WgpuRasterizer)->Result<Option<AcceptedInputs>,GpuRasterError> {
+        self.accept(r,&mut (),|_,r,inputs| {
+            let bytes=inputs.additional_bytes(&r.source_tiles.borrow());
+            if bytes==0 {Some(r.scene_tiers.display.wanting(crate::residency::Class::Authored,0).overcommit())}
+            else {r.admit_optional_group(0,bytes,&mut Vec::new()).ok().map(|(source,_)|source)}
+        },|_,_|Ok(()),|_,_,_|Ok(()))?.map(|((),inputs)|Ok(inputs)).transpose()
+    }
+    pub(crate) fn accept_overdraft(&self,r:&mut WgpuRasterizer,bytes:u64)->Result<AcceptedInputs,GpuRasterError> {
+        self.accept(r,&mut (),
+            |_,r,_|Some(r.scene_tiers.display.wanting(crate::residency::Class::Authored,bytes).overcommit()),
+            |_,_|Ok(()),|_,_,_|Ok(())).map(|accepted|accepted.unwrap().1)
     }
     fn insert(&mut self,key:Key,color:Option<SourceColor>,pixels:Option<Pixels>) {
         self.insert_for(key,color,pixels,SourceUse::Exact);
@@ -474,7 +488,7 @@ impl Inputs {
         let (setup,slots)=self.additional_cost(cache);
         setup+slots
     }
-    pub(super) fn additional_cost(&self,cache:&DecodedTiles)->(u64,u64) {
+    pub(crate) fn additional_cost(&self,cache:&DecodedTiles)->(u64,u64) {
         let (setup,slots)=self.needs(Some(cache));
         (setup,slots.into_iter().map(page_bytes).sum())
     }
@@ -809,6 +823,7 @@ impl AcceptedInputs {
         Ok(choices.each_ref().map(|choice|choice.as_ref().map(|_|Self::placeholder(r,address.1))))
     }
     pub(in crate::scene) fn reads_any(&self,views:&[&wgpu::TextureView])->bool {self.decisions().reads_any(views)}
+    pub(in crate::scene) fn reads_target(&self,target:SourceTarget)->bool {self.decisions().reads_target(target)}
     fn decisions(&self)->&Decisions {self.declaring.as_ref().map_or(&self.decisions,|declaring|&declaring.0.decisions)}
     pub(in crate::scene) fn declare_watercolor_stencils(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget)->Result<(),GpuRasterError> {
         let tiles=self.decisions().0.keys().filter(|(id,plane,_)|*id==target && *plane==RasterPlane::Color).map(|(_,_,coordinate)|*coordinate).collect::<Vec<_>>();
@@ -1002,6 +1017,10 @@ impl AcceptedInputs {
     pub(crate) fn pending(&self)->impl Iterator<Item=&Arc<PendingTile>> {
         self.iter().filter_map(|lease|lease.read.as_ref()).flat_map(|read|&read.pending)
     }
+    pub(crate) fn consumed(&self,cache:&DecodedTiles)->Vec<ConsumedTile> {
+        self.iter().filter_map(|lease|lease.read.as_ref()).filter(|read|!read.pending.is_empty() || read.assembly.as_ref().is_some_and(|assembly|!assembly.recorded()))
+            .flat_map(|read|read.assembly.iter().flat_map(|assembly|assembly.sources()).chain([&read.tile.view])).filter_map(|view|cache.consumed_tile(view)).collect()
+    }
     pub(crate) fn failure(&self,r:&WgpuRasterizer)->Option<String> {
         self.pending().find_map(|pending|pending.failure(r))
     }
@@ -1023,7 +1042,7 @@ impl AcceptedInputs {
         let mut ready=true;
         for read in self.iter().filter_map(|input|input.read.as_ref()) {
             for pending in read.pending.iter().filter(|_|class.is_some()) {match pending.prepare(r,class.unwrap()) {
-                Ok(())=>{},Err(error) if error.is_preparation_pending()=>ready=false,Err(error)=>return Err(error),
+                Ok(_)=>{},Err(error) if error.is_preparation_pending()=>ready=false,Err(error)=>return Err(error),
             }}
         }
         Ok(ready && self.iter().filter_map(|input|input.read.as_ref()).all(|read|read.pending.iter().all(|pending|pending.ready())))
@@ -1334,7 +1353,7 @@ impl PendingTile {
     }
     pub fn recorded(&self)->bool {self.write.recorded()}
     pub(super) fn dependency(&self)->Option<&Arc<Self>> {self.dependency.as_ref().filter(|input|!input.recorded())}
-    fn decode(&self)->Option<crate::object_image_mips::DecodeKey> {
+    pub(crate) fn decode(&self)->Option<crate::object_image_mips::DecodeKey> {
         if let Some(input)=self.dependency() {return input.decode();}
         match &self.pixels {
             Pixels::Image(source,coordinate)=>Some(crate::object_image_mips::DecodeKey::Image(Arc::downgrade(source),*coordinate)),
@@ -1405,11 +1424,11 @@ impl PendingTile {
             Pixels::Resident=>None,
         }
     }
-    pub fn prepare(&self,r:&mut WgpuRasterizer,class:crate::residency::Class)->Result<(),GpuRasterError> {
-        if let Some(input)=self.dependency() {input.prepare(r,class)?;}
-        if self.input.is_some() || self.prepared().is_some() {return Ok(());}
-        if let Some(pixels)=liquify_pixels(r,&self.pixels) {*self.receipt.lock().unwrap()=Some(pixels);return Ok(());}
-        self.pixels.request(r,self.texture.format()==wgpu::TextureFormat::Rgba32Float,class).map(drop)
+    pub fn prepare(&self,r:&mut WgpuRasterizer,class:crate::residency::Class)->Result<bool,GpuRasterError> {
+        if let Some(input)=self.dependency() && !input.prepare(r,class)? {return Ok(false);}
+        if self.input.is_some() || self.prepared().is_some() {return Ok(true);}
+        if let Some(pixels)=liquify_pixels(r,&self.pixels) {*self.receipt.lock().unwrap()=Some(pixels);return Ok(true);}
+        self.pixels.request(r,self.texture.format()==wgpu::TextureFormat::Rgba32Float,class)
     }
 }
 fn liquify_pixels(r:&WgpuRasterizer,pixels:&Pixels)->Option<PreparedSourcePixels> {
@@ -1499,7 +1518,7 @@ impl<T:'static> WebRetirement<T> {
     pub(crate) fn send(&self,value:T) {self.send.unbounded_send(value).unwrap_or_else(|_|unreachable!("the retirement receiver lives while its sender does"));}
     pub(crate) fn release_wake(&self)->Arc<dyn Fn()+Send+Sync> {let wake=self.wake.clone();Arc::new(move||wake.wake())}
 }
-pub(crate) struct ConsumedTile { view: wgpu::TextureView, created: u64, epoch: u64 }
+pub(crate) struct ConsumedTile { pub(crate) view: wgpu::TextureView, pub(crate) created: u64, epoch: u64 }
 pub(crate) struct DecodedTiles {
     destination: RgbSpace,
     slots: Vec<Slot>,
@@ -1708,6 +1727,22 @@ impl DecodedTiles {
             false
         });
     }
+    pub(crate) fn refresh_consumed(&self, tiles: &mut [ConsumedTile]) {
+        let epoch = self.decoded.heap().epoch(); for tile in tiles { tile.epoch = epoch; }
+    }
+    pub(crate) fn reclaim_consumed(&mut self, tiles: &mut Vec<ConsumedTile>, direct: bool) {
+        if !direct { self.refresh_consumed(tiles); self.release_consumed(tiles); return; }
+        tiles.retain(|tile| {
+            let Some(&index) = self.views.get(&tile.view) else { return false; };
+            let slot = &self.slots[index];
+            if slot.created != tile.created || slot.used.load(Ordering::Relaxed) > tile.epoch { return false; }
+            if slot.leased() { return true; }
+            if slot.pending.is_none() && slot.assembly.is_none()
+                && slot.encoded.as_ref().is_none_or(|encoded| encoded.lock().unwrap().strong_count() == 0)
+            { let slot = self.remove_slot(index); self.evictions += u64::from(slot.valid.load(Ordering::Acquire)); }
+            false
+        });
+    }
     pub(crate) fn admit_upload(&self, class: crate::residency::Class, bytes: u64) -> Result<crate::residency::Reservation, crate::residency::Blocked> {
         self.in_flight.admit(class, bytes)
     }
@@ -1772,6 +1807,25 @@ impl DecodedTiles {
         let transfer = self.transfer.prepare(device, space)?.clone();
         self.table_bytes.resize(self.transfer.gpu_bytes());
         Ok(transfer)
+    }
+    pub(crate) fn stamp_source_reserve_bytes(
+        &self, document_color: layer_core::color::DocumentColor, is_mask: bool, base: Option<&layer_core::authored::PaintBase>,
+    ) -> u64 {
+        let (plane, base) = (if is_mask { RasterPlane::Mask } else { RasterPlane::Color }, (!is_mask).then_some(base).flatten());
+        let shifted = base.map_or(0, |paint| paint.offset.iter().filter(|&&offset| offset % PAGE_SIZE != 0).count());
+        let mut bytes = (if shifted == 0 { 1 } else { 1 + (1u64 << shifted) }) * NORMALIZED_PAGE_BYTES;
+        let (mut seen_format, mut curves) = (None, [false; 3]);
+        for color in [
+            Some(raster_settings(plane.descriptor(document_color), document_color.space, document_color.space)),
+            base.and_then(|paint| builtin_settings(paint.image.storage(), [0, 0], document_color.space)),
+        ].into_iter().flatten() {
+            let format = color.input_format();
+            let has_input = self.inputs.iter().any(|input| input.texture.format() == format);
+            if !has_input && seen_format.replace(format) != Some(format) { bytes = bytes.saturating_add(page_bytes(format)); }
+            let index = transfer::Tables::index(color.space());
+            if !self.transfer.contains(color.space()) && !std::mem::replace(&mut curves[index], true) { bytes += transfer::TABLE_BYTES; }
+        }
+        bytes
     }
     pub(crate) fn invalidate(&mut self) {for slot in &self.slots {slot.valid.store(false,Ordering::Release);}}
     pub(crate) fn free_slots(&self) -> usize {

@@ -351,7 +351,7 @@ impl WgpuRasterizer {
         self.memory_pass(|r|r.admit_lane_group(least,raster,display,allowance,true))
     }
     pub(crate) fn raster_dependency(&self,target:SourceTarget,coordinate:[u32;2])->bool {
-        let required=self.restore_preflight.as_ref().map_or(&[][..],|restore|restore.dependencies());
+        let required=self.restore_preflight.as_ref().map_or(&[][..],|restore|restore.active_dependencies());
         required.iter().chain(&self.memory.admission_dependencies)
             .any(|(id,coordinates)|*id==target && coordinates.binary_search(&coordinate).is_ok())
     }
@@ -381,7 +381,7 @@ impl WgpuRasterizer {
             None=>{self.memory.lend(self.raster_tiers.raster.used(),least,0);self.try_group(least,display,allowance)},
         };
         if admitted.is_err() && evict {trimmed=self.yield_to_lane(least,display);admitted=self.try_group(least,display,allowance);}
-        if admitted.is_err() && self.memory.unified && self.liquify_sources.as_mut().is_some_and(crate::liquify_sources::LiquifySources::release) {admitted=self.try_group(least,display,allowance);}
+        if admitted.is_err() && (evict || required) && self.memory.unified && self.liquify_sources.as_mut().is_some_and(crate::liquify_sources::LiquifySources::release) {admitted=self.try_group(least,display,allowance);}
         if required && trimmed.is_none() && admitted.as_ref().is_err_and(|blocked|blocked.waiting().is_none_or(crate::residency::Batch::settled))
             && self.scale_display.as_mut().is_some_and(scene::scale::Cache::release_stand_in) {admitted=self.try_group(least,display,allowance);}
         if admitted.is_err() && required && self.close_overcommits(least.saturating_add(display)) {
@@ -391,7 +391,8 @@ impl WgpuRasterizer {
         match admitted {
             Ok(held)=>{
                 self.memory.draw(self.raster_tiers.raster.used(),self.raster_tiers.raster.limit());
-                self.end_lane_wait();self.memory.invalidate_limits();self.publish_memory();self.refresh_memory_limits();Ok(held)
+                if required {self.end_lane_wait();}
+                self.memory.invalidate_limits();self.publish_memory();self.refresh_memory_limits();Ok(held)
             },
             Err(blocked) if !required=>{
                 self.memory.draw(self.raster_tiers.raster.used(),self.raster_tiers.raster.limit());
@@ -490,6 +491,28 @@ impl WgpuRasterizer {
         if let Some(lane)=self.memory.stop() {return Err(lane);}
         self.memory_pass(|r|{let (_,held)=r.try_group(bytes,0,crate::frame_demand::Allowance::Fresh)?;r.sync_raster_report();Ok(held)})
     }
+    pub(crate) fn fresh_raster_headroom(&mut self,wanted:u64)->u64 {
+        if self.memory.stop().is_some() {return 0;}
+        self.publish_memory();
+        self.sync_raster_report();
+        self.factory.memory_budget().flush_reports();
+        let headroom=|r:&Self|r.raster_tiers.raster.headroom(crate::residency::Class::Authored);
+        if headroom(self)<wanted && self.factory.memory_budget().raise_required_limit().is_some() {
+            self.memory.invalidate_limits();self.refresh_memory_limits();
+        }
+        headroom(self)
+    }
+    pub(crate) fn admit_free_raster(&mut self,bytes:u64)->Option<crate::residency::Reservation> {
+        if bytes==0 || self.memory.stop().is_some() {return None;}
+        self.sync_raster_report();
+        self.factory.memory_budget().flush_reports();
+        let held=self.raster_tiers.admitted.admit_unevicted(crate::residency::Class::Authored,bytes).ok()?;
+        self.sync_raster_report();
+        self.factory.memory_budget().flush_reports();
+        self.memory.invalidate_limits();
+        self.publish_memory();
+        Some(held)
+    }
     pub(crate) fn end_lane_with(&self,loss:GpuRasterError) {
         let generation=self.memory.next_lane_generation();
         let mut lane=self.memory.lane.borrow_mut();
@@ -529,8 +552,8 @@ impl WgpuRasterizer {
     fn close_generation(&self,packet:FramePacket<'_>)->Option<(u64,bool)> {
         let operation=packet.operation();
         if operation.0==0 {return packet.commit_rasters.then_some((packet.scene.revision(),false));}
-        let lifts=packet.commit_rasters && packet.dab_batches.iter().any(|batch|batch.stroke_id==operation && batch.kind==DabBatchKind::Persistent && batch.stroke_end);
-        self.drawn.prefix().filter(|(stroke,_)|*stroke==operation && packet.dab_batches.iter().all(|batch|!batch.stroke_start && (lifts || batch.dab_count==0))).map(|(_,generation)|(generation,true))
+        let lifts=packet.commit_rasters && packet.dab_batches.iter().any(|batch|batch.stroke_id==operation && batch.kind==DabBatchKind::Persistent && batch.stroke_end && !crate::is_stamp_batch(batch));
+        self.drawn.prefix().filter(|(stroke,_)|*stroke==operation && packet.dab_batches.iter().all(|batch|!batch.stroke_start && (lifts || batch.dab_count==0 && !crate::is_stamp_batch(batch)))).map(|(_,generation)|(generation,true))
     }
     fn presented(&self,generation:u64,finishes:bool,packet:FramePacket<'_>)->bool {
         finishes || self.memory.lane.borrow().presented==Some(generation) || self.presents_commit(packet)

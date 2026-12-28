@@ -873,10 +873,10 @@ fn fill_lane(r: &mut WgpuRasterizer) -> Vec<crate::residency::Reservation> {
 }
 
 #[test]
-fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
+fn a_lift_finishes_its_new_pages_while_pinned_data_fills_the_lane() {
     use crate::layer_tests::{dab, placement};
     use crate::test_support::{dab_batch, packet, submit_ready, submit_settled};
-    let paint = |pressed: bool, draw_suffix: bool| {
+    let paint = |pressed: bool| {
         let extent = [4096, 2048];
         let mut doc = placement::paint_document(extent, "Closing without new room");
         let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
@@ -888,36 +888,20 @@ fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
         prefix.center = layer_core::Point { x: 256., y: 512. };
         let start = DabBatch { stroke_end: false, ..dab_batch(target, style.clone(), prefix.bounds()) };
         submit_ready(&mut r, FramePacket { dabs: &[prefix], dab_batches: &[start], composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
-        assert!(r.drawn.prefix().is_some(), "the stroke has an already-submitted prefix");
         submit_ready(&mut r, FramePacket { composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
         let held = if pressed { fill_lane(&mut r) } else { Vec::new() };
-        let before = pinned_canvas_bytes(&r);
-        let paint_before = r.pinned_paint_bytes();
+        assert!(!pressed || !held.is_empty(), "the remaining device room is pinned");
         placement::paint_mut(&mut doc).raster = layer_core::raster::RasterRevision::pending();
         let revision = placement::paint(&doc).raster.clone();
-        if draw_suffix {
-            assert!(!pressed || !held.is_empty(), "the remaining device room is pinned");
-            let mut suffix = dab([0.8, 0.1, 0.2, 1.]);
-            suffix.center = layer_core::Point { x: 3072., y: 1024. }; suffix.radii = [2600.; 2];
-            let end = DabBatch { stroke_start: false, first_stroke_dab: 1, ..dab_batch(target, style.clone(), suffix.bounds()) };
-            let result = submit_ready(&mut r, FramePacket { dabs: &[suffix], dab_batches: &[end], composite_all: false, ..packet(doc.scene(), extent) });
-            if pressed {
-                assert!(matches!(result, Err(GpuRasterError::StrokeMemory)), "new outputs on a lift must be refused when the device room cannot fit them: {result:?}");
-                r.wait_idle().unwrap();
-                assert!(r.pinned_paint_bytes() <= paint_before, "the refused group cannot pin new paint");
-                assert!(pinned_canvas_bytes(&r) <= before, "the refused group cannot keep canvas memory");
-            } else {
-                result.expect("a lift whose new outputs fit completes normally");
-            }
-        }
-        if !draw_suffix || pressed {
-            let close = DabBatch { stroke_start: false, dab_count: 0, first_stroke_dab: 1, ..dab_batch(target, style, layer_core::Rect::EMPTY) };
-            submit_ready(&mut r, FramePacket { dab_batches: &[close], composite_all: false, ..packet(doc.scene(), extent) }).expect("the submitted prefix can close even with the lane pinned");
-        }
+        let mut suffix = dab([0.8, 0.1, 0.2, 1.]);
+        suffix.center = layer_core::Point { x: 3072., y: 1024. }; suffix.radii = [2600.; 2];
+        let end = DabBatch { stroke_start: false, first_stroke_dab: 1, ..dab_batch(target, style, suffix.bounds()) };
+        submit_ready(&mut r, FramePacket { dabs: &[suffix], dab_batches: &[end], composite_all: false, ..packet(doc.scene(), extent) })
+            .expect("a lift finishes in the room its stroke kept");
         let idle = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while revision.try_data().is_none() {
-            assert!(std::time::Instant::now() < deadline, "the prior prefix must publish");
+            assert!(std::time::Instant::now() < deadline, "the stroke must publish");
             r.wait_idle().unwrap();
             r.poll_pending(idle.view).unwrap();
             if r.can_submit() { let _ = r.submit_when_ready(idle, None); }
@@ -925,11 +909,9 @@ fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
         drop(held);
         revision.wait_data().unwrap().tiles.iter().map(|(key, tile)| (*key, tile.wait_backing().unwrap().decode_on_worker().unwrap())).collect::<Contents>()
     };
-    let expected = paint(false, false);
-    assert!(!expected.is_empty());
-    let fitting = paint(false, true);
-    assert!(fitting != expected, "the fitting lift commits its fresh dab");
-    assert!(paint(true, true) == expected, "the refused suffix commits exactly the already-submitted raster pixels");
+    let expected = paint(false);
+    assert!(expected.len() > 100, "the lift covers most of the canvas: {} tiles", expected.len());
+    assert!(paint(true) == expected, "a lift over a full lane saves the same pixels");
 }
 
 #[test]

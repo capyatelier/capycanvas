@@ -1535,12 +1535,76 @@ fn stroke_a_ends_and_stroke_b_refused_in_same_frame_preserves_stroke_a() {
         &mut r,
         FramePacket {
             dabs: &[],
-            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
             ..packet(doc.scene(), extent)
         },
     );
     assert_pixels_exact(&canonical_pixels(&mut r), &clean_ab, "A ends and B starts cleanly after refusal");
     assert_all_pools_idle_and_unique(&mut r, "A ends and B starts");
+
+    let mut smudge_brush = default_brush(DefaultBrushPreset::Smudge);
+    smudge_brush.diameter = 24.0;
+    smudge_brush.grain = None;
+    let smudge_style = DabStyle::for_brush(&smudge_brush, StrokeTool::Brush);
+    let smudge_dab = make_dab([48.0, 48.0], 12.0, [0.2, 0.3, 0.8, 1.0], 1.0, 1.0);
+    let smudge_tile = [256u32, 256];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[smudge_dab],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, true, 0, 1, smudge_style.clone(), smudge_tile)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(
+        r.paint_layers[0].pages.iter().find(|p| p.coordinate == [0, 0]).unwrap().secondary.is_some(),
+        "smudge must leave a secondary surface on [0, 0]"
+    );
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &stroke_a[..1],
+            dab_batches: &[make_batch(tid, 4, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &stroke_a[2..3],
+            dab_batches: &[make_batch(tid, 4, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    r.stamp.reclaim_completed();
+    assert!(
+        r.stamp.active.as_ref().is_some_and(|a| a.stroke_id == StrokeId(4)),
+        "discarded merge must roll stroke 4 back"
+    );
+    assert!(
+        r.paint_layers[0].pages.iter().find(|p| p.coordinate == [0, 0]).unwrap().secondary.is_some(),
+        "rolled-back merge must return the borrowed secondary surface to the old page"
+    );
+
+    let with_smudge = [stroke_a[2], smudge_dab];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &with_smudge,
+            dab_batches: &[
+                make_batch(tid, 4, DabBatchKind::Persistent, false, true, 0, 1, style, extent),
+                make_batch(tid, 5, DabBatchKind::Persistent, true, true, 1, 1, smudge_style, smudge_tile),
+            ],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert_all_pools_idle_and_unique(&mut r, "rolled-back merge with following smudge");
 }
 
 fn assert_all_pools_idle_and_unique(r: &mut WgpuRasterizer, label: &str) {
@@ -2310,7 +2374,7 @@ fn multi_block_stroke_releases_extra_blocks_and_tier_bytes_on_next_empty_frame()
             &r.device,
             &wgpu::CommandEncoderDescriptor { label: Some("in-flight-multi-block-merge") },
         );
-        r.begin_stamp_merge(&mut encoder, tid, StrokeId(4), false).unwrap();
+        r.begin_stamp_merge(&mut encoder, tid, StrokeId(4), None, None).unwrap();
         r.uploads.finish(&encoder);
         let mut hold = submission::CommandEncoder::new(
             &r.device,
@@ -2321,7 +2385,7 @@ fn multi_block_stroke_releases_extra_blocks_and_tier_bytes_on_next_empty_frame()
         if let Some(mut mcp) = r.stamp.merge_checkpoint.take()
             && let Some(committed) = mcp.committed.take()
         {
-            r.stamp.retire_stroke(committed.stroke, Some(hold_sub));
+            r.stamp.retire_stroke(committed.merging.stroke, Some(hold_sub));
         }
         r.last_submission = sub;
         let _ = hold.submit(&r.queue);
@@ -2408,7 +2472,7 @@ fn empty_merge_and_preview_continuation_failure_survive_discard() {
             .unwrap();
         assert!(d.is_empty());
         assert!(r.stamp.active.is_some());
-        r.begin_stamp_merge(&mut encoder, tid, StrokeId(2), false).unwrap();
+        r.begin_stamp_merge(&mut encoder, tid, StrokeId(2), None, None).unwrap();
     }
     r.reconcile_stamp_frame();
     let scalar_pool = r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap();
@@ -2914,7 +2978,7 @@ fn packet_fitting_block_zero_asks_zero_and_draws_with_under_512kib_room() {
         let saved_limit = r.raster_tiers.raster.limit();
         if tight {
             let used = r.raster_tiers.raster.used();
-            r.raster_tiers.raster.set_limit(used + 256 * 1024, 0);
+            r.raster_tiers.raster.set_limit(used + r.stamp_finish_need(tid, None) + 256 * 1024, 0);
         }
         let batch = make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent);
         let pkt = FramePacket {
@@ -2926,7 +2990,7 @@ fn packet_fitting_block_zero_asks_zero_and_draws_with_under_512kib_room() {
         let before = crate::test_support::PassCounts::snapshot();
         submit_ready(&mut r, pkt).unwrap();
         let delta = crate::test_support::PassCounts::snapshot().delta(before);
-        assert_eq!(delta.raster_admissions, 0, "tight={tight}: packet fitting block 0 must make zero lane requests");
+        assert_eq!(delta.raster_admissions, 1, "tight={tight}: stroke start reserves one finish piece once");
         assert!(r.stamp_reservation.is_none());
         assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().first_capacity(), 64);
         let live_px = canonical_pixels(&mut r);
@@ -2979,7 +3043,7 @@ fn packet_fitting_block_zero_asks_zero_and_draws_with_under_512kib_room() {
         )
         .unwrap();
         let delta = crate::test_support::PassCounts::snapshot().delta(before);
-        assert_eq!(delta.raster_admissions, 0, "40 px stroke page {p} must make zero lane requests");
+        assert_eq!(delta.raster_admissions, u64::from(p == 0), "40 px stroke page {p} asks only for initial finish piece");
         assert!(wr.stamp_reservation.is_none());
     }
     submit_settled(
@@ -3189,7 +3253,7 @@ fn cancel_and_undo_while_waiting_release_stamp_reservation() {
         dab_batches: std::slice::from_ref(&batch),
         ..packet(doc.scene(), extent)
     };
-    let expected = 2 * 16 * StorageMode::Scalar.slot_bytes();
+    let expected = 2 * 16 * StorageMode::Scalar.slot_bytes() + r.stamp_finish_need(tid, None);
     assert!(r.reserve_stamp(pkt));
     assert!(r.stamp_reservation.is_some());
     assert_eq!(r.raster_tiers.admitted.used(), expected);

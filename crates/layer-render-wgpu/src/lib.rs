@@ -974,10 +974,14 @@ impl LayerPage {
         std::iter::once(&mut self.primary).chain(self.secondary.as_mut()).chain(self.stroke_start.as_mut().map(|start|&mut start.surface))
             .for_each(resident::Resident::discharge);
     }
-    fn clear_stroke_start(&mut self) -> Option<wgpu::TextureView> {
-        let start = self.stroke_start.take()?.surface.value_view().clone();
-        for surface in self.surfaces() { surface.forget_bindings(std::slice::from_ref(&start), &[]); }
+    fn take_stroke_start(&mut self) -> Option<StrokeStart> {
+        let start = self.stroke_start.take()?;
+        let view = start.surface.value_view();
+        for surface in self.surfaces() { surface.forget_bindings(std::slice::from_ref(view), &[]); }
         Some(start)
+    }
+    fn clear_stroke_start(&mut self) -> Option<wgpu::TextureView> {
+        self.take_stroke_start().map(|start| start.surface.value_view().clone())
     }
     fn surfaces(&self) -> impl Iterator<Item = &resident::Resident<PageSurface>> {
         std::iter::once(&self.primary).chain(self.secondary.as_ref())
@@ -3652,7 +3656,7 @@ impl WgpuRasterizer {
         let receipt=self.source_receipt.as_ref().and_then(std::sync::Weak::upgrade);
         let installing=self.installation.eligible(self).is_some();
         self.source_results.iter().any(|(context,result,_)|*context==self.device.working_space() && self.decode_result_eligible(receipt.as_deref(),result)
-            && (installing || Self::installs_without_room(result)))
+            && (installing || receipt.is_some() || Self::installs_without_room(result)))
     }
     fn installs_without_room(result:&object_image_mips::PreparedImageWork)->bool {
         !matches!(result,object_image_mips::PreparedImageWork::Image(_)) && !matches!(result,object_image_mips::PreparedImageWork::Raster(tile) if !tile.scalar)
@@ -3685,6 +3689,57 @@ impl WgpuRasterizer {
         let parked=!self.source_results.is_empty() && self.installation.eligible(self).is_none();
         self.moving_decode.as_ref().is_none_or(|(_,queue)|!queue.ready()) && (parked || self.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending()))
     }
+    pub(crate) fn source_decode_wait(
+        &self,
+        keys: Option<&[object_image_mips::DecodeKey]>,
+        wake: Option<&residency::Wake>,
+    ) -> Option<frame_demand::Turn> {
+        use frame_demand::{Input, Turn};
+        let space = self.device.working_space();
+        let queue_ready = self.decode_queue_ready();
+        let queue_matched = keys.is_some_and(|keys| {
+            self.moving_decode.as_ref().is_some_and(|(_, q)| keys.iter().any(|k| q.decodes(k)))
+        });
+        let queue_pending = keys.is_none()
+            && (self.moving_decode.as_ref().is_some_and(|(_, q)| q.pending())
+                || self.bake_preflight.as_ref().is_some_and(|s| s.waiting()));
+        let mut results = self
+            .source_results
+            .iter()
+            .filter(|(context, result, _)| {
+                keys.is_none_or(|keys| *context == space && keys.iter().any(|k| result.decodes(k)))
+            })
+            .peekable();
+        let has_results = results.peek().is_some();
+        let has_ready = if keys.is_some() { queue_matched && queue_ready } else { queue_ready };
+        let wait = if queue_matched && !queue_ready {
+            Some(Turn::Sleep(Input::Decode))
+        } else if (has_ready || has_results)
+            && self.source_tiles.borrow().uploads_full(residency::Class::Visible)
+        {
+            Some(Turn::Sleep(Input::Gpu))
+        } else if queue_matched {
+            Some(Turn::Sleep(Input::Decode))
+        } else if has_ready || (keys.is_none() && self.held_result_ready()) {
+            None
+        } else {
+            let result_wait = has_results
+                .then(|| match self.installation.observe_with(self, wake) {
+                    wait @ (Turn::Sleep(_) | Turn::Dormant) => Some(wait),
+                    Turn::Enter(_) | Turn::Deliver => results
+                        .any(|(_, result, _)| !self.decode_result_admitted(result))
+                        .then_some(Turn::Sleep(Input::Gpu)),
+                })
+                .flatten();
+            result_wait.or_else(|| queue_pending.then_some(Turn::Sleep(Input::Decode)))
+        };
+        if matches!(wait, Some(Turn::Sleep(Input::Gpu)))
+            && let Some(wake) = wake
+        {
+            self.device.on_next_completion(wake);
+        }
+        wait
+    }
     pub(crate) fn drain_image_decode(&mut self, encoder: &mut submission::CommandEncoder) -> Result<Option<object_image_mips::PreparedMipTile>, GpuRasterError> {
         let full=self.source_tiles.borrow().upload_blocked(residency::Class::Visible,scene::sources::NORMALIZED_PAGE_BYTES);
         if let Some(blocked)=full {self.wake_on_room(&blocked);return Ok(None);}
@@ -3693,7 +3748,7 @@ impl WgpuRasterizer {
         self.source_results.retain(|(context,..)|*context==space);
         if self.source_results.is_empty() {self.installation=frame_demand::UnitWait::default();}
         let allowance=self.installation.eligible(self);
-        let held=self.source_results.iter().position(|(_,result,_)|self.decode_result_eligible(receipt.as_deref(),result) && (allowance.is_some() || Self::installs_without_room(result)));
+        let held=self.source_results.iter().position(|(_,result,_)|self.decode_result_eligible(receipt.as_deref(),result) && (allowance.is_some() || receipt.is_some() || Self::installs_without_room(result)));
         let Some((prepared,charge))=held.and_then(|index|self.source_results.remove(index)).map(|(_,result,charge)|(result,charge))
             .or_else(||self.moving_decode.as_mut().and_then(|(_,queue)|queue.poll())) else {return Ok(None);};
         let prepared=match prepared {
@@ -3754,7 +3809,9 @@ impl WgpuRasterizer {
             self.source_results.push_front((space,prepared,charge));
             return Ok(None);
         }
-        self.installation=frame_demand::UnitWait::default();
+        if receipt.is_none() && !Self::installs_without_room(&prepared) {
+            self.installation=frame_demand::UnitWait::default();
+        }
         self.decode_consumed();
         result
     }
@@ -3893,8 +3950,16 @@ impl WgpuRasterizer {
     }
     fn gpu_results_pending(&self) -> bool { self.frame_results_pending() || self.thumbnails_pending() }
     fn settling_ready(&self) -> bool {
-        self.background_ready.load(std::sync::atomic::Ordering::Acquire) && self.raster_ready()
+        let needs_worker = !self.stamp.merge_pending()
+            && self.settling.as_ref().is_some_and(|p| {
+                p.capture.is_some()
+                    || p.frame.stamp_publication.as_ref().is_none_or(|(_, r)| r.try_data().is_none())
+            });
+        !self.stamp_display_owns_turn()
+            && self.background_ready.load(std::sync::atomic::Ordering::Acquire)
+            && (!needs_worker || self.raster_ready())
             && self.settling.as_ref().and_then(|pending| pending.capture.as_ref()).is_none_or(|job| self.native_window_ready(job))
+            && self.stamp_merge_ready()
     }
     fn frame_results_pending(&self) -> bool {
         self.wash_work.is_some() || self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
@@ -4439,31 +4504,61 @@ impl CanvasRenderer for WgpuRasterizer {
         self.retouch.as_mut()?.take_miss()
     }
     fn retire_stroke_sources(&mut self) {
-        if let Some(retouch) = &mut self.retouch {
-            retouch.retire_stroke();
-        }
+        let retired_retouch = self.retouch.as_mut().map(|retouch| retouch.retire_stroke()).unwrap_or_default();
         let (mut warm_coverage, mut warm_spares) = (WARM_COVERAGE_PAGES, WARM_SPARE_PAGES);
-        let mut retired = Vec::new();
+        let (mut retired_starts, mut retired_coverage, mut retired_spares) = (Vec::new(), Vec::new(), Vec::new());
+        let mut forgotten = Vec::new();
         for layer in self.paint_layers.iter_mut().rev() {
             let id = layer.id;
-            retired.extend(layer.pages.iter_mut().filter_map(|page| Some((id, page.coordinate, vec![page.clear_stroke_start()?]))));
-            retired.extend(layer.coverage_pages.take_where(|p| p.primary.size().height != PAGE_SIZE).into_iter().map(|page| (id, page.coordinate, page.views())));
+            for page in &mut layer.pages {
+                if let Some(start) = page.take_stroke_start() {
+                    forgotten.push((id, page.coordinate, vec![start.surface.value_view().clone()]));
+                    retired_starts.push(start);
+                }
+            }
+            for page in layer.coverage_pages.take_where(|p| p.primary.size().height != PAGE_SIZE) {
+                forgotten.push((id, page.coordinate, page.views()));
+                retired_coverage.push(page);
+            }
             let cold = layer.coverage_pages.len().saturating_sub(warm_coverage);
-            retired.extend(layer.coverage_pages.take_first(cold).into_iter().map(|page| (id, page.coordinate, page.views())));
+            for page in layer.coverage_pages.take_first(cold) {
+                forgotten.push((id, page.coordinate, page.views()));
+                retired_coverage.push(page);
+            }
             warm_coverage -= layer.coverage_pages.len();
             for index in (0..layer.pages.len()).rev() {
                 if layer.pages[index].secondary.is_none() { continue; }
-                if warm_spares == 0 { retired.extend(layer.take_spare(index).map(|spare| (id, layer.pages[index].coordinate, vec![spare.value_view().clone()]))); } else { warm_spares -= 1; }
+                if warm_spares == 0 {
+                    if let Some(spare) = layer.take_spare(index) {
+                        forgotten.push((id, layer.pages[index].coordinate, vec![spare.value_view().clone()]));
+                        retired_spares.push(spare);
+                    }
+                } else {
+                    warm_spares -= 1;
+                }
             }
         }
         for layer in self.preview_layers.values_mut() {
-            for page in &mut layer.pages { page.clear_stroke_start(); page.release_bindings(); }
+            for page in &mut layer.pages {
+                if let Some(start) = page.take_stroke_start() { retired_starts.push(start); }
+                page.release_bindings();
+            }
         }
-        self.preview_coverage_pages.retain(|p| p.primary.size().height == PAGE_SIZE);
+        retired_coverage.extend(self.preview_coverage_pages.take_where(|p| p.primary.size().height != PAGE_SIZE));
         for page in &self.preview_coverage_pages { page.release_bindings(); }
-        for (target, coordinate, views) in retired { self.forget_bindings(Some(target), coordinate, &views, &[]); }
+        for (target, coordinate, views) in &forgotten { self.forget_bindings(Some(*target), *coordinate, views, &[]); }
         self.material_holders.release_prediction();
         self.live_stroke = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !retired_retouch.is_empty() || !retired_starts.is_empty() || !retired_coverage.is_empty() || !retired_spares.is_empty() {
+            let hold = self.raster_tiers.raster.heap().retire();
+            self.device.retirement_handle().run(move || {
+                drop((retired_retouch, retired_starts, retired_coverage, retired_spares, forgotten));
+                drop(hold);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop((retired_retouch, retired_starts, retired_coverage, retired_spares, forgotten));
     }
     fn set_transform_preview(
         &mut self,
@@ -4798,14 +4893,113 @@ impl WgpuRasterizer {
         Ok(any)
     }
 
-    fn can_finish_urgent_stamp_settlement(&self, pending: &artwork::PendingFrame, urgent: bool) -> bool {
-        urgent
-            && !self.stamp.merge_pending()
-            && pending.frame.stamp_publication.is_some()
-            && pending.capture.as_ref().is_some_and(|capture| capture.complete())
+    pub(crate) fn stamp_display_demand(&self) -> Option<frame_demand::Outstanding> {
+        use frame_demand::{
+            Input,
+            Outstanding::{Blocked, Runnable},
+        };
+        if self.wash_work.is_some() {
+            return None;
+        }
+        let blocked_preparation = || {
+            self.held_frame
+                .as_ref()
+                .and_then(|wait| wait.demand(self))
+                .filter(|demand| matches!(demand, Blocked(_)))
+                .or_else(|| self.restore_preparation().filter(|demand| matches!(demand, Blocked(_))))
+        };
+        if self.stamp.display_dirty() {
+            return blocked_preparation().or(Some(Runnable));
+        }
+        let pending = self.settling.as_ref().filter(|pending| {
+            pending.frame.stamp_publication.is_some() && pending.frame.previews.is_empty()
+        })?;
+        if self.retouch.as_ref().is_some_and(|s| s.heal_pending()) || self.stamp.merge_urgent() {
+            return None;
+        }
+        if let Some(blocked) = blocked_preparation() {
+            return Some(blocked);
+        }
+        let demand = if self.artwork_frame.as_ref().is_none_or(|frame| frame.view != pending.view) {
+            Runnable
+        } else {
+            self.scale_display.as_ref().and_then(|cache| cache.queued_view_demand(self, pending.view))?
+        };
+        if demand == Runnable
+            && (!self.frame_pace.idle_budget_ready()
+                || !self.background_ready.load(std::sync::atomic::Ordering::Acquire))
+        {
+            if let Some(wake) = &self.preparation_wake {
+                self.device.on_next_completion(wake);
+            }
+            return Some(Blocked(Input::Gpu));
+        }
+        Some(demand)
+    }
+
+    pub(crate) fn stamp_display_turn_demand(&self) -> Option<frame_demand::Outstanding> {
+        use frame_demand::{
+            Input,
+            Outstanding::{Blocked, Runnable},
+        };
+        if self.settling.is_none() || self.stamp.merge_urgent() {
+            return None;
+        }
+        self.stamp_display_demand()
+            .filter(|demand| matches!(demand, Runnable | Blocked(Input::Gpu | Input::Decode | Input::Compile)))
+    }
+
+    fn stamp_display_owns_turn(&self) -> bool {
+        self.stamp_display_turn_demand().is_some()
+    }
+
+    fn stamp_display_runnable(&self) -> bool {
+        matches!(self.stamp_display_demand(), Some(frame_demand::Outstanding::Runnable))
+    }
+
+    fn can_finish_stamp_settlement(
+        &self,
+        pending: &artwork::PendingFrame,
+        view: Option<layer_render::ViewState>
+    ) -> bool {
+        !self.stamp.merge_pending()
+            && pending.capture.as_ref().is_none_or(|c| c.complete())
             && pending.frame.previews.is_empty()
             && !self.stamp.display_dirty()
             && !self.stamp.has_hidden_display()
+            && view.map_or(pending.frame.stamp_publication.is_some(), |v| {
+                pending.capture.is_none()
+                    && pending.frame.commit_rasters
+                    && pending.owned_published()
+                    && pending.frame.stamp_publication.as_ref().is_none_or(|(_, r)| r.try_data().is_some())
+                    && self.artwork_frame.as_ref().is_some_and(|f| f.view == v)
+                    && self.transform_damage.is_empty()
+                    && self.document_damage.is_empty()
+                    && !self.scale_display.as_ref().is_some_and(|cache| cache.queued_cells_demand(self).is_some())
+            })
+    }
+    fn reject_stamp_merge(
+        &mut self,
+        pending: artwork::PendingFrame,
+        view: layer_render::ViewState,
+        turn: web_time::Instant,
+        reason: String,
+        retire_worker: bool,
+    ) -> Result<(), GpuRasterError> {
+        let frame = pending.frame.clone();
+        self.fail_stamp_merge(&reason, frame.stamp_publication.as_ref().map(|(_, r)| r));
+        pending.disarm();
+        if retire_worker {
+            self.retire_failed_raster_worker();
+        }
+        match self.submit_frame(frame.display_only(self.document_extent, view), None, true, turn) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_preparation_pending() => {
+                self.stamp.mark_display_dirty();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn finish_urgent_stamp_settlement(
@@ -4822,7 +5016,7 @@ impl WgpuRasterizer {
     }
 
     fn redraw_stamp_display(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
-        if !self.stamp.display_dirty() {
+        if !self.stamp_display_runnable() {
             return Ok(());
         }
         let Some(frame) = self.settling.as_ref().map(|p| p.frame.clone()) else {
@@ -4836,22 +5030,46 @@ impl WgpuRasterizer {
         }
     }
 
+    fn redraw_dirty_stamp_display(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
+        if self.stamp.display_dirty() {
+            self.redraw_stamp_display(view)
+        } else {
+            Ok(())
+        }
+    }
+
     fn settle_pending(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
         let turn = web_time::Instant::now();
         let Some(pending) = self.settling.as_mut() else { return Ok(()); };
         let moving = std::mem::replace(&mut pending.view, view) != view;
-        if moving || !self.settling_ready() {
+        let defer_for_motion = moving && pending.frame.stamp_publication.is_none();
+        if self.stamp_display_owns_turn() {
             return self.redraw_stamp_display(view);
+        }
+        if defer_for_motion || !self.settling_ready() {
+            return self.redraw_dirty_stamp_display(view);
         }
         let Some(mut pending) = self.settling.take() else { return Ok(()); };
         let healing = self.retouch.as_ref().is_some_and(|s| s.heal_pending());
         let stamp_merging = self.stamp.merge_pending();
+        if !healing && stamp_merging && let Some(failure) = self.stamp_merge_backing_failure() {
+            let reason = failure.to_string();
+            if failure.stopped() || self.device.loss().error().is_some() {
+                self.fail_stamp_merge(&reason, pending.frame.stamp_publication.as_ref().map(|(_, r)| r));
+                pending.disarm();
+                return Err(GpuRasterError::Effect(reason));
+            }
+            return self.reject_stamp_merge(pending, view, turn, reason, true);
+        }
+        if !healing && stamp_merging && let Some(reason) = self.stamp_merge_source_failure() {
+            return self.reject_stamp_merge(pending, view, turn, reason, false);
+        }
         let private_pub = pending.frame.stamp_publication.clone();
         let private_ref = private_pub.as_ref().map(|(t, r)| (*t, r));
         if !healing && !stamp_merging && pending.capture.is_none() {
             pending.capture=match self.prepare_native_rasters_with_admission(pending.frame.scene.view(),private_ref,None,Some(&mut pending.native_admission)) {
                 Ok(capture)=>capture,
-                Err(error) if error.is_preparation_pending()=>{self.settling=Some(pending);return self.redraw_stamp_display(view);},
+                Err(error) if error.is_preparation_pending()=>{self.settling=Some(pending);return self.redraw_dirty_stamp_display(view);},
                 Err(error)=>return Err(error),
             };
         }
@@ -4859,7 +5077,7 @@ impl WgpuRasterizer {
         if healing { self.record_restore_uploads(|r, encoder| r.drain_image_decodes(encoder))?; }
         if !healing && !stamp_merging && let Some(capture) = &mut pending.capture {
             match self.admit_native_window(capture) {
-                Err(error) if error.is_preparation_pending() => { self.settling = Some(pending); return self.redraw_stamp_display(view); },
+                Err(error) if error.is_preparation_pending() => { self.settling = Some(pending); return self.redraw_dirty_stamp_display(view); },
                 result => result?,
             }
         }
@@ -4877,64 +5095,51 @@ impl WgpuRasterizer {
                     result=>result?,
                 }
             } else if stamp_merging {
-                let chunk_limit = if urgent { usize::MAX } else { stamp::IDLE_MERGE_CHUNK_PAGES };
-                let done_merge = match self.step_stamp_merge_pages(&mut encoder, chunk_limit) {
+                let chunk_limit = if urgent {
+                    self.stamp.merging_window_cap().max(stamp::IDLE_MERGE_CHUNK_PAGES)
+                } else {
+                    stamp::IDLE_MERGE_CHUNK_PAGES
+                };
+                match self.step_stamp_merge_pages(&mut encoder, chunk_limit) {
                     Ok(stepped) => stepped,
                     Err(error) if error.is_preparation_pending() => {
                         if urgent {
                             self.stamp.set_merge_urgent();
                         }
                         self.settling = Some(pending);
-                        return self.redraw_stamp_display(view);
+                        return self.redraw_dirty_stamp_display(view);
+                    }
+                    Err(GpuRasterError::Color(reason)) if self.stamp_merge_source_failure().is_some() => {
+                        return self.reject_stamp_merge(pending, view, turn, reason, false);
                     }
                     Err(error) => {
                         self.stamp.cancel_merge();
                         return Err(error);
                     }
-                };
-                if done_merge
-                    && !self.stamp.merge_pending()
-                    && pending.capture.is_none()
-                    && encoder.can_fit_passes(4)
-                {
-                    let sub = encoder.submission();
-                    match self.prepare_native_rasters_with_admission(pending.frame.scene.view(), private_ref, Some(&sub), Some(&mut pending.native_admission)) {
-                        Ok(Some(mut capture)) => match self.admit_native_window(&mut capture) {
-                            Ok(()) => {
-                                self.step_native_capture_window(&mut capture, &mut encoder, false, capture_batches)?;
-                                pending.capture = Some(capture);
-                            }
-                            Err(error) if error.is_preparation_pending() => {
-                                pending.capture = Some(capture);
-                            }
-                            Err(error) => return Err(error),
-                        },
-                        Ok(None) => {}
-                        Err(error) if error.is_preparation_pending() => {}
-                        Err(error) => return Err(error),
-                    }
                 }
-                done_merge
             } else if let Some(capture) = &mut pending.capture {
                 self.step_native_capture_window(capture, &mut encoder, true, capture_batches)?
             } else { false };
             self.telemetry.end(encoder.diagnostics());
-            debug_assert!(stepped);
+            if !stepped {
+                self.settling = Some(pending);
+                return self.redraw_dirty_stamp_display(view);
+            }
             self.apply_frame_grants(&mut encoder);
             self.uploads.finish(&encoder);
             self.metrics.command_passes += encoder.pass_count();
             let ready_commit = !healing
                 && !self.stamp.merge_pending()
-                && pending.frame.stamp_publication.is_some()
-                && pending.capture.as_ref().is_some_and(|capture| capture.complete());
-            let urgent_finish = !healing && self.can_finish_urgent_stamp_settlement(&pending, urgent);
+                && pending.capture.as_ref().is_none_or(|capture| capture.complete())
+                && pending.frame.stamp_publication.is_some();
+            let urgent_finish = !healing && urgent && self.can_finish_stamp_settlement(&pending, None);
             if !urgent_finish {
                 self.hold_background(false, &encoder);
             }
             self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
             self.telemetry.submitted(&self.queue);
             self.reconcile_stamp_frame();
-            if urgent_finish {
+            if urgent_finish || (!healing && self.can_finish_stamp_settlement(&pending, Some(view))) {
                 return self.finish_urgent_stamp_settlement(pending);
             }
             self.settling = Some(pending);
@@ -4949,14 +5154,17 @@ impl WgpuRasterizer {
                 result?;
                 self.release_unused_retouch();
             } else {
-                self.redraw_stamp_display(view)?;
+                self.redraw_dirty_stamp_display(view)?;
             }
         } else {
-            if !healing && self.can_finish_urgent_stamp_settlement(&pending, urgent) {
+            if !healing
+                && (urgent && self.can_finish_stamp_settlement(&pending, None)
+                    || self.can_finish_stamp_settlement(&pending, Some(view)))
+            {
                 return self.finish_urgent_stamp_settlement(pending);
             }
             self.settling = Some(pending);
-            if !self.prepare_settlement(view) { return self.redraw_stamp_display(view); }
+            if !self.prepare_settlement(view) { return self.redraw_dirty_stamp_display(view); }
             let Some(mut pending) = self.settling.take() else { return Ok(()); };
             let frame = pending.frame.clone();
             let native = pending.capture.take().map(|capture| capture.frame);
@@ -5035,7 +5243,7 @@ impl WgpuRasterizer {
     fn empty_artwork_frame(&self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> bool {
         packet.commit_rasters && !packet.composite_all && !packet.reset_layers && packet.restore_rasters.is_empty()
             && packet.dabs.is_empty() && packet.dab_batches.is_empty() && packet.stamp_publication.is_none()
-            && !self.stamp.display_dirty()
+            && !self.stamp_display_runnable()
             && preview.is_none() && self.transform_preview.is_none()
             && self.fill_preview.as_ref().map(layer_render::FillPreview::key)==self.fill_preview_drawn()
             && self.transform_damage.is_empty()
@@ -5082,6 +5290,7 @@ impl WgpuRasterizer {
         let navigator_revision = self.navigator.revision;
         let had_settling = self.settling.is_some();
         let result = self.submit_frame_inner(packet, native_commit, false, settling, begun, now);
+        self.reconcile_stamp_frame();
         if self.wash_work.is_none() { self.abandon_wet(); }
         self.wet_plan = Default::default();
         self.wet_growth_reservation = None;
@@ -5091,7 +5300,6 @@ impl WgpuRasterizer {
             && let Some(pending) = self.settling.take() {
                 pending.disarm();
             }
-        self.reconcile_stamp_frame();
         self.release_original_room();
         self.end_frame_memory();
         self.fit_grants();
@@ -5839,17 +6047,23 @@ impl WgpuRasterizer {
                     }
                 }
                 if batch.stroke_end {
-                    let cooperative = packet.commit_rasters
-                        && packet.dab_batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
-                    let merged = self.begin_stamp_merge(&mut encoder, batch.target, batch.stroke_id, cooperative)?;
+                    let merged = self.begin_stamp_merge(
+                        &mut encoder,
+                        batch.target,
+                        batch.stroke_id,
+                        Some(packet.scene),
+                        packet.stamp_publication
+                    )?;
                     if !merged.is_empty() {
                         stamp_extra_damage.push((batch.target, merged));
                         dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, merged, packet.document_extent));
-                        if !packet.commit_rasters {
-                            self.transform_damage.push((batch.target, merged));
+                        self.transform_damage.push((batch.target, merged));
+                        if self.brush_inputs.is_some() {
+                            self.held_brush = None;
+                            self.brush_inputs = Some(self.prepare_brush_inputs(&new_preview_ids, stamps.clone())?);
                         }
                     }
-                    if cooperative && self.stamp.merge_pending() && self.settling.is_none() {
+                    if self.stamp.merge_pending() && self.settling.is_none() {
                         self.settling = Some(artwork::PendingFrame::new(
                             Arc::new(artwork::Frame::new(packet)),
                             requested_view,
@@ -5930,6 +6144,7 @@ impl WgpuRasterizer {
             && !stamp_merging
             && !self.stamp.has_active()
             && !self.stamp.display_dirty()
+            && !settling
         {
             self.clear_preview_stamps();
             self.uploads.finish(&encoder);
@@ -6005,7 +6220,7 @@ impl WgpuRasterizer {
         let native_commit = match settled_commit {
             Some(frame) => Some(frame),
             None if replay_window || stamp_merging || self.settling.is_some() => None,
-            None => match self.encode_native_rasters(packet.scene, packet.stamp_publication, &mut encoder) {
+            None => match self.encode_native_rasters(packet.scene, self.non_stamp_publication(packet), &mut encoder) {
                 Ok(commit)=>commit,
                 Err(error) if error.is_preparation_pending()=>{
                     self.settling = Some(artwork::PendingFrame::new(
@@ -6410,6 +6625,7 @@ impl WgpuRasterizer {
         let submitting = web_time::Instant::now();
         self.frame_pace.submitted(&encoder, submitting, paint_cells, paint_is_live);
         let submission = self.submit_observed(encoder, begun, timed)?;
+        self.reconcile_stamp_frame();
         self.submitted(painting);
         let changed = publications.iter().any(|damage| !damage.is_empty());
         for damage in publications.into_iter().filter(|damage| !damage.is_empty()) { self.publish(damage); }
@@ -6420,13 +6636,14 @@ impl WgpuRasterizer {
         self.last_submission = Some(submission.clone());
         if let Some(commit) = native_commit {
             self.finish_native_rasters(commit, true)?;
-        } else if self.native_edit.is_none()
-            && self.settling.is_none()
+        } else if self.settling.is_none()
             && !stamp_merging
-            && let Some((_, pub_rev)) = packet.stamp_publication
+            && let Some((target, pub_rev)) = packet.stamp_publication
             && pub_rev.try_data().is_none()
         {
-            let _ = pub_rev.publish(Ok(layer_core::raster::RasterData::default()));
+            let data = self.raster.as_ref().and_then(|r| r.targets.get(&target))
+                .map(|c| (**c.contents.data()).clone()).unwrap_or_default();
+            let _ = pub_rev.publish(Ok(data));
         }
         if animated || !packet.dabs.is_empty() || artwork_damage || preview_changed || motion_changed || fill_changed
             || self.artwork_frame.as_ref().is_none_or(|old| !old.same_artwork(packet)) {

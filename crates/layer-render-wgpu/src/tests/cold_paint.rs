@@ -710,6 +710,7 @@ fn a_stroke_frame_refused_raster_room_waits_for_a_release() {
     assert_eq!(r.presentation_due(), None, "the first stroke is presented before the second asks for room");
     r.preparation_wake = Some(Arc::new(|| {}));
     r.retire_stroke_sources();
+    r.device.retirement_handle().flush().unwrap();
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     r.evict_raster(u64::MAX, &[], &[], &mut encoder);
     encoder.submit(&r.queue);
@@ -775,6 +776,7 @@ fn native_cache_keeps_dither_originals_after_publication_and_revisits() {
     }
     let state_bytes = bounded.raster_tiers.paint.used();
     bounded.retire_stroke_sources();
+    bounded.device.retirement_handle().flush().unwrap();
     assert!(bounded.paint_layers.iter().flat_map(|l| &l.pages).all(|p| p.stroke_start.is_none()));
     assert!(bounded.paint_layers.iter().all(|l| l.coverage_pages.is_empty()), "completed Dither exposure no longer occupies stroke scratch");
     assert!(bounded.raster_tiers.paint.used() < state_bytes, "retirement releases the scratch charges");

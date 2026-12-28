@@ -1758,6 +1758,7 @@ struct StrokeResources {
     preview_fields: PreviewFieldSlots,
     page_blocks: [IdMap<[u32; 2], (u32, u32)>; StorageMode::COUNT],
     second_needs_finish: bool,
+    finish_reserve: Option<residency::Reservation>,
 }
 
 struct ActiveSnapshot {
@@ -1799,29 +1800,127 @@ enum FrameCheckpointState {
     Mutated(Box<ActiveSnapshot>),
 }
 
+fn stamp_plane(is_mask: bool) -> layer_core::raster::RasterPlane {
+    if is_mask {
+        layer_core::raster::RasterPlane::Mask
+    } else {
+        layer_core::raster::RasterPlane::Color
+    }
+}
+impl MergeCheckpoint {
+    fn open(
+        submission: submission::Submission,
+        started_this_frame: bool,
+        m: &MergingStampStroke,
+        prev_last_submission: Option<submission::Submission>
+    ) -> Self {
+        Self {
+            submission,
+            started_this_frame,
+            prev_next_page: m.next_page,
+            prev_dest_len: m.destinations.len(),
+            prev_capture_outputs: m.capture.as_ref().map_or(0, |c| c.output_count()),
+            prev_last_submission,
+            reused: Vec::new(),
+            prev_candidate_tiles: Vec::new(),
+            pending_handoff: None,
+            committed: None
+        }
+    }
+}
+
 struct FrameCheckpoint {
     submission: submission::Submission,
     state: FrameCheckpointState,
     retired_on_submit: Vec<StrokeResources>,
 }
 
+enum DestinationSurface {
+    Color(Box<crate::LayerPage>),
+    Mask(MaskPage)
+}
+impl DestinationSurface {
+    fn storage_bytes(&self) -> u64 {
+        match self {
+            Self::Color(p) => p.primary.storage_bytes(),
+            Self::Mask(m) => m.storage_bytes()
+        }
+    }
+    fn account_texture(&self, t: &mut crate::RetainedTextures) -> bool {
+        match self {
+            Self::Color(p) => p.primary.account_texture(t),
+            Self::Mask(m) => m.account_texture(t)
+        }
+    }
+    fn texture(&self) -> wgpu::Texture {
+        match self {
+            Self::Color(p) => p.primary.value_texture().clone(),
+            Self::Mask(m) => m.value_texture().clone()
+        }
+    }
+    fn reset_coord(&mut self, c: [u32; 2]) {
+        if let Self::Color(p) = self {
+            (p.coordinate, p.active_secondary, p.secondary, p.stroke_start, p.primary_needs_clear) =
+                (c, false, None, None, false);
+            p.release_bindings();
+        }
+    }
+}
+
+struct StagedDestination {
+    coord: [u32; 2],
+    surface: DestinationSurface,
+    tile: Option<layer_core::raster::RasterTile>,
+    written: resident::Written,
+    submission: submission::Submission
+}
+impl StagedDestination {
+    fn reusable(&self) -> bool {
+        self.tile.as_ref().is_none_or(|t| matches!(t.try_backing(), Some(Ok(_))))
+            && !self.submission.pending()
+    }
+    fn backing_failure(&self) -> Option<layer_core::raster::RasterFailure> {
+        self.tile.as_ref().and_then(|t| match t.try_backing_outcome() {
+            Some(Err(e)) => Some(e),
+            _ => None
+        })
+    }
+}
+
+type DestMeta = ([u32; 2], Option<layer_core::raster::RasterTile>, resident::Written, submission::Submission);
+#[derive(Default)]
+enum MergeWait {
+    #[default]
+    None,
+    Compile,
+    Decode,
+    Upload,
+    Gpu(submission::Submission)
+}
+
 struct CommittedMergeRollback {
-    stroke: StrokeResources,
-    flipped_paint: Vec<(SourceTarget, [u32; 2], bool)>,
-    inserted_paint: Vec<(SourceTarget, [u32; 2], Option<crate::LayerPage>)>,
-    replaced_masks: Vec<(SourceTarget, [u32; 2], Option<MaskPage>)>,
+    merging: Box<MergingStampStroke>,
+    adopted: Vec<DestMeta>,
+    restore_paint: Vec<crate::LayerPage>,
+    restore_masks: Vec<([u32; 2], MaskPage)>,
+    prev_target: Option<(RasterRevision, crate::raster::contents::Contents)>,
+    prev_backing: Option<Option<Arc<RasterData>>>,
     prev_predecessor: Option<PredecessorPages>,
     replaced_predecessor: bool,
+    publish_revision: Option<(RasterRevision, Arc<RasterData>)>,
+    final_capture: Option<crate::raster::NativeCapture>,
 }
 
 struct MergeCheckpoint {
     submission: submission::Submission,
     started_this_frame: bool,
     prev_next_page: usize,
-    prev_paint_len: usize,
-    prev_new_paint_len: usize,
-    prev_masks_len: usize,
+    prev_dest_len: usize,
+    prev_capture_outputs: usize,
     prev_last_submission: Option<submission::Submission>,
+    reused: Vec<(usize, DestMeta)>,
+    prev_candidate_tiles: Vec<(layer_core::raster::TileKey, Option<layer_core::raster::RasterTile>)>,
+    pending_handoff: Option<crate::raster::NativeCapture>,
     committed: Option<CommittedMergeRollback>,
 }
 
@@ -2085,14 +2184,26 @@ fn reduced_slot_grid(
     (grid, buf, gather)
 }
 
+struct ConsumedSources { tiles: Vec<crate::scene::sources::ConsumedTile>, slot_bytes: u64, submission: Option<submission::Submission> }
+struct SpareDestination { surface: DestinationSurface, fresh: bool }
 struct MergingStampStroke {
     stroke: StrokeResources,
     pages: Vec<[u32; 2]>,
     next_page: usize,
-    empty_targets: IdMap<[u32; 2], crate::LayerPage>,
-    staged_paint: Vec<([u32; 2], bool, resident::Written)>,
-    staged_new_paint: Vec<([u32; 2], crate::LayerPage, resident::Written)>,
-    staged_masks: Vec<([u32; 2], MaskPage, resident::Written)>,
+    publication: Option<(RasterRevision, bool)>,
+    selection_intent: Option<crate::raster::contents::Intent>,
+    candidate: RasterData,
+    destinations: Vec<StagedDestination>,
+    spare_destinations: Vec<SpareDestination>,
+    max_destinations: usize,
+    dest_budget: residency::Reservation,
+    source_reserve: residency::Reservation,
+    consumed: Vec<ConsumedSources>,
+    capture: Option<crate::raster::NativeCapture>,
+    capture_part_tiles: usize,
+    returned: Option<Arc<std::sync::Mutex<residency::Reservation>>>,
+    piece_inputs: Option<(usize, usize, crate::scene::sources::AcceptedInputs)>,
+    wait: MergeWait,
 }
 
 pub(crate) struct StampEngine {
@@ -2654,6 +2765,20 @@ impl StampEngine {
         self.merging.is_some()
     }
 
+    pub fn merging_target(&self) -> Option<SourceTarget> {
+        self.merging.as_ref().map(|m| m.stroke.target)
+    }
+    pub fn merging_window_cap(&self) -> usize {
+        self.merging.as_ref().map_or(0, |m| m.max_destinations)
+    }
+    pub fn owns_capture(&self, target: SourceTarget, submission: Option<&submission::Submission>) -> bool {
+        self.merging.as_ref().is_some_and(|m| m.stroke.target == target)
+            || self.merge_checkpoint.as_ref().is_some_and(|mcp| {
+                mcp.committed.as_ref().is_some_and(|c| c.merging.stroke.target == target)
+                    && submission.is_none_or(|sub| mcp.submission.same(sub))
+            })
+    }
+
     pub fn has_hidden_display(&self) -> bool {
         !self.display.is_empty()
     }
@@ -2846,21 +2971,6 @@ impl StampEngine {
         })
     }
 
-    pub fn predecessor_holds_texture(
-        &self,
-        target: SourceTarget,
-        coordinate: [u32; 2],
-        texture: &wgpu::Texture,
-    ) -> bool {
-        self.predecessor.as_ref().is_some_and(|p| {
-            p.target == target
-                && p.color_pages
-                    .get(&coordinate)
-                    .and_then(|entry| entry.as_ref())
-                    .is_some_and(|resident| resident.holds_texture(texture))
-        })
-    }
-
     pub fn fail_pending_publications(&mut self, reason: &str) {
         if let Some(pub_rev) = self
             .predecessor
@@ -2874,20 +2984,9 @@ impl StampEngine {
     }
 
     pub(crate) fn merging_page_bytes(&self, textures: &mut crate::RetainedTextures) -> u64 {
-        let Some(merging) = self.merging.as_ref() else {
-            return 0;
-        };
-        let mut bytes = 0u64;
-        for page in merging
-            .empty_targets
-            .values()
-            .chain(merging.staged_new_paint.iter().map(|(_, p, _)| p))
-        {
-            if page.primary.account_texture(textures) {
-                bytes = bytes.saturating_add(page.primary.storage_bytes());
-            }
-        }
-        bytes
+        let Some(m) = self.merging.as_ref() else { return 0; };
+        m.destinations.iter().map(|d| &d.surface).chain(m.spare_destinations.iter().map(|spare| &spare.surface))
+            .filter(|s| s.account_texture(textures)).map(DestinationSurface::storage_bytes).sum()
     }
 
     pub fn note_resolve_submission(&mut self, target: SourceTarget, submission: submission::Submission) {
@@ -3195,6 +3294,7 @@ impl StampEngine {
             .map(|(_, id)| id)
     }
 
+    #[cfg(test)]
     pub(crate) fn committed_pages(&self, target: SourceTarget, stroke: StrokeId) -> Option<&BTreeSet<[u32; 2]>> {
         self.active.as_ref().filter(|s| s.target == target && s.stroke_id == stroke).map(|s| &s.committed_pages)
     }
@@ -3217,50 +3317,6 @@ impl StampEngine {
     pub fn overlay_touches(&self, target: SourceTarget, page: [u32; 2]) -> bool {
         self.stroke_for_target(target)
             .is_some_and(|(s, is_live)| s.touches_page(page, is_live))
-    }
-
-    pub fn stroke_pages_for_batches(
-        &self,
-        target: SourceTarget,
-        stroke_id: StrokeId,
-        batches: &[DabBatch],
-        dabs: &[Dab],
-        extent: [u32; 2],
-    ) -> Vec<[u32; 2]> {
-        let mut pages = BTreeSet::new();
-        if let Some(active) = &self.active
-            && active.target == target
-            && active.stroke_id == stroke_id
-        {
-            pages.extend(active.committed_pages.iter().copied());
-        }
-        for batch in batches {
-            if batch.target != target
-                || batch.stroke_id != stroke_id
-                || batch.kind != DabBatchKind::Persistent
-                || !crate::is_stamp_batch(batch)
-                || batch.dab_count == 0
-            {
-                continue;
-            }
-            let start = batch.first_dab as usize;
-            let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else {
-                continue;
-            };
-            let active_pitch = self
-                .active
-                .as_ref()
-                .filter(|a| a.target == target && a.stroke_id == stroke_id)
-                .and_then(|a| a.reduced.as_ref())
-                .map_or(0, |c| c.pitch);
-            let pad = if active_pitch > 0 {
-                active_pitch
-            } else {
-                layer_render::stamp_conservative_reduced_pad(&batch.style, target.is_coverage())
-            };
-            layer_render::extend_stamp_touched_pages(&mut pages, &batch.style, slice, extent, pad, target.is_coverage());
-        }
-        pages.into_iter().collect()
     }
 
     fn retire_stroke(&mut self, stroke: StrokeResources, submission: Option<submission::Submission>) {
@@ -3392,6 +3448,10 @@ impl StampEngine {
         }
     }
 
+    pub fn merge_urgent(&self) -> bool {
+        self.merge_urgent
+    }
+
     pub fn set_merge_urgent(&mut self) {
         if self.merge_pending() {
             self.merge_urgent = true;
@@ -3400,6 +3460,16 @@ impl StampEngine {
 
     pub fn take_merge_urgent(&mut self) -> bool {
         std::mem::take(&mut self.merge_urgent)
+    }
+
+    pub fn fail_merge(&mut self, reason: &str) {
+        if let Some((pub_rev, _)) = self.merging.as_ref().and_then(|m| m.publication.as_ref())
+            && pub_rev.try_data().is_none()
+        {
+            let _ = pub_rev.publish(Err(reason.to_owned()));
+        }
+        self.cancel_merge();
+        self.display_dirty = true;
     }
 
     pub fn cancel_merge(&mut self) {
@@ -3451,7 +3521,7 @@ impl StampEngine {
         if let Some(mut mcp) = self.merge_checkpoint.take()
             && let Some(committed) = mcp.committed.take()
         {
-            self.retire_stroke(committed.stroke, None);
+            self.retire_stroke(committed.merging.stroke, None);
         }
         self.cancel_active();
         self.cancel_merge();
@@ -4979,17 +5049,54 @@ impl WgpuRasterizer {
         }
     }
 
+    pub(crate) fn stamp_dest_bytes(&self, is_mask: bool) -> u64 {
+        u64::from(PAGE_SIZE).pow(2)
+            * u64::from(
+                (if is_mask { self.device.scalar_format() } else { self.device.working_format() })
+                    .block_copy_size(None)
+                    .unwrap()
+            )
+    }
+    fn stamp_finish_base(&self, is_mask: bool) -> u64 {
+        self.stamp_dest_bytes(is_mask).saturating_add(self.stamp_capture_minimum(is_mask).unwrap_or(0))
+    }
+    pub(crate) fn stamp_source_reserve_bytes(&self, target: SourceTarget, scene: Option<crate::SceneView<'_>>) -> u64 {
+        let base = (!target.is_coverage()).then(|| scene.and_then(|s| s.paint_base(target)).or_else(|| self.tiled_sources.get(&target)));
+        self.source_tiles.borrow().stamp_source_reserve_bytes(self.document_color(), target.is_coverage(), base.flatten())
+    }
+    pub(crate) fn stamp_finish_need(&self, target: SourceTarget, scene: Option<crate::SceneView<'_>>) -> u64 {
+        self.stamp_finish_base(target.is_coverage()).saturating_add(self.stamp_source_reserve_bytes(target, scene))
+    }
+    fn take_finish_reserve(&mut self, target: SourceTarget) -> Option<residency::Reservation> {
+        let need = self.stamp_finish_need(target, None); self.stamp_reservation.as_mut()?.1.split(need)
+    }
     pub(crate) fn release_stamp_reservation(&mut self) {
         if let Some((_, reservation)) = self.stamp_reservation.take() { self.commit_raster_working(reservation); }
     }
-
     pub(crate) fn reserve_stamp(&mut self, packet: layer_render::FramePacket<'_>) -> bool {
-        let bytes = self.plan_stamp_extra_bytes(packet);
+        let reset = packet.reset_layers || packet.document_extent != self.document_extent;
+        let finish_need = packet
+            .dab_batches
+            .iter()
+            .filter(|b| {
+                b.kind == DabBatchKind::Persistent
+                    && crate::is_stamp_batch(b)
+                    && b.dab_count > 0
+                    && (reset
+                        || !self.stamp.active.as_ref().is_some_and(|a| {
+                            a.target == b.target && a.stroke_id == b.stroke_id && a.finish_reserve.is_some()
+                        }))
+            })
+            .map(|b| self.stamp_finish_need(b.target, Some(packet.scene)))
+            .max()
+            .unwrap_or(0);
+        let bytes = self.plan_stamp_extra_bytes(packet).saturating_add(finish_need);
         if bytes == 0 { self.release_stamp_reservation(); return true; }
         let op = { let p = packet.operation(); if p.0 != 0 { p } else { self.live_edit_frame.map_or(StrokeId(0), |f| f.attempt) } };
         if let Some((_, held)) = &mut self.stamp_reservation { drop(held.split(held.bytes().saturating_sub(bytes))); }
         if self.stamp_reservation.as_ref().is_none_or(|(id, held)| *id != op || held.bytes() < bytes) {
             self.stamp_reservation = None;
+            self.retire_consumed_restore_dependencies();
             let admitted = self.admit_raster_working(bytes, crate::frame_demand::Allowance::Fresh);
             self.note_restore_admission(&admitted);
             self.stamp_reservation = admitted.ok().map(|r| (op, r));
@@ -4998,7 +5105,7 @@ impl WgpuRasterizer {
         true
     }
 
-    fn plan_stamp_extra_bytes(&mut self, packet: layer_render::FramePacket<'_>) -> u64 {
+    pub(crate) fn plan_stamp_extra_bytes(&mut self, packet: layer_render::FramePacket<'_>) -> u64 {
         let (mut need_slots, mut max_reserve) = (0u32, 0u32);
         for b in packet.dab_batches {
             if b.kind != DabBatchKind::Persistent || !crate::is_stamp_batch(b) || b.dab_count == 0 { continue; }
@@ -5400,6 +5507,7 @@ impl WgpuRasterizer {
 
         self.stamp.record_frame_checkpoint(encoder.submission(), need_new);
         if need_new {
+            let finish_reserve = (!preview).then(|| self.take_finish_reserve(batch.target)).flatten();
             let generation = self.stamp.bump_generation();
             self.stamp.active = Some(StrokeResources {
                 target: batch.target,
@@ -5442,7 +5550,11 @@ impl WgpuRasterizer {
                 preview_fields: PreviewFieldSlots::default(),
                 page_blocks: std::array::from_fn(|_| IdMap::default()),
                 second_needs_finish: false,
+                finish_reserve,
             });
+        } else if !preview && self.stamp.active.as_ref().is_some_and(|a| a.finish_reserve.is_none()) {
+            let reserve = self.take_finish_reserve(batch.target);
+            self.stamp.active.as_mut().unwrap().finish_reserve = reserve;
         }
         if opening {
             return Ok(PixelRect::EMPTY);
@@ -6634,12 +6746,6 @@ impl WgpuRasterizer {
         Ok(total_damage)
     }
 
-    fn restore_empty_pages(&mut self, target: SourceTarget, pages: impl IntoIterator<Item = crate::LayerPage>) {
-        if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target) {
-            layer.pages.extend(pages);
-        }
-    }
-
     fn encode_stamp_resolve_pass(
         &mut self,
         encoder: &mut submission::CommandEncoder,
@@ -6652,6 +6758,8 @@ impl WgpuRasterizer {
             label: Some(label),
             timestamp_writes: None,
         });
+        #[cfg(test)]
+        crate::test_support::PassCounts { stamp_resolve_passes: 1, ..Default::default() }.record();
         for (job, prepared) in jobs.iter().zip(&staged) {
             job.encode(&mut pass, &self.pipelines.stamp, prepared);
             #[cfg(test)]
@@ -6660,607 +6768,1095 @@ impl WgpuRasterizer {
         Ok(())
     }
 
+    pub(crate) fn stamp_merge_backing_failure(&self) -> Option<layer_core::raster::RasterFailure> {
+        self.raster_worker_failure().or_else(|| {
+            self.stamp
+                .merging
+                .as_ref()?
+                .destinations
+                .iter()
+                .find_map(StagedDestination::backing_failure)
+        })
+    }
+    pub(crate) fn stamp_merge_source_failure(&self) -> Option<String> {
+        self.stamp.merging.as_ref()?.piece_inputs.as_ref()?.2.failure(self)
+    }
+    pub(crate) fn fail_stamp_merge(&mut self, reason: &str, pub_rev: Option<&RasterRevision>) {
+        self.stamp.fail_merge(reason);
+        if let Some(pub_rev) = pub_rev && pub_rev.try_data().is_none() {
+            let _ = pub_rev.publish(Err(reason.to_owned()));
+        }
+    }
+    pub(crate) fn stamp_merge_wait(&self) -> Option<crate::frame_demand::Input> {
+        use crate::frame_demand::{Input, Outstanding};
+        let m = self.stamp.merging.as_ref()?;
+        if self.stamp_merge_backing_failure().is_some() || self.stamp_merge_source_failure().is_some() {
+            return None;
+        }
+        if let Some(Outstanding::Blocked(input)) = self.lane_hold().and_then(|w| w.demand(self)) {
+            return Some(input);
+        }
+        let wake_gpu = || {
+            if let Some(w) = &self.preparation_wake {
+                self.device.on_next_completion(w);
+            }
+            Input::Gpu
+        };
+        let wake_worker = || {
+            if let Some(b) = self.raster_backing_landed() {
+                b.pending_with(self.preparation_wake.as_ref());
+            }
+            Input::Residency
+        };
+        match &m.wait {
+            MergeWait::Compile
+                if m.piece_inputs.as_ref().is_some_and(|(_, _, a)| {
+                    a.pending().filter_map(|p| p.pipeline(&self.scene_pipelines.source)).any(|p| !p.ready())
+                }) =>
+            {
+                return Some(Input::Compile);
+            }
+            MergeWait::Decode if self.stamp_merge_decode_waiting(m) => {
+                return Some(Input::Decode);
+            }
+            MergeWait::Upload if self.source_tiles.borrow().uploads_full(residency::Class::Authored) => {
+                return Some(wake_gpu());
+            }
+            MergeWait::Gpu(sub) if sub.pending() => return Some(wake_gpu()),
+            _ => {}
+        }
+        if m.next_page >= m.pages.len() {
+            return m
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.output_count() > 0 && !self.raster_can_accept(c.storage_bytes()))
+                .then(wake_worker);
+        }
+        let tile = self.native_key_bytes(layer_core::raster::TileKey {
+            plane: stamp_plane(m.stroke.is_mask),
+            coordinate: [0; 2]
+        });
+        let need = self.stamp_capture_part_bytes(
+            (m.pages.len() - m.next_page).min(m.capture_part_tiles.max(1)),
+            m.stroke.is_mask,
+        );
+        if let (Some(cap), Some(ret)) = (&m.capture, &m.returned)
+            && cap.window_capacity(tile) == 0
+            && (if cap.output_count() > 0 {
+                !self.raster_can_accept(cap.storage_bytes())
+            } else {
+                cap.available_bytes(ret) < need
+            })
+        {
+            return Some(wake_worker());
+        }
+        if m.destinations.len() >= m.max_destinations && !m.destinations.iter().any(StagedDestination::reusable) {
+            if m.destinations
+                .iter()
+                .any(|d| d.tile.as_ref().is_some_and(|t| matches!(t.try_backing(), Some(Ok(_)))))
+            {
+                return Some(wake_gpu());
+            }
+            return (!m.capture.as_ref().is_some_and(|c| c.output_count() > 0 && self.raster_can_accept(c.storage_bytes())))
+                .then(wake_worker);
+        }
+        None
+    }
+    fn stamp_merge_decode_waiting(&self, m: &MergingStampStroke) -> bool {
+        let Some((_, queue)) = self.moving_decode.as_ref() else {
+            return false;
+        };
+        if queue.ready() {
+            return false;
+        }
+        let Some((_, _, accepted)) = m.piece_inputs.as_ref() else {
+            return false;
+        };
+        let needs_decode = |p: &Arc<crate::scene::sources::PendingTile>| !p.ready() && p.failure(self).is_none();
+        let own_decoding = accepted
+            .pending()
+            .filter(|p| needs_decode(p))
+            .any(|p| p.decode().is_some_and(|key| queue.decodes(&key)));
+        own_decoding || (!queue.has_room() && queue.pending() && accepted.pending().any(needs_decode))
+    }
+    pub(crate) fn stamp_merge_ready(&self) -> bool {
+        self.stamp_merge_wait().is_none()
+    }
+    fn rollback_committed_merge(&mut self, mut c: CommittedMergeRollback) {
+        let (target, is_mask) = (c.merging.stroke.target, c.merging.stroke.is_mask);
+        if let Some(scene) = &self.scene {
+            scene.drop_work_of(target);
+        }
+        if c.replaced_predecessor {
+            self.stamp.predecessor = c.prev_predecessor.take();
+        }
+        if let (Some((rev, contents)), Some(cur)) =
+            (c.prev_target.take(), self.raster.as_mut().and_then(|r| r.targets.get_mut(&target)))
+        {
+            (cur.revision, cur.contents) = (rev, contents);
+        }
+        if let (Some(native), Some(prev)) = (self.native_edit.as_mut(), c.prev_backing.take()) {
+            match prev {
+                Some(d) => {
+                    native.backing.insert(target, d);
+                }
+                None => {
+                    native.backing.remove(&target);
+                }
+            }
+        }
+        if is_mask {
+            c.merging.destinations = c
+                .adopted
+                .into_iter()
+                .filter_map(|(coord, tile, written, submission)| {
+                    Some(StagedDestination {
+                        coord,
+                        surface: DestinationSurface::Mask(self.layer_masks.pages.remove(&(target, coord))?),
+                        tile,
+                        written,
+                        submission
+                    })
+                })
+                .collect();
+            for (coord, old) in c.restore_masks {
+                self.layer_masks.pages.insert((target, coord), old);
+            }
+        } else if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target) {
+            let mut returned_spares: IdMap<[u32; 2], resident::Resident<crate::PageSurface>> =
+                IdMap::default();
+            c.merging.destinations = c
+                .adopted
+                .into_iter()
+                .filter_map(|(coord, tile, written, submission)| {
+                    let idx = layer.pages.index_of(coord)?;
+                    let mut page = layer.pages.swap_remove(idx);
+                    if let Some(spare) = page.secondary.take() {
+                        returned_spares.insert(coord, spare);
+                    }
+                    page.active_secondary = false;
+                    Some(StagedDestination {
+                        coord,
+                        surface: DestinationSurface::Color(Box::new(page)),
+                        tile,
+                        written,
+                        submission
+                    })
+                })
+                .collect();
+            for mut old in c.restore_paint {
+                if old.secondary.is_none()
+                    && let Some(spare) = returned_spares.remove(&old.coordinate)
+                {
+                    old.secondary = Some(spare);
+                }
+                layer.pages.push(old);
+            }
+        }
+        if let (Some(cap), Some(fin)) = (c.merging.capture.as_mut(), c.final_capture.take()) {
+            cap.restore_stamp_window(fin);
+        }
+        self.stamp.merging = Some(*c.merging);
+    }
+    fn reclaim_stamp_sources(&mut self, only_ready: bool) {
+        let Some(merging) = self.stamp.merging.as_mut() else { return; };
+        merging.consumed.retain_mut(|batch| {
+            let ended = match &batch.submission {
+                Some(sub) => if only_ready { !sub.pending() } else { sub.discarded() },
+                None => !only_ready,
+            };
+            if !ended { return true; }
+            let direct = batch.submission.as_ref().is_some_and(submission::Submission::complete);
+            self.source_tiles.borrow_mut().reclaim_consumed(&mut batch.tiles, direct);
+            let returned = std::mem::take(&mut batch.slot_bytes);
+            merging.source_reserve.merge(self.raster_tiers.admitted.wanting(residency::Class::Authored, returned).overcommit());
+            direct && !batch.tiles.is_empty()
+        });
+    }
     pub(crate) fn reconcile_stamp_frame(&mut self) {
         if let Some(mut mcp) = self.stamp.merge_checkpoint.take() {
             if mcp.submission.discarded() {
                 if let Some(committed) = mcp.committed.take() {
-                    if committed.replaced_predecessor {
-                        self.stamp.predecessor = committed.prev_predecessor;
+                    self.rollback_committed_merge(committed);
+                }
+                if let Some(m) = self.stamp.merging.as_mut() {
+                    if let (Some(cap), Some(h)) = (m.capture.as_mut(), mcp.pending_handoff.take()) {
+                        cap.restore_stamp_window(h);
                     }
-                    for (target, c, prev_secondary) in committed.flipped_paint {
-                        if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target)
-                            && let Some(page) = layer.pages.at_mut(c)
-                        {
-                            page.active_secondary = prev_secondary;
-                        }
+                    if let Some(cap) = m.capture.as_mut() {
+                        cap.rollback_outputs(mcp.prev_capture_outputs);
                     }
-                    let mut restored_empty = Vec::with_capacity(committed.inserted_paint.len());
-                    for (target, c, prev) in committed.inserted_paint {
-                        if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target)
-                            && let Some(idx) = layer.pages.index_of(c)
-                        {
-                            let removed = match prev {
-                                Some(old) => std::mem::replace(&mut layer.pages[idx], old),
-                                None => layer.pages.swap_remove(idx),
-                            };
-                            restored_empty.push((target, c, removed));
-                        }
-                    }
-                    for (target, c, old_mask) in committed.replaced_masks {
-                        match old_mask {
-                            Some(mask) => {
-                                self.layer_masks.pages.insert((target, c), mask);
+                    for (key, prev) in mcp.prev_candidate_tiles.into_iter().rev() {
+                        match prev {
+                            Some(t) => {
+                                m.candidate.tiles.insert(key, t);
                             }
                             None => {
-                                self.layer_masks.pages.remove(&(target, c));
+                                m.candidate.tiles.remove(&key);
                             }
                         }
                     }
-                    if mcp.started_this_frame {
-                        for (target, _, page) in restored_empty {
-                            if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target) {
-                                layer.pages.push(page);
+                    let mut tail: Vec<_> =
+                        m.destinations.drain(mcp.prev_dest_len.saturating_sub(mcp.reused.len())..).collect();
+                    for (idx, (coord, tile, written, submission)) in mcp.reused.into_iter().rev() {
+                        if let Some(mut d) = tail.pop() {
+                            if let DestinationSurface::Color(p) = &mut d.surface {
+                                p.coordinate = coord;
                             }
+                            m.destinations.insert(
+                                idx.min(m.destinations.len()),
+                                StagedDestination { coord, surface: d.surface, tile, written, submission }
+                            );
                         }
-                        let mut stroke = committed.stroke;
-                        stroke.last_submission = mcp.prev_last_submission;
-                        self.stamp.active = Some(stroke);
-                    } else {
-                        let pages = committed.stroke.committed_pages.iter().copied().collect();
-                        let mut stroke = committed.stroke;
-                        stroke.last_submission = mcp.prev_last_submission;
-                        let mut empty_targets = IdMap::default();
-                        for (_, c, page) in restored_empty {
-                            empty_targets.insert(c, page);
-                        }
-                        self.stamp.merging = Some(MergingStampStroke {
-                            stroke,
-                            pages,
-                            next_page: 0,
-                            empty_targets,
-                            staged_paint: Vec::new(),
-                            staged_new_paint: Vec::new(),
-                            staged_masks: Vec::new(),
-                        });
                     }
-                } else if mcp.started_this_frame {
-                    if let Some(mut merging) = self.stamp.merging.take() {
-                        let target = merging.stroke.target;
-                        for (c, page, _) in merging.staged_new_paint.drain(..) {
-                            merging.empty_targets.insert(c, page);
-                        }
-                        merging.stroke.last_submission = mcp.prev_last_submission;
-                        if self.settling.is_some() {
-                            self.stamp.active = Some(merging.stroke);
-                            self.stamp.reconcile_pools();
-                            if let Some(stroke) = self.stamp.active.take() {
-                                let pages: Vec<[u32; 2]> = stroke.committed_pages.iter().copied().collect();
-                                if pages.is_empty() {
-                                    self.restore_empty_pages(target, merging.empty_targets.into_values());
-                                    self.stamp.retire_stroke(stroke, None);
-                                } else {
-                                    let page_set: BTreeSet<[u32; 2]> = pages.iter().copied().collect();
-                                    let mut kept_empty = IdMap::default();
-                                    let mut extra = Vec::new();
-                                    for (c, page) in merging.empty_targets {
-                                        if page_set.contains(&c) {
-                                            kept_empty.insert(c, page);
-                                        } else {
-                                            extra.push(page);
-                                        }
-                                    }
-                                    self.restore_empty_pages(target, extra);
-                                    self.stamp.merging = Some(MergingStampStroke {
-                                        stroke,
-                                        pages,
-                                        next_page: 0,
-                                        empty_targets: kept_empty,
-                                        staged_paint: Vec::new(),
-                                        staged_new_paint: Vec::new(),
-                                        staged_masks: Vec::new(),
-                                    });
-                                }
-                            } else {
-                                self.restore_empty_pages(target, merging.empty_targets.into_values());
-                            }
-                            return;
-                        }
-                        self.restore_empty_pages(target, merging.empty_targets.into_values());
-                        self.stamp.active = Some(merging.stroke);
+                    m.spare_destinations.extend(tail.into_iter().map(|d| SpareDestination { surface: d.surface, fresh: false }));
+                    (m.next_page, m.stroke.last_submission) = (mcp.prev_next_page, mcp.prev_last_submission);
+                    if mcp.started_this_frame || !matches!(m.wait, MergeWait::Compile | MergeWait::Decode) {
+                        (m.piece_inputs, m.wait) = (None, MergeWait::None);
                     }
-                } else if let Some(merging) = self.stamp.merging.as_mut() {
-                    merging.next_page = mcp.prev_next_page;
-                    merging.staged_paint.truncate(mcp.prev_paint_len);
-                    for (c, page, _) in merging.staged_new_paint.drain(mcp.prev_new_paint_len..) {
-                        merging.empty_targets.insert(c, page);
+                }
+                if self.stamp.merging.as_ref().is_some_and(|m| m.piece_inputs.is_none()) { self.reclaim_stamp_sources(false); }
+                self.source_receipt = None;
+                if mcp.started_this_frame && let Some(mut m) = self.stamp.merging.take() {
+                    if let Some((pub_rev, _)) = m.publication.take() && pub_rev.try_data().is_none() {
+                        let _ = pub_rev.publish(Err("Native raster backing was abandoned".into()));
                     }
-                    merging.staged_masks.truncate(mcp.prev_masks_len);
-                    merging.stroke.last_submission = mcp.prev_last_submission;
+                    let (min, mut budget) = (self.stamp_finish_base(m.stroke.is_mask), m.dest_budget);
+                    if let (Some(mut cap), Some(ret)) = (m.capture.take(), m.returned.take()) {
+                        cap.reclaim_into(&mut budget, &ret);
+                    }
+                    m.destinations.clear();
+                    m.spare_destinations.clear();
+                    m.stroke.finish_reserve = budget.split(min).map(|mut reserve| { reserve.merge(m.source_reserve); reserve });
+                    self.commit_raster_working(budget);
+                    self.stamp.active = Some(m.stroke);
                 }
             } else if mcp.submission.submitted() {
-                if let Some(committed) = mcp.committed.take() {
-                    self.stamp
-                        .retire_stroke(committed.stroke, Some(mcp.submission));
+                if let Some(h) = mcp.pending_handoff.take().filter(|c| c.output_count() > 0) {
+                    let _ = self.submit_private_tiles(h);
                 }
+                if let Some(mut c) = mcp.committed.take() {
+                    let err = c
+                        .final_capture
+                        .take()
+                        .filter(|cap| cap.output_count() > 0)
+                        .and_then(|cap| self.submit_private_tiles(cap).err());
+                    if let Some((pub_rev, data)) = c.publish_revision.take() && pub_rev.try_data().is_none() {
+                        let _ = match err {
+                            Some(e) => pub_rev.publish(Err(e.to_string())),
+                            None => pub_rev.publish(Ok((*data).clone()))
+                        };
+                    }
+                    self.stamp.retire_stroke(c.merging.stroke, Some(mcp.submission));
+                }
+                self.prepare_stamp_destinations();
             } else {
                 self.stamp.merge_checkpoint = Some(mcp);
             }
         }
         self.stamp.reconcile_pools();
     }
-
+    fn create_stamp_destination(&mut self, coordinate: [u32; 2]) -> Option<DestinationSurface> {
+        let is_mask = self.stamp.merging.as_ref()?.stroke.is_mask;
+        let bytes = self.stamp_dest_bytes(is_mask);
+        drop(self.stamp.merging.as_mut()?.dest_budget.split(bytes)?);
+        Some(if is_mask {
+            DestinationSurface::Mask(MaskPage::new(&self.device, &self.raster_tiers.paint))
+        } else {
+            let mut page = self.create_page(coordinate, "stamp merge destination");
+            page.primary_needs_clear = false;
+            DestinationSurface::Color(Box::new(page))
+        })
+    }
+    fn prepare_stamp_destinations(&mut self) {
+        while let Some(&coordinate) = self.stamp.merging.as_ref().and_then(|m| {
+            let spares = m.spare_destinations.len();
+            (spares < IDLE_MERGE_CHUNK_PAGES && m.destinations.len() + spares < m.max_destinations)
+                .then(|| m.pages.get(m.next_page + spares))
+                .flatten()
+        }) {
+            let Some(surface) = self.create_stamp_destination(coordinate) else { break };
+            self.stamp.merging.as_mut().unwrap().spare_destinations.push(SpareDestination { surface, fresh: true });
+        }
+    }
     pub(crate) fn begin_stamp_merge(
         &mut self,
         encoder: &mut submission::CommandEncoder,
         target: SourceTarget,
         stroke_id: StrokeId,
-        cooperative: bool,
+        scene: Option<crate::SceneView<'_>>,
+        stamp_publication: Option<(SourceTarget, &RasterRevision)>
     ) -> Result<PixelRect, GpuRasterError> {
         self.reconcile_stamp_frame();
         self.stamp.clear_preview();
-        let empty_or_mismatch = self.stamp.active.as_ref().is_some_and(|s| {
+        if self.stamp.active.as_ref().is_some_and(|s| {
             s.target != target
                 || s.stroke_id != stroke_id
                 || s.total_bounds().is_empty()
                 || s.committed_pages.is_empty()
-        });
-        if empty_or_mismatch {
+        }) {
             self.stamp.record_frame_checkpoint(encoder.submission(), true);
             return Ok(PixelRect::EMPTY);
         }
         self.stamp.record_frame_checkpoint(encoder.submission(), false);
-        let Some(stroke) = self.stamp.active.take() else {
+        let Some(mut stroke) = self.stamp.active.take() else {
             return Ok(PixelRect::EMPTY);
         };
-        let bounds = stroke.total_bounds();
-        let pages: Vec<[u32; 2]> = stroke.committed_pages.iter().copied().collect();
-        let prev_last_submission = stroke.last_submission.clone();
-        let mut empty_targets = IdMap::default();
-        if !stroke.is_mask
-            && let Some(layer_idx) = self.paint_layers.iter().position(|l| l.id == target)
-        {
-            for &c in &pages {
-                let is_empty = self
-                    .raster_intent(target, layer_core::raster::RasterPlane::Color, c)
-                    .ok()
-                    .filter(|intent| {
-                        self.empty_page(target, layer_core::raster::RasterPlane::Color, c, intent.version())
-                    });
-                let Some(intent) = is_empty else {
-                    continue;
-                };
-                if let Some(page_idx) = self.paint_layers[layer_idx]
-                    .pages
-                    .index_where(c, |p| {
-                        p.secondary.is_none()
-                            && !p.active_secondary
-                            && p.primary.read(intent.version(), None).is_some()
-                            && !self
-                                .stamp
-                                .predecessor_holds_texture(target, c, p.primary.value_texture())
-                    })
-                {
-                    let page = self.paint_layers[layer_idx].pages.swap_remove(page_idx);
-                    empty_targets.insert(c, page);
+        let (is_mask, bounds, prev_last_submission) =
+            (stroke.is_mask, stroke.total_bounds(), stroke.last_submission.clone());
+        let (pages, plane) = (stroke.committed_pages.iter().copied().collect::<Vec<_>>(), stamp_plane(is_mask));
+        let selection_intent = self.raster_intent(target, plane, pages[0]).ok();
+        let candidate = self
+            .raster
+            .as_ref()
+            .and_then(|r| r.targets.get(&target))
+            .map(|c| (**c.contents.data()).clone())
+            .unwrap_or_default();
+        let publication = stamp_publication
+            .filter(|(t, r)| *t == target && r.try_data().is_none())
+            .map(|(_, r)| (r.clone(), true))
+            .or_else(|| {
+                scene
+                    .and_then(|s| s.raster(target))
+                    .filter(|r| r.try_data().is_none())
+                    .map(|r| (r.clone(), false))
+            });
+        if let Some((pub_rev, _)) = &publication && self.native_edit.is_some() {
+            pub_rev.reserve_pending_bytes(
+                (pages.len() as u64).saturating_mul(
+                    layer_core::raster::TileBlob::max_compressed_len(plane.descriptor(self.document_color()))
+                        .unwrap_or(0) as u64
+                )
+            );
+        }
+        let _ = self.source_tiles.borrow_mut().prepare_transfer(&self.device, self.document_color.space)?;
+        let (dest_bytes, source_need) = (self.stamp_dest_bytes(is_mask), self.stamp_source_reserve_bytes(target, scene));
+        let finish_min = self.stamp_finish_base(is_mask).saturating_add(source_need);
+        let mut budget = match stroke.finish_reserve.take() {
+            Some(r) if r.bytes() >= finish_min => r,
+            other => {
+                if let Some(r) = other {
+                    self.commit_raster_working(r);
+                }
+                match self.admit_raster_working(finish_min, crate::frame_demand::Allowance::Fresh) {
+                    Ok(r) => r,
+                    Err(blocked) => {
+                        self.stamp.active = Some(stroke);
+                        return Err(crate::frame_demand::Waiting::error(blocked));
+                    }
                 }
             }
+        };
+        let source_reserve = budget.split(source_need).unwrap();
+        if let Some(extra) = self.free_stamp_window(pages.len(), budget.bytes(), 0, is_mask) {
+            budget.merge(extra);
         }
+        let want_capture = self.native_edit.is_some()
+            && (publication.is_some() || (pages.len() as u64).saturating_mul(dest_bytes) > budget.bytes());
+        let plan = if want_capture {
+            self.stamp_window_plan(budget.bytes(), pages.len(), dest_bytes, is_mask)?
+        } else {
+            crate::raster::native_edit::StampWindowPlan {
+                max_destinations: pages.len(),
+                capture_bytes: 0,
+                part_tiles: pages.len().max(1),
+            }
+        };
+        let (capture_alloc, dest_budget) = (
+            budget.split(plan.capture_bytes).unwrap(),
+            budget.split((plan.max_destinations as u64).saturating_mul(dest_bytes)).unwrap(),
+        );
+        if budget.bytes() > 0 {
+            self.commit_raster_working(budget);
+        }
+        let (capture, returned) = if want_capture {
+            let (c, r) = self.open_stamp_capture(
+                capture_alloc,
+                plan.max_destinations,
+                pages.len(),
+                plan.part_tiles,
+                is_mask,
+            )?;
+            (Some(c), Some(r))
+        } else {
+            self.commit_raster_working(capture_alloc);
+            (None, None)
+        };
         self.stamp.merge_urgent = false;
-        self.stamp.merging = Some(MergingStampStroke {
+        let merging = MergingStampStroke {
             stroke,
             pages,
             next_page: 0,
-            empty_targets,
-            staged_paint: Vec::new(),
-            staged_new_paint: Vec::new(),
-            staged_masks: Vec::new(),
-        });
-        self.stamp.merge_checkpoint = Some(MergeCheckpoint {
-            submission: encoder.submission(),
-            started_this_frame: true,
-            prev_next_page: 0,
-            prev_paint_len: 0,
-            prev_new_paint_len: 0,
-            prev_masks_len: 0,
-            prev_last_submission,
-            committed: None,
-        });
-
-        let result = if cooperative {
-            self.step_stamp_merge(encoder).map(|_| ())
-        } else {
-            let mut r = Ok(());
-            while self.stamp.merge_pending() {
-                if let Err(err) = self.step_stamp_merge(encoder) {
-                    r = Err(err);
-                    break;
-                }
-            }
-            r
+            publication,
+            selection_intent,
+            candidate,
+            destinations: Vec::with_capacity(plan.max_destinations),
+            spare_destinations: Vec::new(),
+            max_destinations: plan.max_destinations,
+            dest_budget,
+            source_reserve,
+            consumed: Vec::new(),
+            capture,
+            capture_part_tiles: plan.part_tiles,
+            returned,
+            piece_inputs: None,
+            wait: MergeWait::None
         };
-        if let Err(err) = result {
-            self.stamp.cancel_merge();
-            return Err(err);
+        self.stamp.merge_checkpoint = Some(MergeCheckpoint::open(
+            encoder.submission(),
+            true,
+            &merging,
+            prev_last_submission
+        ));
+        self.stamp.merging = Some(merging);
+        match self.step_stamp_merge_pages(encoder, MERGE_CHUNK_PAGES) {
+            Ok(_) => Ok(if self.stamp.merge_pending() { PixelRect::EMPTY } else { bounds }),
+            Err(err) if err.is_preparation_pending() => Ok(PixelRect::EMPTY),
+            Err(GpuRasterError::Color(reason)) if self.stamp_merge_source_failure().is_some() => {
+                self.fail_stamp_merge(&reason, stamp_publication.map(|(_, r)| r));
+                Ok(bounds)
+            }
+            Err(err) => {
+                self.stamp.cancel_merge();
+                Err(err)
+            }
         }
-        Ok(if cooperative { PixelRect::EMPTY } else { bounds })
     }
-
+    #[cfg(test)]
     pub(crate) fn step_stamp_merge(
         &mut self,
-        encoder: &mut submission::CommandEncoder,
+        encoder: &mut submission::CommandEncoder
     ) -> Result<bool, GpuRasterError> {
         self.step_stamp_merge_pages(encoder, MERGE_CHUNK_PAGES)
     }
-
+    fn flush_stamp_window_now(&mut self, defer: bool) -> Result<bool, GpuRasterError> {
+        let ready = self
+            .stamp
+            .merging
+            .as_ref()
+            .and_then(|m| m.capture.as_ref())
+            .is_some_and(|c| c.output_count() > 0 && self.raster_can_accept(c.storage_bytes()));
+        if !ready {
+            return Ok(false);
+        }
+        let handoff = {
+            let m = self.stamp.merging.as_mut().unwrap();
+            m.capture.as_mut().unwrap().flush_stamp_window(m.returned.as_ref().unwrap())
+        };
+        if defer {
+            self.stamp.merge_checkpoint.as_mut().unwrap().pending_handoff = Some(handoff);
+            return Ok(true);
+        }
+        if let Some(mcp) = self.stamp.merge_checkpoint.as_mut() {
+            mcp.prev_capture_outputs = 0;
+        }
+        self.submit_private_tiles(handoff).map(|()| true)
+    }
+    fn stamp_window_bytes(&self, pages: usize, is_mask: bool) -> u64 {
+        (pages as u64)
+            .saturating_mul(self.stamp_dest_bytes(is_mask))
+            .saturating_add(self.stamp_full_capture_bytes(pages, is_mask))
+    }
+    fn free_stamp_window(&mut self, pages: usize, held: u64, shared: u64, is_mask: bool) -> Option<residency::Reservation> {
+        let window = self.stamp_window_bytes(pages, is_mask).min(layer_core::raster::MAX_PUBLICATION_BYTES).saturating_sub(held);
+        let free = self.fresh_raster_headroom(window.saturating_mul(2).saturating_add(shared));
+        let mut ask = window.min(free.saturating_sub(shared) / 2);
+        while ask > 0 {
+            if let Some(extra) = self.admit_free_raster(ask) {
+                return Some(extra);
+            }
+            ask /= 2;
+        }
+        None
+    }
+    fn widen_stamp_window(&mut self, remaining: usize, is_mask: bool) {
+        let tile = self.stamp_tile_bytes(is_mask);
+        let m = self.stamp.merging.as_ref().unwrap();
+        let open = m.max_destinations;
+        if open >= remaining.min(IDLE_MERGE_CHUNK_PAGES)
+            || m.capture.as_ref().is_none_or(|c| c.output_count() > 0 || c.window_capacity(tile) > 0)
+        {
+            return;
+        }
+        let held = self.stamp_window_bytes(open, is_mask);
+        let Some(mut extra) = self.free_stamp_window(remaining, held, held, is_mask) else { return };
+        let dest_bytes = self.stamp_dest_bytes(is_mask);
+        if let Ok(plan) = self.stamp_window_plan(extra.bytes(), remaining - open, dest_bytes, is_mask) {
+            let m = self.stamp.merging.as_mut().unwrap();
+            m.dest_budget.merge(extra.split((plan.max_destinations as u64).saturating_mul(dest_bytes)).unwrap());
+            m.capture.as_mut().unwrap().extend_stamp_window(extra.split(plan.capture_bytes).unwrap());
+            m.max_destinations += plan.max_destinations;
+            m.capture_part_tiles = m.capture_part_tiles.max(plan.part_tiles);
+            let slots = m.max_destinations;
+            self.reserve_stamp_scratch(is_mask, slots);
+        }
+        if extra.bytes() > 0 {
+            self.commit_raster_working(extra);
+        }
+    }
+    fn reopen_merge_capture(&mut self, remaining: usize, is_mask: bool) -> Result<bool, GpuRasterError> {
+        self.widen_stamp_window(remaining, is_mask);
+        let (mut cap, ret, part_tiles) = {
+            let m = self.stamp.merging.as_mut().unwrap();
+            (m.capture.take().unwrap(), m.returned.clone().unwrap(), m.capture_part_tiles)
+        };
+        let ok = self.reopen_stamp_capture(&mut cap, &ret, remaining, part_tiles, is_mask);
+        self.stamp.merging.as_mut().unwrap().capture = Some(cap);
+        ok
+    }
     pub(crate) fn step_stamp_merge_pages(
         &mut self,
         encoder: &mut submission::CommandEncoder,
-        max_pages: usize,
+        max_pages: usize
     ) -> Result<bool, GpuRasterError> {
         let Some(merging) = self.stamp.merging.as_ref() else {
             return Ok(false);
         };
-        if self.stamp.merge_checkpoint.is_none() {
-            self.stamp.merge_checkpoint = Some(MergeCheckpoint {
-                submission: encoder.submission(),
-                started_this_frame: false,
-                prev_next_page: merging.next_page,
-                prev_paint_len: merging.staged_paint.len(),
-                prev_new_paint_len: merging.staged_new_paint.len(),
-                prev_masks_len: merging.staged_masks.len(),
-                prev_last_submission: merging.stroke.last_submission.clone(),
-                committed: None,
-            });
+        let (target, is_mask, has_capture, plane) = (
+            merging.stroke.target,
+            merging.stroke.is_mask,
+            merging.capture.is_some(),
+            stamp_plane(merging.stroke.is_mask)
+        );
+        if let Some(failure) = self.stamp_merge_backing_failure() {
+            return Err(GpuRasterError::Effect(failure.to_string()));
         }
-        let merging = self.stamp.merging.as_ref().unwrap();
-        let target = merging.stroke.target;
-        let is_mask = merging.stroke.is_mask;
-        let chunk: Vec<([u32; 2], ContentName)> = merging.pages[merging.next_page..]
-            .iter()
-            .copied()
-            .take(max_pages)
-            .map(|c| {
-                let name = merging
-                    .stroke
-                    .committed_page_names
-                    .get(&c)
-                    .copied()
-                    .unwrap_or_else(ContentName::fresh);
-                (c, name)
-            })
+        if let Some(intent) = merging.selection_intent.as_ref() {
+            self.validate_raster_intent(target, intent)?;
+        }
+        if !is_mask && !self.paint_layers.iter().any(|l| l.id == target) {
+            return Err(GpuRasterError::MissingPaintLayer(target));
+        }
+        if self.stamp.merge_checkpoint.is_none() {
+            let m = self.stamp.merging.as_ref().unwrap();
+            self.stamp.merge_checkpoint = Some(MergeCheckpoint::open(
+                encoder.submission(),
+                false,
+                m,
+                m.stroke.last_submission.clone()
+            ));
+        }
+        let transfer = self.source_tiles.borrow_mut().prepare_transfer(&self.device, self.document_color.space)?;
+        self.reclaim_stamp_sources(true);
+        let tile_bytes = if has_capture {
+            self.native_key_bytes(layer_core::raster::TileKey { plane, coordinate: [0; 2] })
+        } else {
+            0
+        };
+        let (next_page, total_pages) = {
+            let m = self.stamp.merging.as_ref().unwrap();
+            (m.next_page, m.pages.len())
+        };
+        if next_page >= total_pages {
+            if self
+                .stamp
+                .merging
+                .as_ref()
+                .is_some_and(|m| m.capture.as_ref().is_some_and(|c| c.output_count() > 0 && !self.raster_can_accept(c.storage_bytes())))
+            {
+                return Err(GpuRasterError::NotReady);
+            }
+            let done = self.stamp.merging.take().unwrap();
+            return self.commit_stamp_merge(done, encoder.submission()).map(|()| true);
+        }
+        if has_capture
+            && !self.reopen_merge_capture(total_pages - next_page, is_mask)?
+            && (!self.flush_stamp_window_now(false)? || !self.reopen_merge_capture(total_pages - next_page, is_mask)?)
+        {
+            return Err(GpuRasterError::NotReady);
+        }
+        let mut take = {
+            let m = self.stamp.merging.as_ref().unwrap();
+            let room = m.max_destinations.saturating_sub(m.destinations.len())
+                + m.destinations.iter().filter(|d| d.reusable()).count();
+            (total_pages - next_page)
+                .min(max_pages)
+                .min(room)
+                .min(m.capture.as_ref().map_or(usize::MAX, |c| c.window_capacity(tile_bytes)))
+        };
+        if take == 0 {
+            let _ = self.flush_stamp_window_now(false)?;
+            let sub = self.stamp.merging.as_ref().unwrap().destinations.iter().find_map(|d| {
+                (d.tile.as_ref().is_some_and(|t| matches!(t.try_backing(), Some(Ok(_))))
+                    && d.submission.pending())
+                .then(|| d.submission.clone())
+            });
+            self.stamp.merging.as_mut().unwrap().wait = sub.map_or(MergeWait::None, MergeWait::Gpu);
+            return Err(GpuRasterError::NotReady);
+        }
+        self.stamp.merging.as_mut().unwrap().wait = MergeWait::None;
+        let receipt = encoder.submission();
+        if let Some((_, len, _)) = self
+            .stamp
+            .merging
+            .as_ref()
+            .unwrap()
+            .piece_inputs
+            .as_ref()
+            .filter(|(s, l, _)| *s == next_page && *l <= take)
+        {
+            take = *len;
+        } else {
+            self.stamp.merging.as_mut().unwrap().piece_inputs = None;
+            let declare_n = |this: &Self, n: usize| {
+                crate::scene::sources::declare(
+                    crate::scene::sources::Inputs::default(),
+                    crate::scene::sources::Declaration::raw(None, None, Some(receipt.clone())),
+                    |inputs| {
+                        for &c in &this.stamp.merging.as_ref().unwrap().pages[next_page..next_page + n] {
+                            if is_mask {
+                                let _ = inputs.raw_scalar(this, target, plane, c)?;
+                            } else {
+                                let _ = inputs.raw_color(this, target, c)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                )
+            };
+            let mut declared = declare_n(self, take)?;
+            if declared.additional_bytes(&self.source_tiles.borrow()) > self.scene_tiers.display.headroom(residency::Class::Authored) {
+                let m = self.stamp.merging.as_mut().unwrap();
+                if let Some(sub) = m.consumed.iter().find_map(|batch| batch.submission.clone().filter(submission::Submission::pending)) {
+                    m.wait = MergeWait::Gpu(sub);
+                    return Err(GpuRasterError::NotReady);
+                }
+            }
+            let (accepted, slot_bytes) = loop {
+                if let Some(accepted) = declared.accept_optional_lane(self)? { break (accepted, 0); }
+                if take > 1 { take = (take / 2).max(1); declared = declare_n(self, take)?; continue; }
+                let (setup_bytes, slot_bytes) = declared.additional_cost(&self.source_tiles.borrow());
+                let m = self.stamp.merging.as_mut().unwrap();
+                let bytes = setup_bytes.saturating_add(slot_bytes);
+                let spend = bytes.min(m.source_reserve.bytes());
+                debug_assert!(bytes <= m.source_reserve.bytes(), "stamp source reserve short by {} bytes", bytes - spend);
+                if let Some(spent) = (spend > 0).then(|| m.source_reserve.split(spend).unwrap()) {
+                    self.commit_raster_working(spent);
+                }
+                break (declared.accept_overdraft(self, bytes)?, slot_bytes.min(spend));
+            };
+            let tiles = accepted.consumed(&self.source_tiles.borrow());
+            if !tiles.is_empty() {
+                self.stamp.merging.as_mut().unwrap().consumed.push(ConsumedSources { tiles, slot_bytes, submission: None });
+            }
+            self.stamp.merging.as_mut().unwrap().piece_inputs = Some((next_page, take, accepted));
+        }
+        let accepted = self.stamp.merging.as_ref().unwrap().piece_inputs.as_ref().unwrap().2.clone();
+        let pipes: Vec<_> = accepted
+            .pending()
+            .filter_map(|p| p.pipeline(&self.scene_pipelines.source))
+            .cloned()
             .collect();
-        if chunk.is_empty() {
-            if merging.next_page >= merging.pages.len() {
-                let done = self.stamp.merging.take().unwrap();
-                self.commit_stamp_merge(done, encoder.submission())?;
+        let compiled = pipes.is_empty() || self.compilation.require(&pipes, crate::startup::BRUSH);
+        let mut drained_queue = false;
+        for pending in accepted.pending().filter(|p| !p.ready()) {
+            self.source_receipt = Some(Arc::downgrade(pending));
+            loop {
+                let (before_p, before_r) = (self.preparation_progress, self.source_results.len());
+                self.drain_image_decode(encoder)?;
+                if pending.ready()
+                    || (self.preparation_progress == before_p && self.source_results.len() == before_r)
+                    || (drained_queue && !self.held_result_ready())
+                {
+                    break;
+                }
+            }
+            drained_queue = true;
+        }
+        let (mut waiting_decode, mut queue_full) = (false, false);
+        for pending in accepted.pending().filter(|p| !p.ready()) {
+            if let Some(error) = pending.failure(self) {
+                self.source_receipt = None;
+                return Err(GpuRasterError::Color(error));
+            }
+            if !queue_full {
+                self.source_receipt = Some(Arc::downgrade(pending));
+                match pending.prepare(self, residency::Class::Authored) {
+                    Ok(true) => {}
+                    Ok(false) => queue_full = true,
+                    Err(e) if e.is_preparation_pending() => {}
+                    Err(e) => {
+                        self.source_receipt = None;
+                        return Err(e);
+                    }
+                }
+            }
+            if !pending.ready() {
+                waiting_decode = true;
+            }
+        }
+        self.source_receipt = None;
+        if queue_full { self.drain_image_decodes(encoder)?; }
+        let wait = if waiting_decode {
+            Some(MergeWait::Decode)
+        } else if !compiled {
+            Some(MergeWait::Compile)
+        } else if !accepted.encode(self, encoder, residency::Class::Authored)? {
+            Some(MergeWait::Upload)
+        } else {
+            None
+        };
+        if let Some(wait) = wait {
+            self.stamp.merging.as_mut().unwrap().wait = wait;
+            return if encoder.has_work() { Ok(true) } else { Err(GpuRasterError::NotReady) };
+        }
+        let mut accepted = self.stamp.merging.as_mut().unwrap().piece_inputs.take().unwrap().2;
+        let chunk: Vec<([u32; 2], ContentName)> = {
+            let m = self.stamp.merging.as_ref().unwrap();
+            m.pages[next_page..next_page + take]
+                .iter()
+                .copied()
+                .map(|c| {
+                    (c, m.stroke.committed_page_names.get(&c).copied().unwrap_or_else(ContentName::fresh))
+                })
+                .collect()
+        };
+        let (mut jobs, mut batch_dests) = (Vec::with_capacity(take), Vec::with_capacity(take));
+        for &(c, name) in &chunk {
+            let intent = self.raster_intent(target, plane, c)?;
+            let (mut base_complete, mut base_view) = (true, None);
+            if let Some(read) = if is_mask {
+                accepted.raw_scalar(self, target, plane, c)?
+            } else {
+                accepted.raw_color(self, target, c)?.into_iter().next().flatten()
+            } {
+                base_view = Some(read.sampled().take(&mut base_complete).view.clone());
+            }
+            let (mut surface, fresh) = {
+                let m = self.stamp.merging.as_mut().unwrap();
+                if m.destinations.len() + batch_dests.len() < m.max_destinations {
+                    if let Some(SpareDestination { mut surface, fresh }) = m.spare_destinations.pop() {
+                        surface.reset_coord(c);
+                        (surface, fresh)
+                    } else {
+                        (
+                            self.create_stamp_destination(c)
+                                .ok_or(GpuRasterError::Invariant("stamp merge destination exceeds budget"))?,
+                            true
+                        )
+                    }
+                } else {
+                    let idx = m
+                        .destinations
+                        .iter()
+                        .position(StagedDestination::reusable)
+                        .ok_or(GpuRasterError::Invariant("reusable stamp destination missing"))?;
+                    let mut old = m.destinations.remove(idx);
+                    if let Some(mcp) = self.stamp.merge_checkpoint.as_mut() {
+                        mcp.reused.push((idx, (old.coord, old.tile, old.written, old.submission)));
+                    }
+                    old.surface.reset_coord(c);
+                    (old.surface, false)
+                }
+            };
+            let s = &self.stamp.merging.as_ref().unwrap().stroke;
+            let partial_wet = !is_mask && fresh && base_view.is_none() && base_complete && s.style.stamp_wet_mix();
+            let region = if partial_wet { s.wet_merge_region(c) } else { Some(ResolveRegion::full_page()) };
+            let (out_view, encoding) = match &mut surface {
+                DestinationSurface::Color(page) => {
+                    let write = page
+                        .primary
+                        .overwrite_for(&intent, &receipt)
+                        .ok_or(GpuRasterError::Invariant("stamp merge paint target not writable"))?
+                        .completed(base_complete);
+                    if partial_wet && region.is_none_or(|r| r.slot_mask != 0xffff) {
+                        write.value().clear(&self.zero_pages, encoder);
+                    }
+                    (write.value().view.clone(), write.encoded(name))
+                }
+                DestinationSurface::Mask(mask) => {
+                    let write = mask
+                        .pixels_mut()
+                        .overwrite_for(&intent, &receipt)
+                        .ok_or(GpuRasterError::Invariant("stamp mask merge target not writable"))?
+                        .completed(base_complete);
+                    (write.value().view.clone(), write.encoded(name))
+                }
+            };
+            if let Some(region) = region {
+                jobs.push(
+                    self.stamp
+                        .prepare_resolve_job_for_stroke(
+                            &self.stamp.merging.as_ref().unwrap().stroke,
+                            false,
+                            &self.empty_view,
+                            &transfer,
+                            self.native_edit.is_some(),
+                            self.document_color,
+                            c,
+                            base_view.as_ref(),
+                            &out_view,
+                            0,
+                            is_mask,
+                            region
+                        )
+                        .ok_or(GpuRasterError::Invariant("stamp merge job missing"))?
+                );
+            }
+            batch_dests.push((c, name, surface, encoding));
+        }
+        if !jobs.is_empty() {
+            self.encode_stamp_resolve_pass(encoder, "stamp merge chunk", &jobs)?;
+        }
+        accepted.track(encoder);
+        let actual = encoder.submission();
+        for batch in self.stamp.merging.as_mut().unwrap().consumed.iter_mut().filter(|batch| batch.submission.is_none()) {
+            self.source_tiles.borrow().refresh_consumed(&mut batch.tiles);
+            batch.submission = Some(actual.clone());
+        }
+        if has_capture {
+            let desc = plane.descriptor(self.document_color());
+            let (mut items, mut tiles, mut encs, mut dests) = (
+                Vec::with_capacity(take),
+                Vec::with_capacity(take),
+                Vec::with_capacity(take),
+                Vec::with_capacity(take)
+            );
+            for (c, name, mut surface, encoding) in batch_dests {
+                let (written, (tile, writer)) = (
+                    encoding.publish(&actual),
+                    layer_core::raster::RasterTile::pending_from_live(desc, ContentVersion::from(name))
+                );
+                let canon = match &mut surface {
+                    DestinationSurface::Color(p) => p
+                        .primary
+                        .revise(written.version(), &actual)
+                        .ok_or(GpuRasterError::Invariant("stamp destination not revisable"))?
+                        .encoded(tile.content_version()),
+                    DestinationSurface::Mask(m) => m.revise(written.version(), &actual)?.encoded(tile.content_version()),
+                };
+                items.push((surface.texture(), tile.clone(), Some(writer)));
+                tiles.push(tile);
+                encs.push(canon);
+                dests.push((c, surface));
+            }
+            let mut cap = self.stamp.merging.as_mut().unwrap().capture.take().unwrap();
+            let res = self.encode_stamp_native_batch(&mut cap, items, encoder);
+            self.stamp.merging.as_mut().unwrap().capture = Some(cap);
+            res?;
+            let (after, m, mcp) = (
+                encoder.submission(),
+                self.stamp.merging.as_mut().unwrap(),
+                self.stamp.merge_checkpoint.as_mut().unwrap()
+            );
+            for (((c, surface), tile), enc) in dests.into_iter().zip(tiles).zip(encs) {
+                let key = layer_core::raster::TileKey { plane, coordinate: c };
+                mcp.prev_candidate_tiles.push((key, m.candidate.tiles.insert(key, tile.clone())));
+                m.destinations.push(StagedDestination {
+                    coord: c,
+                    surface,
+                    tile: Some(tile),
+                    written: enc.publish(&after),
+                    submission: after.clone()
+                });
+            }
+            m.stroke.last_submission = Some(after);
+        } else {
+            let m = self.stamp.merging.as_mut().unwrap();
+            for (c, _, surface, encoding) in batch_dests {
+                m.destinations.push(StagedDestination {
+                    coord: c,
+                    surface,
+                    tile: None,
+                    written: encoding.publish(&actual),
+                    submission: actual.clone()
+                });
+            }
+            m.stroke.last_submission = Some(actual);
+        }
+        let (done_pages, tail_bytes) = {
+            let m = self.stamp.merging.as_mut().unwrap();
+            m.next_page += take;
+            (
+                m.next_page >= m.pages.len(),
+                m.capture.as_ref().filter(|c| c.output_count() > 0).map(crate::raster::NativeCapture::storage_bytes),
+            )
+        };
+        if done_pages {
+            if tail_bytes.is_some_and(|bytes| !self.raster_can_accept(bytes)) {
                 return Ok(true);
             }
-            return Ok(false);
-        }
-
-        let transfer = self
-            .source_tiles
-            .borrow_mut()
-            .prepare_transfer(&self.device, self.document_color.space)?;
-        let receipt = encoder.submission();
-        let mut jobs = Vec::with_capacity(chunk.len());
-        let mut chunk_paint = Vec::new();
-        let mut chunk_new_paint = Vec::new();
-        let mut chunk_masks = Vec::new();
-
-        if is_mask {
-            for &(c, name) in &chunk {
-                let intent =
-                    self.raster_intent(target, layer_core::raster::RasterPlane::Mask, c)?;
-                let mut dst = MaskPage::new(&self.device, &self.raster_tiers.paint);
-                let (base_view, write) = if let Some(existing) = self.layer_masks.pages.get(&(target, c)) {
-                    let read = existing.read(intent.version(), Some(&receipt))?;
-                    let view = read.value().view.clone();
-                    let input = read.input();
-                    let w = dst
-                        .pixels_mut()
-                        .overwrite_from(&intent, &input, &receipt)
-                        .ok_or(GpuRasterError::Invariant("stamp mask merge target not writable"))?;
-                    (Some(view), w)
-                } else {
-                    let w = dst
-                        .pixels_mut()
-                        .initialize_for(&intent, &receipt)
-                        .ok_or(GpuRasterError::Invariant("stamp mask merge target not writable"))?;
-                    (None, w)
-                };
-                let out_view = write.value().view.clone();
-                let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
-                let job = self
-                    .stamp
-                    .prepare_resolve_job_for_stroke(
-                        merge_stroke,
-                        false,
-                        &self.empty_view,
-                        &transfer,
-                        self.native_edit.is_some(),
-                        self.document_color,
-                        c,
-                        base_view.as_ref(),
-                        &out_view,
-                        0,
-                        true,
-                        ResolveRegion::full_page(),
-                    )
-                    .ok_or(GpuRasterError::Invariant("stamp mask merge job missing"))?;
-                let encoding = write.encoded(name);
-                jobs.push(job);
-                chunk_masks.push((c, dst, encoding));
-            }
-        } else {
-            let layer_idx = self
-                .paint_layers
-                .iter()
-                .position(|l| l.id == target)
-                .ok_or(GpuRasterError::MissingPaintLayer(target))?;
-            for &(c, name) in &chunk {
-                let intent =
-                    self.raster_intent(target, layer_core::raster::RasterPlane::Color, c)?;
-                if let Some(mut page) = self.stamp.merging.as_mut().unwrap().empty_targets.remove(&c) {
-                    let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
-                    let keeps_clear = merge_stroke.style.stamp_wet_mix()
-                        && !page.primary_needs_clear
-                        && page.primary.read(intent.version(), Some(&receipt)).is_some_and(|read| read.complete());
-                    let (write, region) = if keeps_clear {
-                        (page.primary.write(&intent, &receipt), merge_stroke.wet_merge_region(c))
-                    } else {
-                        (page.primary.overwrite_for(&intent, &receipt), Some(ResolveRegion::full_page()))
-                    };
-                    let write = write.ok_or(GpuRasterError::Invariant("stamp merge empty paint target not writable"))?;
-                    if let Some(region) = region {
-                        let out_view = write.value().view.clone();
-                        let job = self
-                            .stamp
-                            .prepare_resolve_job_for_stroke(
-                                merge_stroke,
-                                false,
-                                &self.empty_view,
-                                &transfer,
-                                self.native_edit.is_some(),
-                                self.document_color,
-                                c,
-                                None,
-                                &out_view,
-                                0,
-                                false,
-                                region,
-                            )
-                            .ok_or(GpuRasterError::Invariant("stamp merge paint job missing"))?;
-                        jobs.push(job);
-                    }
-                    let encoding = write.encoded(name);
-                    chunk_new_paint.push((c, page, encoding));
-                    continue;
-                }
-                let Some(page_idx) = self.paint_layers[layer_idx].pages.index_of(c) else {
-                    return Err(GpuRasterError::Invariant("stamp merge paint page missing"));
-                };
-                let secondary = !self.paint_layers[layer_idx].pages[page_idx].active_secondary;
-                let needs_fresh_target = if secondary {
-                    self.paint_layers[layer_idx].pages[page_idx]
-                        .secondary
-                        .as_ref()
-                        .is_none_or(|s| {
-                            self.stamp
-                                .predecessor_holds_texture(target, c, s.value_texture())
-                        })
-                } else {
-                    self.stamp.predecessor_holds_texture(
-                        target,
-                        c,
-                        self.paint_layers[layer_idx].pages[page_idx]
-                            .primary
-                            .value_texture(),
-                    )
-                };
-                if needs_fresh_target {
-                    let surface =
-                        self.create_page_surface(&self.raster_tiers.paint, "stamp merge companion");
-                    let fresh = resident::Resident::unwritten(surface);
-                    if secondary {
-                        self.paint_layers[layer_idx].pages[page_idx].secondary = Some(fresh);
-                    } else {
-                        self.paint_layers[layer_idx].pages[page_idx].primary = fresh;
-                    }
-                }
-                let base_read = self.read_color_page(
-                    target,
-                    &self.paint_layers[layer_idx].pages[page_idx],
-                    false,
-                    Some(&receipt),
-                )?;
-                let base_view = base_read.value().view.clone();
-                let complete = base_read.complete();
-                let painted = &mut self.paint_layers[layer_idx].pages[page_idx];
-                let write = painted
-                    .write(secondary, &intent, &receipt)
-                    .ok_or(GpuRasterError::Invariant("stamp merge paint target not writable"))?
-                    .completed(complete);
-                let out_view = write.value().view.clone();
-                let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
-                let job = self
-                    .stamp
-                    .prepare_resolve_job_for_stroke(
-                        merge_stroke,
-                        false,
-                        &self.empty_view,
-                        &transfer,
-                        self.native_edit.is_some(),
-                        self.document_color,
-                        c,
-                        Some(&base_view),
-                        &out_view,
-                        0,
-                        false,
-                        ResolveRegion::full_page(),
-                    )
-                    .ok_or(GpuRasterError::Invariant("stamp merge paint job missing"))?;
-                let encoding = write.encoded(name);
-                jobs.push(job);
-                chunk_paint.push((c, secondary, encoding));
-            }
-        }
-
-        self.encode_stamp_resolve_pass(encoder, "stamp merge chunk", &jobs)?;
-
-        let actual = encoder.submission();
-        let finished = {
-            let merging = self.stamp.merging.as_mut().unwrap();
-            for (c, secondary, encoding) in chunk_paint {
-                merging.staged_paint.push((c, secondary, encoding.publish(&actual)));
-            }
-            for (c, page, encoding) in chunk_new_paint {
-                merging.staged_new_paint.push((c, page, encoding.publish(&actual)));
-            }
-            for (c, dst, encoding) in chunk_masks {
-                merging.staged_masks.push((c, dst, encoding.publish(&actual)));
-            }
-            merging.stroke.last_submission = Some(actual.clone());
-            merging.next_page += chunk.len();
-            merging.next_page >= merging.pages.len()
-        };
-
-        if finished {
             let done = self.stamp.merging.take().unwrap();
-            self.commit_stamp_merge(done, actual)?;
+            return self.commit_stamp_merge(done, encoder.submission()).map(|()| true);
+        }
+        let m = self.stamp.merging.as_ref().unwrap();
+        if m.capture.as_ref().is_some_and(|c| {
+            c.output_count() > 0
+                && (c.window_capacity(tile_bytes) == 0
+                    || m.destinations.len() >= m.max_destinations
+                        && !m.destinations.iter().any(StagedDestination::reusable))
+        }) {
+            self.flush_stamp_window_now(true)?;
         }
         Ok(true)
     }
-
     fn commit_stamp_merge(
         &mut self,
-        done: MergingStampStroke,
-        submission: submission::Submission,
+        mut done: MergingStampStroke,
+        submission: submission::Submission
     ) -> Result<(), GpuRasterError> {
-        let target = done.stroke.target;
-        let is_mask = done.stroke.is_mask;
-        let staged_paint = done.staged_paint;
-        let staged_new_paint = done.staged_new_paint;
-        let staged_masks = done.staged_masks;
-        let stroke = done.stroke;
-        let predecessor_snapshot = self
-            .raster
-            .as_ref()
-            .and_then(|r| r.targets.get(&target))
-            .map(|current| {
-                (
-                    current.revision.clone(),
-                    current.contents.versions(),
-                    current.contents.data().clone(),
-                )
-            });
-        let mut pred_color_pages: IdMap<[u32; 2], Option<resident::Resident<crate::source_access::RawTile>>> =
-            IdMap::default();
-        let mut pred_mask_pages: IdMap<[u32; 2], Option<MaskPage>> = IdMap::default();
-        let mut flipped_paint = Vec::new();
-        let mut inserted_paint = Vec::new();
-        let mut replaced_masks = Vec::new();
-        let result = (|| -> Result<(), GpuRasterError> {
-            if is_mask {
-                for (_, _, written) in &staged_masks {
-                    if !self.can_record_raster_write(target, written) {
-                        return Err(GpuRasterError::Invariant(
-                            "authored publication does not match its target",
-                        ));
+        let (target, is_mask, native, plane) = (
+            done.stroke.target,
+            done.stroke.is_mask,
+            done.capture.is_some(),
+            stamp_plane(done.stroke.is_mask)
+        );
+        let pred_snap = self.raster.as_ref().and_then(|r| r.targets.get(&target)).map(|c| {
+            (c.revision.clone(), c.contents.clone(), c.contents.versions(), c.contents.data().clone())
+        });
+        let retain_old = |c: [u32; 2]| {
+            !native
+                || pred_snap.as_ref().is_none_or(|(_, contents, _, data)| {
+                    match data.tiles.get(&layer_core::raster::TileKey { plane, coordinate: c }) {
+                        Some(tile) => !matches!(tile.try_backing(), Some(Ok(_))),
+                        None => contents.modified(c),
                     }
+                })
+        };
+        let warm_set: BTreeSet<[u32; 2]> = done.destinations.iter().map(|d| d.coord).collect();
+        let (mut pred_color_pages, mut pred_mask_pages) = (IdMap::default(), IdMap::default());
+        let (mut adopted, mut restore_paint, mut restore_masks, destinations) = (
+            Vec::with_capacity(done.destinations.len()),
+            Vec::new(),
+            Vec::new(),
+            std::mem::take(&mut done.destinations)
+        );
+        let res = (|| -> Result<(), GpuRasterError> {
+            if let Some(intent) = done.selection_intent.as_ref() {
+                self.validate_raster_intent(target, intent)?;
+            }
+            if !native && destinations.iter().any(|d| !self.can_record_raster_write(target, &d.written)) {
+                return Err(GpuRasterError::Invariant("authored publication does not match its target"));
+            }
+            if is_mask {
+                let mut record = |c, old: Option<MaskPage>| {
+                    pred_mask_pages.insert(c, retain_old(c).then(|| old.clone()).flatten());
+                    if let Some(m) = old {
+                        restore_masks.push((c, m));
+                    }
+                };
+                for d in destinations {
+                    let DestinationSurface::Mask(mask) = d.surface else { unreachable!() };
+                    record(d.coord, self.layer_masks.pages.insert((target, d.coord), mask));
+                    self.layer_masks.previews.remove(&(target, d.coord));
+                    if !native {
+                        self.record_raster_write(target, d.written.clone().with_submission(submission.clone()))?;
+                    }
+                    adopted.push((d.coord, d.tile, d.written, d.submission));
                 }
-                for (c, dst, written) in staged_masks {
-                    let old = self.layer_masks.pages.insert((target, c), dst);
-                    pred_mask_pages.insert(c, old.clone());
-                    replaced_masks.push((target, c, old));
+                for &c in done.pages.iter().filter(|c| !warm_set.contains(*c)) {
+                    record(c, self.layer_masks.pages.remove(&(target, c)));
                     self.layer_masks.previews.remove(&(target, c));
-                    self.record_raster_write(target, written.with_submission(submission.clone()))?;
                 }
             } else {
-                let layer_idx = self
+                let li = self
                     .paint_layers
                     .iter()
                     .position(|l| l.id == target)
                     .ok_or(GpuRasterError::MissingPaintLayer(target))?;
-                for (c, _, written) in &staged_paint {
-                    if self.paint_layers[layer_idx].pages.index_of(*c).is_none()
-                        || !self.can_record_raster_write(target, written)
-                    {
-                        return Err(GpuRasterError::Invariant(
-                            "authored publication does not match its target",
-                        ));
+                let mut record = |c, old: Option<crate::LayerPage>| {
+                    pred_color_pages.insert(
+                        c,
+                        retain_old(c).then(|| old.as_ref().map(|p| p.active().texture_reference())).flatten()
+                    );
+                    if let Some(p) = old {
+                        restore_paint.push(p);
                     }
-                }
-                for (_, _, written) in &staged_new_paint {
-                    if !self.can_record_raster_write(target, written) {
-                        return Err(GpuRasterError::Invariant(
-                            "authored publication does not match its target",
-                        ));
-                    }
-                }
-                for (c, secondary, written) in staged_paint {
-                    let page = self.paint_layers[layer_idx].pages.at_mut(c).unwrap();
-                    pred_color_pages.insert(c, Some(page.active().texture_reference()));
-                    let prev = page.active_secondary;
-                    page.active_secondary = secondary;
-                    flipped_paint.push((target, c, prev));
-                    self.record_raster_write(target, written.with_submission(submission.clone()))?;
-                }
-                for (c, page, written) in staged_new_paint {
-                    let prev = if let Some(idx) = self.paint_layers[layer_idx].pages.index_of(c) {
-                        pred_color_pages.insert(
-                            c,
-                            Some(self.paint_layers[layer_idx].pages[idx].active().texture_reference()),
-                        );
-                        Some(std::mem::replace(&mut self.paint_layers[layer_idx].pages[idx], page))
-                    } else {
-                        pred_color_pages.insert(c, None);
-                        self.paint_layers[layer_idx].pages.push(page);
-                        None
+                };
+                for d in destinations {
+                    let DestinationSurface::Color(mut page) = d.surface else { unreachable!() };
+                    let old = match self.paint_layers[li].pages.index_of(d.coord) {
+                        Some(i) => {
+                            page.secondary = self.paint_layers[li].take_spare(i);
+                            Some(std::mem::replace(&mut self.paint_layers[li].pages[i], *page))
+                        }
+                        None => {
+                            self.paint_layers[li].pages.push(*page);
+                            None
+                        }
                     };
-                    inserted_paint.push((target, c, prev));
-                    self.record_raster_write(target, written.with_submission(submission.clone()))?;
+                    record(d.coord, old);
+                    if !native {
+                        self.record_raster_write(target, d.written.clone().with_submission(submission.clone()))?;
+                    }
+                    adopted.push((d.coord, d.tile, d.written, d.submission));
+                }
+                for &c in done.pages.iter().filter(|c| !warm_set.contains(*c)) {
+                    record(
+                        c,
+                        self.paint_layers[li]
+                            .pages
+                            .index_of(c)
+                            .map(|i| self.paint_layers[li].pages.swap_remove(i))
+                    );
                 }
             }
             Ok(())
         })();
-        let (replaced_predecessor, prev_predecessor) = if result.is_ok()
-            && let Some((predecessor_rev, versions, data)) = predecessor_snapshot
-        {
-            let prev = self.stamp.predecessor.replace(PredecessorPages {
-                target,
-                stroke_id: Some(stroke.stroke_id),
-                predecessor_rev,
-                publication_rev: None,
-                adopted: false,
-                bounds: stroke.total_bounds(),
-                versions,
-                data,
-                color_pages: pred_color_pages,
-                mask_pages: pred_mask_pages,
-            });
-            (true, prev)
-        } else {
-            (false, None)
-        };
-        if result.is_ok()
-            && !submission.submitted()
-            && !submission.discarded()
-            && let Some(mcp) = self.stamp.merge_checkpoint.as_mut()
-        {
-            mcp.committed = Some(CommittedMergeRollback {
-                stroke,
-                flipped_paint,
-                inserted_paint,
-                replaced_masks,
-                prev_predecessor,
-                replaced_predecessor,
-            });
-            return Ok(());
+        if let Err(err) = res {
+            self.stamp.merge_checkpoint = None;
+            self.stamp.retire_stroke(done.stroke, Some(submission));
+            return Err(err);
         }
-        self.stamp.merge_checkpoint = None;
-        self.stamp.retire_stroke(stroke, Some(submission));
-        result
+        if let Some(scene) = &self.scene {
+            scene.drop_work_of(target);
+        }
+        let (mut prev_target, mut prev_backing, mut publish_revision, mut final_capture) = (None, None, None, None);
+        if native {
+            let arc = Arc::new(done.candidate.clone());
+            if let Some(cur) = self.raster.as_mut().and_then(|r| r.targets.get_mut(&target)) {
+                prev_target = Some((cur.revision.clone(), cur.contents.clone()));
+                if let Some((pub_rev, _)) = &done.publication {
+                    cur.revision = pub_rev.clone();
+                    publish_revision = Some((pub_rev.clone(), arc.clone()));
+                }
+                cur.contents.published(arc.clone());
+            }
+            if let Some(regions) = &mut self.regions {
+                for &c in &done.pages {
+                    regions.page_written(target, c, self.document_extent);
+                }
+            }
+            if let Some(n) = self.native_edit.as_mut() {
+                prev_backing = Some(n.backing.insert(target, arc));
+            }
+            if let (Some(cap), Some(ret)) = (&mut done.capture, &done.returned) && cap.output_count() > 0 {
+                final_capture = Some(cap.flush_stamp_window(ret));
+            }
+        }
+        let pub_rev_pred = done.publication.as_ref().filter(|(_, priv_)| *priv_).map(|(r, _)| r.clone());
+        let (replaced_predecessor, prev_predecessor) = match pred_snap {
+            Some((predecessor_rev, _, versions, data)) => (
+                true,
+                self.stamp.predecessor.replace(PredecessorPages {
+                    target,
+                    stroke_id: Some(done.stroke.stroke_id),
+                    predecessor_rev,
+                    publication_rev: pub_rev_pred,
+                    adopted: false,
+                    bounds: done.stroke.total_bounds(),
+                    versions,
+                    data,
+                    color_pages: pred_color_pages,
+                    mask_pages: pred_mask_pages,
+                })
+            ),
+            None => (false, None),
+        };
+        debug_assert!(!submission.submitted() && !submission.discarded() && self.stamp.merge_checkpoint.is_some());
+        self.stamp.merge_checkpoint.as_mut().unwrap().committed = Some(CommittedMergeRollback {
+            merging: Box::new(done),
+            adopted,
+            restore_paint,
+            restore_masks,
+            prev_target,
+            prev_backing,
+            prev_predecessor,
+            replaced_predecessor,
+            publish_revision,
+            final_capture,
+        });
+        Ok(())
     }
 
     #[allow(clippy::type_complexity)]

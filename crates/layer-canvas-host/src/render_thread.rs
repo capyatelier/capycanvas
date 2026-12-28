@@ -627,6 +627,10 @@ fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: 
                 }
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             },
+            std::task::Poll::Ready(Ok(None)) => {
+                if renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
+                return std::task::Poll::Ready(Ok(None));
+            }
             submitted => return submitted,
         }
     }
@@ -5076,7 +5080,6 @@ impl Worker {
         }
         self.live_candidates.note_submitted_frame(frame.live_edit_frame);
         frame.restore_rasters.clear();
-        if self.renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
         #[cfg(any(test, feature = "test-support"))]
         timing.photo_frame(frame.scene.view());
         #[cfg(any(test, feature = "bench"))]

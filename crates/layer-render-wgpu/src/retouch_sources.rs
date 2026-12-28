@@ -26,7 +26,7 @@ impl resident::TextureStorage for PageStorage {
     fn texture(&self)->&wgpu::Texture {&self.texture}
     fn view(&self)->&wgpu::TextureView {&self.view}
 }
-struct Page {
+pub(super) struct Page {
     pixels:resident::Resident<PageStorage>,
 }
 impl Page {
@@ -498,14 +498,15 @@ impl RetouchSources {
         Some(stroke)
     }
 
-    pub fn retire_stroke(&mut self) {
+    pub(super) fn retire_stroke(&mut self) -> Vec<Page> {
         if self.live.is_none() && !self.heal_pending() {
             self.release_stroke();
             if self.pool.len() > POOL_PAGES && self.free.len() == self.pool.len() {
-                self.pool.truncate(POOL_PAGES);
                 self.free = (0..POOL_PAGES).collect();
+                return self.pool.drain(POOL_PAGES..).collect();
             }
         }
+        Vec::new()
     }
 
     /// Keep target page `coordinate` as the stroke found it, before this

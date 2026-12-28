@@ -1588,3 +1588,228 @@ fn colored_strip_storage_empty_start_two_ink_midpoints_p3_u16_and_hdr_float() {
         }
     }
 }
+
+#[test]
+fn colored_tip_pieces_finish_obeys_window_budget_switches_once_and_matches_reference() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        TipFlow(SampleDepth, PixelFormat, PictureColor, StorageMode, u64),
+        UniformOverlap,
+        ColoredRibbon,
+    }
+
+    let extent = [4352u32, 256];
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..64 {
+            let px = match (x < 32, y < 32) {
+                (true, true) => [230u8, 40, 30, 255],
+                (false, true) => [40, 200, 60, 255],
+                (true, false) => [40, 70, 230, 220],
+                (false, false) => [240, 190, 30, 255],
+            };
+            rgba[(y * 64 + x) * 4..][..4].copy_from_slice(&px);
+        }
+    }
+    let mut ga = vec![0u8; 64 * 64 * 2];
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = (y * 64 + x) * 2;
+            ga[i] = if x < 32 { 32 } else { 224 };
+            ga[i + 1] = if y < 32 { 255 } else { 200 };
+        }
+    }
+    let mut strip_rgba = vec![0u8; 32 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..32 {
+            let px = if x < 16 { [230u8, 40, 30, 220] } else { [30u8, 190, 90, 180] };
+            strip_rgba[(y * 32 + x) * 4..][..4].copy_from_slice(&px);
+        }
+    }
+
+    for (label, mode) in [
+        ("rgba-u8", Mode::TipFlow(SampleDepth::U8, PixelFormat::Rgba8Unorm, PictureColor::Picture, StorageMode::ColorSdr, 12)),
+        ("two-ink-f32", Mode::TipFlow(SampleDepth::F32, PixelFormat::GrayAlpha8, PictureColor::SecondColor, StorageMode::ColorF32, 24)),
+        ("uniform-overlap-u8", Mode::UniformOverlap),
+        ("colored-ribbon-u8", Mode::ColoredRibbon),
+    ] {
+        let (depth, expected_storage, window_mib) = match mode {
+            Mode::TipFlow(d, _, _, s, w) => (d, s, w),
+            Mode::UniformOverlap | Mode::ColoredRibbon => (SampleDepth::U8, StorageMode::ColorSdr, 12),
+        };
+        let blend = if depth == SampleDepth::F32 { BlendSpace::Linear } else { BlendSpace::Perceptual };
+        let mut doc = doc_color(extent, RgbSpace::Srgb, depth, blend);
+        let tid = target(&doc);
+        let row = |y: f32, color: [f32; 4]| -> Vec<Dab> {
+            (0..17).map(|c| make_dab([c as f32 * 256.0 + 128.0, y], 110.0, color, 1.0, 1.0)).collect()
+        };
+
+        let setup = |r: &mut WgpuRasterizer, doc: &Document| -> (DabStyle, Vec<Dab>, Vec<Dab>) {
+            let bg = row(128.0, [0.1, 0.75, 0.2, 1.0]);
+            match mode {
+                Mode::TipFlow(_, format, tip_color, _, _) => {
+                    let bytes = if format == PixelFormat::Rgba8Unorm { rgba.clone() } else { ga.clone() };
+                    let asset = upload_tip_picture(r, &format!("test:ct-pieces-{label}"), format, 64, 64, bytes);
+                    let brush = colored_brush(vec![asset], vec![Some(tip_color)], 220.0, BrushAccumulation::Flow);
+                    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+                    style.blend_space = blend;
+                    (style, bg, row(128.0, brush.color_rgba_linear))
+                }
+                Mode::UniformOverlap => {
+                    let asset = upload_tip_picture(r, "test:ct-pieces-overlap", PixelFormat::Rgba8Unorm, 64, 64, rgba.clone());
+                    let brush = colored_brush(vec![asset], vec![Some(PictureColor::Picture)], 184.0, BrushAccumulation::Uniform);
+                    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+                    style.blend_space = blend;
+                    let mut dabs = Vec::with_capacity(34);
+                    for c in 0..17 {
+                        dabs.push(make_dab([c as f32 * 256.0 + 96.0, 128.0], 92.0, brush.color_rgba_linear, 1.0, 1.0));
+                        let mut second = make_dab([c as f32 * 256.0 + 160.0, 128.0], 92.0, brush.color_rgba_linear, 1.0, 1.0);
+                        second.rotation = [0.0, 1.0];
+                        dabs.push(second);
+                    }
+                    (style, bg, dabs)
+                }
+                Mode::ColoredRibbon => {
+                    let bar = upload_tip_picture(r, "test:ct-pieces-bar", PixelFormat::R8Unorm, 64, 64, vec![255u8; 64 * 64]);
+                    let strip = upload_tip_picture(r, "test:ct-pieces-strip", PixelFormat::Rgba8Unorm, 32, 16, strip_rgba.clone());
+                    let mut brush = strip_brush(bar, strip, Some(PictureColor::Picture), 220.0, 1.0, 2.0);
+                    brush.spacing = 0.2;
+                    brush.aspect = 0.5;
+                    brush.color_rgba_linear[3] = 0.0;
+                    let pts: Vec<layer_core::StrokePoint> = (0..=34)
+                        .map(|i| layer_core::StrokePoint {
+                            position: Point { x: 64.0 + i as f32 * 124.2, y: 128.0 },
+                            pressure: 1.0,
+                            tilt: [0.0, 0.0],
+                            twist: 0.0,
+                            elapsed_micros: i as u32 * 5_000,
+                        })
+                        .collect();
+                    let dabs = generate_stroke_dabs(doc, &brush, StrokeTool::Brush, &pts, 2);
+                    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+                    style.blend_space = blend;
+                    (style, bg, dabs)
+                }
+            }
+        };
+
+        let mut ref_r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (ref_style, ref_s1, ref_s2) = setup(&mut ref_r, &doc);
+        let ref_bg = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        let ref_rev1 = layer_core::raster::RasterRevision::pending();
+        submit_settled(&mut ref_r, FramePacket {
+            reset_layers: true, dabs: &ref_s1,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, ref_s1.len() as u32, ref_bg, extent)],
+            stamp_publication: Some((tid, &ref_rev1)),
+            ..packet(doc.scene(), extent)
+        });
+        let mut ref_doc = doc.clone();
+        paint_mut(&mut ref_doc).raster = ref_rev1;
+        submit_settled(&mut ref_r, FramePacket {
+            dabs: &ref_s2,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, ref_s2.len() as u32, ref_style, extent)],
+            ..packet(ref_doc.scene(), extent)
+        });
+        let expected = canonical_pixels(&mut ref_r);
+
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (style, s1, s2) = setup(&mut r, &doc);
+        let bg_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        let s1_rev = layer_core::raster::RasterRevision::pending();
+        submit_settled(&mut r, FramePacket {
+            reset_layers: true, dabs: &s1,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, s1.len() as u32, bg_style.clone(), extent)],
+            stamp_publication: Some((tid, &s1_rev)),
+            ..packet(doc.scene(), extent)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !s1_rev.host_backed() {
+            assert!(Instant::now() < deadline, "{label}: stroke 1 did not back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        paint_mut(&mut doc).raster = s1_rev.clone();
+        let before_s2 = canonical_pixels(&mut r);
+
+        r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+        {
+            let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+            r.evict_raster(u64::MAX, &[], &[], &mut enc);
+        }
+        let base_used = r.raster_tiers.raster.used();
+        submit_ready(&mut r, FramePacket {
+            dabs: &s2,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, s2.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        complete(&r);
+        let active_storage = r.stamp.active.as_ref().expect("active colored stroke").storage;
+        assert_eq!(active_storage, expected_storage, "{label}: expected RGBA storage");
+        let active_slots = u64::from(r.stamp.pools[expected_storage.index()].as_ref().unwrap().active_slots());
+        assert!(active_slots >= 17 * 12, "{label}: expected colored slots across all 17 tiles, got {active_slots}");
+        let overlay_min = active_slots * expected_storage.slot_bytes();
+        let live_used = r.raster_tiers.raster.used() - r.stamp_finish_need(tid, None);
+        assert!(live_used.saturating_sub(base_used) >= overlay_min,
+            "{label}: RGBA overlay pages must charge real bytes (delta {} < {overlay_min})", live_used.saturating_sub(base_used));
+
+        let saved_limit = r.raster_tiers.raster.limit();
+        let ceiling = live_used + window_mib * 1024 * 1024;
+        r.raster_tiers.raster.set_limit(ceiling, 0);
+        let hold_first = r.prioritize_raster_presentation();
+        let pub_rev = layer_core::raster::RasterRevision::pending();
+        let view = packet(doc.scene(), extent).view;
+        submit_ready(&mut r, FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            stamp_publication: Some((tid, &pub_rev)),
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        complete(&r);
+        let mut peak = r.raster_tiers.raster.used();
+        let window_cap = {
+            let m = r.stamp.merging.as_ref().expect("colored stroke must finish in multiple windows");
+            assert!(m.max_destinations < 17, "{label}: expected multiple windows, got max_destinations={}", m.max_destinations);
+            m.max_destinations
+        };
+        while r.stamp.merging.as_ref().is_some_and(|m| m.next_page < window_cap) {
+            assert!(Instant::now() < deadline, "{label}: window 1 did not encode");
+            complete(&r);
+            r.poll_pending(view).unwrap();
+            peak = peak.max(r.raster_tiers.raster.used());
+        }
+        assert!(pub_rev.try_data().is_none(), "{label}: must wait for held transfer before switching");
+        assert!(r.stamp_merge_wait().is_some(), "{label}: must report worker wait");
+
+        drop(hold_first);
+        while r.stamp.merge_pending() || r.has_pending_submission() {
+            assert!(Instant::now() < deadline, "{label}: colored finish did not settle");
+            complete(&r);
+            r.poll_pending(view).unwrap();
+            peak = peak.max(r.raster_tiers.raster.used());
+        }
+        complete(&r);
+        r.stamp.reclaim_completed();
+        while !pub_rev.host_backed() {
+            assert!(Instant::now() < deadline, "{label}: backing did not land");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(r.take_refused_stroke().is_none(), "{label}: unexpected refusal");
+        assert!(peak <= ceiling, "{label}: peak {peak} exceeded ceiling {ceiling}");
+        let pages = &r.paint_layers.iter().find(|l| l.id == tid).unwrap().pages;
+        assert!(!pages.iter().any(|p| p.coordinate == [0, 0]), "{label}: reused tile 0 must be cold");
+        assert!(pages.iter().any(|p| p.coordinate == [16, 0]), "{label}: final tile 16 must stay warm");
+        assert!(crate::test_support::max_error(&canonical_pixels(&mut r), &expected) < 1e-3, "{label}: pixels differed from reference");
+        for (mode, pool) in r.stamp.pools.iter().enumerate() {
+            if let Some(pool) = pool {
+                assert_eq!(pool.active_slots(), 0, "{label}: leaked slots in pool {mode}");
+            }
+        }
+
+        r.raster_tiers.raster.set_limit(saved_limit, 0);
+        paint_mut(&mut doc).raster = s1_rev.clone();
+        submit_settled(&mut r, FramePacket {
+            restore_rasters: &[(tid, s1_rev)],
+            ..packet(doc.scene(), extent)
+        });
+        assert_eq!(canonical_pixels(&mut r), before_s2, "{label}: undo must restore stroke 1");
+    }
+}

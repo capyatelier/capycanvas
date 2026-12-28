@@ -119,7 +119,7 @@ impl StampTestExt for StampEngine {
             && let Some(mut mcp) = self.merge_checkpoint.take()
                 && let Some(committed) = mcp.committed.take()
             {
-                self.retire_stroke(committed.stroke, Some(mcp.submission));
+                self.retire_stroke(committed.merging.stroke, Some(mcp.submission));
             }
         self.reconcile_pools();
         for pool in self.pools.iter_mut().flatten() {
@@ -586,8 +586,7 @@ fn cooperative_merge_cancellation_and_atomic_publication_error() {
     )
     .unwrap();
     assert!(r.stamp.merge_pending());
-    let layer = r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap();
-    layer.pages.retain(|p| p.coordinate != [5, 5]);
+    r.raster.as_mut().unwrap().targets.get_mut(&tid).unwrap().contents.select(Arc::new(layer_core::raster::RasterData::default()));
     let mut err = Ok(());
     while err.is_ok() && r.stamp.merge_pending() {
         complete(&r);
@@ -639,14 +638,14 @@ fn cooperative_merge_cancellation_and_atomic_publication_error() {
     )
     .unwrap();
     assert!(r2.stamp.merge_pending());
-    let selectors_before: Vec<([u32; 2], bool)> = r2
+    let ids_before: Vec<([u32; 2], usize)> = r2
         .paint_layers
         .iter()
         .find(|l| l.id == tid)
         .unwrap()
         .pages
         .iter()
-        .map(|p| (p.coordinate, p.active_secondary))
+        .map(|p| (p.coordinate, p.primary.allocation_identity()))
         .collect();
     let mut enc = submission::CommandEncoder::new(&r2.device, &Default::default());
     while r2.stamp.merge_pending() {
@@ -679,32 +678,32 @@ fn cooperative_merge_cancellation_and_atomic_publication_error() {
     )
     .unwrap();
     assert!(r2.stamp.merge_pending());
-    let selectors_mid: Vec<([u32; 2], bool)> = r2
+    let ids_mid: Vec<([u32; 2], usize)> = r2
         .paint_layers
         .iter()
         .find(|l| l.id == tid)
         .unwrap()
         .pages
         .iter()
-        .map(|p| (p.coordinate, p.active_secondary))
+        .map(|p| (p.coordinate, p.primary.allocation_identity()))
         .collect();
-    assert_ne!(selectors_mid, selectors_before);
+    assert_ne!(ids_mid, ids_before);
     let done = r2.stamp.merging.take().unwrap();
-    assert!(!done.staged_paint.is_empty());
+    assert!(!done.destinations.is_empty());
     r2.raster = None;
     let sub = done.stroke.last_submission.clone().unwrap();
     let commit_err = r2.commit_stamp_merge(done, sub);
     assert!(commit_err.is_err());
-    let selectors_after: Vec<([u32; 2], bool)> = r2
+    let ids_after: Vec<([u32; 2], usize)> = r2
         .paint_layers
         .iter()
         .find(|l| l.id == tid)
         .unwrap()
         .pages
         .iter()
-        .map(|p| (p.coordinate, p.active_secondary))
+        .map(|p| (p.coordinate, p.primary.allocation_identity()))
         .collect();
-    assert_eq!(selectors_after, selectors_mid);
+    assert_eq!(ids_after, ids_mid);
     complete(&r2);
     r2.stamp.reclaim_completed();
     assert_eq!(r2.stamp.active_slots(), 0);
@@ -2837,6 +2836,55 @@ fn multiply_glaze_overlapping_dabs_darken_per_dab_like_reference() {
 }
 
 #[test]
+fn a_finishing_stroke_makes_its_next_pages_before_the_card_is_done_with_the_last_ones() {
+    let extent = [3072u32, 1536];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+    let tid = target(&doc);
+    let style = stamp_style(BrushAccumulation::Flow, 0.9, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..72)
+        .map(|i| {
+            let center = [128.0 + (i % 12) as f32 * 256.0, 128.0 + (i / 12) as f32 * 256.0];
+            make_dab(center, 48.0, [0.2, 0.7, 0.4, 1.0], 0.85, 0.9)
+        })
+        .collect();
+    let batch = |start, end, count| make_batch(tid, 1, DabBatchKind::Persistent, start, end, 0, count, style.clone(), extent);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let live = FramePacket { dabs: &dabs, dab_batches: &[batch(true, false, 72)], ..packet(doc.scene(), extent) };
+    submit_ready(&mut r, live).unwrap();
+    complete(&r);
+    submit_ready(&mut r, FramePacket { dabs: &[], dab_batches: &[batch(false, true, 0)], ..packet(doc.scene(), extent) }).unwrap();
+
+    let ahead = |r: &WgpuRasterizer| {
+        let m = r.stamp.merging.as_ref().unwrap();
+        (m.destinations.len(), m.spare_destinations.iter().filter(|spare| spare.fresh).count(), m.spare_destinations.len())
+    };
+    assert_eq!(ahead(&r), (16, 56, 56), "pages of the next step are ready while the first one is on the card");
+    let prepared: Vec<_> =
+        r.stamp.merging.as_ref().unwrap().spare_destinations.iter().map(|spare| spare.surface.texture()).collect();
+
+    let step = |r: &mut WgpuRasterizer| {
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        assert!(r.step_stamp_merge(&mut encoder).unwrap());
+        encoder
+    };
+    let dropped = step(&mut r);
+    assert_eq!(ahead(&r), (32, 40, 40), "a step uses the pages that are ready");
+    drop(dropped);
+    r.reconcile_stamp_frame();
+    assert_eq!(ahead(&r), (16, 40, 56), "a dropped step gives its pages back as written ones");
+
+    let sent = step(&mut r);
+    r.uploads.finish(&sent);
+    sent.submit(&r.queue);
+    r.reconcile_stamp_frame();
+    assert_eq!(ahead(&r), (32, 40, 40), "only as many pages as the stroke still needs");
+    assert!(
+        r.stamp.merging.as_ref().unwrap().destinations[16..].iter().all(|d| prepared.contains(&d.surface.texture())),
+        "a step creates no pages of its own"
+    );
+}
+#[test]
 fn discarded_stamp_pen_up_and_merge_chunk_preserve_all_pages() {
     let extent = [3072u32, 1536];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
@@ -3017,6 +3065,99 @@ fn discarded_stamp_pen_up_and_merge_chunk_preserve_all_pages() {
         },
     );
     assert_eq!(canonical_pixels(&mut r_small), expected_small);
+
+    let cold_extent = [4608u32, 256];
+    let cold_color = DocumentColor::default();
+    let mut cold_doc = doc_with_color(cold_extent, cold_color);
+    let cold_tid = target(&cold_doc);
+    let cold_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let bg_dabs: Vec<Dab> = (0..18).map(|i| {
+        let col = if i % 2 == 0 { [0.1, 0.85, 0.2, 1.0] } else { [0.1, 0.2, 0.9, 1.0] };
+        make_dab([128.0 + i as f32 * 256.0, 128.0], 48.0, col, 1.0, 1.0)
+    }).collect();
+    let fg_dabs: Vec<Dab> = (0..18).map(|i| {
+        make_dab([128.0 + i as f32 * 256.0, 128.0], 40.0, [0.9, 0.1, 0.1, 0.45], 0.45, 1.0)
+    }).collect();
+    let mut r_seed = WgpuRasterizer::new_native_headless(cold_color).unwrap();
+    let bg_rev = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r_seed, FramePacket {
+        reset_layers: true, dabs: &bg_dabs,
+        dab_batches: &[make_batch(cold_tid, 1, DabBatchKind::Persistent, true, true, 0, 18, cold_style.clone(), cold_extent)],
+        stamp_publication: Some((cold_tid, &bg_rev)),
+        ..packet(cold_doc.scene(), cold_extent)
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !bg_rev.host_backed() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1)); }
+    paint_mut(&mut cold_doc).raster = bg_rev;
+
+    let mut r_cold_ref = WgpuRasterizer::new_native_headless(cold_color).unwrap();
+    let ref_pub = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r_cold_ref, FramePacket { reset_layers: true, ..packet(cold_doc.scene(), cold_extent) });
+    submit_settled(&mut r_cold_ref, FramePacket {
+        dabs: &fg_dabs,
+        dab_batches: &[make_batch(cold_tid, 2, DabBatchKind::Persistent, true, true, 0, 18, cold_style.clone(), cold_extent)],
+        stamp_publication: Some((cold_tid, &ref_pub)),
+        ..packet(cold_doc.scene(), cold_extent)
+    });
+    while !ref_pub.host_backed() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1)); }
+
+    let mut r_cold = WgpuRasterizer::new_native_headless(cold_color).unwrap();
+    let cold_view = packet(cold_doc.scene(), cold_extent).view;
+    submit_settled(&mut r_cold, FramePacket { reset_layers: true, ..packet(cold_doc.scene(), cold_extent) });
+    submit_ready(&mut r_cold, FramePacket {
+        dabs: &fg_dabs,
+        dab_batches: &[make_batch(cold_tid, 2, DabBatchKind::Persistent, true, false, 0, 18, cold_style.clone(), cold_extent)],
+        ..packet(cold_doc.scene(), cold_extent)
+    }).unwrap();
+    complete(&r_cold);
+    let cold_pub = layer_core::raster::RasterRevision::pending();
+    submit_ready(&mut r_cold, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(cold_tid, 2, DabBatchKind::Persistent, false, true, 0, 0, cold_style, cold_extent)],
+        stamp_publication: Some((cold_tid, &cold_pub)),
+        ..packet(cold_doc.scene(), cold_extent)
+    }).unwrap();
+    complete(&r_cold);
+    assert_eq!(r_cold.stamp.merging.as_ref().unwrap().next_page, MERGE_CHUNK_PAGES);
+    r_cold.paint_layers.iter_mut().find(|l| l.id == cold_tid).unwrap().pages.retain(|p| p.coordinate[0] < 16);
+    r_cold.source_tiles = std::cell::RefCell::new(crate::scene::sources::DecodedTiles::within(&r_cold.scene_tiers.display, cold_color.space));
+    r_cold.memory.invalidate_limits();
+    r_cold.refresh_memory_limits();
+    let upload_limit = r_cold.source_tiles.borrow().upload_limit();
+    let hold_uploads = r_cold.reserve_upload(residency::Class::Authored, upload_limit - crate::scene::sources::NORMALIZED_PAGE_BYTES).unwrap();
+    loop {
+        assert!(Instant::now() < deadline, "partial upload discard setup did not reach MergeWait::Upload");
+        let mut enc = submission::CommandEncoder::new(&r_cold.device, &wgpu::CommandEncoderDescriptor { label: Some("partial cold upload") });
+        match r_cold.step_stamp_merge(&mut enc) {
+            Ok(true) if r_cold.stamp.merging.as_ref().is_some_and(|m| matches!(m.wait, MergeWait::Upload)) => {
+                assert!(enc.has_work(), "first cold input must have uploaded into the discarded encoder");
+                assert_eq!(r_cold.stamp.merging.as_ref().unwrap().next_page, MERGE_CHUNK_PAGES);
+                drop(enc);
+                r_cold.reconcile_stamp_frame();
+                break;
+            }
+            Err(err) if err.is_preparation_pending() => {
+                drop(enc);
+                r_cold.reconcile_stamp_frame();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => panic!("unexpected step result before partial upload discard: {other:?}"),
+        }
+    }
+    drop(hold_uploads);
+    while r_cold.stamp.merge_pending() || r_cold.has_pending_submission() {
+        assert!(Instant::now() < deadline, "cold merge after partial upload discard did not finish");
+        complete(&r_cold);
+        r_cold.poll_pending(cold_view).unwrap();
+    }
+    while !cold_pub.host_backed() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1)); }
+    let (ref_data, got_data) = (ref_pub.try_data().unwrap().unwrap(), cold_pub.try_data().unwrap().unwrap());
+    for col in [16u32, 17] {
+        let key = layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [col, 0] };
+        let expected_px = ref_data.tiles[&key].wait_backing().unwrap().decode_on_worker().unwrap();
+        let actual_px = got_data.tiles[&key].wait_backing().unwrap().decode_on_worker().unwrap();
+        assert_eq!(actual_px, expected_px, "discarded partial cold upload corrupted tile {col}");
+    }
 }
 
 #[test]
@@ -4765,7 +4906,7 @@ fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_res
         .iter()
         .find(|p| p.coordinate == [0, 0])
         .unwrap();
-    assert!(touched.secondary.is_some(), "existing non-empty page must still allocate companion on second stroke");
+    assert!(touched.secondary.is_none(), "bounded stamp merge replaces companion allocation on existing pages too");
 
     let SourceTarget::Paint(handle) = tid else { unreachable!() };
     let blank = doc.artwork.paint.get(handle).unwrap().raster.clone();
@@ -18250,4 +18391,3173 @@ fn copy_pickups_shares_buckets_by_midpoint_and_keeps_canvas_one_to_one() {
     assert_eq!(run(6, 1), vec![(0, None), (0, None), (0, Some(0)), (0, None), (0, None), (0, None)]);
     assert_eq!(run(6, 3), vec![(0, Some(0)), (0, None), (1, Some(1)), (1, None), (2, Some(2)), (2, None)]);
     assert_eq!(run(4, 3), vec![(0, Some(0)), (0, None), (1, Some(1)), (2, Some(2))]);
+}
+
+#[test]
+fn stamp_finish_waits_for_held_transfer_switches_once_and_reads_cold_and_warm_tiles() {
+    let extent = [4352, 256];
+    let mut doc = doc_with_color(extent, DocumentColor::default());
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let row = |y: f32, color: [f32; 4]| -> Vec<Dab> {
+        (0..17).map(|c| make_dab([c as f32 * 256.0 + 128.0, y], 40.0, color, 1.0, 1.0)).collect()
+    };
+    let bg = row(128.0, [0.1, 0.75, 0.2, 1.0]);
+    let s1_rev = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true, dabs: &bg,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 17, style.clone(), extent)],
+        stamp_publication: Some((tid, &s1_rev)),
+        ..packet(doc.scene(), extent)
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !s1_rev.host_backed() {
+        assert!(Instant::now() < deadline, "stroke 1 did not back");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    paint_mut(&mut doc).raster = s1_rev.clone();
+    let before_s2 = canonical_pixels(&mut r);
+
+    let s2 = row(128.0, [0.9, 0.15, 0.1, 1.0]);
+    submit_ready(&mut r, FramePacket {
+        dabs: &s2,
+        dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 17, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let live_s2 = canonical_pixels(&mut r);
+
+    r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+    {
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+    let used = r.raster_tiers.raster.used();
+    let saved_limit = r.raster_tiers.raster.limit();
+    let finish_base = r.stamp_finish_need(tid, None) - r.stamp_source_reserve_bytes(tid, None);
+    r.raster_tiers.raster.set_limit(used + 2 * (25 * 1024 * 1024 - finish_base), 0);
+    let hold_first = r.prioritize_raster_presentation();
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+        stamp_publication: Some((tid, &pub_rev)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    while r.stamp.merging.as_ref().is_some_and(|m| m.next_page < 16) {
+        assert!(Instant::now() < deadline, "first 16 cold tiles did not encode");
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    {
+        let m = r.stamp.merging.as_ref().expect("17-tile stroke must still be merging");
+        assert_eq!(m.max_destinations, 16);
+        assert_eq!(m.next_page, 16);
+    }
+    assert!(pub_rev.try_data().is_none(), "tile 17 must wait before switching");
+    assert!(r.stamp_merge_wait().is_some(), "tile 17 must report a worker wait");
+    r.poll_pending(view).unwrap();
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 16);
+    assert!(pub_rev.try_data().is_none());
+
+    drop(hold_first);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !r.stamp.merging.as_ref().unwrap().destinations.iter().all(StagedDestination::reusable) || !r.stamp_merge_ready() {
+        assert!(Instant::now() < deadline, "first transfer did not back");
+        complete(&r);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let hold_last = r.prioritize_raster_presentation();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline, "switch did not finish");
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    assert!(pub_rev.try_data().is_some(), "final submission must switch once");
+    assert!(!pub_rev.host_backed(), "last transfer must remain held");
+    let pages = &r.paint_layers.iter().find(|l| l.id == tid).unwrap().pages;
+    assert!(!pages.iter().any(|p| p.coordinate == [0, 0]), "tile 0 must be cold after reuse");
+    assert!(pages.iter().any(|p| p.coordinate == [16, 0]), "tile 16 must stay warm while unbacked");
+    assert_eq!(pages.len(), 16);
+    assert!(crate::test_support::max_error(&canonical_pixels(&mut r), &live_s2) < 1e-3, "cold tile 0 and warm tiles 1..16 must read right");
+
+    paint_mut(&mut doc).raster = pub_rev.clone();
+    let s3 = [
+        make_dab([128.0, 128.0], 24.0, [0.1, 0.2, 0.95, 1.0], 0.6, 1.0),
+        make_dab([16.0 * 256.0 + 128.0, 128.0], 24.0, [0.1, 0.2, 0.95, 1.0], 0.6, 1.0),
+    ];
+    let s3_pub = layer_core::raster::RasterRevision::pending();
+    submit_ready(&mut r, FramePacket {
+        dabs: &s3,
+        dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, true, 0, 2, style, extent)],
+        stamp_publication: Some((tid, &s3_pub)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let after_s3 = canonical_pixels(&mut r);
+    let (p0, p16) = (pixel_at(&after_s3, extent[0], 128, 128), pixel_at(&after_s3, extent[0], 16 * 256 + 128, 128));
+    assert!((p0[0] - p16[0]).abs() < 2e-2 && (p0[2] - p16[2]).abs() < 2e-2 && p0[2] > 0.4, "paint over cold tile 0 and warm unbacked tile 16 must match: {p0:?} vs {p16:?}");
+
+    drop(hold_last);
+    while !pub_rev.host_backed() || !s3_pub.host_backed() {
+        assert!(Instant::now() < deadline, "last transfer did not back after release");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
+    paint_mut(&mut doc).raster = s1_rev.clone();
+    submit_settled(&mut r, FramePacket {
+        restore_rasters: &[(tid, s1_rev)],
+        ..packet(doc.scene(), extent)
+    });
+    assert_eq!(canonical_pixels(&mut r), before_s2, "undo after backing must restore predecessor exactly");
+}
+
+#[test]
+fn gouache_600px_over_several_windows_stays_under_live_paint_plus_one_window() {
+    let extent = [4096, 1024];
+    let doc = doc_with_color(extent, DocumentColor::default());
+    let tid = target(&doc);
+    let mut brush = default_brush(DefaultBrushPreset::OpaqueGouache);
+    brush.diameter = 600.0;
+    brush.grain = None;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let dabs: Vec<Dab> = (0..30).map(|i| {
+        let mut d = make_dab([320.0 + i as f32 * 120.0, 512.0], 300.0, [0.85, 0.25, 0.12, 1.0], 0.85, 0.9);
+        d.dilution = style.wet_mix.dilution;
+        d.material = [0.0, 0.8, 1.0, 0.0];
+        d
+    }).collect();
+
+    let mut ref_r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_ready(&mut ref_r, FramePacket {
+        reset_layers: true, dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&ref_r);
+    let touched = ref_r.stamp.committed_pages(tid, StrokeId(1)).unwrap().len();
+    assert!(touched >= 32, "600 px stroke should cover multiple windows, got {touched}");
+    let live_used = ref_r.raster_tiers.raster.used() - ref_r.stamp_finish_need(tid, None);
+    submit_settled(&mut ref_r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let expected = canonical_pixels(&mut ref_r);
+
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let window = 25 * 1024 * 1024;
+    let ceiling = live_used + window;
+    r.raster_tiers.raster.set_limit(ceiling, 0);
+    submit_ready(&mut r, FramePacket {
+        reset_layers: true, dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    assert!(r.take_refused_stroke().is_none(), "painting must reach its last stamp without refusal");
+    assert_eq!(r.stamp.committed_pages(tid, StrokeId(1)).unwrap().len(), touched);
+    let mut peak = r.raster_tiers.raster.used();
+
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+        stamp_publication: Some((tid, &pub_rev)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    assert!(r.stamp.merging.as_ref().is_some_and(|m| m.max_destinations < touched), "finish must span multiple windows");
+    peak = peak.max(r.raster_tiers.raster.used());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline, "600 px gouache finish did not settle");
+        complete(&r);
+        r.poll_pending(view).unwrap();
+        peak = peak.max(r.raster_tiers.raster.used());
+    }
+    complete(&r);
+    r.stamp.reclaim_completed();
+    peak = peak.max(r.raster_tiers.raster.used());
+    while !pub_rev.host_backed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(r.take_refused_stroke().is_none(), "must finish without refusal");
+    assert!(peak <= ceiling, "peak {peak} exceeded live paint ({live_used}) + one window ({window}) = {ceiling}");
+    assert!(crate::test_support::max_error(&canonical_pixels(&mut r), &expected) < 1e-3);
+}
+
+#[test]
+fn urgent_stamp_settlement_obeys_window_ceiling() {
+    let extent = [4096, 512];
+    let doc = doc_with_color(extent, DocumentColor::default());
+    let tid = target(&doc);
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..32).map(|i| {
+        make_dab([(i % 16) as f32 * 256.0 + 128.0, (i / 16) as f32 * 256.0 + 128.0], 40.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0)
+    }).collect();
+
+    let mut ref_r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_settled(&mut ref_r, FramePacket {
+        reset_layers: true, dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let expected = canonical_pixels(&mut ref_r);
+
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_ready(&mut r, FramePacket {
+        reset_layers: true, dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let live_used = r.raster_tiers.raster.used() - r.stamp_finish_need(tid, None);
+    let ceiling = live_used + 21 * 1024 * 1024;
+    r.raster_tiers.raster.set_limit(ceiling, 0);
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+        stamp_publication: Some((tid, &pub_rev)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    assert!(r.stamp.merging.as_ref().unwrap().max_destinations <= 16);
+    let mut peak = r.raster_tiers.raster.used();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.expedite_pending_merge();
+        r.poll_pending(view).unwrap();
+        peak = peak.max(r.raster_tiers.raster.used());
+    }
+    assert!(r.take_refused_stroke().is_none());
+    assert!(peak <= ceiling, "urgent settlement peak {peak} exceeded ceiling {ceiling}");
+    assert!(crate::test_support::max_error(&canonical_pixels(&mut r), &expected) < 1e-3);
+}
+
+#[test]
+fn offset_photo_empty_layer_mask_and_back_to_back_stroke_match_reference() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use crate::test_support::max_error;
+    let extent = [1536, 512];
+    let style = stamp_style(BrushAccumulation::Flow, 0.7, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..12).map(|i| {
+        make_dab([(i % 6) as f32 * 256.0 + 128.0, (i / 6) as f32 * 256.0 + 128.0], 50.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0)
+    }).collect();
+    let run_bounded = |doc: &Document, strokes: &[(&[Dab], DabBatch)], tight: bool| -> Vec<[f32; 4]> {
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+        if tight {
+            let used = r.raster_tiers.raster.used();
+            r.raster_tiers.raster.set_limit(used + 8 * 1024 * 1024, 0);
+        }
+        for (stroke_dabs, batch) in strokes {
+            submit_settled(&mut r, FramePacket { dabs: stroke_dabs, dab_batches: std::slice::from_ref(batch), ..packet(doc.scene(), extent) });
+        }
+        canonical_pixels(&mut r)
+    };
+
+    let mut photo_doc = paint_document(extent, "offset-photo");
+    let photo = rgba8_source([1600, 600], |x, y| [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8, 255]);
+    paint_mut(&mut photo_doc).base = Some(PaintBase { offset: [37, 53], ..PaintBase::new(photo.into()) });
+    let ptid = target(&photo_doc);
+    let pb = [(dabs.as_slice(), make_batch(ptid, 1, DabBatchKind::Persistent, true, true, 0, 12, style.clone(), extent))];
+    assert!(max_error(&run_bounded(&photo_doc, &pb, true), &run_bounded(&photo_doc, &pb, false)) < 1e-3, "offset photo");
+
+    let empty_doc = doc_with_color(extent, DocumentColor::default());
+    let etid = target(&empty_doc);
+    let eb = [(dabs.as_slice(), make_batch(etid, 1, DabBatchKind::Persistent, true, true, 0, 12, style.clone(), extent))];
+    assert!(max_error(&run_bounded(&empty_doc, &eb, true), &run_bounded(&empty_doc, &eb, false)) < 1e-3, "empty layer");
+
+    let mut mdoc = paint_document(extent, "mask");
+    paint_mut(&mut mdoc).base = Some(PaintBase::new(rgba8_source(extent, |_, _| [40, 180, 220, 255]).into()));
+    let mut mask = reveal_all(extent, [0; 2]);
+    mask.source.default_coverage = 0.0;
+    set_mask(&mut mdoc, mask);
+    let mtid = SourceTarget::Coverage(mask_snapshot(&mdoc).target);
+    let mb = [(dabs.as_slice(), make_batch(mtid, 1, DabBatchKind::Persistent, true, true, 0, 12, style.clone(), extent))];
+    assert!(max_error(&run_bounded(&mdoc, &mb, true), &run_bounded(&mdoc, &mb, false)) < 1e-3, "mask");
+
+    let dabs2: Vec<Dab> = (0..12).map(|i| {
+        make_dab([(i % 6) as f32 * 256.0 + 148.0, (i / 6) as f32 * 256.0 + 128.0], 45.0, [0.1, 0.25, 0.9, 1.0], 1.0, 1.0)
+    }).collect();
+    let two_strokes = [
+        (dabs.as_slice(), make_batch(etid, 1, DabBatchKind::Persistent, true, true, 0, 12, style.clone(), extent)),
+        (dabs2.as_slice(), make_batch(etid, 2, DabBatchKind::Persistent, true, true, 0, 12, style, extent)),
+    ];
+    assert!(max_error(&run_bounded(&empty_doc, &two_strokes, true), &run_bounded(&empty_doc, &two_strokes, false)) < 1e-3, "back to back strokes");
+}
+
+#[test]
+fn fitting_512px_stamp_stroke_makes_no_extra_submits_copies_or_dispatches() {
+    use layer_core::authored::{Occurrence, OccurrenceContent, PaintBase, PaintSource, RecordChange};
+    use layer_core::color::{ColorProfile, source::{SourceChannels, SourceImage, SourceInterpretation, rgba8_source}};
+    use layer_core::PortableId;
+
+    let make_stroke = |cols: u32, rows: u32, diameter: f32| -> (DabStyle, Vec<Dab>) {
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = diameter;
+        brush.grain = None;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let dabs = (0..rows).flat_map(|y| (0..cols).map(move |x| {
+            make_dab([x as f32 * 256.0 + 128.0, y as f32 * 256.0 + 128.0], 64.0, [0.85, 0.2, 0.15, 1.0], 0.9, 0.9)
+        })).collect();
+        (style, dabs)
+    };
+
+    for (cols, rows, diameter, cold, max_subs, max_resolve_passes, max_total_passes) in [
+        (4u32, 4u32, 512.0f32, false, 1u64, 1u64, 6u64),
+        (4, 4, 512.0, true, 2, 1, 20),
+        (9, 4, 512.0, false, 3, 2, 10),
+        (9, 4, 512.0, true, 6, 2, 46),
+        (9, 9, 2048.0, false, 5, 3, 18),
+        (9, 9, 2048.0, true, 11, 3, 98),
+    ] {
+        let pages = (cols * rows) as usize;
+        let extent = [cols * 256, rows * 256];
+        let (style, dabs) = make_stroke(cols, rows, diameter);
+        let mut doc = paint_document(extent, if cold { "cold-photo" } else { "warm-photo" });
+        paint_mut(&mut doc).base = Some(PaintBase::new(
+            rgba8_source(extent, |x, y| [(x % 251) as u8, (y % 241) as u8, 128, 255]).into(),
+        ));
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+        submit_ready(&mut r, FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        complete(&r);
+        let touched = r.stamp.committed_pages(tid, StrokeId(1)).unwrap().len();
+        assert_eq!(touched, pages, "case ({cols}x{rows}, cold={cold}) touched {touched} pages");
+        if cold {
+            r.source_tiles = std::cell::RefCell::new(crate::scene::sources::DecodedTiles::within(&r.scene_tiers.display, doc.composition().color.space));
+            r.memory.invalidate_limits();
+            r.refresh_memory_limits();
+        }
+
+        let before = crate::test_support::PassCounts::snapshot();
+        let restores_before = r.metrics.native_restore_submissions;
+        let _ = crate::test_support::take_stamp_merges();
+        let pub_rev = layer_core::raster::RasterRevision::pending();
+        let pen_up = FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            stamp_publication: Some((tid, &pub_rev)),
+            ..packet(doc.scene(), extent)
+        };
+        let view = packet(doc.scene(), extent).view;
+        submit_ready(&mut r, pen_up).unwrap();
+        if cold && pages == 16 {
+            let ready_or_recorded = r.stamp.merging.as_ref().and_then(|m| m.piece_inputs.as_ref())
+                .map_or(0, |(_, _, a)| a.pending().filter(|p| p.ready() || p.recorded()).count());
+            let in_flight = r.moving_decode.as_ref().map_or(0, |(_, q)| q.awaited()) + r.source_results.len();
+            assert!(ready_or_recorded + in_flight >= 16, "cold 16-page finish must queue independent reads in parallel, got ready={ready_or_recorded}, in_flight={in_flight}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while r.stamp.merge_pending() || r.has_pending_submission() {
+            assert!(Instant::now() < deadline, "({pages}, cold={cold}) timed out: {:?}", r.outstanding_terms());
+            r.wait_idle().unwrap();
+            r.poll_pending(view).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        r.wait_idle().unwrap();
+        let delta = crate::test_support::PassCounts::snapshot().delta(before);
+        let merges = crate::test_support::take_stamp_merges();
+        assert!(!r.stamp.merge_pending() && !r.has_pending_submission(), "({pages}, cold={cold}): must be settled");
+        assert!(pub_rev.try_data().is_some(), "({pages}, cold={cold}): published");
+        assert_eq!(r.metrics.native_restore_submissions - restores_before, 0, "({pages}, cold={cold}): zero restore copies");
+        assert_eq!(delta.texture_copies, 0, "({pages}, cold={cold}): zero texture copies");
+        assert_eq!(merges.len(), pages, "({pages}, cold={cold}): one resolve dispatch per page");
+        assert!(delta.submissions <= max_subs, "({pages}, cold={cold}): submissions {} > {max_subs}", delta.submissions);
+        assert!(delta.stamp_resolve_passes <= max_resolve_passes, "({pages}, cold={cold}): resolve passes {} > {max_resolve_passes}", delta.stamp_resolve_passes);
+        assert!(delta.total <= max_total_passes, "({pages}, cold={cold}): total passes {} > {max_total_passes}", delta.total);
+        if pages <= 36 {
+            let mut ref_r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+            submit_settled(&mut ref_r, FramePacket {
+                reset_layers: true, dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            });
+            assert!(crate::test_support::max_error(&canonical_pixels(&mut r), &canonical_pixels(&mut ref_r)) < 1e-3, "({pages}, cold={cold}): pixel mismatch");
+        }
+    }
+
+    let u16_extent = [256, 256];
+    let u16_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U16 };
+    let mut u16_doc = doc_with_color(u16_extent, u16_color);
+    let paint_tid = target(&u16_doc);
+    let interp = SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U16, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false };
+    let mut tiles = std::collections::BTreeMap::new();
+    tiles.insert([0, 0], Arc::new(layer_core::raster::TileBlob::encode(interp.descriptor(), &vec![0u8; 256 * 256 * 8]).unwrap()));
+    let photo16 = layer_core::Image::new(Arc::new(SourceImage { extent: u16_extent, resolution: None, interpretation: interp, tiles }));
+    let paint2 = u16_doc.artwork.paint.insert(PortableId::random(), PaintSource {
+        domain: u16_extent, raster: Default::default(), base: Some(PaintBase::new(photo16)), operations: Arc::default(),
+    }).unwrap();
+    let mut occ = Occurrence::new(OccurrenceContent::Paint(paint2), "hidden-u16-photo");
+    occ.visible = false;
+    let occ2 = u16_doc.artwork.occurrences.insert(PortableId::random(), occ).unwrap();
+    let stack = u16_doc.composition().result;
+    u16_doc.artwork.stacks.get_mut(stack).unwrap().entries.insert(0, occ2);
+    u16_doc.apply(layer_core::Edit::Stack(RecordChange { handle: stack, id: u16_doc.artwork.stacks.id(stack).unwrap(), value: u16_doc.artwork.stacks.get(stack).cloned() })).unwrap();
+    let mut r16 = WgpuRasterizer::new_native_headless(u16_color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dab = [make_dab([128.0, 128.0], 32.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0)];
+    submit_settled(&mut r16, FramePacket { reset_layers: true, ..packet(u16_doc.scene(), u16_extent) });
+    assert!(!r16.scene_pipelines.source.integer.ready(), "hidden U16 photo must not compile source.integer during load");
+    let pub16 = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r16, FramePacket {
+        dabs: &dab,
+        dab_batches: &[make_batch(paint_tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, u16_extent)],
+        stamp_publication: Some((paint_tid, &pub16)),
+        ..packet(u16_doc.scene(), u16_extent)
+    });
+    assert!(pub16.try_data().is_some());
+    assert!(!r16.scene_pipelines.source.integer.ready(), "unrelated hidden U16 photo must not trigger source.integer compilation on an empty layer stamp finish");
+}
+
+#[test]
+fn stamp_finish_waits_for_full_capture_worker_queue() {
+    let extent = [512, 256];
+    let mut doc = doc_with_color(extent, DocumentColor::default());
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let view = packet(doc.scene(), extent).view;
+    submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+
+    let fill_queue = |r: &mut WgpuRasterizer, doc: &mut layer_core::Document, first_id: u64| {
+        let mut revs = Vec::new();
+        for i in 0..15u64 {
+            let rev = layer_core::raster::RasterRevision::pending();
+            let d = [make_dab([128.0, 128.0], 24.0, [0.2 + 0.03 * i as f32, 0.4, 0.8, 1.0], 0.8, 1.0)];
+            submit_ready(r, FramePacket {
+                dabs: &d,
+                dab_batches: &[make_batch(tid, first_id + i, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+                stamp_publication: Some((tid, &rev)),
+                ..packet(doc.scene(), extent)
+            }).unwrap();
+            paint_mut(doc).raster = rev.clone();
+            revs.push(rev);
+        }
+        assert!(r.raster_ready(), "15 held stamp captures must leave pen-down open");
+        assert!(!r.raster_can_accept(1), "15 held captures must fill the stamp worker queue");
+        revs
+    };
+
+    let submit_unblocked = |r: &mut WgpuRasterizer, frame: FramePacket<'_>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            r.poll_pending(frame.view).unwrap();
+            match r.submit_when_ready(frame, None) {
+                std::task::Poll::Ready(res) => { res.unwrap(); break; }
+                std::task::Poll::Pending => {
+                    assert!(Instant::now() < deadline, "submit_unblocked timed out: {:?}", r.outstanding_terms());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    };
+
+    let hold_flush = r.prioritize_raster_presentation();
+    let held1 = fill_queue(&mut r, &mut doc, 1);
+    let two_tiles = [
+        make_dab([128.0, 128.0], 30.0, [0.9, 0.15, 0.1, 1.0], 1.0, 1.0),
+        make_dab([384.0, 128.0], 30.0, [0.1, 0.85, 0.2, 1.0], 1.0, 1.0),
+    ];
+    submit_unblocked(&mut r, FramePacket {
+        dabs: &two_tiles,
+        dab_batches: &[make_batch(tid, 17, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    complete(&r);
+    let live_two = canonical_pixels(&mut r);
+
+    {
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+    let saved_limit = r.raster_tiers.raster.limit();
+    r.raster_tiers.raster.set_limit(r.raster_tiers.raster.used(), 0);
+    let pub17 = layer_core::raster::RasterRevision::pending();
+    submit_unblocked(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 17, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+        stamp_publication: Some((tid, &pub17)),
+        ..packet(doc.scene(), extent)
+    });
+    complete(&r);
+    assert!(r.stamp.merge_pending(), "window flush must wait while worker queue is full");
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 1);
+    assert!(pub17.try_data().is_none());
+    assert!(r.stamp_merge_wait().is_some());
+    r.poll_pending(view).unwrap();
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 1);
+
+    drop(hold_flush);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline, "two-tile merge did not finish after worker drained");
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    assert!(matches!(pub17.try_data(), Some(Ok(_))), "two-tile publication failed: {:?}", pub17.try_data());
+    while !pub17.host_backed() || held1.iter().any(|rev| !rev.host_backed()) {
+        assert!(Instant::now() < deadline, "two-tile backing did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(crate::test_support::max_error(&canonical_pixels(&mut r), &live_two) < 1e-3);
+    paint_mut(&mut doc).raster = pub17;
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
+
+    let hold_commit = r.prioritize_raster_presentation();
+    let held2 = fill_queue(&mut r, &mut doc, 18);
+    let one_tile = [make_dab([384.0, 128.0], 24.0, [0.15, 0.25, 0.95, 1.0], 1.0, 1.0)];
+    let pub34 = layer_core::raster::RasterRevision::pending();
+    submit_unblocked(&mut r, FramePacket {
+        dabs: &one_tile,
+        dab_batches: &[make_batch(tid, 34, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+        stamp_publication: Some((tid, &pub34)),
+        ..packet(doc.scene(), extent)
+    });
+    complete(&r);
+    assert!(r.stamp.merge_pending(), "final commit must wait while worker queue is full");
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 1);
+    assert!(pub34.try_data().is_none());
+    assert!(r.stamp_merge_wait().is_some());
+    r.poll_pending(view).unwrap();
+    assert!(r.stamp.merge_pending());
+
+    drop(hold_commit);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline, "final commit did not finish after worker drained");
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    assert!(matches!(pub34.try_data(), Some(Ok(_))), "final publication failed: {:?}", pub34.try_data());
+    while !pub34.host_backed() || held2.iter().any(|rev| !rev.host_backed()) {
+        assert!(Instant::now() < deadline, "final backing did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn stamp_backing_error_between_windows_rejects_stroke_and_keeps_canvas_running() {
+    use layer_core::Point;
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue,
+    };
+
+    let extent = [4352u32, 256];
+    let color = DocumentColor::default();
+    let zoom = 0.25f32;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
+    };
+
+    let mut doc = doc_with_color(extent, color);
+    let owner = doc.scene().order()[0];
+    let tid = target(&doc);
+    doc.working.occurrence = Some(owner);
+    doc.working.target = Some(tid);
+    let (mut input, consumer) = input_queue(512);
+    let r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 48.0;
+    brush.grain = None;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.1, 0.75, 0.2, 1.0];
+    engine.set_brush(brush.clone()).unwrap();
+    engine.render_frame().unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+
+    let mut seq = 1u64;
+    let mut ts = 10_000_000u64;
+    let push_stroke = |engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut layer_engine::InputProducer<PenEvent>, seq: &mut u64, ts: &mut u64, xs: &[f32], lift: bool| {
+        for (i, &x) in xs.iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else if lift && i + 1 == xs.len() { PenPhase::Up } else { PenPhase::Move };
+            input.push(PenEvent {
+                device_id: 1, sequence: *seq, timestamp_ns: *ts, view_revision: 0, phase, tool: ToolKind::Pen,
+                surface_position: Point { x: x * zoom, y: 128.0 * zoom },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+            }).unwrap();
+            *seq += 1; *ts += 10_000_000;
+            while engine.has_pending_input() {
+                engine.render_frame_at(*ts).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+        }
+    };
+
+    let across: Vec<f32> = (0..17).map(|i| 128.0 + i as f32 * 256.0).collect();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &across, true);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine.undo_len() < 1 || !engine.document().target_raster(tid).unwrap().host_backed() {
+        assert!(Instant::now() < deadline, "stroke 1 did not publish");
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let cp1 = engine.checkpoint();
+    let before_s2 = canonical_pixels(engine.backend_mut());
+
+    brush.color_rgba_linear = [0.9, 0.15, 0.1, 1.0];
+    engine.set_brush(brush.clone()).unwrap();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &across, false);
+    let used_before_limit = engine.backend().raster_tiers.raster.used();
+    let finish_min = engine.backend().stamp_finish_need(tid, None);
+    let finish_base = finish_min - engine.backend().stamp_source_reserve_bytes(tid, None);
+    engine.backend_mut().paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+    {
+        let b = engine.backend_mut();
+        let mut enc = submission::CommandEncoder::new(&b.device, &Default::default());
+        b.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+    let used = engine.backend().raster_tiers.raster.used();
+    let saved_limit = engine.backend().raster_tiers.raster.limit();
+    engine.backend().raster_tiers.raster.set_limit(used + 2 * (25 * 1024 * 1024 - finish_base), 0);
+
+    let hold_first = engine.backend().prioritize_raster_presentation();
+    input.push(PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: 0, phase: PenPhase::Up, tool: ToolKind::Pen,
+        surface_position: Point { x: 4224.0 * zoom, y: 128.0 * zoom },
+        pressure: 0.0, tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+    }).unwrap();
+    seq += 1; ts += 10_000_000;
+    while engine.has_pending_input() {
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    while engine.backend().stamp.merging.as_ref().is_some_and(|m| m.next_page < 16) {
+        assert!(Instant::now() < deadline, "window 1 did not encode");
+        engine.backend_mut().wait_idle().unwrap();
+        engine.backend_mut().poll_pending(fit_view).unwrap();
+    }
+    engine.backend_mut().wait_idle().unwrap();
+    {
+        let m = engine.backend().stamp.merging.as_ref().expect("window 2 must wait while window 1 is held");
+        assert_eq!(m.max_destinations, 16);
+        assert_eq!(m.next_page, 16);
+        let _ = m.destinations[0].tile.as_ref().unwrap().fail(layer_core::raster::RasterFailure::Failed("window 1 save failed".into()));
+    }
+    engine.backend().raster.as_ref().unwrap().set_backing_error(Some("window 1 save failed".into()));
+    engine.backend_mut().poll_pending(fit_view).expect("recoverable backing error between windows must not stop the canvas");
+    drop(hold_first);
+    ts += 10_000_000;
+    engine.render_frame_at(ts).expect("canvas must keep running after backing error");
+    engine.backend_mut().wait_idle().unwrap();
+
+    let failures = engine.take_stamp_failures();
+    assert_eq!(failures.len(), 1, "rejection notice must appear once: {failures:?}");
+    assert!(failures[0].contains("window 1 save failed"), "notice must name failure: {failures:?}");
+    assert!(!engine.backend().stamp.merge_pending());
+    assert!(!engine.backend().has_pending_submission());
+    assert_eq!(engine.checkpoint(), cp1);
+    assert_eq!(engine.undo_len(), 1);
+    assert_eq!(engine.redo_len(), 0);
+    assert_eq!(canonical_pixels(engine.backend_mut()), before_s2, "document and canvas must keep stroke 1 pixels");
+    for m in 0..StorageMode::COUNT {
+        if let Some(pool) = &engine.backend().stamp.pools[m] {
+            assert_eq!(pool.active_slots(), 0, "failed merge leaked slots in pool {m}");
+        }
+    }
+    assert!(engine.backend().raster_tiers.raster.used() <= used_before_limit + 2 * 1024 * 1024, "failed merge leaked raster budget");
+
+    engine.backend().raster_tiers.raster.set_limit(saved_limit, 0);
+    brush.color_rgba_linear = [0.1, 0.2, 0.95, 1.0];
+    engine.set_brush(brush).unwrap();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &[128.0, 256.0, 384.0], true);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine.undo_len() < 2 || !engine.document().target_raster(tid).unwrap().host_backed() {
+        assert!(Instant::now() < deadline, "next stroke after recovery did not publish");
+        ts += 10_000_000;
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(engine.take_stamp_failures().is_empty());
+    let after_s3 = canonical_pixels(engine.backend_mut());
+    let left = pixel_at(&after_s3, extent[0], 128, 128);
+    let right = pixel_at(&after_s3, extent[0], 4224, 128);
+    assert!(left[2] > 0.6 && left[0] < 0.2, "next stroke must paint blue at left: {left:?}");
+    assert!(right[1] > 0.5 && right[0] < 0.2, "earlier green stroke must remain at right: {right:?}");
+
+    let hold_stop = engine.backend().prioritize_raster_presentation();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &across, false);
+    engine.backend_mut().paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+    {
+        let b = engine.backend_mut();
+        let mut enc = submission::CommandEncoder::new(&b.device, &Default::default());
+        b.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+    let stop_used = engine.backend().raster_tiers.raster.used();
+    engine.backend().raster_tiers.raster.set_limit(stop_used + 2 * (25 * 1024 * 1024 - finish_base), 0);
+    input.push(PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: 0, phase: PenPhase::Up, tool: ToolKind::Pen,
+        surface_position: Point { x: 4224.0 * zoom, y: 128.0 * zoom },
+        pressure: 0.0, tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+    }).unwrap();
+    ts += 10_000_000;
+    while engine.has_pending_input() {
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    while engine.backend().stamp.merging.as_ref().is_some_and(|m| m.next_page < 16) {
+        assert!(Instant::now() < deadline, "stopped test window 1 did not encode");
+        engine.backend_mut().wait_idle().unwrap();
+        engine.backend_mut().poll_pending(fit_view).unwrap();
+    }
+    engine.backend_mut().wait_idle().unwrap();
+    let _ = engine.backend().stamp.merging.as_ref().unwrap().destinations[0].tile.as_ref().unwrap()
+        .fail(layer_core::raster::RasterFailure::Stopped("device lost".into()));
+    assert!(matches!(engine.backend_mut().poll_pending(fit_view), Err(GpuRasterError::Effect(ref msg)) if msg.contains("device lost")));
+    drop(hold_stop);
+}
+
+#[test]
+fn failed_stored_tile_in_later_window_rejects_stroke_once_and_keeps_canvas_running() {
+    use layer_core::Point;
+    use layer_core::raster::{RasterPlane, TileKey};
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue,
+    };
+    use layer_render::CanvasRenderer;
+
+    let extent = [4352u32, 256];
+    let color = DocumentColor::default();
+    let zoom = 0.25f32;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform { revision: 0, surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0] };
+
+    let mut doc = doc_with_color(extent, color);
+    let owner = doc.scene().order()[0];
+    let tid = target(&doc);
+    doc.working.occurrence = Some(owner);
+    doc.working.target = Some(tid);
+    let (mut input, consumer) = input_queue(512);
+    let r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 48.0;
+    brush.grain = None;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.1, 0.75, 0.2, 1.0];
+    engine.set_brush(brush.clone()).unwrap();
+
+    let mut seq = 1u64;
+    let mut ts = 10_000_000u64;
+    let step = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        engine.backend_mut().poll_startup().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        engine.render_frame_at(*ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        *ts += 10_000_000;
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            step(engine, ts);
+            if engine.backend().artwork_frame.is_some()
+                && !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !engine.backend().has_pending_submission()
+                && !engine.backend().stamp.merge_pending()
+                && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "did not settle: {:?}", engine.backend().outstanding_terms());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let push_stroke = |engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut layer_engine::InputProducer<PenEvent>, seq: &mut u64, ts: &mut u64, xs: &[f32], lift: bool| {
+        for (i, &x) in xs.iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else if lift && i + 1 == xs.len() { PenPhase::Up } else { PenPhase::Move };
+            input.push(PenEvent {
+                device_id: 1, sequence: *seq, timestamp_ns: *ts, view_revision: 0, phase, tool: ToolKind::Pen,
+                surface_position: Point { x: x * zoom, y: 128.0 * zoom },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+            }).unwrap();
+            *seq += 1; *ts += 10_000_000;
+            while engine.has_pending_input() {
+                engine.render_frame_at(*ts).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+        }
+    };
+
+    settle(&mut engine, &mut ts);
+    let across: Vec<f32> = (0..17).map(|i| 128.0 + i as f32 * 256.0).collect();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &across, true);
+    settle(&mut engine, &mut ts);
+    let rev1 = engine.document().target_raster(tid).unwrap().clone();
+    let cp1 = engine.checkpoint();
+    let blob16 = rev1.try_data().unwrap().unwrap().tiles[&TileKey { plane: RasterPlane::Color, coordinate: [16, 0] }]
+        .wait_backing().unwrap();
+
+    brush.color_rgba_linear = [0.9, 0.15, 0.1, 1.0];
+    engine.set_brush(brush.clone()).unwrap();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &across, false);
+    engine.backend_mut().paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.retain(|p| p.coordinate != [16, 0]);
+    let space = engine.document().composition().color.space;
+    let display = engine.backend().scene_tiers.display.clone();
+    engine.backend_mut().source_tiles = std::cell::RefCell::new(crate::scene::sources::DecodedTiles::within(&display, space));
+    engine.backend_mut().memory.invalidate_limits();
+    engine.backend_mut().refresh_memory_limits();
+    engine.backend_mut().set_preparation_wake(Arc::new(|| {}));
+    engine.backend_mut().failed_raster_tiles.push((Arc::downgrade(&blob16), space, space, "tile 16 decode failed".into()));
+
+    input.push(PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: 0, phase: PenPhase::Up, tool: ToolKind::Pen,
+        surface_position: Point { x: 4224.0 * zoom, y: 128.0 * zoom },
+        pressure: 0.0, tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+    }).unwrap();
+    seq += 1; ts += 10_000_000;
+    while engine.has_pending_input() {
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    assert!(engine.backend().stamp.merge_pending(), "window 1 should finish leaving tile 16 for window 2");
+    assert_eq!(engine.backend().stamp.merging.as_ref().unwrap().next_page, 16);
+
+    let mut rejected = Vec::new();
+    for _ in 0..40 {
+        rejected.extend(engine.take_stamp_failures());
+        if !rejected.is_empty() && !engine.has_pending_document_edits() && !engine.backend().has_pending_submission() && !engine.backend().stamp.merge_pending() && engine.backend().next_frame() == layer_render::FrameDemand::Wait {
+            break;
+        }
+        step(&mut engine, &mut ts);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(rejected.len(), 1, "failed stored tile in window 2 must reject once, got {rejected:?}; terms={:?}", engine.backend().outstanding_terms());
+    assert!(rejected[0].contains("tile 16 decode failed"), "notice must name tile 16 failure: {rejected:?}");
+    assert_eq!(engine.document().target_raster(tid).unwrap().identity(), rev1.identity());
+    assert_eq!(engine.checkpoint(), cp1);
+    assert_eq!(engine.undo_len(), 1);
+    assert!(!engine.backend().has_stamp_overlay(tid));
+    assert!(!engine.backend().stamp.merge_pending());
+    assert!(!engine.backend().has_pending_submission());
+    assert_eq!(engine.backend().next_frame(), layer_render::FrameDemand::Wait, "canvas must not stay busy: {:?}", engine.backend().outstanding_terms());
+    for _ in 0..3 {
+        step(&mut engine, &mut ts);
+        assert!(engine.take_stamp_failures().is_empty(), "failure notice must only fire once");
+        assert_eq!(engine.backend().next_frame(), layer_render::FrameDemand::Wait, "canvas must remain idle: {:?}", engine.backend().outstanding_terms());
+    }
+
+    brush.color_rgba_linear = [0.1, 0.2, 0.95, 1.0];
+    engine.set_brush(brush).unwrap();
+    push_stroke(&mut engine, &mut input, &mut seq, &mut ts, &[128.0, 256.0, 384.0], true);
+    settle(&mut engine, &mut ts);
+    assert!(engine.take_stamp_failures().is_empty());
+    assert_eq!(engine.undo_len(), 2);
+    assert_ne!(engine.document().target_raster(tid).unwrap().identity(), rev1.identity());
+}
+
+#[test]
+fn second_stamp_stroke_paints_after_300_page_first_stroke_while_worker_is_held() {
+    use crate::layer_tests::placement::{paint_document, target};
+    use layer_core::{
+        DefaultBrushPreset, DeviceMemoryFacts, MemoryBudget, MemoryFacts, Point, default_brush,
+    };
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue,
+    };
+    use layer_render::CanvasRenderer;
+    use std::time::{Duration, Instant};
+
+    let extent = [5120u32, 3840];
+    let zoom = 0.125f32;
+    let mut doc = paint_document(extent, "Wide");
+    let working = doc.scene().order()[0];
+    let tid = target(&doc);
+    doc.working.occurrence = Some(working);
+    doc.working.target = Some(tid);
+    let view = layer_render::ViewState {
+        width_px: (extent[0] as f32 * zoom) as u32,
+        height_px: (extent[1] as f32 * zoom) as u32,
+        document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+    };
+    let inv = ViewTransform { revision: 0, surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0] };
+    let (mut input, consumer) = input_queue(512);
+    let budget = MemoryBudget::with_facts(MemoryFacts {
+        host_default_bytes: Some(4 << 30),
+        override_bytes: Some(4 << 30),
+        ..Default::default()
+    });
+    let facts = DeviceMemoryFacts { budget_bytes: Some(4 << 30), unified: true, ..Default::default() };
+    let r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+
+    let mut seq = 1u64;
+    let mut ts = 10_000_000u64;
+    let step = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        engine.backend_mut().poll_startup().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        engine.render_frame_at(*ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        *ts += 10_000_000;
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            step(engine, ts);
+            if engine.backend().artwork_frame.is_some()
+                && !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !engine.backend().has_pending_submission()
+                && !engine.backend().stamp.merge_pending()
+                && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "did not settle: {:?}", engine.backend().outstanding_terms());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let push_point = |input: &mut layer_engine::InputProducer<PenEvent>,
+                      seq: &mut u64,
+                      ts: &mut u64,
+                      phase: PenPhase,
+                      x: f32,
+                      y: f32| {
+        input.push(PenEvent {
+            device_id: 1,
+            sequence: *seq,
+            timestamp_ns: *ts,
+            view_revision: 0,
+            phase,
+            tool: ToolKind::Pen,
+            surface_position: Point { x: x * zoom, y: y * zoom },
+            pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            flags: SampleFlags::PRIMARY,
+        }).unwrap();
+        *seq += 1;
+        *ts += 10_000_000;
+    };
+
+    settle(&mut engine, &mut ts);
+    let rev0_id = engine.document().target_raster(tid).unwrap().identity();
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 780.0;
+    brush.grain = None;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.9, 0.15, 0.1, 1.0];
+    engine.set_brush(brush.clone()).unwrap();
+
+    let rows = [256.0f32, 1024.0, 1792.0, 2560.0, 3328.0];
+    let mut first = true;
+    for (row_idx, &y) in rows.iter().enumerate() {
+        let mut xs: Vec<f32> = (0..=16).map(|i| 160.0 + i as f32 * 300.0).collect();
+        if row_idx % 2 == 1 {
+            xs.reverse();
+        }
+        for x in xs {
+            push_point(&mut input, &mut seq, &mut ts, if first { PenPhase::Down } else { PenPhase::Move }, x, y);
+            first = false;
+            while engine.has_pending_input() {
+                engine.render_frame_at(ts).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                ts += 10_000_000;
+            }
+        }
+    }
+    let stroke1_pages = engine.backend().stamp.active.as_ref().expect("first stroke active").committed_pages.len();
+    assert_eq!(stroke1_pages, 300, "first stroke must cover 300 pages");
+    let stroke1_id = engine.backend().stamp.active.as_ref().unwrap().stroke_id;
+
+    let hold_worker = engine.backend().prioritize_raster_presentation();
+    push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 4960.0, 3328.0);
+    while engine.has_pending_input() {
+        step(&mut engine, &mut ts);
+    }
+    brush.diameter = 48.0;
+    brush.color_rgba_linear = [0.1, 0.2, 0.95, 1.0];
+    engine.set_brush(brush).unwrap();
+    push_point(&mut input, &mut seq, &mut ts, PenPhase::Down, 256.0, 256.0);
+    push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 384.0, 256.0);
+
+    let mut stale_turns = 0usize;
+    let mut last_cursor = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        step(&mut engine, &mut ts);
+        if engine.backend().stamp.active.as_ref().is_some_and(|a| a.stroke_id != stroke1_id && !a.committed_pages.is_empty()) {
+            break;
+        }
+        let cursor = engine.backend().stamp.merging.as_ref().map_or(usize::MAX, |m| m.next_page);
+        if cursor == last_cursor {
+            stale_turns += 1;
+            if stale_turns >= 12 {
+                break;
+            }
+        } else {
+            last_cursor = cursor;
+            stale_turns = 0;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let backend_rev1 = engine.backend().raster.as_ref().unwrap().targets[&tid].revision.clone();
+    assert!(
+        engine.backend().stamp.active.as_ref().is_some_and(|a| a.stroke_id != stroke1_id && !a.committed_pages.is_empty()),
+        "second stroke must paint its first dabs while worker is held \
+         (merge_pending={}, next_page={:?}, max_destinations={:?}, raster_ready={}, rev1_backed={})",
+        engine.backend().stamp.merge_pending(),
+        engine.backend().stamp.merging.as_ref().map(|m| m.next_page),
+        engine.backend().stamp.merging.as_ref().map(|m| m.max_destinations),
+        engine.backend().raster_ready(),
+        backend_rev1.host_backed(),
+    );
+    assert!(!engine.backend().stamp.merge_pending());
+    assert!(engine.backend().raster_ready(), "finished stroke must leave pen-down open");
+    assert!(engine.backend().raster_can_accept((240 - 75) << 20));
+    assert!(!engine.backend().raster_can_accept(((240 - 75) << 20) + 1));
+    assert_ne!(backend_rev1.identity(), rev0_id, "first stroke must have switched to its new revision before second stroke paints");
+    assert!(matches!(backend_rev1.try_data(), Some(Ok(_))), "first stroke must have published its tile index before second stroke paints");
+    assert!(!backend_rev1.host_backed(), "worker must still be held when second stroke paints its first dabs");
+
+    drop(hold_worker);
+    push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 384.0, 256.0);
+    settle(&mut engine, &mut ts);
+    assert!(engine.take_stamp_failures().is_empty());
+    assert_eq!(engine.metrics().stroke_memory_refusals, 0);
+    assert_eq!(engine.undo_len(), 2);
+    assert!(engine.document().target_raster(tid).unwrap().host_backed());
+}
+
+#[test]
+fn a_finishing_stroke_steps_through_what_is_free_instead_of_page_by_page_under_a_low_cache_limit() {
+    let [window, _] = finish_windows_under_a_low_cache_limit(1367, 1367);
+    assert!(window >= 32, "{window} of 64 pages at a time although {} MiB are free above the reserve", 1367 - 1024);
+}
+
+#[test]
+fn a_finishing_stroke_takes_larger_steps_once_memory_frees_up() {
+    let [first, widest] = finish_windows_under_a_low_cache_limit(939, 1367);
+    assert!(first < 8, "a stroke that ends below the reserve starts in small steps: {first}");
+    assert!(widest >= 32, "the finish stays at {widest} of 64 pages at a time although memory freed up");
+}
+
+fn finish_windows_under_a_low_cache_limit(at_lift: u64, later: u64) -> [usize; 2] {
+    use layer_core::{DeviceMemoryFacts, MemoryBudget, MemoryClass, MemoryFacts, MemoryOwnerKind, MemoryReport};
+    const MIB: u64 = 1 << 20;
+    let extent = [2048u32, 2048];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+    let tid = target(&doc);
+    let facts = MemoryFacts { total_bytes: Some(7939 * MIB), available_bytes: Some(at_lift * MIB), ..Default::default() };
+    let budget = MemoryBudget::with_facts(facts);
+    let device = DeviceMemoryFacts { budget_bytes: Some(3969 * MIB), unified: true, ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(color, device, budget.clone()).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..64)
+        .map(|i| make_dab([(i % 8) as f32 * 256.0 + 128.0, (i / 8) as f32 * 256.0 + 128.0], 32.0, [0.85, 0.2, 0.15, 1.0], 1.0, 1.0))
+        .collect();
+    submit_ready(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+
+    let other = budget.register_owner(MemoryOwnerKind::Other, MemoryClass::Pinned, Some(budget.snapshot().devices[0].device));
+    r.publish_memory();
+    budget.flush_reports();
+    let held = budget.ram_limit_bytes().saturating_sub(budget.snapshot().ram_physical_bytes).saturating_sub(24 * MIB);
+    other.report(MemoryReport { gpu_bytes: held, pinned_gpu_bytes: held, ..Default::default() });
+    budget.flush_reports();
+    budget.update_ram(facts, 1_000);
+    r.memory.invalidate_limits();
+    r.refresh_memory_limits();
+    let low = budget.ram_limit_bytes();
+    let headroom = r.raster_tiers.raster.headroom(crate::residency::Class::Authored);
+    assert!(headroom < 48 * MIB, "the limit must leave no room for the whole stroke: {headroom}");
+
+    let published = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+        stamp_publication: Some((tid, &published)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    let window = |r: &WgpuRasterizer| r.stamp.merging.as_ref().map(|merging| merging.max_destinations);
+    let first = window(&r).unwrap_or(64);
+    let mut widest = first;
+    let risen = budget.ram_limit_bytes();
+    assert!(risen <= low + (at_lift.saturating_sub(1024)) * MIB);
+    for now_ms in [2_000, 3_000, 4_000] {
+        budget.update_ram(MemoryFacts { available_bytes: Some(later * MIB), ..facts }, now_ms);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while r.stamp.merge_pending() || r.has_pending_submission() || !published.host_backed() {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.poll_pending(view).unwrap();
+        widest = widest.max(window(&r).unwrap_or(0));
+    }
+    [first, widest]
+}
+
+#[test]
+fn stamp_window_grows_into_half_fresh_headroom_without_eviction_and_respects_worker_tail_limit() {
+    let extent = [2048u32, 2048];
+    let f32_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let mut doc = doc_with_color(extent, f32_color);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(f32_color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..64)
+        .map(|i| make_dab([(i % 8) as f32 * 256.0 + 128.0, (i / 8) as f32 * 256.0 + 128.0], 32.0, [0.85, 0.2, 0.15, 1.0], 1.0, 1.0))
+        .collect();
+    let pub_warm = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &dabs[..16],
+        dab_batches: &[make_batch(tid, 10, DabBatchKind::Persistent, true, true, 0, 16, style.clone(), extent)],
+        stamp_publication: Some((tid, &pub_warm)),
+        ..packet(doc.scene(), extent)
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pub_warm.host_backed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    paint_mut(&mut doc).raster = pub_warm;
+
+    submit_ready(&mut r, FramePacket {
+        dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let paint_pages_before = r.paint_layers.iter().find(|l| l.id == tid).unwrap().pages.len();
+    assert_eq!(paint_pages_before, 16, "16 warm evictable paint pages must be resident before pen-up");
+    let display_before = r.scene_tiers.display.used();
+    let used_before = r.raster_tiers.raster.used();
+    let saved_limit = r.raster_tiers.raster.limit();
+    let fresh = 24 * 1024 * 1024;
+    r.raster_tiers.raster.set_limit(used_before + fresh, 0);
+    let pub_tight = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+        stamp_publication: Some((tid, &pub_tight)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    let peak_tight = r.raster_tiers.raster.used();
+    let tight_k = r.stamp.merging.as_ref().expect("tight 64-page F32 stroke must merge in windows").max_destinations;
+    assert!(tight_k > 1 && tight_k < 64, "continuous half-headroom window must shrink smoothly: K={tight_k}");
+    assert!(
+        peak_tight <= used_before + fresh / 2,
+        "optional window must stay within half of fresh headroom ({peak_tight} > {} + {})",
+        used_before,
+        fresh / 2,
+    );
+    assert_eq!(
+        r.paint_layers.iter().find(|l| l.id == tid).unwrap().pages.len(),
+        paint_pages_before,
+        "optional window admission must not evict warm paint pages",
+    );
+    assert!(
+        r.scene_tiers.display.used() >= display_before,
+        "optional window admission must not trim display pages ({} < {display_before})",
+        r.scene_tiers.display.used(),
+    );
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    while !pub_tight.host_backed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    paint_mut(&mut doc).raster = pub_tight;
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
+
+    submit_ready(&mut r, FramePacket {
+        dabs: &dabs[..4],
+        dab_batches: &[make_batch(tid, 11, DabBatchKind::Persistent, true, false, 0, 4, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let zero_headroom_used = r.raster_tiers.raster.used();
+    r.raster_tiers.raster.set_limit(zero_headroom_used, 0);
+    let pub_zero = layer_core::raster::RasterRevision::pending();
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 11, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+        stamp_publication: Some((tid, &pub_zero)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    assert_eq!(
+        r.stamp.merging.as_ref().expect("zero-headroom 4-page stroke must shrink to K=1").max_destinations,
+        1,
+        "zero fresh headroom must shrink window down to one page",
+    );
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    while !pub_zero.host_backed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    paint_mut(&mut doc).raster = pub_zero;
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
+
+    let hold = r.prioritize_raster_presentation();
+    let mut held_revs = Vec::new();
+    for i in 0..3u64 {
+        let rev = layer_core::raster::RasterRevision::pending();
+        submit_ready(&mut r, FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 2 + i, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+            stamp_publication: Some((tid, &rev)),
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        while r.stamp.merge_pending() || r.has_pending_submission() {
+            assert!(Instant::now() < deadline);
+            complete(&r);
+            r.poll_pending(view).unwrap();
+        }
+        paint_mut(&mut doc).raster = rev.clone();
+        held_revs.push(rev);
+    }
+    assert!(r.raster_ready(), "192 MiB held in worker must leave pen-down open");
+    assert!(!r.raster_can_accept(64 << 20), "192 + 64 MiB tail exceeds 240 MiB worker limit");
+
+    let rev_tail = layer_core::raster::RasterRevision::pending();
+    submit_ready(&mut r, FramePacket {
+        dabs: &dabs,
+        dab_batches: &[make_batch(tid, 5, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+        stamp_publication: Some((tid, &rev_tail)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    for _ in 0..8 {
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    assert!(r.stamp.merge_pending(), "64 MiB tail above 240 MiB worker limit must wait before committing");
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 64);
+    assert!(rev_tail.try_data().is_none());
+    assert!(r.stamp_merge_wait().is_some());
+    assert!(r.raster_ready(), "holding the tail must keep worker below 240 MiB");
+
+    drop(hold);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    assert!(matches!(rev_tail.try_data(), Some(Ok(_))));
+    assert!(r.raster_ready(), "finished stroke must leave worker ready for next pen-down");
+    while !rev_tail.host_backed() || held_revs.iter().any(|rev| !rev.host_backed()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn stamp_capture_parts_keep_full_readbacks_and_wait_for_full_part_credit() {
+    let extent = [6400u32, 256];
+    let mut doc = doc_with_color(extent, DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 });
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+
+    let dest_bytes = r.stamp_dest_bytes(false);
+    let min_cap = r.stamp_capture_minimum(false).unwrap();
+    let full_part = r.stamp_capture_part_bytes(256, false);
+    assert_eq!(full_part, (16 + 64 + 1) << 20);
+    let big = r.stamp_window_plan(layer_core::raster::MAX_PUBLICATION_BYTES, 1339, dest_bytes, false).unwrap();
+    assert_eq!(big.max_destinations, 862);
+    assert_eq!(big.part_tiles, 256);
+    assert_eq!(big.capture_bytes, 2 * full_part);
+    for pages in [1usize, 2, 3, 5, 16, 17, 25, 300, 1339] {
+        for total in [
+            dest_bytes + min_cap,
+            dest_bytes * 4 + 2 * r.stamp_capture_part_bytes(2, false),
+            25 << 20,
+            layer_core::raster::MAX_PUBLICATION_BYTES,
+        ] {
+            let plan = r.stamp_window_plan(total, pages, dest_bytes, false).unwrap();
+            let part = r.stamp_capture_part_bytes(pages.min(plan.part_tiles), false);
+            assert!(
+                part <= plan.capture_bytes,
+                "pages={pages} total={total}: part {part} > capture_bytes {}",
+                plan.capture_bytes,
+            );
+            assert!(plan.capture_bytes + (plan.max_destinations as u64) * dest_bytes <= total);
+        }
+    }
+
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..25)
+        .map(|i| {
+            let t = i as f32 / 24.0;
+            make_dab([i as f32 * 256.0 + 128.0, 128.0], 36.0, [0.9 - 0.5 * t, 0.2 + 0.4 * t, 0.15 + 0.6 * t, 1.0], 1.0, 1.0)
+        })
+        .collect();
+    let pub_ref = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+        stamp_publication: Some((tid, &pub_ref)),
+        ..packet(doc.scene(), extent)
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pub_ref.host_backed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let expected = canonical_pixels(&mut r);
+
+    submit_ready(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &dabs,
+        dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let used = r.raster_tiers.raster.used();
+    let saved_limit = r.raster_tiers.raster.limit();
+    let finish_base = dest_bytes + min_cap;
+    r.raster_tiers.raster.set_limit(used + 2 * ((25 << 20) - finish_base), 0);
+    let hold = r.prioritize_raster_presentation();
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+        stamp_publication: Some((tid, &pub_rev)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    while r.stamp.merging.as_ref().is_some_and(|m| m.next_page < 16) {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    let tile_bytes = r.native_key_bytes(layer_core::raster::TileKey {
+        plane: layer_core::raster::RasterPlane::Color,
+        coordinate: [0; 2],
+    });
+    {
+        let m = r.stamp.merging.as_ref().expect("25-page stroke must wait at page 16");
+        assert_eq!(m.max_destinations, 16);
+        assert_eq!(m.capture_part_tiles, 8);
+        assert_eq!(m.next_page, 16);
+        assert_eq!(m.capture.as_ref().unwrap().window_capacity(tile_bytes), 0);
+        assert_eq!(m.capture.as_ref().unwrap().output_count(), 0);
+        assert_eq!(m.capture.as_ref().unwrap().available_bytes(m.returned.as_ref().unwrap()), 0);
+    }
+    assert!(r.stamp_merge_wait().is_some());
+
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
+    let part8 = r.stamp_capture_part_bytes(8, false);
+    let drip_bytes = 2 << 20;
+    assert!(drip_bytes >= min_cap && drip_bytes < part8);
+    let drip = r.admit_raster_working(drip_bytes, crate::frame_demand::Allowance::Fresh).unwrap();
+    r.stamp.merging.as_ref().unwrap().returned.as_ref().unwrap().lock().unwrap().merge(drip);
+    assert!(r.stamp_merge_wait().is_some(), "partial chunk credit below one full part must keep waiting");
+    let remove = r.stamp.merging.as_ref().unwrap().returned.as_ref().unwrap().lock().unwrap().split(drip_bytes).unwrap();
+    r.commit_raster_working(remove);
+
+    let probe_alloc = r.admit_raster_working(part8, crate::frame_demand::Allowance::Fresh).unwrap();
+    let (mut probe_cap, probe_ret) = r.open_stamp_capture(probe_alloc, 8, 25, 8, false).unwrap();
+    assert_eq!(probe_cap.window_capacity(tile_bytes), 8);
+    let held_part = probe_cap.flush_stamp_window(&probe_ret);
+    let left_after_flush = probe_cap.available_bytes(&probe_ret);
+    assert!(left_after_flush >= min_cap && left_after_flush < part8);
+    assert!(
+        !r.reopen_stamp_capture(&mut probe_cap, &probe_ret, 9, 8, false).unwrap(),
+        "partial credit >= minimum but < full part must not open a fragmented batch"
+    );
+    let missing = part8 - left_after_flush;
+    let part_short = r.admit_raster_working(missing - 1, crate::frame_demand::Allowance::Fresh).unwrap();
+    probe_ret.lock().unwrap().merge(part_short);
+    assert!(
+        !r.reopen_stamp_capture(&mut probe_cap, &probe_ret, 9, 8, false).unwrap(),
+        "credit one byte below one full part must not open a fragmented batch"
+    );
+    assert_eq!(probe_cap.window_capacity(tile_bytes), 0);
+    let last_byte = r.admit_raster_working(1, crate::frame_demand::Allowance::Fresh).unwrap();
+    probe_ret.lock().unwrap().merge(last_byte);
+    assert!(
+        r.reopen_stamp_capture(&mut probe_cap, &probe_ret, 9, 8, false).unwrap(),
+        "exact full-part credit must open the next full part"
+    );
+    assert_eq!(probe_cap.window_capacity(tile_bytes), 8);
+    let mut reclaim = r.admit_raster_working(0, crate::frame_demand::Allowance::Fresh).unwrap();
+    probe_cap.reclaim_into(&mut reclaim, &probe_ret);
+    r.commit_raster_working(reclaim);
+    drop(held_part);
+
+    drop(hold);
+    while r.stamp.merge_pending() || r.has_pending_submission() {
+        assert!(Instant::now() < deadline);
+        complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    while !pub_rev.host_backed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(canonical_pixels(&mut r), expected);
+    paint_mut(&mut doc).raster = pub_rev;
+}
+
+#[test]
+fn stamp_finish_completes_one_page_at_a_time_when_only_minimum_fits() {
+    for (depth, pages) in [(SampleDepth::U8, 10usize), (SampleDepth::F32, 6usize)] {
+        let extent = [pages as u32 * 256, 256];
+        let color = DocumentColor { space: RgbSpace::Srgb, depth };
+        let doc = doc_with_color(extent, color);
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        let dabs: Vec<Dab> = (0..pages)
+            .map(|i| {
+                let t = i as f32 / (pages - 1) as f32;
+                make_dab(
+                    [i as f32 * 256.0 + 128.0, 128.0],
+                    44.0,
+                    [0.85 - 0.5 * t, 0.2 + 0.5 * t, 0.15 + 0.65 * t, 1.0],
+                    1.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        let pub_ref = layer_core::raster::RasterRevision::pending();
+        submit_settled(&mut r, FramePacket {
+            reset_layers: true,
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+            stamp_publication: Some((tid, &pub_ref)),
+            ..packet(doc.scene(), extent)
+        });
+        while !pub_ref.host_backed() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let expected_pixels = canonical_pixels(&mut r);
+        let expected_tiles: std::collections::BTreeMap<_, _> = pub_ref
+            .wait_data()
+            .unwrap()
+            .tiles
+            .iter()
+            .map(|(k, t)| (*k, t.wait_backing().unwrap().decode_on_worker().unwrap().to_vec()))
+            .collect();
+
+        submit_ready(&mut r, FramePacket {
+            reset_layers: true,
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        complete(&r);
+        let used = r.raster_tiers.raster.used();
+        let saved_limit = r.raster_tiers.raster.limit();
+        r.raster_tiers.raster.set_limit(used, 0);
+        let pub_tight = layer_core::raster::RasterRevision::pending();
+        let view = packet(doc.scene(), extent).view;
+        submit_ready(&mut r, FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            stamp_publication: Some((tid, &pub_tight)),
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        {
+            let m = r.stamp.merging.as_ref().expect("one-page tight finish must merge in windows");
+            assert_eq!(m.max_destinations, 1, "depth={depth:?}");
+            assert_eq!(m.capture_part_tiles, 1, "depth={depth:?}");
+            assert_eq!(m.next_page, 1, "depth={depth:?}");
+        }
+        while r.stamp.merge_pending() || r.has_pending_submission() {
+            assert!(Instant::now() < deadline, "one-page tight finish hung (depth={depth:?})");
+            complete(&r);
+            r.poll_pending(view).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while !pub_tight.host_backed() {
+            assert!(Instant::now() < deadline, "one-page tight finish backing hung (depth={depth:?})");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        r.raster_tiers.raster.set_limit(saved_limit, 0);
+
+        let actual_tiles: std::collections::BTreeMap<_, _> = pub_tight
+            .wait_data()
+            .unwrap()
+            .tiles
+            .iter()
+            .map(|(k, t)| (*k, t.wait_backing().unwrap().decode_on_worker().unwrap().to_vec()))
+            .collect();
+        assert_eq!(actual_tiles, expected_tiles, "depth={depth:?}");
+        assert_eq!(canonical_pixels(&mut r), expected_pixels, "depth={depth:?}");
+    }
+}
+
+fn assert_stamp_stroke_finishes_over_cold_base_when_lane_is_pinned(offset_photo: bool, expected_undo: usize) {
+    use crate::layer_tests::placement::{paint_document, paint_mut, target};
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::raster::TileKey;
+    use layer_core::{
+        DefaultBrushPreset, DeviceMemoryFacts, MemoryBudget, MemoryClass, MemoryFacts, MemoryOwnerKind, MemoryReport,
+        Point, default_brush,
+    };
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue,
+    };
+    use layer_render::CanvasRenderer;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    let pin_both_pools = |r: &mut WgpuRasterizer| {
+        let mut held = Vec::new();
+        loop {
+            let before = held.len();
+            for bytes in [64 << 20, 4 << 20, 256 << 10, 16 << 10] {
+                while let Ok(taken) = r.admit_raster_working(bytes, crate::frame_demand::Allowance::Fresh) {
+                    held.push(taken);
+                }
+                while let Ok((taken, _)) = r.admit_group(0, bytes, crate::frame_demand::Allowance::Fresh) {
+                    held.push(taken);
+                }
+            }
+            r.wait_idle().unwrap();
+            if held.len() == before {
+                break;
+            }
+        }
+        let budget = r.factory.memory_budget().clone();
+        r.publish_memory();
+        budget.flush_reports();
+        let snap = budget.snapshot();
+        let device_id = snap.devices[0].device;
+        let other = budget.register_owner(MemoryOwnerKind::Other, MemoryClass::Pinned, Some(device_id));
+        let pin_gpu = snap.devices[0].limit_bytes;
+        let pin_ram = snap.ram_limit_bytes;
+        other.report(MemoryReport {
+            gpu_bytes: pin_gpu,
+            pinned_gpu_bytes: pin_gpu,
+            ram_bytes: pin_ram,
+            pinned_ram_bytes: pin_ram,
+            ..Default::default()
+        });
+        budget.flush_reports();
+        r.memory.invalidate_limits();
+        r.refresh_memory_limits();
+        (held, other)
+    };
+
+    let run_case = |cold: bool, pressed: bool| -> (BTreeMap<TileKey, Vec<u8>>, usize, u64) {
+        let extent = [5120u32, 768];
+        let zoom = 0.25f32;
+        let mut doc = paint_document(extent, if offset_photo { "Photo" } else { "Paint" });
+        let working = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(working);
+        doc.working.target = Some(tid);
+        if offset_photo {
+            let image = rgba8_source([1280, 768], |x, y| {
+                [((x * 3) % 251) as u8, ((y * 5) % 251) as u8, ((x + y) % 251) as u8, 255]
+            });
+            paint_mut(&mut doc).base = Some(PaintBase {
+                image: image.into(),
+                offset: [4096 - 17, 31],
+                policy: Default::default(),
+            });
+        }
+        let view_px = [(extent[0] as f32 * zoom) as u32, (extent[1] as f32 * zoom) as u32];
+        let view = layer_render::ViewState {
+            width_px: view_px[0],
+            height_px: view_px[1],
+            document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+        };
+        let inv = ViewTransform { revision: 0, surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0] };
+        let (mut input, consumer) = input_queue(128);
+        let budget = MemoryBudget::with_facts(MemoryFacts {
+            host_default_bytes: Some(512 << 20),
+            override_bytes: Some(512 << 20),
+            ..Default::default()
+        });
+        let facts = DeviceMemoryFacts { budget_bytes: Some(512 << 20), unified: true, ..Default::default() };
+        let r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 40.0;
+        brush.grain = None;
+
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let step = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+            engine.backend_mut().poll_startup().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            engine.render_frame_at(*ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            *ts += 10_000_000;
+        };
+        let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64, wait_display: bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                step(engine, ts);
+                let stroke_done = engine.backend().artwork_frame.is_some()
+                    && !engine.has_active_stroke()
+                    && !engine.has_pending_input()
+                    && !engine.has_pending_document_edits()
+                    && !engine.raster_backing_pending()
+                    && !engine.backend().has_pending_submission()
+                    && !engine.backend().stamp.merge_pending();
+                if stroke_done && (!wait_display || engine.backend().next_frame() == layer_render::FrameDemand::Wait) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "did not settle: {:?}", engine.backend().outstanding_terms());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let push = |engine: &mut CanvasEngine<WgpuRasterizer>,
+                    input: &mut layer_engine::InputProducer<PenEvent>,
+                    seq: &mut u64,
+                    ts: &mut u64,
+                    xs: &[f32],
+                    lift: bool| {
+            for (i, &x) in xs.iter().enumerate() {
+                let phase = if i == 0 {
+                    PenPhase::Down
+                } else if lift && i + 1 == xs.len() {
+                    PenPhase::Up
+                } else {
+                    PenPhase::Move
+                };
+                input.push(PenEvent {
+                    device_id: 1,
+                    sequence: *seq,
+                    timestamp_ns: *ts,
+                    view_revision: 0,
+                    phase,
+                    tool: ToolKind::Pen,
+                    surface_position: Point { x: x * zoom, y: 384.0 * zoom },
+                    pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                    tilt_radians: [0.0; 2],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    flags: SampleFlags::PRIMARY,
+                }).unwrap();
+                *seq += 1;
+                *ts += 10_000_000;
+                while engine.has_pending_input() {
+                    engine.render_frame_at(*ts).unwrap();
+                    engine.backend_mut().wait_idle().unwrap();
+                }
+            }
+        };
+
+        settle(&mut engine, &mut ts, true);
+        let across: Vec<f32> = (0..20).map(|i| 128.0 + i as f32 * 256.0).collect();
+        if !offset_photo {
+            brush.color_rgba_linear = [0.9, 0.15, 0.1, 1.0];
+            engine.set_brush(brush.clone()).unwrap();
+            push(&mut engine, &mut input, &mut seq, &mut ts, &across, true);
+            settle(&mut engine, &mut ts, true);
+            assert_eq!(engine.undo_len(), 1);
+        }
+
+        brush.color_rgba_linear = [0.1, 0.2, 0.95, 1.0];
+        engine.set_brush(brush).unwrap();
+        push(&mut engine, &mut input, &mut seq, &mut ts, &across, false);
+        assert!(engine.backend().stamp.has_active());
+        assert!(engine.backend().has_stamp_overlay(tid));
+        assert!(engine.backend().stamp.active.as_ref().unwrap().finish_reserve.is_some());
+
+        let forget = |engine: &mut CanvasEngine<WgpuRasterizer>, warm: u32| {
+            engine.backend().source_tiles.borrow_mut().invalidate();
+            if let Some(layer) = engine.backend_mut().paint_layers.iter_mut().find(|l| l.id == tid) {
+                layer.pages.retain(|p| p.coordinate[0] < warm);
+            }
+        };
+        if cold && !pressed { forget(&mut engine, 0); }
+        input.push(PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: ts,
+            view_revision: 0,
+            phase: PenPhase::Up,
+            tool: ToolKind::Pen,
+            surface_position: Point { x: *across.last().unwrap() * zoom, y: 384.0 * zoom },
+            pressure: 0.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            flags: SampleFlags::PRIMARY,
+        }).unwrap();
+        ts += 10_000_000;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.has_pending_input()
+            || !engine.backend().stamp.merging.as_ref().is_some_and(|m| m.next_page > 0)
+        {
+            assert!(Instant::now() < deadline, "first piece never submitted");
+            step(&mut engine, &mut ts);
+        }
+        let cursor = engine.backend().stamp.merging.as_ref().unwrap().next_page;
+        let total = engine.backend().stamp.merging.as_ref().unwrap().pages.len();
+        assert_eq!(cursor, 16, "the first piece must submit 16 pages");
+        assert_eq!(total, 20);
+        for offset in 0..4u32 {
+            assert_eq!(engine.backend().stamp.merging.as_ref().unwrap().pages[cursor + offset as usize], [16 + offset, 1]);
+        }
+
+        let (pinned, before_totals) = if pressed {
+            forget(&mut engine, 16);
+            engine.backend_mut().memory.invalidate_limits();
+            engine.backend_mut().refresh_memory_limits();
+            let (held, other) = pin_both_pools(engine.backend_mut());
+            assert!(!engine.backend().lane_exhausted(), "lane must not be exhausted before cold piece 2");
+            let raster_before = engine.backend().raster_tiers.raster.used();
+            let display_before = engine.backend().scene_tiers.display.used();
+            let reserve_before = engine.backend().stamp.merging.as_ref().unwrap().source_reserve.bytes();
+            (Some((held, other)), Some((raster_before.saturating_add(display_before), display_before, reserve_before)))
+        } else {
+            (None, None)
+        };
+
+        if let Some((combined_before, display_before, reserve_before)) = before_totals {
+            let mut last_cursor = cursor;
+            let mut first_cold_display = None;
+            let mut cold_pages_observed = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while engine.backend().stamp.merge_pending() || engine.backend().has_pending_submission() {
+                assert!(Instant::now() < deadline, "pinned cold merge did not finish: {:?}", engine.backend().outstanding_terms());
+                engine.backend_mut().wait_idle().unwrap();
+                engine.backend_mut().poll_pending(view).unwrap();
+                let _ = engine.poll_stamp_publication().unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                let now_cursor = engine.backend().stamp.merging.as_ref().map_or(total, |m| m.next_page);
+                if now_cursor > last_cursor {
+                    cold_pages_observed += 1;
+                    last_cursor = now_cursor;
+                    let raster_now = engine.backend().raster_tiers.raster.used();
+                    let display_now = engine.backend().scene_tiers.display.used();
+                    let baseline = *first_cold_display.get_or_insert(display_now);
+                    assert!(
+                        display_now <= baseline,
+                        "offset_photo={offset_photo} cursor={now_cursor}: display grew across cold pages ({display_now} > {baseline})"
+                    );
+                    assert!(
+                        display_now <= display_before.saturating_add(reserve_before),
+                        "offset_photo={offset_photo} cursor={now_cursor}: display overdraft exceeded reserve ({display_now} > {display_before} + {reserve_before})"
+                    );
+                    assert!(
+                        raster_now.saturating_add(display_now) <= combined_before,
+                        "offset_photo={offset_photo} cursor={now_cursor}: combined raster+display grew ({raster_now} + {display_now} > {combined_before})"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(cold_pages_observed >= 3, "offset_photo={offset_photo}: expected >= 3 cold pages, observed {cold_pages_observed}");
+        } else if cold {
+            forget(&mut engine, 16);
+            let r = engine.backend_mut();
+            let space = r.device.working_space();
+            r.moving_decode = None;
+            r.source_results.clear();
+            let first_piece = r.stamp.merging.as_ref().unwrap().consumed.iter().flat_map(|batch| &batch.tiles)
+                .map(|tile| (tile.view.clone(), tile.created)).collect::<Vec<_>>();
+            let still_read = first_piece.iter().filter_map(|(view, _)| r.source_tiles.borrow().lease(view)).collect::<Vec<_>>();
+            assert!(!still_read.is_empty(), "offset_photo={offset_photo}: the first piece decoded no page of its own");
+            r.reclaim_stamp_sources(true);
+            assert!(!r.stamp.merging.as_ref().unwrap().consumed.is_empty(), "offset_photo={offset_photo}: the finish forgets pages that a reader still holds");
+            drop(still_read);
+            let unasked = crate::object_image_mips::PreparedImageWork::Coordinates { destination: std::sync::Weak::new(), pixels: Err(String::new()) };
+            let whole_queue = r.image_decode_queue(space).unwrap().fill();
+            r.source_results.push_back((space, unasked, whole_queue));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while engine.backend().stamp.merge_pending() {
+                assert!(Instant::now() < deadline, "cold merge did not finish: {:?}", engine.backend().outstanding_terms());
+                engine.backend_mut().wait_idle().unwrap();
+                engine.backend_mut().poll_pending(view).unwrap();
+                let _ = engine.poll_stamp_publication().unwrap();
+            }
+            assert!(
+                !engine.backend().source_results.iter().any(|(_, work, _)| matches!(work, crate::object_image_mips::PreparedImageWork::Coordinates { .. })),
+                "a finish whose decodes find the queue full picks up results nothing waits for"
+            );
+            let kept = first_piece.iter().filter(|(view, created)| engine.backend().source_tiles.borrow().consumed_tile(view)
+                .is_some_and(|tile| tile.created == *created)).count();
+            assert_eq!(kept, 0, "offset_photo={offset_photo}: the finish keeps pages of its first piece");
+        }
+        settle(&mut engine, &mut ts, false);
+        let refusals = engine.metrics().stroke_memory_refusals;
+        let failures = engine.take_stamp_failures();
+        drop(pinned);
+        engine.backend().factory.memory_budget().flush_reports();
+        engine.backend_mut().memory.invalidate_limits();
+        engine.backend_mut().refresh_memory_limits();
+        settle(&mut engine, &mut ts, true);
+        assert!(failures.is_empty(), "offset_photo={offset_photo} pressed={pressed}: unexpected stamp failures {failures:?}");
+
+        let rev = engine.document().target_raster(tid).unwrap().clone();
+        let tiles = rev
+            .wait_data()
+            .unwrap()
+            .tiles
+            .iter()
+            .filter(|(k, _)| k.plane == layer_core::raster::RasterPlane::Color)
+            .map(|(k, t)| (*k, t.wait_backing().unwrap().decode_on_worker().unwrap().to_vec()))
+            .collect();
+        let undo_after = engine.undo_len();
+        if pressed {
+            assert!(engine.undo().unwrap(), "offset_photo={offset_photo}: finished stroke must undo in one step");
+            settle(&mut engine, &mut ts, true);
+            assert_eq!(engine.undo_len(), undo_after - 1);
+        }
+        (tiles, undo_after, refusals)
+    };
+
+    let (expected_tiles, expected_u, expected_refusals) = run_case(false, false);
+    assert_eq!(expected_refusals, 0);
+    assert_eq!(expected_u, expected_undo);
+    let (actual_tiles, actual_u, actual_refusals) = run_case(true, true);
+    assert_eq!(actual_refusals, 0, "offset_photo={offset_photo}: painted stamp stroke must not be refused at cursor 16");
+    assert_eq!(actual_u, expected_undo, "offset_photo={offset_photo}: stroke must be saved as one Undo step");
+    assert_eq!(actual_tiles, expected_tiles, "offset_photo={offset_photo}: saved tiles must match ample-room run");
+    let (roomy_tiles, ..) = run_case(true, false);
+    assert_eq!(roomy_tiles, expected_tiles, "offset_photo={offset_photo}: saved tiles must match when cold pages have room");
+}
+
+#[test]
+fn stamp_stroke_finishes_over_cold_stored_paint_when_lane_is_pinned() {
+    assert_stamp_stroke_finishes_over_cold_base_when_lane_is_pinned(false, 2);
+}
+
+#[test]
+fn stamp_stroke_finishes_over_cold_offset_photo_when_lane_is_pinned() {
+    assert_stamp_stroke_finishes_over_cold_base_when_lane_is_pinned(true, 1);
+}
+
+#[test]
+fn stamp_source_reserve_bytes_counts_real_formats_and_curves() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::{ColorProfile, DocumentColor, RgbSpace, SampleDepth};
+    use layer_core::color::source::{SourceChannels, SourceImage, SourceInterpretation, rgba8_source};
+
+    let kib = 1024u64;
+    let display = Arc::new(crate::residency::Tier::default());
+    let cache = crate::scene::sources::DecodedTiles::within(&display, RgbSpace::Srgb);
+    let srgb = |depth| DocumentColor { space: RgbSpace::Srgb, depth };
+
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), false, None), (1024 + 256 + 512) * kib);
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::U16), false, None), (1024 + 512 + 512) * kib);
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::F16), false, None), (1024 + 512 + 512) * kib);
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::F32), false, None), (1024 + 1024 + 512) * kib);
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), true, None), (1024 + 64 + 512) * kib);
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::F32), true, None), (1024 + 512 + 512) * kib);
+
+    let aligned = PaintBase::new(rgba8_source([512, 512], |_, _| [10, 20, 30, 255]).into());
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), false, Some(&aligned)), (1024 + 256 + 512) * kib);
+
+    let offset_one_axis = PaintBase { offset: [17, 0], ..aligned.clone() };
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), false, Some(&offset_one_axis)), (3072 + 256 + 512) * kib);
+
+    let offset_u8 = PaintBase { offset: [17, 31], ..aligned.clone() };
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), false, Some(&offset_u8)), (5120 + 256 + 512) * kib);
+    assert_eq!(cache.stamp_source_reserve_bytes(srgb(SampleDepth::F32), false, Some(&offset_u8)), (5120 + 1024 + 256 + 512) * kib);
+
+    let adobe_u16 = Arc::new(SourceImage {
+        extent: [256, 256],
+        resolution: None,
+        interpretation: SourceInterpretation {
+            profile: ColorProfile::Builtin(RgbSpace::AdobeRgb),
+            channels: SourceChannels::Rgba,
+            depth: SampleDepth::U16,
+            profile_assumed: false,
+        },
+        tiles: Default::default(),
+    });
+    let offset_adobe = PaintBase { image: adobe_u16.into(), offset: [17, 31], policy: Default::default() };
+    assert_eq!(
+        cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), false, Some(&offset_adobe)),
+        (5120 + 256 + 512 + 512 + 512) * kib
+    );
+    let cmyk = Arc::new(SourceImage {
+        extent: [256, 256],
+        resolution: None,
+        interpretation: SourceInterpretation {
+            profile: ColorProfile::Builtin(RgbSpace::Srgb),
+            channels: SourceChannels::Cmyk,
+            depth: SampleDepth::U8,
+            profile_assumed: false,
+        },
+        tiles: Default::default(),
+    });
+    let offset_cmyk = PaintBase { image: cmyk.into(), offset: [17, 31], policy: Default::default() };
+    assert_eq!(
+        cache.stamp_source_reserve_bytes(srgb(SampleDepth::U8), false, Some(&offset_cmyk)),
+        (5120 + 256 + 512) * kib
+    );
+}
+
+#[test]
+fn crossing_stamp_stroke_keeps_display_current_during_finish() {
+    use crate::layer_tests::placement::{paint_document, target};
+    use layer_core::{
+        DefaultBrushPreset, DeviceMemoryFacts, MemoryBudget, MemoryFacts, Point, default_brush,
+    };
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue,
+    };
+    use layer_render::CanvasRenderer;
+    use std::time::{Duration, Instant};
+
+    type Tiles = std::collections::BTreeMap<layer_core::raster::TileKey, Vec<u8>>;
+    let run = |overlap_red: bool, switch_mid_page: bool| -> (Tiles, usize, usize, usize, u64, usize, Vec<[f32; 4]>) {
+        let extent = [8_192u32, 8_192];
+        let zoom = 1024.0 / 8_192.0;
+        let mut doc = paint_document(extent, "Crossing8k");
+        let working = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(working);
+        doc.working.target = Some(tid);
+        let view = layer_render::ViewState {
+            width_px: 1024,
+            height_px: 1024,
+            document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+        };
+        let inv = ViewTransform { revision: 0, surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0] };
+        let (mut input, consumer) = input_queue(512);
+        let budget = MemoryBudget::with_facts(MemoryFacts {
+            total_bytes: Some(4 << 30),
+            available_bytes: Some(2 << 30),
+            override_bytes: Some(if overlap_red { 1024 << 20 } else { 4 << 30 }),
+            ..Default::default()
+        });
+        let facts = DeviceMemoryFacts {
+            budget_bytes: Some(if overlap_red { 1536 << 20 } else { 4 << 30 }),
+            unified: true,
+            ..Default::default()
+        };
+        let r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let push_point = |input: &mut layer_engine::InputProducer<PenEvent>,
+                          seq: &mut u64,
+                          ts: &mut u64,
+                          phase: PenPhase,
+                          x: f32,
+                          y: f32| {
+            input.push(PenEvent {
+                device_id: 1,
+                sequence: *seq,
+                timestamp_ns: *ts,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point { x: x * zoom, y: y * zoom },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            }).unwrap();
+            *seq += 1;
+            *ts += 16_000_000;
+        };
+
+        let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                engine.backend_mut().poll_startup().unwrap();
+                engine.render_frame_at(*ts).unwrap();
+                let _ = engine.poll_stamp_publication().unwrap();
+                *ts += 16_000_000;
+                if engine.backend().artwork_frame.is_some()
+                    && !engine.has_active_stroke()
+                    && !engine.has_pending_input()
+                    && !engine.has_pending_document_edits()
+                    && !engine.raster_backing_pending()
+                    && !engine.backend().has_pending_submission()
+                    && !engine.backend().stamp.merge_pending()
+                    && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "canvas did not settle");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            engine.backend_mut().wait_idle().unwrap();
+        };
+
+        settle(&mut engine, &mut ts);
+
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 2000.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        brush.color_rgba_linear = [0.75, 0.2, 0.15, 1.0];
+        engine.set_brush(brush.clone()).unwrap();
+
+        let red_pts: &[(f32, f32)] = &[
+            (1250.0, 1100.0), (1250.0, 3000.0), (1250.0, 5000.0), (1250.0, 7000.0),
+            (3000.0, 7000.0), (3000.0, 5000.0), (3000.0, 3000.0), (3000.0, 1100.0),
+            (4600.0, 1100.0), (4600.0, 3000.0), (4600.0, 5000.0), (4600.0, 7000.0),
+        ];
+        for (i, &(x, y)) in red_pts.iter().enumerate() {
+            push_point(&mut input, &mut seq, &mut ts, if i == 0 { PenPhase::Down } else { PenPhase::Move }, x, y);
+            while engine.has_pending_input() {
+                engine.render_frame_at(ts).unwrap();
+                let _ = engine.poll_stamp_publication().unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                ts += 16_000_000;
+            }
+        }
+        let red_id = engine.backend().stamp.active.as_ref().unwrap().stroke_id;
+        let hold_red = overlap_red.then(|| engine.backend().prioritize_raster_presentation());
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 4600.0, 7000.0);
+        while engine.has_pending_input() {
+            engine.render_frame_at(ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+        }
+        if !overlap_red {
+            settle(&mut engine, &mut ts);
+        }
+
+        brush.color_rgba_linear = [0.12, 0.25, 0.85, 1.0];
+        engine.set_brush(brush).unwrap();
+        let blue_pts: &[(f32, f32)] = &[
+            (2750.0, 1250.0), (4500.0, 1250.0), (6600.0, 1250.0),
+            (6600.0, 3750.0), (4500.0, 3750.0), (2750.0, 3750.0),
+            (2750.0, 6400.0), (4500.0, 6400.0), (6600.0, 6400.0),
+        ];
+        for (i, &(x, y)) in blue_pts.iter().enumerate() {
+            push_point(&mut input, &mut seq, &mut ts, if i == 0 { PenPhase::Down } else { PenPhase::Move }, x, y);
+        }
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 6600.0, 6400.0);
+        drop(hold_red);
+
+        let mut blue_merging_seen = false;
+        let mut hold_blue = None;
+        let mut hold_blue_since: Option<Instant> = None;
+        let mut initial_current = None;
+        let mut total_cells = 0usize;
+        let mut max_current_during_merge = 0usize;
+        let mut composited_during_merge = 0u64;
+        let mut subs_after_current = 0usize;
+        let (mut started_a_page, mut switched_mid_page) = (false, false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline, "crossing strokes did not settle");
+            let r = engine.backend();
+            let merging_blue_before = r.stamp.merging.as_ref().is_some_and(|m| m.stroke.stroke_id != red_id);
+            let idle_display_before = merging_blue_before
+                && !r.stamp.display_dirty()
+                && r.scale_display.as_ref().is_some_and(|cache| {
+                    let shown = cache.shown_cells();
+                    !shown.is_empty() && shown.iter().all(|(_, s)| s.is_some())
+                });
+            let subs_before = r.metrics.submissions;
+            let composited_before = r.metrics.composited_pixels;
+            let queued_before = r.scale_display.as_ref().unwrap().queued_page_steps();
+            if switch_mid_page && merging_blue_before {
+                engine.backend_mut().frame_pace.pin(0., [crate::scene::PASS_TAPS; 2]);
+                if started_a_page {
+                    engine.backend_mut().expedite_pending_merge();
+                }
+            }
+            engine.render_frame_at(ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            let r = engine.backend();
+            let merging_blue = r.stamp.merging.as_ref().is_some_and(|m| m.stroke.stroke_id != red_id);
+            if switch_mid_page && merging_blue && !started_a_page {
+                started_a_page = r.scale_display.as_ref().unwrap().queued_page_steps().iter()
+                    .any(|(page, &steps)| steps > 0 && queued_before.get(page).is_some_and(|&before| steps < before));
+                if started_a_page {
+                    hold_blue = None;
+                }
+            }
+            if merging_blue_before && !merging_blue {
+                switched_mid_page = queued_before.values().any(|&steps| steps > 0);
+            }
+            if merging_blue {
+                let shown = r.scale_display.as_ref().unwrap().shown_cells();
+                total_cells = shown.len();
+                let current = shown.iter().filter(|(_, s)| s.is_some()).count();
+                if !blue_merging_seen {
+                    blue_merging_seen = true;
+                    initial_current = Some(current);
+                    if overlap_red {
+                        hold_blue = Some(r.prioritize_raster_presentation());
+                        hold_blue_since = Some(Instant::now());
+                    }
+                } else {
+                    let delta = (r.metrics.submissions - subs_before) as usize;
+                    if merging_blue_before && delta > 0 {
+                        composited_during_merge += r.metrics.composited_pixels - composited_before;
+                        if idle_display_before {
+                            subs_after_current += delta;
+                        }
+                    }
+                    max_current_during_merge = max_current_during_merge.max(current);
+                    if hold_blue.is_some()
+                        && (current == total_cells
+                            || hold_blue_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)))
+                    {
+                        hold_blue = None;
+                    }
+                }
+            } else {
+                hold_blue = None;
+            }
+            let settled = !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !r.has_pending_submission()
+                && !r.stamp.merge_pending()
+                && r.next_frame() == layer_render::FrameDemand::Wait;
+            if settled && (blue_merging_seen || !overlap_red) {
+                assert!(switched_mid_page || !switch_mid_page, "the stroke must join its layer while a page is half drawn");
+                let shown = r.scale_display.as_ref().unwrap().shown_cells();
+                assert!(
+                    !shown.is_empty() && shown.iter().all(|(_, s)| s.is_some()),
+                    "all display cells must be current after finish settles"
+                );
+                break;
+            }
+            if !r.settling_ready() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(engine.take_stamp_failures().is_empty());
+        let mut picture = crate::scene::scale::tests::display_pixels(engine.backend());
+        picture.extend(navigator_pixels(engine.backend()).1);
+        let rev = engine.document().target_raster(tid).unwrap().clone();
+        let tiles = rev
+            .wait_data()
+            .unwrap()
+            .tiles
+            .iter()
+            .filter(|(k, _)| k.plane == layer_core::raster::RasterPlane::Color)
+            .map(|(k, t)| (*k, t.wait_backing().unwrap().decode_on_worker().unwrap().to_vec()))
+            .collect();
+        (tiles, initial_current.unwrap_or(0), max_current_during_merge, total_cells, composited_during_merge, subs_after_current, picture)
+    };
+
+    let (expected_tiles, .., expected_picture) = run(false, false);
+    let assert_shown = |picture: Vec<[f32; 4]>, when: &str| {
+        assert_eq!(picture.len(), expected_picture.len());
+        let off = picture.iter().zip(&expected_picture).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| (a - b).abs() > 0.02)).count();
+        assert_eq!(off, 0, "canvas and navigator must show the finished stroke {when}");
+    };
+    let (tiles, .., picture) = run(true, true);
+    assert_eq!(tiles, expected_tiles, "final saved pixels must match reference after a switch mid-page");
+    assert_shown(picture, "when it joins its layer while a page is half drawn");
+    let (actual_tiles, initial_current, max_current_during_merge, total_cells, composited_during_merge, subs_after_current, picture) = run(true, false);
+    assert_shown(picture, "after an ordinary finish");
+    assert!(total_cells > 0);
+    assert!(
+        initial_current < total_cells,
+        "test must start blue merge with queued display cells ({initial_current}/{total_cells})"
+    );
+    assert_eq!(
+        max_current_during_merge, total_cells,
+        "all display cells must become current during blue's merge ({max_current_during_merge}/{total_cells}, initial={initial_current})"
+    );
+    assert_eq!(
+        subs_after_current, 0,
+        "no display submission may run once all display cells are current ({subs_after_current})"
+    );
+    assert!(
+        composited_during_merge <= 2 * total_cells as u64 * u64::from(PAGE_SIZE).pow(2),
+        "each display cell is composited at most once per crossing stroke during the merge ({composited_during_merge} px for {total_cells} cells)"
+    );
+    assert_eq!(actual_tiles, expected_tiles, "final saved pixels must match reference");
+}
+
+fn setup_two_layer_crossing_stroke() -> (
+    layer_engine::CanvasEngine<WgpuRasterizer>,
+    layer_engine::InputProducer<layer_engine::PenEvent>,
+    SourceTarget,
+    u64,
+    u64,
+    u64,
+) {
+    use layer_core::{
+        DefaultBrushPreset, DeviceMemoryFacts, MemoryBudget, MemoryFacts, Point, default_brush,
+    };
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+    use layer_render::CanvasRenderer;
+    use std::time::{Duration, Instant};
+
+    let extent = [8_192u32, 8_192];
+    let zoom = 1024.0 / 8_192.0;
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (layer1, tid1) = crate::test_support::add_paint(&mut artwork, "Layer 1", extent);
+    let (layer2, tid2) = crate::test_support::add_paint(&mut artwork, "Layer 2", extent);
+    artwork.occurrences.get_mut(layer1).unwrap().blend = layer_core::LayerBlend::Multiply;
+    artwork.occurrences.get_mut(layer2).unwrap().blend = layer_core::LayerBlend::Multiply;
+    let mut doc = layer_core::Document::from_artwork(artwork).unwrap();
+    assert!(
+        doc.scene().order().iter().position(|&h| h == layer1)
+            < doc.scene().order().iter().position(|&h| h == layer2)
+    );
+    doc.working.occurrence = Some(layer1);
+    doc.working.target = Some(tid1);
+
+    let view = layer_render::ViewState {
+        width_px: 1024,
+        height_px: 1024,
+        document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+    };
+    let inv = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
+    };
+    let (mut input, consumer) = input_queue(512);
+    let budget = MemoryBudget::with_facts(MemoryFacts {
+        total_bytes: Some(4 << 30),
+        available_bytes: Some(2 << 30),
+        override_bytes: Some(1024 << 20),
+        ..Default::default()
+    });
+    let facts = DeviceMemoryFacts {
+        budget_bytes: Some(1536 << 20),
+        unified: true,
+        ..Default::default()
+    };
+    let r =
+        crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget)
+            .unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() })
+        .unwrap();
+
+    let mut seq = 1u64;
+    let mut ts = 10_000_000u64;
+    let push_point = |input: &mut layer_engine::InputProducer<PenEvent>,
+                      seq: &mut u64,
+                      ts: &mut u64,
+                      phase: PenPhase,
+                      x: f32,
+                      y: f32| {
+        input
+            .push(PenEvent {
+                device_id: 1,
+                sequence: *seq,
+                timestamp_ns: *ts,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point { x: x * zoom, y: y * zoom },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        *seq += 1;
+        *ts += 16_000_000;
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            engine.backend_mut().poll_startup().unwrap();
+            engine.render_frame_at(*ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            *ts += 16_000_000;
+            if engine.backend().artwork_frame.is_some()
+                && !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !engine.backend().has_pending_submission()
+                && !engine.backend().stamp.merge_pending()
+                && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "canvas did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.backend_mut().wait_idle().unwrap();
+    };
+
+    settle(&mut engine, &mut ts);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 2000.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.75, 0.2, 0.15, 1.0];
+    engine.set_brush(brush.clone()).unwrap();
+
+    let red_pts: &[(f32, f32)] = &[
+        (1250.0, 1100.0), (1250.0, 3000.0), (1250.0, 5000.0), (1250.0, 7000.0),
+        (3000.0, 7000.0), (3000.0, 5000.0), (3000.0, 3000.0), (3000.0, 1100.0),
+        (4600.0, 1100.0), (4600.0, 3000.0), (4600.0, 5000.0), (4600.0, 7000.0),
+    ];
+    for (i, &(x, y)) in red_pts.iter().enumerate() {
+        push_point(
+            &mut input,
+            &mut seq,
+            &mut ts,
+            if i == 0 { PenPhase::Down } else { PenPhase::Move },
+            x,
+            y,
+        );
+    }
+    push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 4600.0, 7000.0);
+    settle(&mut engine, &mut ts);
+
+    let red_tiles = engine
+        .document()
+        .target_raster(tid1)
+        .unwrap()
+        .wait_data()
+        .unwrap()
+        .tiles
+        .keys()
+        .filter(|k| k.plane == layer_core::raster::RasterPlane::Color)
+        .count() as u64;
+    assert!(red_tiles > 0);
+
+    engine.set_active_layer(layer2).unwrap();
+    brush.color_rgba_linear = [0.12, 0.25, 0.85, 1.0];
+    engine.set_brush(brush).unwrap();
+    {
+        let r = engine.backend_mut();
+        r.source_tiles.borrow_mut().invalidate();
+        r.source_results.clear();
+        r.moving_decode = None;
+        r.device.source_samples.trim_to(0);
+        if let Some(layer) = r.paint_layers.iter_mut().find(|l| l.id == tid1) {
+            layer.pages.clear();
+        }
+        r.scene = None;
+        r.scale_display = None;
+    }
+    let misses_before_blue = engine.backend().metrics().source_tile_misses;
+
+    let blue_pts: &[(f32, f32)] = &[
+        (2750.0, 1250.0), (4500.0, 1250.0), (6600.0, 1250.0),
+        (6600.0, 3750.0), (4500.0, 3750.0), (2750.0, 3750.0),
+        (2750.0, 6400.0), (4500.0, 6400.0), (6600.0, 6400.0),
+    ];
+    for (i, &(x, y)) in blue_pts.iter().enumerate() {
+        push_point(
+            &mut input,
+            &mut seq,
+            &mut ts,
+            if i == 0 { PenPhase::Down } else { PenPhase::Move },
+            x,
+            y,
+        );
+    }
+    push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 6600.0, 6400.0);
+    (engine, input, tid2, ts, red_tiles, misses_before_blue)
+}
+
+#[test]
+fn crossing_stamp_stroke_over_second_layer_does_not_starve_finish() {
+    use layer_render::CanvasRenderer;
+    use std::time::{Duration, Instant};
+
+    let (mut engine, _input, tid2, mut ts, ..) = setup_two_layer_crossing_stroke();
+    let mut merge_steps = 0usize;
+    let mut starved_ready_merges = 0usize;
+    let mut saw_merge = false;
+    let mut initial_current = None;
+    let mut max_current_during_merge = 0usize;
+    let mut total_cells = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "two-layer crossing stroke did not settle");
+        let r = engine.backend();
+        let next_before = r.stamp.merging.as_ref().map(|m| m.next_page);
+        let ready_before = r.settling_ready();
+        let subs_before = r.metrics.submissions;
+        engine.render_frame_at(ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        ts += 16_000_000;
+        let r = engine.backend();
+        let next_after = r.stamp.merging.as_ref().map(|m| m.next_page);
+        let subs_after = r.metrics.submissions;
+        if let Some(after) = next_after {
+            let shown = r.scale_display.as_ref().unwrap().shown_cells();
+            total_cells = shown.len();
+            let current = shown.iter().filter(|(_, s)| s.is_some()).count();
+            if !saw_merge {
+                saw_merge = true;
+                initial_current = Some(current);
+            } else if let Some(before) = next_before {
+                max_current_during_merge = max_current_during_merge.max(current);
+                if after > before {
+                    merge_steps += 1;
+                } else if ready_before && subs_after > subs_before {
+                    starved_ready_merges += 1;
+                }
+            }
+        }
+        let settled = !engine.has_active_stroke()
+            && !engine.has_pending_input()
+            && !engine.has_pending_document_edits()
+            && !engine.raster_backing_pending()
+            && !r.has_pending_submission()
+            && !r.stamp.merge_pending()
+            && r.next_frame() == layer_render::FrameDemand::Wait;
+        if settled && saw_merge {
+            let shown = r.scale_display.as_ref().unwrap().shown_cells();
+            assert!(
+                !shown.is_empty() && shown.iter().all(|(_, s)| s.is_some()),
+                "all display cells must be current after finish settles"
+            );
+            break;
+        }
+        if !r.settling_ready() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    assert!(engine.take_stamp_failures().is_empty());
+    assert!(merge_steps > 0, "second layer stroke must finish through multi-step merge");
+    let initial_current = initial_current.unwrap_or(total_cells);
+    assert!(
+        total_cells > 0 && initial_current < total_cells,
+        "second layer merge must start with queued display cells ({initial_current}/{total_cells}, merge_steps={merge_steps})"
+    );
+    assert_eq!(
+        starved_ready_merges, 0,
+        "no display redraw may skip a ready merge step (starved={starved_ready_merges}, merge_steps={merge_steps})"
+    );
+    assert!(
+        max_current_during_merge > initial_current,
+        "more display cells must become current during the finish ({initial_current} -> {max_current_during_merge}/{total_cells}, merge_steps={merge_steps})"
+    );
+    let rev2 = engine.document().target_raster(tid2).unwrap().clone();
+    assert!(!rev2.wait_data().unwrap().tiles.is_empty());
+}
+
+#[test]
+fn crossing_stamp_stroke_finishes_display_before_merging() {
+    use crate::frame_demand::{
+        Input,
+        Outstanding::{Blocked, Runnable},
+    };
+    use layer_render::CanvasRenderer;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (mut engine, _input, tid2, mut ts, red_tiles, misses_before_blue) =
+        setup_two_layer_crossing_stroke();
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let wake_tx = std::sync::Mutex::new(wake_tx);
+    engine.backend_mut().set_preparation_wake(Arc::new(move || {
+        let _ = wake_tx.lock().unwrap().send(());
+    }));
+    let mut saw_merge = false;
+    let mut initial_current = None;
+    let mut total_cells = 0usize;
+    let mut merge_steps = 0usize;
+    let mut merge_while_display_owed = 0usize;
+    let mut interleaved_turns = 0usize;
+    let mut display_subs_during_merge_phase = 0usize;
+    let mut merge_started = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "crossing stroke did not settle");
+        let _ = engine.poll_stamp_publication().unwrap();
+        if !engine.has_pending_input() && engine.backend().next_frame() == layer_render::FrameDemand::Wait {
+            let r = engine.backend();
+            let settled = !engine.has_active_stroke()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !r.has_pending_submission()
+                && !r.stamp.merge_pending();
+            if settled && saw_merge {
+                let shown = r.scale_display.as_ref().unwrap().shown_cells();
+                assert!(
+                    !shown.is_empty() && shown.iter().all(|(_, s)| s.is_some()),
+                    "all display cells must be current after finish settles"
+                );
+                break;
+            }
+            wake_rx
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|_| {
+                    let r = engine.backend();
+                    panic!(
+                        "crossing stroke renderer must wake without forced polls (saw_merge={saw_merge}, active={}, edits={}, backing={}, pending_sub={}, merge={}, display={:?}, merge_wait={:?}, terms={:?})",
+                        engine.has_active_stroke(),
+                        engine.has_pending_document_edits(),
+                        engine.raster_backing_pending(),
+                        r.has_pending_submission(),
+                        r.stamp.merge_pending(),
+                        r.stamp_display_demand(),
+                        r.stamp_merge_wait(),
+                        r.outstanding_terms(),
+                    );
+                });
+            continue;
+        }
+        let r = engine.backend();
+        let next_before = r.stamp.merging.as_ref().map(|m| m.next_page);
+        let display_owed_before = next_before.is_some()
+            && r.scale_display
+                .as_ref()
+                .and_then(|cache| cache.queued_cells_demand(r))
+                .is_some_and(|demand| {
+                    matches!(demand, Runnable | Blocked(Input::Gpu | Input::Decode | Input::Compile))
+                });
+        let subs_before = r.metrics.submissions;
+        engine.render_frame_at(ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        ts += 16_000_000;
+        let r = engine.backend();
+        let next_after = r.stamp.merging.as_ref().map(|m| m.next_page);
+        let subs_after = r.metrics.submissions;
+        if let Some(after) = next_after {
+            let shown = r.scale_display.as_ref().unwrap().shown_cells();
+            total_cells = shown.len();
+            let current = shown.iter().filter(|(_, s)| s.is_some()).count();
+            if !saw_merge {
+                saw_merge = true;
+                initial_current = Some(current);
+            } else if let Some(before) = next_before {
+                let merged = after > before;
+                let displayed = subs_after > subs_before;
+                if merged {
+                    merge_steps += 1;
+                    merge_started = true;
+                    if display_owed_before {
+                        merge_while_display_owed += 1;
+                    }
+                    if displayed {
+                        interleaved_turns += 1;
+                    }
+                } else if merge_started && displayed {
+                    display_subs_during_merge_phase += 1;
+                }
+            }
+        } else if next_before.is_some() {
+            merge_steps += 1;
+            merge_started = true;
+            if display_owed_before {
+                merge_while_display_owed += 1;
+            }
+            if r.has_pending_submission() && subs_after > subs_before {
+                interleaved_turns += 1;
+            }
+        }
+    }
+
+    let display_misses = engine.backend().metrics().source_tile_misses - misses_before_blue;
+    assert!(engine.take_stamp_failures().is_empty());
+    assert!(merge_steps > 0, "crossing stroke must finish through multi-step merge");
+    let initial_current = initial_current.unwrap_or(total_cells);
+    assert!(
+        total_cells > 0 && initial_current < total_cells,
+        "merge must start with queued display cells ({initial_current}/{total_cells}, merge_steps={merge_steps})"
+    );
+    assert_eq!(
+        merge_while_display_owed, 0,
+        "no merge step may run while visible cells owe display work (merge_while_display_owed={merge_while_display_owed}, interleaved={interleaved_turns}, merge_steps={merge_steps})"
+    );
+    assert_eq!(
+        interleaved_turns, 0,
+        "no turn may run both a merge step and a display redraw (interleaved={interleaved_turns}, merge_steps={merge_steps})"
+    );
+    assert_eq!(
+        display_subs_during_merge_phase, 0,
+        "no display redraw may run after merging begins (display_subs={display_subs_during_merge_phase}, merge_steps={merge_steps})"
+    );
+    assert!(
+        display_misses <= red_tiles,
+        "red layer tiles must be read at most once for the display (misses={display_misses}, red_tiles={red_tiles})"
+    );
+    let rev2 = engine.document().target_raster(tid2).unwrap().clone();
+    assert!(!rev2.wait_data().unwrap().tiles.is_empty());
+}
+
+#[test]
+fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_current() {
+    use layer_engine::{CanvasEngine, ViewTransform};
+    use layer_render::CanvasRenderer;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (mut engine, _input, tid2, mut ts, ..) = setup_two_layer_crossing_stroke();
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let wake_tx = std::sync::Mutex::new(wake_tx);
+    engine.backend_mut().set_preparation_wake(Arc::new(move || {
+        let _ = wake_tx.lock().unwrap().send(());
+    }));
+
+    let zoom_view = |origin_x: f32, origin_y: f32, rev: u64| {
+        (
+            layer_render::ViewState {
+                width_px: 1024,
+                height_px: 1024,
+                document_to_surface: [1.0, 0.0, 0.0, 1.0, -origin_x, -origin_y],
+            },
+            ViewTransform {
+                revision: rev,
+                surface_to_document: [1.0, 0.0, 0.0, 1.0, origin_x, origin_y],
+            },
+        )
+    };
+
+    let visible_cells = |cache: &crate::scene::scale::Cache, left: u32| -> Vec<Option<bool>> {
+        cache.shown_cells().into_iter()
+            .filter(|([x, y], _)| (left / PAGE_SIZE..(left + 1024).div_ceil(PAGE_SIZE)).contains(x) && (3648 / PAGE_SIZE..(3648u32 + 1024).div_ceil(PAGE_SIZE)).contains(y))
+            .map(|(_, shown)| shown).collect()
+    };
+    let wait_for_demand = |engine: &CanvasEngine<WgpuRasterizer>, wake_rx: &mpsc::Receiver<()>| {
+        while engine.backend().next_frame() == layer_render::FrameDemand::Wait {
+            wake_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("renderer must wake after view change or GPU work");
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while engine.backend().stamp.merging.is_none() {
+        assert!(Instant::now() < deadline, "blue stroke never entered merge");
+        engine.render_frame_at(ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        ts += 16_000_000;
+        if engine.backend().stamp.merging.is_none() {
+            wait_for_demand(&engine, &wake_rx);
+        }
+    }
+
+    let mut view_rev = 1u64;
+    let mut moving_owed_merge_steps = 0usize;
+    let mut moving_display_subs = 0usize;
+    for step in 0..5usize {
+        engine.backend_mut().wait_idle().unwrap();
+        let (view, inv) = zoom_view(1024.0 + step as f32 * 512.0, 1536.0, view_rev);
+        view_rev += 1;
+        engine.set_view(view, inv);
+        let r = engine.backend();
+        assert!(
+            r.presentation_page(Some(view)).is_some(),
+            "viewport must keep a presentable picture while moving during finish"
+        );
+        let next_before = r.stamp.merging.as_ref().map(|m| m.next_page);
+        let subs_before = r.metrics.submissions;
+        engine.render_frame_at(ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        ts += 16_000_000;
+        let r = engine.backend();
+        if let (Some(before), Some(after)) = (next_before, r.stamp.merging.as_ref().map(|m| m.next_page)) {
+            if after > before {
+                moving_owed_merge_steps += 1;
+            }
+        } else if next_before.is_some() {
+            moving_owed_merge_steps += 1;
+        }
+        if r.metrics.submissions > subs_before {
+            moving_display_subs += 1;
+        }
+    }
+
+    assert_eq!(
+        moving_owed_merge_steps, 0,
+        "no merge step may run while the moving view owes display cells (steps={moving_owed_merge_steps})"
+    );
+    assert!(
+        moving_display_subs > 0,
+        "moving view that owes cells must compose display redraws (subs={moving_display_subs})"
+    );
+
+    let (rest_view, rest_inv) = zoom_view(3648.0, 3648.0, view_rev);
+    view_rev += 1;
+    engine.set_view(rest_view, rest_inv);
+
+    assert!(
+        engine.backend().stamp.merge_pending(),
+        "finish must still have remaining merge pages when view rests"
+    );
+
+    let mut merge_before_rest_sharp = 0usize;
+    let mut rest_total_cells = 0usize;
+    let mut first_rest = true;
+    loop {
+        assert!(Instant::now() < deadline, "rested pan view did not become current");
+        if !first_rest {
+            wait_for_demand(&engine, &wake_rx);
+        }
+        first_rest = false;
+        let next_before = engine.backend().stamp.merging.as_ref().map(|m| m.next_page);
+        engine.render_frame_at(ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        ts += 16_000_000;
+        let r = engine.backend();
+        let next_after = r.stamp.merging.as_ref().map(|m| m.next_page);
+        let merged = match (next_before, next_after) {
+            (Some(before), Some(after)) => after > before,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if merged {
+            merge_before_rest_sharp += 1;
+        }
+        let rest_sharp = r.artwork_frame.as_ref().is_some_and(|f| f.view == rest_view)
+            && r.scale_display.as_ref().is_some_and(|cache| {
+                let shown = visible_cells(cache, 3648);
+                if !shown.is_empty() {
+                    rest_total_cells = shown.len();
+                }
+                !shown.is_empty() && shown.iter().all(|s| s.is_some())
+            });
+        if rest_sharp {
+            break;
+        }
+    }
+
+    assert!(rest_total_cells > 0, "rested view must compose display cells");
+    assert_eq!(
+        merge_before_rest_sharp, 0,
+        "no merge step may run before every visible cell of the rested view is current (merge_before_rest_sharp={merge_before_rest_sharp})"
+    );
+    assert!(
+        engine.backend().stamp.merge_pending(),
+        "finish must still have merge pages remaining for the moving-without-owed phase"
+    );
+
+    let mut moving_idle_merge_steps = 0usize;
+    for step in 1..=3usize {
+        if !engine.backend().stamp.merge_pending() {
+            break;
+        }
+        let (view, inv) = zoom_view(3648.0 + step as f32 * 16.0, 3648.0, view_rev);
+        view_rev += 1;
+        engine.set_view(view, inv);
+        let next_start = engine.backend().stamp.merging.as_ref().map(|m| m.next_page);
+        let mut stepped = false;
+        let mut first_step = true;
+        while !stepped {
+            assert!(Instant::now() < deadline, "moving view with no owed cells did not advance finish");
+            if !first_step {
+                wait_for_demand(&engine, &wake_rx);
+            }
+            engine.render_frame_at(ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            let r = engine.backend();
+            if first_step {
+                assert!(
+                    r.scale_display.as_ref().is_none_or(|c| visible_cells(c, 3648 + step as u32 * 16).iter().all(|s| s.is_some())),
+                    "moving step {step} inside the already-current window must owe no visible display cells"
+                );
+                first_step = false;
+            }
+            let next_now = r.stamp.merging.as_ref().map(|m| m.next_page);
+            stepped = match (next_start, next_now) {
+                (Some(before), Some(after)) => after > before,
+                (Some(_), None) => true,
+                _ => true,
+            };
+        }
+        moving_idle_merge_steps += 1;
+    }
+
+    assert!(
+        moving_idle_merge_steps > 0,
+        "merge steps must go on when the moving view owes no display cells"
+    );
+
+    loop {
+        assert!(Instant::now() < deadline, "finish did not settle after moving-idle phase");
+        if engine.backend().next_frame() == layer_render::FrameDemand::Wait {
+            let r = engine.backend();
+            let settled = !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !r.has_pending_submission()
+                && !r.stamp.merge_pending();
+            if settled {
+                break;
+            }
+            wait_for_demand(&engine, &wake_rx);
+        }
+        engine.render_frame_at(ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        ts += 16_000_000;
+    }
+
+    assert!(engine.take_stamp_failures().is_empty());
+    let rev2 = engine.document().target_raster(tid2).unwrap().clone();
+    assert!(!rev2.wait_data().unwrap().tiles.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stamp_merge_decode_wait_ignores_foreign_parked_result_with_wake_only() {
+    use crate::{
+        frame_demand::UnitWait,
+        object_image_mips::{PreparedImageWork, PreparedMipTile, prepare_image_tile},
+        residency::Class,
+        scene::sources::SourceUse,
+    };
+    use layer_render::CanvasRenderer;
+    use std::sync::mpsc;
+
+    for hold_own_in_results in [false, true] {
+        let extent = [512, 256];
+        let mut doc = doc_with_color(extent, DocumentColor::default());
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        let dabs = |color: [f32; 4]| -> Vec<Dab> {
+            (0..2)
+                .map(|c| make_dab([c as f32 * 256.0 + 128.0, 128.0], 40.0, color, 1.0, 1.0))
+                .collect()
+        };
+
+        let s1_rev = layer_core::raster::RasterRevision::pending();
+        submit_settled(&mut r, FramePacket {
+            reset_layers: true,
+            dabs: &dabs([0.1, 0.75, 0.2, 1.0]),
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 2, style.clone(), extent)],
+            stamp_publication: Some((tid, &s1_rev)),
+            ..packet(doc.scene(), extent)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !s1_rev.host_backed() {
+            assert!(Instant::now() < deadline, "stroke 1 did not back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        paint_mut(&mut doc).raster = s1_rev.clone();
+
+        submit_ready(&mut r, FramePacket {
+            dabs: &dabs([0.9, 0.15, 0.1, 1.0]),
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        complete(&r);
+
+        r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+        {
+            let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+            r.evict_raster(u64::MAX, &[], &[], &mut enc);
+        }
+
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_tx = std::sync::Mutex::new(wake_tx);
+        r.set_preparation_wake(Arc::new(move || {
+            let _ = wake_tx.lock().unwrap().send(());
+        }));
+
+        let pub_rev = layer_core::raster::RasterRevision::pending();
+        let view = packet(doc.scene(), extent).view;
+        submit_ready(&mut r, FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            stamp_publication: Some((tid, &pub_rev)),
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        complete(&r);
+
+        let mut entered_decode = false;
+        while r.stamp.merging.is_some() {
+            assert!(Instant::now() < deadline, "merge never entered MergeWait::Decode");
+            if matches!(r.stamp.merging.as_ref().map(|m| &m.wait), Some(MergeWait::Decode)) {
+                entered_decode = true;
+                break;
+            }
+            if r.frame_demand() == layer_render::FrameDemand::Wait {
+                wake_rx.recv_timeout(Duration::from_secs(5)).expect("merge did not wake while entering decode");
+            }
+            r.poll_pending(view).unwrap();
+        }
+        assert!(entered_decode, "cold source merge must enter MergeWait::Decode");
+
+        while r.moving_decode.as_ref().is_some_and(|(_, q)| q.pending() && !q.ready()) {
+            assert!(Instant::now() < deadline, "cold source decode did not land");
+            wake_rx.recv_timeout(Duration::from_secs(5)).expect("decode did not wake");
+        }
+
+        let space = r.device.working_space();
+        if hold_own_in_results {
+            while let Some((work, charge)) = r.moving_decode.as_mut().and_then(|(_, q)| q.poll()) {
+                r.source_results.push_back((space, work, charge));
+            }
+        } else {
+            let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+            r.drain_image_decodes(&mut enc).unwrap();
+            if enc.has_work() {
+                r.uploads.finish(&enc);
+                enc.submit(&r.queue);
+                complete(&r);
+            }
+        }
+
+        let foreign = layer_core::color::source::rgba8_source([1; 2], |_, _| [0, 0, 255, 255]);
+        let pixels = prepare_image_tile(&foreign, [0; 2], space, &r.device.source_samples, None);
+        r.source_results.push_front((
+            space,
+            PreparedImageWork::Image(PreparedMipTile {
+                class: Class::Visible,
+                use_: SourceUse::Native,
+                id: layer_core::authored::PortableId::random(),
+                source: foreign,
+                coordinate: [0; 2],
+                pixels,
+            }),
+            r.scene_tiers.ram.charge(0),
+        ));
+        r.installation = UnitWait::Parked(r.scene_tiers.display.wanting(Class::Visible, 1));
+        while wake_rx.try_recv().is_ok() {}
+
+        assert!(
+            r.moving_decode.as_ref().is_none_or(|(_, q)| !q.pending() && !q.ready()),
+            "test setup must leave no live decode in moving_decode"
+        );
+        assert!(r.image_decode_waiting(), "foreign parked result keeps global image_decode_waiting true");
+        assert!(!r.has_ready_decodes(), "foreign parked result leaves has_ready_decodes false");
+
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while r.has_pending_submission() || r.stamp.merge_pending() {
+            assert!(
+                Instant::now() < finish_deadline,
+                "merge stalled with foreign parked result (hold_own_in_results={hold_own_in_results}, wait={:?}, terms={:?})",
+                r.stamp_merge_wait(),
+                r.outstanding_terms(),
+            );
+            if r.frame_demand() == layer_render::FrameDemand::Wait {
+                wake_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+                    panic!(
+                        "scheduler slept with no wake while merge waited on foreign parked result (hold_own_in_results={hold_own_in_results}, wait={:?}, terms={:?})",
+                        r.stamp_merge_wait(),
+                        r.outstanding_terms(),
+                    )
+                });
+            }
+            r.poll_pending(view).unwrap();
+        }
+        assert!(pub_rev.try_data().is_some(), "merge must publish finished raster (hold_own_in_results={hold_own_in_results})");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn restore_preparation_reports_real_wait_for_parked_result_and_yields_stamp_display_turn() {
+    use crate::{
+        frame_demand::{Input, Outstanding, Producer, UnitWait},
+        object_image_mips::{PreparedImageWork, PreparedMipTile, prepare_image_tile},
+        residency::Class,
+        scene::sources::SourceUse,
+    };
+    use layer_render::CanvasRenderer;
+    use std::sync::mpsc;
+
+    let extent = [4352, 256];
+    let color = DocumentColor::default();
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (_layer1, tid1) = crate::test_support::add_paint(&mut artwork, "paint 1", extent);
+    let (_layer2, tid2) = crate::test_support::add_paint(&mut artwork, "paint 2", extent);
+    let mut doc = layer_core::Document::from_artwork(artwork).unwrap();
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs = |count: usize, color: [f32; 4]| -> Vec<Dab> {
+        (0..count)
+            .map(|c| make_dab([c as f32 * 256.0 + 128.0, 128.0], 40.0, color, 1.0, 1.0))
+            .collect()
+    };
+
+    let s1_rev = layer_core::raster::RasterRevision::pending();
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &dabs(1, [0.1, 0.75, 0.2, 1.0]),
+        dab_batches: &[make_batch(tid1, 1, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+        stamp_publication: Some((tid1, &s1_rev)),
+        ..packet(doc.scene(), extent)
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !s1_rev.host_backed() {
+        assert!(Instant::now() < deadline, "layer 1 stroke did not back");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    paint_mut(&mut doc).raster = s1_rev.clone();
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let wake_tx = std::sync::Mutex::new(wake_tx);
+    r.set_preparation_wake(Arc::new(move || {
+        let _ = wake_tx.lock().unwrap().send(());
+    }));
+
+    submit_ready(&mut r, FramePacket {
+        dabs: &dabs(17, [0.9, 0.15, 0.1, 1.0]),
+        dab_batches: &[make_batch(tid2, 2, DabBatchKind::Persistent, true, false, 0, 17, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    let view = packet(doc.scene(), extent).view;
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid2, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+        stamp_publication: Some((tid2, &pub_rev)),
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    assert!(r.stamp.merge_pending(), "layer 2 stroke must be merging");
+
+    r.paint_layers.iter_mut().find(|l| l.id == tid1).unwrap().pages.clear();
+    {
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+
+    let store = crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(), false);
+    let mut erase_dab = crate::layer_tests::dab([0.; 4]);
+    erase_dab.center = layer_core::Point { x: 128., y: 128. };
+    let erase_batch = crate::test_support::dab_batch(tid1, crate::tests::unfed_erase_style(), erase_dab.bounds());
+    let restore_frame = FramePacket {
+        dabs: std::slice::from_ref(&erase_dab),
+        dab_batches: std::slice::from_ref(&erase_batch),
+        reset_layers: true,
+        ..packet(doc.scene(), extent)
+    };
+    while r.restore_preparation() != Some(Outstanding::Blocked(Input::Decode)) {
+        assert!(Instant::now() < deadline, "restore did not enter decode wait: {:?}", r.restore_preparation());
+        assert!(!r.raster_dependencies_ready(restore_frame, None));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    store.gate.release();
+    while r.moving_decode.as_ref().is_some_and(|(_, q)| q.pending() && !q.ready()) {
+        assert!(Instant::now() < deadline, "restore decode did not land");
+        wake_rx.recv_timeout(Duration::from_secs(5)).expect("restore decode did not wake");
+    }
+
+    let space = r.device.working_space();
+    while let Some((work, charge)) = r.moving_decode.as_mut().and_then(|(_, q)| q.poll()) {
+        r.source_results.push_back((space, work, charge));
+    }
+    let foreign = layer_core::color::source::rgba8_source([1; 2], |_, _| [0, 0, 255, 255]);
+    let foreign_key = crate::object_image_mips::DecodeKey::Image(Arc::downgrade(&foreign), [0; 2]);
+    let pixels = prepare_image_tile(&foreign, [0; 2], space, &r.device.source_samples, None);
+    r.source_results.push_front((
+        space,
+        PreparedImageWork::Image(PreparedMipTile {
+            class: Class::Visible,
+            use_: SourceUse::Native,
+            id: layer_core::authored::PortableId::random(),
+            source: foreign,
+            coordinate: [0; 2],
+            pixels,
+        }),
+        r.scene_tiers.ram.charge(0),
+    ));
+    r.installation = UnitWait::Parked(r.scene_tiers.display.wanting(Class::Visible, 1));
+    while wake_rx.try_recv().is_ok() {}
+
+    assert!(r.moving_decode.as_ref().is_none_or(|(_, q)| !q.pending() && !q.ready()));
+    assert_eq!(
+        r.restore_preparation(),
+        Some(Outstanding::Blocked(Input::Residency)),
+        "restore_preparation must report Residency when only a parked result remains"
+    );
+    assert_eq!(
+        UnitWait::input(Producer::Decode(Arc::from([foreign_key]))).observe(&r),
+        crate::frame_demand::Turn::Dormant,
+        "Producer::Decode must report Dormant (Residency) when its tile is parked in source_results"
+    );
+    assert_eq!(
+        r.stamp_display_turn_demand(),
+        None,
+        "parked restore must yield the display turn so the merge can run"
+    );
+
+    let finish_deadline = Instant::now() + Duration::from_secs(10);
+    while r.has_pending_submission() || r.stamp.merge_pending() {
+        assert!(
+            Instant::now() < finish_deadline,
+            "merge stalled behind parked restore (restore={:?}, turn={:?}, terms={:?})",
+            r.restore_preparation(),
+            r.stamp_display_turn_demand(),
+            r.outstanding_terms(),
+        );
+        if r.frame_demand() == layer_render::FrameDemand::Wait {
+            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+                panic!(
+                    "scheduler slept with no wake behind parked restore (restore={:?}, turn={:?}, terms={:?})",
+                    r.restore_preparation(),
+                    r.stamp_display_turn_demand(),
+                    r.outstanding_terms(),
+                )
+            });
+        }
+        r.poll_pending(view).unwrap();
+    }
+    assert!(pub_rev.try_data().is_some(), "merge must publish finished raster behind parked restore");
 }

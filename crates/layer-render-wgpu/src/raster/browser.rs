@@ -62,6 +62,10 @@ impl CaptureWorker {
         self.pending.used() < 16
             && self.staging.used() <= MAX_CAPTURE_BYTES - CAPTURE_CHUNK
     }
+    pub(super) fn can_accept(&self, bytes: u64) -> bool {
+        self.pending.used().saturating_add(1) < 16
+            && self.staging.used().saturating_add(bytes) <= MAX_CAPTURE_BYTES - CAPTURE_CHUNK
+    }
     pub(super) fn landed(&self) -> Option<crate::residency::Batch> { self.landed.lock().unwrap().clone().filter(|batch| !batch.settled()) }
     pub(super) fn submit_batch(&self, captures: NativeCapture) -> Result<(), GpuRasterError> {
         let charges = [self.staging.charge(captures.storage_bytes()), self.pending.charge(1)];

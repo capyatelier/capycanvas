@@ -139,6 +139,9 @@ impl FramePace {
         let interval = self.interval_ms(0);
         chunks.in_flight_frames == 0 || chunks.in_flight_gpu_ms() <= interval
     }
+    pub fn idle_budget_ready(&self) -> bool {
+        self.chunks.lock().unwrap().grant(false, self.interval_ms(1)).taps > 0
+    }
     #[cfg(test)]
     pub(crate) fn pin(&mut self, interval_ms: f64, taps: [u64; 2]) {
         let mut chunks = Chunks::new(taps);

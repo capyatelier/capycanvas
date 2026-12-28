@@ -1074,6 +1074,7 @@ pub(crate) mod tests {
     use crate::test_support::{page_texture,upload_page};
     impl MipDecodeQueue {
         pub(crate) fn awaited(&self)->usize {self.outstanding.len()}
+        pub(crate) fn fill(&self)->Charge {self.working.charge(self.working_limit(Class::Visible))}
         pub(crate) fn awaits_image(&self,source:&Arc<SourceImage>,coordinate:[u32;2])->Option<Class> {
             let key=DecodeKey::Image(Arc::downgrade(source),coordinate);
             self.outstanding.iter().find(|stored|stored.key.as_ref().is_some_and(|stored|stored.matches(&key))).map(|stored|stored.class)

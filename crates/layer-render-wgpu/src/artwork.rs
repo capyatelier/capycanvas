@@ -63,6 +63,9 @@ impl PendingFrame {
     pub fn disarm(mut self) {
         self.disarmed = true;
     }
+    pub fn owned_published(&self) -> bool {
+        self.owned.iter().all(|root| root.try_data().is_some())
+    }
 }
 impl Drop for PendingFrame {
     fn drop(&mut self) { self.fail("Healing stopped before raster capture"); }

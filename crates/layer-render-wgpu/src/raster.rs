@@ -135,6 +135,10 @@ impl CaptureWorker {
         self.pending.used() < 16
             && self.staging.used() <= MAX_CAPTURE_BYTES - CAPTURE_CHUNK
     }
+    fn can_accept(&self, bytes: u64) -> bool {
+        self.pending.used().saturating_add(1) < 16
+            && self.staging.used().saturating_add(bytes) <= MAX_CAPTURE_BYTES - CAPTURE_CHUNK
+    }
     fn landed(&self) -> Option<crate::residency::Batch> { self.landed.lock().unwrap().clone().filter(|batch| !batch.settled()) }
     fn submit_batch(&self, captures: NativeCapture) -> Result<(), GpuRasterError> {
         let charges = [self.staging.charge(captures.storage_bytes()), self.pending.charge(1)];
@@ -145,6 +149,10 @@ impl CaptureWorker {
             ));
         }
         Ok(())
+    }
+    fn retire_async(mut self) {
+        self.sender.take();
+        self.thread.take();
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -711,6 +719,28 @@ impl WgpuRasterizer {
             .as_ref()
             .and_then(|r| r.worker.as_ref())
             .is_none_or(CaptureWorker::ready)
+    }
+    pub(crate) fn raster_can_accept(&self, bytes: u64) -> bool {
+        self.raster
+            .as_ref()
+            .and_then(|r| r.worker.as_ref())
+            .is_none_or(|worker| worker.can_accept(bytes))
+    }
+    pub(crate) fn raster_worker_failure(&self) -> Option<RasterFailure> {
+        self.raster.as_ref()?.worker.as_ref()?.error.lock().unwrap().clone()
+    }
+    pub(crate) fn retire_failed_raster_worker(&mut self) {
+        if let Some(r) = self.raster.as_mut()
+            && r.worker.as_ref().is_some_and(|w| {
+                w.error.lock().unwrap().as_ref().is_some_and(|f| !f.stopped())
+            })
+            && let Some(worker) = r.worker.take()
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            worker.retire_async();
+            #[cfg(target_arch = "wasm32")]
+            drop(worker);
+        }
     }
     pub(crate) fn raster_backing_landed(&self) -> Option<crate::residency::Batch> {
         self.raster.as_ref().and_then(|r| r.worker.as_ref()).and_then(CaptureWorker::landed)

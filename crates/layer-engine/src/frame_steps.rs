@@ -162,9 +162,13 @@ impl FrameSteps {
             batch.damage.max.x - batch.damage.min.x > Self::SIDE as f32
                 || batch.damage.max.y - batch.damage.min.y > Self::SIDE as f32
         ));
+        let stamp_split = batches.iter().enumerate().any(|(i, b)| {
+            b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end
+                && batches[i + 1..].iter().any(|next| next.kind != DabBatchKind::Preview)
+        });
         let live = pair_limit.is_some() && batches.iter().any(|b| is_split_stamp(b, pair_limit));
         let work = if live { 0 } else { paint_work(document, batches, dabs) };
-        ((bake || live || work > grant.saturating_mul(2)).then_some(Self { pair_limit, ..Self::default() }), work)
+        ((bake || live || stamp_split || work > grant.saturating_mul(2)).then_some(Self { pair_limit, ..Self::default() }), work)
     }
 
     fn is_bake(document: &Document, batch: &DabBatch) -> bool {
@@ -262,6 +266,9 @@ impl FrameSteps {
             }
             cells = cells.saturating_add(more);
             end += 1;
+            if next_batch.kind == DabBatchKind::Persistent && next_batch.style.is_stamp() && next_batch.stroke_end {
+                break;
+            }
         }
         let plan = layer_render::StampStepPlan { cost: layer_render::StampStepCost { pairs: 0, work: cells }, ..Default::default() };
         (Cow::Borrowed(&batches[self.batch..end]), plan, Self::following(end, batches, self.pair_limit))

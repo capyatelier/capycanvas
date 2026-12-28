@@ -1218,6 +1218,12 @@ fn promoted_unencoded_source_prepares_its_native_dependency_for_restore() {
         if store.gate.reads.load(Ordering::Acquire) != 0 { Ok(()) } else { Err(()) }
     });
     store.gate.release();
+    wait_until("stored raster bytes did not land", || if renderer.has_ready_decodes() { Ok(()) } else { Err(()) });
+    assert_eq!(
+        crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Decode(Arc::from([decode_key]))).observe(&renderer),
+        crate::frame_demand::Turn::Sleep(Input::Decode),
+        "an area waits until its own pixels are installed"
+    );
     crate::test_support::submit_settled(&mut renderer, frame);
     assert!(renderer.restore_preparation().is_none());
     let page = renderer.paint_layers.iter().find(|layer| layer.id == target(&document)).unwrap()

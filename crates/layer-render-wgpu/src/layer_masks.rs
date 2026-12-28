@@ -66,6 +66,8 @@ impl MaskPage {
         self.pixels.revise(name,submission).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))
     }
     pub fn pixels_mut(&mut self) -> &mut crate::resident::Resident<MaskPixels> { &mut self.pixels }
+    pub fn account_texture(&self, textures: &mut crate::RetainedTextures) -> bool { self.pixels.account_texture(textures) }
+    pub fn value_texture(&self) -> &wgpu::Texture { self.pixels.value_texture() }
     pub fn clear(&mut self,encoder:&mut submission::CommandEncoder,value:f64,name:impl Into<layer_core::raster::ContentVersion>)->Result<(),GpuRasterError> {
         let receipt=encoder.submission();let write=self.pixels.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
         drop(encoder.color_pass("mask materialization",&write.value().view,wgpu::LoadOp::Clear(wgpu::Color {r:value,g:value,b:value,a:value})));
@@ -552,9 +554,11 @@ impl WgpuRasterizer {
                         }
                     }
                     if !prediction && batch.stroke_end {
-                        let cooperative = packet.commit_rasters
-                            && batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
-                        self.begin_stamp_merge(encoder, batch.target, batch.stroke_id, cooperative)?;
+                        let merged = self.begin_stamp_merge(encoder, batch.target, batch.stroke_id, Some(packet.scene), packet.stamp_publication)?;
+                        if !merged.is_empty() {
+                            self.transform_damage.push((batch.target, merged));
+                            if let Some(changed) = self.changed_cells.as_mut() { changed.force_all(); }
+                        }
                     }
                 }
                 continue;

@@ -3547,7 +3547,7 @@ fn a_filter_makes_no_pictures_before_its_input_loads_and_frees_the_ones_it_repla
 }
 
 #[test]
-fn ending_stamp_contact_releases_exclusive_photo_slots_before_restore_completes() {
+fn ending_stamp_contact_releases_exclusive_photo_slots_before_the_stroke_is_finished() {
     let extent=[4096,2048];
     let (mut doc,below)=over_a_photo(extent);
     doc.working.occurrence=Some(below);
@@ -3604,12 +3604,8 @@ fn ending_stamp_contact_releases_exclusive_photo_slots_before_restore_completes(
     let shown_before=display_pixels(&r);
     let visible_before:Vec<_>=pages::coordinates(plan.bounds,plan.level).map(|c|shows_cell(&r,c)).collect();
 
-    let mut gated=(*photo).clone();
-    gated.tiles.retain(|coordinate,_|*coordinate==[0,0]);
-    let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&gated]),false);
-    r.device.source_samples.trim_to(0);
-    assert!(!r.raster_dependencies_ready(end_packet,None),"restore must wait on the gated tile");
-    assert!(r.restore_preflight.is_some() && !r.stamp.merge_pending());
+    r.raster_dependencies_ready(end_packet,None);
+    assert!(!r.stamp.merge_pending());
     crate::test_support::complete(&r);
     crate::test_support::evict_sources(&mut r);
     assert!(!r.source_tiles.borrow().holds_base(base,exclusive_tile),"exclusive contact photo slot must be reusable before merge");
@@ -3626,7 +3622,6 @@ fn ending_stamp_contact_releases_exclusive_photo_slots_before_restore_completes(
     assert_eq!(display_pixels(&r),shown_before);
     assert_eq!(pages::coordinates(plan.bounds,plan.level).map(|c|shows_cell(&r,c)).collect::<Vec<_>>(),visible_before);
 
-    store.gate.release();
     crate::test_support::submit_ready(&mut r,end_packet).unwrap();
     crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:1.,..frame});
     let error=max_error(&display_pixels(&r),&expected);

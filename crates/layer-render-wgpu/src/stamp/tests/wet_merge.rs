@@ -160,13 +160,12 @@ fn a_wet_merge_restarted_after_a_dropped_commit_rewrites_the_pages_it_already_pa
     r.uploads.finish(&dropped);
     drop(dropped);
     r.reconcile_stamp_frame();
-    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 0);
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 32);
 
     take_stamp_merges();
     submit_settled(&mut r, packet(doc.scene(), extent));
     let merges = take_stamp_merges();
-    assert_eq!(merges.len(), 36);
-    let whole = merges.iter().filter(|merge| **merge == whole_page(merge.0)).count();
-    assert_eq!(whole, 32, "pages whose first merge reached the GPU hold paint, so they are written whole");
+    assert_eq!(merges.len(), 4);
+    assert!(merges.iter().all(|merge| *merge == whole_page(merge.0)), "reused spare destinations are written whole");
     assert!(canonical_pixels(&mut r) == live);
 }

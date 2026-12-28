@@ -1280,6 +1280,13 @@ impl Store {
     pub(in crate::scene) fn drop_work_reading(&mut self,evicted:&[&wgpu::TextureView]) {
         self.inputs.retain(|_,inputs|{inputs.retain(|input|!input.sources.reads_any(evicted) && !input.stream.reads_any(evicted));!inputs.is_empty()});
     }
+    pub(in crate::scene) fn drop_work_of(&mut self,target:SourceTarget) {
+        self.inputs.retain(|_,inputs|{inputs.retain(|input|!input.sources.reads_target(target) && !input.stream.reads_target(target));!inputs.is_empty()});
+    }
+    #[cfg(test)]
+    pub(super) fn queued_steps(&self)->BTreeMap<(i32,[u32;2]),usize> {
+        self.inputs.iter().flat_map(|(key,inputs)|inputs.iter().map(|input|((key.level,key.coordinate),input.stream.steps_left()))).collect()
+    }
     pub(super) fn keep_outputs(&mut self,interest:&Interest,kept:&[Key]) {
         let Some(input)=self.inputs.get_mut(&interest.key).and_then(|inputs|inputs.iter_mut().find(|input|input.at(interest.region,interest.input_level))) else {return;};
         input.sources=Default::default();input.pin=None;input.stream=Default::default();
@@ -2411,12 +2418,16 @@ impl Cache {
         self.cells().is_some_and(|(_store,cells,_)|cells.cells.iter().any(|cell|cell.pending()
             && cell.wait.as_ref().is_some_and(|wait|matches!(wait,Reclaim(..)) && matches!(wait.observe(r),Turn::Sleep(_)))))
     }
-    fn demand_where(&self,r:&WgpuRasterizer,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {
+    pub(super) fn queued_demand_in(&self,r:&WgpuRasterizer,area:PixelRect)->Option<crate::frame_demand::Outstanding> {self.demand_in(r,area,|cell|cell.due(false))}
+    fn demand_where(&self,r:&WgpuRasterizer,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {self.demand_in(r,self.plan.bounds,owed)}
+    fn demand_in(&self,r:&WgpuRasterizer,area:PixelRect,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {
         use crate::frame_demand::Outstanding::{Blocked,Runnable};
         let (_store,cells,_)=self.cells()?;
         let held=self.refusals_hold(r);
         let mut blocked=None;
-        for cell in cells.cells.iter().filter(|cell|owed(cell) && !(held && cell.parked(r)) && !cell.sleeping()) {
+        let reached=cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level))
+            .filter(|(_,coordinate)|!bounds(*coordinate,self.plan.level,self.plan.extent).intersect(area).is_empty()).map(|(cell,_)|cell);
+        for cell in reached.filter(|cell|owed(cell) && !(held && cell.parked(r)) && !cell.sleeping()) {
             match cell.waiting(r,held) {
                 None=>return Some(Runnable),
                 Some(input)=>blocked=blocked.or(Some(Blocked(input))),

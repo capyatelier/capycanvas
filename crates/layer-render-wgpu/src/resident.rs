@@ -139,6 +139,7 @@ pub(crate) struct Encoding {
     delta:Delta,
 }
 
+#[derive(Clone)]
 pub(crate) struct Written {
     version: Version,
     intent: Option<Intent>,
@@ -193,11 +194,6 @@ impl<T> Resident<T> {
     pub fn initialize<'a>(&'a mut self, submission: &'a Submission) -> Option<RasterWrite<'a, T>> {
         let unwritten = self.names.lock().unwrap().held().is_none();
         unwritten.then_some(RasterWrite { resident: self, submission, intent: None, complete: true })
-    }
-
-    pub fn initialize_for<'a>(&'a mut self, intent: &Intent, submission: &'a Submission) -> Option<RasterWrite<'a, T>> {
-        let unwritten = self.names.lock().unwrap().held().is_none();
-        unwritten.then_some(RasterWrite { resident: self, submission, intent: Some(intent.clone()), complete: true })
     }
 
     pub fn overwrite<'a>(&'a mut self,submission:&'a Submission)->Option<RasterWrite<'a,T>> {

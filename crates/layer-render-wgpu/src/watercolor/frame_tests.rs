@@ -2522,7 +2522,7 @@ fn warm_aba_zero_tick_admission_resizes_coarse_atlas_once_in_order() {
     let full_steps_before = r_full.wet.target(ta).unwrap().layer.steps();
     let full_frame = FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) };
     let full_plan = r_full.plan_wet(full_frame, false);
-    let full_room = full_plan.bytes + 13 * super::wet::PAGE_BYTES;
+    let full_room = full_plan.bytes + 13 * super::wet::PAGE_BYTES + r_full.stamp_source_reserve_bytes(tb, Some(doc.scene()));
     let display_room = r_full.scene_tiers.display.limit().saturating_sub(r_full.scene_tiers.display.used());
     let _display2 = r_full.scene_tiers.display.charge(display_room.saturating_sub(full_room));
     r_full.publish_memory();
@@ -2811,6 +2811,7 @@ fn submit_wet_at(r: &mut WgpuRasterizer, frame: FramePacket<'_>, now: web_time::
     r.wet_plan = r.plan_wet(frame, false);
     assert!(r.wet_plan.failure.is_none());
     assert!(r.reserve_wet());
+    assert!(r.prepare_raster_restores(frame));
     r.begin_wet(frame, false);
     let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     let mut pos = 0usize;

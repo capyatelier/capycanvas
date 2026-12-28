@@ -654,11 +654,21 @@ fn a_shown_fill_or_transform_commit_whose_capture_window_misses_with_nothing_evi
 
 #[test]
 fn a_close_whose_lane_waits_on_its_own_reclaim_takes_its_turn_while_the_reclaim_drains() {
+    close_waiting_on_its_own_reclaim(layer_render::DabStyle {contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry)});
+}
+
+#[test]
+fn a_stamp_close_waits_for_its_own_reclaim_and_then_takes_its_turn() {
+    close_waiting_on_its_own_reclaim(crate::tests::test_style(BrushExecution::Dry));
+}
+
+fn close_waiting_on_its_own_reclaim(style: layer_render::DabStyle) {
+    let stamp = style.is_stamp();
     let doc = document();
     let mut r = renderer(Default::default(), layer_core::DeviceMemoryFacts {budget_bytes: Some(1 << 30), ..Default::default()}).unwrap();
     r.resize_surface(512, 512).unwrap();
     let stroke = layer_core::StrokeId(1);
-    let batch = dab_batch(doc.active_target().unwrap(), crate::tests::test_style(BrushExecution::Dry), layer_core::Rect::EMPTY);
+    let batch = dab_batch(doc.active_target().unwrap(), style, layer_core::Rect::EMPTY);
     let ink = DabBatch {stroke_id: stroke, stroke_start: true, dab_count: 1, ..batch.clone()};
     r.drawn.record(FramePacket {dab_batches: std::slice::from_ref(&ink), ..packet(doc.scene(), [512; 2])});
     let notice = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -675,6 +685,16 @@ fn a_close_whose_lane_waits_on_its_own_reclaim_takes_its_turn_while_the_reclaim_
     assert!(matches!(r.submission_turn(FramePacket {dab_batches: std::slice::from_ref(&lift), ..packet(doc.scene(), [512; 2])}, None), layer_render::SubmissionTurn::Held) && r.lane_waits(),
         "a lift that still brings paint waits for the room its reclaim frees");
     let close = FramePacket {dab_batches: std::slice::from_ref(&end), ..packet(doc.scene(), [512; 2])};
+    let drain = |r: &WgpuRasterizer| assert!(victim.evicted() && victim.take_batch().is_some_and(|hold| { let edge = r.device.retirement_handle(); edge.run(move || drop((charge, hold))); edge.flush().is_ok() }),
+        "the reclaim is still draining when the close arrives");
+    let mut drain = Some(drain);
+    if stamp {
+        for _ in 0..3 {
+            assert!(matches!(r.submission_turn(close, None), layer_render::SubmissionTurn::Held) && r.lane_waits(), "a stamp close finishes from its own reserve and waits for the reclaim");
+            complete(&r);
+        }
+        drain.take().unwrap()(&r);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let ready = loop {
         match r.submission_turn(close, None) {
@@ -682,11 +702,10 @@ fn a_close_whose_lane_waits_on_its_own_reclaim_takes_its_turn_while_the_reclaim_
             layer_render::SubmissionTurn::Refused(refusal, error) => panic!("the close is refused: {refusal:?} {error:?}"),
             layer_render::SubmissionTurn::Held => {},
         }
-        assert!(std::time::Instant::now() < deadline, "a close whose lane waits on its own reclaim takes its turn instead of waiting for the reclaim");
+        assert!(std::time::Instant::now() < deadline, "a close whose lane waits on its own reclaim takes its turn");
         complete(&r);
     };
-    assert!(victim.evicted() && victim.take_batch().is_some_and(|hold| { let edge = r.device.retirement_handle(); edge.run(move || drop((charge, hold))); edge.flush().is_ok() }),
-        "the reclaim the close stepped past is still draining and finishes in the background");
+    if let Some(drain) = drain {drain(&r);}
     r.submit_ready(ready, close).unwrap();
     assert!(r.take_refused_stroke().is_none() && !r.lane_waits() && r.take_lane_failure(stroke).is_none(), "the close is never refused and leaves the lane free");
 }
@@ -1145,6 +1164,7 @@ fn pressure_retires_every_blend_scratch_page_in_one_pass_over_the_pages() {
 fn a_modified_pages_spare_is_evictable_and_not_pinned() {
     let mut r = smudge_stroke_on_every_page();
     r.retire_stroke_sources();
+    r.device.retirement_handle().flush().unwrap();
     let pinned = r.pinned_paint_bytes();
     let unpinned = r.paint_memory_bytes() - pinned;
     let (retired, _leases) = r.evict_color(u64::MAX, &[], &[]);
@@ -3328,6 +3348,62 @@ fn retiring_a_stroke_keeps_only_warm_coverage_and_the_next_stroke_reuses_it() {
 }
 
 #[test]
+fn retiring_stroke_sources_drops_textures_off_render_thread_while_keeping_charges() {
+    let side = [8, 8];
+    let extent = side.map(|side| PAGE_SIZE * side);
+    let doc = layer_core::Document::new(layer_core::PortableId::random(), extent[0], extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let target = doc.active_target().unwrap();
+    let mut r = renderer(doc.composition().color,
+        layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    let bounds = layer_core::Rect { min: layer_core::Point { x: 0., y: 0. }, max: layer_core::Point { x: extent[0] as f32, y: extent[1] as f32 } };
+    let dabs = (0..side[0] * side[1]).map(|index| crate::tests::test_dab(
+        [((index % side[0]) * PAGE_SIZE + PAGE_SIZE / 2) as f32, ((index / side[0]) * PAGE_SIZE + PAGE_SIZE / 2) as f32], [0.1, 0.3, 0.8, 1.], 1.)).collect::<Vec<_>>();
+    let mut gpen = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+    gpen.rendering.blend_mode = layer_core::BrushBlendMode::Multiply;
+    let smudge = crate::tests::test_style(BrushExecution::Smudge);
+    for (id, style) in [(1, smudge), (2, gpen)] {
+        for (stroke_start, stroke_end) in [(true, false), (false, true)] {
+            let batch = layer_render::DabBatch { stroke_start, stroke_end, stroke_id: layer_core::StrokeId(id), dab_count: dabs.len() as u32, ..dab_batch(target, style.clone(), bounds) };
+            submit_published(&mut r, FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..packet(doc.scene(), extent) });
+        }
+        complete(&r);
+    }
+    let coverage = |r: &WgpuRasterizer| r.paint_layers.iter().map(|layer| layer.coverage_pages.len()).sum::<usize>();
+    let spares = |r: &WgpuRasterizer| r.paint_layers.iter().flat_map(|layer| &layer.pages).filter(|page| page.secondary.is_some()).count();
+    let starts = |r: &WgpuRasterizer| r.paint_layers.iter().flat_map(|layer| &layer.pages).filter(|page| page.stroke_start.is_some()).count();
+    assert!(coverage(&r) > WARM_COVERAGE_PAGES);
+    assert!(spares(&r) > WARM_SPARE_PAGES);
+    assert!(starts(&r) > 0);
+    r.device.retirement_handle().flush().unwrap();
+
+    let paint_before = r.raster_tiers.paint.used();
+    let raster_before = r.raster_tiers.raster.used();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    r.device.retirement_handle().run(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(crate::READBACK_TIMEOUT);
+    });
+    entered_rx.recv_timeout(crate::READBACK_TIMEOUT).expect("retirement thread entered gate");
+
+    r.retire_stroke_sources();
+    assert_eq!(coverage(&r), WARM_COVERAGE_PAGES);
+    assert_eq!(spares(&r), WARM_SPARE_PAGES);
+    assert_eq!(starts(&r), 0);
+    assert_eq!(r.raster_tiers.paint.used(), paint_before, "retired stroke textures must stay charged until dropped on retirement thread");
+    assert_eq!(r.raster_tiers.raster.used(), raster_before, "raster tier must stay charged until dropped on retirement thread");
+    assert!(r.raster_tiers.raster.heap().retiring().is_some_and(|batch| !batch.settled()), "retiring stroke textures must register a live hold on the raster heap");
+
+    release_tx.send(()).unwrap();
+    r.device.retirement_handle().flush().unwrap();
+    assert!(r.raster_tiers.paint.used() < paint_before, "paint tier charge must drop once retirement completes");
+    assert!(r.raster_tiers.raster.used() < raster_before, "raster tier charge must drop once retirement completes");
+    assert!(r.raster_tiers.raster.heap().retiring().is_none_or(|batch| batch.settled()));
+}
+
+#[test]
 fn a_display_blocked_while_ram_is_exhausted_completes_once_another_owner_releases_it() {
     let extent = [4096, 4096];
     let budget = MemoryBudget::with_facts(MemoryFacts { host_default_bytes: Some(2 << 30), override_bytes: Some(2 << 30), ..Default::default() });
@@ -3571,4 +3647,114 @@ fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_durin
         assert_eq!(rev, 2, "avail_dip={avail_dip}: blue stroke must publish as revision 2");
         assert_eq!(center.as_deref(), Some(ref_center.as_slice()), "avail_dip={avail_dip}: blue stroke pixels must match the unbounded reference");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reserve_stamp_retires_consumed_restore_dependencies_before_admitting() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+    let extent = [4 * PAGE_SIZE, PAGE_SIZE];
+    let mut document = layer_core::Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let color = document.composition().color;
+    let target = document.active_target().unwrap();
+    let SourceTarget::Paint(handle) = target else { unreachable!() };
+    let tiles = (0..4)
+        .map(|x| {
+            let pixel = [32 + 40 * x as u8, 64, 96, 255];
+            (
+                TileKey { plane: RasterPlane::Color, coordinate: [x, 0] },
+                RasterTile::backed(TileBlob::encode(color.paint_descriptor(), &pixel.repeat(PAGE_SIZE.pow(2) as usize)).unwrap()),
+            )
+        })
+        .collect();
+    document.artwork.paint.get_mut(handle).unwrap().raster = RasterRevision::backed(RasterData { tiles, watercolor: None });
+    let mut r = renderer(color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }).unwrap();
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::OpaqueGouache);
+    crate::test_support::start_up(&mut r, &document, &brush, true);
+    submit_settled(&mut r, packet(document.scene(), extent));
+    complete(&r);
+    let dabs = (0..4)
+        .map(|x| crate::tests::test_dab([(x * PAGE_SIZE + PAGE_SIZE / 2) as f32, (PAGE_SIZE / 2) as f32], [0.8, 0.2, 0.1, 1.], 1.))
+        .collect::<Vec<_>>();
+    let damage = layer_core::Rect { min: layer_core::Point { x: 0., y: 0. }, max: layer_core::Point { x: extent[0] as f32, y: extent[1] as f32 } };
+    let smudge_batch = DabBatch {
+        stroke_id: layer_core::StrokeId(87),
+        kind: DabBatchKind::Preview,
+        stroke_start: true,
+        stroke_end: false,
+        dab_count: dabs.len() as u32,
+        ..dab_batch(target, crate::tests::test_style(BrushExecution::Smudge), damage)
+    };
+    let smudge_frame = FramePacket {
+        dabs: &dabs,
+        dab_batches: std::slice::from_ref(&smudge_batch),
+        reset_layers: false,
+        composite_all: false,
+        ..packet(document.scene(), extent)
+    };
+    let validation = r.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    crate::test_support::submit_ready(&mut r, smudge_frame).unwrap();
+    let protected = |r: &WgpuRasterizer| (0..4).filter(|&x| r.raster_dependency(target, [x, 0])).count();
+    let resident = |r: &WgpuRasterizer| r.paint_layers.iter().find(|layer| layer.id == target).unwrap().pages.len();
+    assert_eq!(resident(&r), 4);
+    assert_eq!(protected(&r), 4, "a consumed non-stamp restore plan keeps its dependencies until stamp reservation needs room");
+    let stamp_style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::OpaqueGouache);
+    assert!(stamp_style.is_stamp() && stamp_style.stamp_wet_mix());
+    let stroke = layer_core::StrokeId(88);
+    let stamp_batch = DabBatch {
+        stroke_id: stroke,
+        kind: DabBatchKind::Persistent,
+        stroke_start: true,
+        stroke_end: false,
+        dab_count: 1,
+        ..dab_batch(target, stamp_style, dabs[0].bounds())
+    };
+    let stamp_frame = FramePacket {
+        dabs: &dabs[..1],
+        dab_batches: std::slice::from_ref(&stamp_batch),
+        reset_layers: false,
+        composite_all: false,
+        ..packet(document.scene(), extent)
+    };
+    let page = r.paint_layers.iter().find(|layer| layer.id == target).unwrap().pages[0].primary.storage_bytes();
+    let mut pinned = pin_every_free_byte(&mut r);
+    assert_eq!(resident(&r), 4, "protected dependencies must survive room exhaustion");
+    let ask = r.plan_stamp_extra_bytes(stamp_frame).saturating_add(r.stamp_finish_need(target, Some(document.scene())));
+    let mut release = ask.saturating_sub(2 * page);
+    while release > 0 {
+        let Some(last) = pinned.last_mut() else { break; };
+        if last.bytes() <= release {
+            release -= last.bytes();
+            pinned.pop();
+        } else {
+            drop(last.split(release));
+            release = 0;
+        }
+    }
+    r.memory.claim(Some(stroke));
+    let mut reserved = r.reserve_stamp(stamp_frame);
+    crate::test_support::wait_until("the stamp reservation is admitted or refused", || {
+        if reserved || r.lane_exhausted() { return Ok(()); }
+        complete(&r);
+        r.device.retirement_handle().flush().unwrap();
+        r.refresh_memory_limits();
+        reserved = r.reserve_stamp(stamp_frame);
+        Err(reserved)
+    });
+    assert_eq!(protected(&r), 0, "reserve_stamp must retire the consumed restore plan's dependency protection");
+    assert!(reserved, "reserve_stamp must evict clean backed pages from the consumed restore plan instead of refusing: asked {ask}, {} pages stay, {} of {} used, {:?}",
+        resident(&r), r.raster_tiers.raster.used(), r.raster_tiers.raster.limit(), r.memory.lane.borrow().refused);
+    assert!(!r.lane_exhausted() && r.take_lane_failure(stroke).is_none());
+    assert!(resident(&r) <= 2, "reserve_stamp must evict clean backed pages to make room (remaining {})", resident(&r));
+    r.release_stamp_reservation();
+    r.memory.claim(None);
+    drop(pinned);
+    complete(&r);
+    let error = pollster::block_on(validation.pop());
+    assert!(error.is_none(), "evicting clean pages right after submission must keep the submitted reader valid: {error:?}");
 }

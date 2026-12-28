@@ -458,6 +458,18 @@ impl CommandEncoder {
     pub fn hold(&self,value:impl Send+'static) {self.on_submitted_work_done(move||drop(value));}
     #[cfg(test)]
     pub(crate) fn completion_count(&self)->usize {self.completions.borrow().len()}
+    #[cfg(test)]
+    pub fn copy_texture_to_texture(
+        &mut self,
+        source: wgpu::TexelCopyTextureInfo<'_>,
+        destination: wgpu::TexelCopyTextureInfo<'_>,
+        copy_size: wgpu::Extent3d,
+    ) {
+        crate::test_support::PassCounts { texture_copies: 1, ..Default::default() }.record();
+        self.retain_resources();
+        self.compute = None;
+        self.current_mut().copy_texture_to_texture(source, destination, copy_size);
+    }
     pub fn retire(&self,value:impl Send+'static) {
         #[cfg(not(target_arch="wasm32"))]
         {let value=self.poll.handle(&self.device).retirement(value);self.on_submitted_work_done(move||value.complete());}

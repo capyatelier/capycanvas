@@ -703,6 +703,12 @@ fn reconcile(r:&mut WgpuRasterizer,frame:FramePacket<'_>,plans:&[Vec<BrushTile>]
         r.reconcile_rasters(frame,false,plans).map(drop)
     }).unwrap();
 }
+fn contact_style() -> layer_render::DabStyle {
+    layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) }
+}
+fn contact_batch(target: SourceTarget) -> layer_render::DabBatch {
+    layer_render::DabBatch { style: contact_style(), ..crate::layer_tests::batch(target) }
+}
 fn restore_working_pages(r:&mut WgpuRasterizer,layers:&Document) {
     let extent=layers.composition().size;
     let dabs:Vec<_>=page_coordinates(PixelRect::full(extent)).map(|coordinate| {
@@ -710,7 +716,7 @@ fn restore_working_pages(r:&mut WgpuRasterizer,layers:&Document) {
         layer_render::Dab {center:layer_core::Point {x,y},..crate::layer_tests::dab([1.;4])}
     }).collect();
     let damage=dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY,layer_core::Rect::union);
-    let batches=[target(layers),mask_target(layers)].map(|id|layer_render::DabBatch {dab_count:dabs.len() as u32,damage,..crate::layer_tests::batch(id)});
+    let batches=[target(layers),mask_target(layers)].map(|id|layer_render::DabBatch {dab_count:dabs.len() as u32,damage,..contact_batch(id)});
     let frame=FramePacket {dabs:&dabs,dab_batches:&batches,..packet(layers,false)};
     let plans=brush_tiles::plan_packet(frame,|id|frame.scene.target_extent(id)).unwrap();
     reconcile(r,frame,&plans);
@@ -901,7 +907,7 @@ fn mixed_tracking_marks_only_actual_canonical_changes() {
         r.queue.write_buffer(&flags,0,[side,1,0,0].map(u32::to_le_bytes).as_flattened());
         for expected in [1u32,0u32] {
             let pending:std::collections::VecDeque<_>=pages.iter().enumerate()
-                .map(|(index,page)|NativeInput::Private {texture:page.clone(),tile:RasterTile::pending(color.paint_descriptor()),changes:(index==1).then(||flags.clone())}).collect();
+                .map(|(index,page)|NativeInput::Private {texture:page.clone(),tile:RasterTile::pending(color.paint_descriptor()),canonical:None,changes:(index==1).then(||flags.clone())}).collect();
             let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},pending,None).unwrap();
             submit_encoded(&mut r,|r,commands| {
                 commands.clear_buffer(&flags,16,None);
@@ -1720,8 +1726,8 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
     let mut dabs = color_dabs.clone();
     dabs.extend(mask_dabs.iter().copied());
     let batches = [
-        layer_render::DabBatch { first_dab: 0, dab_count: color_dabs.len() as u32, ..crate::test_support::dab_batch(target, crate::tests::test_style(BrushExecution::Dry), color_damage) },
-        layer_render::DabBatch { first_dab: color_dabs.len() as u32, dab_count: mask_dabs.len() as u32, stroke_id: layer_core::StrokeId(2), ..crate::test_support::dab_batch(mask, crate::tests::test_style(BrushExecution::Dry), mask_damage) },
+        layer_render::DabBatch { first_dab: 0, dab_count: color_dabs.len() as u32, ..crate::test_support::dab_batch(target, contact_style(), color_damage) },
+        layer_render::DabBatch { first_dab: color_dabs.len() as u32, dab_count: mask_dabs.len() as u32, stroke_id: layer_core::StrokeId(2), ..crate::test_support::dab_batch(mask, contact_style(), mask_damage) },
     ];
     let pending_doc = |base: &Document| {
         let mut copy = base.clone();
@@ -1858,7 +1864,7 @@ fn native_mask_capture_consumes_preflight_and_preserves_unchanged_working_names(
             r.native_edit=Some(NativeEdit::with_mode(&r,transfer,in_place));
             crate::test_support::submit_ready(&mut r,packet(&document,true)).unwrap();
             let dabs=[crate::layer_tests::dab([0.,0.,0.,1.])];
-            let batches=[crate::layer_tests::batch(target)];let plans=[Vec::<BrushTile>::new()];
+            let batches=[contact_batch(target)];let plans=[Vec::<BrushTile>::new()];
             let required=FramePacket {dabs:&dabs,dab_batches:&batches,..packet(&document,false)};
             reconcile(&mut r,required,&plans);
             let live=ContentName::fresh();
@@ -1919,7 +1925,7 @@ fn evicting_all_color_between_capture_windows_preserves_active_secondary_and_res
 
     let dabs: Vec<_> = (0..4).map(|x| crate::tests::test_dab([(x * PAGE_SIZE + 128) as f32, 128.], [1.; 4], 1.)).collect();
     let damage = dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY, layer_core::Rect::union);
-    let batch = layer_render::DabBatch { dab_count: dabs.len() as u32, damage, ..crate::layer_tests::batch(tid) };
+    let batch = layer_render::DabBatch { dab_count: dabs.len() as u32, damage, ..contact_batch(tid) };
     let required = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..packet(&doc, false) };
     let plans = brush_tiles::plan_packet(required, |id| required.scene.target_extent(id)).unwrap();
     reconcile(&mut r, required, &plans);
@@ -2013,4 +2019,178 @@ fn evicting_all_color_between_capture_windows_preserves_active_secondary_and_res
     let (post, _) = r.evict_color(u64::MAX, &[], &[]);
     assert_eq!(post.len(), 3, "every captured page becomes evictable once published");
     assert!(r.paint_layers[0].pages.is_empty());
+}
+
+#[test]
+fn queued_ink_then_stamp_stroke_saves_both_strokes_intact() {
+    use layer_core::{BrushStabilization, BrushTaper, DefaultBrushPreset, default_brush};
+    use layer_engine::InstantFeedbackConfig;
+    let extent = [1024u32, 512];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut doc = Document::new(
+        PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    set_color(&mut doc, color);
+    let tid = target(&doc);
+
+    let mut ink = default_brush(DefaultBrushPreset::GPen);
+    ink.diameter = 48.0;
+    ink.color_rgba_linear = [0.9, 0.1, 0.1, 1.0];
+    ink.mappings = Arc::from([]);
+    ink.taper = BrushTaper::default();
+    ink.stabilization = BrushStabilization { strength: 0.0, ..ink.stabilization };
+    assert!(!ink.is_stamp());
+
+    let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
+    stamp.diameter = 48.0;
+    stamp.color_rgba_linear = [0.1, 0.2, 0.9, 1.0];
+    stamp.mappings = Arc::from([]);
+    stamp.taper = BrushTaper::default();
+    stamp.stabilization = BrushStabilization { strength: 0.0, ..stamp.stabilization };
+    assert!(stamp.is_stamp());
+
+    let ev = |seq: u64, phase: PenPhase, pos: [f32; 2]| PenEvent {
+        timestamp_ns: seq * 10_000_000,
+        pressure: 1.0,
+        ..crate::test_support::pen(seq, phase, pos, SampleFlags::PRIMARY)
+    };
+    let ink_events = [
+        ev(1, PenPhase::Down, [128.0, 64.0]),
+        ev(2, PenPhase::Move, [128.0, 192.0]),
+        ev(3, PenPhase::Move, [128.0, 384.0]),
+        ev(4, PenPhase::Up, [128.0, 384.0]),
+    ];
+    let stamp_events = [
+        ev(5, PenPhase::Down, [128.0, 384.0]),
+        ev(6, PenPhase::Move, [384.0, 384.0]),
+        ev(7, PenPhase::Move, [640.0, 384.0]),
+        ev(8, PenPhase::Move, [896.0, 384.0]),
+        ev(9, PenPhase::Up, [896.0, 384.0]),
+    ];
+
+    let (mut ref_input, mut ref_engine) = engine(doc.clone());
+    ref_engine.set_view(view(extent), ViewTransform::IDENTITY);
+    ref_engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+    ref_engine.set_brush(ink.clone()).unwrap();
+    for e in ink_events {
+        ref_input.push(e).unwrap();
+        ref_engine.capture_queued_contact(e);
+    }
+    flush(&mut ref_engine);
+    assert_eq!(ref_engine.undo_len(), 1);
+    ref_engine.set_brush(stamp.clone()).unwrap();
+    for e in stamp_events {
+        ref_input.push(e).unwrap();
+        ref_engine.capture_queued_contact(e);
+    }
+    flush(&mut ref_engine);
+    assert_eq!(ref_engine.undo_len(), 2);
+    let ref_tiles = backing(&paint(ref_engine.document()).raster);
+    for coord in [[0, 0], [0, 1], [1, 1], [2, 1], [3, 1]] {
+        assert!(
+            ref_tiles.contains_key(&TileKey { plane: RasterPlane::Color, coordinate: coord }),
+            "reference must cover tile {coord:?}"
+        );
+    }
+    let ref_pixels = crate::test_support::canonical_pixels(ref_engine.backend_mut());
+
+    for (hold_worker, multi_window) in [(false, false), (true, false), (true, true)] {
+        let (mut input, mut live) = engine(doc.clone());
+        live.set_view(view(extent), ViewTransform::IDENTITY);
+        live.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+
+        live.set_brush(ink.clone()).unwrap();
+        for e in ink_events {
+            input.push(e).unwrap();
+            live.capture_queued_contact(e);
+        }
+        live.set_brush(stamp.clone()).unwrap();
+        let queued_stamp = if multi_window { &stamp_events[..stamp_events.len() - 1] } else { &stamp_events[..] };
+        for &e in queued_stamp {
+            input.push(e).unwrap();
+            live.capture_queued_contact(e);
+        }
+
+        let mut hold = hold_worker.then(|| live.backend_mut().prioritize_raster_presentation());
+        let saved_limit = live.backend().raster_tiers.raster.limit();
+        let mut pushed_up = !multi_window;
+        let mut saw_multi_window = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut idle_held = 0u32;
+        loop {
+            live.render_frame().unwrap();
+            crate::test_support::complete(live.backend());
+            if live.raster_edit_pending() {
+                assert!(
+                    live.capture_artwork(0).is_err(),
+                    "hold={hold_worker} multi={multi_window}: save must wait while strokes are settling"
+                );
+            }
+            if !pushed_up && !live.has_pending_input() && live.backend().stamp.has_active() {
+                let extra = live.backend().stamp_dest_bytes(false);
+                let limit = live.backend().raster_tiers.raster.used().saturating_add(extra);
+                live.backend_mut().raster_tiers.raster.set_limit(limit, 0);
+                let up = *stamp_events.last().unwrap();
+                input.push(up).unwrap();
+                live.capture_queued_contact(up);
+                pushed_up = true;
+            }
+            let cap = live.backend().stamp.merging_window_cap();
+            if cap > 0 && cap < 4 {
+                saw_multi_window = true;
+            }
+            if hold.is_some() && pushed_up && !live.has_pending_input() {
+                idle_held += 1;
+                if idle_held >= 2 {
+                    hold = None;
+                }
+            }
+            if pushed_up && !live.has_pending_input() && !live.raster_edit_pending() && live.undo_len() == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "hold={hold_worker} multi={multi_window}: strokes did not settle (undo={}, pending={})",
+                live.undo_len(),
+                live.raster_edit_pending()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(hold);
+        live.backend_mut().raster_tiers.raster.set_limit(saved_limit, 0);
+        if multi_window {
+            assert!(saw_multi_window, "multi-window case must finish across multiple windows");
+        }
+
+        let capture = live.capture_artwork(0).unwrap();
+        let mut bytes = Vec::new();
+        write_capture(&capture, &mut bytes).unwrap();
+        let loaded = read_document(bytes);
+        let saved_tiles = backing(&paint(&loaded).raster);
+        assert_eq!(
+            saved_tiles, ref_tiles,
+            "hold={hold_worker} multi={multi_window}: saved file tiles must preserve both ink A and stamp B"
+        );
+
+        let (_, mut reopened) = engine(loaded);
+        reopened.set_view(view(extent), ViewTransform::IDENTITY);
+        flush(&mut reopened);
+        assert!(
+            crate::test_support::max_error(&crate::test_support::canonical_pixels(reopened.backend_mut()), &ref_pixels) < 1e-3,
+            "hold={hold_worker} multi={multi_window}: reopened saved drawing must match both strokes"
+        );
+
+        live.backend_mut().paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+        {
+            let mut enc = submission::CommandEncoder::new(&live.backend().device, &Default::default());
+            live.backend_mut().evict_raster(u64::MAX, &[], &[], &mut enc);
+        }
+        assert!(
+            crate::test_support::max_error(&crate::test_support::canonical_pixels(live.backend_mut()), &ref_pixels) < 1e-3,
+            "hold={hold_worker} multi={multi_window}: live pixels after eviction must match both strokes"
+        );
+    }
 }

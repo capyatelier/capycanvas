@@ -1552,7 +1552,7 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
     let view = if fit {ViewState {width_px:330,height_px:210,document_to_surface:[0.2976,0.,0.,0.2976,1.,1.]}}
         else {ViewState {width_px:extent[0],height_px:extent[1],document_to_surface:[1.,0.,0.,1.,0.,0.]}};
     let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
-    let in_flight=worker.in_flight.clone();
+    let (in_flight, report) = (worker.in_flight.clone(), worker.report.clone());
     let mut next_frame=|reset| {
         overlay_packet(&mut worker,&document).unwrap();
         let mut frame=queued_frame(&commands);frame.extent=extent;frame.view=view;frame.reset=reset;frame.composite=reset;frame
@@ -1566,7 +1566,7 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
             renderer.poll_pending(view).unwrap();
             let admitted=admit_frame(frame.take(),&mut pending,|frame| {
                 if !renderer.can_submit() {return Ok(false);}
-                match renderer.submit_when_ready(frame.packet(),frame.transform_preview.as_ref()) {
+                match submit_frame(renderer,frame,&report,&mut Default::default()) {
                     std::task::Poll::Pending=>Ok(false),
                     std::task::Poll::Ready(result)=>result.map(|_|true),
                 }
@@ -3400,7 +3400,7 @@ fn a_frame_queued_behind_a_refused_stroke_presents_the_resident_layer_and_later_
     let target = document.working.target.unwrap();
     let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
-    let in_flight = worker.in_flight.clone();
+    let (in_flight, report) = (worker.in_flight.clone(), worker.report.clone());
     let mut next_frame = |document: &layer_core::Document, reset: bool| {
         overlay_packet(&mut worker, document).unwrap();
         let mut frame = queued_frame(&commands);
@@ -3416,7 +3416,7 @@ fn a_frame_queued_behind_a_refused_stroke_presents_the_resident_layer_and_later_
             renderer.poll_pending(view)?;
             let admitted = admit_frame(frame.take(), &mut pending, |frame| {
                 if !renderer.can_submit() { return Ok(false); }
-                match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                match submit_frame(renderer, frame, &report, &mut Default::default()) {
                     std::task::Poll::Pending => Ok(false),
                     std::task::Poll::Ready(result) => result.map(|_| true),
                 }
@@ -10111,7 +10111,7 @@ fn a_layer_change_while_a_strokes_last_frame_waits_keeps_the_canvas_and_pixels()
         let view = ViewState { width_px: 1792, height_px: 1280, document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let (mut worker, commands, _chrome, _reply) = channels(color);
         worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
-        let in_flight = worker.in_flight.clone();
+        let (in_flight, report) = (worker.in_flight.clone(), worker.report.clone());
         let (mut input, consumer) = input_queue(256);
         let mut engine = CanvasEngine::new(worker, document, consumer, view, ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] }).unwrap();
         let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
@@ -10137,7 +10137,7 @@ fn a_layer_change_while_a_strokes_last_frame_waits_keeps_the_canvas_and_pixels()
                         if allow_frames {
                             let admitted = admit_frame(Some(frame), pending, |frame| {
                                 if !renderer.can_submit() { return Ok(false); }
-                                match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                                match submit_frame(renderer, frame, &report, &mut Default::default()) {
                                     std::task::Poll::Pending => Ok(false),
                                     std::task::Poll::Ready(result) => result.map(|_| true),
                                 }
@@ -10158,7 +10158,7 @@ fn a_layer_change_while_a_strokes_last_frame_waits_keeps_the_canvas_and_pixels()
             if allow_frames && !pending.is_empty() {
                 let admitted = admit_frame(None, pending, |frame| {
                     if !renderer.can_submit() { return Ok(false); }
-                    match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                    match submit_frame(renderer, frame, &report, &mut Default::default()) {
                         std::task::Poll::Pending => Ok(false),
                         std::task::Poll::Ready(result) => result.map(|_| true),
                     }
@@ -10244,7 +10244,7 @@ fn a_layer_change_while_a_strokes_last_frame_waits_keeps_the_canvas_and_pixels()
         };
         let admitted = admit_frame(Some(end_frame), &mut pending, |frame| {
             if !renderer.can_submit() { return Ok(false); }
-            match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+            match submit_frame(&mut renderer, frame, &report, &mut Default::default()) {
                 std::task::Poll::Pending => Ok(false),
                 std::task::Poll::Ready(result) => result.map(|_| true),
             }
