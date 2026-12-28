@@ -17,8 +17,8 @@ use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
 use crate::ime::{
-    CompositionDrop, DomText, FieldWindow, TextareaBox, WebTextInput, FIELD_LETTER_SQUEEZE, caret_inside, composition_cursor,
-    diff_field_edit, keyboard_attributes, paragraph_window, textarea_layout,
+    CompositionDrop, DomText, FieldWindow, ShowFocus, TapFocus, TextareaBox, WebTextInput, FIELD_LETTER_SQUEEZE, caret_inside,
+    composition_cursor, diff_field_edit, keyboard_attributes, paragraph_window, should_blur_before_focus, textarea_layout,
 };
 use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
@@ -174,9 +174,11 @@ struct WebShell {
     cursor_device: ctk::CursorDevice,
     keyboard: crate::browser::KeyboardPlatform,
     host_scroll_momentum: bool,
+    blurs_before_refocus: bool,
     control_click: bool,
     text: web_sys::HtmlTextAreaElement,
     ime: ImeComposer,
+    tap_focus: TapFocus,
     composing_dom: bool,
     composition_drop: CompositionDrop,
     composition_origin: usize,
@@ -273,6 +275,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             cursor_device: ctk::CursorDevice::Pointer,
             keyboard: crate::browser::browser_keyboard_platform(),
             host_scroll_momentum: crate::browser::browser_host_scroll_momentum(),
+            blurs_before_refocus: crate::browser::browser_blurs_before_refocus(),
             control_click: false,
             services: services.clone(),
             drag: None,
@@ -283,6 +286,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             _listeners: listen(&root, &document, &text),
             text,
             ime: ImeComposer::default(),
+            tap_focus: TapFocus::default(),
             composing_dom: false,
             composition_drop: CompositionDrop::default(),
             composition_origin: 0,
@@ -403,6 +407,11 @@ fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {
     SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work))
 }
 
+fn deliver_tap_and_focus() {
+    host::deliver_tap();
+    with_shell(WebShell::finish_tap_focus);
+}
+
 fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_sys::HtmlTextAreaElement) -> Vec<Listener> {
     let window = web_sys::window().expect("window");
     let options = web_sys::AddEventListenerOptions::new();
@@ -415,7 +424,7 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         let _ = target.add_event_listener_with_callback_and_add_event_listener_options(name, closure.as_ref().unchecked_ref(), &options);
         listeners.push(Listener { target: target.clone(), name, closure });
     };
-    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave", "lostpointercapture"] {
+    for name in ["pointerdown", "pointermove", "pointercancel", "pointerleave", "lostpointercapture"] {
         on(root, name, WebShell::pointer);
     }
     on(root, "wheel", WebShell::wheel);
@@ -477,6 +486,7 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         let now = now_ns();
         let ended = shell.wheel_pinch.on_focus_lost();
         shell.finish_wheel_pinch(ended);
+        shell.tap_focus.on_window_blur();
         shell.cancel_active_pen(now);
         shell.input.route(RouterInput::WindowFocus { focused: false, scale: shell.scale as f32, time: InputTimestamp::same(now) });
         shell.sync_router_deadline();
@@ -486,6 +496,13 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     for (target, name) in pages {
         on(target, name, |shell, event| shell.page_lifecycle(&event.type_()));
     }
+    let pointerup = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        if with_shell(|shell| shell.pointer_up(event)).unwrap_or(false) {
+            deliver_tap_and_focus();
+        }
+    });
+    let _ = root.add_event_listener_with_callback_and_add_event_listener_options("pointerup", pointerup.as_ref().unchecked_ref(), &options);
+    listeners.push(Listener { target: root.clone().into(), name: "pointerup", closure: pointerup });
     let keydown = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
         let press = with_shell(|shell| shell.key(event.clone(), true)).unwrap_or(false);
         if press {
@@ -878,6 +895,25 @@ impl WebShell {
         }
     }
 
+    fn pointer_up(&mut self, event: web_sys::Event) -> bool {
+        let Ok(pointer) = event.clone().dyn_into::<web_sys::PointerEvent>() else { return false };
+        let pointer_kind = SurfacePointerKind::from_dom(&pointer.pointer_type());
+        let virtual_keyboard = opens_a_virtual_keyboard(pointer_kind);
+        let deliver = virtual_keyboard || pointer.button() == 0;
+        self.pointer(event);
+        if deliver {
+            self.tap_focus.begin_pointer_up(pointer.pointer_id(), virtual_keyboard);
+        }
+        deliver
+    }
+
+    fn finish_tap_focus(&mut self) {
+        if self.tap_focus.end_pointer_up(self.ime.enabled()) {
+            self.sync_textarea_from_ime();
+            self.focus_for_keyboard();
+        }
+    }
+
     fn pointer(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::PointerEvent>() else { return };
         let kind = event.type_();
@@ -888,10 +924,13 @@ impl WebShell {
         if kind == "pointerdown" {
             let pointer_kind = SurfacePointerKind::from_dom(&event.pointer_type());
             self.pointer_down_kind = pointer_kind;
+            self.tap_focus.on_pointer_down(event.pointer_id(), opens_a_virtual_keyboard(pointer_kind));
             let target = classify_event_target(event.as_ref(), &self.root, &self.text, self.ime.enabled());
             if should_prevent_default(SurfaceEvent::PointerDown(pointer_kind), target) {
                 event.prevent_default();
             }
+        } else if kind == "pointercancel" || (kind == "lostpointercapture" && event.pointer_type() == "pen") {
+            self.tap_focus.on_pointer_cancel(event.pointer_id());
         }
         let device = match event.pointer_type().as_str() {
             "mouse" => Some(ctk::CursorDevice::Pointer),
@@ -1157,6 +1196,38 @@ impl WebShell {
         }
     }
 
+    fn textarea_is_focused(&self) -> bool {
+        let text: &web_sys::Element = self.text.as_ref();
+        web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.active_element())
+            .is_some_and(|active| active == *text)
+    }
+
+    fn focus_for_keyboard(&mut self) {
+        let virtual_keyboard = opens_a_virtual_keyboard(self.pointer_down_kind);
+        if virtual_keyboard {
+            let canvas_bottom = self.root.get_bounding_client_rect().bottom();
+            let viewport_unshrunk = visible_bottom(canvas_bottom, visual_viewport()) >= canvas_bottom - 0.5;
+            if viewport_unshrunk {
+                let _ = self.root.style().remove_property("height");
+                let root = self.root.get_bounding_client_rect();
+                self.pinned_width = Some(root.width());
+                let _ = self.root.style().set_property("height", &format!("{}px", root.height()));
+            }
+            if should_blur_before_focus(
+                self.blurs_before_refocus,
+                true,
+                self.textarea_is_focused(),
+                viewport_unshrunk,
+                self.ime.preedit().is_empty(),
+            ) {
+                let _ = self.text.blur();
+            }
+        }
+        self.focus_text();
+    }
+
     fn focus_text(&mut self) {
         self.cancel_refocus();
         let options = web_sys::FocusOptions::new();
@@ -1312,22 +1383,17 @@ impl WebShell {
         match sync.keyboard {
             Some(KeyboardRequest::Show) => {
                 self.composition_drop = CompositionDrop::default();
-                let canvas_bottom = self.root.get_bounding_client_rect().bottom();
-                if opens_a_virtual_keyboard(self.pointer_down_kind) && visible_bottom(canvas_bottom, visual_viewport()) >= canvas_bottom - 0.5 {
-                    let _ = self.root.style().remove_property("height");
-                    let root = self.root.get_bounding_client_rect();
-                    self.pinned_width = Some(root.width());
-                    let _ = self.root.style().set_property("height", &format!("{}px", root.height()));
-                    if self.ime.preedit().is_empty() { let _ = self.text.blur(); }
-                }
                 self.handled_before_input = false;
                 apply_editable_text_surface(&self.text.style());
                 if let Some(window) = window {
                     self.sync_textarea(window);
                 }
-                self.focus_text();
+                if self.tap_focus.on_ime_show(opens_a_virtual_keyboard(self.pointer_down_kind)) == ShowFocus::Now {
+                    self.focus_for_keyboard();
+                }
             }
             Some(KeyboardRequest::Hide) => {
+                self.tap_focus.on_ime_hide();
                 self.cancel_refocus();
                 self.composition_drop = CompositionDrop::default();
                 self.composing_dom = false;

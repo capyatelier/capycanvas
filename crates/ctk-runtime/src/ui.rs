@@ -340,6 +340,10 @@ pub trait CtkApp: MaybeSend + 'static {
         None
     }
 
+    fn ime_keyboard_request(&self) -> Option<u64> {
+        None
+    }
+
     fn ime_state(&mut self) -> ImeCursorState {
         ImeCursorState::default()
     }
@@ -613,6 +617,8 @@ pub fn start_ui_loop<App: CtkApp>(
             last_back_navigable: None,
             last_gesture_exclusions: Vec::new(),
             last_system_bars: None,
+            last_keyboard_request: None,
+            last_cursor_rect: None,
             dirty: AppDirty::default(), repaint: false,
             a11y_activated: false,
             accessible_from: 0,
@@ -668,6 +674,8 @@ struct UiLoop<App: CtkApp> {
     last_back_navigable: Option<bool>,
     last_gesture_exclusions: Vec<ctk_scene::Rect>,
     last_system_bars: Option<crate::state::SystemBars>,
+    last_keyboard_request: Option<u64>,
+    last_cursor_rect: Option<ctk_scene::Rect>,
     dirty: AppDirty,
     repaint: bool,
     a11y_activated: bool,
@@ -1207,6 +1215,22 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         let _ = self.dispatch_due_timer(now_ns);
         self.shared.ui.set_menu_live(self.app.menu_live());
         self.dirty.rebuild |= ctk::async_results::take_invalidation();
+        if self.shared.shell.lifecycle().presents()
+            && let Some(req) = self.app.ime_keyboard_request()
+            && req != 0
+            && self.last_keyboard_request != Some(req)
+        {
+            let mut ime = self.app.ime_state();
+            if ime.enabled && ime.keyboard_request == req {
+                self.last_keyboard_request = Some(req);
+                if ime.cursor_rect.width > 0.0 && ime.cursor_rect.height > 0.0 {
+                    self.last_cursor_rect = Some(ime.cursor_rect);
+                } else if let Some(last) = self.last_cursor_rect {
+                    ime.cursor_rect = last;
+                }
+                self.shell.send(ShellCmd::SetImeState(ime));
+            }
+        }
     }
 
     fn now_ns(&self) -> u64 {
@@ -1374,6 +1398,12 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             if let Some(ime_opt) = diff.ime
                 && (had_applied || ime_opt.is_some())
             {
+                if let Some(ime) = &ime_opt {
+                    self.last_keyboard_request = Some(ime.keyboard_request);
+                    if ime.cursor_rect.width > 0.0 && ime.cursor_rect.height > 0.0 {
+                        self.last_cursor_rect = Some(ime.cursor_rect);
+                    }
+                }
                 self.shell.send(ShellCmd::SetImeState(ime_opt.unwrap_or_default()));
                 dirty.a11y = true;
             }
@@ -1729,6 +1759,7 @@ pub(crate) mod tests {
         opened_popups: std::sync::Mutex<Vec<PopupOpenSpec>>,
         exclusions: std::sync::Mutex<Vec<Vec<Rect>>>,
         system_bars: std::sync::Mutex<Vec<crate::state::SystemBars>>,
+        ime: std::sync::Mutex<Vec<ImeCursorState>>,
     }
 
     impl ShellHandle for RecordingShell {
@@ -1745,7 +1776,10 @@ pub(crate) mod tests {
                     self.closed_popups.lock().unwrap().push((slot, generation));
                     "close_tooltip"
                 }
-                ShellCmd::SetImeState(_) => "ime",
+                ShellCmd::SetImeState(state) => {
+                    self.ime.lock().unwrap().push(state);
+                    "ime"
+                }
                 ShellCmd::SetCursor(icon) => {
                     self.cursors.lock().unwrap().push(icon.idle);
                     "cursor"
@@ -1793,6 +1827,10 @@ pub(crate) mod tests {
         close_tooltip_on_snapshot: Option<u32>,
         open_popup_on_snapshot: Option<u32>,
         ime_enabled: bool,
+        ime_request: u64,
+        ime_text: String,
+        ime_rect: Rect,
+        ime_calls: Arc<std::sync::atomic::AtomicUsize>,
         scroll_offset: f32,
         animating: bool,
         cursor: CursorIcon,
@@ -1817,6 +1855,10 @@ pub(crate) mod tests {
                 close_tooltip_on_snapshot: None,
                 open_popup_on_snapshot: None,
                 ime_enabled: false,
+                ime_request: 0,
+                ime_text: String::new(),
+                ime_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                ime_calls: Default::default(),
                 scroll_offset: 0.0,
                 animating: false,
                 cursor: CursorIcon::Default,
@@ -1839,6 +1881,12 @@ pub(crate) mod tests {
 
         fn handle_input(&mut self, input: AppInput) -> InputOutcome<&'static str> {
             let (tag, out) = match input {
+                AppInput::Pointer { phase: PointerPhase::Up, source: PointerSource::Touch { .. }, pos, .. } if pos[0] < 0.0 => {
+                    self.ime_enabled = true;
+                    self.ime_request += 1;
+                    self.ime_rect = if pos[0] < -1.5 { Rect::new(0.0, 0.0, 0.0, 0.0) } else { Rect::new(120.0, 80.0, 2.0, 20.0) };
+                    ("touch", InputOutcome { dirty: AppDirty { rebuild: true, ..Default::default() }, ..Default::default() })
+                }
                 AppInput::Pointer { source: PointerSource::Touch { .. }, .. } => ("touch", InputOutcome::default()),
                 AppInput::Pointer { phase: PointerPhase::Down, .. } => {
                     (
@@ -1901,8 +1949,11 @@ pub(crate) mod tests {
                         && self.popup_id.take().is_some();
                     ("back_gesture", InputOutcome { consumed: dismissed, ..Default::default() })
                 }
-                AppInput::Ime { .. } => {
+                AppInput::Ime { ime, .. } => {
                     self.ime_enabled = true;
+                    if let Some(text) = ime.commit {
+                        self.ime_text.push_str(&text);
+                    }
                     ("ime", InputOutcome::default())
                 }
                 AppInput::PasteText { .. } | AppInput::Drop { .. } => ("transfer", InputOutcome::default()),
@@ -2119,8 +2170,19 @@ pub(crate) mod tests {
             })
         }
 
+        fn ime_keyboard_request(&self) -> Option<u64> {
+            self.ime_enabled.then_some(self.ime_request)
+        }
+
         fn ime_state(&mut self) -> ImeCursorState {
-            ImeCursorState { enabled: self.ime_enabled, ..Default::default() }
+            self.ime_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ImeCursorState {
+                enabled: self.ime_enabled,
+                keyboard_request: self.ime_request,
+                surrounding_text: self.ime_text.clone(),
+                cursor_rect: self.ime_rect,
+                ..Default::default()
+            }
         }
 
         fn cursor_decision(&self) -> ctk::CursorDecision {
@@ -3541,5 +3603,82 @@ pub(crate) mod tests {
         assert!(menu_4.hit_regions.opaque_at(corner), "standalone n=4 menu accepts same corner pixel");
         let in_window_menu = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
         assert_eq!(in_window_menu.hit_regions.corner_curve(), CurvedApp::corner_curve());
+    }
+
+    #[test]
+    fn keyboard_request_reaches_shell_before_render_while_typing_and_plain_taps_wait_for_scene() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let scheduler = crate::platform::FrameScheduler::new(Arc::new(|| {}));
+        let (id, waker) = scheduler.register(crate::platform::UI_STAGE);
+        let (raw_ui_tx, ui_rx) = mpsc::channel();
+        let ui_tx = UiSender::new(raw_ui_tx, waker.clone());
+        let pending = Arc::new(std::sync::Mutex::new(None));
+        let slot_pending = Arc::clone(&pending);
+        let ui_slot = crate::platform::LoopSlot::new(waker, move |start| {
+            *slot_pending.lock().unwrap() = Some(start);
+            struct Detached;
+            impl crate::platform::ShellJoin for Detached { fn join(self: Box<Self>) {} }
+            Ok(Box::new(Detached) as Box<dyn crate::platform::ShellJoin>)
+        });
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let events = Arc::clone(&app.events);
+        let ime_calls = Arc::clone(&app.ime_calls);
+        let shell = Arc::new(RecordingShell::default());
+        let _handle = start_ui_loop(
+            ui_slot, app, Arc::clone(&shared), ui_tx.clone(), ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        ).unwrap();
+        scheduler.start(id, pending.lock().unwrap().take().unwrap());
+
+        let tap = |x: f32, seq: u64| UiMsg::Pointer {
+            phase: PointerPhase::Up, source: PointerSource::Touch { id: 1 }, position_logical: [x, 10.0],
+            modifiers: KeyModifiers::default(), press_grant: None, presentation: None,
+            input_ns: seq * 1_000, input_seq: seq, window_leave: false, palm: ctk::PalmTouch::NONE,
+        };
+        let builds = || events.lock().unwrap().iter().filter(|e| **e == "build").count();
+
+        ui_tx.send(tap(10.0, 1)).unwrap();
+        scheduler.deliver();
+        assert_eq!(builds(), 0);
+        assert_eq!(ime_calls.load(std::sync::atomic::Ordering::Relaxed), 0, "a tap without typing never builds ImeCursorState");
+        assert!(shell.ime.lock().unwrap().is_empty(), "a tap without typing sends nothing");
+
+        ui_tx.send(tap(-1.0, 2)).unwrap();
+        scheduler.deliver();
+        assert_eq!(builds(), 0);
+        assert_eq!(ime_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            shell.ime.lock().unwrap().iter().map(|s| (s.enabled, s.keyboard_request, s.cursor_rect)).collect::<Vec<_>>(),
+            vec![(true, 1, Rect::new(120.0, 80.0, 2.0, 20.0))],
+            "a tap that opens typing sends its keyboard request before any scene is built"
+        );
+
+        ui_tx.send(UiMsg::Ime { ime: ImeEvent { commit: Some("a".into()), ..Default::default() }, input_ns: 3_000 }).unwrap();
+        scheduler.deliver();
+        assert_eq!(builds(), 0);
+        assert_eq!(ime_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "typing a letter does not rebuild ImeCursorState before the scene");
+        assert_eq!(shell.ime.lock().unwrap().len(), 1, "typing a letter sends nothing before the scene");
+
+        scheduler.frame(10_000);
+        let built = comp_rx.try_iter().find_map(|m| match m { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).unwrap();
+        shared.ui.present_frame(&built);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: built.scene_seq }).unwrap();
+        scheduler.frame(20_000);
+        assert_eq!(
+            shell.ime.lock().unwrap().last().map(|s| (s.enabled, s.keyboard_request, s.surrounding_text.as_str())),
+            Some((true, 1, "a")),
+        );
+
+        ui_tx.send(tap(-2.0, 4)).unwrap();
+        scheduler.deliver();
+        assert_eq!(
+            shell.ime.lock().unwrap().last().map(|s| (s.keyboard_request, s.cursor_rect)),
+            Some((2, Rect::new(120.0, 80.0, 2.0, 20.0))),
+            "an unlaid-out early request keeps the last known non-empty cursor rect until render lays it out"
+        );
     }
 }

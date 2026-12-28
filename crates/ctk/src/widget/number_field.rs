@@ -698,6 +698,10 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             .map_or((None, None), |r| (r.state.active_handle, Some(r.state.focused_handle)))
     }
 
+    pub fn keyboard_request(&self) -> Option<u64> {
+        self.field.as_ref().and_then(|f| f.state.field()).and_then(TextField::keyboard_request)
+    }
+
     pub fn ime_state(&mut self) -> Option<ImeCursorState> {
         self.field.as_mut().and_then(|f| f.state.ime_state())
     }

@@ -1754,6 +1754,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_document();
         self.refresh_commands();
     }
+    pub fn sync_text_typing_view(&mut self) -> bool {
+        let next = self.text_typing_view();
+        let opened_or_tapped = next.as_ref().is_some_and(|next| {
+            self.state.text_typing.as_ref().is_none_or(|prev| prev.taps != next.taps)
+        });
+        if opened_or_tapped {
+            self.state.text_typing = next;
+        }
+        opened_or_tapped
+    }
+
     pub(super) fn text_typing_view(&self) -> Option<TextTypingView> {
         let visit = self.typing.visit.as_ref()?;
         let ((words, selection), emphasis) = (visit.words.typed(), text_look::emphasis_of(&visit.words, &self.typing.shelf));

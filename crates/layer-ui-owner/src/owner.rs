@@ -2995,6 +2995,10 @@ impl OwnerRuntime {
 
     fn paint_contact(&mut self, event: PenEvent) {
         self.session.pen(event);
+        if matches!(event.phase, PenPhase::Down | PenPhase::Up) && self.session.sync_text_typing_view() {
+            self.batch_regions |= layer_ui::regions::DOCUMENT;
+            self.batch_force_notify = true;
+        }
         if event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::PREDICTED) && !event.flags.contains(SampleFlags::CORRECTION) {
             self.note_gallery_open_interrupted();
         }

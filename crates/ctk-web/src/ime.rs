@@ -84,6 +84,81 @@ impl CompositionDrop {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShowFocus {
+    Now,
+    DeferToPointerUp,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TapFocus {
+    active_virtual: Vec<i32>,
+    in_tap: bool,
+    deferred_show: bool,
+}
+
+impl TapFocus {
+    pub(crate) fn on_pointer_down(&mut self, pointer_id: i32, virtual_keyboard: bool) {
+        if virtual_keyboard {
+            if !self.active_virtual.contains(&pointer_id) {
+                self.active_virtual.push(pointer_id);
+            }
+            self.deferred_show = false;
+        }
+    }
+
+    pub(crate) fn begin_pointer_up(&mut self, pointer_id: i32, virtual_keyboard: bool) {
+        if virtual_keyboard {
+            self.active_virtual.retain(|&id| id != pointer_id);
+        }
+        self.in_tap = true;
+    }
+
+    pub(crate) fn on_pointer_cancel(&mut self, pointer_id: i32) {
+        self.active_virtual.retain(|&id| id != pointer_id);
+        if self.active_virtual.is_empty() {
+            self.deferred_show = false;
+        }
+    }
+
+    pub(crate) fn on_window_blur(&mut self) {
+        self.active_virtual.clear();
+        self.deferred_show = false;
+    }
+
+    pub(crate) fn on_ime_show(&mut self, virtual_keyboard: bool) -> ShowFocus {
+        if self.in_tap {
+            self.deferred_show = false;
+            ShowFocus::Now
+        } else if virtual_keyboard && !self.active_virtual.is_empty() {
+            self.deferred_show = true;
+            ShowFocus::DeferToPointerUp
+        } else {
+            self.deferred_show = false;
+            ShowFocus::Now
+        }
+    }
+
+    pub(crate) fn on_ime_hide(&mut self) {
+        self.deferred_show = false;
+    }
+
+    pub(crate) fn end_pointer_up(&mut self, ime_enabled: bool) -> bool {
+        self.in_tap = false;
+        std::mem::take(&mut self.deferred_show) && ime_enabled && self.active_virtual.is_empty()
+    }
+}
+
+pub(crate) fn should_blur_before_focus(
+    browser_blurs_before_refocus: bool,
+    virtual_keyboard: bool,
+    textarea_focused: bool,
+    viewport_unshrunk: bool,
+    preedit_empty: bool,
+) -> bool {
+    browser_blurs_before_refocus && virtual_keyboard && textarea_focused && viewport_unshrunk && preedit_empty
+}
+
 pub(crate) fn composition_cursor(origin_utf16: usize, preedit: &str, sel_start: usize, sel_end: usize) -> Range<usize> {
     let len = utf16_len(preedit);
     let start = sel_start.saturating_sub(origin_utf16).min(len);
@@ -198,7 +273,7 @@ pub(crate) fn textarea_layout(rect: Rect, vertical: bool, caret_inside: f32, vie
     let bottom = (y0 + h).clamp(top + 1.0, vh);
     let width = (right - left).max(1.0);
     let height = (bottom - top).max(1.0);
-    let font_size = height.clamp(1.0, vh);
+    let font_size = height.clamp(16.0_f32.min(vh), vh);
     TextareaBox { left, top, width, height, font_size, writing_mode: "horizontal-tb" }
 }
 
@@ -451,6 +526,8 @@ mod tests {
         assert_eq!(textarea_layout(first_letter, true, 0.0, [1200.0, 800.0]), beside, "a list opened at the first letter stays clear of the next ones");
         let zoomed = textarea_layout(Rect::new(900.0, 500.0, 600.0, 400.0), false, 0.0, [1200.0, 800.0]);
         assert_eq!((zoomed.left, zoomed.top, zoomed.width, zoomed.height, zoomed.font_size), (900.0, 500.0, 300.0, 300.0, 300.0));
+        let unlaid = textarea_layout(Rect::new(0.0, 0.0, 0.0, 0.0), false, 0.0, [1200.0, 800.0]);
+        assert_eq!(unlaid.font_size, 16.0);
     }
 
     #[test]
@@ -646,5 +723,57 @@ mod tests {
         }
         .convert()
         .is_empty());
+    }
+
+    #[test]
+    fn tap_focus_hands_down_shows_to_pointer_up_and_never_focuses_on_cancel_or_non_typing_taps() {
+        let mut tap = TapFocus::default();
+        tap.on_pointer_down(1, true);
+        assert_eq!(tap.on_ime_show(true), ShowFocus::DeferToPointerUp);
+        tap.begin_pointer_up(1, true);
+        assert!(tap.end_pointer_up(true));
+        assert!(!tap.end_pointer_up(true));
+
+        tap.on_pointer_down(2, true);
+        tap.begin_pointer_up(2, true);
+        assert_eq!(tap.on_ime_show(true), ShowFocus::Now);
+        assert!(!tap.end_pointer_up(true));
+
+        tap.on_pointer_down(3, true);
+        tap.begin_pointer_up(3, true);
+        assert!(!tap.end_pointer_up(false));
+
+        tap.on_pointer_down(4, true);
+        assert_eq!(tap.on_ime_show(true), ShowFocus::DeferToPointerUp);
+        tap.on_ime_hide();
+        tap.begin_pointer_up(4, true);
+        assert!(!tap.end_pointer_up(false));
+
+        tap.on_pointer_down(5, true);
+        assert_eq!(tap.on_ime_show(true), ShowFocus::DeferToPointerUp);
+        tap.on_pointer_cancel(5);
+        tap.begin_pointer_up(5, true);
+        assert!(!tap.end_pointer_up(true));
+
+        tap.on_pointer_down(6, true);
+        assert_eq!(tap.on_ime_show(true), ShowFocus::DeferToPointerUp);
+        tap.on_window_blur();
+        tap.begin_pointer_up(6, true);
+        assert!(!tap.end_pointer_up(true));
+
+        tap.on_pointer_down(7, false);
+        assert_eq!(tap.on_ime_show(false), ShowFocus::Now);
+        tap.begin_pointer_up(7, false);
+        assert!(!tap.end_pointer_up(true));
+    }
+
+    #[test]
+    fn blur_before_focus_runs_only_on_non_webkit_for_focused_textarea_with_unshrunk_viewport_and_no_preedit() {
+        assert!(should_blur_before_focus(true, true, true, true, true));
+        assert!(!should_blur_before_focus(false, true, true, true, true));
+        assert!(!should_blur_before_focus(true, true, false, true, true));
+        assert!(!should_blur_before_focus(true, true, true, false, true));
+        assert!(!should_blur_before_focus(true, true, true, true, false));
+        assert!(!should_blur_before_focus(true, false, true, true, true));
     }
 }

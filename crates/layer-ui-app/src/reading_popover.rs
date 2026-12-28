@@ -119,6 +119,7 @@ impl Default for ReadingPopoverHost {
 impl ReadingPopoverHost {
     pub(crate) fn is_open(&self) -> bool { self.open_rev.is_some() && self.field.is_open() }
     pub(crate) fn is_composing(&self) -> bool { self.is_open() && self.field.is_composing() }
+    pub(crate) fn keyboard_request(&self) -> Option<u64> { self.is_open().then(|| self.field.keyboard_request()).flatten() }
     pub(crate) fn ime_state(&mut self) -> Option<ImeCursorState> { self.is_open().then(|| self.field.ime_state()).flatten() }
 
     pub(crate) fn owns_node(&self, node: NodeId) -> bool {

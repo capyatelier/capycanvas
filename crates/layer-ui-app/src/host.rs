@@ -1488,6 +1488,26 @@ impl WorkspaceHost {
             },
         })
     }
+    pub fn ime_keyboard_request(&self) -> Option<u64> {
+        if let Some(req) = self.state.reading.keyboard_request() {
+            return Some(req);
+        }
+        let sheet_open = self.state.snapshot.as_deref().is_some_and(|snapshot| snapshot.active_phone_sheet.is_some());
+        if !sheet_open && self.typing_on_canvas() && let Some(req) = self.canvas_text.keyboard_request() {
+            let fonts_take_its_place = self.state.snapshot.as_deref().is_some_and(|snap| snap.brush_settings.as_deref().is_some_and(|view| view.phone) && crate::brush_library::trying_fonts(snap).is_some());
+            return (!fonts_take_its_place).then_some(req);
+        }
+        if let Some(req) = self.state.gallery_rename.keyboard_request() {
+            return Some(req);
+        }
+        if let Some(req) = self.dialog_field().and_then(TextField::keyboard_request) {
+            return Some(req);
+        }
+        if let Some(req) = self.state.brush_settings.numeric.keyboard_request() {
+            return Some(req);
+        }
+        self.focused_mount_node().and_then(|(mount, node)| self.state.panels.active_editor(mount, node)).and_then(TextField::keyboard_request)
+    }
     fn raw_ime_state(&mut self) -> (Option<ImeOwner>, ImeCursorState) {
         self.sync_ime_composing();
         if let Some(state) = self.state.reading.ime_state() {

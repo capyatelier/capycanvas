@@ -381,6 +381,35 @@ fn a_tap_in_the_words_is_counted_and_a_drag_through_them_is_not() {
         assert_eq!(taps(&s), before + 1, "{tool:?}");
     }
 }
+
+#[test]
+fn sync_text_typing_view_publishes_canvas_text_open_and_retap_before_frame() {
+    let mut s = typing_session();
+    let point = surface_at(&s, TEXT_AT);
+    let pen = |phase, seq| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: 0,
+        surface_position: point, pressure: if phase == PenPhase::Up { 0.0 } else { 0.6 },
+        tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+        tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+    };
+    s.pen(pen(PenPhase::Down, 1));
+    s.pen(pen(PenPhase::Up, 2));
+    assert!(!s.sync_text_typing_view());
+    assert!(s.state.text_typing.is_none());
+
+    invoke(&mut s, CommandId::Text);
+    s.pen(pen(PenPhase::Down, 3));
+    assert!(!s.sync_text_typing_view());
+    s.pen(pen(PenPhase::Up, 4));
+    assert!(s.sync_text_typing_view());
+    assert_eq!(s.state.text_typing.as_ref().map(|v| v.taps), Some(0));
+    assert!(!s.sync_text_typing_view());
+
+    s.pen(pen(PenPhase::Down, 5));
+    s.pen(pen(PenPhase::Up, 6));
+    assert!(s.sync_text_typing_view());
+    assert_eq!(s.state.text_typing.as_ref().map(|v| v.taps), Some(1));
+}
 #[test]
 fn while_typing_two_clicks_take_a_word_and_three_a_paragraph() {
     for tool in CLICKERS {

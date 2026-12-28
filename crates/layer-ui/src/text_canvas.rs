@@ -198,6 +198,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let reach = self.vector_pick_reach(ToolKind::Finger);
         self.press_text(point, reach, 1)?;
         self.release_text(point, reach)?;
+        self.sync_text_typing_view();
         self.layer_interaction.changed = true;
         Ok(true)
     }

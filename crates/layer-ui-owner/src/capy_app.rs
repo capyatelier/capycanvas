@@ -2054,6 +2054,10 @@ impl CtkApp for CapyCtkApp {
         self.host.popup_scene(slot, self.env_dark_override, scale)
     }
 
+    fn ime_keyboard_request(&self) -> Option<u64> {
+        self.host.ime_keyboard_request()
+    }
+
     fn ime_state(&mut self) -> ImeCursorState {
         self.sync_content_focus();
         self.host.ime_state()

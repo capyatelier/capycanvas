@@ -77,6 +77,18 @@ pub(crate) fn host_supplies_scroll_momentum(facts: &BrowserFacts) -> bool {
     classify_keyboard(facts) == KeyboardPlatform::Apple || windows || facts.is_mobile_os()
 }
 
+pub(crate) fn blurs_before_refocus(facts: &BrowserFacts) -> bool {
+    let webkit = facts.user_agent.contains("AppleWebKit")
+        && !facts.user_agent.contains("Chrome/")
+        && !facts.user_agent.contains("Chromium/")
+        && !facts.user_agent.contains("Edg/");
+    let ios = ["iPhone", "iPad", "iPod", "CriOS", "FxiOS", "EdgiOS"]
+        .iter()
+        .any(|token| facts.user_agent.contains(token))
+        || ((facts.platform.contains("Mac") || facts.user_agent.contains("Macintosh")) && facts.max_touch_points > 1);
+    !webkit && !ios
+}
+
 pub(crate) fn control_click_is_secondary(keyboard: KeyboardPlatform, dom_button: i16, ctrl: bool) -> bool {
     keyboard == KeyboardPlatform::Apple && dom_button == 0 && ctrl
 }
@@ -133,6 +145,11 @@ pub(crate) fn browser_wheel_pinch_decoder() -> WheelPinchDecoder {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn browser_host_scroll_momentum() -> bool {
     read_browser_facts(host_supplies_scroll_momentum).unwrap_or(false)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn browser_blurs_before_refocus() -> bool {
+    read_browser_facts(blurs_before_refocus).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -255,5 +272,19 @@ mod tests {
         assert!(host_supplies_scroll_momentum(&facts(ANDROID_TABLET, "Linux armv81", Some((false, "Android")), 5, 800.)));
         assert!(!host_supplies_scroll_momentum(&facts(DESKTOP_CHROME, "Linux x86_64", Some((false, "Linux")), 0, 1080.)));
         assert!(!host_supplies_scroll_momentum(&facts(CHROME_OS, "Linux x86_64", Some((false, "Chrome OS")), 0, 1080.)));
+    }
+
+    #[test]
+    fn safari_and_ios_never_blur_before_refocus_while_android_chrome_does() {
+        const IOS_CHROME: &str = "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1";
+        const WEBKIT_GTK: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+        assert!(blurs_before_refocus(&facts(ANDROID_PHONE, "Linux armv81", Some((true, "Android")), 5, 412.)));
+        assert!(blurs_before_refocus(&facts(ANDROID_TABLET, "Linux armv81", Some((false, "Android")), 5, 800.)));
+        assert!(!blurs_before_refocus(&facts(IPAD_SAFARI, "iPad", None, 5, 820.)));
+        assert!(!blurs_before_refocus(&facts(MAC_SAFARI, "MacIntel", None, 5, 820.)));
+        assert!(!blurs_before_refocus(&facts(IPHONE_SAFARI, "iPhone", None, 5, 390.)));
+        assert!(!blurs_before_refocus(&facts(IOS_CHROME, "iPad", None, 5, 820.)));
+        assert!(!blurs_before_refocus(&facts(MAC_SAFARI, "MacIntel", None, 0, 1117.)));
+        assert!(!blurs_before_refocus(&facts(WEBKIT_GTK, "Linux x86_64", None, 0, 1080.)));
     }
 }

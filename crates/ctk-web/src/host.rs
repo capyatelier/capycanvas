@@ -286,7 +286,7 @@ fn driver_frame_reset() {
 }
 
 fn deliver() {
-    if handle_turn(None, Delivery::Idle) {
+    if handle_turn(None, Delivery::Idle, true) {
         request_frame();
     }
 }
@@ -296,7 +296,17 @@ pub(crate) fn deliver_sync() {
         return;
     }
     let before = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
-    if handle_turn(None, before) {
+    if handle_turn(None, before, true) {
+        request_frame();
+    }
+}
+
+pub(crate) fn deliver_tap() {
+    if IN_TURN.get() {
+        return;
+    }
+    let before = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
+    if handle_turn(None, before, false) {
         request_frame();
     }
 }
@@ -308,17 +318,19 @@ fn wake_due() {
         requests.timer_fired();
         (requests.begin_turn(), requests.due_by(now_ns(), driver.period.borrow().period_ns()))
     });
-    handle_turn(Some(due_by_ns), before);
+    handle_turn(Some(due_by_ns), before, true);
     request_frame();
 }
 
-fn handle_turn(due_by_ns: Option<u64>, before: Delivery) -> bool {
+fn handle_turn(due_by_ns: Option<u64>, before: Delivery, run_pending_jobs: bool) -> bool {
     IN_TURN.set(true);
     let _guard = TurnGuard;
     before_turn();
     let changed = SCHEDULER.with(|scheduler| due_by_ns.map_or_else(|| scheduler.deliver(), |due_by_ns| scheduler.handle_due(due_by_ns)));
     after_turn();
-    run_jobs();
+    if run_pending_jobs {
+        run_jobs();
+    }
     finish_turn(before);
     changed
 }

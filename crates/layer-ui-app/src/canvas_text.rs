@@ -111,6 +111,8 @@ impl CanvasText {
         }
     }
 
+    pub(crate) fn keyboard_request(&self) -> Option<u64> { self.view.is_some().then_some(self.keyboard_request) }
+
     pub(crate) fn ime_state(&self) -> Option<ImeCursorState> {
         let view = self.view.as_ref()?;
         let [x, y, width, height] = view.caret_rect;
