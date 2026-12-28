@@ -185,7 +185,7 @@ impl SubpathCurve {
         let span = scan_hi - scan_lo;
         if span <= 1e-3 { return; }
 
-        let target_step = (short * 0.2).clamp(1.0, 4.0);
+        let target_step = (short / 6.0).clamp(1.0, 4.0);
         let n_inner = ((span / target_step).ceil() as usize).clamp(4, 8192);
         let h = span / n_inner as f64;
         let half_k = ((short * 0.5) / h).round().max(1.0) as usize;
@@ -206,10 +206,14 @@ impl SubpathCurve {
                 dot(dirs[u + half_k - 1], dirs[u + half_k + 1])
                     .total_cmp(&dot(dirs[v + half_k - 1], dirs[v + half_k + 1]))
             }).unwrap();
+            let c = best + half_k;
+            let inner_turn = dot(dirs[c - 1], dirs[c + 1]).clamp(-1.0, 1.0).acos();
+            let short_turn = dot(dirs[c - half_k], dirs[c + half_k]).clamp(-1.0, 1.0).acos();
+            if half_k > 1 && inner_turn * (half_k as f64) < short_turn * 1.5 { continue; }
             let mut apex = scan_lo + best as f64 * h;
             let ns = self.normalize_s(apex);
             let ai = self.seg_start_s.partition_point(|&v| v < ns);
-            let mut near = (h, 0.0);
+            let mut near = (h * 1.1, 0.0);
             for k in [ai.saturating_sub(1), ai, 0, self.seg_start_s.len() - 1] {
                 if let Some(&anchor_s) = self.seg_start_s.get(k) {
                     let diff = self.signed_arc_diff(ns, anchor_s);
@@ -532,7 +536,8 @@ fn fit_polyline_inner(pts: &[[f64; 2]], tangents: [Option<[f64; 2]>; 2], tol: f6
         return;
     }
     let u = project(&fit.cubic, pts, &chord_parameters(pts));
-    let split = (1..n - 1).max_by(|&a, &b| distance(pts[a], bezier(&fit.cubic, u[a])).total_cmp(&distance(pts[b], bezier(&fit.cubic, u[b])))).unwrap();
+    let margin = (n / 4).max(1);
+    let split = (margin..n - margin).max_by(|&a, &b| distance(pts[a], bezier(&fit.cubic, u[a])).total_cmp(&distance(pts[b], bezier(&fit.cubic, u[b])))).unwrap();
     let d_prev = unit(sub(pts[split], pts[split - 1]));
     let d_next = unit(sub(pts[split + 1], pts[split]));
     let t_mid = (!corner(dot(d_prev, d_next))).then(|| unit(add(d_prev, d_next))).filter(|v| dot(*v, *v) > 0.25);
@@ -772,7 +777,7 @@ fn quadratic_fit_at_zero(samples: &[(f64, [f64; 2])]) -> Option<[f64; 2]> {
     if samples.len() < 3 { return None; }
     let (mut s, mut bx, mut by) = ([0.0; 5], [0.0; 3], [0.0; 3]);
     for &(u, p) in samples {
-        let mut uk = 1.0;
+        let mut uk = (1.0 - u * u).max(1e-6);
         for k in 0..5 {
             s[k] += uk;
             if k < 3 { bx[k] += uk * p[0]; by[k] += uk * p[1]; }
@@ -1602,6 +1607,95 @@ mod tests {
             let mut sp = Vec::new();
             scurve.detect_smooth_corners(-r, scurve.total_len + r, r, line_w, &mut sp);
             assert!(sp.is_empty(), "S-bend must not pin at size {size}, pinned={sp:?}");
+        }
+    }
+
+    fn wave_subpath(half_waves: usize) -> Subpath {
+        let anchors: Vec<Anchor> = (0..=half_waves).map(|i| {
+            let p = [200.0 + 46.0 * i as f64, 980.0 - 3.0 * i as f64];
+            let h_in = if i == 0 { [0.0, 0.0] } else if i % 2 == 1 { [-46.0 / 3.0, -49.0 / 3.0] } else { [-46.0 / 3.0, 55.0 / 3.0] };
+            let h_out = if i == half_waves { [0.0, 0.0] } else if i % 2 == 0 { [46.0 / 3.0, -55.0 / 3.0] } else { [46.0 / 3.0, 49.0 / 3.0] };
+            let kind = if i == 0 || i == half_waves { AnchorKind::CORNER } else { AnchorKind::SMOOTH };
+            Anchor::new(p, h_in, h_out, kind)
+        }).collect();
+        Subpath::new(&anchors, false)
+    }
+
+    #[test]
+    fn smooth_treats_every_crest_of_a_wave_alike_and_keeps_curved_tips() {
+        let wave_w = 18.0;
+        let svg_sub = wave_subpath(26);
+        let svg_curve = SubpathCurve::from_subpath(&svg_sub, 0, 0, svg_sub.segment_count() as u32, Affine64::default()).unwrap();
+        let samples: Vec<super::super::Sample> = (0..=400).map(|k| {
+            (svg_curve.point_at_s(svg_curve.total_len * (k as f64 / 400.0)), wave_w * 0.5)
+        }).collect();
+        let (fit_geo, _, _) = super::super::LineFit::new(0.5, 4.0).fitted(&samples).unwrap();
+        let fit_sub = fit_geo.subpaths()[0].clone();
+
+        for (label, sub) in [("svg", svg_sub), ("pen-fit", fit_sub)] {
+            let wpath = make_stroked_path(vec![sub.clone()], wave_w, None);
+            let wcurve = SubpathCurve::from_subpath(&sub, 0, 0, sub.segment_count() as u32, Affine64::default()).unwrap();
+            for size in [60.0, 100.0, 140.0, 180.0, 274.0] {
+                let mut ww = ArcWeights::new(&wcurve, size * 0.5);
+                ww.sweep(0.0, 1.0, wcurve.total_len, 1.0);
+                let out = apply_smooth(&wpath, &wcurve, &ww, 1.0).unwrap_or_else(|| wpath.clone());
+                let os = &out.geometry.subpaths()[0];
+                let oc = SubpathCurve::from_subpath(os, 0, 0, os.segment_count() as u32, Affine64::default()).unwrap();
+                let mut heights = [0.0f64; 26];
+                for k in 0..=1560usize {
+                    let p = oc.point_at_s(oc.total_len * (k as f64 / 1560.0));
+                    let slot = ((p[0] - 200.0) / 46.0).floor() as isize;
+                    if (0..26).contains(&slot) {
+                        let base_y = 980.0 - (3.0 / 46.0) * (p[0] - 200.0);
+                        heights[slot as usize] = heights[slot as usize].max((p[1] - base_y).abs());
+                    }
+                }
+                let interior = &heights[4..22];
+                let lo = interior.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = interior.iter().copied().fold(0.0f64, f64::max);
+                if size < 274.0 {
+                    assert!(hi <= 1e-6 || (hi - lo) <= hi * 0.15,
+                        "wave {label} size {size}: interior crests uneven min={lo:.3} max={hi:.3}");
+                } else {
+                    assert!(hi < 3.0, "wave {label} size {size}: expected flat (<3 px), got max={hi:.3}");
+                }
+            }
+        }
+
+        let leaf = Subpath::new(&[
+            Anchor::new([300.0, 760.0], [500.0, 120.0], [120.0, -340.0], AnchorKind::CORNER),
+            Anchor::new([1120.0, 330.0], [-360.0, -30.0], [-40.0, 310.0], AnchorKind::CORNER),
+        ], true);
+        let leaf_path = make_stroked_path(vec![leaf.clone()], 14.0, None);
+        let leaf_curve = SubpathCurve::from_subpath(&leaf, 0, 0, 2, Affine64::default()).unwrap();
+        for size in [60.0, 100.0, 140.0, 180.0, 274.0] {
+            let mut lw = ArcWeights::new(&leaf_curve, size * 0.5);
+            lw.sweep(0.0, 1.0, leaf_curve.total_len, 1.0);
+            let out = apply_smooth(&leaf_path, &leaf_curve, &lw, 1.0).unwrap_or_else(|| leaf_path.clone());
+            let os = &out.geometry.subpaths()[0];
+            for tip in [[300.0, 760.0], [1120.0, 330.0]] {
+                let d = os.anchors().map(|a| distance(a.point(), tip)).fold(f64::INFINITY, f64::min);
+                assert!(d < 1e-3, "leaf tip {tip:?} moved {d:.3} px at size {size}");
+            }
+        }
+
+        for arc_r in [200.0, 140.0, 100.0, 70.0] {
+            let k = arc_r * 0.5522847498;
+            let almond = Subpath::new(&[
+                Anchor::new([-arc_r, arc_r], [0.0, 0.0], [0.0, -k], AnchorKind::CORNER),
+                Anchor::new([0.0, 0.0], [-k, 0.0], [0.0, k], AnchorKind::CORNER),
+                Anchor::new([-arc_r, arc_r], [k, 0.0], [0.0, 0.0], AnchorKind::CORNER),
+            ], false);
+            let apath = make_stroked_path(vec![almond.clone()], 10.0, None);
+            let acurve = SubpathCurve::from_subpath(&almond, 0, 0, 2, Affine64::default()).unwrap();
+            for size in [60.0, 100.0, 140.0, 180.0, 274.0] {
+                let mut aw = ArcWeights::new(&acurve, size * 0.5);
+                aw.sweep(0.0, 1.0, acurve.total_len, 1.0);
+                let out = apply_smooth(&apath, &acurve, &aw, 1.0).unwrap_or_else(|| apath.clone());
+                let os = &out.geometry.subpaths()[0];
+                let d = os.anchors().map(|a| distance(a.point(), [0.0, 0.0])).fold(f64::INFINITY, f64::min);
+                assert!(d < 1e-3, "90 degree arc corner (r={arc_r}) moved {d:.3} px at size {size}");
+            }
         }
     }
 }
