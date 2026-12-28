@@ -18,8 +18,6 @@ CAPY_IDENTIFIER=$(python3 "$CAPY_APP/release_bundle.py" identifier "$1" "$CAPY_L
 CAPY_OUT="$CAPY_ROOT/dist/apple-$1"
 CAPY_ARCHIVE="$CAPY_OUT/CapyCanvas.xcarchive"
 CAPY_APP_BUNDLE="$CAPY_ARCHIVE/Products/Applications/$CAPY_NAME.app"
-CAPY_RESOURCES="$CAPY_APP_BUNDLE"
-[[ $CAPY_BUNDLE == ios ]] || CAPY_RESOURCES+=/Contents/Resources
 if [[ $CAPY_ACTION != build ]]; then
   [[ $1 != mac && -n "${CAPY_APPLE_TEAM:-}" && -d "$CAPY_ARCHIVE" && -f "${CAPY_APPLE_KEY:-}" &&
     -n "${CAPY_APPLE_KEY_ID:-}" && -n "${CAPY_APPLE_ISSUER:-}" ]] || { echo 'Store export needs an iPad or Mac Store archive and Apple credentials' >&2; exit 1; }
@@ -47,7 +45,6 @@ sh "$CAPY_APP/bundle.sh" "$CAPY_BUNDLE" "$CAPY_BINARY" "$CAPY_APP_BUNDLE" "$CAPY
 mkdir "$CAPY_ARCHIVE/dSYMs"
 cp -RL "$CAPY_BINARY.dSYM" "$CAPY_ARCHIVE/dSYMs/$CAPY_NAME.app.dSYM"
 python3 "$CAPY_APP/release_bundle.py" bundle "$1" "$CAPY_ARCHIVE" "$CAPY_LABEL" 2>&1 | tee "$CAPY_OUT/bundle.log"
-node "$CAPY_APP/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/packaged" "$CAPY_RUST_TARGET"
 if [[ -z "${CAPY_APPLE_TEAM:-}" ]]; then
   CAPY_SIGNING=(--sign -)
 elif [[ $1 == mac ]]; then

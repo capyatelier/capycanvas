@@ -190,6 +190,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.log("codesign")[-2:], [["--force", "--sign", "-", str(app)], ["--verify", "--strict", "--verbose=2", str(app)]])
         self.assertFalse(self.logs["xcode"].exists())
 
+    def test_a_test_build_holds_its_fonts(self):
+        binary = self.root / "layer-apple-gpu"
+        binary.write_bytes(b"fixture executable")
+        app = self.root / "CapyGPU.app"
+        for platform, packaged, target in (("ios", app / "packaged", "aarch64-apple-ios"),
+                                           ("macos", app / "Contents/Resources/packaged", "aarch64-apple-darwin")):
+            with self.subTest(platform=platform):
+                result = subprocess.run(["sh", str(self.script.with_name("bundle.sh")), platform, str(binary), str(app)],
+                                        env=self.environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.log("node")[1:], [str(self.root / "apps/layer-apple-gpu/Cargo.toml"), str(packaged), target])
+                self.logs["node"].unlink()
+
     def test_signed_archive_still_requires_explicit_publish(self):
         result = self.run_release("ipad", team="TEAM")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -29,8 +29,9 @@ Settings. Team IDs, keys and provisioning profiles are never committed.
 
 `apps/layer-apple-gpu` runs the shared ctk app through the `crates/ctk-apple`
 AppKit and UIKit shell, without Xcode. Cargo builds the executable and
-`bundle.sh` wraps it with `macOS/Info.plist` or `iOS/Info.plist` under the
-private identity `art.capycanvas.ctkbringup`:
+`bundle.sh` wraps it with `macOS/Info.plist` or `iOS/Info.plist` and, using
+Node and `cargo-about`, the packaged fonts and notices, under the private
+identity `art.capycanvas.ctkbringup`:
 
 ```sh
 cargo build --release -p layer-apple-gpu --bin layer-apple-gpu
