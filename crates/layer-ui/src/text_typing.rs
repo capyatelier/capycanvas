@@ -316,7 +316,7 @@ struct Shown { place: Option<Place>, laid: Arc<Laid>, selection: SelectionRange,
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditKind { Type, Erase, Style, Font, Whole }
 
-struct Burst { kind: EditKind, at: Instant, caret: SelectionRange }
+struct Burst { kind: EditKind, at: Instant, start: u64, caret: SelectionRange }
 
 struct DroppedWord { words: Words, at: Instant }
 
@@ -361,12 +361,23 @@ impl Visit {
         if self.words.story == before.story {
             let settled = self.settled();
             if let Some(shown) = self.shown.as_mut().filter(|_| settled) { shown.selection = self.words.selection; }
+            if kind == EditKind::Type
+                && let Some(burst) = self.burst.as_mut().filter(|burst| burst.kind == EditKind::Type && burst.caret == before.selection)
+            {
+                let (from, to) = self.words.selection.ordered();
+                let (_, end) = before.selection.ordered();
+                if from < to && from >= burst.start && to == end {
+                    burst.caret = self.words.selection;
+                }
+            }
             return;
         }
         let now = Instant::now();
         let caret = before.selection.ordered().0 as usize;
-        let starts_word = before.text()[..caret].ends_with(char::is_whitespace)
-            && self.words.text().get(caret..).is_some_and(|typed| !typed.starts_with(char::is_whitespace));
+        let continues_at_start = self.burst.as_ref().is_some_and(|burst| burst.kind == EditKind::Type && burst.start == caret as u64);
+        let starts_word = !continues_at_start
+            && before.text()[..caret].ends_with(char::is_whitespace)
+            && self.words.text().get(caret..).is_some_and(|typed| typed.chars().next().is_some_and(|ch| !ch.is_whitespace()));
         let starting_composition = before.marked.is_none() && self.words.marked.is_some();
         let finishing_composition = before.marked.is_some() && self.words.marked.is_none();
         let joins = before.marked.is_some()
@@ -377,7 +388,13 @@ impl Visit {
         self.revision += 1;
         self.redo.clear();
         self.pending_kern = None;
-        self.burst = (!finishing_composition).then_some(Burst { kind, at: now, caret: self.words.selection });
+        let after_start = self.words.selection.ordered().0;
+        let start = match self.burst.as_ref().filter(|_| joins) {
+            Some(burst) => burst.start.min(after_start),
+            None => before.selection.ordered().0.min(after_start),
+        };
+        let empty_delete = kind == EditKind::Type && !joins && self.words.text().len() < before.text().len() && self.words.marked.is_none();
+        self.burst = (!finishing_composition && !empty_delete).then_some(Burst { kind, at: now, start, caret: self.words.selection });
     }
     fn finish_open_word(&mut self, restore_recent_drop: bool) -> bool {
         if self.words.finish_marked() {
@@ -878,7 +895,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let empty_write = write.commit.is_none()
                     && write.preedit.as_deref().is_none_or(str::is_empty)
                     && write.delete_before == 0
-                    && write.delete_after == 0;
+                    && write.delete_after == 0
+                    && write.selection.is_none();
                 if empty_write {
                     if before.marked.is_some() {
                         visit.dropped = Some(DroppedWord { words: before.clone(), at: Instant::now() });

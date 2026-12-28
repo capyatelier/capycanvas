@@ -349,7 +349,10 @@ define_class!(
         }
 
         #[unsafe(method(setSelectedTextRange:))]
-        fn set_selected_text_range(&self, _range: Option<&UITextRange>) {}
+        fn set_selected_text_range(&self, range: Option<&UITextRange>) {
+            let Some(range) = range else { return };
+            with_state(|state| state.text_input([text_input::select_range(bounds(range))]));
+        }
 
         #[unsafe(method_id(markedTextRange))]
         fn marked_text_range(&self) -> Option<Retained<UITextRange>> {

@@ -136,6 +136,7 @@ pub(crate) fn ime_write(ime: &ImeEvent) -> TextWrite {
         commit: ime.commit.clone(),
         preedit: ime.preedit.clone(),
         preedit_cursor: ime.preedit_cursor.map(|(from, to)| [from, to].map(|at| at.max(0) as u32)),
+        selection: ime.selection.map(|(anchor, focus)| [anchor, focus]),
         ime_reset: Some(ime.reset_seq),
     }
 }
@@ -153,6 +154,11 @@ fn boundary(text: &str, at: usize) -> usize {
 }
 
 fn apply(view: &mut TextTypingView, write: &TextWrite) {
+    if let Some([anchor, focus]) = write.selection {
+        let [anchor, focus] = [anchor, focus].map(|at| boundary(&view.words, at as usize) as u32);
+        (view.anchor, view.caret, view.composing) = (anchor, focus, false);
+        return;
+    }
     let mut words = view.words.to_string();
     let ends = [view.anchor, view.caret].map(|at| boundary(&words, at as usize));
     let (start, end) = (ends[0].min(ends[1]), ends[0].max(ends[1]));

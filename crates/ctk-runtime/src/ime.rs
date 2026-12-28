@@ -9,6 +9,7 @@ pub enum ImeEdit {
     Commit(String),
     DeleteSurrounding { before: usize, after: usize },
     ComposeAgain(Range<usize>),
+    Select(Range<usize>),
     EndComposition,
 }
 
@@ -163,6 +164,18 @@ impl ImeComposer {
                 self.composed_again = Some(range).filter(|range| self.preedit.is_empty() && !range.is_empty() && range.start <= start && end <= range.end);
                 return None;
             }
+            ImeEdit::Select(range) => {
+                if !self.preedit.is_empty() {
+                    return None;
+                }
+                let text = &self.state.surrounding_text;
+                let start = utf16_to_byte(text, range.start.min(range.end));
+                let end = utf16_to_byte(text, range.end.max(range.start));
+                if self.selection() == (start, end) {
+                    return None;
+                }
+                ImeEvent { selection: Some((start as u32, end as u32)), ..ImeEvent::default() }
+            }
             ImeEdit::EndComposition if self.preedit.is_empty() => {
                 self.composed_again = None;
                 return None;
@@ -247,6 +260,12 @@ impl ImeComposer {
     fn apply(&mut self, event: &ImeEvent) {
         self.clear_preedit();
         self.composed_again = None;
+        if let Some((anchor, focus)) = event.selection {
+            let text = &self.state.surrounding_text;
+            self.state.anchor_byte = floor_boundary(text, anchor as usize) as u32;
+            self.state.cursor_byte = floor_boundary(text, focus as usize) as u32;
+            return;
+        }
         let (start, end) = self.selection();
         let text = &mut self.state.surrounding_text;
         let after = floor_boundary(text, end + event.delete_after as usize);

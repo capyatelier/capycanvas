@@ -2016,3 +2016,71 @@ fn open_word_candidate_box_encloses_clause_or_word_across_vertical_turned_and_zo
     assert!(vv.vertical && vv.composing);
     assert!(vv.caret_rect[3] > vv.caret_rect[2] * 1.5, "vertical open word box spans the whole column height: {:?}", vv.caret_rect);
 }
+
+#[test]
+fn ipad_korean_recorded_calls_compose_hangul_on_canvas_without_doubling() {
+    let mut s = typing_session();
+    start_text(&mut s);
+    let select = |s: &mut UiSession<Recorder>, from: u32, to: u32| {
+        text(s, TextAction::Write { write: TextWrite { selection: Some([from, to]), ..TextWrite::default() } });
+    };
+    let delete_sel = |s: &mut UiSession<Recorder>| {
+        text(s, TextAction::Write { write: TextWrite { commit: Some(String::new()), ..TextWrite::default() } });
+    };
+    write(&mut s, "ㅎ");
+    select(&mut s, 0, "ㅎ".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "하");
+    select(&mut s, 0, "하".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "한");
+    write(&mut s, "ㄱ");
+    assert_eq!(typed(&s).0, "한ㄱ");
+
+    select(&mut s, 0, "한ㄱ".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "한");
+    write(&mut s, "그");
+    assert_eq!(typed(&s).0, "한그");
+
+    select(&mut s, 0, "한그".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "한");
+    write(&mut s, "글");
+    assert_eq!(typed(&s).0, "한글");
+    assert_eq!(saved_words(&s), ["한글"]);
+
+    write(&mut s, " ");
+    let w2 = "한글 ".len() as u32;
+    write(&mut s, "ㅇ");
+    select(&mut s, w2, w2 + "ㅇ".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "아");
+    select(&mut s, w2, w2 + "아".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "안");
+    write(&mut s, "ㄴ");
+    select(&mut s, w2, w2 + "안ㄴ".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "안");
+    write(&mut s, "녀");
+    select(&mut s, w2, w2 + "안녀".len() as u32);
+    delete_sel(&mut s);
+    write(&mut s, "안");
+    write(&mut s, "녕");
+    assert_eq!(typed(&s).0, "한글 안녕");
+    assert_eq!(saved_words(&s), ["한글 안녕"]);
+
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    assert_eq!(typed(&s).0, "한글 ", "first undo takes back the whole second word");
+    invoke(&mut s, CommandId::Undo);
+    lay_out(&mut s);
+    assert_eq!((typed(&s).0.as_str(), saved_words(&s).len()), ("", 0), "second undo takes back the whole first word");
+    invoke(&mut s, CommandId::Redo);
+    lay_out(&mut s);
+    assert_eq!(typed(&s).0, "한글 ");
+    invoke(&mut s, CommandId::Redo);
+    lay_out(&mut s);
+    assert_eq!(typed(&s).0, "한글 안녕");
+}

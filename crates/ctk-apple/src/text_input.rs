@@ -111,6 +111,11 @@ pub(crate) fn unmark_text() -> TextInput {
 }
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn select_range(range: Range<usize>) -> TextInput {
+    TextInput::Edit(ImeEdit::Select(range))
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) fn delete_backward(composer: &ImeComposer) -> TextInput {
     if composer.marked_range_utf16().is_none() {
         let selected = composer.selected_range_utf16();
@@ -516,5 +521,110 @@ mod tests {
         let flag_commit = insert_text(&flag_composer, "🇯🇵".into(), Some(NOT_FOUND..NOT_FOUND));
         let _ = routed(&mut flag_composer, flag_commit);
         assert_eq!((flag_composer.state().surrounding_text.as_str(), flag_composer.marked_range_utf16()), ("🇯🇵です", None));
+    }
+
+    #[test]
+    fn ipad_korean_recorded_select_delete_insert_composes_word_and_sentence_in_field() {
+        let mut composer = ImeComposer::default();
+        let mut field = ctk::text_edit::InlineTextEditor::new("", 14.0, 1.0);
+        composer.set_state(field.ime_state());
+
+        let apply_inputs = |composer: &mut ImeComposer, field: &mut ctk::text_edit::InlineTextEditor, inputs: Vec<TextInput>| {
+            let mut echoes = Vec::new();
+            for input in inputs {
+                if let TextInput::Edit(edit) = input
+                    && let Some(event) = composer.edit(edit)
+                {
+                    field.apply_ime(&event);
+                    echoes.push(field.ime_state());
+                }
+            }
+            echoes
+        };
+        let insert = |composer: &mut ImeComposer, field: &mut ctk::text_edit::InlineTextEditor, text: &str| {
+            let inputs = insert_text(composer, text.into(), None);
+            apply_inputs(composer, field, inputs)
+        };
+        let backspace = |composer: &mut ImeComposer, field: &mut ctk::text_edit::InlineTextEditor| {
+            let input = delete_backward(composer);
+            apply_inputs(composer, field, vec![input])
+        };
+        let select = |composer: &mut ImeComposer, field: &mut ctk::text_edit::InlineTextEditor, range: Range<usize>| {
+            apply_inputs(composer, field, vec![select_range(range)])
+        };
+
+        let mut echoes = Vec::new();
+        echoes.extend(insert(&mut composer, &mut field, "ㅎ"));
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("ㅎ", "ㅎ"));
+
+        echoes.extend(select(&mut composer, &mut field, 0..1));
+        assert_eq!(composer.selected_range_utf16(), 0..1);
+        echoes.extend(backspace(&mut composer, &mut field));
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("", ""));
+        echoes.extend(insert(&mut composer, &mut field, "하"));
+
+        echoes.extend(select(&mut composer, &mut field, 0..1));
+        echoes.extend(backspace(&mut composer, &mut field));
+        echoes.extend(insert(&mut composer, &mut field, "한"));
+
+        echoes.extend(insert(&mut composer, &mut field, "ㄱ"));
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("한ㄱ", "한ㄱ"));
+
+        echoes.extend(select(&mut composer, &mut field, 0..2));
+        assert_eq!(composer.selected_range_utf16(), 0..2);
+        echoes.extend(backspace(&mut composer, &mut field));
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("", ""));
+        echoes.extend(insert(&mut composer, &mut field, "한"));
+        echoes.extend(insert(&mut composer, &mut field, "그"));
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("한그", "한그"));
+
+        echoes.extend(select(&mut composer, &mut field, 0..2));
+        echoes.extend(backspace(&mut composer, &mut field));
+        echoes.extend(insert(&mut composer, &mut field, "한"));
+        echoes.extend(insert(&mut composer, &mut field, "글"));
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("한글", "한글"));
+
+        for echo in echoes {
+            let sync = composer.set_state(echo);
+            assert!(!sync.changed && !sync.reset, "late echoes of own Korean edits must not notify UIKit");
+            assert_eq!(composer.state().surrounding_text, "한글");
+        }
+
+        let append_two = |composer: &mut ImeComposer, field: &mut ctk::text_edit::InlineTextEditor, keep: &str, grow: &str| {
+            let len = composer.document_utf16_len();
+            let _ = select(composer, field, len.saturating_sub(2)..len);
+            let _ = backspace(composer, field);
+            let _ = insert(composer, field, keep);
+            let _ = insert(composer, field, grow);
+        };
+        let _ = insert(&mut composer, &mut field, " ");
+        let _ = insert(&mut composer, &mut field, "ㅇ");
+        let len = composer.document_utf16_len();
+        let _ = select(&mut composer, &mut field, len - 1..len);
+        let _ = backspace(&mut composer, &mut field);
+        let _ = insert(&mut composer, &mut field, "안");
+        let _ = insert(&mut composer, &mut field, "ㄴ");
+        append_two(&mut composer, &mut field, "안", "녕");
+        let _ = insert(&mut composer, &mut field, ".");
+        assert_eq!((composer.state().surrounding_text.as_str(), field.committed_text().as_str()), ("한글 안녕.", "한글 안녕."));
+
+        let command = KeyModifiers { logo: true, ..no_modifiers() };
+        let undo = KeyPress { keysym: u32::from(b'z'), utf8: String::new(), modifiers: command };
+        let redo = KeyPress { keysym: u32::from(b'z'), utf8: String::new(), modifiers: KeyModifiers { shift: true, ..command } };
+        let _ = field.handle_key(&undo);
+        assert_eq!(field.committed_text(), "", "undo takes back the whole iPad Korean burst in one field step");
+        let _ = field.handle_key(&redo);
+        assert_eq!(field.committed_text(), "한글 안녕.");
+
+        let moved_by_tap = ImeCursorState { enabled: true, surrounding_text: "한글 안녕.".into(), cursor_byte: 0, anchor_byte: 0, ..Default::default() };
+        assert!(composer.set_state(moved_by_tap).changed);
+        assert!(routed(&mut composer, vec![select_range(0..0)]).is_empty(), "echoed selection after tap never moves caret twice");
+
+        let moved_by_shift_arrow = ImeCursorState { enabled: true, surrounding_text: "한글 안녕.".into(), cursor_byte: 3, anchor_byte: 0, ..Default::default() };
+        assert!(composer.set_state(moved_by_shift_arrow).changed);
+        assert!(routed(&mut composer, vec![select_range(0..1)]).is_empty(), "echoed selection after Shift+arrow never moves twice");
+
+        let mut slide = CaretSlide::new([0.0, 0.0]);
+        assert!(slide.moved([12.0, 0.0]).iter().all(|input| matches!(input, TextInput::Key(_))));
     }
 }

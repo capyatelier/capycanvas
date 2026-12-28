@@ -12,6 +12,8 @@ pub struct TextWrite {
     pub preedit: Option<String>,
     pub preedit_cursor: Option<[u32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ime_reset: Option<u64>,
 }
 
@@ -114,6 +116,14 @@ impl Words {
 
     pub fn write(&mut self, write: &TextWrite, app_lang: &str) -> Result<(), String> {
         let mut next = self.clone();
+        if let Some([anchor, focus]) = write.selection {
+            next.marked = None;
+            let anchor = floor(&next.story.text, anchor as usize) as u64;
+            let focus = floor(&next.story.text, focus as usize) as u64;
+            next.select(anchor, CaretPos::upstream(focus));
+            *self = next;
+            return Ok(());
+        }
         let marked = next.marked.take();
         let (start, end) = marked.unwrap_or_else(|| next.selection.ordered());
         let (start, end) = (start as usize, end as usize);

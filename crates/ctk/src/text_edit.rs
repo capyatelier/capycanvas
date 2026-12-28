@@ -324,6 +324,7 @@ pub struct ImeEvent {
     pub commit: Option<String>,
     pub preedit: Option<String>,
     pub preedit_cursor: Option<(i32, i32)>,
+    pub selection: Option<(u32, u32)>,
     pub dropped: bool,
     pub reset_seq: u64,
 }
@@ -372,27 +373,56 @@ struct EditSnapshot {
     focus: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TypingBurst {
+    start: usize,
+    anchor: usize,
+    focus: usize,
+}
+
 #[derive(Default)]
 struct EditHistory {
     undo: Vec<EditSnapshot>,
     redo: Vec<EditSnapshot>,
-    typing_at: Option<usize>,
+    typing: Option<TypingBurst>,
 }
 
 impl EditHistory {
+    fn carry_selection(&mut self, before: &EditSnapshot, anchor: usize, focus: usize) {
+        if let Some(burst) = self.typing.as_mut().filter(|burst| burst.anchor == before.anchor && burst.focus == before.focus) {
+            let (from, to) = (anchor.min(focus), anchor.max(focus));
+            let end = before.anchor.max(before.focus);
+            if from < to && from >= burst.start && to == end {
+                (burst.anchor, burst.focus) = (anchor, focus);
+            }
+        }
+    }
+
+    fn continues_selection(&self, before: &EditSnapshot) -> bool {
+        before.anchor != before.focus
+            && self.typing.is_some_and(|burst| burst.anchor == before.anchor && burst.focus == before.focus)
+    }
+
     fn record(&mut self, before: EditSnapshot, after: &EditSnapshot, typing: bool) {
         if before.text == after.text { return; }
-        let continues_typing = typing && before.anchor == before.focus && self.typing_at == Some(before.focus);
-        if !continues_typing { self.undo.push(before); }
+        let continues_typing = typing
+            && self.typing.is_some_and(|burst| burst.anchor == before.anchor && burst.focus == before.focus);
+        if !continues_typing { self.undo.push(before.clone()); }
         self.redo.clear();
-        self.typing_at = typing.then_some(after.focus);
+        self.typing = typing.then(|| {
+            let start = match self.typing.filter(|_| continues_typing) {
+                Some(burst) => burst.start.min(after.focus),
+                None => before.anchor.min(before.focus).min(after.focus),
+            };
+            TypingBurst { start, anchor: after.anchor, focus: after.focus }
+        });
     }
 
     fn step(&mut self, redo: bool, current: EditSnapshot) -> Option<EditSnapshot> {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let target = from.pop()?;
         to.push(current);
-        self.typing_at = None;
+        self.typing = None;
         Some(target)
     }
 }
@@ -642,7 +672,19 @@ impl InlineTextEditor {
             self.refresh_fonts_for_text();
             return;
         }
+        if let Some((anchor, focus)) = ime.selection {
+            let before = self.snapshot();
+            let committed = self.committed_text();
+            let anchor = floor_char_boundary(&committed, anchor as usize);
+            let focus = floor_char_boundary(&committed, focus as usize);
+            let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+            drv.clear_compose();
+            drv.select_byte_range(anchor, focus);
+            self.history.carry_selection(&before, anchor, focus);
+            return;
+        }
         let before = self.snapshot();
+        let typing = ime.commit.as_deref().is_some_and(|commit| !commit.is_empty() || self.history.continues_selection(&before));
         let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
         drv.clear_compose();
         if let Some(before) = NonZeroUsize::new(ime.delete_before as usize) {
@@ -651,8 +693,13 @@ impl InlineTextEditor {
         if let Some(after) = NonZeroUsize::new(ime.delete_after as usize) {
             drv.delete_bytes_after_selection(after);
         }
-        if let Some(commit) = ime.commit.as_deref().map(|text| text.replace(char::is_control, "")).filter(|text| !text.is_empty()) {
-            drv.insert_or_replace_selection(&commit);
+        if let Some(raw_commit) = ime.commit.as_deref() {
+            let commit = raw_commit.replace(char::is_control, "");
+            if raw_commit.is_empty() {
+                drv.delete_selection();
+            } else if !commit.is_empty() {
+                drv.insert_or_replace_selection(&commit);
+            }
         }
         if let Some(preedit) = &ime.preedit && !preedit.is_empty() {
             let cursor = ime.preedit_cursor.and_then(|(b, e)| {
@@ -666,7 +713,7 @@ impl InlineTextEditor {
             });
             drv.set_compose(preedit, cursor);
         }
-        self.record(before, false);
+        self.record(before, typing);
         self.refresh_fonts_for_text();
     }
 
