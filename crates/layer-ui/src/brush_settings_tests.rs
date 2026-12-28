@@ -852,6 +852,154 @@ fn colored_tip_previews_use_color_pad_load_both_inks_and_key_on_blend_space() {
 }
 
 #[test]
+fn preview_without_wet_mix_keeps_dormant_colors_off_and_swatch_generation_tracks_inks_and_spaces() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::tip_masks::{PictureKind, TipPicture};
+    use layer_core::{BlendSpace, PictureColor, StrokePreviewParams};
+
+    let mut s = pad_session(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings {
+        action: crate::BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() },
+    }).unwrap();
+    let tip_a = TipPicture { kind: PictureKind::Rgba, width: 8, height: 8, pixels: [220u8, 20, 20, 255].repeat(64) };
+    let tip_b = TipPicture { kind: PictureKind::GrayAlpha, width: 8, height: 8, pixels: [128u8, 255].repeat(64) };
+    let (id_a, id_b) = (tip_a.identity(), tip_b.identity());
+    let (asset_a, asset_b) = (layer_core::tip_masks::tip_asset_id(&id_a), layer_core::tip_masks::tip_asset_id(&id_b));
+    s.tip_picture_loaded(&id_a, tip_a.kind, tip_a.width, tip_a.height, tip_a.pixels.clone().into()).unwrap();
+    s.tip_picture_loaded(&id_b, tip_b.kind, tip_b.width, tip_b.height, tip_b.pixels.clone().into()).unwrap();
+    let strip = TipPicture { kind: PictureKind::GrayAlpha, width: 8, height: 8, pixels: [96u8, 255].repeat(64) };
+    let strip_id = strip.identity();
+    let strip_asset = layer_core::paper::paper_asset_id(&strip_id);
+    s.texture_picture_loaded(&strip_id, strip.kind, strip.width, strip.height, strip.pixels.clone().into()).unwrap();
+
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Duplicate }).unwrap();
+    let own = s.state.brush.preset;
+    let saved_tip = |asset: &str, color: PictureColor| crate::brush_settings::SavedBrushTip::Images {
+        assets: vec![asset.into()],
+        order: layer_core::BrushTipOrder::Repeat,
+        weights: Vec::new(),
+        colors: vec![Some(color)],
+        slot_ids: vec![Some("s0".into())],
+    };
+
+    s.try_mutate_session(|m| {
+        m.tools.set_tip(own, crate::TipTarget::Primary, saved_tip(&asset_a, PictureColor::Picture))?;
+        if let Some(b) = m.tools.brushes.get_mut(&own) {
+            b.settings.insert(crate::brush_previews::PREVIEW_WET_MIX.into(), 0.0);
+        }
+        Ok(())
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.6 }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(!view.pad_ground && !view.pad_in_color, "wet_mix off keeps mixing brush single-ink in pad");
+    let pad = pad_request(&mut s);
+    assert!(pad.colored_ground.is_none() && !pad.style.stamp_wet_mix() && !pad.style.has_active_picture_colors());
+    let swatch = swatch_request(&mut s, own);
+    assert!(swatch.colored_ground.is_none() && !swatch.style.stamp_wet_mix() && !swatch.style.has_active_picture_colors());
+
+    s.try_mutate_session(|m| {
+        m.tools.set_tip(own, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::Round)?;
+        m.tools.set_texture(own, crate::TipTarget::Primary, crate::SavedBrushTexture::Image { asset: strip_asset.clone(), color: Some(PictureColor::SecondColor) })?;
+        if let Some(b) = m.tools.brushes.get_mut(&own) {
+            b.options = Some(layer_core::BrushOptions {
+                preview: Some(StrokePreviewParams { wet_mix: false, ..Default::default() }),
+                ..Default::default()
+            });
+        }
+        Ok(())
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::FollowsStroke as u8) }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 1.0 }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(!view.pad_ground && !view.pad_in_color);
+    let pad = pad_request(&mut s);
+    assert!(!pad.style.stamp_wet_mix() && !pad.style.has_active_picture_colors());
+    let swatch = swatch_request(&mut s, own);
+    assert!(!swatch.style.stamp_wet_mix() && !swatch.style.has_active_picture_colors());
+
+    s.try_mutate_session(|m| {
+        if let Some(b) = m.tools.brushes.get_mut(&own) {
+            b.options = None;
+            b.settings.insert(crate::brush_previews::PREVIEW_WET_MIX.into(), 1.0);
+        }
+        Ok(())
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.pad_ground && view.pad_in_color);
+    assert!(!pad_request(&mut s).style.has_active_picture_colors());
+
+    let red = RgbColor::new(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.0]).unwrap();
+    let blue = RgbColor::new(RgbSpace::Srgb, [0.1, 0.2, 0.9, 1.0]).unwrap();
+    let green = RgbColor::new(RgbSpace::Srgb, [0.1, 0.85, 0.2, 1.0]).unwrap();
+    s.dispatch(UiAction::Color { action: crate::ColorAction::SetSlot { slot: crate::ColorSlot::Foreground, color: red } }).unwrap();
+    s.dispatch(UiAction::Color { action: crate::ColorAction::SetSlot { slot: crate::ColorSlot::Background, color: blue } }).unwrap();
+
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.0 }).unwrap();
+    s.try_mutate_session(|m| {
+        m.tools.set_texture(own, crate::TipTarget::Primary, crate::SavedBrushTexture::Off)?;
+        m.tools.set_tip(own, crate::TipTarget::Primary, saved_tip(&asset_b, PictureColor::SecondColor))?;
+        Ok(())
+    }).unwrap();
+    for stamp_mode in [false, true] {
+        s.try_mutate_session(|m| {
+            if let Some(b) = m.tools.brushes.get_mut(&own) {
+                b.options = Some(layer_core::BrushOptions {
+                    preview: Some(StrokePreviewParams { stamp: stamp_mode, wet_mix: false, ..Default::default() }),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        }).unwrap();
+        let req = swatch_request(&mut s, own);
+        let expected_fg = red.linear_in(RgbSpace::Srgb).unwrap();
+        let expected_bg = blue.linear_in(RgbSpace::Srgb).unwrap();
+        assert!(req.dabs.iter().all(|d| (d.color_rgba_linear[0] - expected_fg[0]).abs() < 1e-4 && d.color_rgba_linear[1] < 0.05),
+            "stamp={stamp_mode}: authored colored preview must keep real primary ink");
+        assert!((req.style.second_color[2] - expected_bg[2]).abs() < 1e-4 && req.style.second_color[0] < 0.05,
+            "stamp={stamp_mode}: authored colored preview must keep real secondary ink");
+    }
+
+    let publish_snap = |s: &mut UiSession<StampRecorder>| {
+        let change = crate::UiChange { revision: s.state.revision, regions: crate::regions::ALL, ..Default::default() };
+        crate::UiSnapshot::from_state(&s.state, change, 0).publish_session(s, change, 0)
+    };
+    let snap0 = publish_snap(&mut s);
+    let (plain0, color0) = (snap0.brush_swatch_generation(false), snap0.brush_swatch_generation(true));
+    assert_ne!(color0, plain0);
+
+    s.dispatch(UiAction::Color { action: crate::ColorAction::SetSlot { slot: crate::ColorSlot::Background, color: green } }).unwrap();
+    let snap_bg = publish_snap(&mut s);
+    assert_eq!(snap_bg.brush_swatch_generation(false), plain0, "plain swatch ignores second ink");
+    let color_bg = snap_bg.brush_swatch_generation(true);
+    assert_ne!(color_bg, color0, "colored swatch generation tracks second ink");
+
+    s.dispatch(UiAction::Color { action: crate::ColorAction::SetSlot { slot: crate::ColorSlot::Foreground, color: blue } }).unwrap();
+    let snap_fg = publish_snap(&mut s);
+    let color_fg = snap_fg.brush_swatch_generation(true);
+    assert_ne!(color_fg, color_bg, "colored swatch generation tracks primary ink");
+
+    let next_blend = if s.engine.document().composition().blend == BlendSpace::Linear { BlendSpace::Perceptual } else { BlendSpace::Linear };
+    s.set_blend_space(next_blend).unwrap();
+    let snap_blend = publish_snap(&mut s);
+    let color_blend = snap_blend.brush_swatch_generation(true);
+    assert_ne!(color_blend, color_fg, "colored swatch generation tracks blend space");
+
+    let mut p3_doc = s.engine.document().clone();
+    p3_doc.artwork.compositions.get_mut(p3_doc.artwork.root).unwrap().color.space = RgbSpace::DisplayP3;
+    let p3_color = p3_doc.composition().color;
+    let mut p3 = UiSession::new(Recorder { color: p3_color, ..Default::default() }, p3_doc, [1200, 900], Platform::Gtk).unwrap();
+    p3.state.colors = s.state.colors.clone();
+    p3.set_blend_space(next_blend).unwrap();
+    let p3_change = crate::UiChange { revision: p3.state.revision, regions: crate::regions::ALL, ..Default::default() };
+    let snap_space = crate::UiSnapshot::from_state(&p3.state, p3_change, 0).publish_session(&mut p3, p3_change, 0);
+    assert_ne!(snap_space.brush_swatch_generation(true), color_blend, "colored swatch generation tracks working space");
+}
+
+#[test]
 fn a_dense_preview_strip_stays_within_the_dab_budget() {
     use crate::BrushSettingsAction;
     let mut s = pad_session(DefaultBrushPreset::Paintbrush);

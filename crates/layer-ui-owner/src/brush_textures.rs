@@ -102,14 +102,14 @@ impl BrushTextureUploads {
     pub fn queue_bundled_swatch(&mut self, id: u32, known: Option<u64>) {
         if known == Some(BUNDLED_SWATCH_REVISION) || self.swatch_pending(id) { return; }
         let [w, h] = BrushSwatchTexture::BUNDLED_SIZE;
-        let key = brush_swatch_key(id, w, h, BUNDLED_SWATCH_REVISION);
+        let key = brush_swatch_key(id, w, h, BUNDLED_SWATCH_REVISION, false);
         if let Some(ticket) = self.submit(key, brush_swatch_pool(), [w, h], move || bundled_rgba(id).unwrap_or_default()) {
             self.swatches.insert(id, (ticket, key));
         }
     }
 
     pub fn queue_swatch(&mut self, id: u32, stamp: BrushStamp) {
-        let key = brush_swatch_key(id, stamp.width, stamp.height, stamp.request_id);
+        let key = brush_swatch_key(id, stamp.width, stamp.height, stamp.request_id, stamp.rgba);
         if let Some(ticket) = self.submit_mask(key, brush_swatch_pool(), stamp) {
             self.swatches.insert(id, (ticket, key));
         }

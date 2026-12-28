@@ -501,10 +501,10 @@ impl BrushLibraryHost {
         self.paint_drag_overlay(out, theme);
     }
 
-    fn resolve_swatch(&self, state: &crate::host::HostState, id: u32, generation: u64)
+    fn resolve_swatch(&self, state: &crate::host::HostState, snap: Option<&UiSnapshot>, id: u32)
         -> Option<layer_ui_kit::components::controls::BrushSwatchTexture>
     {
-        if state.panels.shared.brush_swatch_needs_request(id, generation) {
+        if state.panels.shared.brush_swatch_needs_request(id, |untinted| snap.map_or(0, |s| s.brush_swatch_generation(untinted))) {
             let reqs = &mut state.demand.borrow_mut().requested_brush_swatches;
             if !reqs.contains(&id) { reqs.push(id); }
         }
@@ -683,7 +683,7 @@ impl BrushLibraryHost {
     ) {
         let owner = mount.owner();
         let state = frame_ctx.state();
-        let generation = frame_ctx.frame().snapshot.map_or(0, |s| s.brush.toolbar_context_generation);
+        let snap = frame_ctx.frame().snapshot;
         let empty_msg = loc.text(MessageId::TOOL_PICKER_NO_MATCHES);
         let selected = tp.rows.iter().position(|r| r.item.selected);
         let flush_horizontal = phone && tp.picker == layer_ui::DrawerPicker::Filters;
@@ -694,7 +694,7 @@ impl BrushLibraryHost {
                 let swatch = match &row.key {
                     layer_ui::DrawerPickerRowKey::Font { .. } => None,
                     layer_ui::DrawerPickerRowKey::Tool { variant } => {
-                        layer_ui::tool_preview_id(*variant).and_then(|id| self.resolve_swatch(state, id, generation))
+                        layer_ui::tool_preview_id(*variant).and_then(|id| self.resolve_swatch(state, snap, id))
                     }
                     layer_ui::DrawerPickerRowKey::Filter { id } => {
                         let reqs = &mut state.demand.borrow_mut().requested_filter_previews;
@@ -1032,7 +1032,7 @@ impl BrushLibraryHost {
             LibrarySource::Recent => loc.text(MessageId::BRUSH_LIBRARY_RECENT_EMPTY),
         };
         let state = frame_ctx.state();
-        let generation = frame_ctx.frame().snapshot.map_or(0, |s| s.brush.toolbar_context_generation);
+        let snap = frame_ctx.frame().snapshot;
         let edit_tip = layer_ui::CommandId::EditBrush.localized_label(loc);
         let (can_reorder, row_cursor) = (lib.active_set().is_some(), self.drag_cursor_default());
         let selected = lib.brushes.iter().position(|b| b.active);
@@ -1040,7 +1040,7 @@ impl BrushLibraryHost {
             frame_ctx, out, mount, vp, theme, lib.set_title.as_ref(), &empty_msg, lib.brushes.len(), selected, bottom_extra, preview_row_height(theme, vp),
             |out, mount, list_node, idx, row_r, offset_y| {
                 let row = &lib.brushes[idx];
-                let swatch = self.resolve_swatch(state, row.id, generation);
+                let swatch = self.resolve_swatch(state, snap, row.id);
                 if let Some((world, _)) = out.resolve_hit_rect(row_r) {
                     self.row_rects.borrow_mut().push((idx, row.id, world));
                 }
@@ -2582,9 +2582,9 @@ mod tests {
         assert_eq!(lib.family, Some(BrushSetFamily::Eraser));
         assert_eq!(lib.sets[0].key, SetKey::Builtin(ToolGroup::Eraser));
 
-        host.set_brush_swatch(eraser, 1, 1003, 160, 40);
-        host.set_brush_swatch(own_eraser, 1, 1201, 160, 40);
-        host.set_brush_swatch(charcoal, 1, 1027, 160, 40);
+        host.set_brush_swatch(eraser, 1, 1003, 160, 40, false);
+        host.set_brush_swatch(own_eraser, 1, 1201, 160, 40, false);
+        host.set_brush_swatch(charcoal, 1, 1027, 160, 40, false);
         host.update_snapshot(snap.clone(), 120_000_000);
 
         for (idx, dark) in [true, false].into_iter().enumerate() {
@@ -2810,7 +2810,7 @@ mod tests {
         let built = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
         let fill_preview_id = layer_ui::tool_preview_id(ToolVariant::Command { command: CommandId::Fill }).unwrap();
         assert!(built.panels.requested_brush_swatches.contains(&fill_preview_id), "Fill row requests bundled tool preview");
-        host.set_brush_swatch(fill_preview_id, 1, 7001, 400, 162);
+        host.set_brush_swatch(fill_preview_id, 1, 7001, 400, 162, false);
         assert!(ctk::async_results::take_invalidation());
         let tree = host.build_accessibility_tree();
         let node_bounds = |tree: &accesskit::TreeUpdate, item: DialogItem, target: FormTarget| {

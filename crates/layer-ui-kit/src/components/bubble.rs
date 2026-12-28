@@ -196,7 +196,7 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BubbleTextures { pub stamp: Option<(u64, f32)>, pub layer: Option<u64> }
+pub struct BubbleTextures { pub stamp: Option<(u64, f32, bool)>, pub layer: Option<u64> }
 
 const LAYER_THUMBNAIL: f32 = 46.0;
 const LAYER_THUMBNAIL_RADIUS: f32 = 13.0;
@@ -609,13 +609,17 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         bounds = bounds.union(pill);
     }
 
-    if let (Some(stamp), Some((texture_id, extent))) = (bubble.view.stamp, textures.stamp) {
+    if let (Some(stamp), Some((texture_id, extent, untinted))) = (bubble.view.stamp, textures.stamp) {
         let [sw, sh] = stamp.size.map(|side| side * extent * scale);
         let [scx, scy] = sp(stamp.center);
         let stamp_rect = Rect::new(scx - sw * 0.5, scy - sh * 0.5, sw, sh);
-        let tint = bubble.stamp_color.map_or(c.text.with_alpha(alpha), |v| {
-            Color::rgba(v[0], v[1], v[2], v[3] * alpha)
-        });
+        let tint = if untinted {
+            Color::WHITE.with_alpha(alpha)
+        } else {
+            bubble.stamp_color.map_or(c.text.with_alpha(alpha), |v| {
+                Color::rgba(v[0], v[1], v[2], v[3] * alpha)
+            })
+        };
         ctx.declare(stamp_rect).image(texture_id, [0.0, 0.0, 1.0, 1.0], tint).finish();
         bounds = bounds.union(stamp_rect);
     }
@@ -1130,5 +1134,59 @@ mod tests {
 
     fn motion_frame_of<R>(motion: &BubbleInteraction, bubble: &BubblePresentation, read: impl FnOnce(&BubbleMotionFrame<'_>) -> R) -> R {
         read(&motion.motion_frame(bubble))
+    }
+
+    #[test]
+    fn bubble_draws_untinted_stamp_and_color_swatch_white_in_both_themes() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let mut bubble = sample_bubble();
+            bubble.view.preview = Some(1001);
+            bubble.view.stamp = Some(layer_ui::BubbleStamp {
+                center: [0.0, 0.0],
+                size: [32.0, 32.0],
+                color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.2, 0.9, 1.0]).unwrap(),
+            });
+            bubble.stamp_color = Some([0.1, 0.2, 0.9, 1.0]);
+            let opacity = 0.7;
+            let state = BubbleVisualState {
+                face: Interaction::default(),
+                history_halves: [Interaction::default(); 2],
+                lifted: false,
+                homing: false,
+                lift_scale: 1.0,
+                diameter: None,
+                opacity,
+                targetable: true,
+            };
+            for (untinted, expected_stamp) in [
+                (true, Color::WHITE.with_alpha(opacity).0),
+                (false, Color::rgba(0.1, 0.2, 0.9, opacity).0),
+            ] {
+                let (_, cmds) = capture([240.0, 240.0], |ctx| {
+                    paint_bubble(
+                        ctx,
+                        &theme,
+                        &bubble,
+                        BubbleTextures { stamp: Some((888, 1.0, untinted)), layer: None },
+                        |_| Some(crate::components::controls::BrushSwatchTexture::Color(999)),
+                        (0., SdrRendition::default()),
+                        state,
+                        &BubbleMotionFrame::still(&bubble),
+                        None,
+                        test_hit,
+                    )
+                });
+                let stamp_tint = cmds.iter().find_map(|c| match *c {
+                    DrawCmd::Image { texture_id: 888, tint, .. } => Some(tint),
+                    _ => None,
+                }).expect("bubble stamp image");
+                let swatch_tint = cmds.iter().find_map(|c| match *c {
+                    DrawCmd::Image { texture_id: 999, tint, .. } => Some(tint),
+                    _ => None,
+                }).expect("bubble color swatch image");
+                assert_eq!(stamp_tint, expected_stamp, "dark={} untinted={untinted}", theme.palette.dark);
+                assert_eq!(swatch_tint, Color::WHITE.with_alpha(0.78 * opacity).0, "dark={}", theme.palette.dark);
+            }
+        }
     }
 }

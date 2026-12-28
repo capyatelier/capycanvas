@@ -14580,7 +14580,7 @@ fn phone_brush_tiles_raise_stroke_preview_while_desktop_and_tablet_draw_the_same
             let target = &lib.brushes[0];
             let (brush_id, label) = (target.id, target.label.to_string());
             let tex = 9101;
-            h.host.set_brush_swatch(brush_id, 1, tex, bw, bh);
+            h.host.set_brush_swatch(brush_id, 1, tex, bw, bh, false);
             let built = h.frame();
             let (row, swatch, text) = find_row_and_swatch(&built, h.host.latest_layout(), tex, brush_id, &label);
             let theme = crate::phone::sheet_theme(&layer_ui_kit::CapyTheme::light_default(), h.snap.active_phone_sheet.expect("brush picker sheet"), &h.snap);
@@ -14625,7 +14625,7 @@ fn phone_brush_tiles_raise_stroke_preview_while_desktop_and_tablet_draw_the_same
             let target = &lib.brushes[0];
             let (brush_id, label) = (target.id, target.label.to_string());
             let tex = 9102;
-            host.set_brush_swatch(brush_id, 1, tex, bw, bh);
+            host.set_brush_swatch(brush_id, 1, tex, bw, bh, false);
             let built = host.build_scene(viewport, 1.0, Some(dark), 300_000_000);
             let (row, swatch, _text) = find_row_and_swatch(&built, host.latest_layout(), tex, brush_id, &label);
             let top_gap = swatch.y - row.y;

@@ -2431,10 +2431,10 @@ impl PhoneSlidersComponent {
             if !ctx.state().phone.sliders.shows_preview(idx, visible, ctx.frame().phone_sheet_progress) { return None; }
             let snap = ctx.frame().snapshot?;
             let generation = ctx.state().phone.slider_preview_generation(mount);
-            let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _)| {
+            let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
                 let scale = (snap.camera.viewport[0] as f32 / ctx.frame().viewport[0]).max(f32::EPSILON);
                 let view = snap.camera.zoom / scale;
-                (id, w, h, extent.to_bits(), snap.controls.resolve_phone_slider(idx).map_or(view, |bound| bound.field.preview_scale(view)).to_bits())
+                (id, w, h, extent.to_bits(), snap.controls.resolve_phone_slider(idx).map_or(view, |bound| bound.field.preview_scale(view)).to_bits(), untinted)
             });
             Some((idx, generation, bookmark_flags[idx], stamp))
         });
@@ -2485,7 +2485,7 @@ impl PhoneSlidersComponent {
                     index,
                     generation,
                     show_bookmark,
-                    stamp_texture: stamp.map(|(id, w, h, e, z)| (id, w, h, f32::from_bits(e), f32::from_bits(z))),
+                    stamp_texture: stamp.map(|(id, w, h, e, z, untinted)| (id, w, h, f32::from_bits(e), f32::from_bits(z), untinted)),
                     localizer: loc.as_ref(),
                 });
                 let (parts, _) = mount_phone_sliders(out, ComponentKey::PhoneSliders, mount, &theme, &PhoneSlidersContent {

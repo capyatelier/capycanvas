@@ -216,7 +216,7 @@ pub struct PhoneSliderPreviewMount<'a> {
     pub index: usize,
     pub generation: u64,
     pub show_bookmark: bool,
-    pub stamp_texture: Option<(u64, u32, u32, f32, f32)>,
+    pub stamp_texture: Option<(u64, u32, u32, f32, f32, bool)>,
     pub localizer: &'a Localizer,
 }
 

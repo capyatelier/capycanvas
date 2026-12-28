@@ -747,7 +747,7 @@ pub fn paint_brush_group_chip<T, O>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BrushSwatchTexture { Bundled(u64), Mask(u64), Filter(u64) }
+pub enum BrushSwatchTexture { Bundled(u64), Mask(u64), Color(u64), Filter(u64) }
 
 impl BrushSwatchTexture {
     pub const BUNDLED_SIZE: [u32; 2] = [layer_ui::SWATCH_FRAME[0], 2 * (layer_ui::SWATCH_FRAME[1] + 1)];
@@ -760,7 +760,7 @@ impl BrushSwatchTexture {
                 (texture, uv, Color::WHITE)
             }
             Self::Mask(texture) => (texture, [0., 0., 1., 1.], theme.palette.brush_ink),
-            Self::Filter(texture) => (texture, [0., 0., 1., 1.], Color::WHITE),
+            Self::Color(texture) | Self::Filter(texture) => (texture, [0., 0., 1., 1.], Color::WHITE),
         }
     }
 
@@ -2743,7 +2743,7 @@ mod tests {
                 swatch, erase_cutout: false, changed: false, unavailable: false, state: Interaction::DISABLED, library: None,
             }));
             let (unloaded, pending) = paint(None);
-            for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {
+            for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9), BrushSwatchTexture::Color(9)] {
                 let (layout, commands) = paint(Some(swatch));
                 assert_eq!(layout, unloaded);
                 assert!(commands.iter().filter(|c| !matches!(c, DrawCmd::Image { .. })).eq(&pending));
@@ -2756,7 +2756,7 @@ mod tests {
                     BrushSwatchTexture::Bundled(_) if theme.palette.dark => ([0., 1. - span, 1., 1.], Color::WHITE),
                     BrushSwatchTexture::Bundled(_) => ([0., 0., 1., span], Color::WHITE),
                     BrushSwatchTexture::Mask(_) => ([0., 0., 1., 1.], theme.palette.brush_ink),
-                    BrushSwatchTexture::Filter(_) => ([0., 0., 1., 1.], Color::WHITE),
+                    BrushSwatchTexture::Color(_) | BrushSwatchTexture::Filter(_) => ([0., 0., 1., 1.], Color::WHITE),
                 };
                 assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
                 assert_eq!(tint, ink.with_alpha(0.45).0);

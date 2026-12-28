@@ -1151,7 +1151,7 @@ pub struct BrushSliderPreviewSpec<'a> {
     pub strip_rect: Rect,
     pub viewport: Rect,
     pub free_rect: Option<Rect>,
-    pub stamp_texture: Option<(u64, u32, u32, f32, f32)>,
+    pub stamp_texture: Option<(u64, u32, u32, f32, f32, bool)>,
     pub show_bookmark: bool,
     pub bookmarked: bool,
     pub bookmark_state: Interaction,
@@ -1243,8 +1243,8 @@ pub fn paint_brush_slider_preview<T, O>(
         spec.tile_style,
         spec.value,
         slider_len,
-        spec.stamp_texture.map_or(1.0, |(_, _, _, extent, _)| extent),
-        spec.stamp_texture.map_or(1.0, |(_, _, _, _, view_scale)| view_scale),
+        spec.stamp_texture.map_or(1.0, |(_, _, _, extent, _, _)| extent),
+        spec.stamp_texture.map_or(1.0, |(_, _, _, _, view_scale, _)| view_scale),
         spec.localizer,
     )
     .ok()?;
@@ -1352,10 +1352,11 @@ pub fn paint_brush_slider_preview<T, O>(
     } else {
         bounds_to_rect(preview.stamp).translate(card.x + extra_w * 0.5, card.y)
     };
-    if let Some((tex, _, _, _, _)) = spec.stamp_texture {
+    if let Some((tex, _, _, _, _, untinted)) = spec.stamp_texture {
+        let tint = if untinted { Color::WHITE } else { c.text };
         ctx.with_shaped_clip(card, Radii::ZERO, card_shape, |ctx| {
             ctx.declare(stamp)
-                .image(tex, [0.0, 0.0, 1.0, 1.0], c.text.with_alpha(preview.opacity))
+                .image(tex, [0.0, 0.0, 1.0, 1.0], tint.with_alpha(preview.opacity))
                 .finish();
         });
     }
@@ -1700,7 +1701,7 @@ mod tests {
                     strip_rect: Rect::new(4.0, 100.0, 44.0, 300.0),
                     viewport: Rect::new(0.0, 0.0, 1200.0, 800.0),
                     free_rect: None,
-                    stamp_texture: Some((777, 128, 128, 32.0, 1.0)),
+                    stamp_texture: Some((777, 128, 128, 32.0, 1.0, false)),
                     show_bookmark: true,
                     bookmarked: true,
                     bookmark_state: Interaction::default(),
@@ -2966,7 +2967,7 @@ mod tests {
                             strip_rect: strip,
                             viewport: Rect::from_size(vp_size),
                             free_rect,
-                            stamp_texture: Some((77, 128, 128, 1.0, 1.0)),
+                            stamp_texture: Some((77, 128, 128, 1.0, 1.0, false)),
                             show_bookmark: true,
                             bookmarked: true,
                             bookmark_state: Interaction::default(),
@@ -3245,7 +3246,7 @@ mod tests {
                     strip_rect: Rect::new(8.0, 120.0, 54.0, 258.0),
                     viewport: Rect::new(0.0, 0.0, 800.0, 600.0),
                     free_rect: None,
-                    stamp_texture: Some((77, 128, 128, 1.0, 1.0)),
+                    stamp_texture: Some((77, 128, 128, 1.0, 1.0, false)),
                     show_bookmark: true,
                     bookmarked: self.bookmarked,
                     bookmark_state: state,
@@ -3496,5 +3497,41 @@ mod tests {
             "rail must still be mid close-spring at {mid_close_ns}",
         );
         assert!(!ctrl.is_open(0), "a closing rail counts as hidden even while it still shows");
+    }
+
+    #[test]
+    fn brush_slider_preview_draws_untinted_stamps_white_in_both_themes() {
+        let loc = Localizer::shared(UiLanguage::English);
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for (untinted, expected) in [(true, Color::WHITE.0), (false, theme.palette.text.0)] {
+                let (_, cmds) = capture([1200.0, 800.0], |ctx| {
+                    paint_brush_slider_preview(
+                        ctx,
+                        &theme,
+                        &BrushSliderPreviewSpec {
+                            control: ToolbarControl::BrushSizeSlider,
+                            tile_style: TileStyle::Small,
+                            axis: Axis::Vertical,
+                            value: 32.0,
+                            handle_rect: Rect::new(8.0, 200.0, 28.0, 12.0),
+                            strip_rect: Rect::new(4.0, 100.0, 44.0, 300.0),
+                            viewport: Rect::new(0.0, 0.0, 1200.0, 800.0),
+                            free_rect: None,
+                            stamp_texture: Some((777, 128, 128, 32.0, 1.0, untinted)),
+                            show_bookmark: true,
+                            bookmarked: false,
+                            bookmark_state: Interaction::default(),
+                            localizer: &loc,
+                        },
+                    )
+                    .expect("preview layout")
+                });
+                let tint = cmds.iter().find_map(|c| match *c {
+                    DrawCmd::Image { texture_id: 777, tint, .. } => Some(tint),
+                    _ => None,
+                }).expect("slider stamp image");
+                assert_eq!(tint, expected, "dark={} untinted={untinted}", theme.palette.dark);
+            }
+        }
     }
 }

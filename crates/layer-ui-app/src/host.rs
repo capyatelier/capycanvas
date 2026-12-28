@@ -1425,7 +1425,7 @@ impl WorkspaceHost {
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
     pub fn peek_action_seq(&self) -> u64 { self.state.peek_action_seq() }
     pub fn next_action_seq(&mut self) -> u64 { self.state.next_action_seq() }
-    pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) {
+    pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32, bool)>) {
         self.state.bubbles.set_stamp_preview(id, tex);
     }
     pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.live_scroll_offset(key).unwrap_or(0.0) }
@@ -1739,12 +1739,14 @@ impl WorkspaceHost {
     pub fn set_brush_pad(&mut self, texture: Option<u64>) {
         self.state.brush_settings.pad.set(texture);
     }
-    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) {
+    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32, bool)>) {
         self.state.panels.set_toolbar_stamp(stamp);
     }
     pub fn claim_brush_swatch_requests(&mut self, requests: &mut Vec<u32>) {
-        let generation = self.state.snapshot.as_deref().map_or(0, |snap| snap.brush.toolbar_context_generation);
-        self.state.panels.claim_brush_swatch_requests(requests, generation);
+        let snap = self.state.snapshot.as_deref();
+        self.state.panels.claim_brush_swatch_requests(requests, |untinted| {
+            snap.map_or(0, |snap| snap.brush_swatch_generation(untinted))
+        });
     }
     pub fn release_brush_swatch_claim(&mut self, id: u32) {
         self.state.panels.release_brush_swatch_claim(id);
@@ -1752,8 +1754,8 @@ impl WorkspaceHost {
     pub fn resident_brush_swatch_rev(&self, id: u32) -> Option<u64> {
         self.state.panels.shared.brush_swatch_revision(id)
     }
-    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) {
-        self.state.panels.set_brush_swatch(id, rev, tex, width, height);
+    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32, untinted: bool) {
+        self.state.panels.set_brush_swatch(id, rev, tex, width, height, untinted);
     }
     pub fn set_tile_image(&mut self, key: u64, tex: u64) {
         self.state.dialogs.set_image(key, tex);

@@ -279,6 +279,8 @@ pub struct UiSnapshot {
     pub color_hold: Option<(crate::ColorContactScope, crate::ColorHold)>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
     settings_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
+    swatch_color_space: layer_core::color::RgbSpace,
+    swatch_blend_space: layer_core::BlendSpace,
     pub gallery: Arc<crate::gallery::GalleryView>,
 }
 
@@ -503,6 +505,22 @@ impl UiSnapshot {
         self.toolbar_tiles.get(&(panel, id)).filter(|tile| tile.choice.control == control)
     }
 
+    pub fn brush_swatch_generation(&self, untinted: bool) -> u64 {
+        let base = self.brush.toolbar_context_generation;
+        if !untinted {
+            return base;
+        }
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        base.hash(&mut hasher);
+        self.swatch_color_space.hash(&mut hasher);
+        self.swatch_blend_space.hash(&mut hasher);
+        for color in [self.brush.colors.definition(), self.brush.colors.foreground, self.brush.colors.background] {
+            color.linear_in(self.swatch_color_space).unwrap_or(color.rgba).map(f32::to_bits).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub fn renderer_stats_update(&self) -> RendererStatsUpdate {
         RendererStatsUpdate { workspace: self.layout.workspace_id.clone(),
             document: DocumentTab::active_or_first(&self.document.tabs).map(|tab| tab.id.clone()),
@@ -695,6 +713,8 @@ impl UiSnapshot {
             color_hold: None,
             canvas_bar_menus: Arc::from([]),
             settings_bar_menus: Arc::from([]),
+            swatch_color_space: state.colors.rgb_space(),
+            swatch_blend_space: Default::default(),
             gallery: Arc::new(crate::gallery::GalleryView::default()),
         }
     }
@@ -967,6 +987,8 @@ impl UiSnapshot {
             color_hold: self.color_hold,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
             settings_bar_menus: self.settings_bar_menus.clone(),
+            swatch_color_space: self.swatch_color_space,
+            swatch_blend_space: self.swatch_blend_space,
             gallery: self.gallery.clone(),
         }
     }
@@ -1065,6 +1087,8 @@ impl UiSnapshot {
             next.proof_print = Arc::new(project(session));
         }
         next.proof_source = Some((output.clone(), inputs));
+        next.swatch_color_space = document.composition().color.space;
+        next.swatch_blend_space = document.composition().blend;
         if next.color_menu_context.is_none() || mask & (regions::BRUSH | regions::DOCUMENT) != 0 {
             next.color_menu_context = Some(session.color_menu_context());
         }

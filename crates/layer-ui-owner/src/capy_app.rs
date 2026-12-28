@@ -58,11 +58,13 @@ pub fn font_picture_pool() -> TexturePoolSpec {
     TexturePoolSpec::LruPool { pool_id: TextureNamespace::FontPicture.id(), base_texture_id: TextureNamespace::FontPicture.texture_base(), capacity: 48 }
 }
 
-pub fn brush_swatch_key(brush_id: u32, width: u32, height: u32, rev: u64) -> TextureKey {
+const TEXTURE_UNTINTED_BIT: u64 = 1 << 63;
+
+pub fn brush_swatch_key(brush_id: u32, width: u32, height: u32, rev: u64, untinted: bool) -> TextureKey {
     TextureKey {
         namespace: TextureNamespace::BrushSwatch.id(),
         id: u64::from(brush_id),
-        sub_id: (u64::from(width) << 32) | u64::from(height),
+        sub_id: (u64::from(untinted) << 63) | ((u64::from(width) & 0x7fff_ffff) << 32) | u64::from(height),
         revision: rev,
     }
 }
@@ -103,7 +105,7 @@ pub fn brush_stamp_key(namespace: u32, token: u64, stamp: &layer_ui::BrushStamp)
     TextureKey {
         namespace, id: token,
         sub_id: (u64::from(stamp.extent.to_bits()) << 32) | u64::from(stamp.view_scale.to_bits()),
-        revision: (u64::from(stamp.width) << 32) | u64::from(stamp.height),
+        revision: (u64::from(stamp.rgba) << 63) | ((u64::from(stamp.width) & 0x7fff_ffff) << 32) | u64::from(stamp.height),
     }
 }
 
@@ -1679,11 +1681,14 @@ impl CtkApp for CapyCtkApp {
                     Some(TextureNamespace::BrushStamp) if key.id == self.preview_token => {
                         let extent = f32::from_bits((key.sub_id >> 32) as u32);
                         let view_scale = f32::from_bits(key.sub_id as u32);
+                        let untinted = key.revision & TEXTURE_UNTINTED_BIT != 0;
+                        let width = ((key.revision >> 32) & 0x7fff_ffff) as u32;
+                        let height = key.revision as u32;
                         if self.preview_targets.0 {
-                            self.host.set_toolbar_stamp(Some((texture_id, (key.revision >> 32) as u32, key.revision as u32, extent, view_scale)));
+                            self.host.set_toolbar_stamp(Some((texture_id, width, height, extent, view_scale, untinted)));
                         }
                         if let Some(id) = self.preview_targets.1 {
-                            self.host.set_stamp_preview(id, Some((texture_id, extent)));
+                            self.host.set_stamp_preview(id, Some((texture_id, extent, untinted)));
                         }
                     }
                     Some(TextureNamespace::StrokePad) if Some(key.id) == self.pad_token => self.host.set_brush_pad(Some(texture_id)),
@@ -1706,9 +1711,12 @@ impl CtkApp for CapyCtkApp {
                         self.tile_image_inflight.remove(&key.id);
                         self.host.set_tile_image(key.id, texture_id);
                     }
-                    Some(TextureNamespace::BrushSwatch) => self.host.set_brush_swatch(
-                        key.id as u32, key.revision, texture_id, (key.sub_id >> 32) as u32, key.sub_id as u32,
-                    ),
+                    Some(TextureNamespace::BrushSwatch) => {
+                        let untinted = key.sub_id & TEXTURE_UNTINTED_BIT != 0;
+                        let width = ((key.sub_id >> 32) & 0x7fff_ffff) as u32;
+                        let height = key.sub_id as u32;
+                        self.host.set_brush_swatch(key.id as u32, key.revision, texture_id, width, height, untinted);
+                    }
                     Some(TextureNamespace::Waveform) => self.host.set_waveform_texture(
                         key.revision,
                         texture_id,
@@ -4961,35 +4969,35 @@ mod tests {
 
         let _ = ctk::async_results::take_invalidation();
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(a, 128, 32, 10),
+            key: brush_swatch_key(a, 128, 32, 10, false),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(ctk::async_results::take_invalidation(), "first");
         let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
         let _ = ctk::async_results::take_invalidation();
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(a, 128, 32, 10),
+            key: brush_swatch_key(a, 128, 32, 10, false),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(!ctk::async_results::take_invalidation(), "same");
         let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
         let _ = ctk::async_results::take_invalidation();
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(a, 128, 32, 11),
+            key: brush_swatch_key(a, 128, 32, 11, false),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(ctk::async_results::take_invalidation(), "edited_same_size");
         let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
         let _ = ctk::async_results::take_invalidation();
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(b, 128, 32, 12),
+            key: brush_swatch_key(b, 128, 32, 12, false),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(ctk::async_results::take_invalidation(), "reused_slot");
         let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
         let _ = ctk::async_results::take_invalidation();
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(a, 128, 32, 11),
+            key: brush_swatch_key(a, 128, 32, 11, false),
             texture_id: TextureNamespace::BrushSwatch.texture_base() + 1,
         });
         assert!(ctk::async_results::take_invalidation(), "reuploaded_evicted");
@@ -5019,7 +5027,7 @@ mod tests {
             ("Brushes", UiAction::Phone { action: PhoneAction::ActivateTile { id: tile } }, |msg| match msg {
                 OwnerMsg::RequestBrushSwatches(requests) => requests.into_iter()
                     .map(|(id, _)| brush_swatch_key(id, layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE[0],
-                        layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE[1], 1)).collect(),
+                        layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE[1], 1, false)).collect(),
                 _ => Vec::new(),
             }, TextureNamespace::BrushSwatch.texture_base() + 3),
             ("Filters", UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }, |msg| match msg {
@@ -5316,7 +5324,7 @@ mod tests {
 
     fn bundled_swatch(id: u32) -> TextureKey {
         let [w, h] = layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE;
-        brush_swatch_key(id, w, h, 1)
+        brush_swatch_key(id, w, h, 1, false)
     }
 
     #[test]
@@ -8023,5 +8031,175 @@ mod tests {
 
         let _ = ui_tx.send(UiMsg::Shutdown);
         handle.join();
+    }
+
+    #[test]
+    fn colored_swatches_refresh_on_second_ink_and_paint_untinted_in_both_themes() {
+        use crate::brush_textures::{BrushTextureUploads, PreviewSource};
+        use ctk_runtime::state::CompMsg;
+        use layer_core::color::{RgbColor, RgbSpace};
+        use layer_core::tip_masks::{PictureKind, TipPicture};
+        use layer_core::{DefaultBrushPreset, PictureColor};
+        use layer_ui::brush_pack::{PackBrush, PortableBrushRef};
+        use layer_ui::{
+            BrushArchiveKind, BrushArchiveManifest, BrushLibraryAction, ColorAction, ColorSlot,
+            ImportPackFilePlan, SavedBrushTip, Theme, UiAction, UiChange,
+        };
+        use std::time::Duration;
+
+        let (mut session, mut snap) = make_test_session_and_snap();
+        let mut seq = 1u64;
+        let publish = |session: &mut layer_ui::UiSession<TestDummyRenderer>, snap: &mut UiSnapshot, seq: &mut u64, change: UiChange| {
+            *seq += 1;
+            *snap = snap.publish_session(session, change, *seq);
+        };
+
+        let pic = TipPicture { kind: PictureKind::GrayAlpha, width: 8, height: 8, pixels: [128u8, 255].repeat(64) };
+        let pic_id = pic.identity();
+        let asset = layer_core::tip_masks::tip_asset_id(&pic_id);
+        session.tip_picture_loaded(&pic_id, pic.kind, pic.width, pic.height, pic.pixels.clone().into()).unwrap();
+
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.name = Some("Step5a".into());
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "TwoInkOwn".into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(SavedBrushTip::Images {
+                assets: vec![asset],
+                order: layer_core::BrushTipOrder::Repeat,
+                weights: Vec::new(),
+                colors: vec![Some(PictureColor::SecondColor)],
+                slot_ids: vec![Some("s0".into())],
+            }),
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "PlainOwn".into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(SavedBrushTip::Round),
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+        let pack = manifest.into_pack().unwrap();
+        let c = session.dispatch(UiAction::BrushLibrary {
+            action: BrushLibraryAction::CommitImportPack {
+                files: vec![ImportPackFilePlan { source_name: "step5a.capybrushes".into(), pack, notes: Vec::new() }],
+                skipped: Vec::new(),
+            },
+        }).unwrap();
+        publish(&mut session, &mut snap, &mut seq, c);
+        let c = session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Brush }).unwrap();
+        publish(&mut session, &mut snap, &mut seq, c);
+        fn brushes_view(snap: &UiSnapshot) -> &layer_ui::ToolSetView {
+            snap.brush.tool_panels.view(layer_ui::Panel::Brushes, &snap.brush.tool_set)
+        }
+        let group_action = brushes_view(&snap).groups.iter()
+            .find(|g| g.label.as_ref() == "Step5a")
+            .expect("imported set in Brushes panel")
+            .action.clone();
+        let c = session.dispatch(group_action).unwrap();
+        publish(&mut session, &mut snap, &mut seq, c);
+
+        let own = brushes_view(&snap).subtools.iter()
+            .find_map(|item| (item.label.as_ref() == "TwoInkOwn").then_some(item.preview).flatten())
+            .expect("imported colored own brush visible in Brushes panel");
+        let plain = brushes_view(&snap).subtools.iter()
+            .find_map(|item| (item.label.as_ref() == "PlainOwn").then_some(item.preview).flatten())
+            .expect("imported plain own brush visible in Brushes panel");
+        assert!(own >= layer_ui::OWN_BRUSH_FIRST && plain >= layer_ui::OWN_BRUSH_FIRST);
+
+        let (owner, owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut uploads = BrushTextureUploads::new(crate::test_job_lane(), owner.clone());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 0 });
+        let requested = requested_swatches(app.build_scene([1400.0, 900.0], 1.0, 0));
+        assert!(requested.contains(&own) && requested.contains(&plain), "both own brushes requested: {requested:?}");
+
+        let red_rgba = [220u8, 20, 20, 255].repeat(8 * 4);
+        uploads.queue_swatch(own, layer_ui::BrushStamp {
+            request_id: 1, pending: false, width: 8, height: 4, extent: 1.0, view_scale: 1.0, rgba: true, alpha: red_rgba.clone(),
+        });
+        let OwnerMsg::BrushPixelsReady(ready) = owner_rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("swatch pixels") };
+        let CompMsg::UploadTexture { key: key1, rgba, .. } = uploads.accept(ready).expect("upload") else { panic!("upload") };
+        assert_eq!(rgba, red_rgba);
+        assert_ne!(key1.sub_id & TEXTURE_UNTINTED_BIT, 0);
+        assert_eq!(key1.revision, 1);
+
+        let tex_own = TextureNamespace::BrushSwatch.texture_base() + 10;
+        let tex_plain = TextureNamespace::BrushSwatch.texture_base() + 11;
+        let _ = app.notify(AppEvent::TextureReady { key: key1, texture_id: tex_own });
+        let _ = app.notify(AppEvent::TextureReady { key: brush_swatch_key(plain, 8, 4, 1, false), texture_id: tex_plain });
+        assert_eq!(app.resident_brush_swatch_rev(own), Some(1));
+        assert_eq!(app.resident_brush_swatch_rev(plain), Some(1));
+
+        for theme in [Theme::Light, Theme::Dark] {
+            let c = session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+            publish(&mut session, &mut snap, &mut seq, c);
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: seq });
+            let built = app.build_scene([1400.0, 900.0], 1.0, seq);
+            let own_tint = built.scene.display_list.commands.iter().find_map(|c| match *c {
+                ctk_scene::DrawCmd::Image { texture_id, tint, .. } if texture_id == tex_own => Some(tint),
+                _ => None,
+            }).expect("colored own swatch painted");
+            let plain_tint = built.scene.display_list.commands.iter().find_map(|c| match *c {
+                ctk_scene::DrawCmd::Image { texture_id, tint, .. } if texture_id == tex_plain => Some(tint),
+                _ => None,
+            }).expect("plain own swatch painted");
+            assert_eq!(own_tint, ctk_scene::Color::WHITE.0, "{theme:?}: colored swatch stays untinted");
+            assert_ne!(plain_tint, ctk_scene::Color::WHITE.0, "{theme:?}: plain A8 mask uses theme brush ink");
+        }
+        assert!(requested_swatches(app.build_scene([1400.0, 900.0], 1.0, seq + 1)).is_empty());
+
+        let c = session.dispatch(UiAction::Color {
+            action: ColorAction::SetSlot { slot: ColorSlot::Background, color: RgbColor::new(RgbSpace::Srgb, [0.1, 0.85, 0.2, 1.0]).unwrap() },
+        }).unwrap();
+        publish(&mut session, &mut snap, &mut seq, c);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: seq + 2 });
+        let refreshed = requested_swatches(app.build_scene([1400.0, 900.0], 1.0, seq + 2));
+        assert!(refreshed.contains(&own), "resident colored swatch must refresh on second ink change");
+        assert!(!refreshed.contains(&plain), "plain own swatch must not refresh on second ink change");
+
+        let tex_fresh = TextureNamespace::BrushSwatch.texture_base() + 14;
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(own, 8, 4, 2, true),
+            texture_id: tex_fresh,
+        });
+        assert!(ctk::async_results::take_invalidation(), "new picture replaces old one");
+        assert_eq!(app.resident_brush_swatch_rev(own), Some(2));
+        let built = app.build_scene([1400.0, 900.0], 1.0, seq + 3);
+        let replaced = built.scene.display_list.commands.iter().find_map(|c| match *c {
+            ctk_scene::DrawCmd::Image { texture_id, tint, .. } if texture_id == tex_fresh => Some(tint),
+            _ => None,
+        }).expect("replaced colored swatch painted");
+        assert_eq!(replaced, ctk_scene::Color::WHITE.0);
+
+        uploads.set_preview_token(PreviewSource::Toolbar, Some(42));
+        uploads.queue_preview(PreviewSource::Toolbar, 42, layer_ui::BrushStamp {
+            request_id: 9, pending: false, width: 8, height: 8, extent: 1.0, view_scale: 1.0, rgba: true, alpha: [220u8, 20, 20, 255].repeat(64),
+        });
+        let OwnerMsg::BrushPixelsReady(stamp_ready) = owner_rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("stamp pixels") };
+        let CompMsg::UploadTexture { key: stamp_key, rgba: stamp_rgba, .. } = uploads.accept(stamp_ready).expect("stamp upload") else { panic!("stamp upload") };
+        assert_ne!(stamp_key.revision & TEXTURE_UNTINTED_BIT, 0);
+        assert_eq!(&stamp_rgba[..4], &[220, 20, 20, 255]);
+        assert_eq!(((stamp_key.revision >> 32) & 0x7fff_ffff) as u32, 8);
+        assert_eq!(stamp_key.revision as u32, 8);
     }
 }

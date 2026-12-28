@@ -1979,7 +1979,7 @@ pub(crate) fn build_scene_inner(
         output.requested_brush_swatches.extend(snap.bubbles.iter().flat_map(|b| b.view.brush_previews()));
         let mut swatches = std::collections::HashSet::new();
         output.requested_brush_swatches.retain(|&id| {
-            swatches.insert(id) && state.panels.shared.brush_swatch_needs_request(id, snap.brush.toolbar_context_generation)
+            swatches.insert(id) && state.panels.shared.brush_swatch_needs_request(id, |untinted| snap.brush_swatch_generation(untinted))
         });
         match output.waveform_request.as_ref() {
             None => state.panels.shared.desired_waveform_key = None,

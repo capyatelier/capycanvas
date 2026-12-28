@@ -482,11 +482,11 @@ fn paint_preview_overlay(
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
     value: f32, handle_rect: Rect, strip_rect: Rect, opener: Rect, generation: u64,
 ) {
-    let stamp = ctx.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _)| {
+    let stamp = ctx.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
         let camera = &ctx.snapshot.camera;
         let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
         let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
-        (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom / scale)))
+        (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom / scale)), untinted)
     });
     ctx.output.requested_toolbar_stamp = true;
     let bm_key = hash_key((9u8, tile_id));
@@ -805,7 +805,7 @@ mod tests {
             resolve_slider_fill_and_text(&numeric, value).0).map(f32::trunc));
         assert_ne!(thumb_position(&painted), thumb_position(&live));
         for action in movement.into_ui_actions() { session.dispatch(action).unwrap(); }
-        host.set_toolbar_stamp(Some((77_777, 128, 128, value, 1.0)));
+        host.set_toolbar_stamp(Some((77_777, 128, 128, value, 1.0, false)));
         let painted = host.build_scene([1440.0, 900.0], 1.0, Some(true), 102);
         assert!(painted.scene.display_list.commands.iter().any(|cmd| matches!(
             cmd, ctk_scene::DrawCmd::Image { texture_id: 77_777, .. }
@@ -913,7 +913,7 @@ mod tests {
         for action in down.into_ui_actions().chain(held.into_ui_actions()) { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 84.0);
         host.update_snapshot(snapshot(&mut session), 101);
-        host.set_toolbar_stamp(Some((77_778, 128, 128, 84.0, 1.0)));
+        host.set_toolbar_stamp(Some((77_778, 128, 128, 84.0, 1.0, false)));
         host.build_scene(vp, 1.0, Some(false), 101);
         let card = host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts.with_panel(*hit, |p, part|
             (p == panel && matches!(part, PanelPart::Local { key: BRUSH_PREVIEW_KEY })).then_some(*r)
@@ -924,7 +924,7 @@ mod tests {
         let size = session.state().brush.diameter;
         assert!(size > 84.0);
         host.update_snapshot(snapshot(&mut session), 201);
-        host.set_toolbar_stamp(Some((77_779, 128, 128, size, 1.0)));
+        host.set_toolbar_stamp(Some((77_779, 128, 128, size, 1.0, false)));
         let painted = host.build_scene(vp, 1.0, Some(false), 201);
         assert!(painted.panels.requested_toolbar_stamp);
         assert!(painted.scene.display_list.commands.iter().any(|cmd| matches!(

@@ -352,10 +352,21 @@ fn swatch_pen_event(
     }
 }
 
+fn clear_dormant_picture_colors(brush: &mut BrushSnapshot) {
+    if brush.active_picture_colors() {
+        return;
+    }
+    brush.tip_colors = std::sync::Arc::default();
+    if let Some(grain) = brush.grain.as_mut() {
+        grain.color = None;
+    }
+}
+
 pub fn swatch_stroke(preview: &crate::BrushPreview, brush: &mut BrushSnapshot, canvas: [f32; 2]) -> Vec<layer_engine::PenEvent> {
     let lean = brush.contact.is_some_and(|c| c.dry.is_some()).then_some(std::f32::consts::FRAC_PI_4);
     brush.diameter = preview.diameter(canvas);
     if !preview.wet_mix {
+        clear_dormant_picture_colors(brush);
         brush.wet_mix = Default::default();
         brush.transport = None;
     }
@@ -398,13 +409,16 @@ fn prepare_authored_preview(
 ) -> Option<layer_render::Dab> {
     brush.stabilization.strength = 0.;
     brush.stabilization.pressure_smoothing = 0.;
-    brush.color_rgba_linear = [1.0; 4];
-    brush.opacity = 1.0;
-    brush.rendering.burnt_edge = 0.0;
     if !p.wet_mix {
+        clear_dormant_picture_colors(brush);
         brush.wet_mix = Default::default();
         brush.transport = None;
     }
+    if !brush.active_picture_colors() {
+        brush.color_rgba_linear = [1.0; 4];
+    }
+    brush.opacity = 1.0;
+    brush.rendering.burnt_edge = 0.0;
     let (lower, upper) = brush.authored_size_range();
     let scale = canvas[1] / crate::PROCREATE_PREVIEW_CANVAS[1];
     if p.stamp {
@@ -414,7 +428,7 @@ fn prepare_authored_preview(
         let gd = brush.grain.as_ref().map_or(0.0, |g| g.depth);
         return Some(layer_render::Dab {
             center: Point { x: 0.5 * canvas[0], y: 0.5 * canvas[1] }, radii: [0.5 * d; 2], rotation: [1.0, 0.0],
-            dilution: 0.0, motion: [0.0; 2], color_rgba_linear: [1.0; 4], flow: 1.0, hardness: brush.hardness,
+            dilution: 0.0, motion: [0.0; 2], color_rgba_linear: brush.color_rgba_linear, flow: 1.0, hardness: brush.hardness,
             texture_sign: [1.0; 2], material: [gd, 0.0, 0.0, 0.0], previous: [0.0; 4],
             contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0],
         });
@@ -475,7 +489,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(purpose, StampPurpose::Swatch(_)) && brush.options.as_deref().and_then(|o| o.preview).is_some() {
             brush.diameter = 1.0;
             brush.opacity = 1.0;
-            brush.color_rgba_linear = [1.0; 4];
+            if !brush.active_picture_colors() {
+                brush.color_rgba_linear = [1.0; 4];
+            }
             if let Some(opts) = brush.options.as_mut() {
                 let o = std::sync::Arc::make_mut(opts);
                 o.tool_pairs = [None; 3];

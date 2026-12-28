@@ -10575,11 +10575,11 @@ mod tests {
         );
         let base_tex = layer_ui_app::TextureNamespace::BrushSwatch.texture_base();
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(b1, w1, h1, rev1),
+            key: brush_swatch_key(b1, w1, h1, rev1, false),
             texture_id: base_tex,
         });
         let _ = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(b2, w2, h2, rev2),
+            key: brush_swatch_key(b2, w2, h2, rev2, false),
             texture_id: base_tex + 1,
         });
         assert_eq!(app.resident_brush_swatch_rev(b1), Some(rev1));
@@ -10595,7 +10595,7 @@ mod tests {
             let synthetic_id = 10_000 + slot as u32;
             let tex_id = base_tex + (slot % cap);
             let _ = app.notify(AppEvent::TextureReady {
-                key: brush_swatch_key(synthetic_id, w1, h1, 100 + slot),
+                key: brush_swatch_key(synthetic_id, w1, h1, 100 + slot, false),
                 texture_id: tex_id,
             });
         }
@@ -10639,7 +10639,7 @@ mod tests {
             rgba
         };
         let first_load = load_monoline(&mut app, &mut uploads);
-        app.notify(AppEvent::TextureReady { key: brush_swatch_key(b1, w1, h1, req3), texture_id: base_tex });
+        app.notify(AppEvent::TextureReady { key: brush_swatch_key(b1, w1, h1, req3, false), texture_id: base_tex });
         assert_eq!(app.resident_brush_swatch_rev(monoline), None);
         let reload = load_monoline(&mut app, &mut uploads);
         assert!(reload == first_load, "eviction changed the immutable preview");

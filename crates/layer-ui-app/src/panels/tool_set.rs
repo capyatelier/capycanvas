@@ -360,7 +360,7 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
     if choice.visible && let Some(rect) = choice.rect {
         let state = ctx.interaction_for_action(key, node);
         let swatch = choice.preview().and_then(|id| {
-            if ctx.shared.brush_swatch_needs_request(id, ctx.snapshot.brush.toolbar_context_generation)
+            if ctx.shared.brush_swatch_needs_request(id, |untinted| ctx.snapshot.brush_swatch_generation(untinted))
                 && !ctx.output.requested_brush_swatches.contains(&id) { ctx.output.requested_brush_swatches.push(id); }
             ctx.shared.brush_swatch(id)
         });

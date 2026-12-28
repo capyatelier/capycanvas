@@ -542,14 +542,14 @@ pub fn handle_scrollbar_pointer(
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct BrushSwatchImage { revision: u64, texture: u64, width: u32, height: u32 }
+struct BrushSwatchImage { revision: u64, texture: u64, width: u32, height: u32, untinted: bool }
 
 #[derive(Default)]
 pub struct PanelSharedData {
     pub layer_thumbnails: AsyncResults<(u64, u64, bool), (u64, u64)>,
     brush_swatches: AsyncResults<u32, BrushSwatchImage>,
     brush_request_generations: HashMap<u32, u64>,
-    pub toolbar_stamp: AsyncResult<(u64, u32, u32, f32, f32)>,
+    pub toolbar_stamp: AsyncResult<(u64, u32, u32, f32, f32, bool)>,
     pub filter_preview_textures: AsyncResults<u64, u64>,
     pub font_pictures: AsyncResults<u64, crate::FontPictureTexture>,
     pub waveform_texture: AsyncResult<(u64, u64, u32, u32)>,
@@ -560,17 +560,19 @@ pub struct PanelSharedData {
 impl PanelSharedData {
     fn resident_brush_swatch(&self, id: u32) -> Option<BrushSwatchImage> { self.brush_swatches.get(&id).copied() }
     pub(crate) fn brush_swatch(&self, id: u32) -> Option<BrushSwatchTexture> {
-        let texture = self.resident_brush_swatch(id)?.texture;
+        let image = self.resident_brush_swatch(id)?;
         Some(if id < layer_ui::OWN_BRUSH_FIRST {
-            BrushSwatchTexture::Bundled(texture)
+            BrushSwatchTexture::Bundled(image.texture)
+        } else if image.untinted {
+            BrushSwatchTexture::Color(image.texture)
         } else {
-            BrushSwatchTexture::Mask(texture)
+            BrushSwatchTexture::Mask(image.texture)
         })
     }
     pub(crate) fn brush_swatch_revision(&self, id: u32) -> Option<u64> { self.brush_swatches.peek(&id).map(|i| i.revision) }
-    pub(crate) fn brush_swatch_needs_request(&self, id: u32, generation: u64) -> bool {
-        self.brush_swatches.peek(&id).is_none()
-            || id >= layer_ui::OWN_BRUSH_FIRST && self.brush_request_generations.get(&id) != Some(&generation)
+    pub(crate) fn brush_swatch_needs_request(&self, id: u32, generation: impl FnOnce(bool) -> u64) -> bool {
+        let Some(image) = self.brush_swatches.peek(&id) else { return true };
+        id >= layer_ui::OWN_BRUSH_FIRST && self.brush_request_generations.get(&id) != Some(&generation(image.untinted))
     }
     pub fn font_picture(&self, pick: &layer_ui::fonts::FontPick, sample: u64) -> Option<crate::FontPictureTexture> {
         self.font_pictures.get(&ctk::hash_key(pick)).copied().filter(|picture| picture.sample == 0 || picture.sample == sample)
@@ -1160,24 +1162,25 @@ impl PanelRegistry {
     pub fn set_proof_texture_ready(&mut self) {
         self.shared.proof_texture.set(Some(()));
     }
-    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) {
+    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32, bool)>) {
         self.shared.toolbar_stamp.set(stamp);
     }
-    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) {
+    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32, untinted: bool) {
         let (swatches, claimed) = (&mut self.shared.brush_swatches, &mut self.shared.brush_request_generations);
         swatches.retain(|&other, image| {
             let kept = other == id || image.texture != tex;
             if !kept { claimed.remove(&other); }
             kept
         });
-        swatches.insert(id, BrushSwatchImage { revision: rev, texture: tex, width, height });
+        swatches.insert(id, BrushSwatchImage { revision: rev, texture: tex, width, height, untinted });
     }
-    pub fn claim_brush_swatch_requests(&mut self, requests: &mut Vec<u32>, generation: u64) {
+    pub fn claim_brush_swatch_requests(&mut self, requests: &mut Vec<u32>, generation: impl Fn(bool) -> u64) {
         let demanded: HashSet<u32> = requests.iter().copied().collect();
         let (claimed, resident) = (&mut self.shared.brush_request_generations, &self.shared.brush_swatches);
         claimed.retain(|id, _| demanded.contains(id) || resident.peek(id).is_some());
-        requests.retain(|id| claimed.get(id) != Some(&generation));
-        for &id in requests.iter() { claimed.insert(id, generation); }
+        let gen_for = |id: &u32| generation(resident.peek(id).is_some_and(|image| image.untinted));
+        requests.retain(|id| claimed.get(id) != Some(&gen_for(id)));
+        for &id in requests.iter() { claimed.insert(id, gen_for(&id)); }
     }
     pub fn release_brush_swatch_claim(&mut self, id: u32) {
         self.shared.brush_request_generations.remove(&id);

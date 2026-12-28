@@ -1477,7 +1477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool = self.tools.tool_of(id).ok_or("Unknown brush")?;
         self.papers.swatch_brush = Some(id);
         let mut brush = authored.clone();
-        if brush.active_picture_colors() {
+        if brush.active_picture_colors() && !crate::toolbar_preview::shape_only(tool, &brush) {
             let _ = self.state.colors.load_paint(&mut brush, space);
         }
         self.prepare_brush_tips(&mut brush, false)?;
@@ -1876,6 +1876,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect::<Vec<_>>(),
         ));
         let (probe, probe_defaults) = probes.as_ref().map_or((brush, &defaults), |(probe, probe_defaults)| (probe, probe_defaults));
+        let shown = self.shown_brush();
+        let pad_ground = self.tools.preview_of(self.state.brush.preset).is_ok_and(|preview| {
+            crate::toolbar_preview::pad_mixes_paint(self.state.brush.tool, &shown, &preview)
+        });
+        let pad_in_color = pad_ground
+            || (!crate::toolbar_preview::shape_only(self.state.brush.tool, brush)
+                && shown.active_picture_colors());
         let input = BrushSettingsInput {
             preset,
             base_preset: self.state.brush.base,
@@ -1913,13 +1920,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             paper_library,
             document_paper_key,
             paper_tooth_fallback: self.engine.document().nearest_paper_binding(self.engine.document().working.target).is_none(),
-            pad_in_color: !crate::toolbar_preview::shape_only(self.state.brush.tool, brush)
-                && (self.shown_brush().active_picture_colors()
-                    || (self.shown_brush().mixes_stamp_paint()
-                        && !self.shown_brush().blends_wet_at_stroke())),
-            pad_ground: self.tools.preview_of(self.state.brush.preset).is_ok_and(|preview| {
-                crate::toolbar_preview::pad_mixes_paint(self.state.brush.tool, &self.shown_brush(), &preview)
-            }),
+            pad_in_color,
+            pad_ground,
             meta: self.tools.brushes.get(&preset).and_then(|own| own.meta.as_ref()),
             bounds,
             viewport,
