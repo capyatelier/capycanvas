@@ -2601,36 +2601,6 @@ fn worker_completes_photo_thumbnail_without_polling() {
 }
 
 #[test]
-fn a_frame_drawn_in_a_hidden_window_keeps_its_slot_until_the_gpu_finishes_it() {
-    let mut harness = QuietWorker::start([256, 256], false);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let slots = |harness: &QuietWorker| harness.worker.in_flight.load(Ordering::Acquire);
-    while !harness.worker.frames_idle() || harness.worker.presented_receipt().is_none() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    harness.worker.set_hidden(true);
-    let (holding, held) = mpsc::channel();
-    let (finish, unfinished) = mpsc::channel::<()>();
-    harness.worker.snapshot_gpu().unwrap().on_gpu_done(move || { let _ = holding.send(()); let _ = unfinished.recv(); });
-    held.recv_timeout(Duration::from_secs(10)).expect("the poll owner holds the GPU's completion");
-    harness.canvas_frames.lock().unwrap().clear();
-    harness.submit_doc(&[], true);
-    while !harness.canvas_frames.lock().unwrap().iter().any(|&frames| frames < 0) {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(slots(&harness), 1, "nothing shows a hidden window's frame, so only the GPU can free its slot");
-    drop(finish);
-    while slots(&harness) != 0 {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    harness.stop();
-}
-
-#[test]
 fn worker_completes_thumbnail_while_frame_in_flight_with_no_admissible_frame() {
     let mut harness = QuietWorker::start([256, 256], false);
     harness.worker.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -8223,7 +8193,7 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
 }
 
 #[test]
-fn a_drawing_not_yet_on_screen_sends_no_more_frames_than_its_slots_until_the_gpu_finishes_them() {
+fn a_drawing_nobody_sees_sends_no_more_frames_than_its_slots_until_the_gpu_finishes_them() {
     let extent = [1024u32, 1024];
     let doc = solid_paint_doc(extent, [30, 120, 220, 255]);
     let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
@@ -8292,6 +8262,22 @@ fn a_drawing_not_yet_on_screen_sends_no_more_frames_than_its_slots_until_the_gpu
     }
     send(&mut owner, &mut worker, shown);
     assert_eq!(owner.in_flight.load(Ordering::Acquire), 0, "once the drawing is on screen, a sent frame frees its slot at once");
+
+    worker.hidden = true;
+    let earlier_work = occupy_gpu(&worker.renderer);
+    send(&mut owner, &mut worker, shown);
+    while owner.in_flight.load(Ordering::Acquire) != 0 { std::thread::sleep(Duration::from_millis(1)); }
+    let finished = worker.renderer.device().poll(wgpu::PollType::Wait { submission_index: Some(earlier_work), timeout: Some(Duration::ZERO) });
+    assert!(finished.is_ok(), "nothing shows a hidden window's frame, so only the GPU can free its slot: {finished:?}");
+}
+
+fn occupy_gpu(renderer: &WgpuRasterizer) -> wgpu::SubmissionIndex {
+    let [from, to] = [(); 2].map(|()| renderer.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("busy GPU"), size: 64 << 20, usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    }));
+    let mut encoder = renderer.device().create_command_encoder(&Default::default());
+    for _ in 0..400 { encoder.copy_buffer_to_buffer(&from, 0, &to, 0, from.size()); }
+    renderer.queue().submit([encoder.finish()])
 }
 
 #[test]
