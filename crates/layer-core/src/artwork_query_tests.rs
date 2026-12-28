@@ -564,3 +564,32 @@ fn frozen_queries_detect_color_reductions_without_raster_changes() {
         for request in &requests {assert!(!request.matches_artwork(&changed));}
     }
 }
+
+#[test]
+fn vector_layer_edits_invalidate_visible_and_object_queries_under_the_same_handle() {
+    use crate::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+    let line = |x1: f64| {
+        let geometry = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([0., 0.]), Anchor::corner([x1, 40.])], false)]).unwrap();
+        let paint = Paint::color(crate::color::RgbColor::BLACK);
+        VectorObject::from_records(vec![Record::Path(PathItem::new(
+            ItemId(1), Arc::new(geometry), Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(paint, 2.))])),
+        ))])
+    };
+    let mut doc = document();
+    let ink = fixture::id(&doc, "Ink");
+    let (layer, edit) = doc.create_vector_layer_edit("Shapes", line(50.), None, 0).unwrap();
+    doc.apply(edit).unwrap();
+    let handle = doc.scene().vector_handle(layer).unwrap();
+
+    let visible = crate::ArtworkQuery::new(&doc, ArtworkSource::Visible);
+    let own = crate::ArtworkQuery::new(&doc, ArtworkSource::Objects(layer));
+
+    change_occurrence(&mut doc, ink, |o| o.name = "Renamed ink".into());
+    assert!(visible.matches_artwork(&doc));
+    assert!(own.matches_artwork(&doc));
+
+    let edit = Edit::Vector(RecordChange::replace(&doc.artwork.vectors, handle, Some(line(90.))).unwrap());
+    doc.apply(edit).unwrap();
+    assert!(!visible.matches_artwork(&doc), "visible query must detect same-handle vector edit");
+    assert!(!own.matches_artwork(&doc), "vector layer query must detect same-handle vector edit");
+}

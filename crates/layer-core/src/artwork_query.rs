@@ -163,15 +163,15 @@ impl SceneView<'_> {
             && self.order().iter().all(|h|self.same_occurrence(other,*h,true))
     }
     pub fn same_objects(self,other:SceneView<'_>,h:OccurrenceHandle)->bool {
-        match (self.object_layer(h),other.object_layer(h)) {
+        let same_image = match (self.object_layer(h),other.object_layer(h)) {
             (None,None)=>true,
-            (Some(a),Some(b))=>{
-                if self.artwork().objects.same_root(&other.artwork().objects)
-                    && self.occurrence(h).map(|owner|&owner.content)==other.occurrence(h).map(|owner|&owner.content) {return true;}
-                a == b
-            },
+            (Some(a),Some(b))=>
+                (self.artwork().objects.same_root(&other.artwork().objects)
+                    && self.occurrence(h).map(|owner|&owner.content)==other.occurrence(h).map(|owner|&owner.content))
+                || a == b,
             _=>false,
-        }
+        };
+        same_image && self.vector_layer(h) == other.vector_layer(h)
     }
     pub fn same_occurrence(self,other:SceneView<'_>,h:OccurrenceHandle,values:bool)->bool {
         let (Some(a),Some(b))=(self.occurrence(h),other.occurrence(h)) else{return false;};
