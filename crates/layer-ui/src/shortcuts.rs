@@ -1070,13 +1070,13 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
     }));
     let held: Vec<_> = rows.iter().filter_map(|(definition, section)| held(definition, section)).collect();
     rows.extend(held);
-    rows.extend(BRUSH_SIZE_DRAGS.iter().map(|drag| (drag.id, drag.label, drag.mode, ShortcutSection::Painting)).chain([
+    rows.extend(BRUSH_SIZE_DRAGS.iter().map(|drag| (drag.id, ShortcutLabel::Message(drag.label), drag.mode, ShortcutSection::Painting)).chain([
         (PICK_LAYER, MessageId::SHORTCUT_SELECT_LAYER, crate::NavigationMode::PickLayer, ShortcutSection::Layer),
         (STRAIGHT_LINE, MessageId::SHORTCUT_STRAIGHT_LINE, crate::NavigationMode::StraightLine, ShortcutSection::Painting),
-    ]).map(|(id, label, mode, section)| (
+    ].map(|(id, label, mode, section)| (id, ShortcutLabel::Held(Box::new(ShortcutLabel::Message(label))), mode, section))).map(|(id, label, mode, section)| (
         ShortcutDefinition {
             id: id.into(),
-            label: ShortcutLabel::Held(Box::new(ShortcutLabel::Message(label))),
+            label,
             action: ShortcutAction::Navigate { mode },
             repeat: false,
             scope: BindingScope::Canvas,
