@@ -194,7 +194,9 @@ impl BubbleInteraction {
     pub fn step_layout_motion(&mut self, bubbles: &[BubblePresentation], placements: &[BubblePlacement], acked: u64, faded: &[u32], now_ns: u64, reduced: bool) {
         (self.now_ns, self.acked, self.reduced) = (now_ns, self.acked.max(acked), reduced);
         self.bind_pull_ids(placements);
-        self.glides.step(now_ns, self.acked, reduced, |key| (*key).and_then(|id| placements.iter().find(|p| p.id == id).map(|p| p.center)));
+        self.glides.step(now_ns, acked, reduced, |key| {
+            (*key).and_then(|id| placements.iter().find(|p| p.id == id).map(|p| (p.center, p.displaced)))
+        });
         let turning = self.contact.as_ref().filter(|d| matches!(d.payload.contact, Contact::Adjust(_, BubbleAdjustment::Beads, _))).and_then(|d| d.payload.id);
         self.motion.step(bubbles, turning, now_ns, reduced);
         let live = |id: &u32| placements.iter().any(|p| p.id == *id);

@@ -209,6 +209,9 @@ impl Desk {
             };
             body.vel = if still { [0.; 2] } else { capped(raw) };
             body.kicked = length(body.vel) > 0.05;
+            if !body.kicked {
+                body.last = body.pos;
+            }
         }
         self.moved = true;
     }

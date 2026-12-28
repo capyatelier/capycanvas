@@ -1706,12 +1706,12 @@ mod tests {
             session.set_viewport(vp, [1600, 1000]).unwrap();
             let brush = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
             let id = spawn_bubble(&mut session, brush, [920., 450.]);
-            let mut s = snap(&mut session, None, 2);
+            let mut s = snap(&mut session, None, 0);
             let start = s.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
             let mut host = WorkspaceHost::new();
             host.update_snapshot(s.clone(), 0);
             let _ = host.build_scene(vp, 1., Some(true), 0);
-            let mut seq = 3u64;
+            let mut seq = 0u64;
             let mut t = 1_000_000_000u64;
             let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], at: u64| match kind {
                 0 => host.touch_event(7, phase, pos, vp, at),
@@ -1733,7 +1733,10 @@ mod tests {
                 t += FRAME;
                 pos[0] -= 20.0;
                 let out = send(&mut host, ContactPhase::Move, pos, t);
-                for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+                for action in out.into_ui_actions() {
+                    seq = host.next_action_seq();
+                    session.dispatch(action).unwrap();
+                }
                 let _ = host.build_scene(vp, 1., Some(true), t);
                 last_drag_x = bubble_x(&host);
             }
@@ -1744,8 +1747,10 @@ mod tests {
             let mut post_xs = Vec::new();
             for frame in 0..60u64 {
                 if frame == 3 && !up_delivered {
-                    for action in up_actions.iter().cloned() { session.dispatch(action).unwrap(); }
-                    seq += 1;
+                    for action in up_actions.iter().cloned() {
+                        seq = host.next_action_seq();
+                        session.dispatch(action).unwrap();
+                    }
                     s = snap(&mut session, Some(&s), seq);
                     host.update_snapshot(s.clone(), t);
                     up_delivered = true;
@@ -1813,7 +1818,7 @@ mod tests {
         let mut session = make_session();
         session.set_viewport(vp, [1600, 1000]).unwrap();
         let id = spawn_bubble(&mut session, brush, [920., 450.]);
-        let s_pair = snap(&mut session, None, 1);
+        let s_pair = snap(&mut session, None, 0);
         let start = s_pair.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
         let mut host = WorkspaceHost::new();
         host.update_snapshot(s_pair, 0);
@@ -1846,7 +1851,7 @@ mod tests {
         let mut session = make_session();
         session.set_viewport(vp, [1600, 1000]).unwrap();
         let id = spawn_bubble(&mut session, brush, [920., 450.]);
-        let s_pair = snap(&mut session, None, 1);
+        let s_pair = snap(&mut session, None, 0);
         let start = s_pair.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
         let mut host = WorkspaceHost::new();
         host.update_snapshot(s_pair, 0);
@@ -1934,7 +1939,7 @@ mod tests {
             session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
             let _ = session.finish_workspace_startup();
             session.set_viewport(vp, [1600, 1000]).unwrap();
-            let s0 = snap(&mut session, None, 1);
+            let s0 = snap(&mut session, None, 0);
             let mut host = WorkspaceHost::new();
             host.update_snapshot(s0.clone(), 0);
             let _ = host.build_scene(vp, 1., Some(true), 0);
@@ -1946,8 +1951,9 @@ mod tests {
             let _ = send(&mut host, device, ContactPhase::Down, start, t);
             t += FRAME;
             let pulled = send(&mut host, device, ContactPhase::Move, spawn, t);
-            for a in pulled.into_ui_actions() { session.dispatch(a).unwrap(); }
-            let s1 = snap(&mut session, Some(&s0), 2);
+            let mut seq = 0u64;
+            for a in pulled.into_ui_actions() { seq = host.next_action_seq(); session.dispatch(a).unwrap(); }
+            let s1 = snap(&mut session, Some(&s0), seq);
             let id = s1.bubbles[0].view.id;
             host.update_snapshot(s1, t);
             let _ = host.build_scene(vp, 1., Some(true), t);
@@ -1956,7 +1962,7 @@ mod tests {
             let mut session = make_session();
             let _ = color_tile(&mut session);
             session.set_viewport(vp, [1600, 1000]).unwrap();
-            let s0 = snap(&mut session, None, 1);
+            let s0 = snap(&mut session, None, 0);
             let mut host = WorkspaceHost::new();
             host.update_snapshot(s0.clone(), 0);
             let _ = host.build_scene(vp, 1., Some(true), 0);
@@ -1970,8 +1976,9 @@ mod tests {
             let _ = send(&mut host, device, ContactPhase::Down, start, t);
             t += FRAME;
             let pulled = send(&mut host, device, ContactPhase::Move, spawn, t);
-            for a in pulled.into_ui_actions() { session.dispatch(a).unwrap(); }
-            let s1 = snap(&mut session, Some(&s0), 2);
+            let mut seq = 0u64;
+            for a in pulled.into_ui_actions() { seq = host.next_action_seq(); session.dispatch(a).unwrap(); }
+            let s1 = snap(&mut session, Some(&s0), seq);
             let id = s1.bubbles[0].view.id;
             host.update_snapshot(s1, t);
             let _ = host.build_scene(vp, 1., Some(true), t);
@@ -1981,7 +1988,7 @@ mod tests {
             session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
             session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetPanelVisible { panel: layer_ui::Panel::Brushes, visible: true } }).unwrap();
             session.set_viewport(vp, [1600, 1000]).unwrap();
-            let s0 = snap(&mut session, None, 1);
+            let s0 = snap(&mut session, None, 0);
             let mut host = WorkspaceHost::new();
             host.update_snapshot(s0.clone(), 0);
             let _ = host.build_scene(vp, 1., Some(true), 0);
@@ -1996,8 +2003,9 @@ mod tests {
             let _ = send(&mut host, device, ContactPhase::Down, start, t);
             t += FRAME;
             let pulled = send(&mut host, device, ContactPhase::Move, spawn, t);
-            for a in pulled.into_ui_actions() { session.dispatch(a).unwrap(); }
-            let s1 = snap(&mut session, Some(&s0), 2);
+            let mut seq = 0u64;
+            for a in pulled.into_ui_actions() { seq = host.next_action_seq(); session.dispatch(a).unwrap(); }
+            let s1 = snap(&mut session, Some(&s0), seq);
             let id = s1.bubbles[0].view.id;
             host.update_snapshot(s1, t);
             let _ = host.build_scene(vp, 1., Some(true), t);
@@ -2007,7 +2015,7 @@ mod tests {
             let grab = color_tile(&mut session);
             session.set_viewport(vp, [1600, 1000]).unwrap();
             let id = spawn_bubble(&mut session, grab, [700., 450.]);
-            let s0 = snap(&mut session, None, 1);
+            let s0 = snap(&mut session, None, 0);
             let view = &s0.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
             let diameter = view.diameter;
             let center = s0.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
@@ -2029,7 +2037,7 @@ mod tests {
         session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
         let _ = session.finish_workspace_startup();
         session.set_viewport(vp, [1600, 1000]).unwrap();
-        let s0 = snap(&mut session, None, 1);
+        let s0 = snap(&mut session, None, 0);
         let mut host = WorkspaceHost::new();
         host.update_snapshot(s0.clone(), 0);
         let _ = host.build_scene(vp, 1., Some(true), 0);
@@ -2047,8 +2055,9 @@ mod tests {
         t += FRAME;
         let release_pt = [area.x + 240., area.y + 220.];
         actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, release_pt, vp, t).into_ui_actions());
-        for a in actions { session.dispatch(a).unwrap(); }
-        let s1 = snap(&mut session, Some(&s0), 2);
+        let mut seq = 0u64;
+        for a in actions { seq = host.next_action_seq(); session.dispatch(a).unwrap(); }
+        let s1 = snap(&mut session, Some(&s0), seq);
         let id = s1.bubbles[0].view.id;
         host.update_snapshot(s1, t);
         let _ = host.build_scene(vp, 1., Some(true), t);
@@ -2217,6 +2226,127 @@ mod tests {
                 let panel_tint = layer_ui_kit::theme::color_from_glass(palette.glass.panel).0;
                 assert_eq!(layers_face, (panel_tint, None), "dark={dark} {transparency:?}: layers bubble face must keep plain panel glass");
             }
+        }
+    }
+
+    #[test]
+    fn flicking_color_wheel_by_rim_into_quick_menu_returns_it_at_once() {
+        use super::BubblePart;
+        use crate::hit::ComponentKey;
+        const FRAME: u64 = 16_666_667;
+        let vp = [1600.0, 1000.0];
+        let panel = layer_ui::Panel::QuickMenuToolbar(layer_ui::STARTER_QUICK_MENU_TOOLBAR_ID);
+
+        for (mode, touch) in [("mouse", false), ("finger", true)] {
+            let mut session = make_session();
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+            let grab = color_tile(&mut session);
+            let id = spawn_bubble(&mut session, grab, [500.0, 450.0]);
+            session
+                .dispatch(UiAction::QuickMenu {
+                    action: layer_ui::QuickMenuAction::Open {
+                        menu: layer_ui::STARTER_QUICK_MENU_ID,
+                        tab: None,
+                        origin: Some([920.0, 450.0]),
+                    },
+                })
+                .unwrap();
+
+            let mut host = WorkspaceHost::new();
+            let mut seq = 1u64;
+            let mut s = snap(&mut session, None, seq);
+            host.update_snapshot(s.clone(), 0);
+            let built0 = host.build_scene(vp, 1.0, Some(true), 0);
+            if let Some((event, facts, viewport)) = built0.chrome {
+                let _ = session.input(layer_ui::UiInput::Chrome { event, facts, viewport });
+            }
+            let menu_rect = host.latest_layout().quick_menu_rect().expect("open quick menu");
+            let view = &s.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
+            let wheel_size = view.color.unwrap().wheel_size();
+            let diameter = view.diameter;
+            let old_center = s.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let tiles_before = session.state().workspace.layout.panel(panel).unwrap().tiles().len();
+
+            let rim_pt = [old_center[0] + (wheel_size * 0.5 + diameter * 0.5) * 0.5, old_center[1]];
+            let hit_part = host.latest_layout().hits.routed_hit_scrolled(rim_pt, &[])
+                .and_then(|(h, _)| host.latest_layout().parts.bubble(h.target));
+            assert_eq!(hit_part, Some(BubblePart::Face { id }), "{mode}: rim probe must hit color wheel rim");
+
+            let drop_pt = [menu_rect.x + menu_rect.width * 0.5, menu_rect.y + menu_rect.height * 0.65];
+            let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], at: u64| {
+                if touch {
+                    host.touch_event(7, phase, pos, vp, at)
+                } else {
+                    host.pointer_event(phase, PointerButton::Primary, pos, vp, at)
+                }
+            };
+            let dispatch_out = |host: &mut WorkspaceHost, session: &mut UiSession<StubRenderer>, out: crate::UiEventOutcome, seq: &mut u64| {
+                for op in out.ops {
+                    match op {
+                        crate::AppOutputOp::Action(crate::SessionCommand::Ui(action)) => {
+                            *seq = host.next_action_seq();
+                            session.dispatch(action).unwrap();
+                        }
+                        crate::AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) => {
+                            let _ = session.input(layer_ui::UiInput::Chrome { event, facts, viewport });
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let mut t = 1_000_000_000u64;
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let down = send(&mut host, ContactPhase::Down, rim_pt, t);
+            dispatch_out(&mut host, &mut session, down, &mut seq);
+
+            let steps = 8usize;
+            for step in 1..=steps {
+                t += FRAME;
+                let frac = step as f32 / steps as f32;
+                let pos = [
+                    rim_pt[0] + (drop_pt[0] - rim_pt[0]) * frac,
+                    rim_pt[1] + (drop_pt[1] - rim_pt[1]) * frac,
+                ];
+                let mv = send(&mut host, ContactPhase::Move, pos, t);
+                dispatch_out(&mut host, &mut session, mv, &mut seq);
+                s = snap(&mut session, Some(&s), seq);
+                host.update_snapshot(s.clone(), t);
+                let _ = host.build_scene(vp, 1.0, Some(true), t);
+            }
+
+            t += FRAME;
+            let up = send(&mut host, ContactPhase::Up, drop_pt, t);
+            dispatch_out(&mut host, &mut session, up, &mut seq);
+            assert_eq!(
+                session.state().workspace.layout.panel(panel).unwrap().tiles().len(),
+                tiles_before + 1,
+                "{mode}: flicking color wheel into quick menu copies one tile"
+            );
+
+            s = snap(&mut session, Some(&s), seq);
+            host.update_snapshot(s.clone(), t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+
+            let check_at_old_place = |host: &WorkspaceHost, when: &str| {
+                let rect = host.target_rect(TargetQuery::Bubble(id)).expect("color bubble drawn");
+                let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                assert!(
+                    (center[0] - old_center[0]).hypot(center[1] - old_center[1]) < 0.5,
+                    "{mode} {when}: wheel drawn at {center:?}, expected {old_center:?}"
+                );
+                let hit_old = host.latest_layout().hits.routed_hit_scrolled(old_center, &[])
+                    .map(|(h, _)| h.owner);
+                assert_eq!(hit_old, Some(ComponentKey::Bubble(id)), "{mode} {when}: wheel hit at old place");
+                let hit_drop = host.latest_layout().hits.routed_hit_scrolled(drop_pt, &[])
+                    .map(|(h, _)| h.owner);
+                assert_ne!(hit_drop, Some(ComponentKey::Bubble(id)), "{mode} {when}: wheel not hit at drop point");
+            };
+            check_at_old_place(&host, "first frame after ack");
+
+            t += 1_000_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            check_at_old_place(&host, "one second later");
         }
     }
 }

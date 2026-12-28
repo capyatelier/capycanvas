@@ -355,20 +355,33 @@ impl<K, M> DirectGlides<K, M> {
         self.entries.len() != before
     }
 
-    pub fn step(&mut self, now_ns: u64, acked_seq: u64, reduced: bool, mut owner_pos: impl FnMut(&K) -> Option<[f32; 2]>) {
+    pub fn step(
+        &mut self,
+        now_ns: u64,
+        acked_seq: u64,
+        reduced: bool,
+        mut owner_state: impl FnMut(&K) -> Option<([f32; 2], bool)>,
+    ) {
         if reduced {
             self.entries.clear();
             return;
         }
         self.entries.retain_mut(|entry| {
-            let Some(owner) = owner_pos(&entry.drag.payload) else {
-                return !entry.drag.is_confirmed(acked_seq);
+            let confirmed = entry.drag.is_confirmed(acked_seq);
+            let Some((owner, moving)) = owner_state(&entry.drag.payload) else {
+                return !confirmed;
             };
-            if entry.drag.is_settling(now_ns) || !entry.drag.is_confirmed(acked_seq) {
+            if !confirmed {
                 return true;
             }
             let target = entry.drag.target();
             let close = (owner[0] - target[0]).hypot(owner[1] - target[1]) <= 0.15;
+            if !moving && !close {
+                return false;
+            }
+            if entry.drag.is_settling(now_ns) {
+                return true;
+            }
             let moved_late = now_ns >= entry.drag.end_ns().saturating_add(150_000_000)
                 && entry.owner_pos.is_some_and(|prev| prev != owner);
             entry.owner_pos = Some(owner);
@@ -2316,5 +2329,56 @@ mod tests {
         assert!(!track.is_linked());
         assert!(!track.settling(700 * MS));
         assert_eq!(track.sample(700 * MS), 700.0);
+    }
+
+    #[test]
+    fn direct_glides_step_respects_owner_rest_and_motion() {
+        let make_glide = |key: u32, ack_floor: u64| {
+            let spec = GlideSpec {
+                bounds: Some([[0.0, 0.0], [1200.0, 800.0]]),
+                deceleration: 9.0,
+                max_speed: 1080.0,
+                stop_speed: 12.0,
+                rebound: 0.25,
+            };
+            let mut drag = DirectDrag::start(key, [100.0, 100.0], [100.0, 100.0], None, 0, 0);
+            for step in 1..=6u64 {
+                let t = step * 16_000_000;
+                drag.move_to([100.0 + step as f32 * 40.0, 100.0], &spec, t, t);
+            }
+            let release_t = 7 * 16_000_000;
+            let _ = drag.release_at(Some([380.0, 100.0]), &spec, release_t, release_t, false, ack_floor);
+            assert!(drag.is_moving());
+            let mid_t = release_t + 16_000_000;
+            assert!(drag.is_settling(mid_t));
+            let end_t = drag.end_ns();
+            let target = drag.target();
+            assert!((target[0] - 100.0).hypot(target[1] - 100.0) > 20.0);
+            (drag, mid_t, end_t, target)
+        };
+
+        let (drag, mid_t, _, _) = make_glide(1, 5);
+        let mut glides = DirectGlides::default();
+        glides.push(drag, ());
+        glides.step(mid_t, 4, false, |_| Some(([100.0, 100.0], false)));
+        assert!(glides.any(|k| *k == 1));
+        glides.step(mid_t, 5, false, |_| Some(([100.0, 100.0], false)));
+        assert!(!glides.any(|k| *k == 1));
+
+        let (drag, mid_t, end_t, target) = make_glide(2, 5);
+        let mut glides = DirectGlides::default();
+        glides.push(drag, ());
+        glides.step(mid_t, 5, false, |_| Some(([200.0, 100.0], true)));
+        assert!(glides.any(|k| *k == 2));
+        glides.step(end_t, 5, false, |_| Some((target, false)));
+        assert!(!glides.any(|k| *k == 2));
+
+        let (drag, mid_t, end_t, target) = make_glide(3, 5);
+        let mut glides = DirectGlides::default();
+        glides.push(drag, ());
+        glides.step(mid_t, 5, false, |_| Some((target, false)));
+        assert!(glides.any(|k| *k == 3));
+        glides.step(end_t, 5, false, |_| Some((target, false)));
+        assert!(!glides.any(|k| *k == 3));
     }
 }
