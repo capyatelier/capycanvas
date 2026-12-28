@@ -322,6 +322,7 @@ pub(super) struct ReadingJob {
     total_passes: usize,
     completed_passes: usize,
     capture: artwork::Capture,
+    pub(super) wait: frame_demand::UnitWait,
     pub(super) scratch: [Option<wgpu::Buffer>; 4],
     small_accum: Option<wgpu::Buffer>,
     small_rgb: Option<wgpu::Buffer>,
@@ -444,6 +445,7 @@ impl ReadingJob {
             total_passes,
             completed_passes: 0,
             capture: artwork::Capture::default(),
+            wait: frame_demand::UnitWait::default(),
         })
     }
 
@@ -704,6 +706,10 @@ impl WgpuRasterizer {
     }
 
     fn step_reading_tiles(&mut self, mut job: Box<ReadingJob>, class: compile::Class) -> Result<ReadingStatus, GpuRasterError> {
+        let Some(allowance) = job.wait.eligible(self) else {
+            self.object_reading = Some(Runner(RunnerState::Running(job)));
+            return Ok(ReadingStatus::Running);
+        };
         let Some(rate) = job.run.ready_to_step(&self.compilation, class)? else {
             self.object_reading = Some(Runner(RunnerState::Running(job)));
             return Ok(ReadingStatus::Running);
@@ -728,7 +734,7 @@ impl WgpuRasterizer {
         let mut dispatches = 0usize;
         let mut encoded_any = false;
         let mut has_tile = false;
-        let mut not_ready = false;
+        let mut wait = None;
 
         while let Some(front) = job.run.steps.front() {
             match front {
@@ -766,8 +772,14 @@ impl WgpuRasterizer {
                     );
                     let tile = match job.capture.region(self, packet, rect, [PAGE_SIZE; 2], &mut encoder) {
                         Ok(tile) => tile,
-                        Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished) => {
-                            not_ready = true;
+                        Err(GpuRasterError::Waiting(waiting)) => {
+                            let attempt = if encoded_any { frame_demand::Allowance::Fresh } else { allowance };
+                            wait = Some(frame_demand::UnitWait::parked(waiting.need().clone(), attempt));
+                            break;
+                        }
+                        Err(GpuRasterError::NotReady | GpuRasterError::NotPublished) => {
+                            let producer = job.capture.awaiting().unwrap_or_else(|| frame_demand::Producer::decode(self));
+                            wait = Some(frame_demand::UnitWait::input(producer));
                             break;
                         }
                         Err(err) => {
@@ -871,7 +883,7 @@ impl WgpuRasterizer {
             });
         }
 
-        if !has_tile && !not_ready {
+        if !has_tile && wait.is_none() {
             let bufs = reading_bufs(&job.scratch, &job.buf_emb, &job.buf_pe, &job.buf_skip4, &job.buf_skip8, &job.run.pipelines.dummy);
             let ctx = EncodeCtx { device: &self.device, pipelines: &job.run.pipelines, weights: &job.run.weights.buffer, bufs: &bufs };
             let stats = encode_steps(&ctx, &mut job.run.steps, &mut encoder, rate);
@@ -880,12 +892,13 @@ impl WgpuRasterizer {
             job.completed_passes += stats.completed_steps;
         }
 
+        job.wait = wait.unwrap_or_default();
         if encoder.has_work() {
             self.uploads.finish(&encoder);
             let (submission, command_passes) = job.run.submit(&self.queue, encoder, encoded_work, dispatches, !has_tile);
             self.metrics.command_passes += command_passes;
             job.release_done_scratch();
-            if job.run.steps.is_empty() && !not_ready {
+            if job.run.steps.is_empty() && matches!(job.wait, frame_demand::UnitWait::Ready(_)) {
                 self.object_reading = Some(Runner(RunnerState::Ready(job.finish(submission))));
                 return Ok(ReadingStatus::Ready);
             }
@@ -1060,6 +1073,9 @@ impl WgpuRasterizer {
                             self.device.on_next_completion(wake);
                         }
                         return Some(Outstanding::Blocked(Input::Gpu));
+                    }
+                    if !matches!(job.wait, frame_demand::UnitWait::Ready(_)) {
+                        return job.wait.demand(self);
                     }
                     if self.image_decode_waiting() {
                         return Some(Outstanding::Blocked(Input::Decode));

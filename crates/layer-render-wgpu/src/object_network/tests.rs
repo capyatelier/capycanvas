@@ -884,3 +884,77 @@ fn cold_compile_runs_off_thread() {
         }
     }
 }
+
+#[test]
+fn refused_paint_reading_tile_parks_without_asking_for_frames_or_submitting() {
+    use layer_render::CanvasRenderer;
+    let extent = [128u32, 128u32];
+    let mut doc = paint_document(extent, "refused paint tile");
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    let weights = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/models/selection.bin")).unwrap();
+    r.load_object_weights(weights.into()).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let _ = r.device.wait_queue();
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait, "settled terms={:?}", r.outstanding_terms());
+
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |_, _| [200, 80, 60, 255]),
+    );
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: layer_core::SceneScope::All };
+    r.prepare_object_reading(Some(&source));
+
+    let used = r.scene_tiers.display.used();
+    r.scene_tiers.display.set_limit(used, 0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        r.prefetch_object_reading(false).unwrap();
+        r.compilation.drive();
+        let _ = r.device.wait_queue();
+        let parked = matches!(
+            &r.object_reading,
+            Some(Runner(RunnerState::Running(job)))
+                if matches!(job.run.pipelines_ready(&r.compilation, crate::startup::OTHER), Ok(true))
+                    && matches!(job.run.steps.front(), Some(super::steps::Step::PreprocessTile { .. }))
+                    && !matches!(job.wait, crate::frame_demand::UnitWait::Reclaim(..))
+        );
+        if parked {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out reaching refused tile");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    r.prefetch_object_reading(false).unwrap();
+    let _ = r.device.wait_queue();
+
+    assert_eq!(r.object_reading_info().unwrap().completed_passes, 0);
+    assert_eq!(
+        r.object_reading_outstanding(),
+        None,
+        "refused tile with nothing retiring must leave reading demand quiet"
+    );
+    assert_eq!(
+        r.next_frame(),
+        layer_render::FrameDemand::Wait,
+        "refused tile with nothing retiring must leave frame demand quiet: terms={:?}",
+        r.outstanding_terms()
+    );
+    let passes_before = r.metrics.command_passes;
+    let uploads_before = r.metrics.source_upload_submissions;
+    r.prefetch_object_reading(false).unwrap();
+    assert_eq!(r.step_object_reading().unwrap(), ReadingStatus::Running);
+    assert_eq!(r.metrics.command_passes, passes_before);
+    assert_eq!(r.metrics.source_upload_submissions, uploads_before);
+
+    r.scene_tiers.display.set_limit(used + 256 * 1024 * 1024, 0);
+    assert_eq!(
+        r.object_reading_outstanding(),
+        Some(crate::frame_demand::Outstanding::Runnable),
+        "releasing display room wakes the parked reading"
+    );
+}
