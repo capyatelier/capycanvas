@@ -4594,7 +4594,7 @@ mod tests {
             for (actual,expected) in bytes[..4].iter().zip(expected) {assert!(actual.abs_diff(expected)<=1);}
         }
         assert!(presenter.held.is_none());
-        renderer.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        renderer.device.wait_queue().unwrap();
         assert_eq!(renderer.device.transient_display.used(),0);
     }
     #[test]
@@ -4694,13 +4694,13 @@ mod tests {
             r.set_canvas_transition(Default::default());
             assert_eq!(pixel(&present(&mut presenter,&r),40),[0,0,255,255]);
             assert!(presenter.held.is_none());
-            r.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            r.device.wait_queue().unwrap();
             assert_eq!(r.device.transient_display.used(),0);
             let held=presenter.capture_held(r.device(),r.queue());
             presenter.adopt_held(held);
             presenter.set_overviews(&r,&[]);
             present(&mut presenter,&r);
-            r.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            r.device.wait_queue().unwrap();
             assert!(presenter.held.is_none());
             assert_eq!(r.device.transient_display.used(),0);
         }
@@ -5425,7 +5425,7 @@ mod tests {
         p_toggle.present(&r, &target_b, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[0, 0, 255, 255]);
         assert!(p_toggle.held.is_none() && !p_toggle.tab_switch_fading());
-        r.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        r.device.wait_queue().unwrap();
         assert_eq!(r.device.transient_display.used(), 0);
     }
 
