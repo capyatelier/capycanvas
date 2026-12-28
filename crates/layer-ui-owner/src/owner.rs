@@ -9309,6 +9309,7 @@ mod tests {
         let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
         session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
         session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+        session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::SetTipShape { target: layer_ui::TipTarget::Primary, shape: layer_ui::BrushTipShape::Image } }).unwrap();
         let view = session.state().brush_settings.clone().expect("Brush Settings is open");
         let tip = view.pictures(layer_ui::BrushPictureLibrary::Tip).and_then(|pictures| pictures.shown_tile(0)).map(|tile| (tile.id.clone(), tile.preview_side)).expect("the brush shows tips");
         let texture = view.pictures(layer_ui::BrushPictureLibrary::Texture).and_then(|pictures| pictures.shown_tile(1)).map(|tile| (tile.preview_key.clone(), tile.preview_side)).expect("the brush shows textures");
