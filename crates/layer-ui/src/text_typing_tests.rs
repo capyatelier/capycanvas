@@ -1799,6 +1799,52 @@ fn readings_leave_text_keeps_valid_draft_drops_invalid_and_gates_examples_and_th
 }
 
 #[test]
+fn the_handles_stand_at_the_edges_of_the_selected_letters_while_a_reading_is_typed() {
+    use layer_render::CursorSegment;
+    use layer_text::{CaretPos, SelectionRange};
+    for (flow, words, [from, to], known, reading) in [
+        (TextFlow::Horizontal, "Blue sky", [5, 8], None, "so ra wo mi te"),
+        (TextFlow::Vertical, "東京", [0, 6], None, "とうきょうとうきょう"),
+        (TextFlow::Horizontal, "שלום", [0, 8], None, "peace and quiet"),
+        (TextFlow::Horizontal, "skyline", [2, 7], Some("sora"), "sora no sakai wo miru"),
+        (TextFlow::Horizontal, "skyline", [0, 3], Some("sora"), "sora no sakai wo miru"),
+        (TextFlow::Horizontal, "臺灣", [0, 6], None, "ㄊㄞˊ ㄨㄢ"),
+    ] {
+        let mut s = typing_session();
+        start_text(&mut s);
+        text(&mut s, TextAction::Look { look: TextLook::Flow(flow) });
+        text(&mut s, TextAction::Look { look: TextLook::Size(40.) });
+        text(&mut s, TextAction::Write { write: TextWrite::text(words) });
+        if let Some(known) = known {
+            text(&mut s, TextAction::SelectAll);
+            for action in [TextAction::OpenReading, TextAction::SetReadingInput { text: known.into() }, TextAction::AcceptReading] { text(&mut s, action); }
+        }
+        let [x0, y0, x1, y1] = saved_place(&s).0;
+        drag_text(&mut s, 20, layer_engine::ToolKind::Finger, &[[(x0 + x1) * 0.5, (y0 + y1) * 0.5]; 2]);
+        s.set_typing_selection(SelectionRange { anchor: from, ..SelectionRange::caret(CaretPos::upstream(to)) });
+        let axis = usize::from(flow == TextFlow::Vertical);
+        let ends = |segments: &[CursorSegment]| segments.iter().flat_map(|segment| [segment.from[axis], segment.to[axis]]).fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], at| [low.min(at), high.max(at)]);
+        let drawn = |s: &UiSession<Recorder>| {
+            let mut segments = Vec::new();
+            s.append_text_overlay(&mut segments);
+            let stems: Vec<_> = segments.windows(2).filter(|pair| pair[1].marker == CursorSegment::BALL).map(|pair| pair[0]).collect();
+            let cells: Vec<_> = segments.iter().filter(|segment| segment.marker < -CursorSegment::BAND).copied().collect();
+            assert_eq!(stems.len(), 2, "{words}");
+            (ends(&stems), ends(&cells))
+        };
+        let (before, _) = drawn(&s);
+        text(&mut s, TextAction::OpenReading);
+        text(&mut s, TextAction::SetReadingInput { text: reading.into() });
+        let (typing, _) = drawn(&s);
+        text(&mut s, TextAction::AcceptReading);
+        let (after, cells) = drawn(&s);
+        let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
+        assert!(!near(before, after), "{words}: the reading is wider than its word");
+        assert!(near(typing, after) && near(after, cells), "{words} {from}..{to}: {typing:?} while typing, {after:?} after, the letters fill {cells:?}");
+    }
+}
+
+#[test]
 fn readings_work_inside_speech_balloons_and_text_along_a_path() {
     use layer_core::authored::{
         text::{FrameKind, ReadingLayout, SpanBody, TextState},

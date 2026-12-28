@@ -151,9 +151,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         plane.unmap(point).or_else(|| NearSide::of(&plane, visit.bounds(), point).map(|near| near.at))
     }
 
+    fn shown_map(&self) -> Option<&Arc<EditMap>> {
+        let preview = self.typing.reading.as_ref().and_then(|draft| draft.preview_laid.as_ref());
+        preview.map(|(_, laid)| &laid.map).or_else(|| self.typing.visit.as_ref()?.map())
+    }
     fn text_grips(&self) -> Vec<Grip> {
         let Some(visit) = self.typing.visit.as_ref().filter(|visit| self.typing.touched && visit.settled() && !visit.words.selection.is_empty()) else { return Vec::new() };
-        let (Some(map), Some(plane)) = (visit.map(), self.typing_plane()) else { return Vec::new() };
+        let (Some(map), Some(plane)) = (self.shown_map(), self.typing_plane()) else { return Vec::new() };
         let (start, end) = visit.words.selection.ordered();
         let radius = f64::from(GRIP_RADIUS) * self.document_per_logical_point();
         [(CaretPos::downstream(start), false), (CaretPos::upstream(end), true)].into_iter().filter_map(|(pos, end)| {
@@ -416,8 +420,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             outline(&TextPlane::new(Vec::new(), [0.; 4], Affine64::default()), [start[0], start[1], end[0], end[1]], segments);
         }
         let (Some(visit), Some(plane)) = (&self.typing.visit, self.typing_plane()) else { return };
-        let preview_map = self.typing.reading.as_ref().and_then(|d| d.preview_laid.as_ref()).map(|(_, l)| &l.map);
-        let active_map = preview_map.or_else(|| visit.map());
+        let active_map = self.shown_map();
         if visit.wraps() {
             let gap = if visit.frame.size.is_some() { 0. } else { OUTLINE_GAP_PT * self.document_per_logical_point() / visit.to_canvas().max_scale().max(1e-9) };
             let [x0, y0, x1, y1] = match (visit.frame.size, active_map.and_then(|m| m.text_bounds())) {
