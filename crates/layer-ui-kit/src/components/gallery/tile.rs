@@ -132,14 +132,8 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
         ctx.interaction_for_owned(&controls.owner, &hit, Some(node_id))
             .with(Interaction::SELECTED, drawing.selected)
     });
-    let area = spec.preview_rect_for_cell(cell);
     let preview = spec.drawing_rect_for_cell(cell, drawing.aspect_ratio);
-    let caption = Rect::new(
-        cell.x,
-        area.max_y() + gm::CAPTION_GAP,
-        cell.width,
-        (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
-    );
+    let caption = spec.caption_rect_for_cell(cell);
 
     let hidden_for_hero = content.hidden_hero_index == Some(index);
     let mut paint_body = |ctx: &mut PaintCtx<'_, LocalHit, O>, state: Interaction| {

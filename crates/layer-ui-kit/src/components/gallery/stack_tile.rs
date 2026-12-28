@@ -102,15 +102,9 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     let state = ctx
         .interaction_for_owned(&controls.owner, &hit, Some(node_id))
         .with(Interaction::SELECTED, stack.selected);
-    let area = spec.preview_rect_for_cell(cell);
     let layers = stack_layers(spec, cell, stack);
     let front = layers.cover;
-    let caption = Rect::new(
-        cell.x,
-        area.max_y() + gm::CAPTION_GAP,
-        cell.width,
-        (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
-    );
+    let caption = spec.caption_rect_for_cell(cell);
     let radii = Radii::uniform(tokens.card_radius);
     ctx.press_surface(("gallery-item", stack.id), front, state, theme.press(), |ctx, state| {
         for (depth, card) in layers.behind.into_iter().enumerate().rev() {

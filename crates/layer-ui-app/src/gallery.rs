@@ -9800,4 +9800,47 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gallery_drawing_and_stack_rename_keep_typing_when_scrolled_out_and_end_when_deleted() {
+        let vp = [900.0_f32, 520.0_f32];
+        let alpha = sample_ref("Alpha");
+        let stack_target = RenameTarget::Stack { name: "Studies".into(), location: None };
+        for (label, target, initial) in [
+            ("drawing", RenameTarget::Drawing(alpha.clone()), "Alpha"),
+            ("stack", stack_target.clone(), "Studies"),
+        ] {
+            let mut items = vec![sample_drawing("Alpha", false, false), studies_stack(2)];
+            for i in 0..24 { items.push(sample_drawing(&format!("Extra {i}"), false, false)); }
+            let draft = layer_ui::gallery::GalleryRenameDraft { id: 1, target: target.clone(), text: initial.into(), error: None };
+            let view = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: items.clone(), rename: Some(draft.clone()), ..GalleryView::default() };
+            let mut host = gallery_host(vp, view);
+            assert!(host.ime_state().enabled, "{label}: rename opens focused");
+
+            let key = layer_ui_kit::components::gallery::gallery_scroll_key();
+            let max = host.latest_layout().scroll_bindings.get(&key).expect("gallery scroll").max_scroll_y;
+            assert!(max > 300.0);
+            host.sync_scroll_offset(key, max);
+            let built = host.build_scene(vp, 1.0, Some(true), 2_000_000_000);
+            assert!(built.actions.iter().all(|a| !matches!(a, UiAction::Gallery { action: GalleryAction::CommitRename { .. } | GalleryAction::CommitRenameOnBlur { .. } | GalleryAction::CancelRename { .. } })),
+                "{label}: scrolling away must not commit or cancel: {:?}", built.actions);
+            assert!(host.ime_state().enabled, "{label}: rename must keep typing when scrolled out");
+            let _ = host.ime_event(&ctk::ImeEvent { commit: Some("Z".into()), ..Default::default() }, 2_100_000_000);
+            assert!(host.ime_state().surrounding_text.ends_with('Z'), "{label}: typed letter must arrive");
+
+            let deleted_items: Vec<_> = items.into_iter().skip(2).collect();
+            let base = host.snapshot().unwrap();
+            let mut deleted = (**base).clone();
+            Arc::make_mut(&mut deleted.gallery).items = deleted_items;
+            host.update_snapshot(Arc::new(deleted.clone()), 2_200_000_000);
+            let built = host.build_scene(vp, 1.0, Some(true), 2_300_000_000);
+            assert_ne!(host.focused_a11y_node(), Some(GalleryPart::RenameField.node()), "{label}: deleting item must drop focus");
+            assert!(built.actions.iter().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::CommitRenameOnBlur { id: 1 } })),
+                "{label}: deleting item must blur rename: {:?}", built.actions);
+            Arc::make_mut(&mut deleted.gallery).rename = None;
+            host.update_snapshot(Arc::new(deleted), 2_400_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(true), 2_500_000_000);
+            assert!(!host.ime_state().enabled, "{label}: deleting item must end rename");
+        }
+    }
 }

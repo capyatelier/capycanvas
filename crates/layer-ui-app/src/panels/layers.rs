@@ -701,8 +701,16 @@ impl PanelModule for LayersPanel {
             committed_rename: self.rename.committed(),
             reveal: (&self.reveal, self.scroll.offset_y()),
         };
-        let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)
-            .then(|| paint_layers_content(ctx, body, &state)).flatten();
+        let rename_box = if body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT {
+            paint_layers_content(ctx, body, &state)
+        } else {
+            if let Some((id, _)) = state.inline_rename
+                && ctx.snapshot.document.layers.iter().any(|layer| layer.id == id)
+            {
+                mount_layer_rename(ctx, id, Rect::ZERO);
+            }
+            None
+        };
         self.rename.place(rename_box);
     }
 
@@ -861,6 +869,15 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             }
             row_scope.end(&mut ctx.paint);
         }
+        if let Some(idx) = state.inline_rename
+            .and_then(|(id, _)| layers.iter().position(|layer| layer.id == id))
+            .filter(|idx| !rows.contains(idx))
+        {
+            let layer = &layers[idx];
+            let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+            let view = LayerRowView::with_mode(row_r, layer, &ctx.theme.metrics, state.inline_rename.map(|(_, g)| g), None, compact);
+            if let Some(rect) = view.rename_box { mount_layer_rename(ctx, layer.id, rect); }
+        }
     });
     if let Some(header) = frame.header { paint_layers_header(ctx, header, doc_id_arc.as_ref(), state.numbers, opacity_anchor.is_none()); }
     if let Some(footer) = frame.footer { paint_layers_footer(ctx, footer); }
@@ -938,6 +955,11 @@ fn row_control_key(document: u64, id: u64, control: LayerRowControl) -> u64 {
     }
 }
 
+fn mount_layer_rename(ctx: &mut PanelContentContext<'_>, id: u64, rect: Rect) {
+    let node = ctx.scoped_node(LAYER_RENAME_NODE_ID);
+    ctx.mount_control(rect, PanelPart::LayerRenameInput { id }, crate::panel_ctx::MountedFocus::Text.control(node, CursorIcon::Text), None);
+}
+
 fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'_>, layer: &LayerState, layout: LayerRowLayout) -> (Option<Rect>, Rect) {
     let LayerRowLayout { idx, row_r, list_node, compact, swipe, progress } = layout;
     let active_rename = state.inline_rename.and_then(|(id, g)| (id == layer.id).then_some(g));
@@ -988,9 +1010,8 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     }
     let rn = ctx.scoped_node(LAYER_RENAME_NODE_ID);
     if let Some(rect) = view.rename_box {
-        let part = PanelPart::LayerRenameInput { id: layer.id };
-        interaction.rename = ctx.interaction_for(&part, Some(rn));
-        ctx.mount_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(rn, CursorIcon::Text), None);
+        interaction.rename = ctx.interaction_for(&PanelPart::LayerRenameInput { id: layer.id }, Some(rn));
+        mount_layer_rename(ctx, layer.id, rect);
     }
     if let Some(scope) = children { ctx.paint.end_hit_container(scope); }
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
@@ -2018,5 +2039,52 @@ mod tests {
             let row_bounds = Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
             verify(&frame, row_bounds, &clipped_label, dark, true);
         }
+    }
+
+    #[test]
+    fn layer_rename_keeps_typing_when_scrolled_out_and_ends_when_deleted() {
+        let vp = [1280.0_f32, 600.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1280, 600], WorkspacePreset::Illustrator);
+        for _ in 0..18 { session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap(); }
+        let top_id = session.state().layers[0].id;
+        session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: top_id } }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1_000_000);
+        let rn_node = host.focus_entries().iter().find(|e| e.takes_text).expect("layer rename focus entry").node;
+        host.set_focused_a11y_node_keyboard(Some(rn_node));
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_000_000);
+        assert!(host.ime_state().enabled);
+
+        let target = host.direct_scroll_targets().into_iter().find(|t| t.key == crate::panel_ctx::scroll_keys::LAYERS).expect("layers scroll");
+        assert!(target.max_scroll_y > 200.0);
+        host.sync_scroll_offset(target.key, target.max_scroll_y);
+        let built = host.build_scene(vp, 1.0, Some(true), 3_000_000);
+        assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none(), "rename row scrolled out of view");
+        assert!(built.actions.iter().all(|a| !matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Rename { .. } | LayerAction::CancelRename })),
+            "scrolling away must not commit or cancel: {:?}", built.actions);
+        assert!(host.ime_state().enabled, "layer rename must keep typing when scrolled out");
+        let _ = host.ime_event(&ctk::ImeEvent { commit: Some("Q".into()), ..Default::default() }, 4_000_000);
+        assert!(host.ime_state().surrounding_text.ends_with('Q'));
+
+        let bottom_id = session.state().layers.last().unwrap().id;
+        let row = host.target_rect(TargetQuery::LayerRow(bottom_id)).expect("bottom layer in view");
+        let tapped = host.pointer_click([row.x + row.width * 0.6, row.y + row.height * 0.5], vp, 4_500_000).into_ui_actions().collect::<Vec<_>>();
+        assert!(tapped.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == top_id && name.ends_with('Q'))),
+            "a tap on another layer commits the hidden rename: {tapped:?}");
+        session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: top_id } }).unwrap();
+        snap = apply_host_measurements(&mut session, vp, 1.0, 2);
+        host.update_snapshot(snap, 4_600_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 4_700_000);
+        host.set_focused_a11y_node_keyboard(Some(rn_node));
+        let _ = host.build_scene(vp, 1.0, Some(true), 4_800_000);
+        assert!(host.ime_state().enabled, "the rename opens again out of view");
+
+        session.dispatch(UiAction::Layer { action: LayerAction::Delete { id: top_id } }).unwrap();
+        snap = apply_host_measurements(&mut session, vp, 1.0, 3);
+        host.update_snapshot(snap, 5_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 6_000_000);
+        assert!(!host.ime_state().enabled, "deleting the renamed layer must end the edit");
     }
 }

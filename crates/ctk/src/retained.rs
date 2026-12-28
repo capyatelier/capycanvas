@@ -501,6 +501,12 @@ impl<T, O> SubtreeBuilder<T, O> {
         self.interaction.for_node(node)
     }
 
+    pub fn focused_node(&mut self) -> Option<accesskit::NodeId> {
+        self.used_interaction = true;
+        self.used_focus = true;
+        self.interaction.focused_node
+    }
+
     pub fn visible_focus_node(&mut self) -> Option<accesskit::NodeId> {
         self.used_interaction = true;
         self.used_focus = true;

@@ -240,6 +240,7 @@ pub(crate) struct LayoutTree {
     pub(crate) zen_hidden: bool,
     pub(crate) scale: f32,
     pub(crate) viewport: [f32; 2],
+    pub(crate) insets: ctk::WindowInsets,
     pub(crate) usable_viewport: Rect,
     pub(crate) sampled_scroll_offsets: Option<Arc<[ctk::PresentedScroll]>>,
     pub(crate) sampled_transform_offsets: Option<TransformOffsets>,
@@ -291,6 +292,7 @@ impl Default for LayoutTree {
             zen_hidden: false,
             scale: 0.0,
             viewport: [0.0; 2],
+            insets: ctk::WindowInsets::default(),
             usable_viewport: Rect::default(),
             sampled_scroll_offsets: None,
             sampled_transform_offsets: None,
@@ -2920,6 +2922,7 @@ impl WorkspaceHost {
     fn reveal_focused_entry(&mut self) -> Option<ctk::Update<AppIntent>> {
         let (scroll_tx, start, size) = self.components.focus().focused_entry()?.scroll_reveal?;
         let (&key, &binding) = self.state.layout.scroll_bindings.iter().find(|(_, b)| b.transform_id == scroll_tx)?;
+        if binding.length() <= 0.0 { return None; }
         Some(self.state.scroll_view_mut(key)?.reveal::<AppIntent>(start as f32, size as f32, binding))
     }
 
@@ -3831,12 +3834,22 @@ impl WorkspaceHost {
     }
 
     fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
+        let insets = self.state.window_chrome.chrome().insets;
+        let geometry_changed = self.state.layout.viewport != [0.0, 0.0]
+            && (self.state.layout.viewport != vp || self.state.layout.insets != insets);
         let popup_visible = self.state.popups.root_menu().is_some() || self.state.popups.tooltip().is_some();
         if popup_visible || self.inputs.presented_seq() == 0 {
-            self.sync_popup_viewport(usable_popup_rect(vp, self.state.window_chrome.chrome().insets));
+            self.sync_popup_viewport(usable_popup_rect(vp, insets));
         }
         let hovered = self.components.hovered().is_some();
         let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
+        if geometry_changed
+            && self.components.focus().focused_entry().is_some_and(|e| e.takes_text)
+            && let Some(upd) = self.reveal_focused_entry()
+            && upd.rebuild
+        {
+            self.components.schedule(ctk::hash_key("reveal-focused-text"), Some((now_ns, upd)));
+        }
         if hovered && self.components.hovered().is_none() && let Some(presented) = self.presented_layout() {
             let (pos, source, modifiers) = self.state.shell.retained_hover().map_or((None, None, KeyModifiers::default()), |(pos, source, modifiers)| (Some(pos), source, modifiers));
             let _ = self.derive_hover(&presented, pos, source, modifiers, now_ns);

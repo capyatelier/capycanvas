@@ -776,7 +776,11 @@ impl BrushLibraryHost {
                     out.a11y_owned_scrolled(Some(dialog), node, owner, r, vp, || set_row_a11y(&lib.sets[0], 0, lib.sets.len(), fixed, r, loc));
                 }
             }
-            for idx in (0..usize::from(fixed_vis)).chain(visible.clone().map(|rel| rel + fixed)) {
+            let offscreen_rename = self.rename.is_open()
+                .then(|| lib.renaming_set.and_then(|key| lib.sets.iter().position(|s| s.key == key)))
+                .flatten()
+                .filter(|&idx| !(idx < usize::from(fixed_vis) || (idx >= fixed && visible.contains(&(idx - fixed)))));
+            for idx in (0..usize::from(fixed_vis)).chain(visible.clone().map(|rel| rel + fixed)).chain(offscreen_rename) {
                 let set = &lib.sets[idx];
                 let row_r = Rect::new(vp.x + pad_x, row_y(idx), row_w, row_h);
                 if let Some((world, _)) = out.resolve_hit_rect(row_r) { self.set_rects.borrow_mut().push((idx, set.key, world)); }
@@ -3238,5 +3242,43 @@ mod tests {
         let row_left = last_brush.x0 as f32 - rows_target.viewport_rect.x;
         let row_bottom = rows_target.viewport_rect.max_y() - last_brush.y1 as f32;
         assert!((row_bottom - row_left).abs() < 0.5, "brush rows bottom inset {row_bottom} != side inset {row_left}");
+    }
+
+    #[test]
+    fn brush_set_rename_keeps_typing_when_scrolled_out_and_ends_when_deleted() {
+        let vp = [1200.0_f32, 420.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 420], WorkspacePreset::Painter);
+        let _ = apply_host_measurements(&mut session, vp, 1.0, 0);
+        session.dispatch(UiAction::Invoke { command: CommandId::NewBrushSet }).unwrap();
+        let target_set = session.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().renaming_set.unwrap();
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameSet { set: target_set, name: "Custom 0".into() } }).unwrap();
+        for i in 1..16 {
+            session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } }).unwrap();
+            let set = session.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().renaming_set.unwrap();
+            session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameSet { set, name: format!("Custom {i}") } }).unwrap();
+        }
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BeginRenameSet { set: target_set } }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 100_000_000);
+        assert!(host.ime_state().enabled, "set rename opens focused");
+
+        let sets_key = OverlayScroll::BrushLibrarySets.key();
+        let max = host.latest_layout().scroll_bindings.get(&sets_key).expect("sets scroll").max_scroll_y;
+        assert!(max > 150.0);
+        host.sync_scroll_offset(sets_key, max);
+        let built = host.build_scene(vp, 1.0, Some(true), 300_000_000);
+        assert!(built.actions.iter().all(|a| !matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::RenameSet { .. } | BrushLibraryAction::CancelRenameSet })),
+            "scrolling away must not commit or cancel set rename: {:?}", built.actions);
+        assert!(host.ime_state().enabled, "brush set rename must keep typing when scrolled out");
+        let _ = host.ime_event(&ctk::ImeEvent { commit: Some("X".into()), ..Default::default() }, 400_000_000);
+        assert!(host.ime_state().surrounding_text.ends_with('X'));
+
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::DeleteSet { set: target_set } }).unwrap();
+        snap = apply_host_measurements(&mut session, vp, 1.0, 3);
+        host.update_snapshot(snap, 500_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 600_000_000);
+        assert!(!host.ime_state().enabled, "deleting the renamed set must end the edit");
     }
 }

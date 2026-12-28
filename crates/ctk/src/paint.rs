@@ -171,8 +171,8 @@ pub struct MountedControl {
 }
 impl MountedControl {
     pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect, clip: Rect) -> Option<Rect> {
-        let in_popover_scroll = ctx.in_popover_scroll();
-        if in_popover_scroll {
+        let keep_focus = ctx.keeps_unhit_focus(self.spec.focus, self.spec.node);
+        if keep_focus {
             self.spec.focus.register_in_rect(ctx, owner, self.hit, self.spec.node, Some(rect));
         }
         let world = match self.shape {
@@ -182,13 +182,14 @@ impl MountedControl {
             MountedHitShape::Rect => ctx.hit_cursor(rect, self.spec.cursor, self.hit),
         }?;
         if world.intersect(clip).is_empty() { return None; }
-        if !in_popover_scroll {
+        if !keep_focus {
             self.spec.focus.register_in_rect(ctx, owner, self.hit, self.spec.node, Some(rect));
         }
         Some(world)
     }
 }
 impl MountedFocus {
+    pub const fn takes_text(self) -> bool { matches!(self, Self::Text | Self::NumericText) }
     pub fn control(self, node: NodeId, cursor: CursorIcon) -> MountedControlSpec { MountedControlSpec { node, cursor, focus: self } }
     pub fn register<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId) {
         self.register_in_rect(ctx, owner, hit, node, None);
@@ -206,7 +207,7 @@ impl MountedFocus {
         });
         ctx.register_focus_owned(FocusEntry {
             node, mount: hit.mount, part_key: hit.part_key, scope: ctx.focus_scope.0,
-            takes_text: matches!(self, Self::Text | Self::NumericText),
+            takes_text: self.takes_text(),
             takes_space: matches!(self, Self::Text | Self::Button),
             scroll_reveal,
         }, owner);
@@ -335,6 +336,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn surface_scale(&self) -> f32 { self.surface_scale }
     pub fn device_scale(&self) -> f32 { self.out.list.scale }
     pub fn in_popover_scroll(&self) -> bool { self.focus_scope.1 == crate::FocusScopeKind::Popover && self.scroll.is_some() }
+    pub fn focused_node(&mut self) -> Option<NodeId> { self.out.focused_node() }
+    pub fn keeps_unhit_focus(&mut self, focus: MountedFocus, node: NodeId) -> bool {
+        self.in_popover_scroll() || (focus.takes_text() && self.out.focused_node() == Some(node))
+    }
     pub fn scrolled_out(&self, rect: Rect) -> bool {
         self.interactive && self.scroll.is_some_and(|sc| sc.shown(rect).intersect(sc.viewport).is_empty())
     }

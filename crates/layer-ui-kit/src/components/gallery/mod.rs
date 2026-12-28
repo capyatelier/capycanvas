@@ -564,6 +564,16 @@ impl GalleryLayoutSpec {
         Rect::new(cell.x, cell.y, cell.width, self.preview_height.min(cell.height))
     }
 
+    pub fn caption_rect_for_cell(&self, cell: Rect) -> Rect {
+        let area = self.preview_rect_for_cell(cell);
+        Rect::new(
+            cell.x,
+            area.max_y() + gm::CAPTION_GAP,
+            cell.width,
+            (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
+        )
+    }
+
     pub fn drawing_rect_for_cell(&self, cell: Rect, aspect: Option<f32>) -> Rect {
         fit_drawing_rect(self.preview_rect_for_cell(cell), aspect)
     }
@@ -767,6 +777,19 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                     tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, index, cell, file, content, &mut grid_children);
                 }
             }
+        }
+        if let Some(rename) = content.rename.as_ref()
+            && let Some(slot) = (0..content.items.len()).find(|&slot| {
+                content.arrangement.map_or(slot, |a| a.item_at(slot)) == rename.index
+            })
+            && !visible_range.contains(&slot)
+            && matches!(content.items[rename.index], GalleryItemSpec::Drawing(_) | GalleryItemSpec::Stack(_))
+        {
+            let cell = match content.arrangement {
+                Some(arrangement) => reflowed_cell(ctx, arrangement.motion, content.items[rename.index].id(), spec.cell_rect_in_content(slot)),
+                None => spec.cell_rect_in_content(slot),
+            };
+            tile::paint_rename_editor(ctx, &mut controls, theme, &tokens, &spec, spec.caption_rect_for_cell(cell), rename, &mut grid_children);
         }
     }
 

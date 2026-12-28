@@ -20460,3 +20460,145 @@ fn fill_and_shape_sheet_fits_longest_tab_without_changing_brush_picker() {
         assert!((sheet_h(&h) - normal_open).abs() < 0.5, "Brush picker ({label}) keeps opening height {normal_open}, got {}", sheet_h(&h));
     }
 }
+
+fn dialog_field_rect(h: &PhoneHarness, item: crate::dialogs::DialogItem) -> Option<ctk_scene::Rect> {
+    let layout = h.host.latest_layout();
+    let clip = layout.scroll_bindings.iter().find_map(|(_, b)| (b.length() > 0.0).then_some(b.viewport_rect));
+    layout.hits.iter().find_map(|(rect, hit)| {
+        layout.parts.form_part(*hit)
+            .filter(|p| p.item == item && p.target == layer_ui_kit::components::form::FormTarget::Field)
+            .filter(|_| clip.is_none_or(|vp| !rect.intersect(vp).is_empty()))
+            .map(|_| *rect)
+    })
+}
+
+fn open_new_drawing(platform: Platform, viewport: [f32; 2]) -> PhoneHarness {
+    let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+    h.apply([UiAction::Invoke { command: CommandId::NewDocument }, UiAction::OpenNewDrawing { screen: None, untitled: 2 }]);
+    let _ = h.frame();
+    h
+}
+
+fn type_char(h: &mut PhoneHarness, ch: char) -> crate::host::UiEventOutcome {
+    h.now += 16 * MS;
+    let key = KeyPress { keysym: u32::from(ch), utf8: ch.to_string(), modifiers: KeyModifiers::default() };
+    h.host.key_press(&key, KeyPhase::Down(None), h.now)
+}
+
+#[test]
+fn new_drawing_typing_survives_phone_turn_with_old_keyboard_height() {
+    use crate::dialogs::DialogItem;
+    let kb = |bottom: f32| ctk::WindowInsets { keyboard: ctk::EdgeInsets { bottom, ..Default::default() }, ..Default::default() };
+    let mut h = open_new_drawing(Platform::Ios, [402.0, 874.0]);
+    let at = dialog_field_rect(&h, DialogItem::Name).expect("Name field visible");
+    let acts = h.tap(PhoneHarness::center(at));
+    h.apply(acts);
+    h.set_insets(kb(336.0));
+    let _ = type_char(&mut h, 'a');
+    let _ = h.host.ime_event(&ctk::ImeEvent { preedit: Some("ni".into()), preedit_cursor: Some((2, 2)), ..Default::default() }, h.now + MS);
+    let _ = h.frame();
+    let before_node = h.host.focused_a11y_node().expect("Name focused");
+    let before_ime = h.host.ime_state();
+    assert!(before_ime.enabled && before_ime.composing && before_ime.surrounding_text.ends_with('a'));
+
+    h.viewport = [874.0, 402.0];
+    let _ = h.frame();
+    let squeezed_ime = h.host.ime_state();
+    assert_eq!(h.host.focused_a11y_node(), Some(before_node), "66 px turn must keep focus on Name");
+    assert!(squeezed_ime.enabled && squeezed_ime.composing, "66 px turn must keep typing and composition");
+    assert_eq!(squeezed_ime.keyboard_request, before_ime.keyboard_request);
+    assert_eq!((&squeezed_ime.surrounding_text, squeezed_ime.cursor_byte, squeezed_ime.anchor_byte),
+        (&before_ime.surrounding_text, before_ime.cursor_byte, before_ime.anchor_byte));
+
+    h.set_insets(kb(180.0));
+    let _ = h.frame();
+    assert_eq!(h.host.focused_a11y_node(), Some(before_node));
+    assert!(h.host.ime_state().enabled && h.host.ime_state().composing);
+    assert_eq!(h.host.ime_state().keyboard_request, before_ime.keyboard_request);
+    assert!(dialog_field_rect(&h, DialogItem::Name).is_some(), "Name must be in view at right keyboard height");
+
+    h.viewport = [402.0, 874.0];
+    h.set_insets(kb(336.0));
+    let _ = h.frame();
+    assert_eq!(h.host.focused_a11y_node(), Some(before_node));
+    let _ = h.host.ime_event(&ctk::ImeEvent { commit: Some("に".into()), ..Default::default() }, h.now + MS);
+    let _ = type_char(&mut h, 'x');
+    let _ = h.frame();
+    let after_ime = h.host.ime_state();
+    assert!(after_ime.enabled && after_ime.surrounding_text.ends_with("aにx"), "got {:?}", after_ime.surrounding_text);
+    assert_eq!(after_ime.keyboard_request, before_ime.keyboard_request);
+}
+
+#[test]
+fn android_landscape_keyboard_reveals_focused_resolution_field_in_view() {
+    use crate::dialogs::DialogItem;
+    let kb = |bottom: f32| ctk::WindowInsets { keyboard: ctk::EdgeInsets { bottom, ..Default::default() }, ..Default::default() };
+    let mut h = open_new_drawing(Platform::Android, [891.0, 411.0]);
+    let at = dialog_field_rect(&h, DialogItem::Resolution).expect("Resolution visible before keyboard");
+    let acts = h.tap(PhoneHarness::center(at));
+    h.apply(acts);
+    assert!(h.host.ime_state().enabled);
+
+    let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    chrome.insets = kb(180.0);
+    h.host.set_window_chrome(chrome);
+    let _ = h.frame();
+    assert!(h.host.ime_state().enabled, "Resolution must stay focused when keyboard 180 opens");
+    let due = h.host.next_timer_ns().expect("keyboard inset change schedules reveal");
+    assert!(due <= h.now);
+    let ticked = h.host.tick_timers(due);
+    assert!(ticked.needs_rebuild, "scheduled reveal asks for a rebuild");
+    let built = h.frame();
+    assert!(h.host.next_timer_ns().is_none(), "reveal is one-shot");
+    let ime = h.host.ime_state();
+    assert!(ime.enabled, "Resolution stays focused after reveal");
+    let rect = dialog_field_rect(&h, DialogItem::Resolution).expect("Resolution must be revealed into view");
+    assert!(rect.max_y() <= 411.0 - 180.0 + 1.0, "revealed Resolution {rect:?} must sit above keyboard");
+    assert!(ime.cursor_rect.y >= rect.y - 1.0 && ime.cursor_rect.max_y() <= rect.max_y() + 1.0, "caret {:?} inside revealed {rect:?}", ime.cursor_rect);
+    assert!(built.scene.display_list.commands.iter().any(|cmd| {
+        let b = cmd.world_bounds(&built.scene.transforms);
+        !b.intersect(rect).is_empty() && b.y >= rect.y - 2.0 && b.max_y() <= rect.max_y() + 2.0
+    }), "paint must draw Resolution at revealed {rect:?}");
+    let before = h.host.ime_state().surrounding_text;
+    let _ = type_char(&mut h, '5');
+    let after = h.host.ime_state().surrounding_text;
+    assert_ne!(after, before);
+    assert!(after.contains('5'), "typed digit must arrive in Resolution, got {after:?}");
+}
+
+#[test]
+fn desktop_scroll_keeps_typing_without_pulling_scroll_back_and_disappearing_field_blurs() {
+    use crate::dialogs::DialogItem;
+    let mut h = open_new_drawing(Platform::Gtk, [900.0, 420.0]);
+    let at = dialog_field_rect(&h, DialogItem::Name).expect("Name visible on desktop");
+    let acts = h.tap(PhoneHarness::center(at));
+    h.apply(acts);
+    let focused = h.host.focused_a11y_node().expect("Name focused");
+    let mid = [600.0, 260.0];
+    for _ in 0..6 { h.wheel(mid, 200.0); }
+    assert!(dialog_field_rect(&h, DialogItem::Name).is_none(), "Name scrolled out of view");
+    let scroll_key = h.host.latest_layout().scroll_bindings.iter().find(|(_, b)| b.max_scroll_y > 0.0).map(|(k, _)| *k).expect("dialog scroll");
+    let scrolled = h.host.scroll_offset(scroll_key);
+    assert!(scrolled > 0.0);
+    assert!(h.host.next_timer_ns().is_none(), "manual scroll must not schedule reveal");
+
+    let _ = type_char(&mut h, 'z');
+    let _ = h.frame();
+    let _ = h.frame();
+    assert_eq!(h.host.focused_a11y_node(), Some(focused));
+    assert!(h.host.ime_state().enabled && h.host.ime_state().surrounding_text.ends_with('z'));
+    assert!(h.host.next_timer_ns().is_none(), "ordinary rebuild must not schedule reveal");
+    assert!(dialog_field_rect(&h, DialogItem::Name).is_none(), "ordinary rebuild must not reveal scrolled-out field");
+    assert!((h.host.scroll_offset(scroll_key) - scrolled).abs() < 0.5, "manual scroll must not be pulled back");
+
+    let paper_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.form_part(*hit)
+            .filter(|p| p.item == DialogItem::Paper && p.target == layer_ui_kit::components::form::FormTarget::Activate)
+            .map(|_| *r)
+    }).expect("Paper row visible after scrolling down");
+    let acts = h.tap(PhoneHarness::center(paper_btn));
+    h.apply(acts);
+    let _ = h.frame();
+    assert_ne!(h.host.focused_a11y_node(), Some(focused), "disappearing field must lose focus");
+    assert!(!h.host.ime_state().enabled, "disappearing field must close IME");
+}

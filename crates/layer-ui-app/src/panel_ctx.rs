@@ -415,16 +415,22 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn mount_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
         shape: Option<ctk::paint::MountedHitShape>,
     ) -> Option<(LocalHit, Rect)> {
+        let keep_focus = self.paint.keeps_unhit_focus(spec.focus, spec.node);
         let rect = match self.inner_content_clip {
             Some(clip) => {
                 let clipped = rect.intersect(clip);
-                if clipped.is_empty() { return None; }
+                if clipped.is_empty() {
+                    if keep_focus {
+                        let hit = self.register_part(part);
+                        self.register_focus(spec.node, hit, spec.focus, Some(rect));
+                    }
+                    return None;
+                }
                 clipped
             }
             None => rect,
         };
-        let in_popover_scroll = self.paint.in_popover_scroll();
-        if !in_popover_scroll && !(self.declares_a11y() && self.paint.scrolled_out(rect)) {
+        if !keep_focus && !(self.declares_a11y() && self.paint.scrolled_out(rect)) {
             self.paint.resolve_hit_rect(rect)?;
         }
         use ctk::paint::MountedHitShape;
@@ -600,8 +606,15 @@ impl<'a> PanelContentContext<'a> {
     }
     pub(crate) fn bind_standalone_numeric(&mut self, id: SliderId, rect: Rect, numeric: &NumericControl, value: f32, enabled: bool, editing: bool) {
         let node = self.scoped_node(slider_input_node_id(self.panel, &id));
-        let Some((world, _)) = self.paint.resolve_hit_rect(rect) else { return };
-        if world.intersect(self.visible_clip()).is_empty() { return; }
+        let focus = if editing { MountedFocus::NumericText } else { MountedFocus::Numeric };
+        let visible = self.paint.resolve_hit_rect(rect).is_some_and(|(world, _)| !world.intersect(self.visible_clip()).is_empty());
+        if !visible {
+            if enabled && self.paint.keeps_unhit_focus(focus, node) {
+                let hit = self.register_part(PanelPart::NumericReadout { id, numeric: numeric.clone(), value, bar_track: None });
+                self.register_focus(node, hit, focus, Some(rect));
+            }
+            return;
+        }
         let binding = enabled.then(|| self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value, bar_track: None }, rect, editing));
         self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Standalone(binding));
     }

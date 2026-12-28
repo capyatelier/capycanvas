@@ -6405,6 +6405,44 @@ fn offscreen_focus_registration_applies_to_popovers_only_and_uses_scroll_binding
 }
 
 #[test]
+fn offscreen_focused_text_control_registers_for_reveal_without_a_hit() {
+    use crate::paint::{MountedControl, MountedFocus, MountedHitShape, PaintCtx, ScrollSpec};
+    use crate::{FocusScopeId, FocusScopeKind, GestureAxis, InteractionSnapshot, LocalHit, MountGeneration, MountId, StableTransformPool, WidgetId};
+
+    let pool = StableTransformPool::<u64>::new();
+    let vp = Rect::new(20.0, 40.0, 120.0, 60.0);
+    let offscreen = Rect::new(20.0, 260.0, 100.0, 28.0);
+    let hit = LocalHit::probe(MountId::new(WidgetId::next(), MountGeneration::INITIAL), 7);
+    let node = accesskit::NodeId(99);
+
+    for (focus, focused, expect_entry) in [
+        (MountedFocus::Text, Some(node), true),
+        (MountedFocus::NumericText, Some(node), true),
+        (MountedFocus::Text, Some(accesskit::NodeId(100)), false),
+        (MountedFocus::Button, Some(node), false),
+    ] {
+        let snap = InteractionSnapshot { focused_node: focused, ..InteractionSnapshot::empty() };
+        let mut tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, snap, ctk_scene::CornerCurve::SQUIRCLE);
+        {
+            let mut ctx = PaintCtx::from_builder(&mut tree);
+            ctx.with_focus_scope(FocusScopeId::modal(accesskit::NodeId(5)), FocusScopeKind::ModalDialog, |ctx| {
+                ctx.with_scroll(&pool, ScrollSpec { key: 1, viewport: vp, content_height: 400.0, offset_y: 0.0, axis: GestureAxis::Vertical }, |_, _| hit, |ctx, _| {
+                    let bound = MountedControl { hit, spec: focus.control(node, ctk_scene::CursorIcon::Text), shape: MountedHitShape::Rect }
+                        .bind(ctx, 1, offscreen, vp);
+                    assert!(bound.is_none(), "offscreen control must not produce a hit");
+                });
+            });
+        }
+        let mut entries = Vec::new();
+        tree.finish(1, None, Rect::ZERO, false, |_| 1).emit_focus_entries_with(|entry, _| entries.push(entry));
+        assert_eq!(entries.len(), usize::from(expect_entry));
+        if expect_entry {
+            assert_eq!(entries[0].scroll_reveal.map(|(_, s, sz)| (s, sz)), Some((220, 28)));
+        }
+    }
+}
+
+#[test]
 fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_tick() {
     use crate::{
         Component, ComponentInput, Components, GestureOffers, Pickup, ReorderDrag, ReorderStep,

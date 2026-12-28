@@ -164,6 +164,24 @@ impl<I> FormRow<'_, I> {
     fn subtitle(&self) -> &str {
         match self.control { FormControl::MenuBelow(value) if self.description.is_empty() => value, _ => self.description }
     }
+
+    fn has_focused_field(&self, focused: Option<NodeId>) -> bool {
+        match &self.control {
+            FormControl::Field { field, .. }
+            | FormControl::Number { field, .. }
+            | FormControl::Affixed { field, .. } => field.is_some_and(|f| f.focused_by(focused)),
+            FormControl::Fields(fields, _) => fields.iter().any(|f| f.field.is_some_and(|f| f.focused_by(focused))),
+            FormControl::Switch(_) | FormControl::Options(_) | FormControl::Menu(_) | FormControl::PictureMenu(_, _)
+            | FormControl::FlatMenu(_) | FormControl::Action(_) | FormControl::FlatAction(_) | FormControl::Accent(_)
+            | FormControl::Icon { .. } | FormControl::Button { .. } | FormControl::Actions(_)
+            | FormControl::Eyedropper(_) | FormControl::Value(_) | FormControl::WrappedValue(_)
+            | FormControl::Copyable(_, _) | FormControl::Link(_) | FormControl::Grid { .. } | FormControl::Slider { .. }
+            | FormControl::Color(_) | FormControl::Next | FormControl::Expander(_) | FormControl::ExpanderDetail { .. }
+            | FormControl::Detail { .. } | FormControl::MenuBelow(_) | FormControl::Check(_)
+            | FormControl::Toggle { .. } | FormControl::Status { .. } | FormControl::Badge(_) | FormControl::Tile(_)
+            | FormControl::Pair { .. } | FormControl::Patch(_) | FormControl::Summary(_) | FormControl::Card(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,6 +455,33 @@ pub struct FormLibrary<'a, I> {
     pub open: bool,
     pub wide: bool,
     pub import: (I, &'a str),
+}
+
+impl<I> Form<'_, I> {
+    fn has_focused_field(&self, focused: Option<NodeId>) -> bool {
+        focused.is_some() && self.blocks.iter().any(|block| block.has_focused_field(focused))
+    }
+}
+
+impl<I> FormBlock<'_, I> {
+    fn has_focused_field(&self, focused: Option<NodeId>) -> bool {
+        match self {
+            Self::Row(row) | Self::Flat(row) | Self::Setting(FormSetting { row, .. }) => row.has_focused_field(focused),
+            Self::Number(num) => num.editor.is_some_and(|(f, _)| f.focused_by(focused)),
+            Self::Ordered { rows, .. } => rows.iter().any(|r| r.editor.as_ref().and_then(|e| e.field).is_some_and(|f| f.focused_by(focused))),
+            Self::Swatches { editor, .. } => editor.as_ref().and_then(|e| e.field.field).is_some_and(|f| f.focused_by(focused)),
+            Self::Curve { readouts, .. } => readouts.as_ref().is_some_and(|fs| fs.iter().any(|ff| ff.field.is_some_and(|f| f.focused_by(focused)))),
+            Self::Inline { cells, .. } => cells.iter().any(|c| c.row.has_focused_field(focused)),
+            Self::Panes { lead, main, .. } => lead.has_focused_field(focused) || main.has_focused_field(focused),
+            Self::Faded(form) => form.has_focused_field(focused),
+            Self::Heading(_) | Self::GroupHeader { .. } | Self::SectionHeading { .. } | Self::Title(_) | Self::Lead(_)
+            | Self::Note(_) | Self::Caption { .. } | Self::Error(_) | Self::TypeFooter(_) | Self::Break
+            | Self::More { .. } | Self::List { .. } | Self::Checks { .. } | Self::Choices { .. } | Self::Links { .. }
+            | Self::Destinations { .. } | Self::Picks { .. } | Self::Chips { .. } | Self::Strip { .. }
+            | Self::Tiles { .. } | Self::Library(_) | Self::Well { .. } | Self::Comparison { .. } | Self::Picker { .. }
+            | Self::Image { .. } | Self::Preview { .. } | Self::Document { .. } => false,
+        }
+    }
 }
 
 impl<I: Hash> FormBlock<'_, I> {
@@ -1206,7 +1251,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         for (index, (block, slot)) in self.blocks.iter().zip(&layout.slots).enumerate() {
             let shift = rows.as_ref().map_or(0.0, |rows| rows.offset(index));
             let area = slot.area.translate(rect.x, rect.y);
-            if area.intersect(visible).is_empty() && area.translate(0.0, shift).intersect(visible).is_empty() { continue; }
+            if area.intersect(visible).is_empty()
+                && area.translate(0.0, shift).intersect(visible).is_empty()
+                && !block.has_focused_field(ctx.focused_node())
+            {
+                continue;
+            }
             let list_row = rows.as_ref().map(|rows| rows.row(index, area));
             let row = list_row.map(|row| {
                 let motion = row_motion.expect("row motion matches animated rows");
