@@ -2612,8 +2612,17 @@ impl OwnerRuntime {
     }
 
     fn open_gallery_screen(&mut self, dispatch_seq: Option<u64>) {
-        if self.gallery.state.screen == ScreenMode::Gallery && let Some(f) = self.gallery.flight.as_mut() && f.direction == GalleryFlightDirection::Close && f.phase == GalleryFlightPhase::Adopted {
-            if dispatch_seq.is_some() { f.dispatch_seq = dispatch_seq; }
+        if self.gallery.state.screen == ScreenMode::Gallery {
+            if let Some(f) = self.gallery.flight.as_mut() && f.direction == GalleryFlightDirection::Close && f.phase == GalleryFlightPhase::Adopted {
+                if dispatch_seq.is_some() { f.dispatch_seq = dispatch_seq; }
+            } else if let Some(f) = self.gallery.flight.as_ref().filter(|f| f.direction == GalleryFlightDirection::Open) {
+                let (target, canvas_size, paper_color) = (f.target, f.canvas_size, f.paper_color);
+                let serial = self.gallery.next_flight_serial();
+                self.gallery.set_flight(Some(GalleryFlight {
+                    canvas_size, paper_color,
+                    ..GalleryFlight::new(serial, dispatch_seq, GalleryFlightDirection::Close, target, GalleryFlightPhase::Adopted)
+                }));
+            }
             self.publish_gallery_transition_now();
             self.gallery.refresh_list();
             return;
@@ -26909,6 +26918,171 @@ mod tests {
         assert_eq!(v.paths().next().unwrap().1, &line);
         assert!(v.fallback().is_some() && !v.needs_fallback_capture());
         assert!(v.fallback().unwrap().image.extent[0] > 1 && v.fallback().unwrap().image.extent[1] > 1);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_back_cancels_pending_open_keeps_edited_tab_saved_ignores_late_result_and_opens_second_card() {
+        use layer_core::package::{ImmutableBacking, codec::OpenOutcome};
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("gallery-early-back");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let drawing_a = create_saved_drawing(&mut owner, "Alpha");
+        let a_tab = owner.runtime().drawing_tabs.selected();
+        let drawing_b = create_saved_drawing(&mut owner, "Beta");
+        let b_tab = owner.runtime().drawing_tabs.selected();
+        owner.send(OwnerMsg::CloseDrawingTab(b_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&drawing_b).is_none()));
+        let drawing_c = create_saved_drawing(&mut owner, "Gamma");
+        let c_tab = owner.runtime().drawing_tabs.selected();
+        owner.send(OwnerMsg::CloseDrawingTab(c_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&drawing_c).is_none()));
+
+        owner.send(OwnerMsg::SelectDrawingTab(a_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == a_tab));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+        let writes_before = backend.writes_started();
+
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.flight.as_ref().is_none_or(|f| !f.capture_pending)
+                && backend.writes_started() > writes_before
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.id == drawing_b)
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.id == drawing_c)
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, at: u64| {
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(s), at);
+                }
+            }
+        };
+        let dispatch_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+            let mut last_seq = None;
+            for op in ops {
+                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    let seq = host.next_action_seq();
+                    host.bind_gallery_dispatch_seq(&action, seq);
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                    last_seq = Some(seq);
+                }
+            }
+            last_seq
+        };
+        let card_pos = |host: &mut layer_ui_app::WorkspaceHost, target: &GalleryRef| -> [f32; 2] {
+            let snap = host.snapshot().unwrap().clone();
+            let idx = snap.gallery.items.iter().position(|i| matches!(i, GalleryItem::Drawing(d) if d.id == *target)).expect("card in gallery");
+            let author = format!("gallery-item-{idx}");
+            let tree = host.build_accessibility_tree();
+            let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("card a11y node");
+            let bounds = node.bounds().expect("card bounds");
+            [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35]
+        };
+
+        drain(&mut owner, &mut host, now_ns);
+        for _ in 0..80 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() { break; }
+        }
+        assert!(host.is_gallery_settled());
+
+        backend.set_hold_reads(true);
+        let b_pos = card_pos(&mut host, &drawing_b);
+        while host.peek_action_seq() <= owner.runtime().snapshot.acked_action_seq { host.next_action_seq(); }
+        let mut open_seq = None;
+        for phase in [ctk::PointerPhase::Down, ctk::PointerPhase::Up] {
+            now_ns += 16_000_000;
+            let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, b_pos, vp, now_ns));
+            if let Some(seq) = dispatch_ops(&mut owner, &mut host, out.ops, now_ns) { open_seq = Some(seq); }
+        }
+        let open_seq = open_seq.expect("tapping B dispatches OpenDrawing");
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().snapshot.acked_action_seq >= open_seq
+                && o.runtime().gallery.opening_target.as_ref() == Some(&drawing_b)
+        }));
+        now_ns += 48_000_000;
+        drain(&mut owner, &mut host, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.back_navigable(), "Back must stay navigable while B is opening");
+        let b_key = owner.runtime().gallery.ref_keys.get(&drawing_b).copied().expect("B key");
+
+        now_ns += 16_000_000;
+        let back = host.handle_back_gesture(layer_ui_app::BackGesture::Committed, now_ns);
+        assert!(back.consumed, "Back during pending open of B must be consumed");
+        let back_seq = dispatch_ops(&mut owner, &mut host, back.ops, now_ns).expect("Back dispatches OpenScreen");
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.acked_action_seq >= back_seq));
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery);
+        assert_eq!(owner.runtime().gallery.opening_target, None);
+        assert_eq!(
+            owner.runtime().gallery.flight.as_ref().map(|f| (f.direction, f.phase, f.target)),
+            Some((GalleryFlightDirection::Close, GalleryFlightPhase::Adopted, GalleryFlightTarget::Card(b_key))),
+            "cancelling pending open of B must reverse B, not touch tab A"
+        );
+        now_ns += 16_000_000;
+        drain(&mut owner, &mut host, now_ns);
+        let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(built.animating && !host.is_gallery_settled(), "UI must keep gliding B back without cutting in one frame");
+
+        assert_eq!(owner.runtime().gallery.tab_for_ref(&drawing_a), Some(a_tab));
+        assert_eq!(
+            owner.runtime().drawing_tabs.session_for(owner.session(), a_tab).unwrap().engine().document().artwork.paint.iter().count(),
+            3,
+            "edited tab A must keep its 3rd layer"
+        );
+        let writes_done_before = backend.writes_finished();
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty() && backend.writes_finished() > writes_done_before
+        }));
+        let a_path = primary.join(&drawing_a.entry.0);
+        let a_bytes = std::fs::read(&a_path).unwrap();
+        let a_backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(a_bytes))).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a_artwork = match layer_core::package::codec::open(a_backing, Default::default(), &cancel).unwrap() {
+            OpenOutcome::Candidate { artwork, .. } => artwork,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(a_artwork.paint.iter().count(), 3, "edited tab A must be saved to disk");
+
+        let reads_before = backend.reads_finished();
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |_| backend.reads_finished() > reads_before));
+        owner.settle(32);
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery, "late result of cancelled B must not open canvas");
+        assert_eq!(owner.runtime().gallery.tab_for_ref(&drawing_b), None, "late result of cancelled B must not adopt B");
+        assert_eq!(owner.runtime().drawing_tabs.selected(), a_tab);
+
+        let c_pos = card_pos(&mut host, &drawing_c);
+        while host.peek_action_seq() <= owner.runtime().snapshot.acked_action_seq { host.next_action_seq(); }
+        for phase in [ctk::PointerPhase::Down, ctk::PointerPhase::Up] {
+            now_ns += 16_000_000;
+            let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, c_pos, vp, now_ns));
+            dispatch_ops(&mut owner, &mut host, out.ops, now_ns);
+        }
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&drawing_c) == Some(o.runtime().drawing_tabs.selected())
+        }));
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

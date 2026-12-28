@@ -216,7 +216,7 @@ impl HeaderItem {
             Self::Capy => UiAction::Invoke { command: CommandId::ZenMode },
             Self::Settings => UiAction::Invoke { command: CommandId::Settings },
             Self::Fullscreen => UiAction::Invoke { command: CommandId::Fullscreen },
-            Self::Tool { .. } => UiAction::ActivateHeaderItem { id },
+            Self::Tool { control } => control.direct_gallery_action().unwrap_or(UiAction::ActivateHeaderItem { id }),
             _ => return None,
         })
     }
@@ -937,10 +937,11 @@ impl UiSnapshot {
                 I::Tool { .. } if view.is_some_and(|v| v.menu) =>
                     ContextMenuItem::submenu(&label, self.context_menu(crate::ContextTarget::ToolVariants { anchor: crate::DrawerAnchor::Header { id: *id } })?.sections),
                 I::DocumentTitle => ContextMenuItem::submenu(&label, self.drawing_selector_menu.as_deref()?.sections.clone()),
-                I::Tool { .. } => {
-                    let raw = entry.item.activation(*id)?;
+                I::Tool { control } => {
                     let enabled = view.is_some_and(|v| v.enabled || v.has_variants);
-                    let wrapped = enabled.then(|| self.controls.wrap_action(crate::ControlSurface::WorkspaceTiles, raw)).flatten();
+                    let wrapped = enabled.then(|| control.direct_gallery_action().or_else(|| {
+                        self.controls.wrap_action(crate::ControlSurface::WorkspaceTiles, UiAction::ActivateHeaderItem { id: *id })
+                    })).flatten();
                     ContextMenuItem {
                         enabled: enabled && wrapped.is_some(),
                         selected: view.map(|v| v.selected),

@@ -1036,6 +1036,9 @@ impl<'a> CapyEventCtx<'a> {
                     .map(ctk::Update::intent);
             }
             if control.slider().is_none() {
+                if let Some(action) = control.direct_gallery_action() {
+                    return Some(ctk::Update::intent(AppIntent::from(action)));
+                }
                 let raw = UiAction::ActivateTile { panel, tile: tile_id };
                 let Some(source) = snap.controls.find_action(layer_ui::ControlSurface::WorkspaceTiles, &raw) else {
                     debug_assert!(false, "enabled toolbar tile ({panel:?}, {tile_id}) has no live binding");
@@ -1952,14 +1955,14 @@ impl WorkspaceHost {
     }
 
     fn phone_gallery_sidebar_open(&self) -> bool {
-        self.gallery_is_screen()
+        self.is_gallery_settled()
             && self.phone_layout().is_some()
             && self.state.gallery_phone_sidebar_open
             && self.state.snapshot.as_deref().is_some_and(|s| !s.gallery.sidebar.is_empty())
     }
 
     pub fn back_navigable(&self) -> bool {
-        if !self.gallery_is_screen() {
+        if !self.is_gallery_settled() {
             return true;
         }
         if self.popup_takes_keys()
@@ -2013,8 +2016,23 @@ impl WorkspaceHost {
     }
 
     pub fn handle_back_gesture(&mut self, gesture: BackGesture, now_ns: u64) -> UiEventOutcome {
+        if matches!(gesture, BackGesture::Committed | BackGesture::CommittedImmediate)
+            && let Some(mut out) = self.dismiss_top_layer(ctk::KeyPhase::Down(None), now_ns, false)
+        {
+            if self.state.screen_switch.is_scrubbing() {
+                self.state.screen_switch.cancel_scrub(now_ns, layer_ui_kit::CAPY_METRICS.motion.shared_element());
+                self.state.pending_full_redraw = true;
+                out.needs_rebuild = true;
+            }
+            return out;
+        }
+        self.return_to_gallery_step(gesture, now_ns, self.peek_action_seq())
+    }
+
+    fn return_to_gallery_step(&mut self, gesture: BackGesture, now_ns: u64, dispatch_seq: u64) -> UiEventOutcome {
         let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
         let reduced = self.state.motion.reduced_motion();
+        let pending_open = self.state.pending_open().copied();
         let bounds = scene::gallery_canvas_bounds(
             &self.state,
             self.state.snapshot.as_deref(),
@@ -2023,8 +2041,8 @@ impl WorkspaceHost {
             self.state.last_scale,
             true,
         );
-        let active_key = self.state.snapshot.as_deref().and_then(|s| s.gallery.active_key());
-        let outside_file = self.state.snapshot.as_deref()
+        let active_key = pending_open.map_or_else(|| self.state.snapshot.as_deref().and_then(|s| s.gallery.active_key()), |f| f.key());
+        let outside_file = pending_open.is_none() && self.state.snapshot.as_deref()
             .is_some_and(|s| s.gallery.active_drawing.is_none() && s.gallery.can_return_to_canvas);
         let hero_key = active_key.map_or(0, layer_ui::gallery::DrawingKey::get);
         let element = (!outside_file).then(|| (
@@ -2036,11 +2054,11 @@ impl WorkspaceHost {
                 self.state.last_viewport,
                 hero_key,
                 false,
-                false,
+                pending_open.is_some(),
             ),
         ));
         let hiding_live = self.state.screen_switch.hides_live_canvas();
-        let blocks_gallery_scrub = self.gallery_is_screen()
+        let blocks_gallery_scrub = self.is_gallery_settled()
             || self.popup_takes_keys()
             || self.text_input_active()
             || self.typing_on_canvas()
@@ -2083,7 +2101,7 @@ impl WorkspaceHost {
         match gesture {
             BackGesture::Started | BackGesture::Progress(_) => {
                 let progress = match gesture {
-                    BackGesture::Started if !hiding_live && self.state.pending_open().is_none() => 0.0,
+                    BackGesture::Started if !hiding_live && pending_open.is_none() => 0.0,
                     BackGesture::Progress(p) if self.state.screen_switch.is_scrubbing() => p,
                     _ => return UiEventOutcome::default(),
                 };
@@ -2106,18 +2124,16 @@ impl WorkspaceHost {
             }
             BackGesture::Committed | BackGesture::CommittedImmediate => {
                 let immediate = gesture == BackGesture::CommittedImmediate;
-                if let Some(mut out) = self.dismiss_top_layer(ctk::KeyPhase::Down(None), now_ns, false) {
-                    if self.state.screen_switch.is_scrubbing() {
-                        self.state.screen_switch.cancel_scrub(now_ns, motion);
+                if self.is_gallery_settled() { return UiEventOutcome::default(); }
+                if !self.state.screen_switch.is_scrubbing() && self.state.screen_switch.target() == ctk::ScreenTarget::Secondary {
+                    if immediate {
+                        self.state.screen_switch.settle(ctk::ScreenTarget::Secondary);
+                        self.state.settle_gallery_flight();
                         self.state.pending_full_redraw = true;
-                        out.needs_rebuild = true;
                     }
-                    return out;
+                    return UiEventOutcome { consumed: true, needs_rebuild: immediate, a11y_changed: immediate, ..Default::default() };
                 }
-                if self.gallery_is_screen() {
-                    return UiEventOutcome::default();
-                }
-                let reversing_open = !outside_file && self.state.is_hidden_open_for(active_key);
+                let reversing_open = pending_open.is_some() || (!outside_file && self.state.is_hidden_open_for(active_key));
                 if !immediate && self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else if reversing_open && let Some(prev) = self.state.gallery_flight {
@@ -2129,7 +2145,6 @@ impl WorkspaceHost {
                         self.state.screen_switch_turns = snap.applied_quarter_turns;
                     }
                 }
-                let dispatch_seq = self.peek_action_seq();
                 let clean_fallback = self.state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);
                 let paper_color = self.state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color);
                 self.state.retire_gallery_flight_serial();
@@ -2526,29 +2541,15 @@ impl WorkspaceHost {
         };
         match animating.target() {
             ctk::ScreenTarget::Primary => {
-                if !snap.customization.header_editing
-                    && matches!(
-                        layout.parts.header(routed.target),
-                        Some(HeaderPart::Item {
-                            item: layer_ui::HeaderItem::Tool {
-                                control: layer_ui::ToolbarControl::Command { command: CommandId::Gallery },
-                            },
-                            ..
-                        })
-                    )
-                {
-                    return true;
-                }
-                matches!(
-                    layout.parts.panel(routed.target),
-                    Some((
-                        _,
-                        crate::panels::PanelPart::ToolbarTile {
-                            control: layer_ui::ToolbarControl::Command { command: CommandId::Gallery },
-                            ..
-                        }
-                    ))
-                )
+                let control = match (layout.parts.header(routed.target), layout.parts.phone(routed.target), layout.parts.panel(routed.target)) {
+                    (Some(HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control }, .. }), _, _) if !snap.customization.header_editing => Some(control),
+                    (_, Some(layer_ui_kit::components::header::phone::PhonePart::Tile(id)), _) => snap.phone_bar.as_deref()
+                        .and_then(|bar| bar.tiles.iter().find(|t| t.id == id))
+                        .and_then(|t| match t.kind { layer_ui::PhoneTileKind::Control(c) => Some(c), _ => None }),
+                    (_, _, Some((_, crate::panels::PanelPart::ToolbarTile { control, .. }))) => Some(control),
+                    _ => None,
+                };
+                control.is_some_and(layer_ui::ToolbarControl::returns_to_gallery)
             }
             ctk::ScreenTarget::Secondary => {
                 let Some(leaving_key) = animating.hero_key().filter(|&k| k != 0) else {
@@ -2580,7 +2581,7 @@ impl WorkspaceHost {
         };
         match self.state.screen_switch.target() {
             ctk::ScreenTarget::Primary => {
-                crate::command_shortcut(snap, key, CommandId::Gallery)
+                crate::command_shortcut(snap, key, CommandId::Gallery) || key.keysym == KEYSYM_ESCAPE
             }
             ctk::ScreenTarget::Secondary => {
                 key.keysym == KEYSYM_ESCAPE
@@ -2605,6 +2606,9 @@ impl WorkspaceHost {
                     needs_rebuild: true,
                     ..Default::default()
                 };
+            }
+            if key.keysym == KEYSYM_ESCAPE {
+                return self.handle_back_gesture(BackGesture::Committed, now_ns);
             }
             return self.key_press_inner(key, phase, now_ns);
         }
@@ -2678,8 +2682,7 @@ impl WorkspaceHost {
                 consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
             });
         }
-        let gallery_active = if is_escape { self.is_gallery_settled() } else { self.gallery_is_screen() };
-        if gallery_active {
+        if self.is_gallery_settled() {
             if is_escape {
                 if focused != Some(ComponentKey::Gallery)
                     && let Some(out) = self.route_key(ComponentKey::Gallery, &esc, phase, now_ns)
@@ -2702,7 +2705,7 @@ impl WorkspaceHost {
             }
             return None;
         }
-        if let Some(snap) = self.state.snapshot.as_deref() {
+        if self.state.pending_open().is_none() && let Some(snap) = self.state.snapshot.as_deref() {
             if self.phone_layout().is_some() {
                 if snap.layout.phone.menu && snap.layout.phone.menu_navigation.parent().is_some() {
                     return Some(UiEventOutcome {
@@ -3655,6 +3658,13 @@ impl WorkspaceHost {
                         {
                             out.needs_rebuild = true;
                         }
+                    }
+                    AppIntent::Session(SessionCommand::Ui(
+                        UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen },
+                    )) if self.state.snapshot.as_deref().is_some_and(|s| s.layout.gallery_available) => {
+                        let ret = self.return_to_gallery_step(BackGesture::Committed, now_ns, self.ack_floor(out));
+                        out.merge_changes(&ret);
+                        out.ops.extend(ret.ops);
                     }
                     AppIntent::Session(SessionCommand::Ui(action)) if matches!(action, UiAction::Invoke { .. }) => {
                         if let Some(edited) = self.try_dispatch_text_edit_command(&action, now_ns) {

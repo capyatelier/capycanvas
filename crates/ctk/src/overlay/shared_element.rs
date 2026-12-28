@@ -463,8 +463,7 @@ impl ScreenSwitch {
         let current = self.sample_at(now_ns, motion);
         let element = HeroElement::from_input(element, canvas.rect, motion);
         let continues = match self.state {
-            SwitchState::Opening { element: prev, .. } => HeroElement::matches(prev, element),
-            SwitchState::Closing { element: None, .. } => element.is_none(),
+            SwitchState::Opening { element: prev, .. } | SwitchState::Closing { element: prev, .. } => HeroElement::matches(prev, element),
             SwitchState::Scrubbing { element: prev, .. } => prev.is_some() == element.is_some(),
             _ => false,
         };

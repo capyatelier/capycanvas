@@ -1002,6 +1002,8 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
             let label = format!("tile {control:?} in {panel:?}");
             let expected = if opens {
                 format!("ToolVariants {{ anchor: {anchor:?} }}")
+            } else if let Some(action) = control.direct_gallery_action() {
+                format!("{action:?}")
             } else {
                 snap.controls
                     .wrap_action(layer_ui::ControlSurface::WorkspaceTiles, layer_ui::UiAction::ActivateTile { panel, tile: tile_id })

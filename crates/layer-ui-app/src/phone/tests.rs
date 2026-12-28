@@ -271,7 +271,10 @@ fn grid_tiles_tap_hold_context_2d_reorder_and_zen_corner() {
 
         let menu_tile = bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Menu).expect("menu tile");
         let capy_tile = bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Capy).expect("capy tile");
-        let tool_tile = bar.tiles.iter().find(|t| matches!(t.kind, PhoneTileKind::Control(_))).expect("tool tile");
+        let tool_tile = bar.tiles.iter().find(|t| matches!(
+            t.kind,
+            PhoneTileKind::Control(control) if !control.returns_to_gallery()
+        )).expect("tool tile");
 
         let tool_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(tool_tile.id)).unwrap());
         let tool_act = h.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: tool_tile.id } }).unwrap();

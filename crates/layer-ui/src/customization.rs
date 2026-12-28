@@ -469,6 +469,10 @@ impl ToolbarControl {
     pub fn opens_menu(self) -> bool {
         self == Self::Command { command: CommandId::OneFingerDrag }
     }
+    pub fn returns_to_gallery(self) -> bool { self == Self::Command { command: CommandId::Gallery } }
+    pub fn direct_gallery_action(self) -> Option<UiAction> {
+        self.returns_to_gallery().then_some(UiAction::Gallery { action: crate::gallery::GalleryAction::OpenScreen })
+    }
     pub fn double_click_action(self, anchor: DrawerAnchor) -> Option<UiAction> {
         match (self, anchor) {
             (control, DrawerAnchor::Tile { .. } | DrawerAnchor::Header { .. } | DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) }) if control.picks_color() =>

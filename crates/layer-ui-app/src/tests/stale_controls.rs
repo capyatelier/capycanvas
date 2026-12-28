@@ -1134,6 +1134,9 @@ fn exercise_mounted_controls(
                         .and_then(|b| b.tiles.iter().find(|t| t.id == id))
                         .unwrap_or_else(|| panic!("{tag}: hit phone tile {id} missing from phone_bar"));
                     assert!(tile.enabled || tile.tile.as_ref().is_some_and(|v| v.has_variants), "{tag}: disabled phone tile {id} must not be hit-bound");
+                    if matches!(tile.kind, layer_ui::PhoneTileKind::Control(control) if control.returns_to_gallery()) {
+                        continue;
+                    }
                     let tile_action = UiAction::Phone { action: layer_ui::PhoneAction::ActivateTile { id } };
                     let source = probe.snap.controls.find_action(ControlSurface::PhoneGrid, &tile_action)
                         .unwrap_or_else(|| panic!("{tag}: enabled phone tile {id} missing ControlOffers binding"));
@@ -1158,6 +1161,7 @@ fn exercise_mounted_controls(
         }
         if let Some(crate::header::HeaderPart::Item { id, item: layer_ui::HeaderItem::Tool { control } }) = layout.parts.header(*hit)
             && !control.opens_menu()
+            && !control.returns_to_gallery()
             && !matches!(control, layer_ui::ToolbarControl::ColorPicker | layer_ui::ToolbarControl::Command { command: CommandId::Eyedropper })
             && let Some(view) = probe.snap.header_items.iter().find(|v| v.id == id)
             && (view.enabled || view.has_variants) && !view.menu
@@ -1200,6 +1204,7 @@ fn exercise_mounted_controls(
                 }
                 PanelPart::ToolbarTile { tile_id, control } => {
                     if control.slider().is_none()
+                        && !control.returns_to_gallery()
                         && !matches!(control, layer_ui::ToolbarControl::Divider | layer_ui::ToolbarControl::Color | layer_ui::ToolbarControl::ToolOptions { .. })
                         && !control.opens_menu()
                     {

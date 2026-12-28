@@ -2716,6 +2716,9 @@ pub(crate) fn paint_workspace_name_content(
 }
 
 fn wrap_phone_tile(ctx: &CapyEventCtx<'_>, tile: &layer_ui::PhoneTileView) -> Update<AppIntent> {
+    if let PhoneTileKind::Control(control) = tile.kind && let Some(action) = control.direct_gallery_action() {
+        return Update::intent(AppIntent::from(action));
+    }
     let raw = UiAction::Phone { action: PhoneAction::ActivateTile { id: tile.id } };
     let Some(source) = ctx.snapshot().and_then(|s| s.controls.find_action(ControlSurface::PhoneGrid, &raw)) else {
         debug_assert!(!(tile.enabled || tile.tile.as_ref().is_some_and(|v| v.has_variants)), "enabled phone tile {} has no live binding", tile.id);
