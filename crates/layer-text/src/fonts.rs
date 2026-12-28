@@ -306,7 +306,9 @@ pub fn face_covers_char(
     if gid == GlyphId::NOTDEF {
         return false;
     }
-    if is_empty_allowed_codepoint(ch) {
+    if is_empty_allowed_codepoint(ch)
+        || (ch == '\u{F020}' && face.font.charmap().unicode_is_symbol())
+    {
         return true;
     }
     if presentation == GlyphPresentation::Emoji {

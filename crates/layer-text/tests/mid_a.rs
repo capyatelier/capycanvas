@@ -12,7 +12,7 @@ use layer_text::{
         FontDataSource, FontOrigin, FontSource, GlyphPresentation, Load, PreviousClusterFace,
         PreviousComposition, Query, SubstitutionConsent, UnsupportedFeature, Work, check_supported,
     },
-    display::{ResolvedOrientation, build_display_chars},
+    display::{ResolvedOrientation, SymbolMode, build_display_chars},
     fonts::{
         FontSession, PreflightOutcome, has_indistinguishable_unverified_tie, instantiate_font,
         rank_candidates, sha256_bytes,
@@ -586,7 +586,7 @@ fn display_case_digits_variable_axes_and_fallback() {
     let mut sharp = plain_story("Straße", "Adwaita Sans", "de");
     sharp.chars[0].case = Some(TextCase::Uppercase);
     let p_sharp = analyze_story(&sharp, &mut analyzer, &mut analysis).unwrap();
-    let d_sharp = build_display_chars(&sharp, &p_sharp.paragraphs[0], 1.0, &|_| false);
+    let d_sharp = build_display_chars(&sharp, &p_sharp.paragraphs[0], 1.0, &|_| false, &|_| SymbolMode::None);
     let mapped: String = d_sharp.iter().map(|d| d.ch).collect();
     assert_eq!(mapped, "STRASSE");
     assert_eq!(d_sharp[4].story_start, 4);
@@ -597,7 +597,7 @@ fn display_case_digits_variable_axes_and_fallback() {
     let mut tr_up = plain_story("istanbul", "Adwaita Sans", "tr");
     tr_up.chars[0].case = Some(TextCase::Uppercase);
     let p_tr = analyze_story(&tr_up, &mut analyzer, &mut analysis).unwrap();
-    let d_tr: String = build_display_chars(&tr_up, &p_tr.paragraphs[0], 1.0, &|_| false)
+    let d_tr: String = build_display_chars(&tr_up, &p_tr.paragraphs[0], 1.0, &|_| false, &|_| SymbolMode::None)
         .iter()
         .map(|d| d.ch)
         .collect();
@@ -606,7 +606,7 @@ fn display_case_digits_variable_axes_and_fallback() {
     let mut gr_low = plain_story("ΟΣΟΣ", "Adwaita Sans", "el");
     gr_low.chars[0].case = Some(TextCase::Lowercase);
     let p_gr = analyze_story(&gr_low, &mut analyzer, &mut analysis).unwrap();
-    let d_gr: String = build_display_chars(&gr_low, &p_gr.paragraphs[0], 1.0, &|_| false)
+    let d_gr: String = build_display_chars(&gr_low, &p_gr.paragraphs[0], 1.0, &|_| false, &|_| SymbolMode::None)
         .iter()
         .map(|d| d.ch)
         .collect();
@@ -615,7 +615,7 @@ fn display_case_digits_variable_axes_and_fallback() {
     let mut persian = plain_story("123", "Adwaita Sans", "fa");
     persian.chars[0].digits = Some(DigitStyle::Persian);
     let p_fa = analyze_story(&persian, &mut analyzer, &mut analysis).unwrap();
-    let d_fa: String = build_display_chars(&persian, &p_fa.paragraphs[0], 1.0, &|_| false)
+    let d_fa: String = build_display_chars(&persian, &p_fa.paragraphs[0], 1.0, &|_| false, &|_| SymbolMode::None)
         .iter()
         .map(|d| d.ch)
         .collect();
@@ -624,7 +624,7 @@ fn display_case_digits_variable_axes_and_fallback() {
     let mut vert_s = plain_story("山A", "Noto Sans CJK", "ja");
     vert_s.writing = Some(WritingMode::VerticalRl);
     let p_v = analyze_story(&vert_s, &mut analyzer, &mut analysis).unwrap();
-    let d_v = build_display_chars(&vert_s, &p_v.paragraphs[0], 1.0, &|_| false);
+    let d_v = build_display_chars(&vert_s, &p_v.paragraphs[0], 1.0, &|_| false, &|_| SymbolMode::None);
     assert_eq!(d_v[0].orientation, ResolvedOrientation::VerticalUpright);
     assert_eq!(d_v[1].orientation, ResolvedOrientation::VerticalSideways);
 

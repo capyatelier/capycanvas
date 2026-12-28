@@ -17,6 +17,7 @@ pub mod paint;
 pub mod place;
 pub mod result_wire;
 pub mod shape;
+pub mod symbol_encoding;
 pub mod treat;
 pub mod worker;
 

@@ -1752,6 +1752,70 @@ fn installed_device_font_drops_svg_stand_in_unless_unreadable() {
     }));
 }
 
+#[test]
+fn legacy_symbol_fonts_keep_raw_letters_and_draw_symbols() {
+    let cancel = AtomicBool::new(false);
+    let limits = SvgImportLimits::default();
+    let lib = font_library::library();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/library");
+
+    let mut without_device = MemoryFontSource::new();
+    for id in ["arimo", "tinos", "noto-sans-symbols-2", "noto-color-emoji"] {
+        let font = lib.font(id).expect("bundled font");
+        for face in &font.faces {
+            let Some(packed) = &face.packed else { continue };
+            let bytes: Arc<[u8]> = Arc::from(lib.unpack(&std::fs::read(root.join(&packed.file)).unwrap()).unwrap());
+            let mut cand = describe_font(Arc::clone(&bytes), 0, Some(face.sha256), Some(id), FontOrigin::Library).unwrap();
+            let key = FaceKey((without_device.candidates_slice().len() as u64) + 1);
+            cand.key = key;
+            cand.catalog_order = key.0 as u32;
+            cand.is_menu_font = id == "arimo";
+            without_device.add_candidate(
+                cand,
+                FontDataSource::WholeFile { bytes, face_index: 0, digest: Some(face.sha256), digest_checked: true },
+            );
+        }
+    }
+
+    let wingdings_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"80\">\
+      <text x=\"10\" y=\"40\" font-family=\"Wingdings\" font-size=\"24\">AQ&#xF041;C</text>\
+    </svg>";
+    let no_dev = import_svg_bytes_with_fonts(wingdings_svg.as_bytes(), "wd.svg", &limits, &cancel, Some(&without_device)).unwrap();
+    let (_, story, _, result) = first_text_item(&no_dev.document);
+    assert_eq!(&*story.text, "AQ\u{F041}C");
+    let result = result.expect("composed result");
+    let catalogs: Vec<Option<&str>> = result.faces.iter().map(|f| f.descriptor.catalog.as_deref()).collect();
+    assert!(catalogs.contains(&Some("noto-sans-symbols-2")), "{catalogs:?}");
+    assert!(catalogs.contains(&Some("noto-color-emoji")), "{catalogs:?}");
+    assert!(!catalogs.contains(&Some("arimo")), "{catalogs:?}");
+    let edit_map = layer_text::EditMap::from_result(story, result);
+    assert_eq!(edit_map.grapheme_boundaries, vec![0, 1, 2, 5, 6]);
+    assert!(!edit_map.selection_shapes(0, story.text.len() as u64).is_empty());
+
+    for (family, raw_xml, expected_raw, expected_catalog) in [
+        ("Wingdings 2", "P&#xF052;", "P\u{F052}", "noto-sans-symbols-2"),
+        ("Wingdings 3", "D&#xF044;", "D\u{F044}", "noto-sans-symbols-2"),
+        ("Webdings", "a&#xF061;", "a\u{F061}", "noto-sans-symbols-2"),
+        ("Symbol", "ab&#xF061;&#xF0AE;", "ab\u{F061}\u{F0AE}", "tinos"),
+        ("Arimo, Wingdings", "AQ", "AQ", "arimo"),
+    ] {
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"80\">\
+               <text x=\"10\" y=\"40\" font-family=\"{family}\" font-size=\"24\">{raw_xml}</text>\
+             </svg>"
+        );
+        let out = import_svg_bytes_with_fonts(svg.as_bytes(), "sym.svg", &limits, &cancel, Some(&without_device)).unwrap();
+        let (_, s, _, r) = first_text_item(&out.document);
+        assert_eq!(&*s.text, expected_raw, "{family}");
+        let r = r.expect("composed result");
+        assert!(
+            r.faces.iter().any(|f| f.descriptor.catalog.as_deref() == Some(expected_catalog)),
+            "{family}: {:?}",
+            r.faces,
+        );
+    }
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

@@ -1,12 +1,20 @@
-use crate::analyze::Paragraph;
+use crate::analyze::{Paragraph, script_to_tag4};
 use crate::fonts::resolve_effective_style;
+use crate::symbol_encoding::SymbolEncoding;
 use icu_properties::{
     CodePointMapData,
-    props::{GeneralCategory, NumericType, VerticalOrientation},
+    props::{GeneralCategory, NumericType, Script, VerticalOrientation},
 };
 use layer_core::authored::text::{
     DigitStyle, GlyphOrientation, Story, TextCase, WritingMode,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolMode {
+    None,
+    Device,
+    Map(SymbolEncoding),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedOrientation {
@@ -209,6 +217,7 @@ pub fn build_display_chars(
     para: &Paragraph,
     shrink: f64,
     use_small_caps_fallback: &impl Fn(usize) -> bool,
+    symbol_mode: &impl Fn(usize) -> SymbolMode,
 ) -> Vec<DisplayChar> {
     let writing = story.writing.unwrap_or(WritingMode::HorizontalTb);
     let mut out = Vec::with_capacity(para.scalars.len());
@@ -223,44 +232,59 @@ pub fn build_display_chars(
         let eff = resolve_effective_style(style, shrink, None);
         let digits = style.digits.unwrap_or(DigitStyle::AsTyped);
         let orient_pref = style.orientation.unwrap_or(GlyphOrientation::Mixed);
-        let orientation = vertical_orientation_for(row.ch, orient_pref, writing);
+        let sym = symbol_mode(row.char_style);
 
         mapped_buf.clear();
         let mut reduced_small_cap = false;
 
-        if row.is_tab || row.is_hard_break || row.is_control {
+        if row.is_tab || row.is_hard_break {
             mapped_buf.push(row.ch);
         } else {
-            match eff.display_case {
-                TextCase::Normal => mapped_buf.push(row.ch),
-                TextCase::Uppercase => map_char_uppercase(row.ch, &eff.language, &mut mapped_buf),
-                TextCase::Lowercase => {
-                    map_char_lowercase(row.ch, &eff.language, &para.scalars, s_idx, &mut mapped_buf)
-                }
-                TextCase::Capitalize => {
-                    if !in_word_cased && is_cased_letter(row.ch) {
-                        map_char_uppercase(row.ch, &eff.language, &mut mapped_buf);
-                        in_word_cased = true;
-                    } else {
-                        if is_cased_letter(row.ch) {
+            match sym {
+                SymbolMode::Device => mapped_buf.push(row.ch),
+                SymbolMode::Map(enc) => mapped_buf.push(enc.map_char(row.ch)),
+                SymbolMode::None if row.is_control => mapped_buf.push(row.ch),
+                SymbolMode::None => match eff.display_case {
+                    TextCase::Normal => mapped_buf.push(row.ch),
+                    TextCase::Uppercase => map_char_uppercase(row.ch, &eff.language, &mut mapped_buf),
+                    TextCase::Lowercase => {
+                        map_char_lowercase(row.ch, &eff.language, &para.scalars, s_idx, &mut mapped_buf)
+                    }
+                    TextCase::Capitalize => {
+                        if !in_word_cased && is_cased_letter(row.ch) {
+                            map_char_uppercase(row.ch, &eff.language, &mut mapped_buf);
                             in_word_cased = true;
+                        } else {
+                            if is_cased_letter(row.ch) {
+                                in_word_cased = true;
+                            }
+                            mapped_buf.push(row.ch);
                         }
-                        mapped_buf.push(row.ch);
                     }
-                }
-                TextCase::SmallCaps => {
-                    if row.ch.is_lowercase() && use_small_caps_fallback(row.char_style) {
-                        map_char_uppercase(row.ch, &eff.language, &mut mapped_buf);
-                        reduced_small_cap = true;
-                    } else {
-                        mapped_buf.push(row.ch);
+                    TextCase::SmallCaps => {
+                        if row.ch.is_lowercase() && use_small_caps_fallback(row.char_style) {
+                            map_char_uppercase(row.ch, &eff.language, &mut mapped_buf);
+                            reduced_small_cap = true;
+                        } else {
+                            mapped_buf.push(row.ch);
+                        }
                     }
-                }
+                },
             }
         }
 
         for (exp_i, &ch) in mapped_buf.iter().enumerate() {
-            let final_ch = map_digit_style(ch, digits);
+            let final_ch = if sym == SymbolMode::None {
+                map_digit_style(ch, digits)
+            } else {
+                ch
+            };
+            let orientation = vertical_orientation_for(final_ch, orient_pref, writing);
+            let script_tag = if sym != SymbolMode::None && final_ch != row.ch {
+                script_to_tag4(CodePointMapData::<Script>::new().get(final_ch))
+            } else {
+                row.script_tag
+            };
             out.push(DisplayChar {
                 ch: final_ch,
                 original_ch: row.ch,
@@ -271,7 +295,7 @@ pub fn build_display_chars(
                 story_end: row.story_end,
                 char_style: row.char_style,
                 bidi_level: row.bidi_level,
-                script_tag: row.script_tag,
+                script_tag,
                 orientation,
                 reduced_small_cap,
                 is_tab: row.is_tab,

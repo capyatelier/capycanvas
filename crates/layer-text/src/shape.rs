@@ -10,12 +10,13 @@ use crate::bold::ADVANCE_EM;
 use crate::combine::{
     CombinedCell, CombinedSubUnit, is_punctuation_only_str, resolve_upright_combined_ranges,
 };
-use crate::display::{DisplayChar, ResolvedOrientation, build_display_chars};
+use crate::display::{DisplayChar, ResolvedOrientation, SymbolMode, build_display_chars};
 use crate::fonts::{
     EffectiveRunStyle, FaceLookup, FontSession, InstantiatedFace, LoadedFace,
     digest_matches_library_candidate, face_covers_sequence, face_draws_in_color, instantiate_font,
     is_empty_allowed_codepoint, is_nerd_font_icon_pua, resolve_effective_style,
 };
+use crate::symbol_encoding::SymbolEncoding;
 use crate::treat::span_requires_ligature_split;
 use harfrust::{
     Buffer, BufferFlags, ClusterLevel, Direction, Feature, Font, Script, ShapeOptions, ShaperFont,
@@ -231,9 +232,17 @@ fn compute_joining_edges(display: &[DisplayChar]) -> Vec<(bool, bool)> {
     edges
 }
 
-fn detect_presentation(para: &Paragraph, display: &[DisplayChar], start: usize, end: usize) -> GlyphPresentation {
+fn detect_presentation(
+    para: &Paragraph,
+    display: &[DisplayChar],
+    start: usize,
+    end: usize,
+    symbol_mode: SymbolMode,
+) -> GlyphPresentation {
     let first = display[start].ch;
-    if is_nerd_font_icon_pua(first) {
+    if is_nerd_font_icon_pua(first)
+        && !(symbol_mode == SymbolMode::Device && matches!(u32::from(first), 0xF020..=0xF0FF))
+    {
         return GlyphPresentation::Icon;
     }
     let mut has_fe0f = false;
@@ -260,7 +269,9 @@ fn detect_presentation(para: &Paragraph, display: &[DisplayChar], start: usize, 
         if row.is_region_indicator {
             region_count += 1;
         }
-        if row.is_emoji_presentation {
+        if row.is_emoji_presentation
+            || (dc.ch != dc.original_ch && crate::analyze::is_emoji_by_itself(dc.ch))
+        {
             is_emoji_default = true;
         }
     }
@@ -816,6 +827,7 @@ pub fn shape_paragraph_inner(
     let mut style_primary_faces: Vec<Option<(Arc<LoadedFace>, MatchReason)>> =
         vec![None; story.chars.len()];
     let mut style_has_smcp = vec![false; story.chars.len()];
+    let mut style_symbol_mode = vec![SymbolMode::None; story.chars.len()];
     let used_styles: BTreeSet<usize> = para.scalars.iter().map(|s| s.char_style).collect();
     for &c_idx in &used_styles {
         let style = &story.chars[c_idx];
@@ -823,6 +835,10 @@ pub fn shape_paragraph_inner(
         let desc = story
             .fonts
             .get(eff.face_index)
+            .ok_or(ComposeError::InvalidStory("Run font index out of bounds"))?;
+        let asked = story
+            .fonts
+            .get(style.face as usize)
             .ok_or(ComposeError::InvalidStory("Run font index out of bounds"))?;
         let query = Query {
             descriptor: desc.clone(),
@@ -853,6 +869,18 @@ pub fn shape_paragraph_inner(
             }
             FaceLookup::Missing => {}
         }
+        if let Some(enc) = SymbolEncoding::for_descriptor(asked) {
+            let has_device = !eff.is_stand_in
+                && style_primary_faces[c_idx]
+                    .as_ref()
+                    .is_some_and(|(loaded, _)| loaded.origin == FontOrigin::Device);
+            style_symbol_mode[c_idx] = if has_device {
+                SymbolMode::Device
+            } else {
+                SymbolMode::Map(enc)
+            };
+            style_has_smcp[c_idx] = false;
+        }
     }
 
     let combined_ranges = resolve_upright_combined_ranges(story, para);
@@ -862,7 +890,13 @@ pub fn shape_paragraph_inner(
             .any(|cr| story_start >= cr.story_start && story_end <= cr.story_end)
     };
 
-    let display = build_display_chars(story, para, shrink, &|c_idx| !style_has_smcp[c_idx]);
+    let display = build_display_chars(
+        story,
+        para,
+        shrink,
+        &|c_idx| !style_has_smcp[c_idx],
+        &|c_idx| style_symbol_mode[c_idx],
+    );
     work.charge_scalars(display.len() as u64)?;
     if work.is_cancelled() {
         return Ok(ShapeOutcome::Cancelled);
@@ -910,7 +944,7 @@ pub fn shape_paragraph_inner(
         let eff = resolve_effective_style(style, shrink, None);
         let desc = &story.fonts[eff.face_index];
         let seq: String = display[gs..ge].iter().map(|d| d.ch).collect();
-        let pres = detect_presentation(para, &display, gs, ge);
+        let pres = detect_presentation(para, &display, gs, ge, style_symbol_mode[first_dc.char_style]);
 
         let mut picked: Option<(Arc<LoadedFace>, MatchReason)> = None;
         let group_story_start = first_dc.story_start;

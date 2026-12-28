@@ -735,3 +735,47 @@ fn words_under_an_attached_filter_stay_live() {
     assert_eq!(type_layers(&file).len(), 1);
     assert_eq!(losses(&analysis), [ExportTextLoss::Filters]);
 }
+
+#[test]
+fn legacy_symbol_fonts_keep_raw_letters_font_name_and_kerning_through_psd_round_trip() {
+    for (font, raw) in [
+        ("Wingdings-Regular", "AQ\u{F041}\u{F020}C"),
+        ("Wingdings2", "P\u{F052}"),
+        ("Wingdings3", "D\u{F044}"),
+        ("Webdings", "a\u{F061}"),
+        ("SymbolMT", "ab\u{F061}\u{F0AE}"),
+    ] {
+        let mut text = words(raw);
+        text.runs[0].1.font = font.into();
+        text.end_style.font = font.into();
+        text.kerns.push((1, -40));
+
+        let artwork = opened(&text).document.artwork;
+        let (story, ..) = editable(text_item(&artwork));
+        assert_eq!(&*story.text, raw, "{font}");
+        assert_eq!(story.fonts[0].postscript.as_deref(), Some(font));
+        let pair = story.spans.iter().find_map(|s| match &s.body {
+            SpanBody::Pair(pair) => Some((s.range, pair.seam, pair.kern)),
+            _ => None,
+        });
+        assert_eq!(
+            pair,
+            Some((
+                layer_core::authored::text::TextRange::new(0, raw.chars().take(2).map(char::len_utf8).sum::<usize>() as u64),
+                1,
+                Some(Length::em(-0.04)),
+            )),
+            "{font} kern seam"
+        );
+
+        let (file, _) = exported(&artwork);
+        let [out_text] = &type_layers(&file)[..] else { panic!("one type layer") };
+        assert_eq!(out_text.text, raw, "{font} round-trip text");
+        assert_eq!(out_text.runs[0].1.font, font, "{font} round-trip font");
+        assert_eq!(out_text.kerns, text.kerns, "{font} round-trip kerns");
+
+        let reopened = default_import(&file.to_bytes().unwrap()).document.artwork;
+        let (re_story, ..) = editable(text_item(&reopened));
+        assert_eq!(story.canonical_encode().unwrap(), re_story.canonical_encode().unwrap(), "{font} story bytes");
+    }
+}
