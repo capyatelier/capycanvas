@@ -60,7 +60,7 @@ impl PreviewTip {
             }
             return None;
         }
-        let now = if input.ending.is_some() {
+        let now = if input.ending.is_some() || input.boundary {
             input.real.last()?.elapsed_micros
         } else {
             input.now

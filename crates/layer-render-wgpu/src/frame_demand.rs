@@ -372,6 +372,7 @@ impl WgpuRasterizer {
             emit("liquify sources", self.liquify_sources_due().then_some(Runnable))?;
             emit("watercolor", self.wet.demand())?;
             emit("stamp display", self.stamp.display_dirty().then_some(Runnable))?;
+            emit("raster backing", (!self.raster_ready()).then_some(Blocked(Input::Name)))?;
             emit("stamp backing", self.stamp.backing_pending().then_some(Blocked(Input::Name)))
         })().is_break()
     }

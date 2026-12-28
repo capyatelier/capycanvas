@@ -5420,3 +5420,97 @@ fn a_lift_replaying_a_restored_wash_needs_ordinary_admission() {
     r.end_frame_memory();
     assert_eq!(permission, Some(false), "the restored lift injects a contact and must use ordinary admission");
 }
+
+#[test]
+fn a_watercolor_stroke_lifted_while_wash_work_is_open_wakes_and_commits_on_frame_demand() {
+    use crate::test_support::{pen, view};
+    use layer_core::BrushStabilization;
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenPhase, SampleFlags, ViewTransform, input_queue};
+    use layer_render::FrameDemand;
+
+    let extent = [1024, 1024];
+    let doc = paint_document(extent, "waiting watercolor lift");
+    let owner = crate::layer_tests::placement::occurrence_id(&doc);
+    let mut renderer = pinned_renderer(doc.composition().color).unwrap();
+    let (signal, woken) = std::sync::mpsc::channel();
+    renderer.set_preparation_wake(Arc::new(move || { let _ = signal.send(()); }));
+    let (mut input, consumer) = input_queue(128);
+    let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+    engine.set_active_layer(owner).unwrap();
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 120.;
+    brush.stabilization = BrushStabilization { strength: 0., pressure_smoothing: 0., ..brush.stabilization };
+    engine.set_brush(brush).unwrap();
+
+    let mut t_ns = 1_000_000_000u64;
+    let mut seq = 1u64;
+    let push = |input: &mut layer_engine::InputProducer<layer_engine::PenEvent>, seq: &mut u64, phase: PenPhase, pos: [f32; 2], ts: u64| {
+        let mut ev = pen(*seq, phase, pos, SampleFlags::PRIMARY);
+        *seq += 1;
+        ev.timestamp_ns = ts;
+        input.push(ev).unwrap();
+    };
+    let drive_demand = |engine: &mut CanvasEngine<WgpuRasterizer>, t_ns: &mut u64, done: &dyn Fn(&CanvasEngine<WgpuRasterizer>) -> bool| {
+        let deadline = Instant::now() + DEADLINE;
+        while !done(engine) {
+            assert!(
+                Instant::now() < deadline,
+                "engine hung while waiting on frame_demand={:?} wash_work={} settling={} terms={:?}",
+                engine.frame_demand(),
+                engine.backend().wash_work.is_some(),
+                engine.backend().settling.is_some(),
+                engine.backend().outstanding_terms(),
+            );
+            while woken.try_recv().is_ok() {}
+            match engine.frame_demand() {
+                FrameDemand::Animate | FrameDemand::Work => {
+                    *t_ns += 16_666_667;
+                    engine.render_frame_for(*t_ns, *t_ns + 16_666_667).unwrap();
+                }
+                FrameDemand::Wait => {
+                    woken
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("engine parked on Wait with no wake");
+                }
+                FrameDemand::WaitUntil(at) => {
+                    let wait = at.saturating_duration_since(Instant::now()).min(deadline.saturating_duration_since(Instant::now()));
+                    let _ = woken.recv_timeout(wait);
+                }
+            }
+        }
+    };
+
+    engine.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
+    push(&mut input, &mut seq, PenPhase::Down, [120., 200.], t_ns + 8_000_000);
+    push(&mut input, &mut seq, PenPhase::Move, [260., 200.], t_ns + 16_000_000);
+    push(&mut input, &mut seq, PenPhase::Up, [320., 200.], t_ns + 24_000_000);
+    drive_demand(&mut engine, &mut t_ns, &|e| {
+        e.metrics().committed_strokes >= 1 && !e.has_active_stroke() && !e.has_pending_input() && e.backend().can_capture_raster()
+    });
+
+    for _ in 0..11 {
+        engine.backend_mut().wash_budget.observe(u64::MAX / 4, 1., STEP_PERIOD.as_nanos() as u64);
+    }
+    t_ns += 50_000_000;
+    push(&mut input, &mut seq, PenPhase::Down, [120., 500.], t_ns);
+    drive_demand(&mut engine, &mut t_ns, &|e| e.has_active_stroke() && !e.has_pending_input() && e.backend().can_capture_raster());
+
+    t_ns += 8_000_000;
+    push(&mut input, &mut seq, PenPhase::Move, [420., 500.], t_ns);
+    t_ns += 16_666_667;
+    engine.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
+    assert!(
+        engine.backend().wash_work.is_some() && !engine.backend().can_capture_raster(),
+        "the watercolor move at floor wash budget must leave wash_work open before pen-up",
+    );
+    t_ns += 8_000_000;
+    push(&mut input, &mut seq, PenPhase::Up, [420., 500.], t_ns);
+    assert!(engine.has_active_stroke() && engine.has_pending_input());
+    assert_ne!(engine.frame_demand(), FrameDemand::Animate, "waiting pen-up while wash_work is open must not ask for Animate");
+
+    drive_demand(&mut engine, &mut t_ns, &|e| {
+        e.metrics().committed_strokes >= 2 && !e.has_active_stroke() && !e.has_pending_input()
+    });
+    assert!(engine.backend().wash_work.is_none());
+}

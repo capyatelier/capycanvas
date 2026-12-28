@@ -887,3 +887,266 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
         "untapered pen stroke keeps dropping speculative stamp preview under frame_pace pressure"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn waiting_pen_up_paintbrush_keeps_end_dab_visible_with_frame_in_flight() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob};
+    use layer_render::{CanvasRenderer, FrameDemand, FramePacket, HostImage, ReadySubmission, SubmissionTurn};
+
+    struct HeldStampPublication {
+        inner: WgpuRasterizer,
+        hold_next: bool,
+        held: Option<(RasterRevision, RasterRevision, Option<RasterTile>)>,
+    }
+
+    impl HeldStampPublication {
+        fn sync_held(&mut self) {
+            let color = self.inner.document_color();
+            if let Some((engine_rev, private_rev, pending_tile)) = &mut self.held
+                && pending_tile.is_none()
+                && private_rev.try_data().is_some()
+            {
+                let tile = RasterTile::pending(RasterPlane::Color.descriptor(color));
+                let mut tiles = BTreeMap::new();
+                tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile.clone());
+                engine_rev.publish(Ok(RasterData { tiles: tiles.into(), watercolor: None })).unwrap();
+                *pending_tile = Some(tile);
+            }
+        }
+
+        fn release_held(&mut self) {
+            if let Some((_, _, Some(tile))) = self.held.take() {
+                let desc = tile.descriptor();
+                let blob = TileBlob::encode(desc, &vec![0; desc.byte_len([layer_core::raster::TILE_SIZE; 2]).unwrap()]).unwrap();
+                tile.publish(Ok(blob)).unwrap();
+            }
+        }
+
+        fn map_stamp_publication(
+            &mut self,
+            stamp_publication: Option<(layer_core::SourceTarget, &RasterRevision)>,
+        ) -> Option<(layer_core::SourceTarget, RasterRevision)> {
+            let (target, rev) = stamp_publication?;
+            if let Some((engine_rev, private_rev, _)) = &self.held
+                && engine_rev.identity() == rev.identity()
+            {
+                return Some((target, private_rev.clone()));
+            }
+            if self.hold_next {
+                self.hold_next = false;
+                let private_rev = RasterRevision::pending();
+                self.held = Some((rev.clone(), private_rev.clone(), None));
+                return Some((target, private_rev));
+            }
+            Some((target, rev.clone()))
+        }
+    }
+
+    impl CanvasRenderer for HeldStampPublication {
+        type Error = GpuRasterError;
+        fn wet_status(&mut self) -> layer_render::WetStatus { self.inner.wet_status() }
+        fn end_wash(&mut self, target: layer_core::SourceTarget, pending: layer_core::raster::RasterIdentity) { self.inner.end_wash(target, pending); }
+        fn set_display_rate(&mut self, hertz: u32) { self.inner.set_display_rate(hertz); }
+        fn is_preparation_pending(error: &Self::Error) -> bool { WgpuRasterizer::is_preparation_pending(error) }
+        fn is_memory_refusal(error: &Self::Error) -> bool { WgpuRasterizer::is_memory_refusal(error) }
+        fn document_color(&self) -> layer_core::color::DocumentColor { self.inner.document_color() }
+        fn supports_tiled_sources(&self) -> bool { self.inner.supports_tiled_sources() }
+        fn supports_raster_damage(&self) -> bool { self.inner.supports_raster_damage() }
+        fn take_paint_timing(&self) -> Option<(u64, f64, bool)> { self.inner.take_paint_timing() }
+        fn evaluation_context(&self) -> layer_core::authored::EvaluationContext { self.inner.evaluation_context() }
+        fn seed_evaluation_context(&mut self, context: layer_core::authored::EvaluationContext) { self.inner.seed_evaluation_context(context); }
+        fn poll_pending(&mut self, view: layer_render::ViewState) -> Result<(), Self::Error> {
+            let result = self.inner.poll_pending(view);
+            self.sync_held();
+            result
+        }
+        fn has_pending_submission(&self) -> bool { self.inner.has_pending_submission() }
+        fn set_stamp_display(&mut self, display: layer_render::StampDisplay) { self.inner.set_stamp_display(display); }
+        fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) { self.inner.set_live_edit_frame(frame); }
+        fn set_scene_preview_active(&mut self, active: bool) { self.inner.set_scene_preview_active(active); }
+        fn set_shared_dabs(&mut self, dabs: Option<Arc<[layer_render::Dab]>>) { self.inner.set_shared_dabs(dabs); }
+        fn set_ink(&mut self, ink: layer_render::InkFrame) { self.inner.set_ink(ink); }
+        fn expedite_pending_merge(&mut self) { self.inner.expedite_pending_merge(); }
+        fn cancel_active_stamp(&mut self, target: layer_core::SourceTarget, stroke_id: layer_core::StrokeId) { self.inner.cancel_active_stamp(target, stroke_id); }
+        fn next_frame(&self) -> FrameDemand { self.inner.next_frame() }
+        fn waits_for_frame_slot(&self) -> bool { self.inner.waits_for_frame_slot() }
+        fn can_submit(&self) -> bool { self.inner.can_submit() }
+        fn can_capture_raster(&self) -> bool { self.inner.can_capture_raster() }
+        fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> SubmissionTurn<Self::Error> {
+            let mapped = self.map_stamp_publication(packet.stamp_publication);
+            let mapped_packet = FramePacket {
+                stamp_publication: mapped.as_ref().map(|(target, rev)| (*target, rev)),
+                ..packet
+            };
+            self.inner.submission_turn(mapped_packet, preview)
+        }
+        fn submit_ready(&mut self, ready: ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+            let mapped = self.map_stamp_publication(packet.stamp_publication);
+            let mapped_packet = FramePacket {
+                stamp_publication: mapped.as_ref().map(|(target, rev)| (*target, rev)),
+                ..packet
+            };
+            let result = self.inner.submit_ready(ready, mapped_packet);
+            self.sync_held();
+            result
+        }
+        fn set_selection_outline(&mut self, selection: Option<&layer_core::Selection>) -> Result<(), Self::Error> { self.inner.set_selection_outline(selection) }
+        fn set_transform_preview(&mut self, preview: Option<&layer_render::TransformPreview>) -> Result<(), Self::Error> { self.inner.set_transform_preview(preview) }
+        fn set_vector_selection(&mut self, selection: Option<&layer_core::authored::VectorItemSelection>) { self.inner.set_vector_selection(selection); }
+        fn set_working_layer(&mut self, layer: Option<layer_core::authored::OccurrenceHandle>) { self.inner.set_working_layer(layer); }
+        fn prepare_liquify(&mut self, targets: Vec<layer_core::SourceTarget>) { self.inner.prepare_liquify(targets); }
+        fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), Self::Error> { self.inner.resize_surface(width, height) }
+        fn prepare_asset(&mut self, asset: &layer_core::AssetId, image: HostImage<'_>) -> Result<(), Self::Error> { self.inner.prepare_asset(asset, image) }
+        fn prepare_project_asset(&mut self, asset: &layer_core::AssetId, source: layer_core::ProjectAsset) -> Result<(), Self::Error> { self.inner.prepare_project_asset(asset, source) }
+        fn release_asset(&mut self, asset: &layer_core::AssetId) { self.inner.release_asset(asset); }
+        fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> { self.inner.submit(packet) }
+    }
+
+    let extent = [1024u32, 768];
+    let mut doc = paint_document(extent, "waiting-pen-up-paintbrush");
+    let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+    doc.apply(select).unwrap();
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 160.0;
+    brush.taper.mode = TaperMode::Off;
+    brush.color_rgba_linear = [0.1, 0.25, 0.9, 1.0];
+
+    let mut r = crate::memory::memory_tests::renderer(
+        doc.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() },
+    )
+    .unwrap();
+    r.startup = Some(crate::startup::Startup::new(r.compilation.clone()).unwrap());
+    r.set_preparation_wake(Arc::new(|| {}));
+    let (mut input, consumer) = input_queue(512);
+    let mut e = CanvasEngine::new(
+        HeldStampPublication { inner: r, hold_next: false, held: None },
+        doc,
+        consumer,
+        view(extent),
+        ViewTransform::IDENTITY,
+    )
+    .unwrap();
+    e.set_brush(brush.clone()).unwrap();
+    let document = e.document().clone();
+    e.backend_mut().inner.prepare_startup(&document, &brush, false).unwrap();
+    wait_until("paintbrush pipelines ready", || {
+        e.backend().inner.drive_shader_compilation();
+        if e.backend_mut().inner.poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
+    });
+    e.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
+    wait_until("engine initial settle", || {
+        e.render_frame().unwrap();
+        e.backend_mut().inner.wait_idle().unwrap();
+        if e.frame_demand() == FrameDemand::Wait { Ok(()) } else { Err(e.frame_demand()) }
+    });
+
+    let push_sample = |input: &mut InputProducer<PenEvent>, seq: &mut u64, phase: PenPhase, timestamp_ns: u64, pos: [f32; 2], pressure: f32| {
+        input
+            .push(PenEvent {
+                device_id: 2,
+                timestamp_ns,
+                pressure,
+                tool: layer_engine::ToolKind::Pen,
+                ..crate::test_support::pen(*seq, phase, pos, SampleFlags::PRIMARY)
+            })
+            .unwrap();
+        *seq += 1;
+    };
+
+    let mut seq = 1u64;
+    let mut t_ns = 1_000_000_000u64;
+    e.backend_mut().hold_next = true;
+    push_sample(&mut input, &mut seq, PenPhase::Down, t_ns, [120., 160.], 0.8);
+    t_ns += 8_000_000;
+    push_sample(&mut input, &mut seq, PenPhase::Move, t_ns, [240., 160.], 0.8);
+    t_ns += 8_000_000;
+    push_sample(&mut input, &mut seq, PenPhase::Up, t_ns, [360., 160.], 0.1);
+    wait_until("stroke 1 merges and waits unbacked", || {
+        t_ns += 16_000_000;
+        e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+        e.backend_mut().inner.wait_idle().unwrap();
+        if e.backend().held.as_ref().is_some_and(|(_, private_rev, tile)| tile.is_some() && private_rev.host_backed())
+            && !e.has_active_stroke()
+        {
+            Ok(())
+        } else {
+            Err("merging")
+        }
+    });
+
+    t_ns += 500_000_000;
+    for i in 0..=20u64 {
+        let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+        t_ns += 4_000_000;
+        let x = 160. + 28. * i as f32;
+        let p = if i < 16 { 0.85 } else { 0.85 - 0.12 * (i - 15) as f32 };
+        push_sample(&mut input, &mut seq, phase, t_ns, [x, 420.], p);
+        if i % 3 == 2 {
+            e.backend_mut().inner.wait_idle().unwrap();
+            e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+        }
+    }
+    t_ns += 4_000_000;
+    push_sample(&mut input, &mut seq, PenPhase::Up, t_ns, [720., 420.], 0.0);
+    assert_eq!(e.frame_demand(), FrameDemand::Animate, "one frame with held_preview is due after Up reaches head");
+    e.backend_mut().inner.wait_idle().unwrap();
+    e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+    e.backend_mut().inner.wait_idle().unwrap();
+    assert_ne!(e.frame_demand(), FrameDemand::Animate, "engine stops animating once the waiting pen-up frame is drawn");
+    wait_until("backend settles to Wait while pen-up waits", || {
+        let demand = e.frame_demand();
+        assert_ne!(demand, FrameDemand::Animate, "waiting pen-up must stay off Animate");
+        if demand == FrameDemand::Wait {
+            return Ok(());
+        }
+        t_ns += 16_000_000;
+        e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+        e.backend_mut().inner.wait_idle().unwrap();
+        Err(e.backend().inner.outstanding_terms())
+    });
+    assert!(e.backend().inner.stamp.has_preview(), "waiting pen-up draws the unfinalized end dab");
+    let expected = e.backend_mut().inner.readback_srgb_rgba8().unwrap();
+
+    let inner = &mut e.backend_mut().inner;
+    inner.wait_idle().unwrap();
+    inner.frame_pace.pin(
+        crate::frame_pace::FASTEST_INTERVAL_MS,
+        [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
+    );
+    let pending = submission::CommandEncoder::new(&inner.device, &Default::default());
+    inner.frame_pace.start(&inner.device, &inner.queue);
+    inner.frame_pace.begin(true);
+    inner.frame_pace.submitted(&pending, web_time::Instant::now(), 0, false);
+    assert!(!inner.frame_pace.allow_stamp_preview());
+
+    t_ns += 16_666_667;
+    e.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
+    assert!(!e.backend().inner.frame_pace.allow_stamp_preview());
+    drop(pending);
+    e.backend_mut().inner.wait_idle().unwrap();
+    assert!(e.backend().inner.stamp.has_preview(), "waiting pen-up end dab must stay visible while a frame is in flight");
+    let during = e.backend_mut().inner.readback_srgb_rgba8().unwrap();
+    assert_eq!(during, expected, "waiting pen-up pixels stay identical when frame_pace closes speculative previews");
+    wait_until("backend returns to Wait after in-flight redraw", || {
+        let demand = e.frame_demand();
+        assert_ne!(demand, FrameDemand::Animate, "waiting pen-up stays off Animate after redraw");
+        if demand == FrameDemand::Wait {
+            return Ok(());
+        }
+        t_ns += 16_666_667;
+        e.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
+        e.backend_mut().inner.wait_idle().unwrap();
+        Err(e.backend().inner.outstanding_terms())
+    });
+
+    e.backend_mut().release_held();
+    assert_eq!(e.frame_demand(), FrameDemand::Work, "publishing stroke 1 wakes the waiting pen-up without new input");
+    wait_until("stroke 2 commits on wake", || {
+        t_ns += 16_666_667;
+        e.render_frame_for(t_ns, t_ns + 16_666_667).unwrap();
+        e.backend_mut().inner.wait_idle().unwrap();
+        if !e.has_active_stroke() && !e.has_pending_input() { Ok(()) } else { Err("waiting") }
+    });
+}

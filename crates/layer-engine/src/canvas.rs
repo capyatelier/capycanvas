@@ -41,6 +41,7 @@ struct PreparedFrame {
     shared_dabs: Option<Arc<[Dab]>>,
     live_work: u64,
     ink: Option<InkMark>,
+    waiting_up: bool,
 }
 
 const TRANSFORM_HISTORY: usize = 16;
@@ -173,6 +174,7 @@ struct ActiveStroke {
     selection_version: Option<layer_core::raster::ContentStamp>,
     damage: Rect,
     wet: frame_steps::WetPending,
+    waiting_up_shown: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1845,6 +1847,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.live_edit.has_ready_pending_original()
             || self.batches.iter().any(raster_edit_batch)
     }
+    fn pen_up_blocked(&self) -> bool {
+        self.input.peek().is_some_and(|event| original_up(&event))
+            && (!self.backend.can_capture_raster() || self.stamp_journal.has_unpublished())
+    }
+    fn pen_up_waiting(&self) -> bool {
+        self.pen_up_blocked()
+            && self.active_stroke.as_ref().is_none_or(|active| active.waiting_up_shown)
+    }
     pub fn frame_demand(&self) -> layer_render::FrameDemand {
         use layer_render::FrameDemand;
         let backend = self.backend.next_frame();
@@ -1858,7 +1868,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 backend
             };
         }
-        let engine = if self.has_pending_input() || self.has_active_stroke() || self.plays_effects() || self.wet.flowing() {
+        let engine = if !self.capture_pending()
+            && (!self.pen_up_waiting() && (self.has_pending_input() || self.has_active_stroke())
+                || self.plays_effects()
+                || self.wet.flowing())
+        {
             FrameDemand::Animate
         } else if self.document_edits_queued() || (self.can_park() && self.editor.memory_report_pending()) {
             FrameDemand::Work
@@ -3525,7 +3539,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         });
         let (steps, live_work) = self.plan_frame_steps();
         let ink = self.preview_ink.take();
-        self.submit_prepared_frame(PreparedFrame { reset: rebuilt, time, steps, held: false, shared_dabs: None, live_work, ink })
+        let waiting_up = self.pen_up_blocked();
+        self.submit_prepared_frame(PreparedFrame { reset: rebuilt, time, steps, held: false, shared_dabs: None, live_work, ink, waiting_up })
     }
 
     fn current_frame_grant(&self) -> u64 {
@@ -3707,7 +3722,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if result.is_ok() && !commit_rasters {
             self.restore_rasters.clear();
             self.pending_frame = Some(PreparedFrame {
-                reset: false, time: frame.time, steps: step.unwrap().2, held: false, shared_dabs, live_work: 0, ink: frame.ink,
+                reset: false, time: frame.time, steps: step.unwrap().2, held: false, shared_dabs, live_work: 0, ink: frame.ink, waiting_up: frame.waiting_up,
             });
             if let Some(live) = self.live_edit.frame_tag {
                 if live.mode == layer_render::LiveEditFrameMode::Preview {
@@ -3718,7 +3733,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
             return Ok(());
         }
-        if result.is_ok() { self.carry_stroke_dabs(); }
+        if result.is_ok() {
+            self.carry_stroke_dabs();
+            if let Some(active) = self.active_stroke.as_mut() {
+                active.waiting_up_shown = frame.waiting_up;
+            }
+        }
         self.dabs.clear();
         self.batches.clear();
         self.restore_rasters.clear();
@@ -4333,9 +4353,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             for _ in 0..INPUT_BATCH {
                 if self.finish_over_budget_contact()? {break;}
                 if self.active_stroke.is_some() && self.builder.real_points().len()>=MAX_CONTACT_POINTS {break;}
-                if self.input.peek().is_some_and(|event| original_up(&event))
-                    && (!self.backend.can_capture_raster() || self.stamp_journal.has_unpublished())
-                {
+                if self.pen_up_blocked() {
                     break;
                 }
                 if self.active_stroke.is_none()
@@ -4809,6 +4827,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     selection_version,
                     damage: Rect::EMPTY,
                     wet: frame_steps::WetPending::default(),
+                    waiting_up_shown: false,
                 };
                 self.active_stroke = Some(active);
                 self.hover_epoch = self.hover_epoch.wrapping_add(1);
@@ -4856,6 +4875,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let guided = self.active_stroke.as_ref().unwrap().ordered_context.guided;
                 self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })));
                 let active = self.active_stroke.as_mut().unwrap();
+                active.waiting_up_shown = false;
                 if !event.flags.contains(SampleFlags::PREDICTED) {
                     active.last_real_frame_ns = self.frame_clock_ns;
                 } else if !self.predicting_tools.contains(&event.tool) {
@@ -5194,7 +5214,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let active = self.active_stroke.as_mut().expect("stroke remains active");
             push_translated_batches(
                 active, &mut self.dabs, &mut self.batches, start,
-                DabBatchKind::Persistent, !active.persistent_started, None,
+                TranslatedBatch::Persistent, !active.persistent_started,
             );
             active.persistent_started = true;
             active.committed_chunk_dabs = active.committed_chunk_dabs.saturating_add(chunk_len);
@@ -5263,13 +5283,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.dabs.extend_from_slice(&self.pending_chunk_dabs);
         }
         if active.momentum.is_some() {
-            self.push_active_preview(start);
+            self.push_active_preview(start, boundary);
             return;
         }
         let latest = match self.builder.real_points().last().copied() {
             Some(point) => point,
             None => {
-                self.push_active_preview(start);
+                self.push_active_preview(start, boundary);
                 return;
             }
         };
@@ -5313,7 +5333,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             curve,
         };
         let source = active.tip.build(&self.dab_generator, input, start, &mut self.dabs);
-        self.push_active_preview(start);
+        self.push_active_preview(start, boundary);
         match source {
             Some(TipSource::Platform) => self.metrics.platform_prediction_frames = self.metrics.platform_prediction_frames.saturating_add(1),
             Some(TipSource::Engine) => self.metrics.engine_prediction_frames = self.metrics.engine_prediction_frames.saturating_add(1),
@@ -5321,7 +5341,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn push_active_preview(&mut self, start: usize) {
+    fn push_active_preview(&mut self, start: usize, awaiting_up: bool) {
         let active = self.active_stroke.as_ref().expect("stroke is active");
         if self.dabs.len() == start && !(active.persistent_started && active.style.execution == BrushExecution::Liquify) {
             return;
@@ -5330,9 +5350,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .iter()
             .rposition(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2])
             .map(|index| index as u32);
+        let stroke_start = !active.persistent_started;
+        let held = active.taper.is_some() || active.landing.is_some() || stroke_start || awaiting_up || self.pending_up.is_some();
         push_translated_batches(
             active, &mut self.dabs, &mut self.batches, start,
-            DabBatchKind::Preview, !active.persistent_started, preview_end,
+            TranslatedBatch::Preview { held, end: preview_end }, stroke_start,
         );
         if self.ink_observed && self.dabs.len() > start {
             let estimated = self.estimates.by_index.first().map(|&(index, _)| index);
@@ -5500,7 +5522,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let start = self.dabs.len();
                     self.dabs.extend_from_slice(&replay_dabs);
                     push_translated_batches(
-                        active, &mut self.dabs, &mut self.batches, start, DabBatchKind::Persistent, true, None,
+                        active, &mut self.dabs, &mut self.batches, start, TranslatedBatch::Persistent, true,
                     );
                 }
                 return;
@@ -6029,14 +6051,18 @@ fn push_translated_dabs(dabs: &mut Vec<Dab>, start: usize, count: usize, delta: 
     (first, damage_for_dabs(&dabs[first..]))
 }
 
+enum TranslatedBatch {
+    Persistent,
+    Preview { held: bool, end: Option<u32> },
+}
+
 fn push_translated_batches(
     active: &ActiveStroke,
     dabs: &mut Vec<Dab>,
     batches: &mut Vec<DabBatch>,
     start: usize,
-    kind: DabBatchKind,
+    batch_kind: TranslatedBatch,
     stroke_start: bool,
-    preview_end: Option<u32>,
 ) {
     let count = dabs.len() - start;
     let raw_damage = damage_for_dabs(&dabs[start..]);
@@ -6050,8 +6076,10 @@ fn push_translated_batches(
         .collect();
     let damage = translate_dabs_in_place(&mut dabs[start..start + count], active.primary_delta, raw_damage);
     let dab_count = count.min(u32::MAX as usize) as u32;
-    let held_preview = kind == DabBatchKind::Preview
-        && (active.taper.is_some() || active.landing.is_some() || stroke_start);
+    let (kind, held_preview, preview_end) = match batch_kind {
+        TranslatedBatch::Persistent => (DabBatchKind::Persistent, false, None),
+        TranslatedBatch::Preview { held, end } => (DabBatchKind::Preview, held, end),
+    };
     let mut emit = |target, style: &DabStyle, first: usize, damage| {
         push_batches(
             batches,
@@ -6650,11 +6678,11 @@ mod tests {
         engine.pending_chunk_dabs.clear();
         engine.batches.clear();
         engine.active_stroke.as_mut().unwrap().persistent_started = false;
-        engine.push_active_preview(0);
+        engine.push_active_preview(0, false);
         assert!(engine.batches.is_empty());
 
         engine.active_stroke.as_mut().unwrap().persistent_started = true;
-        engine.push_active_preview(0);
+        engine.push_active_preview(0, false);
         assert_eq!(engine.batches.len(), 1);
         assert_eq!(engine.batches[0].kind, DabBatchKind::Preview);
         assert_eq!(engine.batches[0].dab_count, 0);
@@ -6722,7 +6750,7 @@ mod tests {
         assert!(engine.liquify_preview.is_empty());
         engine.batches.clear();
 
-        engine.pending_frame = Some(PreparedFrame { reset: false, time: 0., steps: None, held: false, shared_dabs: None, live_work: 0, ink: None });
+        engine.pending_frame = Some(PreparedFrame { reset: false, time: 0., steps: None, held: false, shared_dabs: None, live_work: 0, ink: None, waiting_up: false });
         assert!(engine.preview_liquify(&slice, 0.4).is_err());
         assert!(engine.liquify_preview.is_empty());
         engine.pending_frame = None;
@@ -7251,6 +7279,7 @@ mod tests {
         operation_batches: Vec<(SourceTarget, u32, layer_core::Rect, bool)>,
         restored_rasters: Vec<(SourceTarget, u64)>,
         preview: Vec<Dab>,
+        preview_batches: Vec<(StrokeId, bool, bool, u32, Option<u32>)>,
         styles: Vec<DabStyle>,
         saw_reset: bool,
         transform: Option<layer_render::TransformPreview>,
@@ -7488,6 +7517,7 @@ mod tests {
                 }
             }
             self.preview.clear();
+            self.preview_batches.clear();
             self.styles.clear();
             let is_live_preview = self.live_edit_frame.is_some_and(|l| l.mode == layer_render::LiveEditFrameMode::Preview);
             let cells = match self.live_edit_frame {
@@ -7527,7 +7557,10 @@ mod tests {
                             batch.dab_count,
                         ));
                     }
-                    DabBatchKind::Preview if record_dabs => self.preview.extend_from_slice(dabs),
+                    DabBatchKind::Preview if record_dabs => {
+                        self.preview.extend_from_slice(dabs);
+                        self.preview_batches.push((batch.stroke_id, batch.stroke_start, batch.held_preview, batch.dab_count, batch.preview_end));
+                    }
                     DabBatchKind::Preview => {}
                 }
             }
@@ -19640,5 +19673,179 @@ mod tests {
         assert!(!eng.has_active_stroke());
         assert_eq!(eng.backend().persistent.len(), before_cancel);
         assert!(eng.backend().preview.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_pen_up_holds_its_end_steady_waits_for_publication_and_commits_on_wake() {
+        let publish_unbacked = |rev: &layer_core::raster::RasterRevision,
+                                color: layer_core::color::DocumentColor| {
+            let tile = layer_core::raster::RasterTile::pending(
+                layer_core::raster::RasterPlane::Color.descriptor(color),
+            );
+            let mut tiles = std::collections::BTreeMap::new();
+            tiles.insert(
+                layer_core::raster::TileKey {
+                    plane: layer_core::raster::RasterPlane::Color,
+                    coordinate: [0, 0],
+                },
+                tile.clone(),
+            );
+            rev.publish(Ok(layer_core::raster::RasterData {
+                tiles: tiles.into(),
+                watercolor: None,
+            }))
+            .unwrap();
+            tile
+        };
+        let back_tile = |tile: &layer_core::raster::RasterTile| {
+            let desc = tile.descriptor();
+            let blob = layer_core::raster::TileBlob::encode(
+                desc,
+                &vec![1; desc.byte_len([layer_core::raster::TILE_SIZE; 2]).unwrap()],
+            )
+            .unwrap();
+            tile.publish(Ok(blob)).unwrap();
+        };
+        let push_sample = |input: &mut InputProducer<PenEvent>, seq: &mut u64, phase: PenPhase, x: f32, y: f32, p: f32, ts: u64| {
+            let mut ev = event(*seq, phase, x);
+            *seq += 1;
+            ev.surface_position.y = y;
+            ev.pressure = p;
+            ev.timestamp_ns = ts;
+            input.push(ev).unwrap();
+        };
+        for (name, mut brush, tool, size, step_x, rest_tail) in [
+            ("Paintbrush4000", default_brush(DefaultBrushPreset::Paintbrush), StrokeTool::Brush, 16_000u32, 300.0f32, false),
+            ("GPen", default_brush(DefaultBrushPreset::GPen), StrokeTool::Brush, 2048u32, 60.0, false),
+            ("Pencil", default_brush(DefaultBrushPreset::Pencil), StrokeTool::Brush, 2048u32, 60.0, true),
+            ("Watercolor", default_brush(DefaultBrushPreset::WatercolorWash), StrokeTool::Brush, 2048u32, 60.0, false),
+            ("Eraser", default_brush(DefaultBrushPreset::Eraser), StrokeTool::Eraser, 2048u32, 60.0, false),
+        ] {
+            if name == "Paintbrush4000" {
+                brush.diameter = 4_000.0;
+            }
+            let mut points = Vec::new();
+            for i in 0..24usize {
+                let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+                let x = if rest_tail && i >= 12 { 1000.0 + step_x * 12.0 + 0.1 * (i - 12) as f32 } else { 1000.0 + step_x * i as f32 };
+                let y = 1000.0 + 100.0 * (i as f32 * 0.2).sin();
+                let p = if i < 20 { 0.85 } else { 0.85 - 0.15 * (i - 19) as f32 };
+                points.push((phase, x, y, p));
+            }
+            let &(_, lx, ly, _) = points.last().unwrap();
+            points.push((PenPhase::Up, lx, ly, 0.0));
+
+            for moves_first in [false, true] {
+                let run = |wait: bool| -> Vec<Dab> {
+                    let (mut input, mut eng) = engine(name, size, size);
+                    let color = eng.document().composition().color;
+                    eng.set_tool(tool);
+                    eng.set_brush(brush.clone()).unwrap();
+                    let mut seq = 1u64;
+                    let mut t = 1_000_000_000u64;
+                    let mut pending_tile = None;
+                    if brush.is_stamp() {
+                        eng.backend_mut().hold_captures = wait;
+                        push_sample(&mut input, &mut seq, PenPhase::Down, 200.0, 200.0, 0.8, t);
+                        t += 8_000_000;
+                        push_sample(&mut input, &mut seq, PenPhase::Move, 400.0, 200.0, 0.8, t);
+                        t += 8_000_000;
+                        push_sample(&mut input, &mut seq, PenPhase::Up, 600.0, 200.0, 0.1, t);
+                        for _ in 0..8 {
+                            eng.render_frame_for(t, t + 16_000_000).unwrap();
+                            if !eng.has_active_stroke() && !eng.has_pending_input() { break; }
+                            t += 16_000_000;
+                        }
+                        if wait {
+                            let pub1 = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+                            pending_tile = Some(publish_unbacked(&pub1, color));
+                            eng.backend_mut().settling = None;
+                            assert!(eng.stamp_journal.has_unpublished() && eng.stamp_journal.can_admit_next());
+                        }
+                    } else if wait {
+                        eng.backend_mut().capture_blocked = true;
+                    }
+                    t += 500_000_000;
+                    let s2_persistent_start = eng.backend().persistent.len();
+                    if moves_first {
+                        for &(phase, x, y, p) in &points[..points.len() - 1] {
+                            t += 4_000_000;
+                            push_sample(&mut input, &mut seq, phase, x, y, p, t);
+                            while eng.has_pending_input() {
+                                eng.render_frame_for(t, t + 16_000_000).unwrap();
+                            }
+                        }
+                        t += 4_000_000;
+                        let (phase, x, y, p) = points[points.len() - 1];
+                        push_sample(&mut input, &mut seq, phase, x, y, p, t);
+                        if wait && brush.is_stamp() {
+                            assert_eq!(
+                                eng.frame_demand(),
+                                layer_render::FrameDemand::Animate,
+                                "{name}: one frame with held_preview is still due after Up reaches head"
+                            );
+                            eng.render_frame_for(t, t + 16_666_667).unwrap();
+                        }
+                    } else {
+                        for &(phase, x, y, p) in &points {
+                            t += 4_000_000;
+                            push_sample(&mut input, &mut seq, phase, x, y, p, t);
+                        }
+                        if wait {
+                            while eng.input.peek().is_some_and(|e| e.phase != PenPhase::Up) {
+                                eng.render_frame_for(t, t + 16_666_667).unwrap();
+                            }
+                        }
+                    }
+                    if wait {
+                        assert_eq!(
+                            eng.frame_demand(),
+                            layer_render::FrameDemand::Wait,
+                            "{name} moves_first={moves_first}: waiting pen-up must not demand frames on its own"
+                        );
+                        let first_preview = eng.backend().preview.clone();
+                        let first_batches = eng.backend().preview_batches.clone();
+                        if brush.is_stamp() {
+                            assert!(!first_preview.is_empty(), "{name} moves_first={moves_first}: unfinalized tail preview present");
+                            assert!(
+                                first_batches.iter().all(|b| b.2),
+                                "{name} moves_first={moves_first}: waiting pen-up preview must set held_preview: {first_batches:?}"
+                            );
+                        }
+                        let persistent_before_wait = eng.backend().persistent.len();
+                        for frame in 1..=10u64 {
+                            let ft = t + frame * 16_666_667;
+                            eng.render_frame_for(ft, ft + 16_666_667).unwrap();
+                            assert_eq!(eng.backend().persistent.len(), persistent_before_wait, "{name} moves_first={moves_first} frame={frame}: no persistent dabs while waiting");
+                            assert_eq!(eng.backend().preview, first_preview, "{name} moves_first={moves_first} frame={frame}: preview dabs stay identical");
+                            assert_eq!(eng.backend().preview_batches, first_batches, "{name} moves_first={moves_first} frame={frame}: preview batches stay identical");
+                            assert_eq!(eng.frame_demand(), layer_render::FrameDemand::Wait, "{name} moves_first={moves_first} frame={frame}: still waiting");
+                        }
+                        if let Some(tile) = pending_tile.take() {
+                            back_tile(&tile);
+                        }
+                        eng.backend_mut().hold_captures = false;
+                        eng.backend_mut().capture_blocked = false;
+                        assert_eq!(
+                            eng.frame_demand(),
+                            if brush.is_stamp() { layer_render::FrameDemand::Work } else { layer_render::FrameDemand::Animate },
+                            "{name} moves_first={moves_first}: releasing worker must wake frame_demand without new input"
+                        );
+                    }
+                    for _ in 0..32 {
+                        if wait && eng.frame_demand() == layer_render::FrameDemand::Wait
+                            || !wait && !eng.has_active_stroke() && !eng.has_pending_input()
+                        {
+                            break;
+                        }
+                        t += 16_666_667;
+                        eng.render_frame_for(t, t + 16_666_667).unwrap();
+                    }
+                    assert!(!eng.has_active_stroke() && !eng.has_pending_input(), "{name} moves_first={moves_first} wait={wait}: stroke committed");
+                    eng.backend().persistent[s2_persistent_start..].to_vec()
+                };
+                assert_eq!(run(true), run(false), "{name} moves_first={moves_first}: committed dabs match control");
+            }
+        }
     }
 }
