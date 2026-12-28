@@ -1387,6 +1387,22 @@ pub(crate) mod tests {
         (document, source)
     }
 
+    #[test]
+    fn moving_the_group_around_an_image_changes_what_the_image_reads_as() {
+        let (mut document, _) = reference_document();
+        let image = layer_core::authored::ImageObject::new(layer_core::color::source::rgba8_source([16, 16], |_, _| [200, 60, 40, 255]).into());
+        let (photo, edit) = document.create_object_layer_edit("Photo", image, None, 0).unwrap();
+        document.apply(edit).unwrap();
+        document.apply(document.group_layers_edit(&[photo], layer_core::LayerBlend::Normal, "Group").unwrap()).unwrap();
+        let group = document.scene().parent(photo).unwrap();
+        let read = |document: &layer_core::Document| RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::RawObjects(photo) };
+        let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let before = read(&document);
+        assert!(same_region_source(&r, &before, &read(&document)));
+        document.apply(document.move_layers_edit(&[(group, [24, 0])]).unwrap()).unwrap();
+        assert!(!same_region_source(&r, &before, &read(&document)));
+    }
+
     fn prepared_reference() -> (WgpuRasterizer, RegionSource) {
         let extent = [64, 64];
         let (document, source) = reference_document();

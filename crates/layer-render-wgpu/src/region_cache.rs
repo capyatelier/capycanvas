@@ -150,7 +150,7 @@ pub(crate) fn same_source(r:&WgpuRasterizer,old:&RegionSource,new:&RegionSource)
                     required==dependencies(b,std::slice::from_ref(leaf)) && required.iter().all(|&id|a.children(Some(id))==b.children(Some(id)) && a.same_occurrence(b,id,true))
                 },
                 SceneScope::Raw(target)=>a.target_offset(*target)==b.target_offset(*target) && a.source_owner(*target).is_some_and(|id|a.same_occurrence(b,id,true)),
-                SceneScope::RawObjects(id)=>a.same_occurrence(b,*id,true),
+                SceneScope::RawObjects(id)=>a.occurrence_offset64(*id)==b.occurrence_offset64(*id) && a.same_occurrence(b,*id,true),
                 _=>a.same_artwork(b),
             }
         },
