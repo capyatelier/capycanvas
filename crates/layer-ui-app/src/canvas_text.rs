@@ -137,7 +137,7 @@ pub(crate) fn ime_write(ime: &ImeEvent) -> TextWrite {
         preedit: ime.preedit.clone(),
         preedit_cursor: ime.preedit_cursor.map(|(from, to)| [from, to].map(|at| at.max(0) as u32)),
         selection: ime.selection.map(|(anchor, focus)| [anchor, focus]),
-        ime_reset: Some(ime.reset_seq),
+        ime_reset: ime.reset_seq,
     }
 }
 
@@ -281,10 +281,10 @@ pub(crate) mod tests {
         host.update_snapshot(shown.clone(), 4);
         assert_eq!(host.ime_state().surrounding_text, "abb\n", "an older frame doesn't take typed words back");
 
-        let composed = TextWrite { preedit: Some("にほ".into()), preedit_cursor: Some([6, 6]), ime_reset: Some(0), ..TextWrite::default() };
+        let composed = TextWrite { preedit: Some("にほ".into()), preedit_cursor: Some([6, 6]), ..TextWrite::default() };
         assert_eq!(sent(host.ime_event(&ImeEvent { preedit: Some("にほ".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 5)), [TextAction::Write { write: composed }]);
         assert!(host.ime_state().composing);
-        let committed = TextWrite { commit: Some("日本".into()), ime_reset: Some(0), ..TextWrite::default() };
+        let committed = TextWrite { commit: Some("日本".into()), ..TextWrite::default() };
         assert_eq!(sent(host.ime_event(&ImeEvent { commit: Some("日本".into()), ..Default::default() }, 6)), [TextAction::Write { write: committed }]);
         assert_eq!(host.ime_state().surrounding_text, "abb\n日本");
 
@@ -616,7 +616,7 @@ pub(crate) mod tests {
         assert_eq!(sent(press_after_drop), [TextAction::FinishMarked]);
         assert_eq!(host.ime_state().reset_seq, 2, "no-op FinishMarked leaves reset_seq to the session snapshot");
         assert!(host.finish_canvas_text_word(26_000_000).is_none());
-        let late_commit = host.ime_event(&ImeEvent { commit: Some("かく".into()), reset_seq: 1, ..Default::default() }, 27_000_000);
+        let late_commit = host.ime_event(&ImeEvent { commit: Some("かく".into()), reset_seq: Some(1), ..Default::default() }, 27_000_000);
         assert_eq!(
             sent(late_commit),
             [TextAction::Write { write: TextWrite { commit: Some("かく".into()), ime_reset: Some(1), ..TextWrite::default() } }],
@@ -624,5 +624,177 @@ pub(crate) mod tests {
         );
         let _ = host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 30_000_000);
         assert!(host.finish_canvas_text_word(35_000_000).is_none());
+    }
+
+    #[test]
+    fn reading_field_ime_rules_finish_reset_undo_and_place_candidate_list() {
+        use layer_ui::{ContactPhase, ReadingFieldView};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Trigger { ClickCanvas, PressNext, PressPrevious, PressDone, WindowBlur }
+
+        let sent = |out: crate::host::UiEventOutcome| out.into_ui_actions().filter_map(|action| match action {
+            UiAction::Text { action } => Some(action),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let find_part = |host: &crate::WorkspaceHost, part_key: u64| -> Rect {
+            *host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (*owner == crate::hit::ComponentKey::Reading && hit.part_key == part_key).then_some(r)
+            }).expect("reading part mounted")
+        };
+        let open_reading = |base_snap: &Arc<UiSnapshot>, rev: u64, vertical: bool, anchor: [f32; 4]| {
+            let mut snap = base_snap.clone();
+            Arc::make_mut(&mut snap).text_typing = Arc::new(Some(TextTypingView {
+                words: "東京 台灣".into(), anchor: 0, caret: 6, caret_rect: anchor,
+                composing: false, vertical, reset_seq: 0, bold: false, italic: false, taps: 0,
+                reading: Some(ReadingFieldView {
+                    base: if vertical { "台灣".into() } else { "東京".into() },
+                    value: String::new().into(),
+                    base_highlight: None,
+                    input_highlight: None,
+                    error: None,
+                    invalid: false,
+                    example: None,
+                    can_prev: true,
+                    can_next: true,
+                    remove_count: 0,
+                    anchor_rect: anchor,
+                    vertical,
+                    reading_on_right: true,
+                    field_revision: rev,
+                }),
+            }));
+            snap
+        };
+
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Illustrator);
+        let mut base = snap_from(&mut session, None, 0);
+        typing(&mut base, "東京 台灣", 6);
+
+        let cases = [
+            ("click canvas (Japanese)", Trigger::ClickCanvas, false, [300., 300., 80., 32.], "とう", None),
+            ("press Next (Japanese)", Trigger::PressNext, false, [300., 300., 80., 32.], "とう", Some(TextAction::ReadingNext)),
+            ("press Previous (Zhuyin)", Trigger::PressPrevious, true, [420., 300., 32., 80.], "ㄊㄞˊ", Some(TextAction::ReadingPrevious)),
+            ("press Done (Zhuyin)", Trigger::PressDone, true, [420., 300., 32., 80.], "ㄊㄞˊ", Some(TextAction::AcceptReading)),
+            ("window blur (Japanese)", Trigger::WindowBlur, false, [300., 300., 80., 32.], "きょう", None),
+        ];
+
+        for (name, trigger, vertical, anchor, open_word, follow_action) in cases {
+            let mut host = crate::WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(base.clone(), 0);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), 1);
+            let _ = host.ime_event(&ImeEvent { preedit: Some("にほん".into()), preedit_cursor: Some((9, 9)), ..Default::default() }, 2);
+            let canvas_seq = host.ime_state().reset_seq;
+
+            let reading_snap = open_reading(&base, 1, vertical, anchor);
+            host.update_snapshot(reading_snap, 10);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), 11);
+            let reading_ime = host.ime_state();
+            assert!(reading_ime.reset_seq > canvas_seq, "{name}: opening reading resets IME");
+            assert!(!reading_ime.vertical, "{name}: reading field candidate list stays horizontal");
+
+            let input_rect = find_part(&host, 2);
+            let word_rect = Rect::new(anchor[0], anchor[1], anchor[2], anchor[3]);
+            let stale_from_canvas = host.ime_event(
+                &ImeEvent { commit: Some("にほん".into()), reset_seq: Some(canvas_seq), ..Default::default() },
+                12,
+            );
+            assert!(sent(stale_from_canvas).is_empty(), "{name}: stale canvas commit cannot enter reading field");
+            assert_eq!(host.ime_state().surrounding_text, "", "{name}: reading field stays clean after stale canvas event");
+
+            let _ = host.ime_event(
+                &ImeEvent { preedit: Some(open_word.into()), preedit_cursor: Some((open_word.len() as i32, open_word.len() as i32)), reset_seq: Some(reading_ime.reset_seq), ..Default::default() },
+                13,
+            );
+            let composing_ime = host.ime_state();
+            assert!(composing_ime.composing, "{name}: reading field composing");
+            assert!(
+                composing_ime.cursor_rect.x >= input_rect.x - 1.0
+                    && composing_ime.cursor_rect.max_x() <= input_rect.max_x() + 1.0
+                    && composing_ime.cursor_rect.y >= input_rect.y - 1.0
+                    && composing_ime.cursor_rect.max_y() <= input_rect.max_y() + 1.0,
+                "{name}: candidate list stands at reading field {:?}, got {:?}",
+                input_rect,
+                composing_ime.cursor_rect,
+            );
+            assert!(composing_ime.cursor_rect.intersect(word_rect).is_empty(), "{name}: candidate list does not stand at canvas word");
+
+            let before_trigger_seq = composing_ime.reset_seq;
+            let actions = match trigger {
+                Trigger::ClickCanvas => {
+                    let out = host.focus_canvas(20);
+                    assert!(out.ime_changed, "{name}: canvas click marks IME changed");
+                    sent(out)
+                }
+                Trigger::PressNext | Trigger::PressPrevious | Trigger::PressDone => {
+                    let part = match trigger {
+                        Trigger::PressPrevious => 3,
+                        Trigger::PressNext => 4,
+                        Trigger::PressDone => 5,
+                        _ => unreachable!(),
+                    };
+                    let rect = find_part(&host, part);
+                    let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                    let d = host.touch_event(1, ContactPhase::Down, pos, [1400., 900.], 20);
+                    let u = host.touch_event(1, ContactPhase::Up, pos, [1400., 900.], 21);
+                    sent(d).into_iter().chain(sent(u)).collect()
+                }
+                Trigger::WindowBlur => {
+                    let out = host.finish_canvas_text_word(20).expect("window blur finishes open reading word");
+                    assert!(out.ime_changed, "{name}: window blur marks IME changed");
+                    assert!(host.set_window_active(false), "{name}: window blur keeps reading open");
+                    assert!(host.text_input_active(), "{name}: reading field stays open across window blur");
+                    sent(out)
+                }
+            };
+            let mut expected = vec![TextAction::SetReadingInput { text: open_word.into() }];
+            if let Some(action) = follow_action { expected.push(action); }
+            assert_eq!(actions, expected, "{name}: open word finishes before follow-up action");
+            let after_ime = host.ime_state();
+            assert!(!after_ime.composing, "{name}: composing ends");
+            assert!(after_ime.reset_seq > before_trigger_seq, "{name}: IME resets after finishing open word");
+        }
+
+        for primary in [PrimaryModifier::Control, PrimaryModifier::Command] {
+            let mut host = crate::WorkspaceHost::with_platform(if primary == PrimaryModifier::Command { Platform::Mac } else { Platform::Gtk });
+            host.update_snapshot(base.clone(), 0);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), 1);
+            host.update_snapshot(open_reading(&base, 1, false, [300., 300., 80., 32.]), 2);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), 3);
+            let open_seq = host.ime_state().reset_seq;
+
+            assert_eq!(
+                sent(host.ime_event(&ImeEvent { commit: Some("とう ".into()), reset_seq: Some(open_seq), ..Default::default() }, 4)),
+                [TextAction::SetReadingInput { text: "とう ".into() }],
+            );
+            let _ = host.ime_event(&ImeEvent { preedit: Some("きょう".into()), preedit_cursor: Some((9, 9)), reset_seq: Some(open_seq), ..Default::default() }, 5);
+            assert!(host.ime_state().composing);
+
+            let undo = KeyPress { keysym: 0x7a, utf8: String::new(), modifiers: KeyModifiers::press_primary(primary) };
+            let first = host.key_event(&undo, 6);
+            assert!(first.consumed && sent(first).is_empty(), "{primary:?}: Undo while composing drops only the open word");
+            let after_undo = host.ime_state();
+            assert!(!after_undo.composing && after_undo.surrounding_text == "とう ", "{primary:?}: committed reading stays");
+            assert!(after_undo.reset_seq > open_seq, "{primary:?}: Undo while composing resets IME");
+            assert!(sent(host.ime_event(&ImeEvent { commit: Some("きょう".into()), reset_seq: Some(open_seq), ..Default::default() }, 7)).is_empty());
+
+            let second = host.key_event(&undo, 8);
+            assert_eq!(sent(second), [TextAction::ReadingUndo], "{primary:?}: second Undo steps reading history");
+
+            let _ = host.ime_event(&ImeEvent { preedit: Some("えき".into()), preedit_cursor: Some((6, 6)), reset_seq: Some(after_undo.reset_seq), ..Default::default() }, 9);
+            host.update_snapshot(base.clone(), 10);
+            let _ = host.build_scene([1400., 900.], 1., Some(false), 11);
+            let closed_seq = host.ime_state().reset_seq;
+            assert!(closed_seq > after_undo.reset_seq, "{primary:?}: closing reading resets IME");
+            assert!(
+                sent(host.ime_event(&ImeEvent { commit: Some("えき".into()), reset_seq: Some(after_undo.reset_seq), ..Default::default() }, 12)).is_empty(),
+                "{primary:?}: stale reading commit cannot enter canvas text",
+            );
+            assert_eq!(
+                sent(host.ime_event(&ImeEvent { commit: Some("語".into()), reset_seq: Some(closed_seq), ..Default::default() }, 13)),
+                [TextAction::Write { write: TextWrite { commit: Some("語".into()), ime_reset: Some(closed_seq), ..TextWrite::default() } }],
+                "{primary:?}: fresh canvas input works after reading closes",
+            );
+        }
     }
 }

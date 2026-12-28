@@ -326,7 +326,7 @@ pub struct ImeEvent {
     pub preedit_cursor: Option<(i32, i32)>,
     pub selection: Option<(u32, u32)>,
     pub dropped: bool,
-    pub reset_seq: u64,
+    pub reset_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -564,7 +564,11 @@ impl InlineTextEditor {
 
     pub fn handle_key(&mut self, key: &KeyPress) -> InlineEditResult {
         if let Some(redo) = history_command(key) {
-            if !self.editor.is_composing() && let Some(target) = self.history.step(redo, self.snapshot()) {
+            if self.editor.is_composing() {
+                if !redo {
+                    self.editor.driver(&mut self.font_cx, &mut self.layout_cx).clear_compose();
+                }
+            } else if let Some(target) = self.history.step(redo, self.snapshot()) {
                 self.restore(target);
             }
             return InlineEditResult::Continue;

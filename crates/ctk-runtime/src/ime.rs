@@ -182,7 +182,7 @@ impl ImeComposer {
             }
             ImeEdit::EndComposition => ImeEvent { commit: Some(self.preedit.clone()), ..ImeEvent::default() },
         };
-        event.reset_seq = self.state.reset_seq;
+        event.reset_seq = Some(self.state.reset_seq);
         if self.pending.is_empty() {
             self.settled = DocEcho::of(&self.state, !self.preedit.is_empty());
         }
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(composer.state().surrounding_text, "日😀か");
         assert_eq!(composer.selected_range_utf16(), 4..4);
         let cleared = composer.edit(ImeEdit::Preedit { text: String::new(), cursor: None }).unwrap();
-        assert_eq!(cleared, ImeEvent::default());
+        assert_eq!(cleared, ImeEvent { reset_seq: Some(0), ..ImeEvent::default() });
         assert_eq!(composer.set_state(ImeCursorState::default()), ImeSync { keyboard: Some(KeyboardRequest::Hide), reset: false, changed: true });
 
         composer.set_state(focused("ab", 2));
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(composer.preedit(), "");
         assert_eq!(composer.marked_range_utf16(), None);
         let after_reset = composer.edit(ImeEdit::Commit("x".into())).unwrap();
-        assert_eq!(after_reset.reset_seq, 1);
+        assert_eq!(after_reset.reset_seq, Some(1));
     }
 
     #[test]

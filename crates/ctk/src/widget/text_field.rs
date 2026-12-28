@@ -42,6 +42,7 @@ pub struct TextField {
     scale: f32,
     revision: u64,
     keyboard_request: u64,
+    reset_seq: u64,
     selecting: bool,
     clearing: bool,
 }
@@ -54,7 +55,7 @@ impl TextField {
     pub fn new(kind: TextFieldKind) -> Self {
         Self {
             kind, editor: None, node: Cell::new(None), rect: Cell::new(None), line_inset: Cell::new(None), clear_inset: Cell::new(None),
-            scale: 1.0, revision: 0, keyboard_request: 0, selecting: false, clearing: false,
+            scale: 1.0, revision: 0, keyboard_request: 0, reset_seq: 0, selecting: false, clearing: false,
         }
     }
 
@@ -82,6 +83,7 @@ impl TextField {
         self.scale = scale;
         self.selecting = false;
         if !self.is_open() { self.keyboard_request = next_keyboard_request(); }
+        self.bump_reset();
         self.editor = Some(Box::new(InlineTextEditor::new(text, font_size, scale)));
         self.sync();
         self.bump();
@@ -112,7 +114,12 @@ impl TextField {
 
     pub fn ime_state(&mut self) -> Option<ImeCursorState> {
         self.sync();
-        Some(ImeCursorState { purpose: self.kind, keyboard_request: self.keyboard_request, ..self.editor.as_mut()?.ime_state() })
+        Some(ImeCursorState {
+            purpose: self.kind,
+            keyboard_request: self.keyboard_request,
+            reset_seq: self.reset_seq,
+            ..self.editor.as_mut()?.ime_state()
+        })
     }
 
     pub fn pointer(&mut self, event: &PointerEvent, over: bool) -> Update<TextFieldEvent> {
@@ -139,14 +146,21 @@ impl TextField {
                 match self.node() { Some(node) => out.with_focus(node).with_effect(Effect::ReadPrimaryText(node)), None => out }
             }
             PointerPhase::Down if over => {
+                let before = self.edited_text();
+                let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+                let was_composing = editor.is_composing();
+                if was_composing {
+                    editor.apply_ime(&ImeEvent { dropped: true, ..ImeEvent::default() });
+                }
                 match event.click_count() {
                     3.. => editor.select_line_at(event.pos),
                     2 => editor.select_word_at(event.pos),
                     _ if event.modifiers.shift => editor.extend_to_point(event.pos),
                     _ => editor.move_to_point(event.pos),
                 }
+                if was_composing { self.bump_reset(); }
                 self.selecting = true;
-                let out = self.changed().with_capture();
+                let out = self.edited(before).with_capture();
                 match self.request_typing() { Some(node) => out.with_focus(node), None => out }
             }
             PointerPhase::Move if self.selecting => {
@@ -181,9 +195,12 @@ impl TextField {
                 (_, None) => Update::consumed(),
             };
         }
+        let was_composing = editor.is_composing();
         let selected = editor.selected_text().map(str::to_owned);
         match editor.handle_key(key) {
             InlineEditResult::Continue => {
+                let stopped = was_composing && !editor.is_composing();
+                if stopped { self.bump_reset(); }
                 let out = self.edited(before);
                 match self.new_primary_selection(selected) { Some(effect) => out.with_effect(effect), None => out }
             }
@@ -199,7 +216,18 @@ impl TextField {
         self.sync();
         let before = self.edited_text();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        let was_composing = editor.is_composing();
         editor.apply_ime(ime);
+        if ime.dropped && was_composing { self.bump_reset(); }
+        self.edited(before)
+    }
+
+    pub fn finish_composing(&mut self) -> Update<TextFieldEvent> {
+        let before = self.edited_text();
+        let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        if !editor.is_composing() { return Update::ignored(); }
+        editor.apply_ime(&ImeEvent { dropped: true, ..ImeEvent::default() });
+        self.bump_reset();
         self.edited(before)
     }
 
@@ -214,8 +242,12 @@ impl TextField {
     pub fn blur(&mut self, lost: NodeId) -> Update<TextFieldEvent> {
         if self.node() != Some(lost) { return Update::ignored(); }
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
-        editor.apply_ime(&ImeEvent::default());
+        let was_composing = editor.is_composing();
+        if was_composing {
+            editor.apply_ime(&ImeEvent { dropped: true, ..ImeEvent::default() });
+        }
         let value = editor.committed_text();
+        if was_composing { self.bump_reset(); }
         self.selecting = false;
         let mut out = self.changed().with_intent(TextFieldEvent::Blurred(value));
         out.consumed = false;
@@ -258,6 +290,7 @@ impl TextField {
     }
 
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+    fn bump_reset(&mut self) { self.reset_seq = self.reset_seq.wrapping_add(1); }
 
     fn new_primary_selection(&self, before: Option<String>) -> Option<Effect> {
         let selected = self.editor.as_ref()?.selected_text().filter(|text| !text.is_empty())?;

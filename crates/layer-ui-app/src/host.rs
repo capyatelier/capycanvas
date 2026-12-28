@@ -1155,12 +1155,23 @@ struct PendingLayerContext {
     button: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImeOwner {
+    Canvas,
+    Reading,
+    Field(Option<NodeId>),
+}
+
 pub struct WorkspaceHost {
     state: HostState, components: Components<CapyComponent>, damage: PodDamageTracker,
     inputs: ctk::retained::InputLayouts<LayoutTree>, scroll_offsets: Vec<ScrollHitOffset>,
     pending_layer_context: Option<PendingLayerContext>,
     text_edit_target: Option<NodeId>,
     canvas_text: CanvasText,
+    ime_owner: Option<ImeOwner>,
+    ime_reset_seq: u64,
+    ime_epoch_start: u64,
+    last_owner_reset: u64,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
     snapped_pointer_capture: bool,
@@ -1194,7 +1205,9 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
-            pending_layer_context: None, text_edit_target: None, canvas_text: CanvasText::default(), key_modifiers: KeyModifiers::default(), repaint_panel: None,
+            pending_layer_context: None, text_edit_target: None, canvas_text: CanvasText::default(),
+            ime_owner: None, ime_reset_seq: 0, ime_epoch_start: 0, last_owner_reset: 0,
+            key_modifiers: KeyModifiers::default(), repaint_panel: None,
             snapped_pointer_capture: false,
             edge_back: ctk::EdgeBackTrack::default(),
         }
@@ -1457,7 +1470,10 @@ impl WorkspaceHost {
         out
     }
     pub fn finish_canvas_text_word(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
-        (self.typing_on_canvas() && self.canvas_text.has_open_word()).then(|| self.send_canvas_text(layer_ui::TextAction::FinishMarked, now_ns))
+        if self.typing_on_canvas() && self.canvas_text.has_open_word() {
+            return Some(self.send_canvas_text(layer_ui::TextAction::FinishMarked, now_ns));
+        }
+        self.has_ime_preedit().then(|| self.ime_event(&ImeEvent { dropped: true, ..ImeEvent::default() }, now_ns))
     }
     fn canvas_text_key(&mut self, key: &KeyPress, now_ns: u64) -> Option<UiEventOutcome> {
         if key.keysym == KEYSYM_ESCAPE || self.popup_takes_keys() || !self.typing_on_canvas() { return None; }
@@ -1473,22 +1489,60 @@ impl WorkspaceHost {
             },
         })
     }
-    pub fn ime_state(&mut self) -> ImeCursorState {
+    fn raw_ime_state(&mut self) -> (Option<ImeOwner>, ImeCursorState) {
         self.sync_ime_composing();
-        if let Some(state) = self.state.reading.ime_state() { return state; }
+        if let Some(state) = self.state.reading.ime_state() {
+            return (Some(ImeOwner::Reading), state);
+        }
         let sheet_open = self.state.snapshot.as_deref().is_some_and(|snapshot| snapshot.active_phone_sheet.is_some());
         if !sheet_open && self.typing_on_canvas() && let Some(state) = self.canvas_text.ime_state() {
             let fonts_take_its_place = self.state.snapshot.as_deref().is_some_and(|snap| snap.brush_settings.as_deref().is_some_and(|view| view.phone) && crate::brush_library::trying_fonts(snap).is_some());
-            return if fonts_take_its_place { ImeCursorState::default() } else { state };
+            return if fonts_take_its_place { (None, ImeCursorState::default()) } else { (Some(ImeOwner::Canvas), state) };
         }
         if self.state.gallery_rename.is_open()
             && let Some(state) = self.state.gallery_rename.ime_state()
         {
-            return state;
+            return (Some(ImeOwner::Field(self.state.gallery_rename.node())), state);
         }
-        if let Some(state) = self.dialog_field_mut().and_then(TextField::ime_state) { return state; }
-        if let Some(state) = self.state.brush_settings.numeric.ime_state() { return state; }
-        self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
+        if let Some(state) = self.dialog_field_mut().and_then(TextField::ime_state) {
+            return (Some(ImeOwner::Field(self.dialog_field().and_then(TextField::node))), state);
+        }
+        if let Some(state) = self.state.brush_settings.numeric.ime_state() {
+            return (Some(ImeOwner::Field(self.components.focused_node())), state);
+        }
+        let state = self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node));
+        let owner = state.enabled.then(|| ImeOwner::Field(self.components.focused_node()));
+        (owner, state)
+    }
+    pub fn ime_state(&mut self) -> ImeCursorState {
+        let (owner, mut state) = self.raw_ime_state();
+        if let Some(next) = owner {
+            let switched = self.ime_owner.is_some_and(|prev| prev != next);
+            let owner_changed = self.ime_owner == Some(next) && state.reset_seq != self.last_owner_reset;
+            if switched {
+                self.ime_reset_seq = self.ime_reset_seq.max(state.reset_seq) + 1;
+                self.ime_epoch_start = self.ime_reset_seq;
+            } else if self.ime_owner.is_none() {
+                if next == ImeOwner::Canvas && self.ime_reset_seq == 0 {
+                    self.ime_reset_seq = state.reset_seq;
+                } else {
+                    self.ime_reset_seq = self.ime_reset_seq.max(state.reset_seq) + 1;
+                    self.ime_epoch_start = self.ime_reset_seq;
+                }
+            } else if owner_changed {
+                let prev = self.ime_reset_seq;
+                self.ime_reset_seq = prev.max(state.reset_seq);
+                if self.ime_reset_seq == prev {
+                    self.ime_reset_seq += 1;
+                }
+            }
+            self.ime_owner = Some(next);
+            self.last_owner_reset = state.reset_seq;
+            state.reset_seq = self.ime_reset_seq;
+        } else {
+            self.ime_owner = None;
+        }
+        state
     }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> {
         let presented = self.presented_layout();
@@ -3025,7 +3079,13 @@ impl WorkspaceHost {
     }
 
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
+        if ime.reset_seq.is_some() {
+            let _ = self.ime_state();
+        }
         if self.typing_on_canvas() {
+            if ime.reset_seq.is_some_and(|seq| seq < self.ime_epoch_start) {
+                return UiEventOutcome::default();
+            }
             if ime.dropped {
                 return if self.canvas_text.has_open_word() {
                     self.send_canvas_text(layer_ui::TextAction::FinishMarked, now_ns)
@@ -3036,6 +3096,9 @@ impl WorkspaceHost {
             return self.send_canvas_text(layer_ui::TextAction::Write { write: ime_write(ime) }, now_ns);
         }
         if !self.text_input_active() { return UiEventOutcome::default(); }
+        if ime.reset_seq.is_some_and(|seq| seq != self.ime_reset_seq) {
+            return UiEventOutcome::default();
+        }
         let Some(owner) = self.focused_input_owner() else { return UiEventOutcome::default() };
         let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
         self.finish_outcome(win, now_ns)
@@ -3174,11 +3237,13 @@ impl WorkspaceHost {
         match self.state.reading.sync(&next, reading_scale) {
             crate::reading_popover::ReadingSync::FocusField => {
                 self.set_focused_a11y_node_keyboard(Some(a11y::reading_input_node_id()));
+                let _ = self.ime_state();
             }
             crate::reading_popover::ReadingSync::Closed => {
                 if self.components.focused_node().is_some_and(crate::reading_popover::is_reading_node) {
                     self.set_focused_a11y_node_keyboard(Some(a11y::DRAWING_CANVAS_NODE_ID));
                 }
+                let _ = self.ime_state();
             }
             crate::reading_popover::ReadingSync::Keep => {}
         }

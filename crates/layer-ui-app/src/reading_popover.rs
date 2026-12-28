@@ -327,11 +327,12 @@ fn enabled_buttons(snap: &UiSnapshot, phone_docked: bool) -> Vec<ReadingPopoverB
 }
 
 fn trigger_button(ctx: &mut CapyEventCtx<'_>, button: ReadingPopoverButton) -> Update<AppIntent> {
-    if ctx.state().reading.is_composing() && button != ReadingPopoverButton::Cancel {
-        let upd = ctx.state_mut().reading.field.ime(&ImeEvent::default());
-        return translate_field_update(upd).with_rebuild();
-    }
-    let mut out = Update::intent(AppIntent::from(UiAction::Text { action: button_action(button) })).with_rebuild().with_ime_changed();
+    let mut out = if matches!(button, ReadingPopoverButton::Prev | ReadingPopoverButton::Next | ReadingPopoverButton::Done) {
+        translate_field_update(ctx.state_mut().reading.field.finish_composing())
+    } else {
+        Update::ignored()
+    };
+    out.merge(Update::intent(AppIntent::from(UiAction::Text { action: button_action(button) })).with_rebuild().with_ime_changed());
     if matches!(button, ReadingPopoverButton::Prev | ReadingPopoverButton::Next) {
         out = out.with_focus(a11y::reading_input_node_id());
     }
@@ -435,9 +436,10 @@ pub(crate) fn ime(ctx: &mut CapyEventCtx<'_>, ime: &ImeEvent) -> Update<AppInten
 pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, lost: NodeId) -> Update<AppIntent> {
     if !ctx.state().reading.is_open() { return Update::ignored(); }
     if lost == a11y::reading_input_node_id() {
+        let mut out = translate_field_update(ctx.state_mut().reading.field.finish_composing());
         let upd = ctx.state_mut().reading.field.blur(lost);
         ctx.state_mut().reading.blur_target = ctx.state().reading.target_key.clone();
-        let mut out = translate_field_update(upd);
+        out.merge(translate_field_update(upd));
         out.consumed = false;
         return out;
     }

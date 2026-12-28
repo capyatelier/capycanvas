@@ -3729,7 +3729,7 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
                             preedit: pending.preedit,
                             preedit_cursor: pending.preedit_cursor,
                             dropped: false,
-                            reset_seq: state.ime_reset_sent,
+                            reset_seq: Some(state.ime_reset_sent),
                             ..ImeEvent::default()
                         },
                         time_ns: monotonic_ns(),

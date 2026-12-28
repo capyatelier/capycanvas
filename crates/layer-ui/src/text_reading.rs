@@ -468,6 +468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if let Some(visit) = &mut self.typing.visit {
             visit.words.select(res.target.0 as u64, CaretPos::upstream(res.target.1 as u64));
+            visit.ime_reset += 1;
         }
         self.typing.reading = Some(draft);
         if self.close_phone_sheets_except(None) != 0 {
@@ -603,10 +604,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
 
+    fn clear_reading(&mut self) {
+        self.typing.reading = None;
+        if let Some(visit) = &mut self.typing.visit {
+            visit.ime_reset += 1;
+        }
+        self.layer_interaction.changed = true;
+    }
+
     pub(super) fn accept_reading(&mut self) -> Result<(), String> {
         if !self.commit_current_reading()? { return Ok(()); }
-        self.typing.reading = None;
-        self.layer_interaction.changed = true;
+        self.clear_reading();
         Ok(())
     }
 
@@ -616,14 +624,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.cancel_reading();
             return Ok(());
         }
-        self.typing.reading = None;
-        self.layer_interaction.changed = true;
+        self.clear_reading();
         Ok(())
     }
 
     pub(super) fn cancel_reading(&mut self) {
         let Some(draft) = self.typing.reading.take() else { return };
-        if let Some(visit) = &mut self.typing.visit { visit.words.selection = draft.opening_selection; }
+        if let Some(visit) = &mut self.typing.visit {
+            visit.words.selection = draft.opening_selection;
+            visit.ime_reset += 1;
+        }
         self.layer_interaction.changed = true;
     }
 
@@ -631,7 +641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.commit_current_reading()? { return Ok(()); }
         let (Some(visit), Some(draft)) = (&self.typing.visit, self.typing.reading.as_ref()) else { return Ok(()) };
         let Some(target) = step_target(&visit.words.story, &visit_map(visit), draft, forward) else {
-            if forward { self.typing.reading = None; self.layer_interaction.changed = true; }
+            if forward { self.clear_reading(); }
             return Ok(());
         };
         let res = OpenResolution { target, scope_selection: None, bulk_scope: None, selection_targets: draft.selection_targets.clone() };
@@ -644,11 +654,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (Some(visit), Some(draft)) = (&self.typing.visit, self.typing.reading.as_ref()) else { return Ok(()) };
         let range = if let Some((s, e, _)) = draft.bulk_scope { (s, e) }
             else if draft.existing.is_some() { draft.target }
-            else { self.typing.reading = None; self.layer_interaction.changed = true; return Ok(()); };
+            else { self.clear_reading(); return Ok(()); };
         let next = visit.words.story.remove_readings_in_range(range.0, range.1)?;
-        self.typing.reading = None;
+        self.clear_reading();
         self.apply_reading_story(Some(next), range, None)?;
-        self.layer_interaction.changed = true;
         Ok(())
     }
 
@@ -674,8 +683,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if !self.commit_current_reading()? { return Ok(()); }
             let Some(visit) = self.typing.visit.as_ref() else { return Ok(()) };
             let Some(target) = resolve_caret_target(&visit.words.story, &visit_map(visit), pos) else {
-                self.typing.reading = None;
-                self.layer_interaction.changed = true;
+                self.clear_reading();
                 return Ok(());
             };
             let f_rev = self.typing.reading.as_ref().map_or(1, |d| d.field_revision + 1);

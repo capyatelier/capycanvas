@@ -135,7 +135,7 @@ mod tests {
         let commits: Vec<_> = stream.iter().filter_map(|ime| ime.commit.as_deref()).collect();
         assert_eq!(commits, ["漢", "字"]);
         assert_eq!(stream[0].preedit_cursor, Some((4, 4)));
-        assert_eq!(stream.last().unwrap(), &ctk::ImeEvent::default());
+        assert_eq!(stream.last().unwrap(), &ctk::ImeEvent { reset_seq: Some(0), ..ctk::ImeEvent::default() });
         assert_eq!(composer.state().surrounding_text, "漢字");
         assert!(ime_allowed(true, TextFieldKind::Search));
         assert!(!ime_allowed(true, TextFieldKind::Number));
