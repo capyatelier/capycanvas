@@ -62,7 +62,7 @@ LAYERS_BUTTON, CREATE_BUTTON = "Layers panel", "Create"
 STORAGE, START = "files/capy-bench", "files/capy-bench-start"
 TABLET_MIN_DP, TOOLBAR_DP = 600, 32
 RAW_FORMATS = (1, 2)
-PAPER_MIN, PAPER_WARMTH = 200, 6
+PAPER_MIN = 234
 STROKE_SECONDS, HOVER_SECONDS, PAN_SECONDS, DRAG_SECONDS = 6, 5, 5, 6
 PRIME_SECONDS = 2
 DRAGS = 3
@@ -192,14 +192,10 @@ def pixel(image, x, y):
     return tuple(rgba[at:at + 3])
 
 
-def paper(rgb):
-    return min(rgb) >= PAPER_MIN and rgb[0] - rgb[2] >= PAPER_WARMTH
-
-
 def on_paper(image, shape):
     cx, cy, rx, ry = shape["stroke"]
     turns = [2 * math.pi * step / 24 for step in range(24)]
-    return all(paper(pixel(image, cx + rx * reach * math.cos(turn), cy + ry * reach * math.sin(turn))) for reach in (0, .5, 1) for turn in turns)
+    return all(min(pixel(image, cx + rx * reach * math.cos(turn), cy + ry * reach * math.sin(turn))) >= PAPER_MIN for reach in (0, .5, 1) for turn in turns)
 
 
 def launch_cover(image, density):

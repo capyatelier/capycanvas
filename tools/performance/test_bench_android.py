@@ -172,10 +172,11 @@ class ParsingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench_android.raw_image(raw(4, 2)[:20])
 
-    def test_blank_paper_needs_warm_paper_under_the_whole_stroke(self):
+    def test_blank_paper_needs_paper_under_the_whole_stroke(self):
         shape = bench_android.geometry(1280, 800, 180)
         cx, cy, rx, _ = shape["stroke"]
         self.assertTrue(bench_android.on_paper(bench_android.raw_image(TABLET), shape))
+        self.assertTrue(bench_android.on_paper(bench_android.raw_image(raw(1280, 800, (237, 237, 237))), shape))
         retained = raw(1280, 800, boxes=[(INK, round(cx + rx) - 3, round(cy) - 3, round(cx + rx) + 3, round(cy) + 3)])
         self.assertFalse(bench_android.on_paper(bench_android.raw_image(retained), shape))
         self.assertFalse(bench_android.on_paper(bench_android.raw_image(raw(1280, 800, GREY)), shape))
