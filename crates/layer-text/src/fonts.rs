@@ -470,12 +470,6 @@ fn fallback_priority(cand: &Candidate, query: &Query) -> u32 {
         _ => {}
     }
 
-    if query.language.starts_with("ko")
-        && (cat == "shippori-antique" || fam_lower.contains("shippori antique"))
-    {
-        return 12;
-    }
-
     if cand.is_menu_font {
         return 20;
     }

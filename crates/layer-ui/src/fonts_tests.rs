@@ -137,6 +137,12 @@ fn search_finds_names_in_any_script_stand_ins_and_groups_in_that_order() {
     assert!(ids(&english("typewriter")).starts_with(&["limelight"]) || ids(&english("typewriter")).contains(&"special-elite"));
     assert!(ids(&english("serif")).contains(&"tinos"));
     assert!(ids(&find("手書き", UiLanguage::Japanese)).contains(&"caveat"));
+    for language in [UiLanguage::Japanese, UiLanguage::English] {
+        let mincho = ids(&find("みんちょう", language));
+        assert!(mincho.contains(&"tinos") && mincho.contains(&"eb-garamond"), "{language:?}: {mincho:?}");
+        let gothic = ids(&find("ごしっく", language));
+        assert!(gothic.contains(&"arimo") && gothic.contains(&"noto-sans-cjk") && gothic.contains(&"dotgothic16"), "{language:?}: {gothic:?}");
+    }
     assert!(english("バタン").is_empty() || !english("바탕").is_empty());
     assert!(english("zzqx").is_empty() && english("  ").is_empty());
     for query in ["s", "comic", "noto", "gothic", "mono"] {
@@ -337,5 +343,26 @@ fn every_font_has_words_of_its_own_to_show() {
     for id in listed_fonts() {
         let sample = ready_made_words(id);
         assert!(sample.chars().all(|letter| letter == ' ' || FontShelf::default().covers(id, letter)) || *sample == *shelf("Ab").name(id, UiLanguage::English), "{id}: {sample}");
+    }
+}
+
+#[test]
+fn chinese_characters_inside_korean_text_fall_back_uniformly_to_matching_weight() {
+    let mut words = words("한글 言葉山川汉语");
+    words.language = Some("ko".into());
+    let mut shelf = FontShelf::default();
+    shelf.open(words);
+    let story = shelf.sample(&FontPick::plain("nanum-gothic")).unwrap();
+    let (result, _) = lay_out(&mut Composer::new(), &story, &library_fonts());
+    let catalogs: Vec<_> = result.faces.iter().filter_map(|face| face.descriptor.catalog.as_deref()).collect();
+    assert!(catalogs.contains(&"nanum-gothic"), "{catalogs:?}");
+    assert!(catalogs.contains(&"noto-sans-cjk"), "{catalogs:?}");
+    assert!(!catalogs.contains(&"shippori-antique"), "Korean Hanja must not pull in heavier antique fallback: {catalogs:?}");
+    let noto_index = result.faces.iter().position(|face| face.descriptor.catalog.as_deref() == Some("noto-sans-cjk")).unwrap();
+    let noto_weight = result.faces[noto_index].axes.iter().find(|(tag, _)| tag.0 == *b"wght").map(|(_, w)| *w);
+    assert_eq!(noto_weight, Some(400.0));
+    let hanja_start = story.text.find('言').unwrap() as u64;
+    for cluster in result.clusters.iter().filter(|c| c.text.start >= hanja_start) {
+        assert_eq!(cluster.primary_face, Some(noto_index as u32), "every Hanja character uses the same face: {cluster:?}");
     }
 }

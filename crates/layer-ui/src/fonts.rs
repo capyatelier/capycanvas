@@ -381,9 +381,16 @@ impl FontShelf {
                     put(rank + 1, FontPick { font: row.family.as_str().into(), like: Some(original.clone()) }, Some(original));
                 }
             }
+            let japanese = l.language() != UiLanguage::Japanese
+                && needle.chars().any(|ch| matches!(u32::from(ch), 0x3041..=0x309F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF));
+            let catalogs = [l, &Localizer::shared(UiLanguage::Japanese)];
+            let catalogs = if japanese { &catalogs[..] } else { &catalogs[..1] };
             for group in FontGroup::STYLES.into_iter().chain(FontGroup::SCRIPTS) {
-                let words = group.also_called().map(|id| l.text(id));
-                let named = [l.text(group.label())].into_iter().chain(words).any(|names| names.split([',', '、']).any(|name| squeezed(name).starts_with(&needle)));
+                let named = catalogs.iter().any(|catalog| {
+                    let words = group.also_called().map(|id| catalog.text(id));
+                    [catalog.text(group.label())].into_iter().chain(words)
+                        .any(|names| names.split([',', '、']).any(|name| squeezed(name).starts_with(&needle)))
+                });
                 if named { for id in group.library_fonts() { put(6 + group as u32, FontPick::plain(id.as_str()), None); } }
             }
         }
@@ -545,7 +552,14 @@ pub(crate) fn listed_fonts() -> impl Iterator<Item = &'static String> {
 }
 
 pub(crate) fn squeezed(name: &str) -> String {
-    search::normalize(name).chars().filter(|letter| !letter.is_whitespace() && !matches!(letter, '-' | '_')).collect()
+    search::normalize(name)
+        .chars()
+        .filter(|letter| !letter.is_whitespace() && !matches!(letter, '-' | '_'))
+        .map(|letter| match letter {
+            '\u{30A1}'..='\u{30F6}' => char::from_u32(u32::from(letter) - 0x60).unwrap_or(letter),
+            _ => letter,
+        })
+        .collect()
 }
 
 fn first_font(language: UiLanguage) -> &'static str {
