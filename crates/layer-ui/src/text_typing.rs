@@ -436,6 +436,7 @@ impl Visit {
     }
     fn return_to(&mut self, shown: Shown) {
         self.revision += 1;
+        self.token = Arc::default();
         let laid_out = shown.laid.revision > 0;
         self.asked = if laid_out && !shown.laid.waits() { self.revision } else { 0 };
         self.step += 1;
@@ -1324,7 +1325,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             visit.redo.clear();
             visit.committed = None;
         }
-        let joins = visit.committed == Some(laid.step);
+        let joins = visit.committed.is_some_and(|step| step == laid.step || previous.words.marked.is_some());
         match visit.place {
             Some(place) => {
                 let edit = self.text_change(place, &laid, &previous)?;
@@ -1449,7 +1450,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             let Some(visit) = self.typing.visit.as_mut() else { return Ok(true) };
             visit.dropped = None;
             visit.ime_reset += 1;
-            if visit.committed == Some(visit.step) && undo_len == visit.history && let Some(target) = visit.undo.pop() {
+            let only_word = visit.committed == Some(visit.step) && undo_len == visit.history;
+            if let Some(target) = visit.undo.pop_if(|target| only_word && visit.words.adds_only_marked_to(target.laid.words.text())) {
                 self.engine.undo().map_err(error)?;
                 visit.history = self.engine.undo_len();
                 visit.return_to(Shown { foreign: false, ..target });

@@ -169,6 +169,52 @@ fn undo_while_typing_goes_back_a_word_at_a_time_and_redo_returns_it() {
 }
 
 #[test]
+fn undo_never_returns_to_a_half_typed_word_however_late_its_letters_come() {
+    const N: (Option<&str>, Option<&str>) = (None, Some("n"));
+    let two_words = [N, (None, Some("龘")), (Some("龘靐"), None), N];
+    for (start, order, seen) in [
+        (&two_words[..], "uuR", &["龘靐", "", "龘靐"][..]),
+        (&two_words, "fuu", &["龘靐", "龘靐", ""]),
+        (&two_words, "ufu", &["龘靐", "龘靐", ""]),
+        (&two_words, "uxu", &["龘靐", "龘靐x", ""]),
+        (&two_words, "ufxuu", &["龘靐", "龘靐", "龘靐x", "龘靐", ""]),
+        (&[N, (None, Some("ni"))], "lur", &["", "", ""]),
+        (&[N, (Some("한"), Some("ㄱ")), (Some("글"), Some("ㄴ"))], "fuu", &["한글", "한글", ""]),
+    ] {
+        let fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+        let mut s = typing_session_with(&fonts);
+        let ask = |s: &mut UiSession<Recorder>, action| {
+            s.dispatch(UiAction::Text { action }).unwrap();
+            if let Some(job) = s.take_text_layout() { s.finish_text_layout(job.run()).unwrap(); }
+        };
+        let arrive = |s: &mut UiSession<Recorder>| { fetch_all(&fonts); s.fonts_arrived(); lay_out_with(s, &fonts); };
+        invoke(&mut s, CommandId::Text);
+        let point = surface_at(&s, TEXT_AT);
+        press(&mut s, 10, &[point, point]);
+        for (at, (commit, preedit)) in start.iter().enumerate() {
+            let write = TextWrite { commit: commit.map(Into::into), preedit: preedit.map(Into::into), ..TextWrite::default() };
+            if order.starts_with('l') && at > 0 { s.dispatch(UiAction::Text { action: TextAction::Write { write } }).unwrap(); } else { ask(&mut s, TextAction::Write { write }); }
+            if at == 0 { arrive(&mut s); }
+        }
+        let mut late = None;
+        for (at, (event, words)) in order.chars().zip(seen).enumerate() {
+            match event {
+                'u' => { invoke(&mut s, CommandId::Undo); }
+                'R' => { invoke(&mut s, CommandId::Redo); }
+                'f' => arrive(&mut s),
+                'l' => late = s.take_text_layout(),
+                'r' => { s.finish_text_layout(late.take().unwrap().run()).unwrap(); }
+                letter => ask(&mut s, TextAction::Write { write: TextWrite::text(letter) }),
+            }
+            assert_eq!(typed(&s).0, *words, "{order}, step {at}");
+        }
+        assert!(!saved_words(&s).concat().contains("ni"), "{order}: a late reply brings the word back");
+        arrive(&mut s);
+        assert_eq!(saved_words(&s).concat(), *seen.last().unwrap(), "{order}, with the font");
+    }
+}
+
+#[test]
 fn a_text_left_empty_leaves_no_layer_and_no_undo_step() {
     let mut s = typing_session();
     let (layers, steps) = (layer_count(&s), s.engine.undo_len());

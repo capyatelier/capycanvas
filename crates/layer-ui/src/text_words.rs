@@ -107,6 +107,10 @@ impl Words {
         true
     }
 
+    pub(super) fn adds_only_marked_to(&self, before: &str) -> bool {
+        self.marked.is_some_and(|(start, end)| before.starts_with(&self.text()[..start as usize]) && before.ends_with(&self.text()[end as usize..]))
+    }
+
     pub(super) fn drop_marked(&mut self) -> Result<(), String> {
         let Some((start, end)) = self.marked.take() else { return Ok(()) };
         let caret = self.replace(start as usize, end as usize, "", "")?;
