@@ -116,11 +116,14 @@ pub fn phone_grid_tile_rects(
         .map(|index| layout.tiles.get(index).copied().map(bounds_to_rect).unwrap_or(Rect::ZERO))
         .collect();
     if let Some(drag) = reorder.filter(|d| d.from < count) {
-        let mut order: Vec<usize> = (0..count).filter(|&i| i != drag.from).collect();
-        order.insert(drag.target.min(order.len()), drag.from);
-        for (cell, &tile_index) in order.iter().enumerate() {
-            if let Some(slot_bounds) = layout.tiles.get(cell) {
-                rects[tile_index] = bounds_to_rect(*slot_bounds);
+        let keys: Vec<usize> = (0..count).collect();
+        if let Some(mut arrangement) = ctk::Arrangement::lift(&keys, vec![drag.from], drag.from) {
+            let before = arrangement.before_for_slot(drag.target);
+            arrangement.move_before(before);
+            for (cell, tile_index) in arrangement.order().into_iter().enumerate() {
+                if let Some(slot_bounds) = layout.tiles.get(cell) {
+                    rects[tile_index] = bounds_to_rect(*slot_bounds);
+                }
             }
         }
         rects[drag.from] = drag.ghost;

@@ -4290,6 +4290,217 @@ fn mounted_palette_reorders_and_renames_equal_length_swatches() {
 }
 
 #[test]
+fn palette_drag_slides_neighbors_cancels_on_escape_and_back_reaims_on_wheel_and_snaps_on_post_drag_resize() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_ui::{ColorAction, ColorLibraryAction};
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let palette = session.state().color_library.active;
+    for i in 0..80 {
+        let color = RgbColor::new(RgbSpace::Srgb, [i as f32 / 80.0, 0.35, 0.65, 1.0]).unwrap();
+        session.dispatch(UiAction::Color { action: ColorAction::Library {
+            action: ColorLibraryAction::Store { palette, name: format!("Drag swatch {i}"), color },
+        }}).unwrap();
+    }
+    let vp = [1600.0, 900.0];
+    let mut host = WorkspaceHost::new();
+    let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+    Arc::make_mut(&mut snap).acked_action_seq = 0;
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+    let swatch_rect = |host: &WorkspaceHost, id: u64| {
+        let layout = host.latest_layout();
+        layout.hits.find_rect(|hit| {
+            layout.parts.with_panel(*hit, |panel, part| {
+                panel == Panel::Palettes && matches!(part, PanelPart::PaletteSwatch { id: s, .. } if *s == id)
+            }) == Some(true)
+        })
+    };
+    let ids: Vec<u64> = snap.brush.color_library.palettes.iter().find(|p| p.id == palette).unwrap().swatches.iter().map(|s| s.id).collect();
+    let s0 = swatch_rect(&host, ids[0]).expect("first swatch");
+    let s1 = swatch_rect(&host, ids[1]).expect("second swatch");
+    let s2 = swatch_rect(&host, ids[2]).expect("third swatch");
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let mut now = 1_000_000_000u64;
+
+    for via_back in [false, true] {
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, center(s0), vp, now));
+        now += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, center(s2), vp, now));
+        let _ = host.build_scene(vp, 1.0, Some(true), now);
+        let mid_s1 = swatch_rect(&host, ids[1]).expect("sliding neighbor");
+        assert!((mid_s1.x - s1.x).abs() < 0.5, "slide begins from old slot");
+        let _ = host.build_scene(vp, 1.0, Some(true), now + 60_000_000);
+        let moving_s1 = swatch_rect(&host, ids[1]).expect("mid-flight neighbor");
+        assert!(moving_s1.x < s1.x - 1.0 && moving_s1.x > s0.x + 1.0, "neighbor slides smoothly aside: {moving_s1:?}");
+        let _ = host.build_scene(vp, 1.0, Some(true), now + 300_000_000);
+        assert!((swatch_rect(&host, ids[1]).unwrap().x - s0.x).abs() < 0.5);
+
+        let gutter = [(s0.max_x() + s1.x) * 0.5, center(s0)[1]];
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, gutter, vp, now + 308_000_000));
+        let _ = host.build_scene(vp, 1.0, Some(true), now + 312_000_000);
+        assert!((swatch_rect(&host, ids[1]).unwrap().x - s0.x).abs() < 0.5, "gutter between swatches keeps gap");
+
+        now += 320_000_000;
+        let out = if via_back {
+            host.handle_back_gesture(crate::BackGesture::Committed, now)
+        } else {
+            host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default() }, now)
+        };
+        assert!(out.consumed, "via_back={via_back}");
+        assert!(out.ops.is_empty(), "via_back={via_back}: cancel must do nothing else: {:?}", out.ops);
+        assert!(!host.has_pointer_capture(), "via_back={via_back}");
+        now += 16_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now);
+        now += 350_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now);
+        assert!((swatch_rect(&host, ids[0]).unwrap().x - s0.x).abs() < 0.5);
+        assert!((swatch_rect(&host, ids[1]).unwrap().x - s1.x).abs() < 0.5);
+    }
+
+    now += 100_000_000;
+    let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, center(s0), vp, now));
+    now += 16_000_000;
+    let aim = center(s2);
+    let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, aim, vp, now));
+    let _ = host.build_scene(vp, 1.0, Some(true), now);
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 200_000_000);
+    let lower_id = ids.iter().copied().find(|&id| {
+        swatch_rect(&host, id).is_some_and(|r| (r.x - s2.x).abs() < 1.0 && r.y > s2.max_y())
+    }).expect("lower swatch in same column before wheel");
+    let before_wheel_lower = swatch_rect(&host, lower_id).unwrap();
+
+    now += 220_000_000;
+    let scrolled = host.scroll_event(aim, [0.0, before_wheel_lower.y - s2.y], now);
+    assert!(scrolled.consumed);
+    let due = host.next_timer_ns().expect("wheel during palette drag arms re-aim tick");
+    let _ = host.tick_timers(due);
+    let _ = host.build_scene(vp, 1.0, Some(true), due);
+    let _ = host.build_scene(vp, 1.0, Some(true), due + 200_000_000);
+    let after_wheel_lower = swatch_rect(&host, lower_id).expect("lower swatch after wheel re-aim");
+    assert!(
+        after_wheel_lower.x < before_wheel_lower.x - 1.0 || after_wheel_lower.y < s2.y - 1.0,
+        "wheel scroll shifts gap while swatch is still held: before={before_wheel_lower:?}, after={after_wheel_lower:?}"
+    );
+
+    now = due + 250_000_000;
+    let up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, aim, vp, now));
+    let actions: Vec<UiAction> = up.into_ui_actions().collect();
+    let reordered = actions.iter().find_map(|a| match a {
+        UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Reorder { palette: p, id, before } } }
+            if *p == palette && *id == ids[0] => Some(*before),
+        _ => None,
+    }).expect("drop emits ColorLibraryAction::Reorder");
+    assert_ne!(reordered, Some(ids[3]), "wheel scroll re-aimed drop past row 0");
+
+    for action in actions {
+        let seq = host.next_action_seq();
+        let change = session.dispatch(action).unwrap();
+        snap = Arc::new(snap.publish_session(&mut session, change, seq));
+    }
+    host.update_snapshot(Arc::clone(&snap), now + 16_000_000);
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 16_000_000);
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 400_000_000);
+    let scroll_key = host.direct_scroll_targets().into_iter().find(|t| t.viewport_rect.contains(aim)).expect("palette scroll").key;
+    let _ = host.sync_scroll_offset(scroll_key, 0.0);
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 420_000_000);
+    let moved_id = ids[1];
+    let before_resize = swatch_rect(&host, moved_id).expect("visible swatch before resize");
+
+    let resized = [1920.0, 720.0];
+    let resized_snap = apply_host_measurements(&mut session, resized, 1.0, host.next_action_seq());
+    let mut reference = WorkspaceHost::new();
+    reference.update_snapshot(Arc::clone(&resized_snap), now + 450_000_000);
+    let _ = reference.build_scene(resized, 1.0, Some(true), now + 450_000_000);
+    let expected = swatch_rect(&reference, moved_id).expect("reference swatch after resize");
+    assert_ne!(before_resize, expected, "resize changes swatch placement");
+
+    host.update_snapshot(resized_snap, now + 450_000_000);
+    let _ = host.build_scene(resized, 1.0, Some(true), now + 450_000_000);
+    assert_eq!(
+        swatch_rect(&host, moved_id),
+        Some(expected),
+        "post-drag resize places palette swatches at once"
+    );
+}
+
+#[test]
+fn palette_drag_slides_after_lift_build_and_glides_on_release() {
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let palette = session.state().color_library.active;
+    let vp = [1600.0, 900.0];
+    let mut host = WorkspaceHost::new();
+    let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+    Arc::make_mut(&mut snap).acked_action_seq = 0;
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+    let swatch_rect = |host: &WorkspaceHost, id: u64| {
+        let layout = host.latest_layout();
+        layout.hits.find_rect(|hit| {
+            layout.parts.with_panel(*hit, |panel, part| {
+                panel == Panel::Palettes && matches!(part, PanelPart::PaletteSwatch { id: s, .. } if *s == id)
+            }) == Some(true)
+        })
+    };
+    let ids: Vec<u64> = snap.brush.color_library.palettes.iter().find(|p| p.id == palette).unwrap().swatches.iter().map(|s| s.id).collect();
+    let s0 = swatch_rect(&host, ids[0]).expect("first swatch");
+    let s1 = swatch_rect(&host, ids[1]).expect("second swatch");
+    let s3 = swatch_rect(&host, ids[3]).expect("fourth swatch");
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let mut now = 1_000_000_000u64;
+
+    let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, center(s0), vp, now));
+    now += 16_000_000;
+    let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [center(s0)[0] + 12.0, center(s0)[1] + 4.0], vp, now));
+    let _ = host.build_scene(vp, 1.0, Some(true), now);
+    assert!((swatch_rect(&host, ids[1]).unwrap().x - s1.x).abs() < 0.5);
+
+    now += 16_000_000;
+    let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, center(s1), vp, now));
+    let _ = host.build_scene(vp, 1.0, Some(true), now);
+    let at_shift = swatch_rect(&host, ids[1]).expect("neighbor at shift");
+    assert!((at_shift.x - s1.x).abs() < 0.5);
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 60_000_000);
+    let mid_slide = swatch_rect(&host, ids[1]).expect("neighbor 60ms after shift");
+    assert!(
+        mid_slide.x < s1.x - 1.0 && mid_slide.x > s0.x + 1.0,
+        "neighbor must be between slots 60ms after shift: s0={s0:?}, s1={s1:?}, mid={mid_slide:?}"
+    );
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 300_000_000);
+    assert!((swatch_rect(&host, ids[1]).unwrap().x - s0.x).abs() < 0.5);
+
+    now += 320_000_000;
+    let beside = [s3.max_x() + 2.0, s3.max_y() + 2.0];
+    let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, beside, vp, now));
+    let _ = host.build_scene(vp, 1.0, Some(true), now);
+    now += 16_000_000;
+    let up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, beside, vp, now));
+    for action in up.into_ui_actions() {
+        let seq = host.next_action_seq();
+        let change = session.dispatch(action).unwrap();
+        snap = Arc::new(snap.publish_session(&mut session, change, seq));
+    }
+    host.update_snapshot(Arc::clone(&snap), now);
+    let _ = host.build_scene(vp, 1.0, Some(true), now);
+    let at_release = swatch_rect(&host, ids[0]).expect("dropped swatch at release");
+    assert!(at_release.x > s1.x + 20.0 && at_release.y > s1.y + 10.0, "release starts from pointer: {at_release:?}");
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 60_000_000);
+    let mid_land = swatch_rect(&host, ids[0]).expect("dropped swatch 60ms after release");
+    assert!(
+        mid_land.x > s1.x + 1.0 && mid_land.x < at_release.x - 1.0 && mid_land.y > s1.y + 1.0 && mid_land.y < at_release.y - 1.0,
+        "dropped swatch must glide between pointer and slot: s1={s1:?}, at_release={at_release:?}, mid_land={mid_land:?}"
+    );
+    let _ = host.build_scene(vp, 1.0, Some(true), now + 300_000_000);
+    let landed = swatch_rect(&host, ids[0]).expect("dropped swatch settled");
+    assert!((landed.x - s1.x).abs() < 0.5 && (landed.y - s1.y).abs() < 0.5);
+}
+
+#[test]
 fn palette_press_uses_presented_grid_and_rejects_replaced_palette() {
     use layer_ui::{ColorAction, ColorLibraryAction, ColorPalette, SavedColor};
     let mut session = test_session();

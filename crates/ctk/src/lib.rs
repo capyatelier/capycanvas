@@ -11,6 +11,7 @@ pub mod drop;
 pub mod epoch;
 pub mod focus;
 pub mod glass;
+pub mod grid_reorder;
 pub mod hit;
 pub mod host;
 pub mod interaction;
@@ -114,6 +115,7 @@ pub use pointer::{
     CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
+pub use grid_reorder::{Arrangement, GridDrag, GridEvent, GridHit, GridStep, slide_rect};
 pub use reorder::{CopyBadge, DropIndicator, DropSlot, GhostScope, Pickup, PickupGhost, PullOut, PullStep, RemoveTarget, ReorderDrag, ReorderStep, SLOT_REST_NS, SPRING_LOAD_NS, StackDropZone, drop_slot, reorder_index};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,

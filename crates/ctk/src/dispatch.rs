@@ -545,6 +545,10 @@ impl<T> OptimisticValue<T> {
         self.pending.as_ref().map(|p| &p.value)
     }
 
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.pending.as_mut().map(|p| &mut p.value)
+    }
+
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }

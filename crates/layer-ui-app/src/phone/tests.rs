@@ -20602,3 +20602,97 @@ fn desktop_scroll_keeps_typing_without_pulling_scroll_back_and_disappearing_fiel
     assert_ne!(h.host.focused_a11y_node(), Some(focused), "disappearing field must lose focus");
     assert!(!h.host.ime_state().enabled, "disappearing field must close IME");
 }
+
+#[test]
+fn palette_drag_wheel_reaims_when_phone_sheet_scrolls_around_it() {
+    use crate::panel_ctx::scroll_keys;
+    use crate::panels::PanelPart;
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_ui::{ColorAction, ColorLibraryAction};
+
+    let vp = [320.0, 568.0];
+    let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+    let palette = h.session.state().color_library.active;
+    for i in 0..45 {
+        let color = RgbColor::new(RgbSpace::Srgb, [i as f32 / 45.0, 0.35, 0.65, 1.0]).unwrap();
+        h.session.dispatch(UiAction::Color { action: ColorAction::Library {
+            action: ColorLibraryAction::Store { palette, name: format!("Phone wheel swatch {i}"), color },
+        }}).unwrap();
+    }
+    h.publish();
+    h.settle();
+    let color_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+        .map(|t| t.id).expect("Color tile");
+    h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
+    let _ = h.frame();
+
+    let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+    let _ = h.host.sync_scroll_offset(drawer_key, 360.0);
+    let _ = h.frame();
+    let start_offset = h.host.scroll_offset(drawer_key);
+    let drawer_vp = h.host.latest_layout().scroll_bindings.get(&drawer_key).expect("drawer scroll binding").viewport_rect;
+
+    let swatch_rects = |host: &WorkspaceHost| -> Vec<(u64, ctk_scene::Rect)> {
+        let layout = host.latest_layout();
+        layout.hits.iter().filter_map(|(r, hit)| {
+            layout.parts.with_panel(*hit, |panel, part| match (panel, part) {
+                (Panel::Palettes, PanelPart::PaletteSwatch { id, .. }) => Some((*id, *r)),
+                _ => None,
+            }).flatten()
+        }).collect()
+    };
+
+    let visible: Vec<(u64, ctk_scene::Rect)> = swatch_rects(&h.host).into_iter()
+        .filter(|(_, r)| r.y >= drawer_vp.y + 8.0 && r.max_y() <= drawer_vp.max_y() - 40.0)
+        .collect();
+    let (drag_id, drag_rect) = visible[0];
+    let (aim_id, aim_rect) = visible[2];
+    let next_id = visible[3].0;
+    let p0 = PhoneHarness::center(drag_rect);
+    let aim = PhoneHarness::center(aim_rect);
+    let ev = |phase, pos, now| PointerEvent::from_source(
+        PointerSource::Mouse { button: ctk::MouseButton::Primary },
+        phase,
+        pos,
+        vp,
+        now,
+    ).with_device_ns(now);
+
+    h.now += 4 * MS;
+    let _ = h.host.dispatch_pointer(ev(PointerPhase::Down, p0, h.now));
+    h.now += 16 * MS;
+    let _ = h.host.dispatch_pointer(ev(PointerPhase::Move, aim, h.now));
+    let _ = h.frame();
+    h.now += 200 * MS;
+    let _ = h.frame();
+    let before_wheel_next = swatch_rects(&h.host).into_iter().find(|(id, _)| *id == next_id).expect("neighbor before wheel").1;
+
+    h.now += 16 * MS;
+    let scrolled = h.host.scroll_event_for_scene(ctk::ScrollInput::new(aim, [0.0, 96.0], h.now), 0, None);
+    assert!(scrolled.consumed, "wheel over palette in phone sheet must scroll outer drawer");
+    assert!(h.host.scroll_offset(drawer_key) > start_offset + 20.0);
+    assert_eq!(h.host.scroll_offset(scroll_keys::PALETTES), 0.0);
+
+    let due = h.host.next_timer_ns().expect("wheel over phone sheet during palette drag arms re-aim tick");
+    let _ = h.host.tick_timers(due);
+    h.now = due;
+    let _ = h.frame();
+    h.now = due + 200 * MS;
+    let _ = h.frame();
+    let after_wheel_next = swatch_rects(&h.host).into_iter().find(|(id, _)| *id == next_id).expect("neighbor after wheel").1;
+    assert!(
+        after_wheel_next.x < before_wheel_next.x - 1.0,
+        "phone sheet wheel must shift gap while swatch is held: before={before_wheel_next:?}, after={after_wheel_next:?}"
+    );
+
+    h.now += 16 * MS;
+    let acts: Vec<UiAction> = h.host.dispatch_pointer(ev(PointerPhase::Up, aim, h.now)).into_ui_actions().collect();
+    let before_target = acts.iter().find_map(|a| match a {
+        UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Reorder { id, before, .. } } }
+            if *id == drag_id => Some(*before),
+        _ => None,
+    }).expect("release after phone sheet wheel emits reorder");
+    assert_ne!(before_target, Some(aim_id));
+    assert_ne!(before_target, Some(next_id));
+}

@@ -502,6 +502,12 @@ impl<K: Eq + Hash + Clone> SemanticLayout<K> {
     }
 }
 
+struct HeldPointer {
+    due: Option<u64>,
+    event: PointerEvent,
+    layout: u64,
+}
+
 pub struct Components<C: Component> {
     entries: Vec<C>,
     transient: Option<ctk_scene::NonmodalTransient>,
@@ -525,7 +531,7 @@ pub struct Components<C: Component> {
     pen_down: Vec<u64>,
     suppressed_touches: Vec<u64>,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
-    held_pointer: Option<(u64, PointerEvent)>,
+    held_pointers: [Option<HeldPointer>; ContactLane::COUNT],
     precise_scroll: Option<PreciseScrollOwner<C::Target, C::Key>>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
@@ -543,7 +549,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: [None, None, None], precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, last_transforms: Vec::new(), corner_curve,
         }
@@ -744,7 +750,10 @@ impl<C: Component> Components<C> {
             .flatten()
             .filter_map(|g| g.deadline())
             .chain(self.deadlines.iter().map(|(_, due, _)| *due))
-            .chain(self.held_pointer.as_ref().map(|(due, _)| *due))
+            .chain(self.held_pointers.iter().enumerate().filter_map(|(lane, slot)| {
+                let held = slot.as_ref()?;
+                self.dispatcher.has_lane_capture(ContactLane::ALL[lane]).then_some(held.due).flatten()
+            }))
             .chain(self.precise_scroll.as_ref().and_then(|owner| owner.release_ns))
             .min()
     }
@@ -762,14 +771,65 @@ impl<C: Component> Components<C> {
 
     pub(crate) fn hold_pointer(&mut self, event: PointerEvent, due_ns: Option<u64>) {
         let lane = ContactLane::of(event.source);
-        if due_ns.is_none() && self.held_pointer.as_ref().is_some_and(|(_, held)| ContactLane::of(held.source) != lane) { return; }
-        self.held_pointer = due_ns.filter(|_| self.has_lane_capture(lane)).map(|due| (due, event));
+        let index = lane.index();
+        if let Some(owner) = self.dispatcher.captured_owner_in(lane) {
+            let layout = self.held_pointers[index]
+                .as_ref()
+                .map_or_else(|| self.held_layout_signature(&owner), |prev| prev.layout);
+            self.held_pointers[index] = Some(HeldPointer { due: due_ns, event, layout });
+        } else {
+            self.held_pointers[index] = None;
+        }
+    }
+
+    fn reaim_held_pointer(&mut self, now_ns: u64) {
+        for lane in ContactLane::ALL {
+            let index = lane.index();
+            let Some(held) = self.held_pointers[index].as_mut() else { continue };
+            if self.dispatcher.has_lane_capture(lane) {
+                held.due = Some(held.due.map_or(now_ns, |existing| existing.min(now_ns)));
+            } else {
+                self.held_pointers[index] = None;
+            }
+        }
+    }
+
+    fn held_layout_signature(&self, owner: &C::Key) -> u64 {
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        if let Some(cache) = self.caches.get(owner) {
+            cache.last_translation.map(f32::to_bits).hash(&mut state);
+            crate::retained::rect_bits(cache.subtree.base_rect).hash(&mut state);
+            for scroll in &cache.subtree.scrolls {
+                (
+                    scroll.viewport_size.width.to_bits(),
+                    scroll.viewport_size.height.to_bits(),
+                    scroll.content_size.width.to_bits(),
+                    scroll.content_size.height.to_bits(),
+                ).hash(&mut state);
+            }
+        }
+        std::hash::Hasher::finish(&state)
     }
 
     pub fn take_held_pointer(&mut self, now_ns: u64) -> Option<PointerEvent> {
-        if self.held_pointer.as_ref().is_none_or(|(due, _)| *due > now_ns) { return None; }
-        let (_, held) = self.held_pointer.take()?;
-        self.has_lane_capture(ContactLane::of(held.source)).then(|| held.held_at(now_ns))
+        let mut earliest: Option<(usize, u64)> = None;
+        for lane in ContactLane::ALL {
+            let index = lane.index();
+            let Some(held) = self.held_pointers[index].as_ref() else { continue };
+            if !self.dispatcher.has_lane_capture(lane) {
+                self.held_pointers[index] = None;
+                continue;
+            }
+            if let Some(due) = held.due.filter(|&due| due <= now_ns)
+                && earliest.is_none_or(|(_, best)| due < best)
+            {
+                earliest = Some((index, due));
+            }
+        }
+        let (index, _) = earliest?;
+        let held = self.held_pointers[index].as_mut()?;
+        held.due = None;
+        Some(held.event.held_at(now_ns))
     }
 
     pub fn schedule(&mut self, key: u64, deadline: Option<(u64, Update<C::Msg>)>) {
@@ -1346,6 +1406,22 @@ impl<C: Component> Components<C> {
                 let _ = self.focus.set_focus(Some(fallback), FocusModality::Programmatic);
             }
         }
+        for lane in ContactLane::ALL {
+            let index = lane.index();
+            if self.held_pointers[index].is_none() { continue; }
+            if let Some(owner) = self.dispatcher.captured_owner_in(lane) {
+                let next = self.held_layout_signature(&owner);
+                if let Some(held) = self.held_pointers[index].as_mut() {
+                    held.event.viewport = viewport;
+                    if next != held.layout {
+                        held.layout = next;
+                        held.due = Some(held.due.map_or(now_ns, |existing| existing.min(now_ns)));
+                    }
+                }
+            } else {
+                self.held_pointers[index] = None;
+            }
+        }
     }
 
     pub fn publish_input_receipts(&self, regions: &mut ctk_scene::HitTestRegions) {
@@ -1849,6 +1925,7 @@ impl<C: Component> Components<C> {
         {
             self.dispatcher.mark_touch_exclusive();
         }
+        let held = event.held_at(event.now_ns);
         if is_down && resp.requests_capture() && event.gesture.is_none()
             && let Some(hit) = hit.filter(|(routed, _)| crate::allows_long_press(event.source) || C::holds_from_mouse(ctx, &routed.target)) {
             let context = C::holds_for_context(ctx, &hit.0.target);
@@ -1859,6 +1936,7 @@ impl<C: Component> Components<C> {
         if !self.dispatcher.has_lane_capture(lane) { self.interaction.take_pressed_in(lane); }
         self.sync_contact(lane);
         let combined = self.finish_pointer_focus(ctx, is_down, hit_owner, lane, (prev_focused, prev_takes_text), resp);
+        self.hold_pointer(held, combined.pointer_tick);
         (combined, transition)
     }
 
@@ -1883,10 +1961,15 @@ impl<C: Component> Components<C> {
                     _ => Update::ignored(),
                 };
                 let view = self.entries[idx].scroll_view(ctx, &hit.target)?;
+                let before = view.presented_offset_y();
                 view.refresh_binding(b);
                 update.merge(view.handle_scroll(input, b));
+                let scrolled = (view.presented_offset_y() - before).abs() > f32::EPSILON;
                 self.precise_scroll = view.has_scroll_gesture()
                     .then(|| PreciseScrollOwner { hit: RoutedHit::clone(hit), key, release_ns: view.scroll_release_due() });
+                if scrolled {
+                    self.reaim_held_pointer(input.now_ns);
+                }
                 return Some(update);
             }
         }

@@ -223,14 +223,23 @@ pub struct GalleryDragGhostSpec {
 
 #[derive(Clone, Copy, Debug)]
 pub struct GalleryArrangement<'a> {
-    pub order: &'a [usize],
-    pub lifted: &'a [usize],
-    pub motion: u64,
+    pub indices: Option<&'a std::collections::HashMap<GalleryCardId, usize>>,
+    pub keys: &'a [GalleryCardId],
+    pub pinned: &'a [usize],
+    pub drag: &'a ctk::GridDrag<GalleryCardId>,
 }
 
 impl GalleryArrangement<'_> {
     pub fn item_at(&self, slot: usize) -> usize {
-        self.order.get(slot).copied().unwrap_or(slot)
+        let Some(indices) = self.indices else { return slot };
+        if let Some(card_id) = self.drag.slot_at(self.keys, slot)
+            && let Some(&index) = indices.get(&card_id)
+        {
+            return index;
+        }
+        slot.checked_sub(self.keys.len())
+            .and_then(|offset| self.pinned.get(offset).copied())
+            .unwrap_or(slot)
     }
 }
 
@@ -709,26 +718,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     if let Some(note) = content.empty_note {
         empty::paint_empty_note(ctx, &tokens, spec.scroll_viewport, note);
     } else if !content.items.is_empty() {
-        for slot in visible_range.clone() {
-            let index = content.arrangement.map_or(slot, |arrangement| arrangement.item_at(slot));
-            let cell = match content.arrangement {
-                Some(arrangement) => reflowed_cell(ctx, arrangement.motion, content.items[index].id(), spec.cell_rect_in_content(slot)),
-                None => spec.cell_rect_in_content(slot),
-            };
-            let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
-            let viewport_preview = match &content.items[index] {
-                GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
-                    spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio)
-                }
-                GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack).cover,
-                GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
-            };
-            item_rects.push((index, viewport_cell, viewport_preview));
-            if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index)
-                || content.arrangement.is_some_and(|arrangement| arrangement.lifted.contains(&index))
-            {
-                continue;
-            }
+        let landing = content.arrangement.and_then(|arrangement| arrangement.drag.landing(ctx.now_ns()));
+        let mut deferred = None;
+        let paint_item = |ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut GalleryMount<O>, index: usize, cell: Rect, grid_children: &mut Vec<NodeId>, rename_rect: &mut Option<Rect>| {
             let drop_active = content.drop_target == Some(index);
             match &content.items[index] {
                 GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
@@ -736,7 +728,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                     let rename = interactive.then(|| content.rename.as_ref().filter(|r| r.index == index)).flatten();
                     let edited = tile::paint_drawing_tile(
                         ctx,
-                        &mut controls,
+                        controls,
                         theme,
                         &tokens,
                         &spec,
@@ -747,17 +739,17 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                         content,
                         interactive && drop_active,
                         interactive,
-                        &mut grid_children,
+                        grid_children,
                     );
                     if let Some(rect) = edited {
-                        rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
+                        *rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
                     }
                 }
                 GalleryItemSpec::Stack(stack) => {
                     let rename = content.rename.as_ref().filter(|r| r.index == index);
                     let edited = stack_tile::paint_stack_tile(
                         ctx,
-                        &mut controls,
+                        controls,
                         theme,
                         &tokens,
                         &spec,
@@ -767,16 +759,42 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                         rename,
                         content,
                         drop_active,
-                        &mut grid_children,
+                        grid_children,
                     );
                     if let Some(rect) = edited {
-                        rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
+                        *rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
                     }
                 }
                 GalleryItemSpec::Importable(file) => {
-                    tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, index, cell, file, content, &mut grid_children);
+                    tile::paint_importable_tile(ctx, controls, theme, &tokens, &spec, index, cell, file, content, grid_children);
                 }
             }
+        };
+        for slot in visible_range.clone() {
+            let index = content.arrangement.map_or(slot, |arrangement| arrangement.item_at(slot));
+            let cell = gallery_cell(ctx, &spec, content, scroll_scope.offset_y, slot, index);
+            let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
+            let viewport_preview = match &content.items[index] {
+                GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
+                    spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio)
+                }
+                GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack).cover,
+                GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
+            };
+            item_rects.push((index, viewport_cell, viewport_preview));
+            if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index)
+                || content.arrangement.is_some_and(|arrangement| content.items[index].id().is_some_and(|id| arrangement.drag.is_lifted(id)))
+            {
+                continue;
+            }
+            if landing.is_some() && content.items[index].id() == landing {
+                deferred = Some((index, cell));
+                continue;
+            }
+            paint_item(ctx, &mut controls, index, cell, &mut grid_children, &mut rename_rect);
+        }
+        if let Some((index, cell)) = deferred {
+            paint_item(ctx, &mut controls, index, cell, &mut grid_children, &mut rename_rect);
         }
         if let Some(rename) = content.rename.as_ref()
             && let Some(slot) = (0..content.items.len()).find(|&slot| {
@@ -785,10 +803,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             && !visible_range.contains(&slot)
             && matches!(content.items[rename.index], GalleryItemSpec::Drawing(_) | GalleryItemSpec::Stack(_))
         {
-            let cell = match content.arrangement {
-                Some(arrangement) => reflowed_cell(ctx, arrangement.motion, content.items[rename.index].id(), spec.cell_rect_in_content(slot)),
-                None => spec.cell_rect_in_content(slot),
-            };
+            let cell = gallery_cell(ctx, &spec, content, scroll_scope.offset_y, slot, rename.index);
             tile::paint_rename_editor(ctx, &mut controls, theme, &tokens, &spec, spec.caption_rect_for_cell(cell), rename, &mut grid_children);
         }
     }
@@ -901,12 +916,21 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     (controls.parts, mounted)
 }
 
-fn reflowed_cell<T, O>(ctx: &mut PaintCtx<'_, T, O>, motion: u64, card_id: Option<GalleryCardId>, cell: Rect) -> Rect {
-    let Some(card_id) = card_id else { return cell };
-    let shift = Some(crate::CAPY_METRICS.motion.list().shift);
-    let x = ctx.transition_value(("gallery-reflow", motion, card_id, "x"), cell.x, shift);
-    let y = ctx.transition_value(("gallery-reflow", motion, card_id, "y"), cell.y, shift);
-    Rect::new(x, y, cell.width, cell.height)
+fn gallery_cell<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    spec: &GalleryLayoutSpec,
+    content: &GalleryScreenContent<'_>,
+    scroll_y: f32,
+    slot: usize,
+    index: usize,
+) -> Rect {
+    let target = spec.cell_rect_in_content(slot);
+    match (content.arrangement, content.items[index].id()) {
+        (Some(arrangement), Some(card_id)) => arrangement.drag.cell(
+            ctx, "gallery-reflow", card_id, target, scroll_y, crate::CAPY_METRICS.motion.list().shift,
+        ),
+        _ => target,
+    }
 }
 
 pub(crate) fn item_cell_node(

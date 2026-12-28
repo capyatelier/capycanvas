@@ -65,7 +65,6 @@ pub(crate) enum AppIntent {
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem>, button: bool },
     ScheduleLibrarySpringLoad(Option<layer_ui::SetKey>),
     FireLibrarySpringLoad(layer_ui::SetKey),
-    ScheduleGalleryReflow(u64),
     MenuSwipeBack,
 }
 

@@ -720,6 +720,15 @@ impl PaletteCell<'_> {
             _ => None,
         }
     }
+    pub fn paint_ghost<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, color: layer_core::color::RgbColor,
+        display: (f32, SdrRendition), selected: bool,
+    ) {
+        let state = Interaction::default().with(Interaction::SELECTED, selected);
+        ctk::PickupGhost { rect, removing: false }.paint(ctx, theme, |ctx, rect| {
+            paint_palette_swatch_tile(ctx, theme, rect, Some(crate::theme::linear_srgb_from_rgb_color(color)), display.0, display.1, selected, state);
+        });
+    }
     pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
         display: (f32, SdrRendition), state: Interaction,
     ) {
@@ -855,7 +864,7 @@ impl<'a> PalettePanelPaint<'a> {
     pub fn scroll_height(&self) -> f32 {
         (self.grid.height_for_rows(self.grid.rows_for_cells(self.palette.swatches.len() + 1)) as f32).max(self.rects.scroll_vp.height)
     }
-    fn swatch_geometry(&self, scope: ctk::ScrollScope) -> PaletteSwatchGeometry {
+    pub fn swatch_geometry(&self, scope: ctk::ScrollScope) -> PaletteSwatchGeometry {
         PaletteSwatchGeometry {
             viewport: self.rects.scroll_vp,
             grid_rect: self.rects.scroll_vp,

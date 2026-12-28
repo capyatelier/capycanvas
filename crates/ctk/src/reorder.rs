@@ -137,8 +137,7 @@ impl<S> ReorderDrag<S> {
     }
 
     pub fn track(&mut self, event: &PointerEvent, seq: impl FnOnce() -> u64) -> Update<ReorderStep> {
-        let terminal = matches!(event.phase, PointerPhase::Cancel | PointerPhase::Leave);
-        if self.drag.is_released() || !(terminal || self.contact == event.source) { return Update::ignored(); }
+        if self.drag.is_released() || self.contact != event.source { return Update::ignored(); }
         match event.phase {
             PointerPhase::Down => Update::consumed(),
             PointerPhase::Move => {
@@ -381,5 +380,23 @@ mod tests {
         assert_eq!(before_c1.reorder_index(0, 3), 0);
         assert_eq!(before_c1.reorder_index(2, 3), 1);
         assert_eq!(reorder_index(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn cancel_or_leave_from_another_contact_does_not_end_reorder_drag() {
+        let vp = [400.0, 600.0];
+        let down = PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], vp, 0);
+        let mut drag = ReorderDrag::pickup(0u8, &down, Rect::new(0.0, 150.0, 100.0, 100.0));
+        let other_cancel = PointerEvent::touch(2, PointerPhase::Cancel, [80.0, 220.0], vp, 10);
+        assert!(!drag.track(&other_cancel, || 1).consumed);
+        assert!(!drag.is_released());
+        let other_leave = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Leave, [80.0, 220.0], vp, 20);
+        assert!(!drag.track(&other_leave, || 2).consumed);
+        assert!(!drag.is_released());
+        let own_move = PointerEvent::touch(1, PointerPhase::Move, [90.0, 240.0], vp, 30);
+        assert_eq!(drag.track(&own_move, || 3).intents_iter().copied().collect::<Vec<_>>(), [ReorderStep::Moved([90.0, 240.0])]);
+        let own_cancel = PointerEvent::touch(1, PointerPhase::Cancel, [90.0, 240.0], vp, 40);
+        assert_eq!(drag.track(&own_cancel, || 4).intents_iter().copied().collect::<Vec<_>>(), [ReorderStep::Cancelled]);
+        assert!(drag.is_released());
     }
 }

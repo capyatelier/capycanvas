@@ -315,7 +315,7 @@ pub struct RetainedSubtree<T, O> {
     clips: Vec<ClipNode>,
     effects: Vec<(EffectId, f32)>,
     pub(crate) surfaces: Vec<PaintedSurface>,
-    scrolls: Vec<ScrollNode>,
+    pub(crate) scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
     declared_scales: Vec<DeclaredScale>,
     declared_translations: Vec<(Option<ClipId>, DeclaredTranslation)>,

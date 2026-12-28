@@ -2302,7 +2302,11 @@ impl WorkspaceHost {
     pub fn has_animating_drawers(&self) -> bool { !self.state.drawer_transitions.is_empty() }
     pub fn request_full_redraw(&mut self) { self.state.pending_full_redraw = true; }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
-        let held = self.components.take_held_pointer(now_ns).map(|event| self.dispatch_pointer(event));
+        let mut held_outcomes = Vec::new();
+        for _ in 0..ctk::ContactLane::COUNT {
+            let Some(event) = self.components.take_held_pointer(now_ns) else { break };
+            held_outcomes.push(self.dispatch_pointer(event));
+        }
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
@@ -2321,7 +2325,7 @@ impl WorkspaceHost {
             out.merge_changes(&repeated);
             out.ops.extend(repeated.ops);
         }
-        if let Some(held) = held {
+        for held in held_outcomes {
             out.merge_changes(&held);
             out.ops.extend(held.ops);
         }
@@ -3914,9 +3918,6 @@ impl WorkspaceHost {
                             out.ops.push(ui(UiAction::Phone { action: layer_ui::PhoneAction::MenuBack { route, menu: Some(menu) } }));
                         }
                     }
-                    AppIntent::ScheduleGalleryReflow(due) => {
-                        self.components.schedule(ctk::hash_key("gallery-reflow-dwell"), Some((due, ctk::Update::consumed().with_rebuild())));
-                    }
                     AppIntent::FireLibrarySpringLoad(set) => {
                         if let Some(action) = crate::brush_library::fire_set_spring_load(&mut self.state, set) {
                             out.ops.push(ui(action));
@@ -4012,6 +4013,22 @@ impl WorkspaceHost {
     #[cfg(test)]
     pub(crate) fn transition_hero_whole(&self) -> Option<u64> {
         self.state.gallery_flight.as_ref().and_then(|f| f.whole)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gallery_key_cache_state(&self) -> Option<(usize, usize)> {
+        match self.components.get(&ComponentKey::Gallery) {
+            Some(crate::scene::CapyComponent::Gallery(g)) => g.key_cache_state(),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gallery_item_rects_len(&self) -> usize {
+        match self.components.get(&ComponentKey::Gallery) {
+            Some(crate::scene::CapyComponent::Gallery(g)) => g.item_rects_len(),
+            _ => 0,
+        }
     }
 
     #[cfg(test)]
