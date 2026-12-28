@@ -19,6 +19,7 @@ const DERIVE_TIME: std::time::Duration = std::time::Duration::from_millis(6);
 const OUTLINE_TIME: std::time::Duration = std::time::Duration::from_millis(4);
 type Colors = Arc<[[f32; 4]]>;
 type DrawnPath = (Arc<LevelGeometry>, u32, Colors);
+type DrawnUnit = (ItemId, DrawnPath);
 type PreviewGeometry = ((usize, i32, [u64; 2], [u64; 6], [i32; 4]), Vec<DrawnPath>);
 type ReplacementKey = (ItemId, i32);
 struct Replacement { geometry: Arc<LevelGeometry>, base: Option<u32>, colors: Vec<[f32; 4]>, used: u64, path: PathItem, offset: [u64; 2], transform: [u64; 6], clip: [i32; 4] }
@@ -236,11 +237,13 @@ impl Item {
     }
 }
 
+struct Between { units: Arc<MotionUnits>, placed: ([u64; 2], i32, [i32; 4], [u32; 2]), slots: Vec<u32>, used: u64, drawn: Arc<[(u64, DrawnPath)]> }
 #[derive(Default)]
 struct LayerCache {
     root: VectorObject,
     items: Vec<Option<Item>>,
     ids: HashMap<ItemId, u32>,
+    between: Option<Between>,
     free: Vec<u32>,
     next_generation: u64,
     grid: HashMap<[i32; 2], Vec<u32>>,
@@ -533,6 +536,7 @@ impl LayerCache {
     }
     fn update(&mut self, object: &VectorObject, palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), pool: &mut Pool) {
         if self.root.same_root(object) && self.palette == Some(palette) { return; }
+        self.between = None;
         let first = self.root.chunks().is_empty() && self.items.iter().all(Option::is_none);
         if object.has_tree_or_text() || self.root.has_tree_or_text() {
             self.update_from_plan(object, palette, pool, first);
@@ -620,6 +624,17 @@ impl LayerCache {
         pending.touched.extend(slots);
         pending.damage.extend(damage);
         self.root = object.clone();
+    }
+    fn placed_in_pool(&self, slots: &[u32], frame: u64) -> bool {
+        slots.iter().flat_map(|slot| &self.items[*slot as usize]).flat_map(|item| &item.derived).all(|derived| derived.used < frame || derived.base.is_some())
+    }
+    fn hold_between(&mut self, since: u64) {
+        match &self.between {
+            Some(between) if between.used >= since => for slot in &between.slots {
+                for derived in self.items[*slot as usize].iter_mut().flat_map(|item| &mut item.derived) { derived.used = derived.used.max(between.used); }
+            },
+            _ => self.between = None,
+        }
     }
     fn order(&self, item: &Item) -> u64 {
         item.plan_order.unwrap_or_else(|| u64::from(self.chunks.get(&item.chunk).copied().unwrap_or(0)) << 32 | u64::from(item.index))
@@ -847,7 +862,7 @@ pub(super) fn edit_damage(before: &VectorObject, after: &VectorObject) -> Vec<[f
     damage
 }
 
-type RebuiltMotionKey = (VectorHandle, Moving, [u64; 6], i32, [u64; 2], [u64; 6], [i32; 4]);
+type RebuiltMotionKey = (VectorHandle, i32, [u64; 2], [i32; 4]);
 type MotionImageKey = (OccurrenceHandle, Moving, i32, [i64; 2], [u64; 6], Replaced, Option<[u64; 6]>);
 
 #[derive(Default)]
@@ -857,7 +872,7 @@ pub(super) struct Vectors {
     frame: u64,
     stamp: u64,
     preview: Option<PreviewGeometry>,
-    rebuilt_motion: Option<(RebuiltMotionKey, Vec<DrawnPath>)>,
+    rebuilt_motion: Option<(RebuiltMotionKey, VectorObject, Vec<DrawnUnit>)>,
     replacements: HashMap<ReplacementKey, Replacement>,
     pub(super) motion: Option<MotionImage>,
     spare_motion: Option<super::Image>,
@@ -1008,11 +1023,11 @@ fn derive_lanes() -> usize {
     if cfg!(target_arch = "wasm32") { return 1; }
     std::thread::available_parallelism().map_or(1, |count| count.get().saturating_sub(2).clamp(1, 4))
 }
-fn derive_together(paths: &[&PathItem], frame: &Frame, geometry: &mut [LevelGeometry]) {
+fn derive_together(paths: &[(&PathItem, Affine64)], frame: &Frame, geometry: &mut [LevelGeometry]) {
     let lane = paths.len().div_ceil(derive_lanes()).max(256);
-    let derive = |paths: &[&PathItem], geometry: &mut [LevelGeometry]| {
+    let derive = |paths: &[(&PathItem, Affine64)], geometry: &mut [LevelGeometry]| {
         let mut scratch = tiles::Scratch::default();
-        for (path, geometry) in paths.iter().zip(geometry) { tiles::derive_into(path, frame, geometry, &mut scratch); }
+        for ((path, placement), geometry) in paths.iter().zip(geometry) { tiles::derive_into(path, &Frame { transform: *placement, ..*frame }, geometry, &mut scratch); }
     };
     if paths.len() <= lane { return derive(paths, geometry); }
     std::thread::scope(|scope| for (paths, geometry) in paths.chunks(lane).zip(geometry.chunks_mut(lane)) { scope.spawn(move || derive(paths, geometry)); });
@@ -1078,7 +1093,11 @@ impl VectorItems {
 #[derive(Clone, Debug)]
 pub(crate) struct MotionPlan {
     pub units: BTreeSet<ItemId>,
-    pub needs_rebuild: bool,
+    pub between: BTreeSet<ItemId>,
+    pub nested: bool,
+}
+impl MotionPlan {
+    fn needs_rebuild(&self) -> bool { self.nested || !self.between.is_empty() }
 }
 fn top_level_plan_units(object: &VectorObject) -> Vec<(ItemId, layer_core::authored::vector::Position, u64)> {
     let plan = object.draw_plan();
@@ -1101,12 +1120,12 @@ fn top_level_plan_units(object: &VectorObject) -> Vec<(ItemId, layer_core::autho
 }
 pub(crate) fn plan_motion(object: &VectorObject, items: &BTreeSet<ItemId>) -> MotionPlan {
     if items.is_empty() || !object.has_tree_or_text() {
-        return MotionPlan { units: items.clone(), needs_rebuild: false };
+        return MotionPlan { units: items.clone(), between: BTreeSet::new(), nested: false };
     }
     let plan = object.draw_plan();
     let units_ordered = top_level_plan_units(object);
     if units_ordered.is_empty() {
-        return MotionPlan { units: BTreeSet::new(), needs_rebuild: false };
+        return MotionPlan { units: BTreeSet::new(), between: BTreeSet::new(), nested: false };
     }
     let mut descendant_to_unit: HashMap<ItemId, (usize, bool)> = HashMap::new();
     for (unit_idx, &(uid, _, _)) in units_ordered.iter().enumerate() {
@@ -1122,49 +1141,71 @@ pub(crate) fn plan_motion(object: &VectorObject, items: &BTreeSet<ItemId>) -> Mo
         }
     }
     let mut selected_indices = BTreeSet::new();
-    let mut needs_rebuild = false;
+    let mut nested = false;
     for id in object.topmost_items(items) {
         if let Some(&(idx, is_descendant)) = descendant_to_unit.get(&id) {
             selected_indices.insert(idx);
-            needs_rebuild |= is_descendant;
+            nested |= is_descendant;
         } else if let Some(entry) = plan.item(id) {
             let mut stack: Vec<ItemId> = plan.children[entry.children.start as usize..entry.children.end as usize].to_vec();
             while let Some(cur) = stack.pop() {
                 if let Some(&(idx, is_descendant)) = descendant_to_unit.get(&cur) {
                     selected_indices.insert(idx);
-                    needs_rebuild |= is_descendant;
+                    nested |= is_descendant;
                 } else if let Some(ce) = plan.item(cur) {
                     stack.extend_from_slice(&plan.children[ce.children.start as usize..ce.children.end as usize]);
                 }
             }
         }
     }
-    if let (Some(&lo), Some(&hi)) = (selected_indices.first(), selected_indices.last())
-        && selected_indices.len() < hi - lo + 1
-    {
-        for idx in lo..=hi {
-            selected_indices.insert(idx);
-        }
-        needs_rebuild = true;
+    let mut plan = MotionPlan { units: selected_indices.iter().map(|&i| units_ordered[i].0).collect(), between: BTreeSet::new(), nested };
+    if let (Some(&lo), Some(&hi)) = (selected_indices.first(), selected_indices.last()) {
+        plan.between = (lo..=hi).filter(|i| !selected_indices.contains(i)).map(|i| units_ordered[i].0).collect();
+        plan.units.extend(&plan.between);
     }
-    MotionPlan {
-        units: selected_indices.into_iter().map(|i| units_ordered[i].0).collect(),
-        needs_rebuild,
+    plan
+}
+pub(crate) fn motion_needs_rebuild(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, paths: Option<&[PathItem]>) -> bool {
+    let Some(object) = scene.vector_layer(owner).filter(|object| object.has_tree_or_text()) else { return false };
+    let plan = plan_motion(object, items);
+    plan.needs_rebuild() || paths.is_some_and(|paths| {
+        let drawn: BTreeSet<ItemId> = paths.iter().filter(|path| path.clip.is_none()).map(|path| path.id).collect();
+        !plan.units.is_subset(&drawn)
+    })
+}
+struct MotionUnits { between: Vec<ItemId>, changing: BTreeSet<ItemId>, nested: bool, resting: DocRect }
+#[derive(Clone)]
+pub(crate) struct RebuiltMotion { layer: Option<VectorObject>, units: Arc<MotionUnits> }
+impl RebuiltMotion {
+    pub(crate) fn at_rest(scene: SceneView<'_>, motion: &layer_render::VectorMotion) -> Option<Self> {
+        let MotionPlan { mut units, between, nested } = plan_motion(scene.vector_layer(motion.owner)?, &motion.items);
+        units.retain(|id| !between.contains(id));
+        let resting = motion_bounds(scene, motion.owner, &motion.items);
+        Some(Self { layer: None, units: Arc::new(MotionUnits { between: between.into_iter().collect(), changing: units, nested, resting }) })
     }
-}
-pub(crate) fn motion_needs_rebuild(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>) -> bool {
-    scene.vector_layer(owner).is_some_and(|object| plan_motion(object, items).needs_rebuild)
-}
-pub(crate) fn rebuilt_motion_object(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, transform: Affine64) -> Option<VectorObject> {
-    let object = scene.vector_layer(owner)?;
-    let offset = scene.occurrence_offset64(owner);
-    let local_delta = object
-        .inverse_transform()
-        .compose(Affine64([1., 0., 0., 1., -offset[0], -offset[1]]))
-        .compose(transform)
-        .compose(Affine64([1., 0., 0., 1., offset[0], offset[1]]))
-        .compose(object.transform());
-    object.transform_items(items, local_delta, false).ok()
+    pub(crate) fn following(self, scene: SceneView<'_>, motion: &layer_render::VectorMotion, paths: Option<&[PathItem]>) -> Option<Self> {
+        let object = scene.vector_layer(motion.owner)?;
+        let layer = match paths {
+            Some(paths) if !self.units.nested && paths.iter().all(|path| path.clip.is_none()) => None,
+            Some(paths) => Some(object.replace_paths(paths)),
+            None => {
+                let offset = scene.occurrence_offset64(motion.owner);
+                let delta = object.inverse_transform()
+                    .compose(Affine64([1., 0., 0., 1., -offset[0], -offset[1]]))
+                    .compose(motion.transform)
+                    .compose(Affine64([1., 0., 0., 1., offset[0], offset[1]]))
+                    .compose(object.transform());
+                Some(object.transform_items(&motion.items, delta, false))
+            }
+        };
+        Some(Self { layer: layer.map(|layer| layer.unwrap_or_else(|_| object.clone())), ..self })
+    }
+    pub(crate) fn bounds(&self, scene: SceneView<'_>, owner: OccurrenceHandle, paths: Option<&[PathItem]>) -> DocRect {
+        self.units.resting.union(match &self.layer {
+            Some(layer) => layer.items_bounds(&self.units.changing).map_or(DocRect::default(), |bounds| offset_bounds(scene.occurrence_offset64(owner), bounds)),
+            None => replaced_bounds(scene, owner, paths.unwrap_or_default()),
+        })
+    }
 }
 fn record_visible(record: &Record) -> bool {
     match record {
@@ -1585,8 +1626,8 @@ impl Scene {
             if r.vector_motion_drawn.is_none() { self.vectors.release_motion(); }
             return Ok(());
         };
-        let needs_rebuild = motion_needs_rebuild(packet.scene, owner, &items.0);
-        let rebuilt_transform = (needs_rebuild && paths.is_none()).then(|| active_transform.unwrap_or_default().0.map(f64::to_bits));
+        let needs_rebuild = if active_transform.is_some() { r.vector_motion_rebuilt.is_some() } else { motion_needs_rebuild(packet.scene, owner, &items.0, None) };
+        let rebuilt_transform = needs_rebuild.then(|| active_transform.unwrap_or_default().0.map(f64::to_bits));
         let extent = packet.document_extent;
         let area = bounds.in_frame(extent);
         let display = r.scale_display.as_ref().map_or(0, |cache| cache.plan.level);
@@ -1605,10 +1646,10 @@ impl Scene {
             return Ok(());
         }
         let image = self.vectors.motion_image(r, plan);
-        let batch = match &paths {
-            Some(paths) => self.vectors.replacement_batch(paths, packet.scene.occurrence_offset64(owner), transform, plan.doc_bounds.min, level, plan.size, extent, palette),
-            None if needs_rebuild => self.vectors.rebuilt_motion_batch(packet.scene, owner, &key.1.0, active_transform.unwrap_or_default(), plan.doc_bounds.min, level, plan.size, extent, palette),
-            None => self.vectors.motion_batch(packet.scene, owner, &key.1.0, plan.doc_bounds.min, level, plan.size, extent, palette),
+        let batch = match (&r.vector_motion_rebuilt, &paths) {
+            (Some(rebuilt), _) => self.vectors.rebuilt_motion_batch(rebuilt, paths.as_deref().unwrap_or_default(), packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
+            (None, Some(paths)) => self.vectors.replacement_batch(paths, packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
+            (None, None) => self.vectors.motion_batch(packet.scene, owner, &key.1.0, plan.doc_bounds.min, level, plan.size, extent, palette),
         };
         r.encode_clear(encoder, &image.view, "vector motion");
         if batch.tile_count() > 0 {
@@ -1740,9 +1781,10 @@ impl Vectors {
     }
     fn release_motion(&mut self) {
         if let Some(old) = self.motion.take() { self.spare_motion = Some(old.image); }
-        if let (Some(pool), Some((_, drawn))) = (self.pool.as_mut(), self.rebuilt_motion.take()) {
-            for (geometry, base, _) in drawn { pool.retire(base, &geometry); }
+        if let (Some(pool), Some((.., drawn))) = (self.pool.as_mut(), self.rebuilt_motion.take()) {
+            for (_, (geometry, base, _)) in drawn { pool.retire(base, &geometry); }
         }
+        for layer in self.layers.values_mut() { layer.between = None; }
         self.account_motion();
     }
     fn account_motion(&mut self) {
@@ -2068,7 +2110,7 @@ impl Vectors {
             }
         }}
         let (entries, _) = self.entries(handle, slots, offset, level, window_tiles, extent, false, true);
-        let layers: Vec<Layer> = entries.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
+        let layers: Vec<Layer> = entries.iter().map(|(_, (geometry, base, colors))| Layer { geometry, base: *base, colors }).collect();
         let mut batch = Batch::default();
         batch.set_palette(palette);
         batch.build_within(&layers, level_origin, size, Some(&mask));
@@ -2086,50 +2128,92 @@ impl Vectors {
         let slots = units.iter().filter_map(|id| layer.ids.get(id).copied()).collect();
         let window_tiles = window_tile_bounds(origin, level, size, extent);
         let (entries, _) = self.entries(handle, slots, scene.occurrence_offset64(owner), level, window_tiles, extent, false, true);
-        let layers: Vec<Layer> = entries.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
+        let layers: Vec<Layer> = entries.iter().map(|(_, (geometry, base, colors))| Layer { geometry, base: *base, colors }).collect();
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }
-    #[expect(clippy::too_many_arguments, reason = "A rebuilt motion batch names its layer, moved items, drag transform, placement, level, window, extent and color domain")]
-    pub fn rebuilt_motion_batch(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &Arc<BTreeSet<ItemId>>, transform: Affine64, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
+    #[expect(clippy::too_many_arguments, reason = "A rebuilt motion batch names what moves, its paths, layer, level, window, extent and color domain")]
+    pub fn rebuilt_motion_batch(&mut self, rebuilt: &RebuiltMotion, paths: &[PathItem], scene: SceneView<'_>, owner: OccurrenceHandle, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
         let mut batch = Batch::default();
         batch.set_palette(palette);
         let (Some(handle), Some(object)) = (scene.vector_handle(owner), scene.vector_layer(owner)) else { return batch };
         let offset = scene.occurrence_offset64(owner);
         let clip = window_clip(origin, level, size, extent);
-        let key = (handle, Moving(items.clone()), transform.0.map(f64::to_bits), level, offset.map(f64::to_bits), object.transform().0.map(f64::to_bits), clip);
-        if self.rebuilt_motion.as_ref().is_none_or(|(shown, _)| *shown != key) {
-            let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
-            for (geometry, base, _) in self.rebuilt_motion.take().into_iter().flat_map(|(_, drawn)| drawn) {
-                pool.retire(base, &geometry);
+        let changed: BTreeSet<ItemId> = match &rebuilt.layer {
+            Some(layer) => {
+                self.derive_rebuilt(layer, &rebuilt.units.changing, handle, offset, level, clip, palette);
+                rebuilt.units.changing.clone()
             }
-            let rebuilt = rebuilt_motion_object(scene, owner, items, transform).unwrap_or_else(|| object.clone());
-            let plan = rebuilt.draw_plan();
-            let unit_set = plan_motion(&rebuilt, items).units;
-            let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform: rebuilt.transform(), clip };
-            let mut units: Vec<_> = top_level_plan_units(&rebuilt).into_iter().filter(|(id, _, _)| unit_set.contains(id)).collect();
-            units.sort_unstable_by_key(|(_, _, order)| std::cmp::Reverse(*order));
-            let outline_limit = *self.outline_deadline.get_or_insert_with(|| web_time::Instant::now() + OUTLINE_TIME);
-            let drawn = units
-                .into_iter()
-                .filter_map(|(id, _, _)| {
-                    let entry = plan.item(id)?;
-                    let geometry = Arc::new(tiles::derive_plan_range_budgeted(&plan, entry.op_range.clone(), &frame, Some(outline_limit)));
-                    let base = pool.allocate(&geometry)?;
-                    let cols: Colors = plan_colors(&plan, entry.op_range.clone(), palette).into();
-                    Some((geometry, base, cols))
-                })
-                .collect();
-            self.rebuilt_motion = Some((key, drawn));
+            None => {
+                self.replace(paths, object, offset, level, clip, palette);
+                paths.iter().map(|path| path.id).collect()
+            }
+        };
+        let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
+        let layer = self.layers.entry(handle).or_default();
+        layer.update(object, palette, pool);
+        let unedited = rebuilt.units.changing.difference(&changed).filter_map(|id| layer.ids.get(id).copied()).collect();
+        let window_tiles = window_tile_bounds(origin, level, size, extent);
+        let between = self.entries_between(&rebuilt.units, handle, offset, level, window_tiles, extent);
+        let incomplete = self.last_incomplete;
+        let (unedited, _) = self.entries(handle, unedited, offset, level, window_tiles, extent, false, true);
+        self.last_incomplete |= incomplete;
+        let layer = &self.layers[&handle];
+        let order = |id: &ItemId| Some(layer.order(layer.items[*layer.ids.get(id)? as usize].as_ref()?));
+        let mut layers: Vec<(u64, Layer)> = between.iter().chain(&unedited).map(|(order, (geometry, base, colors))| (*order, Layer { geometry, base: *base, colors })).collect();
+        if rebuilt.layer.is_some() {
+            let drawn = self.rebuilt_motion.iter().flat_map(|(.., drawn)| drawn);
+            self.last_incomplete |= drawn.clone().any(|(_, (geometry, _, _))| geometry.incomplete_outline);
+            layers.extend(drawn.filter_map(|(id, (geometry, base, colors))| Some((order(id)?, Layer { geometry, base: *base, colors }))));
+        } else {
+            layers.extend(changed.iter().filter_map(|id| {
+                let entry = self.replacements.get(&(*id, level))?;
+                Some((order(id)?, Layer { geometry: &entry.geometry, base: entry.base?, colors: &entry.colors }))
+            }));
         }
-        let drawn = self.rebuilt_motion.as_ref().map_or(&[][..], |(_, d)| d.as_slice());
-        self.last_incomplete = drawn.iter().any(|(geometry, _, _)| geometry.incomplete_outline);
-        let layers: Vec<Layer> = drawn.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
+        layers.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+        let layers: Vec<Layer> = layers.into_iter().map(|(_, layer)| layer).collect();
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }
+    fn entries_between(&mut self, units: &Arc<MotionUnits>, handle: VectorHandle, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2]) -> Arc<[(u64, DrawnPath)]> {
+        let placed = (offset.map(f64::to_bits), level, window_tiles, extent);
+        let Some(layer) = self.layers.get_mut(&handle) else { return Arc::default() };
+        if let Some(between) = layer.between.as_mut().filter(|between| Arc::ptr_eq(&between.units, units) && between.placed == placed) {
+            between.used = self.frame;
+            self.levels.insert((handle, level), self.frame);
+            self.last_incomplete = false;
+            return between.drawn.clone();
+        }
+        let slots: Vec<u32> = units.between.iter().filter_map(|id| layer.ids.get(id).copied()).collect();
+        layer.between = None;
+        let drawn: Arc<[(u64, DrawnPath)]> = self.entries(handle, slots.clone(), offset, level, window_tiles, extent, false, true).0.into();
+        if !self.last_incomplete && let Some(layer) = self.layers.get_mut(&handle) && layer.placed_in_pool(&slots, self.frame) {
+            layer.between = Some(Between { units: units.clone(), placed, slots, used: self.frame, drawn: drawn.clone() });
+        }
+        drawn
+    }
+    #[expect(clippy::too_many_arguments, reason = "Deriving a rebuilt layer names its units, placement, level, clip and color domain")]
+    fn derive_rebuilt(&mut self, layer: &VectorObject, units: &BTreeSet<ItemId>, handle: VectorHandle, offset: [f64; 2], level: i32, clip: [i32; 4], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
+        let key = (handle, level, offset.map(f64::to_bits), clip);
+        if self.rebuilt_motion.as_ref().is_some_and(|(shown, root, _)| *shown == key && root.same_root(layer)) { return; }
+        let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
+        for (_, (geometry, base, _)) in self.rebuilt_motion.take().into_iter().flat_map(|(.., drawn)| drawn) {
+            pool.retire(base, &geometry);
+        }
+        let plan = layer.draw_plan();
+        let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform: layer.transform(), clip };
+        let outline_limit = *self.outline_deadline.get_or_insert_with(|| web_time::Instant::now() + OUTLINE_TIME);
+        let drawn = units.iter().filter_map(|id| {
+            let entry = plan.item(*id)?;
+            let geometry = Arc::new(tiles::derive_plan_range_budgeted(&plan, entry.op_range.clone(), &frame, Some(outline_limit)));
+            let base = pool.allocate(&geometry)?;
+            Some((*id, (geometry, base, plan_colors(&plan, entry.op_range.clone(), palette).into())))
+        }).collect();
+        self.rebuilt_motion = Some((key, layer.clone(), drawn));
+    }
     #[expect(clippy::too_many_arguments, reason = "Entry lookup names the layer, slots, placement, level, window tiles, extent and budgets")]
-    fn entries(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2], budgeted: bool, outline_budgeted: bool) -> (Vec<DrawnPath>, bool) {
+    fn entries(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2], budgeted: bool, outline_budgeted: bool) -> (Vec<(u64, DrawnPath)>, bool) {
         let scale = display_mips::texels_per_doc(level);
         let doc = level_tiles(level, extent);
         let integer_offset = offset.map(|v| v as i64);
@@ -2144,7 +2228,7 @@ impl Vectors {
         let mut keyed: Vec<(u64, u32)> = slots.into_iter().map(|s| (layer.order(layer.items[s as usize].as_ref().unwrap()), s)).collect();
         keyed.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
         let mut entries = Vec::with_capacity(keyed.len());
-        for (_, slot) in keyed {
+        for (order, slot) in keyed {
             let bounds = layer.items[slot as usize].as_ref().unwrap().bounds;
             for_item_chunks(bounds, offset, level, scale, window_tiles, doc, |chunk, clip| {
                 let item = layer.items[slot as usize].as_mut().unwrap();
@@ -2177,6 +2261,7 @@ impl Vectors {
                 if derived.base.is_none() && self.evicted < frame_number {
                     self.evicted = frame_number;
                     let geometry = derived.geometry.clone();
+                    layer.hold_between(frame_number);
                     for other in layer.items.iter_mut().flatten() {
                         for d in other.derived.iter_mut().filter(|d| d.used < frame_number) { if let Some(b) = d.base.take() { pool.release(b, &d.geometry); } }
                     }
@@ -2186,7 +2271,7 @@ impl Vectors {
                 let item = layer.items[slot as usize].as_ref().unwrap();
                 let derived = &item.derived[at];
                 let Some(base) = derived.base else { return true };
-                entries.push((derived.geometry.clone(), base, item.colors.clone()));
+                entries.push((order, (derived.geometry.clone(), base, item.colors.clone())));
                 true
             });
         }
@@ -2212,9 +2297,9 @@ impl Vectors {
         }
         if let Some(paths) = preview {
             let transform = scene.vector_layer(owner).map_or_else(Affine64::default, VectorObject::transform);
-            entries.extend_from_slice(self.preview_paths(paths, offset, transform, level, window_clip(origin, level, size, extent), palette));
+            entries.extend(self.preview_paths(paths, offset, transform, level, window_clip(origin, level, size, extent), palette).iter().map(|drawn| (0, drawn.clone())));
         }
-        let layers: Vec<Layer> = entries.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
+        let layers: Vec<Layer> = entries.iter().map(|(_, (geometry, base, colors))| Layer { geometry, base: *base, colors }).collect();
         batch.build(&layers, level_origin, size);
         batch
     }
@@ -2241,21 +2326,29 @@ impl Vectors {
         }
         self.preview.as_ref().map_or(&[], |(_, drawn)| drawn)
     }
-    #[expect(clippy::too_many_arguments, reason = "A replacement batch names its paths, placement, level, window, extent and color domain")]
-    pub fn replacement_batch(&mut self, paths: &[PathItem], offset: [f64; 2], transform: Affine64, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
-        let clip = window_clip(origin, level, size, extent);
-        let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform, clip };
-        let (frame_number, offset, transform_bits) = (self.frame, offset.map(f64::to_bits), transform.0.map(f64::to_bits));
+    #[expect(clippy::too_many_arguments, reason = "A replacement batch names its paths, layer, level, window, extent and color domain")]
+    pub fn replacement_batch(&mut self, paths: &[PathItem], scene: SceneView<'_>, owner: OccurrenceHandle, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
+        let Some(object) = scene.vector_layer(owner) else { return Batch::default() };
+        let offset = scene.occurrence_offset64(owner);
+        self.replace(paths, object, offset, level, window_clip(origin, level, size, extent), palette);
+        let layers: Vec<Layer> = paths.iter().rev().filter_map(|path| self.replacements.get(&(path.id, level)))
+            .filter_map(|entry| Some(Layer { geometry: &entry.geometry, base: entry.base?, colors: &entry.colors })).collect();
+        let mut batch = Batch::default();
+        batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
+        batch
+    }
+    fn replace(&mut self, paths: &[PathItem], object: &VectorObject, offset: [f64; 2], level: i32, clip: [i32; 4], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
+        let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform: object.transform(), clip };
+        let (frame_number, offset) = (self.frame, offset.map(f64::to_bits));
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
-        let shown: Vec<&PathItem> = paths.iter().rev().filter(|path| !path.hidden).collect();
         let mut missing = Vec::new();
-        for path in &shown {
+        for (path, placement) in paths.iter().zip(object.path_placements(paths)).rev().filter(|(path, _)| !path.hidden) {
             match self.replacements.get_mut(&(path.id, level)) {
-                Some(entry) if entry.derives(path, offset, transform_bits, clip) => {
+                Some(entry) if entry.derives(path, offset, placement.0.map(f64::to_bits), clip) => {
                     if !Arc::ptr_eq(&entry.path.style, &path.style) {
                         entry.colors.clear();
                         entry.colors.extend(colors(path, palette));
-                        entry.path = (*path).clone();
+                        entry.path = path.clone();
                     }
                     entry.used = frame_number;
                 }
@@ -2264,14 +2357,15 @@ impl Vectors {
                         if let Some(base) = entry.base.take() { pool.retire(base, &entry.geometry); }
                         Arc::get_mut(&mut entry.geometry).map(std::mem::take)
                     });
-                    missing.push((*path, buffer.unwrap_or_default()));
+                    missing.push(((path, placement), buffer.unwrap_or_default()));
                 }
             }
         }
-        let (derived, mut geometry): (Vec<&PathItem>, Vec<LevelGeometry>) = missing.into_iter().unzip();
+        let (derived, mut geometry): (Vec<(&PathItem, Affine64)>, Vec<LevelGeometry>) = missing.into_iter().unzip();
         derive_together(&derived, &frame, &mut geometry);
         self.derived_paths += derived.len() as u64;
-        for (path, geometry) in derived.into_iter().zip(geometry) {
+        for ((path, placement), geometry) in derived.into_iter().zip(geometry) {
+            let transform_bits = placement.0.map(f64::to_bits);
             let entry = self.replacements.entry((path.id, level)).or_insert_with(|| Replacement {
                 geometry: Arc::default(), base: None, colors: Vec::new(), used: 0, path: path.clone(), offset, transform: transform_bits, clip });
             match Arc::get_mut(&mut entry.geometry) { Some(owned) => *owned = geometry, None => entry.geometry = Arc::new(geometry) }
@@ -2289,11 +2383,6 @@ impl Vectors {
             if let Some(base) = entry.base { pool.retire(base, &entry.geometry); }
             false
         });
-        let layers: Vec<Layer> = shown.iter().filter_map(|path| self.replacements.get(&(path.id, level)))
-            .filter_map(|entry| Some(Layer { geometry: &entry.geometry, base: entry.base?, colors: &entry.colors })).collect();
-        let mut batch = Batch::default();
-        batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
-        batch
     }
     fn release_replacements(&mut self) {
         let Some(pool) = self.pool.as_mut() else { return };
@@ -2425,6 +2514,7 @@ impl Vectors {
         if total <= DERIVED_BYTES || (!stale && total < self.trimmed + DERIVED_BYTES / 8) { return; }
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         for layer in self.layers.values_mut() {
+            layer.hold_between(frame.saturating_sub(2));
             let mut freed = 0usize;
             for item in layer.items.iter_mut().flatten() {
                 item.derived.retain(|d| {
@@ -2495,33 +2585,26 @@ fn split_above(scene: SceneView<'_>, owner: OccurrenceHandle) -> Option<(Vec<Occ
     Some((ancestors, above, below))
 }
 pub(crate) type Prepared = (MotionSplit, (OccurrenceHandle, Moving), DocRect);
-pub(crate) fn paths_bounds(scene: SceneView<'_>, owner: OccurrenceHandle, paths: &[PathItem]) -> DocRect {
-    let offset = scene.occurrence_offset64(owner);
-    let transform = scene.vector_layer(owner).map_or_else(Affine64::default, VectorObject::transform);
-    paths.iter().filter(|path| !path.hidden).map(|path| transform.map_bounds(path.bounds())).fold(DocRect::default(), |bounds, [x0, y0, x1, y1]| bounds.union(DocRect {
+fn offset_bounds(offset: [f64; 2], [x0, y0, x1, y1]: [f64; 4]) -> DocRect {
+    DocRect {
         min: [(x0 + offset[0]).floor() as i64 - 16, (y0 + offset[1]).floor() as i64 - 16],
         max: [(x1 + offset[0]).ceil() as i64 + 16, (y1 + offset[1]).ceil() as i64 + 16],
-    }))
+    }
+}
+fn placed_bounds<'a>(offset: [f64; 2], paths: impl Iterator<Item = (&'a PathItem, Affine64)>) -> DocRect {
+    paths.filter(|(path, _)| !path.hidden).map(|(path, placement)| placement.map_bounds(path.bounds())).fold(DocRect::default(), |bounds, path| bounds.union(offset_bounds(offset, path)))
+}
+pub(crate) fn paths_bounds(scene: SceneView<'_>, owner: OccurrenceHandle, paths: &[PathItem]) -> DocRect {
+    let transform = scene.vector_layer(owner).map_or_else(Affine64::default, VectorObject::transform);
+    placed_bounds(scene.occurrence_offset64(owner), paths.iter().map(|path| (path, transform)))
+}
+pub(crate) fn replaced_bounds(scene: SceneView<'_>, owner: OccurrenceHandle, paths: &[PathItem]) -> DocRect {
+    let Some(object) = scene.vector_layer(owner) else { return DocRect::default() };
+    placed_bounds(scene.occurrence_offset64(owner), paths.iter().zip(object.path_placements(paths)))
 }
 pub(crate) fn motion_bounds(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>) -> DocRect {
     let Some(object) = scene.vector_layer(owner) else { return DocRect::default() };
-    let offset = scene.occurrence_offset64(owner);
-    let units = plan_motion(object, items).units;
-    object.items_bounds(&units).map_or(DocRect::default(), |[x0, y0, x1, y1]| DocRect {
-        min: [(x0 + offset[0]).floor() as i64 - 16, (y0 + offset[1]).floor() as i64 - 16],
-        max: [(x1 + offset[0]).ceil() as i64 + 16, (y1 + offset[1]).ceil() as i64 + 16],
-    })
-}
-pub(crate) fn motion_rebuild_bounds(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, transform: Affine64) -> DocRect {
-    let before = motion_bounds(scene, owner, items);
-    let Some(rebuilt) = rebuilt_motion_object(scene, owner, items, transform) else { return before };
-    let offset = scene.occurrence_offset64(owner);
-    let units = plan_motion(&rebuilt, items).units;
-    let after = rebuilt.items_bounds(&units).map_or(DocRect::default(), |[x0, y0, x1, y1]| DocRect {
-        min: [(x0 + offset[0]).floor() as i64 - 16, (y0 + offset[1]).floor() as i64 - 16],
-        max: [(x1 + offset[0]).ceil() as i64 + 16, (y1 + offset[1]).ceil() as i64 + 16],
-    });
-    before.union(after)
+    object.items_bounds(&plan_motion(object, items).units).map_or(DocRect::default(), |bounds| offset_bounds(scene.occurrence_offset64(owner), bounds))
 }
 /// What dragging `selection` needs prepared: its layer split around it, the
 /// selected paths and their bounds, with `previous` reused while the layer and

@@ -1164,7 +1164,8 @@ pub struct WgpuRasterizer {
     vector_motion_paths: Option<Arc<[layer_core::authored::vector::PathItem]>>,
     vector_motion_paths_drawn: Option<Arc<[layer_core::authored::vector::PathItem]>>,
     vector_motion_split: Option<scene::MotionSplit>,
-    vector_motion_rebuild: bool,
+    vector_motion_layer: Option<layer_core::authored::vector::VectorObject>,
+    vector_motion_rebuilt: Option<scene::RebuiltMotion>,
     vector_selection: Option<layer_core::authored::VectorItemSelection>,
     pivot: Option<layer_core::OccurrenceHandle>,
     vector_selection_changed: bool,
@@ -1595,7 +1596,8 @@ impl WgpuRasterizer {
             vector_motion_paths: None,
             vector_motion_paths_drawn: None,
             vector_motion_split: None,
-            vector_motion_rebuild: false,
+            vector_motion_layer: None,
+            vector_motion_rebuilt: None,
             vector_selection: None,
             pivot: None,
             vector_selection_changed: false,
@@ -1959,7 +1961,7 @@ impl WgpuRasterizer {
     }
     fn vector_motion_moved(&self) -> Option<(DocRect, DocRect)> {
         let (motion, bounds) = self.vector_motion_drawn.as_ref().filter(|_| self.vector_motion_split.is_some())?;
-        let moved = if self.vector_motion_rebuild { bounds.expand(2) } else { scene::moved_bounds(motion.transform, *bounds).expand(2) };
+        let moved = if self.vector_motion_rebuilt.is_some() { bounds.expand(2) } else { scene::moved_bounds(motion.transform, *bounds).expand(2) };
         Some((*bounds, moved))
     }
     pub(crate) fn vector_motion_region(&self, extent: [u32; 2]) -> Option<PixelRect> {
@@ -1970,13 +1972,13 @@ impl WgpuRasterizer {
         let (motion, _) = self.vector_motion_drawn.as_ref().filter(|_| self.vector_motion_split.is_some())?;
         let (_, moved) = self.vector_motion_moved()?;
         let region = self.vector_motion_region(self.document_extent)?;
-        let (view, window, level, size, revision) = self.scene.as_ref()?.presented_motion(motion, self.vector_motion_rebuild)?;
+        let (view, window, level, size, revision) = self.scene.as_ref()?.presented_motion(motion, self.vector_motion_rebuilt.is_some())?;
         let (above, plan) = self.scale_display.as_ref()?.motion_above(region)?;
         let [x, y] = window.min.map(|v| v as f32);
         let [w, h] = size.map(|v| v as f32);
         let [sx, sy] = plan.doc_bounds.min.map(|v| v as f32);
         let [sw, sh] = plan.size.map(|v| v as f32);
-        let [a, b, c, d, tx, ty] = if self.vector_motion_rebuild {
+        let [a, b, c, d, tx, ty] = if self.vector_motion_rebuilt.is_some() {
             [1., 0., 0., 1., 0., 0.]
         } else {
             motion.transform.inverse()?.0.map(|v| v as f32)
@@ -5209,23 +5211,32 @@ impl WgpuRasterizer {
         let motion_changed = self.vector_motion.as_ref() != self.vector_motion_drawn.as_ref().map(|(motion, _)| motion) || paths_changed;
         if motion_changed {
             let same = |a: &layer_render::VectorMotion, owner: OccurrenceHandle, items: &Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>| a.owner == owner && Arc::ptr_eq(&a.items, items);
-            let rebuild = paths.is_none() && self.vector_motion.as_ref().is_some_and(|m| scene::motion_needs_rebuild(packet.scene, m.owner, &m.items));
+            let layer = self.vector_motion.as_ref().and_then(|motion| packet.scene.vector_layer(motion.owner));
+            let same_layer = layer.zip(self.vector_motion_layer.as_ref()).is_some_and(|(layer, old)| layer.same_root(old));
+            let continued = |motion: &layer_render::VectorMotion| self.vector_motion_drawn.as_ref().filter(|(old, _)| same_layer && same(old, motion.owner, &motion.items));
+            let ids = |paths: &Option<Arc<[layer_core::authored::vector::PathItem]>>| paths.as_ref().map(|paths| paths.iter().map(|path| path.id).collect::<Vec<_>>());
+            let same_paths = ids(&paths) == ids(&self.vector_motion_paths_drawn);
+            let rebuilt = self.vector_motion.as_ref().and_then(|motion| match continued(motion) {
+                Some(_) if same_paths => self.vector_motion_rebuilt.clone(),
+                _ => scene::motion_needs_rebuild(packet.scene, motion.owner, &motion.items, paths.as_deref())
+                    .then(|| scene::RebuiltMotion::at_rest(packet.scene, motion)).flatten(),
+            }?.following(packet.scene, motion, paths.as_deref()));
             let drawn = self.vector_motion.as_ref().map(|motion| {
-                let bounds = if rebuild {
-                    scene::motion_rebuild_bounds(packet.scene, motion.owner, &motion.items, motion.transform)
-                } else {
-                    let unchanged = self.vector_motion_drawn.as_ref().filter(|(old, _)| same(old, motion.owner, &motion.items)).map(|(_, bounds)| *bounds)
-                        .or_else(|| self.vector_prepared.as_ref().filter(|((_, (owner, items), _), ..)| same(motion, *owner, &items.0)).map(|((_, _, bounds), ..)| *bounds));
-                    unchanged.unwrap_or_else(|| scene::motion_bounds(packet.scene, motion.owner, &motion.items))
+                let bounds = match &rebuilt {
+                    Some(rebuilt) => rebuilt.bounds(packet.scene, motion.owner, paths.as_deref()),
+                    None => continued(motion).map(|(_, bounds)| *bounds)
+                        .or_else(|| self.vector_prepared.as_ref().filter(|((_, (owner, items), _), ..)| same(motion, *owner, &items.0)).map(|((_, _, bounds), ..)| *bounds))
+                        .unwrap_or_else(|| scene::motion_bounds(packet.scene, motion.owner, &motion.items))
+                        .union(paths.as_ref().map_or(DocRect::default(), |paths| scene::replaced_bounds(packet.scene, motion.owner, paths))),
                 };
-                (motion.clone(), paths.as_ref().map_or(bounds, |paths| bounds.union(scene::paths_bounds(packet.scene, motion.owner, paths))))
+                (motion.clone(), bounds)
             });
             let split = drawn.as_ref().and_then(|(motion, _)| scene::motion_split(packet.scene, motion.owner));
             let moved = |drawn: &Option<(layer_render::VectorMotion, DocRect)>, presented: bool, is_rebuild: bool| drawn.iter().filter(move |_| !presented)
                 .map(|(motion, bounds)| (if is_rebuild { *bounds } else { scene::moved_bounds(motion.transform, *bounds) }).expand(64)).collect::<Vec<_>>();
-            for bounds in moved(&self.vector_motion_drawn, self.vector_motion_split.is_some(), self.vector_motion_rebuild)
+            for bounds in moved(&self.vector_motion_drawn, self.vector_motion_split.is_some(), self.vector_motion_rebuilt.is_some())
                 .into_iter()
-                .chain(moved(&drawn, split.is_some(), rebuild))
+                .chain(moved(&drawn, split.is_some(), rebuilt.is_some()))
             {
                 let rect = bounds.in_frame(packet.document_extent);
                 if !rect.is_empty() { self.document_damage.push(rect); }
@@ -5233,7 +5244,8 @@ impl WgpuRasterizer {
             self.vector_motion_drawn = drawn;
             self.vector_motion_paths_drawn = paths;
             self.vector_motion_split = split;
-            self.vector_motion_rebuild = rebuild;
+            self.vector_motion_layer = layer.cloned();
+            self.vector_motion_rebuilt = rebuilt;
         }
         let prepared = self.vector_selection.as_ref().filter(|_| self.vector_motion.is_none())
             .and_then(|selection| scene::prepared(packet.scene, selection, self.vector_prepared.as_ref()));

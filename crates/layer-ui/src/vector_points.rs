@@ -229,14 +229,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let curve = original.with_paths(edited.clone())?;
             return self.reshape_balloon_body(&curve, TextEditMode::Preview);
         }
-        let shown: Arc<[PathItem]> = original.selected_paths(&items).into_iter().map(|(position, path)| {
-            let shown = edited.get(&position).unwrap_or(path);
-            if original.has_tree_or_text() {
-                let rel = original.inverse_transform().compose(path_plane(original, shown.id));
-                if !rel.is_identity() && let Ok(baked) = shown.transformed(rel, true) { return baked; }
-            }
-            shown.clone()
-        }).collect();
+        let shown: Arc<[PathItem]> = original.selected_paths(&items).into_iter().map(|(position, path)| edited.get(&position).unwrap_or(path).clone()).collect();
         let layer = *layer;
         self.preview_vector_paths(layer, items, shown);
         Ok(())

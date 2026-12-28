@@ -680,8 +680,15 @@ impl VectorObject {
 
     pub fn outer_placement(&self, id: ItemId) -> Option<Affine64> {
         if !self.has_groups() { return self.find(id).map(|_| self.transform()); }
-        let tree = self.tree_map();
+        self.outer_placement_in(&self.tree_map(), id)
+    }
+    fn outer_placement_in(&self, tree: &TreeMap, id: ItemId) -> Option<Affine64> {
         valid_affine(self.transform().compose(tree.parent_affine(tree.nodes.get(&id)?.parent)?))
+    }
+
+    pub fn path_placements(&self, paths: &[PathItem]) -> Vec<Affine64> {
+        let tree = self.has_groups().then(|| self.tree_map());
+        paths.iter().map(|path| tree.as_ref().and_then(|tree| self.outer_placement_in(tree, path.id)).unwrap_or_else(|| self.transform())).collect()
     }
 
     pub fn has_unset_texts(&self) -> bool { self.chunks().iter().any(|chunk| chunk.summary().has_unset_texts) }

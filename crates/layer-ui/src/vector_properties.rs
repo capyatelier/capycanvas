@@ -1,5 +1,6 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
+use super::text_layout_queue::TextEditMode;
 use layer_core::{EffectValue, authored::OccurrenceHandle, authored::vector::{Cap, Fill, FillRule, ItemId, Join, LiveShape, Paint, PaintEntry, PathItem, Position, ShapeKind, Stroke, Style, VectorObject}};
 use std::{collections::{BTreeSet, HashMap, HashSet}, sync::Arc};
 
@@ -315,13 +316,14 @@ pub(super) struct VectorRestyleScrub {
     pub(super) gesture_id: u64,
     fg_changed: bool,
     bg_changed: bool,
+    with_texts: bool,
     last_colors: Option<(layer_core::color::RgbColor, layer_core::color::RgbColor)>,
 }
 
 impl VectorRestyleScrub {
     fn new(layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, original: VectorObject) -> Self {
         let positions = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
-        Self { layer, items, original, positions, latest: None, width: None, gesture_id: 0, fg_changed: false, bg_changed: false, last_colors: None }
+        Self { layer, items, original, positions, latest: None, width: None, gesture_id: 0, fg_changed: false, bg_changed: false, with_texts: false, last_colors: None }
     }
     fn apply(&mut self, mut transform: impl FnMut(&Style) -> Option<Style>) -> Arc<[PathItem]> {
         let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
@@ -388,37 +390,44 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         self.cancel_vector_color_scrub();
-        let Some((layer, items)) = self.restyling_vector_paths() else { return };
-        let Some(object) = self.engine.document().scene().vector_layer(layer).cloned() else { return };
-        self.vector_moves.color_scrub = Some(VectorRestyleScrub::new(layer, items, object));
+        self.vector_moves.color_scrub = self.selected_restyle();
+    }
+    fn selected_restyle(&self) -> Option<VectorRestyleScrub> {
+        let (layer, items) = self.restyling_vector_paths()?;
+        Some(VectorRestyleScrub::new(layer, items, self.engine.document().scene().vector_layer(layer)?.clone()))
+    }
+    pub(super) fn recolors_texts(&self) -> bool {
+        self.restyling_vector_paths().is_some_and(|(layer, items)| items.iter().any(|item| self.is_text(layer, *item)))
     }
     pub(super) fn commit_vector_color_scrub(&mut self) -> Result<bool, String> {
         if self.letters.color_scrub_active() {
             return self.commit_letter_color_scrub();
         }
         let Some(scrub) = self.vector_moves.color_scrub.take() else { return Ok(false) };
-        self.finish_vector_restyle_scrub(scrub)
+        if scrub.with_texts { return self.commit_pending_text_edit(); }
+        self.end_path_preview();
+        self.commit_vector_restyle(scrub)
     }
     pub(super) fn cancel_vector_color_scrub(&mut self) -> bool {
         if self.letters.color_scrub_active() {
             return self.cancel_letter_color_scrub();
         }
-        let Some(_) = self.vector_moves.color_scrub.take() else { return false };
+        let Some(scrub) = self.vector_moves.color_scrub.take() else { return false };
+        if scrub.with_texts { self.cancel_pending_text_edit(); }
         self.end_path_preview();
         true
     }
     pub(super) fn begin_vector_width_scrub(&mut self, gesture_id: u64) {
         self.cancel_vector_width_scrub();
-        let Some((layer, items)) = self.restyling_vector_paths() else { return };
-        if !self.selected_vector_has_outline(layer, &items) { return; }
-        let Some(object) = self.engine.document().scene().vector_layer(layer).cloned() else { return };
-        let mut scrub = VectorRestyleScrub::new(layer, items, object);
+        let Some(mut scrub) = self.selected_restyle() else { return };
+        if !self.selected_vector_has_outline(scrub.layer, &scrub.items) { return; }
         scrub.gesture_id = gesture_id;
         self.vector_moves.width_scrub = Some(scrub);
     }
     pub(super) fn commit_vector_width_scrub(&mut self) -> Result<bool, String> {
         let Some(scrub) = self.vector_moves.width_scrub.take() else { return Ok(false) };
-        let committed = self.finish_vector_restyle_scrub(scrub)?;
+        self.end_path_preview();
+        let committed = self.commit_vector_restyle(scrub)?;
         self.refresh_tools();
         Ok(committed)
     }
@@ -437,8 +446,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.cancel_vector_width_scrub()
     }
-    fn finish_vector_restyle_scrub(&mut self, scrub: VectorRestyleScrub) -> Result<bool, String> {
-        self.end_path_preview();
+    fn commit_vector_restyle(&mut self, scrub: VectorRestyleScrub) -> Result<bool, String> {
         let Some(changes) = scrub.latest.filter(|changes| !changes.is_empty()) else { return Ok(false) };
         let document = self.engine.document();
         if document.is_locked(scrub.layer) { return Ok(false); }
@@ -452,25 +460,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
         Ok(true)
     }
-    fn commit_vector_restyle(
-        &mut self,
-        layer: OccurrenceHandle,
-        items: &BTreeSet<ItemId>,
-        mut transform: impl FnMut(&Style) -> Option<Style>,
-    ) -> Result<bool, String> {
-        let document = self.engine.document();
-        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
-        let changes: Vec<(Position, PathItem)> = object.selected_paths(items).into_iter().filter_map(|(position, path)| {
-            let style = styles.entry(Arc::as_ptr(&path.style) as usize)
-                .or_insert_with(|| transform(&path.style).map(Arc::new)).clone()?;
-            Some((position, path.with_style(style)))
-        }).collect();
-        if changes.is_empty() { return Ok(false); }
-        let edit = document.vector_object_edit(layer, object.with_paths(changes).map_err(str::to_string)?).map_err(|e| e.to_string())?;
-        self.layer_edit(edit)?;
-        self.refresh_document();
-        self.refresh_commands();
+    fn recolor_texts(&mut self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>, paths: Arc<[PathItem]>, mode: TextEditMode) -> Result<bool, String> {
+        let Some(texts) = self.recolored_texts(layer, items) else { return Ok(false) };
+        self.end_path_preview();
+        self.queue_text_edits_with_paths(layer, texts, paths, mode)?;
         Ok(true)
     }
     pub(super) fn recolor_selected_vector_paths(&mut self, before: VectorColorSnapshot) -> Result<(u32, bool), String> {
@@ -511,12 +504,21 @@ impl<R: CanvasRenderer> UiSession<R> {
             scrub.last_colors = Some(colors_now);
             scrub.fg_changed |= fg_changed;
             scrub.bg_changed |= bg_changed;
-            let (use_fg, use_bg) = (scrub.fg_changed, scrub.bg_changed);
+            let (use_fg, use_bg, texts_shown) = (scrub.fg_changed, scrub.bg_changed, scrub.with_texts);
             let preview = scrub.apply(|style| recolored_style(style, &fg, &bg, use_fg, use_bg));
+            if use_fg && self.recolors_texts() {
+                if !texts_shown { self.settle_pending_text_edit()?; }
+                if self.recolor_texts(layer, &items, preview.clone(), TextEditMode::Preview)? {
+                    if let Some(scrub) = &mut self.vector_moves.color_scrub { scrub.with_texts = true; }
+                    return Ok((0, true));
+                }
+            }
             self.preview_vector_paths(layer, items, preview);
             return Ok((0, true));
         }
-        let committed = self.commit_vector_restyle(layer, &items, |style| recolored_style(style, &fg, &bg, fg_changed, bg_changed))?;
+        let Some(mut restyle) = self.selected_restyle() else { return Ok((0, false)) };
+        let paths = restyle.apply(|style| recolored_style(style, &fg, &bg, fg_changed, bg_changed));
+        let committed = fg_changed && self.recolor_texts(layer, &items, paths, TextEditMode::Commit)? || self.commit_vector_restyle(restyle)?;
         Ok((if committed { regions::DOCUMENT } else { 0 }, committed))
     }
     pub(super) fn edit_selected_vector_width(&mut self, value: Option<f32>, phase: Option<ContactPhase>, gesture_id: u64) -> Result<Option<(u32, bool)>, String> {
@@ -569,7 +571,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_tools();
             return Ok(false);
         }
-        let committed = self.commit_vector_restyle(layer, &items, |style| resized_style(style, width))?;
+        let Some(mut restyle) = self.selected_restyle() else { return Ok(false) };
+        restyle.apply(|style| resized_style(style, width));
+        let committed = self.commit_vector_restyle(restyle)?;
         self.refresh_tools();
         Ok(committed)
     }

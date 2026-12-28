@@ -2307,18 +2307,33 @@ fn moving_shape_keeps_same_layer_shapes_above_and_below_in_stack_order() {
 }
 
 #[test]
-fn property_edit_keeps_same_layer_shapes_above_and_below_in_stack_order() {
+fn property_edit_shows_every_other_shape_of_the_layer_in_its_place() {
     let extent = [600u32, 450u32];
     let view = layer_render::ViewState { width_px: 600, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     fn frame(doc: &layer_core::Document, view: layer_render::ViewState, extent: [u32; 2]) -> FramePacket<'_> {
         FramePacket { view, composite_all: false, ..packet(doc.scene(), extent) }
     }
-    for (label, upper_blend, split) in [
-        ("presented lone layer", None, true),
-        ("presented under normal layer", Some(layer_core::LayerBlend::Normal), true),
-        ("composed under multiply layer", Some(layer_core::LayerBlend::Multiply), false),
-    ] {
-        let (mut editor, layer, items) = stacked_shapes_fixture(upper_blend);
+    let routes = [("presented lone layer", None, true), ("presented under normal layer", Some(layer_core::LayerBlend::Normal), true), ("composed under multiply layer", Some(layer_core::LayerBlend::Multiply), false)];
+    let arrangements = [("no group", false), ("a see-through group", true), ("a turned group", false), ("a selected shape that stays the same", true)];
+    for ((route, upper_blend, split), (arrangement, redraws_layer)) in routes.into_iter().flat_map(|route| arrangements.map(|arrangement| (route, arrangement))) {
+        let label = format!("{route}, {arrangement}");
+        let (mut editor, layer, mut items) = stacked_shapes_fixture(upper_blend);
+        let mut edited_shapes = vec![shape(2, [110., 80., 460., 360.], [0.95, 0.2, 0.15, 1.])];
+        if arrangement != "no group" {
+            let object = editor.document().scene().vector_layer(layer).unwrap();
+            let (object, group) = object.insert_back(vec![shape(4, [50., 40., 540., 420.], [0.8, 0.7, 0.2, 1.])]).group_items(&[ItemId(1), ItemId(2)].into()).unwrap();
+            let mut object = object.transform_items(&[group].into(), layer_core::authored::Affine64([1.1, 0.3, -0.3, 1.1, 40., -90.]), true).unwrap();
+            edited_shapes = vec![stroke(1, &[[200., 150.], [330., 290.], [240., 310.]], 18., [0.9, 0.1, 0.8, 1.])];
+            items = Arc::new([ItemId(1)].into());
+            if arrangement == "a see-through group" {
+                object = object.set_group_opacity(group, 0.5).unwrap();
+                edited_shapes.push(shape(4, [40., 30., 560., 430.], [0.1, 0.6, 0.6, 1.]));
+                items = Arc::new([ItemId(1), ItemId(4)].into());
+            } else if redraws_layer {
+                items = Arc::new([ItemId(1), ItemId(2)].into());
+            }
+            editor.perform(editor.document().vector_object_edit(layer, object).unwrap()).unwrap();
+        }
         let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
         submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
         let shown = |r: &WgpuRasterizer| -> Vec<f32> {
@@ -2329,15 +2344,17 @@ fn property_edit_keeps_same_layer_shapes_above_and_below_in_stack_order() {
         r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
         submit_ready(&mut r, frame(editor.document(), view, extent));
         r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0., 0.]) }));
-        let Record::Path(edited_path) = shape(2, [110., 80., 460., 360.], [0.95, 0.2, 0.15, 1.]) else { unreachable!() };
-        let paths: Arc<[PathItem]> = Arc::from([edited_path.clone()]);
-        r.set_vector_motion_paths(Some(paths));
-        submit_ready(&mut r, frame(editor.document(), view, extent));
+        let paths: Arc<[PathItem]> = edited_shapes.iter().filter_map(Record::path).cloned().collect();
+        let nudged = paths.iter().map(|path| path.transformed(translation([-30., 20.]), true).unwrap()).collect();
+        for paths in [nudged, paths.clone()] {
+            r.set_vector_motion_paths(Some(paths));
+            submit_ready(&mut r, frame(editor.document(), view, extent));
+        }
         assert_eq!(r.display_motion().is_some(), split, "{label}: route selection");
+        assert_eq!(r.vector_motion_rebuilt.is_some(), redraws_layer, "{label}: the layer is drawn again only when it has to be");
         let during_edit = shown(&r);
         let object = editor.document().scene().vector_layer(layer).unwrap().clone();
-        let edited = object.with_paths([(object.find(ItemId(2)).unwrap(), edited_path)]).unwrap();
-        editor.perform(editor.document().vector_object_edit(layer, edited).unwrap()).unwrap();
+        editor.perform(editor.document().vector_object_edit(layer, object.replace_paths(&paths).unwrap()).unwrap()).unwrap();
         r.set_vector_motion_paths(None);
         r.set_vector_motion(None);
         r.set_vector_selection(None);

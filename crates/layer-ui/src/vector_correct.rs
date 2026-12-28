@@ -69,7 +69,7 @@ struct CorrectGesture {
     original: VectorObject,
     pos: Position,
     item: ItemId,
-    plane: Affine64,
+    items: Arc<BTreeSet<ItemId>>,
     stroke_half_w: f64,
     curve: SubpathCurve,
     weights: ArcWeights,
@@ -113,7 +113,6 @@ impl VectorCorrect {
 struct PickedTarget {
     pos: Position,
     item: ItemId,
-    plane: Affine64,
     stroke_half_w: f64,
     curve: SubpathCurve,
     s: f64,
@@ -258,7 +257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let seg_base: u32 = win.path.geometry.subpaths()[..sub_idx].iter().map(|s| s.segment_count() as u32).sum();
         let curve = SubpathCurve::from_subpath(&win.path.geometry.subpaths()[sub_idx], sub_idx, seg_base, total_segments, win.plane)?;
         let s = curve.s_of(win.hit.segment as usize, win.hit.t);
-        Some(PickedTarget { pos: win.pos, item: win.path.id, plane: win.plane, stroke_half_w: win.stroke_half_w, curve, s })
+        Some(PickedTarget { pos: win.pos, item: win.path.id, stroke_half_w: win.stroke_half_w, curve, s })
     }
 
     fn find_pinch_snap_target(&self, object: &VectorObject, skip_item: ItemId, skip_subpath: usize, skip_tip: GrabbedTip, pt: [f64; 2], reach: f64) -> Option<[f64; 2]> {
@@ -343,7 +342,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     };
                     let start_pt = hit.curve.point_at_s(hit.s);
                     self.vector_correct.gesture = Some(Box::new(CorrectGesture {
-                        layer, original: object, pos: hit.pos, item: hit.item, plane: hit.plane,
+                        layer, original: object, pos: hit.pos, item: hit.item, items: Arc::new([hit.item].into()),
                         stroke_half_w: hit.stroke_half_w, curve: hit.curve, weights, last_s: hit.s, last_p: pressure,
                         grab_s, grab_pt: point, grabbed_tip, pinch_delta: [0.0, 0.0], snapped_tip: None,
                         trace: vec![start_pt], trace_len: 0.0, redraw_end: None,
@@ -464,16 +463,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }),
         };
         g.edited = edited.clone();
-        let Some(mut preview) = edited else {
+        let Some(preview) = edited else {
             self.end_path_preview();
             return Ok(());
         };
-        if g.original.has_tree_or_text() {
-            let rel = g.original.inverse_transform().compose(g.plane);
-            if !rel.is_identity() && let Ok(baked) = preview.transformed(rel, true) { preview = baked; }
-        }
-        let (layer, item) = (g.layer, g.item);
-        self.preview_vector_paths(layer, Arc::new(BTreeSet::from([item])), Arc::from([preview]));
+        let (layer, items) = (g.layer, g.items.clone());
+        self.preview_vector_paths(layer, items, Arc::from([preview]));
         Ok(())
     }
 

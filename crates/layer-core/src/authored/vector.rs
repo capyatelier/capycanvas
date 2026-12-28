@@ -2095,6 +2095,10 @@ impl VectorObject {
             .map(|(position, path)| path.transformed(affine, scale_widths).map(|path| (position, path))).collect::<Result<Vec<_>, _>>()?;
         self.with_paths(paths)
     }
+    pub fn replace_paths(&self, paths: &[PathItem]) -> Result<Self, &'static str> {
+        let placed: Vec<_> = paths.iter().map(|path| self.find(path.id).map(|at| (at, path.clone())).ok_or(REPLACED)).collect::<Result<_, _>>()?;
+        self.with_paths(placed)
+    }
     pub fn with_paths(&self, paths: impl IntoIterator<Item = (Position, PathItem)>) -> Result<Self, &'static str> {
         let mut grouped: BTreeMap<usize, Vec<(usize, PathItem)>> = BTreeMap::new();
         for (position, path) in paths {

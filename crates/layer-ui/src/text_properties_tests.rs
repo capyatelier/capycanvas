@@ -804,6 +804,114 @@ mod text_properties_tests {
         layer
     }
 
+    fn colors_of(s: &UiSession<Recorder>, layer: OccurrenceHandle) -> Vec<Option<RgbColor>> {
+        let fill = |style: &layer_core::authored::vector::Style| style.entries.iter().find_map(|entry| if let PaintEntry::Fill(fill) = entry { fill.paint.rgb() } else { None });
+        s.engine.document().scene().vector_layer(layer).unwrap().records().filter_map(|(_, record)| match record {
+            Record::Text(text) => {
+                let (story, _, _) = current_text(s, layer, text.id);
+                let colors: Vec<_> = (0..story.text.len()).map(|at| crate::session::text_letters::char_style_at(&story, at).paint.as_deref().and_then(fill)).collect();
+                Some(colors.iter().all(|color| *color == colors[0]).then_some(colors[0]).flatten())
+            }
+            Record::Path(path) => Some(fill(&path.style)),
+            _ => None,
+        }).collect()
+    }
+
+    fn texts_beside_a_shape(s: &mut UiSession<Recorder>) -> (OccurrenceHandle, [ItemId; 4]) {
+        use layer_core::authored::vector::{Fill, LiveShape, Paint, PathItem, ShapeKind, Style};
+        let layer = many_texts(s, 3);
+        let object = s.engine.document().scene().vector_layer(layer).unwrap();
+        let (texts, shape) = (texts_of(s, layer), ItemId(object.next_item()));
+        let square = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [300., 300.], size: [90., 60.], rotation: 0. };
+        let white = Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::WHITE), unknown: None })]);
+        let object = object.insert_front(vec![Record::Path(PathItem::new(shape, Arc::new(square.geometry().unwrap()), Arc::new(white)))]);
+        let edit = s.engine.document().vector_object_edit(layer, object).unwrap();
+        s.layer_edit(edit).unwrap();
+        invoke(s, CommandId::Move);
+        (layer, [shape, texts[0], texts[1], texts[2]])
+    }
+
+    fn pick_color(color: RgbColor) -> UiAction { UiAction::Color { action: ColorAction::Definition { color } } }
+
+    #[test]
+    fn a_picked_color_colors_selected_texts_live_and_in_one_step_like_shapes() {
+        let [teal, rose] = [[0.1, 0.6, 0.6, 1.0], [0.95, 0.3, 0.5, 1.0]].map(|rgba| RgbColor::new(RgbSpace::Srgb, rgba).unwrap());
+        let hold = |phase| UiAction::ColorContact { phase };
+        for picked in [vec![1], vec![1, 3], vec![0, 2], vec![0, 1, 3]] {
+            let mut s = props_session();
+            let (layer, items) = texts_beside_a_shape(&mut s);
+            s.select_vector_items(layer, picked.iter().map(|at| items[*at]).collect()).unwrap();
+            let original = s.engine.document().scene().vector_layer(layer).cloned();
+            let (before, steps) = (colors_of(&s, layer), s.engine.undo_len());
+            let colored = |color| (0..4).map(|at| if picked.contains(&at) { Some(color) } else { before[at] }).collect::<Vec<_>>();
+            let shown = |s: &UiSession<Recorder>| {
+                assert!(s.engine.backend().vector_motion.is_none() && s.engine.backend().vector_motion_paths.is_none(), "{picked:?} hides nothing");
+                (colors_of(s, layer), s.engine.undo_len())
+            };
+
+            for released_before_the_layout in [false, true] {
+                s.dispatch(hold(ContactPhase::Down)).unwrap();
+                for color in [teal, rose] {
+                    s.dispatch(pick_color(color)).unwrap();
+                    if released_before_the_layout { continue; }
+                    lay_out(&mut s);
+                    assert_eq!(shown(&s), (colored(color), steps), "{picked:?} while dragging");
+                }
+                s.dispatch(hold(ContactPhase::Up)).unwrap();
+                lay_out(&mut s);
+                assert_eq!(shown(&s), (colored(rose), steps + 1), "{picked:?} released");
+                invoke(&mut s, CommandId::Undo);
+                assert_eq!(shown(&s), (before.clone(), steps), "{picked:?} undone");
+                invoke(&mut s, CommandId::Redo);
+                assert_eq!(shown(&s), (colored(rose), steps + 1), "{picked:?} redone");
+                invoke(&mut s, CommandId::Undo);
+            }
+
+            s.dispatch(hold(ContactPhase::Down)).unwrap();
+            s.dispatch(pick_color(teal)).unwrap();
+            lay_out(&mut s);
+            s.dispatch(hold(ContactPhase::Cancel)).unwrap();
+            lay_out(&mut s);
+            assert_eq!(shown(&s), (before.clone(), steps), "{picked:?} cancelled");
+            assert_eq!(s.engine.document().scene().vector_layer(layer).cloned(), original, "{picked:?} cancelled");
+
+            s.dispatch(pick_color(teal)).unwrap();
+            lay_out(&mut s);
+            assert_eq!(shown(&s), (colored(teal), steps + 1), "{picked:?} swatch");
+            s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: rose } }).unwrap();
+            lay_out(&mut s);
+            let (after, _) = shown(&s);
+            assert_eq!(after[1..], colored(teal)[1..], "{picked:?} the background color leaves the letters alone");
+            s.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
+            lay_out(&mut s);
+            assert_eq!(shown(&s).0[1..], colored(rose)[1..], "{picked:?} swapped");
+        }
+    }
+
+    #[test]
+    fn a_picked_color_replaces_the_colors_of_single_letters_and_keeps_an_edit_still_being_laid_out() {
+        let teal = RgbColor::new(RgbSpace::Srgb, [0.1, 0.6, 0.6, 1.0]).unwrap();
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "Sea", 40.0, TextFlow::Horizontal);
+        text(&mut s, TextAction::Edit);
+        text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+        text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true });
+        s.dispatch(pick_color(RgbColor::WHITE)).unwrap();
+        text(&mut s, TextAction::Done);
+        let before = colors_of(&s, layer);
+        assert_eq!(before, [None], "two colors in one word");
+        invoke(&mut s, CommandId::Move);
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(layer), key: "text_size".into(), value: EffectValue::Number(50.0) } }).unwrap();
+        s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+        s.dispatch(pick_color(teal)).unwrap();
+        lay_out(&mut s);
+        assert_eq!(colors_of(&s, layer), [Some(teal)]);
+        s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+        lay_out(&mut s);
+        assert_eq!((colors_of(&s, layer), first_char(&s, layer, item).size, s.engine.undo_len()), (before, Some(50.0), steps + 1), "the size stays when the color drag is cancelled");
+    }
+
     fn slide(layer: OccurrenceHandle, phase: ContactPhase, key: &str, value: f64) -> UiAction {
         let action = EffectAction::Number { layer: occurrence_token(layer), key: key.into(), operation: crate::NumericOperation::Value { value } };
         UiAction::Effect { action: EffectAction::Gesture { phase, action: Box::new(action) } }

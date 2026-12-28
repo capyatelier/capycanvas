@@ -17,7 +17,7 @@ use layer_core::{
             SpanBody, Story, TextAlign, TextCase, TextDirection, TextItem, TextPosition, TextResult,
             TextState, WritingMode, canon_f64,
         },
-        vector::{Join, Paint, Stroke},
+        vector::{ItemId, Join, Paint, Stroke},
     },
     color::RgbColor,
 };
@@ -28,7 +28,7 @@ use layer_text::{
     fonts::{ReplacedFont, replaced_font_uses},
     metrics::resolve_length,
 };
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 const TEXT_FONT: &str = "text_font";
 pub(super) const TEXT_ORIGINAL_FONT: &str = "text_original_font";
@@ -1056,6 +1056,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error) } else { self.layer_edit(edit) }
     }
 
+    fn whole_text_changes(
+        &self,
+        texts: Vec<(ItemId, super::text_letters::EditableTextItem)>,
+        change: impl Fn(&Self, &Story, &TextFrame, (usize, usize), Option<(usize, usize)>) -> Option<(Story, TextFrame)>,
+    ) -> Option<Vec<TextChange>> {
+        let changes: Option<Vec<_>> = texts.into_iter().map(|(item, text)| {
+            let len = text.story.text.len();
+            let (story, frame) = change(self, &text.story, &text.frame, (0, len), Some((0, len)))?;
+            Some(TextChange { item, story: Arc::new(story), frame: Arc::new(frame), placement: text.placement, first_baseline: None })
+        }).collect();
+        changes.filter(|changes| !changes.is_empty())
+    }
+
+    pub(super) fn recolored_texts(&self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> Option<Vec<TextChange>> {
+        let texts = items.iter().filter_map(|item| Some((*item, self.editable_text_with_transforms(layer, *item)?))).collect();
+        let color = EffectValue::Color(self.state.colors.foreground);
+        self.whole_text_changes(texts, |session, story, frame, range, reading_range| mutate_story_and_frame(story, frame, (range, reading_range), TEXT_COLOR, &color, &[], session.property_fonts()?))
+    }
+
     fn change_texts(
         &mut self,
         layer: OccurrenceHandle,
@@ -1067,12 +1086,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.apply_typing_property_edit(story, frame, mode == TextEditMode::Preview);
             return Ok(true);
         }
-        let changes: Option<Vec<_>> = self.texts_for_properties(layer).into_iter().map(|(item, text)| {
-            let len = text.story.text.len();
-            let (story, frame) = change(self, &text.story, &text.frame, (0, len), Some((0, len)))?;
-            Some(TextChange { item, story: Arc::new(story), frame: Arc::new(frame), placement: text.placement, first_baseline: None })
-        }).collect();
-        let Some(changes) = changes.filter(|changes| !changes.is_empty()) else { return Ok(false) };
+        let Some(changes) = self.whole_text_changes(self.texts_for_properties(layer), change) else { return Ok(false) };
         self.queue_text_edits(layer, changes, mode, true)?;
         Ok(true)
     }

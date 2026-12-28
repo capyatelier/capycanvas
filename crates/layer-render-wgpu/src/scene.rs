@@ -67,7 +67,7 @@ mod object_cache;
 pub(crate) use object_cache::PASS_TAPS;
 mod object_spatial;
 mod vectors;
-pub(crate) use vectors::{MotionSplit, Prepared, active_split, motion_bounds, motion_needs_rebuild, motion_rebuild_bounds, motion_split, moved_bounds, paths_bounds, prepared, preview_bounds, preview_damage};
+pub(crate) use vectors::{MotionSplit, Prepared, RebuiltMotion, active_split, motion_bounds, motion_needs_rebuild, motion_split, moved_bounds, prepared, preview_bounds, preview_damage, replaced_bounds};
 mod bake;
 pub(crate) mod bake_preflight;
 pub(crate) mod resample;

@@ -4,7 +4,7 @@ use crate::font_replacements::{preload_fonts, replaced_fonts};
 use layer_core::authored::{
     Affine64, Image, OccurrenceHandle,
     text::{BalloonRecipe, Frame as TextFrame, StepList, Story, TextState},
-    vector::{EncodedText, FillRule, ItemId, PathGeometry, Record, Slot, TextUpdate, VectorObject},
+    vector::{EncodedText, FillRule, ItemId, PathGeometry, PathItem, Record, Slot, TextUpdate, VectorObject},
 };
 use layer_text::{Outcome, Proposal};
 use std::sync::Arc;
@@ -216,7 +216,8 @@ impl PendingText {
     }
 }
 
-fn written<'a>(object: &VectorObject, changes: impl Iterator<Item = (&'a PendingText, (TextUpdate, EncodedText))>, links: Option<&[ItemId]>) -> Result<VectorObject, &'static str> {
+fn written<'a>(object: &VectorObject, changes: impl Iterator<Item = (&'a PendingText, (TextUpdate, EncodedText))>, links: Option<&[ItemId]>, paths: &[PathItem]) -> Result<VectorObject, &'static str> {
+    let object = object.replace_paths(paths)?;
     let (mut lines, mut updates) = (Vec::new(), Vec::new());
     for (text, update) in changes {
         lines.extend(text.unchanged.as_ref().filter(|_| text.shown_preview.is_none()).map(|words| words.update()));
@@ -251,6 +252,8 @@ struct PendingTextEdit {
     refresh_tools: bool,
     balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
     links_override: Option<Box<[ItemId]>>,
+    paths: Arc<[PathItem]>,
+    base_paths: Vec<PathItem>,
     before_preview: Option<VectorObject>,
     known_current: Option<VectorObject>,
     written: Option<VectorObject>,
@@ -260,6 +263,8 @@ impl PendingTextEdit {
     fn knows(&self, current: &VectorObject) -> bool { self.known_current.as_ref().is_some_and(|known| known.same_root(current)) }
 
     fn shows_preview(&self) -> bool { self.texts.iter().any(|text| text.shown_preview.is_some()) }
+
+    fn restyles(&self, paths: &[PathItem]) -> bool { self.paths.iter().map(|path| path.id).eq(paths.iter().map(|path| path.id)) }
 
     fn is_for(&self, layer: OccurrenceHandle, items: impl IntoIterator<Item = ItemId>) -> bool {
         self.layer == layer && self.texts.iter().map(|text| text.change.item).eq(items)
@@ -337,8 +342,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Color { .. }
             | UiAction::SetColor { .. }
-            | UiAction::ColorContact { .. }
-            | UiAction::SetToolSetting { .. }
+            | UiAction::ColorContact { .. } => !self.letters.open() && !self.recolors_texts(),
+            UiAction::SetToolSetting { .. }
             | UiAction::ToolSettingContact { .. }
             | UiAction::StepToolSetting { .. }
             | UiAction::ResetToolSetting { .. } => !self.letters.open(),
@@ -413,7 +418,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             words.push(base.update(*item));
             steps.push((*item, base.steps.clone()));
         }
-        let before = saved.map_or_else(|| current.replace_texts(&words, None).and_then(|before| before.set_items_steps(steps)), Ok);
+        let before = saved.map_or_else(|| current.replace_texts(&words, None).and_then(|before| before.set_items_steps(steps)).and_then(|before| before.replace_paths(&p.base_paths)), Ok);
         if let Ok(edit) = before.map_err(str::to_string).and_then(|before| self.engine.document().vector_object_edit(p.layer, before).map_err(error)) { let _ = self.engine.preview_edit(edit); }
         self.text_edits.replaced.push(current);
     }
@@ -433,7 +438,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         mode: TextEditMode,
         refresh_tools: bool,
     ) -> Result<bool, String> {
-        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, None, None)
+        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, None, None, Arc::default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -447,7 +452,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         refresh_tools: bool,
         links: Box<[ItemId]>,
     ) -> Result<bool, String> {
-        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, None, Some(links))
+        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, None, Some(links), Arc::default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -461,13 +466,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         refresh_tools: bool,
         balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
     ) -> Result<bool, String> {
-        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, balloon_edit, None)
+        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, balloon_edit, None, Arc::default())
     }
 
     pub(super) fn queue_text_edits(&mut self, layer: OccurrenceHandle, changes: Vec<TextChange>, mode: TextEditMode, refresh_tools: bool) -> Result<bool, String> {
-        self.queue_text_edits_inner(layer, changes, mode, refresh_tools, None, None)
+        self.queue_text_edits_inner(layer, changes, mode, refresh_tools, None, None, Arc::default())
     }
 
+    pub(super) fn queue_text_edits_with_paths(&mut self, layer: OccurrenceHandle, changes: Vec<TextChange>, paths: Arc<[PathItem]>, mode: TextEditMode) -> Result<bool, String> {
+        self.queue_text_edits_inner(layer, changes, mode, false, None, None, paths)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn queue_text_edits_inner(
         &mut self,
         layer: OccurrenceHandle,
@@ -476,8 +486,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         refresh_tools: bool,
         balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
         links_override: Option<Box<[ItemId]>>,
+        paths: Arc<[PathItem]>,
     ) -> Result<bool, String> {
-        let same_target = |p: &PendingTextEdit| !matches!(p.mode, TextEditMode::Shape(_)) && p.is_for(layer, changes.iter().map(|change| change.item));
+        let same_target = |p: &PendingTextEdit| !matches!(p.mode, TextEditMode::Shape(_)) && p.restyles(&paths) && p.is_for(layer, changes.iter().map(|change| change.item));
         if self.text_edits.pending.as_ref().is_some_and(same_target) {
             if self.text_edits.pending.as_ref().is_some_and(|p| p.mode == TextEditMode::Commit && p.shown == p.revision) {
                 let _ = self.commit_ready_pending_text_edit()?;
@@ -498,7 +509,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let links_changed = p.links_override != links_override;
             p.refresh_tools |= refresh_tools;
             for (text, change) in p.texts.iter().zip(&mut changes) { change.first_baseline = change.first_baseline.or(text.change.first_baseline); }
-            if p.texts.iter().map(|text| &text.change).eq(&changes) && !balloon_changed && !links_changed {
+            if p.texts.iter().map(|text| &text.change).eq(&changes) && !balloon_changed && !links_changed && p.paths == paths {
                 if mode == TextEditMode::Commit {
                     p.mode = TextEditMode::Commit;
                     return self.commit_ready_pending_text_edit();
@@ -510,6 +521,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 text.ready_result = None;
             }
             p.links_override = links_override;
+            p.paths = paths;
             if let Some((kind, base_obj)) = balloon_edit {
                 let orig_base = p.balloon_edit.as_ref().map(|(_, b)| b.clone()).unwrap_or(base_obj);
                 p.balloon_edit = Some((kind, orig_base));
@@ -539,6 +551,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 unchanged: None,
             })).collect();
             if texts.is_empty() { return Ok(false); }
+            let base_paths = base_obj.selected(&paths.iter().map(|path| path.id).collect());
             let known_current = current.filter(|_| !has_balloon).cloned();
             self.text_edits.pending = Some(PendingTextEdit {
                 token: Arc::new(()),
@@ -551,6 +564,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 refresh_tools,
                 balloon_edit,
                 links_override,
+                paths,
+                base_paths,
                 before_preview: None,
                 known_current,
                 written: None,
@@ -620,7 +635,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             current
         };
         let changes = p.texts.iter().zip(ready).filter_map(|(text, next)| Some((text, next?.update(text.change.item))));
-        let updated = prepared.map_or_else(|| written(&base_current, changes, p.links_override.as_deref()), Ok);
+        let updated = prepared.map_or_else(|| written(&base_current, changes, p.links_override.as_deref(), &p.paths), Ok);
         let committed = if let Ok(updated) = updated && updated != base_current {
             let edit = self.engine.document().vector_object_edit(p.layer, updated).map_err(error)?;
             self.layer_edit(edit)?;
@@ -720,7 +735,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             EditLayoutOutcome::Ready(mut ready) => {
                 let some_refused = self.text_edits.pending.as_ref().is_some_and(|p| p.balloon_edit.is_none() && ready.len() < p.texts.len() && self.pending_target_matches(p).is_some());
                 if some_refused { self.take_back_pending_text_preview(); }
-                let (layer, refresh_tools, current, balloon_edit, links_override) = {
+                let (layer, refresh_tools, current, balloon_edit, links_override, paths) = {
                     let p = self.text_edits.pending.as_mut().unwrap();
                     let mut words = ready.iter_mut().filter_map(|next| next.unchanged.take()).peekable();
                     for text in &mut p.texts {
@@ -728,7 +743,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     let p = self.text_edits.pending.as_ref().unwrap();
                     if let Some((kind, base_obj)) = &p.balloon_edit {
-                        (p.layer, p.refresh_tools, base_obj.clone(), Some(kind.clone()), None)
+                        (p.layer, p.refresh_tools, base_obj.clone(), Some(kind.clone()), None, Arc::default())
                     } else {
                         let Some(current) = self.pending_target_matches(p) else {
                             self.text_edits.pending = None;
@@ -737,7 +752,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.refresh_commands();
                             return Ok(UiChange::default());
                         };
-                        (p.layer, p.refresh_tools, current, None, p.links_override.clone())
+                        (p.layer, p.refresh_tools, current, None, p.links_override.clone(), p.paths.clone())
                     }
                 };
                 let updated = if let Some(kind) = balloon_edit {
@@ -751,7 +766,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     let mut ready = ready.iter().peekable();
                     let texts = self.text_edits.pending.iter().flat_map(|p| &p.texts);
-                    written(&current, texts.filter_map(|text| Some((text, ready.next_if(|next| next.item == text.change.item)?.update()))), links_override.as_deref())
+                    written(&current, texts.filter_map(|text| Some((text, ready.next_if(|next| next.item == text.change.item)?.update()))), links_override.as_deref(), &paths)
                 };
                 let Ok(updated) = updated else {
                     self.cancel_pending_text_edit();

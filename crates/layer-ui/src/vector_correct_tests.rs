@@ -78,6 +78,11 @@ fn balloon_with_text(balloon_id: u64, text_id: u64, cx: f64, cy: f64) -> (Record
 }
 
 fn correct_drag(s: &mut UiSession<Recorder>, first: u64, tool: ToolKind, pts: &[[f64; 2]], pressure: f32) {
+    correct_press(s, first, tool, pts, pressure);
+    correct_lift(s, first, tool, pts, pressure);
+}
+
+fn correct_press(s: &mut UiSession<Recorder>, first: u64, tool: ToolKind, pts: &[[f64; 2]], pressure: f32) {
     for (i, &doc_p) in pts.iter().enumerate() {
         let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
         let mut e = event(s, first + i as u64, phase, pressure);
@@ -87,6 +92,9 @@ fn correct_drag(s: &mut UiSession<Recorder>, first: u64, tool: ToolKind, pts: &[
         let t = (first + i as u64) * 16_000_000;
         s.frame(t, t + 16_000_000).unwrap();
     }
+}
+
+fn correct_lift(s: &mut UiSession<Recorder>, first: u64, tool: ToolKind, pts: &[[f64; 2]], pressure: f32) {
     let last_seq = first + pts.len() as u64;
     let mut up = event(s, last_seq, PenPhase::Up, pressure);
     up.tool = tool;
@@ -261,10 +269,13 @@ fn correct_line_honors_selection_locks_skips_uneditable_and_balloons_and_edits_g
     correct_drag(&mut s, 30, ToolKind::Mouse, &[[200.0, 200.0]], 1.0);
     assert_eq!(s.engine.undo_len(), undo_before_locked, "ancestor-locked group path is skipped");
 
-    correct_drag(&mut s, 40, ToolKind::Mouse, &[[200.0, 300.0]], 1.0);
+    correct_press(&mut s, 40, ToolKind::Mouse, &[[200.0, 300.0]], 1.0);
+    let previewed = s.engine.backend().vector_motion_paths.clone().expect("the line changes under the pen");
+    correct_lift(&mut s, 40, ToolKind::Mouse, &[[200.0, 300.0]], 1.0);
     let obj3 = s.engine.document().scene().vector_layer(layer).unwrap().clone();
     assert!(obj3.path_item(ItemId(6)).unwrap().style.strokes().last().unwrap().profile.is_some(), "grouped path hit through group placement");
     assert_eq!(obj3.parent_of(ItemId(6)), Some(Some(ItemId(11))));
+    assert_eq!(*previewed, [obj3.path_item(ItemId(6)).unwrap().clone()], "the preview keeps the line in its group's coordinates");
 
     let balloon_before = obj3.path_item(ItemId(20)).unwrap().clone();
     correct_drag(&mut s, 50, ToolKind::Mouse, &[[500.0, 255.0]], 1.0);

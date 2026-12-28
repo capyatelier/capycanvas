@@ -2316,7 +2316,7 @@ impl Evaluator<'_> {
         let side = display_mips::doc_per_texel(level);
         let align = display_mips::doc_align(level);
         let paths = self.r.vector_motion_paths_drawn.clone();
-        let needs_rebuild = paths.is_none() && super::vectors::motion_needs_rebuild(self.packet.scene, owner, &motion.items);
+        let needs_rebuild = self.r.vector_motion_rebuilt.is_some();
         let Some(inverse) = (if needs_rebuild { Some(layer_core::authored::Affine64::default()) } else { super::vectors::level_transform(&motion, level).inverse() }) else {
             return self.materialize(Value::Color([0.; 4]), output);
         };
@@ -2352,10 +2352,10 @@ impl Evaluator<'_> {
             let plan = display_mips::Plan::window(self.packet.document_extent, level, area);
             let image = self.scene.vectors.motion_image(self.r, plan);
             let palette = Scene::vector_palette(self.r, self.packet);
-            let batch = match &paths {
-                Some(paths) => self.scene.vectors.replacement_batch(paths, self.packet.scene.occurrence_offset64(owner), transform, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
-                None if needs_rebuild => self.scene.vectors.rebuilt_motion_batch(self.packet.scene, owner, &motion.items, motion.transform, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
-                None => self.scene.vectors.motion_batch(self.packet.scene, owner, &motion.items, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+            let batch = match (&self.r.vector_motion_rebuilt, &paths) {
+                (Some(rebuilt), _) => self.scene.vectors.rebuilt_motion_batch(rebuilt, paths.as_deref().unwrap_or_default(), self.packet.scene, owner, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+                (None, Some(paths)) => self.scene.vectors.replacement_batch(paths, self.packet.scene, owner, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+                (None, None) => self.scene.vectors.motion_batch(self.packet.scene, owner, &motion.items, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
             };
             self.scene.jobs.push(Job::Clear(image.view.clone(), wgpu::Color::TRANSPARENT));
             if self.scene.vectors.last_incomplete() {
