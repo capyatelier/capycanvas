@@ -2613,6 +2613,7 @@ fn clip_studio_spray_particles_keep_their_own_size_inside_the_spray_width() {
         ("Stale", 120.0, 0, random(0, 78), SqlValue::Null),
         ("Linked", 120.0, 1, random(0x80, 75), SqlValue::Null),
         ("Pressure", 120.0, 0, random(0x90, 75), SqlValue::Null),
+        ("Speed", 120.0, 0, random(0x40, 75), SqlValue::Null),
         ("Wide", 2000.0, 0, random(0x80, 75), SqlValue::Null),
         ("Thick", 120.0, 0, random(0x80, 75), random(0x80, 50)),
     ];
@@ -2642,12 +2643,124 @@ fn clip_studio_spray_particles_keep_their_own_size_inside_the_spray_width() {
     assert_eq!(spray("Edge"), [Some(30.0), Some(0.333), Some(0.333), Some(10.5), Some(1.0), None]);
     assert_eq!(spray("Past")[0], Some(40.0));
     assert_eq!(spray("Linked")[0], Some(48.0));
-    assert_eq!(spray("Pressure")[0], Some(40.0));
+    assert_eq!(spray("Pressure"), [Some(30.0), Some(0.333), Some(0.333), Some(2.0), None, None]);
+    let press = read.imported.pack.brushes.iter().find(|b| b.name == "Pressure").unwrap().painted().unwrap();
+    assert!(!press.changes(layer_core::BrushTarget::Diameter));
+    assert!(press.mappings.iter().any(|m| m.target == layer_core::BrushTarget::ScatterAcross && m.sensor == layer_core::BrushSensor::Pressure));
+    assert!(press.mappings.iter().any(|m| m.target == layer_core::BrushTarget::ScatterAcross && m.sensor == layer_core::BrushSensor::Random));
+    assert_eq!(spray("Speed")[0], Some(40.0));
     assert_eq!(spray("Wide")[0], Some(40.0));
     assert_eq!(spray("Thick"), spray("Split"));
     let thick = read.imported.pack.brushes.iter().find(|b| b.name == "Thick").unwrap().painted().unwrap();
     let aspect = thick.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Aspect && m.sensor == layer_core::BrushSensor::Random).unwrap();
     assert!((thick.aspect - 1.0).abs() < 1e-6 && (aspect.output_bias - 1.0).abs() < 1e-6 && (aspect.output_scale - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn clip_studio_spray_fixed_particles_auto_gap_and_reach_dynamics() {
+    let off = SqlValue::Blob(make_effector(0, [0; 4], &[]));
+    let random = |least: u32| SqlValue::Blob(make_effector(0x80, [0, 0, 0, least], &[]));
+    let arched = [(0.0, 0.0), (0.5, 1.0), (0.8, 1.0), (1.0, 0.5)];
+    let tilt_arched = SqlValue::Blob(make_effector_full(40, 0x20, [0; 4], 100, &[], &arched));
+    let press_bent = [(0.0, 0.0), (0.75, 0.25), (1.0, 1.0)];
+    let press_and_tilt = SqlValue::Blob(make_effector_full(40, 0x30, [20, 0, 0, 0], 100, &press_bent, &arched));
+    let press_only = SqlValue::Blob(make_effector_full(40, 0x10, [25, 0, 0, 0], 100, &[(0.0, 0.0), (1.0, 1.0)], &[]));
+    let no_taper = SqlValue::Blob(make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]));
+
+    let rows = [
+        ("Messy300", 1, 300.0, 100.0, 3, 10.0, -50, 1, no_taper.clone(), off.clone(), tilt_arched.clone()),
+        ("AutoWide", 1, 120.0, 40.0, 1, 10.0, 0, 0, SqlValue::Null, random(50), off.clone()),
+        ("AutoNormal", 1, 120.0, 40.0, 2, 10.0, 0, 0, SqlValue::Null, random(50), off.clone()),
+        ("FixedManual", 1, 120.0, 40.0, 0, 25.0, 0, 0, SqlValue::Null, off.clone(), off.clone()),
+        ("FixedR100", 1, 120.0, 40.0, 0, 25.0, 0, 0, SqlValue::Null, random(100), off.clone()),
+        ("PressureAndTilt", 1, 100.0, 20.0, 2, 10.0, 0, 1, no_taper.clone(), off.clone(), press_and_tilt),
+        ("PressureOnly", 1, 120.0, 40.0, 3, 10.0, 0, 0, SqlValue::Null, off.clone(), press_only),
+        ("NonSpray", 0, 120.0, 40.0, 3, 10.0, 0, 0, SqlValue::Null, off, tilt_arched),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(r, id)| vec![SqlValue::Text(r.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER, BrushUseSpray INTEGER, BrushRibbon INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSpraySizeSyncBrushSize INTEGER, \
+             BrushAutoIntervalType INTEGER, BrushSprayUseFixedPoint INTEGER, BrushAdjustFlowByInterval INTEGER, BrushInterval REAL, BrushSprayBias REAL, BrushUseIn INTEGER, BrushUseOut INTEGER, \
+             BrushInOutTarget BLOB, BrushSpraySizeEffector BLOB, BrushSizeEffector BLOB)",
+            rows.iter().zip(1..).map(|(r, id)| vec![
+                SqlValue::Int(id), SqlValue::Real(r.2), SqlValue::Int(0), SqlValue::Int(r.1), SqlValue::Int(0), SqlValue::Real(r.3), SqlValue::Int(0), SqlValue::Int(0),
+                SqlValue::Int(r.4), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Real(r.5), SqlValue::Real(r.6 as f64), SqlValue::Int(r.7), SqlValue::Int(r.7),
+                r.8.clone(), r.9.clone(), r.10.clone(),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "spray-fixed.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let round = |v: f32| (v * 1000.0).round() / 1000.0;
+    let settings_of = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        ["size", "size_jitter", "spacing", "scatter_across", "scatter_along", "scatter_bias"]
+            .map(|key| brush.settings.get(key).copied().map(round))
+    };
+    let compiled_of = |name: &str| -> layer_core::BrushSnapshot {
+        let packed = read.imported.pack.brushes.iter().find(|b| b.name == name).unwrap();
+        let raw = packed.recipe.read(&packed.name).unwrap();
+        let written = layer_core::recipe::write(&raw);
+        assert!(written.contains("\"version\":1"), "{name} should stay recipe v1: {written}");
+        let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+            panic!("{name} recipe failed validation: {written}");
+        };
+        let compiled = layer_core::recipe::compile(&reopened, &|_, _| None).unwrap().brush;
+        assert_eq!(packed.painted().unwrap(), compiled, "{name} round-trip mismatch");
+        compiled
+    };
+    let measure = |brush: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32, length: f32| -> (f32, f32, f32) {
+        let lean = lean_deg.to_radians();
+        let dabs = stroke_dabs(brush, vec![
+            layer_core::StrokePoint { position: layer_core::Point { x: 200.0, y: 200.0 }, pressure, tilt: [lean, 0.0], twist: 0.0, elapsed_micros: 0 },
+            layer_core::StrokePoint { position: layer_core::Point { x: 200.0 + length, y: 200.0 }, pressure, tilt: [lean, 0.0], twist: 0.0, elapsed_micros: 100_000 },
+        ]);
+        assert!(dabs.len() >= 100, "need enough dabs to probe spread, got {}", dabs.len());
+        let min_d = dabs.iter().map(|d| d.radii[0] * 2.0).fold(f32::INFINITY, f32::min);
+        let max_d = dabs.iter().map(|d| d.radii[0] * 2.0).fold(0.0, f32::max);
+        let max_y = dabs.iter().map(|d| (d.center.y - 200.0).abs()).fold(0.0, f32::max);
+        (min_d, max_d, max_y)
+    };
+
+    assert_eq!(settings_of("Messy300"), [Some(100.0), None, Some(0.05), Some(1.5), None, Some(-0.5)]);
+    assert_eq!(settings_of("AutoWide"), [Some(30.0), Some(0.333), Some(0.333), Some(2.0), None, Some(0.0)]);
+    assert_eq!(settings_of("AutoNormal"), [Some(30.0), Some(0.333), Some(0.133), Some(2.0), None, Some(0.0)]);
+    assert_eq!(settings_of("FixedManual"), [Some(40.0), None, Some(0.25), Some(1.5), None, Some(0.0)]);
+    assert_eq!(settings_of("FixedR100"), settings_of("FixedManual"));
+    assert_eq!(settings_of("PressureAndTilt"), [Some(20.0), None, Some(0.1), Some(2.5), None, Some(0.0)]);
+    assert_eq!(settings_of("PressureOnly"), [Some(40.0), None, Some(0.05), Some(1.5), None, Some(0.0)]);
+
+    let messy = compiled_of("Messy300");
+    assert_eq!(messy.path.particle_bias, -0.5);
+    assert!(!messy.changes(layer_core::BrushTarget::Diameter));
+    for (lean, min_reach, max_reach) in [(0.0, 65.0, 75.01), (18.0, 130.0, 150.01), (45.0, 130.0, 150.01), (90.0, 0.0, 0.01)] {
+        let (min_d, max_d, max_y) = measure(&messy, 1.0, lean, 1200.0);
+        assert!((min_d - 100.0).abs() < 1e-3 && (max_d - 100.0).abs() < 1e-3, "Messy300 lean {lean}: d={min_d}..{max_d}");
+        assert!(max_y >= min_reach && max_y <= max_reach, "Messy300 lean {lean}: max_y={max_y} not in {min_reach}..={max_reach}");
+    }
+
+    let pt = compiled_of("PressureAndTilt");
+    assert!(!pt.changes(layer_core::BrushTarget::Diameter));
+    for (p, lean, min_reach, max_reach) in [(1.0, 18.0, 40.0, 50.01), (1.0, 0.0, 20.0, 25.01), (0.0, 18.0, 7.5, 10.01), (0.0, 0.0, 3.5, 5.01)] {
+        let (min_d, max_d, max_y) = measure(&pt, p, lean, 500.0);
+        assert!((min_d - 20.0).abs() < 1e-3 && (max_d - 20.0).abs() < 1e-3, "PressureAndTilt p={p} lean={lean}: d={min_d}..{max_d}");
+        assert!(max_y >= min_reach && max_y <= max_reach, "PressureAndTilt p={p} lean={lean}: max_y={max_y} not in {min_reach}..={max_reach}");
+    }
+
+    let po = compiled_of("PressureOnly");
+    assert!(!po.changes(layer_core::BrushTarget::Diameter));
+    for (p, min_reach, max_reach) in [(1.0, 48.0, 60.01), (0.0, 11.0, 15.01)] {
+        let (min_d, max_d, max_y) = measure(&po, p, 0.0, 600.0);
+        assert!((min_d - 40.0).abs() < 1e-3 && (max_d - 40.0).abs() < 1e-3, "PressureOnly p={p}: d={min_d}..{max_d}");
+        assert!(max_y >= min_reach && max_y <= max_reach, "PressureOnly p={p}: max_y={max_y} not in {min_reach}..={max_reach}");
+    }
+
+    let non_spray = compiled_of("NonSpray");
+    let (up_min, up_max, up_y) = measure(&non_spray, 1.0, 0.0, 1000.0);
+    let (tilt_min, tilt_max, _) = measure(&non_spray, 1.0, 18.0, 1000.0);
+    assert!((up_min - 60.0).abs() < 0.1 && (up_max - 60.0).abs() < 0.1 && up_y < 1e-3);
+    assert!((tilt_min - 120.0).abs() < 0.1 && (tilt_max - 120.0).abs() < 0.1);
 }
 
 #[test]

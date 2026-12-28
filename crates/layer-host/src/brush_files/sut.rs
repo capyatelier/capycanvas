@@ -1071,6 +1071,31 @@ fn tilt_rule(rule: &TiltRule, base_roundness: f32) -> Option<Rule> {
     })
 }
 
+fn spray_reach_rules(eff: &Effector, random_min: Option<f64>) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    let mul = |id: &str, by, curve, least| Rule {
+        id: id.into(), target: "scatter_across", how: How::Multiply,
+        effect: Effect::Driven(Response { by, range: [0.0, 1.0], curve }, [least, 1.0]),
+        when: When::new(), scale: None,
+    };
+    if Dynamic::Pressure.drives(eff.drivers.into()) {
+        let floor = f64::from(eff.floors[Dynamic::Pressure as usize].clamp(0, 100)) / 100.0;
+        if (1.0 - floor).abs() > 1e-6 {
+            let drawn = eff.curves[Dynamic::Pressure as usize].as_deref().unwrap_or(&STRAIGHT_RESPONSE);
+            let points = normalize_capy_curve(drawn).unwrap_or_else(|| LINEAR_CURVE.to_vec());
+            let curve = (points != LINEAR_CURVE).then(|| Curve {
+                points: points.into_iter().map(|[x, y]| [f64::from(x), f64::from(y)]).collect(),
+                straight: false,
+            });
+            rules.push(mul("pressure-scatter_across", Input::Pressure, curve, floor));
+        }
+    }
+    if let Some(least) = random_min && least < 100.0 {
+        rules.push(mul("random-scatter_across", Input::Random, None, least / 100.0));
+    }
+    rules
+}
+
 pub fn read_sut(
     bytes: &[u8],
     _source_name: &str,
@@ -1333,17 +1358,23 @@ pub fn read_sut(
             let rand = num("brushrotationrandomscale").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / full_turn) as f32);
             settings.insert("rotation_jitter".into(), rand);
         }
-        let fixed_interval = num("brushautointervaltype").is_none_or(|v| v == 0.0);
-        if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
-            settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
+        let auto_interval = num("brushautointervaltype").map(|v| v as i64);
+        let auto_spacing = match auto_interval {
+            Some(1) => Some(0.25_f64), Some(2) => Some(0.10), Some(3) => Some(0.05), _ => None,
+        };
+        let fixed_interval = auto_interval.is_none_or(|v| v == 0);
+        let spray_gap = if fixed_interval {
+            num("brushinterval").filter(|v| *v > 0.0).map(|iv| iv / 100.0)
+        } else {
+            auto_spacing
+        };
+        if fixed_interval && let Some(gap) = spray_gap {
+            settings.insert("spacing".into(), (gap as f32).clamp(0.005, 10.0));
             if num("brushusespray").is_none_or(|v| v == 0.0) && let Some(eff) = effector("brushintervaleffector") {
                 apply_effector(&mut settings, &mut responses, &mut tilt_rules, "spacing", &eff, 6);
             }
         } else {
-            let auto_sp = match num("brushautointervaltype").map(|v| v as i64) {
-                Some(1) => 0.25, Some(2) => 0.10, Some(3) => 0.05, _ => 0.12,
-            };
-            settings.insert("spacing".into(), auto_sp);
+            settings.insert("spacing".into(), auto_spacing.unwrap_or(0.12) as f32);
         }
         if num("brushusespray").is_some_and(|v| v != 0.0) {
             let sync = num("brushspraysizesyncbrushsize").is_some_and(|v| v != 0.0);
@@ -1401,37 +1432,81 @@ pub fn read_sut(
         {
             settings.insert("taper".into(), TaperMode::Off as u8 as f32);
         }
-        let random_floor = |column: &str, off_means_full: bool, allowed: std::ops::RangeInclusive<i32>| {
-            effector(column).and_then(|e| match e.random_floor_alone() {
-                Some(least) if allowed.contains(&least) => Some(f64::from(least)),
-                _ => (off_means_full && e.drivers == 0).then_some(100.0),
-            })
+        let optional_effector = |column: &str| match blob(column) {
+            Some(bytes) => Effector::read(bytes).map(Some),
+            None => Some(None),
         };
+        let mut spray_rules = Vec::new();
         let separate_particles = (num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0)
             && settings.get("taper") == Some(&(TaperMode::Off as u8 as f32))
             && num("brushspraysizesyncbrushsize").is_none_or(|v| v == 0.0)
-            && ["brushsizeunit", "brushspraysizeunit", "brushautointervaltype", "brushsprayusefixedpoint", "brushadjustflowbyinterval"].into_iter().all(|k| num(k) == Some(0.0)))
+            && auto_interval.is_some()
+            && ["brushsizeunit", "brushspraysizeunit", "brushsprayusefixedpoint", "brushadjustflowbyinterval"].into_iter().all(|k| num(k) == Some(0.0)))
             .then(|| {
                 let pixels = |column: &str| num(column).filter(|v| (0.5..=2048.0).contains(v));
                 let (width, particle) = (pixels("brushsize")?, pixels("brushspraysize")?);
-                let (smallest, narrowest) = (random_floor("brushspraysizeeffector", false, 1..=99)?, random_floor("brushsizeeffector", true, 0..=100)?);
-                let interval = num("brushinterval")?;
+                let smallest = match optional_effector("brushspraysizeeffector")? {
+                    None => 100.0,
+                    Some(e) if e.drivers == 0 => 100.0,
+                    Some(e) => match e.random_floor_alone() {
+                        Some(least) if (1..=100).contains(&least) => f64::from(least),
+                        _ => return None,
+                    },
+                };
+                let size_eff = optional_effector("brushsizeeffector")?;
+                let allowed = Dynamic::Pressure.bit() | Dynamic::Tilt.bit() | Dynamic::Random.bit();
+                if size_eff.as_ref().is_some_and(|e| e.drivers & !allowed != 0) { return None; }
+                let (has_p, has_t, has_r) = size_eff.as_ref().map_or((false, false, false), |e| (
+                    Dynamic::Pressure.drives(e.drivers.into()),
+                    Dynamic::Tilt.drives(e.drivers.into()),
+                    Dynamic::Random.drives(e.drivers.into()),
+                ));
+                let narrowest = if has_r {
+                    let least = size_eff.as_ref()?.floors[Dynamic::Random as usize];
+                    if !(0..=100).contains(&least) { return None; }
+                    f64::from(least)
+                } else {
+                    100.0
+                };
+                let gap = spray_gap?;
                 let span = particle * (100.0 + smallest);
                 let size = span / 200.0;
-                let (reach, swing, spacing) = (100.0 * width / span, width * (100.0 - narrowest) / span, 2.0 * interval / (100.0 + smallest));
-                (size >= 0.5 && [interval / 100.0, spacing].iter().all(|v| (0.005..=10.0).contains(v)) && reach <= f64::from(MAX_BRUSH_SCATTER_DIAMETERS) && swing <= 2.0)
-                    .then(|| [size, (100.0 - smallest) / (100.0 + smallest), spacing, width * narrowest / span, swing / 2.0].map(|v| v as f32))
+                let (reach, spacing) = (100.0 * width / span, 200.0 * gap / (100.0 + smallest));
+                if size < 0.5 || ![gap, spacing].iter().all(|v| (0.005..=10.0).contains(v)) || reach > f64::from(MAX_BRUSH_SCATTER_DIAMETERS) {
+                    return None;
+                }
+                let jitter = (100.0 - smallest) / (100.0 + smallest);
+                if has_p || has_t {
+                    Some(([size, jitter, spacing, reach, 0.0].map(|v| v as f32), size_eff.map(|e| (e, has_r.then_some(narrowest)))))
+                } else {
+                    let swing = width * (100.0 - narrowest) / span;
+                    (swing <= 2.0).then(|| ([size, jitter, spacing, width * narrowest / span, swing / 2.0].map(|v| v as f32), None))
+                }
             })
             .flatten();
-        if let Some([size, jitter, spacing, across, swing]) = separate_particles {
+        if let Some(([size, jitter, spacing, across, swing], reach_eff)) = separate_particles {
+            settings.insert("size@pressure".into(), 0.0);
+            settings.remove("size@speed");
             settings.remove("size@random");
+            responses.retain(|response| !response.2.starts_with("size@"));
+            tilt_rules.retain(|rule| rule.base != "size");
             settings.insert("size".into(), size);
-            settings.insert("size_jitter".into(), jitter);
+            if jitter > 0.0 {
+                settings.insert("size_jitter".into(), jitter);
+            } else {
+                settings.remove("size_jitter");
+            }
             settings.insert("spacing".into(), spacing);
             settings.remove("scatter_along");
             settings.insert("scatter_across".into(), across);
             if swing > 0.0 {
                 settings.insert("scatter_across@random".into(), swing);
+            }
+            if let Some((eff, random_min)) = reach_eff {
+                if let Some(rule) = eff.tilt("scatter_across") {
+                    tilt_rules.push(rule);
+                }
+                spray_rules = spray_reach_rules(&eff, random_min);
             }
         }
         let darkens_once = num("brushblendpatternbydarken") == Some(1.0)
@@ -1572,6 +1647,7 @@ pub fn read_sut(
             recipe.main.rules.extend(tilt_rule(rule, base_roundness));
         }
         recipe.main.rules.extend(contact_rules);
+        recipe.main.rules.extend(spray_rules);
         let pictures = ["brushpatternimagearray", "textureimage", "dualpatternimagearray", "dualtextureimage"].into_iter().filter_map(blob).flat_map(pattern_keys);
         recipe.source = named("clip_studio", values::of_row(vt, vr), pictures);
         recipes.push(recipe);
