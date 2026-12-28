@@ -248,6 +248,11 @@ impl PaintedSelections {
     }
 }
 impl<R: CanvasRenderer> UiSession<R> {
+    pub(crate) fn brush_in_hand(&self) -> BrushSnapshot {
+        if self.lasso_snap_distance().is_some() { SelectionBrushOptions::default().brush() }
+        else if self.selection_stroke_active() { self.selection_paint_brush() }
+        else { self.shown_brush() }
+    }
     fn selection_paint_brush(&self) -> BrushSnapshot {
         if let Some(distance) = self.lasso_snap_distance() { return SelectionBrushOptions { size: 2. * distance, ..Default::default() }.brush(); }
         match self.layer_interaction.tool {

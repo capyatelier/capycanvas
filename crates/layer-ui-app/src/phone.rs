@@ -2433,7 +2433,8 @@ impl PhoneSlidersComponent {
             let generation = ctx.state().phone.slider_preview_generation(mount);
             let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _)| {
                 let scale = (snap.camera.viewport[0] as f32 / ctx.frame().viewport[0]).max(f32::EPSILON);
-                (id, w, h, extent.to_bits(), (snap.camera.zoom / scale).to_bits())
+                let view = snap.camera.zoom / scale;
+                (id, w, h, extent.to_bits(), snap.controls.resolve_phone_slider(idx).map_or(view, |bound| bound.field.preview_scale(view)).to_bits())
             });
             Some((idx, generation, bookmark_flags[idx], stamp))
         });

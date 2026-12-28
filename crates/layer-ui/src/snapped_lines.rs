@@ -282,7 +282,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool = self.layer_interaction.tool.selection_tool()?;
         let options = self.selection_tools.options.edge_snap(tool)?;
         let straight = tool == SelectionTool::Polygon && self.constrains_angles();
-        (!straight && self.snap_selected()).then_some(options.distance / self.state.camera.zoom)
+        (!straight && self.snap_selected()).then_some(options.distance / self.document_scale())
     }
     pub(super) fn end_snapped_hand(&mut self, hand: &[Point]) -> bool {
         if self.layer_interaction.tool != LayerCanvasTool::Select { return false; }

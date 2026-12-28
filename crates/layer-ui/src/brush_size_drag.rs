@@ -10,7 +10,7 @@ pub(crate) struct BrushSizeDrag {
 
 impl<R: CanvasRenderer> UiSession<R> {
     fn brush_size_setting(&self) -> Option<&ToolSetting> {
-        self.state.tool_settings.iter().find(|field| matches!(field.id, "size" | "selection_brush_size" | "unfilled_size" | refine_edge::EDGE_SIZE))
+        ToolbarNumericBinding::BrushSize.bound_setting(&self.state.tool_settings)
     }
 
     pub(super) fn can_drag_brush_size(&self) -> bool {

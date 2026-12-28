@@ -1458,6 +1458,25 @@ fn halo_contacts_set_values_along_their_arc() {
 }
 
 #[test]
+fn the_color_pickers_size_ring_sets_the_selection_tool_in_hand() {
+    for (tool, setting) in [(CommandId::SelectionBrush, "selection_brush_size"), (CommandId::Lasso, "selection_snap_distance")] {
+        let mut s = desk();
+        s.dispatch(UiAction::Invoke { command: tool }).unwrap();
+        if tool == CommandId::Lasso { s.dispatch(UiAction::Invoke { command: CommandId::SelectionSnap }).unwrap(); }
+        let id = take_control(&mut s, ToolbarControl::ColorPicker, FAR);
+        let ring = view(&s, id).rings.into_iter().find(|ring| ring.setting == setting).unwrap();
+        let field = |s: &UiSession<Recorder>| ToolbarNumericBinding::BrushSize.field(&s.state).unwrap();
+        let (before, paint) = (field(&s).value, s.state.brush.diameter);
+        let wanted = field(&s).numeric.resolve(0., NumericOperation::Position { position: 0.8 }).unwrap().value as f32;
+        for (end, value) in [(ContactPhase::Cancel, before), (ContactPhase::Up, wanted)] {
+            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.8) }).unwrap();
+            act(&mut s, BubbleAction::Ring { id, phase: end, position: ring.arc.point(0.8) }).unwrap();
+            assert_eq!((field(&s).value, s.state.brush.diameter), (value, paint), "{setting}");
+        }
+    }
+}
+
+#[test]
 fn the_color_picker_comes_out_with_size_and_strength_always_open() {
     let mut s = desk();
     let id = take_control(&mut s, ToolbarControl::ColorPicker, FAR);

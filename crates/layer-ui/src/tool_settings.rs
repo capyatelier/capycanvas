@@ -211,6 +211,9 @@ impl ToolSetting {
         }
         self
     }
+    pub fn preview_scale(&self, document_scale: f32) -> f32 {
+        if self.id == "selection_snap_distance" { 2. } else { document_scale }
+    }
     pub fn tooltip_localized(&self, localizer: &Localizer) -> Arc<str> {
         match self.id {
             "tonal_lower" => localizer.text(MessageId::TOOL_SETTING_TONAL_LOWER_TOOLTIP),

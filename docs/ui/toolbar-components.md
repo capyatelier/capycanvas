@@ -23,7 +23,8 @@ with values visible and both sliders expanded. See [default workspaces](default-
 
 Sliders occupy one lane and prefer four tiles of length, including tile gaps.
 They work horizontally or vertically; vertical values increase upward. They
-follow the active tool’s Size or Strength setting and disable when unavailable.
+follow the active tool’s Size or Strength setting (with Snap on, a lasso’s Snap
+distance) and disable when unavailable.
 Disabled sliders retain their displayed position and bookmarks. A new disabled
 slider starts at its minimum; values return when the tool makes them available.
 While the contact stays in the slider band, it follows the track. Moving away

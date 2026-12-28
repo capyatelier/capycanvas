@@ -485,7 +485,8 @@ fn paint_preview_overlay(
     let stamp = ctx.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _)| {
         let camera = &ctx.snapshot.camera;
         let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
-        (id, w, h, extent, camera.zoom / scale)
+        let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
+        (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom / scale)))
     });
     ctx.output.requested_toolbar_stamp = true;
     let bm_key = hash_key((9u8, tile_id));

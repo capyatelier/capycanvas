@@ -85,6 +85,8 @@ pub enum ToolbarNumericBinding {
     BrushSize,
     BrushStrength,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizePresetState { pub enabled: bool, pub selected: bool }
 impl ToolbarNumericBinding {
     pub fn label(&self) -> MessageId {
         match self {
@@ -102,15 +104,6 @@ impl ToolbarNumericBinding {
             },
         }
     }
-    pub fn action(&self, value: f32) -> UiAction {
-        match self {
-            Self::BrushSize => UiAction::SetToolSetting {
-                id: "size".into(),
-                value,
-            },
-            Self::BrushStrength => UiAction::SetBrushStrength { value },
-        }
-    }
     pub fn setting(&self) -> &'static str {
         match self {
             Self::BrushSize => "size",
@@ -119,7 +112,8 @@ impl ToolbarNumericBinding {
     }
     pub fn bound_setting<'a>(&self, settings: &'a [ToolSetting]) -> Option<&'a ToolSetting> {
         settings.iter().find(|field| match self {
-            Self::BrushSize => matches!(field.id, "size" | "selection_brush_size" | "unfilled_size" | "refine_edge_size"),
+            Self::BrushSize => matches!(field.id, "size" | "selection_brush_size" | "unfilled_size" | "refine_edge_size")
+                || field.id == "selection_snap_distance" && !field.details.disabled,
             Self::BrushStrength => matches!(field.id, "flow" | "strength" | "watercolor_strength"),
         })
     }
@@ -138,6 +132,13 @@ impl ToolbarNumericBinding {
     }
     pub fn field(&self, state: &UiState) -> Option<ToolSetting> {
         self.field_in(&state.tool_settings)
+    }
+    pub fn size_preset(settings: &[ToolSetting], diameter: f32, preset: f32) -> SizePresetState {
+        let bound = Self::BrushSize.bound_setting(settings);
+        SizePresetState {
+            enabled: bound.is_none_or(|field| field.numeric.validate(preset, "").is_ok()),
+            selected: (bound.map_or(diameter, |field| field.value) - preset).abs() < 0.05,
+        }
     }
 }
 

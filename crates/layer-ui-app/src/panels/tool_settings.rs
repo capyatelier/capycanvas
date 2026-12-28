@@ -1754,6 +1754,44 @@ mod tests {
     }
 
     #[test]
+    fn the_sizes_panel_sets_the_snap_distance_and_dims_what_it_cannot_take() {
+        use layer_ui::{CustomizationAction, PanelControl};
+        let (mut s, mut host) = build_host();
+        s.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Sizes, visible: true } }).unwrap();
+        s.dispatch(UiAction::Customize { action: CustomizationAction::SetControlVisible { panel: Panel::Sizes, control: PanelControl::BrushSize, visible: true } }).unwrap();
+        let group = s.state().workspace.layout.panel_group(Panel::Sizes).unwrap();
+        s.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Sizes }).unwrap();
+        let show = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, step: u64| {
+            host.update_snapshot(Arc::new(snapshot_of(s)), step);
+            host.build_scene([1440.0, 900.0], 1.0, Some(true), step);
+            let tree = host.build_accessibility_tree();
+            let presets = ["size-preset-2", "size-preset-20"].map(|author| !tree.nodes.iter().find(|(_, node)| node.author_id() == Some(author)).unwrap().1.is_disabled());
+            let slider = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit)? {
+                (Panel::Sizes, PanelPart::Slider { id: SliderId::ToolSetting(name), .. }) => Some((name, *r)),
+                _ => None,
+            });
+            (presets, slider)
+        };
+        s.dispatch(UiAction::Invoke { command: CommandId::SelectionBrush }).unwrap();
+        let (presets, slider) = show(&mut s, &mut host, 10);
+        assert_eq!((presets, slider.map(|(name, _)| name)), ([true, true], Some("selection_brush_size")));
+        s.dispatch(UiAction::Invoke { command: CommandId::Lasso }).unwrap();
+        assert!(show(&mut s, &mut host, 20).1.is_none(), "nothing to size without Snap");
+        s.dispatch(UiAction::Invoke { command: CommandId::SelectionSnap }).unwrap();
+        let (presets, slider) = show(&mut s, &mut host, 30);
+        assert_eq!(presets, [false, true]);
+        let (name, track) = slider.unwrap();
+        assert_eq!(name, "selection_snap_distance");
+        let distance = |s: &UiSession<TestRenderer>| s.state().tool_settings.iter().find(|setting| setting.id == name).unwrap().value;
+        let at = [track.x + track.width * 0.8, track.y + track.height * 0.5];
+        for (step, phase) in [PointerPhase::Down, PointerPhase::Up].into_iter().enumerate() {
+            let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, phase, at, [1440.0, 900.0], 40 + step as u64));
+            for action in out.into_ui_actions() { s.dispatch(action).unwrap(); }
+        }
+        assert!(distance(&s) > 40.0, "{}", distance(&s));
+    }
+
+    #[test]
     fn every_declared_tool_panel_row_is_painted_and_dispatches_its_action() {
         let (mut s, mut host) = build_host();
         let mut snapshot = Arc::new(snapshot_of(&mut s));

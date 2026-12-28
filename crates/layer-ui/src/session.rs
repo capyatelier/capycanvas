@@ -5780,17 +5780,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::SelectLibrarySet { set } => self.activate_library_set(set, false)?,
-            UiAction::SetBrushSize { value } if self.refining_edge() => {
-                self.set_edge_control(refine_edge::EDGE_SIZE, value)?;
-                (BRUSH, true)
-            }
-            UiAction::SetBrushSize {value} if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) => {
-                self.edit_region_setting("unfilled_size", value)?;self.refresh_tools();(BRUSH,true)
-            }
-            UiAction::SetBrushSize { value } if self.selection_brush_active() => {
-                self.selection_tools.options.brush.edit("selection_brush_size",value, &self.state.localization)?;
-                self.refresh_tools();
-                (BRUSH,true)
+            UiAction::SetBrushSize { value } if self.size_setting() != "size" => {
+                let (regions, ..) = self.apply_tool_setting(self.size_setting().into(), value, true)?;
+                (regions, true)
             }
             UiAction::SetBrushOpacity { value } if self.selection_brush_active() => {
                 self.selection_tools.options.brush.edit("selection_brush_opacity",value, &self.state.localization)?;
@@ -8810,16 +8802,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             .into_iter().filter(|setting| self.paint_setting_applies(setting.id)).collect()
     }
 
+    fn size_setting(&self) -> &'static str {
+        ToolbarNumericBinding::BrushSize.bound_setting(&self.state.tool_settings).map_or("size", |field| field.id)
+    }
+
     pub(super) fn step_tool_setting_target(&self, id: &str) -> Option<ToolSetting> {
-        if id == "strength" {
-            return self.resolve_slider_field(ToolbarNumericBinding::BrushStrength);
-        }
-        let target = if id == "hardness"
-            && matches!(self.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Brush })
-        {
-            "selection_brush_hardness"
-        } else {
-            id
+        let target = match id {
+            "strength" => return self.resolve_slider_field(ToolbarNumericBinding::BrushStrength),
+            "size" => self.size_setting(),
+            "hardness" if self.selection_brush_active() => "selection_brush_hardness",
+            id => id,
         };
         tool_settings::shown(&self.state.tool_settings, target).cloned()
     }

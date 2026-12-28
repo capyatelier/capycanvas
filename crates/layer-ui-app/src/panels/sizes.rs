@@ -13,8 +13,6 @@ use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{bind_panel_button, PanelButtonOptions};
 
-pub(super) const POLICY_PRESET_MATCH_EPSILON: f32 = 0.05;
-
 pub(super) fn sizes_visibility(snapshot: &layer_ui::UiSnapshot) -> (bool, bool) {
     let cfg = snapshot.layout.workspace.layout.panel(Panel::Sizes).ok();
     (cfg.is_some_and(|c| c.shows(PanelControl::BrushSize)), cfg.is_none_or(|c| c.shows(PanelControl::SizePresets)))
@@ -28,9 +26,8 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let (show_slider, show_presets) = sizes_visibility(ctx.snapshot);
     let grid = BrushSizeGrid::new(viewport.width, show_slider, show_presets, &m);
     let brush = &ctx.snapshot.brush;
-    let current = ToolbarNumericBinding::BrushSize
-        .bound_setting(&brush.tool_settings)
-        .map_or(brush.brush.diameter, |s| s.value);
+    let bound = ToolbarNumericBinding::BrushSize.bound_setting(&brush.tool_settings);
+    let current = bound.map_or(brush.brush.diameter, |setting| setting.value);
     let numeric = ToolbarNumericBinding::BrushSize.numeric_in(&brush.tool_settings);
     let outline_label = ctx.snapshot.settings.localization.text(MessageId::RESOURCES_PATH_WIDTH);
     let size_label = brush.setting("size")
@@ -39,18 +36,18 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
         .unwrap_or_else(|| ctx.snapshot.settings.localization.text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE));
     ctx.with_scroll(viewport, grid.height().max(viewport.height), |ctx, scope| {
         if let Some(r) = grid.slider_rect(viewport) {
-            ctx.numeric_slider(SliderId::ToolSetting("size"), size_label.as_ref(), &numeric, current, r, true);
+            ctx.numeric_slider(SliderId::ToolSetting(bound.map_or("size", |setting| setting.id)), size_label.as_ref(), &numeric, current, r, bound.is_some());
         }
         for (idx, preset, r) in grid.visible(viewport, scope.offset_y) {
-            let selected = (current - preset.value).abs() < POLICY_PRESET_MATCH_EPSILON;
+            let layer_ui::SizePresetState { enabled, selected } = ToolbarNumericBinding::size_preset(&brush.tool_settings, brush.brush.diameter, preset.value);
             let key = hash_key((1u8, idx));
-            let state = ctx.interaction_for_action(key, None).with(Interaction::SELECTED, selected);
+            let state = ctx.action_state(key, enabled).with(Interaction::SELECTED, selected);
             let label = preset.label.as_str();
             let (dot_r, label_r) = paint_size_preset_tile_flat(&mut ctx.paint, ctx.theme, r, preset.preview_diameter, label, selected, state);
             ctx.record(ElementKind::Button, r, None);
             ctx.record(ElementKind::CustomDrawing, dot_r, None);
             ctx.record(ElementKind::TextRun, label_r, Some(label));
-            bind_panel_button(ctx, r, key, UiAction::SetBrushSize { value: preset.value }, &format!("{label} px"), PanelButtonOptions { author_id: Some(&format!("size-preset-{label}")), ..Default::default() });
+            bind_panel_button(ctx, r, key, UiAction::SetBrushSize { value: preset.value }, &format!("{label} px"), PanelButtonOptions { enabled, author_id: Some(&format!("size-preset-{label}")), ..Default::default() });
         }
     });
 }

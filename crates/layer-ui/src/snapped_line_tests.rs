@@ -932,9 +932,36 @@ mod snapped_line_checks {
             s.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 64. }).unwrap();
             let circle = width(&mut s);
             assert!((circle - 128.).abs() < 3., "{circle}");
+            let size = crate::ToolbarNumericBinding::BrushSize.field(&s.state).unwrap();
+            assert_eq!(size.value * size.preview_scale(s.document_scale()), 128., "the slider's preview is the same circle");
+            assert_eq!(s.brush_in_hand().tip, layer_core::BrushTip::AnalyticEllipse);
+            let physical = s.state.camera.viewport;
+            s.set_viewport(physical.map(|side| side as f32 / 2.), physical).unwrap();
+            let circle = width(&mut s);
+            assert!((circle - 128.).abs() < 3., "the same size on a high-density screen: {circle}");
             invoke(&mut s, CommandId::SelectionSnap);
             let plain = s.canvas_cursor().map_or(0, |cursor| cursor.segments.len());
             assert!(plain < 40, "no circle without Snap: {plain}");
+        }
+    }
+
+    #[test]
+    fn every_size_control_sets_the_snap_distance_while_snap_is_on() {
+        use crate::ToolbarNumericBinding::BrushSize;
+        for tool in [CommandId::Lasso, CommandId::PolygonSelect] {
+            let mut s = snapping(Platform::Gtk, tool);
+            let paint = s.state.brush.diameter;
+            let distance = |s: &UiSession<Recorder>| BrushSize.field(&s.state).map(|field| (field.id, field.value));
+            assert_eq!(distance(&s), Some(("selection_snap_distance", 16.)));
+            s.dispatch(UiAction::SetBrushSize { value: 40. }).unwrap();
+            assert_eq!(distance(&s).unwrap().1, 40.);
+            s.dispatch(UiAction::StepToolSetting { id: "size".into(), steps: 1. }).unwrap();
+            assert_eq!(distance(&s).unwrap().1, 41.);
+            assert!(s.dispatch(UiAction::SetBrushSize { value: 100. }).is_err());
+            assert_eq!((distance(&s).unwrap().1, s.state.brush.diameter), (41., paint));
+            invoke(&mut s, CommandId::SelectionSnap);
+            assert_eq!(distance(&s), None);
+            assert!(s.dispatch(UiAction::StepToolSetting { id: "size".into(), steps: 1. }).is_err());
         }
     }
 

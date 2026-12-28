@@ -589,7 +589,7 @@ impl StandardPanel {
     fn new(panel: Panel, key: ScrollAreaKey) -> Self {
         Self { panel,
             scroll: matches!(panel, Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform).then(|| ScrollView::new(key)),
-            sliders: (panel == Panel::Sizes).then(|| SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting("size")))),
+            sliders: (panel == Panel::Sizes).then(|| SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_)))),
         }
     }
 }

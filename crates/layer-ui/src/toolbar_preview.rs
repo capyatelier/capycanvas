@@ -460,7 +460,7 @@ fn taper_preview_widths(taper: &BrushTaper) -> f32 {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn preview_key(&self) -> PreviewKey {
         let purpose = if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab };
-        self.preview_key_with(purpose, self.shown_brush(), None)
+        self.preview_key_with(purpose, self.brush_in_hand(), None)
     }
     pub(crate) fn preview_key_with(
         &self, purpose: StampPurpose, mut brush: BrushSnapshot, mut geometry: Option<StampGeometry>,

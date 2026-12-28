@@ -307,7 +307,7 @@ mod navigation_controls {
     }
 
     #[test]
-    fn size_drags_reach_every_brush_tool_and_the_largest_sizes_and_leave_other_tools_alone() {
+    fn size_drags_and_keys_reach_every_brush_tool_and_the_largest_sizes_and_leave_other_tools_alone() {
         for platform in Platform::ALL {
             let held = Modifiers { command: true, alt: true, shift: false };
             for (command, id) in [(CommandId::Eraser, "size"), (CommandId::SelectionBrush, "selection_brush_size"), (CommandId::PaintUnfilled, "unfilled_size")] {
@@ -318,7 +318,10 @@ mod navigation_controls {
                 pointer(&mut s, ContactPhase::Down, [400., 500.]);
                 pointer(&mut s, ContactPhase::Up, [480., 500.]);
                 modifier_keys(&mut s, held, false);
-                assert!(brush_size(&s, id) > start, "{platform:?} {command:?}");
+                let dragged = brush_size(&s, id);
+                assert!(dragged > start, "{platform:?} {command:?}");
+                s.dispatch(UiAction::StepToolSetting { id: "size".into(), steps: 1. }).unwrap();
+                assert!(brush_size(&s, id) > dragged, "{platform:?} {command:?}");
             }
             for command in [CommandId::Lasso, CommandId::Fill, CommandId::Figure, CommandId::Move] {
                 let mut s = session(platform);

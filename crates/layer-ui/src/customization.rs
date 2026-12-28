@@ -2060,7 +2060,11 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Opt
             ToolbarControl::BrushSet { set } => {
                 state.library_faces.active_set == Some(set) && state.layer_tools.tool == LayerCanvasTool::Paint
             }
-            ToolbarControl::Size { tenths } => (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01,
+            ToolbarControl::Size { tenths } => {
+                let preset = ToolbarNumericBinding::size_preset(&state.tool_settings, state.brush.diameter, tenths as f32 / 10.);
+                enabled &= preset.enabled;
+                preset.selected
+            }
             _ => false,
         };
         (choice, enabled, tooltip, control)

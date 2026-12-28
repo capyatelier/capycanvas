@@ -1203,7 +1203,7 @@ fn slider_bookmarks_round_trip_follow_presets_and_reject_stale_editors() {
     assert_eq!(view.bookmarks[0].value, 64.);
     assert!(view.bookmarks[0].selected);
     let strength=ToolbarControl::BrushStrengthSlider;
-    s.dispatch(strength.slider().unwrap().action(0.37)).unwrap();
+    s.dispatch(UiAction::SetBrushStrength { value: 0.37 }).unwrap();
     let toggle_strength = s.test_wrap_control(ControlSurface::Toolbar, UiAction::ToggleSliderBookmark { control: strength }).unwrap();
     s.dispatch(toggle_strength).unwrap();
     for (control,value) in [(control,64.),(strength,0.37)] {
@@ -1477,7 +1477,7 @@ fn slider_stamp_plan_uses_completed_writing_contact_and_tool_strength() {
         (P::CloneStamp,true),(P::HealingBrush,true),(P::SpotHealingBrush,true),(P::LiquifyPush,true)] {
         s.dispatch(UiAction::SelectBrush {id:preset as u32}).unwrap();
         for strength in [0.,0.37] {
-            s.dispatch(ToolbarNumericBinding::BrushStrength.action(strength)).unwrap();
+            s.dispatch(UiAction::SetBrushStrength { value: strength }).unwrap();
             let (request,extent)=s.stamp_request().unwrap();
             assert_eq!(request.shape_strength,shape_only.then_some(strength),"{preset:?}");
             assert!(extent.is_finite() && extent>0. && request.bounds.max.x>request.bounds.min.x);

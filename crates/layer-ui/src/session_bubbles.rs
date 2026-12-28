@@ -414,7 +414,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .into_iter()
                 .zip(if bubble.options.swap { CONTROL_RINGS } else { [CONTROL_RINGS[1], CONTROL_RINGS[0]] })
                 .map(|(arc, binding)| match binding.field(state) {
-                    Some(field) => self.ring_view(bubble.id, arc, &field, binding.numeric()),
+                    Some(field) => self.ring_view(bubble.id, arc, &field, binding.numeric_in(&state.tool_settings)),
                     None => BubbleRing {
                         arc,
                         setting: binding.setting(),
@@ -1175,14 +1175,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.changed(regions::BUBBLES, false));
             };
             let binding = self.ring_binding(&self.bubble(ring.id)?.clone(), ring.setting);
-            let mut change = if self.edit_last_stroke.enabled {
-                self.set_ring(binding, ring.setting, ContactPhase::Cancel, ring.before, ring.gesture_id)?
-            } else {
-                self.dispatch(match binding {
-                    Some(binding) => binding.action(ring.before),
-                    None => UiAction::SetToolSetting { id: ring.setting.into(), value: ring.before },
-                })?
-            };
+            let mut change = self.set_ring(binding, ring.setting, ContactPhase::Cancel, ring.before, ring.gesture_id)?;
             change.regions |= regions::BUBBLES;
             return Ok(change);
         }
@@ -1247,8 +1240,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         self.dispatch(match binding {
-            Some(binding) => binding.action(value),
-            None => UiAction::SetToolSetting { id: setting.into(), value },
+            Some(ToolbarNumericBinding::BrushStrength) => UiAction::SetBrushStrength { value },
+            _ => UiAction::SetToolSetting { id: setting.into(), value },
         })
     }
 

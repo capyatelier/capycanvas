@@ -82,18 +82,15 @@ fn paint_field(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelControlV
         ConfigurationField::SizePresets => {
             let grid = BrushSizeGrid::new(rect.width, false, true, &ctx.theme.metrics);
             let brush = &snapshot.brush;
-            let current = layer_ui::ToolbarNumericBinding::BrushSize
-                .bound_setting(&brush.tool_settings)
-                .map_or(brush.brush.diameter, |s| s.value);
             for (index, preset, tile) in grid.visible(rect, 0.0) {
-                let selected = (current - preset.value).abs() < super::sizes::POLICY_PRESET_MATCH_EPSILON;
-                let state = ctx.action_state(key(1 + index as u64), true).with(Interaction::SELECTED, selected);
+                let layer_ui::SizePresetState { enabled, selected } = layer_ui::ToolbarNumericBinding::size_preset(&brush.tool_settings, brush.brush.diameter, preset.value);
                 let name = preset.label.as_str();
+                let state = ctx.action_state(key(1 + index as u64), enabled).with(Interaction::SELECTED, selected);
                 ctx.with_inventory(|paint, theme, record| {
                     paint_size_preset_tile_flat(paint, theme, tile, preset.preview_diameter, name, selected, state);
                     record(crate::inventory::ElementKind::Button, tile, Some(name));
                 });
-                bind_panel_button(ctx, tile, key(1 + index as u64), UiAction::SetBrushSize { value: preset.value }, &format!("{name} px"), PanelButtonOptions::default());
+                bind_panel_button(ctx, tile, key(1 + index as u64), UiAction::SetBrushSize { value: preset.value }, &format!("{name} px"), PanelButtonOptions { enabled, ..Default::default() });
             }
         }
         ConfigurationField::Commands => {

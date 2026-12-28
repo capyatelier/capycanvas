@@ -2174,6 +2174,7 @@ pub fn paint_size_preset_tile_flat<T, O>(
 ) -> (Rect, Rect) {
     let c = &theme.palette;
     let m = &theme.metrics;
+    let ink = c.text.with_alpha(if state.contains(Interaction::DISABLED) { m.form.disabled_opacity } else { 1.0 });
     let fill = if selected {
         c.selection
     } else if state.contains(Interaction::PRESSED) {
@@ -2198,8 +2199,8 @@ pub fn paint_size_preset_tile_flat<T, O>(
     let cy = rect.y + m.drawer_scaled(layer_ui::BRUSH_SIZE_TILE[0]) * 0.5;
     let circle = circle_rect(cx, cy, r);
     let stops = GradientStops::from_slice(&[
-        GradientStop::new(0.4, c.text.0),
-        GradientStop::new(0.65, c.text.with_alpha(0.20).0),
+        GradientStop::new(0.4, ink.0),
+        GradientStop::new(0.65, c.text.with_alpha(0.20 * ink.0[3]).0),
         GradientStop::new(1.0, c.text.with_alpha(0.0).0),
     ]);
     let gradient_y = (rect.y - circle.y) / circle.height.max(f32::EPSILON);
@@ -2209,7 +2210,7 @@ pub fn paint_size_preset_tile_flat<T, O>(
         .radius(r)
         .finish();
     let label_r = Rect::new(rect.x + inset, rect.max_y() - label_h - inset, (rect.width - 2.0 * inset).max(0.0), label_h);
-    ctx.declare(label_r).text(label, m.typography.body, c.text, TextAlign::Center).finish();
+    ctx.declare(label_r).text(label, m.typography.body, ink, TextAlign::Center).finish();
     (circle, label_r)
 }
 
