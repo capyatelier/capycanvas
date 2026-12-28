@@ -1118,6 +1118,17 @@ fn compose_walked_text(
         primary: &embedded_fonts.source,
         fallback: caller_fonts,
     };
+    for ch in walked.story.chars.iter_mut() {
+        if ch.stand_in.is_some()
+            && let Some(asked) = walked.story.fonts.get(ch.face as usize)
+            && layer_text::fonts::best_match_candidate(asked, &combined).is_ok_and(|best| {
+                best.origin == layer_text::FontOrigin::Device
+                    && !matches!(combined.load(best.key), layer_text::Load::Unavailable)
+            })
+        {
+            ch.stand_in = None;
+        }
+    }
     let baseline_drop = match frame.kind {
         FrameKind::Point => settle_baselines(&mut walked, &combined, cancelled)?,
         _ => 0.0,

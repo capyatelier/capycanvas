@@ -1669,6 +1669,89 @@ fn unreadable_library_font_and_symbol_fallback_report_what_actually_drew() {
     assert!(blank.report.is_clean(), "whitespace-only missing font stays clean: {:?}", blank.report.items);
 }
 
+#[test]
+fn installed_device_font_drops_svg_stand_in_unless_unreadable() {
+    use layer_text::FontSource;
+
+    let cancel = AtomicBool::new(false);
+    let limits = SvgImportLimits::default();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80">
+      <text x="10" y="40" font-family="Arial" font-size="24">Hello</text>
+    </svg>"##;
+
+    let without = import_svg_bytes_with_fonts(svg, "arial-no-dev.svg", &limits, &cancel, Some(test_fonts())).unwrap();
+    let (_, s_no, _, r_no) = first_text_item(&without.document);
+    let r_no = r_no.expect("composed without device");
+    assert!(s_no.chars[0].stand_in.is_some());
+    assert_eq!(r_no.faces[0].descriptor.catalog.as_deref(), Some("arimo"));
+    assert!(without.report.items.iter().any(|i| {
+        i.kind == ImportReportKind::StandInFont { wanted: "Arial".into(), used: "Arimo".into() }
+    }));
+
+    let mut with_device = test_fonts().clone();
+    let (src_key, src_cand) = test_fonts()
+        .candidates_slice()
+        .iter()
+        .find(|c| c.descriptor.catalog.as_deref() == Some("eb-garamond"))
+        .map(|c| (c.key, c.clone()))
+        .unwrap();
+    let layer_text::Load::Ready(FontDataSource::WholeFile { bytes, face_index, .. }) =
+        test_fonts().load(src_key)
+    else {
+        panic!("expected eb-garamond bytes");
+    };
+    let dev_key = FaceKey((with_device.candidates_slice().len() as u64) + 1);
+    let mut dev_cand = src_cand;
+    dev_cand.key = dev_key;
+    dev_cand.catalog_order = dev_key.0 as u32;
+    dev_cand.origin = FontOrigin::Device;
+    dev_cand.descriptor.families = ["Arial".into()].into();
+    dev_cand.descriptor.postscript = None;
+    dev_cand.descriptor.catalog = None;
+    dev_cand.descriptor.digest = None;
+    with_device.add_candidate(
+        dev_cand,
+        FontDataSource::WholeFile { bytes, face_index, digest: None, digest_checked: false },
+    );
+
+    let installed = import_svg_bytes_with_fonts(svg, "arial-dev.svg", &limits, &cancel, Some(&with_device)).unwrap();
+    assert!(installed.report.is_clean(), "{:?}", installed.report.items);
+    let (_, s_dev, _, r_dev) = first_text_item(&installed.document);
+    let r_dev = r_dev.expect("composed with device");
+    assert!(s_dev.chars[0].stand_in.is_none());
+    assert_eq!(r_dev.faces.len(), 1, "{:?}", r_dev.faces);
+    assert_eq!(r_dev.faces[0].descriptor.catalog, None);
+    assert_eq!(r_dev.faces[0].reason, layer_core::authored::text::MatchReason::Name);
+    assert_ne!(r_dev.playback.outlines, r_no.playback.outlines);
+
+    struct UnreadableDevice<'a> {
+        inner: &'a MemoryFontSource,
+        blocked: FaceKey,
+    }
+    impl FontSource for UnreadableDevice<'_> {
+        fn candidates(&self, query: &layer_text::Query) -> layer_text::Candidates {
+            self.inner.candidates(query)
+        }
+        fn load(&self, key: FaceKey) -> layer_text::Load {
+            if key == self.blocked {
+                layer_text::Load::Unavailable
+            } else {
+                self.inner.load(key)
+            }
+        }
+    }
+
+    let failing = UnreadableDevice { inner: &with_device, blocked: dev_key };
+    let fallback = import_svg_bytes_with_fonts(svg, "arial-fail.svg", &limits, &cancel, Some(&failing)).unwrap();
+    let (_, s_fail, _, r_fail) = first_text_item(&fallback.document);
+    let r_fail = r_fail.expect("composed with unreadable device fallback");
+    assert!(s_fail.chars[0].stand_in.is_some());
+    assert_eq!(r_fail.faces[0].descriptor.catalog.as_deref(), Some("arimo"));
+    assert!(fallback.report.items.iter().any(|i| {
+        i.kind == ImportReportKind::StandInFont { wanted: "Arial".into(), used: "Arimo".into() }
+    }));
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
