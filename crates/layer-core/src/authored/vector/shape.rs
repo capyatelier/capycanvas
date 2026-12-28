@@ -1,4 +1,4 @@
-use super::{ItemId, Record, VectorObject, map::PlaneMap, region::Ring, tree::text_unplaced_bounds};
+use super::{ItemId, PaintEntry, Record, Stroke, VectorObject, map::PlaneMap, region::Ring, tree::text_unplaced_bounds};
 use crate::authored::{Affine64, text::*};
 use std::sync::Arc;
 
@@ -150,6 +150,10 @@ impl TextPlane {
 
 fn is_bend(entry: &StepEntry) -> bool { matches!(entry, StepEntry::Map { op, .. } if matches!(**op, StepOp::Bend { .. })) }
 fn is_wall(entry: &StepEntry) -> bool { matches!(entry, StepEntry::Map { op, .. } if matches!(**op, StepOp::Perspective { .. })) }
+fn outline_index(entries: &[StepEntry]) -> Option<usize> {
+    let before = entries.iter().position(|e| matches!(e, StepEntry::Contents { .. }))?;
+    entries[..before].iter().rposition(|e| matches!(e, StepEntry::Paint(PaintEntry::Stroke(_))))
+}
 
 impl TextItem {
     fn shown_steps(&self) -> Option<&StepList> {
@@ -221,10 +225,34 @@ impl TextItem {
         }
         Some(Arc::new(StepList::new(entries)))
     }
+
+    pub fn outline_stroke(&self) -> Option<&Stroke> {
+        let entries = &self.steps.as_deref()?.entries;
+        if let StepEntry::Paint(PaintEntry::Stroke(stroke)) = &entries[outline_index(entries)?] { Some(stroke) } else { None }
+    }
+
+    pub fn with_outline_stroke(&self, stroke: Option<Stroke>) -> Option<Arc<StepList>> {
+        let mut entries = self.steps.as_ref().map_or_else(|| vec![StepEntry::Contents { unknown: None }], |s| s.entries.to_vec());
+        match (outline_index(&entries), stroke) {
+            (Some(at), Some(next)) => entries[at] = StepEntry::Paint(PaintEntry::Stroke(next)),
+            (Some(at), None) => { entries.remove(at); }
+            (None, Some(next)) => {
+                let contents = entries.iter().position(|e| matches!(e, StepEntry::Contents { .. }))?;
+                entries.insert(contents, StepEntry::Paint(PaintEntry::Stroke(next)));
+            }
+            (None, None) => return None,
+        }
+        Some(Arc::new(StepList::new(entries)))
+    }
 }
 
 impl VectorObject {
     pub fn text_item(&self, id: ItemId) -> Option<&TextItem> { self.find(id).and_then(|at| self.record(at)).and_then(Record::text) }
+
+    pub fn set_text_outline(&self, id: ItemId, stroke: Option<Stroke>) -> Result<Self, &'static str> {
+        let Some(steps) = self.text_item(id).ok_or("Item is not a text")?.with_outline_stroke(stroke) else { return Ok(self.clone()) };
+        self.set_item_steps(id, Some(steps))
+    }
 
     pub fn bend_text(&self, id: ItemId, bend: Option<(u8, bool, f64)>) -> Result<Self, &'static str> {
         let text = self.text_item(id).ok_or("Item is not a text")?;

@@ -718,7 +718,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let effective = object.effective_placement(item)?;
         let offset = doc.scene().occurrence_offset64(layer);
         let to_doc = translation(offset).compose(object.transform()).compose(effective);
-        let plane = TextPlane::new(maps, object.text_room(item).unwrap_or([0.; 4]), to_doc);
+        let room = if maps.is_empty() { [0.; 4] } else { object.text_room(item).unwrap_or([0.; 4]) };
+        let plane = TextPlane::new(maps, room, to_doc);
         Some(EditableTextItem { story, frame, result, placement, to_doc, plane })
     }
 

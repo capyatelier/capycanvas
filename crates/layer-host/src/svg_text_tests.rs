@@ -1691,3 +1691,28 @@ fn bent_emoji_keeps_its_gradients_on_the_canvas_and_in_svg() {
     assert!(canvas_misses * 100 < compared, "{canvas_misses} of {compared} pixels lose their color on the canvas");
     assert!(svg_misses * 100 < compared, "{svg_misses} of {compared} pixels lose their color in the SVG");
 }
+
+#[test]
+fn text_outline_and_position_export_cleanly_to_svg() {
+    let mut font_source = layer_text::MemoryFontSource::new();
+    let (_, bytes, _) = described_library_face("bangers", 0);
+    let key = font_source.add_font_bytes(Arc::from(bytes.as_slice()), 0, Some("bangers"), layer_text::FontOrigin::Library, false).unwrap();
+    let bangers = font_source.candidates_slice().iter().find(|c| c.key == key).unwrap().descriptor.clone();
+    let black = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0.0, 0.0, 0.0, 1.0]), unknown: None })]));
+    let style = CharStyle { size: Some(48.0), paint: Some(black), language: Some(Arc::from("en")), ..CharStyle::new(0) };
+    let story = Story::plain("BOOM", bangers, style, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+    let (obj, tid) = compose_real_text(&font_source, story, Frame::point(), tx(24.0, 76.0));
+    let mut white = Stroke::new(paint([1.0, 1.0, 1.0, 1.0]), 8.0);
+    white.join = Join::Round;
+    let outlined = obj.set_text_outline(tid, Some(white)).unwrap();
+    let (svg, rep, png) = export_doc_svg_and_png(doc_with_vector([220, 110], "Boom", outlined), SvgTextMode::KeepText);
+    parse_usvg(&svg);
+    assert_eq!(rep.became_shapes.len(), 1);
+    assert_eq!(rep.became_shapes[0].reason, SvgShapeReason::SharedOutline);
+    let svg_pix = render_usvg_pixmap(&svg, 220, 110);
+    let ref_pix = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+    let diff = svg_pix.data().as_chunks::<4>().0.iter().zip(ref_pix.data().as_chunks::<4>().0)
+        .map(|(a, b)| u64::from((0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap()))
+        .sum::<u64>() as f64 / (220.0 * 110.0);
+    assert!(diff < 2.5, "set_text_outline SVG must match GPU renderer (mean diff {diff:.2})");
+}

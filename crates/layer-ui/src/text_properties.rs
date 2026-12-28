@@ -4,6 +4,7 @@ use super::text_layout_queue::{TextChange, TextEditMode};
 use super::text_letter_properties::{PAIR_KERN_STEP_EM, PAIR_KERNING, PairKernSnapshot, mixed_label};
 use super::text_letters::{fill_style_for_color, letter_paint_color};
 use super::text_look::{Shown, overlapping_char_styles, resolve_align};
+use super::vector_properties::{OutlineSpec, edit_stroke_property, outline_values, push_outline_controls};
 use crate::{font_replacements::{MissingFont, device_font_note, missing_font, use_original_font}, fonts::{Emphasis, FontShelf, drawn_by}};
 use layer_core::{
     EffectValue,
@@ -12,8 +13,10 @@ use layer_core::{
         text::{
             BlockAlign, BoxSizing, CharStyle, Emphasis as CharEmphasis, EmphasisKind, EmphasisSide,
             Frame as TextFrame, FrameKind, HangingStops, Length, LineBreaks, ParagraphStyle,
-            PunctuationWidth, Story, TextAlign, TextCase, TextDirection, WritingMode, canon_f64,
+            PunctuationWidth, Story, TextAlign, TextCase, TextDirection, TextItem, TextPosition,
+            TextState, WritingMode, canon_f64,
         },
+        vector::{Join, Paint, Stroke},
     },
     color::RgbColor,
 };
@@ -31,6 +34,11 @@ const TEXT_BOLD: &str = "text_bold";
 const TEXT_ITALIC: &str = "text_italic";
 const TEXT_SIZE: &str = "text_size";
 const TEXT_COLOR: &str = "text_color";
+const TEXT_OUTLINE: &str = "text_outline";
+const TEXT_OUTLINE_COLOR: &str = "text_outline_color";
+const TEXT_OUTLINE_WIDTH: &str = "text_outline_width";
+const TEXT_OUTLINE_CORNERS: &str = "text_outline_corners";
+const TEXT_OUTLINE_MITER: &str = "text_outline_miter_limit";
 const TEXT_TRACKING: &str = "text_tracking";
 const TEXT_LEADING_AUTO: &str = "text_leading_auto";
 const TEXT_LEADING: &str = "text_leading";
@@ -38,6 +46,7 @@ const TEXT_SCALE_X: &str = "text_scale_x";
 const TEXT_SCALE_Y: &str = "text_scale_y";
 const TEXT_BASELINE: &str = "text_baseline";
 const TEXT_CASE: &str = "text_case";
+const TEXT_POSITION: &str = "text_position";
 const TEXT_UNDERLINE: &str = "text_underline";
 const TEXT_STRIKE: &str = "text_strike";
 const TEXT_LANGUAGE: &str = "text_language";
@@ -82,7 +91,17 @@ const PUNCT_WIDTHS: [PunctuationWidth; 3] = [PunctuationWidth::Auto, Punctuation
 const BLOCK_ALIGNS: [BlockAlign; 4] = [BlockAlign::Start, BlockAlign::Center, BlockAlign::End, BlockAlign::Justify];
 const EXTRA_LANGUAGES: [(&str, &str); 2] = [("ar", "العربية"), ("he", "עברית")];
 
+const TEXT_OUTLINE_SPEC: OutlineSpec = OutlineSpec {
+    toggle: TEXT_OUTLINE, color: TEXT_OUTLINE_COLOR, width: TEXT_OUTLINE_WIDTH, ends: None, corners: TEXT_OUTLINE_CORNERS, miter: TEXT_OUTLINE_MITER, width_scale: 0.5,
+};
+const POSITIONS: [TextPosition; 3] = [TextPosition::Normal, TextPosition::Superscript, TextPosition::Subscript];
+
+pub(super) fn is_text_outline_property(key: &str) -> bool {
+    matches!(key, TEXT_OUTLINE | TEXT_OUTLINE_COLOR | TEXT_OUTLINE_WIDTH | TEXT_OUTLINE_CORNERS | TEXT_OUTLINE_MITER)
+}
+
 pub(super) fn is_story_text_property(key: &str) -> bool {
+    if is_text_outline_property(key) { return true; }
     matches!(
         key,
         TEXT_ORIGINAL_FONT
@@ -97,6 +116,7 @@ pub(super) fn is_story_text_property(key: &str) -> bool {
             | TEXT_SCALE_Y
             | TEXT_BASELINE
             | TEXT_CASE
+            | TEXT_POSITION
             | TEXT_UNDERLINE
             | TEXT_STRIKE
             | TEXT_LANGUAGE
@@ -137,6 +157,9 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) italic: Shown<bool>,
     pub(super) size: Shown<f64>,
     pub(super) color: Shown<RgbColor>,
+    pub(super) outline_on: Shown<bool>,
+    pub(super) outline: Option<Stroke>,
+    pub(super) outline_mixed: [bool; 6],
     pub(super) tracking_em: Shown<f64>,
     pub(super) leading_auto: Shown<bool>,
     pub(super) leading_px: Shown<f64>,
@@ -145,6 +168,7 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) scale_y: Shown<f64>,
     pub(super) baseline_px: Shown<f64>,
     pub(super) case: Shown<TextCase>,
+    pub(super) position: Shown<TextPosition>,
     pub(super) underline: Shown<bool>,
     pub(super) strike: Shown<bool>,
     pub(super) languages: Vec<(Option<Arc<str>>, Arc<str>)>,
@@ -267,6 +291,7 @@ struct TextPart<'a> {
     story: &'a Story,
     frame: &'a TextFrame,
     range: (usize, usize),
+    outline: Option<&'a Stroke>,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +335,15 @@ fn build_snapshot(
 
     let size = Shown::of_f64(&chars, 1e-6, Letters::size)?;
     let color = Shown::of(&chars, |c| letter_paint_color(c.style))?;
+    let outline_on = Shown::of(texts, |text| text.outline.is_some())?;
+    let outline = texts.first().and_then(|text| text.outline).cloned();
+    let front_outline = outline_values(outline.as_ref());
+    let mut outline_mixed = [false; 6];
+    for text in texts.iter().skip(1) {
+        for (flag, (a, b)) in outline_mixed.iter_mut().zip(front_outline.iter().zip(outline_values(text.outline))) {
+            *flag |= *a != b;
+        }
+    }
     let tracking_em = Shown::of_f64(&chars, 1e-5, |c| c.style.tracking.map_or(0.0, |len| canon_f64(resolve_length(len, c.em()) / c.em())))?;
 
     let leading_auto = Shown::of(&chars, |c| c.style.leading.is_none())?;
@@ -319,6 +353,7 @@ fn build_snapshot(
     let scale_y = Shown::of_f64(&chars, 1e-6, |c| c.style.scale_y.unwrap_or(1.0))?;
     let baseline_px = Shown::of_f64(&chars, 1e-4, |c| c.style.baseline_shift.map_or(0.0, |len| canon_f64(resolve_length(len, c.em()))))?;
     let case = Shown::of(&chars, |c| c.style.case.unwrap_or(TextCase::Normal))?;
+    let position = Shown::of(&chars, |c| c.style.position.unwrap_or(TextPosition::Normal))?;
     let underline = Shown::of(&chars, |c| (c.style.decoration.unwrap_or(0) & DECO_UNDERLINE) != 0)?;
     let strike = Shown::of(&chars, |c| (c.style.decoration.unwrap_or(0) & DECO_STRIKE) != 0)?;
 
@@ -400,6 +435,9 @@ fn build_snapshot(
         italic,
         size,
         color,
+        outline_on,
+        outline,
+        outline_mixed,
         tracking_em,
         leading_auto,
         leading_px,
@@ -408,6 +446,7 @@ fn build_snapshot(
         scale_y,
         baseline_px,
         case,
+        position,
         underline,
         strike,
         languages,
@@ -454,9 +493,9 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
         ..PropertyControl::new(TEXT_FONT, &mixed_label(MessageId::TEXT_FONT, tp.font.mixed, l), PropertyKind::Choice { options: [name].into() }, EffectValue::Choice(0), EffectValue::Choice(0))
     }];
 
-    let mut push = |section: &str, key: &str, label_id: MessageId, mixed: bool, kind: PropertyKind, value: EffectValue, default: EffectValue, disabled: bool| {
+    let make = |section: &str, key: &str, label_id: MessageId, mixed: bool, kind: PropertyKind, value: EffectValue, default: EffectValue, disabled: bool| -> Option<PropertyControl> {
         if disabled && !tp.desktop {
-            return;
+            return None;
         }
         let color_action = matches!(kind, PropertyKind::Color { .. }).then(|| UiAction::Effect {
             action: EffectAction::UseCurrentColor { layer: layer_token, key: key.into() },
@@ -465,15 +504,20 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
         c.section = Some(section.to_string());
         c.color_action = color_action;
         c.disabled = disabled;
-        out.push(c);
+        Some(c)
     };
 
-    push(&sec_char, TEXT_BOLD, MessageId::TEXT_BOLD, tp.bold.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.bold.switch_on()), EffectValue::Toggle(false), false);
-    push(&sec_char, TEXT_ITALIC, MessageId::TEXT_ITALIC, tp.italic.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.italic.switch_on()), EffectValue::Toggle(false), false);
+    out.extend(make(&sec_char, TEXT_BOLD, MessageId::TEXT_BOLD, tp.bold.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.bold.switch_on()), EffectValue::Toggle(false), false));
+    out.extend(make(&sec_char, TEXT_ITALIC, MessageId::TEXT_ITALIC, tp.italic.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.italic.switch_on()), EffectValue::Toggle(false), false));
 
     let size_control = NumericControl { min: 1.0, max: MAX_PIXEL_PROP, soft_min: 4.0, soft_max: 400.0, ..NumericControl::outline_width() };
-    push(&sec_char, TEXT_SIZE, MessageId::TEXT_SIZE, tp.size.mixed, PropertyKind::Number { numeric: size_control }, EffectValue::Number(tp.size.value as f32), EffectValue::Number(tp.size.value as f32), false);
-    push(&sec_char, TEXT_COLOR, MessageId::RESOURCES_TEXT_LETTER_COLOR, tp.color.mixed, PropertyKind::Color { opaque: false }, EffectValue::Color(tp.color.value), EffectValue::Color(tp.color.value), false);
+    out.extend(make(&sec_char, TEXT_SIZE, MessageId::TEXT_SIZE, tp.size.mixed, PropertyKind::Number { numeric: size_control }, EffectValue::Number(tp.size.value as f32), EffectValue::Number(tp.size.value as f32), false));
+    out.extend(make(&sec_char, TEXT_COLOR, MessageId::RESOURCES_TEXT_LETTER_COLOR, tp.color.mixed, PropertyKind::Color { opaque: false }, EffectValue::Color(tp.color.value), EffectValue::Color(tp.color.value), false));
+    push_outline_controls(&mut out, tp.outline.as_ref().filter(|_| tp.outline_on.switch_on()), tp.outline_mixed, tp.outline_on.switch_on(), TEXT_OUTLINE_SPEC, Some((&sec_char, layer_token)), l);
+
+    let mut push = |section: &str, key: &str, label_id: MessageId, mixed: bool, kind: PropertyKind, value: EffectValue, default: EffectValue, disabled: bool| {
+        out.extend(make(section, key, label_id, mixed, kind, value, default, disabled));
+    };
 
     let tracking_control = NumericControl {
         min: -0.5, max: 2.0, soft_min: -0.2, soft_max: 0.5, step: 0.01, resolution: 0.001, digits: 0, scale: 1000.0, unit: String::new(), default_value: Some(0.0),
@@ -516,6 +560,10 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
     .into();
     let case_idx = CASES.iter().position(|c| *c == tp.case.value).unwrap_or(0) as u32;
     push(&sec_char, TEXT_CASE, MessageId::RESOURCES_TEXT_CAPITALS, tp.case.mixed, PropertyKind::Choice { options: case_opts }, EffectValue::Choice(case_idx), EffectValue::Choice(0), false);
+    let pos_opts: Arc<[Arc<str>]> = [MessageId::RESOURCES_TEXT_POSITION_NORMAL, MessageId::RESOURCES_TEXT_POSITION_RAISED, MessageId::RESOURCES_TEXT_POSITION_LOWERED]
+        .map(|id| l.text(id)).into();
+    let pos_idx = POSITIONS.iter().position(|p| *p == tp.position.value).unwrap_or(0) as u32;
+    push(&sec_char, TEXT_POSITION, MessageId::RESOURCES_TEXT_POSITION, tp.position.mixed, PropertyKind::Choice { options: pos_opts }, EffectValue::Choice(pos_idx), EffectValue::Choice(0), false);
     push(&sec_char, TEXT_UNDERLINE, MessageId::RESOURCES_TEXT_UNDERLINE, tp.underline.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.underline.switch_on()), EffectValue::Toggle(false), false);
     push(&sec_char, TEXT_STRIKE, MessageId::RESOURCES_TEXT_STRIKE, tp.strike.mixed, PropertyKind::Toggle, EffectValue::Toggle(tp.strike.switch_on()), EffectValue::Toggle(false), false);
 
@@ -698,6 +746,10 @@ fn mutate_story_and_frame(
             let case = *CASES.get(*idx as usize)?;
             next_story = restyle_chars(story, range, |c, _| c.case = (case != TextCase::Normal).then_some(case))?;
         }
+        (TEXT_POSITION, EffectValue::Choice(idx)) => {
+            let pos = *POSITIONS.get(*idx as usize)?;
+            next_story = restyle_chars(story, range, |c, _| c.position = (pos != TextPosition::Normal).then_some(pos))?;
+        }
         (TEXT_UNDERLINE, EffectValue::Toggle(on)) => {
             next_story = restyle_chars(story, range, |c, _| {
                 let next = if *on { c.decoration.unwrap_or(0) | DECO_UNDERLINE } else { c.decoration.unwrap_or(0) & !DECO_UNDERLINE };
@@ -823,6 +875,14 @@ fn mutate_story_and_frame(
     Some((next_story, next_frame))
 }
 
+fn default_text_outline(story: &Story) -> Stroke {
+    let em = overlapping_char_styles(story, (0, story.text.len())).first().and_then(|s| s.size).unwrap_or(16.0);
+    let shown = canon_f64((em / 20.0).max(1.0));
+    let mut stroke = Stroke::new(Paint::color(RgbColor::WHITE), canon_f64(shown / TEXT_OUTLINE_SPEC.width_scale));
+    stroke.join = Join::Round;
+    stroke
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     fn property_fonts(&self) -> Option<Fonts<'_>> {
         Some(Fonts { shelf: self.font_shelf(), source: self.text_layout_ref()?.fonts(), localization: self.localization() })
@@ -830,12 +890,52 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn story_text_properties(&self, active: OccurrenceHandle) -> Option<TextPropertiesSnapshot> {
         let desktop = self.device_class() == DeviceClass::Desktop;
         let fonts = self.property_fonts()?;
+        let object = self.engine.document().scene().vector_layer(active);
+        let outline_of = |item| object.and_then(|obj| obj.text_item(item)).and_then(TextItem::outline_stroke);
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
-            return build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range }], fonts, self.typing_pair_kern_snapshot(), desktop);
+            return build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, range: typed.range, outline: outline_of(typed.item) }], fonts, self.typing_pair_kern_snapshot(), desktop);
         }
         let texts = self.texts_to_set(active);
-        let texts: Vec<_> = texts.iter().map(|(_, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()) }).collect();
+        let texts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, range: (0, text.story.text.len()), outline: outline_of(*item) }).collect();
         build_snapshot(active, &texts, fonts, None, desktop)
+    }
+
+    fn set_text_outline_property(&mut self, layer: OccurrenceHandle, key: &str, value: &EffectValue) -> Result<(), String> {
+        let invalid = || self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string();
+        let items: Vec<_> = match self.typing_property_target().filter(|typed| typed.layer == layer) {
+            Some(typed) => vec![typed.item],
+            None if self.typing.open() => Vec::new(),
+            None => self.texts_in_reach(layer),
+        };
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(layer).ok_or_else(invalid)?;
+        let (mut updated, mut matched) = (object.clone(), false);
+        for item in items {
+            let Some(text) = updated.text_item(item) else { continue };
+            let TextState::Editable { story, .. } = text.state() else { continue };
+            let existing = text.outline_stroke().cloned();
+            let next = match (key, value) {
+                (TEXT_OUTLINE, EffectValue::Toggle(true)) => { matched = true; if existing.is_some() { continue; } Some(default_text_outline(story)) }
+                (TEXT_OUTLINE, EffectValue::Toggle(false)) => { matched = true; None }
+                (TEXT_OUTLINE_COLOR, EffectValue::Color(color)) => {
+                    matched = true;
+                    let mut stroke = existing.unwrap_or_else(|| default_text_outline(story));
+                    stroke.paint = Paint::color(*color);
+                    Some(stroke)
+                }
+                _ => {
+                    let Some(mut stroke) = existing else { continue };
+                    edit_stroke_property(&mut stroke, key, value, TEXT_OUTLINE_SPEC).ok_or_else(invalid)?;
+                    matched = true;
+                    Some(stroke)
+                }
+            };
+            updated = updated.set_text_outline(item, next).map_err(str::to_string)?;
+        }
+        if !matched { return Err(invalid()); }
+        if updated == *object { return Ok(()); }
+        let edit = document.vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
+        if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error) } else { self.layer_edit(edit) }
     }
 
     fn change_texts(
@@ -846,7 +946,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<bool, String> {
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == layer) {
             let Some((story, frame)) = change(self, &typed.story, &typed.frame, typed.range) else { return Ok(false) };
-            self.apply_typing_property_edit(story, frame);
+            self.apply_typing_property_edit(story, frame, mode == TextEditMode::Preview);
             return Ok(true);
         }
         let changes: Option<Vec<_>> = self.texts_to_set(layer).into_iter().map(|(item, text)| {
@@ -859,7 +959,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn set_story_text_property(&mut self, layer: OccurrenceHandle, key: &str, value: &EffectValue) -> Result<(), String> {
-        let languages = self.story_text_properties(layer).map(|shown| shown.languages).unwrap_or_default();
+        if is_text_outline_property(key) {
+            return self.set_text_outline_property(layer, key, value);
+        }
+        let languages = if key == TEXT_LANGUAGE {
+            self.story_text_properties(layer).map(|shown| shown.languages).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mode = if self.effect_gesture.is_some() { TextEditMode::Preview } else { TextEditMode::Commit };
         let changed = self.change_texts(layer, mode, |session, story, frame, range| mutate_story_and_frame(story, frame, range, key, value, &languages, session.property_fonts()?))?;
         changed.then_some(()).ok_or_else(|| self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string())

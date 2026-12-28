@@ -5246,6 +5246,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                         extra_regions |= self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
                         self.effect_gesture.is_some().then_some(rows)
                     }
+                    EffectAction::Gesture { phase: ContactPhase::Move, action }
+                        if matches!(
+                            action.as_ref(),
+                            EffectAction::Set { key, .. } | EffectAction::Number { key, .. }
+                                if text_properties::is_text_outline_property(key)
+                                    || (self.typing.open() && text_letter_properties::is_text_property(key))
+                        ) && self.selection_masks.target().is_none() =>
+                    {
+                        let (EffectAction::Set { layer, key, .. } | EffectAction::Number { layer, key, .. }) = action.as_ref() else { unreachable!() };
+                        let handle = occurrence_handle(*layer)?;
+                        let typing_story = self.typing.open() && !text_properties::is_text_outline_property(key);
+                        extra_regions |= self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
+                        if typing_story {
+                            self.refresh_layer_properties();
+                            extra_regions |= BRUSH;
+                        }
+                        self.effect_gesture.is_some().then_some(vec![handle])
+                    }
                     other => {
                         extra_regions |= self.effect_action(other)?;
                         None

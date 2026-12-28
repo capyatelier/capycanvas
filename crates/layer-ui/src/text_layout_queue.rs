@@ -261,7 +261,9 @@ fn effect_is_for_text(action: &EffectAction) -> bool {
         EffectAction::Set { key, .. }
         | EffectAction::Reset { key, .. }
         | EffectAction::Number { key, .. }
-        | EffectAction::UseCurrentColor { key, .. } => super::text_letter_properties::is_text_property(key),
+        | EffectAction::UseCurrentColor { key, .. } => {
+            super::text_letter_properties::is_text_property(key) && !super::text_properties::is_text_outline_property(key)
+        }
         EffectAction::Gesture { action, .. } => effect_is_for_text(action),
         _ => false,
     }
@@ -275,7 +277,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             UiAction::Invoke { command } => command_settles_pending_text_edit(*command),
             UiAction::Effect { action } => !effect_is_for_text(action),
-            UiAction::PropertyColorValue { target, .. } => !super::text_letter_properties::is_text_property(&target.key),
+            UiAction::PropertyColorValue { target, .. } => {
+                !super::text_letter_properties::is_text_property(&target.key) || super::text_properties::is_text_outline_property(&target.key)
+            }
             UiAction::Color { .. }
             | UiAction::SetColor { .. }
             | UiAction::ColorContact { .. }

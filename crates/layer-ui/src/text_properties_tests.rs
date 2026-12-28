@@ -809,4 +809,272 @@ mod text_properties_tests {
         s.refresh_document();
         assert!(ctrl(&s, "text_size").is_some(), "one picked text keeps its rows");
     }
+
+    #[test]
+    fn text_outline_edits_steps_without_layout_and_round_trips_package_and_psd() {
+        use layer_core::authored::{text::{StepEntry, StepList, StepOp, TextPosition}, vector::{Join, Paint, Stroke}};
+        use layer_core::color::source::{SourceImage, rgba8_source};
+        use layer_psd::{BakedLayerPixels, PsdBakeRequest, PsdBaker, PsdExportError, PsdExportOptions, PsdImportLimits, analyze_psd_export, export_psd_bytes, import_psd_bytes};
+        use psd_format::{PsdFile, VersionedDescriptor};
+        use std::sync::atomic::AtomicBool;
+
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "Bold Title", 48.0, TextFlow::Horizontal);
+        let keys: Vec<_> = s.state.layer_properties.controls.iter().map(|c| c.key.as_str()).collect();
+        let color_pos = keys.iter().position(|k| *k == "text_color").unwrap();
+        assert_eq!(keys[color_pos + 1], "text_outline");
+        assert_eq!(ctrl(&s, "text_outline").unwrap().value, EffectValue::Toggle(false));
+        assert!(ctrl(&s, "text_outline_width").is_none());
+
+        let tok = occurrence_token(layer);
+        let stroke_of = |s: &UiSession<Recorder>, l: OccurrenceHandle, id: ItemId| -> Option<Stroke> {
+            s.engine.document().scene().vector_layer(l)?.text_item(id)?.outline_stroke().cloned()
+        };
+        let set_now = |s: &mut UiSession<Recorder>, l: u64, key: &str, value: EffectValue| {
+            s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: l, key: key.into(), value } }).unwrap();
+        };
+
+        let steps_before = s.engine.undo_len();
+        set_now(&mut s, tok, "text_outline", EffectValue::Toggle(true));
+        assert!(s.take_text_layout().is_none(), "turning outline on needs no layout");
+        assert_eq!(s.engine.undo_len(), steps_before + 1);
+        let st = stroke_of(&s, layer, item).expect("outline added");
+        assert_eq!((st.paint.rgb(), st.join), (Some(RgbColor::WHITE), Join::Round));
+        assert!((st.width - 4.8).abs() < 1e-6);
+        assert_eq!(ctrl(&s, "text_outline_width").unwrap().value, EffectValue::Number(2.4));
+        assert_eq!(ctrl(&s, "text_outline_color").unwrap().value, EffectValue::Color(RgbColor::WHITE));
+        assert_eq!(ctrl(&s, "text_outline_corners").unwrap().value, EffectValue::Choice(1));
+        assert!(ctrl(&s, "text_outline_miter_limit").is_none());
+
+        let (small_l, small_i) = create_point_text_at(&mut s, [120.0, 120.0], 20, "Tiny", 12.0, TextFlow::Horizontal);
+        set_now(&mut s, occurrence_token(small_l), "text_outline", EffectValue::Toggle(true));
+        assert!((stroke_of(&s, small_l, small_i).unwrap().width - 2.0).abs() < 1e-6);
+        assert_eq!(ctrl(&s, "text_outline_width").unwrap().value, EffectValue::Number(1.0));
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: tok, mask: false } }).unwrap();
+        s.select_vector_items(layer, [item].into()).unwrap();
+        s.refresh_document();
+
+        let coral = RgbColor::new(RgbSpace::Srgb, [0.95, 0.3, 0.2, 1.0]).unwrap();
+        let drag_steps = s.engine.undo_len();
+        for (phase, w) in [(ContactPhase::Down, 3.0), (ContactPhase::Move, 4.0), (ContactPhase::Up, 5.0)] {
+            let action = Box::new(EffectAction::Set { layer: tok, key: "text_outline_width".into(), value: EffectValue::Number(w) });
+            s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+            assert_eq!(ctrl(&s, "text_outline_width").unwrap().value, EffectValue::Number(w));
+        }
+        assert!(s.take_text_layout().is_none());
+        assert_eq!(s.engine.undo_len(), drag_steps + 1);
+        assert!((stroke_of(&s, layer, item).unwrap().width - 10.0).abs() < 1e-6);
+        assert_eq!(ctrl(&s, "text_outline_width").unwrap().value, EffectValue::Number(5.0));
+
+        let cancel_steps = s.engine.undo_len();
+        for (phase, w) in [(ContactPhase::Down, 8.0), (ContactPhase::Move, 12.0), (ContactPhase::Cancel, 12.0)] {
+            let action = Box::new(EffectAction::Set { layer: tok, key: "text_outline_width".into(), value: EffectValue::Number(w) });
+            s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+        }
+        assert_eq!(s.engine.undo_len(), cancel_steps);
+        assert!((stroke_of(&s, layer, item).unwrap().width - 10.0).abs() < 1e-6);
+
+        set_now(&mut s, tok, "text_outline_color", EffectValue::Color(coral));
+        set_now(&mut s, tok, "text_outline_corners", EffectValue::Choice(0));
+        assert!(ctrl(&s, "text_outline_miter_limit").is_some());
+        set_now(&mut s, tok, "text_outline_miter_limit", EffectValue::Number(7.5));
+        let st = stroke_of(&s, layer, item).unwrap();
+        assert_eq!((st.paint.rgb(), st.join, st.miter_limit), (Some(coral), Join::Miter, 7.5));
+        invoke(&mut s, CommandId::Undo);
+        assert!((stroke_of(&s, layer, item).unwrap().miter_limit - 4.0).abs() < 1e-6);
+
+        text(&mut s, TextAction::Edit);
+        text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+        for _ in 0..4 { text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true }); }
+        set_prop(&mut s, layer, "text_size", EffectValue::Number(64.0));
+        set_prop(&mut s, layer, "text_position", EffectValue::Choice(1));
+        text(&mut s, TextAction::SelectAll);
+        assert!(ctrl(&s, "text_size").unwrap().label.contains("mixed") && ctrl(&s, "text_position").unwrap().label.contains("mixed"));
+        for k in ["text_outline", "text_outline_color", "text_outline_width", "text_outline_corners"] {
+            assert!(!ctrl(&s, k).unwrap().label.contains("mixed"), "{k}");
+        }
+        text(&mut s, TextAction::Done);
+        assert!(!ctrl(&s, "text_outline_width").unwrap().label.contains("mixed"));
+
+        let mut reopened_s = reopened(&s);
+        let (r_layer, r_item, ..) = saved_texts(&reopened_s).into_iter().find(|(_, _, st, _)| &*st.text == "Bold Title").unwrap();
+        reopened_s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(r_layer), mask: false } }).unwrap();
+        assert_eq!(ctrl(&reopened_s, "text_outline_width").unwrap().value, EffectValue::Number(5.0));
+        assert_eq!(stroke_of(&reopened_s, r_layer, r_item).unwrap().paint.rgb(), Some(coral));
+
+        struct SolidBaker(Arc<SourceImage>);
+        impl PsdBaker for SolidBaker {
+            fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError> { Ok(self.0.clone()) }
+            fn bake(&mut self, _: &PsdBakeRequest) -> Result<BakedLayerPixels, PsdExportError> { Ok(BakedLayerPixels { image: self.0.clone(), origin: [0, 0] }) }
+        }
+        let artwork = s.engine.document().artwork.clone();
+        let size = s.engine.document().composition().size;
+        let analysis = analyze_psd_export(&artwork).unwrap();
+        let mut baker = SolidBaker(rgba8_source(size, |_, _| [128, 128, 128, 255]));
+        let (psd_bytes, _) = export_psd_bytes(&artwork, &analysis, &mut baker, &PsdExportOptions::default(), &AtomicBool::new(false)).unwrap();
+        let psd = PsdFile::from_bytes(&psd_bytes).unwrap();
+        let lfx_layer = psd.layer_info.as_ref().unwrap().layers.iter().find(|l| l.name() == "Bold Title" && l.block(b"lfx2").is_some() && l.block(b"TySh").is_some()).unwrap();
+        let frfx = VersionedDescriptor::from_bytes(&lfx_layer.block(b"lfx2").unwrap().data[4..]).unwrap().descriptor.get_object("FrFX").unwrap().clone();
+        assert_eq!(frfx.get_enum("Styl").as_deref(), Some("OutF"));
+        assert!((frfx.get_number("Sz  ").unwrap() - 5.0).abs() < 1e-4);
+        let imported = import_psd_bytes(&psd_bytes, "outlined.psd", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap();
+        assert!(imported.document.artwork.vectors.iter().flat_map(|(_, _, v)| v.records().filter_map(|(_, r)| r.text()))
+            .any(|t| matches!(t.state(), TextState::Editable { story, .. } if story.chars.iter().any(|c| c.position == Some(TextPosition::Superscript)))));
+
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let (outer_s, inner_s) = (Stroke::new(Paint::color(RgbColor::BLACK), 16.0), Stroke::new(Paint::color(RgbColor::WHITE), 6.0));
+        let two = obj.set_item_steps(item, Some(Arc::new(StepList::new(vec![
+            StepEntry::Paint(PaintEntry::Stroke(outer_s.clone())), StepEntry::Paint(PaintEntry::Stroke(inner_s)), StepEntry::Contents { unknown: None },
+        ])))).unwrap();
+        s.layer_edit(s.engine.document().vector_object_edit(layer, two).unwrap()).unwrap();
+        s.refresh_document();
+        assert_eq!(ctrl(&s, "text_outline_width").unwrap().value, EffectValue::Number(3.0));
+        set_now(&mut s, tok, "text_outline_width", EffectValue::Number(4.0));
+        let entries = &s.engine.document().scene().vector_layer(layer).unwrap().text_item(item).unwrap().steps.as_ref().unwrap().entries;
+        assert_eq!((&entries[0], stroke_of(&s, layer, item).unwrap().width), (&StepEntry::Paint(PaintEntry::Stroke(outer_s.clone())), 8.0));
+        set_now(&mut s, tok, "text_outline", EffectValue::Toggle(false));
+        assert_eq!(stroke_of(&s, layer, item).as_ref(), Some(&outer_s));
+
+        let bent = s.engine.document().scene().vector_layer(layer).unwrap().set_text_outline(item, None).unwrap().bend_text(item, Some((1, false, 0.35))).unwrap();
+        s.layer_edit(s.engine.document().vector_object_edit(layer, bent).unwrap()).unwrap();
+        s.refresh_document();
+        set_now(&mut s, tok, "text_outline", EffectValue::Toggle(true));
+        let bent_entries = &s.engine.document().scene().vector_layer(layer).unwrap().text_item(item).unwrap().steps.as_ref().unwrap().entries;
+        assert!(matches!((&bent_entries[0], &bent_entries[1], &bent_entries[2]),
+            (StepEntry::Map { op, .. }, StepEntry::Paint(PaintEntry::Stroke(_)), StepEntry::Contents { .. }) if matches!(**op, StepOp::Bend { .. })));
+
+        let fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
+        let mut sm = typing_session_with(&fonts);
+        invoke(&mut sm, CommandId::NewText);
+        text_with(&mut sm, &fonts, TextAction::Write { write: TextWrite::text("Ghost") });
+        text_with(&mut sm, &fonts, TextAction::Done);
+        let (ml, mi) = sm.selected_text().unwrap();
+        let ed = sm.editable_text_with_transforms(ml, mi).unwrap();
+        let missing = ed.story.restyle_chars(0, 5, |c, table| {
+            table.push(layer_core::authored::text::FontDescriptor { families: ["Not Here Sans".into()].into(), ..Default::default() });
+            (c.face, c.stand_in) = (table.len() as u64 - 1, None);
+        }).unwrap();
+        let replaced = sm.engine.document().scene().vector_layer(ml).unwrap().replace_text(mi, &missing, &ed.frame, &ed.result, &[], ed.placement).unwrap();
+        sm.layer_edit(sm.engine.document().vector_object_edit(ml, replaced).unwrap()).unwrap();
+        sm.refresh_document();
+        let result_before = current_text(&sm, ml, mi).2;
+        set_now(&mut sm, occurrence_token(ml), "text_outline", EffectValue::Toggle(true));
+        set_now(&mut sm, occurrence_token(ml), "text_outline_width", EffectValue::Number(3.5));
+        assert!(sm.take_text_layout().is_none() && current_text(&sm, ml, mi).2 == result_before);
+        assert!((stroke_of(&sm, ml, mi).unwrap().width - 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_position_edits_selected_or_all_letters_and_undoes() {
+        use layer_core::authored::text::TextPosition;
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "H2O", 48.0, TextFlow::Horizontal);
+        assert_eq!(ctrl(&s, "text_position").unwrap().value, EffectValue::Choice(0));
+        text(&mut s, TextAction::Edit);
+        text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+        text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: false });
+        text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true });
+        set_prop(&mut s, layer, "text_position", EffectValue::Choice(2));
+        let (story, _, _) = current_text(&s, layer, item);
+        let pos_at = |i| crate::session::text_letters::char_style_at(&story, i).position;
+        assert_eq!((pos_at(0), pos_at(1), pos_at(2)), (None, Some(TextPosition::Subscript), None));
+        text(&mut s, TextAction::SelectAll);
+        assert!(ctrl(&s, "text_position").unwrap().label.contains("mixed"));
+        text(&mut s, TextAction::Done);
+        let steps = s.engine.undo_len();
+        set_prop(&mut s, layer, "text_position", EffectValue::Choice(1));
+        assert_eq!((s.engine.undo_len(), first_char(&s, layer, item).position), (steps + 1, Some(TextPosition::Superscript)));
+        set_prop(&mut s, layer, "text_position", EffectValue::Choice(0));
+        assert_eq!(first_char(&s, layer, item).position, None);
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(first_char(&s, layer, item).position, Some(TextPosition::Superscript));
+    }
+
+    #[test]
+    fn outline_changes_while_typing_undo_and_redo_with_words() {
+        let mut s = props_session();
+        invoke(&mut s, CommandId::Text);
+        let p = surface_at(&s, AT);
+        press(&mut s, 10, &[p, p]);
+        lay_out(&mut s);
+        text(&mut s, TextAction::Look { look: TextLook::Size(48.0) });
+        text(&mut s, TextAction::Write { write: TextWrite::text("Boom") });
+        let (layer, item, ..) = saved_texts(&s).remove(0);
+        let tok = occurrence_token(layer);
+        let stroke_w = |s: &UiSession<Recorder>| {
+            s.engine.document().scene().vector_layer(layer)?.text_item(item)?.outline_stroke().map(|st| st.width)
+        };
+
+        s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: tok, key: "text_outline".into(), value: EffectValue::Toggle(true) } }).unwrap();
+        for (phase, w) in [(ContactPhase::Down, 3.0), (ContactPhase::Move, 4.0), (ContactPhase::Up, 5.0)] {
+            let action = Box::new(EffectAction::Set { layer: tok, key: "text_outline_width".into(), value: EffectValue::Number(w) });
+            s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+            assert_eq!(ctrl(&s, "text_outline_width").unwrap().value, EffectValue::Number(w));
+        }
+        text(&mut s, TextAction::Write { write: TextWrite::text("!") });
+        assert_eq!((typed(&s).0.as_str(), stroke_w(&s)), ("Boom!", Some(10.0)));
+
+        for (words, w) in [("Boom", Some(10.0)), ("Boom", Some(4.8)), ("Boom", None), ("", None)] {
+            invoke(&mut s, CommandId::Undo);
+            assert_eq!((typed(&s).0.as_str(), stroke_w(&s)), (words, w));
+        }
+        for (words, w) in [("Boom", None), ("Boom", Some(4.8)), ("Boom", Some(10.0)), ("Boom!", Some(10.0))] {
+            invoke(&mut s, CommandId::Redo);
+            assert_eq!((typed(&s).0.as_str(), stroke_w(&s)), (words, w));
+        }
+        text(&mut s, TextAction::Done);
+        assert_eq!((saved_words(&s), stroke_w(&s)), (vec!["Boom!".to_owned()], Some(10.0)));
+    }
+
+    #[test]
+    fn typing_size_drag_updates_properties_and_canvas_bar_live_and_coalesces_layouts() {
+        let mut s = props_session();
+        invoke(&mut s, CommandId::NewText);
+        lay_out(&mut s);
+        text(&mut s, TextAction::Look { look: TextLook::Size(42.0) });
+        text(&mut s, TextAction::Paste { text: "Hello Capy".into() });
+        text(&mut s, TextAction::Step { to: TextMove::End, span: TextSpan::All, extend: false });
+        text(&mut s, TextAction::Step { to: TextMove::Left, span: TextSpan::Word, extend: true });
+        let (layer, item, ..) = saved_texts(&s).remove(0);
+        let tok = occurrence_token(layer);
+        let size_step = |phase: ContactPhase, px: f32| UiAction::Effect {
+            action: EffectAction::Gesture {
+                phase,
+                action: Box::new(EffectAction::Number { layer: tok, key: "text_size".into(), operation: crate::NumericOperation::Value { value: f64::from(px) } }),
+            },
+        };
+        let bar_size = |s: &UiSession<Recorder>| {
+            s.state.settings_bar.as_ref()?.items.iter().find_map(|it| match &it.option {
+                ToolOption::Numeric(setting) if setting.id == "size" => Some(setting.value),
+                _ => None,
+            })
+        };
+
+        s.dispatch(size_step(ContactPhase::Down, 42.0)).unwrap();
+        lay_out(&mut s);
+        for px in [39.0_f32, 36.0, 33.0, 30.0, 27.0] {
+            s.dispatch(size_step(ContactPhase::Move, px)).unwrap();
+            assert_eq!(ctrl(&s, "text_size").unwrap().value, EffectValue::Number(px));
+            assert_eq!(bar_size(&s), Some(px));
+        }
+        let mut jobs = 0;
+        while let Some(job) = s.take_text_layout() {
+            s.finish_text_layout(job.run()).unwrap();
+            jobs += 1;
+        }
+        assert_eq!(jobs, 1, "several queued size moves coalesce into one layout for the newest value");
+        let (story, _, _) = current_text(&s, layer, item);
+        assert_eq!(crate::session::text_letters::char_style_at(&story, 0).size, Some(42.0));
+        assert_eq!(crate::session::text_letters::char_style_at(&story, 6).size, Some(27.0));
+
+        s.dispatch(size_step(ContactPhase::Up, 27.0)).unwrap();
+        assert!(s.take_text_layout().is_none());
+        assert_eq!(ctrl(&s, "text_size").unwrap().value, EffectValue::Number(27.0));
+        assert_eq!(bar_size(&s), Some(27.0));
+        invoke(&mut s, CommandId::Undo);
+        lay_out(&mut s);
+        let (story, _, _) = current_text(&s, layer, item);
+        assert_eq!(crate::session::text_letters::char_style_at(&story, 6).size, Some(42.0));
+    }
 }

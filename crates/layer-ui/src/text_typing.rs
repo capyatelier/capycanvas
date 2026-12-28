@@ -132,7 +132,7 @@ impl Laid {
     }
 }
 
-pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize) }
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: ItemId, pub story: Arc<Story>, pub frame: Arc<Frame>, pub range: (usize, usize) }
 type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
 
 pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
@@ -1004,10 +1004,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
     fn offer_text_options(&mut self) -> bool {
-        let now = self.text_now();
-        let changed = self.typing.offered != now;
-        if changed { self.refresh_tools(); }
-        changed
+        if self.typing.offered == self.text_now() { return false; }
+        if self.layer_interaction.tool == LayerCanvasTool::Text
+            && !self.letters.open()
+            && !self.cropping()
+            && !self.refining_edge()
+            && !self.operation.active()
+            && !self.guide_bar_tool()
+        {
+            self.state.tool_settings = self.text_settings();
+            self.state.tool_extra = self.text_options();
+            self.state.tool_extra.extend(self.perspective_face_option());
+        } else {
+            self.refresh_tools();
+        }
+        true
     }
     pub(super) fn text_settings(&mut self) -> Vec<ToolSetting> {
         self.typing.offered = self.text_now();
@@ -1322,10 +1333,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (s, e) = visit.words.selection.ordered();
             (s as usize, e as usize)
         };
-        Some(TypedProperties { layer: place.layer, story: visit.words.story.clone(), frame: visit.frame.clone(), range })
+        Some(TypedProperties { layer: place.layer, item: place.item, story: visit.words.story.clone(), frame: visit.frame.clone(), range })
     }
 
-    pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame) {
+    pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame, preview: bool) {
         let Some(visit) = self.typing.visit.as_mut() else { return };
         let before = visit.words.clone();
         let frame_changed = *visit.frame != next_frame;
@@ -1337,6 +1348,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if frame_changed {
             visit.step += 1;
             visit.reframed();
+        }
+        if preview {
+            self.offer_text_options();
+            return;
         }
         self.layer_interaction.changed = true;
         self.offer_text_options();

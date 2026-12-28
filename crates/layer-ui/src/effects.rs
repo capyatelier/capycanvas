@@ -1484,7 +1484,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         match gesture.original {
             PropertyBaseline::Paths { .. } => self.end_path_preview(),
-            PropertyBaseline::Text { .. } => {
+            PropertyBaseline::Text { .. } if !super::text_properties::is_text_outline_property(&gesture.key) => {
                 self.cancel_pending_text_edit();
                 return Ok(true);
             }
@@ -1611,7 +1611,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let is_text_prop = matches!(
             self.effect_gesture.as_ref().map(|g| &g.original),
             Some(PropertyBaseline::Text { .. })
-        );
+        ) && !super::text_properties::is_text_outline_property(&key);
         match phase {
             ContactPhase::Cancel => {
                 self.cancel_effect_gesture()?;

@@ -24,20 +24,89 @@ const RULES: [FillRule; 2] = [FillRule::NonZero, FillRule::EvenOdd];
 const CAPS: [Cap; 3] = [Cap::Butt, Cap::Round, Cap::Square];
 const JOINS: [Join; 3] = [Join::Miter, Join::Round, Join::Bevel];
 
+#[derive(Clone, Copy)]
+pub(super) struct OutlineSpec {
+    pub(super) toggle: &'static str,
+    pub(super) color: &'static str,
+    pub(super) width: &'static str,
+    pub(super) ends: Option<&'static str>,
+    pub(super) corners: &'static str,
+    pub(super) miter: &'static str,
+    pub(super) width_scale: f64,
+}
+
+const PATH_OUTLINE: OutlineSpec = OutlineSpec {
+    toggle: OUTLINE, color: OUTLINE_COLOR, width: WIDTH, ends: Some(ENDS), corners: CORNERS, miter: MITER, width_scale: 1.0,
+};
+
+pub(super) fn outline_values(outline: Option<&Stroke>) -> [Option<EffectValue>; 6] {
+    [
+        Some(EffectValue::Toggle(outline.is_some())),
+        outline.and_then(|s| s.paint.rgb()).map(EffectValue::Color),
+        outline.map(|s| EffectValue::Number(s.width as f32)),
+        outline.map(|s| EffectValue::Choice(CAPS.iter().position(|c| *c == s.cap).unwrap_or(0) as u32)),
+        outline.map(|s| EffectValue::Choice(JOINS.iter().position(|j| *j == s.join).unwrap_or(0) as u32)),
+        outline.map(|s| EffectValue::Number(s.miter_limit as f32)),
+    ]
+}
+
+pub(super) fn push_outline_controls(
+    out: &mut Vec<PropertyControl>,
+    stroke: Option<&Stroke>,
+    mixed: [bool; 6],
+    toggle_on: bool,
+    spec: OutlineSpec,
+    section_layer: Option<(&str, u64)>,
+    l: &Localizer,
+) {
+    let mut push = |key: &str, label: MessageId, is_mixed: bool, kind: PropertyKind, value: EffectValue| {
+        let mut control = PropertyControl::new(key, &super::text_letter_properties::mixed_label(label, is_mixed, l), kind, value.clone(), value);
+        if let Some((section, layer)) = section_layer {
+            control.section = Some(section.to_string());
+            if matches!(control.kind, PropertyKind::Color { .. }) {
+                control.color_action = Some(UiAction::Effect { action: EffectAction::UseCurrentColor { layer, key: key.into() } });
+            }
+        }
+        out.push(control);
+    };
+    push(spec.toggle, MessageId::RESOURCES_PATH_OUTLINE, mixed[0], PropertyKind::Toggle, EffectValue::Toggle(toggle_on));
+    let Some(stroke) = stroke else { return };
+    if let Some(color) = stroke.paint.rgb() {
+        push(spec.color, MessageId::RESOURCES_PATH_OUTLINE_COLOR, mixed[1], PropertyKind::Color { opaque: false }, EffectValue::Color(color));
+    }
+    push(spec.width, MessageId::RESOURCES_PATH_WIDTH, mixed[2], PropertyKind::Number { numeric: crate::NumericControl { min: 0.1, max: 4096., ..crate::NumericControl::outline_width() } }, EffectValue::Number((stroke.width * spec.width_scale) as f32));
+    if let Some(ends_key) = spec.ends {
+        let ends = [MessageId::RESOURCES_PATH_ENDS_FLAT, MessageId::RESOURCES_PATH_ENDS_ROUND, MessageId::RESOURCES_PATH_ENDS_SQUARE].map(|id| l.text(id)).into();
+        push(ends_key, MessageId::RESOURCES_PATH_ENDS, mixed[3], PropertyKind::Choice { options: ends }, EffectValue::Choice(CAPS.iter().position(|cap| *cap == stroke.cap).unwrap_or(0) as u32));
+    }
+    let corners = [MessageId::RESOURCES_PATH_CORNERS_SHARP, MessageId::RESOURCES_PATH_CORNERS_ROUND, MessageId::RESOURCES_PATH_CORNERS_BEVELED].map(|id| l.text(id)).into();
+    push(spec.corners, MessageId::RESOURCES_PATH_CORNERS, mixed[4], PropertyKind::Choice { options: corners }, EffectValue::Choice(JOINS.iter().position(|join| *join == stroke.join).unwrap_or(0) as u32));
+    if stroke.join == Join::Miter {
+        push(spec.miter, MessageId::RESOURCES_PATH_MITER_LIMIT, mixed[5], PropertyKind::Number { numeric: crate::NumericControl { mapping: crate::NumericMapping::Log, ..crate::NumericControl::number(1., 20., 0.5, 1) } }, EffectValue::Number(stroke.miter_limit as f32));
+    }
+}
+
+pub(super) fn edit_stroke_property(stroke: &mut Stroke, key: &str, value: &EffectValue, spec: OutlineSpec) -> Option<()> {
+    match (key, value) {
+        (k, EffectValue::Color(color)) if k == spec.color => stroke.paint = Paint::color(*color),
+        (k, EffectValue::Number(width)) if k == spec.width && width.is_finite() && *width > 0. => stroke.width = f64::from(*width) / spec.width_scale,
+        (k, EffectValue::Choice(index)) if spec.ends == Some(k) => stroke.cap = *CAPS.get(*index as usize)?,
+        (k, EffectValue::Choice(index)) if k == spec.corners => stroke.join = *JOINS.get(*index as usize)?,
+        (k, EffectValue::Number(limit)) if k == spec.miter && limit.is_finite() && *limit >= 1. => stroke.miter_limit = f64::from(*limit),
+        _ => return None,
+    }
+    Some(())
+}
+
 pub(super) fn is_path_property(key: &str) -> bool { key.starts_with("path_") }
 
 fn values(style: &Style, fill_rule: FillRule) -> [Option<EffectValue>; 9] {
     let fill = style.entries.iter().find_map(|entry| if let PaintEntry::Fill(fill) = entry { Some(fill) } else { None });
-    let outline = style.strokes().last();
+    let [o0, o1, o2, o3, o4, o5] = outline_values(style.strokes().last());
     [
         Some(EffectValue::Toggle(fill.is_some())),
         fill.and_then(|fill| fill.paint.rgb()).map(EffectValue::Color),
-        Some(EffectValue::Toggle(outline.is_some())),
-        outline.and_then(|stroke| stroke.paint.rgb()).map(EffectValue::Color),
-        outline.map(|stroke| EffectValue::Number(stroke.width as f32)),
-        outline.map(|stroke| EffectValue::Choice(CAPS.iter().position(|cap| *cap == stroke.cap).unwrap_or(0) as u32)),
-        outline.map(|stroke| EffectValue::Choice(JOINS.iter().position(|join| *join == stroke.join).unwrap_or(0) as u32)),
-        outline.map(|stroke| EffectValue::Number(stroke.miter_limit as f32)),
+        o0, o1, o2, o3, o4, o5,
         Some(EffectValue::Choice(RULES.iter().position(|rule| *rule == fill_rule).unwrap_or(0) as u32)),
     ]
 }
@@ -96,12 +165,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
     let outline = style.strokes().last();
     let unchanged = |key: &str, label: MessageId, kind: PropertyKind, value: EffectValue| {
         let at = KEYS.iter().position(|k| *k == key).unwrap();
-        let label = if mixed[at] {
-            let mut args = FluentArgs::new();
-            args.set("label", l.text(label).to_string());
-            l.format(MessageId::RESOURCES_PATH_MIXED, &args)
-        } else { l.text(label).to_string() };
-        PropertyControl::new(key, &label, kind, value.clone(), value)
+        PropertyControl::new(key, &super::text_letter_properties::mixed_label(label, mixed[at], l), kind, value.clone(), value)
     };
     let mut controls = vec![unchanged(FILL, MessageId::RESOURCES_PATH_FILL, PropertyKind::Toggle, EffectValue::Toggle(fill.is_some()))];
     controls.extend(fill.map(|color| unchanged(FILL_COLOR, MessageId::RESOURCES_PATH_FILL_COLOR, PropertyKind::Color { opaque: false }, EffectValue::Color(color))));
@@ -109,18 +173,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
         let rules = [MessageId::RESOURCES_PATH_OVERLAPS_FILLED, MessageId::RESOURCES_PATH_OVERLAPS_HOLES].map(|id| l.text(id)).into();
         controls.push(unchanged(OVERLAPS, MessageId::RESOURCES_PATH_OVERLAPS, PropertyKind::Choice { options: rules }, EffectValue::Choice(RULES.iter().position(|rule| rule == fill_rule).unwrap_or(0) as u32)));
     }
-    controls.push(unchanged(OUTLINE, MessageId::RESOURCES_PATH_OUTLINE, PropertyKind::Toggle, EffectValue::Toggle(outline.is_some())));
-    if let Some(stroke) = outline {
-        controls.extend(stroke.paint.rgb().map(|color| unchanged(OUTLINE_COLOR, MessageId::RESOURCES_PATH_OUTLINE_COLOR, PropertyKind::Color { opaque: false }, EffectValue::Color(color))));
-        controls.push(unchanged(WIDTH, MessageId::RESOURCES_PATH_WIDTH, PropertyKind::Number { numeric: crate::NumericControl { min: 0.1, max: 4096., ..crate::NumericControl::outline_width() } }, EffectValue::Number(stroke.width as f32)));
-        let ends = [MessageId::RESOURCES_PATH_ENDS_FLAT, MessageId::RESOURCES_PATH_ENDS_ROUND, MessageId::RESOURCES_PATH_ENDS_SQUARE].map(|id| l.text(id)).into();
-        controls.push(unchanged(ENDS, MessageId::RESOURCES_PATH_ENDS, PropertyKind::Choice { options: ends }, EffectValue::Choice(CAPS.iter().position(|cap| *cap == stroke.cap).unwrap_or(0) as u32)));
-        let corners = [MessageId::RESOURCES_PATH_CORNERS_SHARP, MessageId::RESOURCES_PATH_CORNERS_ROUND, MessageId::RESOURCES_PATH_CORNERS_BEVELED].map(|id| l.text(id)).into();
-        controls.push(unchanged(CORNERS, MessageId::RESOURCES_PATH_CORNERS, PropertyKind::Choice { options: corners }, EffectValue::Choice(JOINS.iter().position(|join| *join == stroke.join).unwrap_or(0) as u32)));
-        if stroke.join == Join::Miter {
-            controls.push(unchanged(MITER, MessageId::RESOURCES_PATH_MITER_LIMIT, PropertyKind::Number { numeric: crate::NumericControl { mapping: crate::NumericMapping::Log, ..crate::NumericControl::number(1., 20., 0.5, 1) } }, EffectValue::Number(stroke.miter_limit as f32)));
-        }
-    }
+    push_outline_controls(&mut controls, outline, [mixed[2], mixed[3], mixed[4], mixed[5], mixed[6], mixed[7]], outline.is_some(), PATH_OUTLINE, None, l);
     match shape {
         Some(ShapeKind::Rectangle { radii }) => {
             controls.push(unchanged(
@@ -201,13 +254,7 @@ fn restyled(style: &Style, key: &str, value: &EffectValue, defaults: (&Paint, &P
         },
         (WIDTH | ENDS | CORNERS | MITER, _) => {
             let PaintEntry::Stroke(stroke) = &mut entries[last_stroke?] else { return None };
-            match (key, value) {
-                (WIDTH, EffectValue::Number(width)) if width.is_finite() && *width > 0. => stroke.width = f64::from(*width),
-                (ENDS, EffectValue::Choice(index)) => stroke.cap = *CAPS.get(*index as usize)?,
-                (CORNERS, EffectValue::Choice(index)) => stroke.join = *JOINS.get(*index as usize)?,
-                (MITER, EffectValue::Number(limit)) if limit.is_finite() && *limit >= 1. => stroke.miter_limit = f64::from(*limit),
-                _ => return None,
-            }
+            edit_stroke_property(stroke, key, value, PATH_OUTLINE)?;
         }
         _ => return None,
     }
