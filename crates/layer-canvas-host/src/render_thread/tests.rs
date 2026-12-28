@@ -2605,13 +2605,15 @@ fn a_frame_drawn_in_a_hidden_window_keeps_its_slot_until_the_gpu_finishes_it() {
     let mut harness = QuietWorker::start([256, 256], false);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let slots = |harness: &QuietWorker| harness.worker.in_flight.load(Ordering::Acquire);
-    while slots(&harness) != 0 || harness.worker.presented_receipt().is_none() {
+    while !harness.worker.frames_idle() || harness.worker.presented_receipt().is_none() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
     harness.worker.set_hidden(true);
+    let (holding, held) = mpsc::channel();
     let (finish, unfinished) = mpsc::channel::<()>();
-    harness.worker.snapshot_gpu().unwrap().on_gpu_done(move || { let _ = unfinished.recv(); });
+    harness.worker.snapshot_gpu().unwrap().on_gpu_done(move || { let _ = holding.send(()); let _ = unfinished.recv(); });
+    held.recv_timeout(Duration::from_secs(10)).expect("the poll owner holds the GPU's completion");
     harness.canvas_frames.lock().unwrap().clear();
     harness.submit_doc(&[], true);
     while !harness.canvas_frames.lock().unwrap().iter().any(|&frames| frames < 0) {
