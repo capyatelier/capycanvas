@@ -231,6 +231,9 @@ impl PaintedSelections {
     pub fn has_contact(&self) -> bool {
         self.gestures.back().is_some_and(|g| !g.ended)
     }
+    pub fn snap_lifted(&self) -> bool {
+        self.gestures.iter().any(|g| g.ended && g.snap.is_some())
+    }
     pub fn marks_for(&self, version: layer_core::raster::ContentVersion) -> Option<SnapMarks> {
         let id = version.identity();
         self.marks.iter().rev().find(|(v, _)| *v == id).map(|(_, m)| m.clone())

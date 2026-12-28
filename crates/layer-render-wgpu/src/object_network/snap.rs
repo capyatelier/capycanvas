@@ -791,6 +791,8 @@ pub(crate) struct SnapJob {
 }
 
 impl SnapJob {
+    pub(crate) const STAGES: u16 = 6;
+
     pub(crate) fn new(request: SnapSelectionRequest, extent: [u32; 2]) -> Self {
         Self {
             request,
@@ -806,8 +808,15 @@ impl SnapJob {
         self.request.strokes.last().is_some_and(|s| s.adding)
     }
 
-    pub(crate) fn loading_progress(&self) -> Option<(u16, u16)> {
-        self.recipes.as_deref().filter(|recipes| !recipes.ready()).map(compile::Needs::progress)
+    pub(crate) fn stages_done(&self) -> u16 {
+        match self.stage {
+            SnapStage::WaitReading => 0,
+            SnapStage::PreparePrompts { .. } => 1,
+            SnapStage::Answer { .. } => 2,
+            SnapStage::CoarseEdge(_) => 3,
+            SnapStage::FineEdge(_) => 4,
+            SnapStage::Touching { .. } => 5,
+        }
     }
 
     pub(crate) fn prepare_refinement(
@@ -981,6 +990,7 @@ impl SnapJob {
             return Ok(SnapAdvance::Pending);
         };
         let loaded = recipes.admit(&r.compilation, startup::BRUSH)?;
+        regions.snap_loading |= !loaded;
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             return Ok(SnapAdvance::Pending);
         }

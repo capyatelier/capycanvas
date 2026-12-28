@@ -1760,7 +1760,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn brush_loading_when(&self, canvas_ready: bool) -> Option<BrushLoadingView> {
         let paint_ready = self.paint_ready();
         let backend = self.engine.backend();
-        let snap_loading = self.region_tools.snapping()
+        let snap_loading = (self.region_tools.snapping() || self.painted_selections.snap_lifted())
             .then(|| backend.snap_loading_progress())
             .filter(|progress| progress.is_some() || !backend.object_weights_loaded());
         let brush_loading = !(paint_ready && canvas_ready)

@@ -953,6 +953,7 @@ fn the_marks_of_a_stroke_are_prepared_before_the_rest_of_snap() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     r.load_object_weights(shipped_weights_bytes()).unwrap();
     test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+    assert_eq!(r.snap_loading_progress(), None);
     let mut marks = crate::compile::Needs::default();
     marks.selection_paint(&r);
     let marks: Vec<_> = marks.compute.iter().filter(|recipe| !recipe.ready()).map(|recipe| recipe.identity()).collect();
@@ -962,6 +963,10 @@ fn the_marks_of_a_stroke_are_prepared_before_the_rest_of_snap() {
     let queued = ordered_demands(&r.compilation, crate::startup::OTHER);
     assert!(queued.len() > marks.len());
     assert_eq!(queued[..marks.len()], marks);
+    let counted = r.snap_loading_progress();
+    assert!(counted.is_some_and(|(done, total)| done < total));
+    assert!(r.request_region(snap_stroke(&document, None)).unwrap());
+    assert_eq!(r.snap_loading_progress(), counted, "a stroke's request keeps the count");
 }
 
 #[test]
@@ -976,12 +981,17 @@ fn a_stroke_before_preparation_requests_every_shader_at_once_and_counts_them() {
     assert!(r.take_region().is_none());
     let recipes = r.regions.as_ref().unwrap().snap_recipes.clone().unwrap();
     assert!(recipes.compute.iter().all(|recipe| recipe.ready() || requested(&r.compilation, recipe, crate::startup::BRUSH)));
-    let (ready, total) = r.snap_loading_progress().expect("the first stroke waits for its shaders");
-    assert!(ready < total && usize::from(total) == recipes.compute.len());
+    let mut counts = vec![r.snap_loading_progress().expect("the first stroke waits for its shaders")];
+    let mut after_shaders = 0;
     test_support::wait_until("the first stroke finishes", || {
         test_support::complete(&r);
-        r.take_region().ok_or(())
+        if let Some(region) = r.take_region() { return Ok(region); }
+        after_shaders += usize::from(recipes.ready());
+        counts.push(r.snap_loading_progress().expect("the first stroke counts until its outline arrives"));
+        Err(())
     }).unwrap();
+    assert!(after_shaders > 1);
+    assert!(counts.is_sorted() && counts.iter().all(|(done, total)| done < total), "{counts:?}");
     assert_eq!(r.snap_loading_progress(), None);
 }
 

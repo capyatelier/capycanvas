@@ -8572,13 +8572,19 @@ fn a_waiting_snap_stroke_outlives_a_failed_load_and_counts_its_shaders_after_a_g
         assert!(std::time::Instant::now() < deadline, "the stroke never finished: {counts:?}");
         let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
         harness.worker.ready().unwrap();
-        counts.extend(harness.worker.snap_loading_progress());
         if let Some(region) = harness.worker.take_region() { break region; }
+        let progress = harness.worker.snap_loading_progress();
+        assert!(counts.is_empty() || progress.is_some(), "the count ended before the outline: {counts:?}");
+        counts.extend(progress);
     };
     region.unwrap();
-    assert!(counts.first().is_some_and(|(ready, total)| ready < total), "{counts:?}");
-    assert!(counts.is_sorted(), "{counts:?}");
-    assert_eq!(harness.worker.snap_loading_progress(), None);
+    assert!(!counts.is_empty() && counts.is_sorted() && counts.iter().all(|(done, total)| done < total), "{counts:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while harness.worker.snap_loading_progress().is_some() {
+        assert!(std::time::Instant::now() < deadline, "the count outlived the outline");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
+        harness.worker.ready().unwrap();
+    }
     harness.stop();
 }
 

@@ -70,6 +70,7 @@ pub(super) struct RegionRequests {
     areas: Option<areas::AreasJob>,
     snap: Option<object_network::SnapJob>,
     pub(super) snap_recipes: Option<Arc<compile::Needs>>,
+    pub(super) snap_loading: bool,
     strip: Option<strips::StripJob>,
     strip_pipelines: Option<Arc<crate::analysis_compute::Pipelines>>,
     refine: Option<refine_edge::RefineJob>,
@@ -146,6 +147,7 @@ impl RegionRequests {
             areas: None,
             snap: None,
             snap_recipes: None,
+            snap_loading: false,
             strip: None,
             strip_pipelines: None,
             refine: None,
@@ -1131,7 +1133,15 @@ impl WgpuRasterizer {
         Ok(())
     }
     pub(super) fn snap_loading(&self) -> Option<(u16, u16)> {
-        self.regions.as_ref()?.snap.as_ref()?.loading_progress()
+        let regions = self.regions.as_ref()?;
+        let recipes = regions.snap_recipes.as_ref()?;
+        let (loading, stages) = match &regions.snap {
+            Some(job) => (regions.snap_loading, job.stages_done()),
+            None if regions.active() => (regions.snap_loading, object_network::SnapJob::STAGES),
+            None => (!recipes.ready(), 0),
+        };
+        let (ready, shaders) = recipes.progress();
+        loading.then_some((ready + stages, shaders + object_network::SnapJob::STAGES + 1))
     }
     pub(super) fn cancel_region(&mut self) {
         if let Some(mut regions) = self.regions.take() {
@@ -1153,6 +1163,7 @@ impl WgpuRasterizer {
         if regions.active() {self.keep_regions(regions);return Ok(false);}
         regions.sampling=region_sources::Sampling::Transparent;
         regions.cache_request=None;regions.scope=None;
+        regions.snap_loading=regions.snap_recipes.as_ref().is_some_and(|recipes|!recipes.ready());
         if let RegionTask::Fill {request,..}=&task {
             let refinement=RegionRequests::refinement(request);
             let prepare_ends=refinement.close_gaps && request.fill.as_ref().is_none_or(|fill|fill.reach!=Some(0));

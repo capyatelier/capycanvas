@@ -1371,9 +1371,11 @@ mod painted_selection_checks {
         assert_eq!(s.brush_loading(), None);
         send(&mut s, PenPhase::Up, 120.);
         s.frame(2, 2).unwrap();
+        let loading = |progress| Some(crate::BrushLoadingView { label: MessageId::COMMON_LOADING_SNAP, progress });
+        assert!(!s.region_tools.snapping());
+        assert_eq!(s.brush_loading(), loading(Some(0.25)), "the notice does not wait for the stroke's marks");
         snap_footprint_reply(&mut s, 96, 96);
 
-        let loading = |progress| Some(crate::BrushLoadingView { label: MessageId::COMMON_LOADING_SNAP, progress });
         s.engine.backend_mut().snap_loading = None;
         s.frame(3, 3).unwrap();
         assert_eq!(s.brush_loading(), loading(None));
