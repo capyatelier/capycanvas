@@ -171,7 +171,7 @@ fn overlay_fill_rule(rule: FillRule) -> OverlayFillRule {
     }
 }
 
-fn rings_bounds(rings: &[Ring]) -> Option<[f64; 4]> {
+pub fn rings_bounds(rings: &[Ring]) -> Option<[f64; 4]> {
     let mut out: Option<[f64; 4]> = None;
     for ring in rings {
         let rb = ring.bounds()?;
@@ -363,7 +363,7 @@ pub fn union_shapes(shapes: &[DirectedShape]) -> Vec<Ring> {
     union_normalized(&normalized)
 }
 
-fn point_in_ring(p: [f64; 2], ring: &Ring) -> bool {
+pub(super) fn point_in_ring(p: [f64; 2], ring: &Ring) -> bool {
     let n = ring.points.len();
     if n < 3 {
         return false;
@@ -380,6 +380,10 @@ fn point_in_ring(p: [f64; 2], ring: &Ring) -> bool {
         }
     }
     inside
+}
+
+pub fn point_in_rings(p: [f64; 2], rings: &[Ring]) -> bool {
+    rings.iter().fold(false, |inside, ring| inside ^ point_in_ring(p, ring))
 }
 
 fn group_normalized_shapes(rings: &[Ring]) -> Vec<Vec<usize>> {
@@ -625,6 +629,38 @@ pub fn intersect_regions(subject: &[Ring], cut: &[Ring], cut_rule: FillRule) -> 
         return Vec::new();
     };
     run_overlay(&grid, subject, &norm_cut, OverlayRule::Intersect, FillRule::NonZero)
+}
+
+pub fn difference_regions(subject: &[Ring], cut: &[Ring], cut_rule: FillRule) -> Vec<Ring> {
+    if subject.is_empty() {
+        return Vec::new();
+    }
+    if cut.is_empty() {
+        return subject.to_vec();
+    }
+    let norm_storage;
+    let clip = if cut_rule == FillRule::NonZero {
+        cut
+    } else {
+        norm_storage = normalize_shape(cut, cut_rule);
+        &norm_storage
+    };
+    let (Some(sb), Some(cb)) = (rings_bounds(subject), rings_bounds(clip)) else {
+        return subject.to_vec();
+    };
+    if sb[0] > cb[2] || cb[0] > sb[2] || sb[1] > cb[3] || cb[1] > sb[3] {
+        return subject.to_vec();
+    }
+    let merged = [
+        sb[0].min(cb[0]),
+        sb[1].min(cb[1]),
+        sb[2].max(cb[2]),
+        sb[3].max(cb[3]),
+    ];
+    let Some(grid) = Grid::from_bounds(merged) else {
+        return subject.to_vec();
+    };
+    run_overlay(&grid, subject, clip, OverlayRule::Difference, FillRule::NonZero)
 }
 
 fn next_edge_id(counter: &mut u32) -> u32 {

@@ -333,20 +333,20 @@ fn analyze_paragraphs_korean_tab_u2028_and_isolate() {
 #[test]
 fn unsupported_features_return_explicit_reasons() {
     let s = plain_story("Hello", "Adwaita Sans", "en");
-    assert_eq!(
-        check_supported(&s, &Frame::area(vec![])),
-        Err(ComposeError::Unsupported(UnsupportedFeature::AreaFrame))
-    );
     let mut f_fit = Frame::box_frame(100.0, 50.0);
     f_fit.fit = Some(FrameFit {
         mode: FitMode::Shrink,
         min_ratio: 0.5,
         max_ratio: 1.0,
     });
-    assert_eq!(
-        check_supported(&s, &f_fit),
-        Err(ComposeError::Unsupported(UnsupportedFeature::FrameFit))
-    );
+    assert_eq!(check_supported(&s, &f_fit), Ok(()));
+    let mut f_bad_grow = Frame::box_frame(100.0, 50.0);
+    f_bad_grow.fit = Some(FrameFit {
+        mode: FitMode::Grow,
+        min_ratio: 1.0,
+        max_ratio: 2.0,
+    });
+    assert!(matches!(check_supported(&s, &f_bad_grow), Err(ComposeError::InvalidFrame(_))));
     let mut s_opt = s.clone();
     s_opt.chars[0].kerning = Some(Kerning::Optical);
     assert_eq!(check_supported(&s_opt, &Frame::point()), Ok(()));

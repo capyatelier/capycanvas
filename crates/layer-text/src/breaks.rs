@@ -9,6 +9,7 @@ use crate::metrics::{
 };
 use crate::outlines::OutlineCache;
 use crate::shape::{ShapedGlyph, ShapedParagraph, Unit, UnitKind, probe_tatweel_growth};
+use icu_properties::{CodePointMapData, props::GeneralCategory};
 use layer_core::authored::{
     Affine64,
     text::{
@@ -57,48 +58,361 @@ pub struct FlowLayout {
     pub lines: Vec<PlacedLine>,
     pub consumed_end: usize,
     pub auto_block: Option<AutoBlockAdjustment>,
+    pub has_single_letter_line: bool,
 }
 
-struct LineStack {
+pub(crate) struct LineStack {
     writing: WritingMode,
     in_box: bool,
-    baselines: Vec<f64>,
+    pub(crate) baselines: Vec<f64>,
     last_letters_and_lanes: [f64; 2],
-    end: f64,
+    pub(crate) end: f64,
 }
 
 impl LineStack {
-    fn new(writing: WritingMode, in_box: bool) -> Self {
+    pub(crate) fn new(writing: WritingMode, in_box: bool) -> Self {
         Self { writing, in_box, baselines: Vec::new(), last_letters_and_lanes: [0.0; 2], end: 0.0 }
     }
 
-    fn push_unless_beyond(
+    pub(crate) fn wanted_baseline(
+        &self,
+        band: &LineBandMetrics,
+        gap: f64,
+        first_line_inset: impl FnOnce() -> f64,
+    ) -> f64 {
+        let (over, under) = ([band.ascent, band.over_lanes()], [band.descent, band.under_lanes()]);
+        let [letters_before, lanes_before] =
+            if self.writing == WritingMode::VerticalLr { under } else { over };
+        let [last_letters, last_lanes] = self.last_letters_and_lanes;
+        gap + match self.baselines.last() {
+            None if self.in_box => lanes_before + first_line_inset(),
+            None => 0.0,
+            Some(last) if last_lanes + lanes_before > 0.0 => {
+                last + band.leading.max(last_letters + last_lanes + lanes_before + letters_before)
+            }
+            Some(last) => last + band.leading,
+        }
+    }
+
+    pub(crate) fn push_at(&mut self, baseline: f64, band: &LineBandMetrics) {
+        let after = if self.writing == WritingMode::VerticalLr {
+            [band.ascent, band.over_lanes()]
+        } else {
+            [band.descent, band.under_lanes()]
+        };
+        let end = baseline + after[0] + after[1];
+        self.baselines.push(baseline);
+        (self.last_letters_and_lanes, self.end) = (after, self.end.max(end));
+    }
+
+    pub(crate) fn push_unless_beyond(
         &mut self,
         limit: Option<f64>,
         band: &LineBandMetrics,
         gap: f64,
         first_line_inset: impl FnOnce() -> f64,
     ) -> bool {
-        let (over, under) = ([band.ascent, band.over_lanes()], [band.descent, band.under_lanes()]);
-        let ([letters_before, lanes_before], after) =
-            if self.writing == WritingMode::VerticalLr { (under, over) } else { (over, under) };
-        let [last_letters, last_lanes] = self.last_letters_and_lanes;
-        let baseline = gap
-            + match self.baselines.last() {
-                None if self.in_box => lanes_before + first_line_inset(),
-                None => 0.0,
-                Some(last) if last_lanes + lanes_before > 0.0 => {
-                    last + band.leading.max(last_letters + last_lanes + lanes_before + letters_before)
-                }
-                Some(last) => last + band.leading,
-            };
-        let end = baseline + after[0] + after[1];
-        if limit.is_some_and(|limit| end > limit + 1e-6) {
+        let baseline = self.wanted_baseline(band, gap, first_line_inset);
+        let after = if self.writing == WritingMode::VerticalLr {
+            band.ascent + band.over_lanes()
+        } else {
+            band.descent + band.under_lanes()
+        };
+        if limit.is_some_and(|limit| baseline + after > limit + 1e-6) {
             return false;
         }
-        self.baselines.push(baseline);
-        (self.last_letters_and_lanes, self.end) = (after, self.end.max(end));
+        self.push_at(baseline, band);
         true
+    }
+}
+
+pub(crate) struct ParaMetrics {
+    pub(crate) unit_metrics: Vec<UnitMetrics>,
+    pub(crate) stop_ink_ends: Vec<Option<f64>>,
+    pub(crate) letter_prefix: Vec<u32>,
+    pub(crate) hard_breaks: Vec<usize>,
+    pub(crate) fallback_band: LineBandMetrics,
+    pub(crate) p_before: f64,
+    pub(crate) p_after: f64,
+    pub(crate) hanging_stops: HangingStops,
+}
+
+impl ParaMetrics {
+    pub(crate) fn letters_in(&self, start: usize, end: usize) -> u32 {
+        self.letter_prefix[end] - self.letter_prefix[start]
+    }
+
+    pub(crate) fn segment_bounds(&self, unit_idx: usize, unit_count: usize) -> (usize, usize) {
+        if self.hard_breaks.is_empty() {
+            return (0, unit_count);
+        }
+        let pos = self.hard_breaks.partition_point(|&hb| hb < unit_idx);
+        let start = if pos == 0 { 0 } else { self.hard_breaks[pos - 1] + 1 };
+        let end = self.hard_breaks.get(pos).copied().unwrap_or(unit_count);
+        (start, end)
+    }
+}
+
+fn is_letter_scalar(row: &crate::analyze::ScalarRow, gc: GeneralCategory) -> bool {
+    !row.ch.is_whitespace()
+        && !row.is_control
+        && !row.is_default_ignorable
+        && !matches!(
+            gc,
+            GeneralCategory::SpaceSeparator
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+                | GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::Surrogate
+                | GeneralCategory::Unassigned
+                | GeneralCategory::ConnectorPunctuation
+                | GeneralCategory::DashPunctuation
+                | GeneralCategory::OpenPunctuation
+                | GeneralCategory::ClosePunctuation
+                | GeneralCategory::InitialPunctuation
+                | GeneralCategory::FinalPunctuation
+                | GeneralCategory::OtherPunctuation
+        )
+}
+
+fn compute_letter_prefix(para: &Paragraph, sp: &ShapedParagraph) -> (Vec<u32>, Vec<usize>) {
+    let gc_map = CodePointMapData::<GeneralCategory>::new();
+    let mut prefix = Vec::with_capacity(sp.units.len() + 1);
+    let mut hard_breaks = Vec::new();
+    prefix.push(0);
+    let mut acc = 0u32;
+    let mut s_cursor = 0usize;
+    let scalars = &para.scalars;
+    for (u_idx, u) in sp.units.iter().enumerate() {
+        if u.kind == UnitKind::HardBreak {
+            hard_breaks.push(u_idx);
+            prefix.push(acc);
+            continue;
+        }
+        if matches!(u.kind, UnitKind::Tab) || u.is_whitespace || u.is_default_ignorable {
+            prefix.push(acc);
+            continue;
+        }
+        if s_cursor > 0 && scalars.get(s_cursor).is_none_or(|s| s.local_start > u.local_start) {
+            s_cursor = scalars.partition_point(|s| s.local_end <= u.local_start);
+        }
+        while s_cursor < scalars.len() && scalars[s_cursor].local_end <= u.local_start {
+            s_cursor += 1;
+        }
+        let mut i = s_cursor;
+        let mut unit_letters = 0u32;
+        let mut in_grapheme = false;
+        let mut grapheme_is_letter = false;
+        while i < scalars.len() && scalars[i].local_start < u.local_end {
+            let row = &scalars[i];
+            if !in_grapheme || row.is_grapheme_start {
+                if in_grapheme && grapheme_is_letter {
+                    unit_letters += 1;
+                }
+                in_grapheme = true;
+                grapheme_is_letter = false;
+            }
+            if !grapheme_is_letter && is_letter_scalar(row, gc_map.get(row.ch)) {
+                grapheme_is_letter = true;
+            }
+            i += 1;
+        }
+        if in_grapheme && grapheme_is_letter {
+            unit_letters += 1;
+        }
+        s_cursor = i;
+        acc += unit_letters;
+        prefix.push(acc);
+    }
+    (prefix, hard_breaks)
+}
+
+pub(crate) fn prepare_para_metrics(
+    story: &Story,
+    para: &Paragraph,
+    sp: &ShapedParagraph,
+    writing: WritingMode,
+    has_drawn_edge: bool,
+    outline_cache: &mut OutlineCache,
+) -> ParaMetrics {
+    let para_style = &story.paragraphs[para.para_style];
+    let (p_before, p_after) = paragraph_spacing(para_style, sp.insertion_base_size);
+    let fallback_band =
+        insertion_band_metrics(sp, story, para.para_style, para.insertion_style, writing);
+    let mut unit_metrics: Vec<UnitMetrics> = sp
+        .units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| measure_unit(u, sp.units.get(i + 1), &sp.display, story, para_style, writing))
+        .collect();
+    apply_annotation_unit_widths(&sp.units, &mut unit_metrics, &sp.annotations, writing);
+    let hanging_stops = para_style.hanging_stops.unwrap_or(HangingStops::Off);
+    let stop_ink_ends: Vec<Option<f64>> = if hanging_stops == HangingStops::WhenNeeded {
+        sp.units
+            .iter()
+            .map(|u| {
+                if unit_is_hanging_stop(u, &sp.display) {
+                    if has_drawn_edge {
+                        unit_placed_ink_inline_end(
+                            u,
+                            &sp.display,
+                            story,
+                            para_style,
+                            writing,
+                            outline_cache,
+                        )
+                    } else {
+                        Some(0.0)
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        vec![None; sp.units.len()]
+    };
+    let (letter_prefix, hard_breaks) = compute_letter_prefix(para, sp);
+    ParaMetrics {
+        unit_metrics,
+        stop_ink_ends,
+        letter_prefix,
+        hard_breaks,
+        fallback_band,
+        p_before,
+        p_after,
+        hanging_stops,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_placed_line(
+    row: u64,
+    region: u64,
+    para_index: usize,
+    para: &Paragraph,
+    sp: &ShapedParagraph,
+    unit_metrics: &[UnitMetrics],
+    story: &Story,
+    start: usize,
+    end: usize,
+    is_last: bool,
+    measure: Option<f64>,
+    indents: (f64, f64),
+    baseline_origin: [f64; 2],
+    tangent: [f64; 2],
+    band: LineBandMetrics,
+) -> PlacedLine {
+    let para_style = &story.paragraphs[para.para_style];
+    let trimmed_end = logical_trimmed_end(&sp.units, start, end);
+    let visual_raw = reorder_line_visual(sp, unit_metrics, start, end, para.paragraph_level);
+    let mut visual_units: Vec<PlacedUnit> = visual_raw
+        .into_iter()
+        .map(|(u_idx, lvl, um)| PlacedUnit {
+            para_index,
+            unit_index: u_idx,
+            bidi_level: lvl,
+            inline_offset: 0.0,
+            inline_advance: um.inline_advance,
+            tracking_after: um.tracking_after,
+            extra_justify: 0.0,
+            is_trailing_ws: u_idx >= trimmed_end,
+            metrics: um,
+            path_sample: None,
+            path_normal_shift: 0.0,
+            override_glyphs: None,
+        })
+        .collect();
+    let align = resolve_effective_align(para_style, is_last, measure.is_some());
+    let (inline_start, inline_end) = apply_alignment_and_justify(
+        &mut visual_units,
+        sp,
+        story,
+        para_style,
+        align,
+        para.paragraph_level,
+        measure,
+        indents.0,
+        indents.1,
+    );
+    let story_start = sp.units[start].story_start;
+    let story_end = sp.units[end - 1].story_end;
+    let content_end = if sp.units[end - 1].kind == UnitKind::HardBreak {
+        sp.units[end - 1].story_start
+    } else {
+        story_end
+    };
+    PlacedLine {
+        row,
+        region,
+        para_index,
+        story_start,
+        story_end,
+        content_end,
+        unit_range: (start, end),
+        baseline_origin,
+        tangent,
+        band,
+        paragraph_level: para.paragraph_level,
+        inline_start,
+        inline_end,
+        is_last_line_of_para: is_last,
+        visual_units,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_empty_placed_line(
+    row: u64,
+    region: u64,
+    para_index: usize,
+    para: &Paragraph,
+    sp: &ShapedParagraph,
+    story: &Story,
+    story_at: (usize, usize),
+    unit_at: usize,
+    measure: Option<f64>,
+    align_empty: bool,
+    baseline_origin: [f64; 2],
+    tangent: [f64; 2],
+    band: LineBandMetrics,
+) -> PlacedLine {
+    let (inline_start, inline_end) = if align_empty {
+        let para_style = &story.paragraphs[para.para_style];
+        let (s_ind, e_ind) = paragraph_indents(para_style, sp.insertion_base_size, true);
+        let align = resolve_effective_align(para_style, true, measure.is_some());
+        let mut empty_vis = Vec::new();
+        apply_alignment_and_justify(
+            &mut empty_vis,
+            sp,
+            story,
+            para_style,
+            align,
+            para.paragraph_level,
+            measure,
+            s_ind,
+            e_ind,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    PlacedLine {
+        row,
+        region,
+        para_index,
+        story_start: story_at.0,
+        story_end: story_at.1,
+        content_end: story_at.1,
+        unit_range: (unit_at, unit_at),
+        baseline_origin,
+        tangent,
+        band,
+        paragraph_level: para.paragraph_level,
+        inline_start,
+        inline_end,
+        is_last_line_of_para: true,
+        visual_units: Vec::new(),
     }
 }
 
@@ -110,7 +424,7 @@ fn is_formatting_or_ws_for_l1(ch: char) -> bool {
         )
 }
 
-fn reorder_line_visual(
+pub(crate) fn reorder_line_visual(
     shaped: &ShapedParagraph,
     unit_metrics: &[UnitMetrics],
     start: usize,
@@ -189,7 +503,7 @@ fn measure_span_trimmed(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn find_next_line_break(
+pub(crate) fn find_next_line_break(
     units: &[Unit],
     unit_metrics: &[UnitMetrics],
     start: usize,
@@ -197,6 +511,7 @@ fn find_next_line_break(
     box_edge_inline: Option<f64>,
     hanging_stops: HangingStops,
     stop_ink_ends: &[Option<f64>],
+    allow_emergency: bool,
 ) -> Option<(usize, bool)> {
     let n = units.len();
     if start >= n {
@@ -238,7 +553,7 @@ fn find_next_line_break(
                     }
                 }
                 BreakKind::Emergency => {
-                    if max_ext <= max_w + 1e-6 {
+                    if allow_emergency && max_ext <= max_w + 1e-6 {
                         last_emergency_end = Some(i);
                     }
                 }
@@ -316,6 +631,139 @@ fn find_next_line_break(
     last_emergency_end.map(|e| (e, false))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct EvenSlot {
+    pub(crate) measure: f64,
+    pub(crate) edge: Option<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_even_breaks_for_slots(
+    units: &[Unit],
+    unit_metrics: &[UnitMetrics],
+    seg_start: usize,
+    seg_end: usize,
+    slots: &[EvenSlot],
+    hanging_stops: HangingStops,
+    stop_ink_ends: &[Option<f64>],
+    min_letters: Option<(&[u32], u32)>,
+    work: &mut Work<'_>,
+) -> Result<Option<Vec<(usize, usize)>>, ComposeError> {
+    let k_target = slots.len();
+    if k_target <= 1 || seg_start >= seg_end {
+        return Ok(None);
+    }
+    let has_trailing_hard = units[seg_end - 1].kind == UnitKind::HardBreak;
+    let content_end = if has_trailing_hard {
+        seg_end - 1
+    } else {
+        seg_end
+    };
+    if seg_start >= content_end {
+        return Ok(None);
+    }
+
+    let mut break_pts: Vec<usize> = vec![seg_start];
+    for (i, u) in units.iter().enumerate().take(content_end).skip(seg_start + 1) {
+        if u.break_before == BreakKind::Allowed {
+            break_pts.push(i);
+        }
+    }
+    if break_pts.last().copied() != Some(content_end) {
+        break_pts.push(content_end);
+    }
+    let m = break_pts.len();
+    if m <= 2 || k_target > m - 1 {
+        return Ok(None);
+    }
+
+    work.charge_states((k_target * m) as u64)?;
+
+    let mut best_cost = vec![vec![f64::INFINITY; m]; k_target + 1];
+    let mut pred = vec![vec![usize::MAX; m]; k_target + 1];
+    best_cost[0][0] = 0.0;
+
+    for (k, slot) in slots.iter().enumerate() {
+        let w = slot.measure;
+        if w <= 0.0 {
+            return Ok(None);
+        }
+        for i in 0..(m - 1) {
+            let base_cost = best_cost[k][i];
+            if !base_cost.is_finite() {
+                continue;
+            }
+            let u_start = break_pts[i];
+            for j in (i + 1)..m {
+                work.charge_transitions(1)?;
+                let u_end = break_pts[j];
+                let used_raw = measure_span_trimmed(units, unit_metrics, u_start, u_end);
+                let used = if used_raw > w + 1e-6 {
+                    let trimmed_end = logical_trimmed_end(units, u_start, u_end);
+                    if hanging_stops == HangingStops::WhenNeeded
+                        && trimmed_end > u_start
+                        && let Some(ink_end) = stop_ink_ends[trimmed_end - 1]
+                    {
+                        let prev_end = trimmed_end - 1;
+                        let prev_w = measure_span_trimmed(units, unit_metrics, u_start, prev_end);
+                        let trk = if prev_end > u_start {
+                            unit_metrics[prev_end - 1].tracking_after
+                        } else {
+                            0.0
+                        };
+                        if prev_w <= w + 1e-6
+                            && slot.edge.is_none_or(|e| prev_w + trk + ink_end <= e + 1e-6)
+                        {
+                            prev_w
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    used_raw
+                };
+                if let Some((prefix, min_l)) = min_letters
+                    && prefix[u_end] - prefix[u_start] < min_l
+                {
+                    continue;
+                }
+                let slack_frac = (1.0 - used / w).max(0.0);
+                let cand = base_cost + slack_frac * slack_frac;
+                let prev_best = best_cost[k + 1][j];
+                if cand < prev_best - 1e-12
+                    || ((cand - prev_best).abs() <= 1e-12
+                        && pred[k + 1][j] != usize::MAX
+                        && i > pred[k + 1][j])
+                {
+                    best_cost[k + 1][j] = cand;
+                    pred[k + 1][j] = i;
+                }
+            }
+        }
+    }
+
+    if !best_cost[k_target][m - 1].is_finite() {
+        return Ok(None);
+    }
+
+    let mut ranges = Vec::with_capacity(k_target);
+    let mut j = m - 1;
+    for k in (1..=k_target).rev() {
+        let i = pred[k][j];
+        if i == usize::MAX {
+            return Ok(None);
+        }
+        let s = break_pts[i];
+        let e = if k == k_target { seg_end } else { break_pts[j] };
+        ranges.push((s, e));
+        j = i;
+    }
+    ranges.reverse();
+    Ok(Some(ranges))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_even_segment_breaks(
     units: &[Unit],
@@ -328,6 +776,7 @@ fn find_even_segment_breaks(
     rest_edge: Option<f64>,
     hanging_stops: HangingStops,
     stop_ink_ends: &[Option<f64>],
+    allow_emergency: bool,
     work: &mut Work<'_>,
 ) -> Result<Option<Vec<(usize, usize)>>, ComposeError> {
     if seg_start >= seg_end {
@@ -357,6 +806,7 @@ fn find_even_segment_breaks(
             edge,
             hanging_stops,
             stop_ink_ends,
+            allow_emergency,
         ) else {
             return Ok(None);
         };
@@ -370,100 +820,29 @@ fn find_even_segment_breaks(
         return Ok(Some(greedy_lines));
     }
 
-    let mut break_pts: Vec<usize> = vec![seg_start];
-    for (i, u) in units.iter().enumerate().take(content_end).skip(seg_start + 1) {
-        if u.break_before == BreakKind::Allowed {
-            break_pts.push(i);
-        }
-    }
-    if break_pts.last().copied() != Some(content_end) {
-        break_pts.push(content_end);
-    }
-    let m = break_pts.len();
-    if m <= 2 || k_target > m - 1 {
-        return Ok(Some(greedy_lines));
-    }
-
-    work.charge_states((k_target * m) as u64)?;
-
-    let mut best_cost = vec![vec![f64::INFINITY; m]; k_target + 1];
-    let mut pred = vec![vec![usize::MAX; m]; k_target + 1];
-    best_cost[0][0] = 0.0;
-
-    for k in 0..k_target {
-        let w = if k == 0 { first_w } else { rest_w };
-        if w <= 0.0 {
-            return Ok(Some(greedy_lines));
-        }
-        for i in 0..(m - 1) {
-            let base_cost = best_cost[k][i];
-            if !base_cost.is_finite() {
-                continue;
-            }
-            let u_start = break_pts[i];
-            for j in (i + 1)..m {
-                work.charge_transitions(1)?;
-                let u_end = break_pts[j];
-                let used_raw = measure_span_trimmed(units, unit_metrics, u_start, u_end);
-                let used = if used_raw > w + 1e-6 {
-                    let edge = if k == 0 { first_edge } else { rest_edge };
-                    let trimmed_end = logical_trimmed_end(units, u_start, u_end);
-                    if hanging_stops == HangingStops::WhenNeeded
-                        && trimmed_end > u_start
-                        && let Some(ink_end) = stop_ink_ends[trimmed_end - 1]
-                    {
-                        let prev_end = trimmed_end - 1;
-                        let prev_w = measure_span_trimmed(units, unit_metrics, u_start, prev_end);
-                        let trk = if prev_end > u_start {
-                            unit_metrics[prev_end - 1].tracking_after
-                        } else {
-                            0.0
-                        };
-                        if prev_w <= w + 1e-6 && edge.is_none_or(|e| prev_w + trk + ink_end <= e + 1e-6) {
-                            prev_w
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                } else {
-                    used_raw
-                };
-                let slack_frac = (1.0 - used / w).max(0.0);
-                let cand = base_cost + slack_frac * slack_frac;
-                let prev_best = best_cost[k + 1][j];
-                if cand < prev_best - 1e-12
-                    || ((cand - prev_best).abs() <= 1e-12 && pred[k + 1][j] != usize::MAX && i > pred[k + 1][j])
-                {
-                    best_cost[k + 1][j] = cand;
-                    pred[k + 1][j] = i;
-                }
-            }
-        }
-    }
-
-    if !best_cost[k_target][m - 1].is_finite() {
-        return Ok(Some(greedy_lines));
-    }
-
-    let mut ranges = Vec::with_capacity(k_target);
-    let mut j = m - 1;
-    for k in (1..=k_target).rev() {
-        let i = pred[k][j];
-        if i == usize::MAX {
-            return Ok(Some(greedy_lines));
-        }
-        let s = break_pts[i];
-        let e = if k == k_target { seg_end } else { break_pts[j] };
-        ranges.push((s, e));
-        j = i;
-    }
-    ranges.reverse();
-    Ok(Some(ranges))
+    let slots: Vec<EvenSlot> = (0..k_target)
+        .map(|k| EvenSlot {
+            measure: if k == 0 { first_w } else { rest_w },
+            edge: if k == 0 { first_edge } else { rest_edge },
+        })
+        .collect();
+    Ok(Some(
+        find_even_breaks_for_slots(
+            units,
+            unit_metrics,
+            seg_start,
+            seg_end,
+            &slots,
+            hanging_stops,
+            stop_ink_ends,
+            None,
+            work,
+        )?
+        .unwrap_or(greedy_lines),
+    ))
 }
 
-fn resolve_effective_align(
+pub(crate) fn resolve_effective_align(
     para: &ParagraphStyle,
     is_last_line: bool,
     is_bounded: bool,
@@ -480,7 +859,7 @@ fn resolve_effective_align(
     base
 }
 
-fn logical_trimmed_end(units: &[Unit], start: usize, end: usize) -> usize {
+pub(crate) fn logical_trimmed_end(units: &[Unit], start: usize, end: usize) -> usize {
     let mut trimmed = end;
     while trimmed > start {
         let u = &units[trimmed - 1];
@@ -509,7 +888,7 @@ fn visual_visible_span(visual: &[PlacedUnit]) -> (usize, usize, f64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_alignment_and_justify(
+pub(crate) fn apply_alignment_and_justify(
     visual: &mut [PlacedUnit],
     shaped: &ShapedParagraph,
     story: &Story,
@@ -699,6 +1078,7 @@ fn flow_path(
             lines: Vec::new(),
             consumed_end: 0,
             auto_block: None,
+            has_single_letter_line: false,
         });
     };
     let sp = &shaped[0];
@@ -748,12 +1128,14 @@ fn flow_path(
                 }],
                 consumed_end: 0,
                 auto_block: None,
+                has_single_letter_line: false,
             });
         }
         return Ok(FlowLayout {
             lines: Vec::new(),
             consumed_end: 0,
             auto_block: None,
+            has_single_letter_line: false,
         });
     }
 
@@ -803,6 +1185,7 @@ fn flow_path(
             lines: Vec::new(),
             consumed_end: 0,
             auto_block: None,
+            has_single_letter_line: false,
         });
     }
 
@@ -906,20 +1289,77 @@ fn flow_path(
         }],
         consumed_end: line_story_end,
         auto_block: None,
+        has_single_letter_line: false,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn flow_story(
     story: &Story,
     frame: &Frame,
     placement: Affine64,
+    area_sources: Option<&crate::area::AreaSources>,
     paragraphs: &[Paragraph],
     shaped: &[ShapedParagraph],
     outline_cache: &mut OutlineCache,
     work: &mut Work<'_>,
 ) -> Result<FlowLayout, ComposeError> {
+    flow_story_opts(
+        story,
+        frame,
+        placement,
+        area_sources,
+        None,
+        true,
+        true,
+        false,
+        paragraphs,
+        shaped,
+        None,
+        None,
+        outline_cache,
+        work,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flow_story_opts(
+    story: &Story,
+    frame: &Frame,
+    placement: Affine64,
+    area_sources: Option<&crate::area::AreaSources>,
+    body_scale: Option<f64>,
+    allow_emergency: bool,
+    balance_even: bool,
+    avoid_single_letter: bool,
+    paragraphs: &[Paragraph],
+    shaped: &[ShapedParagraph],
+    precomputed_preps: Option<&[ParaMetrics]>,
+    area_cache: Option<&mut crate::area::AreaCache>,
+    outline_cache: &mut OutlineCache,
+    work: &mut Work<'_>,
+) -> Result<FlowLayout, ComposeError> {
     if frame.kind == FrameKind::Path {
         return flow_path(story, frame, paragraphs, shaped);
+    }
+    let has_exclusions = frame.exclusions.as_ref().is_some_and(|ex| !ex.is_empty());
+    if frame.kind == FrameKind::Area || (frame.kind == FrameKind::Box && has_exclusions) {
+        return crate::area::flow_area_or_excluded_box_opts(
+            story,
+            frame,
+            placement,
+            area_sources,
+            body_scale,
+            allow_emergency,
+            balance_even,
+            avoid_single_letter,
+            paragraphs,
+            shaped,
+            precomputed_preps,
+            area_cache,
+            outline_cache,
+            work,
+        );
     }
 
     let writing = story.writing.unwrap_or(WritingMode::HorizontalTb);
@@ -959,45 +1399,25 @@ pub fn flow_story(
                 lines: Vec::new(),
                 consumed_end: 0,
                 auto_block: None,
+                has_single_letter_line: false,
             });
         }
         if overset {
             break;
         }
         let para_style = &story.paragraphs[para.para_style];
-        let (p_before, p_after) = paragraph_spacing(para_style, sp.insertion_base_size);
-        let fallback_band =
-            insertion_band_metrics(sp, story, para.para_style, para.insertion_style, writing);
         let insertion_style = &story.chars[para.insertion_style];
-
-        let mut unit_metrics: Vec<UnitMetrics> = sp
-            .units
-            .iter()
-            .enumerate()
-            .map(|(i, u)| measure_unit(u, sp.units.get(i + 1), &sp.display, story, para_style, writing))
-            .collect();
-        apply_annotation_unit_widths(&sp.units, &mut unit_metrics, &sp.annotations, writing);
         let has_drawn_edge = frame.kind == FrameKind::Area
             || frame.exclusions.as_ref().is_some_and(|e| !e.is_empty());
-        let hanging_stops = para_style.hanging_stops.unwrap_or(HangingStops::Off);
-        let stop_ink_ends: Vec<Option<f64>> = if hanging_stops == HangingStops::WhenNeeded {
-            sp.units
-                .iter()
-                .map(|u| {
-                    if unit_is_hanging_stop(u, &sp.display) {
-                        if has_drawn_edge {
-                            unit_placed_ink_inline_end(u, &sp.display, story, para_style, writing, outline_cache)
-                        } else {
-                            Some(0.0)
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            vec![None; sp.units.len()]
-        };
+        let pm = prepare_para_metrics(story, para, sp, writing, has_drawn_edge, outline_cache);
+        let (unit_metrics, stop_ink_ends, fallback_band, p_before, p_after, hanging_stops) = (
+            pm.unit_metrics,
+            pm.stop_ink_ends,
+            pm.fallback_band,
+            pm.p_before,
+            pm.p_after,
+            pm.hanging_stops,
+        );
 
         let para_gap = if p_idx == 0 {
             p_before
@@ -1011,38 +1431,21 @@ pub fn flow_story(
             }) {
                 break;
             }
-            let (s_ind, e_ind) = paragraph_indents(para_style, sp.insertion_base_size, true);
-            let align = resolve_effective_align(para_style, true, box_inline.is_some());
-            let mut empty_vis = Vec::new();
-            let (i_start, i_end) = apply_alignment_and_justify(
-                &mut empty_vis,
+            lines.push(build_empty_placed_line(
+                lines.len() as u64,
+                0,
+                p_idx,
+                para,
                 sp,
                 story,
-                para_style,
-                align,
-                para.paragraph_level,
+                (para.story_start, para.story_end),
+                0,
                 box_inline,
-                s_ind,
-                e_ind,
-            );
-            let row = lines.len() as u64;
-            lines.push(PlacedLine {
-                row,
-                region: 0,
-                para_index: p_idx,
-                story_start: para.story_start,
-                story_end: para.story_end,
-                content_end: para.story_end,
-                unit_range: (0, 0),
-                baseline_origin: [0.0, 0.0],
+                true,
+                [0.0, 0.0],
                 tangent,
-                band: fallback_band,
-                paragraph_level: para.paragraph_level,
-                inline_start: i_start,
-                inline_end: i_end,
-                is_last_line_of_para: true,
-                visual_units: Vec::new(),
-            });
+                fallback_band,
+            ));
             consumed_end = para.story_end;
             prev_para_after = p_after;
             continue;
@@ -1082,6 +1485,7 @@ pub fn flow_story(
                     re,
                     hanging_stops,
                     &stop_ink_ends,
+                    allow_emergency,
                     work,
                 )? {
                     let slen = seg_lines.len();
@@ -1119,6 +1523,7 @@ pub fn flow_story(
                     edge_inline,
                     hanging_stops,
                     &stop_ink_ends,
+                    allow_emergency,
                 ) else {
                     overset = true;
                     break;
@@ -1151,68 +1556,26 @@ pub fn flow_story(
             }
 
             let is_last = end >= sp.units.len() || ended_hard;
-            let trimmed_end = logical_trimmed_end(&sp.units, start, end);
-            let visual_raw =
-                reorder_line_visual(sp, &unit_metrics, start, end, para.paragraph_level);
-            let mut visual_units: Vec<PlacedUnit> = visual_raw
-                .into_iter()
-                .map(|(u_idx, lvl, um)| PlacedUnit {
-                    para_index: p_idx,
-                    unit_index: u_idx,
-                    bidi_level: lvl,
-                    inline_offset: 0.0,
-                    inline_advance: um.inline_advance,
-                    tracking_after: um.tracking_after,
-                    extra_justify: 0.0,
-                    is_trailing_ws: u_idx >= trimmed_end,
-                    metrics: um,
-                    path_sample: None,
-                    path_normal_shift: 0.0,
-                    override_glyphs: None,
-                })
-                .collect();
-
-            let (s_ind, e_ind) =
-                paragraph_indents(para_style, sp.insertion_base_size, is_first_line);
-            let align = resolve_effective_align(para_style, is_last, box_inline.is_some());
-            let (i_start, i_end) = apply_alignment_and_justify(
-                &mut visual_units,
+            let indents = paragraph_indents(para_style, sp.insertion_base_size, is_first_line);
+            let line = build_placed_line(
+                lines.len() as u64,
+                0,
+                p_idx,
+                para,
                 sp,
+                &unit_metrics,
                 story,
-                para_style,
-                align,
-                para.paragraph_level,
+                start,
+                end,
+                is_last,
                 box_inline,
-                s_ind,
-                e_ind,
-            );
-
-            let line_story_start = sp.units[start].story_start;
-            let line_story_end = sp.units[end - 1].story_end;
-            let content_end = if sp.units[end - 1].kind == UnitKind::HardBreak {
-                sp.units[end - 1].story_start
-            } else {
-                line_story_end
-            };
-
-            let row = lines.len() as u64;
-            lines.push(PlacedLine {
-                row,
-                region: 0,
-                para_index: p_idx,
-                story_start: line_story_start,
-                story_end: line_story_end,
-                content_end,
-                unit_range: (start, end),
-                baseline_origin: [0.0, 0.0],
+                indents,
+                [0.0, 0.0],
                 tangent,
                 band,
-                paragraph_level: para.paragraph_level,
-                inline_start: i_start,
-                inline_end: i_end,
-                is_last_line_of_para: is_last,
-                visual_units,
-            });
+            );
+            let line_story_end = line.story_end;
+            lines.push(line);
             consumed_end = line_story_end;
             is_first_line = false;
 
@@ -1224,24 +1587,21 @@ pub fn flow_story(
                     first_line_inset_when_empty(sp, insertion_style, writing, outline_cache)
                 })
             {
-                let row = lines.len() as u64;
-                lines.push(PlacedLine {
-                    row,
-                    region: 0,
-                    para_index: p_idx,
-                    story_start: line_story_end,
-                    story_end: line_story_end,
-                    content_end: line_story_end,
-                    unit_range: (end, end),
-                    baseline_origin: [0.0, 0.0],
+                lines.push(build_empty_placed_line(
+                    lines.len() as u64,
+                    0,
+                    p_idx,
+                    para,
+                    sp,
+                    story,
+                    (line_story_end, line_story_end),
+                    end,
+                    box_inline,
+                    false,
+                    [0.0, 0.0],
                     tangent,
-                    band: fallback_band,
-                    paragraph_level: para.paragraph_level,
-                    inline_start: 0.0,
-                    inline_end: 0.0,
-                    is_last_line_of_para: true,
-                    visual_units: Vec::new(),
-                });
+                    fallback_band,
+                ));
             }
         }
 
@@ -1325,5 +1685,6 @@ pub fn flow_story(
         lines,
         consumed_end,
         auto_block,
+        has_single_letter_line: false,
     })
 }

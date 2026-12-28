@@ -714,7 +714,11 @@ visually ordered cells in increasing station order. Bidi direction alone never r
 - **Operand 0** is E 0, closed Geo, Rule, invertible M from the Geo to the frame.
 - **Operand 1** is E 1, U V22 index, U part key. Key 0 takes the full filled V1 with V2,
   including tails, even without a recipe. A positive key selects a single balloon body without
-  its tails. It requires a usable V14 kind 5 and a live body with that key.
+  its tails. It requires a usable V14 kind 5 and a live body with that key. When used as a region
+  operand, a `burst`, `cloud`, or `wavy` body is clipped to its smooth core: the ellipse with
+  the same center whose radii are `rx − i`, `ry − i` for `cloud` and `rx − d·m`, `ry − d·m` for
+  `burst` and `wavy` (using `i`, `d`, `m` from V14 kind 5), rotated and scaled with the body.
+  Exclusions, key 0, and `ellipse`, `rounded rectangle`, and `drawn` bodies use the full outline.
 - **Padding 0** is E 0 and four nonnegative Q px left, top, right, bottom. Inset the union by
   requiring the rectangle extending these distances around each admitted point to fit inside it.
   **Padding 1** is E 1 and one nonnegative Q px, using a disk instead. Zero leaves the edge.
@@ -746,7 +750,14 @@ and a consumed hard break there at zero advance. Apply P1 within each interval u
 consumed advance including spaces. Apply F8 to the occupied rows per region, using its usable
 block extent after padding and cuts. Recompute the intervals at the **aligned** bands. Refit
 the text to those intervals, even when centering splits a formerly continuous line.
-Never flow into a cut, inset or exclusion. When no legal placement remains after the emergency
+Never flow into a cut, inset or exclusion. In an area using **even** line breaks, a hard-break
+segment that wraps onto more than one line avoids leaving a single letter (grapheme cluster,
+excluding whitespace and Unicode punctuation) alone on a line: a slot that fits at most one letter
+while more letters follow in that segment is skipped, and even balancing requires at least two
+letters per line whenever a valid split exists. **Grow** treats a layout that breaks this as not
+fitting yet and keeps growing; only when the maximum ratio still cannot satisfy it, or when
+avoiding single-letter lines causes **Fixed** or **Shrink** to lose fit, does the unconstrained
+layout stand. When no legal placement remains after the emergency
 breaks in §8 and the permitted fit adjustments, stop R1 before the first unfitted indivisible
 unit and retain all unconsumed source.
 

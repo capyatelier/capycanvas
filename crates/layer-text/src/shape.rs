@@ -1968,6 +1968,17 @@ pub fn shape_paragraph_inner(
             }
         }
     }
+    for sp in story.spans.iter() {
+        if let SpanBody::Pair(_) = &sp.body {
+            let s = sp.range.start as usize;
+            let e = sp.range.end().unwrap_or(sp.range.start) as usize;
+            for u in &mut units {
+                if u.story_start > s && u.story_start < e && u.break_before == BreakKind::Emergency {
+                    u.break_before = BreakKind::Forbidden;
+                }
+            }
+        }
+    }
 
     Ok(ShapeOutcome::Ready(ShapedParagraph {
         para_index: para.index,

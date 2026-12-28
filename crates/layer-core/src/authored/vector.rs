@@ -29,7 +29,7 @@ pub use points::{AnchorRef, SegmentHit};
 pub use shape::{BEND_STYLES, TextPlane, origin_shift};
 pub use index::VectorIndex;
 pub use trace::{ContourTrace, contour_owners};
-pub use tree::TreeTarget;
+pub use tree::{AreaCut, LinkedAreaShape, ResolvedAreaContext, TreeTarget};
 
 pub const ANCHOR_RUN: usize = 256;
 pub const CHUNK_RECORDS: usize = 64;

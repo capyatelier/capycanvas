@@ -2,8 +2,8 @@ use crate::analyze::{Boundaries, analyze_story};
 use layer_core::authored::{
     Affine64,
     text::{
-        ActualFace, CaretAffinity, FamilyClass, FitMode, FontDescriptor, Frame, FrameKind,
-        ResultRef, Story, Tag4, TextRange, TextResult, WritingMode,
+        ActualFace, BoxSizing, CaretAffinity, FamilyClass, FitMode, FontDescriptor, Frame,
+        FrameKind, Operand, ResultRef, Story, Tag4, TextRange, TextResult, WritingMode,
     },
 };
 use parley_engine::{Analysis, Analyzer};
@@ -182,6 +182,7 @@ pub struct ComposeInput {
     pub story: Arc<Story>,
     pub frame: Arc<Frame>,
     pub placement: Affine64,
+    pub area_sources: Option<Arc<crate::area::AreaSources>>,
     pub revision: u64,
     pub previous: Option<Arc<PreviousComposition>>,
     pub consent: SubstitutionConsent,
@@ -194,11 +195,22 @@ impl ComposeInput {
             story,
             frame,
             placement: Affine64::default(),
+            area_sources: None,
             revision: 0,
             previous: None,
             consent: SubstitutionConsent::AllowFallback,
             policy_version: 1,
         }
+    }
+
+    pub fn with_area_sources(mut self, sources: Arc<crate::area::AreaSources>) -> Self {
+        self.area_sources = Some(sources);
+        self
+    }
+
+    pub fn with_placement(mut self, placement: Affine64) -> Self {
+        self.placement = placement;
+        self
     }
 }
 
@@ -680,8 +692,70 @@ impl EditMap {
         self.lines.iter().find(|l| l.row == row)
     }
 
+    pub fn row_fragments(&self, row: u64) -> impl Iterator<Item = &LineEditInfo> {
+        self.lines.iter().filter(move |l| l.row == row)
+    }
+
+    fn distinct_rows(&self) -> Vec<u64> {
+        let mut rows = Vec::new();
+        for l in &self.lines {
+            if rows.last().copied() != Some(l.row) {
+                rows.push(l.row);
+            }
+        }
+        rows
+    }
+
     pub fn row_count(&self) -> usize {
-        self.lines.len()
+        self.distinct_rows().len()
+    }
+
+    fn fragment_index_for(&self, pos: CaretPos) -> Option<(usize, usize)> {
+        let clamped = pos.offset.min(self.story_len);
+        let mut fallback: Option<(usize, usize)> = None;
+        for (li, line) in self.lines.iter().enumerate() {
+            for (si, stop) in line.visual_stops.iter().enumerate() {
+                if stop.offset == clamped {
+                    if stop.affinity == pos.affinity {
+                        return Some((li, si));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((li, si));
+                    }
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+        let mut best: Option<(u64, usize, usize)> = None;
+        for (li, line) in self.lines.iter().enumerate() {
+            for (si, stop) in line.visual_stops.iter().enumerate() {
+                let dist = stop.offset.abs_diff(clamped);
+                if best.is_none_or(|(bd, _, _)| dist < bd) {
+                    best = Some((dist, li, si));
+                }
+            }
+        }
+        best.map(|(_, li, si)| (li, si))
+    }
+
+    fn row_visual_fragments(&self, row: u64) -> Vec<usize> {
+        let mut idxs: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.row == row)
+            .map(|(i, _)| i)
+            .collect();
+        idxs.sort_by(|&a, &b| {
+            let mid = |l: &LineEditInfo| {
+                let m = 0.5 * (l.inline_start + l.inline_end);
+                dot(l.baseline_origin, l.tangent) + m
+            };
+            mid(&self.lines[a]).total_cmp(&mid(&self.lines[b]))
+        });
+        idxs
     }
 
     pub fn row_of(&self, pos: CaretPos) -> Option<u64> {
@@ -705,33 +779,8 @@ impl EditMap {
     }
 
     fn caret_for_pos_opt(&self, pos: CaretPos) -> Option<CaretGeometry> {
-        let clamped = pos.offset.min(self.story_len);
-        let mut fallback: Option<CaretGeometry> = None;
-        for line in &self.lines {
-            for stop in &line.visual_stops {
-                if stop.offset == clamped {
-                    if stop.affinity == pos.affinity {
-                        return Some(*stop);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(*stop);
-                    }
-                }
-            }
-        }
-        if fallback.is_some() {
-            return fallback;
-        }
-        let mut best: Option<(u64, CaretGeometry)> = None;
-        for line in &self.lines {
-            for stop in &line.visual_stops {
-                let dist = stop.offset.abs_diff(clamped);
-                if best.is_none_or(|(bd, _)| dist < bd) {
-                    best = Some((dist, *stop));
-                }
-            }
-        }
-        best.map(|(_, g)| g)
+        let (li, si) = self.fragment_index_for(pos)?;
+        Some(self.lines[li].visual_stops[si])
     }
 
     pub fn caret_at(&self, pos: CaretPos) -> CaretGeometry {
@@ -796,12 +845,9 @@ impl EditMap {
         }
     }
 
-    pub fn hit_test_in_row(&self, row: u64, point: [f64; 2]) -> CaretPos {
-        let Some(line) = self.row(row) else {
-            return CaretPos::downstream(0);
-        };
+    fn hit_test_in_fragment(line: &LineEditInfo, point: [f64; 2]) -> (CaretPos, f64) {
         if line.visual_stops.is_empty() {
-            return CaretPos::downstream(line.source_range.start);
+            return (CaretPos::downstream(line.source_range.start), f64::INFINITY);
         }
         let letter = line.nearest_turned_letter(point);
         let direction = letter.map_or(line.tangent, |(_, _, direction)| direction);
@@ -823,7 +869,18 @@ impl EditMap {
             }
         }
         let stop = line.visual_stops[best_idx];
-        CaretPos::new(stop.offset, stop.affinity)
+        (CaretPos::new(stop.offset, stop.affinity), best_dist)
+    }
+
+    pub fn hit_test_in_row(&self, row: u64, point: [f64; 2]) -> CaretPos {
+        let mut best: Option<(f64, CaretPos)> = None;
+        for line in self.row_fragments(row) {
+            let (pos, dist) = Self::hit_test_in_fragment(line, point);
+            if best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, pos));
+            }
+        }
+        best.map_or(CaretPos::downstream(0), |(_, pos)| pos)
     }
 
     pub fn hit_test(&self, point: [f64; 2]) -> HitResult {
@@ -834,12 +891,8 @@ impl EditMap {
                 inside: false,
             };
         }
-        let mut best_line_idx = 0usize;
-        let mut best_cross = f64::INFINITY;
-        let mut best_in_band = false;
-        let mut best_inline_dist = f64::INFINITY;
 
-        for (i, line) in self.lines.iter().enumerate() {
+        let frag_dists = |line: &LineEditInfo| -> (f64, bool, f64) {
             let (cross_dist, in_band) = Self::point_row_distance(line, point);
             let inline_pos = (point[0] - line.baseline_origin[0]) * line.tangent[0]
                 + (point[1] - line.baseline_origin[1]) * line.tangent[1];
@@ -852,6 +905,55 @@ impl EditMap {
             } else {
                 0.0
             };
+            (cross_dist, in_band, inline_dist)
+        };
+
+        for line in &self.lines {
+            let (_, in_band, inline_dist) = frag_dists(line);
+            if in_band && inline_dist <= 1e-6 {
+                let (pos, _) = Self::hit_test_in_fragment(line, point);
+                return HitResult { pos, row: line.row, inside: true };
+            }
+        }
+
+        let mut region_bounds: Vec<(u64, [f64; 4])> = Vec::new();
+        for line in &self.lines {
+            let b = line.bounds();
+            if let Some((_, rb)) = region_bounds.iter_mut().find(|(r, _)| *r == line.region) {
+                rb[0] = rb[0].min(b[0]);
+                rb[1] = rb[1].min(b[1]);
+                rb[2] = rb[2].max(b[2]);
+                rb[3] = rb[3].max(b[3]);
+            } else {
+                region_bounds.push((line.region, b));
+            }
+        }
+        let target_region = if region_bounds.len() > 1 {
+            region_bounds
+                .iter()
+                .map(|&(reg, [x0, y0, x1, y1])| {
+                    let dx = (x0 - point[0]).max(point[0] - x1).max(0.0);
+                    let dy = (y0 - point[1]).max(point[1] - y1).max(0.0);
+                    (reg, dx.hypot(dy))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(reg, _)| reg)
+        } else {
+            None
+        };
+
+        let mut best_line_idx = 0usize;
+        let mut best_cross = f64::INFINITY;
+        let mut best_in_band = false;
+        let mut best_inline_dist = f64::INFINITY;
+
+        for (i, line) in self.lines.iter().enumerate() {
+            if let Some(reg) = target_region
+                && line.region != reg
+            {
+                continue;
+            }
+            let (cross_dist, in_band, inline_dist) = frag_dists(line);
             let better = cross_dist < best_cross - 1e-6
                 || ((cross_dist - best_cross).abs() <= 1e-6 && inline_dist < best_inline_dist);
             if better {
@@ -863,7 +965,7 @@ impl EditMap {
         }
 
         let line = &self.lines[best_line_idx];
-        let pos = self.hit_test_in_row(line.row, point);
+        let (pos, _) = Self::hit_test_in_fragment(line, point);
         HitResult {
             pos,
             row: line.row,
@@ -1008,10 +1110,14 @@ impl EditMap {
     }
 
     pub fn line_range_at(&self, pos: CaretPos) -> TextRange {
-        if let Some(row) = self.row_of(pos)
-            && let Some(line) = self.row(row)
-        {
-            return line.source_range;
+        if let Some(row) = self.row_of(pos) {
+            let mut frags = self.row_fragments(row);
+            if let Some(first) = frags.next() {
+                let last = frags.last().unwrap_or(first);
+                let start = first.source_range.start;
+                let end = last.source_range.end().unwrap_or(last.source_range.start);
+                return TextRange::new(start, end.saturating_sub(start));
+            }
         }
         TextRange::new(0, 0)
     }
@@ -1051,18 +1157,18 @@ impl EditMap {
 
     pub fn line_start(&self, pos: CaretPos) -> CaretPos {
         if let Some(row) = self.row_of(pos)
-            && let Some(line) = self.row(row)
+            && let Some(first) = self.row_fragments(row).next()
         {
-            return CaretPos::downstream(line.content_range.start);
+            return CaretPos::downstream(first.content_range.start);
         }
         CaretPos::downstream(0)
     }
 
     pub fn line_end(&self, pos: CaretPos) -> CaretPos {
         if let Some(row) = self.row_of(pos)
-            && let Some(line) = self.row(row)
+            && let Some(last) = self.row_fragments(row).last()
         {
-            let end = line.content_range.end().unwrap_or(line.content_range.start);
+            let end = last.content_range.end().unwrap_or(last.content_range.start);
             return CaretPos::upstream(end);
         }
         CaretPos::upstream(self.story_len)
@@ -1094,8 +1200,7 @@ impl EditMap {
         let Some(delta) = self.inline_delta(dir) else {
             return self.move_row(pos, dir, None).pos;
         };
-        let cur = self.caret_at(pos);
-        let Some(line_idx) = self.lines.iter().position(|l| l.row == cur.row) else {
+        let Some((line_idx, cur_idx)) = self.fragment_index_for(pos) else {
             return pos;
         };
         let line = &self.lines[line_idx];
@@ -1103,11 +1208,26 @@ impl EditMap {
         if stops.is_empty() {
             return pos;
         }
-        let cur_idx = stops
-            .iter()
-            .position(|s| s.offset == cur.offset && s.affinity == cur.affinity)
-            .or_else(|| stops.iter().position(|s| s.offset == cur.offset))
-            .unwrap_or(0);
+        let cur = stops[cur_idx];
+
+        let pick_entry = |target_line: &LineEditInfo, from_start: bool| -> Option<CaretPos> {
+            let iter: Box<dyn Iterator<Item = &CaretGeometry>> = if from_start {
+                Box::new(target_line.visual_stops.iter())
+            } else {
+                Box::new(target_line.visual_stops.iter().rev())
+            };
+            let mut first_stop: Option<CaretPos> = None;
+            for s in iter {
+                let cand = CaretPos::new(s.offset, s.affinity);
+                if first_stop.is_none() {
+                    first_stop = Some(cand);
+                }
+                if cand != CaretPos::new(cur.offset, cur.affinity) {
+                    return Some(cand);
+                }
+            }
+            first_stop
+        };
 
         if delta > 0 {
             let mut next = cur_idx + 1;
@@ -1118,26 +1238,57 @@ impl EditMap {
                 let s = stops[next];
                 return CaretPos::new(s.offset, s.affinity);
             }
-            if line_idx + 1 < self.lines.len()
-                && let Some(first) = self.lines[line_idx + 1].visual_stops.first()
-            {
-                return CaretPos::new(first.offset, first.affinity);
-            }
-        } else {
-            if cur_idx > 0 {
-                let mut prev = cur_idx;
-                while prev > 0 {
-                    prev -= 1;
-                    if stops[prev].offset != cur.offset {
-                        let s = stops[prev];
-                        return CaretPos::new(s.offset, s.affinity);
-                    }
+        } else if cur_idx > 0 {
+            let mut prev = cur_idx;
+            while prev > 0 {
+                prev -= 1;
+                if stops[prev].offset != cur.offset {
+                    let s = stops[prev];
+                    return CaretPos::new(s.offset, s.affinity);
                 }
             }
-            if line_idx > 0
-                && let Some(last) = self.lines[line_idx - 1].visual_stops.last()
+        }
+
+        let vis_row = self.row_visual_fragments(line.row);
+        if let Some(pos_in_row) = vis_row.iter().position(|&i| i == line_idx) {
+            if delta > 0
+                && pos_in_row + 1 < vis_row.len()
+                && let Some(p) = pick_entry(&self.lines[vis_row[pos_in_row + 1]], true)
             {
-                return CaretPos::new(last.offset, last.affinity);
+                return p;
+            } else if delta < 0
+                && pos_in_row > 0
+                && let Some(p) = pick_entry(&self.lines[vis_row[pos_in_row - 1]], false)
+            {
+                return p;
+            }
+        }
+
+        let distinct = self.distinct_rows();
+        let Some(row_pos) = distinct.iter().position(|&r| r == line.row) else {
+            return pos;
+        };
+        let is_rtl_h = self.writing == WritingMode::HorizontalTb && line.paragraph_level % 2 == 1;
+        let forward_row = (delta > 0) ^ is_rtl_h;
+        let target_row = if forward_row {
+            distinct.get(row_pos + 1).copied()
+        } else if row_pos > 0 {
+            Some(distinct[row_pos - 1])
+        } else {
+            None
+        };
+        if let Some(tr) = target_row {
+            let target_vis = self.row_visual_fragments(tr);
+            let enter_from_start = delta > 0;
+            let chosen = if enter_from_start {
+                target_vis.first().copied()
+            } else {
+                target_vis.last().copied()
+            };
+            if let Some(ti) = chosen
+                && let Some(p) = pick_entry(&self.lines[ti], enter_from_start)
+            {
+                return p;
             }
         }
         pos
@@ -1177,42 +1328,39 @@ impl EditMap {
             };
         }
         let cur = self.caret_at(pos);
-        let cur_idx = self
-            .lines
-            .iter()
-            .position(|l| l.row == cur.row)
-            .unwrap_or(0);
+        let distinct = self.distinct_rows();
+        let cur_row_pos = distinct.iter().position(|&r| r == cur.row).unwrap_or(0);
         let inline_coord = preferred_cross.unwrap_or(match self.writing {
             WritingMode::HorizontalTb => cur.origin[0],
             WritingMode::VerticalRl | WritingMode::VerticalLr => cur.origin[1],
         });
 
-        let target_idx = if delta < 0 {
-            if cur_idx == 0 {
+        let target_row = if delta < 0 {
+            if cur_row_pos == 0 {
                 return MoveResult {
                     pos: CaretPos::downstream(0),
                     preferred_cross: Some(inline_coord),
                 };
             }
-            cur_idx - 1
+            distinct[cur_row_pos - 1]
         } else {
-            if cur_idx + 1 >= self.lines.len() {
+            if cur_row_pos + 1 >= distinct.len() {
                 return MoveResult {
                     pos: CaretPos::upstream(self.story_len),
                     preferred_cross: Some(inline_coord),
                 };
             }
-            cur_idx + 1
+            distinct[cur_row_pos + 1]
         };
 
-        let target_line = &self.lines[target_idx];
+        let target_line = self.row(target_row).unwrap_or(&self.lines[0]);
         let query_pt = match self.writing {
             WritingMode::HorizontalTb => [inline_coord, target_line.baseline_origin[1]],
             WritingMode::VerticalRl | WritingMode::VerticalLr => {
                 [target_line.baseline_origin[0], inline_coord]
             }
         };
-        let next_pos = self.hit_test_in_row(target_line.row, query_pt);
+        let next_pos = self.hit_test_in_row(target_row, query_pt);
         MoveResult {
             pos: next_pos,
             preferred_cross: Some(inline_coord),
@@ -1398,6 +1546,23 @@ impl EditMap {
             lines.push(line);
         }
 
+        let mut para_rtl = vec![false; paragraph_ranges.len().max(1)];
+        for (p_idx, is_rtl) in para_rtl.iter_mut().enumerate() {
+            let min_lvl = lines
+                .iter()
+                .filter(|l| l.paragraph_index == p_idx)
+                .flat_map(|l| l.clusters.iter().map(|c| c.bidi_level))
+                .min();
+            if min_lvl.is_some_and(|l| l % 2 == 1) {
+                *is_rtl = true;
+            }
+        }
+        for line in &mut lines {
+            if let Some(&is_rtl) = para_rtl.get(line.paragraph_index) {
+                line.paragraph_level = u8::from(is_rtl);
+            }
+        }
+
         Self {
             writing,
             story_len,
@@ -1559,16 +1724,50 @@ impl Composer {
 }
 
 pub fn check_supported(story: &Story, frame: &Frame) -> Result<(), ComposeError> {
-    if frame.kind == FrameKind::Area {
-        return Err(ComposeError::Unsupported(UnsupportedFeature::AreaFrame));
-    }
-    if frame.exclusions.as_ref().is_some_and(|ex| !ex.is_empty()) {
-        return Err(ComposeError::Unsupported(UnsupportedFeature::Exclusions));
-    }
-    if let Some(fit) = frame.fit
-        && fit.mode != FitMode::Fixed
-    {
-        return Err(ComposeError::Unsupported(UnsupportedFeature::FrameFit));
+    if let Some(fit) = frame.fit {
+        if !matches!(frame.kind, FrameKind::Box | FrameKind::Area) {
+            return Err(ComposeError::InvalidFrame("Frame fit is only allowed on box and area frames"));
+        }
+        if !(fit.min_ratio.is_finite()
+            && fit.max_ratio.is_finite()
+            && fit.min_ratio > 0.0
+            && fit.max_ratio > 0.0
+            && fit.min_ratio <= fit.max_ratio)
+        {
+            return Err(ComposeError::InvalidFrame("Invalid frame fit ratios"));
+        }
+        if frame.sizing == Some(BoxSizing::AutoBlock) && fit.mode != FitMode::Fixed {
+            return Err(ComposeError::InvalidFrame("Auto-block box requires fixed fit"));
+        }
+        match fit.mode {
+            FitMode::Fixed if fit.min_ratio != 1.0 || fit.max_ratio != 1.0 => {
+                return Err(ComposeError::InvalidFrame("Fixed fit requires ratios 1, 1"));
+            }
+            FitMode::Shrink if fit.max_ratio > 1.0 => {
+                return Err(ComposeError::InvalidFrame("Shrink fit requires ratios <= 1"));
+            }
+            FitMode::Grow => {
+                if fit.min_ratio < 1.0 {
+                    return Err(ComposeError::InvalidFrame("Grow fit requires ratios >= 1"));
+                }
+                if frame.kind != FrameKind::Area {
+                    return Err(ComposeError::InvalidFrame("Grow fit requires an area frame"));
+                }
+                let has_pos = frame.regions.as_deref().is_some_and(|regs| {
+                    regs.iter().any(|r| {
+                        r.operands
+                            .iter()
+                            .any(|o| matches!(*o, Operand::Linked { part_key, .. } if part_key > 0))
+                    })
+                });
+                if !has_pos {
+                    return Err(ComposeError::InvalidFrame(
+                        "Grow fit requires a positive linked balloon body in regions",
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
     for sp in story.spans.iter() {
         match &sp.body {

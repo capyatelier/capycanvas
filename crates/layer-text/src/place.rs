@@ -2001,6 +2001,7 @@ pub(crate) fn assemble_proposal(
     shaped: &[ShapedParagraph],
     para_keys: &[Option<[u8; 32]>],
     flow: FlowLayout,
+    fit_ratio: f64,
     asm_cache: &mut LayoutCache<Arc<AsmSink>>,
     outline_cache: &mut OutlineCache,
 ) -> Result<Proposal, ComposeError> {
@@ -2194,7 +2195,7 @@ pub(crate) fn assemble_proposal(
         fragments: fragments.into(),
         clusters: clusters.into(),
         playback,
-        fit: 1.0,
+        fit: canon_f64(fit_ratio),
         hints: hints.into(),
         unknown_ignorable: Vec::new().into(),
     };

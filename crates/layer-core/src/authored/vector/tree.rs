@@ -1,12 +1,35 @@
 use super::*;
 use crate::authored::{Image, text::*, text_edits::is_plain_contents_steps};
 use crate::package::{
-    text_frame::{link_chain, validate_edited_texts, valid_affine},
+    text_frame::{compose_checked, link_chain, validate_edited_texts, valid_affine},
     text_result::encode_result,
     vector_records::{MAX_RECORDS, validate_steps},
 };
 use super::shape::line_bands;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AreaCut {
+    pub geometry: Arc<PathGeometry>,
+    pub rule: FillRule,
+    pub forward_maps: Vec<map::PlaneMap>,
+    pub inverse_affine: Option<Affine64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkedAreaShape {
+    pub geometry: Arc<PathGeometry>,
+    pub rule: FillRule,
+    pub body: Option<BalloonBody>,
+    pub transform: Affine64,
+    pub own_cuts: Vec<AreaCut>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedAreaContext {
+    pub linked: BTreeMap<(u64, u64), LinkedAreaShape>,
+    pub text_cuts: Vec<AreaCut>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeTarget { RootIndex(usize), InsideGroup { group: ItemId, index: usize }, Before(ItemId), After(ItemId) }
@@ -904,5 +927,143 @@ impl VectorObject {
             }
         }
         walk(&flat, s, self.transform().compose(pm), self.slots())
+    }
+
+    pub fn resolve_area_context(
+        &self,
+        text_id: ItemId,
+        frame: &Frame,
+        placement: Affine64,
+        links: &[ItemId],
+    ) -> Result<ResolvedAreaContext, &'static str> {
+        let tree = ItemTree::from_chunks(self.chunks());
+        let text_present = tree.parents.contains_key(&text_id);
+
+        let collect_ancestor_cuts = |start_group: Option<u32>, start_affine: Affine64| -> Vec<AreaCut> {
+            let mut cuts = Vec::new();
+            let mut forward_maps = vec![map::PlaneMap::Affine(start_affine)];
+            let mut affine_acc = Some(start_affine);
+            let mut cur = start_group;
+            while let Some(gi) = cur {
+                let g = &tree.groups[gi as usize];
+                if let Some(steps) = g.steps.as_deref() {
+                    if let Some(maps) = map::PlaneMap::of(Some(steps)) {
+                        forward_maps.extend(maps);
+                    }
+                    affine_acc = affine_acc
+                        .and_then(|acc| g.linear_step().and_then(|s| valid_affine(s.compose(acc))));
+                }
+                if let Some(clip) = g.clip.as_deref() {
+                    let (geo, rule) = clip;
+                    cuts.push(AreaCut {
+                        geometry: Arc::new(geo.clone()),
+                        rule: *rule,
+                        forward_maps: forward_maps.clone(),
+                        inverse_affine: affine_acc.and_then(|m| m.inverse()),
+                    });
+                }
+                forward_maps.push(map::PlaneMap::Affine(g.placement));
+                affine_acc = affine_acc.and_then(|acc| valid_affine(g.placement.compose(acc)));
+                cur = g.parent;
+            }
+            cuts
+        };
+
+        let text_cuts = if text_present {
+            collect_ancestor_cuts(tree.parents[&text_id], placement)
+        } else {
+            Vec::new()
+        };
+
+        let mut linked = BTreeMap::new();
+        for (link_idx, part_key, _is_region) in frame.linked_operands() {
+            if linked.contains_key(&(link_idx, part_key)) {
+                continue;
+            }
+            let target_id = usize::try_from(link_idx)
+                .ok()
+                .and_then(|i| links.get(i).copied())
+                .ok_or("Linked operand index out of bounds")?;
+            let path = self
+                .find(target_id)
+                .and_then(|p| self.record(p))
+                .and_then(Record::path)
+                .ok_or("Linked target is not a path")?;
+            let (rel, text_to_lca, pa_b, lca) = if text_present {
+                link_chain(&tree, text_id, placement, target_id)
+                    .ok_or("Link crosses nonlinear group step")?
+            } else {
+                let mut pa_b = Vec::new();
+                let mut cur = *tree.parents.get(&target_id).ok_or("Linked target absent")?;
+                while let Some(gi) = cur {
+                    pa_b.push(gi);
+                    cur = tree.groups[gi as usize].parent;
+                }
+                pa_b.reverse();
+                let ta = valid_affine(placement).ok_or("Invalid text placement")?;
+                let pa = compose_checked(&tree, &pa_b, Affine64::default())
+                    .ok_or("Link crosses nonlinear group step")?;
+                let rel = valid_affine(ta.inverse().ok_or("Singular placement")?.compose(pa))
+                    .ok_or("Invalid link transform")?;
+                (rel, ta, pa_b, None)
+            };
+
+            let (geometry, rule, body) = if part_key == 0 {
+                (close_geometry(&path.geometry)?, path.fill_rule, None)
+            } else {
+                let b = path
+                    .balloon
+                    .as_ref()
+                    .and_then(|rec| rec.body(part_key))
+                    .ok_or("Linked balloon body unavailable")?;
+                let (g, r) = b.outline()?;
+                (Arc::new(g), r, Some(b.clone()))
+            };
+
+            let mut own_cuts = Vec::new();
+            if let Some(clip) = path.clip.as_deref() {
+                let (geo, rule) = clip;
+                let inv = rel.inverse().ok_or("Singular link transform")?;
+                own_cuts.push(AreaCut {
+                    geometry: Arc::new(geo.clone()),
+                    rule: *rule,
+                    forward_maps: vec![map::PlaneMap::Affine(inv)],
+                    inverse_affine: Some(rel),
+                });
+            }
+            let text_to_lca_inv = text_to_lca.inverse().ok_or("Singular ancestor transform")?;
+            for (pos, &gi) in pa_b.iter().enumerate() {
+                let g = &tree.groups[gi as usize];
+                if let Some(clip) = g.clip.as_deref() {
+                    let (geo, rule) = clip;
+                    let mut clip_to_lca = g.placement;
+                    for &outer in pa_b[..pos].iter().rev() {
+                        let og = &tree.groups[outer as usize];
+                        let step = og.linear_step().ok_or("Link crosses nonlinear group step")?;
+                        clip_to_lca = valid_affine(og.placement.compose(step.compose(clip_to_lca)))
+                            .ok_or("Invalid ancestor transform")?;
+                    }
+                    let clip_to_frame = valid_affine(text_to_lca_inv.compose(clip_to_lca))
+                        .ok_or("Invalid clip transform")?;
+                    let frame_to_clip = clip_to_frame.inverse().ok_or("Singular clip transform")?;
+                    own_cuts.push(AreaCut {
+                        geometry: Arc::new(geo.clone()),
+                        rule: *rule,
+                        forward_maps: vec![map::PlaneMap::Affine(frame_to_clip)],
+                        inverse_affine: Some(clip_to_frame),
+                    });
+                }
+            }
+            if lca.is_some() {
+                own_cuts.extend(collect_ancestor_cuts(lca, text_to_lca));
+            }
+
+            linked.insert(
+                (link_idx, part_key),
+                LinkedAreaShape { geometry, rule, body, transform: rel, own_cuts },
+            );
+        }
+
+        Ok(ResolvedAreaContext { linked, text_cuts })
     }
 }

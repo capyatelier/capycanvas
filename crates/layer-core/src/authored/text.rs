@@ -376,27 +376,66 @@ fn outline_has_area(geo: &PathGeometry, rule: FillRule) -> bool {
         .iter().map(|r| r.signed_area()).sum::<f64>() > 1e-9
 }
 
+const ELLIPSE_ARC: f64 = 0.552_284_749_830_793_4;
+
+fn ellipse_geometry(cx: f64, cy: f64, ax: f64, ay: f64, m: Affine64) -> Result<PathGeometry, &'static str> {
+    use crate::authored::vector::{Anchor, AnchorKind, Subpath};
+    let anchors: Vec<Anchor> = [([cx, cy - ay], [ax, 0.]), ([cx + ax, cy], [0., ay]), ([cx, cy + ay], [-ax, 0.]), ([cx - ax, cy], [0., -ay])]
+        .into_iter()
+        .map(|(p, t)| { let h = m.map_vector([t[0] * ELLIPSE_ARC, t[1] * ELLIPSE_ARC]); Anchor::new(m.map(p), [-h[0], -h[1]], h, AnchorKind::SYMMETRIC) })
+        .collect();
+    PathGeometry::new(vec![Subpath::new(&anchors, true)])
+}
+
+struct BalloonBasis {
+    frame: [f64; 4],
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    m: Affine64,
+}
+
 impl BalloonBody {
-    pub fn outline(&self) -> Result<(PathGeometry, FillRule), &'static str> {
-        use crate::authored::vector::{Anchor, AnchorKind, Subpath};
-        const ARC: f64 = 0.552_284_749_830_793_4;
+    fn checked_basis(&self) -> Result<BalloonBasis, &'static str> {
         let [x, y, w, h] = self.frame;
         if !(w > 0. && h > 0. && w.is_finite() && h.is_finite() && self.rotation.is_finite()
             && self.pin.iter().all(|v| v.is_finite()) && self.scale > 0. && self.scale.is_finite())
         { return Err("Invalid balloon body parameters"); }
         let (cx, cy, rx, ry) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
-        let m_rad = rx.min(ry);
         let (s, k) = self.rotation.sin_cos();
         let rot = Affine64([k, s, -s, k, cx - k * cx + s * cy, cy - s * cx - k * cy]);
         let scl = Affine64([self.scale, 0., 0., self.scale, self.pin[0] * (1. - self.scale), self.pin[1] * (1. - self.scale)]);
-        let m = scl.compose(rot);
+        Ok(BalloonBasis { frame: [x, y, w, h], cx, cy, rx, ry, m: scl.compose(rot) })
+    }
+
+    pub fn core(&self) -> Result<Option<PathGeometry>, &'static str> {
+        let BalloonBasis { cx, cy, rx, ry, m, .. } = self.checked_basis()?;
+        let m_rad = rx.min(ry);
+        let (ax, ay) = match &self.kind {
+            BalloonBodyKind::Burst { reps, depth, phase } | BalloonBodyKind::Wavy { reps, depth, phase } => {
+                if *reps < 3 || !phase.is_finite() || !(0.0..1.0).contains(depth) { return Err("Invalid patterned body"); }
+                let s = *depth * m_rad;
+                (if rx <= ry { m_rad * (1.0 - *depth) } else { rx - s }, if ry < rx { m_rad * (1.0 - *depth) } else { ry - s })
+            }
+            BalloonBodyKind::Cloud { reps, depth, phase } => {
+                if *reps < 3 || !phase.is_finite() || !(0.0..1.0).contains(depth) { return Err("Invalid patterned body"); }
+                let perim = ellipse_lengths(rx, ry)[ELLIPSE_STEPS];
+                let inset = *depth * (perim / (2.0 * *reps as f64 + std::f64::consts::TAU)).min(m_rad * 0.5);
+                (rx - inset, ry - inset)
+            }
+            BalloonBodyKind::Ellipse | BalloonBodyKind::RoundedRect(_) | BalloonBodyKind::Drawn { .. } => return Ok(None),
+        };
+        Ok(Some(ellipse_geometry(cx, cy, ax, ay, m)?))
+    }
+
+    pub fn outline(&self) -> Result<(PathGeometry, FillRule), &'static str> {
+        use crate::authored::vector::{Anchor, AnchorKind, Subpath};
+        let BalloonBasis { frame: [x, y, w, h], cx, cy, rx, ry, m } = self.checked_basis()?;
+        let m_rad = rx.min(ry);
         let max_a = crate::package::vector_records::MAX_PATH_ANCHORS;
         let (geo, rule) = match &self.kind {
-            BalloonBodyKind::Ellipse => {
-                let anchors: Vec<Anchor> = [([cx, cy - ry], [rx, 0.]), ([cx + rx, cy], [0., ry]), ([cx, cy + ry], [-rx, 0.]), ([cx - rx, cy], [0., -ry])]
-                    .into_iter().map(|(p, t)| { let h = m.map_vector([t[0] * ARC, t[1] * ARC]); Anchor::new(m.map(p), [-h[0], -h[1]], h, AnchorKind::SYMMETRIC) }).collect();
-                (PathGeometry::new(vec![Subpath::new(&anchors, true)])?, FillRule::NonZero)
-            }
+            BalloonBodyKind::Ellipse => (ellipse_geometry(cx, cy, rx, ry, m)?, FillRule::NonZero),
             BalloonBodyKind::RoundedRect(r) => {
                 if r.iter().any(|&v| !v.is_finite() || v < 0.) || r[0] + r[1] > w || r[1] + r[2] > h || r[2] + r[3] > w || r[3] + r[0] > h {
                     return Err("Invalid balloon rounded rectangle radii");
@@ -406,12 +445,12 @@ impl BalloonBody {
                 let mut raw = Vec::with_capacity(8);
                 for (i, &(es, ee, dir, rad)) in specs.iter().enumerate() {
                     let prev_r = specs[(i + 3) % 4].3;
-                    if prev_r > 0. { raw.push((es, [-dir[0] * prev_r * ARC, -dir[1] * prev_r * ARC], [0.; 2], AnchorKind::SMOOTH)); }
+                    if prev_r > 0. { raw.push((es, [-dir[0] * prev_r * ELLIPSE_ARC, -dir[1] * prev_r * ELLIPSE_ARC], [0.; 2], AnchorKind::SMOOTH)); }
                     else if i == 0 { raw.push((es, [0.; 2], [0.; 2], AnchorKind::CORNER)); }
                     if rad > 0. {
-                        let oh = [dir[0] * rad * ARC, dir[1] * rad * ARC];
+                        let oh = [dir[0] * rad * ELLIPSE_ARC, dir[1] * rad * ELLIPSE_ARC];
                         if raw.last().is_some_and(|l| l.0 == ee) { raw.last_mut().unwrap().2 = oh; } else { raw.push((ee, [0.; 2], oh, AnchorKind::SMOOTH)); }
-                        if i == 3 && raw[0].0 == specs[0].0 { raw[0].1 = [-specs[0].2[0] * rad * ARC, -specs[0].2[1] * rad * ARC]; }
+                        if i == 3 && raw[0].0 == specs[0].0 { raw[0].1 = [-specs[0].2[0] * rad * ELLIPSE_ARC, -specs[0].2[1] * rad * ELLIPSE_ARC]; }
                     } else if i < 3 { raw.push((ee, [0.; 2], [0.; 2], AnchorKind::CORNER)); }
                 }
                 let anchors: Vec<Anchor> = raw.into_iter().map(|(p, ih, oh, kind)| Anchor::new(m.map(p), m.map_vector(ih), m.map_vector(oh), kind)).collect();

@@ -2,20 +2,25 @@ use crate::analyze::{
     Paragraph, analyze_paragraph, build_char_style_lookup, story_paragraph_bounds,
 };
 use crate::api::{
-    ComposeError, ComposeInput, FontSource, GlyphPresentation, Outcome, Query,
-    SubstitutionConsent, Work, check_supported,
+    AssetTicket, ChoiceReason, ComposeError, ComposeInput, FontSource, GlyphPresentation, Outcome,
+    Query, SubstitutionConsent, Work, check_supported,
 };
-use crate::breaks::flow_story;
+use crate::area::AreaCache;
+use crate::breaks::{FlowLayout, ParaMetrics, flow_story_opts, prepare_para_metrics};
 use crate::fonts::{FontSession, PreflightOutcome};
 use crate::outlines::OutlineCache;
 use crate::place::{AsmSink, assemble_proposal};
 use crate::shape::{ShapeOutcome, ShapedParagraph, UnitKind, shape_paragraph};
 use layer_core::authored::text::{
-    FontDescriptor, Span, SpanBody, Story, Tag4, TreatmentReplacement, WritingMode,
+    FitMode, FontDescriptor, FrameFit, LineBreaks, Span, SpanBody, Story, Tag4,
+    TreatmentReplacement, WritingMode, canon_f64,
 };
 use parley_engine::{Analysis, Analyzer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+
+type StyleTables = [Vec<Vec<u8>>; 3];
+type ShapedBatch = (Vec<Paragraph>, Vec<ShapedParagraph>, Vec<Option<[u8; 32]>>);
 
 const MAX_CACHED_STORY_BYTES: usize = 64 * 1024;
 
@@ -159,6 +164,7 @@ pub struct ComposerState {
     analysis: Analysis,
     font_session: FontSession,
     outline_cache: OutlineCache,
+    area_cache: AreaCache,
     asm_cache: LayoutCache<std::sync::Arc<AsmSink>>,
     para_cache: LayoutCache<CachedParagraph>,
     last_inventory_version: u64,
@@ -179,6 +185,7 @@ impl ComposerState {
             analysis: Analysis::new(),
             font_session: FontSession::new(),
             outline_cache: OutlineCache::new(),
+            area_cache: AreaCache::default(),
             asm_cache: LayoutCache::default(),
             para_cache: LayoutCache::default(),
             last_inventory_version: 0,
@@ -200,6 +207,7 @@ impl ComposerState {
     pub fn clear_caches(&mut self) {
         self.font_session.clear();
         self.outline_cache.clear();
+        self.area_cache.clear();
         self.asm_cache.clear();
         self.para_cache.clear();
     }
@@ -217,10 +225,12 @@ impl ComposerState {
         para_bytes: &[Vec<u8>],
         inventory_version: u64,
         consent: SubstitutionConsent,
+        shrink: f64,
     ) -> [u8; 32] {
         let Story { text, fonts: _, chars: _, paragraphs: _, runs: _, para_rows: _, spans, writing, next_mark: _ } = story;
         let mut h = Sha256::new();
         h.update(inventory_version.to_le_bytes());
+        h.update(canon_f64(shrink).to_bits().to_le_bytes());
         h.update([consent as u8, writing.unwrap_or(WritingMode::HorizontalTb) as u8]);
         hash_blob(&mut h, text[p_start..p_end].as_bytes());
         h.update((para_style as u64).to_le_bytes());
@@ -270,6 +280,155 @@ impl ComposerState {
             }
         }
         h.finalize().into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_all(
+        &mut self,
+        input: &ComposeInput,
+        bounds: &[(usize, usize)],
+        runs: &[(usize, usize, usize)],
+        style_tables: Option<&StyleTables>,
+        inv_ver: u64,
+        shrink: f64,
+        cached_paras: Option<&[Paragraph]>,
+        fonts: &dyn FontSource,
+        work: &mut Work<'_>,
+    ) -> Result<ShapedBatch, Outcome> {
+        let mut paragraphs: Vec<Paragraph> = Vec::with_capacity(bounds.len());
+        let mut shaped: Vec<ShapedParagraph> = Vec::with_capacity(bounds.len());
+        let mut para_keys: Vec<Option<[u8; 32]>> = Vec::with_capacity(bounds.len());
+        let mut pending: BTreeSet<AssetTicket> = BTreeSet::new();
+        let mut choices: Vec<ChoiceReason> = Vec::new();
+        #[cfg(test)]
+        let mut shaped_count = 0usize;
+
+        for (p_idx, &(p_start, p_end)) in bounds.iter().enumerate() {
+            if work.is_cancelled() {
+                return Err(Outcome::Cancelled);
+            }
+            let (p_style_u64, ins_style_u64) = input.story.para_rows[p_idx];
+            let Some(para_style) = usize::try_from(p_style_u64)
+                .ok()
+                .filter(|&i| i < input.story.paragraphs.len())
+            else {
+                return Err(Outcome::Failed(ComposeError::InvalidStory(
+                    "Paragraph style index out of bounds",
+                )));
+            };
+            let Some(insertion_style) = usize::try_from(ins_style_u64)
+                .ok()
+                .filter(|&i| i < input.story.chars.len())
+            else {
+                return Err(Outcome::Failed(ComposeError::InvalidStory(
+                    "Insertion char style index out of bounds",
+                )));
+            };
+
+            let cache_key = style_tables.map(|[fb, cb, pb]| {
+                Self::paragraph_cache_key(
+                    &input.story,
+                    p_start,
+                    p_end,
+                    para_style,
+                    insertion_style,
+                    runs,
+                    fb,
+                    cb,
+                    pb,
+                    inv_ver,
+                    input.consent,
+                    shrink,
+                )
+            });
+
+            if let Some(key) = cache_key
+                && let Some(hit) = self.para_cache.get(&key)
+            {
+                if let Err(err) = work.charge_scalars(hit.shaped.display.len() as u64) {
+                    return Err(Outcome::Failed(err));
+                }
+                let (para, sp) = rebase_cached_paragraph(hit, p_idx, p_start);
+                paragraphs.push(para);
+                shaped.push(sp);
+                para_keys.push(Some(key));
+                continue;
+            }
+
+            let para = if let Some(existing) = cached_paras.and_then(|ps| ps.get(p_idx)) {
+                existing.clone()
+            } else {
+                analyze_paragraph(
+                    &input.story,
+                    p_idx,
+                    p_start,
+                    p_end,
+                    para_style,
+                    insertion_style,
+                    runs,
+                    &mut self.analyzer,
+                    &mut self.analysis,
+                )
+            };
+            if work.is_cancelled() {
+                return Err(Outcome::Cancelled);
+            }
+
+            #[cfg(test)]
+            {
+                shaped_count += 1;
+            }
+
+            match shape_paragraph(
+                &input.story,
+                &para,
+                shrink,
+                fonts,
+                &mut self.font_session,
+                input.previous.as_deref(),
+                input.consent,
+                work,
+            ) {
+                Ok(ShapeOutcome::Ready(sp)) => {
+                    if let Some(key) = cache_key {
+                        self.para_cache.insert(
+                            key,
+                            CachedParagraph {
+                                para: para.clone(),
+                                shaped: sp.clone(),
+                            },
+                        );
+                    }
+                    paragraphs.push(para);
+                    shaped.push(sp);
+                    para_keys.push(cache_key);
+                }
+                Ok(ShapeOutcome::Pending(tickets)) => {
+                    for t in tickets {
+                        pending.insert(t);
+                    }
+                }
+                Ok(ShapeOutcome::NeedChoice(reasons)) => choices.extend(reasons),
+                Ok(ShapeOutcome::Cancelled) => return Err(Outcome::Cancelled),
+                Err(err) => return Err(Outcome::Failed(err)),
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.last_shaped_paragraphs = shaped_count;
+        }
+
+        if !pending.is_empty() {
+            return Err(Outcome::NeedAssets(pending.into_iter().collect()));
+        }
+        if !choices.is_empty() {
+            return Err(Outcome::NeedChoice(choices));
+        }
+        if work.is_cancelled() {
+            return Err(Outcome::Cancelled);
+        }
+        Ok((paragraphs, shaped, para_keys))
     }
 
     pub fn compose(
@@ -329,153 +488,242 @@ impl ComposerState {
             Err(err) => return Outcome::Failed(err),
         };
 
-        let can_cache = input.previous.is_none() && input.story.text.len() <= MAX_CACHED_STORY_BYTES;
-        let [font_bytes, char_bytes, para_bytes] = if can_cache {
-            input.story.encoded_style_tables()
-        } else {
-            Default::default()
-        };
+        let style_tables = (input.previous.is_none() && input.story.text.len() <= MAX_CACHED_STORY_BYTES)
+            .then(|| input.story.encoded_style_tables());
+        let fit = input.frame.fit.unwrap_or(FrameFit {
+            mode: FitMode::Fixed,
+            min_ratio: 1.0,
+            max_ratio: 1.0,
+        });
+        let story_len = input.story.text.len();
+        let has_even_area = input.frame.kind == layer_core::authored::text::FrameKind::Area
+            && input.story.paragraphs.iter().any(|p| p.breaks == Some(LineBreaks::Even));
 
-        let mut paragraphs: Vec<Paragraph> = Vec::with_capacity(bounds.len());
-        let mut shaped: Vec<ShapedParagraph> = Vec::with_capacity(bounds.len());
-        let mut para_keys: Vec<Option<[u8; 32]>> = Vec::with_capacity(bounds.len());
-        let mut pending = BTreeSet::new();
-        let mut choices = Vec::new();
-        #[cfg(test)]
-        let mut shaped_count = 0usize;
-
-        for (p_idx, &(p_start, p_end)) in bounds.iter().enumerate() {
-            if work.is_cancelled() {
-                return Outcome::Cancelled;
-            }
-            let (p_style_u64, ins_style_u64) = input.story.para_rows[p_idx];
-            let Some(para_style) = usize::try_from(p_style_u64)
-                .ok()
-                .filter(|&i| i < input.story.paragraphs.len())
-            else {
-                return Outcome::Failed(ComposeError::InvalidStory(
-                    "Paragraph style index out of bounds",
-                ));
-            };
-            let Some(insertion_style) = usize::try_from(ins_style_u64)
-                .ok()
-                .filter(|&i| i < input.story.chars.len())
-            else {
-                return Outcome::Failed(ComposeError::InvalidStory(
-                    "Insertion char style index out of bounds",
-                ));
-            };
-
-            let cache_key = can_cache.then(|| {
-                Self::paragraph_cache_key(
-                    &input.story,
-                    p_start,
-                    p_end,
-                    para_style,
-                    insertion_style,
-                    &runs,
-                    &font_bytes,
-                    &char_bytes,
-                    &para_bytes,
-                    inv_ver,
-                    input.consent,
-                )
-            });
-
-            if let Some(key) = cache_key
-                && let Some(hit) = self.para_cache.get(&key)
-            {
-                if let Err(err) = work.charge_scalars(hit.shaped.display.len() as u64) {
-                    return Outcome::Failed(err);
-                }
-                let (para, sp) = rebase_cached_paragraph(hit, p_idx, p_start);
-                paragraphs.push(para);
-                shaped.push(sp);
-                para_keys.push(Some(key));
-                continue;
-            }
-
-            let para = analyze_paragraph(
-                &input.story,
-                p_idx,
-                p_start,
-                p_end,
-                para_style,
-                insertion_style,
-                &runs,
-                &mut self.analyzer,
-                &mut self.analysis,
-            );
-            if work.is_cancelled() {
-                return Outcome::Cancelled;
-            }
-
-            #[cfg(test)]
-            {
-                shaped_count += 1;
-            }
-
-            match shape_paragraph(
-                &input.story,
-                &para,
-                1.0,
-                fonts,
-                &mut self.font_session,
-                input.previous.as_deref(),
-                input.consent,
-                work,
-            ) {
-                Ok(ShapeOutcome::Ready(sp)) => {
-                    if let Some(key) = cache_key {
-                        self.para_cache.insert(
-                            key,
-                            CachedParagraph {
-                                para: para.clone(),
-                                shaped: sp.clone(),
-                            },
-                        );
-                    }
-                    paragraphs.push(para);
-                    shaped.push(sp);
-                    para_keys.push(cache_key);
-                }
-                Ok(ShapeOutcome::Pending(tickets)) => {
-                    for t in tickets {
-                        pending.insert(t);
+        let (paragraphs, shaped, para_keys, flow, fit_ratio) = match fit.mode {
+            FitMode::Fixed => {
+                let (paragraphs, shaped, para_keys) = match self.shape_all(
+                    input, &bounds, &runs, style_tables.as_ref(), inv_ver, 1.0, None, fonts, work,
+                ) {
+                    Ok(v) => v,
+                    Err(out) => return out,
+                };
+                let mut flow = match flow_story_opts(
+                    &input.story, &input.frame, input.placement, input.area_sources.as_deref(),
+                    None, true, true, has_even_area, &paragraphs, &shaped, None, Some(&mut self.area_cache),
+                    &mut self.outline_cache, work,
+                ) {
+                    Ok(f) => f,
+                    Err(err) => return Outcome::Failed(err),
+                };
+                if has_even_area && flow.consumed_end < story_len {
+                    let plain = match flow_story_opts(
+                        &input.story, &input.frame, input.placement, input.area_sources.as_deref(),
+                        None, true, true, false, &paragraphs, &shaped, None, Some(&mut self.area_cache),
+                        &mut self.outline_cache, work,
+                    ) {
+                        Ok(f) => f,
+                        Err(err) => return Outcome::Failed(err),
+                    };
+                    if plain.consumed_end > flow.consumed_end {
+                        flow = plain;
                     }
                 }
-                Ok(ShapeOutcome::NeedChoice(reasons)) => choices.extend(reasons),
-                Ok(ShapeOutcome::Cancelled) => return Outcome::Cancelled,
-                Err(err) => return Outcome::Failed(err),
+                (paragraphs, shaped, para_keys, flow, 1.0)
             }
-        }
-
-        #[cfg(test)]
-        {
-            self.last_shaped_paragraphs = shaped_count;
-        }
-
-        if !pending.is_empty() {
-            return Outcome::NeedAssets(pending.into_iter().collect());
-        }
-        if !choices.is_empty() {
-            return Outcome::NeedChoice(choices);
-        }
-        if work.is_cancelled() {
-            return Outcome::Cancelled;
-        }
-
-        let flow = match flow_story(
-            &input.story,
-            &input.frame,
-            input.placement,
-            &paragraphs,
-            &shaped,
-            &mut self.outline_cache,
-            work,
-        ) {
-            Ok(f) => f,
-            Err(err) => return Outcome::Failed(err),
+            FitMode::Shrink => {
+                let max_r = canon_f64(fit.max_ratio);
+                let min_r = canon_f64(fit.min_ratio);
+                let has_even = input.story.paragraphs.iter().any(|p| p.breaks == Some(LineBreaks::Even));
+                let (paragraphs, max_shaped, max_keys) = match self.shape_all(
+                    input, &bounds, &runs, style_tables.as_ref(), inv_ver, max_r, None, fonts, work,
+                ) {
+                    Ok(v) => v,
+                    Err(out) => return out,
+                };
+                type ShrinkFitResult = Result<(f64, Vec<ShapedParagraph>, Vec<Option<[u8; 32]>>, FlowLayout), Outcome>;
+                let mut min_shaped_cache: Option<Vec<ShapedParagraph>> = None;
+                let run_shrink = |this: &mut Self, avoid: bool, min_cache: &mut Option<Vec<ShapedParagraph>>, w: &mut Work<'_>| -> ShrinkFitResult {
+                    let run_flow = |s: &[ShapedParagraph], allow_em: bool, bal: bool, ac: &mut AreaCache, oc: &mut OutlineCache, w: &mut Work<'_>| {
+                        flow_story_opts(
+                            &input.story, &input.frame, input.placement, input.area_sources.as_deref(),
+                            None, allow_em, bal, avoid, &paragraphs, s, None, Some(ac), oc, w,
+                        ).map_err(Outcome::Failed)
+                    };
+                    let max_flow = run_flow(&max_shaped, false, !has_even, &mut this.area_cache, &mut this.outline_cache, w)?;
+                    let (win_r, win_shaped, win_keys, mut win_flow, win_em) = if max_flow.consumed_end == story_len {
+                        (max_r, max_shaped.clone(), max_keys.clone(), max_flow, false)
+                    } else {
+                        let min_shaped = match min_cache {
+                            Some(cached) => cached.clone(),
+                            None => {
+                                let (_, s, _) = this.shape_all(
+                                    input, &bounds, &runs, None, inv_ver, min_r, Some(&paragraphs), fonts, w,
+                                )?;
+                                *min_cache = Some(s.clone());
+                                s
+                            }
+                        };
+                        let min_flow = run_flow(&min_shaped, false, false, &mut this.area_cache, &mut this.outline_cache, w)?;
+                        let search_shrink = |this: &mut Self, mut lo: f64, mut hi: f64, mut best: (f64, Vec<ShapedParagraph>, FlowLayout), allow_em: bool, w: &mut Work<'_>| -> Result<(f64, Vec<ShapedParagraph>, FlowLayout), Outcome> {
+                            for _ in 0..12 {
+                                if w.is_cancelled() {
+                                    return Err(Outcome::Cancelled);
+                                }
+                                if hi - lo <= 1e-3 * hi.max(1.0) {
+                                    break;
+                                }
+                                let mid = canon_f64(0.5 * (lo + hi)).clamp(min_r, max_r);
+                                let (_, mid_shaped, _) = this.shape_all(
+                                    input, &bounds, &runs, None, inv_ver, mid, Some(&paragraphs), fonts, w,
+                                )?;
+                                let mid_flow = flow_story_opts(
+                                    &input.story, &input.frame, input.placement, input.area_sources.as_deref(),
+                                    None, allow_em, false, avoid, &paragraphs, &mid_shaped, None, Some(&mut this.area_cache),
+                                    &mut this.outline_cache, w,
+                                ).map_err(Outcome::Failed)?;
+                                if mid_flow.consumed_end == story_len {
+                                    lo = mid;
+                                    best = (mid, mid_shaped, mid_flow);
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            Ok(best)
+                        };
+                        if min_flow.consumed_end == story_len {
+                            let (r, s, f) = search_shrink(this, min_r, max_r, (min_r, min_shaped, min_flow), false, w)?;
+                            (r, s, Vec::new(), f, false)
+                        } else {
+                            let max_em = run_flow(&max_shaped, true, false, &mut this.area_cache, &mut this.outline_cache, w)?;
+                            if max_em.consumed_end == story_len {
+                                (max_r, max_shaped.clone(), max_keys.clone(), max_em, true)
+                            } else {
+                                let min_em = run_flow(&min_shaped, true, false, &mut this.area_cache, &mut this.outline_cache, w)?;
+                                if min_em.consumed_end == story_len {
+                                    let (r, s, f) = search_shrink(this, min_r, max_r, (min_r, min_shaped, min_em), true, w)?;
+                                    (r, s, Vec::new(), f, true)
+                                } else {
+                                    (min_r, min_shaped, Vec::new(), min_em, true)
+                                }
+                            }
+                        }
+                    };
+                    if has_even {
+                        win_flow = run_flow(&win_shaped, win_em, true, &mut this.area_cache, &mut this.outline_cache, w)?;
+                    }
+                    Ok((win_r, win_shaped, win_keys, win_flow))
+                };
+                let (mut win_r, mut win_shaped, mut win_keys, mut win_flow) = match run_shrink(self, has_even_area, &mut min_shaped_cache, work) {
+                    Ok(v) => v,
+                    Err(out) => return out,
+                };
+                if has_even_area && win_flow.consumed_end < story_len {
+                    let (pr, ps, pk, pf) = match run_shrink(self, false, &mut min_shaped_cache, work) {
+                        Ok(v) => v,
+                        Err(out) => return out,
+                    };
+                    if pf.consumed_end > win_flow.consumed_end {
+                        (win_r, win_shaped, win_keys, win_flow) = (pr, ps, pk, pf);
+                    }
+                }
+                (paragraphs, win_shaped, win_keys, win_flow, win_r)
+            }
+            FitMode::Grow => {
+                let min_r = canon_f64(fit.min_ratio);
+                let max_r = canon_f64(fit.max_ratio);
+                let has_even = input.story.paragraphs.iter().any(|p| p.breaks == Some(LineBreaks::Even));
+                let writing = input.story.writing.unwrap_or(WritingMode::HorizontalTb);
+                let (paragraphs, shaped, para_keys) = match self.shape_all(
+                    input, &bounds, &runs, style_tables.as_ref(), inv_ver, 1.0, None, fonts, work,
+                ) {
+                    Ok(v) => v,
+                    Err(out) => return out,
+                };
+                let preps: Vec<ParaMetrics> = paragraphs
+                    .iter()
+                    .zip(shaped.iter())
+                    .map(|(p, sp)| prepare_para_metrics(&input.story, p, sp, writing, true, &mut self.outline_cache))
+                    .collect();
+                let run_grow = |scale: f64, allow_em: bool, bal: bool, avoid: bool, ac: &mut AreaCache, oc: &mut OutlineCache, w: &mut Work<'_>| {
+                    flow_story_opts(
+                        &input.story, &input.frame, input.placement, input.area_sources.as_deref(),
+                        Some(scale), allow_em, bal, avoid, &paragraphs, &shaped, Some(&preps), Some(ac), oc, w,
+                    )
+                };
+                let grow_pass = |avoid: bool, ac: &mut AreaCache, oc: &mut OutlineCache, w: &mut Work<'_>| -> Result<(f64, FlowLayout, bool, bool), Outcome> {
+                    let fits = |f: &FlowLayout| f.consumed_end == story_len && (!avoid || !f.has_single_letter_line);
+                    let search_grow = |mut lo: f64, mut hi: f64, mut best: (f64, FlowLayout), allow_em: bool, ac: &mut AreaCache, oc: &mut OutlineCache, w: &mut Work<'_>| -> Result<(f64, FlowLayout), Outcome> {
+                        for _ in 0..10 {
+                            if w.is_cancelled() {
+                                return Err(Outcome::Cancelled);
+                            }
+                            if hi - lo <= 2e-3 * hi.max(1.0) {
+                                break;
+                            }
+                            let mid = canon_f64(0.5 * (lo + hi)).clamp(min_r, max_r);
+                            let mid_flow = run_grow(mid, allow_em, false, avoid, ac, oc, w).map_err(Outcome::Failed)?;
+                            if fits(&mid_flow) {
+                                hi = mid;
+                                best = (mid, mid_flow);
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        Ok(best)
+                    };
+                    let min_flow = run_grow(min_r, false, false, avoid, ac, oc, w).map_err(Outcome::Failed)?;
+                    if fits(&min_flow) {
+                        return Ok((min_r, min_flow, false, true));
+                    }
+                    let max_flow = run_grow(max_r, false, false, avoid, ac, oc, w).map_err(Outcome::Failed)?;
+                    if fits(&max_flow) {
+                        let (r, f) = search_grow(min_r, max_r, (max_r, max_flow), false, ac, oc, w)?;
+                        return Ok((r, f, false, true));
+                    }
+                    let min_em = run_grow(min_r, true, false, avoid, ac, oc, w).map_err(Outcome::Failed)?;
+                    if fits(&min_em) {
+                        return Ok((min_r, min_em, true, true));
+                    }
+                    let max_em = run_grow(max_r, true, false, avoid, ac, oc, w).map_err(Outcome::Failed)?;
+                    if fits(&max_em) {
+                        let (r, f) = search_grow(min_r, max_r, (max_r, max_em), true, ac, oc, w)?;
+                        return Ok((r, f, true, true));
+                    }
+                    Ok((max_r, max_em, true, false))
+                };
+                let (mut r, mut flow, mut win_em, mut win_avoid) = match grow_pass(has_even_area, &mut self.area_cache, &mut self.outline_cache, work) {
+                    Ok((r, f, em, ok)) => {
+                        if has_even_area && !ok {
+                            match grow_pass(false, &mut self.area_cache, &mut self.outline_cache, work) {
+                                Ok((pr, pf, pem, _)) => (pr, pf, pem, false),
+                                Err(out) => return out,
+                            }
+                        } else {
+                            (r, f, em, has_even_area)
+                        }
+                    }
+                    Err(out) => return out,
+                };
+                if has_even {
+                    flow = match run_grow(r, win_em, true, win_avoid, &mut self.area_cache, &mut self.outline_cache, work) {
+                        Ok(f) => f,
+                        Err(err) => return Outcome::Failed(err),
+                    };
+                    if win_avoid && (flow.consumed_end < story_len || flow.has_single_letter_line) {
+                        match grow_pass(false, &mut self.area_cache, &mut self.outline_cache, work) {
+                            Ok((pr, _, pem, _)) => {
+                                (r, win_em, win_avoid) = (pr, pem, false);
+                                flow = match run_grow(r, win_em, true, win_avoid, &mut self.area_cache, &mut self.outline_cache, work) {
+                                    Ok(f) => f,
+                                    Err(err) => return Outcome::Failed(err),
+                                };
+                            }
+                            Err(out) => return out,
+                        }
+                    }
+                }
+                (paragraphs, shaped, para_keys, flow, r)
+            }
         };
         if work.is_cancelled() {
             return Outcome::Cancelled;
@@ -487,6 +735,7 @@ impl ComposerState {
             &shaped,
             &para_keys,
             flow,
+            fit_ratio,
             &mut self.asm_cache,
             &mut self.outline_cache,
         ) {
@@ -505,7 +754,7 @@ mod tests {
     use super::*;
     use crate::api::{Candidates, Composer, FaceKey, FontOrigin, Load};
     use crate::fonts::MemoryFontSource;
-    use layer_core::authored::text::{CharStyle, Frame, Length, LineBreaks, ParagraphStyle, Span, TreatmentSpan};
+    use layer_core::authored::text::{CharStyle, Frame, Length, ParagraphStyle, Span, TreatmentSpan};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -836,8 +1085,12 @@ mod tests {
     }
 
     #[test]
-    fn warm_assembly_cache_matches_cold_byte_for_byte_across_600w_modes() {
-        use layer_core::authored::text::{TextAlign, TextDirection};
+    fn warm_assembly_cache_matches_cold_byte_for_byte_across_600w_modes_and_shapes() {
+        use layer_core::authored::{
+            Affine64,
+            text::{BalloonBody, BalloonBodyKind, BlockAlign, Operand, Padding, Region, TextAlign, TextDirection},
+            vector::{Anchor, FillRule, PathGeometry, Subpath},
+        };
         let mut fonts = MemoryFontSource::new();
         for (rel, id, def) in [
             ("adwaita-sans/AdwaitaSans-Regular.ttf", "adwaita-sans", false),
@@ -885,11 +1138,24 @@ mod tests {
         };
 
         let en: Vec<String> = (0..10).map(|i| format!("Paragraph {i} carries sixty plain English words across multiple wrapped lines so typing at the beginning middle or end exercises both line shifting and unchanged paragraph reuse cleanly in the composer assembly cache without breaking a single byte of canonical result wire output across every run and cluster and glyph outline index in the whole test document.")).collect();
-        run(en, "Adwaita Sans", "en", WritingMode::HorizontalTb, None, TextAlign::Start, LineBreaks::Ordinary, Some(1), Arc::new(Frame::box_frame(380.0, 4000.0)), "600w-h", "!", " plus extra words forcing a new wrapped line right here.");
+        run(en.clone(), "Adwaita Sans", "en", WritingMode::HorizontalTb, None, TextAlign::Start, LineBreaks::Ordinary, Some(1), Arc::new(Frame::box_frame(380.0, 4000.0)), "600w-h", "!", " plus extra words forcing a new wrapped line right here.");
         let ja: Vec<String> = (0..10).map(|i| format!("第{i}段落は縦書きの長い日本語の文章を十個並べて、先頭や中央や末尾に入力したときに列の位置が左へ動いてもキャッシュされた段落の組み立て結果が完全に一致することを確かめるための十分な長さの本文です。さらに漢字と仮名と句読点と英数字12を混ぜて検証します。")).collect();
         run(ja, "Capy Sans CJK", "ja", WritingMode::VerticalRl, None, TextAlign::Start, LineBreaks::Ordinary, None, Arc::new(Frame::box_frame(4000.0, 380.0)), "600w-v", "。", "追加の長い文節を入れて新しい列へ折り返すことを確認します。");
         let rtl: Vec<String> = (0..10).map(|i| format!("الفقرة {i} تحتوي على كلمات عربية طويلة متعددة السطور لاختبار الكتابة من اليمين إلى اليسار عند التعديل في البداية أو الوسط أو النهاية مع الحفاظ على التطابق الكامل بايت ببايت في النتيجة النهائية داخل الصندوق العريض.")).collect();
         run(rtl, "Noto Kufi Arabic", "ar", WritingMode::HorizontalTb, Some(TextDirection::Rtl), TextAlign::Start, LineBreaks::Ordinary, None, Arc::new(Frame::box_frame(380.0, 4000.0)), "600w-rtl", "!", " extra words forcing wrap in rtl mode.");
+
+        let (oval_geo, oval_rule) = BalloonBody { key: 1, frame: [0.0, 0.0, 620.0, 1200.0], rotation: 0.0, pin: [310.0, 600.0], scale: 1.0, kind: BalloonBodyKind::Ellipse }.outline().unwrap();
+        let mut area = Frame::area(vec![Region { operands: vec![Operand::Owned { geometry: Arc::new(oval_geo), rule: oval_rule, transform: Affine64::default() }].into(), padding: Padding::Disk(10.0) }]);
+        area.block_align = Some(BlockAlign::Center);
+        run(en, "Adwaita Sans", "en", WritingMode::HorizontalTb, None, TextAlign::Center, LineBreaks::Even, None, Arc::new(area), "600w-oval", "!", " adding enough words to wrap and shift rows inside the oval.");
+
+        let hole_geo = Arc::new(PathGeometry::new(vec![
+            Subpath::new(&[Anchor::corner([0.0, 0.0]), Anchor::corner([440.0, 0.0]), Anchor::corner([440.0, 560.0]), Anchor::corner([0.0, 560.0])], true),
+            Subpath::new(&[Anchor::corner([170.0, 110.0]), Anchor::corner([170.0, 260.0]), Anchor::corner([270.0, 260.0]), Anchor::corner([270.0, 110.0])], true),
+        ]).unwrap());
+        let hole = Frame::area(vec![Region { operands: vec![Operand::Owned { geometry: hole_geo, rule: FillRule::NonZero, transform: Affine64::default() }].into(), padding: Padding::Disk(8.0) }]);
+        let hole_paras: Vec<String> = (0..6).map(|i| format!("Split shape paragraph {i} flows across the top, splits cleanly around the hole, and rejoins across the wide bottom span.")).collect();
+        run(hole_paras, "Adwaita Sans", "en", WritingMode::HorizontalTb, None, TextAlign::Start, LineBreaks::Ordinary, None, Arc::new(hole), "hole-split", "!", " plus extra words shifting split rows around the hole.");
     }
 
     #[test]
