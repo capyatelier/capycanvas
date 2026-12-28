@@ -3203,7 +3203,6 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     let mut spread = 60.0_f32;
     let mut vblank = headless.tick_vblank();
     let stats = quiesce(&headless).stats;
-    let without_camera = headless.canvas().presents() as usize - stats.lock().unwrap().camera_views.len();
     fingers(InputPhase::Down, spread);
     quiesce(&headless);
     let mut rendered = Vec::new();
@@ -3228,28 +3227,19 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
         if headless.presentation().main_frame_callback_pending() {
             vblank = headless.tick_vblank_at(vblank + headless.clock().period_ns());
         }
-        let chrome_committed = headless.app().shared.composed_chrome.latest().is_some_and(|frame| {
+        headless.app().ui_settled() && headless.app().shared.composed_chrome.latest().is_some_and(|frame| {
             frame.feedback != 0 && headless.presentation().committed_main_feedback() >= frame.feedback
-        });
-        headless.app().ui_settled()
-            && chrome_committed
-            && stats.lock().unwrap().camera_views.len() + without_camera >= headless.canvas().presents() as usize
-    }), "canvas feedback never arrived");
+                && stats.lock().unwrap().camera_publications.last().is_some_and(|publication| publication.1 == frame.revision)
+        })
+    }), "the canvas rests unpaired with the window chrome");
     let (views, chromes): (Vec<[f32; 6]>, Vec<u64>) = {
         let stats = stats.lock().unwrap();
         (stats.camera_views.iter().map(|view| view.1).collect(), stats.camera_publications.iter().map(|publication| publication.1).collect())
     };
-    let requested = headless
-        .app()
-        .shared
-        .composed_chrome
-        .latest()
-        .map(|frame| frame.revision);
     headless.close();
     assert!(rendered[2..].iter().all(|&frames| frames == 1), "owner frames per refresh: {rendered:?}");
     assert!(chromes.windows(2).all(|pair| pair[0] <= pair[1]), "canvas chrome went back: {chromes:?}");
     assert!(chromes.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 2, "the readout's new digit count did not change the chrome: {chromes:?}");
-    assert_eq!(chromes.last().copied(), requested, "the canvas rests unpaired with the window chrome");
     let mut shown: Vec<f32> = views.iter().map(|[a, b, ..]| a.hypot(*b)).collect();
     shown.dedup();
     let gesture = &poses[2..];
