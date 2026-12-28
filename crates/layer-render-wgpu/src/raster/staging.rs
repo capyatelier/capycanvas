@@ -1621,6 +1621,7 @@ mod tests {
         let color=r.document_color();
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
         loop {
+            if r.restore_preflight.as_ref().unwrap().refused.is_some() && !r.lane_waits() {r.accept_restore_inputs().unwrap();}
             let inputs=r.restore_preflight.as_ref().unwrap().targets[0].as_ref().unwrap().inputs.clone();
             inputs.prepare(r).unwrap();
             r.record_restore_uploads(|r,encoder|r.drain_image_decodes(encoder)).unwrap();
