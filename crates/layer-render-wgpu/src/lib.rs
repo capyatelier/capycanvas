@@ -2266,9 +2266,17 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn style_paper_bindings(style: &layer_render::DabStyle) -> impl Iterator<Item = layer_core::paper::PaperBinding> {
-        let grain = Self::grain_paper_binding(style);
-        let grain_id = grain.as_ref().and_then(paper::PaperTile::id_for);
-        grain.into_iter().chain(Self::tooth_paper_binding(style).filter(move |b| grain_id.is_none() || paper::PaperTile::id_for(b) != grain_id))
+        let second = stamp::second_field(style, false).map(|s| stamp::second_accum_style(style, s));
+        let mut seen = Vec::new();
+        std::iter::once(style).chain(second.as_ref())
+            .flat_map(|part| Self::grain_paper_binding(part).into_iter().chain(Self::tooth_paper_binding(part)))
+            .filter(|binding| paper::PaperTile::id_for(binding).is_none_or(|id| {
+                let fresh = !seen.contains(&id);
+                if fresh { seen.push(id); }
+                fresh
+            }))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     fn texture_set_key(style: &layer_render::DabStyle) -> TextureSetKey {
@@ -2483,7 +2491,7 @@ impl WgpuRasterizer {
 
     fn missing_brush_texture(&mut self, style: &layer_render::DabStyle) -> Option<AssetId> {
         let key = Self::texture_set_key(style);
-        let tooth_paper = Self::tooth_paper_binding(style).as_ref().and_then(paper::PaperTile::id_for);
+        let papers: Vec<AssetId> = Self::style_paper_bindings(style).filter_map(|b| paper::PaperTile::id_for(&b)).collect();
         let tips: Vec<AssetId> = style
             .tip
             .assets()
@@ -2492,8 +2500,8 @@ impl WgpuRasterizer {
             .chain(stamp::second_tip_assets(style))
             .collect();
         let missing_tip = tips.iter().any(|id| self.texture_view(id).is_err());
-        let missing_tooth = tooth_paper.as_ref().is_some_and(|id| self.papers.view(id).is_none());
-        if !missing_tip && !missing_tooth && self.texture_sets.iter().any(|set| set.key == key) {
+        let missing_paper = papers.iter().any(|id| self.papers.view(id).is_none());
+        if !missing_tip && !missing_paper && self.texture_sets.iter().any(|set| set.key == key) {
             return None;
         }
         let ready = if let Some(startup) = &mut self.startup {
@@ -2510,7 +2518,7 @@ impl WgpuRasterizer {
         }
         tips.into_iter()
             .chain([key.primary, key.grain])
-            .chain(tooth_paper)
+            .chain(papers)
             .find(|id| {
                 self.texture_view(id).is_err()
                     && (self.papers.requested(id)

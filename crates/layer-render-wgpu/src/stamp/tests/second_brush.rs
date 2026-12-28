@@ -2235,3 +2235,96 @@ fn the_hairs_of_rake_stay_unbroken_when_the_pen_lifts() {
         }
     }
 }
+
+#[test]
+fn second_tip_paper_waits_until_loaded_before_first_stroke() {
+    let extent = [128, 128];
+    let color = DocumentColor::default();
+    let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r = crate::test_support::staged_renderer(&reference, color);
+    let mut doc = Document::new(
+        PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    doc.set_paper_texture(layer_core::paper::built_in_paper("bristol").unwrap().texture.clone());
+    let tid = target(&doc);
+
+    let mut sub = second_sub_brush();
+    sub.grain = Some(BrushGrain {
+        texture: Some(AssetId::from("builtin:stroke-texture/dry-ink-v1")),
+        mode: GrainBlendMode::Contact,
+        placement: GrainPlacement::CanvasFixed,
+        depth: 1.0,
+        paper_tooth: 0.6,
+        ..Default::default()
+    });
+    let brush = with_second(plain_dry_brush(32.0), sub, SecondBrushJoin::Multiply, 1.0, 1.0, 0.0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    r.prepare_startup(&doc, &brush, false).unwrap();
+    crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("second-tip startup"));
+    submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+
+    doc.set_paper_texture(layer_core::paper::built_in_paper("rough").unwrap().texture.clone());
+    let rough = doc.paper_binding(tid);
+    let rough_id = crate::paper::PaperTile::id_for(&rough).unwrap();
+    assert!(r.papers.view(&rough_id).is_none(), "switched paper must start unloaded");
+
+    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    style.paper = Some(rough);
+
+    let primary = make_dab([64.0, 64.0], 16.0, brush.color_rgba_linear, 1.0, 1.0);
+    let mut secondary = Dab::second_tip(Point { x: 64.0, y: 64.0 }, [12.0, 12.0], [1.0, 0.0], 0, 0.0);
+    secondary.material[0] = 1.0;
+    secondary.contact[1] = 0.15;
+    let dabs = [primary, secondary];
+    let batch = make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent);
+    let pkt = FramePacket { dabs: &dabs, dab_batches: &[batch], ..packet(doc.scene(), extent) };
+
+    assert!(
+        matches!(r.submit_when_ready(pkt, None), std::task::Poll::Pending),
+        "first stroke must wait while the second tip's paper is not loaded",
+    );
+    assert!(!r.paper_ready(&style, crate::startup::BRUSH).unwrap() || r.papers.view(&rough_id).is_some());
+
+    let mut submitted = false;
+    while std::time::Instant::now() < deadline {
+        r.poll_startup().unwrap();
+        r.poll_pending(pkt.view).unwrap();
+        if let std::task::Poll::Ready(res) = r.submit_when_ready(pkt, None) {
+            res.unwrap();
+            submitted = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(submitted, "stroke did not submit after second tip paper loaded");
+    assert!(r.papers.view(&rough_id).is_some());
+
+    let mut shared = style.clone();
+    shared.grain = Some(BrushGrain {
+        texture: None,
+        mode: GrainBlendMode::Contact,
+        placement: GrainPlacement::CanvasFixed,
+        depth: 1.0,
+        paper_tooth: 0.5,
+        ..Default::default()
+    });
+    let ids: Vec<_> = WgpuRasterizer::style_paper_bindings(&shared)
+        .filter_map(|b| crate::paper::PaperTile::id_for(&b))
+        .collect();
+    assert_eq!(ids, vec![rough_id.clone()], "shared paper between first and second tip is yielded once");
+
+    let mut r2 = crate::test_support::staged_renderer(&reference, color);
+    r2.prepare_startup(&doc, &brush, false).unwrap();
+    assert!(
+        r2.startup.as_ref().unwrap().papers.iter().any(|(_, id)| *id == rough_id),
+        "startup prepares the second tip's tooth paper",
+    );
+    drop(r2);
+    drop(r);
+    drop(reference);
+    crate::startup::finish_shader_compiler_shutdown();
+}
