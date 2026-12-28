@@ -21881,6 +21881,342 @@ fn fresh_renderer_probes_then_doubles_and_runs_second_16_page_stroke_inline() {
 }
 
 #[test]
+fn batched_stamp_reduction_above_level_two_matches_single_page_and_bounds_scratch() {
+    use crate::test_support::float_pixels;
+    use layer_core::authored::PaintBase;
+    use layer_core::color::ColorReduction;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::SecondBrushJoin;
+
+    let extent = [1533u32, 1021u32];
+    let base = rgba8_source([1021, 765], |x, y| [(x * 7) as u8, (y * 11) as u8, ((x ^ y) * 3) as u8, 220]);
+    let mut coords = vec![[3u32, 2], [5, 3], [5, 0], [0, 3]];
+    for y in 0..4u32 {
+        for x in 0..6u32 {
+            if !coords.contains(&[x, y]) { coords.push([x, y]); }
+        }
+    }
+    let page_bytes = u64::from(PAGE_SIZE).pow(2) * 16;
+    let clear_scratch = |r: &mut WgpuRasterizer| {
+        let mut scene = r.scene.take();
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.retire_scratch(scene.as_deref_mut(), None, &mut enc);
+        r.scene = scene;
+        r.uploads.finish(&enc);
+        enc.submit(&r.queue);
+        complete(r);
+    };
+    #[derive(Clone, Copy)]
+    enum Cap { None, Pages(usize), ExhaustedGrant }
+    let run_case = |blend: BlendSpace, level: u32, tone: bool, wet_edge: bool, second_tip: bool, preview: bool, count: usize, scratch_cap: Cap| -> (Vec<[f32; 4]>, u64, u64) {
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let mut doc = doc_with_color(extent, color);
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = blend;
+        paint_mut(&mut doc).base = Some(PaintBase::new(base.clone().into()));
+        if tone { occurrence_mut(&mut doc).color_reduction = Some(ColorReduction::Grayscale); }
+        let tid = target(&doc);
+        let zoom = 1.0 / f32::from(1u16 << level);
+        let mut view = crate::test_support::view([256, 256]);
+        view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        CanvasRenderer::set_navigator_visible(&mut r, false);
+        submit_settled(&mut r, FramePacket { view, blend_space: blend, composite_all: true, ..packet(doc.scene(), extent) });
+        let mut style = if second_tip {
+            let tip = second_tip_image(&mut r, "test:1b-second", |d| ((1.0 - d).clamp(0.0, 1.0) * 255.0) as u8);
+            let mut st = second_tip_style(SecondBrushJoin::LinearHeight, 0.85, tip);
+            st.blend_space = blend;
+            st
+        } else {
+            stamp_style(BrushAccumulation::Flow, 0.85, blend, BrushBlendMode::Normal)
+        };
+        if wet_edge {
+            style.rendering.wet_edge = 0.75;
+            style.rendering.burnt_edge = 0.5;
+        }
+        let seed_c = coords[23];
+        let (sx, sy) = ((seed_c[0] * PAGE_SIZE + 128) as f32, (seed_c[1] * PAGE_SIZE + 128) as f32);
+        let seed = [
+            make_dab([sx, sy], 32.0, [0.2, 0.4, 0.8, 1.0], 0.8, 0.8),
+            make_dab([sx + 8.0, sy], 32.0, [0.85, 0.2, 0.15, 1.0], 0.8, 0.8),
+        ];
+        let seed_batches = [make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)];
+        submit_ready(&mut r, FramePacket { view, blend_space: blend, dabs: &seed, dab_batches: &seed_batches, ..packet(doc.scene(), extent) }).unwrap();
+        complete(&r);
+        let mut dabs = Vec::new();
+        for (i, &[px, py]) in coords[..count].iter().enumerate() {
+            let (cx, cy) = ((px * PAGE_SIZE + 80 + (i as u32 % 3) * 32) as f32, (py * PAGE_SIZE + 96) as f32);
+            dabs.push(make_dab([cx, cy], 36.0, [0.85, 0.2 + 0.02 * i as f32, 0.15, 1.0], 0.75, 0.8));
+            if second_tip { dabs.push(second_hit(cx + 8.0, cy - 6.0, 28.0)); }
+        }
+        let persist_count = dabs.len() as u32;
+        let mut batches = vec![make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, persist_count, style.clone(), extent)];
+        if preview {
+            let [px, py] = coords[count - 1];
+            dabs.push(make_dab([(px * PAGE_SIZE + 160) as f32, (py * PAGE_SIZE + 160) as f32], 24.0, [0.1, 0.8, 0.3, 1.0], 0.7, 0.9));
+            batches.push(make_batch(tid, 1, DabBatchKind::Preview, false, false, persist_count, 1, style, extent));
+        }
+        let _pin = match scratch_cap {
+            Cap::None => None,
+            Cap::Pages(cap) => {
+                clear_scratch(&mut r);
+                r.scene_tiers.gpu.update_limit(r.scene_tiers.gpu.used() + cap as u64 * page_bytes + 65536);
+                None
+            }
+            Cap::ExhaustedGrant => {
+                clear_scratch(&mut r);
+                let budget = r.factory.memory_budget();
+                let snapshot = budget.snapshot();
+                let other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Visible, Some(snapshot.devices[0].device));
+                other.report(layer_core::MemoryReport { demand_gpu_bytes: snapshot.devices[0].limit_bytes, ..Default::default() });
+                let fill = r.memory.retention_grant().saturating_sub(r.scene_tiers.display.used());
+                let display_fill = r.scene_tiers.display.charge(fill);
+                assert!(r.scene_tiers.gpu.headroom(crate::residency::Class::Visible) >= count as u64 * page_bytes);
+                assert!(r.scene_tiers.display.used() >= r.memory.retention_grant());
+                Some((other, display_fill))
+            }
+        };
+        let passes_before = r.metrics.command_passes;
+        submit_ready(&mut r, FramePacket { view, blend_space: blend, dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }).unwrap();
+        complete(&r);
+        drop(_pin);
+        let passes = r.metrics.command_passes - passes_before;
+        let pool_bytes = r.scene.as_ref().unwrap().pool_bytes();
+        let scratch_views = r.scene.as_ref().unwrap().pool_views();
+        assert!(!scratch_views.is_empty() && scratch_views.iter().any(|v| r.stamp.resolve_bindings_contain(v)));
+        r.scene_tiers.gpu.update_limit(u64::MAX);
+        clear_scratch(&mut r);
+        assert_eq!(r.scene.as_ref().unwrap().pool_bytes(), 0);
+        assert!(scratch_views.iter().all(|v| !r.stamp.resolve_bindings_contain(v)), "retired scratch views remained cached in stamp resolve bindings");
+        let display = float_pixels(&r, r.scale_display.as_ref().unwrap().texture());
+        (display, passes, pool_bytes)
+    };
+
+    let slots = crate::scene::scale::STAMP_REDUCE_SCRATCH_LIMIT;
+
+    for count in [1usize, 3, 8, 16, 17] {
+        let (batched, b_pass, b_pool) = run_case(BlendSpace::Perceptual, 4, false, false, false, count >= 3, count, Cap::None);
+        let (single, s_pass, _) = run_case(BlendSpace::Perceptual, 4, false, false, false, count >= 3, count, Cap::Pages(1));
+        assert_eq!(batched.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), single.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), "L4 count={count}");
+        assert!(b_pool <= (count.min(slots) as u64) * page_bytes, "L4 count={count}: pool={b_pool}");
+        if count >= 3 { assert!(b_pass < s_pass, "L4 count={count}: passes b={b_pass} s={s_pass}"); }
+    }
+    for (name, blend, level, tone, wet_edge, second_tip, preview) in [
+        ("L3_linear", BlendSpace::Linear, 3, false, false, false, true),
+        ("L4_linear_tone", BlendSpace::Linear, 4, true, false, false, false),
+        ("L4_wet_edge", BlendSpace::Perceptual, 4, false, true, false, false),
+        ("L4_second_tip", BlendSpace::Linear, 4, false, false, true, false),
+    ] {
+        let (batched, b_pass, _) = run_case(blend, level, tone, wet_edge, second_tip, preview, 8, Cap::None);
+        let (single, s_pass, _) = run_case(blend, level, tone, wet_edge, second_tip, preview, 8, Cap::Pages(1));
+        assert_eq!(batched.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), single.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), "{name}");
+        assert!(b_pass < s_pass, "{name}: passes b={b_pass} s={s_pass}");
+    }
+    let (tight, t_pass, pool_bytes) = run_case(BlendSpace::Perceptual, 4, false, false, false, false, 8, Cap::Pages(3));
+    let (single, s_pass, _) = run_case(BlendSpace::Perceptual, 4, false, false, false, false, 8, Cap::Pages(1));
+    assert_eq!(tight.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), single.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), "tight cap");
+    assert!(pool_bytes <= 3 * page_bytes, "tight scratch pool grew to {pool_bytes}");
+    assert!(t_pass < s_pass, "tight cap passes t={t_pass} s={s_pass}");
+
+    let (exhausted, e_pass, e_pool) = run_case(BlendSpace::Perceptual, 4, false, false, false, false, 8, Cap::ExhaustedGrant);
+    assert_eq!(exhausted.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), single.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), "exhausted display grant");
+    assert!(e_pool <= page_bytes, "exhausted display grant must not borrow extra scratch: {e_pool}");
+    assert_eq!(e_pass, s_pass, "exhausted display grant must fall back to single-page reductions: e={e_pass} s={s_pass}");
+
+    let stream_case = |scratch_cap: Option<usize>| -> (Vec<[f32; 4]>, u64) {
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let mut doc = doc_with_color(extent, color);
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+        let tid = target(&doc);
+        let view_l0 = crate::test_support::view([256, 256]);
+        let mut view_l4 = crate::test_support::view([256, 256]);
+        view_l4.document_to_surface = [0.0625, 0.0, 0.0, 0.0625, 0.0, 0.0];
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        CanvasRenderer::set_navigator_visible(&mut r, false);
+        submit_settled(&mut r, FramePacket { view: view_l0, blend_space: BlendSpace::Perceptual, composite_all: true, ..packet(doc.scene(), extent) });
+        let style = stamp_style(BrushAccumulation::Flow, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+        let dabs: Vec<_> = coords.iter().copied().filter(|&c| c != [0, 0]).take(20).enumerate().map(|(i, [px, py])|
+            make_dab([(px * PAGE_SIZE + 128) as f32, (py * PAGE_SIZE + 128) as f32], 36.0, [0.85, 0.2 + 0.02 * i as f32, 0.15, 1.0], 0.75, 0.8)
+        ).collect();
+        let batches = [make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style, extent)];
+        submit_ready(&mut r, FramePacket { view: view_l0, blend_space: BlendSpace::Perceptual, dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }).unwrap();
+        complete(&r);
+        if let Some(cap) = scratch_cap {
+            clear_scratch(&mut r);
+            r.scene_tiers.gpu.update_limit(r.scene_tiers.gpu.used() + cap as u64 * page_bytes + 65536);
+        }
+        let passes_before = r.metrics.command_passes;
+        crate::test_support::submit_published(&mut r, FramePacket { view: view_l4, blend_space: BlendSpace::Perceptual, composite_all: true, ..packet(doc.scene(), extent) });
+        let passes = r.metrics.command_passes - passes_before;
+        r.scene_tiers.gpu.update_limit(u64::MAX);
+        clear_scratch(&mut r);
+        assert_eq!(r.scene.as_ref().unwrap().pool_bytes(), 0);
+        (float_pixels(&r, r.scale_display.as_ref().unwrap().texture()), passes)
+    };
+    let (sb, sb_pass) = stream_case(None);
+    let (ss, ss_pass) = stream_case(Some(1));
+    assert_eq!(sb.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), ss.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), "stream_steps");
+    assert!(sb_pass < ss_pass, "stream_steps must batch L4 stamp pages: b={sb_pass} s={ss_pass}");
+}
+
+#[test]
+fn idle_group_scratch_yields_to_waiting_stroke_and_grows_only_from_spare_room() {
+    use crate::test_support::float_pixels;
+    use layer_core::{DeviceMemoryFacts, MemoryBudget, MemoryClass, MemoryFacts, MemoryOwnerKind, MemoryReport};
+
+    let extent = [1536u32, 1024u32];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let page_bytes = u64::from(PAGE_SIZE).pow(2) * 16;
+    let mib = 1024 * 1024u64;
+    let mut coords = Vec::new();
+    for y in 0..4u32 {
+        for x in 0..6u32 {
+            coords.push([x, y]);
+        }
+    }
+    let mut view = crate::test_support::view([256, 256]);
+    view.document_to_surface = [0.0625, 0.0, 0.0, 0.0625, 0.0, 0.0];
+    let style = stamp_style(BrushAccumulation::Flow, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    let make_dabs = |slice: &[[u32; 2]], rgba: [f32; 4]| -> Vec<Dab> {
+        slice.iter().map(|&[px, py]| {
+            make_dab([(px * PAGE_SIZE + 128) as f32, (py * PAGE_SIZE + 128) as f32], 116.0, rgba, 0.75, 0.8)
+        }).collect()
+    };
+    let dabs_first = make_dabs(&coords[..16], [0.85, 0.2, 0.15, 1.0]);
+    let dabs_second = make_dabs(&coords[16..24], [0.15, 0.55, 0.85, 1.0]);
+
+    let make_renderer = |override_bytes: u64| {
+        let mut doc = doc_with_color(extent, color);
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+        let budget = MemoryBudget::with_facts(MemoryFacts {
+            host_default_bytes: Some(override_bytes),
+            override_bytes: Some(override_bytes),
+            ..Default::default()
+        });
+        let mut r = crate::memory::memory_tests::renderer_in_budget(
+            color,
+            DeviceMemoryFacts { unified: true, ..Default::default() },
+            budget.clone(),
+        ).unwrap();
+        CanvasRenderer::set_navigator_visible(&mut r, false);
+        submit_settled(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, composite_all: true, ..packet(doc.scene(), extent) });
+        (doc, budget, r)
+    };
+    let clear_scratch = |r: &mut WgpuRasterizer| {
+        let mut scene = r.scene.take();
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.retire_scratch(scene.as_deref_mut(), None, &mut enc);
+        r.scene = scene;
+        enc.submit(&r.queue);
+        complete(r);
+    };
+
+    let settle_merge = |r: &mut WgpuRasterizer| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            r.poll_pending(view).unwrap();
+            complete(r);
+            if !r.stamp.merge_pending() && !r.has_pending_submission() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "stamp merge must settle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    let (doc_ref, _, mut r_ref) = make_renderer(512 * mib);
+    let tid_ref = target(&doc_ref);
+    clear_scratch(&mut r_ref);
+    r_ref.scene_tiers.gpu.update_limit(r_ref.scene_tiers.gpu.used() + page_bytes + 65536);
+    let b1a_ref = [make_batch(tid_ref, 1, DabBatchKind::Persistent, true, false, 0, dabs_first.len() as u32, style.clone(), extent)];
+    submit_ready(&mut r_ref, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_first, dab_batches: &b1a_ref, ..packet(doc_ref.scene(), extent) }).unwrap();
+    complete(&r_ref);
+    let b1b_ref = [make_batch(tid_ref, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)];
+    submit_ready(&mut r_ref, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &[], dab_batches: &b1b_ref, ..packet(doc_ref.scene(), extent) }).unwrap();
+    settle_merge(&mut r_ref);
+    let b2_ref = [make_batch(tid_ref, 2, DabBatchKind::Persistent, true, true, 0, dabs_second.len() as u32, style.clone(), extent)];
+    submit_ready(&mut r_ref, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_second, dab_batches: &b2_ref, ..packet(doc_ref.scene(), extent) }).unwrap();
+    settle_merge(&mut r_ref);
+    let expected: Vec<_> = float_pixels(&r_ref, r_ref.scale_display.as_ref().unwrap().texture())
+        .into_iter().map(|p| p.map(f32::to_bits)).collect();
+
+    let (doc, budget, mut r) = make_renderer(512 * mib);
+    let tid = target(&doc);
+    let b1a = [make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs_first.len() as u32, style.clone(), extent)];
+    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_first, dab_batches: &b1a, ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    let b1b = [make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)];
+    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &[], dab_batches: &b1b, ..packet(doc.scene(), extent) }).unwrap();
+    settle_merge(&mut r);
+    let idle_scratch = r.scene.as_ref().unwrap().pool_bytes();
+    assert!(idle_scratch >= 12 * page_bytes, "grouping must leave idle scratch pages: {idle_scratch}");
+
+    let shown_before = r.scale_display.as_ref().unwrap().storage_bytes();
+    let finish_need = r.stamp_finish_need(tid, Some(doc.scene()));
+    assert!(finish_need >= 2 * page_bytes, "stroke start must reserve finish room: {finish_need}");
+    let _floor_pad = r.admit_raster_working(24 * page_bytes, crate::frame_demand::Allowance::Fresh).unwrap();
+    r.publish_memory();
+    budget.flush_reports();
+    let snap = budget.snapshot();
+    let device = snap.devices[0].device;
+    let other = budget.register_owner(MemoryOwnerKind::Other, MemoryClass::Pinned, Some(device));
+    let scene_report = r.current_display_memory_report();
+    let non_scene_occupied: u64 = snap.rows.iter().enumerate()
+        .filter(|(k, _)| *k != MemoryOwnerKind::Scene as usize)
+        .flat_map(|(_, rows)| rows.iter())
+        .map(|row| row.gpu_bytes.max(row.pinned_gpu_bytes) + row.ram_bytes.max(row.pinned_ram_bytes))
+        .sum();
+    let working_bytes = 20 * page_bytes;
+    let scene_min_with_pool = r.scene_tiers.display.used()
+        .max(scene_report.pinned_gpu_bytes.saturating_sub(r.memory.working_limit() + working_bytes));
+    let shortage = (finish_need / 2).min(idle_scratch / 2).max(page_bytes);
+    assert!(shortage < idle_scratch && shortage < finish_need);
+    let raster_headroom = finish_need.saturating_sub(shortage);
+    let pin_bytes = snap.ram_limit_bytes
+        .saturating_sub(non_scene_occupied + scene_report.ram_bytes + scene_min_with_pool + raster_headroom);
+    other.report(MemoryReport { gpu_bytes: pin_bytes, pinned_gpu_bytes: pin_bytes, ..Default::default() });
+    budget.flush_reports();
+
+    let b2 = [make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, dabs_second.len() as u32, style.clone(), extent)];
+    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_second, dab_batches: &b2, ..packet(doc.scene(), extent) }).unwrap();
+    settle_merge(&mut r);
+    assert!(CanvasRenderer::take_refused_stroke(&mut r).is_none(), "waiting stroke must take idle group scratch instead of refusing");
+    assert!(r.scene.as_ref().unwrap().pool_bytes() < idle_scratch, "idle group scratch must shrink to admit the waiting stroke");
+    assert_eq!(r.scale_display.as_ref().unwrap().storage_bytes(), shown_before, "idle scratch must be taken before releasing shown display storage");
+    let actual: Vec<_> = float_pixels(&r, r.scale_display.as_ref().unwrap().texture())
+        .into_iter().map(|p| p.map(f32::to_bits)).collect();
+    assert_eq!(actual, expected, "grouped stroke pixels after scratch reclaim must match single-page pixels");
+    drop((other, _floor_pad));
+
+    let b3 = [make_batch(tid, 3, DabBatchKind::Persistent, true, false, 0, dabs_first.len() as u32, style.clone(), extent)];
+    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_first, dab_batches: &b3, ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    let keep_bytes = r.scale_display.as_ref().unwrap().scratch_images() as u64 * page_bytes;
+    assert!(r.scene.as_ref().unwrap().pool_bytes() > keep_bytes);
+    r.shader_idle(true, true);
+    r.after_present();
+    complete(&r);
+    assert!(r.scene.as_ref().unwrap().pool_bytes() <= keep_bytes, "excess group scratch must be given back when idle");
+
+    clear_scratch(&mut r);
+    r.publish_memory();
+    budget.flush_reports();
+    let snap_t = budget.snapshot();
+    let other_t = budget.register_owner(MemoryOwnerKind::Other, MemoryClass::Pinned, Some(device));
+    let total_pinned: u64 = snap_t.rows.iter().flat_map(|rows| rows.iter())
+        .map(|row| row.gpu_bytes.max(row.pinned_gpu_bytes) + row.ram_bytes.max(row.pinned_ram_bytes))
+        .sum();
+    let pin_t = snap_t.ram_limit_bytes.saturating_sub(total_pinned);
+    other_t.report(MemoryReport { gpu_bytes: pin_t, pinned_gpu_bytes: pin_t, ..Default::default() });
+    budget.flush_reports();
+    assert!(r.scene_tiers.display.used() < r.memory.retention_grant(), "setup: display used below grant with no spare grant above pin");
+    let b4 = [make_batch(tid, 3, DabBatchKind::Persistent, false, false, 0, dabs_first.len() as u32, style, extent)];
+    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_first, dab_batches: &b4, ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    assert!(r.scene.as_ref().unwrap().pool_bytes() <= page_bytes, "group must not grow when Scene has no spare grant above its pin");
+    drop(other_t);
+}
+
+#[test]
 fn non_preview_after_stamp_end_or_overlapping_merge_returns_invariant_and_keeps_first_stroke() {
     let extent = [128, 128];
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();

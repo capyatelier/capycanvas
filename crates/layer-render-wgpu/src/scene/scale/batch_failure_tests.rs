@@ -476,3 +476,134 @@ fn stream_flushes_outer_material_placement_before_shifted_wet_step() {
     assert!(streamed.iter().any(|&byte| byte != 0), "streamed shifted wet layer must not read blank unplaced scratch");
     assert_eq!(streamed, oracle, "streamed shifted wet layer must equal producer-first result");
 }
+
+#[test]
+fn pending_level_4_stamp_group_survives_blocked_step_and_encode_failure() {
+    use crate::test_support::{GatedStore, PassCounts};
+    use layer_core::{BlendSpace, BrushAccumulation, BrushBlendMode, BrushRendering, BrushTip, Point, Rect, StrokeId};
+    use layer_render::{Dab, DabBatch, DabBatchKind, DabMode, DabStyle};
+
+    let extent = [4 * PAGE_SIZE, PAGE_SIZE];
+    let tiles = [[0u32, 0], [1, 0], [2, 0], [3, 0]];
+    let src = rgba8_source(extent, |x, y| [((x * 7 + y * 3) % 251) as u8, ((x * 5 + 19) % 239) as u8, ((y * 11 + 41) % 233) as u8, 220]);
+    let style = DabStyle {
+        second_brush: None, second_color_tip: None, stroke_color: None, recursive_opacity: 1.0, second_color: [0.; 3],
+        random_turn: 0., grain_seed: None, mode: DabMode::Paint, execution: layer_core::BrushExecution::Dry,
+        blend_space: BlendSpace::Linear, tip: BrushTip::AnalyticEllipse, tip_colors: Default::default(), tip_bounds: Default::default(),
+        watercolor_tip: layer_core::WatercolorTip::Round, follow_direction: 0., diameter: 48.0, spacing: 0.25,
+        opacity: 0.85, alpha_locked: false, grain: None, paper: None,
+        rendering: BrushRendering { blend_mode: BrushBlendMode::Normal, accumulation: BrushAccumulation::Flow, anti_aliasing: true, ..Default::default() },
+        wet_mix: Default::default(), transport: None, deform: Default::default(), blender: Default::default(),
+        contact: None, full_contacts_cover_end_pose: false, liquify: None, retouch: None, selection: None,
+        ordered_stamp: false, classic_tip_lod: false, sharp_grain: false, recursive_mixing: false,
+        burnt_edge_blend: BrushBlendMode::Multiply, gamma_blend: false, native_grain: true, grain_ceiling_mapped: false, symmetry: None,
+    };
+    let setup = |decoded: &[[u32; 2]]| {
+        let mut doc = document_at(extent);
+        composition_mut(&mut doc).blend = BlendSpace::Linear;
+        let owner = paint_occurrence(&mut doc, "L4 Stamp", None);
+        set_root_entries(&mut doc, vec![owner]);
+        let id = doc.scene().source_target(owner).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        layer_render::CanvasRenderer::set_navigator_visible(&mut r, false);
+        let view_l0 = crate::test_support::view([PAGE_SIZE, PAGE_SIZE]);
+        crate::test_support::submit_settled(&mut r, FramePacket { view: view_l0, blend_space: BlendSpace::Linear, composite_all: true, ..packet(doc.scene(), extent) });
+        let dabs: Vec<_> = tiles.iter().enumerate().map(|(i, &[px, py])| Dab {
+            center: Point { x: (px * PAGE_SIZE + 128) as f32, y: (py * PAGE_SIZE + 128) as f32 },
+            radii: [36.0, 36.0], rotation: [1.0, 0.0], dilution: 0.0, motion: [1.0, 0.0],
+            color_rgba_linear: [0.85, 0.2 + 0.1 * i as f32, 0.15, 1.0],
+            flow: 0.8, hardness: 0.8, texture_sign: [1.0, 1.0], material: [0.0, 0.0, 1.0, 0.0],
+            previous: [0.0; 4], contact: [0.0; 4], previous_contact: [0.0; 4],
+        }).collect();
+        let batches = [DabBatch {
+            preview_end: None, stroke_id: StrokeId(1), target: id, kind: DabBatchKind::Persistent,
+            stroke_start: true, stroke_end: false, held_preview: false, first_dab: 0,
+            dab_count: dabs.len() as u32, first_stroke_dab: 0, style: style.clone(), damage: Rect::from_extent(extent),
+        }];
+        crate::test_support::submit_ready(&mut r, FramePacket {
+            view: view_l0, blend_space: BlendSpace::Linear, dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent)
+        }).unwrap();
+        crate::test_support::complete(&r);
+        let layer_core::authored::OccurrenceContent::Paint(paint_id) = doc.artwork.occurrences.get(owner).unwrap().content else { unreachable!() };
+        doc.artwork.paint.get_mut(paint_id).unwrap().base = Some(layer_core::authored::PaintBase::new(src.clone().into()));
+        let mut required = crate::compile::Needs::capture_scene(&r, doc.scene(), false);
+        required.render.extend(crate::startup::SourceKinds::for_scene(doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
+        for format in [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba32Float] {
+            required.compute.extend(r.scene_pipelines.scale_pipelines(format).cloned());
+            required.compute.push(r.scene_pipelines.scale.output(format).project.clone());
+        }
+        pollster::block_on(required.prepare(&r.compilation)).unwrap();
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        for &c in decoded {
+            let prep = crate::prepare_image_tile(&src, c, r.device.working_space(), &r.device.source_samples, None).unwrap();
+            Scene::decode_prepared_for(&mut r, &mut enc, &src, c, prep, crate::scene::sources::SourceUse::Exact, Class::Visible).unwrap();
+        }
+        r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
+        let frame = FramePacket { blend_space: BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), extent) };
+        r.ensure_document_metadata(extent, doc.scene()).unwrap();
+        working_scene_frame(&mut r, frame);
+        let mut scene = r.scene.take().unwrap_or_else(|| Scene::new(&r).unwrap());
+        scene.begin_frame();
+        scene.scale_sources.prepare(&r, frame, &[]);
+        let plan = display_mips::Plan::at(extent, 4);
+        let mut cache = Cache::new(&r, Request { plan, evaluation: Evaluation::Display }, doc.scene().order().len());
+        prepare_fixture_frame(&r, frame, &scene);
+        cache.prepare_graph(&r, frame, &scene).unwrap();
+        cache.graph.prepare(&r, frame, &scene.scale_sources, plan, false).unwrap();
+        let region = cache.plan.bounds;
+        let root = cache.graph.root.clone().unwrap();
+        let requests = cache.region_sources(&scene, &r, frame, region, true);
+        let key = scene.scale_sources.entries[&id].key(&r, id, 4, [0, 0]);
+        (doc, r, scene, cache, key, region, root, requests)
+    };
+
+    let (doc, mut r, mut scene, mut cache, key, region, root, requests) = setup(&tiles[..3]);
+    assert!(r.source_tiles.borrow().prepared_view(&src, tiles[3]).is_none());
+    let frame = FramePacket { blend_space: BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), extent) };
+    let gate = GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([src.as_ref()]), false);
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let handle = cache.accept_parent(&mut scene, &mut r, frame, region, &requests, 0, true, std::slice::from_ref(&root), Root::Store, false, Class::Visible, Class::Visible, crate::frame_demand::Allowance::Fresh, None, &mut enc).unwrap().unwrap();
+    let before = PassCounts::snapshot();
+    let stalled = {
+        let mut work = crate::test_support::work(false);
+        cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap()
+    };
+    let counts = PassCounts::snapshot().delta(before);
+    assert!(matches!(stalled, sources::Streamed::Waiting(Some(_))));
+    assert_eq!(counts.material_batches, 1, "3 pending L4 stamp reductions must share one compute pass: {counts:?}");
+    assert!(!scene.any_scratch_occupied(), "blocked step must release all pending stamp scratch leases");
+    r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
+    drop(gate);
+    {
+        let store = cache.pages.lock().unwrap();
+        for &c in &tiles[..3] { assert!(store.has(&key, page_rect(c), pages::Accuracy::Display, 4), "prefix tile {c:?} must publish"); }
+        assert!(!store.has(&key, page_rect(tiles[3]), pages::Accuracy::Display, 4), "blocked tile must not publish");
+    }
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let prep = crate::prepare_image_tile(&src, tiles[3], r.device.working_space(), &r.device.source_samples, None).unwrap();
+    Scene::decode_prepared_for(&mut r, &mut enc, &src, tiles[3], prep, crate::scene::sources::SourceUse::Exact, Class::Visible).unwrap();
+    r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let finished = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    assert!(matches!(finished, sources::Streamed::Complete));
+    r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
+    let blocked_bytes = crate::layer_tests::page_bytes(&r, &cache.pages.lock().unwrap().get(&key, region, pages::Accuracy::Display, 4, Class::Visible).unwrap().texture);
+
+    let (doc, mut r, mut scene, mut cache, key, region, root, requests) = setup(&tiles);
+    let frame = FramePacket { blend_space: BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), extent) };
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let handle = cache.accept_parent(&mut scene, &mut r, frame, region, &requests, 0, true, std::slice::from_ref(&root), Root::Store, false, Class::Visible, Class::Visible, crate::frame_demand::Allowance::Fresh, None, &mut enc).unwrap().unwrap();
+    scene.record_count = usize::MAX;
+    let err = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None) };
+    assert!(matches!(err, Err(GpuRasterError::ExtentUnsupported)), "{:?}", err.err());
+    assert!(scene.jobs.is_empty() && !scene.any_scratch_occupied(), "encode failure must clear jobs and release all pending stamp scratch leases");
+    drop(scene.trim_scratch(0));
+    assert_eq!(scene.pool_bytes(), 0, "all scratch pages must be trimmable after encode failure");
+    for &c in &tiles { assert!(!cache.pages.lock().unwrap().has(&key, page_rect(c), pages::Accuracy::Display, 4), "failed batch must not publish {c:?}"); }
+    scene.record_count = 0;
+    let recovered = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    assert!(matches!(recovered, sources::Streamed::Complete));
+    r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
+    let recovered_bytes = crate::layer_tests::page_bytes(&r, &cache.pages.lock().unwrap().get(&key, region, pages::Accuracy::Display, 4, Class::Visible).unwrap().texture);
+    assert_eq!(recovered_bytes, blocked_bytes);
+}

@@ -2435,6 +2435,16 @@ impl StampEngine {
         }
     }
 
+    pub(crate) fn forget_resolve_views(&mut self, retired: &[wgpu::TextureView]) {
+        if retired.is_empty() { return; }
+        self.resolve_staging.bindings.forget(|key| retired.contains(&key.5) || retired.contains(&key.6));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_bindings_contain(&self, view: &wgpu::TextureView) -> bool {
+        self.resolve_staging.bindings.any_key(|key| key.5 == *view || key.6 == *view)
+    }
+
     pub(crate) fn reclaim_idle_preview_pools(&mut self) {
         if self.active.is_none()
             || self.preview_tier.headroom(residency::Class::Refinement) == 0

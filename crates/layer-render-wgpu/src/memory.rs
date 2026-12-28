@@ -102,6 +102,7 @@ pub(super) struct Memory {
     budget_changes: std::cell::Cell<u64>,
     preparation: std::cell::Cell<u64>,
     target: std::cell::Cell<u64>,
+    published_working: std::cell::Cell<u64>,
     refused: std::cell::Cell<u64>,
     lane: std::cell::RefCell<Lane>,
     trimmed: std::cell::Cell<Option<[u64; 3]>>,
@@ -165,7 +166,7 @@ impl Memory {
             samples: samples.report_to(|| factory.memory_owner(Kind::DecodedSamples)),
             raster: Owner::new(factory, Kind::RasterPool, MemoryReport { pinned_gpu_bytes: working, pinned_ram_bytes: working, demand_gpu_bytes: working, demand_ram_bytes: working, ..Default::default() }, None),
             staged: crate::residency::Tier::limited_by(staging.handle.clone()), staging,
-            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
+            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), published_working: std::cell::Cell::new(0), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
             unified: factory.unified_memory(), idle: std::sync::atomic::AtomicBool::new(true), parked, pass_evictable: Default::default(), admission_dependencies: Vec::new(),
         };
         samples.set_demand(SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES);
@@ -184,6 +185,7 @@ impl Memory {
     pub(crate) fn park(&self, parked: bool) { self.parked.store(parked, std::sync::atomic::Ordering::Release); }
     pub(super) fn swap_adopted_owners(&mut self, previous:&mut Self) {
         std::mem::swap(&mut self.display,&mut previous.display);
+        std::mem::swap(&mut self.published_working,&mut previous.published_working);
         std::mem::swap(&mut self.samples,&mut previous.samples);
         std::mem::swap(&mut self.parked,&mut previous.parked);
         std::mem::swap(&mut self.overdraft,&mut previous.overdraft);
@@ -429,14 +431,25 @@ impl WgpuRasterizer {
             .map_err(|blocked|blocked.with(tiers.admitted.wanting(class,raster)))?;
         Ok((source,held))
     }
+    fn retire_idle_scratch(&mut self,excess:u64)->(u64,Option<crate::residency::Batch>) {
+        if excess==0 {return (0,None);}
+        let (mut scene,cache)=(self.scene.take(),self.scale_display.take());
+        let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
+        let retired=self.retire_scratch_by(scene.as_deref_mut(),cache.as_ref(),excess,&mut encoder);
+        (self.scene,self.scale_display)=(scene,cache);
+        if encoder.has_work() {self.last_submission=encoder.submit(&self.queue);}
+        retired
+    }
     fn yield_to_lane(&mut self,raster:u64,display:u64)->Option<crate::residency::Batch> {
         let deficit=self.raster_tiers.raster.used().saturating_add(raster).saturating_sub(self.raster_tiers.raster.limit());
         let shown=&self.scene_tiers.display;
-        let trimmed=self.trim_display_by(self.scene.as_deref(),deficit.max(shown.used().saturating_add(display).saturating_sub(shown.limit())));
+        let excess=deficit.max(shown.used().saturating_add(display).saturating_sub(shown.limit()));
+        let (freed,scratch)=self.retire_idle_scratch(excess);
+        let trimmed=self.trim_display_by(self.scene.as_deref(),excess.saturating_sub(freed));
         self.factory.memory_budget().flush_reports();
         self.memory.lend(self.raster_tiers.raster.used(),raster,u64::MAX);
         self.publish_memory();self.factory.memory_budget().flush_reports();
-        trimmed
+        crate::residency::Batch::joined(scratch.into_iter().chain(trimmed))
     }
     fn settle_display_trim(&mut self)->Option<crate::residency::Batch> {
         let trimmed=self.trim_display_to_grant(self.scene.as_deref());
@@ -652,7 +665,7 @@ impl WgpuRasterizer {
         self.memory.flush_external_reports();
         if !self.memory.apply_limits(self.memory.grants()) && !self.memory.overdrawn() && !self.trim_due() {self.answer_reclaim(reclaim,None,encoder,scene.as_deref(),cache.as_deref());return;}
         let composition=self.composition_with(scene.as_deref(),cache.as_deref());
-        self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));
+        self.sync_display_report(scene.as_deref(),composition);
         let raster=self.raster_memory_report();self.memory.sync_report(Kind::RasterPool,raster);
         self.memory.sync_report(Kind::Staging,self.staging_memory_report());
         self.factory.memory_budget().flush_reports();
@@ -668,18 +681,21 @@ impl WgpuRasterizer {
         let (pages,leases)=self.evict_color(self.raster_excess(),&[],&[]);
         if let Some(scene)=scene.as_deref() {scene.drop_work_reading(&pages);}
         self.retire_native_color(pages,leases,encoder);
+        let excess=self.scene_tiers.display.used().saturating_sub(self.memory.retention_limit().saturating_add(self.scene_tiers.retiring.used()));
+        let scratch=(excess!=0).then(||self.retire_scratch_by(scene.as_deref_mut(),cache.as_deref(),excess,encoder).1).flatten();
         let trimmed=self.trim_display_to_grant(scene.as_deref());
         self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);
-        if self.scene_tiers.display.used()>self.memory.retention_grant() {self.retire_scratch(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}
+        let overflow=(self.scene_tiers.display.used()>self.memory.retention_grant().saturating_add(self.scene_tiers.retiring.used()))
+            .then(||self.retire_scratch(scene.as_deref_mut(),cache.as_deref_mut(),encoder)).flatten();
         self.source_tiles.get_mut().flush_retired(encoder);
-        self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));
+        self.sync_display_report(scene.as_deref(),composition);
         self.memory.sync_report(Kind::RasterPool,self.raster_memory_report());
         let extra=self.retention_above_grant().then(||self.trim_display_to_grant(scene.as_deref())).flatten();
         if self.victims_marked() {self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}
         if self.scene_tiers.display.used()>self.memory.retention_limit().saturating_add(self.scene_tiers.retiring.used())
-            && cache.as_deref_mut().is_some_and(scene::scale::Cache::release_stand_in) {self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));}
+            && cache.as_deref_mut().is_some_and(scene::scale::Cache::release_stand_in) {self.sync_display_report(scene.as_deref(),composition);}
         self.record_trim();
-        let trimmed=crate::residency::Batch::joined(trimmed.into_iter().chain(extra));
+        let trimmed=crate::residency::Batch::joined(scratch.into_iter().chain(trimmed).chain(overflow).chain(extra));
         if self.warm.is_none() {self.memory.carry_overdraft(self.scene_tiers.display.used());}
         self.answer_reclaim(reclaim,trimmed,encoder,scene.as_deref(),cache.as_deref());
     }
@@ -800,7 +816,7 @@ impl WgpuRasterizer {
         display.heap().reclaim(excess);
         let excess=excess.saturating_sub(display.heap().pending());
         let released=scene.filter(|_|excess!=0).and_then(|scene|scene.release_pages_by(excess));
-        if display.used()<before {self.memory.display.publish(self.display_memory_report(scene,self.composition_memory(scene)));}
+        if display.used()<before {let _=self.publish_display_report(self.display_memory_report(scene,self.composition_memory(scene)));}
         crate::residency::Batch::joined(display.heap().retiring().into_iter().chain(released))
     }
     fn record_trim(&self) {
@@ -814,6 +830,17 @@ impl WgpuRasterizer {
     fn trim_due(&self)->bool {
         let display=&self.scene_tiers.display;
         self.retention_above_grant() || display.used()>self.memory.retention_limit() && self.memory.trimmed.get().is_some_and(|[.., epoch]|epoch!=display.heap().epoch())
+    }
+    pub(crate) fn admit_within_grant(&self, tier: &Arc<crate::residency::Tier>, bytes: u64) -> Option<crate::residency::Reservation> {
+        if self.memory.stop().is_some() || self.memory.lent(self.raster_tiers.raster.used()) != 0 { return None; }
+        let display = &self.scene_tiers.display;
+        display.set_grant(self.memory.retention_ceiling());
+        let grant = display.grant();
+        let growth = self.scene_tiers.gpu.used().saturating_sub(self.memory.published_working.get());
+        let pinned = self.memory.display.published.get().pinned_gpu_bytes.saturating_add(growth);
+        if pinned.saturating_add(bytes) > grant { return None; }
+        let reservation = tier.admit_unevicted(crate::residency::Class::Refinement, bytes).ok()?;
+        (display.used() <= grant).then_some(reservation)
     }
     pub(crate) fn admit_display(&self,scene:Option<&scene::Scene>,class:crate::residency::Class,bytes:u64,allowance:crate::frame_demand::Allowance)->Result<crate::residency::Reservation,crate::residency::Blocked> {
         self.admit_tier(scene,&self.scene_tiers.display,class,bytes,allowance)
@@ -976,13 +1003,24 @@ impl WgpuRasterizer {
         [0,self.scene_tiers.windows.used().saturating_sub(cache.map_or(0,scene::scale::Cache::releasable_window_charges))
             .saturating_add(cache.map_or_else(||scene.map_or(0,|scene|scene.retained_scale_bytes()[1]),scene::scale::Cache::pinned_page_bytes))]
     }
+    fn publish_display_report(&self, report: MemoryReport) -> bool {
+        let published = self.memory.display.publish(report);
+        if published || self.memory.display.published.get() == report {
+            self.memory.published_working.set(self.scene_tiers.gpu.used());
+        }
+        published
+    }
+    fn sync_display_report(&self, scene: Option<&scene::Scene>, composition: [u64; 2]) {
+        self.memory.sync_report(Kind::Scene, self.display_memory_report(scene, composition));
+        self.memory.published_working.set(self.scene_tiers.gpu.used());
+    }
     pub(super) fn publish_memory(&self) { let _ = self.publish_memory_with(self.scene.as_deref(),self.scale_display.as_ref()); }
     fn publish_memory_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>) -> bool {
         let display_report = self.display_memory_report(scene,self.composition_with(scene,cache));
         if display_report.pinned_gpu_bytes < self.memory.display.published.get().pinned_gpu_bytes {
             self.memory.trimmed.set(None);
         }
-        let display = self.memory.display.publish(display_report);
+        let display = self.publish_display_report(display_report);
         let raster = self.memory.raster.publish(self.raster_memory_report());
         let staging = self.memory.staging.publish(self.staging_memory_report());
         display || raster || staging
@@ -1017,6 +1055,9 @@ impl WgpuRasterizer {
             self.preparation_memory(0);
         }
         self.memory_pass(|r| {
+            let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+            r.retire_display_resources(&mut encoder, true);
+            if encoder.has_work() { r.last_submission = encoder.submit(&r.queue); }
             let published = r.publish_memory_with(r.scene.as_deref(), r.scale_display.as_ref());
             let [floor, demand] = r.sample_demand();
             r.device.source_samples.maintain_demand(floor, demand);

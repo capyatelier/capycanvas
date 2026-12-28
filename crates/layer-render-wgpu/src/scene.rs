@@ -718,6 +718,10 @@ impl Scene {
     }
     pub fn pool_bytes(&self) -> u64 {self.pool.iter().map(|page|page.charge.bytes()).sum()}
     #[cfg(test)]
+    pub(crate) fn pool_views(&self) -> Vec<wgpu::TextureView> {self.pool.iter().map(|page|page.view.clone()).collect()}
+    #[cfg(test)]
+    pub(crate) fn any_scratch_occupied(&self) -> bool {self.used.iter().any(scratch::Usage::occupied)}
+    #[cfg(test)]
     pub(crate) fn walked_usage(&self)->Usage {
         let [results_ram,_,results_pinned]=self.object_results.walked_bytes();let [exact_ram,_,exact_pinned]=self.exact_object_results.walked_bytes();
         let working=(self.capacity*self.stride) as u64+32+self.effects.storage_bytes()+self.positions.storage_bytes()
@@ -1006,6 +1010,22 @@ impl Scene {
     fn reserve(&mut self, r: &WgpuRasterizer) -> Result<usize, GpuRasterError> {
         self.reserve_format(r, false)
     }
+    fn try_reserve_extra(&mut self, r: &WgpuRasterizer) -> Option<usize> {
+        if self.declaring { return None; }
+        let format = r.device.working_format();
+        let id = self.used.iter().enumerate()
+            .position(|(i, v)| !v.occupied() && self.pool[i].texture.format() == format)
+            .unwrap_or(self.pool.len());
+        if id == self.pool.len() {
+            let charge = r.admit_within_grant(&self.tiers.gpu, scratch_page_bytes(format))?.charge();
+            let mut page = r.create_page_surface(&self.tiers.gpu, "scene reusable tile");
+            page.charge = Arc::new(charge);
+            self.pool.push(page);
+            self.used.push(Default::default());
+        }
+        self.used[id].reserve();
+        Some(id)
+    }
     fn reserve_format(&mut self, r: &WgpuRasterizer, scalar: bool) -> Result<usize, GpuRasterError> {
         self.reserve_allocation(r,scalar,None)
     }
@@ -1049,11 +1069,16 @@ impl Scene {
     pub(crate) fn release_operation_scratch(&mut self) {self.operation_scratch.clear();}
     fn keep(&mut self, lease: scratch::Lease) -> usize { self.used[lease.index].keep(lease) }
     pub(super) fn trim_scratch(&mut self, keep: usize) -> Vec<PageSurface> {
+        self.trim_scratch_by(keep, u64::MAX)
+    }
+    pub(super) fn trim_scratch_by(&mut self, keep: usize, excess: u64) -> Vec<PageSurface> {
         if !self.jobs.is_empty() { return Vec::new(); }
-        let mut retired = Vec::new();
-        while self.pool.len() > keep && self.used.last().is_some_and(|usage| !usage.occupied()) {
-            retired.push(self.pool.pop().unwrap());
+        let (mut retired, mut freed) = (Vec::new(), 0u64);
+        while freed < excess && self.pool.len() > keep && self.used.last().is_some_and(|usage| !usage.occupied()) {
+            let page = self.pool.pop().unwrap();
             self.used.pop();
+            freed = freed.saturating_add(page.storage_bytes());
+            retired.push(page);
         }
         let views: Vec<_> = retired.iter().map(|page| page.view.clone()).collect();
         self.forget_bindings(&views);
@@ -3809,6 +3834,10 @@ impl<K: std::hash::Hash + Eq + Clone> RecentBindings<K> {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn any_key(&self, matches: impl Fn(&K) -> bool) -> bool {
+        self.entries.keys().any(matches)
     }
     pub(crate) fn forget(&mut self, matches: impl Fn(&K) -> bool) {
         self.entries.retain(|key, _| !matches(key));

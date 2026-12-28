@@ -70,6 +70,24 @@ fn scratch_cap_and_idle_trim_preserve_leased_pages_and_format_reuse() {
 }
 
 #[test]
+fn memory_pressure_leaves_the_scratch_a_cell_draws_with() {
+    let extent = [512; 2];
+    let doc = document_at(extent);
+    let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
+    crate::test_support::submit_settled(&mut r, packet(doc.scene(), extent));
+    let (mut scene, cache) = (r.scene.take().unwrap(), r.scale_display.take().unwrap());
+    let needed = cache.scratch_images();
+    for _ in 0..needed + 3 { scene.reserve(&r).unwrap(); }
+    scene.used.iter_mut().for_each(scratch::Usage::reset);
+    let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let (freed, retired) = r.retire_scratch_by(Some(&mut scene), Some(&cache), u64::MAX, &mut encoder);
+    assert!(freed > 0 && retired.is_some());
+    assert_eq!(scene.pool.len(), needed);
+    encoder.submit(&r.queue);
+    r.wait_idle().unwrap();
+}
+
+#[test]
 fn display_scratch_rejects_an_unadmitted_image_before_allocation() {
     let r = crate::memory::memory_tests::renderer(Default::default(),
         layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() }).unwrap();

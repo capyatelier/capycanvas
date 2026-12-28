@@ -90,6 +90,13 @@ impl CanvasRenderer for AttachedRenderer {
     fn submit_ready(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
         self.gpu()?.submit_ready(ready, packet)
     }
+    fn submit_when_ready(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>)
+        -> std::task::Poll<Result<(), Self::Error>> {
+        match self.0.as_mut() {
+            Some(gpu) => gpu.submit_when_ready(packet, preview),
+            None => std::task::Poll::Ready(Err(GpuRasterError::AdapterUnavailable)),
+        }
+    }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.0.as_mut()?.take_refused_stroke() }
     fn can_capture_raster(&self) -> bool {
         self.0.as_ref().is_none_or(|gpu| gpu.can_capture_raster())

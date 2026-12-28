@@ -342,12 +342,12 @@ impl Cache {
         let workspace=self.cohort.workspace(&r.source_tiles.borrow(),stream.steps.iter().map(|step|&step.native));
         let writes=stream.scratch();
         let pooled=if tiled {[scratch[0].max(writes[0]),scratch[1].max(writes[1])]}else {writes};
-        let shortfall=|scene:&Scene|pooled.into_iter().enumerate().map(|(scalar,count)| {
+        let shortfall=|scene:&Scene,pooled:[usize;2]|pooled.into_iter().enumerate().map(|(scalar,count)| {
             let format=if scalar==0 {r.device.working_format()}else {r.device.scalar_format()};
             let available=scene.used.iter().enumerate().filter(|(index,used)|!used.occupied() && scene.pool[*index].texture.format()==format).count();
             count.saturating_sub(available) as u64*super::super::scratch_page_bytes(format)
         }).sum::<u64>();
-        let scratch_bytes=shortfall(scene)+if tiled {0}else {
+        let display_scratch=if tiled {0}else {
             let available=self.used.iter().enumerate().filter(|(index,used)|!used.occupied() && self.output[*index].plan.size==plan.size).count();
             scratch[0].saturating_sub(available) as u64*plan.size.map(u64::from).into_iter().product::<u64>()*16
         };
@@ -355,6 +355,7 @@ impl Cache {
         let (mut held,mut missing,mut bytes)=self.pages.lock().unwrap().reserve_inputs(&keys.into_iter().collect::<Vec<_>>());
         let native_bytes=native.additional_bytes(&r.source_tiles.borrow())+workspace;
         let display=&r.scene_tiers.display;
+        let scratch_bytes=shortfall(scene,pooled)+display_scratch;
         let wanted=(native_bytes+bytes+scratch_bytes).saturating_sub(display.headroom(class).min(display.grant().saturating_sub(display.used())));
         let mut recycled=Vec::new();
         if wanted!=0 && bytes!=0 {
@@ -470,11 +471,12 @@ impl Cache {
         };
         let mut waiting=None;
         let yields=|r:&WgpuRasterizer|class!=Class::Authored && r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.awaits(Class::Authored));
-        let (mut batch,mut batch_jobs,mut batch_source_jobs,mut unit_ends)=(Vec::<(usize,Unit,[u32;2],u64)>::new(),Vec::new(),Vec::new(),Vec::<usize>::new());
+        let (mut batch,mut batch_jobs,mut batch_source_jobs,mut unit_ends,mut batch_stamps)=(Vec::<(usize,Unit,[u32;2],u64)>::new(),Vec::new(),Vec::new(),Vec::<usize>::new(),StampReduceBatch::default());
         let mut placed=None;
         let mut flush=|cache:&mut Self,scene:&mut Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
                    batch:&mut Vec<(usize,Unit,[u32;2],u64)>,batch_jobs:&mut Vec<Job>,batch_source_jobs:&mut Vec<std::ops::Range<usize>>,
-                   unit_ends:&mut Vec<usize>,index:&mut usize|->Result<(),GpuRasterError> {
+                   unit_ends:&mut Vec<usize>,batch_stamps:&mut StampReduceBatch,index:&mut usize|->Result<(),GpuRasterError> {
+            batch_stamps.flush(batch_jobs,Some(unit_ends));
             if batch.is_empty() {return Ok(());}
             #[cfg(test)]
             crate::scene::sources::assert_reading("job encoding");
@@ -526,7 +528,7 @@ impl Cache {
                     Ok(ready)=>ready,
                     Err(error)=>{
                         stream.steps[index].acquired=Some(accepted);
-                        let _=flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index);
+                        let _=flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index);
                         return Err(error);
                     },
                 };
@@ -543,7 +545,9 @@ impl Cache {
                 }
                 let (page,bytes)=(stream.steps[index].page,stream.steps[index].bytes);
                 let reads=r.metrics.display_reduction_reads;
-                let (mut unit,mut suffix_flush)=(Unit::default(),false);
+                let (mut unit,mut suffix_flush,mut step_lease)=(Unit::default(),false,None);
+                let single_write=stream.steps[index].writes.len()==1;
+                if !single_write {batch_stamps.flush(&mut batch_jobs,Some(&mut unit_ends));}
                 let recorded=(|| {
                     {
                         #[cfg(test)]
@@ -554,41 +558,48 @@ impl Cache {
                             budget.begin_source(class);
                             let image=self.pages.lock().unwrap().allocated(&write.key,class).ok_or(GpuRasterError::Invariant("a streamed source write has no admitted page"))?;
                             unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),write.region,pages::Accuracy::Display,write_level)?);
-                            scene.record_write(r,packet,write,&image,&mut unit,&mut accepted)?;
+                            let mut pending=single_write.then_some(StreamStamps {batch:&mut batch_stamps,jobs:&mut batch_jobs,unit_ends:&mut unit_ends,lease:&mut step_lease});
+                            scene.record_write(r,packet,write,&image,&mut unit,&mut accepted,pending.as_mut())?;
                         }
                     }
                     let (prefix_flush,post_flush)=scene.ordered_flush_flags();
                     suffix_flush=post_flush;
                     if prefix_flush && !batch.is_empty() {
-                        flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+                        flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index)?;
                     }
                     unit.ready(scene,r,encoder,0,class)
                 })();
                 match recorded {
                     Ok(true)=>{
                         budget.spend((r.metrics.display_reduction_reads-reads).max(u64::from(PAGE_SIZE).pow(2)));
+                        let defer=!suffix_flush && step_lease.is_some()
+                            && matches!(scene.jobs.last(),Some(Job::Reduce {..}))
+                            && scene.jobs[..scene.jobs.len()-1].iter().all(|job|matches!(job,Job::StampResolve(_)|Job::DecodedTile(_)));
+                        if defer {batch_stamps.defer_trailing(&mut scene.jobs,step_lease.take().unwrap());}
                         let base=batch_jobs.len();
                         batch_jobs.append(&mut scene.jobs);
                         batch_source_jobs.extend(scene.source_jobs.drain(..).map(|range|range.start+base..range.end+base));
                         unit.sources=accepted;batch.push((index,unit,page,bytes));unit_ends.push(batch_jobs.len());
                         index+=1;progressed=true;
-                        if suffix_flush {flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;}
+                        if suffix_flush || step_lease.is_some() {flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index)?;}
+                        drop(step_lease);
                     },
                     other=>{
+                        drop(step_lease);
                         scene.discard_unencoded_jobs();
                         stream.steps[index].acquired=Some(accepted);
                         match other {
                             Ok(false)=>{
                                 let err=if stream.steps[index].acquired.as_ref().is_some_and(|a|a.failure(r).is_some()) {GpuRasterError::NotPublished}else {GpuRasterError::NotReady};
-                                flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+                                flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index)?;
                                 waiting=Some(stopped(scene,r,err));index+=1;
                             },
                             Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished|GpuRasterError::Waiting(_)))=>{
-                                flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+                                flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index)?;
                                 return Ok(Some(stopped(scene,r,error)));
                             },
                             Err(error)=>{
-                                let _=flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index);
+                                let _=flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index);
                                 return Err(error);
                             },
                             Ok(true)=>unreachable!(),
@@ -596,7 +607,7 @@ impl Cache {
                     },
                 }
             }
-            flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+            flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut batch_stamps,&mut index)?;
             let mut ahead=stream.steps.iter().map_while(|step|step.acquired.as_ref().map(|_|step.bytes)).sum::<u64>()+self.paired.iter().map(|pair|pair.bytes).sum::<u64>();
             let mut credit=stream.cohort.spare_credit(&r.source_tiles.borrow(),stream.steps.iter().filter(|step|step.acquired.is_none()).map(|step|&step.native));
             for (index,step) in stream.steps.iter_mut().enumerate().skip_while(|(_,step)|step.acquired.is_some()) {
@@ -633,8 +644,11 @@ impl Cache {
             self.pages.lock().unwrap().get(&input,region,pages::Accuracy::Display,plan_level,class).map(|image|(input,image))
         });
         let (phase,material)=(source.phase,source.watercolor.is_some() && source.raw_material);
+        let stamp_eligible=derived.is_none() && matches!(id,SourceTarget::Paint(_)) && phase==[0;2]
+            && source.watercolor.is_none() && r.stamp_overlay_touches(id,coordinate);
+        let stamp_scratch=stamp_eligible && (plan_level>2 || source.tone!=0);
         let scratch=if derived.is_some() {[0,0]}else if matches!(id,SourceTarget::Coverage(_)) {[0,usize::from(phase!=[0;2])]}
-            else {[usize::from(phase!=[0;2])*2+usize::from(source.watercolor.is_some())*(1+super::super::WATERCOLOR_STENCIL.len())+usize::from(material)*12,0]};
+            else {[usize::from(phase!=[0;2])*2+usize::from(source.watercolor.is_some())*(1+super::super::WATERCOLOR_STENCIL.len())+usize::from(material)*12+usize::from(stamp_scratch),0]};
         let mut native=super::super::sources::Inputs::default();
         native.source_placement(id,scene.reduced_placement(packet,id,phase))?;
         if derived.is_none() {
@@ -642,7 +656,7 @@ impl Cache {
             let declaration=super::super::sources::Declaration::scene(expected,Some(encoder.submission()));
             native=scene.declare(r,native,declaration,|scene,r,accepted| {
                 let output=scene.reserve(r)?;let output=scene.pool[output].view.clone();
-                scene.reduce_source(r,packet,id,key.plan(),&output,coordinate,accepted)
+                scene.reduce_source(r,packet,id,key.plan(),&output,coordinate,accepted,None)
             })?;
         }
         Ok(SourceWrite {id,plan,coordinate,region,key,derived,native,scratch})
@@ -685,7 +699,7 @@ impl Cache {
             let result=(|| {
                 #[cfg(test)]
                 let _record=crate::scene::sources::record_reads(&sources);
-                scene.record_write(r,packet,&write,&image,&mut unit,&mut sources)?;
+                scene.record_write(r,packet,&write,&image,&mut unit,&mut sources,None)?;
                 unit.ready(scene,r,encoder,start,class)
             })();
             unit.sources=sources;unit.sources.check_unit(handle.input_unit())?;
@@ -716,6 +730,57 @@ impl Cache {
         let mut pages=self.pages.lock().unwrap();
         for handle in handles {pages.finish_inputs(&handle);}
         Ok(prepared)
+    }
+}
+
+pub(crate) const STAMP_REDUCE_SCRATCH_LIMIT: usize = 16;
+
+#[derive(Default)]
+struct StampReduceBatch {
+    entries: Vec<(scratch::Lease, Job)>,
+}
+pub(super) struct StreamStamps<'a> {
+    batch: &'a mut StampReduceBatch,
+    jobs: &'a mut Vec<Job>,
+    unit_ends: &'a mut Vec<usize>,
+    lease: &'a mut Option<scratch::Lease>,
+}
+impl StampReduceBatch {
+    fn matches(&self, output: &wgpu::TextureView, rect: PixelRect, limit: usize) -> bool {
+        let Some((_, first)) = self.entries.first() else { return true; };
+        if self.entries.len() >= limit { return false; }
+        let Job::Reduce { output: held, .. } = first else { return false; };
+        *held == *output
+            && self.entries.iter().all(|(_, job)| job.material_write().is_none_or(|(_, r)| r.intersect(rect).is_empty()))
+    }
+    fn acquire(
+        &mut self, scene: &mut Scene, r: &WgpuRasterizer, output: &wgpu::TextureView, rect: PixelRect,
+        flush_into: Option<(&mut Vec<Job>, &mut Vec<usize>)>,
+    ) -> Result<scratch::Lease, GpuRasterError> {
+        if !self.entries.is_empty() {
+            if self.matches(output, rect, STAMP_REDUCE_SCRATCH_LIMIT)
+                && let Some(slot) = scene.try_reserve_extra(r)
+            {
+                return Ok(scene.own(slot));
+            }
+            match flush_into {
+                Some((jobs, ends)) => { self.flush(jobs, Some(ends)); }
+                None => { self.flush(&mut scene.jobs, None); }
+            }
+        }
+        let slot = scene.reserve(r)?;
+        Ok(scene.own(slot))
+    }
+    fn defer_trailing(&mut self, jobs: &mut Vec<Job>, lease: scratch::Lease) {
+        if matches!(jobs.last(), Some(Job::Reduce { .. })) {
+            self.entries.push((lease, jobs.pop().unwrap()));
+        }
+    }
+    fn flush(&mut self, jobs: &mut Vec<Job>, unit_ends: Option<&mut Vec<usize>>) -> bool {
+        if self.entries.is_empty() { return false; }
+        jobs.extend(self.entries.drain(..).map(|(_, job)| job));
+        if let Some(ends) = unit_ends { ends.push(jobs.len()); }
+        true
     }
 }
 
@@ -754,16 +819,18 @@ impl Scene {
         let overrides=match output {scene::Output::Source(id)=>[(id,self.raw_placement(Default::default(),PixelRect::full(packet.scene.target_extent(id)),packet.scene.target_offset(id)))].into(),_=>Default::default()};
         Ok(crate::scene::sources::Inputs::placed(crate::scene::sources::PlacementSet::new(self.placement_frame.clone(),overrides)))
     }
+    #[expect(clippy::too_many_arguments,reason="A source write optionally coordinates its stamp reduction with a shared stream batch")]
     fn record_write(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,write:&SourceWrite,image:&pages::Held,unit:&mut Unit,
-        accepted:&mut crate::scene::sources::AcceptedInputs,
+        accepted:&mut crate::scene::sources::AcceptedInputs,pending:Option<&mut StreamStamps<'_>>,
     )->Result<(),GpuRasterError> {
         unit.reads.push(image.clone());
         let SourceWrite {id,plan,coordinate,region,..}=*write;
         let Some((_,input))=&write.derived else {
-            self.reduce_source(r,packet,id,image.plan,&image.view,coordinate,accepted)?;
+            self.reduce_source(r,packet,id,image.plan,&image.view,coordinate,accepted,pending)?;
             if matches!(id,SourceTarget::Paint(_)) {unit.updates.push((id,1));}
             return Ok(());
         };
+        if let Some(stream)=pending {stream.batch.flush(stream.jobs,Some(stream.unit_ends));}
         let plan_level = plan.level as u32;
         let input_level = input.plan.level as u32;
         let valid=self.scale_sources.entries[&id].valid_extent(plan_level);
@@ -779,13 +846,16 @@ impl Scene {
         unit.reads.push(input.clone());
         Ok(())
     }
-    #[expect(clippy::too_many_arguments,reason="A source page reduction keeps its plan, output and coordinate explicit")]
+    #[expect(clippy::too_many_arguments,reason="A source page reduction keeps its plan, output, coordinate and optional stamp batch explicit")]
     fn reduce_source(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,id:SourceTarget,plan:display_mips::Plan,output:&wgpu::TextureView,coordinate:[u32;2],
-        accepted:&mut crate::scene::sources::AcceptedInputs,
+        accepted:&mut crate::scene::sources::AcceptedInputs,pending:Option<&mut StreamStamps<'_>>,
     )->Result<(),GpuRasterError> {
         let handle=packet.scene.source_owner(id).unwrap();
-        if matches!(id,SourceTarget::Paint(_)) {self.reduce_color_pages(r,packet,handle,plan,output,&[coordinate],None,[0;2],&BTreeMap::new(),None,accepted)?;}
-        else {let (mask,coverage)=packet.scene.mask(handle).unwrap();self.reduce_mask_pages(r,mask,coverage,plan,output,&[coordinate],[0;2],accepted)?;}
+        if matches!(id,SourceTarget::Paint(_)) {self.reduce_color_pages(r,packet,handle,plan,output,&[coordinate],None,[0;2],&BTreeMap::new(),None,accepted,pending)?;}
+        else {
+            if let Some(stream)=pending {stream.batch.flush(stream.jobs,Some(stream.unit_ends));}
+            let (mask,coverage)=packet.scene.mask(handle).unwrap();self.reduce_mask_pages(r,mask,coverage,plan,output,&[coordinate],[0;2],accepted)?;
+        }
         Ok(())
     }
 
@@ -820,12 +890,14 @@ impl Scene {
     }
     /// Reduce `missing` pages of a layer's levels, or of `placement` of it,
     /// into `output`, whose `plan` lies `shift` pixels before the pages.
-    #[expect(clippy::too_many_arguments, reason = "Color reduction keeps source placement, missing pages, and GPU output bindings explicit")]
+    #[expect(clippy::too_many_arguments, reason = "Color reduction keeps source placement, missing pages, GPU output bindings and optional stamp batch explicit")]
     pub(super) fn reduce_color_pages(
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, handle: OccurrenceHandle, plan: display_mips::Plan,
         output: &wgpu::TextureView, missing: &[[u32; 2]], placement: Option<&super::super::placement::Placement>, shift: [i64; 2],
         stale: &BTreeMap<[u32; 2], PixelRect>, slot_masks: Option<&BTreeMap<[u32; 2], u16>>,
-     accepted:&mut crate::scene::sources::AcceptedInputs) -> Result<PixelRect, GpuRasterError> {
+        accepted: &mut crate::scene::sources::AcceptedInputs,
+        mut pending: Option<&mut StreamStamps<'_>>,
+    ) -> Result<PixelRect, GpuRasterError> {
         let level = plan.level as u32;
         let id = packet.scene.source_target(handle).unwrap();
         let held=if placement.is_none() {Some(accepted.placement(id)?)}else {None};
@@ -835,11 +907,17 @@ impl Scene {
         let blend_space = if placement.is_some() { packet.blend_space } else { self.scale_sources.entries[&id].blend_space };
         let tone = crate::color_tone(packet.scene, id);
         let phased = geometry.packet(packet);
+        let mut local_stamps = StampReduceBatch::default();
+        let flush_pending = |local: &mut StampReduceBatch, pending: &mut Option<&mut StreamStamps<'_>>, jobs: &mut Vec<Job>| {
+            if let Some(stream) = pending.as_deref_mut() { stream.batch.flush(stream.jobs, Some(stream.unit_ends)); }
+            else { local.flush(jobs, None); }
+        };
         let mut changed = PixelRect::EMPTY;
         for &tile in missing {
             if placement.is_none() && phase != [0; 2] && r.watercolor_style(id).is_none()
                 && !r.has_stamp_overlay(id)
                 && let Some((region, reads)) = self.reduce_shifted_page(r, packet.scene, id, plan, output, tile, phase, shift, extent, blend_space, tone, stale.get(&tile).copied(), accepted)? {
+                flush_pending(&mut local_stamps, &mut pending, &mut self.jobs);
                 changed = changed.union(region);
                 r.metrics.display_reduction_reads += reads;
                 continue;
@@ -875,6 +953,7 @@ impl Scene {
                 )
                 && !(r.preview_contribution && r.has_preview_layer(id))
             {
+                flush_pending(&mut local_stamps, &mut pending, &mut self.jobs);
                 let [base, _] = self.color_inputs(r, packet.scene, id, tile, accepted)?;
                 let perceptual = blend_space == layer_core::BlendSpace::Perceptual;
                 let slot_mask = if level > 0 {
@@ -934,23 +1013,53 @@ impl Scene {
                     continue;
                 }
             }
-            let (source, base, input_level, over, empty) = if placement.is_some() || phase != [0; 2] || wet_nearby
-                || stamp_touches || (r.preview_contribution && r.has_preview_layer(id)) {
-                let (color, flow, pigment) = match &placement {
-                    Some(_) => { let (page, pigment) = self.placed_material_inputs(r, packet, handle, geometry, tile, accepted)?; (page, None, pigment) }
-                    None if phase != [0; 2] && r.watercolor_style(id).is_some() =>
-                        (self.paint_tile(r, phased, handle, geometry, tile, accepted)?, None, r.empty_view.clone()),
-                    None if phase != [0; 2] => { let (color, flow) = self.placed_color(r, packet.scene, id, geometry, tile, accepted)?; (color, flow, r.empty_view.clone()) }
-                    None => (self.local_color_tile(r, packet, handle, material, tile, accepted)?, None, r.empty_view.clone()),
+            let mut stamp_lease = None;
+            let mut stamp_resolved = false;
+            let (source, base, input_level, over, empty) = if level > 2 && placement.is_none() && phase == [0; 2] && !wet_nearby && stamp_touches {
+                let out_rect = PixelRect::new(origin[0] + low[0], origin[1] + low[1], origin[0] + high[0], origin[1] + high[1]);
+                let lease = match pending.as_deref_mut() {
+                    Some(stream) => stream.batch.acquire(self, r, output, out_rect, Some((stream.jobs, stream.unit_ends)))?,
+                    None => local_stamps.acquire(self, r, output, out_rect, None)?,
                 };
-                scratch = [Some(color), flow];
-                match flow {
-                    Some(flow) => (self.pool[flow].view.clone(), self.pool[color].view.clone(), 0, true, false),
-                    None => (self.pool[color].view.clone(), pigment, 0, false, false),
+                let [base, _] = self.color_inputs(r, packet.scene, id, tile, accepted)?;
+                let [rx0, ry0] = [low[0] * side, low[1] * side];
+                let [rx1, ry1] = [(high[0] * side).min(valid.width()), (high[1] * side).min(valid.height())];
+                let scratch_view = self.pool[lease.index].view.clone();
+                let region = crate::stamp::ResolveRegion {
+                    src_origin: [rx0, ry0],
+                    out_origin: [rx0, ry0],
+                    size: [rx1 - rx0, ry1 - ry0],
+                    valid_size: [valid.width(), valid.height()],
+                    reduce_shift: 0,
+                    reduce_perceptual: false,
+                    slot_mask: 0xffff,
+                };
+                stamp_resolved = self.resolve_stamp_region_into(r, id, tile, base.as_ref().map(|b| &b.view), &scratch_view, 0, region)?;
+                if !stamp_resolved {
+                    self.jobs.push(Job::Clear(scratch_view.clone(), wgpu::Color::TRANSPARENT));
                 }
+                stamp_lease = Some(lease);
+                (scratch_view, r.empty_view.clone(), 0, false, false)
             } else {
-                let inputs = self.page_inputs(r, packet.scene, id, tile, accepted)?;
-                (inputs.source, inputs.base, inputs.level, inputs.over, inputs.empty)
+                flush_pending(&mut local_stamps, &mut pending, &mut self.jobs);
+                if placement.is_some() || phase != [0; 2] || wet_nearby
+                    || stamp_touches || (r.preview_contribution && r.has_preview_layer(id)) {
+                    let (color, flow, pigment) = match &placement {
+                        Some(_) => { let (page, pigment) = self.placed_material_inputs(r, packet, handle, geometry, tile, accepted)?; (page, None, pigment) }
+                        None if phase != [0; 2] && r.watercolor_style(id).is_some() =>
+                            (self.paint_tile(r, phased, handle, geometry, tile, accepted)?, None, r.empty_view.clone()),
+                        None if phase != [0; 2] => { let (color, flow) = self.placed_color(r, packet.scene, id, geometry, tile, accepted)?; (color, flow, r.empty_view.clone()) }
+                        None => (self.local_color_tile(r, packet, handle, material, tile, accepted)?, None, r.empty_view.clone()),
+                    };
+                    scratch = [Some(color), flow];
+                    match flow {
+                        Some(flow) => (self.pool[flow].view.clone(), self.pool[color].view.clone(), 0, true, false),
+                        None => (self.pool[color].view.clone(), pigment, 0, false, false),
+                    }
+                } else {
+                    let inputs = self.page_inputs(r, packet.scene, id, tile, accepted)?;
+                    (inputs.source, inputs.base, inputs.level, inputs.over, inputs.empty)
+                }
             };
             changed=changed.union(PixelRect::new(valid.min_x()+low[0]*side,valid.min_y()+low[1]*side,
                 (valid.min_x()+high[0]*side).min(valid.max_x()),(valid.min_y()+high[1]*side).min(valid.max_y())));
@@ -976,9 +1085,17 @@ impl Scene {
             let reads = if values[7] & 4 != 0 { 0 } else { values[6].pow(2) * (1 + (values[7] & 1) + (values[7] >> 7 & 1)) };
             r.metrics.display_reduction_reads += u64::from(size[0] * size[1] * reads);
             let sources = [source, base, r.empty_view.clone(), r.empty_view.clone()];
-            self.jobs.push(Job::Reduce { output: output.clone(), sources, values, size, kernel: Reduction::Pages, format:output.texture().format() });
+            self.jobs.push(Job::Reduce { output: output.clone(), sources, values, size, kernel: Reduction::Pages, format: output.texture().format() });
+            if let Some(lease) = stamp_lease {
+                match pending.as_deref_mut() {
+                    Some(stream) => *stream.lease = Some(lease),
+                    None if stamp_resolved => local_stamps.defer_trailing(&mut self.jobs, lease),
+                    None => {}
+                }
+            }
             for slot in scratch.into_iter().flatten() { self.free(slot); }
         }
+        local_stamps.flush(&mut self.jobs, None);
         Ok(changed)
     }
     fn has_page_preview(r:&WgpuRasterizer,id:SourceTarget,c:[u32;2])->bool {
@@ -1330,13 +1447,13 @@ mod replacement_tests {
                 let declaration=super::super::super::sources::Declaration::scene(expected.clone(),Some(encoder.submission()));
                 let inputs=scene.declare(&mut renderer,Default::default(),declaration,|scene,r,accepted| {
                     let output=scene.reserve(r)?;let output=scene.pool[output].view.clone();
-                    scene.reduce_color_pages(r,frame,handle,parent.plan(),&output,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),None,accepted).map(drop)
+                    scene.reduce_color_pages(r,frame,handle,parent.plan(),&output,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),None,accepted,None).map(drop)
                 }).unwrap();
                 assert!(cache.accept_working(&mut scene,&mut renderer,interest,vec![(parent.clone(),area)],inputs,[16,0],plan,true,crate::residency::Class::Visible,crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,None,Default::default(),&mut encoder).unwrap().is_ok(),"{name}: real native parent must be accepted");
                 let image=cache.pages.lock().unwrap().claim(&renderer,parent.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap();
                 let mut inputs=cache.pages.lock().unwrap().take_fixture_inputs(&parent,area,input_level);
                 let _record=crate::scene::sources::record_reads(&inputs);
-                scene.reduce_color_pages(&mut renderer,frame,handle,image.plan,&image.view,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),None,&mut inputs).map(drop)
+                scene.reduce_color_pages(&mut renderer,frame,handle,image.plan,&image.view,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),None,&mut inputs,None).map(drop)
             }else {
                 crate::test_support::prepare_raster(&mut renderer,|r| {
                     {let mut work=crate::test_support::work(false);cache.prepare_source(&mut scene,r,frame,&mut encoder,id,SourceRequest {

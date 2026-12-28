@@ -1917,20 +1917,36 @@ impl WgpuRasterizer {
         self.retire_scratch(scene.as_deref_mut(),cache.as_mut(),encoder);
         self.scene=scene;self.scale_display=cache;
     }
-    pub(crate) fn retire_scratch(&self,scene:Option<&mut scene::Scene>,cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder) {
-        let keep=cache.as_ref().filter(|_|self.warm.is_none()).map_or(0,|cache|cache.scratch_images());
-        let mut pages=scene.map_or_else(Vec::new,|scene|scene.trim_scratch(keep));
+    fn scratch_floor(&self,cache:Option<&scene::scale::Cache>)->usize {cache.filter(|_|self.warm.is_none()).map_or(0,scene::scale::Cache::scratch_images)}
+    pub(crate) fn retire_scratch(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder)->Option<residency::Batch> {
+        let keep=self.scratch_floor(cache.as_deref());
+        let pages=scene.map_or_else(Vec::new,|scene|scene.trim_scratch(keep));
         let images=cache.map_or_else(Vec::new,|cache|cache.trim_scratch(self.warm.is_some()));
+        self.retire_scratch_surfaces(pages,images,encoder).1
+    }
+    pub(crate) fn retire_scratch_by(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&scene::scale::Cache>,excess:u64,encoder:&mut submission::CommandEncoder)->(u64,Option<residency::Batch>) {
+        let keep=self.scratch_floor(cache);
+        let pages=scene.map_or_else(Vec::new,|scene|scene.trim_scratch_by(keep,excess));
+        self.retire_scratch_surfaces(pages,Vec::new(),encoder)
+    }
+    fn retire_scratch_surfaces(&mut self,mut pages:Vec<PageSurface>,images:Vec<scene::Image>,encoder:&mut submission::CommandEncoder)->(u64,Option<residency::Batch>) {
+        if !pages.is_empty() {
+            let views: Vec<_> = pages.iter().map(|page| page.view.clone()).collect();
+            self.stamp.forget_resolve_views(&views);
+        }
         let bytes=pages.iter().map(PageSurface::storage_bytes).sum::<u64>()
             +images.iter().map(scene::Image::bytes).sum::<u64>();
-        if bytes!=0 {
-            let retirement=self.retired_display_bytes.charge(bytes);
-            pages.iter_mut().for_each(PageSurface::discharge);
-            let charge=DisplayRetirement {_charge:retirement,
-                #[cfg(not(target_arch="wasm32"))] _scratch:(pages,images)};
-            #[cfg(target_arch="wasm32")] drop((pages,images));
-            encoder.retire(charge);
-        }
+        if bytes==0 {return (0,None);}
+        let retirement=self.retired_display_bytes.charge(bytes);
+        let retiring=self.scene_tiers.retiring.charge(bytes);
+        pages.iter_mut().for_each(PageSurface::discharge);
+        let charge=DisplayRetirement {_charge:retirement,
+            #[cfg(not(target_arch="wasm32"))] _scratch:(pages,images)};
+        #[cfg(target_arch="wasm32")] drop((pages,images));
+        let search=residency::Search::open([]);
+        encoder.retain_resources();
+        encoder.retire((charge,retiring,search.hold()));
+        (bytes,Some(search.seal()))
     }
     pub fn active_document(&self) -> Option<(u64, layer_core::PortableId)> { self.presentation.document }
     pub fn has_presentable_frame(&self) -> bool { self.presentation_page(None).is_some() }
@@ -4409,6 +4425,17 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn submit_ready(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
         self.submit_ready_at(ready, packet, web_time::Instant::now())
+    }
+    fn submit_when_ready(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>)
+        -> std::task::Poll<Result<(), Self::Error>> {
+        match self.submission_turn(packet, preview) {
+            layer_render::SubmissionTurn::Ready(ready) => std::task::Poll::Ready(self.submit_ready(ready, packet)),
+            layer_render::SubmissionTurn::Held => std::task::Poll::Pending,
+            layer_render::SubmissionTurn::Refused(refusal, error) => {
+                if Self::is_memory_refusal(&error) { self.refusals.push_back(refusal); }
+                std::task::Poll::Ready(Err(error))
+            }
+        }
     }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refusals.pop_front() }
     fn has_pending_submission(&self) -> bool { self.settling.is_some() || self.wash_work.is_some() }
