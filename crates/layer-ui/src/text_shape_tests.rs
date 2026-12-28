@@ -605,3 +605,26 @@ fn a_picked_text_is_not_called_a_path() {
     assert_eq!(ToolVariant::Command { command: CommandId::Move }.label_in(&s.state), "Select paths");
     assert!(s.command(CommandId::ScaleOutlineWidths).enabled);
 }
+
+#[test]
+fn words_in_an_imported_shape_stay_in_it_when_edited() {
+    use layer_core::authored::{text::{Frame, FrameKind, Operand, Padding, Region}, vector::{Anchor, AnchorKind, FillRule, PathGeometry, Subpath}};
+    let mut s = finished_text("Sea house", TextFlow::Horizontal);
+    let corners = [[150., 0.], [300., 250.], [0., 250.]].map(|at| Anchor::new(at, [0.; 2], [0.; 2], AnchorKind::CORNER));
+    let geometry = Arc::new(PathGeometry::new(vec![Subpath::new(&corners, true)]).unwrap());
+    let operand = Operand::Owned { geometry, rule: FillRule::NonZero, transform: Default::default() };
+    as_picture(&mut s, Frame::area(vec![Region { operands: Box::from([operand]), padding: Padding::Edges([0.; 4]) }]), [0., 0., 300., 250.]);
+    let (layer, item, ..) = saved_texts(&s).remove(0);
+    s.edit_text(layer, item, None).unwrap();
+    lay_out(&mut s);
+    write(&mut s, " by the bay");
+    text(&mut s, TextAction::Done);
+    let (_, _, story, result) = saved_texts(&s).remove(0);
+    let edited = shaped_text(&s);
+    let TextState::Editable { frame, .. } = edited.state() else { panic!("no words") };
+    assert_eq!((&*story.text, frame.kind, result.fragments.len()), ("Sea house by the bay", FrameKind::Area, 2));
+    for letter in &result.clusters {
+        let ([x, y], [along, _]) = (letter.origin, letter.advance);
+        assert!(x >= 150. - 0.6 * y && x + along <= 150. + 0.6 * y, "{:?} leaves the shape", letter.origin);
+    }
+}

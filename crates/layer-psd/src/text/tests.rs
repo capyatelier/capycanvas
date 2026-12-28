@@ -346,7 +346,7 @@ fn photoshop_text_saved_again_untouched_keeps_its_data() {
 }
 
 #[test]
-fn text_in_a_shape_keeps_the_shape_and_says_it_cannot_be_retyped() {
+fn text_in_a_shape_keeps_the_shape_and_says_its_lines_may_change() {
     let corners = [[20.0, 0.0], [40.0, 30.0], [0.0, 30.0], [20.0, 0.0]];
     let sides = corners.windows(2).map(|side| [side[0], side[0], side[1], side[1]]).collect();
     let text = TypeText { shape: TypeShape::Area(sides), bounds: [0.0, 0.0, 40.0, 30.0], ..words("In a tent") };
