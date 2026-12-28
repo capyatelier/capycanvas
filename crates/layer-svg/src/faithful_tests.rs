@@ -361,6 +361,13 @@ const ROWS: &[Row] = &[
         ..EMPTY
     },
     Row {
+        file: "large effect in a large effect",
+        drawing: r##"<filter id="in" x="-2000%" y="-2000%" width="4000%" height="4000%"><feOffset dx="-60"/></filter><filter id="down" x="-2000%" y="-2000%" width="4000%" height="4000%"><feOffset dy="10"/></filter><g filter="url(#in)"><rect x="210" y="30" width="40" height="30" filter="url(#down)"/></g>"##,
+        notes: &["ShapeAsPixels"],
+        places: &[[150.0, 40.0, 190.0, 70.0]],
+        ..EMPTY
+    },
+    Row {
         file: "shadow named in a style element",
         drawing: r##"<style>@import url("https://fonts.example/css2?family=A:wght@300;400&amp;display=swap"); /* { */ :root /* far, */ {--far:drop-shadow(20px 10px 0 #000)} .b, /* c, */ g /* { */ [id="c,d"]{--near:0;filter:var(--far)}</style><g><rect id="c,d" x="40" y="30" width="80" height="30"/><path d="M150 5H160V15Z"/></g>"##,
         notes: &["ShapeAsPixels"],
@@ -615,4 +622,28 @@ fn a_preview_shows_a_turned_shape_where_the_drawing_does() {
         [x, y, x + 1.0, y + 1.0]
     });
     assert_eq!(ink.reduce(united), Some([45.0, 15.0, 75.0, 95.0]));
+}
+
+#[test]
+fn a_large_effect_is_worked_out_only_around_the_canvas() {
+    use resvg::{tiny_skia::{IntRect, Pixmap, Transform}, usvg::{Rect, Tree}};
+    let limits = SvgImportLimits::default();
+    let read = |xml: &str| crate::raster::usvg_tree(xml, &limits, &Arc::default()).unwrap();
+    let painted = |tree: &Tree, around: u16| {
+        let mut picture = Pixmap::new(200 + 2 * u32::from(around), 120 + 2 * u32::from(around)).unwrap();
+        resvg::render(tree, Transform::from_translate(around.into(), around.into()), &mut picture.as_mut());
+        picture.clone_rect(IntRect::from_xywh(around.into(), around.into(), 200, 120).unwrap()).unwrap()
+    };
+    let shadow = r##"<feGaussianBlur in="SourceAlpha" stdDeviation="3"/><feOffset dx="9" dy="5" result="far"/><feFlood flood-color="#264" x="10" y="10"/><feComposite in2="far" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>"##;
+    let outline = r##"<feMorphology operator="dilate" radius="3"/>"##;
+    for (steps, inner, place) in [(shadow, "", ""), (shadow, outline, "matrix(.48 .64 -.96 .72 60 -30)"), (outline, shadow, "translate(60 20)")] {
+        let area = r#"x="-300%" y="-300%" width="700%" height="700%""#;
+        let nested = if inner.is_empty() { String::new() } else { format!(r##"<filter id="n" {area}>{inner}</filter>"##) };
+        let used = if inner.is_empty() { "" } else { r##"filter="url(#n)""## };
+        let xml = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120"><filter id="f" {area}>{steps}</filter>{nested}<g filter="url(#f)" transform="{place}"><path d="M40 30H190L90 90Z" fill="#c52" {used}/><circle cx="196" cy="20" r="9"/></g></svg>"##);
+        let whole = read(&xml);
+        let limited = read(&crate::effect_area::with_effects_limited_to(&xml, &whole, Rect::from_ltrb(-2.0, -2.0, 202.0, 122.0).unwrap()).unwrap());
+        assert!(limited.filters().iter().all(|filter| filter.rect().width() < 400.0 && filter.rect().height() < 400.0));
+        assert!(painted(&whole, 100).data() == painted(&limited, 0).data(), "{xml}");
+    }
 }

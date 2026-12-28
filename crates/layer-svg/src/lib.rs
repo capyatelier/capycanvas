@@ -1,4 +1,5 @@
 pub mod dom;
+mod effect_area;
 pub mod geometry;
 pub mod limits;
 pub mod paint;

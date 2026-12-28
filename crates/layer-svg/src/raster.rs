@@ -2,6 +2,7 @@ use crate::dom::{
     ViewRect, collect_ids_and_flags, parse_roxml_doc, parse_view_box, resolve_root_viewport,
     select_switch_child, viewbox_transform,
 };
+use crate::effect_area::with_effects_limited_to;
 use crate::limits::{
     SvgImportError, SvgImportLimits, check_cancelled, decode_data_uri, is_external_reference,
 };
@@ -377,7 +378,7 @@ fn safe_usvg_options(limits: &SvgImportLimits, lost_pictures: Arc<AtomicBool>) -
     opts
 }
 
-fn usvg_tree(xml: &str, limits: &SvgImportLimits, lost_pictures: &Arc<AtomicBool>) -> Result<resvg::usvg::Tree, resvg::usvg::Error> {
+pub(crate) fn usvg_tree(xml: &str, limits: &SvgImportLimits, lost_pictures: &Arc<AtomicBool>) -> Result<resvg::usvg::Tree, resvg::usvg::Error> {
     resvg::usvg::Tree::from_str(&plain_url_references(xml), &safe_usvg_options(limits, lost_pictures.clone()))
 }
 
@@ -864,10 +865,15 @@ pub fn rasterize_part(
 
     let snippet = replace_texts_with_paths(part_xml, caller_fonts, limits, cancelled, &mut losses.letters)?;
     let lost_pictures = Arc::default();
-    let Some(tree) = usvg_tree(&snippet, limits, &lost_pictures).ok().filter(|tree| tree.root().has_children()) else {
+    let Some(mut tree) = usvg_tree(&snippet, limits, &lost_pictures).ok().filter(|tree| tree.root().has_children()) else {
         return Ok(PartPicture::Failed);
     };
     losses.pictures = lost_pictures.load(Ordering::Relaxed);
+    let margin = 2.0 / scale as f32;
+    let around_canvas = resvg::usvg::Rect::from_ltrb(-margin, -margin, cw as f32 + margin, ch as f32 + margin);
+    if let Some(snippet) = around_canvas.and_then(|area| with_effects_limited_to(&snippet, &tree, area)) {
+        tree = usvg_tree(&snippet, limits, &lost_pictures).unwrap_or(tree);
+    }
     check_cancelled(cancelled)?;
 
     let Some(mut pix) = resvg::tiny_skia::Pixmap::new(pw, ph) else {
