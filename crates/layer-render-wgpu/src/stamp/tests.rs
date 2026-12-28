@@ -4824,7 +4824,9 @@ fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_res
         canonical_pixels(r)
     };
     let clear = undo(&mut r);
-    let wet_style = DabStyle::for_brush(&default_brush(DefaultBrushPreset::HogFlat), StrokeTool::Brush);
+    let mut wet_brush = default_brush(DefaultBrushPreset::HogFlat);
+    wet_brush.second_brush = None;
+    let wet_style = DabStyle::for_brush(&wet_brush, StrokeTool::Brush);
     assert!(wet_style.stamp_wet_mix());
     for stroke in 3..5 {
         let batch = |start, end, count| make_batch(tid, stroke, DabBatchKind::Persistent, start, end, 0, count, wet_style.clone(), extent);
