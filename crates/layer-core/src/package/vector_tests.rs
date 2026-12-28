@@ -88,7 +88,7 @@ fn unknown_ignorable_data_survives_and_required_data_is_unsupported() {
     let geometry = geometry_bytes();
     let keep = tag_word(900, IGNORABLE | COPY_SAFE, ValueClass::Data);
     let volatile = tag_word(901, IGNORABLE, ValueClass::Nested);
-    let nested = record_bytes(kind_word(77) | IGNORABLE, 0, &[(tag_word(3, IGNORABLE, ValueClass::Items), vec![42])]);
+    let nested = record_bytes(kind_word(77) | IGNORABLE, 0, &[(tag_word(903, IGNORABLE, ValueClass::Items), vec![42])]);
     let bytes = record_bytes(PATH, 8, &[(GEOMETRY, geometry.clone()), (keep, vec![1, 2, 3]), (volatile, nested.clone())]);
     let chunk = decode_chunk(&bytes, 1, &mut Reading::default()).unwrap();
     assert_eq!(encode_chunk(&chunk), bytes);
@@ -133,7 +133,8 @@ fn extreme_geometry_integers_are_refused_without_overflow() {
             let mut geometry = vec![1, 1, 0, header];
             put_zigzag(&mut geometry, value);
             put_zigzag(&mut geometry, 0);
-            geometry.extend([0; 4]);
+            let extra = usize::from(header & 2 != 0) * 2 + usize::from(header & 1 != 0) * 2;
+            geometry.extend(std::iter::repeat_n(0, extra));
             assert!(is_unsupported(decode_chunk(&record_bytes(PATH, 1, &[(GEOMETRY, geometry)]), 1, &mut Reading::default())));
         }
     }
@@ -204,9 +205,12 @@ fn registry_numbers_are_unique_and_listed() {
     let listed: Vec<String> = include_str!("vector_numbers.tsv").lines().filter(|l| !l.starts_with('#')).map(str::to_owned).collect();
     let mut generated = Vec::new();
     for (space, table, shift) in [("kind", KINDS, 4), ("tag", TAGS, 5)] {
-        for (index, number) in table.iter().enumerate() {
-            assert_eq!(number.word >> shift, index as u64 + 1, "{space} numbers are dense and ordered");
-            generated.push(format!("{space}\t{}\t{}\t{}\t{}", number.word >> shift, number.word & ((1 << shift) - 1), number.name, number.since));
+        let mut previous = 0u64;
+        for number in table {
+            let value = number.word >> shift;
+            assert!(value > previous, "{space} numbers are strictly increasing and nonzero");
+            previous = value;
+            generated.push(format!("{space}\t{value}\t{}\t{}\t{}", number.word & ((1 << shift) - 1), number.name, number.since));
         }
     }
     assert_eq!(generated, listed, "update vector_numbers.tsv by appending; never renumber");
@@ -871,7 +875,7 @@ fn slot_values_name_existing_slots_and_stay_behind_when_paths_leave_their_object
     assert!(is_invalid(decode_chunk(&slots(vec![0]), 1, &mut Reading::default())));
     assert!(is_invalid(decode_chunk(&slots(vec![0x80]), 1, &mut Reading::slots(2))));
     assert!(decode_chunk(&slots(Vec::new()), 1, &mut Reading::default()).is_ok());
-    let nested = record_bytes(PATH, 4, &[(GEOMETRY, geometry_bytes()), (tag_word(1001, IGNORABLE, ValueClass::Nested), record_bytes(kind_word(60) | IGNORABLE, 0, &[(tag_word(3, IGNORABLE, ValueClass::Slots), vec![1])]))]);
+    let nested = record_bytes(PATH, 4, &[(GEOMETRY, geometry_bytes()), (tag_word(1001, IGNORABLE, ValueClass::Nested), record_bytes(kind_word(60) | IGNORABLE, 0, &[(tag_word(1002, IGNORABLE, ValueClass::Slots), vec![1])]))]);
     assert!(decode_chunk(&nested, 1, &mut Reading::slots(2)).is_ok() && is_invalid(decode_chunk(&nested, 1, &mut Reading::slots(1))));
 
     let artwork = open(include_bytes!("codec/fixtures/vector-future.capy").to_vec());
@@ -880,8 +884,8 @@ fn slot_values_name_existing_slots_and_stay_behind_when_paths_leave_their_object
     assert!(path.unknown.as_ref().is_some_and(|u| u[0].tag >> 2 & 3 == ValueClass::Slots as u64));
     let mut kept = BTreeSet::new();
     kept.insert(path.id);
-    let (_, same) = object.copies(&kept, &object);
-    let (_, other) = object.copies(&kept, &VectorObject::default());
+    let (_, same) = object.copies(&kept, &object).unwrap();
+    let (_, other) = object.copies(&kept, &VectorObject::default()).unwrap();
     assert_eq!(same[0].path().unwrap().unknown, path.unknown);
     assert_eq!(other[0].path().unwrap().unknown, None, "slot references never point into another object's slots");
     let moved = object.transform_items(&kept, Affine64([1., 0., 0., 1., 5., 5.]), true).unwrap();
@@ -979,4 +983,1029 @@ fn opening_charges_the_records_that_decoded_vector_bytes_become() {
     };
     assert_eq!(outcome(decoded + resident / 2).unwrap_err(), crate::MEMORY_BUDGET_EXCEEDED);
     assert!(matches!(outcome(decoded + resident).unwrap(), super::codec::OpenOutcome::Candidate { .. }));
+}
+
+fn fallback_image(extent: [u32; 2]) -> crate::authored::Image {
+    crate::authored::Image::new(crate::color::source::rgba8_source(extent, |x, y| [x as u8, y as u8, 200, 255]))
+}
+
+#[test]
+fn k11_anchor_validation_rejects_malformed_and_preserves_unknown_properties() {
+    let j = Affine64([2., 0., 0., 2., 12., -6.]);
+    let keep = UnknownProperty { tag: tag_word(910, IGNORABLE | COPY_SAFE, ValueClass::Data), value: Arc::from([1u8, 2, 3]) };
+    let drop_on_edit = UnknownProperty { tag: tag_word(911, IGNORABLE, ValueClass::Data), value: Arc::from([9u8]) };
+    let k11_bytes = encode_anchor(j, &Some(Arc::from([keep.clone(), drop_on_edit.clone()])));
+    let mut reading = Reading::default();
+    let empty_chunk = decode_chunk(&k11_bytes, 1, &mut reading).unwrap();
+    assert!(empty_chunk.records().is_empty());
+    let anchor = reading.anchor.clone().expect("decoded anchor");
+    assert_eq!(anchor.affine, j);
+    assert_eq!(anchor.unknown.as_ref().unwrap().len(), 2);
+    assert_eq!(encode_anchor(anchor.affine, &anchor.unknown), k11_bytes);
+
+    let mut combined = k11_bytes.clone();
+    combined.extend(encode_chunk(&chunk(vec![line(1, &[[0., 0.], [4., 4.]], 2.)])));
+    let mut reading = Reading::default();
+    let combined_chunk = decode_chunk(&combined, 2, &mut reading).unwrap();
+    assert_eq!(combined_chunk.records().len(), 1);
+    assert_eq!(reading.anchor.unwrap().affine, j);
+
+    let mut data48 = Vec::new();
+    for v in j.0 { data48.extend_from_slice(&v.to_le_bytes()); }
+    assert!(is_invalid(decode_chunk(&record_bytes(ANCHOR, 1, &[(ANCHOR_AFFINE, data48.clone())]), 1, &mut Reading::default())));
+    assert!(is_invalid(decode_chunk(&record_bytes(ANCHOR, 0, &[]), 1, &mut Reading::default())));
+    assert!(is_invalid(decode_chunk(&record_bytes(ANCHOR, 0, &[(ANCHOR_AFFINE, vec![0; 40])]), 1, &mut Reading::default())));
+    let mut nan_data = data48.clone();
+    nan_data[..8].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert!(is_invalid(decode_chunk(&record_bytes(ANCHOR, 0, &[(ANCHOR_AFFINE, nan_data)]), 1, &mut Reading::default())));
+    let mut singular = Vec::new();
+    for v in [1.0f64, 0., 1., 0., 0., 0.] { singular.extend_from_slice(&v.to_le_bytes()); }
+    assert!(is_invalid(decode_chunk(&record_bytes(ANCHOR, 0, &[(ANCHOR_AFFINE, singular)]), 1, &mut Reading::default())));
+    assert!(decode_chunk(&record_bytes(ANCHOR | IGNORABLE, 0, &[(ANCHOR_AFFINE, data48.clone())]), 1, &mut Reading::default()).is_ok());
+    assert!(is_unsupported(decode_chunk(&record_bytes(ANCHOR | KIND_PARENT, 0, &[(ANCHOR_AFFINE, data48.clone())]), 1, &mut Reading::default())));
+
+    let mut second = encode_chunk(&chunk(vec![line(1, &[[0., 0.], [1., 1.]], 1.)]));
+    second.extend(&k11_bytes);
+    assert!(is_invalid(decode_chunk(&second, 2, &mut Reading::default())));
+    let mut dup = k11_bytes.clone();
+    dup.extend(&k11_bytes);
+    assert!(is_invalid(decode_chunk(&dup, 2, &mut Reading::default())));
+    assert!(matches!(decode_object(&[(&encode_chunk(&chunk(vec![line(1, &[[0., 0.], [1., 1.]], 1.)])), 1), (&k11_bytes, 1)], &mut Reading::default()), Err(DecodeError::Invalid(_))));
+    assert!(is_unsupported(decode_chunk(&record_bytes(PATH, 1, &[(GEOMETRY, geometry_bytes()), (ANCHOR_AFFINE, data48.clone())]), 1, &mut Reading::default())));
+    assert!(is_unsupported(decode_chunk(&record_bytes(ANCHOR, 0, &[(ANCHOR_AFFINE, data48), (tag_word(912, 0, ValueClass::Data), vec![1])]), 1, &mut Reading::default())));
+}
+
+#[test]
+fn released_vocabulary_writes_no_k11_or_fallback_and_newer_required_requires_fallback() {
+    let manifest_of = |bytes: &[u8]| -> serde_json::Value {
+        let directory = super::archive::Directory::read(&mut std::io::Cursor::new(bytes), 16, 1 << 20).unwrap();
+        serde_json::from_slice(&directory.read_member(&mut std::io::Cursor::new(bytes), directory.member("manifest.json").unwrap(), 1 << 20).unwrap()).unwrap()
+    };
+
+    let parent = kind_word(60) | IGNORABLE | COPY_SAFE | KIND_PARENT;
+    let ignorable_child = Record::Opaque(OpaqueRecord { kind: PATH, id: 2, properties: Arc::from([]) });
+    let released = VectorObject::from_records(vec![
+        line(1, &[[10., 10.], [30., 20.]], 2.),
+        Record::Opaque(OpaqueRecord { kind: parent, id: 10, properties: Arc::from([]) }),
+        ignorable_child,
+        Record::End,
+    ]);
+    assert!(!released.uses_newer_required());
+    assert!(!released.needs_fallback());
+    let mut artwork = crate::Artwork::new([64, 64]).unwrap();
+    let vh = artwork.vectors.insert(crate::PortableId::random(), released).unwrap();
+    let occ = artwork.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Released")).unwrap();
+    let stack = artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let editor = crate::Editor::new(crate::Document::from_artwork(artwork).unwrap());
+    let saved = save(&editor);
+    let manifest = manifest_of(&saved);
+    let vo = manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap();
+    assert!(vo["data"].get("fallback").is_none());
+
+    let newer_item = Record::Opaque(OpaqueRecord { kind: kind_word(99), id: 5, properties: Arc::from([]) });
+    let with_newer = VectorObject::from_records(vec![line(1, &[[10., 10.], [30., 20.]], 2.), newer_item.clone()]);
+    assert!(with_newer.uses_newer_required());
+    assert!(with_newer.needs_fallback());
+    assert!(with_newer.needs_fallback_capture());
+
+    let mut art = crate::Artwork::new([64, 64]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), with_newer.clone()).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Newer")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+    let saved_provisional = save(&editor);
+    let manifest = manifest_of(&saved_provisional);
+    let vo = manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap();
+    assert_eq!(vo["data"]["fallback"]["interpolation"], "nearest");
+    assert_eq!(vo["data"]["items"].as_array().unwrap().len(), 2);
+    let reopened_provisional = open(saved_provisional);
+    let preserved = reopened_provisional.objects.iter().next().unwrap().2;
+    assert_eq!(preserved.interpolation, crate::authored::ImageInterpolation::Nearest);
+    assert_eq!(preserved.vector.as_ref().unwrap().0.len(), 2);
+
+    let j = Affine64([1., 0., 0., 1., 8., 8.]);
+    let captured = with_newer.with_captured_fallback(fallback_image([24, 16]), j).unwrap();
+    assert!(!captured.needs_fallback_capture());
+    editor.perform(editor.document().vector_object_edit(occ, captured.clone()).unwrap()).unwrap();
+    let saved_newer = save(&editor);
+    let manifest = manifest_of(&saved_newer);
+    let vo = manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap();
+    assert!(vo["data"].get("fallback").is_some());
+    assert!(vo["data"]["fallback"].get("interpolation").is_none());
+    assert_eq!(vo["data"]["items"].as_array().unwrap().len(), 2);
+
+    let deleted_identity = captured.replace([(captured.find(ItemId(5)).unwrap(), None)]);
+    assert!(!deleted_identity.uses_newer_required());
+    assert!(!deleted_identity.needs_fallback());
+    assert!(deleted_identity.fallback().is_none());
+    editor.perform(editor.document().vector_object_edit(occ, deleted_identity).unwrap()).unwrap();
+    let saved_plain = save(&editor);
+    let manifest = manifest_of(&saved_plain);
+    let vo = manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap();
+    assert!(vo["data"].get("fallback").is_none());
+
+    let w = Affine64([2., 0., 0., 1., 14., -3.]);
+    let transformed_newer = captured.with_transform(w).unwrap();
+    let deleted_with_w = transformed_newer.replace([(transformed_newer.find(ItemId(5)).unwrap(), None)]);
+    assert!(!deleted_with_w.uses_newer_required());
+    assert!(deleted_with_w.needs_fallback());
+    assert!(deleted_with_w.needs_fallback_capture());
+    editor.perform(editor.document().vector_object_edit(occ, deleted_with_w.clone()).unwrap()).unwrap();
+    let saved_w_provisional = save(&editor);
+    let manifest = manifest_of(&saved_w_provisional);
+    let vo = manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap();
+    assert_eq!(vo["data"]["fallback"]["interpolation"], "nearest");
+    let reopened_w_provisional = open(saved_w_provisional);
+    assert_eq!(vector(&reopened_w_provisional).transform(), w);
+    assert!(vector(&reopened_w_provisional).fallback().is_some_and(|fb| fb.stale));
+    assert!(vector(&reopened_w_provisional).needs_fallback_capture());
+    assert_eq!(vector(&reopened_w_provisional).record_count(), 1);
+    let j2 = Affine64([1., 0., 0., 1., 6., 6.]);
+    let recaptured = deleted_with_w.with_captured_fallback(fallback_image([28, 18]), j2).unwrap();
+    assert_eq!(recaptured.fallback().unwrap().affine, w.compose(j2).canonical());
+    editor.perform(editor.document().vector_object_edit(occ, recaptured).unwrap()).unwrap();
+    let reopened = open(save(&editor));
+    assert_eq!(vector(&reopened).transform(), w);
+    assert!(vector(&reopened).fallback().is_some_and(|fb| !fb.stale) && !vector(&reopened).needs_fallback_capture());
+
+    let cleared = vector(&reopened).cleared();
+    assert!(cleared.needs_fallback() && cleared.fallback().is_none() && cleared.needs_fallback_capture());
+    editor.perform(editor.document().vector_object_edit(occ, cleared).unwrap()).unwrap();
+    let reopened_empty = open(save(&editor));
+    assert_eq!(vector(&reopened_empty).transform(), w);
+    assert_eq!(vector(&reopened_empty).record_count(), 0);
+}
+
+#[test]
+fn outer_transform_w_round_trips_through_packages_sessions_transfers_and_bakes_on_copy_out() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = plain_line(1, [10., 20.], [30., 20.], 4.);
+    let j = Affine64([1., 0., 0., 1., 5., 15.]);
+    let w = Affine64([0., -1., -2., 0., 200., 180.]);
+    let object = VectorObject::from_records(vec![Record::Path(path.clone())])
+        .with_transform(w).unwrap()
+        .with_captured_fallback(fallback_image([30, 12]), j).unwrap();
+
+    let mut index = VectorIndex::default();
+    assert_eq!(index.hit(&object, w.map([20., 20.]), 1.), Some(ItemId(1)));
+    assert_eq!(index.hit(&object, [20., 20.], 1.), None);
+    let [x0, y0, x1, y1] = w.map_bounds([10., 20., 30., 20.]);
+    assert!(index.within(&object, [x0 - 2., y0 - 2., x1 + 2., y1 + 2.]).is_empty());
+    assert_eq!(index.within(&object, [x0 - 5., y0 - 5., x1 + 5., y1 + 5.]), BTreeSet::from([ItemId(1)]));
+    assert!(index.within(&object, [0., 0., 40., 40.]).is_empty());
+
+    let ids = BTreeSet::from([ItemId(1)]);
+    let (_, same_copies) = object.copies(&ids, &object).unwrap();
+    assert_eq!(same_copies[0].path().unwrap().geometry, path.geometry);
+    let (_, out_copies) = object.copies(&ids, &VectorObject::default()).unwrap();
+    let baked = out_copies[0].path().unwrap();
+    assert_eq!(baked.geometry.subpaths()[0].anchor(0).point(), w.map([10., 20.]));
+    assert_eq!(baked.geometry.subpaths()[0].anchor(1).point(), w.map([30., 20.]));
+
+    let mut art = crate::Artwork::new([256, 256]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), object.clone()).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Anchored")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+
+    let saved = save(&editor);
+    let reopened = open(saved);
+    assert_eq!(vector(&reopened).transform(), w);
+    assert_eq!(vector(&reopened).paths().next().unwrap().1.geometry, path.geometry);
+
+    let edited = object.insert_front(vec![Record::Path(plain_line(2, [40., 40.], [50., 40.], 2.))]);
+    assert!(edited.fallback().is_some_and(|fb| fb.stale && fb.image.same_owner(&object.fallback().unwrap().image)));
+    assert!(edited.needs_fallback_capture());
+    editor.perform(editor.document().vector_object_edit(occ, edited.clone()).unwrap()).unwrap();
+
+    let session_capture = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+    let session = SavedSession::new(&session_capture, serde_json::json!({}), &cancel).unwrap();
+    let mut loaded = session.load().unwrap();
+    assert_eq!(vector(&loaded.editor.document().artwork), &edited);
+    loaded.editor.undo().unwrap();
+    assert_eq!(vector(&loaded.editor.document().artwork), &object);
+
+    let transfer = super::transfer::PreparedTransfer::capture(&editor.capture(1, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(vector(&adopted.artwork), &edited);
+
+    let mut flip_doc = crate::Document::from_artwork(open(save(&crate::Editor::new(crate::Document::from_artwork(loaded.editor.document().artwork.clone()).unwrap())))).unwrap();
+    let plan = flip_doc.canvas_geometry_plan(&crate::CanvasGeometry::orient([256, 256], crate::ImageOrientation::FlipHorizontal), crate::ProjectLimits::default()).unwrap();
+    flip_doc.apply(crate::Edit::Batch(plan.edits)).unwrap();
+    let flipped = vector(&flip_doc.artwork);
+    let flip = Affine64([-1., 0., 0., 1., 256., 0.]);
+    assert_eq!(flipped.transform(), flip.compose(w).canonical());
+    assert_eq!(flipped.fallback().unwrap().affine, flip.compose(w.compose(j)).canonical());
+    assert_eq!(flipped.paths().next().unwrap().1.geometry, path.geometry);
+}
+
+#[test]
+fn max_scale_under_shear_and_picking_under_rotated_stretch() {
+    let shear = Affine64([1., 0., 1., 1., 0., 0.]);
+    let golden = (1. + 5.0f64.sqrt()) * 0.5;
+    assert!((shear.max_scale() - golden).abs() < 1e-12, "got {}", shear.max_scale());
+
+    let (sin, cos) = (30.0f64.to_radians().sin(), 30.0f64.to_radians().cos());
+    let rotate = Affine64([cos, sin, -sin, cos, 0., 0.]);
+    let stretch = Affine64([3., 0., 0., 1., 40., 25.]);
+    let w = stretch.compose(rotate).canonical();
+    assert!((w.max_scale() - 3.).abs() < 1e-12, "got {}", w.max_scale());
+
+    let a = [120., 127.];
+    let b = [140., 127.];
+    let object = VectorObject::from_records(vec![Record::Path(plain_line(1, a, b, 2.))])
+        .with_transform(w)
+        .unwrap();
+    let mut index = VectorIndex::default();
+    let mid = w.map([130., 127.]);
+    assert_eq!(index.hit(&object, mid, 1.), Some(ItemId(1)));
+    assert_eq!(index.hit(&object, [130., 127.], 1.), None);
+
+    let dir = w.map_vector([b[0] - a[0], b[1] - a[1]]);
+    let len = dir[0].hypot(dir[1]);
+    let normal = [-dir[1] / len, dir[0] / len];
+    let near = [mid[0] + normal[0] * 4., mid[1] + normal[1] * 4.];
+    assert_eq!(index.hit(&object, near, 4.), Some(ItemId(1)));
+    let far = [mid[0] + normal[0] * 12., mid[1] + normal[1] * 12.];
+    assert_eq!(index.hit(&object, far, 2.), None);
+}
+
+#[test]
+fn copies_returns_error_when_baked_transform_exceeds_coordinate_range() {
+    let path = plain_line(1, [100., 100.], [200., 100.], 2.);
+    let huge = Affine64([1e7, 0., 0., 1e7, 0., 0.]);
+    let source = VectorObject::from_records(vec![Record::Path(path)]).with_transform(huge).unwrap();
+    let ids = BTreeSet::from([ItemId(1)]);
+    assert!(source.copies(&ids, &VectorObject::default()).is_err());
+}
+
+#[test]
+fn mixed_first_chunk_resaves_flips_checkpoints_and_transfers_cleanly() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let mut mixed_bytes = encode_anchor(Affine64::default(), &None);
+    mixed_bytes.extend(encode_chunk(&VectorChunk::new(vec![Record::Path(path.clone())])));
+    let mut preserved = crate::authored::ImageObject::new(fallback_image([64, 26]));
+    preserved.affine = w;
+    preserved.vector = Some(crate::authored::PreservedVector(
+        Arc::from([(serde_json::json!({"records": 2}), crate::authored::Resource::new(Arc::from(mixed_bytes)))]),
+        Arc::from([]),
+        Some(2),
+    ));
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let oh = art.objects.insert(crate::PortableId::random(), preserved).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Objects(oh), "Mixed")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let seed_bytes = save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap()));
+
+    let opened = open(seed_bytes);
+    assert_eq!(vector(&opened).transform(), w);
+    assert_eq!(vector(&opened).paths().next().unwrap().1, &path);
+    assert!(vector(&opened).chunks()[0].encoded_len().is_none());
+
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(opened).unwrap());
+    let resaved = open(save(&editor));
+    assert_eq!(vector(&resaved).transform(), w);
+    assert_eq!(vector(&resaved).paths().next().unwrap().1, &path);
+
+    let session_cap = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+    let loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert_eq!(vector(&loaded.editor.document().artwork).transform(), w);
+    assert_eq!(vector(&loaded.editor.document().artwork).paths().next().unwrap().1, &path);
+
+    let transfer = super::transfer::PreparedTransfer::capture(&editor.capture(1, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(vector(&adopted.artwork).transform(), w);
+
+    let plan = editor.document().canvas_geometry_plan(&crate::CanvasGeometry::orient([256, 192], crate::ImageOrientation::FlipHorizontal), crate::ProjectLimits::default()).unwrap();
+    editor.perform(crate::Edit::Batch(plan.edits)).unwrap();
+    let flipped = open(save(&editor));
+    let expected = Affine64([-1., 0., 0., 1., 256., 0.]).compose(w).canonical();
+    assert_eq!(vector(&flipped).transform(), expected);
+    assert_eq!(vector(&flipped).paths().next().unwrap().1, &path);
+}
+
+#[test]
+fn anchor_resource_identity_is_shared_across_duplicates_and_history_and_fresh_on_byte_change() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let obj = VectorObject::from_records(vec![Record::Path(path.clone())])
+        .with_transform(w).unwrap()
+        .with_captured_fallback(fallback_image([64, 26]), j).unwrap();
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), obj.clone()).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Ink")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+    let saved_single = save(&editor);
+    let reopened = open(saved_single);
+    let anchor_id = vector(&reopened).anchor_resource().unwrap().id();
+
+    let mut ed = crate::Editor::new(crate::Document::from_artwork(reopened).unwrap());
+    let layer = ed.document().artwork.occurrences.iter().next().unwrap().0;
+    let (dup_edit, _) = ed.document().duplicate_layers_edit(&[layer]).unwrap();
+    ed.perform(dup_edit).unwrap();
+    let dup_saved = save(&ed);
+    let dup_reopened = open(dup_saved);
+    let vecs: Vec<_> = dup_reopened.vectors.iter().map(|(_, _, v)| v).collect();
+    assert_eq!(vecs.len(), 2);
+    assert_eq!(vecs[0].anchor_resource().unwrap().id(), anchor_id);
+    assert_eq!(vecs[1].anchor_resource().unwrap().id(), anchor_id);
+    assert!(vecs[0].anchor_resource().unwrap().same_owner(vecs[1].anchor_resource().unwrap()));
+
+    let mut ed2 = crate::Editor::new(crate::Document::from_artwork(dup_reopened).unwrap());
+    let l0 = ed2.document().artwork.occurrences.iter().next().unwrap().0;
+    let mut renamed = ed2.document().artwork.occurrences.get(l0).unwrap().clone();
+    renamed.name = "Renamed".into();
+    let rename_edit = crate::Edit::Occurrence(crate::RecordChange::replace(&ed2.document().artwork.occurrences, l0, Some(renamed)).unwrap());
+    ed2.perform(rename_edit).unwrap();
+    let plan = ed2.document().canvas_geometry_plan(&crate::CanvasGeometry::orient([256, 192], crate::ImageOrientation::FlipHorizontal), crate::ProjectLimits::default()).unwrap();
+    ed2.perform(crate::Edit::Batch(plan.edits)).unwrap();
+
+    let session_cap = ed2.capture_session(ed2.capture(2, Default::default()).unwrap()).unwrap();
+    let mut loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert!(loaded.editor.undo().unwrap());
+    assert!(loaded.editor.undo().unwrap());
+
+    let transfer = super::transfer::PreparedTransfer::capture(&ed2.capture(2, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(adopted.artwork.vectors.iter().count(), 2);
+
+    let j2 = Affine64([1., 0., 0., 1., 9., 4.]);
+    let recaptured = ed2.document().scene().vector_layer(l0).unwrap().with_captured_fallback(fallback_image([64, 26]), j2).unwrap();
+    assert_ne!(recaptured.anchor_resource().unwrap().id(), anchor_id);
+    ed2.perform(ed2.document().vector_object_edit(l0, recaptured).unwrap()).unwrap();
+    let session_cap2 = ed2.capture_session(ed2.capture(3, Default::default()).unwrap()).unwrap();
+    let mut loaded2 = SavedSession::new(&session_cap2, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert!(loaded2.editor.undo().unwrap());
+}
+
+#[test]
+fn session_recovery_keeps_newest_edit_on_preserved_vector_layers() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let dir = std::env::temp_dir().join(format!("capy-preserved-recovery-{}", crate::PortableId::random()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let make_doc = |required_field: bool| -> crate::Document {
+        let mut recs = vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))];
+        let obj = if required_field {
+            let w = Affine64([2., 0., 0., 1., 15., 7.]);
+            let j = Affine64([1., 0., 0., 1., 3., 2.]);
+            VectorObject::from_records(recs)
+                .with_loaded_anchor(
+                    w,
+                    Some(VectorFallback { image: fallback_image([64, 26]), affine: w.compose(j).canonical(), anchor: j, stale: false }),
+                    Some(Arc::from([UnknownProperty { tag: tag_word(99, 0, ValueClass::Data), value: Arc::from(*b"later") }])),
+                    None,
+                ).unwrap()
+        } else {
+            recs.push(Record::Opaque(OpaqueRecord { kind: kind_word(101), id: 0, properties: Arc::from([]) }));
+            VectorObject::from_records(recs).with_transform(Affine64([2., 0., 0., 1., 15., 7.])).unwrap()
+        };
+        let mut art = crate::Artwork::new([256, 192]).unwrap();
+        let vh = art.vectors.insert(crate::PortableId::random(), obj).unwrap();
+        let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Future")).unwrap();
+        let stack = art.compositions.get(art.root).unwrap().result;
+        art.stacks.get_mut(stack).unwrap().entries.push(occ);
+        let saved = save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap()));
+        let reopened = open(saved);
+        assert_eq!(reopened.objects.iter().count(), 1);
+        assert_eq!(reopened.vectors.iter().count(), 0);
+        crate::Document::from_artwork(reopened).unwrap()
+    };
+
+    for (name, required_field) in [("future-provisional", false), ("future-field", true)] {
+        let store_path = dir.join(name);
+        let mut editor = crate::Editor::new(make_doc(required_field));
+        let mut store = pollster::block_on(super::session_store::SessionStore::open(&store_path)).unwrap();
+        let cap1 = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+        pollster::block_on(store.checkpoint(&cap1, serde_json::json!({}).into(), &cancel)).unwrap();
+
+        let plan = editor.document().canvas_geometry_plan(
+            &crate::CanvasGeometry::crop(crate::CanvasRect { origin: [3, 9], size: [224, 160] }),
+            crate::ProjectLimits::default(),
+        ).unwrap();
+        editor.perform(crate::Edit::Batch(plan.edits)).unwrap();
+        let cap2 = editor.capture_session(editor.capture(2, Default::default()).unwrap()).unwrap();
+        pollster::block_on(store.checkpoint(&cap2, serde_json::json!({}).into(), &cancel)).unwrap();
+        drop(store);
+
+        let mut reopen_store = pollster::block_on(super::session_store::SessionStore::open(&store_path)).unwrap();
+        let mut loaded = pollster::block_on(reopen_store.load(Default::default(), &cancel)).unwrap().unwrap();
+        assert!(!reopen_store.recovered_previous(), "{name} fell back to previous generation");
+        assert_eq!(loaded.editor.document().composition().size, [224, 160]);
+        assert!(loaded.editor.undo().unwrap());
+        assert_eq!(loaded.editor.document().composition().size, [256, 192]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn older_session_and_transfer_layouts_promote_anchored_vectors_with_undo() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let mut bytes_anchor = encode_anchor(j, &None);
+    let bytes_items = encode_chunk(&VectorChunk::new(vec![Record::Path(path.clone())]));
+    let preserved_obj = |affine: Affine64| {
+        let mut o = crate::authored::ImageObject::new(fallback_image([64, 26]));
+        o.affine = affine;
+        o.vector = Some(crate::authored::PreservedVector(
+            Arc::from([
+                (serde_json::json!({"records": 1}), crate::authored::Resource::new(Arc::from(bytes_anchor.clone()))),
+                (serde_json::json!({"records": 1}), crate::authored::Resource::new(Arc::from(bytes_items.clone()))),
+            ]),
+            Arc::from([]),
+            Some(2),
+        ));
+        o
+    };
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let oh = art.objects.insert(crate::PortableId::random(), preserved_obj(w.compose(j).canonical())).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Objects(oh), "OldCapy")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+    let plan = editor.document().canvas_geometry_plan(&crate::CanvasGeometry::orient([256, 192], crate::ImageOrientation::FlipHorizontal), crate::ProjectLimits::default()).unwrap();
+    editor.perform(crate::Edit::Batch(plan.edits)).unwrap();
+    let _ = &mut bytes_anchor;
+
+    let session_cap = editor.capture_session(editor.capture(2, Default::default()).unwrap()).unwrap();
+    let saved_session = super::session_store::tests::SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap();
+    let mut loaded = saved_session.load().unwrap();
+    assert_eq!(loaded.editor.document().artwork.objects.iter().count(), 0);
+    assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 1);
+    let flipped_w = Affine64([-1., 0., 0., 1., 256., 0.]).compose(w).canonical();
+    assert_eq!(vector(&loaded.editor.document().artwork).transform(), flipped_w);
+    assert_eq!(vector(&loaded.editor.document().artwork).paths().next().unwrap().1, &path);
+    assert!(loaded.editor.undo().unwrap());
+    assert_eq!(vector(&loaded.editor.document().artwork).transform(), w);
+
+    let transfer = super::transfer::PreparedTransfer::capture(&editor.capture(2, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(adopted.artwork.objects.iter().count(), 0);
+    assert_eq!(adopted.artwork.vectors.iter().count(), 1);
+    assert_eq!(vector(&adopted.artwork).transform(), flipped_w);
+    assert_eq!(vector(&adopted.artwork).paths().next().unwrap().1, &path);
+}
+
+#[test]
+fn leading_k11_is_excluded_from_the_vector_record_limit() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let filler = Record::Opaque(OpaqueRecord { kind: kind_word(94) | IGNORABLE | COPY_SAFE, id: 0, properties: Arc::from([]) });
+    let repeated = crate::authored::Resource::new(Arc::new(VectorChunk::new(vec![filler.clone(); 64])));
+    let mut chunks = vec![repeated.clone(); (MAX_RECORDS / 64) - 1];
+    let mut first = vec![filler.clone(); 63];
+    first.insert(0, Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.)));
+    chunks.insert(0, crate::authored::Resource::new(Arc::new(VectorChunk::new(first))));
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let full = VectorObject::from_chunks(chunks.clone()).with_transform(w).unwrap();
+    assert_eq!(full.record_count(), MAX_RECORDS);
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), full).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Limit")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+
+    let saved = save(&editor);
+    let reopened = open(saved);
+    assert_eq!(reopened.objects.iter().count(), 0);
+    assert_eq!(vector(&reopened).record_count(), MAX_RECORDS);
+    assert_eq!(vector(&reopened).transform(), w);
+
+    let session_cap = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+    let loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert_eq!(vector(&loaded.editor.document().artwork).record_count(), MAX_RECORDS);
+
+    let transfer = super::transfer::PreparedTransfer::capture(&editor.capture(1, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks_data = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks_data)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(vector(&adopted.artwork).record_count(), MAX_RECORDS);
+
+    chunks.push(crate::authored::Resource::new(Arc::new(VectorChunk::new(vec![filler]))));
+    let over = VectorObject::from_chunks(chunks).with_transform(w).unwrap();
+    assert_eq!(over.record_count(), MAX_RECORDS + 1);
+    let mut art_over = editor.document().artwork.clone();
+    *art_over.vectors.get_mut(vh).unwrap() = over;
+    assert!(crate::Document::from_artwork(art_over.clone()).is_err());
+    let base_prepared = super::codec::PreparedPackage::prepare(&editor.capture(1, Default::default()).unwrap(), None, &cancel).unwrap();
+    let mut manifest_val: serde_json::Value = serde_json::from_slice(base_prepared.manifest()).unwrap();
+    let (objects, inv) = super::artwork_records::encode(&art_over, &cancel).unwrap();
+    let prepared = inv.prepare(&cancel).unwrap();
+    let mut pack_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut prepared.reader(&cancel), &mut pack_bytes).unwrap();
+    manifest_val["objects"] = serde_json::Value::Array(objects);
+    manifest_val["resources"] = serde_json::Value::Array(prepared.entries.iter().map(|e| e.record.clone()).collect());
+    let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
+    let mut over_bytes = Vec::new();
+    let mut mime = std::io::Cursor::new(super::archive::MIMETYPE);
+    let mut man = std::io::Cursor::new(manifest_bytes.as_slice());
+    let mut p0 = std::io::Cursor::new(pack_bytes.as_slice());
+    let mut members = vec![
+        super::archive::InputMember { name: "mimetype", length: super::archive::MIMETYPE.len() as u64, crc32: super::archive::crc32(super::archive::MIMETYPE), input: &mut mime },
+        super::archive::InputMember { name: "manifest.json", length: manifest_bytes.len() as u64, crc32: super::archive::crc32(&manifest_bytes), input: &mut man },
+        super::archive::InputMember { name: "data/tiles-1.bin", length: pack_bytes.len() as u64, crc32: super::archive::crc32(&pack_bytes), input: &mut p0 },
+    ];
+    super::archive::write_archive(&mut over_bytes, &mut members, 1 << 20).unwrap();
+    let reopened_over = open(over_bytes);
+    assert_eq!(reopened_over.vectors.iter().count(), 0);
+    assert_eq!(reopened_over.objects.iter().count(), 1);
+}
+
+#[test]
+fn stale_picture_survives_additive_edits_and_discards_on_removals_while_undo_keeps_its_own() {
+    let manifest_fb = |bytes: &[u8]| -> serde_json::Value {
+        let dir = super::archive::Directory::read(&mut std::io::Cursor::new(bytes), 16, 1 << 20).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&dir.read_member(&mut std::io::Cursor::new(bytes), dir.member("manifest.json").unwrap(), 1 << 20).unwrap()).unwrap();
+        manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap()["data"]["fallback"].clone()
+    };
+    let p1 = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let p2 = plain_line(2, [10., 40.], [60., 40.], 10.);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let pic = fallback_image([64, 26]);
+    let captured = VectorObject::from_records(vec![Record::Path(p1.clone())])
+        .with_transform(w).unwrap()
+        .with_captured_fallback(pic.clone(), j).unwrap();
+
+    let added = captured.insert_front(vec![Record::Path(p2.clone())]);
+    assert!(added.fallback().is_some_and(|fb| fb.stale && fb.image.same_owner(&pic) && fb.anchor == j && fb.affine == w.compose(j).canonical()));
+    assert!(added.needs_fallback_capture());
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), captured.clone()).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Stale")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+    editor.perform(editor.document().vector_object_edit(occ, added).unwrap()).unwrap();
+    let saved_added = save(&editor);
+    let fb_json = manifest_fb(&saved_added);
+    assert_eq!(fb_json["interpolation"], "nearest");
+    assert_eq!(fb_json["affine"], serde_json::json!(w.compose(j).canonical().0));
+    let reopened_added = open(saved_added);
+    let v_added = vector(&reopened_added);
+    assert_eq!(v_added.transform(), w);
+    assert!(v_added.fallback().is_some_and(|fb| fb.stale && fb.image.extent == [64, 26] && fb.anchor == j));
+    assert!(v_added.needs_fallback_capture());
+
+    let removed = captured.replace([(captured.find(ItemId(1)).unwrap(), None)]);
+    assert!(removed.fallback().is_none() && removed.needs_fallback_capture());
+    let mut hidden_p1 = p1.clone();
+    hidden_p1.hidden = true;
+    let hidden = captured.with_paths([(captured.find(ItemId(1)).unwrap(), hidden_p1)]).unwrap();
+    assert!(hidden.fallback().is_none() && hidden.needs_fallback_capture());
+    let erased = captured.erase(&mut VectorIndex::default(), &Eraser { from: [30., 15.], to: [30., 15.], radius: 8. }, EraseMode::Touched).unwrap();
+    assert!(erased.fallback().is_none() && erased.needs_fallback_capture());
+
+    editor.perform(editor.document().vector_object_edit(occ, erased).unwrap()).unwrap();
+    let saved_erased = save(&editor);
+    let fb_erased = manifest_fb(&saved_erased);
+    assert_eq!(fb_erased["interpolation"], "nearest");
+    assert_eq!(fb_erased["affine"], serde_json::json!(w.0));
+    let reopened_erased = open(saved_erased);
+    assert_eq!(vector(&reopened_erased).fallback().unwrap().image.extent, [1, 1]);
+    assert!(vector(&reopened_erased).fallback().unwrap().stale);
+    assert_eq!(vector(&reopened_erased).transform(), w);
+
+    assert!(editor.undo().unwrap());
+    assert!(editor.undo().unwrap());
+    let restored = editor.document().scene().vector_layer(occ).unwrap();
+    assert!(restored.fallback().is_some_and(|fb| !fb.stale && fb.image.same_owner(&pic)));
+}
+
+#[test]
+fn unknown_k11_fields_survive_identity_w_and_path_edits_and_drop_non_copy_safe_on_v23_change() {
+    let safe_prop = UnknownProperty { tag: tag_word(99, IGNORABLE | COPY_SAFE, ValueClass::Data), value: Arc::from(*b"safe") };
+    let noncopy_prop = UnknownProperty { tag: tag_word(98, IGNORABLE, ValueClass::Data), value: Arc::from(*b"noncopy") };
+    let flip = Affine64([-1., 0., 0., 1., 256., 0.]);
+    let obj_safe = VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))])
+        .with_loaded_anchor(flip, None, Some(Arc::from([safe_prop.clone()])), None).unwrap()
+        .with_captured_fallback(fallback_image([64, 26]), Affine64([1., 0., 0., 1., 3., 2.])).unwrap();
+    let back_to_id = obj_safe.compose_transform(flip).unwrap();
+    assert_eq!(back_to_id.transform(), Affine64::default());
+    assert!(back_to_id.needs_fallback());
+    assert_eq!(back_to_id.anchor_unknown().as_deref(), Some(std::slice::from_ref(&safe_prop)));
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), back_to_id).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Safe")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let reopened_safe = open(save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap())));
+    assert_eq!(vector(&reopened_safe).transform(), Affine64::default());
+    assert_eq!(vector(&reopened_safe).anchor_unknown().as_deref(), Some(std::slice::from_ref(&safe_prop)));
+
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let obj_noncopy = VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))])
+        .with_loaded_anchor(w, None, Some(Arc::from([noncopy_prop.clone(), safe_prop.clone()])), None).unwrap();
+    let after_add = obj_noncopy.insert_front(vec![Record::Path(plain_line(2, [10., 40.], [60., 40.], 10.))]);
+    assert_eq!(after_add.anchor_unknown().as_deref(), Some(&[noncopy_prop.clone(), safe_prop.clone()][..]));
+    let mut art2 = crate::Artwork::new([256, 192]).unwrap();
+    let vh2 = art2.vectors.insert(crate::PortableId::random(), after_add.clone()).unwrap();
+    let occ2 = art2.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh2), "NonCopy")).unwrap();
+    let stack2 = art2.compositions.get(art2.root).unwrap().result;
+    art2.stacks.get_mut(stack2).unwrap().entries.push(occ2);
+    let reopened_noncopy = open(save(&crate::Editor::new(crate::Document::from_artwork(art2).unwrap())));
+    assert_eq!(vector(&reopened_noncopy).anchor_unknown().as_deref(), Some(&[noncopy_prop, safe_prop.clone()][..]));
+
+    let recaptured = vector(&reopened_noncopy).with_captured_fallback(fallback_image([64, 26]), Affine64([1., 0., 0., 1., 4., 5.])).unwrap();
+    assert_eq!(recaptured.anchor_unknown().as_deref(), Some(std::slice::from_ref(&safe_prop)));
+}
+
+#[test]
+fn clear_resets_plain_layers_and_preserves_anchored_or_slotted_layers() {
+    let manifest_vo = |bytes: &[u8]| -> serde_json::Value {
+        let dir = super::archive::Directory::read(&mut std::io::Cursor::new(bytes), 16, 1 << 20).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&dir.read_member(&mut std::io::Cursor::new(bytes), dir.member("manifest.json").unwrap(), 1 << 20).unwrap()).unwrap();
+        manifest["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap()["data"].clone()
+    };
+
+    let plain = VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))]);
+    let cleared_plain = plain.cleared();
+    assert_eq!(cleared_plain, VectorObject::default());
+    assert_eq!(cleared_plain.next_item(), 1);
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), cleared_plain).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Plain")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let saved_plain = save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap()));
+    assert_eq!(manifest_vo(&saved_plain), serde_json::json!({}));
+    assert_eq!(vector(&open(saved_plain)).next_item(), 1);
+
+    let slot_prop = UnknownProperty { tag: tag_word(97, IGNORABLE | COPY_SAFE, ValueClass::Slots), value: Arc::from([0u8]) };
+    let slotted = VectorObject::with_slots(
+        VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))]).chunks().to_vec(),
+        Arc::from([Slot::Image(fallback_image([16, 12]))]),
+    ).with_loaded_anchor(Affine64::default(), None, Some(Arc::from([slot_prop.clone()])), None).unwrap();
+    let cleared_slotted = slotted.cleared();
+    assert_eq!(cleared_slotted.slots().len(), 1);
+    assert_eq!(cleared_slotted.next_item(), 2);
+    assert_eq!(cleared_slotted.anchor_unknown().as_deref(), Some(std::slice::from_ref(&slot_prop)));
+    assert!(cleared_slotted.validate().is_ok());
+
+    let mut art2 = crate::Artwork::new([256, 192]).unwrap();
+    let vh2 = art2.vectors.insert(crate::PortableId::random(), cleared_slotted).unwrap();
+    let occ2 = art2.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh2), "Slotted")).unwrap();
+    let stack2 = art2.compositions.get(art2.root).unwrap().result;
+    art2.stacks.get_mut(stack2).unwrap().entries.push(occ2);
+    let reopened_slotted = open(save(&crate::Editor::new(crate::Document::from_artwork(art2).unwrap())));
+    assert_eq!(vector(&reopened_slotted).slots().len(), 1);
+    assert_eq!(vector(&reopened_slotted).next_item(), 2);
+    assert_eq!(vector(&reopened_slotted).anchor_unknown().as_deref(), Some(std::slice::from_ref(&slot_prop)));
+
+    let invalid_slot_prop = UnknownProperty { tag: tag_word(97, IGNORABLE | COPY_SAFE, ValueClass::Slots), value: Arc::from([1u8]) };
+    let mut bad_path = plain_line(1, [10., 15.], [60., 15.], 10.);
+    bad_path.unknown = Some(Arc::from([invalid_slot_prop]));
+    let bad_obj = VectorObject::from_records(vec![Record::Path(bad_path)]);
+    assert!(bad_obj.validate().is_err());
+}
+
+#[test]
+fn shared_chunk_across_different_slot_counts_reuses_one_owner_and_recovers() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let shared_chunk = crate::authored::Resource::new(Arc::new(VectorChunk::new(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))])));
+    let plain = VectorObject::from_chunks(vec![shared_chunk.clone()]);
+    let slotted = VectorObject::with_slots(vec![shared_chunk], Arc::from([Slot::Image(fallback_image([16, 12]))]));
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    for (name, obj) in [("Plain", plain), ("Slotted", slotted)] {
+        let vh = art.vectors.insert(crate::PortableId::random(), obj).unwrap();
+        let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), name)).unwrap();
+        art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    }
+    let saved = save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap()));
+    let reopened = open(saved);
+    let vectors: Vec<&VectorObject> = reopened.vectors.iter().map(|(_, _, v)| v).collect();
+    assert_eq!(vectors.len(), 2);
+    assert_eq!(vectors[0].chunks()[0].id(), vectors[1].chunks()[0].id());
+    assert!(vectors[0].chunks()[0].same_owner(&vectors[1].chunks()[0]));
+
+    let editor = crate::Editor::new(crate::Document::from_artwork(reopened).unwrap());
+    let resaved = open(save(&editor));
+    assert_eq!(resaved.vectors.iter().count(), 2);
+
+    let session_cap = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+    let loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 2);
+
+    let transfer = super::transfer::PreparedTransfer::capture(&editor.capture(1, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks_data = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks_data)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(adopted.artwork.vectors.iter().count(), 2);
+}
+
+#[test]
+fn shared_chunk_between_editable_and_locked_layers_shares_one_byte_owner() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let path = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let anchor_bytes = crate::authored::Resource::<[u8]>::from(encode_anchor(j, &None));
+    let path_bytes = crate::authored::Resource::<[u8]>::from(encode_chunk(&VectorChunk::new(vec![Record::Path(path.clone())])));
+    let future_bytes = crate::authored::Resource::<[u8]>::from(encode_chunk(&VectorChunk::new(vec![Record::Opaque(OpaqueRecord { kind: kind_word(101), id: 2, properties: Arc::from([]) })])));
+
+    let make_preserved = |items: Vec<(serde_json::Value, crate::authored::Resource<[u8]>)>, next: u64| {
+        let mut obj = crate::authored::ImageObject::new(fallback_image([64, 26]));
+        obj.affine = w.compose(j).canonical();
+        obj.vector = Some(crate::authored::PreservedVector(items.into(), Arc::from([]), Some(next)));
+        obj
+    };
+    let editable_seed = make_preserved(vec![(serde_json::json!({"records": 1}), anchor_bytes.clone()), (serde_json::json!({"records": 1}), path_bytes.clone())], 2);
+    let locked_seed = make_preserved(vec![(serde_json::json!({"records": 1}), anchor_bytes), (serde_json::json!({"records": 1}), path_bytes), (serde_json::json!({"records": 1}), future_bytes)], 3);
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    for (name, obj) in [("Editable", editable_seed), ("Locked", locked_seed)] {
+        let oh = art.objects.insert(crate::PortableId::random(), obj).unwrap();
+        let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Objects(oh), name)).unwrap();
+        art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    }
+    let bytes = save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap()));
+    let opened = open(bytes);
+    assert_eq!(opened.vectors.iter().count(), 1);
+    assert_eq!(opened.objects.iter().count(), 1);
+
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(opened).unwrap());
+    let plan = editor.document().canvas_geometry_plan(&crate::CanvasGeometry::orient([256, 192], crate::ImageOrientation::FlipHorizontal), crate::ProjectLimits::default()).unwrap();
+    editor.perform(crate::Edit::Batch(plan.edits)).unwrap();
+
+    let resaved = open(save(&editor));
+    assert_eq!(resaved.vectors.iter().count(), 1);
+    assert_eq!(resaved.objects.iter().count(), 1);
+
+    let session_cap = editor.capture_session(editor.capture(2, Default::default()).unwrap()).unwrap();
+    let mut loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 1);
+    assert_eq!(loaded.editor.document().artwork.objects.iter().count(), 1);
+    assert!(loaded.editor.undo().unwrap());
+    assert_eq!(vector(&loaded.editor.document().artwork).transform(), w);
+
+    let transfer = super::transfer::PreparedTransfer::capture(&editor.capture(2, Default::default()).unwrap(), &cancel).unwrap();
+    let descriptor = serde_json::from_slice(&serde_json::to_vec(transfer.descriptor()).unwrap()).unwrap();
+    let chunks_data = (0..transfer.payload_count()).map(|i| vec![Arc::from(transfer.read_chunk(i, 0, transfer.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(descriptor, chunks_data)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    assert_eq!(adopted.artwork.vectors.iter().count(), 1);
+    assert_eq!(adopted.artwork.objects.iter().count(), 1);
+}
+
+#[test]
+fn clear_fallback_images_have_independent_ids_and_share_within_clones_and_undo() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let captured = VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))])
+        .with_transform(w).unwrap()
+        .with_captured_fallback(fallback_image([64, 26]), j).unwrap();
+
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), captured).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Layer")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(art).unwrap());
+
+    let cleared = editor.document().scene().vector_layer(occ).unwrap().cleared();
+    assert!(cleared.save_fallback_image().is_some());
+    assert!(cleared.save_fallback_image().unwrap().same_owner(cleared.clone().save_fallback_image().unwrap()));
+    editor.perform(editor.document().vector_object_edit(occ, cleared).unwrap()).unwrap();
+    let stage1 = save(&editor);
+
+    let mut reopened = crate::Editor::new(crate::Document::from_artwork(open(stage1)).unwrap());
+    let first = reopened.document().scene().order()[0];
+    let (dup_edit, _) = reopened.document().duplicate_layers_edit(&[first]).unwrap();
+    reopened.perform(dup_edit).unwrap();
+    let added = reopened.document().scene().vector_layer(first).unwrap().insert_front(vec![Record::Path(plain_line(2, [10., 40.], [60., 40.], 10.))]);
+    reopened.perform(reopened.document().vector_object_edit(first, added).unwrap()).unwrap();
+    let cleared2 = reopened.document().scene().vector_layer(first).unwrap().cleared();
+    reopened.perform(reopened.document().vector_object_edit(first, cleared2).unwrap()).unwrap();
+
+    let stage2 = open(save(&reopened));
+    assert_eq!(stage2.vectors.iter().count(), 2);
+
+    let session_cap = reopened.capture_session(reopened.capture(3, Default::default()).unwrap()).unwrap();
+    let mut loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 2);
+    assert!(loaded.editor.undo().unwrap());
+    assert!(loaded.editor.undo().unwrap());
+}
+
+#[test]
+fn whole_layer_import_remaps_anchor_and_vector_resources_while_duplicate_keeps_sharing() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let initial = VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 10.))]).with_transform(w).unwrap();
+    let mut art = crate::Artwork::new([256, 192]).unwrap();
+    let vh = art.vectors.insert(crate::PortableId::random(), initial).unwrap();
+    let occ = art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Vector(vh), "Provisional")).unwrap();
+    let stack = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let provisional_bytes = save(&crate::Editor::new(crate::Document::from_artwork(art).unwrap()));
+
+    let mut alt_editor = crate::Editor::new(crate::Document::from_artwork(open(provisional_bytes.clone())).unwrap());
+    let alt_occ = alt_editor.document().scene().order()[0];
+    let cleared_added = alt_editor.document().scene().vector_layer(alt_occ).unwrap().cleared().insert_front(vec![Record::Path(plain_line(2, [20., 50.], [80., 50.], 8.))]);
+    alt_editor.perform(alt_editor.document().vector_object_edit(alt_occ, cleared_added).unwrap()).unwrap();
+    let alternate_bytes = save(&alt_editor);
+
+    let provisional_doc = crate::Document::from_artwork(open(provisional_bytes)).unwrap();
+    let mut alternate = crate::Editor::new(crate::Document::from_artwork(open(alternate_bytes)).unwrap());
+    let orig_occ = alternate.document().scene().order()[0];
+    let orig_anchor_id = alternate.document().scene().vector_layer(orig_occ).unwrap().anchor_resource().unwrap().id();
+    let (_, blank_edit) = alternate.document().create_vector_layer_edit("Blank", VectorObject::default(), None, 0).unwrap();
+    alternate.perform(blank_edit).unwrap();
+    let del_edit = alternate.document().delete_layers_edit(&[orig_occ]).unwrap();
+    alternate.perform(del_edit).unwrap();
+
+    let source_snap = provisional_doc.snapshot();
+    let source_roots = provisional_doc.scene().order().to_vec();
+    let (import_edit, imported) = alternate.document().import_layers_edit(&source_snap, &source_roots, None, 0, [0, 0]).unwrap();
+    alternate.perform(import_edit).unwrap();
+    let pasted_anchor_id = alternate.document().scene().vector_layer(imported[0]).unwrap().anchor_resource().unwrap().id();
+    assert_eq!(pasted_anchor_id, orig_anchor_id);
+
+    let (dup_edit, duped) = alternate.document().duplicate_layers_edit(&[imported[0]]).unwrap();
+    alternate.perform(dup_edit).unwrap();
+    let dup_vec = alternate.document().scene().vector_layer(duped[0]).unwrap();
+    let pasted_vec = alternate.document().scene().vector_layer(imported[0]).unwrap();
+    assert_eq!(dup_vec.anchor_resource().unwrap().id(), pasted_vec.anchor_resource().unwrap().id());
+    assert!(dup_vec.anchor_resource().unwrap().same_owner(pasted_vec.anchor_resource().unwrap()));
+
+    let saved = open(save(&alternate));
+    assert_eq!(saved.vectors.iter().count(), 3);
+    let session_cap = alternate.capture_session(alternate.capture(5, Default::default()).unwrap()).unwrap();
+    let mut loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert!(loaded.editor.undo().unwrap());
+    assert!(loaded.editor.undo().unwrap());
+    assert!(loaded.editor.undo().unwrap());
+}
+
+#[test]
+fn empty_replace_and_visible_ink_preserving_edits_keep_fallback_picture() {
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let pic = fallback_image([64, 26]);
+    let p1 = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let captured = VectorObject::from_records(vec![Record::Path(p1.clone())])
+        .with_transform(w).unwrap()
+        .with_captured_fallback(pic.clone(), j).unwrap();
+
+    let empty_then_add = captured.replace([]).insert_front(vec![Record::Path(plain_line(2, [10., 40.], [60., 40.], 10.))]);
+    assert!(empty_then_add.fallback().is_some_and(|fb| fb.stale && fb.image.same_owner(&pic)));
+
+    let pos = captured.find(ItemId(1)).unwrap();
+    let locked = captured.with_paths([(pos, PathItem { locked: true, ..p1.clone() })]).unwrap();
+    assert!(locked.fallback().is_some_and(|fb| !fb.stale && fb.image.same_owner(&pic)));
+
+    let hidden_path = PathItem { hidden: true, ..plain_line(2, [10., 40.], [60., 40.], 10.) };
+    let with_hidden = captured.insert_back(vec![Record::Path(hidden_path)]);
+    assert!(with_hidden.fallback().is_some_and(|fb| !fb.stale && fb.image.same_owner(&pic)));
+
+    let hidden_pos = with_hidden.find(ItemId(2)).unwrap();
+    let deleted_hidden = with_hidden.replace([(hidden_pos, None)]);
+    assert!(deleted_hidden.fallback().is_some_and(|fb| !fb.stale && fb.image.same_owner(&pic)));
+
+    let deleted_visible = captured.replace([(pos, None)]);
+    assert!(deleted_visible.fallback().is_none() && deleted_visible.needs_fallback_capture());
+}
+
+#[test]
+fn stale_path_position_in_with_paths_returns_error_without_panicking() {
+    let p1 = plain_line(1, [10., 15.], [60., 15.], 10.);
+    let p2 = plain_line(2, [10., 40.], [60., 40.], 10.);
+    let obj = VectorObject::from_records(vec![Record::Path(p1), Record::Path(p2.clone())]);
+    let (pos0, _) = obj.paths().next().unwrap();
+    let (pos1, _) = obj.paths().nth(1).unwrap();
+    let shorter = obj.replace([(pos0, None)]);
+    assert_eq!(shorter.with_paths([(pos1, p2)]), Err("A replaced path keeps its identity and place"));
+}
+
+
+#[test]
+fn importing_fresh_layer_leaves_encoded_len_none_and_shared_editable_locked_paste_keeps_one_owner() {
+    use super::session_store::tests::SavedSession;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut source = crate::Document::from_artwork(crate::Artwork::new([256, 192]).unwrap()).unwrap();
+    let fresh = VectorObject::from_records(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 8.))]);
+    assert!(fresh.chunks()[0].encoded_len().is_none());
+    let (fresh_layer, add) = source.create_vector_layer_edit("Fresh", fresh, None, 0).unwrap();
+    source.apply(add).unwrap();
+    let mut dest = crate::Document::from_artwork(crate::Artwork::new([256, 192]).unwrap()).unwrap();
+    let (import_edit, imported) = dest.import_layers_edit(&source.snapshot(), &[fresh_layer], None, 0, [0, 0]).unwrap();
+    dest.apply(import_edit).unwrap();
+    let imported_vec = dest.scene().vector_layer(imported[0]).unwrap();
+    assert!(imported_vec.chunks()[0].encoded_len().is_none());
+    assert!(source.scene().vector_layer(fresh_layer).unwrap().chunks()[0].encoded_len().is_none());
+    assert_eq!(imported_vec.chunks()[0].id(), source.scene().vector_layer(fresh_layer).unwrap().chunks()[0].id());
+
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let anchor = crate::authored::Resource::<[u8]>::from(encode_anchor(Affine64::default(), &None));
+    let shared = crate::authored::Resource::<[u8]>::from(encode_chunk(&VectorChunk::new(vec![Record::Path(plain_line(1, [10., 15.], [60., 15.], 8.))])));
+    let mut locked_chunk = Vec::new();
+    put_varuint(&mut locked_chunk, kind_word(95));
+    put_varuint(&mut locked_chunk, 2);
+    put_varuint(&mut locked_chunk, 0);
+    let locked_bytes = crate::authored::Resource::<[u8]>::from(locked_chunk);
+    let mut seed_art = crate::Artwork::new([256, 192]).unwrap();
+    let mut editable_obj = crate::authored::ImageObject::new(fallback_image([64, 26]));
+    editable_obj.affine = w;
+    editable_obj.vector = Some(crate::authored::PreservedVector(
+        Arc::from([(serde_json::json!({"records": 1}), anchor.clone()), (serde_json::json!({"records": 1}), shared.clone())]),
+        Arc::from([]),
+        Some(2),
+    ));
+    let mut locked_obj = crate::authored::ImageObject::new(fallback_image([64, 26]));
+    locked_obj.affine = Affine64([1., 0., 0., 1., 72., 80.]);
+    locked_obj.vector = Some(crate::authored::PreservedVector(
+        Arc::from([(serde_json::json!({"records": 1}), anchor), (serde_json::json!({"records": 1}), shared), (serde_json::json!({"records": 1}), locked_bytes)]),
+        Arc::from([]),
+        Some(3),
+    ));
+    let stack = seed_art.compositions.get(seed_art.root).unwrap().result;
+    for (name, obj) in [("Edit", editable_obj), ("Lock", locked_obj)] {
+        let oh = seed_art.objects.insert(crate::PortableId::random(), obj).unwrap();
+        let occ = seed_art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Objects(oh), name)).unwrap();
+        seed_art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    }
+    let opened = crate::Document::from_artwork(open(save(&crate::Editor::new(crate::Document::from_artwork(seed_art).unwrap())))).unwrap();
+    let roots = opened.scene().order().to_vec();
+    let mut pasted = crate::Editor::new(crate::Document::from_artwork(crate::Artwork::new([256, 192]).unwrap()).unwrap());
+    let (edit, _) = pasted.document().import_layers_edit(&opened.snapshot(), &roots, None, 0, [0, 0]).unwrap();
+    pasted.perform(edit).unwrap();
+    let pasted_vec = pasted.document().artwork.vectors.iter().next().unwrap().2;
+    let pasted_lock = pasted.document().artwork.objects.iter().next().unwrap().2.vector.as_ref().unwrap();
+    assert_eq!(pasted_vec.chunks()[0].id(), pasted_lock.0[1].1.id());
+    assert!(pasted_vec.chunks()[0].wire_bytes_if_ready(pasted_vec.chunks()[0].id()).unwrap().same_owner(&pasted_lock.0[1].1));
+    assert_eq!(pasted_vec.anchor_resource().unwrap().id(), pasted_lock.0[0].1.id());
+    let resaved = open(save(&pasted));
+    assert_eq!(resaved.vectors.iter().count(), 1);
+    assert_eq!(resaved.objects.iter().count(), 1);
+    let session_cap = pasted.capture_session(pasted.capture(2, Default::default()).unwrap()).unwrap();
+    let loaded = SavedSession::new(&session_cap, serde_json::json!({}), &cancel).unwrap().load().unwrap();
+    assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 1);
+    assert_eq!(loaded.editor.document().artwork.objects.iter().count(), 1);
+}
+
+#[test]
+fn vector_chunk_footprint_covers_kept_wire_bytes() {
+    let mut records = Vec::new();
+    for i in 1..=20u64 {
+        let mut path = plain_line(i, [i as f64 * 3., 10.], [i as f64 * 3. + 40., 25.], 4.);
+        path.name = Some(format!("Stroke {i}").into());
+        records.push(Record::Path(path));
+    }
+    let unsaved = VectorObject::from_records(records);
+    let unsaved_charge = crate::history_budget::Accounting::default().charge_vector(&unsaved);
+    let mut ed = crate::Editor::new(crate::Document::from_artwork(crate::Artwork::new([256, 192]).unwrap()).unwrap());
+    let (_, add) = ed.document().create_vector_layer_edit("Ink", unsaved, None, 0).unwrap();
+    ed.perform(add).unwrap();
+    let loaded_art = open(save(&ed));
+    let loaded = vector(&loaded_art);
+    let chunk = &loaded.chunks()[0];
+    let encoded_len = chunk.encoded_len().expect("loaded chunk keeps wire bytes");
+    let records_only: usize = 128
+        + std::mem::size_of_val(chunk.records())
+        + chunk.records().iter().filter_map(Record::path).map(|path| {
+            64 + std::mem::size_of_val(path.geometry.subpaths())
+                + path.geometry.subpaths().iter().flat_map(|s| s.runs()).map(|r| r.len() * std::mem::size_of::<Anchor>()).sum::<usize>()
+                + path.style.entries.iter().map(|e| std::mem::size_of::<PaintEntry>() + match e {
+                    PaintEntry::Stroke(s) => s.profile.as_ref().map_or(0, |p| p.knots().len() * 32),
+                    PaintEntry::Opaque(o) => o.properties.len(),
+                    PaintEntry::Fill(_) => 0,
+                }).sum::<usize>()
+        }).sum::<usize>();
+    let loaded_charge = crate::history_budget::Accounting::default().charge_vector(loaded);
+    assert_eq!(unsaved_charge, loaded_charge);
+    assert!(loaded_charge >= records_only + encoded_len, "charge {loaded_charge} < records {records_only} + wire {encoded_len}");
 }

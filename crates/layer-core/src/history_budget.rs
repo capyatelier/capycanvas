@@ -207,7 +207,11 @@ impl<'a> Accounting<'a> {
             .filter(|link| link.adjacent.as_ref().is_none_or(|adjacent| adjacent.identity().is_some_and(|root| roots.contains(&root))))
             .map(|link| link.released.as_slice());
         self.vector_roots.insert(object.identity());
-        released.unwrap_or(object.chunks()).iter().fold(0usize, |bytes, chunk| bytes.saturating_add(self.charge_chunk(chunk)))
+        let slots = object.slots().iter().fold(0usize, |bytes, slot| match slot {
+            authored::vector::Slot::TextStory(r) | authored::vector::Slot::TextResult(r) if self.resources.insert(r.owner_identity()) => bytes.saturating_add(r.len()),
+            _ => bytes,
+        });
+        released.unwrap_or(object.chunks()).iter().fold(slots, |bytes, chunk| bytes.saturating_add(self.charge_chunk(chunk)))
     }
     fn charge_chunk(&mut self, chunk: &authored::Resource<VectorChunk>) -> usize {
         if self.document.is_some_and(|ledger| ledger.chunks.contains_key(&chunk.owner_identity())) || !self.vector_chunks.insert(chunk.owner_identity()) { return 0; }

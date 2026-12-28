@@ -35,7 +35,7 @@ fn path(subpaths: Vec<Subpath>, entries: Vec<PaintEntry>, rule: FillRule) -> Pat
     item.fill_rule = rule;
     item
 }
-fn frame(level: u32) -> Frame { let scale = 1. / f64::from(1 << level); Frame { scale, origin: [0.; 2], clip: [-4, -4, 64, 64] } }
+fn frame(level: u32) -> Frame { let scale = 1. / f64::from(1 << level); Frame { scale, origin: [0.; 2], transform: Default::default(), clip: [-4, -4, 64, 64] } }
 fn stroke(width: f64, cap: Cap, join: Join, profile: Option<WidthProfile>) -> PaintEntry {
     let mut stroke = Stroke::new(paint([0.1, 0.2, 0.9, 1.]), width);
     stroke.cap = cap; stroke.join = join; stroke.profile = profile.map(Arc::new);
@@ -371,7 +371,7 @@ fn clipped_fill_and_stroke_stay_inside_clip_and_bound_geometry_to_visible_chunk(
         FillRule::NonZero,
     );
     let clip = [64, 64, 128, 128];
-    let fill_geom = tiles::derive(&fill_item, &Frame { scale: 16., origin: [0.; 2], clip });
+    let fill_geom = tiles::derive(&fill_item, &Frame { scale: 16., origin: [0.; 2], transform: Default::default(), clip });
     assert_eq!(fill_geom.tiles.len(), 64 * 64);
     assert!(fill_geom.tiles.iter().all(|t| {
         (clip[0]..clip[2]).contains(&t.tile[0])
@@ -381,11 +381,427 @@ fn clipped_fill_and_stroke_stay_inside_clip_and_bound_geometry_to_visible_chunk(
 
     let curve = smooth(&[[0., 0.], [1000., 2500.], [2500., 400.], [4000., 3000.]], false);
     let stroke_item = path(vec![curve], vec![round_stroke(4., None)], FillRule::NonZero);
-    let full = tiles::derive(&stroke_item, &Frame { scale: 16., origin: [0.; 2], clip: [0, 0, 4096, 3072] });
-    let chunk = tiles::derive(&stroke_item, &Frame { scale: 16., origin: [0.; 2], clip: [0, 0, 64, 64] });
+    let full = tiles::derive(&stroke_item, &Frame { scale: 16., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 4096, 3072] });
+    let chunk = tiles::derive(&stroke_item, &Frame { scale: 16., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 64, 64] });
     assert!(!chunk.tiles.is_empty());
     assert!(chunk.tiles.iter().all(|t| (0..64).contains(&t.tile[0]) && (0..64).contains(&t.tile[1])));
     assert!(chunk.words.len() * 10 < full.words.len(), "chunk words {} must stay bounded vs full {}", chunk.words.len(), full.words.len());
+}
+
+#[test]
+fn plain_text_plan_range_tiles_and_emulates_placed_letters() {
+    use layer_core::authored::{Affine64, text::*};
+    use layer_core::package::text_result::{check_result_links, check_result_media, decode_result_independent, encode_result};
+
+    let story = Story::plain(
+        "AB",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let square = TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [0., 0.],
+            segments: vec![
+                OutlineSegment::Line([20., 0.]),
+                OutlineSegment::Line([20., 30.]),
+                OutlineSegment::Line([0., 30.]),
+                OutlineSegment::Line([0., 0.]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    let rounded = TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [10., 0.],
+            segments: vec![
+                OutlineSegment::Cubic([18., 0.], [20., 8.], [20., 15.]),
+                OutlineSegment::Cubic([20., 22.], [18., 30.], [10., 30.]),
+                OutlineSegment::Cubic([2., 30.], [0., 22.], [0., 15.]),
+                OutlineSegment::Cubic([0., 8.], [2., 0.], [10., 0.]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    let ink_rgba = [0.8, 0.2, 0.1, 1.];
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 2 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            origin: [0., 30.],
+            tangent: [1., 0.],
+            ascent: 30.,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., 30.],
+            advance: [50., 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., 30.], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 2, caret: [50., 30.], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::Native,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: vec![square, rounded].into(),
+            instances: vec![
+                ResultInstance {
+                    outline: 0,
+                    transform: Affine64([1., 0., 0., 1., 0., 0.]),
+                    cluster: Some(0),
+                    glyph: None,
+                },
+                ResultInstance {
+                    outline: 1,
+                    transform: Affine64([1., 0., 0., 1., 30., 0.]),
+                    cluster: Some(0),
+                    glyph: None,
+                },
+            ]
+            .into(),
+            ink: vec![ResultDraw::Shape {
+                coverage: vec![CoverageRef::Instance(0), CoverageRef::Instance(1)].into(),
+                paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                    paint: paint(ink_rgba),
+                    unknown: None,
+                })])),
+            }]
+            .into(),
+            silhouette: vec![CoverageRef::Instance(0), CoverageRef::Instance(1)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+    let encoded = encode_result(&result);
+    let mut state = CheckState::default();
+    let decoded = decode_result_independent(&encoded, &mut state).unwrap();
+    check_result_links(decoded.full.as_deref().unwrap(), &story, &frame, &mut state);
+    check_result_media(&decoded, &[], &[]).unwrap();
+    assert!(!state.is_settled());
+
+    let placement = Affine64([1., 0., 0., 1., 40., 50.]);
+    let (obj, id) = VectorObject::default().with_text(&story, &frame, &result, &[], placement).unwrap();
+    let obj = obj.with_transform(Affine64([1., 0., 0., 1., 20., 10.])).unwrap();
+    let plan = obj.draw_plan();
+    let entry = plan.item(id).unwrap();
+    let f = tiles::Frame {
+        scale: 1.,
+        origin: [0., 0.],
+        transform: obj.transform(),
+        clip: [0, 0, 16, 16],
+    };
+    let geometry = tiles::derive_plan_range(&plan, entry.op_range.clone(), &f);
+    assert!(!geometry.tiles.is_empty());
+    let mut batch = Batch::default();
+    let colors = vec![ink_rgba];
+    batch.build(&[Layer { geometry: &geometry, base: 0, colors: &colors }], [0, 0], [SIZE, SIZE]);
+    let pixels = emulate(&batch, &geometry.words);
+    let px = |x: u32, y: u32| pixels[(y * SIZE + x) as usize];
+    assert!((px(70, 75)[0] - 0.8).abs() < 1e-3 && px(70, 75)[3] > 0.99);
+    assert!((px(100, 75)[0] - 0.8).abs() < 1e-3 && px(100, 75)[3] > 0.99);
+    assert_eq!(px(10, 15)[3], 0.);
+    assert_eq!(px(85, 75)[3], 0.);
+}
+
+#[test]
+fn joined_text_closed_stroke_has_no_interior_seam_and_respects_unequal_w() {
+    use layer_core::authored::{Affine64, text::*};
+
+    let story = Story::plain(
+        "AB",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let rect_outline = TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [0., 0.],
+            segments: vec![
+                OutlineSegment::Line([30., 0.]),
+                OutlineSegment::Line([30., 20.]),
+                OutlineSegment::Line([0., 20.]),
+                OutlineSegment::Line([0., 0.]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    let mirrored_outline = TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [0., 0.],
+            segments: vec![
+                OutlineSegment::Line([0., 20.]),
+                OutlineSegment::Line([30., 20.]),
+                OutlineSegment::Line([30., 0.]),
+                OutlineSegment::Line([0., 0.]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    let mut s = Stroke::new(paint([0.9, 0.1, 0.1, 1.]), 6.);
+    s.join = Join::Miter;
+    s.miter_limit = 4.;
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 2 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            origin: [0., 20.],
+            tangent: [1., 0.],
+            ascent: 20.,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., 20.],
+            advance: [50., 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., 20.], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 2, caret: [50., 20.], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::Native,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: vec![rect_outline, mirrored_outline].into(),
+            instances: vec![
+                ResultInstance {
+                    outline: 0,
+                    transform: Affine64([1., 0., 0., 1., 0., 0.]),
+                    cluster: Some(0),
+                    glyph: None,
+                },
+                ResultInstance {
+                    outline: 1,
+                    transform: Affine64([1., 0., 0., 1., 20., 0.]),
+                    cluster: Some(0),
+                    glyph: None,
+                },
+            ]
+            .into(),
+            ink: vec![ResultDraw::Shape {
+                coverage: vec![CoverageRef::Instance(0), CoverageRef::Instance(1)].into(),
+                paints: Arc::new(Style::new(vec![PaintEntry::Stroke(s)])),
+            }]
+            .into(),
+            silhouette: vec![CoverageRef::Instance(0), CoverageRef::Instance(1)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+    let (obj, id) = VectorObject::default()
+        .with_text(&story, &frame, &result, &[], Affine64([1., 0., 0., 1., 10., 40.]))
+        .unwrap();
+    let obj = obj.with_transform(Affine64([2., 0., 0., 1., 10., 10.])).unwrap();
+    let plan = obj.draw_plan();
+    let entry = plan.item(id).unwrap();
+    let f = tiles::Frame {
+        scale: 1.,
+        origin: [0., 0.],
+        transform: obj.transform(),
+        clip: [0, 0, 16, 16],
+    };
+    let geometry = tiles::derive_plan_range(&plan, entry.op_range.clone(), &f);
+    let mut batch = Batch::default();
+    let colors = vec![[0.9, 0.1, 0.1, 1.]];
+    batch.build(&[Layer { geometry: &geometry, base: 0, colors: &colors }], [0, 0], [SIZE, SIZE]);
+    let pixels = emulate(&batch, &geometry.words);
+    let px = |x: u32, y: u32| pixels[(y * SIZE + x) as usize];
+    assert_eq!(px(70, 60)[3], 0., "overlap zone interior must have no seam");
+    assert_eq!(px(90, 60)[3], 0., "joined interior stays clear inside stroke band");
+    let left_band = (20..40).filter(|&x| px(x, 60)[3] > 0.5).count();
+    let top_band = (40..60).filter(|&y| px(80, y)[3] > 0.5).count();
+    assert!((11..=13).contains(&left_band), "2x horizontal W stretches 6px stroke to ~12px, got {left_band}");
+    assert!((5..=7).contains(&top_band), "1x vertical W keeps 6px stroke at ~6px, got {top_band}");
+}
+
+#[test]
+fn rich_isolation_aa_cuts_deep_spill_and_split_dispatches_match_exact() {
+    use layer_core::authored::text::*;
+
+    let rect_geo = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(Anchor::corner);
+        Arc::new(PathGeometry::new(vec![Subpath::new(&pts, true)]).unwrap())
+    };
+    let fill_entry = |rgba: [f32; 4]| {
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint(rgba), unknown: None })]))
+    };
+    let premul = |rgba: [f32; 4]| [rgba[0] * rgba[3], rgba[1] * rgba[3], rgba[2] * rgba[3], rgba[3]];
+
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(true)])).unwrap();
+
+    let run_gpu = |layers: &[(&LevelGeometry, &[[f32; 4]])], limits: Option<(u32, u32)>| -> Vec<[f32; 4]> {
+        let mut pool = Pool::new(64 << 20);
+        let mut bases = Vec::with_capacity(layers.len());
+        for (geo, _) in layers {
+            bases.push(pool.allocate(&Arc::new((*geo).clone())).unwrap());
+        }
+        let batch_layers: Vec<Layer> = layers
+            .iter()
+            .zip(&bases)
+            .map(|((geo, cols), &base)| Layer { geometry: geo, base, colors: cols })
+            .collect();
+        let mut batch = Batch::default();
+        batch.build(&batch_layers, [0, 0], [64, 64]);
+        let (output, view) = crate::create_color_target(&r.device, [64, 64], "rich vector test");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut arena = Arena::default();
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        match limits {
+            Some((max_cmds, max_spill)) => {
+                kernel.encode_rich_with_limits(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view, max_cmds, max_spill).unwrap();
+            }
+            None => {
+                kernel.encode(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view).unwrap();
+            }
+        }
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::float_pixels(&r, &output)
+    };
+
+    let bg = Record::Path(PathItem::new(ItemId(10), rect_geo(0., 0., 64., 64.), fill_entry([0., 0., 1., 1.])));
+    let mut g_iso = GroupItem::new(ItemId(1));
+    g_iso.opacity = 0.5;
+    let c_a = Record::Path(PathItem::new(ItemId(2), rect_geo(0., 0., 32., 32.), fill_entry([1., 0., 0., 0.5])));
+    let c_b = Record::Path(PathItem::new(ItemId(3), rect_geo(16., 0., 48., 32.), fill_entry([1., 0., 0., 0.5])));
+    let obj_iso = VectorObject::from_records(vec![Record::Group(g_iso), c_b, c_a, Record::End]);
+    let plan_iso = obj_iso.draw_plan();
+    let f64_frame = tiles::Frame { scale: 1., origin: [0., 0.], transform: Default::default(), clip: [0, 0, 4, 4] };
+    let geo_iso = tiles::derive_plan_range(&plan_iso, plan_iso.item(ItemId(1)).unwrap().op_range.clone(), &f64_frame);
+    let cols_iso = [premul([1., 0., 0., 0.5]), premul([1., 0., 0., 0.5])];
+    let px_iso = run_gpu(&[(&geo_iso, &cols_iso)], None);
+    let single = px_iso[8 * 64 + 8];
+    let overlap = px_iso[8 * 64 + 24];
+    assert!((single[3] - 0.25).abs() < 1e-3, "isolated single child alpha 0.25, got {single:?}");
+    assert!((overlap[3] - 0.375).abs() < 1e-3, "isolated overlapping 0.5 children under 0.5 group must be 0.375, got {overlap:?}");
+
+    let mut g_opaque = GroupItem::new(ItemId(11));
+    g_opaque.opacity = 0.5;
+    let opaque_kid = Record::Path(PathItem::new(ItemId(12), rect_geo(0., 0., 64., 64.), fill_entry([1., 0., 0., 1.])));
+    let obj_floor = VectorObject::from_records(vec![Record::Group(g_opaque), opaque_kid, Record::End, bg]);
+    let plan_floor = obj_floor.draw_plan();
+    let geo_bg = tiles::derive_plan_range(&plan_floor, plan_floor.item(ItemId(10)).unwrap().op_range.clone(), &f64_frame);
+    let geo_fg = tiles::derive_plan_range(&plan_floor, plan_floor.item(ItemId(11)).unwrap().op_range.clone(), &f64_frame);
+    let px_floor = run_gpu(&[(&geo_bg, &[premul([0., 0., 1., 1.])]), (&geo_fg, &[premul([1., 0., 0., 1.])])], None);
+    let blended = px_floor[8 * 64 + 8];
+    assert!((blended[0] - 0.5).abs() < 1e-3 && (blended[2] - 0.5).abs() < 1e-3, "scoped opaque child must not wipe root background: {blended:?}");
+
+    let mut p_same = PathItem::new(ItemId(1), rect_geo(0., 0., 8.5, 16.), fill_entry([1., 0., 0., 1.]));
+    p_same.clip = Some(Arc::new(((*rect_geo(0., 0., 8.5, 16.)).clone(), FillRule::NonZero)));
+    let obj_same = VectorObject::from_records(vec![Record::Path(p_same)]);
+    let plan_same = obj_same.draw_plan();
+    let geo_same = tiles::derive_plan_range(&plan_same, plan_same.item(ItemId(1)).unwrap().op_range.clone(), &f64_frame);
+    let px_same = run_gpu(&[(&geo_same, &[premul([1., 0., 0., 1.])])], None);
+    let edge_same = px_same[4 * 64 + 8];
+    assert!((edge_same[3] - 0.5).abs() < 0.02, "identical half-pixel cut edge must stay 0.5, not 0.25: {edge_same:?}");
+    assert_eq!(px_same[4 * 64 + 32][3], 0., "clipped-out tile stays clear");
+
+    let mut p_comp = PathItem::new(ItemId(1), rect_geo(0., 0., 8.5, 16.), fill_entry([1., 0., 0., 1.]));
+    p_comp.clip = Some(Arc::new(((*rect_geo(8.5, 0., 16., 16.)).clone(), FillRule::NonZero)));
+    let obj_comp = VectorObject::from_records(vec![Record::Path(p_comp)]);
+    let plan_comp = obj_comp.draw_plan();
+    let geo_comp = tiles::derive_plan_range(&plan_comp, plan_comp.item(ItemId(1)).unwrap().op_range.clone(), &f64_frame);
+    let px_comp = run_gpu(&[(&geo_comp, &[premul([1., 0., 0., 1.])])], None);
+    assert!(px_comp[4 * 64 + 8][3] < 0.02, "complementary half-pixel cut edge must be 0: {:?}", px_comp[4 * 64 + 8]);
+
+    for depth in [3usize, 4, 64, 128] {
+        let mut tiles_vec = Vec::with_capacity(depth * 2 + 1);
+        for _ in 0..depth {
+            tiles_vec.push(tiles::ItemTile { tile: [0, 0], entry: 0, kind: tiles::BEGIN, backdrop: 0, start: 0, count: 0 });
+        }
+        tiles_vec.push(tiles::ItemTile { tile: [0, 0], entry: 0, kind: tiles::SOLID, backdrop: 1, start: 0, count: 0 });
+        let op_bits = 0.99f32.to_bits();
+        for _ in 0..depth {
+            tiles_vec.push(tiles::ItemTile { tile: [0, 0], entry: op_bits, kind: tiles::END, backdrop: 0, start: 0, count: 0 });
+        }
+        let geo_deep = LevelGeometry { tiles: tiles_vec, has_rich: true, ..Default::default() };
+        let px_deep = run_gpu(&[(&geo_deep, &[premul([0., 1., 0., 1.])])], None);
+        let expected = 0.99f32.powi(depth as i32);
+        let got = px_deep[4 * 64 + 4];
+        assert!((got[3] - expected).abs() < 2e-3, "depth {depth}: expected alpha {expected}, got {got:?}");
+        if depth == 64 {
+            let px_split = run_gpu(&[(&geo_deep, &[premul([0., 1., 0., 1.])])], Some((32, 32 * 1024)));
+            assert!((px_split[4 * 64 + 4][3] - got[3]).abs() < 1e-4, "split dispatch must match unsplit at depth 64: {:?} vs {:?}", px_split[4 * 64 + 4], got);
+        }
+    }
+
+    let mut multi_tiles = Vec::new();
+    for ty in 0..4i32 {
+        for tx in 0..4i32 {
+            for _ in 0..6 {
+                multi_tiles.push(tiles::ItemTile { tile: [tx, ty], entry: 0, kind: tiles::BEGIN, backdrop: 0, start: 0, count: 0 });
+            }
+            multi_tiles.push(tiles::ItemTile { tile: [tx, ty], entry: 0, kind: tiles::SOLID, backdrop: 1, start: 0, count: 0 });
+            let op_bits = 0.9f32.to_bits();
+            for _ in 0..6 {
+                multi_tiles.push(tiles::ItemTile { tile: [tx, ty], entry: op_bits, kind: tiles::END, backdrop: 0, start: 0, count: 0 });
+            }
+        }
+    }
+    let geo_slab = LevelGeometry { tiles: multi_tiles, has_rich: true, ..Default::default() };
+    let px_full = run_gpu(&[(&geo_slab, &[premul([0.2, 0.8, 0.4, 1.])])], None);
+    let px_slab = run_gpu(&[(&geo_slab, &[premul([0.2, 0.8, 0.4, 1.])])], Some((4096, 2048)));
+    assert!(crate::test_support::max_error(&px_full, &px_slab) < 1e-5, "forced spill slab splitting must match unsplit");
 }
 
 #[test]

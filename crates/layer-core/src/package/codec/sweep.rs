@@ -169,6 +169,117 @@ pub(super) fn generate(directory: &Path) {
         let vector = layers.vectors.insert(PortableId::random(), VectorObject::from_records(vec![Record::Path(path)])).unwrap();
         let shape = occurrence(&mut layers, OccurrenceContent::Vector(vector), "Live shape, miter limit and Add (Glow)");
         layers.occurrences.get_mut(shape).unwrap().blend = crate::LayerBlend::AddGlow;
+        let anchored = VectorObject::from_records(vec![Record::Path(PathItem::new(ItemId(1), Arc::new(LiveShape {kind:ShapeKind::Ellipse, center:[16.;2], size:[12.,8.], rotation:0.}.geometry().unwrap()), Arc::new(Style::default())))])
+            .with_transform(crate::authored::Affine64([2., 0., 0., 1., 4., 0.])).unwrap()
+            .with_captured_fallback(image(SourceChannels::Rgba, SampleDepth::U8, ColorProfile::Builtin(RgbSpace::Srgb), false), crate::authored::Affine64([1., 0., 0., 1., 0., 0.])).unwrap();
+        let anchored = layers.vectors.insert(PortableId::random(), anchored).unwrap();
+        occurrence(&mut layers, OccurrenceContent::Vector(anchored), "Anchored vector");
+
+        use crate::authored::text::*;
+        let tri = Arc::new(PathGeometry::new(vec![Subpath::new(&[
+            Anchor::corner([0., 0.]), Anchor::corner([16., 0.]), Anchor::corner([8., 16.]),
+        ], true)]).unwrap());
+        let grad = Arc::new(Gradient {
+            kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+            box_mode: GradientBox::Item,
+            spread: GradientSpread::Pad,
+            mix: GradientMix::Srgb,
+            transform: crate::authored::Affine64::default(),
+            stops: Box::from([(0., RgbColor::BLACK), (1., RgbColor::WHITE)]),
+        });
+        let mut clipped = PathItem::new(ItemId(2), tri.clone(), Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::Gradient { gradient: grad, unknown: None }, unknown: None })])));
+        clipped.clip = Some(Arc::new(((*tri).clone(), FillRule::NonZero)));
+        let long_text: Arc<str> = "Hello Capy ".repeat(12).into();
+        let story = Story {
+            text: long_text.clone(),
+            fonts: Box::from([FontDescriptor::new(vec!["A".into()])]),
+            chars: Box::from([CharStyle::new(0)]),
+            paragraphs: Box::from([ParagraphStyle::default()]),
+            runs: Box::from([(long_text.len() as u64, 0)]),
+            para_rows: Box::from([(0, 0)]),
+            spans: Box::default(),
+            writing: None,
+            next_mark: None,
+        };
+        let story_bytes = crate::package::text_story::encode_story(&story);
+        let frame = Frame::box_frame(16., 32.);
+        let frame_bytes = crate::package::text_frame::encode_frame(&frame);
+        let text_len = long_text.len() as u64;
+        let result = TextResult {
+            consumed: TextRange::new(0, text_len),
+            faces: Box::from([ActualFace { descriptor: FontDescriptor::new(vec!["A".into()]), axes: Box::default(), synthesis: 0, reason: MatchReason::Exact }]),
+            fragments: Box::from([ResultFragment {
+                source: ResultRef { base: TextRange::new(0, text_len), aux: None },
+                origin: [0., 16.],
+                tangent: [1., 0.],
+                ascent: 16.,
+                descent: 4.,
+                row: 0,
+                region: 0,
+            }]),
+            clusters: Box::from([ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange::new(0, text_len), aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [0., 16.],
+                advance: [10., 0.],
+                stops: Box::from([
+                    CaretStop { offset: 0, caret: [0., 16.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: text_len, caret: [10., 16.], affinity: CaretAffinity::Upstream },
+                ]),
+            }]),
+            playback: TextPlayback {
+                stamp: ResultStamp { mode: ResultMode::Native, composer: "capy/1".into(), shaper: "test/1".into(), unicode: "".into(), data_hash: None },
+                outlines: Box::from([TextOutline {
+                    rule: FillRule::NonZero,
+                    contours: Box::from([OutlineContour {
+                        start: [0., 0.],
+                        segments: Box::from([OutlineSegment::Line([1., 0.]), OutlineSegment::Line([0., 1.])]),
+                    }]),
+                }]),
+                instances: Box::from([ResultInstance {
+                    outline: 0,
+                    glyph: None,
+                    cluster: Some(0),
+                    transform: crate::authored::Affine64::default(),
+                }]),
+                ink: Box::from([ResultDraw::Shape {
+                    coverage: Box::from([CoverageRef::Instance(0)]),
+                    paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: None })])),
+                }]),
+                silhouette: Box::from([CoverageRef::Instance(0)]),
+            },
+            fit: 1.,
+            hints: Box::default(),
+            unknown_ignorable: Box::default(),
+        };
+        let result_bytes = crate::package::text_result::encode_result(&result);
+        let media_img = image(SourceChannels::Rgba, SampleDepth::U8, ColorProfile::Builtin(RgbSpace::Srgb), false);
+        let mut group = GroupItem::new(ItemId(1));
+        group.placement = crate::authored::Affine64([1., 0., 0., 1., 4., 2.]);
+        group.clip = Some(Arc::new(((*tri).clone(), FillRule::EvenOdd)));
+        group.opacity = 0.8;
+        group.steps = Some(Arc::new(StepList::new(vec![
+            StepEntry::Map { op: Arc::new(StepOp::Affine(crate::authored::Affine64([1., 0., 0., 1., 1., 0.]))), unknown: None },
+            StepEntry::Contents { unknown: None },
+        ])));
+        let mut text_item = TextItem::new(ItemId(3), 0, 1, frame_bytes.into());
+        text_item.media = Box::from([2]);
+        text_item.links = Box::from([ItemId(2)]);
+        let text_chunks = VectorObject::from_records(vec![
+            Record::Group(group),
+            Record::Path(clipped),
+            Record::Text(Box::new(text_item)),
+            Record::End,
+        ]).chunks().to_vec();
+        let text_vec = VectorObject::with_slots(text_chunks, Arc::from([
+            Slot::TextStory(Resource::from(story_bytes)),
+            Slot::TextResult(Resource::from(result_bytes)),
+            Slot::Image(media_img),
+        ])).with_captured_fallback(image(SourceChannels::Rgba, SampleDepth::U8, ColorProfile::Builtin(RgbSpace::Srgb), false), crate::authored::Affine64::default()).unwrap();
+        let text_vec = layers.vectors.insert(PortableId::random(), text_vec).unwrap();
+        occurrence(&mut layers, OccurrenceContent::Vector(text_vec), "Text and group");
     }
     let selection = layers.selections.insert(PortableId::random(), SavedSelection {selection:Selection::pixels(Arc::new(SelectionPixels::new([8,1], [0,0,8,1], vec![0x43214321]).unwrap()))}).unwrap();
     occurrence(&mut layers, OccurrenceContent::Selection(selection), "Packed coverage");
@@ -255,6 +366,7 @@ fn inputs(directory: &Path, records: &mut Vec<Value>, kinds: &mut BTreeSet<u64>,
                 let raw = match encoded.encoding {
                     ResourceEncoding::Raw => encoded.bytes.to_vec(),
                     ResourceEncoding::Lz4 => lz4_flex::block::decompress(&encoded.bytes, resource.record["data"]["decoded_bytes"].as_str().unwrap().parse().unwrap()).unwrap(),
+                    ResourceEncoding::Deflate => crate::package::archive::inflate(&encoded.bytes, resource.record["data"]["decoded_bytes"].as_str().unwrap().parse().unwrap(), true).unwrap(),
                 };
                 let (found_kinds, found_tags) = vector_records::item_words(&raw).unwrap();
                 kinds.extend(found_kinds); tags.extend(found_tags);

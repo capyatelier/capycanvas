@@ -223,17 +223,23 @@ impl Document {
         let (top, bottom) = (plain(upper)?, plain(lower)?);
         let (OccurrenceContent::Vector(top_object), OccurrenceContent::Vector(bottom_object)) = (&top.content, &bottom.content) else { return None };
         let (paths, base) = (self.artwork.vectors.get(*top_object)?, self.artwork.vectors.get(*bottom_object)?);
-        if !paths.holds_only_known_paths() { return None; }
         let [ux, uy] = scene.occurrence_offset64(upper);
         let [lx, ly] = scene.occurrence_offset64(lower);
-        let moved = paths.transformed(Affine64([1., 0., 0., 1., ux - lx, uy - ly])).ok()?;
-        let mut taken = BTreeSet::new();
-        let mut fresh = base.allocate_ids().filter(|id| !moved.contains(*id));
-        let records = moved.paths().map(|(_, path)| {
-            let id = if base.contains(path.id) || !taken.insert(path.id) { fresh.next().unwrap_or_default() } else { path.id };
-            vector::Record::Path(vector::PathItem { id, ..path.clone() })
-        }).collect();
-        let mut edits = vec![Edit::Vector(RecordChange::replace(&self.artwork.vectors, *bottom_object, Some(base.insert_front(records))).ok()?)];
+        let relative = base.inverse_transform()
+            .compose(Affine64([1., 0., 0., 1., ux - lx, uy - ly]))
+            .compose(paths.transform());
+        if !relative.is_similarity() { return None; }
+        let merged = if paths.holds_only_known_paths() {
+            let all: Vec<vector::PathItem> = paths.paths().map(|(_, path)| path.clone()).collect();
+            let (_, records) = paths.copy_paths_into(all, base, Some(relative)).ok()?;
+            base.insert_front(records)
+        } else if paths.holds_only_known_items() {
+            let top_ids: BTreeSet<_> = paths.records().filter_map(|(_, r)| r.id()).collect();
+            paths.copy_items_into(&top_ids, base, Some(relative)).ok()?.1
+        } else {
+            return None;
+        };
+        let mut edits = vec![Edit::Vector(RecordChange::replace(&self.artwork.vectors, *bottom_object, Some(merged)).ok()?)];
         for (h, _, before) in self.artwork.stacks.iter().filter(|(_, _, stack)| stack.entries.contains(&upper)) {
             let mut stack = before.clone();
             stack.entries.retain(|entry| *entry != upper);

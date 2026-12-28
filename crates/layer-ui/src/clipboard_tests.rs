@@ -2054,7 +2054,7 @@ mod clipboard_checks {
     }
 
     #[test]
-    fn paste_refuses_forged_file_reusing_resource_ids_with_different_contents() {
+    fn paste_remaps_conflicting_resource_ids_and_preserves_save_and_undo() {
         use layer_core::{
             EffectInstance, EffectValue, Lut3d, Selection, SelectionPixels,
             authored::{MaskUse, Occurrence, OccurrenceContent, RecordChange, Resource, SavedSelection},
@@ -2186,17 +2186,27 @@ mod clipboard_checks {
         let mut forged_tile_session = open_package_session(&forged_tile_bytes);
 
         let before_target = target.engine.document().clone();
+        let before_layers = before_target.scene().order().len();
         for name in ["Painted", "Masked", "SavedMask", "Lookup", "PhotoBadIcc"] {
             let handle = find_layer(forged_session.engine.document(), name);
             select_for_layer_copy(&mut forged_session, handle);
             let clip = copy_selected_layer(&mut forged_session, name);
-            assert!(target.paste_clip(&clip, PasteMode::Paste).is_err(), "forged {name} must be refused");
+            target.paste_clip(&clip, PasteMode::Paste).unwrap_or_else(|e| panic!("conflicting {name} must remap and paste: {e:?}"));
+            assert_eq!(target.engine.document().scene().order().len(), before_layers + 1);
+            let saved = package_bytes(&target.engine.capture_artwork(0).unwrap());
+            let reopened = open_package_session(&saved);
+            assert_eq!(reopened.engine.document().scene().order().len(), before_layers + 1);
+            invoke(&mut target, CommandId::Undo);
             assert_live_artwork_eq(target.engine.document(), &before_target);
         }
         let handle = find_layer(forged_tile_session.engine.document(), "PhotoBadTile");
         select_for_layer_copy(&mut forged_tile_session, handle);
         let clip = copy_selected_layer(&mut forged_tile_session, "PhotoBadTile");
-        assert!(target.paste_clip(&clip, PasteMode::Paste).is_err(), "forged PhotoBadTile must be refused");
+        target.paste_clip(&clip, PasteMode::Paste).expect("conflicting PhotoBadTile must remap and paste");
+        let saved = package_bytes(&target.engine.capture_artwork(0).unwrap());
+        let reopened = open_package_session(&saved);
+        assert_eq!(reopened.engine.document().scene().order().len(), before_layers + 1);
+        invoke(&mut target, CommandId::Undo);
         assert_live_artwork_eq(target.engine.document(), &before_target);
     }
 }

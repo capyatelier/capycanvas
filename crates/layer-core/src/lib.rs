@@ -2761,8 +2761,17 @@ impl Document {
         document.working.layer_anchor = Some(ink);
         document
     }
-    pub fn from_artwork(artwork: Artwork) -> Result<Self, DocumentError> {
+    pub fn from_artwork(mut artwork: Artwork) -> Result<Self, DocumentError> {
         static OWNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let vec_handles: Vec<VectorHandle> = artwork.vectors.iter()
+            .filter(|(_, _, v)| v.chunks().iter().any(|c| c.summary().newer_required))
+            .map(|(h, _, _)| h)
+            .collect();
+        for h in vec_handles {
+            let v = artwork.vectors.get(h).unwrap();
+            let resolved = v.resolve_texts().map_err(|e| DocumentError::InvalidArtwork(e.into()))?;
+            if !resolved.same_root(v) { *artwork.vectors.get_mut(h).unwrap() = resolved; }
+        }
         let scene_index =
             Arc::new(SceneIndex::build(&artwork).map_err(DocumentError::InvalidArtwork)?);
         let owner = OWNERS
@@ -2859,7 +2868,9 @@ impl Document {
         self.revision = next_revision;
         Ok(inverse)
     }
-    pub fn apply(&mut self, edit: Edit) -> Result<Edit, DocumentError> {
+    pub fn apply(&mut self, edit: Edit) -> Result<Edit, DocumentError> { self.apply_inner(edit, true) }
+    pub(crate) fn apply_history(&mut self, edit: Edit) -> Result<Edit, DocumentError> { self.apply_inner(edit, false) }
+    fn apply_inner(&mut self, edit: Edit, protect: bool) -> Result<Edit, DocumentError> {
         let next_revision =
             self.revision
                 .checked_add(1)
@@ -2889,21 +2900,36 @@ impl Document {
             return Ok(inverse);
         }
         if edit.presents_same_images(self) {
-            edit.validate_changed_vectors(self)?;
+            edit.validate_changed_vectors(self, protect)?;
+            let mut vector_handles = Vec::new();
+            let mut object_handles = Vec::new();
+            Self::collect_edit_handles(&edit, &mut vector_handles, &mut object_handles);
             let mut candidate = self.clone();
-            let inverse = candidate.apply_records(edit.clone())?;
-            edit.validate_presentation(&candidate)?;
+            let inverse = candidate.apply_records(edit)?;
+            candidate.resolve_and_check_vectors(self, &vector_handles, protect)?;
+            for handle in object_handles {
+                candidate.artwork.objects.get(handle)
+                    .ok_or(DocumentError::InvalidLayerOperation("Choose an image object"))?
+                    .validate_presentation().map_err(DocumentError::InvalidArtwork)?;
+            }
+            if candidate.artwork.vectors.iter().any(|(_, _, v)| v.slots().iter().any(|s| matches!(s, authored::vector::Slot::TextStory(_) | authored::vector::Slot::TextResult(_)))) {
+                authored::text::validate_drawing_text_budget(candidate.artwork.vectors.iter().map(|(_, _, v)| v))
+                    .map_err(DocumentError::InvalidArtwork)?;
+            }
             candidate.prune_vector_items(Some(self));
             candidate.revision = next_revision;
             *self = candidate;
             return Ok(inverse);
         }
         let resources=edit.requires_history_admission(self);
-        edit.validate_changed_vectors(self)?;
+        edit.validate_changed_vectors(self, protect)?;
+        let mut vector_handles = Vec::new();
+        Self::collect_edit_handles(&edit, &mut vector_handles, &mut Vec::new());
         let mut candidate = self.clone();
         let relationships = edit.changes_relationships(self);
         let before_working = self.working.clone();
         let mut inverse = candidate.apply_records(edit)?;
+        candidate.resolve_and_check_vectors(self, &vector_handles, protect)?;
         let previous_images=self.artwork.images().map_err(DocumentError::InvalidArtwork)?;
         for (id,image) in candidate.artwork.images().map_err(DocumentError::InvalidArtwork)? {
             if previous_images.get(&id).is_some_and(|previous|!previous.identity_matches(image)) {return Err(DocumentError::InvalidArtwork("Immutable image identity changed its descriptor".into()));}
@@ -2934,6 +2960,28 @@ impl Document {
         candidate.revision = next_revision;
         *self = candidate;
         Ok(inverse)
+    }
+    fn collect_edit_handles(edit: &Edit, vectors: &mut Vec<VectorHandle>, objects: &mut Vec<ImageObjectHandle>) {
+        match edit {
+            Edit::Vector(c) => if !vectors.contains(&c.handle) { vectors.push(c.handle); },
+            Edit::ImageObject(c) => if !objects.contains(&c.handle) { objects.push(c.handle); },
+            Edit::Batch(es) => for e in es { Self::collect_edit_handles(e, vectors, objects); },
+            _ => {}
+        }
+    }
+    fn resolve_and_check_vectors(&mut self, before: &Document, handles: &[VectorHandle], protect: bool) -> Result<(), DocumentError> {
+        for &handle in handles {
+            let Some(next) = self.artwork.vectors.get(handle).cloned() else { continue };
+            let resolved = next.resolve_texts().map_err(|e| DocumentError::InvalidArtwork(e.into()))?;
+            if protect && let Some(prev) = before.artwork.vectors.get(handle) {
+                package::text_frame::validate_edited_texts(prev, &resolved)
+                    .map_err(|e| DocumentError::InvalidArtwork(e.into()))?;
+            }
+            if !resolved.same_root(&next) {
+                *self.artwork.vectors.get_mut(handle).unwrap() = resolved;
+            }
+        }
+        Ok(())
     }
     fn apply_records(&mut self, edit: Edit) -> Result<Edit, DocumentError> {
         macro_rules! change {
@@ -3170,6 +3218,8 @@ impl Document {
         }
         for (_,_,object) in self.artwork.objects.iter() {object.validate().map_err(DocumentError::InvalidArtwork)?;}
         for (_,_,object) in self.artwork.vectors.iter() {object.validate().map_err(|e|DocumentError::InvalidArtwork(e.into()))?;}
+        authored::text::validate_drawing_text_budget(self.artwork.vectors.iter().map(|(_, _, v)| v))
+            .map_err(DocumentError::InvalidArtwork)?;
         for (_, _, s) in self.artwork.coverage.iter() {
             extent(s.domain)?;
             s.validate()?;
@@ -3375,27 +3425,20 @@ impl Edit {
     fn presents_same_images(&self, document: &Document) -> bool {
         match self {
             Self::ImageObject(c) => c.value.as_ref().zip(document.artwork.objects.get(c.handle)).is_some_and(|(next, current)| next.same_image(current)),
-            Self::Vector(c) => c.value.is_some() && document.artwork.vectors.get(c.handle).is_some(),
+            Self::Vector(c) => c.value.as_ref().zip(document.artwork.vectors.get(c.handle))
+                .is_some_and(|(next, current)| next.same_fallback_image(current) && (next.shares_slots(current) || (next.slots().is_empty() && current.slots().is_empty()))),
             Self::Batch(edits) => !edits.is_empty() && edits.iter().all(|edit| matches!(edit, Self::ImageObject(_) | Self::Vector(_)) && edit.presents_same_images(document)),
             _ => false,
         }
     }
-    fn validate_changed_vectors(&self, before: &Document) -> Result<(), DocumentError> {
+    fn validate_changed_vectors(&self, before: &Document, protect: bool) -> Result<(), DocumentError> {
         match self {
             Self::Vector(c) => match (&c.value, before.artwork.vectors.get(c.handle)) {
-                (Some(next), Some(current)) => next.validate_changed(current).map_err(|e| DocumentError::InvalidArtwork(e.into())),
+                (Some(next), Some(current)) => next.validate_changed_with(current, protect).map_err(|e| DocumentError::InvalidArtwork(e.message().into())),
                 (Some(next), None) => next.validate().map_err(|e| DocumentError::InvalidArtwork(e.into())),
                 _ => Ok(()),
             },
-            Self::Batch(edits) => edits.iter().try_for_each(|edit| edit.validate_changed_vectors(before)),
-            _ => Ok(()),
-        }
-    }
-    fn validate_presentation(&self, document: &Document) -> Result<(), DocumentError> {
-        match self {
-            Self::ImageObject(c) => document.artwork.objects.get(c.handle).ok_or(DocumentError::InvalidLayerOperation("Choose an image object"))?
-                .validate_presentation().map_err(DocumentError::InvalidArtwork),
-            Self::Batch(edits) => edits.iter().try_for_each(|edit| edit.validate_presentation(document)),
+            Self::Batch(edits) => edits.iter().try_for_each(|edit| edit.validate_changed_vectors(before, protect)),
             _ => Ok(()),
         }
     }
@@ -3453,8 +3496,8 @@ impl Edit {
                     out.paint(s);
                 }
             }
-            Self::ImageObject(c)=> {out.record_ids.push(c.id);if let Some(object)=&c.value {out.image(&object.image);}},
-            Self::Vector(c)=> {out.record_ids.push(c.id);if let Some(object)=&c.value {out.vectors.push(object);}},
+            Self::ImageObject(c)=> {out.record_ids.push(c.id);if let Some(object)=&c.value {out.image_object(object);}},
+            Self::Vector(c)=> {out.record_ids.push(c.id);if let Some(object)=&c.value {out.vector_object(object);}},
             Self::Coverage(c) => {
                 out.record_ids.push(c.id);
                 if let Some(s) = &c.value {
@@ -3509,6 +3552,7 @@ pub(crate) struct RootInventory<'a> {
     pub metadata:Vec<&'a PhotoMetadata>,
     pub selections: Vec<&'a Selection>,
     pub vectors: Vec<&'a authored::vector::VectorObject>,
+    pub preserved_vectors: Vec<&'a authored::PreservedVector>,
     pub resources: Vec<&'a Arc<Lut3d>>,
     pub meshes: Vec<&'a Arc<MeshMap>>,
     pub profiles: Vec<&'a color::ColorProfile>,
@@ -3517,6 +3561,13 @@ pub(crate) struct RootInventory<'a> {
     operations: Vec<&'a Arc<Vec<RasterOperation>>>,
     authored_only: bool,
 }
+pub(crate) struct CollectedResources<'a> {
+    pub resources: package::resources::ResourceInventory,
+    pub chunks: BTreeMap<PortableId, &'a authored::Resource<authored::vector::VectorChunk>>,
+    pub opaque: BTreeMap<PortableId, &'a Arc<authored::OpaqueResource>>,
+    pub images: BTreeMap<PortableId, &'a Image>,
+}
+
 impl<'a> RootInventory<'a> {
     fn has_authored_id(&self,id:PortableId)->bool {self.record_ids.contains(&id) || self.images.iter().any(|image|image.id()==id) || self.indices.iter().any(|index|index.has_authored_id(id))}
     fn resource_ids(&self)->std::collections::BTreeSet<PortableId> {
@@ -3526,8 +3577,15 @@ impl<'a> RootInventory<'a> {
         for value in &self.profiles {profile(value);}
         for metadata in &self.metadata {ids.extend(metadata.blocks().into_iter().flatten().map(authored::Resource::id));}
         for source in &self.sources {ids.extend(source.tiles.values().map(|tile|tile.resource_id()));}
+        let mut seen_rasters = std::collections::HashSet::<u64, authored::vector::IdBuild>::default();
+        let mut seen_tiles = std::collections::HashSet::<u64, authored::vector::IdBuild>::default();
         for raster in &self.rasters {
-            if let Some(Ok(data))=raster.try_data() {ids.extend(data.tiles.values().filter_map(|tile|tile.try_backing()?.ok().map(|tile|tile.resource_id())));}
+            if !seen_rasters.insert(raster.identity()) {continue;}
+            if let Some(Ok(data))=raster.try_data() {
+                for tile in data.tiles.values() {
+                    if seen_tiles.insert(tile.identity()) && let Some(id) = tile.resource_id_if_backed() { ids.insert(id); }
+                }
+            }
         }
         ids.extend(self.resources.iter().filter_map(|lut|lut.resource().map(|resource|resource.id())));
         for program in &self.programs {
@@ -3540,53 +3598,134 @@ impl<'a> RootInventory<'a> {
             if let SelectionShape::Pixels(pixels)=&selection.shape {ids.extend(pixels.transfer_chunk_ids());}
         }
         for extension in &self.extensions {ids.extend(extension.resources.keys().copied());}
-        for object in &self.vectors {ids.extend(object.chunks().iter().map(authored::Resource::id));}
+        for object in &self.vectors {
+            if object.needs_fallback() && let Some(anchor) = object.anchor_resource() { ids.insert(anchor.id()); }
+            ids.extend(object.chunks().iter().map(authored::Resource::id));
+            for slot in object.slots().iter() {
+                match slot {
+                    authored::vector::Slot::Resource(resource) => { ids.insert(resource.id); }
+                    authored::vector::Slot::TextStory(bytes) | authored::vector::Slot::TextResult(bytes) => { ids.insert(bytes.id()); }
+                    authored::vector::Slot::Image(_) => {}
+                }
+            }
+        }
+        for preserved in &self.preserved_vectors {
+            ids.extend(preserved.0.iter().map(|(_, bytes)| bytes.id()));
+            for slot in preserved.1.iter() {
+                match slot {
+                    authored::vector::Slot::Resource(resource) => { ids.insert(resource.id); }
+                    authored::vector::Slot::TextStory(bytes) | authored::vector::Slot::TextResult(bytes) => { ids.insert(bytes.id()); }
+                    authored::vector::Slot::Image(_) => {}
+                }
+            }
+        }
         ids
     }
-    fn validate_resources(&self)->Result<(),String> {
+    pub(crate) fn validate_resources(&self)->Result<(),String> {
+        self.collect_resources_matching(None).map(|_| ())
+    }
+    pub(crate) fn collect_resources(&self)->Result<CollectedResources<'a>,String> {
+        self.collect_resources_matching(None)
+    }
+    pub(crate) fn collect_resources_matching(&self, filter: Option<&std::collections::HashSet<PortableId, authored::vector::IdBuild>>)->Result<CollectedResources<'a>,String> {
         use package::effect_records::ResourceWriter;
+        let keep = |id: PortableId| filter.is_none_or(|w| w.contains(&id));
         let mut resources=package::resources::ResourceInventory::default();
         let mut sources=BTreeSet::new();let mut rasters=BTreeSet::new();let mut programs=BTreeSet::new();
+        let mut seen_tiles=std::collections::HashSet::<u64, authored::vector::IdBuild>::default();
         for source in &self.sources {
             if !sources.insert(Arc::as_ptr(source) as usize) {continue;}
-            for tile in source.tiles.values() {resources.tile(tile.clone())?;}
-            resources.profile(&source.interpretation.profile)?;
+            for tile in source.tiles.values() {if keep(tile.resource_id()) {resources.tile(tile.clone())?;}}
+            if let color::ColorProfile::Icc(p) = &source.interpretation.profile && keep(p.id()) {resources.profile(&source.interpretation.profile)?;}
         }
         for raster in &self.rasters {
             if !rasters.insert(raster.identity()) {continue;}
-            if let Some(Ok(data))=raster.try_data() {for tile in data.tiles.values() {if let Some(Ok(tile))=tile.try_backing() {resources.tile(tile)?;}}}
-        }
-        for profile in &self.profiles {resources.profile(profile)?;}
-        for metadata in &self.metadata {
-            for (kind,value) in ["exif","xmp","iptc"].into_iter().zip(metadata.blocks()) {
-                if let Some(value)=value {resources.bytes("capy.photo-metadata/1",value,serde_json::json!({"kind":kind}))?;}
+            if let Some(Ok(data))=raster.try_data() {
+                for tile in data.tiles.values() {
+                    if !seen_tiles.insert(tile.identity()) {continue;}
+                    if let Some(Ok(blob))=tile.try_backing_if(keep) {resources.tile(blob)?;}
+                }
             }
         }
-        for lut in &self.resources {if lut.resource().is_some() {resources.lut(lut)?;}}
+        for profile in &self.profiles {
+            if let color::ColorProfile::Icc(p) = profile && keep(p.id()) {resources.profile(profile)?;}
+        }
+        for metadata in &self.metadata {
+            for (kind,value) in ["exif","xmp","iptc"].into_iter().zip(metadata.blocks()) {
+                if let Some(value)=value && keep(value.id()) {resources.bytes("capy.photo-metadata/1",value,serde_json::json!({"kind":kind}))?;}
+            }
+        }
+        for lut in &self.resources {if lut.resource().is_some_and(|r| keep(r.id())) {resources.lut(lut)?;}}
         for program in &self.programs {
             if !programs.insert(Arc::as_ptr(program) as usize) {continue;}
             if bundled_effect_catalog().get(&program.id).is_some_and(|builtin|*program==&builtin.program()) {continue;}
             for shader in std::iter::once(&program.wgsl).chain(program.lookups.iter().map(|lookup|&lookup.wgsl)) {
-                for source in shader.sources()? {resources.code(source)?;}
+                for source in shader.sources()? {if keep(source.id()) {resources.code(source)?;}}
             }
         }
         for selection in &self.selections {
-            if let SelectionShape::Pixels(pixels)=&selection.shape {resources.selection_pixels(pixels)?;}
-        }
-        for object in &self.vectors {
-            for chunk in object.chunks() {resources.vector_chunk(chunk)?;}
-        }
-        let mut opaque=BTreeMap::new();
-        for extension in &self.extensions {
-            for (id,resource) in &extension.resources {
-                resources.validate_opaque_alias(resource)?;
-                if let Some(previous)=opaque.insert(*id,resource) && !previous.same_content(resource) {return Err("Conflicting immutable preserved resource identity".into());}
+            if let SelectionShape::Pixels(pixels)=&selection.shape
+                && filter.is_none_or(|w| pixels.transfer_chunk_ids_if_ready().is_some_and(|ids| ids.iter().any(|id| w.contains(id))))
+            {
+                resources.selection_pixels(pixels)?;
             }
         }
-        if resources.entries.keys().chain(resources.selection_chunks.keys()).chain(opaque.keys()).any(|id|self.has_authored_id(*id)) {return Err("Object and resource identities overlap".into());}
+        let mut chunks = BTreeMap::<PortableId, &authored::Resource<authored::vector::VectorChunk>>::new();
+        for object in &self.vectors {
+            if object.needs_fallback() && let Some(anchor) = object.anchor_resource() && keep(anchor.id()) {
+                resources.vector_bytes(anchor, serde_json::json!({"records": 1}))?;
+            }
+            for chunk in object.chunks() {
+                let id = chunk.id();
+                if !keep(id) { continue; }
+                if let Some(previous) = chunks.insert(id, chunk) && !previous.same_owner(chunk) {
+                    if **previous != **chunk { return Err("Conflicting immutable vector chunk identity".into()); }
+                    if previous.wire_bytes_if_ready(id).is_some() || chunk.wire_bytes_if_ready(id).is_some() {
+                        package::resources::Payload::Bytes(previous.wire_bytes(id))
+                            .reconcile(&package::resources::Payload::Bytes(chunk.wire_bytes(id)), false)?;
+                    }
+                }
+            }
+        }
+        for preserved in &self.preserved_vectors {
+            for (descriptor, bytes) in preserved.0.iter() {
+                if keep(bytes.id()) { resources.vector_bytes(bytes, descriptor.clone())?; }
+            }
+        }
+        for slot in self.vectors.iter().flat_map(|v| v.slots().iter()).chain(self.preserved_vectors.iter().flat_map(|p| p.1.iter())) {
+            match slot {
+                authored::vector::Slot::TextStory(bytes) if keep(bytes.id()) => { resources.bytes("capy.text-story/1", bytes, serde_json::json!({}))?; }
+                authored::vector::Slot::TextResult(bytes) if keep(bytes.id()) => { resources.bytes("capy.text-result/1", bytes, serde_json::json!({}))?; }
+                _ => {}
+            }
+        }
+        for (id, chunk) in &chunks {
+            if resources.selection_chunks.contains_key(id) {
+                return Err("Conflicting immutable vector chunk identity".into());
+            }
+            if resources.entries.contains_key(id) {
+                resources.vector_bytes(&chunk.wire_bytes(*id), serde_json::json!({"records": chunk.records().len()}))?;
+            }
+        }
+        let mut opaque=BTreeMap::new();
+        for resource in self.extensions.iter().flat_map(|e| e.resources.values())
+            .chain(self.vectors.iter().flat_map(|v| v.slots().iter()).filter_map(|s| match s { authored::vector::Slot::Resource(r) => Some(r), _ => None }))
+            .chain(self.preserved_vectors.iter().flat_map(|p| p.1.iter()).filter_map(|s| match s { authored::vector::Slot::Resource(r) => Some(r), _ => None }))
+        {
+            if !keep(resource.id) { continue; }
+            if let Some(chunk) = chunks.get(&resource.id) {
+                resources.vector_bytes(&chunk.wire_bytes(resource.id), serde_json::json!({"records": chunk.records().len()}))?;
+            }
+            resources.validate_opaque_alias(resource)?;
+            if let Some(previous)=opaque.insert(resource.id,resource) && !previous.same_content(resource) {return Err("Conflicting immutable preserved resource identity".into());}
+        }
+        if filter.is_none() && resources.entries.keys().chain(resources.selection_chunks.keys()).chain(chunks.keys()).chain(opaque.keys()).any(|id|self.has_authored_id(*id)) {return Err("Object and resource identities overlap".into());}
         let mut images=BTreeMap::new();
-        for image in &self.images {if images.insert(image.id(),*image).is_some_and(|previous|!previous.identity_matches(image)) {return Err("Conflicting immutable image identity".into());}}
-        Ok(())
+        for image in &self.images {
+            if !keep(image.id()) { continue; }
+            if images.insert(image.id(),*image).is_some_and(|previous|!previous.identity_matches(image)) {return Err("Conflicting immutable image identity".into());}
+        }
+        Ok(CollectedResources { resources, chunks, opaque, images })
     }
     fn ownership(&self)->std::collections::BTreeSet<(u8,u64)> {
         let mut owners=self.asset_ownership();
@@ -3646,8 +3785,8 @@ impl<'a> RootInventory<'a> {
         for (_, _, s) in artwork.paint.iter() {
             self.paint(s);
         }
-        for (_,_,object) in artwork.objects.iter() {self.image(&object.image);}
-        self.vectors.extend(artwork.vectors.iter().map(|(_,_,object)|object));
+        for (_,_,object) in artwork.objects.iter() {self.image_object(object);}
+        for (_,_,object) in artwork.vectors.iter() {self.vector_object(object);}
         for (_, _, s) in artwork.coverage.iter() {
             self.coverage(s);
         }
@@ -3663,6 +3802,22 @@ impl<'a> RootInventory<'a> {
         }
     }
     fn image(&mut self,image: &'a Image) {self.images.push(image);self.sources.push(image.storage());}
+    fn image_object(&mut self, object: &'a authored::ImageObject) {
+        self.image(&object.image);
+        if let Some(preserved) = &object.vector {
+            self.preserved_vectors.push(preserved);
+            for slot in preserved.1.iter() {
+                if let authored::vector::Slot::Image(image) = slot { self.image(image); }
+            }
+        }
+    }
+    fn vector_object(&mut self, object: &'a authored::vector::VectorObject) {
+        self.vectors.push(object);
+        if let Some(image) = object.save_fallback_image() { self.image(image); }
+        for slot in object.slots().iter() {
+            if let authored::vector::Slot::Image(image) = slot { self.image(image); }
+        }
+    }
     fn paint(&mut self, s: &'a PaintSource) {
         self.rasters.push(&s.raster);
         if let Some(base)=&s.base {self.image(&base.image);}
@@ -3929,6 +4084,27 @@ impl Editor {
         capture.memory = Some(self.document.memory.capture(document));
         Ok(capture)
     }
+    pub fn import_layers_edit(
+        &self,
+        source: &SceneSnapshot,
+        roots: &[OccurrenceHandle],
+        parent: Option<OccurrenceHandle>,
+        index: usize,
+        delta: [i64; 2],
+    ) -> Result<(Edit, Vec<OccurrenceHandle>), DocumentError> {
+        let history: Vec<&Edit> = self.undo.iter().chain(&self.redo).map(|e| &e.edit).collect();
+        self.document.import_layers_edit_with_history(source, roots, parent, index, delta, &history)
+    }
+    pub fn paste_vector_items_edit(
+        &self,
+        source: &authored::vector::VectorObject,
+        ids: &std::collections::BTreeSet<authored::vector::ItemId>,
+        target: OccurrenceHandle,
+        affine: Option<authored::Affine64>,
+    ) -> Result<(Edit, std::collections::BTreeSet<authored::vector::ItemId>), DocumentError> {
+        let history: Vec<&Edit> = self.undo.iter().chain(&self.redo).map(|e| &e.edit).collect();
+        self.document.paste_vector_items_edit_with_history(source, ids, target, affine, &history)
+    }
     pub fn perform(&mut self, edit: Edit) -> Result<(), DocumentError> {
         self.perform_with_history_budget(edit, self.document.memory.history_bytes())
     }
@@ -3983,7 +4159,7 @@ impl Editor {
         let inverse = HistoryEntry::new(candidate.apply(edit)?, self.checkpoint);
         candidate.admit_saved_tiles(self.document.saved_tiles())?;
         let mut restored = candidate.clone();
-        let forward = HistoryEntry::new(restored.apply(inverse.edit.clone())?, self.checkpoint);
+        let forward = HistoryEntry::new(restored.apply_history(inverse.edit.clone())?, self.checkpoint);
         let inventory=if added_assets && admission {
             let current = self.retained_tiles();
             let prospective = self.retained_tiles_for(&candidate, true);
@@ -4110,7 +4286,7 @@ impl Editor {
         let Some(edit) = self.next_history_edit(redo).cloned() else {
             return Ok(false);
         };
-        let inverse = self.document.apply(edit)?;
+        let inverse = self.document.apply_history(edit)?;
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
@@ -4267,7 +4443,7 @@ impl Editor {
         }
         if let Some(from) = self.amends.first().map(|amend| amend.from).filter(|_| self.amends.last().unwrap().to == self.checkpoint) {
             let mut candidate = self.document.clone();
-            if self.amends.drain(..).rev().try_for_each(|amend| candidate.apply(amend.inverse).map(drop)).is_ok() && !failed(&candidate) {
+            if self.amends.drain(..).rev().try_for_each(|amend| candidate.apply_history(amend.inverse).map(drop)).is_ok() && !failed(&candidate) {
                 self.document = candidate;
                 self.checkpoint = from;
                 self.prune_failed_raster_history();
@@ -4278,7 +4454,7 @@ impl Editor {
         let mut count = 0;
         let mut checkpoint = self.checkpoint;
         for entry in self.undo.iter().rev() {
-            candidate.apply(entry.edit.clone())?;
+            candidate.apply_history(entry.edit.clone())?;
             count += 1;
             checkpoint = entry.checkpoint;
             if !failed(&candidate) {

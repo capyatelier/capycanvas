@@ -429,9 +429,14 @@ fn reconciliation_accepts_equal_contents_across_owners_and_rejects_conflicts() {
     let first=Resource::<[u8]>::with_id(PortableId::random(),Arc::from([7,13]));
     let same=Resource::<[u8]>::with_id(first.id(),first.storage().clone());
     let different=Resource::<[u8]>::with_id(first.id(),Arc::from([7,14]));
+    let deflated=Resource::<[u8]>::with_id_and_encoded(first.id(),first.storage().clone(),EncodedBytes {encoding:ResourceEncoding::Deflate,bytes:Arc::from([120,1,115,247,5,0,0,28,0,21])});
     let mut inventory=ResourceInventory::default();inventory.bytes("capy.icc/1",&first,json!({})).unwrap();
     inventory.bytes("capy.icc/1",&same,json!({})).unwrap();
     assert!(inventory.bytes("capy.icc/1",&different,json!({})).unwrap_err().contains("resource bytes differ"));
+    assert!(inventory.bytes("capy.icc/1",&deflated,json!({})).unwrap_err().contains("encoded resource bytes differ"));
+    let mut rev=ResourceInventory::default();
+    rev.bytes("capy.icc/1",&deflated,json!({})).unwrap();
+    assert!(rev.bytes("capy.icc/1",&first,json!({})).unwrap_err().contains("encoded resource bytes differ"));
     let first=tile(42);
     let same=Arc::new(TileBlob::from_package(first.resource_id(),first.descriptor,first.compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap());
     let different=Arc::new(TileBlob::from_package(first.resource_id(),first.descriptor,tile(99).compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap());
@@ -518,7 +523,7 @@ fn tile_and_payload_content_rules_cover_all_kinds_without_reading_cold_files() {
     let mut inv=ResourceInventory::default();
     inv.vector_chunk(&vec_a).unwrap();
     inv.vector_chunk(&vec_b).unwrap();
-    assert!(inv.vector_chunk(&vec_bad).unwrap_err().contains("vector records differ"));
+    assert!(inv.vector_chunk(&vec_bad).unwrap_err().contains("resource bytes differ"));
 
     let op_id=PortableId::random();
     let opaque_a=Arc::new(OpaqueResource {id:op_id,kind:"example.font/1".into(),data:json!({}),encoding:"raw".into(),extra_fields:Default::default(),backing:backing_a,offset:0,length:4,crc32:0x1234_5678});

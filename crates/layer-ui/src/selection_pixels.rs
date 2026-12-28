@@ -102,8 +102,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn clear_selected_layers(&mut self) -> Result<(),String> {
         refused(self.clear_layer_refusal())?;
         if let [id]=self.engine.document().selected_roots().as_slice() && let Some(handle)=self.engine.document().scene().vector_handle(*id) {
-            return self.layer_edit(Edit::Vector(RecordChange::replace(&self.engine.document().artwork.vectors,handle,
-                Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?));
+            let cleared = self.engine.document().artwork.vectors.get(handle).ok_or("Unknown vector layer")?.cleared();
+            return self.layer_edit(Edit::Vector(RecordChange::replace(&self.engine.document().artwork.vectors,handle,Some(cleared))?));
         }
         if self.engine.document().active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
         let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_for(self.engine.document(),Some(&self.engine.document().selected_roots()),reason,self.localization()).to_string())?;

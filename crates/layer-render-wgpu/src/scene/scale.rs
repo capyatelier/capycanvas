@@ -2267,7 +2267,10 @@ impl Evaluator<'_> {
         let palette = Scene::vector_palette(self.r, self.packet);
         let origin = |input: display_mips::Plan| display_mips::texel_rect(input.doc_bounds.local(bounds), plan.level);
         let base = output.as_ref().filter(|output| append && output.plan.level == plan.level).map(|output| (output.view.clone(), output.plan));
-        if self.accepted.declaring() { return Ok(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false }); }
+        if self.accepted.declaring() {
+            Scene::declare_vector_images(self.r, self.packet.scene, owner, bounds.min, plan.level, plan.size, self.accepted)?;
+            return Ok(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false });
+        }
         let (scene, extent) = (self.packet.scene, self.packet.document_extent);
         let patched = base.as_ref().and_then(|_| self.scene.vectors.repaint_batch(scene, owner, items, false, bounds.min, plan.level, plan.size, extent, palette)).map(|batch| (batch, base.clone()));
         let (batch, kept) = match patched {
@@ -2300,9 +2303,10 @@ impl Evaluator<'_> {
             Some((view, plan)) => { self.materialize(Value::Image { view, slot: None, opacity: 1., plan, preview: None, encode: false }, Some(target.clone()))?; },
             None => self.scene.jobs.push(Job::Clear(target.view.clone(), wgpu::Color::TRANSPARENT)),
         }
-        if batch.tile_count() > 0 {
-            self.scene.jobs.push(super::Job::Vector(Box::new(super::vectors::VectorJob { batch, output: target.view.clone() })));
+        if self.scene.vectors.last_incomplete() {
+            self.approximate = true;
         }
+        self.scene.push_vector_job(self.r, self.packet.scene, batch, target.view.clone(), self.accepted)?;
         self.materialize(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false }, output)
     }
     fn vector_motion(&mut self, owner: OccurrenceHandle, output: Option<Target>) -> Result<Value, GpuRasterError> {
@@ -2311,14 +2315,33 @@ impl Evaluator<'_> {
         let level = working.level;
         let side = display_mips::doc_per_texel(level);
         let align = display_mips::doc_align(level);
-        let Some(inverse) = super::vectors::level_transform(&motion, level).inverse() else { return self.materialize(Value::Color([0.; 4]), output) };
+        let paths = self.r.vector_motion_paths_drawn.clone();
+        let needs_rebuild = paths.is_none() && super::vectors::motion_needs_rebuild(self.packet.scene, owner, &motion.items);
+        let Some(inverse) = (if needs_rebuild { Some(layer_core::authored::Affine64::default()) } else { super::vectors::level_transform(&motion, level).inverse() }) else {
+            return self.materialize(Value::Color([0.; 4]), output);
+        };
         let moving = moving.aligned(align);
         let window = self.region.intersect(working.doc_bounds).aligned(align);
         let needed = super::moved_bounds(inverse, window).expand(align).intersect(moving).in_frame(self.packet.document_extent);
         if needed.is_empty() { return self.materialize(Value::Color([0.; 4]), output); }
         let needed = DocRect::from(needed).aligned(align);
-        let paths = self.r.vector_motion_paths_drawn.clone();
-        let key = (owner, super::vectors::Moving(motion.items.clone()), level, self.packet.scene.occurrence_offset64(owner).map(|v| v as i64), super::vectors::Replaced(paths.clone()));
+        if self.accepted.declaring() {
+            let budget_pad = (512. * f64::from(side)).ceil() as i64;
+            let budget = DocRect { min: needed.min.map(|v| v - budget_pad), max: needed.max.map(|v| v + budget_pad) };
+            let area = moving.intersect(budget).in_frame(self.packet.document_extent);
+            let motion_plan = display_mips::Plan::window(self.packet.document_extent, level, area);
+            Scene::declare_vector_images(self.r, self.packet.scene, owner, motion_plan.doc_bounds.min, level, motion_plan.size, self.accepted)?;
+            let mut target = self.target()?;
+            let size = window.size().map_err(|_| GpuRasterError::ExtentUnsupported)?;
+            target.plan.doc_bounds = window;
+            target.plan.size = display_mips::texel_size(size, level);
+            target.plan.bounds = PixelRect::full(size);
+            let plan = target.plan;
+            return Ok(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false });
+        }
+        let transform = self.packet.scene.vector_layer(owner).map_or_else(layer_core::authored::Affine64::default, layer_core::authored::vector::VectorObject::transform);
+        let rebuilt_transform = needs_rebuild.then(|| motion.transform.0.map(f64::to_bits));
+        let key = (owner, super::vectors::Moving(motion.items.clone()), level, self.packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), super::vectors::Replaced(paths.clone()), rebuilt_transform);
         let source = self.unit.motion.iter().chain(self.previous_motion).chain(self.scene.vectors.motion.iter())
             .find(|image| image.key == key && image.window.intersect(needed) == needed)
             .map(|image| (image.image.view.clone(), image.window.min));
@@ -2330,13 +2353,15 @@ impl Evaluator<'_> {
             let image = self.scene.vectors.motion_image(self.r, plan);
             let palette = Scene::vector_palette(self.r, self.packet);
             let batch = match &paths {
-                Some(paths) => self.scene.vectors.replacement_batch(paths, self.packet.scene.occurrence_offset64(owner), plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+                Some(paths) => self.scene.vectors.replacement_batch(paths, self.packet.scene.occurrence_offset64(owner), transform, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+                None if needs_rebuild => self.scene.vectors.rebuilt_motion_batch(self.packet.scene, owner, &motion.items, motion.transform, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
                 None => self.scene.vectors.motion_batch(self.packet.scene, owner, &motion.items, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
             };
             self.scene.jobs.push(Job::Clear(image.view.clone(), wgpu::Color::TRANSPARENT));
-            if batch.tile_count() > 0 {
-                self.scene.jobs.push(super::Job::Vector(Box::new(super::vectors::VectorJob { batch, output: image.view.clone() })));
+            if self.scene.vectors.last_incomplete() {
+                self.approximate = true;
             }
+            self.scene.push_vector_job(self.r, self.packet.scene, batch, image.view.clone(), self.accepted)?;
             let source = (image.view.clone(), plan.doc_bounds.min);
             self.unit.motion = Some(super::vectors::MotionImage { key, window: plan.doc_bounds, image, revision: 0 });
             source
@@ -2360,11 +2385,10 @@ impl Evaluator<'_> {
         target.plan.doc_bounds = window; target.plan.size = display_mips::texel_size(size, target.plan.level); target.plan.bounds = PixelRect::full(size);
         let plan = target.plan;
         let offset = self.packet.scene.occurrence_offset64(owner);
-        let batch = self.scene.vectors.preview_batch(&paths, offset, window.min, plan.level, plan.size, self.packet.document_extent, Scene::vector_palette(self.r, self.packet));
+        let transform = self.packet.scene.vector_layer(owner).map_or_else(layer_core::authored::Affine64::default, layer_core::authored::vector::VectorObject::transform);
+        let batch = self.scene.vectors.preview_batch(&paths, offset, transform, window.min, plan.level, plan.size, self.packet.document_extent, Scene::vector_palette(self.r, self.packet));
         self.scene.jobs.push(Job::Clear(target.view.clone(), wgpu::Color::TRANSPARENT));
-        if batch.tile_count() > 0 {
-            self.scene.jobs.push(super::Job::Vector(Box::new(super::vectors::VectorJob { batch, output: target.view.clone() })));
-        }
+        self.scene.push_vector_job(self.r, self.packet.scene, batch, target.view.clone(), self.accepted)?;
         self.materialize(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false }, output)
     }
     fn objects(&mut self,content:&object_spatial::Content,moving:bool,output:Option<Target>)->Result<Value,GpuRasterError> {

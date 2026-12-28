@@ -273,7 +273,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             for (id,point,_) in &completed.fills {
                 let Some(position)=object.find(*id) else{continue;};let Some(Record::Path(path))=object.record(position) else{continue;};
                 let Some((_,face))=faces.iter().find(|(at,_)|at==point) else {changes.push((position,None));continue;};
-                let geometry=face.geometry.transformed(|p|[p[0]-ox,p[1]-oy]).map_err(str::to_string)?;
+                let geometry=face.geometry.transformed(|p|object.unmap_layer([p[0]-ox,p[1]-oy])).map_err(str::to_string)?;
                 changes.push((position,Some(Record::Path(path.with_geometry(std::sync::Arc::new(geometry))))));fills.push((*id,*point,face.clone()));
             }
             if !fills.is_empty() {

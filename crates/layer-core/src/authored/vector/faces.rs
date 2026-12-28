@@ -2,7 +2,12 @@ use super::*;
 use super::erase::{Edge, Edges, crossing, crossing_stops, path_edges};
 use std::collections::{HashMap, VecDeque};
 
-pub struct FaceLine<'a> { pub path: &'a PathItem, pub offset: [f64; 2] }
+pub struct FaceLine<'a> { pub path: &'a PathItem, pub placement: Affine64 }
+impl<'a> FaceLine<'a> {
+    pub fn translated(path: &'a PathItem, offset: [f64; 2]) -> Self {
+        Self { path, placement: Affine64([1., 0., 0., 1., offset[0], offset[1]]) }
+    }
+}
 pub type SealId=(usize,u32,bool);
 #[derive(Clone)]
 pub struct VectorFace { pub geometry: PathGeometry, pub boundary: BTreeSet<usize>, pub seals:Vec<([f64;2],[f64;2],SealId)>, pub reach:u32 }
@@ -13,7 +18,7 @@ struct Cycle { points: Vec<[f64; 2]>, sources: BTreeSet<usize>, component: usize
 struct Cache { paths: Vec<Option<std::ops::Range<usize>>>, lines: Vec<Line>, trees: Vec<Edges>, next: usize, maxima: Vec<f64>, maximum: f64, lengths: HashMap<usize, Box<[f64]>>, free: Vec<Option<bool>>, seals: HashMap<(usize,bool),Search> }
 impl Cache {
     fn new(lines:&[FaceLine<'_>])->Self {
-        let maxima=lines.iter().map(|s|s.path.style.strokes().map(|stroke|stroke.width*0.5*stroke.profile.as_ref().map_or(1.,|p|p.max_factor())).fold(0.,f64::max)).collect::<Vec<_>>();
+        let maxima=lines.iter().map(|s|s.path.style.strokes().map(|stroke|stroke.width*0.5*stroke.profile.as_ref().map_or(1.,|p|p.max_factor())).fold(0.,f64::max)*s.placement.max_scale()).collect::<Vec<_>>();
         let maximum=maxima.iter().copied().fold(0.,f64::max);
         Self {paths:vec![None;lines.len()],lines:Vec::new(),trees:Vec::new(),next:0,lengths:HashMap::new(),maxima,maximum,free:Vec::new(),seals:HashMap::new()}
     }
@@ -42,10 +47,10 @@ fn bounds(points: impl Iterator<Item=[f64;2]>) -> [f64;4] {
 fn radius(source:&FaceLine<'_>,base:u32,place:f64)->f64 {
     source.path.style.strokes().map(|s|s.width*0.5*s.profile.as_ref().map_or(1.,|p| {
         let width=p.at(base+place.floor() as u32,place.fract());width[0].max(width[1])
-    })).fold(0.,f64::max)
+    })).fold(0.,f64::max)*source.placement.max_scale()
 }
-fn translated(mut edge:Edge,offset:[f64;2])->Edge {
-    let map=|p:[f64;2]|[p[0]+offset[0],p[1]+offset[1]];
+fn mapped(mut edge:Edge,placement:Affine64)->Edge {
+    let map=|p:[f64;2]|placement.map(p);
     edge.a=map(edge.a);edge.b=map(edge.b);edge.segment=Segment {from:map(edge.segment.from),control:edge.segment.control.map(map),to:map(edge.segment.to)};edge
 }
 fn at(edges:&[Edge],place:f64)->[f64;2] {
@@ -140,7 +145,7 @@ fn graph(sources:&[FaceLine<'_>],selected:&[usize],point:Option<[f64;2]>,reach:f
         if cache.paths[source].is_none() {
             let start=cache.lines.len();let mut base=0;
             for subpath in sources[source].path.geometry.subpaths() {
-                let edges=path_edges(subpath,cache.next,0.05).into_iter().map(|e|translated(e,sources[source].offset)).collect::<Vec<_>>();
+                let edges=path_edges(subpath,cache.next,0.05).into_iter().map(|e|mapped(e,sources[source].placement)).collect::<Vec<_>>();
                 if !edges.is_empty() {
                     added.extend(&edges);cache.next+=1;
                     let turn=if !subpath.closed && edges.len()>1 {
@@ -396,7 +401,7 @@ pub fn vector_face(lines:&[FaceLine<'_>],point:[f64;2],reach:Option<u32>,exclude
 }
 
 fn line_bounds(lines:&[FaceLine<'_>])->Vec<[f64;4]> {
-    lines.iter().map(|line| {let b=line.path.bounds();[b[0]+line.offset[0],b[1]+line.offset[1],b[2]+line.offset[0],b[3]+line.offset[1]]}).collect()
+    lines.iter().map(|line| line.placement.map_bounds(line.path.bounds())).collect()
 }
 fn selected_lines(lines:&[FaceLine<'_>],paths:&[[f64;4]],window:[f64;4])->Vec<usize> {
     paths.iter().enumerate().filter(|(i,b)|!lines[*i].path.hidden && lines[*i].path.style.strokes().next().is_some()

@@ -42,14 +42,21 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) { Err("Package operation cancelled".into()) } else { Ok(()) }
 }
 impl OpaqueResource {
+    pub(crate) fn alias(&self, id: PortableId) -> Arc<Self> { Arc::new(Self { id, ..self.clone() }) }
     pub fn same_content(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.kind == other.kind
-            && self.data == other.data
-            && self.encoding == other.encoding
-            && self.extra_fields == other.extra_fields
-            && self.length == other.length
-            && self.crc32 == other.crc32
+        self.id == other.id && self.kind == other.kind && self.data == other.data
+            && self.encoding == other.encoding && self.extra_fields == other.extra_fields
+            && self.length == other.length && self.crc32 == other.crc32
+    }
+    pub(crate) fn memory_slice(&self) -> Option<&[u8]> {
+        let start = usize::try_from(self.offset).ok()?;
+        let end = start.checked_add(usize::try_from(self.length).ok()?)?;
+        self.backing.memory_bytes()?.get(start..end)
+    }
+    pub(crate) fn same_stored_bytes(&self, other: &Self) -> bool {
+        self.same_content(other)
+            && ((self.backing.identity() == other.backing.identity() && self.offset == other.offset)
+                || matches!((self.memory_slice(), other.memory_slice()), (Some(a), Some(b)) if a == b))
     }
     pub(crate) fn from_record(id: PortableId, record: &Value, backing: ImmutableBacking, offset: u64, length: u64, crc32: u32) -> Result<Self, String> {
         let fields = record.as_object().ok_or("Invalid opaque resource record")?;

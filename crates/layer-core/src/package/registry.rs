@@ -8,7 +8,7 @@ pub enum RecordRole { Object, Resource }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKind {
     Composition, Stack, Occurrence, PaintSource, Image, ImageObject, VectorObject,
-    CoverageSource, Effect, Selection, Guides, Output, ImportReport, ImportNote, RasterTile, SelectionCoverage, VectorItems, Icc, Wgsl, PhotoMetadata, Lut3d,
+    CoverageSource, Effect, Selection, Guides, Output, ImportReport, ImportNote, RasterTile, SelectionCoverage, VectorItems, TextStory, TextResult, Icc, Wgsl, PhotoMetadata, Lut3d,
 }
 pub struct RecordDescriptor {
     pub kind: RecordKind,
@@ -48,6 +48,8 @@ records! {
     RasterTile, "capy.raster-tile/1", Resource, false, false, ["channels", "depth", "transfer", "alpha"], [];
     SelectionCoverage, "capy.selection-coverage/1", Resource, false, false, ["depth", "extent", "bounds", "chunk"], [];
     VectorItems, "capy.vector-items/1", Resource, false, false, ["records", "decoded_bytes"], [];
+    TextStory, "capy.text-story/1", Resource, false, false, ["decoded_bytes"], [];
+    TextResult, "capy.text-result/1", Resource, false, false, ["decoded_bytes"], [];
     Icc, "capy.icc/1", Resource, false, false, ["decoded_bytes"], [];
     Wgsl, "capy.wgsl/1", Resource, false, false, ["decoded_bytes"], [];
     PhotoMetadata, "capy.photo-metadata/1", Resource, false, false, ["kind", "decoded_bytes"], [];

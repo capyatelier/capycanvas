@@ -112,7 +112,7 @@ fn vector_kernel_scenes() {
         mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
     let view = texture.create_view(&Default::default());
-    let frame = Frame { scale: 0.5, origin: [0.; 2], clip: [0, 0, size[0].div_ceil(16) as i32, size[1].div_ceil(16) as i32] };
+    let frame = Frame { scale: 0.5, origin: [0.; 2], transform: Default::default(), clip: [0, 0, size[0].div_ceil(16) as i32, size[1].div_ceil(16) as i32] };
     let device_name = r.adapter.get_info().name;
     eprintln!("vector kernel bench on {device_name}, level {level}, window {}x{}", size[0], size[1]);
     for (name, items) in [("A: 5,000 shapes", scene_a(extent)), ("B: 50,000 hatching strokes", scene_b(extent, 50_000)), ("B10: 10,000 hatching strokes", scene_b(extent, 10_000))] {

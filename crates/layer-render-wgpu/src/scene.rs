@@ -67,7 +67,7 @@ mod object_cache;
 pub(crate) use object_cache::PASS_TAPS;
 mod object_spatial;
 mod vectors;
-pub(crate) use vectors::{MotionSplit, Prepared, active_split, motion_bounds, motion_split, moved_bounds, paths_bounds, prepared, preview_bounds, preview_damage};
+pub(crate) use vectors::{MotionSplit, Prepared, active_split, motion_bounds, motion_needs_rebuild, motion_rebuild_bounds, motion_split, moved_bounds, paths_bounds, prepared, preview_bounds, preview_damage};
 mod bake;
 pub(crate) mod bake_preflight;
 pub(crate) mod resample;
@@ -85,6 +85,7 @@ impl Drop for WorkBudget {
     fn drop(&mut self) {ATTEMPT_OPEN.with(|open|open.set(false));}
 }
 impl WorkBudget {
+    pub(crate) fn idle() -> Self { Self { used: 0, capacity: crate::frame_pace::IDLE_TAPS, motion: false, sourced: None } }
     fn required(&self,class:Class)->bool {class==Class::Authored || class==Class::Visible && !self.motion}
     fn capacity(&self)->u64 {self.capacity}
     pub(crate) fn remaining(&self)->u64 {self.capacity().saturating_sub(self.used)}
@@ -1778,7 +1779,7 @@ impl Scene {
         } else if packet.scene.object_layer(index).is_some() {
             self.object_tile(r, packet, index, tile, accepted)?
         } else if packet.scene.vector_layer(index).is_some() {
-            self.vector_tile(r, packet, index, tile)?
+            self.vector_tile(r, packet, index, tile, accepted)?
         } else {
             let target = packet.scene.source_target(index).unwrap_or_default();
             let placement=accepted.placement(target)?;
@@ -2885,8 +2886,11 @@ impl Scene {
                     let kernels=r.scene_pipelines.scale.output(*format);
                     compute(match kernel {Reduction::Pages=>&kernels.reduce,Reduction::Phased=>&kernels.reduce_phased});
                 },
-                Job::Vector(_)=>compute(r.scene_pipelines.vector.pipeline()),
-                Job::VectorResample {..}=>compute(r.scene_pipelines.vector.pipelines()[1]),
+                Job::Vector(job)=>{
+                    compute(r.scene_pipelines.vector.pipeline_for(job.batch.is_rich()));
+                    if job.needs_resample() {compute(r.scene_pipelines.vector.resample_pipeline());}
+                },
+                Job::VectorResample {..}=>compute(r.scene_pipelines.vector.resample_pipeline()),
                 Job::Sampling(step)=>compute(match step.as_ref() {
                     objects::SamplingStep::Begin {..}=>&r.scene_pipelines.objects.denominator,
                     objects::SamplingStep::Contribute {..}=>&r.scene_pipelines.objects.contribute,

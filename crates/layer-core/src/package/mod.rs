@@ -25,6 +25,18 @@ mod trusted_programs;
 pub use trusted_programs::{HashWriter, TrustedPrograms};
 pub mod selection_records;
 pub mod vector_records;
+pub(crate) mod text_wire;
+pub(crate) mod text_story;
+pub(crate) mod text_frame;
+pub mod text_result;
+#[cfg(test)]
+mod text_tests;
+#[cfg(test)]
+mod text_outcome_table_tests;
+#[cfg(test)]
+mod text_suite_tests;
+#[cfg(test)]
+mod text_review_tests;
 #[cfg(test)]
 mod vector_tests;
 pub mod resources;

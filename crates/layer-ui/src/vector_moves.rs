@@ -384,7 +384,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn preview_vector_copies(&mut self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> Result<(Arc<BTreeSet<ItemId>>, Option<VectorObject>), String> {
         let doc = self.engine.document();
         let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
-        let (copies, records) = object.copies(items, &object);
+        let (copies, records) = object.copies(items, &object)?;
         let edit = doc.vector_object_edit(layer, object.insert_front(records)).map_err(|e| e.to_string())?;
         self.engine.preview_edit(edit).map_err(|e| e.to_string())?;
         Ok((Arc::new(copies), Some(object)))
@@ -724,7 +724,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let items = self.selected_vector_items().ok_or("Select paths first")?.items.clone();
                 let doc = self.engine.document();
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-                let (copies, records) = object.copies(&items, object);
+                let (copies, records) = object.copies(&items, object)?;
                 if records.is_empty() { return Ok(()); }
                 let edit = doc.vector_object_edit(layer, object.insert_front(records)).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)?;

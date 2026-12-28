@@ -89,7 +89,7 @@ impl Metadata {
             mask: mask_metadata(scene, handle), source: scene.paint_source(handle).and_then(|paint| paint.base.as_ref()).map(|base| Arc::downgrade(base.image.storage())),
             base: scene.paint_source(handle).and_then(|paint| paint.base.as_ref()).map(|base| (base.offset, base.policy)),
             objects,
-            vector: scene.vector_layer(handle).map(|object| object.chunks().as_ptr() as usize),
+            vector: scene.vector_layer(handle).map(|object| object.identity()),
         }
     }
 }

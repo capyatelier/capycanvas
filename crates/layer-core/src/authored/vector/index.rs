@@ -1,4 +1,4 @@
-use super::{IdBuild, ItemId, PathItem, Position, Resource, VectorChunk, VectorObject};
+use super::{Affine64, IdBuild, ItemId, PARENT, PathItem, Position, Record, Resource, VectorChunk, VectorObject, shape::{around, outline_near}, tree::text_unplaced_bounds};
 use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 const CELL: f64 = 256.;
@@ -7,6 +7,9 @@ const SPREAD: i64 = 64;
 #[derive(Clone, Copy)]
 struct Entry { chunk: usize, index: u32, bounds: [f64; 4] }
 
+#[derive(Clone, Copy)]
+struct TreeEntry { pos: Position, id: ItemId, transform: Affine64, inverse: Affine64, bounds: [f64; 4], local_bounds: [f64; 4], outline: Option<u32>, is_stroke: bool }
+
 #[derive(Default)]
 pub struct VectorIndex {
     root: Option<VectorObject>,
@@ -14,6 +17,9 @@ pub struct VectorIndex {
     cells: HashMap<[i32; 2], Vec<Entry>, IdBuild>,
     large: Vec<Entry>,
     retired: HashMap<usize, Resource<VectorChunk>, IdBuild>,
+    tree_entries: Vec<TreeEntry>,
+    outlines: Vec<Vec<[f64; 2]>>,
+    tree_mode: bool,
 }
 
 fn key(chunk: &Resource<VectorChunk>) -> usize { Arc::as_ptr(chunk.storage()) as usize }
@@ -27,6 +33,38 @@ fn meets(a: [f64; 4], b: [f64; 4]) -> bool { a[0] <= b[2] && b[0] <= a[2] && a[1
 impl VectorIndex {
     fn update(&mut self, object: &VectorObject) {
         if self.root.as_ref().is_some_and(|root| root.same_root(object)) { return; }
+        if object.has_tree_or_text() {
+            self.tree_mode = true;
+            self.tree_entries.clear();
+            self.outlines.clear();
+            let mut stack: Vec<(bool, bool, Option<Affine64>)> = Vec::new();
+            for (pos, rec) in object.records() {
+                let (hid, lck, cur_m) = stack.last().copied().unwrap_or((false, false, Some(Affine64::default())));
+                match rec {
+                    Record::Path(p) if !hid && !lck && p.pickable() => if let Some(m) = cur_m && let Some(inv) = m.inverse() {
+                        let pb = p.bounds();
+                        self.tree_entries.push(TreeEntry { pos, id: p.id, transform: m, inverse: inv, bounds: m.map_bounds(pb), local_bounds: pb, outline: None, is_stroke: p.style.strokes().next().is_some() });
+                    },
+                    Record::Text(t) if !hid && !lck && !t.hidden && !t.locked => if let Some(m) = cur_m.and_then(|pm| crate::package::text_frame::valid_affine(pm.compose(t.placement))) && let Some(inv) = m.inverse() && let Some(tb) = text_unplaced_bounds(t, object.slots()) {
+                        let outline = t.outline(tb);
+                        let room = outline.as_ref().and_then(|outline| around(outline.iter().copied())).unwrap_or(tb);
+                        self.tree_entries.push(TreeEntry { pos, id: t.id, transform: m, inverse: inv, bounds: m.map_bounds(room), local_bounds: room, outline: outline.as_ref().map(|_| self.outlines.len() as u32), is_stroke: true });
+                        self.outlines.extend(outline);
+                    },
+                    Record::Group(g) => stack.push((hid || g.hidden, lck || g.locked, cur_m.and_then(|m| crate::package::text_frame::valid_affine(m.compose(g.placement).compose(g.steps.as_ref().map_or(Some(Affine64::default()), |s| s.linear_step())?))))),
+                    Record::Opaque(o) if o.kind & PARENT != 0 => stack.push((true, true, None)),
+                    Record::End => { stack.pop(); }
+                    _ => {}
+                }
+            }
+            self.root = Some(object.clone());
+            return;
+        }
+        if self.tree_mode {
+            self.tree_mode = false;
+            self.tree_entries.clear();
+            self.order.clear(); self.cells.clear(); self.large.clear(); self.retired.clear(); self.root = None;
+        }
         let order: HashMap<usize, u32, IdBuild> = object.chunks().iter().enumerate().map(|(i, chunk)| (key(chunk), i as u32)).collect();
         if let Some(previous) = self.root.take() {
             self.retired.extend(previous.chunks().iter().filter(|chunk| !order.contains_key(&key(chunk))).map(|chunk| (key(chunk), chunk.clone())));
@@ -81,24 +119,74 @@ impl VectorIndex {
     }
     pub fn hit_position(&mut self, object: &VectorObject, point: [f64; 2], slop: f64) -> Option<Position> {
         self.update(object);
-        let candidates = self.candidates([point[0] - slop, point[1] - slop, point[0] + slop, point[1] + slop]);
+        let (w, inv) = (object.transform(), object.inverse_transform());
+        if self.tree_mode {
+            let query = inv.map_bounds([point[0] - slop, point[1] - slop, point[0] + slop, point[1] + slop]);
+            let pick = |stroked| self.tree_entries.iter().find(|e| {
+                e.is_stroke == stroked && meets(e.bounds, query) && match object.record(e.pos) {
+                    Some(Record::Path(p)) => p.hit_transformed(w.compose(e.transform), e.inverse.compose(inv), point, slop),
+                    Some(Record::Text(_)) => {
+                        let local_inv = e.inverse.compose(inv);
+                        let local_pt = local_inv.map(point);
+                        let local_slop = slop * local_inv.max_scale();
+                        meets(e.local_bounds, [local_pt[0] - local_slop, local_pt[1] - local_slop, local_pt[0] + local_slop, local_pt[1] + local_slop])
+                            && e.outline.is_none_or(|at| outline_near(&self.outlines[at as usize], local_pt, local_slop))
+                    }
+                    _ => false,
+                }
+            }).map(|e| e.pos);
+            return pick(true).or_else(|| pick(false));
+        }
+        let candidates = self.candidates(inv.map_bounds([point[0] - slop, point[1] - slop, point[0] + slop, point[1] + slop]));
         let pick = |stroked| candidates.iter().copied().find(|&at| {
-            self.path(at).is_some_and(|path| path.pickable() && path.style.strokes().next().is_some() == stroked && path.hit(point, slop))
+            self.path(at).is_some_and(|path| path.pickable() && path.style.strokes().next().is_some() == stroked && path.hit_transformed(w, inv, point, slop))
         }).map(|(chunk, index)| Position { chunk, index });
         pick(true).or_else(|| pick(false))
     }
     pub fn hit(&mut self, object: &VectorObject, point: [f64; 2], slop: f64) -> Option<ItemId> {
         let pos = self.hit_position(object, point, slop)?;
-        self.path((pos.chunk, pos.index)).map(|path| path.id)
+        object.record(pos)?.id()
+    }
+    pub fn line_at(&mut self, object: &VectorObject, point: [f64; 2], reach: f64) -> Option<(ItemId, Affine64)> {
+        self.update(object);
+        let (w, inv) = (object.transform(), object.inverse_transform());
+        let query = inv.map_bounds([point[0] - reach, point[1] - reach, point[0] + reach, point[1] + reach]);
+        let near: Vec<(Position, Affine64)> = if self.tree_mode {
+            self.tree_entries.iter().filter(|e| meets(e.bounds, query)).map(|e| (e.pos, w.compose(e.transform))).collect()
+        } else {
+            self.candidates(query).into_iter().map(|(chunk, index)| (Position { chunk, index }, w)).collect()
+        };
+        near.into_iter().filter_map(|(at, plane)| {
+            let path = object.record(at)?.path().filter(|path| path.pickable())?;
+            let inverse = plane.inverse()?;
+            let hit = path.nearest_segment(inverse.map(point), reach * 0.1 * inverse.max_scale())?;
+            let [x, y] = plane.map(path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t));
+            let far = (x - point[0]).hypot(y - point[1]);
+            (far <= reach).then_some((far, path.id, plane))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, id, plane)| (id, plane))
     }
     pub fn near(&mut self, object: &VectorObject, area: [f64; 4]) -> Vec<Position> {
         self.update(object);
+        if self.tree_mode {
+            return self.tree_entries.iter().filter(|e| meets(e.bounds, area)).map(|e| e.pos).collect();
+        }
         self.candidates(area).into_iter().map(|(chunk, index)| Position { chunk, index }).collect()
     }
     pub fn within(&mut self, object: &VectorObject, area: [f64; 4]) -> BTreeSet<ItemId> {
         self.update(object);
+        let (w, inv) = (object.transform(), object.inverse_transform());
+        let query = inv.map_bounds(area);
         let inside = |b: [f64; 4]| b[0] >= area[0] && b[1] >= area[1] && b[2] <= area[2] && b[3] <= area[3];
-        self.candidates(area).into_iter().filter_map(|at| self.path(at)).filter(|path| path.pickable() && inside(path.visual_bounds())).map(|path| path.id).collect()
+        if self.tree_mode {
+            return self.tree_entries.iter().filter(|e| meets(e.bounds, query) && match object.record(e.pos) {
+                Some(Record::Path(p)) => inside(p.visual_bounds_transformed(w.compose(e.transform))),
+                Some(Record::Text(_)) => inside(w.map_bounds(e.bounds)),
+                _ => false,
+            }).map(|e| e.id).collect();
+        }
+        self.candidates(query).into_iter().filter_map(|at| self.path(at))
+            .filter(|path| path.pickable() && inside(path.visual_bounds_transformed(w)))
+            .map(|path| path.id).collect()
     }
 }
 

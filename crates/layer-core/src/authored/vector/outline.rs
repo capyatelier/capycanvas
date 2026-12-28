@@ -51,14 +51,14 @@ pub(super) fn capsule_distance(point: [f64; 2], a: Disk, b: Disk) -> f64 {
 
 struct Point { p: [f64; 2], left: f64, right: f64 }
 
-fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] - b[0], a[1] - b[1]] }
-fn add(a: [f64; 2], b: [f64; 2], s: f64) -> [f64; 2] { [a[0] + b[0] * s, a[1] + b[1] * s] }
-fn unit(v: [f64; 2]) -> Option<[f64; 2]> { let l = (v[0] * v[0] + v[1] * v[1]).sqrt(); (l > 1e-12).then(|| [v[0] / l, v[1] / l]) }
-fn left_of(d: [f64; 2]) -> [f64; 2] { [d[1], -d[0]] }
-fn cross(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[1] - a[1] * b[0] }
-fn dot(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[0] + a[1] * b[1] }
+pub(super) fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] - b[0], a[1] - b[1]] }
+pub(super) fn add(a: [f64; 2], b: [f64; 2], s: f64) -> [f64; 2] { [a[0] + b[0] * s, a[1] + b[1] * s] }
+pub(super) fn unit(v: [f64; 2]) -> Option<[f64; 2]> { let l = (v[0] * v[0] + v[1] * v[1]).sqrt(); (l > 1e-12).then(|| [v[0] / l, v[1] / l]) }
+pub(super) fn left_of(d: [f64; 2]) -> [f64; 2] { [d[1], -d[0]] }
+pub(super) fn cross(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[1] - a[1] * b[0] }
+pub(super) fn dot(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[0] + a[1] * b[1] }
 
-fn arc(out: &mut Vec<[f64; 2]>, center: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64, clockwise_in_y_down: bool, tolerance: f64) {
+pub(super) fn arc(out: &mut Vec<[f64; 2]>, center: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64, clockwise_in_y_down: bool, tolerance: f64) {
     let a0 = from[1].atan2(from[0]);
     let mut sweep = to[1].atan2(to[0]) - a0;
     if clockwise_in_y_down { while sweep < 0. { sweep += std::f64::consts::TAU; } } else { while sweep > 0. { sweep -= std::f64::consts::TAU; } }

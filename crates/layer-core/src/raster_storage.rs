@@ -123,6 +123,17 @@ impl Bytes {
     pub(crate) fn memory(&self) -> Result<Option<Arc<[u8]>>,String> {
         Ok(match self.snapshot()? {Value::Memory(bytes)=>Some(bytes),_=>None})
     }
+    pub(crate) fn same_paste_bytes(&self,other:&Self)->bool {
+        let (Ok(a),Ok(b))=(self.snapshot(),other.snapshot()) else {return false;};
+        matches!((&a,&b),(Value::Package(x),Value::Package(y)) if x.same_stored_range(y))
+            || matches!((&a,&b),(Value::Store(x),Value::Store(y)) if x.same_stored_range(y))
+            || matches!((Self::mem_slice(&a),Self::mem_slice(&b)),(Some(x),Some(y)) if x==y)
+    }
+    pub(crate) fn matches_opaque(&self,res:&crate::authored::OpaqueResource)->bool {
+        self.snapshot().ok().is_some_and(|v| matches!(&v,Value::Package(r) if r.same_backing_range(res.backing.identity(),res.offset,res.length,false))
+            || matches!((Self::mem_slice(&v),res.memory_slice()),(Some(a),Some(b)) if a==b))
+    }
+    fn mem_slice(v:&Value)->Option<&[u8]> {match v {Value::Memory(m)=>Some(m.as_ref()),Value::Package(r)=>r.memory_slice(),Value::Store(_)=>None}}
     pub(crate) fn ready_bytes(&self)->Result<Option<crate::package::ByteRange>,String> {
         self.healthy()?;
         match self.snapshot()? {

@@ -13,12 +13,14 @@ impl Image {
     pub fn storage(&self)->&Arc<crate::color::source::SourceImage> {self.0.storage()}
     pub fn same_owner(&self,other:&Self)->bool {self.0.same_owner(&other.0)}
     pub(crate) fn owner_identity(&self)->usize {self.0.owner_identity()}
-    pub(crate) fn owner_metadata_bytes(&self)->usize {self.0.owner_metadata_bytes()}
-    pub(crate) fn identity_matches(&self,other:&Self)->bool {
-        if self.id()!=other.id() {return false;}
-        if Arc::ptr_eq(self.storage(),other.storage()) {return true;}
-        if self!=other || self.interpretation.profile!=other.interpretation.profile {return false;}
-        self.tiles.iter().zip(&other.tiles).all(|((_,a),(_,b))|a.same_content(b))
+    pub fn owner_metadata_bytes(&self)->usize {self.0.owner_metadata_bytes()}
+    pub(crate) fn identity_matches(&self,other:&Self)->bool {self.matches(other,false)}
+    pub(crate) fn matches(&self,other:&Self,paste:bool)->bool {
+        self.id()==other.id() && (Arc::ptr_eq(self.storage(),other.storage())
+            || (self==other && self.interpretation.profile==other.interpretation.profile
+                && (!paste || !matches!((&self.interpretation.profile,&other.interpretation.profile),(ColorProfile::Icc(a),ColorProfile::Icc(b))
+                    if crate::package::resources::Payload::Bytes(a.clone()).reconcile(&crate::package::resources::Payload::Bytes(b.clone()),false).is_err()))
+                && self.tiles.iter().zip(&other.tiles).all(|((_,a),(_,b))|a.same_bytes(b,paste))))
     }
     pub fn import_foreign(images:&[Self])->Result<Vec<Self>,String> {
         let mut originals=BTreeMap::<super::PortableId,&Self>::new();
@@ -62,24 +64,48 @@ impl Eq for Image {}
 #[derive(Default)]
 pub(super) struct ImageResourceOwners {
     tiles:BTreeMap<super::PortableId,Arc<crate::raster::TileBlob>>,
-    profiles:BTreeMap<super::PortableId,super::Resource<[u8]>>,
+    bytes:BTreeMap<super::PortableId,super::Resource<[u8]>>,
+    images:BTreeMap<super::PortableId,Image>,
+    remap:BTreeMap<super::PortableId,super::PortableId>,
+    remapped_tiles:BTreeMap<super::PortableId,Arc<crate::raster::TileBlob>>,
+    paste:bool,
 }
 impl ImageResourceOwners {
-    fn tile(&mut self,value:&Arc<crate::raster::TileBlob>)->Result<Arc<crate::raster::TileBlob>,String> {
-        if let Some(original)=self.tiles.get(&value.resource_id()) {
-            if !original.same_content(value) {return Err("Conflicting immutable image tile identity".into());}
-            Ok(original.clone())
-        }else {self.tiles.insert(value.resource_id(),value.clone());Ok(value.clone())}
+    pub(super) fn with_remap(dest:&crate::CollectedResources<'_>,remap:BTreeMap<super::PortableId,super::PortableId>)->Self {
+        let mut owners=Self {remap,paste:true,..Self::default()};
+        for (&id,entry) in &dest.resources.entries {
+            if owners.remap.contains_key(&id) {continue;}
+            match &entry.payload {
+                crate::package::resources::Payload::Tile(t)=>{owners.tiles.insert(id,t.clone());}
+                crate::package::resources::Payload::Bytes(b)=>{owners.bytes.insert(id,b.clone());}
+                _=>{}
+            }
+        }
+        for (&id,&img) in &dest.images {
+            if !owners.remap.contains_key(&id) {owners.images.insert(id,img.clone());}
+        }
+        owners
     }
-    fn profile(&mut self,value:&super::Resource<[u8]>)->Result<super::Resource<[u8]>,String> {
-        if let Some(original)=self.profiles.get(&value.id()) {
-            if original!=value {return Err("Conflicting immutable image profile identity".into());}
-            if let (Some(before),Some(after))=(original.encoded_if_ready(),value.encoded_if_ready())
-                && (before.encoding!=after.encoding || before.bytes!=after.bytes) {
+    pub(super) fn remap(&self)->&BTreeMap<super::PortableId,super::PortableId> {&self.remap}
+    fn tile(&mut self,value:&Arc<crate::raster::TileBlob>)->Result<Arc<crate::raster::TileBlob>,String> {
+        let id=value.resource_id();
+        if let Some(&nid)=self.remap.get(&id) {
+            return Ok(self.remapped_tiles.entry(id).or_insert_with(||Arc::new(value.alias(nid))).clone());
+        }
+        if let Some(original)=self.tiles.get(&id) {
+            if !original.same_bytes(value,self.paste) {return Err("Conflicting immutable image tile identity".into());}
+            Ok(original.clone())
+        }else {self.tiles.insert(id,value.clone());Ok(value.clone())}
+    }
+    pub(super) fn bytes(&mut self,value:&super::Resource<[u8]>)->Result<super::Resource<[u8]>,String> {
+        let id=value.id();
+        if let Some(&nid)=self.remap.get(&id) {return Ok(value.alias(nid));}
+        if let Some(original)=self.bytes.get(&id) {
+            if original!=value || matches!((original.encoded_if_ready(),value.encoded_if_ready()),(Some(a),Some(b)) if a.encoding!=b.encoding || a.bytes!=b.bytes) {
                 return Err("Conflicting immutable image profile identity".into());
             }
             Ok(original.clone())
-        }else {self.profiles.insert(value.id(),value.clone());Ok(value.clone())}
+        }else {self.bytes.insert(id,value.clone());Ok(value.clone())}
     }
     fn source(&mut self,source:Arc<crate::color::source::SourceImage>)->Result<Arc<crate::color::source::SourceImage>,String> {
         let mut samples=(*source).clone();let mut changed=false;
@@ -88,33 +114,20 @@ impl ImageResourceOwners {
             changed|=!Arc::ptr_eq(value,&canonical);*value=canonical;
         }
         if let ColorProfile::Icc(value)=&mut samples.interpretation.profile {
-            let canonical=self.profile(value)?;
-            changed|=!value.same_owner(&canonical);*value=canonical;
+            let canonical=self.bytes(value)?;
+            changed|=canonical.id()!=value.id() || !value.same_owner(&canonical);*value=canonical;
         }
         Ok(if changed {Arc::new(samples)}else {source})
     }
-    pub(super) fn image(&mut self,previous:&BTreeMap<super::PortableId,&Image>,image:&Image)->Result<Image,String> {
+    pub(super) fn image(&mut self,image:&Image)->Result<Image,String> {
+        let id=image.id();let target=self.remap.get(&id).copied().unwrap_or(id);
+        if let Some(original)=self.images.get(&target) {
+            if !self.remap.contains_key(&id) && !original.matches(image,self.paste) {return Err("Conflicting immutable image identity".into());}
+            return Ok(original.clone());
+        }
         let source=self.source(image.storage().clone())?;
-        let canonical=if Arc::ptr_eq(&source,image.storage()) {image.clone()}else {Image::with_id(image.id(),source)};
-        if let Some(original)=previous.get(&image.id()) {
-            if !original.identity_matches(&canonical) {return Err("Conflicting immutable image identity".into());}
-            return Ok((*original).clone());
-        }
-        Ok(canonical)
-    }
-    pub(super) fn slots(&mut self,previous:&BTreeMap<super::PortableId,&Image>,slots:&Arc<[super::vector::Slot]>)->Result<Option<Arc<[super::vector::Slot]>>,String> {
-        if !slots.iter().any(|slot|matches!(slot,super::vector::Slot::Image(_))) {return Ok(None);}
-        let mut changed=false;let mut updated=Vec::with_capacity(slots.len());
-        for slot in slots.iter() {
-            match slot {
-                super::vector::Slot::Image(image)=>{
-                    let canonical=self.image(previous,image)?;
-                    changed|=!canonical.same_owner(image);updated.push(super::vector::Slot::Image(canonical));
-                }
-                other=>updated.push(other.clone()),
-            }
-        }
-        Ok(changed.then(||Arc::from(updated)))
+        let out=if target==id && Arc::ptr_eq(&source,image.storage()) {image.clone()} else {Image::with_id(target,source)};
+        self.images.insert(target,out.clone());Ok(out)
     }
     pub(super) fn raster(&mut self,root:&crate::raster::RasterRevision)->Result<crate::raster::RasterRevision,String> {
         let Some(data)=root.try_data() else {return Ok(root.clone());};
@@ -127,6 +140,20 @@ impl ImageResourceOwners {
         }
         Ok(if replacements.is_empty() {root.clone()}else {data.tiles.extend(replacements);crate::raster::RasterRevision::backed(data)})
     }
+    pub(super) fn slots(&mut self,slots:&Arc<[super::vector::Slot]>,opaque:&BTreeMap<super::PortableId,&Arc<super::OpaqueResource>>)->Result<Option<Arc<[super::vector::Slot]>>,String> {
+        let mut changed=false;
+        let updated:Vec<_>=slots.iter().map(|slot|Ok(match slot {
+            super::vector::Slot::Image(i)=>{let n=self.image(i)?;changed|=n.id()!=i.id()||!n.same_owner(i);super::vector::Slot::Image(n)}
+            super::vector::Slot::TextStory(b)=>{let n=self.bytes(b)?;changed|=n.id()!=b.id()||!n.same_owner(b);super::vector::Slot::TextStory(n)}
+            super::vector::Slot::TextResult(b)=>{let n=self.bytes(b)?;changed|=n.id()!=b.id()||!n.same_owner(b);super::vector::Slot::TextResult(n)}
+            super::vector::Slot::Resource(r)=>{
+                let n=if let Some(&nid)=self.remap.get(&r.id) {r.alias(nid)}
+                    else {opaque.get(&r.id).map_or_else(||r.clone(),|o|(*o).clone())};
+                changed|=n.id!=r.id||!Arc::ptr_eq(&n,r);super::vector::Slot::Resource(n)
+            }
+        })).collect::<Result<_,String>>()?;
+        Ok(changed.then(||Arc::from(updated)))
+    }
     pub(super) fn artwork(reference:&crate::Artwork)->Result<Self,String> {
         let mut inventory=crate::RootInventory::default();inventory.artwork(reference);
         let mut owners=Self::default();
@@ -136,7 +163,8 @@ impl ImageResourceOwners {
                 for tile in data?.tiles.values() {if let Some(tile)=tile.try_backing() {owners.tile(&tile?)?;}}
             }
         }
-        for profile in inventory.profiles {if let ColorProfile::Icc(profile)=profile {owners.profile(profile)?;}}
+        for profile in inventory.profiles {if let ColorProfile::Icc(profile)=profile {owners.bytes(profile)?;}}
+        for (id,image) in reference.images()? {owners.images.insert(id,image.clone());}
         Ok(owners)
     }
 }
@@ -146,11 +174,10 @@ impl crate::Artwork {
         ImageResourceOwners::artwork(self)?.source(source)
     }
     pub fn intern_images_from(&mut self,reference:&Self)->Result<(),String> {
-        let previous=reference.images()?;
         let mut owners=ImageResourceOwners::artwork(reference)?;
         let mut images=BTreeMap::new();
         for (id,image) in self.images()? {
-            images.insert(id,owners.image(&previous,image)?);
+            images.insert(id,owners.image(image)?);
         }
         let mut roots=BTreeMap::new();
         for root in self.paint.iter().map(|(_,_,paint)|&paint.raster).chain(self.coverage.iter().map(|(_,_,coverage)|&coverage.raster)) {
@@ -158,7 +185,7 @@ impl crate::Artwork {
         }
         let mut proofs=BTreeMap::new();
         for (handle,_,output) in self.outputs.iter() {
-            if let Some(proof)=&output.proof && let ColorProfile::Icc(profile)=&proof.profile {proofs.insert(handle,owners.profile(profile)?);}
+            if let Some(proof)=&output.proof && let ColorProfile::Icc(profile)=&proof.profile {proofs.insert(handle,owners.bytes(profile)?);}
         }
         let paint=self.paint.iter().map(|(h,_,_)|h).collect::<Vec<_>>();
         for h in paint {let paint=self.paint.get_mut(h).unwrap();paint.raster=roots[&paint.raster.identity()].clone();if let Some(base)=&mut paint.base {base.image=images[&base.image.id()].clone();}}
@@ -166,7 +193,30 @@ impl crate::Artwork {
         for h in coverage {let coverage=self.coverage.get_mut(h).unwrap();coverage.raster=roots[&coverage.raster.identity()].clone();}
         for (handle,profile) in proofs {self.outputs.get_mut(handle).unwrap().proof.as_mut().unwrap().profile=ColorProfile::Icc(profile);}
         let objects=self.objects.iter().map(|(h,_,_)|h).collect::<Vec<_>>();
-        for h in objects {let object=self.objects.get_mut(h).unwrap();object.image=images[&object.image.id()].clone();}
+        for h in objects {
+            let object=self.objects.get_mut(h).unwrap();
+            object.image=images[&object.image.id()].clone();
+            if let Some(preserved)=&mut object.vector && preserved.1.iter().any(|slot|matches!(slot,super::vector::Slot::Image(_))) {
+                preserved.1=preserved.1.iter().map(|slot|match slot {
+                    super::vector::Slot::Image(image)=>super::vector::Slot::Image(images[&image.id()].clone()),
+                    other=>other.clone(),
+                }).collect();
+            }
+        }
+        let vectors=self.vectors.iter().map(|(h,_,_)|h).collect::<Vec<_>>();
+        for h in vectors {
+            let vector=self.vectors.get_mut(h).unwrap();
+            let fallback=vector.save_fallback_image().and_then(|img|images.get(&img.id())).cloned();
+            let slots=vector.slots().iter().any(|slot|matches!(slot,super::vector::Slot::Image(_))).then(|| {
+                vector.slots().iter().map(|slot|match slot {
+                    super::vector::Slot::Image(image)=>super::vector::Slot::Image(images[&image.id()].clone()),
+                    other=>other.clone(),
+                }).collect()
+            });
+            if fallback.is_some() || slots.is_some() {
+                *vector=vector.with_remapped_resources(None,None,slots,fallback);
+            }
+        }
         Ok(())
     }
 }
@@ -182,6 +232,40 @@ impl Default for Affine64 { fn default()->Self { Self([1.,0.,0.,1.,0.,0.]) } }
 impl Affine64 {
     pub fn map(self,p:[f64;2])->[f64;2] {
         let [a,b,c,d,x,y]=self.0; [a*p[0]+c*p[1]+x,b*p[0]+d*p[1]+y]
+    }
+    pub fn map_vector(self, v: [f64; 2]) -> [f64; 2] {
+        let [a, b, c, d, _, _] = self.0;
+        [a * v[0] + c * v[1], b * v[0] + d * v[1]]
+    }
+    pub fn canonical(self) -> Self {
+        Self(self.0.map(|v| if v == 0. { 0. } else { v }))
+    }
+    pub fn is_identity(self) -> bool {
+        self.0 == [1., 0., 0., 1., 0., 0.]
+    }
+    pub fn max_scale(self) -> f64 {
+        let [a, b, c, d, _, _] = self.0;
+        let s = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+        if s == 0. || !s.is_finite() { return s; }
+        let (a, b, c, d) = (a / s, b / s, c / s, d / s);
+        let (p, q, r) = (a * a + b * b, c * c + d * d, a * c + b * d);
+        s * (0.5 * (p + q + (p - q).hypot(2. * r))).sqrt()
+    }
+    pub fn is_similarity(self) -> bool {
+        let [a, b, c, d, _, _] = self.0;
+        let s = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+        if s == 0. || !s.is_finite() { return false; }
+        let (a, b, c, d) = (a / s, b / s, c / s, d / s);
+        let (lx, ly) = (a.hypot(b), c.hypot(d));
+        (lx - ly).abs() <= 1e-6 * lx.max(ly) && (a * c + b * d).abs() <= 1e-6 * lx * ly
+    }
+    pub fn map_bounds(self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+        let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| self.map(p));
+        let mut bounds = [points[0][0], points[0][1], points[0][0], points[0][1]];
+        for p in points {
+            bounds = [bounds[0].min(p[0]), bounds[1].min(p[1]), bounds[2].max(p[0]), bounds[3].max(p[1])];
+        }
+        bounds
     }
     pub fn compose(self,inner:Self)->Self {
         let [a,b,c,d,x,y]=self.0;let [e,f,g,h,u,v]=inner.0;

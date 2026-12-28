@@ -2152,7 +2152,7 @@ impl ViewportPresenter {
         let scale = output_scale.factor();
         let vertices = segments.iter().map(|s| {
             let guide = s.marker < 0.;
-            let [from, to] = if guide { whole_pixel_line(s.from, s.to, -s.marker, scale) } else { [s.from, s.to].map(|p| p.map(|v| v * scale)) };
+            let [from, to] = if guide && s.marker >= -CursorSegment::BAND { whole_pixel_line(s.from, s.to, -s.marker, scale) } else { [s.from, s.to].map(|p| p.map(|v| v * scale)) };
             CursorSegment { from, to, distance: if guide { s.distance } else { s.distance * scale }, marker: s.marker, scale }
         });
         if self.cursor_vertices.iter().copied().eq(vertices.clone()) { return; }

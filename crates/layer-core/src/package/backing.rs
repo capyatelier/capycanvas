@@ -33,6 +33,7 @@ pub enum RangeState { Pending, Ready(ByteRange) }
 pub trait ByteSource: Send + Sync {
     fn byte_len(&self) -> u64;
     fn transfer_key(&self)->Option<String> {None}
+    fn memory_bytes(&self) -> Option<&[u8]> { None }
     fn resident_bytes(&self) -> usize { self.byte_len().min(usize::MAX as u64) as usize }
     fn read_source(&self)->Option<crate::tile_io::ReadSource> {None}
     fn poll(&self, offset: u64, len: usize) -> Result<RangeState, String>;
@@ -43,6 +44,7 @@ pub trait ByteSource: Send + Sync {
 }
 impl ByteSource for Arc<[u8]> {
     fn byte_len(&self) -> u64 { self.as_ref().len() as u64 }
+    fn memory_bytes(&self) -> Option<&[u8]> { Some(self.as_ref()) }
     fn poll(&self, offset: u64, len: usize) -> Result<RangeState, String> {
         if len > MAX_RANGE_BYTES { return Err("Package read exceeds bounded range".into()); }
         let start = usize::try_from(offset).map_err(|_| "Package offset exceeds address space")?;
@@ -95,6 +97,7 @@ impl ImmutableBacking {
     }
     pub(crate) fn weak_owner(&self)->std::sync::Weak<dyn Send+Sync> {Arc::downgrade(&(self.owner.clone() as Arc<dyn Send+Sync>))}
     pub fn byte_len(&self) -> u64 { self.owner.length }
+    pub(crate) fn memory_bytes(&self) -> Option<&[u8]> { self.healthy().ok()?; self.owner.source.memory_bytes() }
     pub fn resident_bytes(&self) -> usize { self.owner.source.resident_bytes() }
     pub(crate) fn read_on_worker(&self, offset:u64, len:usize)->Result<ByteRange,String> {
         match self.checked(offset,len,true)? {RangeState::Ready(bytes)=>Ok(bytes),RangeState::Pending=>Err("Package bytes are pending".into())}

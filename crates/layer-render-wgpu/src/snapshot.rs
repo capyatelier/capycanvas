@@ -1099,6 +1099,8 @@ mod output;
 pub use output::{Band, OutputPixels, OutputSource, scoped_source};
 mod tone;
 mod package_preview;
+pub(crate) mod vector_fallback;
+pub use vector_fallback::VectorFallbackCapture;
 mod analysis;
 #[cfg(not(target_arch = "wasm32"))]
 mod preview;

@@ -268,6 +268,13 @@ impl ClipboardCapture {
             let mut document = layer_core::Document::from_artwork(artwork).map_err(error)?;
             let (edit, roots) = document.import_layers_edit(&layers.scene, &layers.roots, None, 0, [0; 2]).map_err(error)?;
             document.apply(edit).map_err(error)?;
+            if layers.paths
+                && let Some(original) = layers.roots.first().and_then(|&root| layers.scene.view().vector_layer(root))
+                && let Some(handle) = roots.first().and_then(|&root| document.scene().vector_handle(root))
+                && let Some(copied) = document.artwork.vectors.get_mut(handle)
+            {
+                *copied = layer_core::authored::vector::VectorObject::with_slots(copied.chunks().to_vec(), original.slots().clone());
+            }
             *layers = LayerClip { scene: document.snapshot(), roots, paths: layers.paths };
         }
         Ok(PixelClip {
@@ -559,7 +566,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let document = self.engine.document();
         let handle = document.scene().vector_handle(selection.layer).ok_or("The vector layer was removed")?;
         let object = document.scene().vector(handle).ok_or("The vector layer was removed")?;
-        let paths = layer_core::authored::vector::VectorObject::from_records(object.selected(&selection.items).into_iter().map(layer_core::authored::vector::Record::Path).collect());
+        let transform = object.transform();
+        let paths = if object.records().all(|(_, r)| r.path().is_some()) {
+            let selected = object.selected(&selection.items).into_iter().map(|path| Ok::<_, &'static str>(layer_core::authored::vector::Record::Path(if transform.is_identity() { path } else { path.transformed(transform, true)? }))).collect::<Result<Vec<_>, _>>().map_err(str::to_string)?;
+            layer_core::authored::vector::VectorObject::with_slots(layer_core::authored::vector::VectorObject::from_records(selected).chunks().to_vec(), object.slots().clone())
+        } else {
+            object.copy_items_into(&selection.items, &layer_core::authored::vector::VectorObject::default(), (!transform.is_identity()).then_some(transform))?.1
+        };
         let mut scene = (*self.engine.scene_snapshot()).clone();
         *scene.artwork.vectors.get_mut(handle).ok_or("The vector layer was removed")? = paths;
         #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
@@ -784,7 +797,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (index, parent) = self.image_layer_destination(None)?;
             let at = layer_core::offsets::rounded(position).ok_or("The pasted layers exceed the editor's range")?;
             let delta = layer_core::offsets::checked_sub(at, clip.origin).ok_or("The pasted layers exceed the editor's range")?;
-            let (edit, _) = self.engine.document().import_layers_edit(&layers.scene, &layers.roots, parent, index, delta).map_err(error)?;
+            let (edit, _) = self.engine.import_layers_edit(&layers.scene, &layers.roots, parent, index, delta).map_err(error)?;
             self.source_edit_candidates(&edit, Default::default())?;
             self.layer_edit(edit)?;
             self.refresh_document(); self.refresh_commands();
@@ -803,7 +816,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         (document.scene().vector_layer(layer).is_some() && !document.is_locked(layer) && !matches!(document.working.target, Some(SourceTarget::Coverage(_)))).then_some(layer)
     }
     fn paste_paths(&mut self, layers: &LayerClip, target: OccurrenceHandle, position: Point, origin: [i64; 2]) -> Result<(), String> {
-        use layer_core::authored::vector::Record;
         self.require_document_idle()?;
         let source_view = layers.scene.view();
         let root = *layers.roots.first().ok_or("The clipboard holds no paths")?;
@@ -813,14 +825,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let [sx, sy] = source_view.occurrence_offset64(root);
         let [tx, ty] = document.scene().occurrence_offset64(target);
         let delta = [f64::from(position.x) - origin[0] as f64 + sx - tx, f64::from(position.y) - origin[1] as f64 + sy - ty];
-        let all = source.paths().map(|(_, path)| path.id).collect();
-        let (ids, records) = source.copies(&all, object);
-        let shift = layer_core::authored::Affine64([1., 0., 0., 1., delta[0], delta[1]]);
-        let records = records.into_iter().map(|record| match record {
-            Record::Path(path) => path.transformed(shift, true).map(Record::Path),
-            other => Ok(other),
-        }).collect::<Result<Vec<_>, _>>().map_err(str::to_string)?;
-        let edit = document.vector_object_edit(target, object.insert_front(records)).map_err(error)?;
+        let local_delta = object.inverse_transform().map_vector(delta);
+        let shift = layer_core::authored::Affine64([1., 0., 0., 1., local_delta[0], local_delta[1]]);
+        let (edit, ids) = if source.records().all(|(_, r)| r.path().is_some()) {
+            let (ids, recs) = source.copies(&source.paths().map(|(_, p)| p.id).collect(), object)?;
+            let recs = recs.into_iter().map(|r| match r { layer_core::authored::vector::Record::Path(p) => p.transformed(shift, false).map(layer_core::authored::vector::Record::Path), other => Ok(other) }).collect::<Result<Vec<_>, _>>().map_err(str::to_string)?;
+            (document.vector_object_edit(target, object.insert_front(recs)).map_err(error)?, ids)
+        } else {
+            let all = source.records().filter_map(|(_, r)| r.id()).collect();
+            self.engine.paste_vector_items_edit(source, &all, target, Some(shift.compose(object.inverse_transform()).compose(source.transform()))).map_err(error)?
+        };
         self.layer_edit(edit)?;
         self.select_vector_items(target, ids)?;
         self.refresh_commands();

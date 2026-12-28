@@ -89,7 +89,7 @@ pub(crate) fn admit_metadata(artwork:&Artwork,limits:crate::ProjectLimits)->Resu
         let Some(data)=raster.try_data() else {return Ok(())};
         if data?.tiles.values().any(|tile|tile.try_backing().is_none()) {return Ok(());}
     }
-    let (mut objects,mut inventory)=super::artwork_records::encode_with_inventory(artwork,&AtomicBool::new(false),ResourceInventory::for_transfer())?;
+    let (mut objects,mut inventory)=super::artwork_records::encode_with_inventory(artwork,&AtomicBool::new(false),ResourceInventory::for_admission())?;
     let metadata=metadata(artwork,&mut inventory)?;
     let live=objects.iter().filter(|r|r["ancillary"]!=true).filter_map(|r|r["id"].as_str()?.parse().ok()).collect();
     let (extensions,opaque)=artwork.extensions.edited_retained(&live)?;
@@ -100,7 +100,7 @@ pub(crate) fn admit_metadata(artwork:&Artwork,limits:crate::ProjectLimits)->Resu
         if matches!(entry.payload,resources::Payload::Bytes(_)|resources::Payload::Code(_)) {data["decoded_bytes"]=u64::MAX.to_string().into();}
         json!({"id":id,"type":entry.kind,"data":data,"encoding":"capy.lz4-bytes/1",
             "location":{"pack":"data/tiles-1.bin","offset":u64::MAX.to_string()},"bytes":u64::MAX.to_string(),"crc32":"ffffffff"})
-    }).chain(opaque.iter().map(|resource|resource.record(json!({"pack":"data/tiles-1.bin","offset":u64::MAX.to_string()})))).collect();
+    }).chain(opaque.iter().filter(|resource| !inventory.entries.contains_key(&resource.id)).map(|resource|resource.record(json!({"pack":"data/tiles-1.bin","offset":u64::MAX.to_string()})))).collect();
     let default=artwork.outputs.id(artwork.default_output).ok_or("Missing default output")?;
     if let Some(output)=objects.iter_mut().find(|record|record["id"]==json!(default)) {
         output["data"]["representation"]=json!({"member":"preview.png","size":[MAX_PREVIEW_DIMENSION,MAX_PREVIEW_DIMENSION],"color":"srgb"});

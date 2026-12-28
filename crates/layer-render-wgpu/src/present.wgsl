@@ -475,6 +475,7 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
     let p = clamp(point, vec2(0), vec2(63));
     return (textureLoad(tool_cursor_distances, p, i32(icon), 0).r * 255. - 128.) / 16.;
 }
+const CURSOR_BAND: f32 = 4096.;
 @vertex fn cursor_vertex(@builtin(vertex_index) vertex: u32,
     @location(0) start_point: vec2<f32>, @location(1) end_point: vec2<f32>,
     @location(2) offset: f32, @location(3) marker: f32, @location(4) scale: f32) -> CursorVertex {
@@ -489,7 +490,8 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
     let extent = length(end_point-start_point);
     let along = (end_point-start_point) / max(extent, 0.0001);
     let corner = corners[vertex];
-    let local = vec2<f32>(corner.x * (extent + 4.0 * scale) - 2.0 * scale, corner.y * max(2.5, 1.5 - marker) * scale);
+    let thickness = select(-marker, -marker - CURSOR_BAND, marker < -CURSOR_BAND);
+    let local = vec2<f32>(corner.x * (extent + 4.0 * scale) - 2.0 * scale, corner.y * max(2.5, 1.5 + thickness) * scale);
     let point = start_point + along * local.x + vec2<f32>(-along.y, along.x) * local.y;
     return CursorVertex(surface_clip(point), local, vec4<f32>(extent, offset, marker, scale));
 }
@@ -510,6 +512,12 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
     if v.line.z < 0. {
         let packed = vec4<u32>(u32(v.line.y)) >> vec4(18u, 12u, 6u, 0u);
         let color = vec4<f32>(packed & vec4(63u)) / 63.;
+        if v.line.z < -CURSOR_BAND {
+            let half = vec2(0.5 * v.line.x, 0.5 * (-v.line.z - CURSOR_BAND) * scale);
+            let inside = clamp(half + 0.5 - abs(v.local - vec2(half.x, 0.)), vec2(0.), vec2(1.));
+            let alpha = inside.x * inside.y * color.a;
+            return view_store(vec4<f32>(color.rgb * alpha, alpha));
+        }
         let core = clamp(-0.5 * v.line.z * scale + 0.5 - distance, 0., 1.) * color.a;
         let edge = clamp((0.75 - 0.5 * v.line.z) * scale + 0.5 - distance, 0., 1.) * color.a * 0.45 * (1. - core);
         return view_store(vec4<f32>(color.rgb * core + vec3(edge), core + edge));
@@ -518,7 +526,7 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
     var white = clamp(0.5 * scale + 0.5 - distance, 0.0, 1.0) * select(select(0.0, 1.0, ((v.local.x + v.line.y) / scale) % 6.0 < 3.0), 1.0, v.line.z > 0.5);
     if v.line.z > 1.5 {
         let edge = abs(v.local) - v.line.xy;
-        let d = max(edge.x, edge.y);
+        let d = select(max(edge.x, edge.y), length(v.local) - v.line.x, v.line.z == 2.25);
         alpha = clamp(0.5 - d, 0., 1.);
         white = clamp(0.5 - scale - d, 0., 1.);
     }

@@ -279,63 +279,116 @@ impl VectorObject {
     pub fn holds_only_known_paths(&self) -> bool {
         self.slots().is_empty() && self.records().all(|(_, record)| record.path().is_some_and(PathItem::is_known))
     }
-    pub fn map_paths(&self, ids: &BTreeSet<ItemId>, map: impl Fn(&PathItem) -> Result<Option<PathItem>, &'static str>) -> Result<Option<Self>, &'static str> {
-        let mut changes = Vec::new();
-        for (position, path) in self.selected_paths(ids) {
-            if let Some(changed) = map(path)? { changes.push((position, changed)); }
-        }
-        (!changes.is_empty()).then(|| self.with_paths(changes)).transpose()
+    pub fn holds_only_known_items(&self) -> bool {
+        let known_entry = |e: &PaintEntry| match e {
+            PaintEntry::Fill(f) => f.unknown.is_none() && matches!(f.paint, Paint::Color { unknown: None, .. } | Paint::Gradient { unknown: None, .. }),
+            PaintEntry::Stroke(s) => s.unknown.is_none() && matches!(s.paint, Paint::Color { unknown: None, .. } | Paint::Gradient { unknown: None, .. }),
+            PaintEntry::Opaque(_) => false,
+        };
+        let known_steps = |steps: Option<&Arc<super::super::text::StepList>>| steps.iter().flat_map(|s| s.entries.iter()).all(|e| match e {
+            super::super::text::StepEntry::Paint(p) => known_entry(p),
+            super::super::text::StepEntry::Contents { unknown } | super::super::text::StepEntry::Map { unknown, .. } => unknown.is_none(),
+        });
+        let mut used = vec![false; self.slots().len()];
+        let all = self.records().all(|(_, r)| match r {
+            Record::Path(p) => p.unknown.is_none() && p.style.entries.iter().all(known_entry),
+            Record::Group(g) => g.unknown.is_none() && known_steps(g.steps.as_ref()),
+            Record::Text(t) => t.unknown.is_none() && !t.state().is_settled() && known_steps(t.steps.as_ref())
+                && [t.story_slot, t.result_slot].into_iter().chain(t.media.iter().copied()).all(|i| used.get_mut(i).is_some_and(|u| { *u = true; true })),
+            Record::End => true,
+            Record::Opaque(_) => false,
+        });
+        all && used.into_iter().all(|u| u)
     }
-    fn with_fresh_ids(pieces: Vec<PathItem>, ids: &mut impl Iterator<Item = ItemId>) -> Vec<Record> {
-        pieces.into_iter().enumerate().map(|(i, piece)| {
-            if i == 0 { return Record::Path(piece); }
-            Record::Path(PathItem { id: ids.next().unwrap_or_default(), ..piece })
-        }).collect()
+    fn replace_paths_by_id(&self, mut by_id: std::collections::HashMap<ItemId, Vec<Record>, IdBuild>) -> Result<Self, &'static str> {
+        let detached: IdSet = by_id.keys().copied().collect();
+        self.detach_and_apply_path_edit(&detached, true, |records| {
+            let mut out = Vec::with_capacity(records.len() + by_id.len());
+            for r in records.drain(..) { if let Record::Path(p) = &r && let Some(rep) = by_id.remove(&p.id) { out.extend(rep); } else { out.push(r); } }
+            *records = out;
+            Ok(())
+        })
+    }
+    pub fn map_paths(&self, ids: &BTreeSet<ItemId>, map: impl Fn(&PathItem) -> Result<Option<PathItem>, &'static str>) -> Result<Option<Self>, &'static str> {
+        let (mut changes, mut detached) = (Vec::new(), IdSet::with_hasher(IdBuild::default()));
+        for (position, path) in self.selected_paths(ids) {
+            if let Some(changed) = map(path)? {
+                if changed.geometry != path.geometry || changed.fill_rule != path.fill_rule || changed.clip != path.clip || changed.balloon != path.balloon { detached.insert(path.id); }
+                changes.push((position, changed));
+            }
+        }
+        if changes.is_empty() { return Ok(None); }
+        if !self.has_tree_or_text() { return self.with_paths(changes).map(Some); }
+        let by_id: std::collections::HashMap<ItemId, PathItem, IdBuild> = changes.into_iter().map(|(_, p)| (p.id, p)).collect();
+        self.detach_and_apply_path_edit(&detached, true, |records| {
+            for r in records.iter_mut() { if let Record::Path(p) = r && let Some(next) = by_id.get(&p.id) { *p = next.clone(); } }
+            Ok(())
+        }).map(Some)
+    }
+    fn with_fresh_ids(pieces: Vec<PathItem>, ids: &mut impl Iterator<Item = ItemId>) -> Result<Vec<Record>, &'static str> {
+        pieces.into_iter().enumerate().map(|(i, piece)| Ok(Record::Path(if i == 0 { piece } else { PathItem { id: ids.next().ok_or("No vector item identities remain")?, ..piece } }))).collect()
     }
     pub fn split_paths(&self, cuts: &BTreeMap<ItemId, BTreeSet<AnchorRef>>) -> Result<Option<(Self, BTreeSet<ItemId>)>, &'static str> {
-        let ids: BTreeSet<ItemId> = cuts.keys().copied().collect();
-        let mut fresh = self.allocate_ids();
-        let mut changes = BTreeMap::new();
+        let (ids, mut fresh, mut changes, mut by_id) = (cuts.keys().copied().collect(), self.allocate_ids(), BTreeMap::new(), std::collections::HashMap::with_hasher(IdBuild::default()));
         for (position, path) in self.selected_paths(&ids) {
             let pieces = path.split_at(&cuts[&path.id])?;
             if pieces.len() == 1 && pieces[0].geometry == path.geometry { continue; }
-            changes.insert(position, Self::with_fresh_ids(pieces, &mut fresh));
+            let recs = Self::with_fresh_ids(pieces, &mut fresh)?;
+            if self.has_tree_or_text() { by_id.insert(path.id, recs.clone()); }
+            changes.insert(position, recs);
         }
         if changes.is_empty() { return Ok(None); }
         let selected = changes.values().flatten().filter_map(Record::id).collect();
-        Ok(Some((self.splice(changes), selected)))
+        Ok(Some((if self.has_tree_or_text() { self.replace_paths_by_id(by_id)? } else { self.splice(changes) }, selected)))
     }
     pub fn join_paths(&self, ids: &BTreeSet<ItemId>, tolerance: f64) -> Result<Option<(Self, ItemId)>, &'static str> {
         let found = self.selected_paths(ids);
-        let joined = match found[..] {
-            [(position, path)] if path.can_close() => (path.closed()?, vec![position]),
-            [(front, a), (back, b)] if a.joinable() && b.joinable() => (a.joined(b, tolerance)?, vec![front, back]),
+        if self.has_tree_or_text() && let [(_, a), (_, b)] = found[..] && { let t = ItemTree::from_chunks(self.chunks()); t.parents.get(&a.id) != t.parents.get(&b.id) } {
+            return Err("Join paths in the same group");
+        }
+        let (path, positions, touched) = match found[..] {
+            [(position, path)] if path.can_close() => (path.closed()?, vec![position], vec![path.id]),
+            [(front, a), (back, b)] if a.joinable() && b.joinable() => (a.joined(b, tolerance)?, vec![front, back], vec![a.id, b.id]),
             _ => return Ok(None),
         };
-        let (path, positions) = joined;
         let id = path.id;
-        let mut changes: BTreeMap<Position, Vec<Record>> = positions.iter().skip(1).map(|p| (*p, Vec::new())).collect();
-        changes.insert(positions[0], vec![Record::Path(path)]);
-        Ok(Some((self.splice(changes), id)))
+        if !self.has_tree_or_text() {
+            let mut changes: BTreeMap<Position, Vec<Record>> = positions.iter().skip(1).map(|p| (*p, Vec::new())).collect();
+            changes.insert(positions[0], vec![Record::Path(path)]);
+            return Ok(Some((self.splice(changes), id)));
+        }
+        let mut by_id = std::collections::HashMap::with_hasher(IdBuild::default());
+        by_id.insert(id, vec![Record::Path(path)]);
+        if let Some(&drop_id) = touched.get(1) { by_id.insert(drop_id, Vec::new()); }
+        Ok(Some((self.replace_paths_by_id(by_id)?, id)))
     }
     pub fn compound_paths(&self, ids: &BTreeSet<ItemId>) -> Result<Option<(Self, ItemId)>, &'static str> {
         let found = self.selected_paths(ids);
         if found.len() < 2 { return Ok(None); }
-        let back = found.iter().rev().map(|(_, path)| (*path).clone()).collect::<Vec<_>>();
-        let combined = PathItem::compound(&back)?;
+        if self.has_tree_or_text() {
+            let t = ItemTree::from_chunks(self.chunks());
+            if found.iter().any(|(_, p)| t.parents.get(&p.id) != t.parents.get(&found[0].1.id)) { return Err("Combine paths in the same group"); }
+        }
+        let combined = PathItem::compound(&found.iter().rev().map(|(_, p)| (*p).clone()).collect::<Vec<_>>())?;
         let id = combined.id;
-        let mut changes: BTreeMap<Position, Vec<Record>> = found.iter().map(|(p, _)| (*p, Vec::new())).collect();
-        changes.insert(found.last().unwrap().0, vec![Record::Path(combined)]);
-        Ok(Some((self.splice(changes), id)))
+        if !self.has_tree_or_text() {
+            let mut changes: BTreeMap<Position, Vec<Record>> = found.iter().map(|(p, _)| (*p, Vec::new())).collect();
+            changes.insert(found.last().unwrap().0, vec![Record::Path(combined)]);
+            return Ok(Some((self.splice(changes), id)));
+        }
+        let mut by_id: std::collections::HashMap<_, _, IdBuild> = found.iter().map(|(_, p)| (p.id, Vec::new())).collect();
+        by_id.insert(id, vec![Record::Path(combined)]);
+        Ok(Some((self.replace_paths_by_id(by_id)?, id)))
     }
     pub fn release_paths(&self, ids: &BTreeSet<ItemId>) -> Result<Option<(Self, BTreeSet<ItemId>)>, &'static str> {
-        let mut fresh = self.allocate_ids();
-        let mut changes = BTreeMap::new();
-        for (position, path) in self.selected_paths(ids).into_iter().filter(|(_, path)| path.geometry.subpaths().len() > 1) {
-            changes.insert(position, Self::with_fresh_ids(path.released()?, &mut fresh));
+        let (mut fresh, mut changes, mut by_id) = (self.allocate_ids(), BTreeMap::new(), std::collections::HashMap::with_hasher(IdBuild::default()));
+        for (position, path) in self.selected_paths(ids).into_iter().filter(|(_, p)| p.geometry.subpaths().len() > 1) {
+            let recs = Self::with_fresh_ids(path.released()?, &mut fresh)?;
+            if self.has_tree_or_text() { by_id.insert(path.id, recs.clone()); }
+            changes.insert(position, recs);
         }
         if changes.is_empty() { return Ok(None); }
         let selected = changes.values().flatten().filter_map(Record::id).collect();
-        Ok(Some((self.splice(changes), selected)))
+        Ok(Some((if self.has_tree_or_text() { self.replace_paths_by_id(by_id)? } else { self.splice(changes) }, selected)))
     }
 }

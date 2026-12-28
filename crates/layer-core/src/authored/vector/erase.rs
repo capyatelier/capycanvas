@@ -529,6 +529,7 @@ impl VectorObject {
         self.erase_along(index, std::slice::from_ref(eraser), mode)
     }
     pub fn erase_along(&self, index: &mut VectorIndex, erasers: &[Eraser], mode: EraseMode) -> Option<Self> {
+        if self.has_tree_or_text() { return self.erase_along_tree(erasers, mode); }
         let mut changes: BTreeMap<Position, Vec<Record>> = BTreeMap::new();
         let mut fresh = self.allocate_ids();
         for eraser in erasers {
@@ -558,6 +559,55 @@ impl VectorObject {
             changes.extend(erased);
         }
         (!changes.is_empty()).then(|| self.splice(changes))
+    }
+    fn erase_along_tree(&self, erasers: &[Eraser], mode: EraseMode) -> Option<Self> {
+        let (mut protected, mut editable_linked) = (IdSet::with_hasher(IdBuild::default()), IdSet::with_hasher(IdBuild::default()));
+        for (_, r) in self.records() {
+            match r {
+                Record::Text(t) if t.state().is_settled() => protected.extend(t.links.iter().copied()),
+                Record::Text(t) => editable_linked.extend(t.links.iter().copied()),
+                Record::Opaque(o) => { let mut refs = Vec::new(); collect_props_item_refs(&o.properties, 0, &mut refs); protected.extend(refs); }
+                _ => {}
+            }
+        }
+        let (mut eligible, mut stack) = (std::collections::HashMap::with_hasher(IdBuild::default()), Vec::<(bool, bool, Option<Affine64>)>::new());
+        for (_, r) in self.records() {
+            let (hid, lck, cur_m) = stack.last().copied().unwrap_or((false, false, Some(Affine64::default())));
+            match r {
+                Record::Path(p) if !hid && !lck && p.pickable() && !protected.contains(&p.id) && !(p.clip.is_some() && editable_linked.contains(&p.id)) => {
+                    if let Some(m) = cur_m && m.is_similarity() && let Some(inv) = m.inverse() { eligible.insert(p.id, inv); }
+                }
+                Record::Group(g) => stack.push((hid || g.hidden, lck || g.locked, cur_m.filter(|_| g.clip.is_none() && g.steps.is_none()).and_then(|m| crate::package::text_frame::valid_affine(m.compose(g.placement))))),
+                Record::Opaque(o) if o.kind & PARENT != 0 => stack.push((true, true, None)),
+                Record::End => { stack.pop(); }
+                _ => {}
+            }
+        }
+        let (mut fresh, mut by_id) = (self.allocate_ids(), std::collections::HashMap::with_hasher(IdBuild::default()));
+        for (_, r) in self.records() {
+            let Some(path) = r.path() else { continue };
+            let Some(&inv) = eligible.get(&path.id) else { continue };
+            let (mut current, mut cut) = (vec![path.clone()], false);
+            for eraser in erasers {
+                let local = Eraser { from: inv.map(eraser.from), to: inv.map(eraser.to), radius: eraser.radius * inv.max_scale() };
+                current = current.into_iter().flat_map(|p| match mode {
+                    EraseMode::Whole => p.touched_by(&local).then(Vec::new),
+                    EraseMode::Touched | EraseMode::ToIntersection => p.erased(&local, None),
+                }.map_or_else(|| vec![p], |pieces| { cut = true; pieces })).collect();
+            }
+            if cut {
+                let recs: Option<Vec<Record>> = current.into_iter().enumerate().map(|(i, piece)| Some(Record::Path(PathItem { id: if i == 0 { path.id } else { fresh.next()? }, ..piece }))).collect();
+                by_id.insert(path.id, recs?);
+            }
+        }
+        if by_id.is_empty() { return None; }
+        let touched: IdSet = by_id.keys().copied().collect();
+        self.detach_and_apply_path_edit(&touched, true, |records| {
+            let mut out = Vec::with_capacity(records.len() + by_id.len());
+            for r in records.drain(..) { if let Record::Path(p) = &r && let Some(rep) = by_id.remove(&p.id) { out.extend(rep); } else { out.push(r); } }
+            *records = out;
+            Ok(())
+        }).ok()
     }
 }
 

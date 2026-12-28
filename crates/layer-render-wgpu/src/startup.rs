@@ -86,7 +86,7 @@ impl DocumentKey {
             sources: SourceKinds::for_scene(scene),
             objects,
             integer_preview: integer_object_preview(scene),
-            vectors: scene.order().iter().any(|&h| scene.vector_layer(h).is_some()),
+            vectors: has_vectors(scene),
             operations: scene.order().iter().any(|&h| scene.mask(h).is_some()) || operations().next().is_some(),
             transform: operations().any(|op| matches!(op.kind, layer_core::RasterOperationKind::Transform(_))),
             mesh: operations().any(|op| matches!(&op.kind, layer_core::RasterOperationKind::Transform(t) if t.placement.mesh.is_some())),
@@ -146,12 +146,20 @@ impl SourceKinds {
         for source in scene.order().iter().filter_map(|&handle| scene.object_layer(handle)) {
             kinds.include(Self::for_source(source.image.storage()));
         }
+        for vector in scene.order().iter().filter_map(|&handle| scene.vector_layer(handle)) {
+            for slot in vector.slots().iter() {
+                if let layer_core::authored::vector::Slot::Image(img) = slot {
+                    kinds.include(Self::for_source(img.storage()));
+                }
+            }
+        }
         kinds
     }
     pub(crate) fn pipelines(self, source: &scene::sources::Pipelines) -> impl Iterator<Item = &Deferred<wgpu::RenderPipeline>> {
         [(self.float, &source.pipeline), (self.integer, &source.integer)].into_iter().filter_map(|(used, pipeline)| used.then_some(pipeline))
     }
 }
+fn has_vectors(scene: SceneView<'_>) -> bool { scene.order().iter().any(|&h| scene.vector_layer(h).is_some()) }
 pub(super) fn has_watercolor(scene: SceneView<'_>) -> bool {
     scene.targets().any(|target| scene.raster(target).and_then(|raster| raster.try_data())
         .is_some_and(|data| data.is_ok_and(|data| data.watercolor.is_some())))
@@ -239,6 +247,10 @@ impl Needs {
         let regions = r.regions.as_ref().unwrap();
         self.compute.extend(regions.raw.pipelines().chain(regions.flood.request_pipelines(refinement, enclosed, contiguous, prepare_ends)).cloned());
     }
+    fn vectors(&mut self, r: &WgpuRasterizer, rich: bool) {
+        let vector = &r.scene_pipelines.vector;
+        self.compute.extend(vector.pipelines().into_iter().chain(rich.then(|| vector.pipeline_for(true))).cloned());
+    }
     pub(super) fn operation(&mut self, r: &WgpuRasterizer, operation: layer_render::OperationUse) {
         self.render.push(r.scene_pipelines.pipeline[scene::operation_index(operation)].clone());
     }
@@ -292,8 +304,17 @@ impl Needs {
             required.render.extend(sources.pipelines(&r.scene_pipelines.source).cloned());
             if integer_object_preview(view) { required.compute.push(r.scene_pipelines.objects.preview_integer.clone()); }
         }
-        if view.order().iter().any(|&h| view.vector_layer(h).is_some()) {
-            required.compute.push(r.scene_pipelines.vector.pipeline().clone());
+        if has_vectors(view) {
+            required.vectors(r, false);
+            let mut sources = SourceKinds::default();
+            for vector in view.order().iter().filter_map(|&owner| view.vector_layer(owner)) {
+                for slot in vector.slots().iter() {
+                    if let layer_core::authored::vector::Slot::Image(img) = slot {
+                        sources.include(SourceKinds::for_source(img.storage()));
+                    }
+                }
+            }
+            required.render.extend(sources.pipelines(&r.scene_pipelines.source).cloned());
         }
         required
     }
@@ -695,13 +716,14 @@ impl WgpuRasterizer {
         let mut next = Needs::default();
         if let Some(selection) = &selection { next.brush(self, document, brush, Some(selection.clone())); }
         next.uses(self, document, context.next);
-        let mut idle: [Needs; 6] = std::array::from_fn(|_| Needs::default());
+        let mut idle: [Needs; 7] = std::array::from_fn(|_| Needs::default());
         idle[0].sizes(self, document, brush, selection.clone());
         for shown in &context.brushes { idle[1].brush(self, document, shown, selection.clone()); }
         idle[2].transform(self);
         idle[3].selection_paint(self);
         idle[4].fill(self, Some(document.scene()));
         idle[5].regions(self, context.regions, false, true, true);
+        idle[6].vectors(self, has_vectors(document.scene()));
         next.warm(&self.context_compilation, ANTICIPATED, generation);
         for filter in context.filters {
             if let Ok(needs) = Needs::filter_apply(self, &filter) {
@@ -738,9 +760,7 @@ impl WgpuRasterizer {
                 if shader.key.integer_preview { required.compute.push(self.scene_pipelines.objects.preview_integer.clone()); }
                 required.compute.extend(self.moving_images.pipelines(&self.device).into_iter().cloned());
             }
-            if shader.key.vectors {
-                required.compute.extend(self.scene_pipelines.vector.pipelines().map(Clone::clone));
-            }
+            if shader.key.vectors { required.vectors(self, false); }
             if shader.key.operations {
                 required.render.push(self.layer_masks.initialize.clone());
                 required.compute.extend(self.selection_clip.pipelines().map(Clone::clone));

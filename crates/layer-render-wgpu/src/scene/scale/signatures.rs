@@ -586,19 +586,61 @@ impl Prepared {
                 use layer_core::authored::vector::{Position,overlaps};
                 let reach=vector_reach(region,*offset,level,global);
                 let object=scene.vector_layer(*owner).ok_or(GpuRasterError::StaleExpression)?;
-                let chunks:Vec<_>=object.chunks().iter().enumerate()
-                    .filter(|(_,chunk)|chunk.summary().bounds.is_some_and(|bounds|overlaps(bounds,reach))).collect();
-                name.add(&(3,owner,offset,scene.visible(*owner)));inputs.extend(chunks.iter().map(|(_,chunk)|chunk.content_version()));
-                if !matches!(items,VectorItems::All) {
-                    let top=items.top_position(object);
-                    let excluded:Vec<_>=chunks.iter().flat_map(|&(c,chunk)|chunk.records().iter().enumerate().filter_map(move|(i,r)| {
-                        let path=r.path()?;
-                        let pos=Position {chunk:c as u32,index:i as u32};
-                        (!path.hidden && !items.draws(path.id,pos,top) && overlaps(path.bounds(),reach)).then_some(path.id)
-                    })).collect();
-                    if !excluded.is_empty() {
-                        if let Some(tag)=items.tag() {name.add(&tag);}
-                        inputs.push(ContentVersion::derive(recipe(&excluded),&[]));
+                let transform=object.transform();
+                let mapped=|bounds:[f64;4]| transform.map_bounds(bounds);
+                name.add(&(3,owner,offset,transform.0.map(f64::to_bits),scene.visible(*owner)));
+                if object.has_tree_or_text() {
+                    let plan = object.draw_plan();
+                    let mut units = Vec::new();
+                    let mut walk: Vec<layer_core::authored::vector::ItemId> = plan.roots.iter().rev().copied().collect();
+                    while let Some(id) = walk.pop() {
+                        let Some(entry) = plan.item(id) else { continue };
+                        if entry.hidden || entry.op_range.is_empty() { continue; }
+                        if let Some(layer_core::authored::vector::Record::Group(g)) = object.record(entry.position)
+                            && g.clip.is_none() && g.opacity == 1.0 && g.steps.is_none()
+                        {
+                            let kids = &plan.children[entry.children.start as usize..entry.children.end as usize];
+                            for &kid in kids.iter().rev() { walk.push(kid); }
+                            continue;
+                        }
+                        if entry.bounds.is_some_and(|bounds| overlaps(mapped(bounds), reach)) {
+                            units.push((u64::MAX - u64::from(entry.op_range.start), entry));
+                        }
+                    }
+                    units.sort_unstable_by_key(|(order, _)| *order);
+                    for (_, entry) in &units {
+                        inputs.push(plan_unit_version(object, &plan, entry));
+                    }
+                    if !matches!(items, VectorItems::All) {
+                        let excluded_units = items.moving().map(|m| crate::scene::vectors::plan_motion(object, &m.0).units);
+                        let top = items.top_position(object);
+                        let excluded: Vec<_> = units
+                            .iter()
+                            .filter(|(_, entry)| !items.draws_with(excluded_units.as_ref(), entry.id, entry.position, top))
+                            .map(|(_, entry)| entry.id)
+                            .collect();
+                        if !excluded.is_empty() {
+                            if let Some(tag) = items.tag() {
+                                name.add(&tag);
+                            }
+                            inputs.push(ContentVersion::derive(recipe(&excluded), &[]));
+                        }
+                    }
+                } else {
+                    let chunks:Vec<_>=object.chunks().iter().enumerate()
+                        .filter(|(_,chunk)|chunk.summary().bounds.is_some_and(|bounds|overlaps(mapped(bounds),reach))).collect();
+                    inputs.extend(chunks.iter().map(|(_,chunk)|chunk.content_version()));
+                    if !matches!(items,VectorItems::All) {
+                        let top=items.top_position(object);
+                        let excluded:Vec<_>=chunks.iter().flat_map(|&(c,chunk)|chunk.records().iter().enumerate().filter_map(move|(i,r)| {
+                            let path=r.path()?;
+                            let pos=Position {chunk:c as u32,index:i as u32};
+                            (!path.hidden && !items.draws(path.id,pos,top) && overlaps(mapped(path.bounds()),reach)).then_some(path.id)
+                        })).collect();
+                        if !excluded.is_empty() {
+                            if let Some(tag)=items.tag() {name.add(&tag);}
+                            inputs.push(ContentVersion::derive(recipe(&excluded),&[]));
+                        }
                     }
                 }
             },
@@ -715,22 +757,168 @@ fn source_footprint(region:DocRect,frame:SourceFrame,extent:[u32;2],level:u32,ha
     DocRect::from(phased).aligned(1<<level).translated(frame.phase.map(|value|-(value as i64))).in_frame(extent)
 }
 
-fn path_version(path:&layer_core::authored::vector::PathItem)->ContentVersion {
-    use layer_core::authored::vector::{Paint,PaintEntry};
-    let mut name=Recipe::new();name.add(&(path.fill_rule,path.hidden,path.style.entries.len()));
-    let paint=|name:&mut Recipe,paint:&Paint| {name.tag(paint);if let Paint::Color {color,..}=paint {name.color(*color);}};
-    for entry in path.style.entries.iter() {
-        name.tag(entry);
-        match entry {
-            PaintEntry::Fill(fill)=>paint(&mut name,&fill.paint),
-            PaintEntry::Stroke(stroke)=>{
-                paint(&mut name,&stroke.paint);name.add(&(stroke.width.to_bits(),stroke.cap,stroke.join,stroke.miter_limit.to_bits(),stroke.profile.is_some()));
-                if let Some(profile)=&stroke.profile {name.add(&profile.knots().len());for knot in profile.knots() {name.add(&knot.segment());name.floats(knot.bits());}}
-            },
-            PaintEntry::Opaque(_)=>{},
+fn hash_paint(name: &mut Recipe, paint: &layer_core::authored::vector::Paint) {
+    use layer_core::authored::{text::GradientKind, vector::Paint};
+    name.tag(paint);
+    match paint {
+        Paint::Color { color, .. } => name.color(*color),
+        Paint::Gradient { gradient, .. } => {
+            name.tag(&gradient.kind);
+            match gradient.kind {
+                GradientKind::Linear { start, end } => {
+                    name.add(&[start[0].to_bits(), start[1].to_bits(), end[0].to_bits(), end[1].to_bits()]);
+                }
+                GradientKind::Radial { center0, radius0, center1, radius1 } => {
+                    name.add(&[
+                        center0[0].to_bits(), center0[1].to_bits(), radius0.to_bits(),
+                        center1[0].to_bits(), center1[1].to_bits(), radius1.to_bits(),
+                    ]);
+                }
+            }
+            name.add(&(gradient.box_mode, gradient.spread, gradient.mix, gradient.transform.0.map(f64::to_bits), gradient.stops.len()));
+            for (offset, color) in gradient.stops.iter() {
+                name.add(&offset.to_bits());
+                name.color(*color);
+            }
+        }
+        Paint::Opaque(_) => {}
+    }
+}
+
+fn hash_paint_entry(name: &mut Recipe, entry: &layer_core::authored::vector::PaintEntry) {
+    use layer_core::authored::vector::PaintEntry;
+    name.tag(entry);
+    match entry {
+        PaintEntry::Fill(fill) => hash_paint(name, &fill.paint),
+        PaintEntry::Stroke(stroke) => {
+            hash_paint(name, &stroke.paint);
+            name.add(&(stroke.width.to_bits(), stroke.cap, stroke.join, stroke.miter_limit.to_bits(), stroke.profile.is_some()));
+            if let Some(profile) = &stroke.profile {
+                name.add(&profile.knots().len());
+                for knot in profile.knots() {
+                    name.add(&knot.segment());
+                    name.floats(knot.bits());
+                }
+            }
+        }
+        PaintEntry::Opaque(_) => {}
+    }
+}
+
+fn hash_step_op(name: &mut Recipe, op: &layer_core::authored::text::StepOp) {
+    use layer_core::authored::text::StepOp;
+    name.tag(op);
+    match op {
+        StepOp::Affine(m) => name.add(&m.0.map(f64::to_bits)),
+        StepOp::Bend { style, vertical, bend, hd, vd, rect } => {
+            name.add(&(style, vertical, bend.to_bits(), hd.to_bits(), vd.to_bits(), rect.map(f64::to_bits)));
+        }
+        StepOp::Perspective { rect, corners } => {
+            name.add(&(rect.map(f64::to_bits), corners.map(|p| p.map(f64::to_bits))));
+        }
+        StepOp::Grid { rect, u, v, controls } => {
+            name.add(&(rect.map(f64::to_bits), u.len(), v.len(), controls.len()));
+            for x in u.iter() { name.add(&x.to_bits()); }
+            for y in v.iter() { name.add(&y.to_bits()); }
+            for c in controls.iter() { name.add(&c.map(f64::to_bits)); }
         }
     }
-    ContentVersion::derive(name.0,&[path.geometry.content_version()])
+}
+
+fn hash_step_list(name: &mut Recipe, steps: Option<&layer_core::authored::text::StepList>) {
+    use layer_core::authored::text::StepEntry;
+    name.add(&steps.is_some());
+    let Some(list) = steps else { return; };
+    name.add(&list.entries.len());
+    for entry in list.entries.iter() {
+        name.tag(entry);
+        match entry {
+            StepEntry::Paint(p) => hash_paint_entry(name, p),
+            StepEntry::Contents { .. } => {}
+            StepEntry::Map { op, .. } => hash_step_op(name, op),
+        }
+    }
+}
+
+fn hash_suffix(name: &mut Recipe, plan: &layer_core::authored::vector::DrawPlan, mut suffix: Option<layer_core::authored::vector::SuffixId>) {
+    use layer_core::authored::vector::PlanStep;
+    while let Some(id) = suffix {
+        let node = &plan.suffixes[id.0 as usize];
+        name.tag(&node.step);
+        match &node.step {
+            PlanStep::Affine(m) => name.add(&m.0.map(f64::to_bits)),
+            PlanStep::Map(op) => hash_step_op(name, op),
+        }
+        suffix = node.next;
+    }
+}
+
+fn plan_unit_version(
+    object: &layer_core::authored::vector::VectorObject,
+    plan: &layer_core::authored::vector::DrawPlan,
+    entry: &layer_core::authored::vector::ItemEntry,
+) -> ContentVersion {
+    use layer_core::authored::vector::{PlanOp, Record, Slot};
+    let mut name = Recipe::new();
+    let mut inputs = Vec::new();
+    name.add(&(entry.id, entry.hidden));
+    let first_suffix = plan.ops[entry.op_range.start as usize..entry.op_range.end as usize]
+        .iter()
+        .find_map(|op| match op {
+            PlanOp::Paint { suffix, .. } | PlanOp::Image { suffix, .. } => Some(*suffix),
+            _ => None,
+        })
+        .flatten();
+    hash_suffix(&mut name, plan, first_suffix);
+    match object.record(entry.position) {
+        Some(Record::Path(path)) => {
+            name.add(&0u8);
+            inputs.push(path_version(path));
+        }
+        Some(Record::Text(text)) => {
+            name.add(&(1u8, text.placement.0.map(f64::to_bits)));
+            hash_step_list(&mut name, text.steps.as_deref());
+            if let Some(Slot::TextResult(res)) = object.slots().get(text.result_slot) {
+                inputs.push(res.content_version());
+            }
+            for &slot in text.media.iter() {
+                if let Some(Slot::Image(image)) = object.slots().get(slot) {
+                    inputs.push(image.content_version());
+                }
+            }
+        }
+        Some(Record::Group(group)) => {
+            name.add(&(2u8, group.placement.0.map(f64::to_bits), group.opacity.to_bits(), group.clip.is_some()));
+            if let Some(clip) = &group.clip {
+                name.add(&clip.1);
+                inputs.push(clip.0.content_version());
+            }
+            hash_step_list(&mut name, group.steps.as_deref());
+            let kids = &plan.children[entry.children.start as usize..entry.children.end as usize];
+            name.add(&kids.len());
+            for &kid in kids {
+                if let Some(child) = plan.item(kid) {
+                    inputs.push(plan_unit_version(object, plan, child));
+                }
+            }
+        }
+        _ => {}
+    }
+    ContentVersion::derive(name.0, &inputs)
+}
+
+fn path_version(path:&layer_core::authored::vector::PathItem)->ContentVersion {
+    let mut name=Recipe::new();
+    let mut inputs=vec![path.geometry.content_version()];
+    name.add(&(path.fill_rule,path.hidden,path.style.entries.len(),path.clip.is_some()));
+    if let Some(clip)=&path.clip {
+        name.add(&clip.1);
+        inputs.push(clip.0.content_version());
+    }
+    for entry in path.style.entries.iter() {
+        hash_paint_entry(&mut name,entry);
+    }
+    ContentVersion::derive(name.0,&inputs)
 }
 fn cut_version(preview:&layer_render::TransformTarget,moving:bool)->ContentVersion {
     let transform=preview.drawn(moving);let mut name=Recipe::new();let mut inputs=Vec::new();
@@ -1480,6 +1668,144 @@ pub(super) mod tests {
         let content=index.content(document.scene(),owner).unwrap();let node=Arc::new(graph::Expression::Objects {content,preview:true});
         let after=prepared(&document).expected(&node,PixelRect::full(extent).into(),0,0).unwrap();
         assert_eq!(before.matches(&after),Some(false));
+    }
+
+    #[test]
+    fn two_texts_far_apart_keep_unchanged_page_signature() {
+        use layer_core::authored::{Affine64, text::*, vector::*};
+
+        let make_text = |ch: &str, rgba: [f32; 4]| {
+            let story = Story::plain(
+                ch,
+                FontDescriptor::new(vec!["Sans".into()]),
+                CharStyle::default(),
+                ParagraphStyle::default(),
+                WritingMode::HorizontalTb,
+            )
+            .unwrap();
+            let frame = Frame::point();
+            let glyph = TextOutline {
+                rule: FillRule::NonZero,
+                contours: vec![OutlineContour {
+                    start: [0., 0.],
+                    segments: vec![
+                        OutlineSegment::Line([24., 0.]),
+                        OutlineSegment::Line([24., 24.]),
+                        OutlineSegment::Line([0., 24.]),
+                        OutlineSegment::Line([0., 0.]),
+                    ]
+                    .into(),
+                }]
+                .into(),
+            };
+            let result = TextResult {
+                consumed: TextRange { start: 0, len: ch.len() as u64 },
+                faces: vec![ActualFace {
+                    descriptor: story.fonts[0].clone(),
+                    axes: Box::default(),
+                    synthesis: 0,
+                    reason: MatchReason::Exact,
+                }]
+                .into(),
+                fragments: vec![ResultFragment {
+                    source: ResultRef { base: TextRange { start: 0, len: ch.len() as u64 }, aux: None },
+                    origin: [0., 24.],
+                    tangent: [1., 0.],
+                    ascent: 24.,
+                    descent: 0.,
+                    row: 0,
+                    region: 0,
+                }]
+                .into(),
+                clusters: vec![ResultCluster {
+                    fragment: 0,
+                    source: ResultRef { base: TextRange { start: 0, len: ch.len() as u64 }, aux: None },
+                    primary_face: Some(0),
+                    bidi_level: 0,
+                    origin: [0., 24.],
+                    advance: [24., 0.],
+                    stops: vec![
+                        CaretStop { offset: 0, caret: [0., 24.], affinity: CaretAffinity::Downstream },
+                        CaretStop { offset: ch.len() as u64, caret: [24., 24.], affinity: CaretAffinity::Upstream },
+                    ]
+                    .into(),
+                }]
+                .into(),
+                playback: TextPlayback {
+                    stamp: ResultStamp {
+                        mode: ResultMode::Native,
+                        composer: "test".into(),
+                        shaper: "test".into(),
+                        unicode: "15.1".into(),
+                        data_hash: None,
+                    },
+                    outlines: vec![glyph].into(),
+                    instances: vec![ResultInstance {
+                        outline: 0,
+                        transform: Affine64::default(),
+                        cluster: Some(0),
+                        glyph: None,
+                    }]
+                    .into(),
+                    ink: vec![ResultDraw::Shape {
+                        coverage: vec![CoverageRef::Instance(0)].into(),
+                        paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                            paint: Paint::color(layer_core::color::RgbColor::new(Default::default(), rgba).unwrap()),
+                            unknown: None,
+                        })])),
+                    }]
+                    .into(),
+                    silhouette: vec![CoverageRef::Instance(0)].into(),
+                },
+                fit: 1.,
+                hints: Box::default(),
+                unknown_ignorable: Box::default(),
+            };
+            (story, frame, result)
+        };
+
+        let mut artwork = layer_core::Artwork::new([1024, 256]).unwrap();
+        let (s1, f1, r1) = make_text("A", [1., 0., 0., 1.]);
+        let (s2, f2, r2) = make_text("B", [0., 0., 1., 1.]);
+        let (obj, id_left) = VectorObject::default()
+            .with_text(&s1, &f1, &r1, &[], Affine64([1., 0., 0., 1., 20., 20.]))
+            .unwrap();
+        let (obj, _) = obj
+            .with_text(&s2, &f2, &r2, &[], Affine64([1., 0., 0., 1., 700., 20.]))
+            .unwrap();
+        let vector = artwork.vectors.insert(PortableId::random(), obj).unwrap();
+        let owner = artwork
+            .occurrences
+            .insert(PortableId::random(), Occurrence::new(OccurrenceContent::Vector(vector), "Texts"))
+            .unwrap();
+        artwork.stacks.get_mut(artwork.compositions.get(artwork.root).unwrap().result).unwrap().entries.push(owner);
+        let mut doc = Document::from_artwork(artwork).unwrap();
+
+        let node = Arc::new(graph::Expression::Vector {
+            owner,
+            offset: [0; 2],
+            items: crate::scene::vectors::VectorItems::All,
+        });
+        let left_page: DocRect = PixelRect::new(0, 0, 256, 256).into();
+        let right_page: DocRect = PixelRect::new(512, 0, 768, 256).into();
+        let before = prepared(&doc);
+        let left_before = before.expected(&node, left_page, 0, 0).unwrap();
+        let right_before = before.expected(&node, right_page, 0, 0).unwrap();
+
+        let (s1_edit, f1_edit, r1_edit) = make_text("X", [0., 1., 0., 1.]);
+        let edited = doc
+            .scene()
+            .vector_layer(owner)
+            .unwrap()
+            .replace_text(id_left, &s1_edit, &f1_edit, &r1_edit, &[], Affine64([1., 0., 0., 1., 20., 20.]))
+            .unwrap();
+        *doc.artwork.vectors.get_mut(vector).unwrap() = edited;
+
+        let after = prepared(&doc);
+        let left_after = after.expected(&node, left_page, 0, 0).unwrap();
+        let right_after = after.expected(&node, right_page, 0, 0).unwrap();
+        assert_eq!(left_before.matches(&left_after), Some(false), "edited text page signature must change");
+        assert_eq!(right_before.matches(&right_after), Some(true), "far unchanged text page must keep its signature");
     }
 
     #[test]

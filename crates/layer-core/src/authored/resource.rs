@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt, hash::{Hash, Hasher}, ops::Deref, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ResourceEncoding { Raw, Lz4 }
+pub enum ResourceEncoding { Raw, Lz4, Deflate }
 #[derive(Clone, Debug)]
 pub struct EncodedBytes { pub encoding: ResourceEncoding, pub bytes: Arc<[u8]> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,15 +55,27 @@ impl IntegrityCache {
         })
     }
 }
-struct Owner<T: ?Sized> { value: Arc<T>, encoded: OnceLock<EncodedBytes>, integrity: IntegrityCache, content: crate::raster::ContentName }
+struct Owner<T: ?Sized> {
+    value: Arc<T>,
+    encoded: OnceLock<EncodedBytes>,
+    integrity: IntegrityCache,
+    content: crate::raster::ContentName,
+    parsed: OnceLock<Box<dyn std::any::Any + Send + Sync>>,
+}
 pub struct Resource<T: ?Sized> { id: PortableId, owner: Arc<Owner<T>> }
 impl<T: ?Sized> Resource<T> {
     pub fn new(value: Arc<T>) -> Self { Self::with_id(PortableId::random(), value) }
     pub fn with_id(id: PortableId, value: Arc<T>) -> Self {
-        Self { id, owner: Arc::new(Owner { value, encoded: OnceLock::new(), integrity: IntegrityCache::default(), content: crate::raster::ContentName::fresh() }) }
+        Self { id, owner: Arc::new(Owner { value, encoded: OnceLock::new(), integrity: IntegrityCache::default(), content: crate::raster::ContentName::fresh(), parsed: OnceLock::new() }) }
     }
     pub fn with_id_and_encoded(id: PortableId, value: Arc<T>, encoded: EncodedBytes) -> Self {
-        Self { id, owner: Arc::new(Owner { value, encoded: OnceLock::from(encoded), integrity: IntegrityCache::default(), content: crate::raster::ContentName::fresh() }) }
+        Self { id, owner: Arc::new(Owner { value, encoded: OnceLock::from(encoded), integrity: IntegrityCache::default(), content: crate::raster::ContentName::fresh(), parsed: OnceLock::new() }) }
+    }
+    pub(crate) fn parsed<P: Send + Sync + 'static>(&self) -> Option<&P> {
+        self.owner.parsed.get().and_then(|v| v.downcast_ref::<P>())
+    }
+    pub(crate) fn set_parsed<P: Send + Sync + 'static>(&self, value: P) {
+        let _ = self.owner.parsed.set(Box::new(value));
     }
     pub fn id(&self) -> PortableId { self.id }
     pub(crate) fn content_name(&self) -> crate::raster::ContentName { self.owner.content }

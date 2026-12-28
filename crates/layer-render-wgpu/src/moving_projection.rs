@@ -6,6 +6,7 @@ pub(crate) struct MovingProjection {
     artwork: layer_core::authored::PortableId,
     root: layer_core::authored::CompositionHandle,
     objects: layer_core::authored::Store<layer_core::authored::ImageObject>,
+    vectors: layer_core::authored::Store<layer_core::authored::vector::VectorObject>,
     occurrences: layer_core::authored::Store<layer_core::authored::Occurrence>,
     stacks: layer_core::authored::Store<layer_core::authored::Stack>,
     compositions: layer_core::authored::Store<layer_core::authored::Composition>,
@@ -27,10 +28,14 @@ impl MovingProjection {
         cache.filter(|projection|projection.revision==(scene.owner(),scene.revision()) && projection.format==precision.format())
             .map_or_else(||object_image_mips::MovingImages::format(precision),|projection|projection.format)
     }
+    pub(crate) fn requests_image(&self, id: layer_core::authored::PortableId, source: &Arc<layer_core::color::source::SourceImage>) -> bool {
+        self.requests.iter().any(|request| request.id == id && Arc::ptr_eq(&request.source, source) && !request.nearest)
+    }
     #[allow(clippy::too_many_arguments)]
     fn matches(&self, scene: SceneView<'_>, linear: [u32;4], visible: crate::PixelRect, viewport: [u32;2], format: wgpu::TextureFormat, space: layer_core::color::RgbSpace, available: bool, failures: usize, moving:Option<layer_core::authored::OccurrenceHandle>) -> bool {
         let artwork = scene.artwork();
         self.artwork == artwork.id && self.root == artwork.root && self.objects.same_root(&artwork.objects)
+            && self.vectors.same_root(&artwork.vectors)
             && self.occurrences.same_root(&artwork.occurrences)
             && self.stacks.same_root(&artwork.stacks) && self.compositions.same_root(&artwork.compositions)
             && scene.scope().unwrap_or(&SceneScope::All) == &self.scope && self.linear == linear
@@ -56,40 +61,92 @@ impl MovingProjection {
         let usable=viewport.into_iter().all(|side|side>0) && inverse_view.is_some();
         let side=f64::from(1u32<<crate::display_mips::view_level(mapping,4).unwrap_or(0));
         let sample_to_document=Affine64([side,0.,0.,side,0.,0.]);
-        let identities = if cache.as_ref().is_some_and(|projection|projection.artwork == scene.artwork().id && projection.objects.same_root(&scene.artwork().objects)) {
+        let identities = if cache.as_ref().is_some_and(|projection|projection.artwork == scene.artwork().id
+            && projection.objects.same_root(&scene.artwork().objects)
+            && projection.vectors.same_root(&scene.artwork().vectors)) {
             std::mem::take(&mut cache.as_mut().unwrap().identities)
         } else {
-            scene.artwork().objects.iter().map(|(_,_,object)|(object.image.id(),Arc::downgrade(object.image.storage())))
-                .collect::<std::collections::BTreeMap<_,_>>().into_iter().collect::<Vec<_>>()
+            let mut map = std::collections::BTreeMap::new();
+            for (_, _, object) in scene.artwork().objects.iter() {
+                map.insert(object.image.id(), Arc::downgrade(object.image.storage()));
+            }
+            for (_, _, vector) in scene.artwork().vectors.iter() {
+                if !vector.has_tree_or_text() {
+                    continue;
+                }
+                for slot in vector.slots().iter() {
+                    if let layer_core::authored::vector::Slot::Image(image) = slot {
+                        map.insert(image.id(), Arc::downgrade(image.storage()));
+                    }
+                }
+            }
+            map.into_iter().collect::<Vec<_>>()
         };
         failed.retain(|(id, source, _, context, _)| *context == space
             && identities.binary_search_by_key(id,|(id,_)|*id).ok().is_some_and(|index|source.ptr_eq(&identities[index].1)));
         let failed_tiles = &*failed;
         let mut requests = std::collections::BTreeMap::<_,Vec<object_image_mips::MovingRequest>>::new();
-        for (position,&owner) in scene.order().iter().enumerate().filter(|(_,owner)| available && usable && scene.visible(**owner)) {
-            let Some(object)=scene.object_layer(owner) else {continue;};
-            if failed_tiles.iter().any(|(id,source,_,context,_)| *id==object.image.id()
-                && source.ptr_eq(&Arc::downgrade(object.image.storage())) && *context==space) {continue;}
-            let offset=scene.occurrence_offset64(owner);
-            let placement=Affine64([1.,0.,0.,1.,offset[0],offset[1]]).compose(object.affine);
-            let Some(inverse)=placement.inverse() else {continue;};
-            let nearest=object.interpolation==ImageInterpolation::Nearest;
-            let level=if nearest {0} else {object_image_mips::MovingImages::level(inverse.compose(sample_to_document).0)};
-            let local=inverse.compose(Affine64([1.,0.,0.,1.,f64::from(visible.min_x()),f64::from(visible.min_y())]));
-            let source=object.image.storage();
-            let bounds=if visible.is_empty() {crate::PixelRect::EMPTY} else {
-                crate::object_sampling::ObjectSampler::source_bounds(local.0,[visible.width(),visible.height()],nearest,source.extent)?
+        let mut add_request = |id: layer_core::authored::PortableId, source: &Arc<layer_core::color::source::SourceImage>, placement: Affine64, nearest: bool, rank: usize| -> Result<(), GpuRasterError> {
+            if failed_tiles.iter().any(|(fid, fsrc, _, context, _)| *fid == id
+                && fsrc.ptr_eq(&Arc::downgrade(source)) && *context == space) {
+                return Ok(());
+            }
+            let Some(inverse) = placement.inverse() else { return Ok(()); };
+            let level = if nearest { 0 } else { object_image_mips::MovingImages::level(inverse.compose(sample_to_document).0) };
+            let local = inverse.compose(Affine64([1., 0., 0., 1., f64::from(visible.min_x()), f64::from(visible.min_y())]));
+            let bounds = if visible.is_empty() { crate::PixelRect::EMPTY } else {
+                crate::object_sampling::ObjectSampler::source_bounds(local.0, [visible.width(), visible.height()], nearest, source.extent)?
             };
-            let id=object.image.id();
-            let rank=if moving==Some(owner) {usize::MAX} else {scene.order().len()-position};
-            let group=requests.entry((id,level,nearest)).or_default();
-            if let Some(request)=group.iter_mut().find(|request|request.bounds.union(bounds).area()
-                == request.bounds.area()+bounds.area()-request.bounds.intersect(bounds).area()) {
-                request.bounds=request.bounds.union(bounds);request.rank=request.rank.max(rank);
-            } else { group.push(object_image_mips::MovingRequest {id,source:source.clone(),level,nearest,bounds,format:if nearest {object_image_mips::MovingImages::source_format(source)}else{format},rank}); }
+            let group = requests.entry((id, level, nearest)).or_default();
+            if let Some(request) = group.iter_mut().find(|request| request.bounds.union(bounds).area()
+                == request.bounds.area() + bounds.area() - request.bounds.intersect(bounds).area()) {
+                request.bounds = request.bounds.union(bounds);
+                request.rank = request.rank.max(rank);
+            } else {
+                group.push(object_image_mips::MovingRequest {
+                    id,
+                    source: source.clone(),
+                    level,
+                    nearest,
+                    bounds,
+                    format: if nearest { object_image_mips::MovingImages::source_format(source) } else { format },
+                    rank,
+                });
+            }
+            Ok(())
+        };
+        for (position,&owner) in scene.order().iter().enumerate().filter(|(_,owner)| available && usable && scene.visible(**owner)) {
+            let rank = if moving == Some(owner) { usize::MAX } else { scene.order().len() - position };
+            if let Some(object) = scene.object_layer(owner) {
+                let offset = scene.occurrence_offset64(owner);
+                let placement = Affine64([1., 0., 0., 1., offset[0], offset[1]]).compose(object.affine);
+                let nearest = object.interpolation == ImageInterpolation::Nearest;
+                add_request(object.image.id(), object.image.storage(), placement, nearest, rank)?;
+            } else if let Some(vector) = scene.vector_layer(owner)
+                && vector.has_tree_or_text()
+            {
+                let plan = vector.draw_plan();
+                if plan.bindings.is_empty() {
+                    continue;
+                }
+                let offset = scene.occurrence_offset64(owner);
+                let layer_placement = Affine64([1., 0., 0., 1., offset[0], offset[1]]).compose(vector.transform());
+                for op in plan.ops.iter() {
+                    let layer_core::authored::vector::PlanOp::Image { binding, suffix, .. } = op else {
+                        continue;
+                    };
+                    let Some(b) = plan.bindings.get(binding.0 as usize) else { continue; };
+                    if b.sampling == layer_core::authored::text::ImageSampling::Nearest {
+                        continue;
+                    }
+                    let Some(aff) = plan.suffix_affine(*suffix) else { continue; };
+                    let placement = layer_placement.compose(aff).compose(b.transform);
+                    add_request(b.image.id(), b.image.storage(), placement, false, rank)?;
+                }
+            }
         }
         let artwork = scene.artwork();
-        *cache = Some(MovingProjection {artwork:artwork.id,root:artwork.root,objects:artwork.objects.clone(),
+        *cache = Some(MovingProjection {artwork:artwork.id,root:artwork.root,objects:artwork.objects.clone(),vectors:artwork.vectors.clone(),
             occurrences:artwork.occurrences.clone(),stacks:artwork.stacks.clone(),compositions:artwork.compositions.clone(),scope:scene.scope().cloned().unwrap_or_default(),
             linear,visible,viewport,format,revision,space,available,moving,failures:failed.len(),identities,requests:requests.into_values().flatten().collect()});
         Ok(true)

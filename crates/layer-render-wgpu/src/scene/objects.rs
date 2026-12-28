@@ -222,6 +222,51 @@ impl Scene {
         let mut tiles=std::collections::BTreeSet::new();
         for &owner in scene.order() {
             if raw.map_or_else(||!scene.visible(owner),|raw|raw!=owner) {continue;}
+            if let Some(vector) = scene.vector_layer(owner) && vector.has_tree_or_text() {
+                let plan = vector.draw_plan();
+                if !plan.bindings.is_empty() {
+                    let window = stages.get(&owner).map_or(window, |regions| regions[0]).aligned(PAGE_SIZE);
+                    let offset = scene.occurrence_offset64(owner);
+                    let base = Affine64([1., 0., 0., 1., offset[0], offset[1]]).compose(vector.transform());
+                    let corners = [
+                        [window.min[0] as f64, window.min[1] as f64],
+                        [window.max[0] as f64, window.min[1] as f64],
+                        [window.max[0] as f64, window.max[1] as f64],
+                        [window.min[0] as f64, window.max[1] as f64],
+                    ];
+                    for op in plan.ops.iter() {
+                        let layer_core::authored::vector::PlanOp::Image { binding, suffix, .. } = op else { continue; };
+                        let Some(b) = plan.bindings.get(binding.0 as usize) else { continue; };
+                        let Some(aff) = plan.suffix_affine(*suffix) else { continue; };
+                        let Some(inv) = base.compose(aff).compose(b.transform).inverse() else { continue; };
+                        let [w, h] = b.image.extent;
+                        if w == 0 || h == 0 { continue; }
+                        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                        for c in corners {
+                            let p = inv.map(c);
+                            x0 = x0.min(p[0]);
+                            y0 = y0.min(p[1]);
+                            x1 = x1.max(p[0]);
+                            y1 = y1.max(p[1]);
+                        }
+                        let pad = if b.sampling == layer_core::authored::text::ImageSampling::Linear { 1.0 } else { 0.0 };
+                        let ix0 = (x0 - pad).floor().max(0.0).min(f64::from(w)) as u32;
+                        let iy0 = (y0 - pad).floor().max(0.0).min(f64::from(h)) as u32;
+                        let ix1 = (x1 + pad).ceil().max(0.0).min(f64::from(w)) as u32;
+                        let iy1 = (y1 + pad).ceil().max(0.0).min(f64::from(h)) as u32;
+                        if ix0 >= ix1 || iy0 >= iy1 { continue; }
+                        let src = b.image.storage();
+                        let id = SourceIdentity(Arc::downgrade(src));
+                        for py in (iy0 / PAGE_SIZE)..=((iy1 - 1) / PAGE_SIZE) {
+                            for px in (ix0 / PAGE_SIZE)..=((ix1 - 1) / PAGE_SIZE) {
+                                if src.tiles.contains_key(&[px, py]) {
+                                    tiles.insert((id.clone(), [px, py]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let Some(content)=self.object_spatial.content(scene,owner) else {continue;};
             let window=stages.get(&owner).map_or(window,|regions|regions[0]).aligned(PAGE_SIZE);
             for key in content.query_at(window,0) {
@@ -352,7 +397,7 @@ impl Scene {
     ) -> Result<Option<(wgpu::Texture, wgpu::TextureView)>, GpuRasterError> {
         let frame = r.artwork_frame.clone().ok_or(GpuRasterError::InvalidExtent)?;
         let packet = frame.packet(r.document_extent);
-        if packet.scene.vector_layer(owner).is_some() { return self.vector_thumbnail(r, packet, owner, grid, encoder).map(Some); }
+        if packet.scene.vector_layer(owner).is_some() { return self.vector_thumbnail(r, packet, owner, grid, encoder); }
         self.object_spatial.prepare(packet.scene);
         let content = self.object_spatial.content(packet.scene, owner).ok_or(GpuRasterError::InvalidExtent)?;
         self.object_query = true;
@@ -396,7 +441,7 @@ impl Scene {
     pub(super) fn object_tile(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, owner: OccurrenceHandle,
         coordinate: [u32; 2],
      accepted:&mut sources::AcceptedInputs) -> Result<usize, GpuRasterError> {
-        if packet.scene.vector_layer(owner).is_some() {return self.vector_tile(r,packet,owner,coordinate);}
+        if packet.scene.vector_layer(owner).is_some() {return self.vector_tile(r,packet,owner,coordinate,accepted);}
         let content=self.object_spatial.content(packet.scene,owner).ok_or(GpuRasterError::InvalidExtent)?;
         let window=ObjectWindow {origin:coordinate.map(|v|f64::from(v*PAGE_SIZE)),side:1.,size:[PAGE_SIZE;2]};
         let request=self.collection_job(r,packet,owner,content,window);

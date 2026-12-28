@@ -1,4 +1,4 @@
-use super::{effect_records, legacy_color_mode, selection_records, manifest::Manifest, resources::{ResourceInventory, ResourceReader, reference, reference_id}, values::{self as v, DecodeError, DecodeResult}};
+use super::{effect_records, legacy_color_mode, selection_records, manifest::Manifest, resources::{ResourceInventory, ResourceReader, VectorFault, reference, reference_id}, values::{self as v, DecodeError, DecodeResult}};
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
     raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
@@ -384,7 +384,7 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
             let mut data=json!({"image":encode_image(&object.image,resources)?}).as_object().unwrap().clone();
             if object.affine!=Affine64::default() {data.insert("affine".into(),json!(object.affine.0));}
             if object.interpolation==ImageInterpolation::Nearest {data.insert("interpolation".into(),"nearest".into());}
-            if let Some(vector)=&object.vector {
+            if let Some(vector) = &object.vector {
                 let items=vector.0.iter().map(|(descriptor,bytes)|resources.vector_bytes(bytes,descriptor.clone())).collect::<Result<Vec<_>,_>>()?;
                 let mut fields=json!({"items":items,"fallback":Value::Object(data)});
                 if let Some(next)=vector.2 {fields["next_item"]=next.to_string().into();}
@@ -394,8 +394,41 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
             Ok(record(change.id,"capy.image-object/1",Value::Object(data)))
         },
         crate::Edit::Vector(change)=>{let object=change.value.as_ref().ok_or("Cannot encode removed record")?;
-            let items=object.chunks().iter().map(|chunk|resources.vector_chunk(chunk)).collect::<Result<Vec<_>,_>>()?;
-            let mut fields=if items.is_empty(){json!({})}else{json!({"items":items,"next_item":object.next_item().to_string()})};
+            let mut items=Vec::with_capacity(object.chunks().len() + usize::from(object.needs_fallback()));
+            let mut fallback_value = None;
+            if object.needs_fallback() {
+                let anchor_bytes = object.anchor_resource().ok_or("Missing vector anchor resource")?;
+                items.push(resources.vector_bytes(anchor_bytes, json!({"records": 1}))?);
+                let (affine, interpolation, image) = match object.fallback() {
+                    Some(fb) => (
+                        fb.affine,
+                        if fb.stale { ImageInterpolation::Nearest } else { ImageInterpolation::Linear },
+                        fb.image.clone(),
+                    ),
+                    None => (
+                        object.transform(),
+                        ImageInterpolation::Nearest,
+                        object.save_fallback_image().ok_or("Missing vector fallback image")?.clone(),
+                    ),
+                };
+                let fb_object = ImageObject { image, affine, interpolation, vector: None };
+                fb_object.validate().map_err(|e| e.to_string())?;
+                let mut fb_data = json!({"image": encode_image(&fb_object.image, resources)?}).as_object().unwrap().clone();
+                if fb_object.affine != Affine64::default() { fb_data.insert("affine".into(), json!(fb_object.affine.canonical().0)); }
+                if fb_object.interpolation == ImageInterpolation::Nearest { fb_data.insert("interpolation".into(), "nearest".into()); }
+                fallback_value = Some(Value::Object(fb_data));
+            }
+            for chunk in object.chunks() { items.push(resources.vector_chunk(chunk)?); }
+            let mut fields = if items.is_empty() {
+                if !object.slots().is_empty() && object.next_item() > 1 {
+                    json!({"next_item": object.next_item().to_string()})
+                } else {
+                    json!({})
+                }
+            } else {
+                json!({"items": items, "next_item": object.next_item().to_string()})
+            };
+            if let Some(fallback) = fallback_value { fields["fallback"] = fallback; }
             slots(&mut fields,object.slots(),resources)?;
             Ok(record(change.id,"capy.vector-object/1",fields))
         },
@@ -480,8 +513,12 @@ pub(crate) fn slot_resources(art:&Artwork)->BTreeSet<PortableId> {
 pub fn encode(art:&Artwork,cancel:&AtomicBool)->Result<(Vec<Value>,ResourceInventory),String> {
     encode_with_inventory(art,cancel,ResourceInventory::default())
 }
-pub(crate) fn encode_with_inventory(art:&Artwork,cancel:&AtomicBool,mut resources:ResourceInventory)->Result<(Vec<Value>,ResourceInventory),String> {
+pub(crate) fn encode_with_inventory(art:&Artwork,cancel:&AtomicBool,resources:ResourceInventory)->Result<(Vec<Value>,ResourceInventory),String> {
+    encode_with_inventory_limit(art, cancel, resources, crate::authored::text::MAX_DRAWING_TEXT_BYTES)
+}
+pub(crate) fn encode_with_inventory_limit(art:&Artwork,cancel:&AtomicBool,mut resources:ResourceInventory,text_limit:u64)->Result<(Vec<Value>,ResourceInventory),String> {
     art.topology()?;
+    crate::authored::text::validate_drawing_text_budget_limit(art.vectors.iter().map(|(_, _, v)| v), text_limit)?;
     let mut records=Vec::new();
     for (handle,id,value) in art.compositions.iter() {records.push(encode_change(art,&crate::Edit::Composition(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
     for (handle,id,value) in art.stacks.iter() {records.push(encode_change(art,&crate::Edit::Stack(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
@@ -499,6 +536,7 @@ pub(crate) fn encode_with_inventory(art:&Artwork,cancel:&AtomicBool,mut resource
     art.metadata.validate()?;
     for (kind,block) in ["exif","xmp","iptc"].into_iter().zip(art.metadata.blocks()) {if let Some(bytes)=block {resources.bytes("capy.photo-metadata/1",bytes,json!({"kind":kind}))?;}}
     if cancel.load(Ordering::Relaxed) {return Err("Package operation cancelled".into());}
+    resources.validate_opaque()?;
     records.extend(resources.images.values().cloned());
     Ok((records,resources))
 }
@@ -515,12 +553,55 @@ fn payload(record:&Value)->DecodeResult<(&str,&Value)> {
     if ancillary!=descriptor.ancillary || copy_safe!=descriptor.copy_safe {return Err("Invalid ancillary flags".into());}
     Ok((kind,v::required(raw,"data")?))
 }
-fn preserved_vector(record:&Value,reader:&mut ResourceReader<'_>)->DecodeResult<bool> {
-    let data=&record["data"];
-    if data.get("fallback").is_none() {return Ok(false);}
-    let items=data.get("items").map(list).transpose()?.unwrap_or_default();
-    let next_item=data.get("next_item").map(super::manifest::decimal_u64).transpose()?;
-    match reader.slots(data.get("slots")).and_then(|slots|reader.vector_object(items,slots,next_item)) {Ok(_)=>Ok(false),Err(DecodeError::Unsupported(_))=>Ok(true),Err(error)=>Err(error)}
+fn compose_anchor_transform(anchor: Affine64, fallback_affine: Affine64) -> DecodeResult<Affine64> {
+    if fallback_affine.canonical() == anchor.canonical() {
+        return Ok(Affine64::default());
+    }
+    let inverse = anchor.inverse().ok_or_else(|| DecodeError::Unsupported("Anchor affine inverse exceeds numerical support".into()))?;
+    let transform = fallback_affine.compose(inverse).canonical();
+    if !transform.0.iter().all(|v| v.is_finite()) {
+        return Err(DecodeError::Unsupported("Composed vector transform exceeds numerical support".into()));
+    }
+    transform.validate().map_err(|_| DecodeError::Unsupported("Composed vector transform exceeds numerical support".into()))?;
+    Ok(transform)
+}
+fn decode_editable_vector(data: &serde_json::Map<String, Value>, reader: &mut ResourceReader<'_>) -> Result<vector::VectorObject, VectorFault> {
+    let items = data.get("items").map(list).transpose().map_err(VectorFault::Package)?.unwrap_or_default();
+    let slots = reader.slots(data.get("slots")).map_err(VectorFault::Package)?;
+    let next_item = data.get("next_item").map(super::manifest::decimal_u64).transpose().map_err(DecodeError::from).map_err(VectorFault::Package)?;
+    let has_fallback = data.contains_key("fallback");
+    let (object, anchor) = reader.vector_object(items, slots, next_item, has_fallback)?;
+    match (anchor, data.get("fallback")) {
+        (Some((anchor, anchor_resource)), Some(fallback_value)) => {
+            let fallback_fields = fallback_value.as_object().ok_or_else(|| VectorFault::Package("Invalid vector fallback".into()))?;
+            let fallback_image = decode_image_object(fallback_fields, reader).map_err(VectorFault::Package)?;
+            let transform = compose_anchor_transform(anchor.affine, fallback_image.affine).map_err(VectorFault::from_content)?;
+            let fallback = Some(vector::VectorFallback {
+                image: fallback_image.image,
+                affine: fallback_image.affine.canonical(),
+                anchor: anchor.affine.canonical(),
+                stale: fallback_image.interpolation == ImageInterpolation::Nearest,
+            });
+            object.with_loaded_anchor(transform, fallback, anchor.unknown, anchor_resource).map_err(|e| VectorFault::Picture(e.into()))
+        }
+        (Some(_), None) => Err(VectorFault::Content("Vector anchor requires a fallback image".into())),
+        (None, _) => Ok(object),
+    }
+}
+fn classify_vector(
+    identity: PortableId,
+    record: &Value,
+    reader: &mut ResourceReader<'_>,
+    decoded: &mut BTreeMap<PortableId, Option<vector::VectorObject>>,
+) -> DecodeResult<bool> {
+    if let Some(cached) = decoded.get(&identity) { return Ok(cached.is_none()); }
+    let data = record["data"].as_object().ok_or("Expected vector object data")?;
+    if !data.contains_key("fallback") { return Ok(false); }
+    match decode_editable_vector(data, reader) {
+        Ok(object) => { decoded.insert(identity, Some(object)); Ok(false) }
+        Err(VectorFault::Content(_) | VectorFault::Picture(_)) => { decoded.insert(identity, None); Ok(true) }
+        Err(VectorFault::Package(error)) => Err(error),
+    }
 }
 fn decode_image_object(data:&serde_json::Map<String,Value>,reader:&mut ResourceReader<'_>)->DecodeResult<ImageObject> {
     let affine=data.get("affine").map(decode_affine).transpose()?.unwrap_or_default();
@@ -534,7 +615,12 @@ fn decode_image_object(data:&serde_json::Map<String,Value>,reader:&mut ResourceR
 fn reserve<T>(store:&mut Store<T>,id:PortableId,strict:bool)->DecodeResult<()> {
     if store.allocated(id).is_none() {if strict {return Err("Object is absent from runtime handle layout".into());}store.reserve(id)?;}Ok(())
 }
-pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,Value>,reader:&mut ResourceReader<'_>)->DecodeResult<()> {
+fn decode_records_into(
+    art:&mut Artwork,
+    objects:&BTreeMap<PortableId,Value>,
+    reader:&mut ResourceReader<'_>,
+    decoded_vectors:&mut BTreeMap<PortableId, Option<vector::VectorObject>>,
+)->DecodeResult<()> {
     for (identity,record) in objects {
         match record["type"].as_str().ok_or("Missing object type")? {
             "capy.composition/2"=>{if let Some(handle)=art.compositions.allocated(*identity) {art.compositions.remove(handle);}},
@@ -568,7 +654,7 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
         let (kind,data)=payload(record)?;
         if !super::registry::descriptor(kind).is_some_and(|d|d.ancillary) {record_fields(kind,data)?;}
         known.push((*identity,kind,data));
-        match kind {"capy.composition/2"=>{reserve(&mut art.compositions,*identity,true)?;},"capy.stack/1"=>{reserve(&mut art.stacks,*identity,true)?;},"capy.occurrence/3"=>{reserve(&mut art.occurrences,*identity,true)?;},"capy.paint-source/2"=>{reserve(&mut art.paint,*identity,true)?;},"capy.coverage-source/2"=>{reserve(&mut art.coverage,*identity,true)?;},"capy.effect/2"=>{reserve(&mut art.effects,*identity,true)?;},"capy.image-object/1"=>{reserve(&mut art.objects,*identity,true)?;},"capy.vector-object/1"=>{if preserved_vector(record,reader)? {reserve(&mut art.objects,*identity,true)?;} else {reserve(&mut art.vectors,*identity,true)?;}},"capy.image/1"=>{},"capy.selection/1"=>{reserve(&mut art.selections,*identity,true)?;},"capy.guides/1"=>{reserve(&mut art.guides,*identity,true)?;},"capy.output/2"=>{reserve(&mut art.outputs,*identity,true)?;},"capy.import-report/1"=>{reserve(&mut art.import_reports,*identity,true)?;},"capy.import-note/1"=>{reserve(&mut art.import_notes,*identity,true)?;},_=>unreachable!()}
+        match kind {"capy.composition/2"=>{reserve(&mut art.compositions,*identity,true)?;},"capy.stack/1"=>{reserve(&mut art.stacks,*identity,true)?;},"capy.occurrence/3"=>{reserve(&mut art.occurrences,*identity,true)?;},"capy.paint-source/2"=>{reserve(&mut art.paint,*identity,true)?;},"capy.coverage-source/2"=>{reserve(&mut art.coverage,*identity,true)?;},"capy.effect/2"=>{reserve(&mut art.effects,*identity,true)?;},"capy.image-object/1"=>{reserve(&mut art.objects,*identity,true)?;},"capy.vector-object/1"=>{if classify_vector(*identity,record,reader,decoded_vectors)? {reserve(&mut art.objects,*identity,true)?;} else {reserve(&mut art.vectors,*identity,true)?;}},"capy.image/1"=>{},"capy.selection/1"=>{reserve(&mut art.selections,*identity,true)?;},"capy.guides/1"=>{reserve(&mut art.guides,*identity,true)?;},"capy.output/2"=>{reserve(&mut art.outputs,*identity,true)?;},"capy.import-report/1"=>{reserve(&mut art.import_reports,*identity,true)?;},"capy.import-note/1"=>{reserve(&mut art.import_notes,*identity,true)?;},_=>unreachable!()}
 
     }
     for (identity,kind,value) in &known {if *kind=="capy.composition/2" {
@@ -602,7 +688,9 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
             art.objects.install(art.objects.allocated(*identity).unwrap(),object)?;},
         "capy.vector-object/1"=>{let data=record_fields(kind,value)?;
             let items=data.get("items").map(list).transpose()?.unwrap_or_default();
-            if let Some(handle)=art.objects.allocated(*identity) {
+            if let Some(object) = decoded_vectors.remove(identity).flatten() {
+                art.vectors.install(art.vectors.allocated(*identity).unwrap(),object)?;
+            } else if let Some(handle)=art.objects.allocated(*identity) {
                 let fallback=v::required(data,"fallback")?.as_object().ok_or("Invalid vector fallback")?;
                 let preserved=items.iter().map(|item| {
                     let (_,record)=reader.record(item,"capy.vector-items/1")?;
@@ -614,9 +702,7 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
                 let object=ImageObject {vector:Some(crate::authored::PreservedVector(preserved.into(),reader.slots(data.get("slots"))?,next_item)),..decode_image_object(fallback,reader)?};
                 art.objects.install(handle,object)?;
             } else {
-                let slots=reader.slots(data.get("slots"))?;
-                let next_item=data.get("next_item").map(super::manifest::decimal_u64).transpose()?;
-                let object=reader.vector_object(items,slots,next_item)?;
+                let object = decode_editable_vector(data, reader).map_err(VectorFault::into_decode_error)?;
                 art.vectors.install(art.vectors.allocated(*identity).unwrap(),object)?;
             }},
         "capy.coverage-source/2"=> {let data=record_fields(kind,value)?;let domain=dimension(v::required(data,"domain")?,reader)?;
@@ -651,7 +737,7 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
             let data=record_fields(kind,value)?;
             let content=fields(v::required(data,"content")?,&["paint","object","stack","effect","selection"])?;
             if content.len()!=1 {return Err("Occurrence requires one content alternative".into());}
-            let (kind,value)=content.iter().next().unwrap();let content=match kind.as_str() {"paint"=>OccurrenceContent::Paint(handle(&art.paint,value)?),"object"=>match art.vectors.allocated(reference_id(value)?) {Some(vector)=>OccurrenceContent::Vector(vector),None=>OccurrenceContent::Objects(handle(&art.objects,value)?)},"stack"=>OccurrenceContent::Stack(handle(&art.stacks,value)?),"effect"=>OccurrenceContent::Effect(handle(&art.effects,value)?),"selection"=>OccurrenceContent::Selection(handle(&art.selections,value)?),_=>unreachable!()};
+            let (kind,value)=content.iter().next().unwrap();let content=match kind.as_str() {"paint"=>OccurrenceContent::Paint(handle(&art.paint,value)?),"object"=>match art.vectors.resolve(reference_id(value)?) {Some(vector)=>OccurrenceContent::Vector(vector),None=>OccurrenceContent::Objects(handle(&art.objects,value)?)},"stack"=>OccurrenceContent::Stack(handle(&art.stacks,value)?),"effect"=>OccurrenceContent::Effect(handle(&art.effects,value)?),"selection"=>OccurrenceContent::Selection(handle(&art.selections,value)?),_=>unreachable!()};
             let offset=data.get("offset").map(decode_offset).transpose()?.unwrap_or_default();
             let blend=data.get("blend").map(v::parse_layer_blend).transpose()?.unwrap_or(LayerBlend::Normal);
             if blend==LayerBlend::PassThrough && !matches!(content,OccurrenceContent::Stack(_)) {return Err(DecodeError::Unsupported("Pass through requires a stack".into()));}
@@ -703,13 +789,35 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
     Ok(())
 }
 
+pub(crate) fn editable_vector_ids(
+    objects: &BTreeMap<PortableId, Value>,
+    candidates: &[PortableId],
+    reader: &mut ResourceReader<'_>,
+) -> DecodeResult<BTreeSet<PortableId>> {
+    let mut editable = BTreeSet::new();
+    let mut decoded = BTreeMap::new();
+    for &identity in candidates {
+        if let Some(record) = objects.get(&identity)
+            && record["type"].as_str() == Some("capy.vector-object/1")
+            && !classify_vector(identity, record, reader, &mut decoded)?
+        {
+            editable.insert(identity);
+        }
+    }
+    Ok(editable)
+}
+
 pub fn decode(manifest:&Manifest,reader:&mut ResourceReader<'_>)->DecodeResult<Artwork> {
-    decode_with_layout(manifest,reader,None)
+    decode_with_layout_limit(manifest, reader, None, crate::authored::text::MAX_DRAWING_TEXT_BYTES)
 }
 pub(crate) fn decode_with_layout(manifest:&Manifest,reader:&mut ResourceReader<'_>,layout:Option<&super::transfer::TransferLayout>)->DecodeResult<Artwork> {
+    decode_with_layout_limit(manifest, reader, layout, crate::authored::text::MAX_DRAWING_TEXT_BYTES)
+}
+pub(crate) fn decode_with_layout_limit(manifest:&Manifest,reader:&mut ResourceReader<'_>,layout:Option<&super::transfer::TransferLayout>,text_limit:u64)->DecodeResult<Artwork> {
     let mut art=Artwork::new([1,1])?;
     art.id=manifest.document; art.compositions=Store::default();art.stacks=Store::default();art.occurrences=Store::default();art.paint=Store::default();art.coverage=Store::default();art.effects=Store::default();art.objects=Store::default();art.vectors=Store::default();art.selections=Store::default();art.guides=Store::default();art.outputs=Store::default();art.import_reports=Store::default();art.import_notes=Store::default();
     if let Some(layout)=layout {layout.install(&mut art)?;}
+    let mut decoded_vectors = BTreeMap::new();
     for (identity,record) in &manifest.objects {
         match record["type"].as_str().ok_or("Missing object type")? {
             "capy.composition/2"=>{reserve(&mut art.compositions,*identity,layout.is_some())?;},
@@ -717,7 +825,7 @@ pub(crate) fn decode_with_layout(manifest:&Manifest,reader:&mut ResourceReader<'
             "capy.paint-source/2"=>{reserve(&mut art.paint,*identity,layout.is_some())?;},
             "capy.coverage-source/2"=>{reserve(&mut art.coverage,*identity,layout.is_some())?;},
             "capy.image-object/1"=>{reserve(&mut art.objects,*identity,layout.is_some())?;},
-            "capy.vector-object/1"=>{if preserved_vector(record,reader)? {reserve(&mut art.objects,*identity,layout.is_some())?;} else {reserve(&mut art.vectors,*identity,layout.is_some())?;}},
+            "capy.vector-object/1"=>{if layout.is_some() && art.vectors.allocated(*identity).is_none() && art.objects.allocated(*identity).is_some() {decoded_vectors.insert(*identity, None);} else if classify_vector(*identity,record,reader,&mut decoded_vectors)? {reserve(&mut art.objects,*identity,layout.is_some())?;} else {reserve(&mut art.vectors,*identity,layout.is_some())?;}},
             "capy.image/1"=>{},
             "capy.effect/2"=>{reserve(&mut art.effects,*identity,layout.is_some())?;},
             "capy.selection/1"=>{reserve(&mut art.selections,*identity,layout.is_some())?;},
@@ -731,7 +839,9 @@ pub(crate) fn decode_with_layout(manifest:&Manifest,reader:&mut ResourceReader<'
         }
     }
     art.root=art.compositions.allocated(manifest.root).ok_or("Root is not a composition")?;
-    decode_records_into(&mut art,&manifest.objects,reader)?;
+    decode_records_into(&mut art,&manifest.objects,reader,&mut decoded_vectors)?;
+    crate::authored::text::validate_drawing_text_budget_limit(art.vectors.iter().map(|(_, _, v)| v), text_limit)
+        .map_err(DecodeError::Unsupported)?;
     if art.guides.iter().map(|(_,_,guides)|guides.rulers.len()).sum::<usize>()>crate::rulers::MAX_RULERS {
         return Err(DecodeError::Unsupported("Too many rulers".into()));
     }

@@ -31,6 +31,10 @@ pub use scene::{EffectBaseline, SceneIndex, SceneScope, SceneSnapshot, SceneView
 mod occurrence_edits;
 pub use occurrence_edits::{OccurrenceDropPlan, OccurrenceDropPosition};
 
+pub mod text;
+pub mod text_edits;
+#[cfg(test)]
+mod text_tree_tests;
 pub mod vector;
 mod objects;
 mod object_edits;

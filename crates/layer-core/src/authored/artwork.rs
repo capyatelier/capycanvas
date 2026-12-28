@@ -269,8 +269,25 @@ impl Artwork {
             if let Some(base) = &paint.base { collect_image(&mut images, &base.image)?; }
             insert(identity,Shape::Paint { image:paint.base.as_ref().map(|base|base.image.id()) })?;
         }
-        for (_,identity,object) in self.objects.iter() { collect_image(&mut images,&object.image)?; insert(identity,Shape::ImageObject { image:object.image.id() })?; }
-        for (_,identity,_) in self.vectors.iter() { insert(identity,Shape::VectorObject { fallback: None })?; }
+        for (_,identity,object) in self.objects.iter() {
+            collect_image(&mut images,&object.image)?;
+            if let Some(preserved) = &object.vector {
+                for slot in preserved.1.iter() {
+                    if let super::vector::Slot::Image(image) = slot { collect_image(&mut images, image)?; }
+                }
+            }
+            insert(identity,Shape::ImageObject { image:object.image.id() })?;
+        }
+        for (_,identity,vector) in self.vectors.iter() {
+            for slot in vector.slots().iter() {
+                if let super::vector::Slot::Image(image) = slot { collect_image(&mut images, image)?; }
+            }
+            let fallback = match vector.save_fallback_image().filter(|_| vector.needs_fallback()) {
+                Some(image) => { collect_image(&mut images, image)?; Some(image.id()) }
+                None => None,
+            };
+            insert(identity, Shape::VectorObject { fallback })?;
+        }
         for identity in images.keys() { insert(*identity,Shape::Image)?; }
         for (_,identity,_) in self.coverage.iter() {insert(identity,Shape::Coverage)?;}
         for (_,identity,_) in self.effects.iter() {insert(identity,Shape::Effect)?;}

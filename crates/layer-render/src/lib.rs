@@ -134,8 +134,10 @@ pub struct CursorSegment {
     /// 0: dashed line, 1: solid line, 2: filled rectangular handle (`from`/`to`
     /// are opposite corners), 3: filled triangle in the `from`/`to` bounds with
     /// its tip at `from`, 4: dark cross, 5: dark sight with a center dot,
-    /// 6: red prohibited cursor, 7+: shared tool icon index. Below 0: drawing
+    /// 6: red prohibited cursor, 7+: shared tool icon index, `BALL`: filled
+    /// disc in the `from`/`to` bounds. Below 0: drawing
     /// guide this many logical pixels thick, with its color in `distance`.
+    /// Below `-BAND`: square-ended band without a border, `-marker - BAND` thick.
     /// Cross/sight bounds describe their outer size; their light surround is
     /// composited around the whole shape, never between intersecting strokes.
     /// Filled shapes have a one-pixel contrasting border.
@@ -144,6 +146,14 @@ pub struct CursorSegment {
 }
 
 impl CursorSegment {
+    pub const BAND: f32 = 4096.;
+    pub const BALL: f32 = 2.25;
+    pub fn ball([x, y]: [f32; 2], radius: f32) -> Self {
+        Self { from: [x - radius, y - radius], to: [x + radius, y + radius], distance: 0., marker: Self::BALL, scale: 1. }
+    }
+    pub fn band(from: [f32; 2], to: [f32; 2], color: [u8; 3], opacity: f32, thickness: f32) -> Self {
+        Self { marker: -thickness - Self::BAND, ..Self::guide(from, to, color, opacity, thickness) }
+    }
     pub fn guide(from: [f32; 2], to: [f32; 2], color: [u8; 3], opacity: f32, thickness: f32) -> Self {
         let levels = color.map(|v| f32::from(v) / 255.).into_iter().chain([opacity]).map(|v| (v * 63.).round());
         Self { from, to, distance: levels.fold(0., |packed, level| packed * 64. + level), marker: -thickness, scale: 1. }

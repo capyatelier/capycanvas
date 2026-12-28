@@ -115,6 +115,7 @@ pub(crate) struct PipelineDevice {
     working_space: layer_core::color::RgbSpace,
     depth: layer_core::color::SampleDepth,
     pub source_samples: std::sync::Arc<layer_core::raster::DecodedTileCache>,
+    pub(crate) vector_fallbacks: std::sync::Arc<std::sync::Mutex<crate::snapshot::vector_fallback::FallbackCache>>,
     pub resource_limit: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub blend_pipelines: std::sync::Arc<std::sync::Mutex<std::sync::Weak<super::portable_blend::Pipelines>>>,
     pub tone_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::analysis_compute::Pipelines>>>,
@@ -166,6 +167,7 @@ impl From<wgpu::Device> for PipelineDevice {
             source_samples: std::sync::Arc::new(layer_core::raster::DecodedTileCache::new(
                 0,
             )),
+            vector_fallbacks: Default::default(),
             latest_submission: Default::default(),
             watercolor_carry: Default::default(),
         }

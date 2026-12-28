@@ -3408,7 +3408,7 @@ fn vector_fill_busy_page_timings() {
         for path in &mut paths {path.style=Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK),2.))]));}
         put_paths(&mut s,target,paths.clone());invoke(&mut s,CommandId::FitCanvas);
         s.layer_action(LayerAction::Tool {tool:LayerCanvasTool::Region {fill:true,source:crate::RegionSource::Editing}}).unwrap();
-        let lines=paths.iter().map(|path|FaceLine {path,offset:[0.;2]}).collect::<Vec<_>>();
+        let lines=paths.iter().map(|path|FaceLine::translated(path,[0.;2])).collect::<Vec<_>>();
         let checkpoint=s.engine.checkpoint();let start=std::time::Instant::now();
         pen_at(&mut s,10,PenPhase::Down,point.map(|n|n as f32));s.frame(100_000_000,100_000_000).unwrap();let micros=start.elapsed().as_micros();
         assert_eq!(s.engine.document().scene().vector_layer(target).unwrap().path_count(),2002);assert_eq!(s.engine.checkpoint(),checkpoint);

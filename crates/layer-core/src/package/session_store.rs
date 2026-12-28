@@ -184,7 +184,7 @@ impl StoreInput {
         Ok(Self {id:payload.id(),record,payload,length,crc,descriptor,owner})
     }
     fn owner_key(&self)->(u8,usize) {
-        let kind=match self.payload {Payload::Tile(_)=>0,Payload::Bytes(_)=>1,Payload::Code(_)=>2,Payload::Encoded(_)=>3,Payload::Vector(_)=>4,Payload::Opaque(_)=>5};
+        let kind=match self.payload {Payload::Tile(_)=>0,Payload::Bytes(_)=>1,Payload::Code(_)=>2,Payload::Encoded(_)=>3,Payload::Opaque(_)=>5};
         (kind,self.owner.as_ptr() as *const () as usize)
     }
 }
@@ -984,6 +984,7 @@ impl StoreLocation {
         Self {range:Mutex::new(Arc::new(StoreRange {pack,source,offset})),length,crc,descriptor}
     }
     fn range(&self)->Arc<StoreRange> {self.range.lock().unwrap().clone()}
+    pub(crate) fn same_stored_range(&self,other:&Self)->bool {let (a,b)=(self.range(),other.range());Arc::ptr_eq(&a.pack,&b.pack) && a.offset==b.offset && self.length==other.length}
     fn part(&self,offset:u64,length:usize)->Result<(Arc<StoreRange>,u64,Option<u32>),String> {
         if offset.checked_add(length as u64).is_none_or(|end|end>self.length) {return Err("Stored resource range exceeds extent".into());}
         let range=self.range();let start=range.offset+offset;Ok((range,start,(length as u64==self.length).then_some(self.crc)))
@@ -1034,27 +1035,93 @@ pub(crate) struct StoreResources {
     pub(crate) locations:BTreeMap<PortableId,Arc<StoreLocation>>,
     extents:BTreeMap<PortableId,u64>,
     pub(crate) loaded:BTreeMap<PortableId,Arc<[u8]>>,
+    pub(crate) unprepared:BTreeSet<PortableId>,
     pub(crate) admission:Option<crate::MemoryReservation>,
     opaque:Mutex<BTreeSet<PortableId>>,
 }
 impl StoreResources {
     pub(crate) fn verify_opaque(&self,id:PortableId) {if !self.loaded.contains_key(&id) {self.opaque.lock().unwrap().insert(id);}}
     async fn prepare(&mut self,metadata:&serde_json::Value,budget:&crate::MemoryBudget,cancelled:&AtomicBool)->Result<(),super::session::OpenFailure> {
-        let mut pending=Vec::new();let mut total=0u64;
+        let mut loadable=BTreeMap::new();
+        let mut res_refs:BTreeMap<PortableId,Vec<PortableId>>=BTreeMap::new();
+        let limit=super::manifest::ManifestLimits::default().traversal_nodes;
         let gray=super::legacy_color_mode::has_gray_tiles(metadata["objects"].as_array().into_iter().flatten().map(|object|&object["record"]));
         for record in metadata["resources"].as_array().ok_or("Missing stored resource records")? {
+            if let Some(id)=record["id"].as_str().and_then(|s|s.parse::<PortableId>().ok()) {
+                let refs=super::references(record,limit)?;
+                if !refs.is_empty() {res_refs.insert(id,refs);}
+            }
             if record["type"]=="capy.raster-tile/1" && record["encoding"]=="capy.lz4-tile/1" && !(gray && super::legacy_color_mode::is_gray_tile(record)) {continue;}
-            if super::resources::stored_decode_bound(record)?.is_none() {continue;}
+            if !matches!(super::resources::resource_plan(record)?, super::resources::ResourcePlan::Load { .. }) {continue;}
             let id:PortableId=record["id"].as_str().ok_or("Missing stored resource identity")?.parse().map_err(str::to_string)?;
             let location=self.locations.get(&id).ok_or("Missing stored resource location")?;
-            total=total.checked_add(location.length).ok_or("Stored resource size overflow")?;pending.push(id);
+            loadable.insert(id,location.length);
         }
-        let admission=budget.admit_import(total).ok_or(super::session::OpenFailure::MemoryBudgetExceeded)?;
-        admission.covering(cancelled).await.map_err(super::values::DecodeError::from)?;self.admission=Some(admission);
-        for id in pending {
+        if loadable.is_empty() {
+            let admission=budget.admit_import(0).ok_or(super::session::OpenFailure::MemoryBudgetExceeded)?;
+            admission.covering(cancelled).await.map_err(super::values::DecodeError::from)?;
+            self.admission=Some(admission);
+            return Ok(());
+        }
+        let objects=metadata["objects"].as_array().ok_or("Missing stored session objects")?;
+        let index_chunks=metadata["index_chunks"].as_array();
+        let mut seen_objects=vec![false;objects.len()];
+        let mut seen_chunks=vec![false;index_chunks.map_or(0,Vec::len)];
+        let mut accepted=BTreeSet::new();
+        type CollectedState=(BTreeSet<PortableId>,Vec<usize>,Vec<usize>);
+        let collect_new=|state:&serde_json::Value,extra:&[Option<&serde_json::Value>],accepted:&BTreeSet<PortableId>,seen_objects:&mut [bool],seen_chunks:&mut [bool]|->Result<CollectedState,super::session::OpenFailure> {
+            let (mut out,mut stack,mut new_objs,mut new_chunks)=(BTreeSet::new(),Vec::new(),Vec::new(),Vec::new());
+            let mut add=|value:&serde_json::Value|->Result<(),super::session::OpenFailure> {
+                for id in super::references(value,limit)? {if loadable.contains_key(&id) && !accepted.contains(&id) && out.insert(id) {stack.push(id);}}
+                Ok(())
+            };
+            for value in extra.iter().flatten() {add(value)?;}
+            if let Some(sel)=state.get("working").and_then(|w|w.get("selection")).filter(|v|!v.is_null()) {add(sel)?;}
+            for i in state["objects"].as_array().into_iter().flatten().filter_map(|v|v.as_u64()).map(|n|n as usize) {
+                if i>=objects.len() || seen_objects[i] {continue;}
+                seen_objects[i]=true;new_objs.push(i);
+                let obj=&objects[i];
+                add(&obj["record"])?;
+                if let (Some(cs),Some(all))=(obj.get("index").and_then(|v|v.as_array()),index_chunks) {
+                    for ci in cs.iter().filter_map(|v|v.as_u64()).map(|n|n as usize) {
+                        if ci<all.len() && !seen_chunks[ci] {seen_chunks[ci]=true;new_chunks.push(ci);add(&all[ci])?;}
+                    }
+                }
+            }
+            while let Some(id)=stack.pop() {
+                for &r in res_refs.get(&id).into_iter().flatten() {if loadable.contains_key(&r) && !accepted.contains(&r) && out.insert(r) {stack.push(r);}}
+            }
+            Ok((out,new_objs,new_chunks))
+        };
+        let (cur_needed,_,_)=collect_new(&metadata["current"],&[metadata.get("artwork_metadata"),metadata.get("metadata_profiles")],&accepted,&mut seen_objects,&mut seen_chunks)?;
+        accepted.extend(cur_needed);
+        let mut accepted_bytes=accepted.iter().try_fold(0u64,|acc,id|acc.checked_add(loadable[id])).ok_or("Stored resource size overflow")?;
+        let admission=budget.admit_import(accepted_bytes).ok_or(super::session::OpenFailure::MemoryBudgetExceeded)?;
+        admission.covering(cancelled).await.map_err(super::values::DecodeError::from)?;
+        for list in ["undo","redo"] {
+            for state in metadata[list].as_array().into_iter().flatten() {
+                let (needed,new_objs,new_chunks)=collect_new(state,&[],&accepted,&mut seen_objects,&mut seen_chunks)?;
+                let delta=needed.iter().try_fold(0u64,|acc,id|acc.checked_add(loadable[id])).ok_or("Stored resource size overflow")?;
+                if delta==0 {continue;}
+                let rollback=|so:&mut [bool],sc:&mut [bool]| {for i in new_objs {so[i]=false;} for ci in new_chunks {sc[ci]=false;}};
+                let Some(next)=accepted_bytes.checked_add(delta) else {rollback(&mut seen_objects,&mut seen_chunks);break;};
+                if !admission.resize(next) {rollback(&mut seen_objects,&mut seen_chunks);break;}
+                match admission.covering(cancelled).await {
+                    Ok(())=>{accepted.extend(needed);accepted_bytes=next;}
+                    Err(crate::CoverageFailure::Cancelled)=>return Err(super::values::DecodeError::from(crate::CoverageFailure::Cancelled).into()),
+                    Err(crate::CoverageFailure::Refused)=>{let _=admission.resize(accepted_bytes);rollback(&mut seen_objects,&mut seen_chunks);break;}
+                }
+            }
+        }
+        self.admission=Some(admission);
+        for &id in &accepted {
             let bytes=self.locations.get(&id).ok_or("Missing stored resource location")?.read_all().await?;
             self.loaded.insert(id,bytes);
-        }Ok(())
+        }
+        for &id in loadable.keys() {
+            if !accepted.contains(&id) {self.unprepared.insert(id);}
+        }
+        Ok(())
     }
     async fn verify_pending(&self)->Result<(),String> {
         let ids=std::mem::take(&mut *self.opaque.lock().unwrap());

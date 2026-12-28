@@ -158,7 +158,7 @@ fn effect_application(value:&EffectApplication)->Changes<EffectApplication> {
 fn paint(value:&Paint)->Changes<Paint> {
     match value {
         Paint::Color {color,unknown:_}=>vec![("Paint::Color.color",Paint::color(recolored(color)))],
-        Paint::Opaque(_)=>Vec::new(),
+        Paint::Gradient {..}|Paint::Opaque(_)=>Vec::new(),
     }
 }
 
@@ -194,7 +194,7 @@ fn style(value:&Style)->Changes<Style> {
 }
 
 fn path_item(value:&PathItem)->Changes<PathItem> {
-    let PathItem {id:_,geometry,style:paints,fill_rule,hidden,locked:_,name:_,shape:_,unknown:_}=value;
+    let PathItem {id:_,geometry,style:paints,fill_rule,hidden,locked:_,name:_,shape:_,balloon:_,clip:_,unknown:_}=value;
     let mut changes=vec![
         ("PathItem.geometry",PathItem {geometry:Arc::new(geometry.transformed(|[x,y]|[x+24.,y+8.]).unwrap()),..value.clone()}),
         ("PathItem.fill_rule",PathItem {fill_rule:if *fill_rule==FillRule::NonZero {FillRule::EvenOdd}else {FillRule::NonZero},..value.clone()}),
@@ -207,7 +207,7 @@ fn path_item(value:&PathItem)->Changes<PathItem> {
 fn vector_object(value:&VectorObject)->Changes<VectorObject> {
     let records:Vec<Record>=value.records().map(|(_,record)|record.clone()).collect();
     records.iter().enumerate().flat_map(|(index,record)| {
-        let changes=match record {Record::Path(path)=>path_item(path),Record::Opaque(_)|Record::End=>Vec::new()};
+        let changes=match record {Record::Path(path)=>path_item(path),Record::Text(_)|Record::Group(_)|Record::Opaque(_)|Record::End=>Vec::new()};
         let records=&records;
         within(changes,move |path| {let mut records=records.clone();records[index]=Record::Path(path);VectorObject::from_records(records)})
     }).collect()

@@ -37,6 +37,15 @@ impl TransferLayout {
             }
         }
     }
+    pub(crate) fn object_ids(&self) -> &[PortableId] { &self.objects }
+    pub(crate) fn promote_vectors(&mut self, promoted: &BTreeSet<PortableId>) {
+        if promoted.is_empty() { return; }
+        let moved: Vec<PortableId> = self.objects.iter().copied().filter(|id| promoted.contains(id)).collect();
+        self.objects.retain(|id| !promoted.contains(id));
+        for id in moved {
+            if !self.vectors.contains(&id) { self.vectors.push(id); }
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EncodedPayload {encoding:ResourceEncoding,payload:usize}
@@ -49,7 +58,6 @@ enum VerifiedResource {
     TileRange {backing:usize,offset:u64,original:EncodedIntegrity,filtered:bool,canonical:Option<EncodedIntegrity>,identity:Option<crate::raster::TileContentIdentity>},
     Lut {payload:usize,encoded:Option<EncodedPayload>,digest:[u8;32],spaces:u8},
     Coverage {payload:Option<usize>},
-    Vector {payload:usize},
     Opaque {payload:usize},
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,12 +81,12 @@ pub struct TransferDescriptor {
 }
 impl TransferDescriptor {pub fn backings(&self)->&[BackingReference] {&self.backings}}
 #[derive(Clone)]
-enum TransferPayload {Bytes(Arc<[u8]>),Tile(Arc<crate::raster::TileBlob>),Code(Resource<str>),Words(Arc<[u32]>),Vector(Resource<vector::VectorChunk>,Arc<[u8]>),Opaque(Arc<OpaqueResource>)}
+enum TransferPayload {Bytes(Arc<[u8]>),Tile(Arc<crate::raster::TileBlob>),Code(Resource<str>),Words(Arc<[u32]>),Opaque(Arc<OpaqueResource>)}
 impl TransferPayload {
-    fn len(&self)->u64 {match self {Self::Bytes(v)=>v.len() as u64,Self::Tile(v)=>v.compressed_len() as u64,Self::Code(v)=>v.len() as u64,Self::Words(v)=>v.len() as u64*4,Self::Vector(_,v)=>v.len() as u64,Self::Opaque(v)=>v.length}}
+    fn len(&self)->u64 {match self {Self::Bytes(v)=>v.len() as u64,Self::Tile(v)=>v.compressed_len() as u64,Self::Code(v)=>v.len() as u64,Self::Words(v)=>v.len() as u64*4,Self::Opaque(v)=>v.length}}
     fn memory_chunk(&self,start:usize,length:usize)->Vec<u8> {
         match self {
-            Self::Bytes(bytes)|Self::Vector(_,bytes)=>bytes[start..start+length].to_vec(),
+            Self::Bytes(bytes)=>bytes[start..start+length].to_vec(),
             Self::Code(code)=>code.as_bytes()[start..start+length].to_vec(),
             Self::Words(words)=>(start..start+length).map(|index|words[index/4].to_le_bytes()[index%4]).collect(),
             Self::Tile(_)|Self::Opaque(_)=>unreachable!(),
@@ -195,13 +203,12 @@ impl PreparedTransfer {
                 Payload::Bytes(bytes)=>VerifiedResource::Bytes{payload:push(&mut payloads,TransferPayload::Bytes(bytes.storage().clone())),encoded:encoded(&mut payloads,bytes.encoded_if_ready())},
                 Payload::Code(code)=>VerifiedResource::Code{payload:push(&mut payloads,TransferPayload::Code(code.clone())),encoded:encoded(&mut payloads,code.encoded_if_ready())},
                 Payload::Encoded(bytes)=>VerifiedResource::Coverage{payload:(!bytes.is_empty()).then(||push(&mut payloads,TransferPayload::Bytes(bytes.storage().clone())))},
-                Payload::Vector(chunk)=>VerifiedResource::Vector{payload:push(&mut payloads,TransferPayload::Vector(chunk.clone(),super::vector_records::encode_chunk(chunk).into()))},
                 Payload::Opaque(resource)=>VerifiedResource::Opaque{payload:push(&mut payloads,TransferPayload::Opaque(resource.clone()))},
             };
             let length=match &state {
                 VerifiedResource::TileRange {original,canonical,..}=>canonical.unwrap_or(*original).bytes,
                 VerifiedResource::Coverage {payload:None}=>0,
-                VerifiedResource::Coverage {payload:Some(payload)}|VerifiedResource::Bytes{payload,..}|VerifiedResource::Code{payload,..}|VerifiedResource::Tile{payload,..}|VerifiedResource::Lut{payload,..}|VerifiedResource::Vector{payload}|VerifiedResource::Opaque{payload}=>payloads[*payload].len(),
+                VerifiedResource::Coverage {payload:Some(payload)}|VerifiedResource::Bytes{payload,..}|VerifiedResource::Code{payload,..}|VerifiedResource::Tile{payload,..}|VerifiedResource::Lut{payload,..}|VerifiedResource::Opaque{payload}=>payloads[*payload].len(),
             };
             records.push(json!({"id":id,"type":entry.kind,"data":entry.data,"encoding":entry.raw_encoding,"location":{"member":format!("data/{id}")},"bytes":length.to_string(),"crc32":"00000000"}));
             verification.insert(*id,state);
@@ -213,7 +220,7 @@ impl PreparedTransfer {
                 *record=resource.record(json!({"member":format!("data/{}",resource.id)}));
                 let shared=match &verification[&resource.id] {
                     VerifiedResource::Bytes{payload,encoded}|VerifiedResource::Code{payload,encoded}|VerifiedResource::Lut{payload,encoded,digest:_,spaces:_}=>{
-                        match resource.encoding.as_ref() {"capy.lz4-bytes/1"=>encoded.as_ref().filter(|e|e.encoding==ResourceEncoding::Lz4).map(|e|e.payload),"capy.deflate-bytes/1"=>None,_=>Some(*payload)}
+                        match resource.encoding.as_ref() {"capy.lz4-bytes/1"=>encoded.as_ref().filter(|e|e.encoding==ResourceEncoding::Lz4).map(|e|e.payload),"capy.deflate-bytes/1"=>encoded.as_ref().filter(|e|e.encoding==ResourceEncoding::Deflate).map(|e|e.payload),_=>Some(*payload)}
                     },
                     VerifiedResource::Tile{payload,..}|VerifiedResource::Coverage{payload:Some(payload)}=>Some(*payload),
                     _=>None,
@@ -259,7 +266,7 @@ impl PreparedTransfer {
         for (index,chunks) in chunks.into_iter().enumerate(){for chunk in chunks{receiver.push_chunk(index,&chunk)?;}}
         receiver.finish()
     }
-    fn bytes(&self,index:usize)->Result<Arc<[u8]>,String>{match self.payloads.get(index){Some(TransferPayload::Bytes(v)|TransferPayload::Vector(_,v))=>Ok(v.clone()),Some(TransferPayload::Tile(tile))=>{
+    fn bytes(&self,index:usize)->Result<Arc<[u8]>,String>{match self.payloads.get(index){Some(TransferPayload::Bytes(v))=>Ok(v.clone()),Some(TransferPayload::Tile(tile))=>{
             #[cfg(not(target_arch="wasm32"))]
             {tile.compressed_on_worker().map(|range|range.into_arc())}
             #[cfg(target_arch="wasm32")]
@@ -281,25 +288,15 @@ impl PreparedTransfer {
         let mut reader=ResourceReader::new(&manifest,&backing,cancel,limits);reader.admission=self.admission.clone().or(reader.admission);reader.private=true;reader.trusted_programs=programs.clone();reader.require_verified();
         if manifest.resources.len()!=self.descriptor.resources.len()||self.descriptor.checkpoint.document!=manifest.document{return Err("Transfer identity inventory mismatch".into());}
         let mut decoded=0u64;
-        let slot_counts:BTreeMap<PortableId,usize>=manifest.objects.values().filter(|record|record["type"]=="capy.vector-object/1").flat_map(|record|{
-            let count=record["data"]["slots"].as_array().map_or(0,Vec::len);
-            record["data"]["items"].as_array().into_iter().flatten().filter_map(move |item|Some((resources::reference_id(item).ok()?,count)))
-        }).collect();
         for (id,state) in &self.descriptor.resources {
             active(cancel)?;let record=&manifest.resources.get(id).ok_or("Unknown transfer resource")?.value;
             let kind=record["type"].as_str().ok_or("Missing transfer resource type")?;
             let resource=|index,encoded:&Option<EncodedPayload>|->Result<Resource<[u8]>,String>{let bytes=self.bytes(index)?;Ok(match self.encoded(encoded)?{Some(encoded)=>Resource::with_id_and_encoded(*id,bytes,encoded),None=>Resource::with_id(*id,bytes)})};
             match state {
-                VerifiedResource::Bytes{payload,encoded}=>{let limit=match kind {"capy.icc/1"=>crate::color::source::MAX_PROFILE_BYTES,"capy.photo-metadata/1"=>crate::PhotoMetadata::MAX_BYTES,"capy.vector-items/1"=>super::vector_records::MAX_CHUNK_BYTES,_=>return Err("Transfer byte resource type mismatch".into())};let value=resource(*payload,encoded)?;if value.len()>limit{return Err("Oversized verified byte resource".into());}decoded=decoded.saturating_add(value.len() as u64);reader.bytes.insert(*id,value);},
+                VerifiedResource::Bytes{payload,encoded}=>{let limit=match kind {"capy.icc/1"=>crate::color::source::MAX_PROFILE_BYTES,"capy.photo-metadata/1"=>crate::PhotoMetadata::MAX_BYTES,"capy.vector-items/1"=>super::vector_records::MAX_CHUNK_BYTES,"capy.text-story/1"=>crate::authored::text::MAX_STORY_BYTES,"capy.text-result/1"=>crate::authored::text::MAX_RESULT_BYTES,_=>return Err("Transfer byte resource type mismatch".into())};let value=resource(*payload,encoded)?;if value.len()>limit{return Err("Oversized verified byte resource".into());}decoded=decoded.saturating_add(value.len() as u64);reader.bytes.insert(*id,value);},
                 VerifiedResource::Code{payload,encoded}=>{if kind!="capy.wgsl/1"{return Err("Transfer shader type mismatch".into());}let code=match self.payloads.get(*payload){Some(TransferPayload::Code(code))=>code.clone(),_=>{let bytes=self.bytes(*payload)?;let text:Arc<str>=std::str::from_utf8(&bytes).map_err(|_|"Invalid verified shader text")?.into();match self.encoded(encoded)?{Some(encoded)=>Resource::with_id_and_encoded(*id,text,encoded),None=>Resource::with_id(*id,text)}}};if code.len()>4*1024*1024{return Err("Oversized transfer shader".into());}decoded=decoded.saturating_add(code.len() as u64);reader.texts.insert(*id,code);},
                 VerifiedResource::Lut{payload,encoded,digest,spaces}=>{if kind!="capy.lut3d/1"{return Err("Transfer lookup type mismatch".into());}let data=&record["data"];let size=super::values::u32_value(&data["size"]).map_err(|e|e.to_string())?;let domain: [[f32;3];2]=serde_json::from_value(data["domain"].clone()).map_err(|e|e.to_string())?;let bytes=resource(*payload,encoded)?;decoded=decoded.saturating_add(bytes.len() as u64);reader.bytes.insert(*id,bytes.clone());reader.luts.insert(*id,Arc::new(Lut3d::from_verified_resource(size,domain,Arc::from(""),*digest,bytes,*spaces).map_err(str::to_string)?));},
                 VerifiedResource::Coverage{payload}=>{if kind!="capy.selection-coverage/1"{return Err("Transfer selection type mismatch".into());}let bytes=payload.map(|p|self.bytes(p)).transpose()?.unwrap_or_else(||Arc::from([]));reader.bytes.insert(*id,Resource::with_id(*id,bytes));},
-                VerifiedResource::Vector{payload}=>{
-                    if kind!="capy.vector-items/1"{return Err("Transfer vector type mismatch".into());}
-                    let bytes=self.bytes(*payload)?;decoded=decoded.saturating_add(bytes.len() as u64);
-                    if let Some(TransferPayload::Vector(chunk,_))=self.payloads.get(*payload) && chunk.records().iter().all(|r|matches!(r,vector::Record::Path(_))) {reader.vectors.insert(*id,(0,0,slot_counts.get(id).copied().unwrap_or(0),chunk.summary().next_item-1,chunk.clone()));}
-                    reader.bytes.insert(*id,Resource::with_id_and_encoded(*id,bytes.clone(),EncodedBytes{encoding:ResourceEncoding::Raw,bytes}));
-                },
                 VerifiedResource::Tile{..}|VerifiedResource::TileRange{..}|VerifiedResource::Opaque{..}=>(),
             }
         }
@@ -338,7 +335,12 @@ impl PreparedTransfer {
             let bytes=self.bytes(payload)?;let length=bytes.len() as u64;let backing=ImmutableBacking::new(Arc::new(bytes)).map_err(str::to_string)?;
             reader.opaque.insert(id,Arc::new(OpaqueResource::from_record(id,&record.value,backing,0,length,record.crc32)?));
         }
-        let mut artwork=artwork_records::decode_with_layout(&manifest,&mut reader,Some(&self.descriptor.layout)).map_err(|e|e.to_string())?;
+        let mut layout = self.descriptor.layout.clone();
+        if !layout.object_ids().is_empty() {
+            let promoted = artwork_records::editable_vector_ids(&manifest.objects, layout.object_ids(), &mut reader).map_err(|e| e.to_string())?;
+            layout.promote_vectors(&promoted);
+        }
+        let mut artwork=artwork_records::decode_with_layout(&manifest,&mut reader,Some(&layout)).map_err(|e|e.to_string())?;
         let working_selection=self.descriptor.working_selection.as_ref().map(|value|super::selection_records::decode_selection(value,&mut reader)).transpose().map_err(|e|e.to_string())?;
         let slotted=artwork_records::slot_resources(&artwork);
         let extensions=Extensions {records:manifest.objects.iter().filter(|(_,r)|r["ancillary"]==true && !r["type"].as_str().is_some_and(super::manifest::known_object)).map(|(id,r)|(*id,r.clone())).collect(),
@@ -366,7 +368,7 @@ impl TransferReceiver {
         let mut bytes=BTreeSet::new();let mut words=BTreeSet::new();
         for resource in descriptor.resources.values() {match resource {
             VerifiedResource::Bytes{payload,encoded}|VerifiedResource::Code{payload,encoded}|VerifiedResource::Lut{payload,encoded,..}=>{bytes.insert(*payload);if let Some(encoded)=encoded {bytes.insert(encoded.payload);}},
-            VerifiedResource::Tile{payload,..}|VerifiedResource::Vector{payload}|VerifiedResource::Opaque{payload}|VerifiedResource::Coverage{payload:Some(payload)}=>{bytes.insert(*payload);},
+            VerifiedResource::Tile{payload,..}|VerifiedResource::Opaque{payload}|VerifiedResource::Coverage{payload:Some(payload)}=>{bytes.insert(*payload);},
             VerifiedResource::TileRange {..}|VerifiedResource::Coverage{payload:None}=>(),
         }}
         bytes.extend(descriptor.retained_resources.values().copied());
@@ -890,7 +892,7 @@ mod tests {
         assert!(pollster::block_on(TransferReceiver::new(descriptor,ProjectLimits::default())).is_err());
         let mut descriptor=prepared.descriptor().clone();
         let payload=match descriptor.resources.values().next().unwrap() {
-            VerifiedResource::Bytes{payload,..}|VerifiedResource::Code{payload,..}|VerifiedResource::Tile{payload,..}|VerifiedResource::Lut{payload,..}|VerifiedResource::Vector{payload}|VerifiedResource::Opaque{payload}=>*payload,
+            VerifiedResource::Bytes{payload,..}|VerifiedResource::Code{payload,..}|VerifiedResource::Tile{payload,..}|VerifiedResource::Lut{payload,..}|VerifiedResource::Opaque{payload}=>*payload,
             VerifiedResource::Coverage{payload}=>payload.unwrap(),
             VerifiedResource::TileRange {..}=>unreachable!(),
         };

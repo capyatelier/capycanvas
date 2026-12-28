@@ -742,7 +742,11 @@ impl Document {
             if let OccurrenceContent::Vector(layer) = old.content {
                 let map = translation(offsets::checked_sub([0; 2], candidate.scene().layer_origin(Some(*h))).ok_or_else(out_of_range)?).compose(to_canvas64).compose(translation(scene.layer_origin(Some(*h))));
                 let object = candidate.artwork.vectors.get_mut(layer).ok_or(DocumentError::MissingOccurrence(*h))?;
-                *object = object.transformed(map).map_err(CanvasGeometryError::Unsupported)?;
+                *object = if object.needs_fallback() {
+                    object.compose_transform(map).map_err(CanvasGeometryError::Unsupported)?
+                } else {
+                    object.transformed(map).map_err(CanvasGeometryError::Unsupported)?
+                };
             }
             let paint = scene.source_target(*h).filter(|t| matches!(t, SourceTarget::Paint(_)));
             let exact = pixel_map.filter(|_| paint.is_some_and(|t| scene.paint_base(t).is_some()));

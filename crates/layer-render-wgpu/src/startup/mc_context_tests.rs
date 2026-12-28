@@ -143,13 +143,14 @@ fn context_background_is_exactly_the_idle_family_union() {
     fixture(|renderer, document, brush, batch| {
         let shown = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
         let context = PreparationContext { brushes: vec![shown.clone()], ..Default::default() };
-        let mut families: [Needs; 6] = std::array::from_fn(|_| Needs::default());
+        let mut families: [Needs; 7] = std::array::from_fn(|_| Needs::default());
         families[0].sizes(renderer, document, brush, None);
         families[1].brush(renderer, document, &shown, None);
         families[2].transform(renderer);
         families[3].selection_paint(renderer);
         families[4].fill(renderer, Some(document.scene()));
         families[5].regions(renderer, context.regions, false, true, true);
+        families[6].vectors(renderer, false);
         let expected: HashSet<_> = families.iter().flat_map(identities).collect();
         renderer.prepare_context(document, brush, context.clone());
         assert!(demanded(renderer, ANTICIPATED).is_empty());
@@ -166,6 +167,21 @@ fn context_background_is_exactly_the_idle_family_union() {
         renderer.prepare_context(document, brush, context);
         assert_eq!(demanded(renderer, BACKGROUND), expected);
         assert_eq!(compile::tests::queued_recipes(&renderer.context_compilation), count);
+        drop(batch);
+    });
+}
+
+#[test]
+fn idle_warming_ends_with_the_plain_vector_pipelines_and_with_a_vector_layer_the_rich_one() {
+    fixture(|renderer, document, brush, batch| {
+        let vector = &renderer.scene_pipelines.vector;
+        let ([plain, resample], rich) = (vector.pipelines().map(Deferred::identity), vector.pipeline_for(true).identity());
+        let warmed = |renderer: &WgpuRasterizer| compile::tests::ordered_demands(&renderer.context_compilation, BACKGROUND);
+        assert!(warmed(renderer).ends_with(&[plain, resample]));
+        let mut editor = layer_core::Editor::new(document.clone());
+        editor.perform(editor.document().create_vector_layer_edit("Ink", Default::default(), None, 0).unwrap().1).unwrap();
+        renderer.prepare_startup(editor.document(), brush, false).unwrap();
+        assert_eq!(warmed(renderer).last(), Some(&rich));
         drop(batch);
     });
 }

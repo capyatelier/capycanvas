@@ -625,3 +625,43 @@ fn guides_of_one_layer_follow_it_through_groups_deletion_and_merging() {
     let flat = Some(identity(&doc, doc.working.occurrence.unwrap()));
     assert!(doc.rulers().eq([all[0], guide(2, flat), guide(3, flat)]) && doc.scene().occurrence(bottom).is_none());
 }
+
+#[test]
+fn merge_down_keeps_paths_only_when_relative_vector_transform_is_similarity() {
+    use crate::authored::vector::*;
+    let (sin, cos) = (30.0f64.to_radians().sin(), 30.0f64.to_radians().cos());
+    let similarity = Affine64([-2. * cos, -2. * sin, -2. * sin, 2. * cos, 15., -8.]);
+    let stretch = Affine64([2., 0., 0., 1., 0., 0.]);
+    let shear = Affine64([1., 0., 0.5, 1., 0., 0.]);
+    assert!(Affine64::default().is_similarity());
+    assert!(similarity.is_similarity());
+    assert!(!stretch.is_similarity());
+    assert!(!shear.is_similarity());
+    assert!(!Affine64([1., 0., 1., 0., 0., 0.]).is_similarity());
+
+    let line = |id: u64| PathItem::new(
+        ItemId(id),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([20., 30.]), Anchor::corner([80., 30.])], false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(crate::color::RgbColor::BLACK), 4.))])),
+    );
+
+    for (lower_w, upper_w, keeps_paths) in [
+        (similarity, Affine64::default(), true),
+        (stretch, stretch, true),
+        (stretch, Affine64::default(), false),
+        (Affine64::default(), stretch, false),
+        (shear, Affine64::default(), false),
+    ] {
+        let mut doc = document(&[]);
+        let lower_obj = VectorObject::from_records(vec![Record::Path(line(1))]).with_transform(lower_w).unwrap();
+        let upper_obj = VectorObject::from_records(vec![Record::Path(line(2))]).with_transform(upper_w).unwrap();
+        let (lower, edit) = doc.create_vector_layer_edit("Lower", lower_obj, None, 0).unwrap();
+        doc.apply(edit).unwrap();
+        let (upper, edit) = doc.create_vector_layer_edit("Upper", upper_obj, None, 0).unwrap();
+        doc.apply(edit).unwrap();
+        doc.working.occurrence = Some(upper);
+        doc.working.target = None;
+        assert_eq!(doc.vector_merge_down().is_some(), keeps_paths, "{lower_w:?} <- {upper_w:?}");
+        assert_eq!(doc.merge_rasterizes(MergeKind::Down), if keeps_paths { Vec::new() } else { vec![upper, lower] });
+    }
+}

@@ -383,3 +383,31 @@ license = "Zlib OR Apache-2.0 OR MIT"
 path = "LICENSE.md"
 license = "MIT"
 checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[brotli-decompressor.clarify]
+license = "BSD-3-Clause"
+[[brotli-decompressor.clarify.files]]
+path = "LICENSE"
+license = "BSD-3-Clause"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[wuff.clarify]
+license = "MIT"
+[[wuff.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7"
+
+[i_overlay.clarify]
+license = "MIT OR Apache-2.0"
+[[i_overlay.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "260cc580f53a756821a0f35475e2cd6da790f8fed0efc058252fe1bed8f2689e"
+
+[i_key_sort.clarify]
+license = "MIT"
+[[i_key_sort.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "47e00f18b265d350a2860d3899f17dd1c7689b966545e929df8ffa7033f5acdc"

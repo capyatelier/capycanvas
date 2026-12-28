@@ -268,6 +268,18 @@ impl SelectionPixels {
         true
     }
     pub(crate) fn transfer_chunks(&self) -> Option<&[Resource<[u8]>]> { self.package_chunks.get().map(|chunks| chunks.as_ref()) }
+    pub(crate) fn remap_chunk_ids(&self, mut map: impl FnMut(crate::authored::PortableId) -> crate::authored::PortableId) -> Option<Self> {
+        let ids = self.transfer_chunk_ids();
+        let next_ids: Vec<_> = ids.iter().map(|&id| map(id)).collect();
+        if next_ids == ids { return None; }
+        let chunks = self.package_chunks.get().map(|chunks| {
+            chunks.iter().zip(&next_ids).map(|(c, &id)| if c.id() == id { c.clone() } else { c.alias(id) }).collect()
+        });
+        Self::from_verified_words(self.extent, self.bounds, self.byte_coverage, self.words.storage().clone(), next_ids, chunks).ok()
+    }
+    pub(crate) fn transfer_chunk_ids_if_ready(&self) -> Option<&[crate::authored::PortableId]> {
+        (self.package_chunk_ids.get().is_some() || self.package_chunks.get().is_some()).then(|| self.transfer_chunk_ids())
+    }
     pub(crate) fn transfer_chunk_ids(&self) -> &[crate::authored::PortableId] {
         self.package_chunk_ids.get_or_init(|| {
             if let Some(chunks) = self.package_chunks.get() { return chunks.iter().map(Resource::id).collect::<Vec<_>>().into(); }

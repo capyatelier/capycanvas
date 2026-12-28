@@ -267,7 +267,7 @@ fn face_line(id: u64, points: &[[f64; 2]], closed: bool, width: f64) -> PathItem
     PathItem::new(ItemId(id), Arc::new(PathGeometry::new(vec![Subpath::new(&points.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), closed)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(paint(), width))])))
 }
 fn face_at(paths: &[PathItem], point: [f64; 2]) -> VectorFace {
-    vector_face(&paths.iter().map(|path| FaceLine { path, offset: [0.; 2] }).collect::<Vec<_>>(), point, Some(0), &[]).expect("a bounded face")
+    vector_face(&paths.iter().map(|path| FaceLine::translated(path, [0.; 2])).collect::<Vec<_>>(), point, Some(0), &[]).expect("a bounded face")
 }
 fn face_path(face: &VectorFace) -> PathItem {
     let mut path = PathItem::new(ItemId(100_000), Arc::new(face.geometry.clone()), Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint(), unknown: None })])));
@@ -315,7 +315,7 @@ fn vector_face_joins_visible_endpoint_contacts_but_leaves_real_gaps_open() {
     let face = face_at(&make(3.), [50., 50.]);
     assert!(face_path(&face).encloses([50., 50.], 0.001));
     let paths = make(8.);
-    assert!(vector_face(&paths.iter().map(|path| FaceLine { path, offset: [0.; 2] }).collect::<Vec<_>>(), [50., 50.], Some(0), &[]).is_none());
+    assert!(vector_face(&paths.iter().map(|path| FaceLine::translated(path, [0.; 2])).collect::<Vec<_>>(), [50., 50.], Some(0), &[]).is_none());
 }
 
 #[test]
@@ -347,7 +347,7 @@ fn vector_face_keeps_only_outermost_holes_and_selects_the_innermost_face() {
 #[test]
 fn vector_face_doubles_its_window_and_preserves_document_offsets() {
     let square = face_box(1, 0., 1200.);
-    let face = vector_face(&[FaceLine { path: &square, offset: [2000., -300.] }], [2600., 300.], Some(0), &[]).unwrap();
+    let face = vector_face(&[FaceLine::translated(&square, [2000., -300.])], [2600., 300.], Some(0), &[]).unwrap();
     assert_eq!(face.geometry.hull(), [2000., -300., 3200., 900.]);
     assert_eq!(face.boundary, [0].into());
     let paths = [
@@ -370,7 +370,7 @@ fn vector_face_busy_page() {
         let y = 300. + f64::from(i / 50) * 20.;
         face_line(i as u64 + 3, &[[x, y], [x + 10., y + 10.]], false, 2.)
     }));
-    let lines: Vec<_> = paths.iter().map(|path| FaceLine { path, offset: [0.; 2] }).collect();
+    let lines: Vec<_> = paths.iter().map(|path| FaceLine::translated(path, [0.; 2])).collect();
     for (name, point, reach, expected) in [
         ("off_small", [50., 50.], Some(0), Some([0., 0., 100., 100.])),
         ("off_large", [1000., 1400.], Some(0), Some([200., 200., 1800., 1800.])),
@@ -425,7 +425,7 @@ fn vector_faces_enumerates_adjacent_faces_with_the_same_tap_boundaries() {
         face_line(2, &[[100., 0.], [100., 100.]], false, 2.),
         face_line(3, &[[200., 0.], [200., 100.]], false, 2.),
     ];
-    let lines = paths.iter().map(|path| FaceLine { path, offset: [20., -10.] }).collect::<Vec<_>>();
+    let lines = paths.iter().map(|path| FaceLine::translated(path, [20., -10.])).collect::<Vec<_>>();
     let faces = vector_faces(&lines, [0., -20., 340., 110.]);
     assert_eq!(faces.len(), 3);
     for x in [70., 170., 270.] {
@@ -443,7 +443,7 @@ fn vector_faces_enumerates_adjacent_faces_with_the_same_tap_boundaries() {
 #[test]
 fn vector_faces_enumerates_nested_faces_with_only_their_immediate_holes() {
     let paths = [face_box(1, 0., 200.), face_box(2, 50., 150.), face_box(3, 75., 125.)];
-    let lines = paths.iter().map(|path| FaceLine { path, offset: [0.; 2] }).collect::<Vec<_>>();
+    let lines = paths.iter().map(|path| FaceLine::translated(path, [0.; 2])).collect::<Vec<_>>();
     let faces = vector_faces(&lines, [-10., -10., 210., 210.]);
     assert_eq!(faces.len(), 3);
     for (point, holes) in [([25., 25.], 1), ([60., 60.], 1), ([100., 100.], 0)] {
@@ -463,7 +463,7 @@ fn gappy_face(gap: f64, angle: f64) -> PathItem {
     face_line(1, &points, false, 2.)
 }
 fn reached_face(paths: &[PathItem], point: [f64; 2], reach: Option<u32>) -> Option<VectorFace> {
-    vector_face(&paths.iter().map(|path| FaceLine { path, offset: [0.; 2] }).collect::<Vec<_>>(), point, reach, &[])
+    vector_face(&paths.iter().map(|path| FaceLine::translated(path, [0.; 2])).collect::<Vec<_>>(), point, reach, &[])
 }
 
 #[test]
@@ -492,7 +492,7 @@ fn vector_seal_choice_is_monotone_in_reach() {
 #[test]
 fn vector_auto_closes_a_gappy_shape_inside_a_closed_frame_like_raster() {
     let frame=face_box(1,0.,300.);let shape=gappy_face(10.,0.);
-    let lines=[FaceLine {path:&frame,offset:[0.;2]},FaceLine {path:&shape,offset:[100.;2]}];
+    let lines=[FaceLine::translated(&frame,[0.;2]),FaceLine::translated(&shape,[100.;2])];
     let auto=vector_face(&lines,[150.;2],None,&[]).unwrap();
     assert_eq!(auto.geometry.hull(),[100.,100.,200.,200.]);
     let off=vector_face(&lines,[150.;2],Some(0),&[]).unwrap();
@@ -545,7 +545,7 @@ fn vector_seals_pair_facing_ends_once_and_keep_enclosure_enumeration_open() {
     assert_eq!(face.geometry.subpaths().len(), 1);
     assert_eq!(face.geometry.subpaths()[0].len(), 6);
     assert_eq!(face.boundary, [0].into());
-    let lines = [FaceLine { path: &paths[0], offset: [0.; 2] }];
+    let lines = [FaceLine::translated(&paths[0], [0.; 2])];
     assert_eq!(face.reach,16);
     assert_eq!(face.seals.len(),1);
     assert_eq!(face.seals,vector_face(&lines,[50.;2],Some(16),&[]).unwrap().seals);
@@ -554,7 +554,7 @@ fn vector_seals_pair_facing_ends_once_and_keep_enclosure_enumeration_open() {
     assert!(vector_face(&lines,[50.;2],Some(16),&[seal]).is_none());
     assert!(vector_face(&lines,[50.;2],Some(16),&[(seal.0,seal.1,!seal.2)]).is_none());
     let other=gappy_face(10.,0.);
-    let lines=[FaceLine {path:&paths[0],offset:[0.;2]},FaceLine {path:&other,offset:[300.,0.]}];
+    let lines=[FaceLine::translated(&paths[0],[0.;2]),FaceLine::translated(&other,[300.,0.])];
     let unrelated=vector_face(&lines,[350.,50.],Some(16),&[]).unwrap().seals[0].2;
     let unchanged=vector_face(&lines,[50.;2],Some(16),&[unrelated]).unwrap();
     assert_eq!(unchanged.geometry,face.geometry);

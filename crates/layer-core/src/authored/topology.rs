@@ -154,6 +154,7 @@ impl GraphShape {
                 }
                 Shape::Paint { image:Some(image) } => {expect(*image,|s|matches!(s,Shape::Image));dependencies.push(*image);}
                 Shape::ImageObject { image } => {expect(*image,|s|matches!(s,Shape::Image));dependencies.push(*image);}
+                Shape::VectorObject { fallback: Some(image) } => { expect(*image, |s| matches!(s, Shape::Image)); dependencies.push(*image); }
                 Shape::Output { composition } => {
                     expect(*composition, |s| matches!(s, Shape::Composition { .. }));
                     if *composition != root { reasons.insert("Output has an independent composition"); }

@@ -4,34 +4,71 @@ use super::{ImmutableBacking, MAX_RANGE_BYTES, manifest::{Manifest, decimal_u64}
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::{OpaqueResource, PortableId, Resource, ResourceEncoding, EncodedBytes, EncodedIntegrity, vector::{Slot, VectorChunk, VectorObject}}, color::{PixelDescriptor, SampleType, TransferEncoding, AlphaAssociation, ColorProfile}, raster::{TileBlob}, Lut3d};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+pub(crate) enum VectorFault { Content(String), Picture(String), Package(DecodeError) }
+impl VectorFault {
+    pub(crate) fn from_content(err: DecodeError) -> Self {
+        match err { DecodeError::Invalid(m) => Self::Content(m), DecodeError::Unsupported(m) => Self::Picture(m), other => Self::Package(other) }
+    }
+    pub(crate) fn from_check(err: crate::authored::text::CheckError) -> Self {
+        if err.outcome == crate::authored::text::CheckOutcome::Invalid { Self::Content(err.message.into()) } else { Self::Picture(err.message.into()) }
+    }
+    pub(crate) fn into_decode_error(self) -> DecodeError {
+        match self { Self::Content(m) => DecodeError::Invalid(m), Self::Picture(m) => DecodeError::Unsupported(m), Self::Package(e) => e }
+    }
+}
 
 pub(crate) const WRAPPERS: [&str; 2] = ["capy.lz4-bytes/1", "capy.deflate-bytes/1"];
-pub(crate) fn stored_decode_bound(record:&Value)->DecodeResult<Option<usize>> {
-    if !super::manifest::resource_supported(record)? {return Ok(None);}
-    let limit=match record["type"].as_str() {
-        Some("capy.icc/1")=>crate::color::source::MAX_PROFILE_BYTES,
-        Some("capy.wgsl/1")=>4*1024*1024,
-        Some("capy.lut3d/1")=>(Lut3d::MAX_SIZE as usize).pow(3)*12,
-        Some("capy.vector-items/1")=>super::vector_records::MAX_CHUNK_BYTES,
-        Some("capy.photo-metadata/1")=>crate::PhotoMetadata::MAX_BYTES,
-        Some("capy.selection-coverage/1")=>65536,
-        Some("capy.raster-tile/1")=>parse_descriptor(&record["data"])?.byte_len([TILE_SIZE;2]).ok_or("Invalid tile descriptor")?,
-        _=>return Ok(None),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourcePlan {
+    Deferred,
+    Load { decoded_limit: usize, stored_limit: u64 },
+    Opaque,
+}
+enum TextAdmission { Load { stored_limit: u64 }, OverLimit, Unsupported }
+fn text_admission(record: &Value, limit: usize) -> DecodeResult<TextAdmission> {
+    if !super::manifest::resource_supported(record)? { return Ok(TextAdmission::Unsupported); }
+    let encoding = record["encoding"].as_str().ok_or("Missing resource encoding")?;
+    let wrapped = WRAPPERS.contains(&encoding);
+    if !wrapped && encoding != "raw" { return Ok(TextAdmission::Unsupported); }
+    let encoded = decimal_u64(&record["bytes"])?;
+    let decoded = if wrapped { decimal_u64(&record["data"]["decoded_bytes"])? } else { encoded };
+    let stored_limit = if wrapped { crate::authored::text::max_compressed_text_bytes(decoded) } else { decoded };
+    if decoded > limit as u64 || encoded > stored_limit { return Ok(TextAdmission::OverLimit); }
+    Ok(TextAdmission::Load { stored_limit })
+}
+pub(crate) fn resource_plan(record: &Value) -> DecodeResult<ResourcePlan> {
+    let kind = record["type"].as_str().unwrap_or("");
+    if matches!(kind, "capy.text-story/1" | "capy.text-result/1") {
+        let limit = if kind == "capy.text-story/1" { crate::authored::text::MAX_STORY_BYTES } else { crate::authored::text::MAX_RESULT_BYTES };
+        return Ok(match text_admission(record, limit)? {
+            TextAdmission::Load { stored_limit, .. } => ResourcePlan::Load { decoded_limit: limit, stored_limit },
+            TextAdmission::OverLimit | TextAdmission::Unsupported => ResourcePlan::Opaque,
+        });
+    }
+    if !super::manifest::resource_supported(record)? { return Ok(ResourcePlan::Deferred); }
+    let limit = match kind {
+        "capy.icc/1" => crate::color::source::MAX_PROFILE_BYTES,
+        "capy.wgsl/1" => 4 * 1024 * 1024,
+        "capy.lut3d/1" => (Lut3d::MAX_SIZE as usize).pow(3) * 12,
+        "capy.vector-items/1" => super::vector_records::MAX_CHUNK_BYTES,
+        "capy.photo-metadata/1" => crate::PhotoMetadata::MAX_BYTES,
+        "capy.selection-coverage/1" => 65536,
+        "capy.raster-tile/1" => parse_descriptor(&record["data"])?.byte_len([TILE_SIZE; 2]).ok_or("Invalid tile descriptor")?,
+        _ => return Ok(ResourcePlan::Deferred),
     };
-    let encoded=decimal_u64(&record["bytes"])?;
-    let decoded=if WRAPPERS.contains(&record["encoding"].as_str().unwrap()) {decimal_u64(&record["data"]["decoded_bytes"])?}else {encoded};
-    let tile_or_coverage=matches!(record["type"].as_str(),Some("capy.raster-tile/1"|"capy.selection-coverage/1"));
-    if !tile_or_coverage && decoded>limit as u64 {return Err(DecodeError::Unsupported("Resource exceeds decoded size admission".into()));}
-    if encoded>lz4_flex::block::get_maximum_output_size(limit) as u64 {return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into()));}
-    Ok(Some(limit))
+    let encoded = decimal_u64(&record["bytes"])?;
+    let decoded = if WRAPPERS.contains(&record["encoding"].as_str().unwrap_or("")) { decimal_u64(&record["data"]["decoded_bytes"])? } else { encoded };
+    let tile_or_coverage = matches!(kind, "capy.raster-tile/1" | "capy.selection-coverage/1");
+    if !tile_or_coverage && decoded > limit as u64 { return Err(DecodeError::Unsupported("Resource exceeds decoded size admission".into())); }
+    let stored_limit = lz4_flex::block::get_maximum_output_size(limit) as u64;
+    if encoded > stored_limit { return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into())); }
+    Ok(ResourcePlan::Load { decoded_limit: limit, stored_limit })
 }
 pub fn reference(id: PortableId) -> Value { json!({"ref":id}) }
 pub fn reference_id(value: &Value) -> DecodeResult<PortableId> {
     values::string(values::required(values::object(value, &["ref"])?, "ref")?)?.parse().map_err(DecodeError::from)
-}
-fn encode_vector(chunk: &Resource<VectorChunk>) -> &EncodedBytes {
-    chunk.encoded(|data| { let raw: Arc<[u8]> = super::vector_records::encode_chunk(data).into(); compress(&raw, || raw.clone()) })
 }
 fn compress(bytes: &[u8], raw: impl FnOnce() -> Arc<[u8]>) -> EncodedBytes {
     let compressed = lz4_flex::block::compress(bytes);
@@ -40,18 +77,24 @@ fn compress(bytes: &[u8], raw: impl FnOnce() -> Arc<[u8]>) -> EncodedBytes {
 }
 
 #[derive(Clone, Debug)]
-pub enum Payload { Tile(Arc<TileBlob>), Bytes(Resource<[u8]>), Code(Resource<str>), Encoded(Resource<[u8]>), Vector(Resource<VectorChunk>), Opaque(Arc<crate::authored::OpaqueResource>) }
+pub enum Payload { Tile(Arc<TileBlob>), Bytes(Resource<[u8]>), Code(Resource<str>), Encoded(Resource<[u8]>), Opaque(Arc<crate::authored::OpaqueResource>) }
 impl Payload {
-    pub fn id(&self) -> PortableId { match self { Self::Tile(tile) => tile.resource_id(), Self::Bytes(bytes) | Self::Encoded(bytes) => bytes.id(), Self::Code(code) => code.id(), Self::Vector(chunk) => chunk.id(), Self::Opaque(resource) => resource.id } }
+    pub fn id(&self) -> PortableId { match self { Self::Tile(tile) => tile.resource_id(), Self::Bytes(bytes) | Self::Encoded(bytes) => bytes.id(), Self::Code(code) => code.id(), Self::Opaque(resource) => resource.id } }
     pub fn same_owner(&self, other: &Self) -> bool { match (self, other) {
         (Self::Tile(a),Self::Tile(b)) => Arc::ptr_eq(&a.compressed,&b.compressed), (Self::Bytes(a),Self::Bytes(b)) | (Self::Encoded(a),Self::Encoded(b)) => a.same_owner(b),
-        (Self::Code(a),Self::Code(b)) => a.same_owner(b), (Self::Vector(a),Self::Vector(b)) => a.same_owner(b), (Self::Opaque(a),Self::Opaque(b)) => Arc::ptr_eq(a,b), _ => false,
+        (Self::Code(a),Self::Code(b)) => a.same_owner(b), (Self::Opaque(a),Self::Opaque(b)) => Arc::ptr_eq(a,b), _ => false,
     } }
-    fn reconcile(&self, incoming: &Self, transfer: bool) -> Result<bool, &'static str> {
-        fn encoded_compatible(before: Option<&EncodedBytes>, after: Option<&EncodedBytes>, error: &'static str) -> Result<bool, &'static str> {
+    pub(crate) fn reconcile(&self, incoming: &Self, transfer: bool) -> Result<bool, &'static str> {
+        fn matches_default_encoding(raw: &[u8], enc: &EncodedBytes) -> bool {
+            if enc.encoding == ResourceEncoding::Deflate { return false; }
+            let default = compress(raw, || Arc::from(raw));
+            default.encoding == enc.encoding && default.bytes == enc.bytes
+        }
+        fn encoded_compatible(raw: &[u8], before: Option<&EncodedBytes>, after: Option<&EncodedBytes>, error: &'static str) -> Result<bool, &'static str> {
             match (before, after) {
                 (Some(before), Some(after)) if before.encoding != after.encoding || before.bytes != after.bytes => Err(error),
-                (None, Some(_)) => Ok(true),
+                (None, Some(after)) => if matches_default_encoding(raw, after) { Ok(true) } else { Err(error) },
+                (Some(before), None) => if matches_default_encoding(raw, before) { Ok(false) } else { Err(error) },
                 _ => Ok(false),
             }
         }
@@ -63,11 +106,11 @@ impl Payload {
             }
             (Self::Bytes(before), Self::Bytes(after)) => {
                 if before.as_ref() != after.as_ref() { return Err("resource bytes differ"); }
-                encoded_compatible(before.encoded_if_ready(), after.encoded_if_ready(), "encoded resource bytes differ")
+                encoded_compatible(before, before.encoded_if_ready(), after.encoded_if_ready(), "encoded resource bytes differ")
             }
             (Self::Code(before), Self::Code(after)) => {
                 if before.as_ref() != after.as_ref() { return Err("shader bytes differ"); }
-                encoded_compatible(before.encoded_if_ready(), after.encoded_if_ready(), "encoded shader bytes differ")
+                encoded_compatible(before.as_bytes(), before.encoded_if_ready(), after.encoded_if_ready(), "encoded shader bytes differ")
             }
             (Self::Encoded(before), Self::Encoded(after)) => {
                 if transfer {
@@ -76,10 +119,6 @@ impl Payload {
                 }
                 if before.as_ref() != after.as_ref() { return Err("encoded bytes differ"); }
                 Ok(false)
-            }
-            (Self::Vector(before), Self::Vector(after)) => {
-                if before.as_ref() != after.as_ref() { return Err("vector records differ"); }
-                encoded_compatible(before.encoded_if_ready(), after.encoded_if_ready(), "encoded vector bytes differ")
             }
             (Self::Opaque(before), Self::Opaque(after)) => {
                 if !before.same_content(after) { return Err("opaque resource differs"); }
@@ -91,7 +130,7 @@ impl Payload {
     pub(crate) fn weak_owner(&self)->std::sync::Weak<dyn Send+Sync> {
         match self {
             Self::Tile(tile)=>{let owner:Arc<dyn Send+Sync>=tile.compressed.clone();Arc::downgrade(&owner)},
-            Self::Bytes(value)|Self::Encoded(value)=>value.weak_owner(),Self::Code(value)=>value.weak_owner(),Self::Vector(value)=>value.weak_owner(),
+            Self::Bytes(value)|Self::Encoded(value)=>value.weak_owner(),Self::Code(value)=>value.weak_owner(),
             Self::Opaque(value)=>{let owner:Arc<dyn Send+Sync>=value.clone();Arc::downgrade(&owner)},
         }
     }
@@ -108,10 +147,6 @@ impl Payload {
                 let encoded=code.encoded(|data|compress(data.as_bytes(),||Arc::from(data.as_bytes())));
                 Ok((encoded.encoding,code.encoded_integrity(cancelled,||Ok(encoded.bytes.clone()))?))
             },
-            Self::Vector(chunk)=>{
-                let encoded=encode_vector(chunk);
-                Ok((encoded.encoding,chunk.encoded_integrity(cancelled,||Ok(encoded.bytes.clone()))?))
-            },
         }
     }
     fn digest(&self,cancelled:&AtomicBool)->Result<[u8;32],String> {
@@ -120,7 +155,6 @@ impl Payload {
             Self::Tile(tile)=>tile.compressed.digest(cancelled),
             Self::Bytes(bytes)|Self::Encoded(bytes)=>bytes.encoded_digest(cancelled,||Ok(self.encoded()?.bytes)),
             Self::Code(code)=>code.encoded_digest(cancelled,||Ok(self.encoded()?.bytes)),
-            Self::Vector(chunk)=>chunk.encoded_digest(cancelled,||Ok(self.encoded()?.bytes)),
         }
     }
     pub fn encoded(&self) -> Result<EncodedBytes, String> { Ok(match self {
@@ -135,7 +169,6 @@ impl Payload {
         Self::Encoded(bytes) => EncodedBytes { encoding:ResourceEncoding::Raw, bytes:bytes.storage().clone() },
         Self::Bytes(bytes) => bytes.encoded(|data| compress(data, || bytes.storage().clone())).clone(),
         Self::Code(code) => code.encoded(|data| compress(data.as_bytes(), || Arc::from(data.as_bytes()))).clone(),
-        Self::Vector(chunk) => encode_vector(chunk).clone(),
     }) }
 }
 pub(crate) trait ResourceInput {
@@ -179,15 +212,17 @@ impl ResourceEntry {
     pub(crate) fn store_record(&self,cancelled:&AtomicBool)->Result<(Value,EncodedIntegrity),String> {
         let (encoded,integrity)=self.payload.prepared(cancelled)?;
         let mut data=self.data.clone();
-        let encoding=if encoded==ResourceEncoding::Lz4 {
-            let length=match &self.payload {
-                Payload::Bytes(bytes)=>bytes.len(),Payload::Code(code)=>code.len(),
-                Payload::Vector(chunk)=>chunk.encoded_len().ok_or("Missing vector chunk length")?,
-                _=>return Err("Invalid resource compression owner".into()),
-            };
-            data.as_object_mut().ok_or("Invalid resource descriptor")?.insert("decoded_bytes".into(),length.to_string().into());
-            "capy.lz4-bytes/1"
-        }else {self.raw_encoding};
+        let encoding=match encoded {
+            ResourceEncoding::Lz4 | ResourceEncoding::Deflate => {
+                let length=match &self.payload {
+                    Payload::Bytes(bytes)=>bytes.len(),Payload::Code(code)=>code.len(),
+                    _=>return Err("Invalid resource compression owner".into()),
+                };
+                data.as_object_mut().ok_or("Invalid resource descriptor")?.insert("decoded_bytes".into(),length.to_string().into());
+                if encoded==ResourceEncoding::Lz4 {"capy.lz4-bytes/1"} else {"capy.deflate-bytes/1"}
+            }
+            ResourceEncoding::Raw => self.raw_encoding,
+        };
         Ok((json!({"id":self.payload.id(),"type":self.kind,"data":data,"encoding":encoding,
             "bytes":integrity.bytes.to_string(),"crc32":format!("{:08x}",integrity.crc32)}),integrity))
     }
@@ -198,16 +233,44 @@ pub struct ResourceInventory {
     pub(crate) stored_bytes: usize,
     pub(crate) transfer: bool,
     pub(crate) private: bool,
+    pub(crate) metadata_only: bool,
     pub(crate) images: BTreeMap<PortableId, Value>,
     pub(crate) transfer_selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>,
     pub(crate) selection_chunks: BTreeMap<PortableId, (usize, crate::SelectionPixels)>,
+    pub(crate) admission_vectors: BTreeMap<usize, Resource<[u8]>>,
     pub(crate) opaque: BTreeMap<PortableId, Arc<OpaqueResource>>,
 }
 impl ResourceInventory {
     pub(crate) fn for_transfer() -> Self { Self { transfer: true, private: true, ..Default::default() } }
+    pub(crate) fn for_admission() -> Self { Self { transfer: true, private: true, metadata_only: true, ..Default::default() } }
+    pub(crate) fn entry_compatible(&self, entry: &ResourceEntry) -> bool {
+        let id = entry.payload.id();
+        !self.images.contains_key(&id)
+            && self.selection_chunks.get(&id).is_none_or(|(i, p)| Self::chunk_matches_entry(*i, p, entry))
+            && self.entries.get(&id).is_none_or(|prev| prev.kind == entry.kind && prev.data == entry.data && prev.raw_encoding == entry.raw_encoding
+                && match (&prev.payload, &entry.payload) {
+                    (Payload::Tile(a), Payload::Tile(b)) => a.same_bytes(b, true),
+                    (Payload::Opaque(a), Payload::Opaque(b)) => a.same_stored_bytes(b),
+                    _ => prev.payload.reconcile(&entry.payload, self.transfer).is_ok(),
+                })
+    }
+    pub(crate) fn selection_chunk_compatible(&self, id: PortableId, index: usize, pixels: &crate::SelectionPixels) -> bool {
+        !self.images.contains_key(&id) && !self.opaque.contains_key(&id)
+            && self.selection_chunks.get(&id).is_none_or(|(pi, p)| *pi == index && p.same_chunk_words(pixels, index)
+                && ((p.transfer_chunks().is_none() && pixels.transfer_chunks().is_none()) || p.package_chunks().ok().zip(pixels.package_chunks().ok()).is_some_and(|(a, b)| a[index].as_ref() == b[index].as_ref())))
+            && self.entries.get(&id).is_none_or(|e| Self::chunk_matches_entry(index, pixels, e))
+    }
+    fn chunk_matches_entry(index: usize, pixels: &crate::SelectionPixels, entry: &ResourceEntry) -> bool {
+        entry.kind == "capy.selection-coverage/1" && entry.raw_encoding == "capy.lz4-coverage/1"
+            && entry.data == super::selection_records::chunk_descriptor(pixels.extent(), pixels.bounds(), pixels.coverage_format() == 2, index)
+            && matches!(&entry.payload, Payload::Encoded(b) if pixels.package_chunks().is_ok_and(|c| c[index].as_ref() == b.as_ref()))
+    }
+    pub(crate) fn opaque_matches_entry_bytes(&self, resource: &crate::authored::OpaqueResource, entry: &ResourceEntry) -> bool {
+        self.opaque_matches_entry(resource, entry, true).is_ok()
+    }
     pub fn insert(&mut self, entry: ResourceEntry) -> Result<Value, String> {
         let id = entry.payload.id();
-        if self.images.contains_key(&id) || self.opaque.contains_key(&id) {return Err("Object and resource identities overlap".into());}
+        if self.images.contains_key(&id) {return Err("Object and resource identities overlap".into());}
         let conflict=|reason:&str|format!("Conflicting immutable resource identity {id} ({}): {reason}",entry.kind);
         if let Some((index, pixels)) = self.selection_chunks.get(&id) {
             let expected = super::selection_records::chunk_descriptor(pixels.extent(), pixels.bounds(), pixels.coverage_format() == 2, *index);
@@ -265,8 +328,10 @@ impl ResourceInventory {
     pub(crate) fn slot(&mut self, slot: &Slot) -> Result<Value, String> {
         match slot {
             Slot::Image(image) => super::artwork_records::encode_image(image, self),
+            Slot::TextStory(bytes) => self.bytes("capy.text-story/1", bytes, json!({})),
+            Slot::TextResult(bytes) => self.bytes("capy.text-result/1", bytes, json!({})),
             Slot::Resource(resource) => {
-                if self.entries.contains_key(&resource.id) || self.selection_chunks.contains_key(&resource.id) || self.images.contains_key(&resource.id) {return Err("Object and resource identities overlap".into());}
+                if self.selection_chunks.contains_key(&resource.id) || self.images.contains_key(&resource.id) {return Err("Object and resource identities overlap".into());}
                 if let Some(previous) = self.opaque.get(&resource.id) {
                     if !previous.same_content(resource) { return Err("Conflicting slot resource identity".into()); }
                 } else {
@@ -276,9 +341,27 @@ impl ResourceInventory {
             }
         }
     }
+    pub(crate) fn validate_opaque(&self) -> Result<(), String> {
+        for (id, resource) in &self.opaque {
+            if self.selection_chunks.contains_key(id) || self.images.contains_key(id) {
+                return Err("Object and resource identities overlap".into());
+            }
+            if let Some(entry) = self.entries.get(id) {
+                self.opaque_matches_entry(resource, entry, false)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn with_opaque(&self, retained: impl IntoIterator<Item = Arc<OpaqueResource>>) -> Result<Vec<Arc<OpaqueResource>>, String> {
+        self.validate_opaque()?;
         let mut all = self.opaque.clone();
         for resource in retained {
+            if self.selection_chunks.contains_key(&resource.id) || self.images.contains_key(&resource.id) {
+                return Err("Object and resource identities overlap".into());
+            }
+            if let Some(entry) = self.entries.get(&resource.id) {
+                self.opaque_matches_entry(&resource, entry, false)?;
+            }
             if let Some(previous) = all.get(&resource.id) {
                 if !previous.same_content(&resource) { return Err("Conflicting opaque resource identity".into()); }
             } else {
@@ -298,7 +381,14 @@ impl ResourceInventory {
         self.insert(ResourceEntry { kind:"capy.vector-items/1", data, raw_encoding:"capy.vector-records/1", payload:Payload::Bytes(bytes.clone()) })
     }
     pub fn vector_chunk(&mut self, chunk: &Resource<VectorChunk>) -> Result<Value, String> {
-        self.insert(ResourceEntry { kind:"capy.vector-items/1", data:json!({"records":chunk.records().len()}), raw_encoding:"capy.vector-records/1", payload:Payload::Vector(chunk.clone()) })
+        let bytes = if self.metadata_only {
+            chunk.wire_bytes_if_ready(chunk.id()).unwrap_or_else(|| {
+                self.admission_vectors.entry(chunk.owner_identity()).or_insert_with(|| Resource::with_id(chunk.id(), Arc::from([]))).alias(chunk.id())
+            })
+        } else {
+            chunk.wire_bytes(chunk.id())
+        };
+        self.vector_bytes(&bytes, json!({"records":chunk.records().len()}))
     }
     pub fn tile(&mut self, tile: Arc<TileBlob>) -> Result<Value, String> {
         let id = tile.resource_id();
@@ -306,16 +396,64 @@ impl ResourceInventory {
         let data = encode_descriptor(tile.descriptor)?;
         self.insert(ResourceEntry { kind:"capy.raster-tile/1", data, raw_encoding:"capy.lz4-tile/1", payload:Payload::Tile(tile) })
     }
+    fn opaque_matches_entry(&self, resource: &crate::authored::OpaqueResource, entry: &ResourceEntry, exact_bytes: bool) -> Result<(), String> {
+        let err = || "Opaque resource conflicts with authored resource".to_string();
+        let mut data = resource.data.clone();
+        let wrapped = WRAPPERS.contains(&resource.encoding.as_ref());
+        let decoded_bytes = wrapped.then(|| {
+            data.as_object_mut().ok_or("Invalid wrapped resource descriptor")
+                .map(|m| m.remove("decoded_bytes").and_then(|v| decimal_u64(&v).ok()))
+        }).transpose()?.flatten();
+        if resource.kind.as_ref() != entry.kind || data != entry.data || !resource.extra_fields.is_empty()
+            || (resource.encoding.as_ref() != entry.raw_encoding && !wrapped)
+        { return Err(err()); }
+        if !exact_bytes && self.metadata_only && matches!(&entry.payload, Payload::Bytes(b) if b.is_empty()) { return Ok(()); }
+        let op_bytes = if exact_bytes && !matches!(&entry.payload, Payload::Opaque(_) | Payload::Tile(_)) {
+            Some(resource.memory_slice().ok_or("Opaque resource bytes are not in memory")?)
+        } else { None };
+        let check_bytes = |raw: &[u8], encoded: Option<&EncodedBytes>, integrity: Option<EncodedIntegrity>| -> Result<(), String> {
+            if wrapped && decoded_bytes != Some(raw.len() as u64) { return Err(err()); }
+            let owned;
+            let (enc, crc) = match encoded {
+                Some(enc) => (enc, integrity.map_or_else(|| crc32fast::hash(&enc.bytes), |i| i.crc32)),
+                None => {
+                    if resource.encoding.as_ref() == "capy.deflate-bytes/1" { return Err(err()); }
+                    owned = compress(raw, || Arc::from(raw));
+                    (&owned, crc32fast::hash(&owned.bytes))
+                }
+            };
+            let expected_enc = match enc.encoding {
+                ResourceEncoding::Raw => entry.raw_encoding,
+                ResourceEncoding::Lz4 => "capy.lz4-bytes/1",
+                ResourceEncoding::Deflate => "capy.deflate-bytes/1",
+            };
+            if resource.encoding.as_ref() != expected_enc || enc.bytes.len() as u64 != resource.length
+                || crc != resource.crc32 || op_bytes.is_some_and(|op| enc.bytes.as_ref() != op)
+            { return Err(err()); }
+            Ok(())
+        };
+        match &entry.payload {
+            Payload::Bytes(b) => check_bytes(b, b.encoded_if_ready(), b.encoded_integrity_if_ready())?,
+            Payload::Code(c) => check_bytes(c.as_bytes(), c.encoded_if_ready(), c.encoded_integrity_if_ready())?,
+            Payload::Encoded(b) => if b.len() as u64 != resource.length
+                || b.encoded_integrity_if_ready().map_or_else(|| crc32fast::hash(b), |i| i.crc32) != resource.crc32
+                || op_bytes.is_some_and(|op| b.as_ref() != op)
+            { return Err(err()); }
+            Payload::Tile(tile) => if exact_bytes {
+                if !tile.compressed.matches_opaque(resource) { return Err(err()); }
+            } else if let Some(i) = tile.compressed.known_integrity().or_else(|| tile.compressed.filtered_integrity())
+                && (i.bytes != resource.length || i.crc32 != resource.crc32)
+            { return Err(err()); }
+            Payload::Opaque(prev) => if !(if exact_bytes { prev.same_stored_bytes(resource) } else { prev.same_content(resource) }) { return Err(err()); }
+        }
+        Ok(())
+    }
     pub(crate) fn validate_opaque_alias(&self,resource:&crate::authored::OpaqueResource)->Result<bool,String> {
         let Some(entry)=self.entries.get(&resource.id) else {
             if self.selection_chunks.contains_key(&resource.id) {return Err("Conflicting immutable preserved resource identity".into());}
             return Ok(false);
         };
-        let mut data=resource.data.clone();
-        let wrapped=WRAPPERS.contains(&resource.encoding.as_ref());
-        if wrapped {data.as_object_mut().ok_or("Invalid wrapped resource descriptor")?.remove("decoded_bytes");}
-        if resource.kind.as_ref()!=entry.kind || data!=entry.data || !resource.extra_fields.is_empty()
-            || (resource.encoding.as_ref()!=entry.raw_encoding && !wrapped) {return Err("Opaque resource conflicts with authored resource".into());}
+        self.opaque_matches_entry(resource, entry, false)?;
         Ok(true)
     }
     pub fn prepare(&self,cancelled:&AtomicBool)->Result<PreparedResources,String> {super::archive::ready(self.prepare_using::<ReadyResources>(cancelled))}
@@ -331,12 +469,15 @@ impl ResourceInventory {
             if cancelled.load(Ordering::Relaxed) { return Err("Package operation cancelled".into()); }
             let (encoded,integrity) = I::prepared(&entry.payload,cancelled).await?;
             let mut data = entry.data.clone();
-            let encoding = if encoded == ResourceEncoding::Lz4 {
-                let decoded = match &entry.payload { Payload::Bytes(bytes) => bytes.len(), Payload::Code(code) => code.len(),
-                    Payload::Vector(chunk) => chunk.encoded_len().ok_or("Missing vector chunk length")?, _ => return Err("Invalid resource compression owner".into()) };
-                data.as_object_mut().ok_or("Invalid resource descriptor")?.insert("decoded_bytes".into(), decoded.to_string().into());
-                "capy.lz4-bytes/1"
-            } else { entry.raw_encoding };
+            let encoding = match encoded {
+                ResourceEncoding::Lz4 | ResourceEncoding::Deflate => {
+                    let decoded = match &entry.payload { Payload::Bytes(bytes) => bytes.len(), Payload::Code(code) => code.len(),
+                        _ => return Err("Invalid resource compression owner".into()) };
+                    data.as_object_mut().ok_or("Invalid resource descriptor")?.insert("decoded_bytes".into(), decoded.to_string().into());
+                    if encoded == ResourceEncoding::Lz4 { "capy.lz4-bytes/1" } else { "capy.deflate-bytes/1" }
+                }
+                ResourceEncoding::Raw => entry.raw_encoding,
+            };
             let EncodedIntegrity {bytes,crc32:crc}=integrity;
             let mut alias = None;
             match candidates.entry((bytes,crc)) {
@@ -473,11 +614,15 @@ pub struct ResourceReader<'a> {
     pub(crate) selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>,
     pub(crate) images: BTreeMap<PortableId, (Value, crate::authored::Image)>,
     pub(crate) programs: BTreeMap<Vec<u8>, Arc<crate::EffectProgram>>,
-    pub(crate) vectors: BTreeMap<PortableId, (u32, u32, usize, u64, Resource<VectorChunk>)>,
+    pub(crate) vectors: VectorChunkCache,
     pub(crate) opaque: BTreeMap<PortableId, Arc<OpaqueResource>>,
+    pub(crate) text_cache: super::text_frame::TextParseCache,
     package:super::PackageLease,
     prepared:BTreeMap<PortableId,Arc<[u8]>>,prepared_bytes:u64,
 }
+type VectorChunkCache = BTreeMap<(PortableId, Vec<bool>), (Vec<bool>, u64, bool, Resource<VectorChunk>)>;
+type DecodedVectorAnchor = (super::vector_records::DecodedAnchor, Option<Resource<[u8]>>);
+
 #[derive(Default)]
 pub(crate) struct ResourceCache {
     pub(crate) admission: Option<crate::MemoryReservation>,
@@ -486,8 +631,9 @@ pub(crate) struct ResourceCache {
     aliases: BTreeMap<(usize,u64,u64), (PortableId,Value)>, rasters: BTreeMap<PortableId, crate::raster::RasterTile>,
     selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>, images: BTreeMap<PortableId, (Value, crate::authored::Image)>,
     programs: BTreeMap<Vec<u8>, Arc<crate::EffectProgram>>,
-    vectors: BTreeMap<PortableId, (u32, u32, usize, u64, Resource<VectorChunk>)>,
+    vectors: VectorChunkCache,
     opaque: BTreeMap<PortableId, Arc<OpaqueResource>>,
+    text_cache: super::text_frame::TextParseCache,
 }
 impl<'a> ResourceReader<'a> {
     pub fn new(manifest: &'a Manifest, backing: &'a ImmutableBacking, cancelled: &'a AtomicBool, limits: crate::ProjectLimits) -> Self {
@@ -495,14 +641,14 @@ impl<'a> ResourceReader<'a> {
     }
     pub(crate) fn with_budget(manifest: &'a Manifest, backing: &'a ImmutableBacking, cancelled: &'a AtomicBool, limits: crate::ProjectLimits, budget: crate::MemoryBudget) -> Self {
         Self {admission:budget.admit_import(0),package:super::PackageLease::new(backing.clone()),prepared:Default::default(),prepared_bytes:0,manifest,backing,cancelled,limits,private:false,waits:false,
-            store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new()}
+            store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new(),text_cache:Default::default()}
     }
     pub(crate) async fn prepare_metadata(&mut self)->DecodeResult<()> {
         let gray=super::legacy_color_mode::has_gray_tiles(self.manifest.objects.values());
         for (&id,record) in &self.manifest.resources {
             if record.value["type"]=="capy.raster-tile/1" && !(gray && super::legacy_color_mode::is_gray_tile(&record.value)) {continue;}
-            let Some(bound)=stored_decode_bound(&record.value)? else {continue;};
-            if record.bytes>lz4_flex::block::get_maximum_output_size(bound) as u64 {return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into()));}
+            let ResourcePlan::Load { stored_limit, .. } = resource_plan(&record.value)? else {continue;};
+            if record.bytes > stored_limit {return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into()));}
             self.prepared_bytes=self.prepared_bytes.checked_add(record.bytes).ok_or("Metadata range size overflow")?;
             self.charge_covered(0).await?;
             let range=record.range.ok_or("Missing metadata resource range")?;
@@ -515,10 +661,11 @@ impl<'a> ResourceReader<'a> {
             if crc32fast::hash(&bytes)!=record.crc32 {return Err(self.backing.fail("Resource checksum failed".into()).into());}
             self.prepared.insert(id,bytes.into());
         }
-        let mut slots=std::collections::BTreeSet::new();
+        let mut slots=BTreeSet::new();
         for object in self.manifest.objects.values() {
             if let Some(values)=object["data"]["slots"].as_array() {for value in values {
-                let id=reference_id(value)?;if self.manifest.resources.contains_key(&id) {slots.insert(id);}
+                let id=reference_id(value)?;
+                if self.manifest.resources.contains_key(&id) && !self.prepared.contains_key(&id) { slots.insert(id); }
             }}
         }
         for id in slots {
@@ -530,11 +677,11 @@ impl<'a> ResourceReader<'a> {
     pub(crate) fn install_cache(&mut self, cache: ResourceCache) {
         self.admission=cache.admission.or_else(||self.admission.take());
         self.bytes=cache.bytes;self.texts=cache.texts;self.tiles=cache.tiles;self.luts=cache.luts;self.decoded=cache.decoded;
-        self.aliases=cache.aliases;self.rasters=cache.rasters;self.selections=cache.selections;self.images=cache.images;self.programs=cache.programs;self.vectors=cache.vectors;self.opaque=cache.opaque;
+        self.aliases=cache.aliases;self.rasters=cache.rasters;self.selections=cache.selections;self.images=cache.images;self.programs=cache.programs;self.vectors=cache.vectors;self.opaque=cache.opaque;self.text_cache=cache.text_cache;
     }
     pub(crate) fn into_cache(self)->ResourceCache {
         ResourceCache {admission:self.admission,bytes:self.bytes,texts:self.texts,tiles:self.tiles,luts:self.luts,decoded:self.decoded,
-            aliases:self.aliases,rasters:self.rasters,selections:self.selections,images:self.images,programs:self.programs,vectors:self.vectors,opaque:self.opaque}
+            aliases:self.aliases,rasters:self.rasters,selections:self.selections,images:self.images,programs:self.programs,vectors:self.vectors,opaque:self.opaque,text_cache:self.text_cache}
     }
     pub(crate) fn require_verified(&mut self) { self.verified = true; }
     fn alias(&self, id:PortableId) -> DecodeResult<Option<PortableId>> {
@@ -590,7 +737,8 @@ impl<'a> ResourceReader<'a> {
         let range = record.range.ok_or_else(|| DecodeError::Unsupported("Unknown resource location".into()))?;
         if record.bytes > limit as u64 { return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into())); }
         if range.length != record.bytes {return Err("Resource range length disagrees with descriptor".into());}
-            if let Some(store)=self.store {
+        if let Some(store)=self.store {
+            if store.unprepared.contains(&id) { return Err(DecodeError::MemoryBudgetExceeded); }
             let bytes=store.loaded.get(&id).ok_or("Stored resource bytes are not prepared")?.clone();
             return Ok((bytes,EncodedIntegrity {bytes:record.bytes,crc32:record.crc32}));
         }
@@ -613,19 +761,28 @@ impl<'a> ResourceReader<'a> {
     }
     pub fn bytes(&mut self, reference: &Value, kind: &str, limit: usize) -> DecodeResult<Resource<[u8]>> {
         let (id,record) = self.record(reference,kind)?;
-        if let Some(bytes) = self.bytes.get(&id) { return Ok(bytes.clone()); }
+        let plan = resource_plan(record)?;
+        let stored_limit = match plan {
+            ResourcePlan::Load { stored_limit, .. } => stored_limit,
+            ResourcePlan::Opaque => return Err(DecodeError::Unsupported("Resource exceeds text admission or unsupported encoding".into())),
+            ResourcePlan::Deferred => lz4_flex::block::get_maximum_output_size(limit) as u64,
+        };
         let encoding = record["encoding"].as_str().ok_or("Missing resource encoding")?;
         let wrapper = WRAPPERS.iter().position(|name| *name == encoding);
         let expected_raw = match kind {"capy.wgsl/1"=>"utf8","capy.lut3d/1"=>"capy.rgb-f32/1","capy.vector-items/1"=>"capy.vector-records/1",_=>"raw"};
         if wrapper.is_none() && encoding != expected_raw { return Err(DecodeError::Unsupported("Unknown resource encoding".into())); }
         let expected = if wrapper.is_some() { decimal_u64(&record["data"]["decoded_bytes"])? } else { self.manifest.resources[&id].bytes };
         if expected > limit as u64 { return Err(DecodeError::Unsupported("Resource exceeds decoded size admission".into())); }
+        if !self.verified && self.manifest.resources[&id].bytes > stored_limit {
+            return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into()));
+        }
+        if let Some(bytes) = self.bytes.get(&id) { return Ok(bytes.clone()); }
         if let Some(previous)=self.alias(id)?.and_then(|alias|self.bytes.get(&alias)) {
             let result=previous.alias(id);
             self.bytes.insert(id,result.clone()); return Ok(result);
         }
         self.charge(expected)?;
-        let (stored,integrity) = self.stored(id, lz4_flex::block::get_maximum_output_size(limit))?;
+        let (stored,integrity) = self.stored(id, stored_limit.min(usize::MAX as u64) as usize)?;
         let result = match wrapper {
             Some(0) => {
                 let mut bytes = vec![0;expected as usize];
@@ -633,7 +790,14 @@ impl<'a> ResourceReader<'a> {
                 if written != bytes.len() { return Err(self.backing.fail("Incomplete compressed resource".into()).into()); }
                 Resource::with_id_and_encoded(id,bytes.into(),EncodedBytes { encoding:ResourceEncoding::Lz4,bytes:stored })
             }
-            Some(_) => Resource::with_id(id,super::archive::inflate(&stored,expected as usize,true).map_err(|e|self.backing.fail(e))?.into()),
+            Some(_) => {
+                let inflated = super::archive::inflate(&stored,expected as usize,true).map_err(|e|self.backing.fail(e))?;
+                if matches!(kind, "capy.text-story/1" | "capy.text-result/1") {
+                    Resource::with_id_and_encoded(id,inflated.into(),EncodedBytes { encoding:ResourceEncoding::Deflate,bytes:stored })
+                } else {
+                    Resource::with_id(id,inflated.into())
+                }
+            }
             None => Resource::with_id_and_encoded(id,stored.clone(),EncodedBytes { encoding:ResourceEncoding::Raw,bytes:stored }),
         };
         if result.encoded_if_ready().is_some() { result.set_encoded_integrity(integrity)?; }
@@ -645,10 +809,20 @@ impl<'a> ResourceReader<'a> {
         let list = value.as_array().ok_or("Expected vector slots")?;
         list.iter().map(|reference| {
             let id = reference_id(reference)?;
-            if self.manifest.resources.contains_key(&id) { return self.opaque_resource(id).map(Slot::Resource); }
+            if let Some(record) = self.manifest.resources.get(&id) {
+                if self.verified && let Some(bytes) = self.bytes.get(&id) {
+                    return match record.value["type"].as_str() {
+                        Some("capy.text-story/1") => Ok(Slot::TextStory(bytes.clone())),
+                        Some("capy.text-result/1") => Ok(Slot::TextResult(bytes.clone())),
+                        _ => self.opaque_resource(id).map(Slot::Resource),
+                    };
+                }
+                return self.opaque_resource(id).map(Slot::Resource);
+            }
             match self.manifest.objects.get(&id).map(|record| &record["type"]) {
                 Some(kind) if kind == "capy.image/1" => super::artwork_records::image_reference(reference, self).map(Slot::Image),
-                _ => Err(DecodeError::Unsupported("Unsupported vector slot target".into())),
+                Some(_) => Err(DecodeError::Unsupported("Unsupported vector slot target".into())),
+                None => Err("Missing vector slot target".into()),
             }
         }).collect()
     }
@@ -670,47 +844,159 @@ impl<'a> ResourceReader<'a> {
         if let Some(resource)=self.opaque.get(&id) {return Ok(resource.clone());}
         let resource=self.opaque_location(id)?;
         self.charge(resource.length)?;
-        if let Some(store)=self.store {store.verify_opaque(id);}else {resource.verify(self.cancelled)?;}
+        if let Some(store)=self.store {
+            store.verify_opaque(id);
+        } else if let Some(bytes)=self.prepared.get(&id) {
+            if bytes.len() as u64 != resource.length || crc32fast::hash(bytes) != resource.crc32 {
+                return Err(self.backing.fail("Opaque resource checksum failed".into()).into());
+            }
+        } else {
+            resource.verify(self.cancelled)?;
+        }
         self.decoded+=resource.length;self.opaque.insert(id,resource.clone());Ok(resource)
     }
-    pub fn vector_object(&mut self, items: &[Value], slots: Arc<[Slot]>, next_item: Option<u64>) -> DecodeResult<VectorObject> {
+    pub(crate) fn promote_text_slot(&mut self, slots: &mut [Slot], index: usize, expected_kind: &'static str, limit: usize) -> Result<(), VectorFault> {
+        let Some(slot) = slots.get(index) else { return Err(VectorFault::Content("Slot index out of range".into())); };
+        let is_story = expected_kind == "capy.text-story/1";
+        match slot {
+            Slot::TextStory(_) if is_story => Ok(()),
+            Slot::TextResult(_) if !is_story => Ok(()),
+            Slot::Resource(opaque) => {
+                let id = opaque.id;
+                let record = self.manifest.resources.get(&id).ok_or_else(|| VectorFault::Package("Missing resource".into()))?;
+                if record.value["type"].as_str() != Some(expected_kind) {
+                    return Err(VectorFault::Picture("Text slot resource type mismatch".into()));
+                }
+                match text_admission(&record.value, limit).map_err(VectorFault::Package)? {
+                    TextAdmission::Unsupported => return Err(VectorFault::Picture("Unsupported text resource encoding or descriptor".into())),
+                    TextAdmission::OverLimit => return if is_story { Ok(()) } else { Err(VectorFault::Picture("Text result exceeds admission".into())) },
+                    TextAdmission::Load { .. } => {}
+                };
+                let bytes = if self.verified {
+                    if let Some(bytes) = self.bytes.get(&id).cloned() {
+                        bytes
+                    } else if self.opaque.contains_key(&id) {
+                        return Err(VectorFault::Picture("Text resource kept opaque in transfer".into()));
+                    } else {
+                        return Err(VectorFault::Package("Missing verified resource payload".into()));
+                    }
+                } else {
+                    self.bytes(&reference(id), expected_kind, limit).map_err(VectorFault::Package)?
+                };
+                slots[index] = if is_story { Slot::TextStory(bytes) } else { Slot::TextResult(bytes) };
+                Ok(())
+            }
+            _ => Err(VectorFault::Picture("Text slot does not name expected text resource".into())),
+        }
+    }
+    pub(crate) fn vector_object(
+        &mut self,
+        items: &[Value],
+        slots: Arc<[Slot]>,
+        next_item: Option<u64>,
+        has_fallback: bool,
+    ) -> Result<(VectorObject, Option<DecodedVectorAnchor>), VectorFault> {
         let mut reading = super::vector_records::Reading::slots(slots.len());
         let mut records = 0usize;
         let mut chunks = Vec::with_capacity(items.len());
+        let mut anchor_resource = None;
         for item in items {
-            let (id, record) = self.record(item, "capy.vector-items/1")?;
-            let count = usize::try_from(record["data"]["records"].as_u64().ok_or("Vector items require a record count")?).map_err(|_| DecodeError::Unsupported("Vector record count exceeds admission".into()))?;
+            let (id, record) = self.record(item, "capy.vector-items/1").map_err(VectorFault::Package)?;
+            let count = usize::try_from(record["data"]["records"].as_u64().ok_or_else(|| VectorFault::Package("Vector items require a record count".into()))?)
+                .map_err(|_| VectorFault::Picture("Vector record count exceeds admission".into()))?;
             records = records.saturating_add(count);
-            if records > super::vector_records::MAX_RECORDS { return Err(DecodeError::Unsupported("Vector object exceeds the admitted record count".into())); }
-            let chunk = match self.vectors.get(&id) {
-                Some((start, end, count, highest, chunk)) if *start == reading.open && *count == slots.len() => { reading.open = *end; reading.highest = reading.highest.max(*highest); chunk.clone() }
-                _ => {
-                    let (start, highest) = (reading.open, std::mem::take(&mut reading.highest));
-                    let bytes = self.bytes(item, "capy.vector-items/1", super::vector_records::MAX_CHUNK_BYTES)?;
-                    let chunk = super::vector_records::decode_chunk(&bytes, count, &mut reading)?;
+            if records > super::vector_records::MAX_RECORDS + usize::from(reading.anchor.is_some() || !reading.seen_records) {
+                return Err(VectorFault::Picture("Vector object exceeds the admitted record count".into()));
+            }
+            let chunk = match self.vectors.get(&(id, reading.parent_stack.clone())) {
+                Some((end_stack, highest, new_vocab, chunk)) => {
+                    if chunk.summary().max_slot.is_some_and(|slot| slot >= reading.slots as u64) {
+                        return Err(VectorFault::Content("Invalid vector data: slot index out of range".into()));
+                    }
+                    let chunk_max = (i64::from(reading.open) + chunk.wire_peak()).max(0) as u32;
+                    reading.parent_stack = end_stack.clone();
+                    reading.open = end_stack.len() as u32;
+                    reading.open_opaque = end_stack.iter().filter(|&&g| !g).count() as u32;
+                    reading.highest = reading.highest.max(*highest);
+                    reading.uses_new_vocab |= *new_vocab;
+                    reading.max_combined_depth = reading.max_combined_depth.max(chunk_max);
+                    reading.seen_records = true;
+                    if reading.uses_new_vocab && reading.max_combined_depth > super::vector_records::MAX_DEPTH {
+                        return Err(VectorFault::Picture("Unsupported vector data: nesting exceeds the admitted depth".into()));
+                    }
+                    Some(chunk.clone())
+                }
+                None => {
+                    let (start_stack, highest, had_anchor, prev_new, prev_depth) = (
+                        reading.parent_stack.clone(),
+                        std::mem::take(&mut reading.highest),
+                        reading.anchor.is_some(),
+                        std::mem::take(&mut reading.uses_new_vocab),
+                        std::mem::take(&mut reading.max_combined_depth),
+                    );
+                    let bytes = self.bytes(item, "capy.vector-items/1", super::vector_records::MAX_CHUNK_BYTES).map_err(VectorFault::Package)?;
+                    let chunk = super::vector_records::decode_chunk(&bytes, count, &mut reading).map_err(VectorFault::from_content)?;
                     let own = std::mem::replace(&mut reading.highest, highest);
+                    let own_new = reading.uses_new_vocab;
                     reading.highest = reading.highest.max(own);
-                    let resource = match bytes.encoded_if_ready().cloned() {
-                        Some(encoded) => Resource::with_id_and_encoded(id, Arc::new(chunk), encoded),
-                        None => Resource::with_id(id, Arc::new(chunk)),
-                    };
-                    let resident = crate::history_budget::Accounting::default().charge_vector(&VectorObject::from_chunks(vec![resource.clone()])) as u64;
-                    self.charge(resident)?;
-                    self.decoded += resident;
-                    if let Some(integrity) = bytes.encoded_integrity_if_ready() { resource.set_encoded_integrity(integrity)?; }
-                    self.vectors.insert(id, (start, reading.open, slots.len(), own, resource.clone()));
-                    resource
+                    reading.uses_new_vocab |= prev_new;
+                    reading.max_combined_depth = reading.max_combined_depth.max(prev_depth);
+                    if reading.uses_new_vocab && reading.max_combined_depth > super::vector_records::MAX_DEPTH {
+                        return Err(VectorFault::Picture("Unsupported vector data: nesting exceeds the admitted depth".into()));
+                    }
+                    let yielded_anchor = !had_anchor && reading.anchor.is_some();
+                    if yielded_anchor && chunk.records().is_empty() {
+                        anchor_resource = Some(bytes);
+                        None
+                    } else {
+                        let resource = if yielded_anchor {
+                            Resource::new(Arc::new(chunk))
+                        } else {
+                            chunk.set_wire_bytes(bytes);
+                            Resource::with_id(id, Arc::new(chunk))
+                        };
+                        let resident = crate::history_budget::Accounting::default().charge_vector(&VectorObject::from_chunks(vec![resource.clone()])) as u64;
+                        self.charge(resident).map_err(VectorFault::Package)?;
+                        self.decoded += resident;
+                        if !yielded_anchor {
+                            self.vectors.insert((id, start_stack), (reading.parent_stack.clone(), own, own_new, resource.clone()));
+                        }
+                        Some(resource)
+                    }
                 }
             };
-            chunks.push(chunk);
+            if records > super::vector_records::MAX_RECORDS + usize::from(reading.anchor.is_some()) {
+                return Err(VectorFault::Picture("Vector object exceeds the admitted record count".into()));
+            }
+            if let Some(chunk) = chunk { chunks.push(chunk); }
         }
-        let object = match next_item {
-            Some(next) if next > reading.highest => VectorObject::with_slots(chunks, slots).with_next_item(next),
-            None if chunks.is_empty() => VectorObject::with_slots(chunks, slots),
-            _ => return Err("Invalid vector data: the next item must follow every item identity".into()),
+        if reading.open != 0 {
+            return Err(VectorFault::Content("Invalid vector data: unbalanced end marker".into()));
+        }
+        let has_next_ok = match next_item {
+            Some(next) if next > reading.highest => true,
+            None if items.is_empty() => true,
+            _ => false,
         };
-        object.validate().map_err(|e| format!("Invalid vector data: {e}"))?;
-        Ok(object)
+        if !has_next_ok { return Err(VectorFault::Content("Invalid vector data: the next item must follow every item identity".into())); }
+        if reading.anchor.is_some() && !has_fallback {
+            return Err(VectorFault::Content("Vector anchor requires a fallback image".into()));
+        }
+        let mut object = match next_item {
+            Some(next) => VectorObject::with_slots(chunks, slots).with_next_item(next),
+            None => VectorObject::with_slots(chunks, slots),
+        };
+        object.validate_typed().map_err(|e| match e {
+            crate::authored::vector::VectorValidateError::NestingLimit => VectorFault::Picture(format!("Unsupported vector data: {}", e.message())),
+            crate::authored::vector::VectorValidateError::Invalid(msg) => VectorFault::Content(format!("Invalid vector data: {msg}")),
+        })?;
+        if object.chunks().iter().any(|c| c.summary().newer_required && c.records().iter().any(|r| matches!(r, crate::authored::vector::Record::Text(_)))) {
+            let mut resolved_chunks = object.chunks().to_vec();
+            let mut resolved_slots = object.slots().to_vec();
+            super::text_frame::resolve_vector_texts_with_reader(&mut resolved_chunks, &mut resolved_slots, Some(self))?;
+            object = object.with_remapped_resources(Some(resolved_chunks), None, Some(resolved_slots.into()), None);
+        }
+        Ok((object, reading.anchor.map(|anchor| (anchor, anchor_resource))))
     }
     pub fn profile(&mut self, value: &Value) -> DecodeResult<ColorProfile> {
         let fields = values::object(value,&["builtin","resource"])?;

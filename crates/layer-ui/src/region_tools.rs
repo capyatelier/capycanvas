@@ -392,8 +392,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let raster=layers.iter().any(|id|scene.vector_layer(*id).is_none()
             && scene.occurrence(*id).is_some_and(|o|matches!(o.kind(),LayerKind::Paint|LayerKind::Object)));
-        let lines=layers.iter().flat_map(|id|scene.vector_layer(*id).into_iter().flat_map(move |object|object.paths()
-            .map(move |(_,path)|layer_core::authored::vector::FaceLine {path,offset:scene.occurrence_offset64(*id)})))
+        let lines=layers.iter().flat_map(|id|scene.vector_layer(*id).into_iter().flat_map(move |object| {
+            let [ox,oy]=scene.occurrence_offset64(*id);
+            let placement=layer_core::authored::Affine64([1.,0.,0.,1.,ox,oy]).compose(object.transform());
+            object.paths().map(move |(_,path)|layer_core::authored::vector::FaceLine {path,placement})
+        }))
             .filter(|line|!line.path.hidden && line.path.style.strokes().next().is_some()).collect();
         (raster,lines)
     }
@@ -411,7 +414,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if doc.is_locked(layer) {return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string());}
         let [ox,oy]=doc.scene().occurrence_offset64(layer);
         for geometry in geometries {
-            let geometry=geometry.transformed(|p|[p[0]-ox,p[1]-oy]).map_err(str::to_string)?;
+            let geometry=geometry.transformed(|p|object.unmap_layer([p[0]-ox,p[1]-oy])).map_err(str::to_string)?;
             let hull=geometry.hull();let position=(!at_back).then(||object.paths().filter(|(_,path)|path.style.strokes().next().is_some()).filter(|(_,path)| {
                 let b=path.visual_bounds();b[0]<=hull[2] && b[2]>=hull[0] && b[1]<=hull[3] && b[3]>=hull[1]
             }).map(|(position,_)|position).max()).flatten();
@@ -428,11 +431,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let bounds=enclosure.coverage_bounds();
         let faces=layer_core::authored::vector::vector_faces(&lines,[f64::from(bounds.min.x),f64::from(bounds.min.y),f64::from(bounds.max.x),f64::from(bounds.max.y)]);
         let doc=self.engine.document();let [ox,oy]=doc.scene().occurrence_offset64(layer);let object=doc.scene().vector_layer(layer).unwrap();
+        let transform=object.transform();
         let geometries=faces.into_iter().filter(|face|face.geometry.subpaths()[0].anchors().all(|a| {
             let p=a.point();enclosure.coverage_at(Point{x:p[0] as f32,y:p[1] as f32})>=0.5
         })).filter(|face| {
             let hull=face.geometry.hull();!object.paths().any(|(_,path)|path.style.strokes().next().is_none() && !path.style.entries.is_empty() && {
-                let b=path.geometry.hull();[b[0]+ox,b[1]+oy,b[2]+ox,b[3]+oy].into_iter().zip(hull).all(|(a,b)|(a-b).abs()<=0.5)
+                let b=transform.map_bounds(path.geometry.hull());
+                [b[0]+ox,b[1]+oy,b[2]+ox,b[3]+oy].into_iter().zip(hull).all(|(a,b)|(a-b).abs()<=0.5)
             })
         }).map(|face|face.geometry).collect();
         self.insert_vector_fills(layer,None,geometries,style,false)?;Ok(true)
@@ -466,9 +471,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn vector_fill_hit<'a>(&self,object:&'a layer_core::authored::vector::VectorObject,local:[f64;2],lines_from:RegionSource)->Option<(layer_core::authored::vector::Position,&'a layer_core::authored::vector::PathItem)> {
         use layer_core::authored::vector::PaintEntry;
-        let tolerance=0.25*self.document_per_surface_pixel();
-        object.paths().filter(|(_,path)|(lines_from!=RegionSource::Reference || path.style.strokes().next().is_none()) && path.pickable() && path.encloses(local,tolerance))
-            .map(|(position,path)|(path.area_around(local,tolerance),position,path)).min_by(|a,b|a.0.total_cmp(&b.0)
+        let tolerance=0.25*self.document_per_surface_pixel()*object.inverse_transform().max_scale();
+        let point=object.unmap_layer(local);
+        object.paths().filter(|(_,path)|(lines_from!=RegionSource::Reference || path.style.strokes().next().is_none()) && path.pickable() && path.encloses(point,tolerance))
+            .map(|(position,path)|(path.area_around(point,tolerance),position,path)).min_by(|a,b|a.0.total_cmp(&b.0)
                 .then_with(||b.2.style.entries.iter().any(|e|matches!(e,PaintEntry::Fill(_))).cmp(&a.2.style.entries.iter().any(|e|matches!(e,PaintEntry::Fill(_))))))
             .map(|(_,position,path)|(position,path))
     }

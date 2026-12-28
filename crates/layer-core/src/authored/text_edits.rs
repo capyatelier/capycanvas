@@ -1,0 +1,932 @@
+use crate::authored::{
+    text::*,
+    vector::{Fill, Paint, PaintEntry, Style},
+};
+use crate::color::RgbColor;
+use crate::package::{
+    text_frame::{decode_frame_parsed, encode_frame},
+    text_story::{
+        decode_story_parsed, encode_char_style, encode_font_descriptor, encode_paragraph_style,
+        encode_story,
+    },
+};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoryClip {
+    pub story: Story,
+    pub first_complete: bool,
+    pub last_complete: bool,
+}
+
+pub fn is_combining_mark(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2
+        | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
+        | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF | 0x3099..=0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF)
+}
+
+pub fn normalize_story_input(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => { if chars.peek() == Some(&'\n') { chars.next(); } out.push('\n'); }
+            '\u{2029}' => out.push('\n'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_default_char_paint(style: &Style) -> bool {
+    matches!(style.entries.as_ref(),
+        [PaintEntry::Fill(Fill { paint: Paint::Color { color, unknown: None }, unknown: None })] if *color == RgbColor::BLACK)
+}
+
+fn has_run_relative_gradient(style: &CharStyle) -> bool {
+    style.paint.as_ref().is_some_and(|s| s.entries.iter().any(|e| match e {
+        PaintEntry::Fill(f) => matches!(&f.paint, Paint::Gradient { gradient, .. } if gradient.box_mode == GradientBox::Run),
+        PaintEntry::Stroke(st) => matches!(&st.paint, Paint::Gradient { gradient, .. } if gradient.box_mode == GradientBox::Run),
+        PaintEntry::Opaque(_) => false,
+    }))
+}
+
+pub(crate) fn is_plain_contents_steps(steps: &StepList) -> bool {
+    matches!(steps.entries.as_ref(), [StepEntry::Contents { unknown: None }])
+}
+
+fn clen(l: Length) -> Length { Length { unit: l.unit, value: canon_f64(l.value) } }
+fn zero_opt(l: Option<Length>) -> Option<Length> { l.filter(|v| v.value != 0.0).map(clen) }
+fn sort_features(list: &[(Tag4, u32)]) -> Box<[(Tag4, u32)]> { let mut v = list.to_vec(); v.sort_by_key(|(t, _)| t.0); v.into() }
+fn sort_axes(list: &[(Tag4, f32)]) -> Box<[(Tag4, f32)]> { let mut v: Vec<_> = list.iter().map(|&(t, x)| (t, canon_f32(x))).collect(); v.sort_by_key(|(t, _)| t.0); v.into() }
+
+pub(crate) fn canonical_font(d: &FontDescriptor) -> FontDescriptor {
+    FontDescriptor {
+        families: d.families.clone(), subfamily: d.subfamily.clone(), postscript: d.postscript.clone(),
+        version: d.version.clone(), weight: d.weight.map(canon_f64).filter(|&v| v != 400.0),
+        width: d.width.map(canon_f64).filter(|&v| v != 1.0),
+        slant: match d.slant { None | Some(FontSlant::Upright) => None, Some(FontSlant::Italic) => Some(FontSlant::Italic), Some(FontSlant::Oblique(a)) => Some(FontSlant::Oblique(canon_f64(a))) },
+        face: d.face.filter(|&v| v != 0), digest: d.digest, catalog: d.catalog.clone(),
+    }
+}
+
+pub(crate) fn canonical_char(c: &CharStyle) -> CharStyle {
+    CharStyle {
+        face: c.face, size: c.size.map(canon_f64).filter(|&v| v != 16.0),
+        paint: c.paint.as_ref().filter(|s| !is_default_char_paint(s)).cloned(),
+        language: c.language.as_deref().map(str::to_ascii_lowercase).filter(|s| s != "und").map(Arc::from),
+        tracking: zero_opt(c.tracking), kerning: c.kerning.filter(|&k| k != Kerning::Metrics),
+        leading: c.leading.map(clen), baseline_shift: zero_opt(c.baseline_shift),
+        scale_x: c.scale_x.map(canon_f64).filter(|&v| v != 1.0), scale_y: c.scale_y.map(canon_f64).filter(|&v| v != 1.0),
+        case: c.case.filter(|&v| v != TextCase::Normal), position: c.position.filter(|&v| v != TextPosition::Normal),
+        synthesis: c.synthesis.filter(|&v| v != 0), decoration: c.decoration.filter(|&v| v != 0),
+        orientation: c.orientation.filter(|&v| v != GlyphOrientation::Mixed),
+        features: c.features.as_ref().filter(|l| !l.is_empty()).map(|l| sort_features(l)),
+        axes: c.axes.as_ref().filter(|l| !l.is_empty()).map(|l| sort_axes(l)),
+        optical_size: c.optical_size.filter(|&v| v != OpticalSize::Auto),
+        overlap: c.overlap.filter(|&v| v != OverlapMode::Joined), emphasis: c.emphasis.clone(),
+        digits: c.digits.filter(|&v| v != DigitStyle::AsTyped),
+        underline_side: c.underline_side.filter(|&v| v != UnderlineSide::Auto),
+        stand_in: c.stand_in.as_ref().map(|s| Box::new(StandIn {
+            face: s.face, size_ratio: canon_f64(s.size_ratio), width_ratio: canon_f64(s.width_ratio),
+            axes: sort_axes(&s.axes), features: sort_features(&s.features), synthesis: s.synthesis,
+            language: s.language.as_deref().map(str::to_ascii_lowercase).map(Arc::from), case: s.case,
+        })),
+    }
+}
+
+pub(crate) fn canonical_paragraph(p: &ParagraphStyle) -> ParagraphStyle {
+    ParagraphStyle {
+        alignment: p.alignment.filter(|&v| v != TextAlign::Start), last_line: p.last_line.filter(|&v| v != TextAlign::Start),
+        direction: p.direction.filter(|&v| v != TextDirection::Auto),
+        first_indent: zero_opt(p.first_indent), start_indent: zero_opt(p.start_indent), end_indent: zero_opt(p.end_indent),
+        spacing: p.spacing.map(|[a, b]| [clen(a), clen(b)]).filter(|[a, b]| a.value != 0.0 || b.value != 0.0),
+        auto_leading: p.auto_leading.map(canon_f64).filter(|&v| v != 1.2),
+        breaks: p.breaks.filter(|&v| v != LineBreaks::Ordinary), hyphens: p.hyphens.filter(|&v| v != Hyphens::Off),
+        mixed_sizes: p.mixed_sizes, upright_numbers: p.upright_numbers.filter(|&v| v != (0, false)),
+        break_rules: p.break_rules.filter(|&v| v != BreakRules::Auto), hanging_stops: p.hanging_stops.filter(|&v| v != HangingStops::Off),
+        punctuation_width: p.punctuation_width.filter(|&v| v != PunctuationWidth::Auto),
+        gap_beside_latin: p.gap_beside_latin.map(clen), korean_breaks: p.korean_breaks.filter(|&v| v != KoreanBreaks::Words),
+        justification: p.justification.filter(|&v| v != Justification::Auto),
+    }
+}
+
+fn canonical_span_body(body: &SpanBody) -> SpanBody {
+    match body {
+        SpanBody::Pair(p) => SpanBody::Pair(PairSpan { seam: p.seam, kern: p.kern.map(clen) }),
+        SpanBody::Treatment(t) => SpanBody::Treatment(Box::new(TreatmentSpan {
+            unit: t.unit.filter(|&u| u != TreatmentUnit::Whole),
+            pivot: t.pivot.map(|p| TreatmentPivot { anchor: p.anchor, inline: clen(p.inline), descent: clen(p.descent) })
+                .filter(|p| !(p.anchor == PivotAnchor::BaselineStart && p.inline.value == 0.0 && p.descent.value == 0.0)),
+            transform: t.transform.map(|tr| TreatmentTransform { scale_inline: canon_f64(tr.scale_inline), scale_descent: canon_f64(tr.scale_descent), shear: canon_f64(tr.shear), turn: canon_f64(tr.turn) })
+                .filter(|tr| !(tr.scale_inline == 1.0 && tr.scale_descent == 1.0 && tr.shear == 0.0 && tr.turn == 0.0)),
+            offset: t.offset.map(|[a, b]| [clen(a), clen(b)]).filter(|[a, b]| a.value != 0.0 || b.value != 0.0),
+            advance: zero_opt(t.advance), hidden: t.hidden.filter(|&h| h), order: t.order.filter(|&o| o != 0),
+            paints: t.paints.as_ref().filter(|s| !is_plain_contents_steps(s)).cloned(),
+            replacement: t.replacement.as_ref().map(|r| match r {
+                TreatmentReplacement::Glyph { face, gid } => TreatmentReplacement::Glyph { face: *face, gid: *gid },
+                TreatmentReplacement::Drawing { outline, advance } => TreatmentReplacement::Drawing { outline: outline.clone(), advance: canon_f64(*advance) },
+            }),
+            opacity: t.opacity.map(canon_f64).filter(|&o| o != 1.0),
+        })),
+        SpanBody::Pen(p) => SpanBody::Pen(PenSpan { x: p.x.map(canon_f64), y: p.y.map(canon_f64), dx: zero_opt(p.dx), dy: zero_opt(p.dy), anchor: p.anchor }),
+        SpanBody::Fit(f) => SpanBody::Fit(FitSpan { length: canon_f64(f.length), adjust: f.adjust.filter(|&a| a != FitAdjust::Spacing) }),
+        SpanBody::Upright(u) => SpanBody::Upright(*u),
+        SpanBody::Reading(r) => SpanBody::Reading(ReadingSpan {
+            pairs: r.pairs.clone(), layout: r.layout.filter(|&v| v != ReadingLayout::Apart),
+            style: r.style, side: r.side.filter(|&v| v != ReadingSide::Auto), overhang: r.overhang.filter(|&v| v != ReadingOverhang::Auto),
+        }),
+    }
+}
+
+pub fn canonical_frame(f: &Frame) -> Frame {
+    let op = |o: &Operand| match o {
+        Operand::Owned { geometry, rule, transform } => Operand::Owned { geometry: geometry.clone(), rule: *rule, transform: transform.canonical() },
+        Operand::Linked { link, part_key } => Operand::Linked { link: *link, part_key: *part_key },
+    };
+    Frame {
+        kind: f.kind, size: f.size.map(|xy| xy.map(canon_f64)), curve: f.curve.clone(),
+        start: f.start.map(clen).filter(|l| !(l.unit == LengthUnit::Px && l.value == 0.0)), end: f.end.map(clen),
+        path_flags: f.path_flags.filter(|&fl| fl != 0), path_align: f.path_align.filter(|&a| a != PathAlign::Baseline),
+        block_align: f.block_align.filter(|&a| a != BlockAlign::Start), sizing: f.sizing.filter(|&s| s != BoxSizing::Fixed),
+        regions: f.regions.as_ref().map(|regs| regs.iter().map(|r| Region {
+            operands: r.operands.iter().map(op).collect(),
+            padding: match r.padding { Padding::Edges(e) => Padding::Edges(e.map(canon_f64)), Padding::Disk(d) => Padding::Disk(canon_f64(d)) },
+        }).collect()),
+        exclusions: f.exclusions.as_ref().filter(|e| !e.is_empty()).map(|exs| exs.iter().map(|e| Exclusion { operand: op(&e.operand), distance: canon_f64(e.distance) }).collect()),
+        fit: f.fit.map(|fit| FrameFit { mode: fit.mode, min_ratio: canon_f64(fit.min_ratio), max_ratio: canon_f64(fit.max_ratio) })
+            .filter(|fit| !(fit.mode == FitMode::Fixed && fit.min_ratio == 1.0 && fit.max_ratio == 1.0)),
+    }
+}
+
+impl Frame {
+    pub fn canonical_encode(&self) -> Result<Vec<u8>, &'static str> {
+        let bytes = encode_frame(&canonical_frame(self));
+        if bytes.len() > MAX_FRAME_BYTES { return Err("Text frame exceeds 16 MiB admission"); }
+        let mut st = CheckState::default();
+        let (parsed, _) = decode_frame_parsed(&bytes, &mut st);
+        if st.is_settled() || parsed.is_none() { return Err(st.primary.map_or("Invalid text frame", |e| e.message)); }
+        Ok(bytes)
+    }
+}
+
+#[derive(Default)]
+struct Interner {
+    fonts: Vec<FontDescriptor>, font_map: HashMap<Vec<u8>, u64>,
+    chars: Vec<CharStyle>, char_map: HashMap<Vec<u8>, u64>,
+    paragraphs: Vec<ParagraphStyle>, para_map: HashMap<Vec<u8>, u64>,
+}
+
+impl Interner {
+    fn put<T>(table: &mut Vec<T>, map: &mut HashMap<Vec<u8>, u64>, val: T, key: Vec<u8>, err: &'static str) -> Result<u64, &'static str> {
+        if let Some(&idx) = map.get(&key) { return Ok(idx); }
+        if table.len() >= MAX_SMALL_TABLE { return Err(err); }
+        let idx = table.len() as u64;
+        table.push(val);
+        map.insert(key, idx);
+        Ok(idx)
+    }
+    fn font(&mut self, d: &FontDescriptor) -> Result<u64, &'static str> {
+        let d = canonical_font(d);
+        let key = encode_font_descriptor(&d);
+        Self::put(&mut self.fonts, &mut self.font_map, d, key, "Story font table exceeds admission")
+    }
+    fn char(&mut self, c: &CharStyle, src_fonts: &[FontDescriptor]) -> Result<u64, &'static str> {
+        let mut c = canonical_char(c);
+        let mut err = None;
+        c.remap_faces(|fi| match usize::try_from(fi).ok().and_then(|i| src_fonts.get(i)) {
+            Some(fd) => self.font(fd).unwrap_or_else(|e| { err = Some(e); 0 }),
+            None => { err = Some("Character style names a missing font"); 0 }
+        });
+        if let Some(e) = err { return Err(e); }
+        let key = encode_char_style(&c);
+        Self::put(&mut self.chars, &mut self.char_map, c, key, "Story character style table exceeds admission")
+    }
+    fn para(&mut self, p: &ParagraphStyle) -> Result<u64, &'static str> {
+        let p = canonical_paragraph(p);
+        let key = encode_paragraph_style(&p);
+        Self::put(&mut self.paragraphs, &mut self.para_map, p, key, "Story paragraph style table exceeds admission")
+    }
+}
+
+fn paragraph_bounds(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, b) in text.bytes().enumerate() { if b == b'\n' { out.push((start, i + 1)); start = i + 1; } }
+    out.push((start, text.len()));
+    out
+}
+
+fn canonicalize_story(
+    text: Arc<str>,
+    tables: (&[FontDescriptor], &[CharStyle], &[ParagraphStyle]),
+    raw_runs: &[(u64, u64)],
+    raw_para_rows: &[(u64, u64)],
+    mut spans: Vec<Span>,
+    writing: Option<WritingMode>,
+    next_mark: Option<u64>,
+) -> Result<(Story, Vec<u8>), &'static str> {
+    let (src_fonts, src_chars, src_paras) = tables;
+    let mut intern = Interner::default();
+    let bounds = paragraph_bounds(&text);
+    if raw_para_rows.len() != bounds.len() { return Err("Story paragraph row count mismatch"); }
+    if raw_para_rows.len() > MAX_LIST { return Err("Story paragraph rows exceed admission"); }
+
+    let (mut run_cursor, mut run_offset) = (0usize, 0usize);
+    let mut runs: Vec<(u64, u64)> = Vec::with_capacity(raw_runs.len());
+    let mut para_rows: Vec<(u64, u64)> = Vec::with_capacity(raw_para_rows.len());
+    for (&(p_start, p_end), &(old_p, old_ins_c)) in bounds.iter().zip(raw_para_rows) {
+        let p_ref = usize::try_from(old_p).ok().and_then(|i| src_paras.get(i)).ok_or("Missing paragraph style")?;
+        let ins_ref = usize::try_from(old_ins_c).ok().and_then(|i| src_chars.get(i)).ok_or("Missing insertion style")?;
+        para_rows.push((intern.para(p_ref)?, intern.char(ins_ref, src_fonts)?));
+        let mut pos = p_start;
+        while pos < p_end {
+            let &(r_len, old_c) = raw_runs.get(run_cursor).ok_or("Story runs do not cover text")?;
+            let take = (r_len as usize - run_offset).min(p_end - pos);
+            let c_ref = usize::try_from(old_c).ok().and_then(|i| src_chars.get(i)).ok_or("Missing character style")?;
+            let new_c = intern.char(c_ref, src_fonts)?;
+            if (run_offset > 0 || !has_run_relative_gradient(&intern.chars[new_c as usize]))
+                && let Some(last) = runs.last_mut() && last.1 == new_c
+            {
+                last.0 += take as u64;
+            } else {
+                runs.push((take as u64, new_c));
+            }
+            pos += take;
+            run_offset += take;
+            if run_offset == r_len as usize { run_cursor += 1; run_offset = 0; }
+        }
+    }
+    if runs.len() > MAX_LIST || spans.len() > MAX_LIST { return Err("Story table exceeds admission"); }
+    spans.sort_by(|a, b| a.range.start.cmp(&b.range.start).then_with(|| b.range.len.cmp(&a.range.len)));
+    for sp in &mut spans {
+        sp.body = canonical_span_body(&sp.body);
+        match &mut sp.body {
+            SpanBody::Treatment(t) => if let Some(TreatmentReplacement::Glyph { face, .. }) = &mut t.replacement {
+                let fd = usize::try_from(*face).ok().and_then(|i| src_fonts.get(i)).ok_or("Missing replacement font")?;
+                *face = intern.font(fd)?;
+            },
+            SpanBody::Reading(r) => if let Some(c_idx) = &mut r.style {
+                let c_ref = usize::try_from(*c_idx).ok().and_then(|i| src_chars.get(i)).ok_or("Missing reading style")?;
+                *c_idx = intern.char(c_ref, src_fonts)?;
+            },
+            _ => {}
+        }
+    }
+    let next_mark = (!(spans.is_empty() && next_mark.unwrap_or(1) <= 1)).then(|| next_mark.unwrap_or(1));
+    let story = Story {
+        text, fonts: intern.fonts.into(), chars: intern.chars.into(), paragraphs: intern.paragraphs.into(),
+        runs: runs.into(), para_rows: para_rows.into(), spans: spans.into(),
+        writing: writing.filter(|&w| w != WritingMode::HorizontalTb),
+        next_mark,
+    };
+    let bytes = encode_story(&story);
+    if bytes.len() > MAX_STORY_BYTES { return Err("Story exceeds 16 MiB admission"); }
+    let mut st = CheckState::default();
+    let (decoded, _) = decode_story_parsed(&bytes, &mut st);
+    if st.is_settled() || decoded.is_none() { return Err(st.primary.map_or("Edited story violates admission rules", |e| e.message)); }
+    Ok((story, bytes))
+}
+
+fn para_of(text: &str, at: usize) -> usize { text[..at].bytes().filter(|&b| b == b'\n').count() }
+
+fn check_range(text: &str, start: usize, end: usize) -> Result<(), &'static str> {
+    if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return Err("Edit range is not on UTF-8 scalar boundaries");
+    }
+    Ok(())
+}
+
+fn map_start(x: usize, s: usize, e: usize, ins: usize) -> usize {
+    if x < s { x } else if s == e { x + ins } else if x <= e { s + ins } else { x - (e - s) + ins }
+}
+fn map_end(x: usize, s: usize, e: usize, ins: usize) -> usize {
+    if x <= s { x } else if s == e { x + ins } else if x <= e { s } else { x - (e - s) + ins }
+}
+fn alloc_mark(next_mark: &mut u64) -> Result<u64, &'static str> {
+    if *next_mark == 0 || *next_mark == u64::MAX { return Err("Story mark counter exhausted"); }
+    let m = *next_mark;
+    *next_mark = m + 1;
+    Ok(m)
+}
+
+fn slice_runs(runs: &[(u64, u64)], start: usize, end: usize) -> Vec<(u64, u64)> {
+    let (mut out, mut pos) = (Vec::new(), 0usize);
+    for &(len, c) in runs {
+        let next = pos + len as usize;
+        let (a, b) = (pos.max(start), next.min(end));
+        if a < b { out.push(((b - a) as u64, c)); }
+        pos = next;
+    }
+    out
+}
+
+fn typing_style_for(story: &Story, start: usize, end: usize) -> u64 {
+    let para_idx = para_of(&story.text, start);
+    let para_start = story.text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let para_end = story.text[end..].find('\n').map_or(story.text.len(), |i| end + i);
+    let (mut pos, mut prev, mut next_c) = (0usize, None, None);
+    for &(len, c) in story.runs.iter() {
+        let next = pos + len as usize;
+        if start > para_start && pos < start && start <= next { prev = Some(c); }
+        if next_c.is_none() && end < para_end && pos <= end && end < next { next_c = Some(c); }
+        pos = next;
+    }
+    prev.or(next_c).unwrap_or(story.para_rows[para_idx].1)
+}
+
+fn split_nonempty_around_breaks(s: &str, base: usize) -> Vec<(usize, usize)> {
+    let (mut out, mut seg) = (Vec::new(), 0usize);
+    for (i, ch) in s.char_indices() {
+        if ch == '\n' || ch == '\u{2028}' {
+            if seg < i { out.push((base + seg, base + i)); }
+            seg = i + ch.len_utf8();
+        }
+    }
+    if seg < s.len() { out.push((base + seg, base + s.len())); }
+    out
+}
+
+fn update_spans_for_replace(
+    spans: &[Span], old_text: &str, new_text: &str, start: usize, end: usize, inserted: &str, next_mark: &mut u64,
+) -> Result<Vec<Span>, &'static str> {
+    let (ins, del) = (inserted.len(), end - start);
+    if del == 0 && ins == 0 { return Ok(spans.to_vec()); }
+    let combining_only = !inserted.is_empty() && inserted.chars().all(is_combining_mark);
+    let mut out = Vec::with_capacity(spans.len());
+    for sp in spans {
+        let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+        match &sp.body {
+            SpanBody::Pair(pair) => {
+                let m = s + pair.seam as usize;
+                if end <= s {
+                    out.push(Span { mark: sp.mark, range: TextRange::new((s - del + ins) as u64, sp.range.len), body: sp.body.clone() });
+                } else if start >= e {
+                    out.push(sp.clone());
+                } else if start == end && combining_only && start > s && start <= m {
+                    out.push(Span { mark: sp.mark, range: TextRange::new(s as u64, sp.range.len + ins as u64), body: SpanBody::Pair(PairSpan { seam: pair.seam + ins as u64, kern: pair.kern }) });
+                } else if start == end && combining_only && start > m && start < e {
+                    out.push(Span { mark: sp.mark, range: TextRange::new(s as u64, sp.range.len + ins as u64), body: sp.body.clone() });
+                }
+            }
+            SpanBody::Treatment(t) => {
+                let (ns, ne) = (map_start(s, start, end, ins), map_end(e, start, end, ins));
+                if ns < ne {
+                    let touched = if start == end { s < start && start < e } else { start < e && end > s };
+                    let mut nt = (**t).clone();
+                    if touched { nt.replacement = None; }
+                    out.push(Span { mark: sp.mark, range: TextRange::new(ns as u64, (ne - ns) as u64), body: SpanBody::Treatment(Box::new(nt)) });
+                }
+            }
+            SpanBody::Pen(_) => {
+                let anchor_len = old_text[s..].chars().next().map_or(0, char::len_utf8);
+                if !(start < s + anchor_len && end > s) {
+                    let ns = if end <= s { s - del + ins } else { s };
+                    out.push(Span { mark: sp.mark, range: TextRange::new(ns as u64, anchor_len as u64), body: sp.body.clone() });
+                }
+            }
+            SpanBody::Fit(_) | SpanBody::Upright(_) => {
+                let (ns, ne) = (map_start(s, start, end, ins), map_end(e, start, end, ins));
+                if ns < ne && !has_hard_break(&new_text[ns..ne]) {
+                    out.push(Span { mark: sp.mark, range: TextRange::new(ns as u64, (ne - ns) as u64), body: sp.body.clone() });
+                }
+            }
+            SpanBody::Reading(r) => {
+                if end <= s { out.push(Span { mark: sp.mark, range: TextRange::new((s - del + ins) as u64, sp.range.len), body: sp.body.clone() }); continue; }
+                if start >= e { out.push(sp.clone()); continue; }
+                let (mut bounds, mut cur) = (Vec::with_capacity(r.pairs.len()), s);
+                for p in r.pairs.iter() { let nxt = cur + p.base_len as usize; bounds.push((cur, nxt)); cur = nxt; }
+                let mut pieces = Vec::<(usize, Vec<ReadingPair>)>::new();
+                if start == end && let Some(sj) = bounds.iter().enumerate().skip(1).find_map(|(j, &(ps, _))| (ps == start).then_some(j)) {
+                    pieces.push((s, r.pairs[..sj].to_vec()));
+                    pieces.push((start + ins, r.pairs[sj..].to_vec()));
+                } else if let Some(j) = bounds.iter().position(|&(ps, pe)| ps <= start && end <= pe && !(start == ps && end == pe)) {
+                    let (ps, new_pe) = (bounds[j].0, bounds[j].1 - del + ins);
+                    if !has_hard_break(&new_text[ps..new_pe]) {
+                        let mut pairs = r.pairs.to_vec();
+                        pairs[j] = ReadingPair { base_len: (new_pe - ps) as u64, text: Arc::from("") };
+                        pieces.push((s, pairs));
+                    } else {
+                        let segs = split_nonempty_around_breaks(&new_text[ps..new_pe], ps);
+                        let (mut lp, mut rp) = (r.pairs[..j].to_vec(), r.pairs[j + 1..].to_vec());
+                        let has_first = segs.first().is_some_and(|&(fs, _)| fs == ps);
+                        if has_first { lp.push(ReadingPair { base_len: (segs[0].1 - segs[0].0) as u64, text: Arc::from("") }); }
+                        if !lp.is_empty() { pieces.push((s, lp)); }
+                        let has_last = segs.last().is_some_and(|&(_, le)| le == new_pe) && !(segs.len() == 1 && has_first);
+                        let mid_end = segs.len().saturating_sub(usize::from(has_last));
+                        for &(ms, me) in &segs[usize::from(has_first)..mid_end.max(usize::from(has_first))] {
+                            pieces.push((ms, vec![ReadingPair { base_len: (me - ms) as u64, text: Arc::from("") }]));
+                        }
+                        if has_last {
+                            let &(ls, le) = segs.last().unwrap();
+                            rp.insert(0, ReadingPair { base_len: (le - ls) as u64, text: Arc::from("") });
+                            pieces.push((ls, rp));
+                        } else if !rp.is_empty() { pieces.push((new_pe, rp)); }
+                    }
+                } else {
+                    let (mut ls, mut lp, mut rs, mut rp) = (None, Vec::new(), None, Vec::new());
+                    for (pair, &(ps, pe)) in r.pairs.iter().zip(&bounds) {
+                        if pe <= start { ls.get_or_insert(ps); lp.push(pair.clone()); }
+                        else if ps < start { ls.get_or_insert(ps); lp.push(ReadingPair { base_len: (start - ps) as u64, text: Arc::from("") }); }
+                        if ps >= end { rs.get_or_insert(ps - del + ins); rp.push(pair.clone()); }
+                        else if pe > end { rs.get_or_insert(start + ins); rp.push(ReadingPair { base_len: (pe - end) as u64, text: Arc::from("") }); }
+                    }
+                    let le = ls.map(|x| x + lp.iter().map(|p| p.base_len as usize).sum::<usize>());
+                    if let (Some(x), Some(xe), Some(y)) = (ls, le, rs) && xe == y {
+                        lp.extend(rp);
+                        pieces.push((x, lp));
+                    } else {
+                        if let Some(x) = ls { pieces.push((x, lp)); }
+                        if let Some(y) = rs { pieces.push((y, rp)); }
+                    }
+                }
+                let mut used_orig = false;
+                for (ps, pairs) in pieces {
+                    if pairs.is_empty() { continue; }
+                    let len: u64 = pairs.iter().map(|p| p.base_len).sum();
+                    let mark = if !used_orig { used_orig = true; sp.mark } else { alloc_mark(next_mark)? };
+                    out.push(Span { mark, range: TextRange::new(ps as u64, len), body: SpanBody::Reading(ReadingSpan { pairs: pairs.into(), layout: r.layout, style: r.style, side: r.side, overhang: r.overhang }) });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn span_conflicts(existing: &[Span], cand: &Span) -> bool {
+    let (cs, ce) = (cand.range.start, cand.range.start + cand.range.len);
+    existing.iter().any(|sp| {
+        let (s, e) = (sp.range.start, sp.range.start + sp.range.len);
+        let overlap = cs < e && s < ce;
+        let nested = (cs >= s && ce <= e) || (s >= cs && e <= ce);
+        match (&sp.body, &cand.body) {
+            (SpanBody::Upright(_), SpanBody::Upright(_)) | (SpanBody::Reading(_), SpanBody::Reading(_)) => overlap,
+            (SpanBody::Fit(_), SpanBody::Fit(_)) => overlap && !nested,
+            (SpanBody::Pair(a), SpanBody::Pair(b)) => s + a.seam == cs + b.seam,
+            (SpanBody::Pen(_), SpanBody::Pen(_)) => cs == s,
+            (SpanBody::Treatment(a), SpanBody::Treatment(b)) => overlap && (!nested
+                || (cs >= s && ce <= e && a.unit == Some(TreatmentUnit::EachLetter))
+                || (s >= cs && e <= ce && b.unit == Some(TreatmentUnit::EachLetter))),
+            _ => false,
+        }
+    })
+}
+
+impl Story {
+    pub fn plain(
+        words: &str,
+        font: FontDescriptor,
+        mut char_style: CharStyle,
+        para_style: ParagraphStyle,
+        writing: WritingMode,
+    ) -> Result<Story, &'static str> {
+        let norm = normalize_story_input(words);
+        if norm.len() > MAX_STORY_TEXT { return Err("Story text exceeds 4 MiB admission"); }
+        char_style.face = 0;
+        let runs: Vec<(u64, u64)> = if norm.is_empty() { Vec::new() } else { vec![(norm.len() as u64, 0)] };
+        let para_count = norm.bytes().filter(|&b| b == b'\n').count() + 1;
+        let para_rows = vec![(0u64, 0u64); para_count];
+        Ok(canonicalize_story(norm.into(), (&[font], &[char_style], &[para_style]), &runs, &para_rows, Vec::new(), Some(writing), None)?.0)
+    }
+
+    fn next_mark_seed(&self) -> u64 {
+        self.next_mark.unwrap_or(1).max(self.spans.iter().map(|s| s.mark.saturating_add(1)).max().unwrap_or(1))
+    }
+
+    pub fn canonical_encode(&self) -> Result<Vec<u8>, &'static str> {
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.1)
+    }
+
+    pub fn encoded_style_tables(&self) -> [Vec<Vec<u8>>; 3] {
+        [
+            self.fonts.iter().map(crate::package::text_story::encode_font_descriptor).collect(),
+            self.chars.iter().map(crate::package::text_story::encode_char_style).collect(),
+            self.paragraphs.iter().map(crate::package::text_story::encode_paragraph_style).collect(),
+        ]
+    }
+
+    pub fn encode_span_body(body: &SpanBody) -> (u8, Vec<u8>) {
+        crate::package::text_story::encode_span_body(body)
+    }
+
+    pub fn replace_range(&self, start: usize, end: usize, inserted: &str, style: Option<&CharStyle>, style_fonts: &[FontDescriptor]) -> Result<Story, &'static str> {
+        check_range(&self.text, start, end)?;
+        let norm = normalize_story_input(inserted);
+        let new_len = self.text.len() - (end - start) + norm.len();
+        if new_len > MAX_STORY_TEXT { return Err("Story text exceeds 4 MiB admission"); }
+
+        let (mut fonts, mut chars) = (self.fonts.to_vec(), self.chars.to_vec());
+        let typing_c = match style {
+            Some(c) => {
+                let (mut c, mut err) = (c.clone(), None);
+                c.remap_faces(|fi| match usize::try_from(fi).ok().and_then(|i| style_fonts.get(i)) {
+                    Some(fd) => { let idx = fonts.len() as u64; fonts.push(fd.clone()); idx }
+                    None => { err = Some("Typing style names a missing font"); 0 }
+                });
+                if let Some(e) = err { return Err(e); }
+                let idx = chars.len() as u64; chars.push(c); idx
+            }
+            None => typing_style_for(self, start, end),
+        };
+        let mut new_text = String::with_capacity(new_len);
+        new_text.push_str(&self.text[..start]); new_text.push_str(&norm); new_text.push_str(&self.text[end..]);
+        let mut runs = slice_runs(&self.runs, 0, start);
+        if !norm.is_empty() { runs.push((norm.len() as u64, typing_c)); }
+        runs.extend(slice_runs(&self.runs, end, self.text.len()));
+
+        let (first_p, last_p) = (para_of(&self.text, start), para_of(&self.text, end));
+        let added_lfs = norm.bytes().filter(|&b| b == b'\n').count();
+        let mut para_rows = Vec::with_capacity(self.para_rows.len() - (last_p - first_p) + added_lfs);
+        para_rows.extend_from_slice(&self.para_rows[..=first_p]);
+        for _ in 0..added_lfs { para_rows.push((self.para_rows[first_p].0, typing_c)); }
+        para_rows.extend_from_slice(&self.para_rows[last_p + 1..]);
+
+        let mut next_mark = self.next_mark_seed();
+        let spans = update_spans_for_replace(&self.spans, &self.text, &new_text, start, end, &norm, &mut next_mark)?;
+        Ok(canonicalize_story(new_text.into(), (&fonts, &chars, &self.paragraphs), &runs, &para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn restyle_chars(&self, start: usize, end: usize, mut update: impl FnMut(&mut CharStyle, &mut Vec<FontDescriptor>)) -> Result<Story, &'static str> {
+        check_range(&self.text, start, end)?;
+        let (mut fonts, mut chars, mut para_rows) = (self.fonts.to_vec(), self.chars.to_vec(), self.para_rows.to_vec());
+        if start == end {
+            let p_idx = para_of(&self.text, start);
+            let mut c = chars[para_rows[p_idx].1 as usize].clone();
+            update(&mut c, &mut fonts);
+            para_rows[p_idx].1 = chars.len() as u64; chars.push(c);
+            return Ok(canonicalize_story(self.text.clone(), (&fonts, &chars, &self.paragraphs), &self.runs, &para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.0);
+        }
+        let mut runs = slice_runs(&self.runs, 0, start);
+        for (len, ci) in slice_runs(&self.runs, start, end) {
+            let mut c = chars[ci as usize].clone();
+            update(&mut c, &mut fonts);
+            let idx = chars.len() as u64; chars.push(c); runs.push((len, idx));
+        }
+        runs.extend(slice_runs(&self.runs, end, self.text.len()));
+        Ok(canonicalize_story(self.text.clone(), (&fonts, &chars, &self.paragraphs), &runs, &para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.0)
+    }
+
+    pub fn restyle_paragraphs(&self, start: usize, end: usize, mut update: impl FnMut(&mut ParagraphStyle)) -> Result<Story, &'static str> {
+        check_range(&self.text, start, end)?;
+        let (first_p, last_p) = (para_of(&self.text, start), para_of(&self.text, end));
+        let (mut paragraphs, mut para_rows) = (self.paragraphs.to_vec(), self.para_rows.to_vec());
+        for row in &mut para_rows[first_p..=last_p] {
+            let mut p = paragraphs[row.0 as usize].clone();
+            update(&mut p);
+            row.0 = paragraphs.len() as u64; paragraphs.push(p);
+        }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &paragraphs), &self.runs, &para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.0)
+    }
+
+    pub fn copy_range(&self, start: usize, end: usize) -> Result<StoryClip, &'static str> {
+        check_range(&self.text, start, end)?;
+        let slice = &self.text[start..end];
+        let (first_p, last_p) = (para_of(&self.text, start), para_of(&self.text, end));
+        let at_start = start == 0 || self.text.as_bytes()[start - 1] == b'\n';
+        let at_end = end == self.text.len() || self.text.as_bytes()[end] == b'\n';
+        let first_complete = !slice.is_empty() && at_start && (slice.contains('\n') || at_end);
+        let last_complete = !slice.is_empty() && !slice.ends_with('\n') && at_end && (slice.contains('\n') || at_start);
+        let (mut next_mark, mut spans) = (1u64, Vec::new());
+        for sp in self.spans.iter() {
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            match &sp.body {
+                SpanBody::Pair(_) | SpanBody::Fit(_) | SpanBody::Upright(_) if s >= start && e <= end => {
+                    spans.push(Span { mark: alloc_mark(&mut next_mark)?, range: TextRange::new((s - start) as u64, sp.range.len), body: sp.body.clone() });
+                }
+                SpanBody::Pen(_) => {
+                    let anchor_len = self.text[s..].chars().next().map_or(0, char::len_utf8);
+                    if s >= start && s + anchor_len <= end {
+                        spans.push(Span { mark: alloc_mark(&mut next_mark)?, range: TextRange::new((s - start) as u64, anchor_len as u64), body: sp.body.clone() });
+                    }
+                }
+                SpanBody::Treatment(t) if s.max(start) < e.min(end) => {
+                    let (a, b) = (s.max(start), e.min(end));
+                    let mut nt = (**t).clone();
+                    if s < start || e > end { nt.replacement = None; }
+                    if e > end { nt.advance = None; }
+                    spans.push(Span { mark: alloc_mark(&mut next_mark)?, range: TextRange::new((a - start) as u64, (b - a) as u64), body: SpanBody::Treatment(Box::new(nt)) });
+                }
+                SpanBody::Reading(r) => {
+                    let (mut cur, mut ks, mut kept) = (s, None, Vec::new());
+                    for pair in r.pairs.iter() {
+                        let nxt = cur + pair.base_len as usize;
+                        if cur >= start && nxt <= end { ks.get_or_insert(cur - start); kept.push(pair.clone()); }
+                        cur = nxt;
+                    }
+                    if let Some(ks) = ks {
+                        let len: u64 = kept.iter().map(|p| p.base_len).sum();
+                        spans.push(Span { mark: alloc_mark(&mut next_mark)?, range: TextRange::new(ks as u64, len), body: SpanBody::Reading(ReadingSpan { pairs: kept.into(), layout: r.layout, style: r.style, side: r.side, overhang: r.overhang }) });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let story = canonicalize_story(Arc::from(slice), (&self.fonts, &self.chars, &self.paragraphs), &slice_runs(&self.runs, start, end), &self.para_rows[first_p..=last_p], spans, self.writing, Some(next_mark))?.0;
+        Ok(StoryClip { story, first_complete, last_complete })
+    }
+
+    pub fn cut_range(&self, start: usize, end: usize) -> Result<(StoryClip, Story), &'static str> {
+        Ok((self.copy_range(start, end)?, self.replace_range(start, end, "", None, &[])?))
+    }
+
+    pub fn paste_range(&self, start: usize, end: usize, clip: &StoryClip) -> Result<Story, &'static str> {
+        check_range(&self.text, start, end)?;
+        let new_len = self.text.len() - (end - start) + clip.story.text.len();
+        if new_len > MAX_STORY_TEXT { return Err("Story text exceeds 4 MiB admission"); }
+
+        let (fb, cb, pb) = (self.fonts.len() as u64, self.chars.len() as u64, self.paragraphs.len() as u64);
+        let mut fonts = self.fonts.to_vec(); fonts.extend(clip.story.fonts.iter().cloned());
+        let mut chars = self.chars.to_vec();
+        for c in clip.story.chars.iter() { let mut c = c.clone(); c.remap_faces(|fi| fi + fb); chars.push(c); }
+        let mut paragraphs = self.paragraphs.to_vec(); paragraphs.extend(clip.story.paragraphs.iter().cloned());
+
+        let mut new_text = String::with_capacity(new_len);
+        new_text.push_str(&self.text[..start]); new_text.push_str(&clip.story.text); new_text.push_str(&self.text[end..]);
+        let mut runs = slice_runs(&self.runs, 0, start);
+        runs.extend(clip.story.runs.iter().map(|&(l, c)| (l, c + cb)));
+        runs.extend(slice_runs(&self.runs, end, self.text.len()));
+
+        let (first_p, last_p) = (para_of(&self.text, start), para_of(&self.text, end));
+        let clip_rows = &clip.story.para_rows;
+        let host_pre_empty = start == 0 || self.text.as_bytes()[start - 1] == b'\n';
+        let host_suf_empty = end == self.text.len() || self.text.as_bytes()[end] == b'\n';
+        let mut para_rows = Vec::with_capacity(self.para_rows.len() - (last_p - first_p) + clip_rows.len() - 1);
+        para_rows.extend_from_slice(&self.para_rows[..first_p]);
+        let hf = self.para_rows[first_p];
+        if clip_rows.len() == 1 {
+            para_rows.push((if clip.first_complete && host_pre_empty && host_suf_empty { clip_rows[0].0 + pb } else { hf.0 }, hf.1));
+        } else {
+            para_rows.push((if clip.first_complete && host_pre_empty { clip_rows[0].0 + pb } else { hf.0 }, hf.1));
+            for &(p, c) in &clip_rows[1..clip_rows.len() - 1] { para_rows.push((p + pb, c + cb)); }
+            let &(lp, lc) = clip_rows.last().unwrap();
+            para_rows.push((if clip.last_complete && host_suf_empty { lp + pb } else { self.para_rows[last_p].0 }, lc + cb));
+        }
+        para_rows.extend_from_slice(&self.para_rows[last_p + 1..]);
+
+        let mut next_mark = self.next_mark_seed();
+        let mut spans = update_spans_for_replace(&self.spans, &self.text, &new_text, start, end, &clip.story.text, &mut next_mark)?;
+        for sp in clip.story.spans.iter() {
+            let mut body = sp.body.clone();
+            match &mut body {
+                SpanBody::Treatment(t) => if let Some(TreatmentReplacement::Glyph { face, .. }) = &mut t.replacement { *face += fb; },
+                SpanBody::Reading(r) => if let Some(c) = &mut r.style { *c += cb; },
+                _ => {}
+            }
+            let cand = Span { mark: 0, range: TextRange::new(sp.range.start + start as u64, sp.range.len), body };
+            if !span_conflicts(&spans, &cand) {
+                spans.push(Span { mark: alloc_mark(&mut next_mark)?, ..cand });
+            }
+        }
+        Ok(canonicalize_story(new_text.into(), (&fonts, &chars, &paragraphs), &runs, &para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn copy_reading_range(&self, mark: u64, aux_start: usize, aux_end: usize) -> Result<String, &'static str> {
+        let Some(SpanBody::Reading(r)) = self.spans.iter().find(|s| s.mark == mark).map(|s| &s.body) else { return Err("Reading mark not found"); };
+        let concat: String = r.pairs.iter().map(|p| p.text.as_ref()).collect();
+        check_range(&concat, aux_start, aux_end)?;
+        Ok(concat[aux_start..aux_end].to_string())
+    }
+
+    pub fn edit_reading(&self, mark: u64, pair_index: usize, new_reading: &str) -> Result<Story, &'static str> {
+        let mut spans = self.spans.to_vec();
+        let Some(SpanBody::Reading(r)) = spans.iter_mut().find(|s| s.mark == mark).map(|s| &mut s.body) else { return Err("Reading mark not found"); };
+        let mut pairs = r.pairs.to_vec();
+        pairs.get_mut(pair_index).ok_or("Reading pair index out of range")?.text = Arc::from(new_reading);
+        r.pairs = pairs.into();
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, self.next_mark)?.0)
+    }
+
+    pub fn pair_kern_at(&self, seam_abs: u64) -> Option<Length> {
+        self.spans.iter().find_map(|sp| match &sp.body {
+            SpanBody::Pair(p) if sp.range.start + p.seam == seam_abs => p.kern,
+            _ => None,
+        })
+    }
+
+    pub fn set_pair_kern(&self, left_start: u64, seam_abs: u64, right_end: u64, kern: Option<Length>) -> Result<Story, &'static str> {
+        let (ls, sm, re) = (left_start as usize, seam_abs as usize, right_end as usize);
+        if !(ls < sm && sm < re) { return Err("Pair kerning seam must lie inside range"); }
+        check_range(&self.text, ls, re)?;
+        if !self.text.is_char_boundary(sm) { return Err("Pair kerning seam is not on UTF-8 scalar boundary"); }
+        if has_hard_break(&self.text[ls..re]) { return Err("Pair kerning cannot cross a break"); }
+        if let Some(k) = kern && !k.value.is_finite() { return Err("Pair kerning must be finite"); }
+
+        let mut next_mark = self.next_mark_seed();
+        let mut existing_mark = None;
+        let mut spans = Vec::with_capacity(self.spans.len() + 1);
+        for sp in self.spans.iter() {
+            if let SpanBody::Pair(p) = &sp.body && sp.range.start + p.seam == seam_abs {
+                existing_mark = Some(sp.mark);
+                continue;
+            }
+            spans.push(sp.clone());
+        }
+        if let Some(k) = kern {
+            let mark = match existing_mark { Some(m) => m, None => alloc_mark(&mut next_mark)? };
+            spans.push(Span {
+                mark,
+                range: TextRange::new(left_start, right_end - left_start),
+                body: SpanBody::Pair(PairSpan { seam: seam_abs - left_start, kern: Some(k) }),
+            });
+        }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn treatment_at(&self, range: TextRange) -> Option<&TreatmentSpan> {
+        self.spans.iter().find_map(|sp| match &sp.body {
+            SpanBody::Treatment(t) if sp.range == range && t.unit != Some(TreatmentUnit::EachLetter) => Some(t.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub fn has_treatment_in(&self, range: TextRange) -> bool {
+        let (a, b) = (range.start, range.start + range.len);
+        self.spans.iter().any(|sp| {
+            matches!(sp.body, SpanBody::Treatment(_)) && sp.range.start < b && sp.range.start + sp.range.len > a
+        })
+    }
+
+    pub fn upsert_treatment(&self, range: TextRange, edit: impl FnOnce(&mut TreatmentSpan)) -> Result<Story, &'static str> {
+        if range.is_empty() { return Err("Treatment range cannot be empty"); }
+        let (a, b) = (range.start as usize, (range.start + range.len) as usize);
+        check_range(&self.text, a, b)?;
+
+        let mut next_mark = self.next_mark_seed();
+        let mut target: Option<(u64, TreatmentSpan)> = None;
+        let mut spans = Vec::with_capacity(self.spans.len() + 2);
+        for sp in self.spans.iter() {
+            let SpanBody::Treatment(t) = &sp.body else {
+                spans.push(sp.clone());
+                continue;
+            };
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            let is_each = t.unit == Some(TreatmentUnit::EachLetter);
+            if !is_each && s == a && e == b && target.is_none() {
+                target = Some((sp.mark, (**t).clone()));
+                continue;
+            }
+            let disjoint = e <= a || s >= b;
+            let valid_nest = !is_each && ((s <= a && b <= e) || (a <= s && e <= b));
+            if disjoint || valid_nest {
+                spans.push(sp.clone());
+                continue;
+            }
+            push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?;
+        }
+
+        let (mark, mut tr) = match target {
+            Some(found) => found,
+            None => (alloc_mark(&mut next_mark)?, TreatmentSpan::default()),
+        };
+        edit(&mut tr);
+        if let SpanBody::Treatment(canon) = canonical_span_body(&SpanBody::Treatment(Box::new(tr))) {
+            let mut tr = *canon;
+            if tr.transform.is_none() && tr.offset.is_none() { tr.pivot = None; }
+            if treatment_has_effect(&tr) {
+                spans.push(Span { mark, range, body: SpanBody::Treatment(Box::new(tr)) });
+            }
+        }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn reset_treatment(&self, range: TextRange) -> Result<Story, &'static str> {
+        if range.is_empty() { return Err("Treatment range cannot be empty"); }
+        let (a, b) = (range.start as usize, (range.start + range.len) as usize);
+        check_range(&self.text, a, b)?;
+
+        let mut next_mark = self.next_mark_seed();
+        let mut spans = Vec::with_capacity(self.spans.len() + 1);
+        for sp in self.spans.iter() {
+            let SpanBody::Treatment(t) = &sp.body else {
+                spans.push(sp.clone());
+                continue;
+            };
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            if e <= a || s >= b {
+                spans.push(sp.clone());
+            } else if !(s >= a && e <= b) {
+                push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?;
+            }
+        }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+}
+
+fn treatment_has_effect(t: &TreatmentSpan) -> bool {
+    t.transform.is_some()
+        || t.offset.is_some()
+        || t.advance.is_some()
+        || t.hidden == Some(true)
+        || t.order.is_some_and(|o| o != 0)
+        || t.paints.is_some()
+        || t.replacement.is_some()
+        || t.opacity.is_some_and(|o| o != 1.0)
+}
+
+fn push_trimmed_treatment(
+    out: &mut Vec<Span>,
+    mark: u64,
+    t: &TreatmentSpan,
+    (s, e): (usize, usize),
+    (a, b): (usize, usize),
+    next_mark: &mut u64,
+) -> Result<(), &'static str> {
+    let mut used = false;
+    if s < a {
+        let mut left = t.clone();
+        left.replacement = None;
+        left.advance = None;
+        out.push(Span { mark, range: TextRange::new(s as u64, (a - s) as u64), body: SpanBody::Treatment(Box::new(left)) });
+        used = true;
+    }
+    if e > b {
+        let mut right = t.clone();
+        right.replacement = None;
+        let m = if used { alloc_mark(next_mark)? } else { mark };
+        out.push(Span { mark: m, range: TextRange::new(b as u64, (e - b) as u64), body: SpanBody::Treatment(Box::new(right)) });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod letter_span_tests {
+    use super::*;
+
+    fn plain_story(text: &str) -> Story {
+        Story::plain(text, FontDescriptor::new(vec![Arc::from("Sans")]), CharStyle::new(0), ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap()
+    }
+
+    #[test]
+    fn upsert_treatment_preserves_mark_cleans_empty_and_trims_crossings() {
+        let s0 = plain_story("KRAKOOM!");
+        let s1 = s0.upsert_treatment(TextRange::new(2, 1), |t| {
+            t.offset = Some([Length::em(0.1), Length::em(-0.2)]);
+            t.order = Some(-1);
+        }).unwrap();
+        let mark_a = s1.spans[0].mark;
+        assert_eq!(s1.treatment_at(TextRange::new(2, 1)).unwrap().order, Some(-1));
+
+        let s2 = s1.upsert_treatment(TextRange::new(2, 1), |t| {
+            t.transform = Some(TreatmentTransform { scale_inline: 1.2, scale_descent: 1.2, shear: 0.0, turn: 0.25 });
+            t.pivot = Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) });
+        }).unwrap();
+        assert_eq!(s2.spans[0].mark, mark_a);
+
+        let s3 = s2.upsert_treatment(TextRange::new(1, 3), |t| {
+            t.order = Some(2);
+        }).unwrap();
+        assert_eq!(s3.spans.len(), 2);
+
+        let s4 = s3.upsert_treatment(TextRange::new(0, 2), |t| {
+            t.offset = Some([Length::em(0.05), Length::em(0.0)]);
+        }).unwrap();
+        assert!(s4.canonical_encode().is_ok());
+
+        let s5 = s2.upsert_treatment(TextRange::new(2, 1), |t| {
+            t.offset = Some([Length::em(0.0), Length::em(0.0)]);
+            t.transform = Some(TreatmentTransform { scale_inline: 1.0, scale_descent: 1.0, shear: 0.0, turn: 0.0 });
+            t.order = Some(0);
+        }).unwrap();
+        assert!(s5.spans.is_empty());
+    }
+
+    #[test]
+    fn reset_treatment_splits_enclosing_word_and_keeps_neighbors() {
+        let s0 = plain_story("KRAKOOM!");
+        let s1 = s0.upsert_treatment(TextRange::new(0, 5), |t| {
+            t.order = Some(1);
+            t.transform = Some(TreatmentTransform { scale_inline: 1.1, scale_descent: 1.1, shear: 0.0, turn: 0.1 });
+            t.pivot = Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) });
+        }).unwrap();
+        let s2 = s1.reset_treatment(TextRange::new(2, 1)).unwrap();
+        assert_eq!(s2.spans.len(), 2);
+        assert_eq!(s2.spans[0].range, TextRange::new(0, 2));
+        assert_eq!(s2.spans[1].range, TextRange::new(3, 2));
+        assert_ne!(s2.spans[0].mark, s2.spans[1].mark);
+        assert!(!s2.has_treatment_in(TextRange::new(2, 1)));
+    }
+
+    #[test]
+    fn set_pair_kern_updates_in_place_clears_and_survives_other_edits() {
+        let s0 = plain_story("AVATAR");
+        let s1 = s0.set_pair_kern(0, 1, 2, Some(Length::em(-0.04))).unwrap();
+        let mark = s1.spans[0].mark;
+        assert_eq!(s1.pair_kern_at(1), Some(Length::em(-0.04)));
+
+        let s2 = s1.set_pair_kern(0, 1, 2, Some(Length::em(-0.08))).unwrap();
+        assert_eq!(s2.spans.len(), 1);
+        assert_eq!(s2.spans[0].mark, mark);
+        assert_eq!(s2.pair_kern_at(1), Some(Length::em(-0.08)));
+
+        let s3 = s2.replace_range(4, 6, "OX", None, &[]).unwrap();
+        assert_eq!(s3.pair_kern_at(1), Some(Length::em(-0.08)));
+
+        let s4 = s3.set_pair_kern(0, 1, 2, None).unwrap();
+        assert!(s4.spans.is_empty());
+        assert_eq!(s4.pair_kern_at(1), None);
+    }
+}

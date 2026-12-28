@@ -15,11 +15,11 @@ fn copy_occurrence(source: &Artwork, target: &mut Artwork, id: OccurrenceHandle,
             let content = OccurrenceContent::Paint(change.handle); edits.push(Edit::Paint(change)); content
         }
         OccurrenceContent::Objects(h) => {
-            let change=insert(&mut target.objects,source.objects.get(h).ok_or(invalid("Unknown object source"))?.clone())?;
+            let change=insert(&mut target.objects, source.objects.get(h).ok_or(invalid("Unknown object source"))?.clone())?;
             let content=OccurrenceContent::Objects(change.handle);edits.push(Edit::ImageObject(change));content
         }
         OccurrenceContent::Vector(h) => {
-            let change=insert(&mut target.vectors,source.vectors.get(h).ok_or(invalid("Unknown vector object"))?.clone())?;
+            let change=insert(&mut target.vectors, source.vectors.get(h).ok_or(invalid("Unknown vector object"))?.clone())?;
             let content=OccurrenceContent::Vector(change.handle);edits.push(Edit::Vector(change));content
         }
         OccurrenceContent::Stack(h) => {
@@ -44,6 +44,146 @@ fn copy_occurrence(source: &Artwork, target: &mut Artwork, id: OccurrenceHandle,
     }
     let change = insert(&mut target.occurrences, occurrence)?;
     let handle = change.handle; copies.insert(id, handle); edits.push(Edit::Occurrence(change)); Ok(handle)
+}
+
+fn remap_imported_resources(document: &Document, history: &[&Edit], edits: &mut [Edit]) -> Result<(), DocumentError> {
+    use crate::package::resources::{Payload, ResourceEntry};
+    let mut dest_roots = crate::RootInventory::default();
+    dest_roots.document(document);
+    for edit in history { edit.roots(&mut dest_roots); }
+    let (dest, remap) = {
+        let mut batch_roots = crate::RootInventory::default();
+        for edit in edits.iter() { edit.roots(&mut batch_roots); }
+        let batch = batch_roots.collect_resources().map_err(DocumentError::InvalidArtwork)?;
+        let wanted: std::collections::HashSet<PortableId, vector::IdBuild> = batch.resources.entries.keys()
+            .chain(batch.resources.selection_chunks.keys())
+            .chain(batch.chunks.keys())
+            .chain(batch.opaque.keys())
+            .chain(batch.images.keys())
+            .copied()
+            .collect();
+        if wanted.is_empty() { return Ok(()); }
+        let dest = dest_roots.collect_resources_matching(Some(&wanted)).map_err(DocumentError::InvalidArtwork)?;
+        let dest_record_ids: std::collections::HashSet<PortableId, vector::IdBuild> = dest_roots.record_ids.iter().copied().collect();
+        let batch_record_ids: std::collections::HashSet<PortableId, vector::IdBuild> = batch_roots.record_ids.iter().copied().collect();
+        let mut remap = BTreeMap::<PortableId, PortableId>::new();
+        let mut mark = |id: PortableId, ok: bool| { if !ok { remap.entry(id).or_insert_with(PortableId::random); } };
+        let collides_dest_obj = |id: PortableId| dest_record_ids.contains(&id) || dest_roots.indices.iter().any(|idx| idx.has_authored_id(id));
+        let collides_obj = |id: PortableId| collides_dest_obj(id) || batch_record_ids.contains(&id);
+        let dest_has_res = |id: PortableId| dest.resources.entries.contains_key(&id) || dest.resources.selection_chunks.contains_key(&id) || dest.chunks.contains_key(&id) || dest.opaque.contains_key(&id);
+        let chunk_entry = |id: PortableId, ch: &Resource<vector::VectorChunk>| ResourceEntry {
+            kind: "capy.vector-items/1", data: serde_json::json!({"records": ch.records().len()}),
+            raw_encoding: "capy.vector-records/1", payload: Payload::Bytes(ch.wire_bytes(id)),
+        };
+        let entry_ok = |id: PortableId, entry: &ResourceEntry| {
+            if collides_obj(id) || dest.images.contains_key(&id) { return false; }
+            if let Some(op) = dest.opaque.get(&id) { return dest.resources.opaque_matches_entry_bytes(op, entry); }
+            if let Some(ch) = dest.chunks.get(&id) {
+                let ex = chunk_entry(id, ch);
+                return ex.kind == entry.kind && ex.data == entry.data && ex.raw_encoding == entry.raw_encoding && ex.payload.reconcile(&entry.payload, false).is_ok();
+            }
+            dest.resources.entry_compatible(entry)
+        };
+        for (&id, entry) in &batch.resources.entries { mark(id, entry_ok(id, entry)); }
+        for (&id, &(index, ref pixels)) in &batch.resources.selection_chunks {
+            mark(id, !collides_obj(id) && !dest.chunks.contains_key(&id) && dest.resources.selection_chunk_compatible(id, index, pixels));
+        }
+        for (&id, ch) in &batch.chunks {
+            let ok = !collides_obj(id) && !dest.images.contains_key(&id) && !dest.resources.selection_chunks.contains_key(&id)
+                && if let Some(prev) = dest.chunks.get(&id) {
+                    prev.same_owner(ch) || (**prev == **ch && (prev.wire_bytes_if_ready(id).is_none() && ch.wire_bytes_if_ready(id).is_none()
+                        || Payload::Bytes(prev.wire_bytes(id)).reconcile(&Payload::Bytes(ch.wire_bytes(id)), false).is_ok()))
+                } else if dest_has_res(id) {
+                    entry_ok(id, &chunk_entry(id, ch))
+                } else { true };
+            mark(id, ok);
+        }
+        for (&id, res) in &batch.opaque {
+            mark(id, !collides_obj(id) && !dest.images.contains_key(&id) && !dest.resources.selection_chunks.contains_key(&id)
+                && if let Some(prev) = dest.opaque.get(&id) { prev.same_stored_bytes(res) }
+                   else if let Some(ch) = dest.chunks.get(&id) { dest.resources.opaque_matches_entry_bytes(res, &chunk_entry(id, ch)) }
+                   else if let Some(entry) = dest.resources.entries.get(&id) { dest.resources.opaque_matches_entry_bytes(res, entry) } else { true });
+        }
+        let img_bad: Vec<_> = batch.images.iter().filter_map(|(&id, img)| {
+            let child_remapped = img.tiles.values().any(|t| remap.contains_key(&t.resource_id()))
+                || matches!(&img.interpretation.profile, crate::color::ColorProfile::Icc(p) if remap.contains_key(&p.id()));
+            let img_collides_obj = (!dest.images.contains_key(&id) && collides_dest_obj(id)) || batch_record_ids.contains(&id);
+            (img_collides_obj || dest_has_res(id) || child_remapped || dest.images.get(&id).is_some_and(|prev| !prev.matches(img, true))).then_some(id)
+        }).collect();
+        for id in img_bad { remap.entry(id).or_insert_with(PortableId::random); }
+        (dest, remap)
+    };
+    if remap.is_empty() && dest.resources.entries.is_empty() && dest.chunks.is_empty() && dest.opaque.is_empty() && dest.images.is_empty() {
+        return Ok(());
+    }
+    let mut owners = super::objects::ImageResourceOwners::with_remap(&dest, remap);
+    let err = DocumentError::InvalidArtwork;
+    for edit in edits.iter_mut() {
+        match edit {
+            Edit::Paint(c) => if let Some(p) = &mut c.value {
+                p.raster = owners.raster(&p.raster).map_err(err)?;
+                if let Some(base) = &mut p.base { base.image = owners.image(&base.image).map_err(err)?; }
+            },
+            Edit::Coverage(c) => if let Some(cov) = &mut c.value { cov.raster = owners.raster(&cov.raster).map_err(err)?; },
+            Edit::ImageObject(c) => if let Some(obj) = &mut c.value {
+                obj.image = owners.image(&obj.image).map_err(err)?;
+                if let Some(preserved) = &mut obj.vector {
+                    let mut changed = false;
+                    let items: Vec<_> = preserved.0.iter().map(|(d, b)| {
+                        let n = owners.bytes(b)?; changed |= n.id() != b.id() || !n.same_owner(b); Ok((d.clone(), n))
+                    }).collect::<Result<_, String>>().map_err(err)?;
+                    if changed { preserved.0 = Arc::from(items); }
+                    if let Some(slots) = owners.slots(&preserved.1, &dest.opaque).map_err(err)? { preserved.1 = slots; }
+                }
+            },
+            Edit::Vector(c) => if let Some(v) = &mut c.value {
+                let mut chunks_changed = false;
+                let chunks: Vec<_> = v.chunks().iter().map(|ch| {
+                    let id = ch.id();
+                    let n = owners.remap().get(&id).map(|&nid| ch.alias(nid)).or_else(|| dest.chunks.get(&id).map(|c| (*c).clone())).unwrap_or_else(|| ch.clone());
+                    chunks_changed |= n.id() != id || !n.same_owner(ch); n
+                }).collect();
+                let anchor = v.anchor_resource().map(|a| owners.bytes(a).map(|n| (n.id() != a.id() || !n.same_owner(a)).then_some(n))).transpose().map_err(err)?.flatten();
+                let slots = owners.slots(v.slots(), &dest.opaque).map_err(err)?;
+                let fallback = v.save_fallback_image().map(|i| owners.image(i).map(|n| (n.id() != i.id() || !n.same_owner(i)).then_some(n))).transpose().map_err(err)?.flatten();
+                if chunks_changed || anchor.is_some() || slots.is_some() || fallback.is_some() {
+                    *v = v.with_remapped_resources(chunks_changed.then_some(chunks), anchor, slots, fallback);
+                }
+            },
+            Edit::Effect(c) => if let Some(e) = &mut c.value {
+                for value in &mut e.values {
+                    match value {
+                        crate::EffectValue::Texture(Some(crate::TextureSource::Image(img))) => *img = owners.image(img).map_err(err)?,
+                        crate::EffectValue::Lut3d(Some(lut)) => if let Some(r) = lut.resource() && let Some(&nid) = owners.remap().get(&r.id()) {
+                            *lut = Arc::new(lut.alias_resource(nid).map_err(|e| err(e.into()))?);
+                        },
+                        _ => {}
+                    }
+                }
+                if !owners.remap().is_empty() && !crate::bundled_effect_catalog().get(&e.program.id).is_some_and(|b| *e.program == *b.program()) {
+                    let remap = owners.remap();
+                    let remap_s = |s: &mut crate::EffectShader| match s {
+                        crate::EffectShader::Code(c) => remap.get(&c.id()).is_some_and(|&nid| { *c = c.alias(nid); true }),
+                        crate::EffectShader::Linked { sources } if sources.iter().any(|c| remap.contains_key(&c.id())) => {
+                            *sources = sources.iter().map(|c| remap.get(&c.id()).map_or_else(|| c.clone(), |&nid| c.alias(nid))).collect(); true
+                        }
+                        _ => false,
+                    };
+                    let mut prog = (*e.program).clone();
+                    let mut changed = remap_s(&mut prog.wgsl);
+                    let mut lookups: Vec<_> = prog.lookups.iter().cloned().collect();
+                    if lookups.iter_mut().fold(false, |acc, l| acc | remap_s(&mut l.wgsl)) { prog.lookups = Arc::from(lookups); changed = true; }
+                    if changed { e.program = Arc::new(prog); }
+                }
+            },
+            Edit::SavedSelection(c) => if let Some(s) = &mut c.value && !owners.remap().is_empty()
+                && let crate::SelectionShape::Pixels(p) = &mut s.selection.shape
+                && let Some(r) = p.remap_chunk_ids(|id| owners.remap().get(&id).copied().unwrap_or(id))
+            { *p = Arc::new(r); },
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn content_position(scene:SceneView<'_>,entries:&[OccurrenceHandle],index:usize)->usize {
@@ -265,6 +405,43 @@ impl Document {
     }
 
     pub fn import_layers_edit(&self, source: &SceneSnapshot, roots: &[OccurrenceHandle], parent: Option<OccurrenceHandle>, index: usize, delta: [i64; 2]) -> Result<(Edit, Vec<OccurrenceHandle>), DocumentError> {
+        self.import_layers_edit_with_history(source, roots, parent, index, delta, &[])
+    }
+    pub fn paste_vector_items_edit(
+        &self,
+        source: &vector::VectorObject,
+        ids: &BTreeSet<vector::ItemId>,
+        target: OccurrenceHandle,
+        affine: Option<Affine64>,
+    ) -> Result<(Edit, BTreeSet<vector::ItemId>), DocumentError> {
+        self.paste_vector_items_edit_with_history(source, ids, target, affine, &[])
+    }
+    pub(crate) fn paste_vector_items_edit_with_history(
+        &self,
+        source: &vector::VectorObject,
+        ids: &BTreeSet<vector::ItemId>,
+        target: OccurrenceHandle,
+        affine: Option<Affine64>,
+        history: &[&Edit],
+    ) -> Result<(Edit, BTreeSet<vector::ItemId>), DocumentError> {
+        if self.is_locked(target) { return Err(DocumentError::ProtectedOccurrence(target)); }
+        let handle = self.scene().vector_handle(target).ok_or(invalid("Choose a vector layer"))?;
+        let dest = self.artwork.vectors.get(handle).ok_or(invalid("Missing vector layer"))?;
+        if source.same_root(dest) || source.shares_slots(dest) {
+            let (fresh, updated) = source.copy_items_into(ids, dest, affine).map_err(invalid)?;
+            return Ok((Edit::Vector(RecordChange::replace(&self.artwork.vectors, handle, Some(updated))?), fresh));
+        }
+        let (staged_ids, staged) = source.copy_items_into(ids, &vector::VectorObject::default(), affine).map_err(invalid)?;
+        if staged_ids.is_empty() {
+            return Ok((Edit::Vector(RecordChange::replace(&self.artwork.vectors, handle, Some(dest.clone()))?), staged_ids));
+        }
+        let mut staged_edits = vec![Edit::Vector(RecordChange::insert(&self.artwork.vectors, staged))];
+        remap_imported_resources(self, history, &mut staged_edits)?;
+        let Edit::Vector(change) = staged_edits.pop().unwrap() else { unreachable!() };
+        let (fresh, updated) = change.value.unwrap().copy_items_into(&staged_ids, dest, None).map_err(invalid)?;
+        Ok((Edit::Vector(RecordChange::replace(&self.artwork.vectors, handle, Some(updated))?), fresh))
+    }
+    pub(crate) fn import_layers_edit_with_history(&self, source: &SceneSnapshot, roots: &[OccurrenceHandle], parent: Option<OccurrenceHandle>, index: usize, delta: [i64; 2], history: &[&Edit]) -> Result<(Edit, Vec<OccurrenceHandle>), DocumentError> {
         if roots.is_empty() { return Err(invalid("Select layers first")); }
         let selected: BTreeSet<_> = roots.iter().copied().collect();
         if selected.len() != roots.len() { return Err(invalid("Choose distinct layer roots")); }
@@ -302,44 +479,14 @@ impl Document {
                 }
             }
         }
-        let previous_images = self.artwork.images().map_err(DocumentError::InvalidArtwork)?;
-        let mut owners = super::objects::ImageResourceOwners::artwork(&self.artwork).map_err(DocumentError::InvalidArtwork)?;
         for edit in &mut edits {
             match edit {
                 Edit::Occurrence(change) => change.value = artwork.occurrences.get(change.handle).cloned(),
                 Edit::SavedSelection(change) => change.value = artwork.selections.get(change.handle).cloned(),
-                Edit::Paint(change) => if let Some(paint) = &mut change.value {
-                    paint.raster = owners.raster(&paint.raster).map_err(DocumentError::InvalidArtwork)?;
-                    if let Some(base) = &mut paint.base {
-                        base.image = owners.image(&previous_images, &base.image).map_err(DocumentError::InvalidArtwork)?;
-                    }
-                },
-                Edit::Coverage(change) => if let Some(coverage) = &mut change.value {
-                    coverage.raster = owners.raster(&coverage.raster).map_err(DocumentError::InvalidArtwork)?;
-                },
-                Edit::ImageObject(change) => if let Some(object) = &mut change.value {
-                    object.image = owners.image(&previous_images, &object.image).map_err(DocumentError::InvalidArtwork)?;
-                    if let Some(preserved) = &mut object.vector
-                        && let Some(slots) = owners.slots(&previous_images, &preserved.1).map_err(DocumentError::InvalidArtwork)?
-                    {
-                        preserved.1 = slots;
-                    }
-                },
-                Edit::Effect(change) => if let Some(effect) = &mut change.value {
-                    for value in &mut effect.values {
-                        if let crate::EffectValue::Texture(Some(crate::TextureSource::Image(image))) = value {
-                            *image = owners.image(&previous_images, image).map_err(DocumentError::InvalidArtwork)?;
-                        }
-                    }
-                },
-                Edit::Vector(change) => if let Some(vector) = &mut change.value
-                    && let Some(slots) = owners.slots(&previous_images, vector.slots()).map_err(DocumentError::InvalidArtwork)?
-                {
-                    *vector = vector::VectorObject::with_slots(vector.chunks().to_vec(), slots).with_next_item(vector.next_item());
-                },
                 _ => {}
             }
         }
+        remap_imported_resources(self, history, &mut edits)?;
         entries.entries.splice(index..index, imported.iter().copied());
         edits.push(Edit::Stack(RecordChange::replace(&self.artwork.stacks, stack, Some(entries))?));
         for (h, _, output) in self.artwork.outputs.iter() {
@@ -851,7 +998,20 @@ mod tests {
         let forged_target = forged.working.target.unwrap();
         let forged_occ = forged.working.occurrence.unwrap();
         forged.apply(Edit::SetRaster { target: forged_target, revision: RasterRevision::backed(forged_data) }).unwrap();
-        assert!(dst.import_layers_edit(&forged.snapshot(), &[forged_occ], None, 0, [0, 0]).is_err());
+        let (forged_edit, forged_imported) = dst.import_layers_edit(&forged.snapshot(), &[forged_occ], None, 0, [0, 0]).unwrap();
+        dst.apply(forged_edit).unwrap();
+        let remapped_tile = dst.target_raster(dst.scene().source_target(forged_imported[0]).unwrap()).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
+        assert_ne!(remapped_tile.resource_id(), tile_id);
+        let still_dst_tile = dst.target_raster(dst.scene().source_target(dst_paint).unwrap()).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
+        assert_eq!(still_dst_tile.resource_id(), tile_id);
+
+        let (dup_edit, dup_occ) = forged.duplicate_layers_edit(&[forged_occ]).unwrap();
+        forged.apply(dup_edit).unwrap();
+        let SourceTarget::Paint(dup_p) = forged.scene().source_target(dup_occ[0]).unwrap() else { unreachable!() };
+        let clash_tile = TileBlob::from_verified_resource(tile_id, descriptor, TileBlob::encode(descriptor, &vec![77; 256 * 256 * 4]).unwrap().memory_compressed().unwrap().unwrap()).unwrap();
+        let clash_data = RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(clash_tile))].into(), watercolor: None };
+        forged.artwork.paint.get_mut(dup_p).unwrap().raster = RasterRevision::backed(clash_data);
+        assert!(dst.import_layers_edit(&forged.snapshot(), &[forged_occ, dup_occ[0]], None, 0, [0, 0]).is_err());
     }
 
     #[test]

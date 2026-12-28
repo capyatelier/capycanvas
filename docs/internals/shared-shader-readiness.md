@@ -71,7 +71,11 @@ never during one, and debug builds assert that once a brush is ready, every
 kernel its strokes select was prepared. Kernels without fine-tip filtering omit
 its shader code. Once the brush is ready and speculative work is admitted, every
 host prepares the other tip size, visible toolbar brushes, Transform, selection
-paint, fill draws and region kernels in that Background order. Context and startup
+paint, fill draws, region kernels and the plain vector pipelines in that
+Background order. With a vector layer in the drawing, the rich vector pipeline
+comes last. Document readiness needs only the plain ones: gradients, groups and
+images in a vector layer request the rich pipeline with their first job, and the
+cover or earlier picture stays until it is ready. Context and startup
 key changes replace queued warming; renderer replacement resends the context.
 Warming does not hold startup completion. Context-warming errors surface when
 the same recipe is required by a tool. A brush with another blend

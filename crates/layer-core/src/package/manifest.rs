@@ -169,6 +169,7 @@ pub(crate) fn resource_supported(record: &Value) -> Result<bool, String> {
         RecordKind::RasterTile => matches!(encoding, "capy.lz4-tile/1" | "capy.deflate-tile/1"),
         RecordKind::SelectionCoverage => encoding == "capy.lz4-coverage/1",
         RecordKind::VectorItems => compressed || encoding == "capy.vector-records/1",
+        RecordKind::TextStory | RecordKind::TextResult => compressed || encoding == "raw",
         RecordKind::Icc => compressed || encoding == "raw",
         RecordKind::Wgsl => compressed || encoding == "utf8",
         RecordKind::PhotoMetadata => compressed || encoding == "raw",

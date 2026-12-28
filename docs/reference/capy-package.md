@@ -586,16 +586,49 @@ properties of the Items and Nested classes and unknown paint records are dropped
 because their identities belong to the source object, and so are Slots-class
 properties unless both objects share their slots.
 
-**Fallback.** A `capy.vector-object/1` record may carry `fallback`: the
-`image`, `affine` and `interpolation` of an image object that shows the layer.
-A reader that can read every item ignores it and drops it on save. A reader
-whose item decoding is unsupported, and only then, opens the object as a
-locked image object showing the fallback, keeps each item resource's
-descriptor and decoded bytes and every slot, and saves the record back with the
-same items, slots and fallback, in packages, sessions and worker transfers alike.
-Without a fallback, unsupported items make the artwork unsupported.
+**Fallback and anchor.** A `capy.vector-object/1` record may carry `fallback`:
+the `image`, `affine` and `interpolation` of an image object that shows the
+layer. When a layer uses a required revision-2+ number, carries a non-identity
+outer transform `W`, or holds unknown fields on its anchor, the writer attaches
+a `fallback` and writes `Anchor` (kind 11, flags 0, ID 0, revision 2) as the
+first record of the first item chunk, carrying `anchor_affine` (tag 23, Data,
+six little-endian F64s, value `J`, invertible). Kind 11 may appear only as that
+first record, does not count toward the item record limit, and requires a
+`fallback`.
 
-**Vocabulary.** Item records: Path (kind 1) with a nonzero layer-local ID. A writer
+A reader that knows `Anchor` requires `J` to be invertible, computes the outer
+transform `W = Hf × inverse(J)` from `fallback.affine` (`Hf`), and applies `W`
+outside the object's items rather than baking it into stored geometry. Current
+captured fallback pictures use `interpolation: "linear"` with `Hf = W × J`,
+sampled from the ink as `W` shows it. When a fallback picture is out of date
+(such as after an additive edit or when recapture fails), the writer emits
+`interpolation: "nearest"` with that picture's own `J` and `Hf = W × J`; edits
+that remove, hide or replace visible content discard the stale picture so old
+content cannot reappear in older readers, falling back to the 1×1 transparent
+U8 sRGB starting picture with `interpolation: "nearest"`, `anchor_affine`
+identity and `fallback.affine` equal to `W` (also used for an object that has
+never been captured). A reader opening a `nearest` fallback keeps the picture,
+`J` and `W`, marks it stale so the next save with a GPU replaces it with a
+current `linear` picture. The anchor and fallback stay while `W` is not
+identity, a required revision-2+ number remains, or an unknown anchor field
+survives (non-copy-safe anchor fields are dropped only when `anchor_affine`
+changes, not when paths change); once `W` is identity, no unknown anchor fields
+remain and only revision-1 vocabulary remains, they are dropped on save.
+
+A reader that does not know kind 11 (such as 1.0.15–1.1.3) hits the unknown
+required kind on the first record, opens the object as a locked image object
+showing the fallback, keeps every item chunk's descriptor and bytes and every
+slot verbatim, and moves only `fallback.affine` on whole-canvas transforms.
+When saved back, a newer reader recovers the updated `W = Hf × inverse(J)`.
+More generally, any reader whose item decoding is unsupported opens the object
+as a locked image object showing the fallback and saves the items, slots and
+fallback back intact in packages, sessions and worker transfers alike; without a
+fallback, unsupported items make the artwork unsupported. A reader that reads
+every item of an unanchored object ignores any `fallback` and drops it on save.
+
+**Vocabulary.** Item records: Anchor (kind 11, ID 0, first record only) with
+required `anchor_affine` (tag 23, six little-endian F64s `[a, b, c, d, x, y]`,
+invertible). Path (kind 1) with a nonzero layer-local ID. A writer
 allocates IDs in sequence from `next_item` and advances it, so deleting items
 never lowers it; undo restores an earlier object and its counter. Path tags: `geometry` (required), `fill_rule` (`u8`: 0 nonzero,
 1 even-odd; default nonzero), `style` (nested Fill and Stroke records painted

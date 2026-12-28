@@ -18,7 +18,7 @@ use layer_host::gallery::{
     GallerySaveResult, ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile,
     ThumbCacheWrite, ThumbImage, ThumbMeta, ThumbRead, cloud_state_allows_read, premultiply_rgba,
 };
-use layer_render_wgpu::snapshot::SnapshotGpu;
+use layer_render_wgpu::snapshot::{SnapshotGpu, VectorFallbackCapture};
 #[cfg(test)]
 use layer_ui::gallery::GalleryEntryId;
 use layer_ui::gallery::{
@@ -3052,7 +3052,10 @@ impl OwnerRuntime {
                     );
                 }
                 let preview = match gpu {
-                    Some(gpu) => gpu.package_preview_async(&capture, &cancelled).await,
+                    Some(gpu) => {
+                        gpu.capture_vector_fallbacks_async(&mut capture, &cancelled).await;
+                        gpu.package_preview_async(&capture, &cancelled).await
+                    }
                     None => None,
                 };
                 let preview_thumb = preview
@@ -7607,66 +7610,105 @@ async fn import_psd_as_capy_with_prefetched(
                     ImportFileError::File(layer_ui::localize_psd_error(err, localization))
                 }
             })?;
-        if cancelled.load(Ordering::Acquire) {
-            return Err(ImportFileError::Cancelled);
-        }
-        let canvas_size = document.composition().size;
-        let has_import_report = document.import_report().is_some();
-        let has_import_notes = document.has_import_notes();
-        let short_summary = document
-            .import_report()
-            .map(|report| layer_ui::format_import_report_short_summary(report, localization));
-        let capture = document
-            .artwork
-            .capture(layer_core::CaptureCheckpoint {
-                document: document.artwork.id,
-                owner: document.owner,
-                session_generation: 1,
-                artwork_generation: document.revision,
-                working_generation: document.working.generation,
-                edit_checkpoint: 0,
-            })
-            .map_err(|err| ImportFileError::File(err.to_string()))?;
-        let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref())).or_else(|| {
-            outcome.saved_composite.as_ref().and_then(|composite| psd_worker::source_preview(&capture, &composite.image, cancelled.as_ref()))
-        });
-        if cancelled.load(Ordering::Acquire) {
-            return Err(ImportFileError::Cancelled);
-        }
-        let preview_thumb = preview
-            .as_ref()
-            .map(|preview| decoded_thumb_from_preview(&preview.preview));
-        let prepared =
-            PreparedPackage::prepare(&capture, preview, cancelled.as_ref()).map_err(|err| {
-                if cancelled.load(Ordering::Acquire) {
-                    ImportFileError::Cancelled
-                } else {
-                    ImportFileError::File(err)
-                }
-            })?;
-        let saved = publish_prepared_package_staged(
+        publish_imported_psd_document(
             backend,
             folder,
             stack,
             desired_name,
-            &prepared,
-            runtime.memory_budget,
-            localization,
-            cancelled.as_ref(),
-        )
-        .await?;
-        Ok(PsdGalleryImport::Imported(Box::new(ImportedGalleryPsd {
-            saved,
-            document: need_document.then(|| Box::new(document)),
             source_name,
-            saved_composite: outcome.saved_composite,
-            preview_thumb,
-            canvas_size,
-            has_import_report,
-            has_import_notes,
-            short_summary,
-        })))
+            document,
+            outcome.saved_composite,
+            gpu,
+            runtime,
+            need_document,
+            localization,
+            cancelled,
+        )
+        .await
+        .map(PsdGalleryImport::Imported)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+async fn publish_imported_psd_document(
+    backend: &dyn GalleryBackend,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    source_name: String,
+    document: layer_core::Document,
+    saved_composite: Option<layer_psd::SavedComposite>,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    need_document: bool,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Box<ImportedGalleryPsd>, ImportFileError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let canvas_size = document.composition().size;
+    let has_import_report = document.import_report().is_some();
+    let has_import_notes = document.has_import_notes();
+    let short_summary = document
+        .import_report()
+        .map(|report| layer_ui::format_import_report_short_summary(report, localization));
+    let mut capture = document
+        .artwork
+        .capture(layer_core::CaptureCheckpoint {
+            document: document.artwork.id,
+            owner: document.owner,
+            session_generation: 1,
+            artwork_generation: document.revision,
+            working_generation: document.working.generation,
+            edit_checkpoint: 0,
+        })
+        .map_err(|err| ImportFileError::File(err.to_string()))?;
+    if let Some(gpu) = gpu.as_ref()
+        && gpu.capture_vector_fallbacks(&mut capture, cancelled.as_ref()) == VectorFallbackCapture::Cancelled
+    {
+        return Err(ImportFileError::Cancelled);
+    }
+    let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref())).or_else(|| {
+        saved_composite.as_ref().and_then(|composite| psd_worker::source_preview(&capture, &composite.image, cancelled.as_ref()))
+    });
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let preview_thumb = preview
+        .as_ref()
+        .map(|preview| decoded_thumb_from_preview(&preview.preview));
+    let prepared =
+        PreparedPackage::prepare(&capture, preview, cancelled.as_ref()).map_err(|err| {
+            if cancelled.load(Ordering::Acquire) {
+                ImportFileError::Cancelled
+            } else {
+                ImportFileError::File(err)
+            }
+        })?;
+    let saved = publish_prepared_package_staged(
+        backend,
+        folder,
+        stack,
+        desired_name,
+        &prepared,
+        runtime.memory_budget,
+        localization,
+        cancelled.as_ref(),
+    )
+    .await?;
+    Ok(Box::new(ImportedGalleryPsd {
+        saved,
+        document: need_document.then(|| Box::new(document)),
+        source_name,
+        saved_composite,
+        preview_thumb,
+        canvas_size,
+        has_import_report,
+        has_import_notes,
+        short_summary,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7810,11 +7852,16 @@ async fn import_image_as_capy(
             .chain(scene.order().iter().copied())
             .find_map(|occ| scene.paint_source(occ)?.base.as_ref().map(|base| base.image.clone()))
     };
-    let capture = layer_core::Editor::new(document)
+    let mut capture = layer_core::Editor::new(document)
         .capture(1, Default::default())
         .map_err(|e| ImportFileError::File(format!("{e:?}")))?;
     let preview = match gpu {
-        Some(gpu) => gpu.package_preview_async(&capture, cancelled).await,
+        Some(gpu) => {
+            if gpu.capture_vector_fallbacks_async(&mut capture, cancelled).await == VectorFallbackCapture::Cancelled {
+                return Err(ImportFileError::Cancelled);
+            }
+            gpu.package_preview_async(&capture, cancelled).await
+        }
         None => None,
     }
     .or_else(|| {
@@ -26612,5 +26659,192 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(saw_partial, "expected uncovered pan commit before floor to keep document identity with complete=false");
+    }
+
+    #[test]
+    fn gallery_save_and_psd_import_write_provisional_fallback_without_gpu_or_on_loss_and_next_gpu_save_replaces_it() {
+        use layer_core::authored::{Affine64, vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject}};
+        use layer_core::package::{ImmutableBacking, archive::Directory, codec::OpenOutcome};
+        use layer_render_wgpu::WgpuRasterizer;
+
+        let (dir, roots) = temp_roots("provisional-fallback-gallery-and-psd");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let w = Affine64([2., 0., 0., 1., 10., 6.]);
+        let line = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([8., 10.]), Anchor::corner([32., 22.])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 4.))])),
+        );
+        let anchored_doc = || {
+            let mut doc = layer_core::Document::new(
+                PortableId::random(),
+                128,
+                96,
+                layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+            );
+            let obj = VectorObject::from_records(vec![Record::Path(line.clone())]).with_transform(w).unwrap();
+            let (_, edit) = doc.create_vector_layer_edit("Anchored", obj, None, 0).unwrap();
+            doc.apply(edit).unwrap();
+            doc
+        };
+        let inspect = |path: &Path| -> (serde_json::Value, layer_core::Artwork) {
+            let bytes = std::fs::read(path).unwrap();
+            let mut cur = std::io::Cursor::new(&bytes);
+            let dir = Directory::read(&mut cur, 16, 1 << 20).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&dir.read_member(&mut cur, dir.member("manifest.json").unwrap(), 1 << 20).unwrap()).unwrap();
+            let fb = manifest["objects"].as_array().unwrap().iter()
+                .find(|r| r["type"] == "capy.vector-object/1").unwrap()["data"]["fallback"].clone();
+            let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+            let artwork = match layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap() {
+                OpenOutcome::Candidate { artwork, .. } => artwork,
+                other => panic!("{other:?}"),
+            };
+            (fb, artwork)
+        };
+
+        let lost_renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let lost_gpu = lost_renderer.snapshot_gpu();
+        lost_renderer.renderer_factory().on_device_lost()("simulated loss".into());
+        let working_renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let working_gpu = working_renderer.snapshot_gpu();
+
+        let psd_file = dir.join("Sample.psd");
+        write_test_psd_with_changes(&psd_file);
+        for (name, gpu) in [("PsdNoGpu", None), ("PsdLostGpu", Some(&lost_gpu))] {
+            let res = import_psd_as_capy(
+                backend.as_ref(),
+                &FileHandle::local(&psd_file),
+                &FolderId::primary(),
+                None,
+                name,
+                "TestDevice",
+                gpu,
+                &en,
+                cancel.as_ref(),
+            );
+            assert!(res.is_ok(), "{name} failed: {:?}", res.err());
+        }
+
+        let memory_budget = layer_core::MemoryBudget::process();
+        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let psd_no_gpu = pollster::block_on(publish_imported_psd_document(
+            backend.as_ref(), &FolderId::primary(), None, "PsdAnchoredNoGpu", "PsdAnchoredNoGpu.psd".into(),
+            anchored_doc(), None, None, &runtime, false, &en, &cancel,
+        )).unwrap();
+        let (fb, art) = inspect(&primary.join(&psd_no_gpu.saved.id.entry.0));
+        assert_eq!(fb["interpolation"], "nearest");
+        let v = art.vectors.iter().next().unwrap().2;
+        assert_eq!(v.transform(), w);
+        assert_eq!(v.paths().next().unwrap().1, &line);
+        assert!(v.fallback().is_some_and(|fb| fb.stale) && v.needs_fallback_capture());
+
+        let psd_lost = pollster::block_on(publish_imported_psd_document(
+            backend.as_ref(), &FolderId::primary(), None, "PsdAnchoredLostGpu", "PsdAnchoredLostGpu.psd".into(),
+            layer_core::Document::from_artwork(art).unwrap(), None, Some(&lost_gpu), &runtime, false, &en, &cancel,
+        )).unwrap();
+        let (fb, art) = inspect(&primary.join(&psd_lost.saved.id.entry.0));
+        assert_eq!(fb["interpolation"], "nearest");
+        let v = art.vectors.iter().next().unwrap().2;
+        assert_eq!(v.transform(), w);
+        assert_eq!(v.paths().next().unwrap().1, &line);
+        assert!(v.fallback().is_some_and(|fb| fb.stale) && v.needs_fallback_capture());
+
+        let psd_gpu = pollster::block_on(publish_imported_psd_document(
+            backend.as_ref(), &FolderId::primary(), None, "PsdAnchoredGpu", "PsdAnchoredGpu.psd".into(),
+            layer_core::Document::from_artwork(art).unwrap(), None, Some(&working_gpu), &runtime, false, &en, &cancel,
+        )).unwrap();
+        let (fb, art) = inspect(&primary.join(&psd_gpu.saved.id.entry.0));
+        assert!(fb.get("interpolation").is_none());
+        let v = art.vectors.iter().next().unwrap().2;
+        assert_eq!(v.transform(), w);
+        assert_eq!(v.paths().next().unwrap().1, &line);
+        assert!(v.fallback().is_some() && !v.needs_fallback_capture());
+
+        let drawing_path = primary.join("GalleryAnchored.capy");
+        let seed_capture = layer_core::Editor::new(anchored_doc()).capture(1, Default::default()).unwrap();
+        let mut seed_bytes = Vec::new();
+        PreparedPackage::prepare(&seed_capture, None, &cancel).unwrap().write(&mut seed_bytes, &cancel).unwrap();
+        std::fs::write(&drawing_path, &seed_bytes).unwrap();
+
+        let touch_paper = |owner: &mut OwnerFixture, r: f32| {
+            let paper = owner.session().state().layers.iter().find(|l| l.bottom_paper).unwrap().id;
+            let change = owner.app_mut().rt.session.dispatch(UiAction::Effect {
+                action: layer_ui::EffectAction::Set {
+                    layer: paper,
+                    key: "color".into(),
+                    value: layer_core::EffectValue::Color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [r, 0.8, 0.8, 1.0]).unwrap()),
+                },
+            }).unwrap();
+            owner.app_mut().rt.publish_snapshot(change, super::SnapshotSource::Action);
+        };
+
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "GalleryAnchored")
+        }));
+        let drawing_ref = owner_drawing_ref(&owner, "GalleryAnchored");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: drawing_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        touch_paper(&mut owner, 0.85);
+        owner.app_mut().rt.gallery.snapshot_gpu = None;
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        assert_eq!(owner.session().state().host_error, None);
+        let (fb, art) = inspect(&drawing_path);
+        assert_eq!(fb["interpolation"], "nearest");
+        let v = art.vectors.iter().next().unwrap().2;
+        assert_eq!(v.transform(), w);
+        assert_eq!(v.paths().next().unwrap().1, &line);
+        assert!(v.fallback().is_some_and(|fb| fb.stale) && v.needs_fallback_capture());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: drawing_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        touch_paper(&mut owner, 0.7);
+        owner.app_mut().rt.gallery.snapshot_gpu = Some(lost_gpu);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        assert_eq!(owner.session().state().host_error, None);
+        let (fb, art) = inspect(&drawing_path);
+        assert_eq!(fb["interpolation"], "nearest");
+        let v = art.vectors.iter().next().unwrap().2;
+        assert_eq!(v.transform(), w);
+        assert_eq!(v.paths().next().unwrap().1, &line);
+        assert!(v.fallback().is_some_and(|fb| fb.stale) && v.needs_fallback_capture());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: drawing_ref } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        touch_paper(&mut owner, 0.6);
+        owner.app_mut().rt.gallery.snapshot_gpu = Some(working_gpu);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        assert_eq!(owner.session().state().host_error, None);
+        let (fb, art) = inspect(&drawing_path);
+        assert!(fb.get("interpolation").is_none());
+        let v = art.vectors.iter().next().unwrap().2;
+        assert_eq!(v.transform(), w);
+        assert_eq!(v.paths().next().unwrap().1, &line);
+        assert!(v.fallback().is_some() && !v.needs_fallback_capture());
+        assert!(v.fallback().unwrap().image.extent[0] > 1 && v.fallback().unwrap().image.extent[1] > 1);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

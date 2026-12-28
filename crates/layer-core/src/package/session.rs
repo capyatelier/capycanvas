@@ -43,7 +43,7 @@ impl EditorCapture {
             let mut document=current.clone();document.revision=0;document.working.generation=0;let mut states=Vec::with_capacity(entries.len());
             for (edit,checkpoint) in entries.iter().rev() {
                 active(cancel)?;
-                match edit {Edit::SetRaster {target,revision}=>document.swap_raster(*target,revision.clone()),edit=>document.apply(edit.clone())}.map_err(|e|e.to_string())?;
+                match edit {Edit::SetRaster {target,revision}=>document.swap_raster(*target,revision.clone()),edit=>document.apply_history(edit.clone())}.map_err(|e|e.to_string())?;
                 states.push((document.clone(),*checkpoint));
             }
             Ok(states)
@@ -181,8 +181,35 @@ impl<R> SessionRecord<R> {
         SessionRecord {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,resources,extension_records,extension_resources,current,undo,redo}
     }
 }
+#[cfg(test)]
+thread_local! {
+    static STATE_MANIFEST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn state_reader<'a>(
+    manifest: &'a Manifest,
+    resource_pack: &'a ImmutableBacking,
+    cancel: &'a AtomicBool,
+    resource_limits: ProjectLimits,
+    budget: &crate::MemoryBudget,
+    store: Option<&'a super::session_store::StoreResources>,
+    programs: &super::TrustedPrograms,
+) -> ResourceReader<'a> {
+    let mut reader = ResourceReader::with_budget(manifest, resource_pack, cancel, resource_limits, budget.clone());
+    if let Some(store) = store {
+        reader.store = Some(store);
+        reader.admission = store.admission.clone();
+        reader.waits = true;
+    }
+    reader.private = true;
+    reader.trusted_programs = programs.clone();
+    reader
+}
+
 impl SessionRecord {
     fn manifest(&self,state:&StateRecord,directory:&Directory,limits:ProjectLimits)->Result<Manifest,OpenFailure> {
+        #[cfg(test)]
+        STATE_MANIFEST_BUILDS.with(|count| count.set(count.get() + 1));
         if state.objects.len()>ManifestLimits::default().graph.objects {return Err("Session object graph exceeds admission".into());}
         let mut expanded=0usize;
         for index in &state.objects {
@@ -276,7 +303,7 @@ impl SessionDraft {
         for (kind,bytes) in ["exif","xmp","iptc"].into_iter().zip(current.artwork.metadata.blocks()) {
             if let Some(bytes)=bytes {artwork_metadata.insert(kind.into(),encoder.inventory.bytes("capy.photo-metadata/1",bytes,json!({"kind":kind}))?);}
         }
-        let opaque=encoder.inventory.with_opaque(current.artwork.extensions.resources.values().cloned())?;
+        let opaque:Vec<_>=encoder.inventory.with_opaque(current.artwork.extensions.resources.values().cloned())?.into_iter().filter(|r|!encoder.inventory.entries.contains_key(&r.id)).collect();
         let art=&current.artwork;
         let mut record=SessionRecord {format:"capy.session".into(),version:1,checkpoint:capture.artwork.checkpoint,next_checkpoint:capture.next_checkpoint,next_stroke_id:current.next_stroke_id,
             layout:TransferLayout::capture(art),root:resources::reference(art.compositions.id(art.root).ok_or("Missing session root")?),
@@ -291,6 +318,7 @@ impl SessionDraft {
             if *redo {record.redo.push(state);}else {record.undo.push(state);}
             fitted+=1;
         }
+        let opaque:Vec<_>=encoder.inventory.with_opaque(current.artwork.extensions.resources.values().cloned())?.into_iter().filter(|r|!encoder.inventory.entries.contains_key(&r.id)).collect();
         let StateEncoder {inventory,records,index_chunks,..}=encoder;record.objects=records;record.index_chunks=index_chunks;
         Ok((Self {record,inventory,opaque,trusted_programs:capture.trusted_programs()?},fitted))
     }
@@ -346,7 +374,7 @@ fn difference(before:&Document,after:&Document)->Result<Edit,String> {
     if before.working!=working {edits.push(Edit::Working(after.working.clone()));}
     Ok(Edit::Batch(edits))
 }
-fn intern_artwork(art:&mut Artwork,state:&StateRecord,objects:&[ObjectVersion],documents:&[Document],owners:&mut [Option<usize>])->Result<(),String> {
+fn intern_artwork(art:&mut Artwork,state:&StateRecord,objects:&[ObjectVersion],documents:&[Document],owners:&[Option<usize>])->Result<(),String> {
     for index in &state.objects {
         let object=&objects.get(*index).ok_or("Unknown session object version")?.record;
         let id:PortableId=object["id"].as_str().ok_or("Missing session object identity")?.parse().map_err(str::to_string)?;
@@ -365,10 +393,12 @@ fn intern_artwork(art:&mut Artwork,state:&StateRecord,objects:&[ObjectVersion],d
                     art.occurrences.get_mut(handle).ok_or("Missing session record")?.color_reduction=reduction;
                 },
                 Some(RecordKind::PaintSource)=>reuse!(paint),Some(RecordKind::CoverageSource)=>reuse!(coverage),Some(RecordKind::Effect)=>reuse!(effects),
-                Some(RecordKind::ImageObject)=>reuse!(objects),Some(RecordKind::VectorObject)=>reuse!(vectors),Some(RecordKind::Image)=>{},
+                Some(RecordKind::ImageObject)=>reuse!(objects),
+                Some(RecordKind::VectorObject)=>{if art.vectors.resolve(id).is_some() {reuse!(vectors)} else {reuse!(objects)}},
+                Some(RecordKind::Image)=>{},
                 Some(RecordKind::Selection)=>reuse!(selections),Some(RecordKind::Guides)=>reuse!(guides),Some(RecordKind::Output)=>reuse!(outputs),Some(RecordKind::ImportReport)=>reuse!(import_reports),Some(RecordKind::ImportNote)=>reuse!(import_notes),_=>return Err("Unsupported interned session record".into()),
             }
-        }else {owners[*index]=Some(documents.len());}
+        }
     }
     Ok(())
 }
@@ -529,67 +559,133 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     let extensions=Arc::new(extensions);
     let mut cache=resources::ResourceCache::default();let mut documents=Vec::new();let mut owners=vec![None;record.objects.len()];let mut profiles=Vec::new();
     let mut resource_limits=limits;resource_limits.raster_bytes=resource_limits.raster_bytes.saturating_add(limits.asset_bytes).saturating_add(crate::history_budget::byte_budget(&budget) as u64);
-    for state in std::iter::once(&record.current).chain(&record.undo).chain(&record.redo) {
-        active(cancel)?;let manifest=record.manifest(state,&directory,limits)?;
-        let mut reader=ResourceReader::with_budget(&manifest,&resource_pack,cancel,resource_limits,budget.clone());
-        if let Some(store)=store {reader.store=Some(store);reader.admission=store.admission.clone();reader.waits=true;}
-        reader.private=true;reader.trusted_programs=programs.clone();reader.install_cache(cache);
-        if documents.is_empty() {profiles=decode_profiles(&record.metadata_profiles,&mut reader)?;}
-        let mut artwork=artwork_records::decode_with_layout(&manifest,&mut reader,Some(&layout))?;
-        for (id, comp_ref, decoded) in &promoted_reports {
-            if let Some(composition) = artwork.compositions.resolve(*comp_ref)
-                && let Some(slot) = artwork.import_reports.allocated(*id)
-                && artwork.import_reports.get(slot).is_none()
-            {
-                artwork.import_reports.install(
-                    slot,
-                    crate::authored::ImportReportRecord {
-                        composition,
-                        source_name: decoded.source_name.clone(),
-                        items: decoded.items.clone(),
-                        extras: decoded.extras.clone(),
-                        has_saved_composite: decoded.has_saved_composite,
-                    },
-                )?;
-            }
+    let layout_objects: BTreeSet<PortableId> = layout.object_ids().iter().copied().collect();
+    let probe_state = |state: &StateRecord, candidates: &[PortableId]| -> Result<BTreeSet<PortableId>, OpenFailure> {
+        if candidates.is_empty() { return Ok(BTreeSet::new()); }
+        active(cancel)?;
+        let manifest = record.manifest(state, &directory, limits)?;
+        let mut reader = state_reader(&manifest, &resource_pack, cancel, resource_limits, &budget, store, programs);
+        let Some(adm) = budget.admit_import(0) else { return Ok(BTreeSet::new()); };
+        reader.admission = Some(adm);
+        match artwork_records::editable_vector_ids(&manifest.objects, candidates, &mut reader) {
+            Ok(ed) => Ok(ed),
+            Err(super::values::DecodeError::MemoryBudgetExceeded | super::values::DecodeError::Uncovered) => Ok(BTreeSet::new()),
+            Err(err) => Err(err.into()),
         }
-        for (id, occ_ref, items) in &promoted_notes {
-            if let Some(occurrence) = artwork.occurrences.resolve(*occ_ref)
-                && let Some(slot) = artwork.import_notes.allocated(*id)
-                && artwork.import_notes.get(slot).is_none()
-            {
-                artwork.import_notes.install(
-                    slot,
-                    crate::authored::ImportNoteRecord {
-                        occurrence,
-                        items: items.clone(),
-                    },
-                )?;
+    };
+    let decode_state = |state: &StateRecord, is_current: bool, layout: &super::transfer::TransferLayout, cache: &mut resources::ResourceCache, profiles: &mut Vec<crate::color::ColorProfile>, documents: &[Document], owners: &[Option<usize>]| -> Result<Document, OpenFailure> {
+        active(cancel)?;
+        let manifest = record.manifest(state, &directory, limits)?;
+        let mut reader = state_reader(&manifest, &resource_pack, cancel, resource_limits, &budget, store, programs);
+        reader.install_cache(std::mem::take(cache));
+        let step = (|| -> Result<Document, OpenFailure> {
+            if is_current { *profiles = decode_profiles(&record.metadata_profiles, &mut reader)?; }
+            let mut artwork = artwork_records::decode_with_layout(&manifest, &mut reader, Some(layout))?;
+            for (id, comp_ref, decoded) in &promoted_reports {
+                if let Some(composition) = artwork.compositions.resolve(*comp_ref)
+                    && let Some(slot) = artwork.import_reports.allocated(*id)
+                    && artwork.import_reports.get(slot).is_none()
+                {
+                    artwork.import_reports.install(
+                        slot,
+                        crate::authored::ImportReportRecord {
+                            composition,
+                            source_name: decoded.source_name.clone(),
+                            items: decoded.items.clone(),
+                            extras: decoded.extras.clone(),
+                            has_saved_composite: decoded.has_saved_composite,
+                        },
+                    )?;
+                }
             }
+            for (id, occ_ref, items) in &promoted_notes {
+                if let Some(occurrence) = artwork.occurrences.resolve(*occ_ref)
+                    && let Some(slot) = artwork.import_notes.allocated(*id)
+                    && artwork.import_notes.get(slot).is_none()
+                {
+                    artwork.import_notes.install(
+                        slot,
+                        crate::authored::ImportNoteRecord { occurrence, items: items.clone() },
+                    )?;
+                }
+            }
+            artwork.extensions = extensions.clone();
+            intern_artwork(&mut artwork, state, &record.objects, documents, owners)?;
+            let mut document = Document::from_artwork(artwork).map_err(|e| e.to_string())?;
+            document.working = state.working.decode(&mut reader)?;
+            let working = document.working.clone();
+            document.repair_working().map_err(|e| e.to_string())?;
+            if working != document.working { return Err("Invalid session editing target".into()); }
+            document.validate(limits)?;
+            Ok(document)
+        })();
+        *cache = reader.into_cache();
+        step
+    };
+    let push_doc = |state: &StateRecord, doc: Document, documents: &mut Vec<Document>, owners: &mut [Option<usize>]| {
+        let slot = documents.len();
+        for &index in &state.objects { owners[index].get_or_insert(slot); }
+        documents.push(doc);
+    };
+    let base_layout = layout.clone();
+    let base_reserved = store.and_then(|s| s.admission.as_ref().map(|a| a.reserved_bytes()));
+    let rec_id = |i: usize| record.objects[i].record["id"].as_str().and_then(|s| s.parse::<PortableId>().ok());
+    let is_vec = |i: usize| record.objects[i].record["type"].as_str() == Some("capy.vector-object/1");
+    let cur_idx: BTreeMap<PortableId, usize> = if layout_objects.is_empty() { BTreeMap::new() } else {
+        record.current.objects.iter().filter_map(|&i| rec_id(i).filter(|id| is_vec(i) && layout_objects.contains(id)).map(|id| (id, i))).collect()
+    };
+    let mut cur_promoted = probe_state(&record.current, &cur_idx.keys().copied().collect::<Vec<_>>())?;
+    if !cur_promoted.is_empty() {
+        let mut seen = BTreeSet::new();
+        for state in record.undo.iter().chain(&record.redo) {
+            let mut diff = Vec::new();
+            for &i in &state.objects {
+                if let Some(id) = rec_id(i) && cur_promoted.contains(&id) && cur_idx.get(&id) != Some(&i) && seen.insert(i) {
+                    if is_vec(i) { diff.push(id); } else { cur_promoted.remove(&id); }
+                }
+            }
+            if !diff.is_empty() { let ed = probe_state(state, &diff)?; cur_promoted.retain(|id| !diff.contains(id) || ed.contains(id)); }
         }
-        artwork.extensions=extensions.clone();
-        intern_artwork(&mut artwork,state,&record.objects,&documents,&mut owners)?;
-        let mut document=Document::from_artwork(artwork).map_err(|e|e.to_string())?;
-        document.working=state.working.decode(&mut reader)?;
-        let working=document.working.clone();document.repair_working().map_err(|e|e.to_string())?;
-        if working!=document.working {return Err("Invalid session editing target".into());}
-        document.validate(limits)?;
-        cache=reader.into_cache();documents.push(document);
     }
-    let mut undo=Vec::with_capacity(record.undo.len());let mut redo=Vec::with_capacity(record.redo.len());
+    layout.promote_vectors(&cur_promoted);
+    let current_doc = match decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners) {
+        Ok(doc) => doc,
+        Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) if !cur_promoted.is_empty() => {
+            cache = resources::ResourceCache::default();
+            if let (Some(a), Some(r)) = (store.and_then(|s| s.admission.as_ref()), base_reserved) { let _ = a.resize(r); }
+            profiles.clear();
+            layout = base_layout;
+            decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners)?
+        }
+        Err(err) => return Err(err),
+    };
+    push_doc(&record.current, current_doc, &mut documents, &mut owners);
+    let mut kept = [0usize; 2];
+    for (slot, states) in [&record.undo, &record.redo].into_iter().enumerate() {
+        for state in states {
+            match decode_state(state, false, &layout, &mut cache, &mut profiles, &documents, &owners) {
+                Ok(doc) => { push_doc(state, doc, &mut documents, &mut owners); kept[slot] += 1; }
+                Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) => break,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    let [undo_kept, redo_kept] = kept;
+    let mut undo=Vec::with_capacity(undo_kept);let mut redo=Vec::with_capacity(redo_kept);
     fn entries(states:&[StateRecord],documents:&[Document],offset:usize,current_checkpoint:u64)->Result<Vec<HistoryEntry>,String> {
         let mut entries=Vec::with_capacity(states.len());let mut previous=&documents[0];let mut previous_checkpoint=current_checkpoint;
         for (index,state) in states.iter().enumerate() {
             let document=&documents[offset+index];let edit=difference(previous,document)?;
             if previous.artwork!=document.artwork && previous_checkpoint==state.checkpoint {return Err("Authored history changed without a checkpoint".into());}
-            let mut candidate=previous.clone();candidate.apply(edit.clone()).map_err(|e|e.to_string())?;
+            let mut candidate=previous.clone();candidate.apply_history(edit.clone()).map_err(|e|e.to_string())?;
             candidate.working.generation=document.working.generation;
             if candidate.artwork!=document.artwork || candidate.working!=document.working {return Err("Invalid session history transition".into());}
             entries.push(HistoryEntry::new(edit,state.checkpoint));previous=document;previous_checkpoint=state.checkpoint;
         }
         entries.reverse();Ok(entries)
     }
-    undo.extend(entries(&record.undo,&documents,1,record.current.checkpoint)?);redo.extend(entries(&record.redo,&documents,1+record.undo.len(),record.current.checkpoint)?);
+    undo.extend(entries(&record.undo[..undo_kept],&documents,1,record.current.checkpoint)?);
+    redo.extend(entries(&record.redo[..redo_kept],&documents,1+undo_kept,record.current.checkpoint)?);
     let mut document=documents.remove(0);document.revision=record.checkpoint.artwork_generation;document.next_stroke_id=record.next_stroke_id;
     let mut editor=Editor {document,undo,redo,checkpoint:record.checkpoint.edit_checkpoint,next_checkpoint:record.next_checkpoint,ledger:Default::default(),memory_dirty:false,amends:Vec::new(),refreshes:Vec::new()};
     editor.trim_history(crate::history_budget::byte_budget(&budget));
@@ -612,6 +708,11 @@ pub fn open_with_budget(source:ImmutableBacking,limits:ProjectLimits,cancel:&Ato
     struct Pack {source:ImmutableBacking,offset:u64,length:u64}
     impl super::ByteSource for Pack {
         fn byte_len(&self)->u64 {self.length}
+        fn memory_bytes(&self)->Option<&[u8]> {
+            let start = usize::try_from(self.offset).ok()?;
+            let end = start.checked_add(usize::try_from(self.length).ok()?)?;
+            self.source.memory_bytes()?.get(start..end)
+        }
         fn resident_bytes(&self)->usize {self.source.resident_bytes()}
         fn poll(&self,offset:u64,length:usize)->Result<super::RangeState,String> {
             if offset.checked_add(length as u64).is_none_or(|end|end>self.length){return Err("Session resource range overflow".into());}
@@ -933,6 +1034,86 @@ mod tests {
         assert!(restored.editor.document().import_note(occ).is_some());
         restored.editor.redo().unwrap();
         assert!(restored.editor.document().import_note(occ).is_some());
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn store_with_image_objects_and_no_vector_candidates_decodes_each_state_once() {
+        use super::super::session_store::SessionStore;
+        let root = std::env::temp_dir().join(format!("capy-session-image-once-{}", PortableId::random()));
+        let path = root.join("drawing");
+        let cancel = AtomicBool::new(false);
+        let mut original = editor();
+        let obj_handle = original.document.artwork.objects.insert(
+            PortableId::random(),
+            crate::authored::ImageObject::new(crate::authored::vector::clear_fallback_image()),
+        ).unwrap();
+        let occ = original.document.artwork.occurrences.insert(
+            PortableId::random(),
+            crate::Occurrence::new(crate::OccurrenceContent::Objects(obj_handle), "Photo"),
+        ).unwrap();
+        let stack = original.document.artwork.compositions.get(original.document.artwork.root).unwrap().result;
+        original.document.artwork.stacks.get_mut(stack).unwrap().entries.push(occ);
+        rename(&mut original, "Photo 1");
+        rename(&mut original, "Photo 2");
+        assert_eq!(original.undo.len(), 2);
+
+        let mut store = pollster::block_on(SessionStore::open(&path)).unwrap();
+        let capture = original.capture_session(original.capture(3, Default::default()).unwrap()).unwrap();
+        pollster::block_on(store.checkpoint(&capture, SessionMetadata::from(json!({})), &cancel)).unwrap();
+        drop(store);
+
+        STATE_MANIFEST_BUILDS.with(|count| count.set(0));
+        let mut reopened_store = pollster::block_on(SessionStore::open(&path)).unwrap();
+        let loaded = pollster::block_on(reopened_store.load(ProjectLimits::default(), &cancel)).unwrap().unwrap();
+        let manifests = STATE_MANIFEST_BUILDS.with(|count| count.get());
+        assert_eq!(loaded.editor.document().artwork.objects.iter().count(), 1);
+        assert_eq!(loaded.editor.undo.len(), 2);
+        assert_eq!(manifests, 3);
+        drop(loaded);
+        drop(reopened_store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn recovery_checks_each_locked_vector_version_once_across_history() {
+        use super::super::session_store::SessionStore;
+        let root = std::env::temp_dir().join(format!("capy-session-locked-vector-once-{}", PortableId::random()));
+        let path = root.join("drawing");
+        let cancel = AtomicBool::new(false);
+        let mut original = editor();
+        let mut future_record = Vec::new();
+        super::super::vector_records::put_varuint(&mut future_record, super::super::vector_records::kind_word(95));
+        super::super::vector_records::put_varuint(&mut future_record, 1);
+        super::super::vector_records::put_varuint(&mut future_record, 0);
+        let mut locked = crate::authored::ImageObject::new(crate::authored::vector::clear_fallback_image());
+        locked.vector = Some(crate::authored::PreservedVector(
+            Arc::from([(json!({"records": 1}), crate::authored::Resource::new(Arc::from(future_record)))]),
+            Arc::from([]),
+            Some(2),
+        ));
+        let oh = original.document.artwork.objects.insert(PortableId::random(), locked).unwrap();
+        let occ = original.document.artwork.occurrences.insert(PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Objects(oh), "LockedVec")).unwrap();
+        let stack = original.document.artwork.compositions.get(original.document.artwork.root).unwrap().result;
+        original.document.artwork.stacks.get_mut(stack).unwrap().entries.push(occ);
+        let steps = 8usize;
+        for step in 1..=steps { rename(&mut original, &format!("Step {step}")); }
+        let total_states = steps + 1;
+        assert_eq!(original.undo.len(), steps);
+
+        let mut store = pollster::block_on(SessionStore::open(&path)).unwrap();
+        let capture = original.capture_session(original.capture(total_states as u64, Default::default()).unwrap()).unwrap();
+        pollster::block_on(store.checkpoint(&capture, SessionMetadata::from(json!({})), &cancel)).unwrap();
+        drop(store);
+
+        STATE_MANIFEST_BUILDS.with(|count| count.set(0));
+        let mut reopened_store = pollster::block_on(SessionStore::open(&path)).unwrap();
+        let loaded = pollster::block_on(reopened_store.load(ProjectLimits::default(), &cancel)).unwrap().unwrap();
+        assert_eq!(loaded.editor.document().artwork.objects.iter().count(), 1);
+        assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 0);
+        assert_eq!(STATE_MANIFEST_BUILDS.with(|count| count.get()), total_states + 1);
+        drop(loaded);
+        drop(reopened_store);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

@@ -12,6 +12,7 @@ impl DisplayPrecision {
                     occurrence.blend == layer_core::LayerBlend::HardMix
                         || (has_effect && !occurrence.passes_through() && occurrence.blend != layer_core::LayerBlend::Normal)))
                 || scene.object_layer(owner).is_some_and(|object|object.image.interpretation.depth.is_float())
+                || scene.vector_layer(owner).is_some_and(|vector|vector.slots().iter().any(|slot|matches!(slot,layer_core::authored::vector::Slot::Image(image) if image.interpretation.depth.is_float())))
                 || scene.paint_source(owner).is_some_and(|paint|paint.base.as_ref().is_some_and(|base|base.image.interpretation.depth.is_float()))) {
             Self::Full
         } else { Self::Half }

@@ -460,10 +460,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let doc = self.engine.document();
         let [ox, oy] = doc.scene().occurrence_offset64(layer);
+        let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let (transform, inverse) = (object.transform(), object.inverse_transform());
         let boxes: Vec<[f64; 4]> = paths
             .iter()
             .map(|(_, path)| {
-                let [x0, y0, x1, y1] = path.visual_bounds();
+                let [x0, y0, x1, y1] = path.visual_bounds_transformed(transform);
                 [x0 + ox, y0 + oy, x1 + ox, y1 + oy]
             })
             .collect();
@@ -478,8 +480,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             if delta == [0.; 2] {
                 continue;
             }
+            let local_delta = inverse.map_vector(delta);
             let moved = path
-                .transformed(Affine64([1., 0., 0., 1., delta[0], delta[1]]), false)
+                .transformed(Affine64([1., 0., 0., 1., local_delta[0], local_delta[1]]), false)
                 .map_err(str::to_string)?;
             if moved != path {
                 updates.push((pos, moved));

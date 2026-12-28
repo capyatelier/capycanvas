@@ -174,6 +174,14 @@ impl<T> Publication<T> {
     fn get(&self) -> Option<Result<Arc<T>, String>> {
         Some(self.outcome()?.map_err(|failure| failure.to_string()))
     }
+    fn get_if(&self, pred: impl FnOnce(&T) -> bool) -> Option<Result<Arc<T>, String>> {
+        let state = self.value.lock().ok()?;
+        match state.as_ref()? {
+            Ok(arc) if pred(arc) => Some(Ok(arc.clone())),
+            Ok(_) => None,
+            Err(failure) => Some(Err(failure.to_string())),
+        }
+    }
     fn wait(&self) -> Result<Arc<T>, String> {
         self.wait_cancellable(None)
     }
@@ -371,25 +379,16 @@ impl TileBlob {
     pub fn owner_identity(&self) -> u64 { self.owner_identity }
     pub fn encoded_fingerprint(&self) -> Option<[u8; 32]> { match self.content_identity {Some(TileContentIdentity::Encoded(hash))=>Some(hash),_=>None} }
     pub(crate) fn content_identity(&self)->Option<TileContentIdentity> {self.content_identity.or_else(||self.compressed.package_identity(self.resource_id).ok().flatten())}
-    pub(crate) fn same_content(&self,other:&Self)->bool {
+    pub(crate) fn same_content(&self,other:&Self)->bool {self.same_bytes(other,false)}
+    pub(crate) fn same_bytes(&self,other:&Self,paste:bool)->bool {
         if self.descriptor!=other.descriptor {return false;}
         if self.owner_identity==other.owner_identity || Arc::ptr_eq(&self.compressed,&other.compressed) {return true;}
-        if let (Some(a),Some(b))=(self.encoded_fingerprint(),other.encoded_fingerprint()) {
-            return self.compressed_len()==other.compressed_len() && a==b;
-        }
-        if let (Ok(Some(a)),Ok(Some(b)))=(self.compressed.memory(),other.compressed.memory()) {
-            return a.as_ref()==b.as_ref();
-        }
-        if !self.compressed.needs_preparation() && !other.compressed.needs_preparation() && self.compressed_len()!=other.compressed_len() {
-            return false;
-        }
-        if let (Some(a),Some(b))=(self.compressed.known_integrity(),other.compressed.known_integrity()) {
-            return a==b;
-        }
-        if let (Some(a),Some(b))=(self.compressed.filtered_integrity(),other.compressed.filtered_integrity()) {
-            return a==b;
-        }
-        false
+        if let (Some(a),Some(b))=(self.encoded_fingerprint(),other.encoded_fingerprint()) {return self.compressed_len()==other.compressed_len() && a==b;}
+        if paste {return self.compressed.same_paste_bytes(&other.compressed);}
+        if let (Ok(Some(a)),Ok(Some(b)))=(self.compressed.memory(),other.compressed.memory()) {return a.as_ref()==b.as_ref();}
+        if !self.compressed.needs_preparation() && !other.compressed.needs_preparation() && self.compressed_len()!=other.compressed_len() {return false;}
+        if let (Some(a),Some(b))=(self.compressed.known_integrity(),other.compressed.known_integrity()) {return a==b;}
+        matches!((self.compressed.filtered_integrity(),other.compressed.filtered_integrity()),(Some(a),Some(b)) if a==b)
     }
     pub fn resource_id(&self) -> crate::authored::PortableId { self.resource_id }
     pub(crate) fn alias(&self, resource_id: crate::authored::PortableId) -> Self {
@@ -661,6 +660,13 @@ impl RasterTile {
     }
     pub fn try_backing(&self) -> Option<Result<Arc<TileBlob>, String>> {
         self.0.data.get()
+    }
+    pub(crate) fn try_backing_if(&self, want: impl FnOnce(crate::authored::PortableId) -> bool) -> Option<Result<Arc<TileBlob>, String>> {
+        self.0.data.get_if(|blob| want(blob.resource_id()))
+    }
+    pub(crate) fn resource_id_if_backed(&self) -> Option<crate::authored::PortableId> {
+        let state = self.0.data.value.lock().ok()?;
+        state.as_ref()?.as_ref().ok().map(|blob| blob.resource_id())
     }
     pub fn fail(&self, failure: RasterFailure) -> Result<(), String> {
         self.0.data.settle(Err(failure))

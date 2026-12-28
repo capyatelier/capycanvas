@@ -3,6 +3,12 @@ kind	1	0	path	1
 kind	2	0	fill	1
 kind	3	0	stroke	1
 kind	4	0	color	1
+kind	5	0	text	3
+kind	6	0	contents	3
+kind	7	0	step	3
+kind	8	4	group	3
+kind	9	0	gradient	3
+kind	11	0	anchor	2
 tag	1	0	geometry	1
 tag	2	0	fill_rule	1
 tag	3	12	style	1
@@ -17,3 +23,14 @@ tag	11	0	miter_limit	1
 tag	12	0	width_profile	1
 tag	13	0	color	1
 tag	14	1	live_shape	1
+tag	15	8	text_story	3
+tag	16	8	text_result	3
+tag	17	0	placement	3
+tag	18	0	text_frame	3
+tag	19	8	media_table	3
+tag	21	0	step_op	3
+tag	22	4	link_table	3
+tag	23	0	anchor_affine	2
+tag	25	0	clip	3
+tag	26	0	group_opacity	3
+tag	27	0	gradient	3

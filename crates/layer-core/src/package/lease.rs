@@ -91,6 +91,9 @@ impl PackageRange {
         if self.identity.canonical.get_or_init(||integrity)!=&integrity {return Err("Conflicting package normalization integrity".into());}Ok(())
     }
     pub(crate) fn backing_owner(&self)->(u64,usize) {self.identity.backing_owner()}
+    pub(crate) fn same_stored_range(&self,other:&Self)->bool {self.same_backing_range(other.identity.backing.0,other.identity.offset,other.identity.original.bytes,other.identity.filtered)}
+    pub(crate) fn same_backing_range(&self,backing:u64,offset:u64,bytes:u64,filtered:bool)->bool {self.identity.backing.0==backing && self.identity.offset==offset && self.identity.original.bytes==bytes && self.identity.filtered==filtered}
+    pub(crate) fn memory_slice(&self)->Option<&[u8]> {(!self.identity.filtered).then(|| {let s=usize::try_from(self.identity.offset).ok()?;self.lease.0.backing.memory_bytes()?.get(s..s.checked_add(usize::try_from(self.identity.original.bytes).ok()?)?)}).flatten()}
     pub(crate) fn read_source(&self)->&ReadSource {self.lease.read_source()}
     pub(crate) fn healthy(&self)->Result<(),String> {self.lease.0.backing.healthy()}
     pub(crate) fn fail(&self,error:String)->String {self.lease.0.backing.fail(error)}

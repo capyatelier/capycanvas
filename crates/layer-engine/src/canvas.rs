@@ -339,6 +339,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     transform_selection: std::sync::OnceLock<Option<layer_core::Selection>>,
     selection_display: Option<Option<layer_core::Selection>>,
     scene_preview: Option<ScenePreview>,
+    next_preview_revision: layer_core::Revision,
     rebuild_all: bool,
     composite_all: bool,
     raster_dirty: bool,
@@ -496,6 +497,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             transform_selection: Default::default(),
             selection_display: None,
             scene_preview: None,
+            next_preview_revision: layer_core::Revision::MAX,
             rebuild_all: true,
             composite_all: true,
             raster_dirty: false,
@@ -522,6 +524,27 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     pub fn document(&self) -> &Document {
         self.editor.document()
+    }
+
+    pub fn import_layers_edit(
+        &self,
+        source: &layer_core::SceneSnapshot,
+        roots: &[layer_core::OccurrenceHandle],
+        parent: Option<layer_core::OccurrenceHandle>,
+        index: usize,
+        delta: [i64; 2],
+    ) -> Result<(Edit, Vec<layer_core::OccurrenceHandle>), DocumentError> {
+        self.editor.import_layers_edit(source, roots, parent, index, delta)
+    }
+
+    pub fn paste_vector_items_edit(
+        &self,
+        source: &layer_core::authored::vector::VectorObject,
+        ids: &std::collections::BTreeSet<layer_core::authored::vector::ItemId>,
+        target: layer_core::OccurrenceHandle,
+        affine: Option<layer_core::authored::Affine64>,
+    ) -> Result<(Edit, std::collections::BTreeSet<layer_core::authored::vector::ItemId>), DocumentError> {
+        self.editor.paste_vector_items_edit(source, ids, target, affine)
     }
 
     pub fn raster_edit_pending(&self) -> bool {
@@ -557,7 +580,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
-            scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
+            scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
             animation_seed:_,effects_paused:_,evaluation_context:_,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
         if self.session_capture_pending() {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
@@ -1385,7 +1408,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     /// Show `preview` on the canvas until it is replaced or cleared. History
     /// and the document never hold it.
-    pub fn set_scene_preview(&mut self, preview: Option<ScenePreview>) {
+    pub fn set_scene_preview(&mut self, mut preview: Option<ScenePreview>) {
+        if let Some(preview) = &mut preview {
+            Arc::make_mut(&mut preview.scene).revision = self.next_preview_revision;
+            self.next_preview_revision -= 1;
+        }
         self.scene_preview = preview;
         self.composite_all = true;
     }

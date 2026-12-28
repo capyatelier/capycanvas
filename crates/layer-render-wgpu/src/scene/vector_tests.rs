@@ -46,7 +46,22 @@ fn submit_ready(r: &mut WgpuRasterizer, frame: FramePacket<'_>) {
         if r.next_frame()!=layer_render::FrameDemand::Work { return; }
         crate::test_support::submit_ready(r, FramePacket { composite_all: false, reset_layers: false, ..frame }).unwrap();
     }
-    panic!("vector display must settle");
+    panic!("vector display must settle: {:?}", r.outstanding_terms());
+}
+fn submit_ready_images(r: &mut WgpuRasterizer, frame: FramePacket<'_>) {
+    let (wake, wakes) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = wake.send(()); }));
+    crate::test_support::submit_ready(r, frame).unwrap();
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    for _ in 0..2000 {
+        r.wait_idle().unwrap();
+        if !crate::scene::scale::tests::frame_demanded(r, frame.view, &wakes, deadline, "vector image work") {
+            assert!(r.display_published(), "vector image display must publish");
+            return;
+        }
+        crate::test_support::submit_ready(r, FramePacket { composite_all: false, reset_layers: false, ..frame }).unwrap();
+    }
+    panic!("vector image display must settle: {:?}", r.outstanding_terms());
 }
 fn native(r: &mut WgpuRasterizer, doc: &layer_core::Document) -> Vec<[f32; 4]> {
     let extent = doc.composition().size;
@@ -2015,7 +2030,7 @@ fn vector_reference_line_middle_tracks_pressure_stroke_centrelines() {
 fn paths_derived_off_the_canvas_thread_wake_the_held_bake_after_their_last_chunk() {
     let Record::Path(path) = stroke(1, &[[4., 4.], [60., 60.]], 4., [1.; 4]) else { unreachable!() };
     let (woken, wake) = std::sync::mpsc::channel();
-    let results = derive_off_thread((0..600).map(|slot| (slot, path.clone())).collect(), level_frame([0.; 2], 0, [64; 2]), Some(Arc::new(move || { let _ = woken.send(()); })));
+    let results = derive_off_thread((0..600).map(|slot| (slot, 0, ItemSource::Path(path.clone()))).collect(), level_frame([0.; 2], Affine64::default(), 0, [64; 2]), Some(Arc::new(move || { let _ = woken.send(()); })));
     wake.recv_timeout(std::time::Duration::from_secs(30)).expect("the derivation wakes the frame it holds");
     assert_eq!(results.try_iter().map(|baked| baked.len()).sum::<usize>(), 600, "every derived path is delivered before the wake");
     assert!(matches!(results.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)), "the woken frame sees the derivation finished");
@@ -2408,4 +2423,2497 @@ fn moving_shape_across_page_boundary_and_topmost_shape_above_policy() {
     let after_release = presented(&r, view);
     let error = during_drag.iter().zip(&after_release).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
     assert!(error <= 2, "cross-page move drag differs from after release by {error}");
+}
+
+#[test]
+fn k11_fallback_1_1_3_round_trip_matches_direct_route_and_keeps_w() {
+    use layer_core::package::{ImmutableBacking, archive::Directory, codec::{OpenOutcome, PreparedPackage}};
+    use std::sync::atomic::AtomicBool;
+
+    let cancel = AtomicBool::new(false);
+    let circle_shape = LiveShape { kind: ShapeKind::Ellipse, center: [80., 96.], size: [80., 80.], rotation: 0. };
+    let mut ring_stroke = Stroke::new(paint([0.9, 0.15, 0.1, 1.]), 10.);
+    ring_stroke.cap = Cap::Round;
+    ring_stroke.join = Join::Round;
+    let ring = PathItem::new(ItemId(1), Arc::new(circle_shape.geometry().unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(ring_stroke.clone())])));
+    let l_points = [[150., 30.], [210., 30.], [210., 55.], [175., 55.], [175., 140.], [150., 140.]].map(Anchor::corner);
+    let l_shape = PathItem::new(ItemId(2), Arc::new(PathGeometry::new(vec![Subpath::new(&l_points, true)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0.1, 0.35, 0.85, 1.]), unknown: None })])));
+    let initial = VectorObject::from_records(vec![Record::Path(ring.clone()), Record::Path(l_shape.clone())]);
+
+    let extent = [256u32, 192u32];
+    let (mut editor, layer) = document(extent, vec![Record::Path(ring.clone()), Record::Path(l_shape.clone())]);
+    let r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let gpu = r.snapshot_gpu();
+
+    let shifted = initial.with_transform(Affine64([1., 0., 0., 1., 1., 0.])).unwrap();
+    editor.perform(editor.document().vector_object_edit(layer, shifted).unwrap()).unwrap();
+    let mut capture = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(gpu.capture_vector_fallbacks(&mut capture, &cancel), crate::snapshot::VectorFallbackCapture::CarryOn);
+    let mut saved_v1 = Vec::new();
+    PreparedPackage::prepare(&capture, None, &cancel).unwrap().write(&mut saved_v1, &cancel).unwrap();
+
+    let crc32 = |data: &[u8]| -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 { crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1))); }
+        }
+        !crc
+    };
+    let rewrite_as_1_1_3 = |bytes: &[u8], new_size: [u32; 2], step_map: Affine64| -> Vec<u8> {
+        use layer_core::package::archive::{InputMember, MIMETYPE, write_archive};
+        let mut cursor = std::io::Cursor::new(bytes);
+        let dir = Directory::read(&mut cursor, 16, 1 << 20).unwrap();
+        let manifest_raw = dir.read_member(&mut cursor, dir.member("manifest.json").unwrap(), 1 << 20).unwrap();
+        let pack = dir.read_member(&mut cursor, dir.member("data/tiles-1.bin").unwrap(), 1 << 24).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&manifest_raw).unwrap();
+        for obj in manifest["objects"].as_array_mut().unwrap() {
+            if obj["type"] == "capy.composition/2" {
+                obj["data"]["size"] = serde_json::json!(new_size);
+            } else if obj["type"] == "capy.vector-object/1" {
+                let fb = obj["data"]["fallback"].as_object_mut().unwrap();
+                let current = fb.get("affine").map(|v| {
+                    let a = v.as_array().unwrap();
+                    Affine64(std::array::from_fn(|i| a[i].as_f64().unwrap()))
+                }).unwrap_or_default();
+                let next = step_map.compose(current).canonical();
+                fb.insert("affine".into(), serde_json::json!(next.0));
+            }
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let mut mime_in = std::io::Cursor::new(MIMETYPE);
+        let mut manifest_in = std::io::Cursor::new(&manifest_bytes);
+        let mut pack_in = std::io::Cursor::new(&pack);
+        let mut members = [
+            InputMember { name: "mimetype", length: MIMETYPE.len() as u64, crc32: crc32(MIMETYPE), input: &mut mime_in },
+            InputMember { name: "manifest.json", length: manifest_bytes.len() as u64, crc32: crc32(&manifest_bytes), input: &mut manifest_in },
+            InputMember { name: "data/tiles-1.bin", length: pack.len() as u64, crc32: crc32(&pack), input: &mut pack_in },
+        ];
+        let mut out = Vec::new();
+        write_archive(&mut out, &mut members, 1 << 20).unwrap();
+        out
+    };
+
+    let m_un_shift = Affine64([1., 0., 0., 1., -1., 0.]);
+    let m_flip = Affine64([-1., 0., 0., 1., 256., 0.]);
+    let m_rot = Affine64([0., 1., -1., 0., 192., 0.]);
+    let m_resize = Affine64([2., 0., 0., 1., 0., 0.]);
+    let after_flip = rewrite_as_1_1_3(&saved_v1, [256, 192], m_flip.compose(m_un_shift));
+    let after_rot = rewrite_as_1_1_3(&after_flip, [192, 256], m_rot);
+    let after_resize = rewrite_as_1_1_3(&after_rot, [384, 256], m_resize);
+
+    let open = |bytes: Vec<u8>| -> layer_core::Artwork {
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        match layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap() {
+            OpenOutcome::Candidate { artwork, .. } => artwork,
+            other => panic!("{other:?}"),
+        }
+    };
+    let expected_w = m_resize.compose(m_rot).compose(m_flip).canonical();
+    let reopened = open(after_resize);
+    let reopened_vec = reopened.vectors.iter().next().unwrap().2;
+    assert_eq!(reopened_vec.transform(), expected_w);
+    let stored_paths: Vec<_> = reopened_vec.paths().map(|(_, p)| p.clone()).collect();
+    assert_eq!(stored_paths, vec![ring.clone(), l_shape.clone()]);
+
+    let outline_rings = ring.stroke_outline(&ring_stroke, 0.1);
+    let outline_subpaths: Vec<Subpath> = outline_rings.into_iter().map(|pts| {
+        Subpath::new(&pts.into_iter().map(|p| Anchor::corner(expected_w.map(p))).collect::<Vec<_>>(), true)
+    }).collect();
+    let direct_ring = PathItem::new(ItemId(1), Arc::new(PathGeometry::new(outline_subpaths).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0.9, 0.15, 0.1, 1.]), unknown: None })])));
+    let direct_l = l_shape.transformed(expected_w, false).unwrap();
+    let (direct_editor, _) = document([384, 256], vec![Record::Path(direct_ring), Record::Path(direct_l)]);
+
+    let mut r = r;
+    let reopened_doc = layer_core::Document::from_artwork(reopened).unwrap();
+    let actual_pixels = native(&mut r, &reopened_doc);
+    let direct_pixels = native(&mut r, direct_editor.document());
+    let mut mismatched = 0usize;
+    for (a, b) in actual_pixels.iter().zip(&direct_pixels) {
+        let diff = (0..4).map(|c| (a[c] - b[c]).abs()).fold(0f32, f32::max);
+        if diff > 0.05 { mismatched += 1; }
+    }
+    assert!(mismatched * 200 < actual_pixels.len(), "too many mismatched pixels vs direct route: {mismatched} / {}", actual_pixels.len());
+
+    let center = expected_w.map([80., 96.]);
+    let cx = center[0].round() as usize;
+    let cy = center[1].round() as usize;
+    let is_red = |x: usize, y: usize| actual_pixels[y * 384 + x][0] > 0.5 && actual_pixels[y * 384 + x][3] > 0.5;
+    let horiz_thick = (0..384).filter(|&x| x < cx && is_red(x, cy)).count();
+    let vert_thick = (0..256).filter(|&y| y < cy && is_red(cx, y)).count();
+    assert!((18..=22).contains(&horiz_thick), "2x horizontal scale must stretch 10px stroke to ~20px on sides, got {horiz_thick}");
+    assert!((8..=12).contains(&vert_thick), "1x vertical scale must keep 10px stroke at ~10px on top/bottom, got {vert_thick}");
+
+    let mut scene = r.scene.take().unwrap_or_else(|| Scene::new(&r).unwrap());
+    let reopened_layer = *reopened_doc.scene().order().iter().find(|h| reopened_doc.scene().vector_layer(**h).is_some()).unwrap();
+    let thumb_plan = display_mips::Plan::at([384, 256], 1);
+    let mut thumb_tex = None;
+    submit_encoded(&mut r, |r, encoder| {
+        thumb_tex = Some(scene.vector_thumbnail(r, packet(reopened_doc.scene(), [384, 256]), reopened_layer, thumb_plan, encoder).unwrap().unwrap().0);
+    });
+    r.scene = Some(scene);
+    let thumb_pixels = float_pixels(&r, thumb_tex.as_ref().unwrap());
+    assert!(thumb_pixels.iter().any(|p| p[0] > 0.3 && p[3] > 0.3) && thumb_pixels.iter().any(|p| p[2] > 0.3 && p[3] > 0.3));
+
+    let mut reopened_editor = layer_core::Editor::new(reopened_doc);
+    let edited_vec = reopened_editor.document().scene().vector_layer(reopened_layer).unwrap()
+        .insert_front(vec![shape(3, [10., 10., 25., 25.], [0.2, 0.8, 0.2, 1.])]);
+    assert!(edited_vec.needs_fallback_capture());
+    reopened_editor.perform(reopened_editor.document().vector_object_edit(reopened_layer, edited_vec).unwrap()).unwrap();
+    let mut capture2 = reopened_editor.capture(2, Default::default()).unwrap();
+    assert_eq!(gpu.capture_vector_fallbacks(&mut capture2, &cancel), crate::snapshot::VectorFallbackCapture::CarryOn);
+    let fb2 = capture2.artwork.vectors.iter().next().unwrap().2.fallback().unwrap();
+    assert_eq!(fb2.affine, expected_w.compose(fb2.anchor).canonical());
+    let mut saved_v2 = Vec::new();
+    PreparedPackage::prepare(&capture2, None, &cancel).unwrap().write(&mut saved_v2, &cancel).unwrap();
+    let dir2 = Directory::read(&mut std::io::Cursor::new(&saved_v2), 16, 1 << 20).unwrap();
+    let manifest2: serde_json::Value = serde_json::from_slice(&dir2.read_member(&mut std::io::Cursor::new(&saved_v2), dir2.member("manifest.json").unwrap(), 1 << 20).unwrap()).unwrap();
+    let vo2 = manifest2["objects"].as_array().unwrap().iter().find(|r| r["type"] == "capy.vector-object/1").unwrap();
+    assert!(vo2["data"].get("fallback").is_some());
+    let reopened2 = open(saved_v2);
+    assert_eq!(reopened2.vectors.iter().next().unwrap().2.transform(), expected_w);
+    let second_pixels = native(&mut r, &layer_core::Document::from_artwork(reopened2).unwrap());
+    let green_at = expected_w.map([17., 17.]);
+    let gp = second_pixels[green_at[1].round() as usize * 384 + green_at[0].round() as usize];
+    assert!(gp[1] > 0.5 && gp[3] > 0.9, "edited path must render at W(17,17): {gp:?}");
+}
+
+#[test]
+fn vector_fallback_cache_captures_once_across_saves_and_drops_with_object() {
+    use crate::snapshot::VectorFallbackCapture;
+    use std::sync::atomic::AtomicBool;
+
+    let cancel = AtomicBool::new(false);
+    let w = Affine64([2., 0., 0., 1., 12., 8.]);
+    let (mut editor, layer) = document([128, 96], vec![shape(1, [10., 10., 30., 30.], [0.8, 0.2, 0.2, 1.])]);
+    let anchored = editor.document().scene().vector_layer(layer).unwrap().with_transform(w).unwrap();
+    editor.perform(editor.document().vector_object_edit(layer, anchored).unwrap()).unwrap();
+
+    let r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+
+    let mut save1 = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut save1, &cancel), VectorFallbackCapture::CarryOn);
+    assert_eq!(r.snapshot_gpu().vector_fallback_renders(), 1);
+    assert_eq!(r.snapshot_gpu().vector_fallback_cache_len(), 1);
+    let image1 = save1.artwork.vectors.iter().next().unwrap().2.fallback().unwrap().image.clone();
+
+    let mut save2 = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut save2, &cancel), VectorFallbackCapture::CarryOn);
+    assert_eq!(r.snapshot_gpu().vector_fallback_renders(), 1);
+    let image2 = save2.artwork.vectors.iter().next().unwrap().2.fallback().unwrap().image.clone();
+    assert!(image1.same_owner(&image2));
+
+    let edited = editor.document().scene().vector_layer(layer).unwrap()
+        .insert_front(vec![shape(2, [35., 15., 50., 30.], [0.2, 0.7, 0.3, 1.])]);
+    let (mut editor2, layer2) = document([128, 96], Vec::new());
+    editor2.perform(editor2.document().vector_object_edit(layer2, edited).unwrap()).unwrap();
+    drop((editor, save1, save2));
+
+    let mut save3 = editor2.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut save3, &cancel), VectorFallbackCapture::CarryOn);
+    assert_eq!(r.snapshot_gpu().vector_fallback_renders(), 2);
+    assert_eq!(r.snapshot_gpu().vector_fallback_cache_len(), 1);
+    let image3 = save3.artwork.vectors.iter().next().unwrap().2.fallback().unwrap().image.clone();
+    assert!(!image1.same_owner(&image3));
+
+    drop((editor2, save3));
+    assert_eq!(r.snapshot_gpu().vector_fallback_cache_len(), 0);
+
+    let (mut editor3, layer3) = document([128, 96], vec![shape(1, [10., 10., 25., 25.], [0.1, 0.3, 0.9, 1.])]);
+    let anchored3 = editor3.document().scene().vector_layer(layer3).unwrap().with_transform(w).unwrap();
+    editor3.perform(editor3.document().vector_object_edit(layer3, anchored3).unwrap()).unwrap();
+    let mut cancelled_capture = editor3.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut cancelled_capture, &AtomicBool::new(true)), VectorFallbackCapture::Cancelled);
+
+    r.renderer_factory().on_device_lost()("simulated device loss".into());
+    let mut lost_capture = editor3.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut lost_capture, &cancel), VectorFallbackCapture::CarryOn);
+    assert!(lost_capture.artwork.vectors.iter().next().unwrap().2.fallback().is_none());
+}
+
+#[test]
+fn vector_fallback_sizes_grid_from_w_space_ink_for_tiny_and_wide_layers() {
+    use crate::snapshot::VectorFallbackCapture;
+    use layer_core::package::{ImmutableBacking, codec::{OpenOutcome, PreparedPackage, open}};
+    use std::sync::atomic::AtomicBool;
+    let cancel = AtomicBool::new(false);
+    let peak_alpha = |image: &layer_core::Image| -> u8 {
+        let mut row = vec![0u8; image.row_bytes()];
+        let mut rows = image.rows();
+        let mut peak = 0u8;
+        for y in 0..image.extent[1] {
+            rows.read(y, &mut row).unwrap();
+            peak = peak.max(row.as_chunks::<4>().0.iter().map(|p| p[3]).max().unwrap_or(0));
+        }
+        peak
+    };
+
+    let cases = [
+        ("tiny", [0., 0.], [0.125, 0.], 1. / 256., Affine64([1024., 0., 0., 1024., 56., 48.])),
+        ("wide", [10., 15.], [8_000_000., 15.], 10., Affine64([1. / 65536., 0., 0., 1., 15., 7.])),
+    ];
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let gpu = r.snapshot_gpu();
+    for (label, a, b, width, w) in cases {
+        let line = stroke(1, &[a, b], width, [0., 0., 0., 1.]);
+        let (mut editor, layer) = document([256, 192], vec![line]);
+        let anchored = editor.document().scene().vector_layer(layer).unwrap().with_transform(w).unwrap();
+        editor.perform(editor.document().vector_object_edit(layer, anchored).unwrap()).unwrap();
+        let mut cap = editor.capture(1, Default::default()).unwrap();
+        assert_eq!(gpu.capture_vector_fallbacks(&mut cap, &cancel), VectorFallbackCapture::CarryOn);
+        let fb = cap.artwork.vectors.iter().next().unwrap().2.fallback().expect(label);
+        assert!(!fb.stale);
+        assert!(fb.image.extent[0] <= 4096 && fb.image.extent[1] <= 4096, "{label}: {:?}", fb.image.extent);
+        let peak = peak_alpha(&fb.image);
+        assert!(peak > 200, "{label}: expected visible fallback pixels, got peak alpha {peak}");
+
+        let mut saved = Vec::new();
+        PreparedPackage::prepare(&cap, None, &cancel).unwrap().write(&mut saved, &cancel).unwrap();
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
+        let reopened = match open(backing, Default::default(), &cancel).unwrap() {
+            OpenOutcome::Candidate { artwork, .. } => artwork,
+            other => panic!("{label}: {other:?}"),
+        };
+        let rw = reopened.vectors.iter().next().unwrap().2.transform();
+        for i in 0..6 {
+            assert!((rw.0[i] - w.0[i]).abs() <= 1e-9, "{label}: W[{i}] drifted {} vs {}", rw.0[i], w.0[i]);
+        }
+    }
+}
+
+#[test]
+fn plain_solid_text_renders_live_updates_and_captures_fallback() {
+    use crate::snapshot::VectorFallbackCapture;
+    use layer_core::authored::text::*;
+    use layer_core::package::{ImmutableBacking, codec::{OpenOutcome, PreparedPackage, open}};
+    use std::sync::atomic::AtomicBool;
+
+    let make_text = |rgba: [f32; 4]| {
+        let story = Story::plain(
+            "Hi",
+            FontDescriptor::new(vec!["Sans".into()]),
+            CharStyle::default(),
+            ParagraphStyle::default(),
+            WritingMode::HorizontalTb,
+        )
+        .unwrap();
+        let frame = Frame::point();
+        let glyph = TextOutline {
+            rule: FillRule::NonZero,
+            contours: vec![OutlineContour {
+                start: [0., 0.],
+                segments: vec![
+                    OutlineSegment::Line([28., 0.]),
+                    OutlineSegment::Line([28., 36.]),
+                    OutlineSegment::Line([0., 36.]),
+                    OutlineSegment::Line([0., 0.]),
+                ]
+                .into(),
+            }]
+            .into(),
+        };
+        let result = TextResult {
+            consumed: TextRange { start: 0, len: 2 },
+            faces: vec![ActualFace {
+                descriptor: story.fonts[0].clone(),
+                axes: Box::default(),
+                synthesis: 0,
+                reason: MatchReason::Exact,
+            }]
+            .into(),
+            fragments: vec![ResultFragment {
+                source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+                origin: [0., 36.],
+                tangent: [1., 0.],
+                ascent: 36.,
+                descent: 0.,
+                row: 0,
+                region: 0,
+            }]
+            .into(),
+            clusters: vec![ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [0., 36.],
+                advance: [28., 0.],
+                stops: vec![
+                    CaretStop { offset: 0, caret: [0., 36.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: 2, caret: [28., 36.], affinity: CaretAffinity::Upstream },
+                ]
+                .into(),
+            }]
+            .into(),
+            playback: TextPlayback {
+                stamp: ResultStamp {
+                    mode: ResultMode::Native,
+                    composer: "test".into(),
+                    shaper: "test".into(),
+                    unicode: "15.1".into(),
+                    data_hash: None,
+                },
+                outlines: vec![glyph].into(),
+                instances: vec![ResultInstance {
+                    outline: 0,
+                    transform: Affine64([1., 0., 0., 1., 4., 2.]),
+                    cluster: Some(0),
+                    glyph: None,
+                }]
+                .into(),
+                ink: vec![ResultDraw::Shape {
+                    coverage: vec![CoverageRef::Instance(0)].into(),
+                    paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                        paint: paint(rgba),
+                        unknown: None,
+                    })])),
+                }]
+                .into(),
+                silhouette: vec![CoverageRef::Instance(0)].into(),
+            },
+            fit: 1.,
+            hints: Box::default(),
+            unknown_ignorable: Box::default(),
+        };
+        (story, frame, result)
+    };
+
+    let (story1, frame1, result1) = make_text([0.9, 0.1, 0.1, 1.]);
+    let (obj1, text_id) = VectorObject::default()
+        .with_text(&story1, &frame1, &result1, &[], Affine64([1., 0., 0., 1., 60., 40.]))
+        .unwrap();
+    let obj1 = obj1.with_transform(Affine64([1., 0., 0., 1., 10., 8.])).unwrap();
+    let artwork = layer_core::authored::Artwork::new([256, 192]).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (layer, edit) = editor.document().create_vector_layer_edit("Text", obj1, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut r, packet(editor.document().scene(), [256, 192]));
+    let shown = display(&r);
+    let exact = native(&mut r, editor.document());
+    assert!(max_error(&shown, &exact) < HALF_FLOAT_ROUNDING);
+    let at = |buf: &[[f32; 4]], x: usize, y: usize| buf[y * 256 + x];
+    let p_in = at(&exact, 88, 68);
+    assert!(p_in[0] > 0.75 && p_in[1] < 0.05 && p_in[3] > 0.95, "placed letter pixel: {p_in:?}");
+    assert!(at(&exact, 14, 18)[3] < 0.01, "unplaced origin stays clear");
+
+    let before = editor.document().clone();
+    let (story2, frame2, result2) = make_text([0.1, 0.2, 0.9, 1.]);
+    let obj2 = editor
+        .document()
+        .scene()
+        .vector_layer(layer)
+        .unwrap()
+        .replace_text(text_id, &story2, &frame2, &result2, &[], Affine64([1., 0., 0., 1., 150., 90.]))
+        .unwrap();
+    editor.perform(editor.document().vector_object_edit(layer, obj2).unwrap()).unwrap();
+    assert!(objects::edited_damage(before.scene(), editor.document().scene(), [256, 192]).is_some());
+
+    submit_ready(&mut r, FramePacket { composite_all: true, ..packet(editor.document().scene(), [256, 192]) });
+    let moved = display(&r);
+    let mut fresh = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut fresh, packet(editor.document().scene(), [256, 192]));
+    assert!(max_error(&moved, &display(&fresh)) < HALF_FLOAT_ROUNDING);
+    assert!(at(&moved, 88, 68)[3] < 0.01, "old text position must clear");
+    let p_new = at(&moved, 178, 118);
+    assert!(p_new[2] > 0.75 && p_new[0] < 0.05 && p_new[3] > 0.95, "moved blue letter pixel: {p_new:?}");
+
+    let cancel = AtomicBool::new(false);
+    let mut cap = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut cap, &cancel), VectorFallbackCapture::CarryOn);
+    let fb = cap.artwork.vectors.iter().next().unwrap().2.fallback().expect("text fallback captured");
+    assert!(!fb.stale);
+    let mut row = vec![0u8; fb.image.row_bytes()];
+    let mut rows = fb.image.rows();
+    let mut blue_pixels = 0usize;
+    for y in 0..fb.image.extent[1] {
+        rows.read(y, &mut row).unwrap();
+        for p in row.as_chunks::<4>().0 {
+            if p[2] > 180 && p[0] < 60 && p[3] > 200 {
+                blue_pixels += 1;
+            }
+        }
+    }
+    assert!(blue_pixels >= 800, "fallback must contain the placed blue letter, got {blue_pixels} px");
+
+    let mut saved = Vec::new();
+    PreparedPackage::prepare(&cap, None, &cancel).unwrap().write(&mut saved, &cancel).unwrap();
+    let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
+    let reopened = match open(backing, Default::default(), &cancel).unwrap() {
+        OpenOutcome::Candidate { artwork, .. } => artwork,
+        other => panic!("unexpected open outcome: {other:?}"),
+    };
+    let reopened_doc = layer_core::Document::from_artwork(reopened).unwrap();
+    let reopened_pixels = native(&mut r, &reopened_doc);
+    assert!(max_error(&reopened_pixels, &moved) < HALF_FLOAT_ROUNDING);
+}
+
+#[test]
+fn r8_image_102_alpha_title_forward_ref_and_opacity_isolation() {
+    use crate::snapshot::VectorFallbackCapture;
+    use layer_core::authored::text::*;
+    use std::sync::atomic::AtomicBool;
+
+    let make_result = |mode: ResultMode, ink: Vec<ResultDraw>, silhouette: Vec<CoverageRef>| {
+        let story = Story::plain(
+            "Hi",
+            FontDescriptor::new(vec!["Sans".into()]),
+            CharStyle::default(),
+            ParagraphStyle::default(),
+            WritingMode::HorizontalTb,
+        )
+        .unwrap();
+        let frame = Frame::point();
+        let result = TextResult {
+            consumed: TextRange { start: 0, len: 2 },
+            faces: vec![ActualFace {
+                descriptor: story.fonts[0].clone(),
+                axes: Box::default(),
+                synthesis: 0,
+                reason: MatchReason::Exact,
+            }]
+            .into(),
+            fragments: vec![ResultFragment {
+                source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+                origin: [0., 32.],
+                tangent: [1., 0.],
+                ascent: 32.,
+                descent: 0.,
+                row: 0,
+                region: 0,
+            }]
+            .into(),
+            clusters: vec![ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [0., 32.],
+                advance: [32., 0.],
+                stops: vec![
+                    CaretStop { offset: 0, caret: [0., 32.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: 2, caret: [32., 32.], affinity: CaretAffinity::Upstream },
+                ]
+                .into(),
+            }]
+            .into(),
+            playback: TextPlayback {
+                stamp: ResultStamp {
+                    mode,
+                    composer: "test".into(),
+                    shaper: "test".into(),
+                    unicode: "15.1".into(),
+                    data_hash: None,
+                },
+                outlines: Box::default(),
+                instances: Box::default(),
+                ink: ink.into(),
+                silhouette: silhouette.into(),
+            },
+            fit: 1.,
+            hints: Box::default(),
+            unknown_ignorable: Box::default(),
+        };
+        (story, frame, result)
+    };
+
+    let title_src = layer_core::color::source::rgba8_source([64, 64], |x, y| {
+        if (16..48).contains(&x) && (16..48).contains(&y) { [0, 0, 255, 102] } else { [0, 0, 0, 0] }
+    });
+    let title_img = layer_core::authored::Image::new(title_src);
+    let (story, frame, result) = make_result(
+        ResultMode::SourcePixels,
+        vec![ResultDraw::Image {
+            media_key: 0,
+            transform: Affine64::default(),
+            sampling: ImageSampling::Linear,
+            cluster: None,
+            glyph: None,
+        }],
+        vec![CoverageRef::Image(0)],
+    );
+    let (obj, tid) = VectorObject::default()
+        .with_text(&story, &frame, &result, &[title_img], Affine64([1., 0., 0., 1., 32., 24.]))
+        .unwrap();
+    let (obj, gid) = obj.group_items(&std::collections::BTreeSet::from([tid])).unwrap();
+    let mut red_stroke = Stroke::new(paint([1., 0., 0., 1.]), 8.);
+    red_stroke.join = Join::Miter;
+    let obj = obj
+        .set_item_steps(
+            gid,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Paint(PaintEntry::Stroke(red_stroke)),
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let artwork = layer_core::authored::Artwork::new([160, 128]).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (_, edit) = editor.document().create_vector_layer_edit("Title", obj, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready_images(&mut r, packet(editor.document().scene(), [160, 128]));
+    let shown = display(&r);
+    let exact = native(&mut r, editor.document());
+    assert!(max_error(&shown, &exact) < HALF_FLOAT_ROUNDING);
+    let at = |buf: &[[f32; 4]], w: usize, x: usize, y: usize| buf[y * w + x];
+    let inside = at(&exact, 160, 64, 56);
+    assert!((inside[3] - 102. / 255.).abs() < 0.02, "102/255 title interior alpha: {inside:?}");
+    assert!(inside[2] > 0.35 && inside[0] < 0.02, "102/255 title interior blue: {inside:?}");
+    let border = at(&exact, 160, 46, 56);
+    assert!(border[0] > 0.75 && border[3] > 0.95, "102/255 title red outline must survive: {border:?}");
+    assert!(at(&exact, 160, 10, 10)[3] < 0.01);
+
+    let cancel = AtomicBool::new(false);
+    let mut cap = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut cap, &cancel), VectorFallbackCapture::CarryOn);
+    let fb = cap.artwork.vectors.iter().next().unwrap().2.fallback().expect("title fallback");
+    assert!(!fb.stale);
+    let mut row = vec![0u8; fb.image.row_bytes()];
+    let mut rows = fb.image.rows();
+    let (mut red_px, mut blue_40_px) = (0usize, 0usize);
+    for y in 0..fb.image.extent[1] {
+        rows.read(y, &mut row).unwrap();
+        for p in row.as_chunks::<4>().0 {
+            if p[0] > 180 && p[2] < 40 && p[3] > 200 { red_px += 1; }
+            if p[2] > 180 && p[0] < 40 && (90..=115).contains(&p[3]) { blue_40_px += 1; }
+        }
+    }
+    assert!(red_px >= 200 && blue_40_px >= 400, "fallback red={red_px} blue40={blue_40_px}");
+
+    let step_src = layer_core::color::source::rgba8_source([64, 48], |x, y| {
+        if !(10..38).contains(&y) { return [0, 0, 0, 0]; }
+        if (8..20).contains(&x) { [0, 255, 0, 127] }
+        else if (20..36).contains(&x) { [0, 255, 0, 128] }
+        else if (36..52).contains(&x) { [0, 255, 0, 255] }
+        else { [0, 0, 0, 0] }
+    });
+    let step_img = layer_core::authored::Image::new(step_src);
+    let mut fwd_stroke = Stroke::new(paint([1., 0., 0., 1.]), 8.);
+    fwd_stroke.join = Join::Miter;
+    let (story2, frame2, result2) = make_result(
+        ResultMode::SourceOutlines,
+        vec![
+            ResultDraw::Shape {
+                coverage: vec![CoverageRef::Image(2)].into(),
+                paints: Arc::new(Style::new(vec![PaintEntry::Stroke(fwd_stroke)])),
+            },
+            ResultDraw::Group {
+                opacity: 0.5,
+                children: vec![ResultDraw::Image {
+                    media_key: 0,
+                    transform: Affine64([1., 0., 0., 1., 20., 20.]),
+                    sampling: ImageSampling::Nearest,
+                    cluster: None,
+                    glyph: None,
+                }]
+                .into(),
+            },
+        ],
+        vec![CoverageRef::Image(2)],
+    );
+    let (obj2, _) = VectorObject::default()
+        .with_text(&story2, &frame2, &result2, &[step_img], Affine64::default())
+        .unwrap();
+    let artwork2 = layer_core::authored::Artwork::new([160, 120]).unwrap();
+    let mut editor2 = layer_core::Editor::new(layer_core::Document::from_artwork(artwork2).unwrap());
+    let (_, edit2) = editor2.document().create_vector_layer_edit("Fwd", obj2, None, 0).unwrap();
+    editor2.perform(edit2).unwrap();
+
+    let mut r2 = WgpuRasterizer::new_native_headless(editor2.document().composition().color).unwrap();
+    submit_ready_images(&mut r2, packet(editor2.document().scene(), [160, 120]));
+    let shown2 = display(&r2);
+    let exact2 = native(&mut r2, editor2.document());
+    assert!(max_error(&shown2, &exact2) < HALF_FLOAT_ROUNDING);
+    let green_in = at(&exact2, 160, 64, 44);
+    assert!((green_in[3] - 0.5).abs() < 0.02 && green_in[1] > 0.45 && green_in[0] < 0.02, "no duplicate color under 0.5 group: {green_in:?}");
+    let red_out = at(&exact2, 160, 74, 44);
+    assert!(red_out[0] > 0.75 && red_out[3] > 0.95, "forward ref stroke stays full opacity: {red_out:?}");
+    let left_127 = at(&exact2, 160, 26, 44);
+    assert!(left_127[3] < 0.02, "127/255 strip must not be outlined: {left_127:?}");
+    let seam_128 = at(&exact2, 160, 38, 44);
+    assert!(seam_128[0] > 0.5 && seam_128[3] > 0.9, "128/255 strip must carry the stroke: {seam_128:?}");
+}
+
+#[test]
+fn r8_image_page_seam_linear_fractional_nearest_and_cold_residency() {
+    use layer_core::authored::text::*;
+
+    let seam_src = layer_core::color::source::rgba8_source([300, 32], |x, _| {
+        if x < 256 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }
+    });
+    let seam_img = layer_core::authored::Image::new(seam_src);
+    let story = Story::plain(
+        "Se",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 2 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            origin: [0., 32.],
+            tangent: [1., 0.],
+            ascent: 32.,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., 32.],
+            advance: [32., 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., 32.], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 2, caret: [32., 32.], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::SourcePixels,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: Box::default(),
+            instances: Box::default(),
+            ink: vec![
+                ResultDraw::Image {
+                    media_key: 0,
+                    transform: Affine64([1., 0., 0., 1., -236.5, 16.]),
+                    sampling: ImageSampling::Linear,
+                    cluster: None,
+                    glyph: None,
+                },
+                ResultDraw::Image {
+                    media_key: 0,
+                    transform: Affine64([1., 0., 0., 1., -236.25, 80.]),
+                    sampling: ImageSampling::Nearest,
+                    cluster: None,
+                    glyph: None,
+                },
+            ]
+            .into(),
+            silhouette: vec![CoverageRef::Image(0), CoverageRef::Image(1)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+    let (obj, _) = VectorObject::default()
+        .with_text(&story, &frame, &result, &[seam_img], Affine64::default())
+        .unwrap();
+    let artwork = layer_core::authored::Artwork::new([96, 128]).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (layer, edit) = editor.document().create_vector_layer_edit("Seam", obj, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready_images(&mut r, packet(editor.document().scene(), [96, 128]));
+    let shown = display(&r);
+    let exact = native(&mut r, editor.document());
+    assert!(max_error(&shown, &exact) < HALF_FLOAT_ROUNDING);
+    let at = |buf: &[[f32; 4]], x: usize, y: usize| buf[y * 96 + x];
+
+    let lin_mid = at(&exact, 19, 32);
+    assert!((lin_mid[0] - 0.5).abs() < 0.03 && (lin_mid[1] - 0.5).abs() < 0.03 && lin_mid[3] > 0.99, "linear seam blend: {lin_mid:?}");
+    let lin_left = at(&exact, 16, 32);
+    assert!(lin_left[0] > 0.95 && lin_left[1] < 0.02, "linear left of seam: {lin_left:?}");
+    let lin_right = at(&exact, 22, 32);
+    assert!(lin_right[1] > 0.95 && lin_right[0] < 0.02, "linear right of seam: {lin_right:?}");
+
+    let near_left = at(&exact, 19, 96);
+    assert!(near_left[0] > 0.95 && near_left[1] < 0.02, "fractional nearest left: {near_left:?}");
+    let near_right = at(&exact, 20, 96);
+    assert!(near_right[1] > 0.95 && near_right[0] < 0.02, "fractional nearest right: {near_right:?}");
+
+    let mut scene = r.scene.take().unwrap();
+    let grid = display_mips::Plan::at([96, 128], 0);
+    let (thumb_tex, _) = submit_encoded(&mut r, |r, encoder| {
+        crate::test_support::query_ready(r, encoder, |r, encoder| {
+            scene
+                .vector_thumbnail(r, packet(editor.document().scene(), [96, 128]), layer, grid, encoder)?
+                .ok_or(GpuRasterError::NotReady)
+        })
+    });
+    r.scene = Some(scene);
+    let thumb_px = float_pixels(&r, &thumb_tex);
+    assert!(thumb_px[32 * 256 + 19][0] > 0.4 && thumb_px[32 * 256 + 19][1] > 0.4, "vector thumbnail seam blend: {:?}", thumb_px[32 * 256 + 19]);
+}
+
+#[test]
+fn cache_damage_capture_zoom_shear_flip_bands_and_undo() {
+    use crate::snapshot::{CaptureControl, VectorFallbackCapture};
+    use layer_core::authored::text::*;
+    use std::sync::atomic::AtomicBool;
+
+    let (mut editor_late, layer_late) = document([128, 128], vec![stroke(1, &[[10., 10.], [90., 10.]], 4., [1., 0., 0., 1.])]);
+    let mut vecs = Vectors::default();
+    let palette = (layer_core::color::RgbSpace::Srgb, layer_core::BlendSpace::Linear);
+    let handle_late = editor_late.document().scene().vector_handle(layer_late).unwrap();
+    let obj_a = editor_late.document().scene().vector_layer(layer_late).unwrap().clone();
+    let pool = vecs.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &vecs.tier));
+    vecs.layers.entry(handle_late).or_default().update(&obj_a, palette, pool);
+    let slot_a = vecs.layers[&handle_late].ids[&ItemId(1)];
+    let gen_a = vecs.layers[&handle_late].items[slot_a as usize].as_ref().unwrap().generation;
+    let key_a = vecs.layers[&handle_late].items[slot_a as usize].as_ref().unwrap().source.bake_key();
+
+    let Record::Path(path_a) = obj_a.records().next().unwrap().1.clone() else { unreachable!() };
+    let mut wide_stroke = Stroke::new(paint([1., 0., 0., 1.]), 16.);
+    wide_stroke.cap = Cap::Round;
+    wide_stroke.join = Join::Round;
+    let same_geo_wide = PathItem::new(
+        ItemId(1),
+        path_a.geometry.clone(),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(wide_stroke)])),
+    );
+    let obj_b = obj_a.with_paths([(obj_a.find(ItemId(1)).unwrap(), same_geo_wide)]).unwrap();
+    editor_late.perform(editor_late.document().vector_object_edit(layer_late, obj_b).unwrap()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bogus = LevelGeometry {
+        tiles: vec![tiles::ItemTile { tile: [0, 0], entry: 0, kind: tiles::SOLID, backdrop: 99, start: 0, count: 0 }],
+        ..Default::default()
+    };
+    tx.send(vec![(slot_a, gen_a, key_a.clone(), bogus.clone())]).unwrap();
+    drop(tx);
+    vecs.baking.push(Baking { key: (handle_late, [0, 0], [128, 128], Affine64::default().0.map(f64::to_bits)), results: rx });
+    assert!(!vecs.bake_ready(editor_late.document().scene(), layer_late, [128, 128], palette, None));
+    let item_b = vecs.layers[&handle_late].items[slot_a as usize].as_ref().unwrap();
+    assert_ne!(item_b.generation, gen_a);
+    assert!(!item_b.source.matches_bake(&key_a));
+    assert!(item_b.derived(0, [0, 0], None).is_none(), "stale bake for same geometry with changed stroke must be rejected");
+
+    editor_late.perform(editor_late.document().vector_object_edit(layer_late, VectorObject::default()).unwrap()).unwrap();
+    let _ = vecs.bake_ready(editor_late.document().scene(), layer_late, [128, 128], palette, None);
+    let obj_reused = VectorObject::from_records(vec![stroke(2, &[[20., 40.], [100., 40.]], 4., [0., 1., 0., 1.])]);
+    editor_late.perform(editor_late.document().vector_object_edit(layer_late, obj_reused).unwrap()).unwrap();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    tx2.send(vec![(slot_a, gen_a, key_a, bogus)]).unwrap();
+    drop(tx2);
+    vecs.baking.clear();
+    vecs.baking.push(Baking { key: (handle_late, [0, 0], [128, 128], Affine64::default().0.map(f64::to_bits)), results: rx2 });
+    let _ = vecs.bake_ready(editor_late.document().scene(), layer_late, [128, 128], palette, None);
+    let slot_reused = vecs.layers[&handle_late].ids[&ItemId(2)];
+    assert_eq!(slot_reused, slot_a);
+    assert!(vecs.layers[&handle_late].items[slot_reused as usize].as_ref().unwrap().derived(0, [0, 0], None).is_none(),
+        "stale bake after slot reuse must be rejected");
+
+    let c1 = shape(1, [10., 10., 40., 40.], [0.1, 0.2, 0.9, 1.]);
+    let c2_off = shape(2, [500., 10., 540., 40.], [0.2, 0.8, 0.2, 1.]);
+    let s1 = shape(3, [80., 80., 110., 110.], [0.9, 0.5, 0.1, 1.]);
+    let obj_tree = VectorObject::from_records(vec![c1, c2_off, s1]);
+    let (obj_tree, gid) = obj_tree.group_items(&std::collections::BTreeSet::from([ItemId(1), ItemId(2)])).unwrap();
+    let obj_tree = obj_tree.set_group_opacity(gid, 0.75).unwrap();
+    let obj_tree = obj_tree
+        .set_item_steps(
+            gid,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Paint(PaintEntry::Stroke(Stroke::new(paint([1., 0., 0., 1.]), 4.))),
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+
+    let obj_edit_sib = obj_tree
+        .transform_items(&std::collections::BTreeSet::from([ItemId(3)]), translation([5., 0.]), false)
+        .unwrap();
+    let sib_damage = edit_damage(&obj_tree, &obj_edit_sib);
+    assert!(!sib_damage.is_empty());
+    assert!(sib_damage.iter().all(|b| !overlaps(*b, [10., 10., 40., 40.])),
+        "editing an unrelated sibling must not damage untouched group: {sib_damage:?}");
+
+    let obj_edit_off = obj_tree
+        .transform_items(&std::collections::BTreeSet::from([ItemId(2)]), translation([20., 0.]), false)
+        .unwrap();
+    let off_damage = edit_damage(&obj_tree, &obj_edit_off);
+    assert!(off_damage.iter().any(|b| overlaps(*b, [10., 10., 40., 40.])),
+        "editing an off-window child inside a stepped group must damage the visible group: {off_damage:?}");
+
+    let img_src = layer_core::color::source::rgba8_source([32, 32], |x, y| {
+        if (6..26).contains(&x) && (6..26).contains(&y) { [0, 80, 240, 255] } else { [0, 0, 0, 0] }
+    });
+    let story = Story::plain(
+        "Z",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 1 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+            origin: [0., 32.],
+            tangent: [1., 0.],
+            ascent: 32.,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., 32.],
+            advance: [32., 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., 32.], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 1, caret: [32., 32.], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::SourcePixels,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: Box::default(),
+            instances: Box::default(),
+            ink: vec![ResultDraw::Image {
+                media_key: 0,
+                transform: Affine64([1., 0., 0., 1., 16., 16.]),
+                sampling: ImageSampling::Linear,
+                cluster: None,
+                glyph: None,
+            }]
+            .into(),
+            silhouette: vec![CoverageRef::Image(0)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+    let (obj_wf, tid) = VectorObject::default()
+        .with_text(&story, &frame, &result, &[layer_core::authored::Image::new(img_src)], Affine64::default())
+        .unwrap();
+    let (obj_wf, gid_wf) = obj_wf.group_items(&std::collections::BTreeSet::from([tid])).unwrap();
+    let obj_wf = obj_wf
+        .set_group_opacity(gid_wf, 0.8)
+        .unwrap()
+        .set_item_steps(
+            gid_wf,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Paint(PaintEntry::Stroke(Stroke::new(paint([0.9, 0.15, 0.1, 1.]), 6.))),
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap()
+        .with_transform(Affine64([-1.0, 0.25, 0.15, 0.9, 130., 12.]))
+        .unwrap();
+    let extent = [160u32, 128u32];
+    let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (layer, edit) = editor.document().create_vector_layer_edit("ShearFlip", obj_wf, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready_images(&mut r, packet(editor.document().scene(), extent));
+    let shown_1x = display(&r);
+    let exact_1x = native(&mut r, editor.document());
+    assert!(max_error(&shown_1x, &exact_1x) < HALF_FLOAT_ROUNDING);
+    assert!(exact_1x.iter().any(|p| p[0] > 0.5 && p[3] > 0.7), "sheared/flipped red stroke visible");
+    assert!(exact_1x.iter().any(|p| p[2] > 0.5 && p[0] < 0.1 && p[3] > 0.7), "sheared/flipped blue image visible");
+
+    for zoom in [0.5f32, 4.0f32] {
+        let view = layer_render::ViewState {
+            width_px: 160,
+            height_px: 128,
+            document_to_surface: [zoom, 0., 0., zoom, 80. - 80. * zoom, 64. - 64. * zoom],
+        };
+        submit_ready_images(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        assert!(r.display_published(), "zoom {zoom} must publish");
+    }
+
+    let snap_gpu = r.snapshot_gpu();
+    let scene_snap = Arc::new(editor.document().scene().snapshot());
+    let mut snapshot = snap_gpu
+        .capture_scene(scene_snap, layer_core::SceneScope::All, CaptureControl::default())
+        .unwrap();
+    let mut banded: Vec<[f32; 4]> = Vec::with_capacity((extent[0] * extent[1]) as usize);
+    let mut row = 0u32;
+    while row < extent[1] {
+        let (count, pixels) = pollster::block_on(snapshot.read_window_band_async([0, 0, extent[0], extent[1]], row)).unwrap();
+        assert!(count > 0);
+        banded.extend_from_slice(&pixels);
+        row += count;
+    }
+    assert_eq!(banded.len(), exact_1x.len());
+    assert!(max_error(&banded, &exact_1x) < HALF_FLOAT_ROUNDING, "banded snapshot must match whole native capture");
+
+    let cancel = AtomicBool::new(false);
+    let mut cap1 = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(snap_gpu.capture_vector_fallbacks(&mut cap1, &cancel), VectorFallbackCapture::CarryOn);
+    let renders1 = snap_gpu.vector_fallback_renders();
+    let mut cap1_again = editor.capture(1, Default::default()).unwrap();
+    assert_eq!(snap_gpu.capture_vector_fallbacks(&mut cap1_again, &cancel), VectorFallbackCapture::CarryOn);
+    assert_eq!(snap_gpu.vector_fallback_renders(), renders1, "fallback cache must hit on identical object");
+
+    let shifted = editor
+        .document()
+        .scene()
+        .vector_layer(layer)
+        .unwrap()
+        .with_transform(Affine64([-1.0, 0.25, 0.15, 0.9, 100., 28.]))
+        .unwrap();
+    editor.perform(editor.document().vector_object_edit(layer, shifted).unwrap()).unwrap();
+    let mut cap2 = editor.capture(2, Default::default()).unwrap();
+    assert_eq!(snap_gpu.capture_vector_fallbacks(&mut cap2, &cancel), VectorFallbackCapture::CarryOn);
+    assert_eq!(snap_gpu.vector_fallback_renders(), renders1 + 1, "changing W must miss fallback cache");
+
+    editor.undo().unwrap();
+    let after_undo = native(&mut r, editor.document());
+    assert!(max_error(&after_undo, &exact_1x) < HALF_FLOAT_ROUNDING, "undo must restore exact rendering");
+}
+
+#[test]
+fn live_motion_whole_text_group_and_child_under_cut_opacity_and_interleaved() {
+    use layer_core::authored::text::*;
+
+    let make_text = |rgba: [f32; 4]| {
+        let story = Story::plain(
+            "T",
+            FontDescriptor::new(vec!["Sans".into()]),
+            CharStyle::default(),
+            ParagraphStyle::default(),
+            WritingMode::HorizontalTb,
+        )
+        .unwrap();
+        let frame = Frame::point();
+        let glyph = TextOutline {
+            rule: FillRule::NonZero,
+            contours: vec![OutlineContour {
+                start: [0., 0.],
+                segments: vec![
+                    OutlineSegment::Line([32., 0.]),
+                    OutlineSegment::Line([32., 32.]),
+                    OutlineSegment::Line([0., 32.]),
+                    OutlineSegment::Line([0., 0.]),
+                ]
+                .into(),
+            }]
+            .into(),
+        };
+        let result = TextResult {
+            consumed: TextRange { start: 0, len: 1 },
+            faces: vec![ActualFace {
+                descriptor: story.fonts[0].clone(),
+                axes: Box::default(),
+                synthesis: 0,
+                reason: MatchReason::Exact,
+            }]
+            .into(),
+            fragments: vec![ResultFragment {
+                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+                origin: [0., 32.],
+                tangent: [1., 0.],
+                ascent: 32.,
+                descent: 0.,
+                row: 0,
+                region: 0,
+            }]
+            .into(),
+            clusters: vec![ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [0., 32.],
+                advance: [32., 0.],
+                stops: vec![
+                    CaretStop { offset: 0, caret: [0., 32.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: 1, caret: [32., 32.], affinity: CaretAffinity::Upstream },
+                ]
+                .into(),
+            }]
+            .into(),
+            playback: TextPlayback {
+                stamp: ResultStamp {
+                    mode: ResultMode::Native,
+                    composer: "test".into(),
+                    shaper: "test".into(),
+                    unicode: "15.1".into(),
+                    data_hash: None,
+                },
+                outlines: vec![glyph].into(),
+                instances: vec![ResultInstance {
+                    outline: 0,
+                    transform: Affine64::default(),
+                    cluster: Some(0),
+                    glyph: None,
+                }]
+                .into(),
+                ink: vec![ResultDraw::Shape {
+                    coverage: vec![CoverageRef::Instance(0)].into(),
+                    paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                        paint: paint(rgba),
+                        unknown: None,
+                    })])),
+                }]
+                .into(),
+                silhouette: vec![CoverageRef::Instance(0)].into(),
+            },
+            fit: 1.,
+            hints: Box::default(),
+            unknown_ignorable: Box::default(),
+        };
+        (story, frame, result)
+    };
+
+    let extent = [256u32, 256u32];
+    let view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let (st, fr, res) = make_text([0.9, 0.15, 0.1, 1.]);
+    let (obj_t, tid) = VectorObject::default()
+        .with_text(&st, &fr, &res, &[], Affine64([1., 0., 0., 1., 30., 30.]))
+        .unwrap();
+    let obj_t = obj_t.insert_back(vec![shape(10, [10., 10., 220., 220.], [0.2, 0.7, 0.2, 1.])]);
+    let artwork_t = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor_t = layer_core::Editor::new(layer_core::Document::from_artwork(artwork_t).unwrap());
+    let (layer_t, edit_t) = editor_t.document().create_vector_layer_edit("TextDrag", obj_t, None, 0).unwrap();
+    editor_t.perform(edit_t).unwrap();
+    let mut rt = WgpuRasterizer::new_native_headless(editor_t.document().composition().color).unwrap();
+    submit_ready(&mut rt, FramePacket { view, ..packet(editor_t.document().scene(), extent) });
+    let sel_t = Arc::new(std::collections::BTreeSet::from([tid]));
+    rt.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer: layer_t, items: sel_t.clone() }));
+    submit_ready(&mut rt, FramePacket { view, composite_all: false, ..packet(editor_t.document().scene(), extent) });
+    let off1 = translation([40., 20.]);
+    rt.set_vector_motion(Some(layer_render::VectorMotion { owner: layer_t, items: sel_t.clone(), transform: off1 }));
+    submit_ready(&mut rt, FramePacket { view, composite_all: false, ..packet(editor_t.document().scene(), extent) });
+    let rev1 = rt.display_motion().expect("whole text drag uses split presentation").3;
+    let off2 = translation([80., 50.]);
+    rt.set_vector_motion(Some(layer_render::VectorMotion { owner: layer_t, items: sel_t.clone(), transform: off2 }));
+    submit_ready(&mut rt, FramePacket { view, composite_all: false, ..packet(editor_t.document().scene(), extent) });
+    let rev2 = rt.display_motion().unwrap().3;
+    assert_eq!(rev1, rev2, "whole text drag must reuse the baked picture without re-deriving");
+    let during_text = presented(&rt, view);
+    let moved_t = editor_t.document().scene().vector_layer(layer_t).unwrap().transform_items(&sel_t, off2, false).unwrap();
+    editor_t.perform(editor_t.document().vector_object_edit(layer_t, moved_t).unwrap()).unwrap();
+    rt.set_vector_motion(None);
+    rt.set_vector_selection(None);
+    submit_ready(&mut rt, FramePacket { view, composite_all: true, ..packet(editor_t.document().scene(), extent) });
+    let after_text = presented(&rt, view);
+    let err_t = during_text.iter().zip(&after_text).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(err_t <= 2, "whole text drag differs from after release by {err_t}");
+
+    for (label, upper_blend, split) in [
+        ("presented", None, true),
+        ("composed", Some(layer_core::LayerBlend::Multiply), false),
+    ] {
+        let top_static = shape(1, [110., 70., 130., 100.], [0.1, 0.2, 0.95, 1.]);
+        let child_move = shape(2, [40., 60., 90., 110.], [1., 0., 0., 0.5]);
+        let child_stay = shape(3, [85., 60., 135., 110.], [1., 0., 0., 0.5]);
+        let back_static = shape(4, [20., 40., 220., 180.], [0.0, 0.0, 0.0, 0.0]);
+        let base_obj = VectorObject::from_records(vec![top_static, child_move, child_stay, back_static]);
+        let (base_obj, gid) = base_obj.group_items(&std::collections::BTreeSet::from([ItemId(2), ItemId(3)])).unwrap();
+        let cut_geo = PathGeometry::new(vec![Subpath::new(
+            &[[40., 40.], [140., 40.], [140., 140.], [40., 140.]].map(Anchor::corner),
+            true,
+        )])
+        .unwrap();
+        let base_obj = base_obj
+            .set_group_opacity(gid, 0.5)
+            .unwrap()
+            .set_item_clip(gid, Some(Arc::new((cut_geo, FillRule::NonZero))))
+            .unwrap();
+
+        let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        let (layer, edit) = editor.document().create_vector_layer_edit("ChildInGroup", base_obj, None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        if let Some(blend) = upper_blend {
+            let cover = VectorObject::from_records(vec![shape(20, [200., 200., 220., 220.], [0.85, 0.85, 0.85, 1.])]);
+            let (upper, edit_u) = editor.document().create_vector_layer_edit("Upper", cover, None, 0).unwrap();
+            editor.perform(edit_u).unwrap();
+            let mut occ = editor.document().scene().occurrence(upper).unwrap().clone();
+            occ.blend = blend;
+            editor.perform(layer_core::Edit::Occurrence(
+                layer_core::RecordChange::replace(&editor.document().artwork.occurrences, upper, Some(occ)).unwrap(),
+            ))
+            .unwrap();
+        }
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        let before_px = if split {
+            presented(&r, view).into_iter().map(|v| f32::from(v) / 255.).collect::<Vec<_>>()
+        } else {
+            display(&r).into_iter().flatten().collect::<Vec<_>>()
+        };
+
+        let child_sel = Arc::new(std::collections::BTreeSet::from([ItemId(2)]));
+        r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: child_sel.clone() }));
+        submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        let shift = translation([65., 0.]);
+        r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: child_sel.clone(), transform: shift }));
+        submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        assert_eq!(r.display_motion().is_some(), split, "{label}: route selection");
+
+        if !split {
+            let disp = display(&r);
+            let overlap = disp[85 * 256 + 107];
+            assert!((overlap[3] - 0.375).abs() < 0.02, "{label}: child overlap under 0.5 group must stay 0.375 not 0.4375: {overlap:?}");
+            let outside_cut = disp[85 * 256 + 148];
+            assert!(outside_cut[0] < 0.02, "{label}: fixed parent cut must clip moved child at x=140: {outside_cut:?}");
+            let above_px = disp[85 * 256 + 120];
+            assert!(above_px[2] > 0.5, "{label}: static shape above group stays on top: {above_px:?}");
+        }
+
+        let during_drag = if split {
+            presented(&r, view).into_iter().map(|v| f32::from(v) / 255.).collect::<Vec<_>>()
+        } else {
+            display(&r).into_iter().flatten().collect::<Vec<_>>()
+        };
+
+        r.set_vector_motion(None);
+        submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        let after_cancel = if split {
+            presented(&r, view).into_iter().map(|v| f32::from(v) / 255.).collect::<Vec<_>>()
+        } else {
+            display(&r).into_iter().flatten().collect::<Vec<_>>()
+        };
+        let cancel_err = before_px.iter().zip(&after_cancel).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+        assert!(cancel_err <= 2.5 / 255., "{label}: cancel must restore pre-drag pixels (err {cancel_err})");
+
+        let committed = editor.document().scene().vector_layer(layer).unwrap().transform_items(&child_sel, shift, false).unwrap();
+        editor.perform(editor.document().vector_object_edit(layer, committed).unwrap()).unwrap();
+        r.set_vector_selection(None);
+        submit_ready(&mut r, FramePacket { view, composite_all: true, ..packet(editor.document().scene(), extent) });
+        let after_release = if split {
+            presented(&r, view).into_iter().map(|v| f32::from(v) / 255.).collect::<Vec<_>>()
+        } else {
+            display(&r).into_iter().flatten().collect::<Vec<_>>()
+        };
+        let tol = if split { 2.5 / 255. } else { HALF_FLOAT_ROUNDING };
+        let err = during_drag.iter().zip(&after_release).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+        assert!(err <= tol, "{label}: child drag in cut+opacity group differs from commit by {err}");
+    }
+
+    let (st2, fr2, res2) = make_text([0.9, 0.1, 0.1, 1.]);
+    let (st3, fr3, res3) = make_text([0.1, 0.8, 0.1, 1.]);
+    let (obj_i, id_t3) = VectorObject::default().with_text(&st3, &fr3, &res3, &[], Affine64([1., 0., 0., 1., 100., 80.])).unwrap();
+    let (obj_i, id_t2) = obj_i.with_text(&st2, &fr2, &res2, &[], Affine64([1., 0., 0., 1., 60., 80.])).unwrap();
+    let obj_i = obj_i.insert_back(vec![shape(40, [60., 80., 110., 120.], [0.1, 0.2, 0.9, 1.])]);
+    let _ = id_t3;
+    let artwork_i = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor_i = layer_core::Editor::new(layer_core::Document::from_artwork(artwork_i).unwrap());
+    let (layer_i, edit_i) = editor_i.document().create_vector_layer_edit("Interleaved", obj_i, None, 0).unwrap();
+    editor_i.perform(edit_i).unwrap();
+    let mut ri = WgpuRasterizer::new_native_headless(editor_i.document().composition().color).unwrap();
+    submit_ready(&mut ri, FramePacket { view, ..packet(editor_i.document().scene(), extent) });
+    let inter_sel = Arc::new(std::collections::BTreeSet::from([id_t2, ItemId(40)]));
+    let shift_i = translation([40., 0.]);
+    ri.set_vector_motion(Some(layer_render::VectorMotion { owner: layer_i, items: inter_sel.clone(), transform: shift_i }));
+    submit_ready(&mut ri, FramePacket { view, composite_all: false, ..packet(editor_i.document().scene(), extent) });
+    let during_i = presented(&ri, view);
+    let committed_i = editor_i.document().scene().vector_layer(layer_i).unwrap().transform_items(&inter_sel, shift_i, false).unwrap();
+    editor_i.perform(editor_i.document().vector_object_edit(layer_i, committed_i).unwrap()).unwrap();
+    ri.set_vector_motion(None);
+    submit_ready(&mut ri, FramePacket { view, composite_all: true, ..packet(editor_i.document().scene(), extent) });
+    let after_i = presented(&ri, view);
+    let err_i = during_i.iter().zip(&after_i).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(err_i <= 2, "interleaved noncontiguous text+path drag must preserve middle static sibling order (err {err_i})");
+}
+
+fn make_image_text_object(
+    image: layer_core::authored::Image,
+    sampling: layer_core::authored::text::ImageSampling,
+) -> (VectorObject, ItemId) {
+    use layer_core::authored::text::*;
+    let story = Story::plain(
+        "P",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 1 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+            origin: [0., 32.],
+            tangent: [1., 0.],
+            ascent: 32.,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., 32.],
+            advance: [32., 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., 32.], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 1, caret: [32., 32.], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::SourcePixels,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: Box::default(),
+            instances: Box::default(),
+            ink: vec![ResultDraw::Image {
+                media_key: 0,
+                transform: Affine64::default(),
+                sampling,
+                cluster: None,
+                glyph: None,
+            }]
+            .into(),
+            silhouette: vec![CoverageRef::Image(0)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+    VectorObject::default()
+        .with_text(&story, &frame, &result, &[image], Affine64::default())
+        .unwrap()
+}
+
+#[test]
+fn large_6000x8000_picture_in_text_renders_thumbnail_10pct_and_drag_within_16mb() {
+    use layer_core::authored::{Image, text::ImageSampling};
+    use layer_core::color::source::{SourceImage, rgba8_source};
+    use layer_render::ThumbnailTarget;
+
+    let extent = [6000u32, 8000u32];
+    let tile_of = |rgba: [u8; 4]| {
+        let one = rgba8_source([PAGE_SIZE, PAGE_SIZE], move |_, _| rgba);
+        (one.interpretation.clone(), one.tiles[&[0, 0]].clone())
+    };
+    let (interp, red_blob) = tile_of([240, 20, 20, 255]);
+    let (_, green_blob) = tile_of([20, 230, 20, 255]);
+    let (_, blue_blob) = tile_of([20, 40, 240, 255]);
+    let (_, white_blob) = tile_of([245, 245, 245, 255]);
+    let cols = extent[0].div_ceil(PAGE_SIZE);
+    let rows = extent[1].div_ceil(PAGE_SIZE);
+    let mut tiles = std::collections::BTreeMap::new();
+    for py in 0..rows {
+        for px in 0..cols {
+            let blob = match (px < cols / 2, py < rows / 2) {
+                (true, true) => red_blob.clone(),
+                (false, true) => green_blob.clone(),
+                (true, false) => blue_blob.clone(),
+                (false, false) => white_blob.clone(),
+            };
+            tiles.insert([px, py], blob);
+        }
+    }
+    let big_image = Image::new(Arc::new(SourceImage {
+        extent,
+        resolution: None,
+        interpretation: interp,
+        tiles,
+    }));
+
+    let (obj, tid) = make_image_text_object(big_image, ImageSampling::Linear);
+
+    let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (layer, edit) = editor.document().create_vector_layer_edit("BigPicText", obj, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let view_10 = layer_render::ViewState {
+        width_px: 600,
+        height_px: 800,
+        document_to_surface: [0.1, 0., 0., 0.1, 0., 0.],
+    };
+    submit_ready_images(&mut r, FramePacket { view: view_10, ..packet(editor.document().scene(), extent) });
+    assert!(
+        r.scene.as_ref().unwrap().vectors.source_array_bytes() <= 16 * 1024 * 1024,
+        "source array memory must stay <= 16 MiB at 10%, got {}",
+        r.scene.as_ref().unwrap().vectors.source_array_bytes()
+    );
+    let shown_10 = presented(&r, view_10);
+    let px_at = |buf: &[u8], w: usize, x: usize, y: usize| -> [u8; 4] {
+        let i = (y * w + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let tl = px_at(&shown_10, 600, 150, 200);
+    let tr = px_at(&shown_10, 600, 450, 200);
+    let bl = px_at(&shown_10, 600, 150, 600);
+    let br = px_at(&shown_10, 600, 450, 600);
+    assert!(tl[0] > 200 && tl[1] < 50 && tl[3] > 250, "10% top-left red: {tl:?}");
+    assert!(tr[1] > 190 && tr[0] < 50 && tr[3] > 250, "10% top-right green: {tr:?}");
+    assert!(bl[2] > 200 && bl[0] < 50 && bl[3] > 250, "10% bottom-left blue: {bl:?}");
+    assert!(br[0] > 210 && br[1] > 210 && br[2] > 210 && br[3] > 250, "10% bottom-right white: {br:?}");
+
+    let mut thumb_ready = false;
+    for _ in 0..500 {
+        if r.prepare_thumbnail_batch(ThumbnailTarget::Occurrence(layer)).unwrap().is_ready() {
+            thumb_ready = true;
+            break;
+        }
+        r.wait_idle().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(thumb_ready, "6000x8000 text thumbnail must succeed without SizeOverflow");
+    r.request_thumbnail(77, ThumbnailTarget::Occurrence(layer)).unwrap();
+    crate::test_support::complete(&r);
+    let thumb = r.take_thumbnail().unwrap().unwrap();
+    assert_eq!(thumb.request_id, 77);
+    let thumb_px = |x: u32, y: u32| -> [u8; 4] {
+        let o = (y * thumb.stride + x * 4) as usize;
+        [thumb.bytes[o], thumb.bytes[o + 1], thumb.bytes[o + 2], thumb.bytes[o + 3]]
+    };
+    let ttl = thumb_px(10, 8);
+    let tbr = thumb_px(22, 24);
+    assert!(ttl[0] > 180 && ttl[1] < 80, "thumbnail top-left red: {ttl:?}");
+    assert!(tbr[0] > 180 && tbr[1] > 180 && tbr[2] > 180, "thumbnail bottom-right white: {tbr:?}");
+
+    let sel = Arc::new(std::collections::BTreeSet::from([tid]));
+    r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: sel.clone() }));
+    submit_ready_images(&mut r, FramePacket { view: view_10, composite_all: false, ..packet(editor.document().scene(), extent) });
+    r.set_vector_motion(Some(layer_render::VectorMotion {
+        owner: layer,
+        items: sel.clone(),
+        transform: translation([1000., 1000.]),
+    }));
+    submit_ready_images(&mut r, FramePacket { view: view_10, composite_all: false, ..packet(editor.document().scene(), extent) });
+    assert!(
+        r.scene.as_ref().unwrap().vectors.source_array_bytes() <= 16 * 1024 * 1024,
+        "source array memory must stay <= 16 MiB while dragged, got {}",
+        r.scene.as_ref().unwrap().vectors.source_array_bytes()
+    );
+    let dragged = presented(&r, view_10);
+    let moved_tl = px_at(&dragged, 600, 150, 200);
+    assert!(moved_tl[0] > 200 && moved_tl[1] < 50 && moved_tl[3] > 250, "dragged 6000x8000 red quadrant: {moved_tl:?}");
+    let vacated = px_at(&dragged, 600, 20, 20);
+    assert!(vacated[0] > 240 && vacated[1] > 240 && vacated[2] > 240, "dragged away from top-left corner reveals paper: {vacated:?}");
+
+    let view_25 = layer_render::ViewState {
+        width_px: 1500,
+        height_px: 2000,
+        document_to_surface: [0.25, 0., 0., 0.25, 0., 0.],
+    };
+    r.set_vector_motion(None);
+    r.set_vector_selection(None);
+    submit_ready_images(&mut r, FramePacket { view: view_25, composite_all: true, ..packet(editor.document().scene(), extent) });
+    assert!(
+        r.scene.as_ref().unwrap().vectors.source_array_bytes() <= 16 * 1024 * 1024,
+        "source array memory must stay <= 16 MiB even with >16 level-2 pages, got {}",
+        r.scene.as_ref().unwrap().vectors.source_array_bytes()
+    );
+}
+
+#[test]
+fn thin_letters_picture_at_25pct_matches_image_layer() {
+    use layer_core::authored::{Image, ImageObject, text::ImageSampling};
+    use layer_core::color::source::rgba8_source;
+
+    let extent = [1024u32, 1024u32];
+    let src = rgba8_source(extent, |x, y| {
+        let on_v = (x % 32 == 3) && (128..896).contains(&y);
+        let on_h = (y % 48 == 7) && (128..896).contains(&x);
+        if on_v || on_h {
+            [255, 255, 255, 255]
+        } else {
+            [16, 16, 20, 255]
+        }
+    });
+    let image = Image::new(src);
+
+    let view_25 = layer_render::ViewState {
+        width_px: 256,
+        height_px: 256,
+        document_to_surface: [0.25, 0., 0., 0.25, 0., 0.],
+    };
+
+    let artwork_img = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor_img = layer_core::Editor::new(layer_core::Document::from_artwork(artwork_img).unwrap());
+    let (img_layer, edit_img) = editor_img
+        .document()
+        .create_object_layer_edit("ImgRef", ImageObject::new(image.clone()), None, 0)
+        .unwrap();
+    editor_img.perform(edit_img).unwrap();
+    let mut r_img = WgpuRasterizer::new_native_headless(editor_img.document().composition().color).unwrap();
+    submit_ready_images(&mut r_img, FramePacket { view: view_25, ..packet(editor_img.document().scene(), extent) });
+    let img_exact_px = presented(&r_img, view_25);
+    r_img.moving_layer = Some(img_layer);
+    submit_ready_images(&mut r_img, FramePacket { view: view_25, composite_all: true, ..packet(editor_img.document().scene(), extent) });
+    let img_mip_px = presented(&r_img, view_25);
+
+    let (obj, _) = make_image_text_object(image, ImageSampling::Linear);
+    let artwork_vec = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor_vec = layer_core::Editor::new(layer_core::Document::from_artwork(artwork_vec).unwrap());
+    let (_, edit_vec) = editor_vec.document().create_vector_layer_edit("VecThin", obj, None, 0).unwrap();
+    editor_vec.perform(edit_vec).unwrap();
+    let mut r_vec = WgpuRasterizer::new_native_headless(editor_vec.document().composition().color).unwrap();
+    submit_ready_images(&mut r_vec, FramePacket { view: view_25, ..packet(editor_vec.document().scene(), extent) });
+    let vec_px = presented(&r_vec, view_25);
+
+    assert!(
+        r_vec.scene.as_ref().unwrap().vectors.source_array_bytes() <= 16 * 1024 * 1024,
+        "source array must stay <= 16 MiB, got {}",
+        r_vec.scene.as_ref().unwrap().vectors.source_array_bytes()
+    );
+    let line_col = 32usize;
+    let mut unbroken_v = 0usize;
+    for y in 40..216 {
+        let i = (y * 256 + line_col) * 4;
+        if vec_px[i] > 60 && vec_px[i] < 220 {
+            unbroken_v += 1;
+        }
+    }
+    assert!(unbroken_v > 150, "thin 1px vertical letter stroke at 25% must survive smoothly without breaking: {unbroken_v}/176");
+    let line_row = 37usize;
+    let mut unbroken_h = 0usize;
+    for x in 40..216 {
+        let i = (line_row * 256 + x) * 4;
+        if vec_px[i] > 60 && vec_px[i] < 220 {
+            unbroken_h += 1;
+        }
+    }
+    assert!(unbroken_h > 150, "thin 1px horizontal letter stroke at 25% must survive smoothly without breaking: {unbroken_h}/176");
+    let max_mip_diff = img_mip_px.iter().zip(&vec_px).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_mip_diff <= 2, "25% thin letters in text must match image layer reduced pages (max={max_mip_diff})");
+    let avg_linear = |buf: &[u8]| {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| f64::from(layer_core::color::srgb_decode(f32::from(p[0]) / 255.)))
+            .sum::<f64>()
+            / (buf.len() / 4) as f64
+    };
+    assert!(
+        (avg_linear(&img_exact_px) - avg_linear(&vec_px)).abs() < 0.01,
+        "overall linear brightness matches stationary image layer: img={} vec={}",
+        avg_linear(&img_exact_px),
+        avg_linear(&vec_px)
+    );
+}
+
+#[test]
+fn only_a_gradient_waits_for_the_rich_pipeline_behind_the_earlier_picture() {
+    use layer_core::authored::text::*;
+    let (extent, rect) = ([1024, 64], [776., 8., 824., 56.]);
+    let (mut editor, layer) = document(extent, vec![shape(1, rect, [0., 1., 0., 1.])]);
+    let plain = editor.document().clone();
+    let Record::Path(mut path) = shape(1, rect, [1.; 4]) else { unreachable!() };
+    let stops = [(0., [1., 0., 0., 1.]), (1., [0., 0., 1., 1.])].map(|(at, rgba)| (at, RgbColor::new(Default::default(), rgba).unwrap()));
+    let gradient = Gradient { kind: GradientKind::Linear { start: [0.; 2], end: [1., 0.] }, box_mode: GradientBox::Item, spread: GradientSpread::Pad,
+        mix: GradientMix::Linear, transform: Default::default(), stops: stops.into() };
+    path.style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::Gradient { gradient: Arc::new(gradient), unknown: None }, unknown: None })]));
+    editor.perform(plain.vector_object_edit(layer, VectorObject::from_records(vec![Record::Path(path)])).unwrap()).unwrap();
+    let rich = editor.document();
+    let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    for first in [&plain, rich] {
+        let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+        r.shader_idle(true, false);
+        crate::test_support::start_up(&mut r, first, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false);
+        let earlier = std::ptr::eq(first, &plain).then(|| { submit_ready(&mut r, packet(plain.scene(), extent)); display(&r) });
+        assert!(!r.scene_pipelines.vector.pipeline_for(true).ready(), "plain paths and an opening drawing never require the rich pipeline");
+        let frame = packet(rich.scene(), extent);
+        let held = r.compilation.batch();
+        for _ in 0..20 {
+            r.poll_pending(frame.view).unwrap();
+            if let std::task::Poll::Ready(result) = r.submit_when_ready(frame, None) { result.unwrap(); }
+            r.wait_idle().unwrap();
+            assert_eq!(r.presentation.showing.then(|| display(&r)), earlier);
+        }
+        assert_eq!(crate::compile::tests::demands(&r.compilation, startup::DOCUMENT), [r.scene_pipelines.vector.pipeline_for(true).identity()].into());
+        drop(held);
+        submit_ready(&mut r, frame);
+        let pixels = display(&r);
+        assert!(r.showing_whole_drawing() && pixels[32 * 1024 + 780][0] > 0.8 && pixels[32 * 1024 + 820][2] > 0.8);
+    }
+}
+
+#[test]
+fn gradients_boxes_hard_stops_spreads_radial_roots_and_wide_gamut() {
+    use layer_core::authored::text::*;
+    use layer_core::color::{RgbColor, RgbSpace};
+
+    let srgb = |r, g, b, a| RgbColor::new(RgbSpace::Srgb, [r, g, b, a]).unwrap();
+    let grad_paint = |g: Gradient| Paint::Gradient { gradient: Arc::new(g), unknown: None };
+    let rect_geo = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        Arc::new(
+            PathGeometry::new(vec![Subpath::new(
+                &[[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(Anchor::corner),
+                true,
+            )])
+            .unwrap(),
+        )
+    };
+    let rect_outline = |x0: f32, y0: f32, x1: f32, y1: f32| TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [x0, y0],
+            segments: vec![
+                OutlineSegment::Line([x1, y0]),
+                OutlineSegment::Line([x1, y1]),
+                OutlineSegment::Line([x0, y1]),
+                OutlineSegment::Line([x0, y0]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+
+    let extent = [256u32, 256u32];
+    let g_hard = Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![
+            (0.2, srgb(1., 0., 0., 1.)),
+            (0.5, srgb(1., 0., 0., 1.)),
+            (0.5, srgb(0., 0., 1., 1.)),
+            (0.8, srgb(0., 0., 1., 1.)),
+        ]
+        .into(),
+    };
+    let p_hard = Record::Path(PathItem::new(
+        ItemId(1),
+        rect_geo(0., 0., 100., 30.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_hard), unknown: None })])),
+    ));
+
+    let g_repeat = Gradient {
+        kind: GradientKind::Linear { start: [40., 0.], end: [80., 0.] },
+        box_mode: GradientBox::Absolute,
+        spread: GradientSpread::Repeat,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(0., 0., 0., 1.)), (1., srgb(1., 1., 1., 1.))].into(),
+    };
+    let p_repeat = Record::Path(PathItem::new(
+        ItemId(2),
+        rect_geo(0., 32., 120., 60.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_repeat), unknown: None })])),
+    ));
+
+    let g_reflect = Gradient {
+        kind: GradientKind::Linear { start: [40., 0.], end: [80., 0.] },
+        box_mode: GradientBox::Absolute,
+        spread: GradientSpread::Reflect,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(0., 0., 0., 1.)), (1., srgb(1., 1., 1., 1.))].into(),
+    };
+    let p_reflect = Record::Path(PathItem::new(
+        ItemId(3),
+        rect_geo(0., 62., 120., 90.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_reflect), unknown: None })])),
+    ));
+
+    let g_srgb_mix = Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Srgb,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(0., 0., 0., 1.)), (1., srgb(1., 1., 1., 1.))].into(),
+    };
+    let p_srgb_mix = Record::Path(PathItem::new(
+        ItemId(4),
+        rect_geo(0., 92., 100., 120.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_srgb_mix), unknown: None })])),
+    ));
+
+    let g_trans = Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(1., 0., 0., 1.)), (1., srgb(0., 0., 1., 0.))].into(),
+    };
+    let p_trans = Record::Path(PathItem::new(
+        ItemId(5),
+        rect_geo(0., 122., 100., 150.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_trans), unknown: None })])),
+    ));
+
+    let zero_line_geo = Arc::new(
+        PathGeometry::new(vec![Subpath::new(&[[10., 165.], [90., 165.]].map(Anchor::corner), false)]).unwrap(),
+    );
+    let g_zero = Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [0., 1.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(0., 1., 0., 1.)), (1., srgb(0., 0., 1., 1.))].into(),
+    };
+    let p_zero = Record::Path(PathItem::new(
+        ItemId(6),
+        zero_line_geo,
+        Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(grad_paint(g_zero), 10.))])),
+    ));
+
+    let g_cone = Gradient {
+        kind: GradientKind::Radial { center0: [160., 60.], radius0: 0., center1: [220., 60.], radius1: 30. },
+        box_mode: GradientBox::Absolute,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(1., 0., 0., 1.)), (1., srgb(0., 1., 0., 1.))].into(),
+    };
+    let p_cone = Record::Path(PathItem::new(
+        ItemId(7),
+        rect_geo(128., 0., 256., 120.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_cone), unknown: None })])),
+    ));
+
+    let g_zero_poly = Gradient {
+        kind: GradientKind::Radial { center0: [200., 180.], radius0: 40., center1: [170., 180.], radius1: 10. },
+        box_mode: GradientBox::Absolute,
+        spread: GradientSpread::Repeat,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(0., 0., 0., 1.)), (1., srgb(1., 1., 1., 1.))].into(),
+    };
+    let p_zero_poly = Record::Path(PathItem::new(
+        ItemId(8),
+        rect_geo(128., 128., 256., 240.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_zero_poly), unknown: None })])),
+    ));
+
+    let g_r8_item = Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        transform: Affine64::default(),
+        stops: vec![(0., srgb(1., 0., 0., 1.)), (1., srgb(0., 0., 1., 1.))].into(),
+    };
+    let story = Story::plain(
+        "AB",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 2 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            origin: [0., 220.],
+            tangent: [1., 0.],
+            ascent: 20.,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 2 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., 220.],
+            advance: [120., 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., 220.], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 2, caret: [120., 220.], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::Native,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: vec![rect_outline(0., 190., 40., 240.), rect_outline(80., 190., 120., 240.)].into(),
+            instances: vec![
+                ResultInstance { outline: 0, glyph: None, cluster: Some(0), transform: Affine64::default() },
+                ResultInstance { outline: 1, glyph: None, cluster: Some(0), transform: Affine64::default() },
+            ]
+            .into(),
+            ink: vec![ResultDraw::Shape {
+                coverage: vec![CoverageRef::Instance(0)].into(),
+                paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                    paint: grad_paint(g_r8_item),
+                    unknown: None,
+                })])),
+            }]
+            .into(),
+            silhouette: vec![CoverageRef::Instance(0), CoverageRef::Instance(1)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+
+    let obj = VectorObject::from_records(vec![p_hard, p_repeat, p_reflect, p_srgb_mix, p_trans, p_zero, p_cone, p_zero_poly]);
+    let (obj, _) = obj.with_text(&story, &frame, &result, &[], Affine64::default()).unwrap();
+    let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (_, edit) = editor.document().create_vector_layer_edit("Grads", obj, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready_images(&mut r, packet(editor.document().scene(), extent));
+    let exact = native(&mut r, editor.document());
+    let px = |x: usize, y: usize| exact[y * 256 + x];
+
+    assert!(px(5, 15)[0] > 0.99 && px(5, 15)[2] < 0.01, "pad before first stop: {:?}", px(5, 15));
+    assert!(px(49, 15)[0] > 0.99 && px(49, 15)[2] < 0.01, "left of hard equal stop: {:?}", px(49, 15));
+    assert!(px(50, 15)[2] > 0.99 && px(50, 15)[0] < 0.01, "right of hard equal stop takes last: {:?}", px(50, 15));
+    assert!(px(95, 15)[2] > 0.99 && px(95, 15)[0] < 0.01, "pad after last stop: {:?}", px(95, 15));
+
+    assert!((px(30, 45)[0] - 0.7625).abs() < 0.02, "negative repeat at x=30.5 (t=-0.2375 -> 0.7625): {:?}", px(30, 45));
+    assert!((px(90, 45)[0] - 0.2625).abs() < 0.02, "positive repeat at x=90.5 (t=1.2625 -> 0.2625): {:?}", px(90, 45));
+
+    assert!((px(30, 75)[0] - 0.2375).abs() < 0.02, "negative reflect at x=30.5 (t=-0.2375 -> 0.2375): {:?}", px(30, 75));
+    assert!((px(90, 75)[0] - 0.7375).abs() < 0.02, "positive reflect at x=90.5 (t=1.2625 -> 0.7375): {:?}", px(90, 75));
+
+    let srgb_mid = px(50, 105);
+    assert!((srgb_mid[0] - 0.214).abs() < 0.02, "sRGB mix midpoint must decode 0.5 -> ~0.214 linear: {srgb_mid:?}");
+
+    let trans_mid = px(50, 135);
+    assert!((trans_mid[3] - 0.495).abs() < 0.02 && (trans_mid[0] - 0.495).abs() < 0.02 && trans_mid[2] < 0.01, "premultiplied transparent endpoint keeps pure red hue: {trans_mid:?}");
+
+    let zero_px = px(50, 165);
+    assert!(zero_px[3] > 0.99 && zero_px[1] > 0.3 && zero_px[2] > 0.3, "zero-height box extends +1px vertically: {zero_px:?}");
+
+    assert!(px(140, 60)[3] < 0.01, "behind radial cone apex must be transparent: {:?}", px(140, 60));
+    assert!(px(190, 15)[3] < 0.01, "outside radial cone must be transparent: {:?}", px(190, 15));
+    let cone_in = px(190, 60);
+    assert!(cone_in[3] > 0.99 && cone_in[1] > 0.95, "inside radial cone picks greatest root (t>=1 -> green): {cone_in:?}");
+
+    let zp_apex = px(160, 180);
+    assert!((zp_apex[0] - (1.0 / 3.0)).abs() < 0.04, "zero-polynomial radial with s<0 uses -r0/s=4/3 -> repeat 1/3: {zp_apex:?}");
+
+    let r8_right = px(35, 215);
+    assert!((r8_right[0] - 0.704).abs() < 0.03 && (r8_right[2] - 0.296).abs() < 0.03, "R8 Item box must span all R9 [0..120], not just draw 0 [0..40]: {r8_right:?}");
+
+    let mut p3_art = layer_core::authored::Artwork::new([64, 64]).unwrap();
+    p3_art.compositions.get_mut(p3_art.root).unwrap().color.space = RgbSpace::DisplayP3;
+    p3_art.compositions.get_mut(p3_art.root).unwrap().color.depth = layer_core::color::SampleDepth::F32;
+    let p3_red = RgbColor::new(RgbSpace::DisplayP3, [1., 0., 0., 1.]).unwrap();
+    let p3_green = RgbColor::new(RgbSpace::DisplayP3, [0., 1., 0., 1.]).unwrap();
+    let g_p3 = Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Srgb,
+        transform: Affine64::default(),
+        stops: vec![(0.1, p3_red), (0.9, p3_green)].into(),
+    };
+    let mut p3_ed = layer_core::Editor::new(layer_core::Document::from_artwork(p3_art).unwrap());
+    let p3_obj = VectorObject::from_records(vec![Record::Path(PathItem::new(
+        ItemId(1),
+        rect_geo(0., 0., 64., 64.),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: grad_paint(g_p3), unknown: None })])),
+    ))]);
+    let (_, p3_edit) = p3_ed.document().create_vector_layer_edit("P3Grad", p3_obj, None, 0).unwrap();
+    p3_ed.perform(p3_edit).unwrap();
+    let mut r_p3 = WgpuRasterizer::new_native_headless(p3_ed.document().composition().color).unwrap();
+    submit_ready_images(&mut r_p3, packet(p3_ed.document().scene(), [64, 64]));
+    let p3_px = native(&mut r_p3, p3_ed.document());
+    let left_p3 = p3_px[32 * 64];
+    let right_p3 = p3_px[32 * 64 + 63];
+    assert!(left_p3[0] > 0.999 && left_p3[1].abs() < 0.002 && left_p3[2].abs() < 0.002, "DisplayP3 sRGB-mix gradient must preserve out-of-sRGB P3 red: {left_p3:?}");
+    assert!(right_p3[1] > 0.999 && right_p3[0].abs() < 0.002 && right_p3[2].abs() < 0.002, "DisplayP3 sRGB-mix gradient must preserve out-of-sRGB P3 green: {right_p3:?}");
+}
+
+#[test]
+fn mapped_contours_15_bends_strokes_folds_horizon_overhang_and_child_cut() {
+    use layer_core::authored::text::*;
+
+    let rect_outline = |x0: f32, y0: f32, x1: f32, y1: f32| TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [x0, y0],
+            segments: vec![
+                OutlineSegment::Line([x1, y0]),
+                OutlineSegment::Line([x1, y1]),
+                OutlineSegment::Line([x0, y1]),
+                OutlineSegment::Line([x0, y0]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    let make_text = |outlines: Vec<TextOutline>, ink: Vec<ResultDraw>, silhouette: Vec<CoverageRef>| {
+        let story = Story::plain(
+            "A",
+            FontDescriptor::new(vec!["Sans".into()]),
+            CharStyle::default(),
+            ParagraphStyle::default(),
+            WritingMode::HorizontalTb,
+        )
+        .unwrap();
+        let frame = Frame::point();
+        let instances: Vec<ResultInstance> = (0..outlines.len())
+            .map(|i| ResultInstance { outline: i as u64, glyph: None, cluster: Some(0), transform: Affine64::default() })
+            .collect();
+        let result = TextResult {
+            consumed: TextRange { start: 0, len: 1 },
+            faces: vec![ActualFace {
+                descriptor: story.fonts[0].clone(),
+                axes: Box::default(),
+                synthesis: 0,
+                reason: MatchReason::Exact,
+            }]
+            .into(),
+            fragments: vec![ResultFragment {
+                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+                origin: [0., 40.],
+                tangent: [1., 0.],
+                ascent: 40.,
+                descent: 0.,
+                row: 0,
+                region: 0,
+            }]
+            .into(),
+            clusters: vec![ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [0., 40.],
+                advance: [100., 0.],
+                stops: vec![
+                    CaretStop { offset: 0, caret: [0., 40.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: 1, caret: [100., 40.], affinity: CaretAffinity::Upstream },
+                ]
+                .into(),
+            }]
+            .into(),
+            playback: TextPlayback {
+                stamp: ResultStamp {
+                    mode: ResultMode::Native,
+                    composer: "test".into(),
+                    shaper: "test".into(),
+                    unicode: "15.1".into(),
+                    data_hash: None,
+                },
+                outlines: outlines.into(),
+                instances: instances.into(),
+                ink: ink.into(),
+                silhouette: silhouette.into(),
+            },
+            fit: 1.,
+            hints: Box::default(),
+            unknown_ignorable: Box::default(),
+        };
+        (story, frame, result)
+    };
+    let render_obj = |extent: [u32; 2], obj: VectorObject| -> Vec<[f32; 4]> {
+        let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        let (_, edit) = editor.document().create_vector_layer_edit("MapTest", obj, None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready_images(&mut r, packet(editor.document().scene(), extent));
+        native(&mut r, editor.document())
+    };
+
+    let (st, fr, res) = make_text(
+        vec![rect_outline(20., 40., 140., 80.)],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0)].into(),
+            paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([1., 0.2, 0.1, 1.]), unknown: None })])),
+        }],
+        vec![CoverageRef::Instance(0)],
+    );
+    let base_plan_frame = tiles::Frame { scale: 1.0, origin: [0., 0.], transform: Affine64::default(), clip: [0, 0, 16, 16] };
+    for style in 1..=15u8 {
+        for vertical in [false, true] {
+            let bend = Arc::new(StepOp::Bend {
+                style,
+                vertical,
+                bend: 0.35,
+                hd: 0.1,
+                vd: -0.1,
+                rect: [20., 40., 120., 40.],
+            });
+            let (obj, tid) = VectorObject::default().with_text(&st, &fr, &res, &[], Affine64::default()).unwrap();
+            let obj = obj
+                .set_item_steps(
+                    tid,
+                    Some(Arc::new(StepList::new(vec![
+                        StepEntry::Map { op: bend, unknown: None },
+                        StepEntry::Contents { unknown: None },
+                    ]))),
+                )
+                .unwrap();
+            let plan = obj.draw_plan();
+            let entry = plan.item(tid).unwrap();
+            assert!(entry.bounds.is_some(), "preset {style} vertical={vertical} must have mapped bounds");
+            let geo = tiles::derive_plan_range(&plan, entry.op_range.clone(), &base_plan_frame);
+            assert!(!geo.tiles.is_empty(), "preset {style} vertical={vertical} must emit tiles");
+        }
+    }
+
+    let arch_op = Arc::new(StepOp::Bend {
+        style: 4,
+        vertical: false,
+        bend: 0.4,
+        hd: 0.0,
+        vd: 0.0,
+        rect: [40., 80., 120., 40.],
+    });
+    let (st_k6, fr_k6, res_k6) = make_text(
+        vec![rect_outline(40., 80., 160., 120.)],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0)].into(),
+            paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0.1, 0.7, 0.9, 1.]), unknown: None })])),
+        }],
+        vec![CoverageRef::Instance(0)],
+    );
+    let (obj_a, ta) = VectorObject::default().with_text(&st_k6, &fr_k6, &res_k6, &[], Affine64::default()).unwrap();
+    let obj_a = obj_a
+        .set_item_steps(
+            ta,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: arch_op.clone(), unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let (obj_b, tb) = VectorObject::default().with_text(&st_k6, &fr_k6, &res_k6, &[], Affine64::default()).unwrap();
+    let obj_b = obj_b
+        .set_item_steps(
+            tb,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Contents { unknown: None },
+                StepEntry::Map { op: arch_op.clone(), unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let px_a = render_obj([200, 160], obj_a);
+    let px_b = render_obj([200, 160], obj_b);
+    assert!(max_error(&px_a, &px_b) < 1e-4, "K6 before vs after single Map must render identically");
+    assert!(px_a[68 * 200 + 100][3] > 0.95, "Arch bend raises center upward into y=68");
+    assert!(px_a[116 * 200 + 100][3] < 0.05, "Arch bend lifts bottom center off y=116");
+
+    let stretch_op = Arc::new(StepOp::Perspective {
+        rect: [40., 60., 80., 40.],
+        corners: [[40., 60.], [200., 60.], [200., 100.], [40., 100.]],
+    });
+    let mut white_stroke = Stroke::new(paint([1., 1., 1., 1.]), 10.);
+    white_stroke.join = Join::Miter;
+    let (st_s, fr_s, res_s) = make_text(
+        vec![rect_outline(40., 60., 120., 100.)],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0)].into(),
+            paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0., 0., 1., 1.]), unknown: None })])),
+        }],
+        vec![CoverageRef::Instance(0)],
+    );
+    let (obj_pre, tpre) = VectorObject::default().with_text(&st_s, &fr_s, &res_s, &[], Affine64::default()).unwrap();
+    let obj_pre = obj_pre
+        .set_item_steps(
+            tpre,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Paint(PaintEntry::Stroke(white_stroke.clone())),
+                StepEntry::Map { op: stretch_op.clone(), unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let (obj_post, tpost) = VectorObject::default().with_text(&st_s, &fr_s, &res_s, &[], Affine64::default()).unwrap();
+    let obj_post = obj_post
+        .set_item_steps(
+            tpost,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: stretch_op, unknown: None },
+                StepEntry::Paint(PaintEntry::Stroke(white_stroke)),
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let px_pre = render_obj([240, 140], obj_pre);
+    let px_post = render_obj([240, 140], obj_post);
+    assert!(px_pre[80 * 240 + 207][0] > 0.9, "pre-map 10px stroke stretches 2x horizontally to x=207: {:?}", px_pre[80 * 240 + 207]);
+    assert!(px_post[80 * 240 + 207][3] < 0.05, "post-map 10px stroke keeps even 5px outer half-width, clear at x=207: {:?}", px_post[80 * 240 + 207]);
+    assert!(px_post[80 * 240 + 203][0] > 0.9, "post-map stroke covers x=203: {:?}", px_post[80 * 240 + 203]);
+
+    let fold_controls: Vec<[f64; 2]> = (0..4)
+        .flat_map(|j| {
+            let y = 20.0 + (j as f64 / 3.0) * 80.0;
+            [20.0, 20.0 + 400.0 / 3.0, 20.0 + 400.0 / 3.0, 20.0].into_iter().map(move |x| [x, y])
+        })
+        .collect();
+    let fold_op = Arc::new(StepOp::Grid {
+        rect: [20., 20., 100., 80.],
+        u: vec![0., 1.].into(),
+        v: vec![0., 1.].into(),
+        controls: fold_controls.into(),
+    });
+    let (st_f1, fr_f1, res_f1) = make_text(
+        vec![rect_outline(20., 20., 120., 100.)],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0)].into(),
+            paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([1., 0., 0., 1.]), unknown: None })])),
+        }],
+        vec![CoverageRef::Instance(0)],
+    );
+    let (obj_f1, tf1) = VectorObject::default().with_text(&st_f1, &fr_f1, &res_f1, &[], Affine64::default()).unwrap();
+    let obj_f1 = obj_f1
+        .set_item_steps(
+            tf1,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: fold_op.clone(), unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let px_f1 = render_obj([160, 128], obj_f1);
+    assert!(px_f1[60 * 160 + 95][3] < 0.02, "same-path fold must cancel to zero: {:?}", px_f1[60 * 160 + 95]);
+
+    let (st_f2, fr_f2, res_f2) = make_text(
+        vec![rect_outline(20., 20., 68., 100.), rect_outline(72., 20., 120., 100.)],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0), CoverageRef::Instance(1)].into(),
+            paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([1., 0., 0., 1.]), unknown: None })])),
+        }],
+        vec![CoverageRef::Instance(0), CoverageRef::Instance(1)],
+    );
+    let (obj_f2, tf2) = VectorObject::default().with_text(&st_f2, &fr_f2, &res_f2, &[], Affine64::default()).unwrap();
+    let obj_f2 = obj_f2
+        .set_item_steps(
+            tf2,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: fold_op, unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let px_f2 = render_obj([160, 128], obj_f2);
+    assert!(px_f2[60 * 160 + 95][0] > 0.95 && px_f2[60 * 160 + 95][3] > 0.95, "distinct instances folding over each other must survive by union: {:?}", px_f2[60 * 160 + 95]);
+
+    let horizon_op = Arc::new(StepOp::Perspective {
+        rect: [20., 40., 60., 60.],
+        corners: [[20., 40.], [100., 55.], [100., 85.], [20., 100.]],
+    });
+    let (st_h, fr_h, res_h) = make_text(
+        vec![rect_outline(20., 40., 220., 100.)],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0)].into(),
+            paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0.2, 0.9, 0.3, 1.]), unknown: None })])),
+        }],
+        vec![CoverageRef::Instance(0)],
+    );
+    let (obj_h, th) = VectorObject::default().with_text(&st_h, &fr_h, &res_h, &[], Affine64::default()).unwrap();
+    let obj_h = obj_h
+        .set_item_steps(
+            th,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: horizon_op, unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let px_h = render_obj([256, 140], obj_h);
+    assert!(px_h[70 * 256 + 60][1] > 0.75, "perspective visible side renders cleanly: {:?}", px_h[70 * 256 + 60]);
+    assert!(px_h[70 * 256 + 245][3] < 0.02, "perspective clips cleanly before horizon without wraparound: {:?}", px_h[70 * 256 + 245]);
+
+    let child_path = shape(10, [40., 60., 160., 110.], [0.9, 0.1, 0.2, 1.]);
+    let child_cut = PathGeometry::new(vec![Subpath::new(
+        &[[80., 50.], [120., 50.], [120., 120.], [80., 120.]].map(Anchor::corner),
+        true,
+    )])
+    .unwrap();
+    let gobj = VectorObject::from_records(vec![child_path])
+        .set_item_clip(ItemId(10), Some(Arc::new((child_cut, FillRule::NonZero))))
+        .unwrap();
+    let (gobj, gid) = gobj.group_items(&std::collections::BTreeSet::from([ItemId(10)])).unwrap();
+    let gobj = gobj
+        .set_item_steps(
+            gid,
+            Some(Arc::new(StepList::new(vec![
+                StepEntry::Map { op: arch_op, unknown: None },
+                StepEntry::Contents { unknown: None },
+            ]))),
+        )
+        .unwrap();
+    let px_cut = render_obj([200, 160], gobj);
+    assert!(px_cut[72 * 200 + 100][0] > 0.75, "child cut bends with parent Arch group at center: {:?}", px_cut[72 * 200 + 100]);
+    assert!(px_cut[90 * 200 + 55][3] < 0.02, "child cut removes left wing before Arch bend: {:?}", px_cut[90 * 200 + 55]);
+
+    let counter_outline = TextOutline {
+        rule: FillRule::EvenOdd,
+        contours: vec![
+            OutlineContour {
+                start: [30., 30.],
+                segments: vec![
+                    OutlineSegment::Line([100., 30.]),
+                    OutlineSegment::Line([100., 100.]),
+                    OutlineSegment::Line([30., 100.]),
+                    OutlineSegment::Line([30., 30.]),
+                ]
+                .into(),
+            },
+            OutlineContour {
+                start: [50., 50.],
+                segments: vec![
+                    OutlineSegment::Line([80., 50.]),
+                    OutlineSegment::Line([80., 80.]),
+                    OutlineSegment::Line([50., 80.]),
+                    OutlineSegment::Line([50., 50.]),
+                ]
+                .into(),
+            },
+        ]
+        .into(),
+    };
+    let mut miter_white = Stroke::new(paint([1., 1., 1., 1.]), 10.);
+    miter_white.join = Join::Miter;
+    let (st_o, fr_o, res_o) = make_text(
+        vec![counter_outline],
+        vec![ResultDraw::Shape {
+            coverage: vec![CoverageRef::Instance(0)].into(),
+            paints: Arc::new(Style::new(vec![
+                PaintEntry::Stroke(miter_white),
+                PaintEntry::Fill(Fill { paint: paint([0., 0., 0., 1.]), unknown: None }),
+            ])),
+        }],
+        vec![CoverageRef::Instance(0)],
+    );
+    let (obj_o, _) = VectorObject::default().with_text(&st_o, &fr_o, &res_o, &[], Affine64::default()).unwrap();
+    let px_o = render_obj([140, 140], obj_o);
+    assert!(px_o[27 * 140 + 27][0] > 0.95 && px_o[27 * 140 + 27][3] > 0.95, "opaque unjoined miter outer corner fills solidly: {:?}", px_o[27 * 140 + 27]);
+    assert!(px_o[52 * 140 + 52][0] > 0.95 && px_o[52 * 140 + 52][3] > 0.95, "opaque unjoined counter inner outline fills solidly: {:?}", px_o[52 * 140 + 52]);
+    assert!(px_o[65 * 140 + 65][3] < 0.05, "counter center stays clear: {:?}", px_o[65 * 140 + 65]);
+
+    let make_circle_outline = |cx: f32, cy: f32, rx: f32, ry: f32, sides: usize| -> TextOutline {
+        let mut segs = Vec::with_capacity(sides);
+        let mut prev = [cx + rx, cy];
+        let start = prev;
+        for i in 1..=sides {
+            let a = (i as f32 / sides as f32) * std::f32::consts::TAU;
+            let pt = if i == sides { start } else { [cx + a.cos() * rx, cy + a.sin() * ry] };
+            segs.push(OutlineSegment::Line(pt));
+            prev = pt;
+        }
+        let _ = prev;
+        TextOutline {
+            rule: FillRule::NonZero,
+            contours: vec![OutlineContour { start, segments: segs.into() }].into(),
+        }
+    };
+    let mut balloon_outlines = Vec::new();
+    let mut balloon_cov = Vec::new();
+    for line in 0..4usize {
+        for word in 0..8usize {
+            let wx = 12.0 + word as f32 * 36.0;
+            let wy = 16.0 + line as f32 * 28.0;
+            for ch in 0..5usize {
+                let idx = balloon_outlines.len() as u64;
+                let rx = 2.6 + ((word * 7 + ch * 3) % 5) as f32 * 0.15;
+                let ry = 4.2 + ((line * 5 + ch * 11) % 5) as f32 * 0.15;
+                balloon_outlines.push(make_circle_outline(wx + ch as f32 * 6.0, wy, rx, ry, 24));
+                balloon_cov.push(CoverageRef::Instance(idx));
+            }
+        }
+    }
+    let build_translucent_balloon = |width: f64| -> VectorObject {
+        let mut st = Stroke::new(paint([0.2, 0.4, 0.9, 0.5]), width);
+        st.join = Join::Round;
+        let (story, frame, res) = make_text(
+            balloon_outlines.clone(),
+            vec![ResultDraw::Shape {
+                coverage: balloon_cov.clone().into(),
+                paints: Arc::new(Style::new(vec![PaintEntry::Stroke(st)])),
+            }],
+            balloon_cov.clone(),
+        );
+        VectorObject::default().with_text(&story, &frame, &res, &[], Affine64::default()).unwrap().0
+    };
+    let extent = [320u32, 160u32];
+    let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (vlayer, edit) = editor.document().create_vector_layer_edit("Translucent", build_translucent_balloon(5.0), None, 0).unwrap();
+    editor.perform(edit).unwrap();
+    let palette = (layer_core::color::RgbSpace::Srgb, layer_core::BlendSpace::Linear);
+    let mut vecs = Vectors::default();
+    vecs.begin_frame();
+    let _ = vecs.batch(editor.document().scene(), vlayer, &VectorItems::All, [0, 0], 0, extent, extent, palette);
+    assert!(vecs.last_incomplete(), "translucent heavy outline must stay within 4 ms budget and refine off-thread");
+    let edit2 = editor.document().vector_object_edit(vlayer, build_translucent_balloon(5.5)).unwrap();
+    editor.perform(edit2).unwrap();
+    let edit3 = editor.document().vector_object_edit(vlayer, build_translucent_balloon(6.0)).unwrap();
+    editor.perform(edit3).unwrap();
+    vecs.begin_frame();
+    vecs.advance(editor.document().scene(), palette);
+    let _ = vecs.batch(editor.document().scene(), vlayer, &VectorItems::All, [0, 0], 0, extent, extent, palette);
+    let start_wait = std::time::Instant::now();
+    loop {
+        vecs.begin_frame();
+        vecs.deferred = false;
+        vecs.advance(editor.document().scene(), palette);
+        let _ = vecs.batch(editor.document().scene(), vlayer, &VectorItems::All, [0, 0], 0, extent, extent, palette);
+        if !vecs.last_incomplete() && !vecs.deferred {
+            break;
+        }
+        assert!(start_wait.elapsed() < std::time::Duration::from_secs(10), "off-thread outline refinement did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn inline_outlines_finish_progressively_without_threads_and_stop_deferring() {
+    use layer_core::authored::{
+        Affine64,
+        text::{
+            ActualFace, CaretAffinity, CaretStop, CharStyle, CoverageRef, FontDescriptor,
+            Frame as TextFrame, MatchReason, OutlineContour, OutlineSegment, ParagraphStyle,
+            ResultCluster, ResultDraw, ResultFragment, ResultInstance, ResultMode, ResultRef,
+            ResultStamp, Story, TextOutline, TextPlayback, TextRange, TextResult, WritingMode,
+        },
+        vector::{FillRule, Join, Paint, PaintEntry, Stroke, Style, VectorObject},
+    };
+
+    let make_circle_outline = |cx: f32, cy: f32, rx: f32, ry: f32, sides: usize| -> TextOutline {
+        let mut segs = Vec::with_capacity(sides);
+        let start = [cx + rx, cy];
+        for i in 1..=sides {
+            let a = (i as f32 / sides as f32) * std::f32::consts::TAU;
+            let pt = if i == sides { start } else { [cx + a.cos() * rx, cy + a.sin() * ry] };
+            segs.push(OutlineSegment::Line(pt));
+        }
+        TextOutline {
+            rule: FillRule::NonZero,
+            contours: vec![OutlineContour { start, segments: segs.into() }].into(),
+        }
+    };
+    let mut outlines = Vec::new();
+    let mut cov = Vec::new();
+    for line in 0..3usize {
+        for word in 0..6usize {
+            let wx = 12.0 + word as f32 * 44.0;
+            let wy = 16.0 + line as f32 * 32.0;
+            for ch in 0..4usize {
+                let idx = outlines.len() as u64;
+                let rx = 2.9 + ((word * 11 + ch * 5) % 7) as f32 * 0.14;
+                let ry = 4.4 + ((line * 7 + ch * 13) % 7) as f32 * 0.14;
+                outlines.push(make_circle_outline(wx + ch as f32 * 6.5, wy, rx, ry, 28));
+                cov.push(CoverageRef::Instance(idx));
+            }
+        }
+    }
+    let build_text = |width: f64| -> VectorObject {
+        let paint = Paint::color(
+            layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.15, 0.5, 0.85, 0.5]).unwrap(),
+        );
+        let mut st = Stroke::new(paint, width);
+        st.join = Join::Round;
+        let story = Story::plain(
+            "A",
+            FontDescriptor::new(vec!["Sans".into()]),
+            CharStyle::default(),
+            ParagraphStyle::default(),
+            WritingMode::HorizontalTb,
+        )
+        .unwrap();
+        let frame = TextFrame::point();
+        let instances: Vec<ResultInstance> = (0..outlines.len())
+            .map(|i| ResultInstance { outline: i as u64, glyph: None, cluster: Some(0), transform: Affine64::default() })
+            .collect();
+        let res = TextResult {
+            consumed: TextRange { start: 0, len: 1 },
+            faces: vec![ActualFace {
+                descriptor: story.fonts[0].clone(),
+                axes: Box::default(),
+                synthesis: 0,
+                reason: MatchReason::Exact,
+            }]
+            .into(),
+            fragments: vec![ResultFragment {
+                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+                origin: [0., 40.],
+                tangent: [1., 0.],
+                ascent: 40.,
+                descent: 0.,
+                row: 0,
+                region: 0,
+            }]
+            .into(),
+            clusters: vec![ResultCluster {
+                fragment: 0,
+                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+                primary_face: Some(0),
+                bidi_level: 0,
+                origin: [0., 40.],
+                advance: [100., 0.],
+                stops: vec![
+                    CaretStop { offset: 0, caret: [0., 40.], affinity: CaretAffinity::Downstream },
+                    CaretStop { offset: 1, caret: [100., 40.], affinity: CaretAffinity::Upstream },
+                ]
+                .into(),
+            }]
+            .into(),
+            playback: TextPlayback {
+                stamp: ResultStamp {
+                    mode: ResultMode::Native,
+                    composer: "test".into(),
+                    shaper: "test".into(),
+                    unicode: "15.1".into(),
+                    data_hash: None,
+                },
+                outlines: outlines.clone().into(),
+                instances: instances.into(),
+                ink: vec![ResultDraw::Shape {
+                    coverage: cov.clone().into(),
+                    paints: Arc::new(Style::new(vec![PaintEntry::Stroke(st)])),
+                }]
+                .into(),
+                silhouette: cov.clone().into(),
+            },
+            fit: 1.0,
+            hints: Box::default(),
+            unknown_ignorable: Default::default(),
+        };
+        VectorObject::default().with_text(&story, &frame, &res, &[], Affine64::default()).unwrap().0
+    };
+
+    let extent = [320u32, 140u32];
+    let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (vlayer, edit) = editor.document().create_vector_layer_edit("Inline", build_text(4.75), None, 0).unwrap();
+    editor.perform(edit).unwrap();
+    let palette = (layer_core::color::RgbSpace::Srgb, layer_core::BlendSpace::Linear);
+    let handle = editor.document().scene().vector_handle(vlayer).unwrap();
+    let mut vecs = Vectors::default();
+    let pool = vecs.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &vecs.tier));
+    let layer = vecs.layers.entry(handle).or_default();
+    layer.update(editor.document().scene().vector_layer(vlayer).unwrap(), palette, pool);
+    let slot = 0u32;
+    let item = layer.items[slot as usize].as_mut().unwrap();
+    let frame = level_frame([0.0, 0.0], Affine64::default(), 0, extent);
+    let provisional_at = item.derived_at(
+        0,
+        [0, 0],
+        None,
+        &frame,
+        Some(web_time::Instant::now() + OUTLINE_TIME),
+        &mut layer.derived_bytes,
+        &mut layer.derived_paths,
+    );
+    assert!(item.derived[provisional_at].geometry.incomplete_outline, "initial 4 ms frame should defer heavy translucent outline");
+    let stale_job = OutlineJob {
+        key: (handle, slot, item.generation, 0, [0, 0], None),
+        source: item.source.clone(),
+        frame,
+    };
+    vecs.outlines.enqueue_pending(stale_job);
+    assert!(!vecs.outlines.is_running() && vecs.outlines.has_work());
+
+    let edit2 = editor.document().vector_object_edit(vlayer, build_text(5.25)).unwrap();
+    editor.perform(edit2).unwrap();
+    let pool = vecs.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &vecs.tier));
+    let layer = vecs.layers.entry(handle).or_default();
+    layer.update(editor.document().scene().vector_layer(vlayer).unwrap(), palette, pool);
+    let item = layer.items[slot as usize].as_mut().unwrap();
+    let at2 = item.derived_at(
+        0,
+        [0, 0],
+        None,
+        &frame,
+        Some(web_time::Instant::now() + OUTLINE_TIME),
+        &mut layer.derived_bytes,
+        &mut layer.derived_paths,
+    );
+    assert!(item.derived[at2].geometry.incomplete_outline);
+    let newest_job = OutlineJob {
+        key: (handle, slot, item.generation, 0, [0, 0], None),
+        source: item.source.clone(),
+        frame,
+    };
+    vecs.outlines.enqueue_pending(newest_job);
+    assert_eq!(vecs.outlines.state.lock().unwrap().pending.len(), 1, "newer step must drop stale waiting job");
+
+    let mut steps = 0usize;
+    let mut saw_pending = false;
+    loop {
+        steps += 1;
+        vecs.begin_frame();
+        vecs.deferred = false;
+        vecs.advance(editor.document().scene(), palette);
+        if vecs.deferred {
+            saw_pending = true;
+            assert!(vecs.outlines.has_work());
+        } else {
+            break;
+        }
+        assert!(steps < 500, "single-threaded outline refinement did not settle after {steps} frames");
+    }
+    assert!(saw_pending, "heavy translucent outline should take multiple 4 ms inline frames");
+    assert!(!vecs.outlines.has_work(), "finished inline queue must be empty");
+    let finished_item = vecs.layers[&handle].items[slot as usize].as_ref().unwrap();
+    let expected = finished_item.source.derive(&frame, None);
+    let finished = &finished_item.derived[0].geometry;
+    assert!(!finished.incomplete_outline, "finished geometry must be exact");
+    assert_eq!(finished.tiles, expected.tiles, "inline progressive refinement must match exact full derivation");
+
+    vecs.begin_frame();
+    vecs.deferred = false;
+    vecs.advance(editor.document().scene(), palette);
+    assert!(!vecs.deferred, "idle frame after completion must not keep requesting frames");
 }
