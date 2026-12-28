@@ -104,6 +104,22 @@ pub(crate) fn place_popup_logical(
     [placed.x, placed.y, placed.width, placed.height]
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TooltipVisualState {
+    open: bool,
+}
+
+impl TooltipVisualState {
+    pub(crate) fn place(&mut self, size: [f32; 2], open: bool) -> [f32; 2] {
+        self.open = open;
+        if open { [size[0].max(0.0), size[1].max(0.0)] } else { [0.0, 0.0] }
+    }
+
+    pub(crate) fn render_clip(&self, width: f32, height: f32) -> Option<[f32; 2]> {
+        self.open.then(|| [width.max(0.0), height.max(0.0)])
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FramelessInsets {
     pub side: i32,
@@ -423,5 +439,20 @@ mod tests {
             assert_ne!(zoom_in.bytes, zoom_out.bytes);
         }
         assert!(extract_cur_resource(&[], 32).is_none());
+    }
+
+    #[test]
+    fn tooltip_visual_clips_every_open_render_and_ignores_closed_ones() {
+        let mut visual = TooltipVisualState::default();
+        assert_eq!(visual.render_clip(120.0, 36.0), None);
+        assert_eq!(visual.place([120.0, 36.0], true), [120.0, 36.0]);
+        assert_eq!(visual.render_clip(120.0, 36.0), Some([120.0, 36.0]));
+        assert_eq!(visual.render_clip(120.0, 36.0), Some([120.0, 36.0]));
+        assert_eq!(visual.render_clip(140.0, 40.0), Some([140.0, 40.0]));
+        assert_eq!(visual.place([0.0, 0.0], false), [0.0, 0.0]);
+        assert_eq!(visual.render_clip(120.0, 36.0), None);
+        assert_eq!(visual.render_clip(140.0, 40.0), None);
+        assert_eq!(visual.place([120.0, 36.0], true), [120.0, 36.0]);
+        assert_eq!(visual.render_clip(120.0, 36.0), Some([120.0, 36.0]));
     }
 }

@@ -21,6 +21,7 @@ pub(crate) struct DCompTree {
     _root: IDCompositionVisual2,
     content: IDCompositionVisual2,
     tooltip_popup: IDCompositionVisual2,
+    tooltip: crate::protocol::TooltipVisualState,
     dirty: bool,
 }
 
@@ -72,6 +73,7 @@ impl DCompTree {
             _root: root,
             content,
             tooltip_popup,
+            tooltip: crate::protocol::TooltipVisualState::default(),
             dirty: false,
         })
     }
@@ -113,6 +115,7 @@ impl DCompTree {
         visible: bool,
     ) -> Result<(), String> {
         let PopupSlot::Tooltip = slot;
+        let clip = self.tooltip.place(size_phys, visible);
         let visual = self.visual(VisualRole::TooltipPopup);
         unsafe {
             visual
@@ -121,20 +124,11 @@ impl DCompTree {
             visual
                 .SetOffsetY2(offset_phys[1])
                 .map_err(|e| format!("SetOffsetY2 failed: {e}"))?;
-            let rect = if visible {
-                D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: size_phys[0].max(0.0),
-                    bottom: size_phys[1].max(0.0),
-                }
-            } else {
-                D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                }
+            let rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: clip[0],
+                bottom: clip[1],
             };
             visual
                 .SetClip2(&rect)
@@ -144,8 +138,17 @@ impl DCompTree {
         Ok(())
     }
 
-    pub(crate) fn mark_dirty(&mut self) {
-        self.dirty = true;
+    pub(crate) fn set_popup_viewport_clip(
+        &mut self,
+        slot: PopupSlot,
+        width: f32,
+        height: f32,
+    ) -> Result<(), String> {
+        let PopupSlot::Tooltip = slot;
+        let Some([w, h]) = self.tooltip.render_clip(width, height) else {
+            return Ok(());
+        };
+        self.set_clip(VisualRole::TooltipPopup, w, h)
     }
 
     pub(crate) fn commit(&mut self) -> Result<(), String> {

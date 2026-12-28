@@ -617,7 +617,6 @@ struct Win32CompositorPlatform {
     dcomp: Arc<Mutex<DCompTree>>,
     vblank: Arc<VBlankPacer>,
     vblank_thread: Option<JoinHandle<()>>,
-    last_popup_clip: Mutex<[u32; 2]>,
 }
 
 impl Drop for Win32CompositorPlatform {
@@ -636,10 +635,7 @@ impl CompositorPlatform for Win32CompositorPlatform {
         slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String> {
         let PopupSlot::Tooltip = slot;
-        let mut tree = self.dcomp.lock().unwrap();
-        let raw = tree.visual_raw(VisualRole::TooltipPopup);
-        tree.mark_dirty();
-        drop(tree);
+        let raw = self.dcomp.lock().unwrap().visual_raw(VisualRole::TooltipPopup);
         unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(raw)) }
             .map_err(|e| format!("create_popup_surface({slot:?}) failed: {e}"))
     }
@@ -649,16 +645,10 @@ impl CompositorPlatform for Win32CompositorPlatform {
     }
 
     fn set_popup_viewport(&self, slot: PopupSlot, source: (f64, f64, f64, f64), _dest: (i32, i32)) {
-        let PopupSlot::Tooltip = slot;
-        let w = source.2.round().max(1.0) as u32;
-        let h = source.3.round().max(1.0) as u32;
-        let mut prev = self.last_popup_clip.lock().unwrap();
-        if *prev != [w, h] {
-            *prev = [w, h];
-            drop(prev);
-            let mut tree = self.dcomp.lock().unwrap();
-            let _ = tree.set_clip(VisualRole::TooltipPopup, w as f32, h as f32);
-        }
+        let w = source.2.round().max(1.0) as f32;
+        let h = source.3.round().max(1.0) as f32;
+        let mut tree = self.dcomp.lock().unwrap();
+        let _ = tree.set_popup_viewport_clip(slot, w, h);
     }
 
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
@@ -2369,7 +2359,6 @@ fn spawn_win32_shell_thread(
                     dcomp: Arc::clone(&dcomp),
                     vblank,
                     vblank_thread: Some(vblank_thread),
-                    last_popup_clip: Mutex::new([0, 0]),
                 });
 
                 hwnd_for_shell.store(hwnd.0 as usize, Ordering::Release);
