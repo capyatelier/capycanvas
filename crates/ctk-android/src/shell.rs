@@ -186,6 +186,7 @@ struct ShellState {
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
     pen_normalizer: content_input::ContactNormalizer,
+    pen_side_button: content_input::PressButton,
     ime: ImeComposer,
     mouse_buttons: i32,
     trackpad: motion::AndroidTrackpadGesture,
@@ -407,7 +408,14 @@ impl ShellState {
         }
         for pointer in 0..event.pointer_count() {
             let tool = motion::tool(event.tool_type(pointer));
-            let contact = if tool == Tool::Mouse { motion::mouse_contact(action, flags, pointer) } else { motion::contact(action, flags, pointer) };
+            let contact = match tool {
+                Tool::Mouse => motion::mouse_contact(action, flags, pointer),
+                Tool::Pen | Tool::Eraser => {
+                    self.pen_side_button = motion::pen_side_button(action, event.button_state(), self.pen_side_button);
+                    motion::pen_contact(action, flags, pointer, self.pen_side_button)
+                }
+                Tool::Finger | Tool::Palm => motion::contact(action, flags, pointer),
+            };
             let Some(contact) = contact else { continue };
             match tool {
                 Tool::Pen | Tool::Eraser => {
@@ -478,7 +486,7 @@ impl ShellState {
         }).collect();
         let tool = if tool == Tool::Eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
         let scale = self.scale() as f32;
-        let meta = content_input::BatchMeta::new(Arc::clone(device), device.id, tool, content_input::SampleFlags::MEASURED_TILT, receipt_ns);
+        let meta = content_input::BatchMeta::new(Arc::clone(device), device.id, tool, content_input::SampleFlags::MEASURED_TILT, receipt_ns).with_button(self.pen_side_button);
         let mut batches = Vec::new();
         if predicted {
             self.pen_normalizer.normalize_predicted_into(meta, &content, |batch| batches.push(batch));
@@ -582,6 +590,7 @@ fn spawn_shell_thread(
                 tooltip: None,
                 pens: HashMap::new(),
                 pen_normalizer: content_input::ContactNormalizer::new(),
+                pen_side_button: content_input::PressButton::Primary,
                 ime: ImeComposer::default(),
                 mouse_buttons: 0,
                 trackpad: motion::AndroidTrackpadGesture::default(),

@@ -1274,6 +1274,7 @@ fn raw_pointer_sample(event: &web_sys::PointerEvent) -> RawWebPointerSample {
         pointer_id: event.pointer_id(),
         pointer_type: event.pointer_type(),
         client_xy: [precise.client_x(), precise.client_y()],
+        button: event.button(),
         buttons: event.buttons(),
         pressure: event.pressure(),
         tilt_deg: [event.tilt_x(), event.tilt_y()],

@@ -121,6 +121,12 @@ pub enum PressButton {
     Other,
 }
 
+impl PressButton {
+    pub fn pen_side(lower: bool, upper: bool) -> Self {
+        if lower { Self::Middle } else if upper { Self::Secondary } else { Self::Primary }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleRun {
     samples: [ValidatedSample; Self::CAPACITY],

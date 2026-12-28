@@ -630,6 +630,11 @@ impl ShellState {
         self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time: InputTimestamp::new(time_ns, uptime_ns()) });
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hits_ui(&self, position: [f32; 2]) -> bool {
+        self.router.hits_ui(position)
+    }
+
     pub(crate) fn pointer_leave(&mut self, time_ns: u64) {
         self.pointer_inside = false;
         if self.mouse_buttons_down == 0 {

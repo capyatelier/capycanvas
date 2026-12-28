@@ -1,3 +1,4 @@
+use content_input::PressButton;
 use ctk::{KeyModifiers, MouseButton};
 use ctk_runtime::router::{InputTimestamp, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use ctk_runtime::state::{GesturePhase, PinnedPresentation, RuntimeCore};
@@ -27,6 +28,8 @@ const TOOL_TYPE_PALM: i32 = 5;
 const MOUSE_BUTTONS: [(i32, MouseButton); 5] = [
     (0x01, MouseButton::Primary), (0x02, MouseButton::Secondary), (0x04, MouseButton::Middle), (0x08, MouseButton::Other), (0x10, MouseButton::Other),
 ];
+const PEN_LOWER_BUTTONS: i32 = 0x20 | 0x02;
+const PEN_UPPER_BUTTONS: i32 = 0x40 | 0x04;
 const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
 const META_CTRL_ON: i32 = 0x1000;
@@ -67,6 +70,15 @@ pub(crate) fn contact(action: i32, flags: i32, pointer: usize) -> Option<Contact
 
 pub(crate) fn mouse_contact(action: i32, flags: i32, pointer: usize) -> Option<Contact> {
     contact(action, flags, pointer).or(matches!(action & ACTION_MASK, ACTION_BUTTON_PRESS | ACTION_BUTTON_RELEASE).then_some(Contact::Move))
+}
+
+pub(crate) fn pen_contact(action: i32, flags: i32, pointer: usize, side_button: PressButton) -> Option<Contact> {
+    contact(action, flags, pointer).filter(|&contact| contact != Contact::Leave || side_button == PressButton::Primary)
+}
+
+pub(crate) fn pen_side_button(action: i32, button_state: i32, held: PressButton) -> PressButton {
+    if action & ACTION_MASK == ACTION_HOVER_EXIT { return held; }
+    PressButton::pen_side(button_state & PEN_LOWER_BUTTONS != 0, button_state & PEN_UPPER_BUTTONS != 0)
 }
 
 pub(crate) fn mouse_buttons(contact: Contact, button_state: i32) -> i32 {
@@ -506,6 +518,27 @@ mod tests {
         assert_eq!(mouse_buttons(Contact::Cancel, 0x02), 0);
         assert_eq!(button_changes(0x01, 0x03), [(MouseButton::Secondary, true)]);
         assert_eq!(button_changes(0x05, 0x00), [(MouseButton::Primary, false), (MouseButton::Middle, false)]);
+    }
+
+    #[test]
+    fn a_held_pen_side_button_survives_the_hover_exit_before_a_touch_and_ends_when_the_pen_leaves() {
+        let mut held = PressButton::Primary;
+        let mut pen = |action, button_state| {
+            held = pen_side_button(action, button_state, held);
+            (pen_contact(action, 0, 0, held), held)
+        };
+        assert_eq!(pen(ACTION_HOVER_MOVE, 0), (Some(Contact::Hover), PressButton::Primary));
+        assert_eq!(pen(ACTION_HOVER_EXIT, 0), (Some(Contact::Leave), PressButton::Primary));
+        for (state, button) in [(0x20, PressButton::Middle), (0x02, PressButton::Middle), (0x40, PressButton::Secondary), (0x04, PressButton::Secondary)] {
+            assert_eq!(pen(ACTION_HOVER_MOVE, state), (Some(Contact::Hover), button), "{state:#x}");
+            assert_eq!(pen(ACTION_BUTTON_PRESS, state), (None, button));
+            assert_eq!(pen(ACTION_HOVER_EXIT, state), (None, button), "the pen touches down next");
+            assert_eq!(pen(ACTION_DOWN, state), (Some(Contact::Down), button));
+            assert_eq!(pen(ACTION_UP, state), (Some(Contact::Up), button));
+            assert_eq!(pen(ACTION_HOVER_ENTER, state), (Some(Contact::Hover), button));
+            assert_eq!(pen(ACTION_BUTTON_RELEASE, 0), (None, PressButton::Primary));
+            assert_eq!(pen(ACTION_HOVER_EXIT, state), (Some(Contact::Leave), PressButton::Primary), "the pen leaves range");
+        }
     }
 
     #[test]

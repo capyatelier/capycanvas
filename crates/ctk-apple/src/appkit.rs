@@ -184,12 +184,12 @@ define_class!(
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            self.pointer_moved(event);
+            self.button_dragged(event);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            self.pointer_moved(event);
+            self.button_dragged(event);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -217,22 +217,22 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            self.pointer_button(event, MouseButton::Secondary, true);
+            self.side_button(event, MouseButton::Secondary, true);
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            self.pointer_button(event, MouseButton::Secondary, false);
+            self.side_button(event, MouseButton::Secondary, false);
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            self.pointer_button(event, other_button(event), true);
+            self.side_button(event, other_button(event), true);
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            self.pointer_button(event, other_button(event), false);
+            self.side_button(event, other_button(event), false);
         }
 
         #[unsafe(method(draggingEntered:))]
@@ -582,6 +582,27 @@ impl CtkView {
             with_state(|state| state.contact(batch));
         }
         true
+    }
+
+    fn pen_moved(&self, event: &NSEvent) -> bool {
+        self.tablet(event, PenPhase::Move) || self.tablet_hover(event)
+    }
+
+    fn button_dragged(&self, event: &NSEvent) {
+        let pen = event.subtype() == NSEventSubtype::TabletPoint && self.ivars().tablet.borrow().holds_side_button();
+        if !(pen && self.pen_moved(event)) {
+            self.pointer_moved(event);
+        }
+    }
+
+    fn side_button(&self, event: &NSEvent, button: MouseButton, pressed: bool) {
+        let position = self.location(event);
+        let over_ui = with_state(|state| state.hits_ui(position)).unwrap_or(false);
+        let pen = event.subtype() == NSEventSubtype::TabletPoint
+            && self.ivars().tablet.borrow_mut().take_side_button(button == MouseButton::Secondary, pressed, over_ui);
+        if !(pen && self.pen_moved(event)) {
+            self.pointer_button(event, button, pressed);
+        }
     }
 
     fn gesture(&self, event: &NSEvent, part: GesturePart, factor: f32, rotation_radians: f32) {

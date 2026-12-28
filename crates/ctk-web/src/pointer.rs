@@ -1,5 +1,5 @@
 use content_input::{
-    BatchMeta, ContactNormalizer, ContentBatch, InputDevice, PenPhase, Sample, SampleFlags, SurfaceBounds, ToolKind,
+    BatchMeta, ContactNormalizer, ContentBatch, InputDevice, PenPhase, PressButton, Sample, SampleFlags, SurfaceBounds, ToolKind,
 };
 use ctk::{KeyModifiers, PointerPhase};
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput};
@@ -43,6 +43,7 @@ pub(crate) struct RawWebPointerSample {
     pub(crate) pointer_id: i32,
     pub(crate) pointer_type: String,
     pub(crate) client_xy: [f64; 2],
+    pub(crate) button: i16,
     pub(crate) buttons: u16,
     pub(crate) pressure: f32,
     pub(crate) tilt_deg: [i32; 2],
@@ -144,6 +145,10 @@ fn pen_tool_and_flags(buttons: u16) -> (ToolKind, SampleFlags) {
     (tool, flags)
 }
 
+fn pen_touches(sample: &RawWebPointerSample) -> bool {
+    sample.buttons & 1 != 0 || sample.pressure.is_finite() && sample.pressure > 0.0
+}
+
 fn build_pen_sample(
     raw: &RawWebPointerSample,
     phase: PenPhase,
@@ -170,6 +175,7 @@ pub(crate) struct WebPointerNormalizer {
     active_pen: Option<i32>,
     active_tool: ToolKind,
     active_flags: SampleFlags,
+    side_button: PressButton,
     hovering_pen: Option<i32>,
     touches: Vec<i32>,
     touch_last_ns: Vec<(i32, u64)>,
@@ -183,6 +189,7 @@ impl WebPointerNormalizer {
             active_pen: None,
             active_tool: ToolKind::Pen,
             active_flags: SampleFlags::MEASURED_TILT,
+            side_button: PressButton::Primary,
             hovering_pen: None,
             touches: Vec::new(),
             touch_last_ns: Vec::new(),
@@ -196,11 +203,29 @@ impl WebPointerNormalizer {
         self.normalizer.set_bounds(Some(bounds));
     }
 
+    fn meta(&self, contact: u64, (tool, flags): (ToolKind, SampleFlags), receipt_ns: u64) -> BatchMeta {
+        BatchMeta::new(Arc::clone(&self.pen_device), contact, tool, flags, receipt_ns).with_button(self.side_button)
+    }
+
+    fn active_meta(&self, contact: u64, receipt_ns: u64) -> BatchMeta {
+        self.meta(contact, (self.active_tool, self.active_flags), receipt_ns)
+    }
+
     pub(crate) fn cancel_active_pen(&mut self, receipt_ns: u64) -> Option<ContentBatch> {
         let pointer_id = self.active_pen.take()?;
         let contact = crate::formats::pen_contact(pointer_id);
-        let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, self.active_tool, self.active_flags, receipt_ns);
+        let meta = self.active_meta(contact, receipt_ns);
         self.normalizer.cancel_active(meta)
+    }
+
+    fn pen_kind(&self, event: &RawWebPointerEvent) -> WebPointerKind {
+        let touches = pen_touches(&event.sample);
+        match (event.kind, event.sample.button) {
+            (WebPointerKind::Down, 1 | 2) if !touches => WebPointerKind::Move,
+            (WebPointerKind::Move, 0 | 5) if touches && self.active_pen.is_none() => WebPointerKind::Down,
+            (WebPointerKind::Up, 1 | 2) if self.active_pen.is_none() => WebPointerKind::Move,
+            (kind, _) => kind,
+        }
     }
 
     pub(crate) fn normalize_pen(&mut self, event: &RawWebPointerEvent) -> WebPenOutput {
@@ -215,7 +240,9 @@ impl WebPointerNormalizer {
         let parent_clock_valid = parent_checked_ns.is_some();
         let parent_ns = parent_checked_ns.map_or(event.receipt_ns, |ns| ns.min(event.receipt_ns));
 
-        match event.kind {
+        self.side_button = PressButton::pen_side(event.sample.buttons & 2 != 0, event.sample.buttons & 4 != 0);
+        let kind = self.pen_kind(event);
+        match kind {
             WebPointerKind::Leave => {
                 if self.active_pen.is_none() {
                     self.hovering_pen = None;
@@ -226,13 +253,7 @@ impl WebPointerNormalizer {
             WebPointerKind::LostCapture => {
                 if self.active_pen == Some(pointer_id) {
                     self.active_pen = None;
-                    let meta = BatchMeta::new(
-                        Arc::clone(&self.pen_device),
-                        contact,
-                        self.active_tool,
-                        self.active_flags,
-                        event.receipt_ns,
-                    );
+                    let meta = self.active_meta(contact, event.receipt_ns);
                     if let Some(batch) = self.normalizer.cancel_active(meta) {
                         output.batches.push(batch);
                     }
@@ -247,7 +268,7 @@ impl WebPointerNormalizer {
                     return output;
                 };
                 let (tool, flags) = pen_tool_and_flags(event.sample.buttons);
-                let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, tool, flags, event.receipt_ns);
+                let meta = self.meta(contact, (tool, flags), event.receipt_ns);
                 self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
                 if self.normalizer.is_active() {
                     self.active_pen = Some(pointer_id);
@@ -263,7 +284,7 @@ impl WebPointerNormalizer {
                     return output;
                 }
                 self.active_pen = None;
-                let phase = if event.kind == WebPointerKind::Up { PenPhase::Up } else { PenPhase::Cancel };
+                let phase = if kind == WebPointerKind::Up { PenPhase::Up } else { PenPhase::Cancel };
                 let sample = build_pen_sample(&event.sample, phase, parent_ns, event.root_origin_xy, event.scale)
                     .unwrap_or(Sample {
                         position: [f32::NAN, f32::NAN],
@@ -275,13 +296,7 @@ impl WebPointerNormalizer {
                         phase,
                         estimate: None,
                     });
-                let meta = BatchMeta::new(
-                    Arc::clone(&self.pen_device),
-                    contact,
-                    self.active_tool,
-                    self.active_flags,
-                    event.receipt_ns,
-                );
+                let meta = self.active_meta(contact, event.receipt_ns);
                 self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
                 return output;
             }
@@ -292,9 +307,7 @@ impl WebPointerNormalizer {
             if active_id != pointer_id {
                 return output;
             }
-            let contact_held = (event.sample.buttons & 1 != 0)
-                || (event.sample.pressure.is_finite() && event.sample.pressure > 0.0);
-            if !contact_held {
+            if !pen_touches(&event.sample) {
                 self.active_pen = None;
                 let sample = build_pen_sample(&event.sample, PenPhase::Up, parent_ns, event.root_origin_xy, event.scale)
                     .unwrap_or(Sample {
@@ -307,13 +320,7 @@ impl WebPointerNormalizer {
                         phase: PenPhase::Up,
                         estimate: None,
                     });
-                let meta = BatchMeta::new(
-                    Arc::clone(&self.pen_device),
-                    contact,
-                    self.active_tool,
-                    self.active_flags,
-                    event.receipt_ns,
-                );
+                let meta = self.active_meta(contact, event.receipt_ns);
                 self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
                 return output;
             }
@@ -325,13 +332,7 @@ impl WebPointerNormalizer {
                 parent_ns,
                 parent_clock_valid,
             );
-            let meta = BatchMeta::new(
-                Arc::clone(&self.pen_device),
-                contact,
-                self.active_tool,
-                self.active_flags,
-                event.receipt_ns,
-            );
+            let meta = self.active_meta(contact, event.receipt_ns);
             self.normalizer.normalize_real_into(meta, &raw_real, |batch| output.batches.push(batch));
 
             if !event.predicted.is_empty() {
@@ -347,19 +348,12 @@ impl WebPointerNormalizer {
                         raw_predicted.push(sample);
                     }
                 }
-                let meta = BatchMeta::new(
-                    Arc::clone(&self.pen_device),
-                    contact,
-                    self.active_tool,
-                    self.active_flags,
-                    event.receipt_ns,
-                );
+                let meta = self.active_meta(contact, event.receipt_ns);
                 self.normalizer.normalize_predicted_into(meta, &raw_predicted, |batch| output.batches.push(batch));
             }
             return output;
         }
 
-        let (tool, flags) = pen_tool_and_flags(event.sample.buttons);
         let raw_hover = collect_coalesced_pen(
             event,
             pointer_id,
@@ -367,7 +361,7 @@ impl WebPointerNormalizer {
             parent_ns,
             parent_clock_valid,
         );
-        let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, tool, flags, event.receipt_ns);
+        let meta = self.meta(contact, pen_tool_and_flags(event.sample.buttons), event.receipt_ns);
         self.normalizer.normalize_real_into(meta, &raw_hover, |batch| output.batches.push(batch));
         if !output.batches.is_empty() {
             self.hovering_pen = Some(pointer_id);
@@ -561,6 +555,7 @@ mod tests {
             pointer_id,
             pointer_type: pointer_type.to_owned(),
             client_xy,
+            button: -1,
             buttons,
             pressure,
             tilt_deg: [12, -8],
@@ -817,6 +812,32 @@ mod tests {
 
     fn pen(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, buttons: u16, ms: f64) {
         norm.route_pen(shell, &event(kind, 1, "pen", buttons, ms), KeyModifiers::default());
+    }
+
+    #[test]
+    fn a_stroke_drawn_with_a_held_side_button_starts_and_ends_with_the_tip() {
+        for (button, bit, held) in [(2, 2, PressButton::Middle), (1, 4, PressButton::Secondary)] {
+            let (mut norm, (mut shell, content, ui_rx)) = (pen_normalizer(), shell());
+            let mut captures = Vec::new();
+            let mut pen = |kind, button, buttons, pressure, ms| {
+                let mut event = event(kind, 1, "pen", buttons, ms);
+                (event.sample.button, event.sample.pressure) = (button, pressure);
+                captures.extend(norm.route_pen(&mut shell, &event, KeyModifiers::default()));
+            };
+            pen(WebPointerKind::Move, -1, 0, 0.0, 100.0);
+            pen(WebPointerKind::Down, button, bit, 0.0, 110.0);
+            pen(WebPointerKind::Move, 0, bit | 1, 0.5, 120.0);
+            pen(WebPointerKind::Move, -1, bit | 1, 0.5, 130.0);
+            pen(WebPointerKind::Move, 0, bit, 0.0, 140.0);
+            pen(WebPointerKind::Up, button, 0, 0.0, 150.0);
+            assert_eq!(captures, [1], "only the tip captures the pointer");
+            assert_eq!(*content.0.lock().unwrap(), ["pen 1 [Hover]", "pen 1 [Hover]", "pen 1 [Down]", "pen 1 [Move]", "pen 1 [Up]", "pen 1 [Hover]"]);
+            let buttons: Vec<_> = ui_rx.try_iter().filter_map(|msg| match msg {
+                ctk_runtime::state::ShellUiMsg::PenButton { button, .. } => Some(button),
+                _ => None,
+            }).collect();
+            assert_eq!(buttons, [held, PressButton::Primary], "the press and the release reach the app once each");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use content_input::{
-    Axes, BatchMeta, ContactNormalizer, ContentBatch, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, Sample,
-    SampleFlags, ToolKind,
+    Axes, BatchMeta, ContactNormalizer, ContentBatch, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, PressButton,
+    Sample, SampleFlags, ToolKind,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -163,6 +163,7 @@ struct Contact {
 pub(crate) struct PencilInput {
     device: Arc<InputDevice>,
     tool: ToolKind,
+    side_button: PressButton,
     contacts: HashMap<usize, Contact>,
     serials: u64,
     hover_roll: bool,
@@ -181,6 +182,7 @@ impl Default for PencilInput {
         Self {
             device: Arc::new(device),
             tool: ToolKind::Pen,
+            side_button: PressButton::Primary,
             contacts: HashMap::new(),
             serials: 0,
             hover_roll: false,
@@ -211,6 +213,19 @@ impl PencilInput {
         self.tool = tool;
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn holds_side_button(&self) -> bool {
+        self.side_button != PressButton::Primary
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn take_side_button(&mut self, lower: bool, pressed: bool, over_ui: bool) -> bool {
+        let button = PressButton::pen_side(lower, true);
+        let taken = if pressed { self.drawing() || !over_ui } else { self.side_button == button };
+        if taken { self.side_button = if pressed { button } else { PressButton::Primary }; }
+        taken
+    }
+
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) fn align(&mut self, tilt_frame: [[f32; 2]; 2]) {
         if self.device.tilt_frame != tilt_frame {
@@ -220,10 +235,11 @@ impl PencilInput {
 
     pub(crate) fn leave_hover(&mut self) {
         self.hover_roll = false;
+        self.side_button = PressButton::Primary;
     }
 
     fn meta(&self, flags: SampleFlags, received_ns: u64) -> BatchMeta {
-        BatchMeta::new(Arc::clone(&self.device), self.device.id, self.tool, flags, received_ns)
+        BatchMeta::new(Arc::clone(&self.device), self.device.id, self.tool, flags, received_ns).with_button(self.side_button)
     }
 
     fn correction(&mut self, pending: &Pending, received_ns: u64) -> Option<ContentBatch> {
@@ -320,6 +336,28 @@ mod tests {
         let upright = tablet_touch([0., 0.], 1., [0., 0.], 0., 6).sample(1., PenPhase::Move);
         assert!(upright.tilt.iter().all(|tilt| tilt.abs() < 1e-6), "{:?}", upright.tilt);
         assert!(tablet_touch([0., 0.], 1., [1., -1.], 0., 7).sample(1., PenPhase::Move).tilt.iter().all(|tilt| tilt.is_finite()));
+    }
+
+    #[test]
+    fn tablet_side_buttons_ride_on_pen_samples_over_the_canvas_and_stay_mouse_clicks_over_panels() {
+        let mut tablet = PencilInput::default();
+        let hover = |tablet: &mut PencilInput, time_ns| tablet.hover(&touch(10., time_ns, None, 0), 2., time_ns).unwrap().button();
+        assert_eq!(hover(&mut tablet, 1), PressButton::Primary);
+        assert!(!tablet.take_side_button(true, true, true), "a press over a panel stays a right click");
+        assert!(!tablet.take_side_button(true, false, false), "and so does its release, wherever the pen is by then");
+        assert_eq!(hover(&mut tablet, 2), PressButton::Primary);
+        assert!(tablet.take_side_button(true, true, false));
+        assert_eq!(hover(&mut tablet, 3), PressButton::Middle, "the lower side button");
+        for (phase, time_ns) in [(PenPhase::Down, 4), (PenPhase::Move, 5), (PenPhase::Up, 6)] {
+            let batches = send(&mut tablet, phase, &[touch(10. + time_ns as f64, time_ns, None, 0)], &[]);
+            assert!(!batches.is_empty() && batches.iter().all(|batch| batch.button() == PressButton::Middle), "{phase:?}");
+        }
+        assert!(tablet.take_side_button(true, false, true), "a held button is released over a panel too");
+        assert_eq!(hover(&mut tablet, 7), PressButton::Primary);
+        assert!(tablet.take_side_button(false, true, false));
+        assert_eq!(hover(&mut tablet, 8), PressButton::Secondary, "the upper side button");
+        tablet.leave_hover();
+        assert!(!tablet.holds_side_button(), "a pen out of range holds nothing");
     }
 
     fn touch(x: f64, time_ns: u64, update: Option<u64>, expecting: u8) -> PencilTouch {
