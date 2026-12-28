@@ -1,0 +1,21 @@
+und	Mono	jetbrains-mono	1		mono | code | typewriter
+und	Sans	arimo	1		sans
+und	Serif	tinos	1		serif
+und	Unknown	arimo	1		
+ja	Mincho	zen-old-mincho	1		明朝 | mincho
+ja	Kaisho	yuji-boku	1		楷 | kaisho
+ja	Gothic	noto-sans-cjk	1	region=JP	
+ko	Myeongjo	nanum-myeongjo	1		명조 | 바탕 | myeongjo | myungjo | batang
+ko	Gothic	noto-sans-cjk	1	region=KR	
+zh-Hans	Kai	lxgw-wenkai-gb-lite	1		楷 | kai
+zh-Hans	Song	noto-serif-cjk	1	region=CN	宋 | 明體 | 明体 | song | ming
+zh-Hans	Hei	noto-sans-cjk	1	region=CN	
+zh-Hant-TW	Kai	lxgw-wenkai-gb-lite	1		楷 | kai
+zh-Hant-TW	Song	noto-serif-cjk	1	region=TW	宋 | 明體 | 明体 | song | ming
+zh-Hant-TW	Hei	noto-sans-cjk	1	region=TW	
+zh-Hant-HK	Kai	lxgw-wenkai-gb-lite	1		楷 | kai
+zh-Hant-HK	Song	noto-serif-cjk	1	region=HK	宋 | 明體 | 明体 | song | ming
+zh-Hant-HK	Hei	noto-sans-cjk	1	region=HK	
+ar	Naskh	amiri	1		نسخ | naskh
+ar	Kufi	noto-kufi-arabic	1		
+th	Unknown	sarabun	1		

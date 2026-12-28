@@ -2,6 +2,7 @@
 tools/git/*.sh text eol=lf
 assets/locales/**/*.ftl text eol=lf
 assets/icons/*.svg text eol=lf
+assets/fonts/licenses/*.txt -text -whitespace
 tools/build/licenses/*.txt -text
 
 # Preserve the published crates byte-for-byte, including their line endings and

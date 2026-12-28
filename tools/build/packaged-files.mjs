@@ -12,10 +12,8 @@ export const SELECTION_MODEL_FILE_NAME = "models/selection.bin";
 export const SELECTION_MODEL_REPO_PATH = "assets/models/selection.bin";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const FONT_EXTENSIONS = new Set([".woff2", ".woff", ".ttf", ".otf", ".ttc"]);
 
-function defaultAssetFiles(root, extraFiles = []) {
-  if (extraFiles.some((file) => file.name === SELECTION_MODEL_FILE_NAME)) return [];
+function defaultAssetFiles(root) {
   const modelPath = join(root, SELECTION_MODEL_REPO_PATH);
   if (!existsSync(modelPath)) {
     throw new Error(`Missing packaged selection model: ${modelPath}`);
@@ -235,8 +233,29 @@ function listFilesRecursive(dir, prefix = "") {
   return found;
 }
 
-function listFontFiles(fontsDir) {
-  return listFilesRecursive(fontsDir).filter((rel) => FONT_EXTENSIONS.has(extname(rel).toLowerCase()));
+function splitOpenFontLicense(text) {
+  return normalizeLineEndings(text).split(/\n(?=-{20,}\nSIL OPEN FONT LICENSE)/);
+}
+
+export function bundledFonts(root = REPO_ROOT) {
+  const packed = join(root, "assets/fonts/library");
+  const licenses = join(root, "assets/fonts/licenses");
+  const { fonts } = JSON.parse(readFileSync(join(root, "crates/font-library/data/library.json"), "utf8"));
+  const credits = new Map(JSON.parse(readFileSync(join(licenses, "credits.json"), "utf8")).map((credit) => [credit.font, credit]));
+  const files = listFilesRecursive(packed).map((file) => ({ name: `fonts/${file}`, sourcePath: join(packed, file) }));
+  const notices = fonts.filter((font) => credits.has(font.id)).map((font) => {
+    const { version, author, license, notice, texts } = credits.get(font.id);
+    const terms = texts.map((text) => splitOpenFontLicense(readFileSync(join(licenses, `${text}.txt`), "utf8")));
+    return {
+      name: font.name,
+      version,
+      author,
+      license,
+      files: font.faces.flatMap((face) => face.packed ? [`fonts/${face.packed.file}`] : []),
+      texts: [notice.join("\n"), ...terms.map(([header]) => header), ...terms.flatMap(([, ...license]) => license)],
+    };
+  });
+  return { files, notices };
 }
 
 export function normalizeFontNotices(fontNotices = [], bundledFontFiles = []) {
@@ -304,14 +323,12 @@ export function buildCreditsDocument({
   cargoEntries = [],
   rustNoticesHtml = null,
   rustVersion = null,
-  fontsDir = null,
-  fontNotices = [],
+  fonts = { files: [], notices: [] },
   extraOpenSource = [],
 }) {
   const pool = new TextPool();
   const thirdParty = thirdPartyMarkdown ? parseThirdPartyNotices(thirdPartyMarkdown) : { fonts: [], openSource: [] };
-  const detectedFonts = fontsDir ? listFontFiles(fontsDir) : [];
-  const validatedBundledFonts = normalizeFontNotices(fontNotices, detectedFonts);
+  const validatedBundledFonts = normalizeFontNotices(fonts.notices, fonts.files.map((file) => file.name));
 
   const fontEntries = sortCredits([...thirdParty.fonts, ...validatedBundledFonts]).map((entry) => internEntry(entry, pool));
 
@@ -416,10 +433,7 @@ export function writeTargetPackagedFiles({
   licensing,
   rustNoticesPath = null,
   rustVersion = null,
-  fontsDir = null,
-  fontNotices = [],
-  extraOpenSource = [],
-  extraFiles = [],
+  fonts = bundledFonts(),
 }) {
   if (!licensing || !Array.isArray(licensing.licenses)) {
     throw new Error("Target dependency licensing data is required");
@@ -436,16 +450,14 @@ export function writeTargetPackagedFiles({
     cargoEntries,
     rustNoticesHtml,
     rustVersion,
-    fontsDir,
-    fontNotices,
-    extraOpenSource,
+    fonts,
   });
   const creditsBytes = Buffer.from(JSON.stringify(credits) + "\n");
   const result = writePackagedFiles({
     outputDir,
     manifestDir,
     contentHashedPaths,
-    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...defaultAssetFiles(root, extraFiles), ...extraFiles],
+    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...fonts.files, ...defaultAssetFiles(root)],
   });
   return { credits, ...result };
 }
@@ -486,9 +498,7 @@ export function writeWindowsNoticePackagedFiles({
   noticesDir,
   outputDir,
   rustVersion = null,
-  fontsDir = null,
-  fontNotices = [],
-  extraFiles = [],
+  fonts = bundledFonts(),
 }) {
   const thirdPartyPath = join(noticesDir, "CapyCanvas", "THIRD_PARTY_NOTICES.md");
   if (!existsSync(thirdPartyPath)) {
@@ -573,14 +583,13 @@ export function writeWindowsNoticePackagedFiles({
     cargoEntries,
     rustNoticesHtml,
     rustVersion,
-    fontsDir,
-    fontNotices,
+    fonts,
     extraOpenSource,
   });
   const creditsBytes = Buffer.from(JSON.stringify(credits) + "\n");
   const result = writePackagedFiles({
     outputDir,
-    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...defaultAssetFiles(root, extraFiles), ...extraFiles],
+    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...fonts.files, ...defaultAssetFiles(root)],
   });
   return { credits, ...result };
 }
@@ -590,22 +599,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let noticesDir = null;
   let outputDir = null;
   let rustVersion = null;
-  let fontsDir = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--from-windows-notices") noticesDir = args[++i];
     else if (args[i] === "--out") outputDir = args[++i];
     else if (args[i] === "--rust-version") rustVersion = args[++i] || null;
-    else if (args[i] === "--fonts-dir") fontsDir = args[++i] || null;
     else throw new Error(`Unknown argument: ${args[i]}`);
   }
   if (!noticesDir || !outputDir) {
-    throw new Error("Usage: node tools/build/packaged-files.mjs --from-windows-notices <noticesDir> --out <packagedDir> [--rust-version <ver>] [--fonts-dir <dir>]");
+    throw new Error("Usage: node tools/build/packaged-files.mjs --from-windows-notices <noticesDir> --out <packagedDir> [--rust-version <ver>]");
   }
   const { credits, manifestPath } = writeWindowsNoticePackagedFiles({
     noticesDir,
     outputDir,
     rustVersion,
-    fontsDir,
   });
   console.log(`Wrote ${manifestPath} (${credits.fonts.length} font credits, ${credits.open_source.length} open source credits).`);
 }

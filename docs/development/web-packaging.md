@@ -132,7 +132,7 @@ Troubleshooting a user's GPU report:
 
 ## Hosting and updates
 
-- Serve only fingerprinted `assets/**` with
+- Serve only fingerprinted `assets/**` and `packaged/**` with
   `Cache-Control: public, max-age=31536000, immutable`. Keep `index.html`,
   `sw.js`, `manifest.webmanifest`, `apple-touch-icon.png` and the license pages
   at stable URLs with revalidation (`Cache-Control: no-cache` where the host
@@ -146,8 +146,10 @@ Troubleshooting a user's GPU report:
 - `apple-touch-icon.png` is a root alias for Apple's conventional lookup. An
   already-installed Home Screen icon may need to be removed and added again.
 
-After the first online visit, the worker precaches the whole package; this also
-applies to ordinary tabs, not only installed PWAs. Navigations to `/` and
+After the first online visit, the worker precaches the package except `packaged/`;
+this also applies to ordinary tabs, not only installed PWAs. The page downloads the
+fonts and credits in `packaged/` in the background after its first frame and keeps
+them in a cache that all releases share. Navigations to `/` and
 `index.html` fetch HTML with `cache: "no-cache"`. A network error, a non-HTML or
 error response, or a five-second timeout falls back to the active worker's
 complete package, and network HTML never replaces that fallback. Hashed assets

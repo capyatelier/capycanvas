@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import {
   SELECTION_MODEL_FILE_NAME,
   SELECTION_MODEL_REPO_PATH,
   buildCreditsDocument,
+  bundledFonts,
   cleanNoticeMarkdown,
   normalizeFontNotices,
   parseRustToolchainNotices,
@@ -24,6 +25,10 @@ import {
 } from "./packaged-files.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const sampleFonts = {
+  files: [{ name: "fonts/Sample.woff2", data: Buffer.from("woff2-sample") }],
+  notices: [{ name: "Sample Sans", version: "1.0", author: "Sample Authors", license: "SIL Open Font License 1.1", files: ["fonts/Sample.woff2"], texts: ["Sample font license"] }],
+};
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -72,72 +77,98 @@ test("writePackagedFiles writes manifest with exact sha256 and supports content-
 });
 
 test("font notices preserve every notice shape verbatim, omit files from credits.json, and fail if uncredited", () => {
-  const dir = makeTempDir("capy-fonts-");
-  try {
-    mkdirSync(join(dir, "fonts"), { recursive: true });
-    writeFileSync(join(dir, "fonts", "Sample.woff2"), Buffer.from("woff2-sample"));
-    writeFileSync(join(dir, "fonts", "Combo.woff2"), Buffer.from("woff2-combo"));
+  const oflText = "SIL OPEN FONT LICENSE Version 1.1\nFull verbatim license text.";
+  const doc = buildCreditsDocument({
+    thirdPartyMarkdown: "",
+    fonts: { files: ["fonts/Sample.woff2", "fonts/Combo.woff2"].map((name) => ({ name })), notices: [
+      {
+        name: "Sample Sans",
+        version: "1.2.0",
+        author: "The Sample Authors",
+        license: "SIL Open Font License 1.1",
+        files: ["fonts/Sample.woff2"],
+        texts: [
+          "Copyright 2024 The Sample Authors, with Reserved Font Name 'Sample'.\nEmbedded font name table notice.",
+          oflText,
+        ],
+      },
+      {
+        name: "Combo Display",
+        version: "2.0",
+        author: "",
+        license: "Apache-2.0 + SIL Open Font License 1.1",
+        files: ["fonts/Combo.woff2"],
+        texts: [
+          "Upstream Source A — Apache-2.0\nCopyright 2023 Upstream A",
+          "Upstream Source B — SIL Open Font License 1.1\nCopyright 2023 Upstream B\n" + oflText,
+        ],
+      },
+    ] },
+  });
 
-    const oflText = "SIL OPEN FONT LICENSE Version 1.1\nFull verbatim license text.";
-    const doc = buildCreditsDocument({
+  assert.equal(doc.fonts.length, 2);
+  const combo = doc.fonts.find((entry) => entry.name === "Combo Display");
+  const sample = doc.fonts.find((entry) => entry.name === "Sample Sans");
+  assert.ok(combo && sample);
+  assert.deepEqual(Object.keys(sample).sort(), ["author", "license", "name", "texts", "version"]);
+  assert.equal(sample.author, "The Sample Authors");
+  assert.equal(combo.author, "");
+  const sampleText = sample.texts.map((id) => doc.texts[id]).join("\n\n");
+  assert.ok(sampleText.includes("Reserved Font Name 'Sample'"));
+  assert.ok(sampleText.includes("Embedded font name table notice."));
+  assert.ok(sampleText.includes(oflText));
+
+  assert.throws(
+    () => normalizeFontNotices([], ["fonts/Sample.woff2"]),
+    /Missing font notice for bundled font\(s\): fonts\/Sample\.woff2/,
+  );
+  assert.throws(
+    () => normalizeFontNotices([{ name: "Empty", license: "OFL-1.1", files: ["fonts/Sample.woff2"], texts: [] }], ["fonts/Sample.woff2"]),
+    /no verbatim notice or license text/,
+  );
+  assert.throws(
+    () => buildCreditsDocument({
       thirdPartyMarkdown: "",
-      fontsDir: dir,
-      fontNotices: [
-        {
-          name: "Sample Sans",
-          version: "1.2.0",
-          author: "The Sample Authors",
-          license: "SIL Open Font License 1.1",
-          files: ["fonts/Sample.woff2"],
-          texts: [
-            "Copyright 2024 The Sample Authors, with Reserved Font Name 'Sample'.\nEmbedded font name table notice.",
-            oflText,
-          ],
-        },
-        {
-          name: "Combo Display",
-          version: "2.0",
-          author: "",
-          license: "Apache-2.0 + SIL Open Font License 1.1",
-          files: ["fonts/Combo.woff2"],
-          texts: [
-            "Upstream Source A — Apache-2.0\nCopyright 2023 Upstream A",
-            "Upstream Source B — SIL Open Font License 1.1\nCopyright 2023 Upstream B\n" + oflText,
-          ],
-        },
-      ],
-    });
+      cargoEntries: [{ name: "uncredited", version: "0.1.0", author: "", license: "MIT", texts: [] }],
+    }),
+    /has no license notice text/,
+  );
+});
 
-    assert.equal(doc.fonts.length, 2);
-    const combo = doc.fonts.find((entry) => entry.name === "Combo Display");
-    const sample = doc.fonts.find((entry) => entry.name === "Sample Sans");
-    assert.ok(combo && sample);
-    assert.deepEqual(Object.keys(sample).sort(), ["author", "license", "name", "texts", "version"]);
-    assert.equal(sample.author, "The Sample Authors");
-    assert.equal(combo.author, "");
-    const sampleText = sample.texts.map((id) => doc.texts[id]).join("\n\n");
-    assert.ok(sampleText.includes("Reserved Font Name 'Sample'"));
-    assert.ok(sampleText.includes("Embedded font name table notice."));
-    assert.ok(sampleText.includes(oflText));
+test("every font that comes with the app is packaged and credited with its version, authors and license text", () => {
+  const licenses = join(root, "assets/fonts/licenses");
+  const list = JSON.parse(readFileSync(join(licenses, "credits.json"), "utf8"));
+  const library = JSON.parse(readFileSync(join(root, "crates/font-library/data/library.json"), "utf8"));
+  const packed = library.fonts.filter((font) => font.faces.some((face) => face.packed));
+  assert.deepEqual(list.map((credit) => credit.font).sort(), packed.map((font) => font.id).sort());
+  assert.deepEqual([...new Set(list.flatMap((credit) => credit.texts))].map((text) => `${text}.txt`).sort(),
+    readdirSync(licenses).filter((file) => file !== "credits.json").sort());
 
-    assert.throws(
-      () => normalizeFontNotices([], ["fonts/Sample.woff2"]),
-      /Missing font notice for bundled font\(s\): fonts\/Sample\.woff2/,
-    );
-    assert.throws(
-      () => normalizeFontNotices([{ name: "Empty", license: "OFL-1.1", files: ["fonts/Sample.woff2"], texts: [] }], ["fonts/Sample.woff2"]),
-      /no verbatim notice or license text/,
-    );
-    assert.throws(
-      () => buildCreditsDocument({
-        thirdPartyMarkdown: "",
-        cargoEntries: [{ name: "uncredited", version: "0.1.0", author: "", license: "MIT", texts: [] }],
-      }),
-      /has no license notice text/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  const fonts = bundledFonts();
+  const doc = buildCreditsDocument({ thirdPartyMarkdown: "", fonts });
+  const shown = (name) => {
+    const credit = doc.fonts.find((entry) => entry.name === name);
+    return credit.texts.map((id) => doc.texts[id]).join("\n\n");
+  };
+  assert.equal(doc.fonts.length, packed.length);
+  for (const { font, texts } of list) {
+    const { name } = packed.find(({ id }) => id === font);
+    const credit = doc.fonts.find((entry) => entry.name === name);
+    assert.ok(credit.version && credit.author && credit.license, name);
+    const terms = { "SIL Open Font License": "PERMISSION & CONDITIONS", "Apache License": "END OF TERMS AND CONDITIONS", "MIT License": "Permission is hereby granted, free of charge", "Creative Commons Attribution": "Section 3 -- License Conditions." };
+    for (const [license, words] of Object.entries(terms)) {
+      assert.ok(!credit.license.includes(license) || shown(name).includes(words), `${name}: ${license}`);
+    }
+    for (const text of texts) {
+      for (const paragraph of readFileSync(join(licenses, `${text}.txt`), "utf8").replaceAll("\r\n", "\n").split(/\n\s*\n/)) {
+        assert.ok(shown(name).includes(paragraph.trim()), `${name}: ${text}: ${paragraph}`);
+      }
+    }
   }
+  assert.ok(!shown("Capy TroubleSide").includes("Copyright (c)"));
+
+  const uncredited = { ...fonts, files: [...fonts.files, { name: "fonts/new-font.woff2" }] };
+  assert.throws(() => buildCreditsDocument({ thirdPartyMarkdown: "", fonts: uncredited }), /Missing font notice for bundled font\(s\): fonts\/new-font\.woff2/);
 });
 
 test("every notice text from THIRD_PARTY_NOTICES.md, dependencyNotices, and Rust COPYRIGHT-library.html appears verbatim in credits.json", () => {
@@ -223,6 +254,7 @@ test("every notice text from THIRD_PARTY_NOTICES.md, dependencyNotices, and Rust
       licensing: { licenses: sampleLicenses },
       rustNoticesPath,
       rustVersion,
+      fonts: sampleFonts,
     });
 
     const allCreditTexts = [...doc.fonts, ...doc.open_source]
@@ -367,15 +399,16 @@ test("writeTargetPackagedFiles and writeWindowsNoticePackagedFiles produce valid
           },
         ],
       },
-      extraFiles: [{ name: "sample/hello.txt", data: Buffer.from("hello packaged world") }],
+      fonts: sampleFonts,
     });
     assert.equal(manifestPath, join(dir, "target", PACKAGED_MANIFEST_NAME));
     assert.ok(manifest.files[CREDITS_FILE_NAME]);
+    assert.equal(manifest.files["fonts/Sample.woff2"].sha256, sha256Hex(sampleFonts.files[0].data));
+    assert.ok(credits.fonts.some((entry) => entry.name === "Sample Sans"));
     const modelBytes = readFileSync(join(root, SELECTION_MODEL_REPO_PATH));
     assert.equal(manifest.files[SELECTION_MODEL_FILE_NAME]?.path, SELECTION_MODEL_FILE_NAME);
     assert.equal(manifest.files[SELECTION_MODEL_FILE_NAME]?.size, modelBytes.length);
     assert.equal(manifest.files[SELECTION_MODEL_FILE_NAME]?.sha256, sha256Hex(modelBytes));
-    assert.ok(manifest.files["sample/hello.txt"]);
     assert.ok(credits.open_source.some((entry) => entry.name === "sample-dep"));
 
     const noticesDir = join(dir, "Notices");
@@ -403,7 +436,10 @@ test("writeTargetPackagedFiles and writeWindowsNoticePackagedFiles produce valid
       noticesDir,
       outputDir: join(dir, "win-packaged"),
       rustVersion: "1.101.0",
+      fonts: sampleFonts,
     });
+    assert.ok(win.manifest.files["fonts/Sample.woff2"]);
+    assert.ok(win.credits.fonts.some((entry) => entry.name === "Sample Sans"));
     const winDep = win.credits.open_source.find((entry) => entry.name === "win-dep");
     assert.equal(winDep?.author, "Jane Doe, John Smith");
     assert.ok(win.credits.texts.includes("MIT verbatim text for win-dep"));
@@ -418,7 +454,7 @@ test("writeTargetPackagedFiles and writeWindowsNoticePackagedFiles produce valid
 
     rmSync(join(noticesDir, "Cargo", "win-dep-1.0.0", "LICENSE-MIT"));
     assert.throws(
-      () => writeWindowsNoticePackagedFiles({ noticesDir, outputDir: join(dir, "win-fail") }),
+      () => writeWindowsNoticePackagedFiles({ noticesDir, outputDir: join(dir, "win-fail"), fonts: sampleFonts }),
       /has no license notice text/,
     );
   } finally {

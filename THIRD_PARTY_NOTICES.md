@@ -3,6 +3,8 @@
 Capy Canvas's original code and non-brand assets are licensed under
 [MIT OR Apache-2.0](LICENSE), at the recipient's option. Third-party material
 retains its own terms; our dual license does not relicense dependencies.
+The fonts in `assets/fonts/library` keep their own licenses, which are in
+[assets/fonts/licenses](assets/fonts/licenses) and on the app's Credits page.
 The project-owned capybara mark is a separate exception under [BRANDING.md](BRANDING.md).
 
 ## Adwaita Sans — SIL Open Font License 1.1
@@ -124,7 +126,7 @@ two subsets.
 
 | File | Source | Changes | SHA-256 |
 | --- | --- | --- | --- |
-| NotoSansCJK-VF-Subset.otf | Noto Sans CJK JP 2.004 variable face in `NotoSansCJK-VF.ttc` (`google-noto-sans-cjk-vf-fonts-2.004-11.fc44`, `d3d8256cdec8dbcb3552284bc6b20c734dd60c2ee9df83b5758e34807c4bac32`) | Subset to JIS X 0208, GB 2312, Big5 level 1, KS X 1001, all Hangul syllables, kana, CJK punctuation and the shipped catalogs; keeps the Japanese, Korean and Chinese language forms; drops vertical and baseline tables | `2acec736ae258e28d4c219fca2fd8100b06007d3438ef20280f7ceae1ae126e3` |
+| NotoSansCJK-VF-Subset.otf | Noto Sans CJK JP 2.004 variable face in `NotoSansCJK-VF.ttc` (`google-noto-sans-cjk-vf-fonts-2.004-11.fc44`, `d3d8256cdec8dbcb3552284bc6b20c734dd60c2ee9df83b5758e34807c4bac32`) | Subset to JIS X 0208, GB 2312, Big5 level 1, KS X 1001, all Hangul syllables, kana, CJK punctuation and the shipped catalogs; keeps the Japanese, Korean and Chinese language forms; punctuation by language, across and down; similar characters kept apart; drops the baseline table; renamed Capy Sans CJK | `246de0b044d0bc305ec9eafa5cab27b58b3de963a2cc56f144f7812f20b1ae7d` |
 | NotoSansThai-VF.ttf | `NotoSansThai[wght].ttf` 2.002 (`google-noto-sans-thai-vf-fonts-20251201-2.fc44`) | Unmodified | `13f52f79b04f01f2751a81052a5dee2df639fd4e13f4ac30821ab45c8dd5f7e7` |
 | NotoSansMath-Subset.ttf | `NotoSansMath-Regular.ttf` 3.000 (`google-noto-sans-math-fonts-20251201-2.fc44`, `d51afd5739c7ba6c44fcab35a88160e25dfb69a2d4ad0bd99533f8d894af1f96`) | Subset to catalog symbols no other bundled face has; drops the MATH table | `5d02f330106bfd9eee95c427127fb3dcc57ecb403ec8672a364f162784a6efb0` |
 
@@ -1110,14 +1112,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Photoshop `.abr` and `.pat` readers, writer and brush mapping (`crates/psd-format/src/abr.rs`, `crates/psd-format/src/patterns.rs`, `crates/layer-host/src/brush_files/abr.rs`) — MIT OR Apache-2.0
+### Photoshop `.abr`, `.pat` and text readers, writers, text bends and brush mapping (`crates/psd-format/src/abr.rs`, `crates/psd-format/src/patterns.rs`, `crates/psd-format/src/text/`, `crates/layer-core/src/authored/vector/map.rs`, `crates/layer-host/src/brush_files/abr.rs`) — MIT OR Apache-2.0
 
 `crates/psd-format/src/abr.rs` and `crates/psd-format/src/patterns.rs` adapt
 PhotoCraft's `crates/psd/src/abr.rs` and `crates/psd/src/patterns.rs` at
 revision `21bb9fda63960af78e44af66857a6069c96a61af`.
 `crates/layer-host/src/brush_files/abr.rs` adapts PhotoCraft's
 `crates/io/src/abr_map.rs` at revision
-`4a67487a6500f5cdf0c1b50b2ebbbf555277d9b0`. Their MIT license option follows.
+`4a67487a6500f5cdf0c1b50b2ebbbf555277d9b0`. `crates/psd-format/src/text/`
+adapts the type layer mapping in PhotoCraft's `crates/io/src/` at revision
+`4eef1449ae8b9690a8e6078ec10307dacc107fe6`, rewritten around its own model of a
+text. The fifteen bends in `crates/layer-core/src/authored/vector/map.rs` follow
+the equations of PhotoCraft's `crates/geom/src/warp.rs` at that revision. Their
+MIT license option follows.
 
 ```text
 Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors
@@ -1182,6 +1189,40 @@ and gradient format parsing from `dobrokot/clip_to_psd`
 MIT License
 
 Copyright (c) 2024
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## iOverlay polygon boolean library (`i_overlay`, `i_float`, `i_shape`, `i_tree`, `i_key_sort`) — MIT OR Apache-2.0 / MIT
+
+`crates/layer-core` depends on `i_overlay 9.5.0` (MIT OR Apache-2.0,
+<https://github.com/iShape-Rust/iOverlay>) and its helper crates `i_float 5.1.0`
+(<https://github.com/iShape-Rust/iFloat>), `i_shape 5.0.0`
+(<https://github.com/iShape-Rust/i_shape>), `i_tree 0.20.0`
+(<https://github.com/iShape-Rust/iTree>) and `i_key_sort 0.12.0`
+(<https://github.com/iShape-Rust/iKeySort>), each licensed under MIT. The MIT
+notice for `iShape-Rust` follows.
+
+```text
+MIT License
+
+Copyright (c) 2023-2024 iShape-Rust
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,0 +1,954 @@
+Aptos	roboto	3		Aptos | Aptos-Bold | Aptos-Italic | Aptos-Light
+Arial	arimo	4		ArialMT | Arial-BoldMT | Arial-ItalicMT | Arial-BoldItalicMT | Arial
+Batang	nanum-myeongjo	3		Batang | BatangChe | 바탕 | 바탕체
+Calibri	carlito	4		Calibri | Calibri-Bold | Calibri-Italic | Calibri-BoldItalic
+Calibri Light	carlito	3		Calibri-Light | Calibri-LightItalic | Calibri Light
+Century Gothic	poppins	2		CenturyGothic | CenturyGothic-Bold | CenturyGothic-BoldItalic | CenturyGothic-Italic | Century Gothic
+Comic Sans MS	comic-relief	4		ComicSansMS | ComicSansMS-Bold | Comic Sans MS | ComicSansMS-Italic | ComicSansMS-BoldItalic
+Cooper Black	fraunces	3	weight=900 SOFT=100 opsz=9	CooperBlack | Cooper Black
+Courier New	courier-prime	4		CourierNewPSMT | CourierNewPS-BoldMT | CourierNewPS-BoldItalicMT | CourierNewPS-ItalicMT | Courier New
+DengXian	noto-sans-cjk	3	region=CN	DengXian | DengXian-Bold | DengXian-Light | 等线
+DFKai-SB	lxgw-wenkai-gb-lite	2		DFKaiShu-SB-Estd-BF | 標楷體 | BiauKai | DFKai-SB
+Georgia	gelasio	4		Georgia | Georgia-Bold | Georgia-Italic | Georgia-BoldItalic
+Gulim	nanum-gothic	2		Gulim | GulimChe | 굴림 | 굴림체
+HGMaruGothicMPRO	zen-maru-gothic	3		HGMaruGothicMPRO | HG丸ｺﾞｼｯｸM-PRO
+HGSoeiKakugothicUB	noto-sans-cjk	3	weight=900 region=JP	HGSoeiKakugothicUB | HGPSoeiKakugothicUB | HGSSoeiKakugothicUB | HG創英角ｺﾞｼｯｸUB | HGP創英角ｺﾞｼｯｸUB | HGS創英角ｺﾞｼｯｸUB
+HGSoeiKakupoptai	zen-maru-gothic	2	weight=900	HGSoeiKakupoptai | HGPSoeiKakupoptai | HGSSoeiKakupoptai | HG創英角ﾎﾟｯﾌﾟ体 | HGP創英角ﾎﾟｯﾌﾟ体 | HGS創英角ﾎﾟｯﾌﾟ体
+Impact	anton	3		Impact
+Malgun Gothic	noto-sans-cjk	3	region=KR	MalgunGothic | MalgunGothicBold | MalgunGothic-Semilight | 맑은 고딕 | Malgun Gothic | Malgun Gothic Semilight | 맑은 고딕 Semilight
+Meiryo	noto-sans-cjk	3	region=JP	Meiryo | Meiryo-Bold | メイリオ | Meiryo-Italic | Meiryo-BoldItalic
+Microsoft JhengHei	noto-sans-cjk	3	region=TW	MicrosoftJhengHeiRegular | MicrosoftJhengHeiBold | MicrosoftJhengHeiLight | 微軟正黑體 | Microsoft JhengHei UI | MicrosoftJhengHeiUIRegular | Microsoft JhengHei | MicrosoftJhengHeiUIBold | Microsoft JhengHei Light | 微軟正黑體 Light | Microsoft JhengHei UI Light | MicrosoftJhengHeiUILight
+Microsoft YaHei	noto-sans-cjk	3	region=CN	MicrosoftYaHei | MicrosoftYaHei-Bold | MicrosoftYaHeiLight | 微软雅黑 | Microsoft YaHei UI | MicrosoftYaHeiUI | Microsoft YaHei | MicrosoftYaHeiRegular | MicrosoftYaHeiUIRegular | MicrosoftYaHeiUI-Bold | Microsoft YaHei Light | 微软雅黑 Light | Microsoft YaHei UI Light | MicrosoftYaHeiUILight
+MingLiU, Taiwan	noto-serif-cjk	3	weight=300 region=TW	MingLiU | PMingLiU | 細明體 | 新細明體
+MingLiU, Hong Kong	noto-serif-cjk	3	weight=300 region=HK	Ming-Lt-HKSCS-UNI-H | MingLiU_HKSCS | 細明體_HKSCS | MingLiU_MSCS
+MS Gothic	noto-sans-cjk	3	region=JP	MS-Gothic | MS-PGothic | MS-UIGothic | ＭＳ ゴシック | ＭＳ Ｐゴシック | MS PGothic | MS UI Gothic | MS Gothic
+MS Mincho	zen-old-mincho	3		MS-Mincho | MS-PMincho | ＭＳ 明朝 | ＭＳ Ｐ明朝 | MS PMincho | MS Mincho
+Segoe UI	open-sans	3	width=95	SegoeUI-Light | SegoeUI | Segoe UI | SegoeUI-Bold | SegoeUI-Italic | Segoe UI Light | Segoe UI Semilight | SegoeUI-Semilight | SegoeUI-BoldItalic | Segoe UI Black | SegoeUIBlack | SegoeUIBlack-Italic | SegoeUI-LightItalic | Segoe UI Semibold | SegoeUI-Semibold | SegoeUI-SemiboldItalic | SegoeUI-SemilightItalic
+SimHei	noto-sans-cjk	3	weight=500 region=CN	SimHei | 黑体
+SimSun	noto-serif-cjk	3	weight=300 region=CN	SimSun | NSimSun | 宋体 | 新宋体
+TH SarabunPSK	sarabun	3		THSarabunPSK | THSarabunPSK-Bold | TH SarabunPSK
+Times New Roman	tinos	4		TimesNewRomanPSMT | TimesNewRomanPS-BoldMT | TimesNewRoman | Times New Roman | TimesNewRomanPS-ItalicMT | TimesNewRomanPS-BoldItalicMT
+Yu Gothic	noto-sans-cjk	3	region=JP	YuGothic-Regular | YuGothic-Medium | YuGothic-Bold | YuGothic-Light | 游ゴシック | Yu Gothic UI | YuGothicUI-Regular | Yu Gothic | YuGothicUI-Bold | Yu Gothic UI Semibold | YuGothicUI-Semibold | Yu Gothic Light | 游ゴシック Light | Yu Gothic UI Light | YuGothicUI-Light | Yu Gothic Medium | 游ゴシック Medium | Yu Gothic UI Semilight | YuGothicUI-Semilight
+Yu Mincho	zen-old-mincho	3		YuMincho-Regular | YuMincho-Demibold | YuMincho-Light | 游明朝 | Yu Mincho | Yu Mincho Demibold | 游明朝 Demibold | Yu Mincho Light | 游明朝 Light
+Agency FB	chakra-petch	2		AgencyFB-Reg | AgencyFB-Bold | Agency FB
+Algerian	amarante	1		Algerian
+Angsana New	noto-serif-thai	2		AngsanaNew | AngsanaNew-Bold | Angsana New
+Aptos Narrow	roboto	3	width=88	Aptos-Narrow | Aptos-Narrow-Bold | Aptos-Narrow-Bold-Italic | Aptos-Narrow-Italic | Aptos Narrow
+Arial Black	montserrat	2	weight=900	Arial-Black | Arial Black
+Arial Narrow	arimo	4	width=82	ArialNarrow | ArialNarrow-Bold | ArialNarrow-BoldItalic | ArialNarrow-Italic | Arial Narrow
+Arial Rounded MT	nunito	3	weight=900	ArialRoundedMTBold | Arial Rounded MT | Arial Rounded MT Bold
+Avenir Next LT Pro	montserrat	3	width=94	AvenirNextLTPro-Regular | AvenirNextLTPro-Bold | Avenir Next LT Pro
+Bahnschrift	roboto	2	width=85	Bahnschrift
+Bauhaus 93	righteous	2		Bauhaus93 | Bauhaus 93
+BIZ UDGothic	noto-sans-cjk	3	region=JP	BIZ-UDGothic | BIZ-UDPGothic | BIZ-UDGothic-Bold | BIZ UDゴシック | BIZ UDPゴシック | BIZ UDGothic | BIZUDGothic-Regular | BIZUDGothic-Bold | BIZ UDPGothic | BIZ-UDPGothic-Bold | BIZUDPGothic-Regular | BIZUDPGothic-Bold
+Bodoni MT	playfair-display	2	features=lnum	BodoniMT | BodoniMT-Bold | Bodoni MT | BodoniMT-BoldItalic | Bodoni MT Black | BodoniMTBlack-Italic | BodoniMTBlack | BodoniMT-Italic
+Book Antiqua	lora	3		BookAntiqua | BookAntiqua-Bold | BookAntiqua-BoldItalic | BookAntiqua-Italic | Book Antiqua
+Bookman Old Style	lora	2	width=108	BookmanOldStyle | BookmanOldStyle-Bold | BookmanOldStyle-BoldItalic | BookmanOldStyle-Italic | Bookman Old Style
+Bradley Hand ITC	caveat	2		BradleyHandITC | Bradley Hand ITC
+Brush Script MT	kaushan-script	2		BrushScriptMT | Brush Script MT
+Cambria	caladea	4		Cambria | Cambria-Bold | Cambria-Italic | Cambria-BoldItalic
+Century	gelasio	3		Century
+Century Schoolbook	gelasio	3		CenturySchoolbook | CenturySchoolbook-Bold | CenturySchoolbook-BoldItalic | CenturySchoolbook-Italic | Century Schoolbook
+Consolas	jetbrains-mono	3	width=92	Consolas | Consolas-Bold | Consolas-Italic | Consolas-BoldItalic
+Copperplate Gothic	copperplate-cc	3		CopperplateGothic-Light | CopperplateGothic-Bold | Copperplate Gothic | Copperplate Gothic Bold | Copperplate Gothic Light
+Cordia New	sarabun	3		CordiaNew | CordiaNew-Bold | Cordia New
+Dotum	nanum-gothic	3		Dotum | DotumChe | 돋움 | 돋움체
+Edwardian Script ITC	pinyon-script	3		EdwardianScriptITC | Edwardian Script ITC
+Eurostile	chakra-petch	2		EurostileRegular | EurostileBold | Eurostile
+FangSong	lxgw-wenkai-gb-lite	2		FangSong | FangSong_GB2312 | 仿宋 | 仿宋_GB2312
+Franklin Gothic	arimo	2		FranklinGothic-Book | FranklinGothic-Demi | FranklinGothic-Heavy | Franklin Gothic | Franklin Gothic Book | FranklinGothic-BookItalic | Franklin Gothic Demi | FranklinGothic-DemiItalic | Franklin Gothic Heavy | FranklinGothic-HeavyItalic
+Franklin Gothic Medium	arimo	2	weight=600	FranklinGothic-Medium | FranklinGothic-MediumItalic | Franklin Gothic Medium
+Futura	jost	3		Futura-Medium | Futura | Futura-Bold | Futura-MediumItalic
+Garamond	eb-garamond	3		Garamond | Garamond-Bold | Garamond-Italic
+Gill Sans MT	open-sans	2		GillSansMT | GillSansMT-Bold | GillSansMT-BoldItalic | GillSansMT-Italic | Gill Sans MT
+Gungsuh	gungsuh	4		Gungsuh | GungsuhChe | 궁서 | 궁서체
+HGGothicE	noto-sans-cjk	3	weight=800 region=JP	HGGothicE | HGPGothicE | HGSGothicE | HGｺﾞｼｯｸE | HGPｺﾞｼｯｸE | HGSｺﾞｼｯｸE
+HGGyoshotai	yuji-boku	2		HGGyoshotai | HGPGyoshotai | HGSGyoshotai | HG行書体
+HGKyokashotai	lxgw-wenkai-gb-lite	2		HGKyokashotai | HGPKyokashotai | HGSKyokashotai | HG教科書体
+HGMinchoE	zen-old-mincho	2	thicken	HGMinchoE | HGPMinchoE | HGSMinchoE | HG明朝E | HGP明朝E | HGS明朝E
+HGSeikaishotaiPRO	yuji-boku	2		HGSeikaishotaiPRO | HG正楷書体-PRO
+HYGothic-Extra	noto-sans-cjk	3	weight=800 region=KR	HYGothic-Extra | HY견고딕 | HYGoThic-Extra
+HYGungSo-Bold	gungsuh	3		HYGungSo-Bold | HY궁서B
+HYHeadLine-Medium	black-han-sans	2		HYHeadLine-Medium | HY헤드라인M
+HYMyeongJo-Extra	nanum-myeongjo	3		HYMyeongJo-Extra | HY견명조
+HYSinMyeongJo-Medium	nanum-myeongjo	3		HYSinMyeongJo-Medium | HY신명조
+KaiTi	lxgw-wenkai-gb-lite	2		KaiTi | KaiTi_GB2312 | 楷体 | 楷体_GB2312
+Leelawadee UI	sarabun	2		LeelawadeeUI | LeelawadeeUI-Bold | Leelawadee UI | Leelawadee UI Semilight | LeelawadeeUI-Semilight
+LiSu	lxgw-wenkai-gb-lite	1		LiSu | 隶书
+Mistral	caveat	2		Mistral
+Monotype Corsiva	charm	3		MonotypeCorsiva | Monotype Corsiva
+Neue Haas Grotesk Text Pro	arimo	3		NHaasGroteskTXPro-55Rg | NHaasGroteskTXPro-75Bd | Neue Haas Grotesk Text Pro
+Old English Text MT	manufacturing-consent	3		OldEnglishTextMT | Old English Text MT
+Palatino Linotype	lora	3		PalatinoLinotype-Roman | PalatinoLinotype-Bold | PalatinoLinotype-BoldItalic | PalatinoLinotype-Italic | Palatino Linotype
+Papyrus	im-fell-english	1		Papyrus-Regular | Papyrus | Papyrus-Condensed
+Rockwell	rokkitt	3		Rockwell | Rockwell-Bold | Rockwell-BoldItalic | Rockwell-Italic | Rockwell-Regular | Rockwell Extra Bold | Rockwell-ExtraBold
+Segoe Print	architects-daughter	2		SegoePrint-Bold | Segoe Print | SegoePrint
+Segoe Script	caveat	2		SegoeScript-Bold | Segoe Script | SegoeScript
+Segoe UI Emoji	noto-color-emoji	2		SegoeUIEmoji | Segoe UI Emoji
+Segoe UI Variable	open-sans	3	width=95	Segoe UI Variable | SegoeUIVariable
+Source Sans Pro	open-sans	3	width=92	SourceSansPro-Regular | SourceSansPro-Black | SourceSansPro-ExtraLight | SourceSansPro-Light | Source Sans Pro
+Stencil	stardos-stencil	3		Stencil
+STKaiti	lxgw-wenkai-gb-lite	2		STKaiti | 华文楷体
+STSong	noto-serif-cjk	3	weight=300 region=CN	STSong | 华文宋体
+STXihei	noto-sans-cjk	3	weight=300 region=CN	STXihei | 华文细黑 | STHeitiSC-Light
+STXingkai	zhi-mang-xing	2		STXingkai | 华文行楷
+STZhongsong	noto-serif-cjk	3	weight=600 region=CN	STZhongsong | 华文中宋
+Tahoma	open-sans	3	width=95	Tahoma | Tahoma-Bold
+Trebuchet MS	open-sans	2		TrebuchetMS | TrebuchetMS-Bold | TrebuchetMS-Italic | Trebuchet-BoldItalic | Trebuchet MS
+UD Digi Kyokasho	lxgw-wenkai-gb-lite	2		UDDigiKyokashoN-R | UDDigiKyokashoNP-R | UDDigiKyokashoNK-R | UDDigiKyokashoN-B | UD デジタル 教科書体 N-R | UD デジタル 教科書体 NK-R | UD Digi Kyokasho | UD Digi Kyokasho N | UD デジタル 教科書体 N | UDDigiKyokashoN-Bold | UD Digi Kyokasho NP | UD デジタル 教科書体 NP | UDDigiKyokashoNP-Bold | UD Digi Kyokasho NK | UD デジタル 教科書体 NK | UDDigiKyokashoNK-Bold | UDDigiKyokashoN | UDDigiKyokashoNP | UDDigiKyokashoNK
+Verdana	open-sans	2	width=109	Verdana | Verdana-Bold | Verdana-Italic | Verdana-BoldItalic
+Wingdings	noto-sans-symbols-2	1		Wingdings-Regular | Wingdings
+YouYuan	chillroundf	2		YouYuan | 幼圆
+Abadi	open-sans	2		Abadi
+Amasis MT Pro	lora	2		Amasis MT Pro
+American Uncial	uncial-antiqua	3		American Uncial
+Andale Mono	jetbrains-mono	3		AndaleMono | Andale Mono
+Andalus	noto-kufi-arabic	2		Andalus
+Andy	patrick-hand	2		Andy
+AngsanaUPC	noto-serif-thai	2		AngsanaUPC
+Aptos Display	roboto	3		Aptos Display
+Aptos Mono	jetbrains-mono	2		AptosMono | AptosMono-Bold | AptosMono-BoldItalic | AptosMono-Italic | Aptos Mono
+Aptos Serif	lora	2		AptosSerif-Regular | AptosSerif-Bold | AptosSerif-BoldItalic | AptosSerif-Italic | Aptos Serif
+Arabic Typesetting	amiri	3		ArabicTypesetting | Arabic Typesetting
+Arial Nova	arimo	3		Arial Nova
+Arial Unicode MS	arimo	3		ArialUnicodeMS | Arial Unicode MS
+Baguet Script	pattaya	2		Baguet Script
+Baskerville Old Face	playfair-display	2		BaskOldFace | Baskerville Old Face
+Bell MT	eb-garamond	2		BellMT | BellMTBold | BellMTItalic | Bell MT
+Bembo	eb-garamond	3		Bembo
+Berlin Sans FB	fredoka	2		Berlin Sans FB | BerlinSansFB-Bold | Berlin Sans FB Demi | BerlinSansFBDemi-Bold | BerlinSansFB-Reg
+Bernard MT Condensed	fraunces	2	weight=900	BernardMT-Condensed | Bernard MT Condensed
+BIZ UDMincho Medium	zen-old-mincho	3		BIZ UD明朝 Medium | BIZ UDP明朝 Medium | BIZ UDMincho Medium | BIZ-UDMincho-Medium | BIZ UDPMincho Medium | BIZ-UDPMincho-Medium
+Blackadder ITC	pinyon-script	1		Blackadder ITC | BlackadderITC-Regular
+Bodoni MT Condensed	playfair-display	1		Bodoni MT Condensed | BodoniMTCondensed-Bold | BodoniMTCondensed-BoldItalic | BodoniMTCondensed-Italic | BodoniMTCondensed
+Bodoni MT Poster Compressed	abril-fatface	1		Bodoni MT Poster Compressed | BodoniMTPosterCompressed
+Britannic Bold	marcellus	1		BritannicBold | Britannic Bold
+Broadway	limelight	3		Broadway
+Browallia New	sarabun	3		BrowalliaNew | BrowalliaNew-Bold | Browallia New
+BrowalliaUPC	sarabun	3		BrowalliaUPC
+Californian FB	eb-garamond	2		Californian FB | CalifornianFB-Bold | CalifornianFB-Italic | CalifornianFB-Reg
+Calisto MT	eb-garamond	2		CalistoMT | CalisMTBol | CalistoMT-BoldItalic | CalistoMT-Italic | Calisto MT
+Cambria Math	caladea	3		CambriaMath | Cambria Math
+Candara	open-sans	2		Candara | Candara-Bold | Candara-Italic | Candara-BoldItalic | Candara Light | Candara-Light | Candara-LightItalic
+Cascadia Code	jetbrains-mono	3		CascadiaCode-Regular | CascadiaCode-Bold | Cascadia Code | CascadiaCode-Italic | CascadiaCode-ExtraLight | CascadiaCode-ExtraLightItalic | CascadiaCode-Light | CascadiaCode-LightItalic | CascadiaCode-Medium | CascadiaCode-MediumItalic | CascadiaCode-SemiBold | CascadiaCode-SemiBoldItalic | CascadiaCode-BoldItalic
+Cascadia Mono	jetbrains-mono	3		CascadiaMono-Regular | CascadiaMono-Bold | Cascadia Mono | CascadiaMono-Italic | CascadiaMono-ExtraLight | CascadiaMono-ExtraLightItalic | CascadiaMono-Light | CascadiaMono-LightItalic | CascadiaMono-Medium | CascadiaMono-MediumItalic | CascadiaMono-SemiBold | CascadiaMono-SemiBoldItalic | CascadiaMono-BoldItalic
+Castellar	cinzel	2		Castellar
+Cavolini	comic-neue	2		Cavolini
+Centaur	eb-garamond	2		Centaur
+Chiller	creepster	2		Chiller-Regular | Chiller
+Colonna MT	cinzel	1		ColonnaMT | Colonna MT
+Constantia	lora	2		Constantia | Constantia-Bold | Constantia-Italic | Constantia-BoldItalic
+Corbel	open-sans	2		Corbel | Corbel-Bold | Corbel-Italic | Corbel-BoldItalic | Corbel Light | CorbelLight | CorbelLight-Italic
+CordiaUPC	sarabun	3		CordiaUPC
+Curlz MT	amarante	1		CurlzMT | Curlz MT
+DilleniaUPC	sarabun	2		DilleniaUPC
+Dreaming Outloud Pro	patrick-hand	2		Dreaming Outloud Pro
+Dreaming Outloud Script Pro	caveat	2		Dreaming Outloud Script Pro
+Elephant Pro	abril-fatface	3		Elephant Pro | Elephant | Elephant-Regular | Elephant-Italic
+Engravers MT	cinzel	1		EngraversMT | Engravers MT
+Eras ITC	open-sans	1		Eras ITC | Eras Bold ITC | ErasITC-Bold | Eras Demi ITC | ErasITC-Demi | Eras Light ITC | ErasITC-Light | Eras Medium ITC | ErasITC-Medium
+EucrosiaUPC	noto-serif-thai	2		EucrosiaUPC
+Felix Titling	cinzel	3		Felix Titling | FelixTitlingMT
+Fixedsys	vt323	2		Fixedsys
+Footlight MT	eb-garamond	1		Footlight MT | Footlight MT Light | FootlightMTLight
+Forte	pattaya	2		Forte | ForteMT
+Franklin Gothic Cond	roboto	2	width=75	Franklin Gothic Cond | Franklin Gothic Demi Cond | FranklinGothic-DemiCond | Franklin Gothic Medium Cond | FranklinGothic-MediumCond
+FreesiaUPC	sarabun	2		FreesiaUPC
+Freestyle Script	dancing-script	2		FreestyleScript-Regular | Freestyle Script
+French Script MT	great-vibes	2		French Script MT | FrenchScriptMT
+FZShuTi	zhi-mang-xing	2		FZSTK--GBK1-0 | FZShuTi | 方正舒体
+FZYaoti	wdxl-lubrifont-sc	2		FZYTK--GBK1-0 | FZYaoti | 方正姚体
+Gabriola	charm	2		Gabriola
+Georgia Pro	gelasio	3		Georgia Pro
+Gigi	borel	1		Gigi | Gigi-Regular
+Gill Sans MT Condensed	oswald	2		GillSansMT-Condensed | Gill Sans MT Condensed
+Gill Sans MT Ext Condensed Bold	oswald	2	weight=700	GillSansMT-ExtraCondensedBold | Gill Sans MT Ext Condensed Bold
+Gill Sans Nova	open-sans	2		Gill Sans Nova | GillSansNova-Book | GillSansNova-Bold
+Gill Sans Ultra Bold	montserrat	1		GillSans-UltraBold | Gill Sans Ultra Bold
+Gloucester MT Condensed	eb-garamond	1		Gloucester MT Condensed | Gloucester MT Extra Condensed | GloucesterMT-ExtraCondensed
+Goudy Old Style	eb-garamond	2		GoudyOldStyleT-Regular | GoudyOldStyleT-Bold | GoudyOldStyleT-Italic | Goudy Old Style
+Goudy Stout	oi	1		Goudy Stout | GoudyStout
+Haettenschweiler	anton	2		Haettenschweiler
+Harlow Solid	pacifico	1		Harlow Solid | Harlow Solid Italic | HarlowSolid
+Harrington	amarante	2		Harrington
+HGGothicM	noto-sans-cjk	3	region=JP	HGGothicM | HGPGothicM | HGSGothicM | HGｺﾞｼｯｸM
+HGMinchoB	zen-old-mincho	2	thicken	HGMinchoB | HGPMinchoB | HGSMinchoB | HG明朝B
+HGSoeiPresenceEB	zen-old-mincho	2	thicken	HGSoeiPresenceEB | HGPSoeiPresenceEB | HGSSoeiPresenceEB | HG創英ﾌﾟﾚｾﾞﾝｽEB
+High Tower Text	eb-garamond	2		High Tower Text | HighTowerText-Reg | HighTowerText-Italic
+Human Ami	single-day	2		휴먼아미체 | Human Ami
+Human Expo	do-hyeon	2		휴먼엑스포 | Human Expo
+Human Magic	do-hyeon	2		휴먼매직체 | Human Magic
+Human Moeum T	nanum-gothic	2		휴먼모음T | Human Moeum T
+Human Pyunji	nanum-pen-script	2		휴먼편지체 | Human Pyunji
+Human Rounded Headline	bagel-fat-one	2		휴먼둥근헤드라인 | Human Rounded Headline
+Human Yetche	nanum-myeongjo	1		휴먼옛체 | Human Yetche
+HYGothic-Medium	noto-sans-cjk	3	region=KR	HYGothic-Medium | HY중고딕
+HYGraphic-Medium	nanum-gothic	2		HYGraphic-Medium | HY그래픽M
+HYPMokGak-Bold	east-sea-dokdo	1		HYPMokGak-Bold | HY목각파임B
+HYPost-Light	nanum-pen-script	2		HYPost-Light | HY엽서L
+HYPost-Medium	nanum-pen-script	2		HYPost-Medium | HY엽서M
+HYShortSamul-Medium	single-day	2		HYShortSamul-Medium | HY얕은샘물M
+Imprint MT Shadow	eb-garamond	1		ImprintMT-Shadow | Imprint MT Shadow
+Informal Roman	kaushan-script	1		Informal Roman | InformalRoman-Regular
+Ink Free	patrick-hand	2		InkFree | Ink Free
+IrisUPC	sarabun	2		IrisUPC
+JasmineUPC	noto-serif-thai	2		JasmineUPC
+Jokerman	barriecito	1		Jokerman-Regular | Jokerman
+Juice ITC	amatic-sc	2		Juice ITC | JuiceITC-Regular
+KodchiangUPC	noto-serif-thai	1		KodchiangUPC
+Kristen ITC	pangolin	2		Kristen ITC | KristenITC-Regular
+Kunstler Script	great-vibes	2		Kunstler Script | KunstlerScript
+Leelawadee	sarabun	2		Leelawadee | Leelawadee-Bold
+LilyUPC	kanit	2		LilyUPC
+Lucida Blackletter	new-rocker	2		LucidaBlackletter | Lucida Blackletter
+Lucida Bright	lora	2		LucidaBright | LucidaBright-Demi | LucidaBright-Italic | LucidaBright-DemiItalic | Lucida Bright
+Lucida Calligraphy	charm	2		LucidaCalligraphy-Italic | Lucida Calligraphy
+Lucida Console	jetbrains-mono	3		LucidaConsole | Lucida Console
+Lucida Fax	rokkitt	2		LucidaFax | LucidaFax-Demi | LucidaFax-Italic | LucidaFax-DemiItalic | Lucida Fax
+Lucida Handwriting	kalam	2		LucidaHandwriting-Italic | Lucida Handwriting
+Lucida Sans	open-sans	3	width=105	LucidaSans | LucidaSans-Italic | LucidaSans-DemiItalic | LucidaSans-Demi | Lucida Sans
+Lucida Sans Typewriter	jetbrains-mono	3		LucidaSans-Typewriter | LucidaSans-TypewriterBold | LucidaSans-TypewriterBoldOblique | LucidaSans-TypewriterOblique | Lucida Sans Typewriter
+Lucida Sans Unicode	open-sans	3	width=105	LucidaSansUnicode | Lucida Sans Unicode
+Magneto	pacifico	1		Magneto | Magneto-Bold
+Maiandra GD	nunito	2		Maiandra GD | MaiandraGD-Regular
+Matura MT Script Capitals	new-rocker	1		MaturaMTScriptCapitals | Matura MT Script Capitals
+Meiryo UI	noto-sans-cjk	3	region=JP	MeiryoUI | MeiryoUI-Bold | Meiryo UI | MeiryoUI-Italic | MeiryoUI-BoldItalic
+Microsoft Sans Serif	arimo	3		MicrosoftSansSerif | Microsoft Sans Serif
+Modern Love	amatic-sc	2		Modern Love
+Modern Love Caps	amatic-sc	2		Modern Love Caps
+Modern Love Grunge	amatic-sc	1		Modern Love Grunge
+Modern No. 20	playfair-display	2		Modern-Regular | Modern No. 20
+MS Sans Serif	arimo	3		MS Sans Serif
+MV Boli	patrick-hand	2		MVBoli | MV Boli
+New Gulim	nanum-gothic	2		NewGulim | 새굴림 | New Gulim
+News Gothic MT	arimo	2		NewsGothicMT | NewsGothicMT-Bold | NewsGothicMT-BoldItalic | NewsGothicMT-Italic | News Gothic MT
+Niagara Engraved	bebas-neue	1		Niagara Engraved | NiagaraEngraved-Reg
+Niagara Solid	bebas-neue	1		Niagara Solid | NiagaraSolid-Reg
+OCR A Extended	space-mono	1		OCR A Extended | OCRAExtended
+OCRB	jetbrains-mono	2		OCRB
+Onyx	abril-fatface	1		Onyx
+Palace Script MT	great-vibes	2		Palace Script MT | PalaceScriptMT
+Peignot Medium	poiret-one	1		Peignot Medium
+Perpetua	eb-garamond	2		Perpetua | Perpetua-Bold | Perpetua-BoldItalic | Perpetua-Italic
+Perpetua Titling MT	cinzel	3		PerpetuaTitlingMT-Bold | PerpetuaTitlingMT-Light | Perpetua Titling MT
+Playbill	sancreek	2		Playbill
+Poor Richard	im-fell-english	1		Poor Richard | PoorRichard-Regular
+Posterama	poiret-one	2		Posterama
+Pristina	dancing-script	1		Pristina | Pristina-Regular
+Rage Italic	kaushan-script	2		Rage Italic | RageItalic
+Ransom	space-mono	1		Ransom
+Ravie	oi	1		Ravie
+Rockwell Condensed	rokkitt	2	width=75	Rockwell-Condensed | Rockwell-CondensedBold | Rockwell Condensed
+Rockwell Nova	rokkitt	3		Rockwell Nova
+Sabon Next LT	eb-garamond	3		Sabon Next LT
+Sakkal Majalla	vazirmatn	2		Sakkal Majalla
+Script MT	dancing-script	2		Script MT | Script MT Bold | ScriptMTBold
+Segoe UI Symbol	noto-sans-symbols-2	2		SegoeUISymbol | Segoe UI Symbol
+Showcard Gothic	luckiest-guy	2		ShowcardGothic-Reg | Showcard Gothic
+Simplified Arabic	amiri	2		Simplified Arabic
+Sitka	lora	2		Sitka | Sitka Text | SitkaTextItalic | SitkaText
+Snap ITC	shrikhand	1		Snap ITC | SnapITC-Regular
+STCaiyun	zcool-kuaile	1		STCaiyun | 华文彩云
+STFangsong	lxgw-wenkai-gb-lite	2		STFangsong | 华文仿宋
+STHupo	mantou-sans	2		STHupo | 华文琥珀
+STLiti	lxgw-wenkai-gb-lite	1		STLiti | 华文隶书
+Stop	orbitron	1		Stop
+STXinwei	lxgw-wenkai-gb-lite	1		STXinwei | 华文新魏
+Sylfaen	eb-garamond	2		Sylfaen
+Symbol	tinos	2		SymbolMT | Symbol
+Tempus Sans ITC	architects-daughter	1		Tempus Sans ITC | TempusSansITC
+Terminal	vt323	2		Terminal
+The Hand	patrick-hand	2		The Hand
+The Hand Extrablack	shantell-sans	2	weight=800	The Hand Extrablack
+The Serif Hand	architects-daughter	2		The Serif Hand
+The Serif Hand Extrablack	shantell-sans	1		The Serif Hand Extrablack
+Trade Gothic Next	roboto	3		Trade Gothic Next
+Trade Gothic Next Cond	roboto	3	width=75	Trade Gothic Next Cond
+Traditional Arabic	amiri	3		Traditional Arabic
+Tw Cen MT	jost	2		TwCenMT-Regular | TwCenMT-Bold | TwCenMT-BoldItalic | TwCenMT-Italic | Tw Cen MT
+Tw Cen MT Condensed	oswald	2		TwCenMT-Condensed | TwCenMT-CondensedBold | Tw Cen MT Condensed | Tw Cen MT Condensed Extra Bold | TwCenMT-CondensedExtraBold
+Univers	arimo	3		Univers
+Univers Condensed	roboto	3	width=80	Univers Condensed
+Urdu Typesetting	noto-nastaliq-urdu	3		Urdu Typesetting
+Verdana Pro	open-sans	2	width=109	Verdana Pro
+Viner Hand ITC	rock-salt	2		Viner Hand ITC | VinerHandITC
+Vivaldi	great-vibes	2		Vivaldii | Vivaldi
+Vladimir Script	kaushan-script	1		Vladimir Script | VladimirScript
+Westminster	orbitron	1		Westminster
+Wide Latin	oi	1		LatinWide | Wide Latin
+Wingdings 2	noto-sans-symbols-2	1		Wingdings2 | Wingdings 2
+Wingdings 3	noto-sans-symbols-2	1		Wingdings3 | Wingdings 3
+David	tinos	3		David
+FrankRuehl	tinos	3		FrankRuehl
+Gisha	open-sans	3		Gisha
+Mangal	poppins	2		Mangal
+Nirmala UI	poppins	2		Nirmala UI | NirmalaUI | NirmalaUI-Bold | Nirmala UI Semilight | NirmalaUI-Semilight
+Apple Color Emoji	noto-color-emoji	2		AppleColorEmoji | Apple Color Emoji
+Apple SD Gothic Neo	noto-sans-cjk	3	region=KR	AppleSDGothicNeo-Regular | AppleSDGothicNeo-Bold | AppleSDGothicNeo-Medium | Apple SD 산돌고딕 Neo | Apple SD Gothic Neo | AppleSDGothicNeo-Thin | AppleSDGothicNeo-UltraLight | AppleSDGothicNeo-Light | AppleSDGothicNeo-SemiBold | AppleSDGothicNeo-ExtraBold | AppleSDGothicNeo-Heavy
+Avenir Next	montserrat	3	width=94	AvenirNext-Regular | AvenirNext-Bold | AvenirNext-DemiBold | Avenir Next | AvenirNext-Italic | AvenirNext-UltraLight | AvenirNext-UltraLightItalic | AvenirNext-Medium | AvenirNext-MediumItalic | AvenirNext-DemiBoldItalic | AvenirNext-BoldItalic | AvenirNext-Heavy | AvenirNext-HeavyItalic
+Bebas Neue	bebas-neue	4		BebasNeue-Regular | BebasNeue | Bebas Neue | BebasNeueBold | Bebas
+Courier	courier-prime	4		Courier | Courier-Bold | Courier-Oblique | Courier-BoldOblique
+Helvetica	arimo	4		Helvetica | Helvetica-Bold | Helvetica-Oblique | Helvetica-Light | Helvetica-LightOblique | Helvetica-BoldOblique
+Helvetica Neue	arimo	3		HelveticaNeue | HelveticaNeue-Bold | HelveticaNeue-Medium | HelveticaNeue-Light | HelveticaNeue-Thin | HelveticaNeue-UltraLight | Helvetica Neue | HelveticaNeueLTStd-Roman | HelveticaNeueLTStd-Bd | HelveticaNeueLTPro-Roman | HelveticaLTStd-Roman | HelveticaNeue-Italic | HelveticaNeue-UltraLightItalic | HelveticaNeue-ThinItalic | HelveticaNeue-LightItalic | HelveticaNeue-MediumItalic | HelveticaNeue-BoldItalic
+Hiragino Kaku Gothic	noto-sans-cjk	3	weights=300:400,600:700,800:900 region=JP	HiraKakuPro-W3 | HiraKakuPro-W6 | HiraKakuProN-W3 | HiraKakuProN-W6 | HiraKakuStd-W8 | HiraKakuStdN-W8 | ヒラギノ角ゴ Pro W3 | ヒラギノ角ゴ ProN W3 | ヒラギノ角ゴ Std W8 | Hiragino Kaku Gothic ProN | Hiragino Kaku Gothic | Hiragino Kaku Gothic Pro | Hiragino Kaku Gothic Std | Hiragino Kaku Gothic StdN
+Hiragino Mincho	zen-old-mincho	3	weights=300:400,600:700	HiraMinPro-W3 | HiraMinPro-W6 | HiraMinProN-W3 | HiraMinProN-W6 | ヒラギノ明朝 Pro W3 | ヒラギノ明朝 ProN W3 | Hiragino Mincho | Hiragino Mincho ProN | Hiragino Mincho Pro
+Hiragino Sans	noto-sans-cjk	3	weights=100:200,200:300,300:400,400:500,500:600,600:700,700:800,800:900,900:900 region=JP	HiraginoSans-W3 | HiraginoSans-W6 | ヒラギノ角ゴシック | Hiragino Sans | HiraginoSans-W0 | HiraginoSans-W1 | HiraginoSans-W2 | HiraginoSans-W4 | HiraginoSans-W5 | HiraginoSans-W7 | HiraginoSans-W8 | HiraginoSans-W9
+Marker Felt	shantell-sans	3	weight=600	MarkerFelt-Wide | Marker Felt
+NanumGothic	nanum-gothic	4		NanumGothic | NanumGothicBold | NanumGothicExtraBold | 나눔고딕 | Nanum Gothic
+NanumMyeongjo	nanum-myeongjo	4		NanumMyeongjo | NanumMyeongjoBold | NanumMyeongjoExtraBold | 나눔명조 | Nanum Myeongjo
+Palatino	lora	3		Palatino-Roman | Palatino-Bold | Palatino-Italic | Palatino-BoldItalic | Palatino
+PingFang, China	noto-sans-cjk	3	region=CN	PingFangSC-Regular | PingFangSC-Semibold | PingFang SC | 苹方-简 | PingFangSC-Ultralight | PingFangSC-Thin | PingFangSC-Light | PingFangSC-Medium
+PingFang, Taiwan	noto-sans-cjk	3	region=TW	PingFangTC-Regular | PingFang TC | 蘋方-繁 | PingFangTC-Ultralight | PingFangTC-Thin | PingFangTC-Light | PingFangTC-Medium | PingFangTC-Semibold
+PingFang, Hong Kong	noto-sans-cjk	3	region=HK	PingFangHK-Regular | PingFang HK | PingFang MO | 蘋方-港 | PingFangHK-Ultralight | PingFangHK-Thin | PingFangHK-Light | PingFangHK-Medium | PingFangHK-Semibold | PingFangMO-Regular | PingFangMO-Ultralight | PingFangMO-Thin | PingFangMO-Light | PingFangMO-Medium | PingFangMO-Semibold
+Proxima Nova	montserrat	3	width=91	ProximaNova-Regular | ProximaNova-Extrabld | ProximaNova-Light | ProximaNova-Medium | Proxima Nova | ProximaNova-Bold | ProximaNova-Semibold | ProximaNova-Black | Proxima Nova Rg
+Songti SC	noto-serif-cjk	3	region=CN	STSongti-SC-Regular | STSongti-SC-Bold | STSongti-SC-Light | 宋体-简 | Songti SC | STSongti-SC-Black
+Songti TC	noto-serif-cjk	3	region=TW	STSongti-TC-Regular | STSongti-TC-Bold | 宋體-繁 | Songti TC | STSongti-TC-Light
+Times	tinos	4		Times-Roman | Times-Bold | Times-BoldItalic | Times-Italic | Times
+American Typewriter	courier-prime	2		AmericanTypewriter | AmericanTypewriter-Bold | AmericanTypewriter-Condensed | American Typewriter | AmericanTypewriter-Light | AmericanTypewriter-Semibold | AmericanTypewriter-CondensedLight | AmericanTypewriter-CondensedBold
+Apple Chancery	charm	2		Apple-Chancery | Apple Chancery
+Avenir	montserrat	3	width=94	Avenir-Book | Avenir-Roman | Avenir-Heavy | Avenir-Black | Avenir | AvenirLTStd-Book | AvenirLTStd-Heavy | AvenirLTStd-Black | Avenir-BookOblique | Avenir-Oblique | Avenir-Light | Avenir-LightOblique | Avenir-Medium | Avenir-MediumOblique | Avenir-HeavyOblique | Avenir-BlackOblique
+Baskerville	eb-garamond	2		Baskerville | Baskerville-Bold | Baskerville-SemiBold | Baskerville-Italic | Baskerville-SemiBoldItalic | Baskerville-BoldItalic
+BiauKai	lxgw-wenkai-gb-lite	2		BiauKaiTC-Regular | BiauKaiHK-Regular | BiauKaiHK | BiauKaiTC
+BM DoHyeon OTF	do-hyeon	4		BMDoHyeon-OTF | 배달의민족 도현 | BM DoHyeon OTF | BM Dohyeon
+BM HANNA 11yrs old OTF	do-hyeon	2		BMHANNA11yrsoldOTF | 배달의민족 한나는 열한살 | BM HANNA 11yrs old OTF | BM Hanna 11yrs Old
+BM JUA OTF	jua	4		BMJUAOTF | 배달의민족 주아 | BM JUA OTF | BM Jua
+Bodoni 72	playfair-display	2	features=lnum	BodoniSvtyTwoITCTT-Book | BodoniSvtyTwoITCTT-Bold | BodoniSvtyTwoITCTT-BookIta | Bodoni 72
+Bradley Hand	caveat	2		BradleyHandITCTT-Bold | Bradley Hand
+Chalkboard	comic-neue	3		Chalkboard | Chalkboard-Bold
+Chalkboard SE	comic-neue	3		ChalkboardSE-Regular | ChalkboardSE-Bold | ChalkboardSE-Light | Chalkboard SE
+Chalkduster	fredericka-the-great	1		Chalkduster
+Copperplate	copperplate-cc	3		Copperplate | Copperplate-Bold | Copperplate-Light
+Didot	playfair-display	2	features=lnum	Didot | Didot-Bold | Didot-Italic
+DIN Alternate	roboto	2		DINAlternate-Bold | DIN Alternate
+DIN Condensed	oswald	2		DINCondensed-Bold | DIN Condensed
+Geeza Pro	vazirmatn	2		GeezaPro | GeezaPro-Bold | Geeza Pro
+Gill Sans	open-sans	2		GillSans | GillSans-Bold | GillSans-BoldItalic | GillSans-Italic | Gill Sans | GillSans-Light | GillSans-LightItalic | GillSans-SemiBold | GillSans-SemiBoldItalic
+Hannotate SC	lxgw-marker-gothic	2		HannotateSC-W5 | HannotateSC-W7 | 手札体-简 | Hannotate SC
+Hannotate TC	lxgw-marker-gothic	2		HannotateTC-W5 | HannotateTC-W7 | 手札體-繁 | Hannotate TC
+HanziPen SC	lxgw-wenkai-gb-lite	2	weights=300:400,500:700	HanziPenSC-W3 | HanziPenSC-W5 | 翩翩体-简 | HanziPen SC
+HanziPen TC	lxgw-wenkai-gb-lite	2	weights=300:400,500:700	HanziPenTC-W3 | HanziPenTC-W5 | 翩翩體-繁 | HanziPen TC
+HeadLineA	black-han-sans	2		JCHEadA | 헤드라인A | HeadLineA
+Heiti SC	noto-sans-cjk	3	region=CN	STHeitiSC-Medium | 黑体-简 | Heiti SC
+Heiti TC	noto-sans-cjk	3	region=TW	STHeitiTC-Light | STHeitiTC-Medium | 黑體-繁 | Heiti TC
+Hiragino Maru Gothic	zen-maru-gothic	3	weights=300:400,400:500,600:700	HiraMaruPro-W4 | HiraMaruProN-W4 | ヒラギノ丸ゴ Pro W4 | ヒラギノ丸ゴ ProN W4 | Hiragino Maru Gothic | Hiragino Maru Gothic ProN | Hiragino Maru Gothic Pro
+Hiragino Sans GB	noto-sans-cjk	3	weights=300:400,600:700 region=CN	HiraginoSansGB-W3 | HiraginoSansGB-W6 | 冬青黑体简体中文 | Hiragino Sans GB
+Hoefler Text	eb-garamond	2		HoeflerText-Ornaments | Hoefler Text | HoeflerText-Regular | HoeflerText-Italic | HoeflerText-Black | HoeflerText-BlackItalic
+Kaiti SC	lxgw-wenkai-gb-lite	2		STKaitiSC-Regular | STKaitiSC-Bold | 楷体-简 | Kaiti SC | STKaitiSC-Black
+Kaiti TC	lxgw-wenkai-gb-lite	2		STKaitiTC-Regular | STKaitiTC-Bold | 楷體-繁 | Kaiti TC | STKaitiTC-Black
+Klee	lxgw-wenkai-gb-lite	3		Klee-Medium | Klee-Demibold | クレー | Klee
+LiHei Pro	noto-sans-cjk	3	region=TW	LiHeiPro | 儷黑 Pro | LiHei Pro
+Lucida Grande	open-sans	3	width=105	LucidaGrande | LucidaGrande-Bold | Lucida Grande
+Menlo	jetbrains-mono	3		Menlo-Regular | Menlo-Bold | Menlo | Menlo-Italic | Menlo-BoldItalic
+Nanum Brush Script	nanum-pen-script	2		NanumBrush | 나눔손글씨 붓 | Nanum Brush Script
+Nanum Pen Script	nanum-pen-script	4		NanumPen | 나눔손글씨 펜 | Nanum Pen Script | Nanum Pen | NanumPen-Regular | 나눔손글씨펜-Regular
+Noteworthy	pangolin	2		Noteworthy-Light | Noteworthy-Bold | Noteworthy
+Optima	marcellus	2		Optima-Regular | Optima-Bold | Optima-ExtraBlack | Optima | Optima-Italic | Optima-BoldItalic
+SignPainter-HouseScript	pattaya	2		SignPainter-HouseScript | SignPainter | SignPainter-HouseScriptSemibold
+Snell Roundhand	pinyon-script	3		SnellRoundhand | SnellRoundhand-Bold | SnellRoundhand-Black | Snell Roundhand
+STHeiti	noto-sans-cjk	3	region=CN	STHeiti | 华文黑体 | STHeiti-Light
+Sukhumvit Set	kanit	2		SukhumvitSet-Medium | SukhumvitSet-Bold | SukhumvitSet-Light | SukhumvitSet-SemiBold | Sukhumvit Set | SukhumvitSet-Text | SukhumvitSet-Thin
+Thonburi	sarabun	3		Thonburi | Thonburi-Bold | Thonburi-Light
+Tsukushi A Round Gothic	zen-maru-gothic	3		TsukuARdGothic-Regular | TsukuARdGothic-Bold | 筑紫A丸ゴシック | Tsukushi A Round Gothic
+Tsukushi B Round Gothic	zen-maru-gothic	3		TsukuBRdGothic-Regular | TsukuBRdGothic-Bold | 筑紫B丸ゴシック | Tsukushi B Round Gothic
+Wawati SC	zcool-kuaile	2		DFWaWaSC-W5 | 娃娃体-简 | Wawati SC
+Wawati TC	lxgw-marker-gothic	2		DFWaWaTC-W5 | 娃娃體-繁 | Wawati TC
+Xingkai SC	zhi-mang-xing	2		STXingkaiSC-Light | STXingkaiSC-Bold | 行楷-简 | Xingkai SC
+Yuanti SC	chillroundf	3		STYuanti-SC-Regular | STYuanti-SC-Bold | 圆体-简 | Yuanti SC | STYuanti-SC-Light
+Yuanti TC	chillroundf	3		STYuanti-TC-Regular | STYuanti-TC-Bold | 圓體-繁 | Yuanti TC | STYuanti-TC-Light
+YuGothic	noto-sans-cjk	3	region=JP	YuGo-Medium | YuGo-Bold | 游ゴシック体 | YuGothic
+YuMincho	zen-old-mincho	3		YuMin-Medium | YuMin-Demibold | YuMin-Extrabold | 游明朝体 | 游明朝体+36ポかな | YuMincho | YuMincho +36p Kana | YuMin_36pKn-Medium | YuMin_36pKn-Demibold | YuMin_36pKn-Extrabold
+Yuppy SC	lxgw-marker-gothic	2		YuppySC-Regular | 雅痞-简 | Yuppy SC
+Yuppy TC	lxgw-marker-gothic	2		YuppyTC-Regular | 雅痞-繁 | Yuppy TC
+Zapfino	pinyon-script	2		Zapfino
+Academy Engraved LET	cinzel	2		AcademyEngravedLetPlain | Academy Engraved LET
+Al Nile	amiri	2		Al Nile | AlNile | AlNile-Bold
+Apple LiGothic	noto-sans-cjk	3	weight=500 region=TW	LiGothicMed | 蘋果儷中黑 | Apple LiGothic
+Apple LiSung	noto-serif-cjk	3	weight=300 region=TW	LiSungLight | 蘋果儷細宋 | Apple LiSung
+Apple Symbols	noto-sans-symbols-2	2		AppleSymbols | Apple Symbols
+AppleGothic	noto-sans-cjk	3	region=KR	AppleGothic | 애플고딕
+AppleMyungjo	nanum-myeongjo	3		AppleMyungjo | 애플명조
+Athelas	lora	2		Athelas | Athelas-Bold | Athelas-BoldItalic | Athelas-Italic | Athelas-Regular
+Ayuthaya	sarabun	2		Ayuthaya
+Bai Jamjuree	chakra-petch	2		BaiJamjuree-Regular | BaiJamjuree-ExtraLight | BaiJamjuree-Light | BaiJamjuree-Medium | Bai Jamjuree | BaiJamjuree-ExtraLightItalic | BaiJamjuree-LightItalic | BaiJamjuree-Italic | BaiJamjuree-MediumItalic | BaiJamjuree-SemiBold | BaiJamjuree-SemiBoldItalic | BaiJamjuree-Bold | BaiJamjuree-BoldItalic
+Baloo 2	fredoka	2		Baloo2-Regular | Baloo2-ExtraBold | Baloo2-Medium | Baloo2-SemiBold | Baloo 2 | Baloo2-Bold
+Bank Gothic	chakra-petch	2		BankGothic-Medium | BankGothic-Light | Bank Gothic
+Baoli SC	lxgw-wenkai-gb-lite	1		STBaoliSC-Regular | 报隶-简 | Baoli SC
+Baoli TC	lxgw-wenkai-gb-lite	1		STBaoliTC-Regular | 報隸-繁 | Baoli TC
+Big Caslon	eb-garamond	2		BigCaslon-Medium | Big Caslon
+BIZ UDMincho	zen-old-mincho	3		BIZUDMincho-Regular | BIZUDPMincho-Regular | BIZ UD明朝 | BIZ UDMincho | BIZUDMincho-Bold | BIZ UDPMincho | BIZUDPMincho-Bold
+BM HANNA Air OTF	do-hyeon	2		BM HANNA Air OTF | BM Hanna Air | BMHANNAAirOTF
+BM HANNA Pro OTF	do-hyeon	2		BM HANNA Pro OTF | BM Hanna Pro | BMHANNAProOTF
+BM KIRANGHAERANG OTF	single-day	2		BM KIRANGHAERANG OTF | BM Kirang Haerang | BMKIRANGHAERANG-OTF
+BM YEONSUNG OTF	east-sea-dokdo	2		BM YEONSUNG OTF | BM Yeonsung | BMYEONSUNG-OTF
+Bodoni 72 Oldstyle	playfair-display	2		BodoniSvtyTwoOSITCTT-Book | BodoniSvtyTwoOSITCTT-Bold | Bodoni 72 Oldstyle | BodoniSvtyTwoOSITCTT-BookIt
+Bodoni 72 Smallcaps	playfair-display	2		BodoniSvtyTwoSCITCTT-Book | Bodoni 72 Smallcaps
+Brush Script	kaushan-script	2		Brush Script
+Canela	instrument-serif	2		Canela-Regular | Canela-Bold | Canela-BoldItalic | Canela-RegularItalic | Canela
+Chakra Petch	chakra-petch	4		ChakraPetch-Regular | ChakraPetch-Light | ChakraPetch-Medium | Chakra Petch | ChakraPetch-LightItalic | ChakraPetch-Italic | ChakraPetch-MediumItalic | ChakraPetch-SemiBold | ChakraPetch-SemiBoldItalic | ChakraPetch-Bold | ChakraPetch-BoldItalic
+Charm	charm	4		Charm-Regular | Charm-Bold | Charm
+Charter	caladea	2		Charter-Roman | Charter-Bold | Charter-Black | Charter | Charter-Italic | Charter-BoldItalic | Charter-BlackItalic
+Cochin	eb-garamond	2		Cochin | Cochin-Bold | Cochin-Italic | Cochin-BoldItalic
+DecoType Naskh	amiri	3		DecoTypeNaskh | DecoType Naskh
+Druk	anton	3		Druk-Bold | Druk-Heavy | Druk-Medium | Druk-Super | Druk
+Druk Wide	unbounded	2	weight=900	DrukWide-Bold | DrukWide-BoldItalic | DrukWide-MediumItalic | Druk Wide
+Galvji	open-sans	2		Galvji-BoldOblique | Galvji-Oblique | Galvji | Galvji-Bold
+Geneva	arimo	2		Geneva
+Graphik	roboto	3		Graphik-Medium | Graphik-Regular | Graphik-Bold | Graphik-BoldItalic | Graphik
+GungSeo	gungsuh	4		JCkg | GungSeo
+Herculanum	cinzel	1		Herculanum
+Iowan Old Style	lora	2		IowanOldStyle-Black | IowanOldStyle-Roman | IowanOldStyle-Bold | IowanOldStyle-BlackItalic | Iowan Old Style | IowanOldStyle-BoldItalic | IowanOldStyle-Italic | IowanOldStyle-Titling
+Kohinoor Devanagari	poppins	2		KohinoorDevanagari-Medium | KohinoorDevanagari-Bold | Kohinoor Devanagari | KohinoorDevanagari-Regular | KohinoorDevanagari-Light | KohinoorDevanagari-Semibold
+Krungthep	kanit	2		Krungthep
+KufiStandardGK	noto-kufi-arabic	3		KufiStandardGK
+Lantinghei SC	noto-sans-cjk	3	region=CN	FZLTXHK--GBK1-0 | FZLTZHK--GBK1-0 | 兰亭黑-简 | Lantinghei SC | FZLTTHK--GBK1-0
+Lantinghei TC	noto-sans-cjk	3	region=TW	FZLTXHB--B51-0 | FZLTZHB--B51-0 | 蘭亭黑-繁 | Lantinghei TC | FZLTTHB--B51-0
+Libian SC	lxgw-wenkai-gb-lite	1		STLibianSC-Regular | 隶变-简 | Libian SC
+Libian TC	lxgw-wenkai-gb-lite	1		STLibianTC-Regular | 隸變-繁 | Libian TC
+LingWai SC	zhi-mang-xing	1		MLingWaiMedium-SC | 凌慧体-简 | LingWai SC
+LingWai TC	lxgw-wenkai-gb-lite	1		MLingWaiMedium-TC | 凌慧體-繁 | LingWai TC
+LiSong Pro	noto-serif-cjk	3	weight=300 region=TW	LiSongPro | 儷宋 Pro | LiSong Pro
+Luminari	uncial-antiqua	2		Luminari-Regular | Luminari
+Mali	mali	4		Mali-Regular | Mali-ExtraLight | Mali-Light | Mali-Medium | Mali | Mali-ExtraLightItalic | Mali-LightItalic | Mali-Italic | Mali-MediumItalic | Mali-SemiBold | Mali-SemiBoldItalic | Mali-Bold | Mali-BoldItalic
+Monaco	jetbrains-mono	3		Monaco
+Myriad Arabic	vazirmatn	2		MyriadArabic-Regular | MyriadArabic-Black | MyriadArabic-Light | MyriadArabic-Semibold | Myriad Arabic | MyriadArabic-Bold
+Noto Nastaliq Urdu	noto-nastaliq-urdu	4		Noto Nastaliq Urdu | NotoNastaliqUrdu | NotoNastaliqUrdu-Bold | NotoNastaliqUrdu-Regular | NotoNastaliqUrdu-Medium | NotoNastaliqUrdu-SemiBold
+Osaka	noto-sans-cjk	3	region=JP	Osaka | Osaka-Mono
+Party LET	dancing-script	1		PartyLetPlain | Party LET
+PCMyungjo	nanum-myeongjo	3		JCsmPC | PC명조 | PCMyungjo
+Phosphate	anton	1		Phosphate-Inline | Phosphate-Solid | Phosphate
+PilGi	nanum-pen-script	2		JCfg | 필기체 | PilGi
+PT Sans	open-sans	3	width=94	PTSans-Regular | PTSans-Bold | PTSans-BoldItalic | PTSans-Italic | PT Sans
+PT Serif	lora	2		PTSerif-Regular | PTSerif-Bold | PTSerif-BoldItalic | PTSerif-Italic | PT Serif
+Sarabun	sarabun	4		Sarabun-Regular | Sarabun-ExtraBold | Sarabun-ExtraLight | Sarabun-Light | Sarabun | Sarabun-Thin | Sarabun-ThinItalic | Sarabun-ExtraLightItalic | Sarabun-LightItalic | Sarabun-Italic | Sarabun-Medium | Sarabun-MediumItalic | Sarabun-SemiBold | Sarabun-SemiBoldItalic | Sarabun-Bold | Sarabun-BoldItalic | Sarabun-ExtraBoldItalic
+Sathu	sarabun	2		Sathu
+Savoye	great-vibes	2		SavoyeLetPlain | Savoye | Savoye LET
+Seravek	open-sans	3		Seravek | Seravek-Bold | Seravek-BoldItalic | Seravek-ExtraLight | Seravek-ExtraLightItalic | Seravek-Italic | Seravek-Light | Seravek-LightItalic | Seravek-Medium | Seravek-MediumItalic
+Silom	kanit	2		Silom
+SimSong	noto-serif-cjk	3	weight=300 region=CN	SimSong-Regular | SimSong-Bold | SimSong
+Skia	marcellus	2		Skia-Regular | Skia | Skia-Regular_Light | Skia-Regular_Bold | Skia-Regular_Black | Skia-Regular_Extended | Skia-Regular_Light-Extended | Skia-Regular_Black-Extended | Skia-Regular_Condensed | Skia-Regular_Light-Condensed | Skia-Regular_Black-Condensed
+Superclarendon	alfa-slab-one	2		Superclarendon | Superclarendon-Black | Superclarendon-BlackItalic | Superclarendon-Bold | Superclarendon-BoldItalic | Superclarendon-Italic | Superclarendon-Light | Superclarendon-LightItalic | Superclarendon-Regular
+Toppan Bunkyu Gothic	noto-sans-cjk	3	region=JP	ToppanBunkyuGothicPr6N-DB | ToppanBunkyuGothicPr6N-Regular | Toppan Bunkyu Gothic
+Toppan Bunkyu Midashi Gothic	noto-sans-cjk	3	weight=900 region=JP	ToppanBunkyuMidashiGothicStdN-ExtraBold | Toppan Bunkyu Midashi Gothic
+Toppan Bunkyu Midashi Mincho	zen-old-mincho	2	thicken	ToppanBunkyuMidashiMinchoStdN-ExtraBold | Toppan Bunkyu Midashi Mincho
+Toppan Bunkyu Mincho	zen-old-mincho	3		ToppanBunkyuMinchoPr6N-Regular | Toppan Bunkyu Mincho
+Trattatello	uncial-antiqua	1		Trattatello
+Weibei SC	lxgw-wenkai-gb-lite	1		Weibei-SC-Bold | 魏碑-简 | Weibei SC | WeibeiSC-Bold
+Weibei TC	yuji-boku	1		Weibei-TC-Bold | 魏碑-繁 | Weibei TC | WeibeiTC-Bold
+Xingkai TC	bakudai	2		STXingkaiTC-Light | STXingkaiTC-Bold | 行楷-繁 | Xingkai TC
+YuKyokasho	lxgw-wenkai-gb-lite	2		YuKyo-Medium | YuKyo-Bold | YuKyo_Yoko-Medium | 游教科書体 | YuKyokasho | YuKyokasho Yoko | YuKyo_Yoko-Bold
+Zapf Dingbats	noto-sans-symbols-2	2		ZapfDingbatsITC | Zapf Dingbats
+Al Bayan	amiri	2		Al Bayan | AlBayan | AlBayan-Bold
+Arial Hebrew	arimo	3		Arial Hebrew | ArialHebrew | ArialHebrew-Light | ArialHebrew-Bold
+Baghdad	amiri	2		Baghdad
+Damascus	amiri	2		Damascus | DamascusLight | DamascusMedium | DamascusSemiBold | DamascusBold
+Futura PT	jost	3		FuturaPT-Book | FuturaPT-Medium | FuturaPT-Bold | FuturaPT-Heavy | Futura PT
+Gotham	montserrat	3	size=95	Gotham-Book | Gotham-Bold | Gotham-Medium | Gotham-Black | GothamBook | GothamPro | Gotham
+Kozuka Gothic	noto-sans-cjk	3	region=JP	KozGoPr6N-Regular | KozGoPr6N-Medium | KozGoPr6N-Bold | KozGoPr6N-Heavy | KozGoPro-Regular | KozGoStd-Regular | 小塚ゴシック Pr6N | 小塚ゴシック Pro | Kozuka Gothic
+Kozuka Mincho	zen-old-mincho	3		KozMinPr6N-Regular | KozMinPr6N-Bold | KozMinPr6N-Heavy | KozMinPro-Regular | KozMinStd-Regular | KozMinProVI-Regular | 小塚明朝 Pr6N | 小塚明朝 Pro | Kozuka Mincho
+Lato	carlito	3	size=110	Lato-Regular | Lato-Bold | Lato-Black | Lato-Light | Lato | Lato-Thin | Lato-ThinItalic | Lato-ExtraLight | Lato-ExtraLightItalic | Lato-LightItalic | Lato-Italic | Lato-Medium | Lato-MediumItalic | Lato-SemiBold | Lato-SemiBoldItalic | Lato-BoldItalic | Lato-ExtraBold | Lato-ExtraBoldItalic | Lato-BlackItalic
+Minion Pro	eb-garamond	3		MinionPro-Regular | MinionPro-Bold | MinionPro-Semibold | MinionPro-Medium | MinionPro-It | Minion Pro
+Myriad Pro	open-sans	3	size=90	MyriadPro-Regular | MyriadPro-Bold | MyriadPro-Semibold | MyriadPro-Light | MyriadPro-Black | MyriadPro-Cond | MyriadPro-BoldCond | Myriad Pro
+Source Han Sans, Noto Sans CJK, Japan	noto-sans-cjk	4	region=JP	SourceHanSans-Regular | SourceHanSansJP-Regular | SourceHanSansJP-Bold | NotoSansCJKjp-Regular | NotoSansJP-Regular | 源ノ角ゴシック | 源ノ角ゴシック JP | Noto Sans JP | NotoSansJP-Thin | NotoSansJP-ExtraLight | NotoSansJP-Light | NotoSansJP-Medium | NotoSansJP-SemiBold | NotoSansJP-Bold | NotoSansJP-ExtraBold | NotoSansJP-Black | Noto Sans CJK JP | NotoSansCJKjp-Thin | NotoSansCJKjp-Light | NotoSansCJKjp-DemiLight | NotoSansCJKjp-Medium | NotoSansCJKjp-Bold | NotoSansCJKjp-Black | Source Han Sans | SourceHanSans-ExtraLight | SourceHanSans-Light | SourceHanSans-Normal | SourceHanSans-Medium | SourceHanSans-Bold | SourceHanSans-Heavy | Source Han Sans JP | SourceHanSansJP-ExtraLight | SourceHanSansJP-Light | SourceHanSansJP-Normal | SourceHanSansJP-Medium | SourceHanSansJP-Heavy
+Source Han Sans, Noto Sans CJK, China	noto-sans-cjk	4	region=CN	SourceHanSansSC-Regular | SourceHanSansCN-Regular | NotoSansCJKsc-Regular | NotoSansSC-Regular | 思源黑体 | 思源黑体 CN | Noto Sans SC | NotoSansSC-Thin | NotoSansSC-ExtraLight | NotoSansSC-Light | NotoSansSC-Medium | NotoSansSC-SemiBold | NotoSansSC-Bold | NotoSansSC-ExtraBold | NotoSansSC-Black | Noto Sans CJK SC | NotoSansCJKsc-Thin | NotoSansCJKsc-Light | NotoSansCJKsc-DemiLight | NotoSansCJKsc-Medium | NotoSansCJKsc-Bold | NotoSansCJKsc-Black | Source Han Sans SC | SourceHanSansSC-ExtraLight | SourceHanSansSC-Light | SourceHanSansSC-Normal | SourceHanSansSC-Medium | SourceHanSansSC-Bold | SourceHanSansSC-Heavy | Source Han Sans CN | SourceHanSansCN-ExtraLight | SourceHanSansCN-Light | SourceHanSansCN-Normal | SourceHanSansCN-Medium | SourceHanSansCN-Bold | SourceHanSansCN-Heavy
+Source Han Sans, Noto Sans CJK, Taiwan	noto-sans-cjk	4	region=TW	SourceHanSansTW-Regular | NotoSansTC-Regular | 思源黑體 | 思源黑體 TW | Noto Sans TC | NotoSansTC-Thin | NotoSansTC-ExtraLight | NotoSansTC-Light | NotoSansTC-Medium | NotoSansTC-SemiBold | NotoSansTC-Bold | NotoSansTC-ExtraBold | NotoSansTC-Black | Noto Sans CJK TC | NotoSansCJKtc-Thin | NotoSansCJKtc-Light | NotoSansCJKtc-DemiLight | NotoSansCJKtc-Regular | NotoSansCJKtc-Medium | NotoSansCJKtc-Bold | NotoSansCJKtc-Black | Source Han Sans TC | SourceHanSansTC-ExtraLight | SourceHanSansTC-Light | SourceHanSansTC-Normal | SourceHanSansTC-Regular | SourceHanSansTC-Medium | SourceHanSansTC-Bold | SourceHanSansTC-Heavy | Source Han Sans TW | SourceHanSansTW-ExtraLight | SourceHanSansTW-Light | SourceHanSansTW-Normal | SourceHanSansTW-Medium | SourceHanSansTW-Bold | SourceHanSansTW-Heavy
+Source Han Sans, Noto Sans CJK, Korea	noto-sans-cjk	4	region=KR	SourceHanSansK-Regular | SourceHanSansKR-Regular | NotoSansKR-Regular | 본고딕 | Noto Sans KR | NotoSansKR-Thin | NotoSansKR-ExtraLight | NotoSansKR-Light | NotoSansKR-Medium | NotoSansKR-SemiBold | NotoSansKR-Bold | NotoSansKR-ExtraBold | NotoSansKR-Black | Noto Sans CJK KR | NotoSansCJKkr-Thin | NotoSansCJKkr-Light | NotoSansCJKkr-DemiLight | NotoSansCJKkr-Regular | NotoSansCJKkr-Medium | NotoSansCJKkr-Bold | NotoSansCJKkr-Black | Source Han Sans K | SourceHanSansK-ExtraLight | SourceHanSansK-Light | SourceHanSansK-Normal | SourceHanSansK-Medium | SourceHanSansK-Bold | SourceHanSansK-Heavy | 본고딕 KR | Source Han Sans KR
+Source Han Sans, Noto Sans CJK, Hong Kong	noto-sans-cjk	4	region=HK	Noto Sans HK | NotoSansHK-Thin | NotoSansHK-ExtraLight | NotoSansHK-Light | NotoSansHK-Regular | NotoSansHK-Medium | NotoSansHK-SemiBold | NotoSansHK-Bold | NotoSansHK-ExtraBold | NotoSansHK-Black | Noto Sans CJK HK | NotoSansCJKhk-Thin | NotoSansCJKhk-Light | NotoSansCJKhk-DemiLight | NotoSansCJKhk-Regular | NotoSansCJKhk-Medium | NotoSansCJKhk-Bold | NotoSansCJKhk-Black
+Source Han Serif, Noto Serif CJK, China	noto-serif-cjk	4	region=CN	SourceHanSerifSC-Regular | SourceHanSerifCN-Regular | NotoSerifSC-Regular | 思源宋体 | 思源宋体 CN | NotoSerifCJKsc-Regular | Noto Serif SC | NotoSerifSC-ExtraLight | NotoSerifSC-Light | NotoSerifSC-Medium | NotoSerifSC-SemiBold | NotoSerifSC-Bold | NotoSerifSC-ExtraBold | NotoSerifSC-Black | Noto Serif CJK SC | NotoSerifCJKsc-ExtraLight | NotoSerifCJKsc-Light | NotoSerifCJKsc-Medium | NotoSerifCJKsc-SemiBold | NotoSerifCJKsc-Bold | NotoSerifCJKsc-Black | Source Han Serif SC | SourceHanSerifSC-ExtraLight | SourceHanSerifSC-Light | SourceHanSerifSC-Medium | SourceHanSerifSC-SemiBold | SourceHanSerifSC-Bold | SourceHanSerifSC-Heavy | Source Han Serif CN | SourceHanSerifCN-ExtraLight | SourceHanSerifCN-Light | SourceHanSerifCN-Medium | SourceHanSerifCN-SemiBold | SourceHanSerifCN-Bold | SourceHanSerifCN-Heavy
+Source Han Serif, Noto Serif CJK, Taiwan	noto-serif-cjk	4	region=TW	SourceHanSerifTW-Regular | 思源宋體 | 思源宋體 TW | NotoSerifCJKtc-Regular | NotoSerifTC-Regular | Noto Serif TC | NotoSerifTC-ExtraLight | NotoSerifTC-Light | NotoSerifTC-Medium | NotoSerifTC-SemiBold | NotoSerifTC-Bold | NotoSerifTC-ExtraBold | NotoSerifTC-Black | Noto Serif CJK TC | NotoSerifCJKtc-ExtraLight | NotoSerifCJKtc-Light | NotoSerifCJKtc-Medium | NotoSerifCJKtc-SemiBold | NotoSerifCJKtc-Bold | NotoSerifCJKtc-Black | Source Han Serif TC | SourceHanSerifTC-ExtraLight | SourceHanSerifTC-Light | SourceHanSerifTC-Regular | SourceHanSerifTC-Medium | SourceHanSerifTC-SemiBold | SourceHanSerifTC-Bold | SourceHanSerifTC-Heavy | Source Han Serif TW | SourceHanSerifTW-ExtraLight | SourceHanSerifTW-Light | SourceHanSerifTW-Medium | SourceHanSerifTW-SemiBold | SourceHanSerifTW-Bold | SourceHanSerifTW-Heavy
+Source Han Serif, Noto Serif CJK, Hong Kong	noto-serif-cjk	4	region=HK	Noto Serif HK | NotoSerifHK-ExtraLight | NotoSerifHK-Light | NotoSerifHK-Regular | NotoSerifHK-Medium | NotoSerifHK-SemiBold | NotoSerifHK-Bold | NotoSerifHK-ExtraBold | NotoSerifHK-Black | Noto Serif CJK HK | NotoSerifCJKhk-ExtraLight | NotoSerifCJKhk-Light | NotoSerifCJKhk-Regular | NotoSerifCJKhk-Medium | NotoSerifCJKhk-SemiBold | NotoSerifCJKhk-Bold | NotoSerifCJKhk-Black
+Trajan Pro	cinzel	3		TrajanPro-Regular | TrajanPro-Bold | Trajan Pro 3 | TrajanPro3-Regular | Trajan Pro
+Acumin	roboto	3		AcuminPro-Regular | AcuminPro-Bold | AcuminProCond-Bold | AcuminProExtraCond-Bold | Acumin
+Adobe Caslon Pro	eb-garamond	2		ACaslonPro-Regular | ACaslonPro-Bold | ACaslonPro-Semibold | ACaslonPro-Italic | Adobe Caslon Pro
+Adobe Fan Heiti Std	noto-sans-cjk	3	weight=700 region=TW	AdobeFanHeitiStd-Bold | Adobe 繁黑體 Std B | Adobe Fan Heiti Std
+Adobe Garamond Pro	eb-garamond	3		AGaramondPro-Regular | AGaramondPro-Bold | AGaramondPro-Semibold | AGaramondPro-Italic | Adobe Garamond Pro
+Adobe Gothic Std	noto-sans-cjk	3	weight=700 region=KR	AdobeGothicStd-Bold | AdobeGothicStd-Light | Adobe 고딕 Std B | Adobe Gothic Std
+Adobe Heiti Std	noto-sans-cjk	3	region=CN	AdobeHeitiStd-Regular | Adobe 黑体 Std | Adobe Heiti Std
+Adobe Kaiti Std	lxgw-wenkai-gb-lite	2		AdobeKaitiStd-Regular | Adobe 楷体 Std | Adobe Kaiti Std
+Adobe Ming Std	noto-serif-cjk	3	weight=300 region=TW	AdobeMingStd-Light | Adobe 明體 Std | Adobe Ming Std
+Adobe Myungjo Std	nanum-myeongjo	3		AdobeMyungjoStd-Medium | Adobe 명조 Std M | Adobe Myungjo Std
+Adobe Song Std	noto-serif-cjk	3	weight=300 region=CN	AdobeSongStd-Light | Adobe 宋体 Std | Adobe Song Std
+Baskerville (URW, Adobe Fonts)	eb-garamond	2		BaskervilleURW-Reg | BaskervilleURW-Bol
+Bickham Script Pro	pinyon-script	2		BickhamScriptPro-Regular | BickhamScriptPro-Bold | Bickham Script Pro
+Brandon Grotesque	jost	2		BrandonGrotesque-Regular | BrandonGrotesque-Bold | BrandonGrotesque-Medium | Brandon Grotesque
+Brush Script Std	kaushan-script	2		BrushScriptStd | Brush Script Std
+Cooper Black Std	fraunces	3	weight=900 SOFT=100 opsz=9	CooperBlackStd | CooperBlackStd-Italic | Cooper Black Std
+FF DIN	roboto	2		DINPro-Regular | DINPro-Bold | DINPro-Medium | DINPro-Black | DINOT | DINOT-Bold | DINOT-CondBold | FF DIN
+Franklin Gothic (ITC and URW)	arimo	2		ITCFranklinGothicStd-Book | ITCFranklinGothicStd-Hvy | FranklinGothicURW-Boo | FranklinGothicURW-Hea
+Hobo Std	pangolin	1		HoboStd | Hobo Std
+ITC American Typewriter	courier-prime	2		ITCAmericanTypewriterStd-Md | AmericanTypewriterStd-Med | ITC American Typewriter
+ITC Avant Garde Gothic	poppins	2		ITCAvantGardeStd-Bk | ITCAvantGardeStd-Bold | ITCAvantGardePro-Bk | AvantGarde-Book | AvantGarde-Demi | ITCAvantGardeGothic | ITC Avant Garde Gothic
+ITC Benguiat	fraunces	1		ITCBenguiatStd-Book | ITCBenguiatStd-Bold | Benguiat-Bold | ITC Benguiat
+Linotype Didot	playfair-display	2	features=lnum	LinotypeDidot-Roman | LinotypeDidot-Bold | Linotype Didot
+Lithos Pro	marcellus	1		LithosPro-Regular | LithosPro-Black | LithosPro-Bold | LithosPro-Light | Lithos Pro
+Museo	nunito	1		Museo-500 | Museo-700 | Museo-300 | Museo
+Museo Sans	nunito	2		MuseoSans-500 | MuseoSans-700 | MuseoSans-300 | MuseoSans-900 | Museo Sans
+Neue Haas Grotesk	arimo	3		NHaasGroteskDSPro-75Bd | NHaasGroteskDSPro-65Md | Neue Haas Grotesk
+Rosewood Std	sancreek	2		RosewoodStd-Regular | RosewoodStd-Fill | Rosewood Std
+Sofia Pro	poppins	3		SofiaPro | SofiaPro-Bold | SofiaPro-Medium | Sofia Pro
+Stencil Std	stardos-stencil	3		StencilStd | Stencil Std
+Tekton Pro	architects-daughter	2		TektonPro-Bold | TektonPro-BoldCond | TektonPro-BoldExt | TektonPro-BoldObl | Tekton Pro
+Ten Mincho Antique	shippori-antique	3		TenMinchoAntique-Regular | 貂明朝アンチック | Ten Mincho Antique
+Acumin Variable Concept	roboto	3		AcuminVariableConcept | Acumin Variable Concept
+Adobe Arabic	amiri	2		AdobeArabic-Regular | AdobeArabic-Bold | Adobe Arabic
+Adobe Fangsong Std	lxgw-wenkai-gb-lite	2		AdobeFangsongStd-Regular | Adobe 仿宋 Std | Adobe Fangsong Std
+Adobe Jenson Pro	eb-garamond	2		AJensonPro-Regular | AJensonPro-Bold | AJensonPro-Semibold | Adobe Jenson Pro
+Aktiv Grotesk	arimo	3		AktivGrotesk-Regular | AktivGrotesk-Bold | Aktiv Grotesk
+Alternate Gothic	oswald	3	weight=600	AlternateGothicNo1D-Regular | AlternateGothicATF-Demi | Alternate Gothic
+Antique Olive	roboto	1		AntiqueOliveStd-Roman | AntiqueOliveStd-Nord | Antique Olive
+Arno Pro	eb-garamond	3		ArnoPro-Regular | ArnoPro-Bold | ArnoPro-Smbd | ArnoPro-Display | Arno Pro
+Bauer Bodoni	playfair-display	2		BauerBodoniStd-Roman | BauerBodoniStd-Bold | BauerBodoni-Black | Bauer Bodoni
+Bernhard Modern Std	amarante	1		BernhardModernStd-Roman | BernhardModernStd-Bold | Bernhard Modern Std
+Birch Std	playfair-display	1		BirchStd | Birch Std
+Blackoak Std	alfa-slab-one	1	width=160	BlackoakStd | Blackoak Std
+Bodoni URW	playfair-display	2		BodoniURW-Reg | BodoniURW-Bol | Bodoni URW
+Caflisch Script Pro	dancing-script	2		CaflischScriptPro-Regular | Caflisch Script Pro
+Chaparral Pro	lora	2		ChaparralPro-Regular | ChaparralPro-Bold | ChaparralPro-Light | ChaparralPro-Italic | Chaparral Pro
+Charlemagne Std	cinzel	2		CharlemagneStd-Bold | CharlemagneStd-Regular | Charlemagne Std
+Courier Std	courier-prime	4		CourierStd | CourierStd-Bold | Courier Std
+Degular	roboto	2		Degular-Regular | Degular-Bold | DegularDisplay-Black | Degular
+DIN 2014	roboto	2		DIN2014-Regular | DIN2014-Bold | DIN2014-DemiBold | DIN 2014
+DIN Next	roboto	2		DINNextLTPro-Regular | DINNextLTPro-Bold | DIN Next
+EmojiOne Color	noto-color-emoji	2		EmojiOneColor-SVGinOT | EmojiOneColor | EmojiOne Color
+Freight Display	playfair-display	2		FreightDispProBook-Regular | FreightDispProBold-Regular | Freight Display
+Freight Sans	open-sans	3		FreightSansProBook-Regular | FreightSansProBold-Regular | Freight Sans
+Freight Text	lora	2		FreightTextProBook-Regular | FreightTextProBold-Regular | Freight Text
+Garamond Premier Pro	eb-garamond	3		GaramondPremrPro | GaramondPremrPro-Bd | GaramondPremrPro-Smbd | Garamond Premier Pro
+Giddyup Std	dancing-script	1		GiddyupStd | Giddyup Std
+Heisei Kaku Gothic	noto-sans-cjk	3	region=JP	HeiseiKakuGoStd-W5 | HeiseiKakuGoStd-W9 | 平成角ゴシック Std | Heisei Kaku Gothic
+Heisei Maru Gothic	zen-maru-gothic	3		HeiseiMaruGoStd-W4 | HeiseiMaruGoStd-W8 | 平成丸ゴシック Std | Heisei Maru Gothic
+Heisei Mincho	zen-old-mincho	3	weights=300:400,900:900	HeiseiMinStd-W3 | HeiseiMinStd-W9 | 平成明朝 Std | Heisei Mincho
+IvyPresto	instrument-serif	2		IvyPrestoDisplay-Regular | IvyPrestoHeadline-Light | IvyPresto
+Kabel	jost	2		NeueKabel-Regular | ITCKabelStd-Book | ITCKabelStd-Ultra | Kabel
+Kepler	playfair-display	2		KeplerStd-Regular | KeplerStd-LightDisp | Kepler
+League Gothic	oswald	3	weight=600	LeagueGothic-Regular | League Gothic
+Letter Gothic Std	ibm-plex-mono	3		LetterGothicStd | LetterGothicStd-Bold | LetterGothicStd-Slanted | Letter Gothic Std
+Mesquite Std	sancreek	1		MesquiteStd | Mesquite Std
+Mrs Eaves	eb-garamond	2		MrsEavesOT-Roman | MrsEavesOT-Bold | MrsEavesXLSerOT-Reg | Mrs Eaves
+Museo Slab	rokkitt	2		MuseoSlab-500 | MuseoSlab-700 | Museo Slab
+Myriad (Multiple Master)	open-sans	3	size=90	Myriad-Roman | Myriad-Bold | MyriadMM
+Neue Haas Unica	arimo	3		NeueHaasUnica-Regular | NeueHaasUnicaPro-Regular | Neue Haas Unica
+News Gothic Std	arimo	2		NewsGothicStd | NewsGothicStd-Bold | News Gothic Std
+Nueva Std	eb-garamond	1		NuevaStd-Regular | NuevaStd-Bold | NuevaStd-Cond | NuevaStd-BoldCond | Nueva Std
+Obviously	unbounded	2		Obviously-Regular | ObviouslyWide-Black | Obviously
+OCR-A Std	space-mono	1		OCRAStd | OCR-A Std
+Orator Std	space-mono	2		OratorStd | OratorStd-Slanted | Orator Std
+Plantin	tinos	2		PlantinMTPro-Regular | PlantinMTPro-Bold | Plantin
+Poplar Std	anton	2		PoplarStd | Poplar Std
+Prestige Elite Std	courier-prime	3		PrestigeEliteStd-Bd | Prestige Elite Std
+Roc Grotesk	roboto	2		RocGrotesk-Regular | RocGrotesk-Bold | RocGroteskWide-ExtraBold | Roc Grotesk
+Ryo Display	zen-old-mincho	3		RyoDispStd-Medium | RyoDispStd-Bold | RyoDispStd-SemiBold | RyoDisplayPlusN-Medium | りょう Display PlusN | Ryo Display
+Ryo Text	zen-old-mincho	3		RyoTextStd-Regular | RyoTextStd-Medium | RyoTextStd-Light | RyoTextPlusN-Regular | りょう Text PlusN | Ryo Text
+Sabon	eb-garamond	3		SabonLTPro-Roman | SabonNextLTPro-Regular | Sabon
+Source Sans Variable	open-sans	3	size=90	SourceSansVariable-Roman | SourceSans3VF-Upright | Source Sans Variable
+Ten Mincho	zen-old-mincho	2		TenMincho-Regular | TenMincho-Heavy | TenMinchoText-Regular | 貂明朝 | Ten Mincho
+Termina	unbounded	2		Termina-Regular | Termina-Bold | Termina
+Thirsty Rough	pacifico	2		ThirstyRoughReg | ThirstyRoughBlaOne | Thirsty Rough
+Thirsty Script	pacifico	2		ThirstyScriptExtraBold | ThirstyScript-Regular | Thirsty Script
+Eina 01	poppins	3		Eina01-Regular | Eina01-Bold | Eina01-SemiBold | Eina01-Light | Eina 01 Regular | Eina 01
+Jack Armstrong BB	troubleside	3		JackArmstrongBB | JackArmstrongBB-Italic | JackArmstrongBB-Bold | Jack Armstrong BB
+Poppins	poppins	4		Poppins-Regular | Poppins-Bold | Poppins-SemiBold | Poppins-Medium | Poppins | Poppins-Black | Poppins-Thin | Poppins-ThinItalic | Poppins-ExtraLight | Poppins-ExtraLightItalic | Poppins-Light | Poppins-LightItalic | Poppins-Italic | Poppins-MediumItalic | Poppins-SemiBoldItalic | Poppins-BoldItalic | Poppins-ExtraBold | Poppins-ExtraBoldItalic | Poppins-BlackItalic
+TroubleSide	troubleside	4		TroubleSide
+Anton	anton	4		Anton-Regular | Anton
+ChillSide	troubleside	3		ChillSide | ChillSide-Comic
+Smiley Sans	smiley-sans	4		SmileySans-Oblique | 得意黑 | Smiley Sans
+Yusei Magic	lxgw-marker-gothic	3		YuseiMagic-Regular | 油性マジック | Yusei Magic
+Azeret Mono	jetbrains-mono	2		AzeretMono-Regular | AzeretMono-Bold | Azeret Mono | AzeretMono-Thin | AzeretMono-ThinItalic | AzeretMono-ExtraLight | AzeretMono-ExtraLightItalic | AzeretMono-Light | AzeretMono-LightItalic | AzeretMono-Italic | AzeretMono-Medium | AzeretMono-MediumItalic | AzeretMono-SemiBold | AzeretMono-SemiBoldItalic | AzeretMono-BoldItalic | AzeretMono-ExtraBold | AzeretMono-ExtraBoldItalic | AzeretMono-Black | AzeretMono-BlackItalic
+Bold Pixels	pixelify-sans	2		BoldPixels | Bold Pixels
+Daruma Drop One	cherry-bomb-one	2		DarumadropOne-Regular | Darumadrop One
+DotGothic16	dotgothic16	4		DotGothic16-Regular | ドットゴシック16 | DotGothic16
+Galgo	oswald	2		Galgo-Regular | GalgoCondensed-Regular | Galgo
+Kazuki Reiwa	zen-old-mincho	2		KazukiReiwa-Regular | KazukiReiwa-Bold | 一樹令和 | Kazuki Reiwa
+KN Yuanmo SC	mantou-sans	2		KNYuanmo-Regular | 荆南缘默体 | KN Yuanmo SC
+Player Sans Mono	press-start-2p	2		PlayerSansMono-Regular | PlayerSansMono1P | Player Sans Mono
+Pridi	noto-serif-thai	2		Pridi-Regular | Pridi-Bold | Pridi | Pridi-ExtraLight | Pridi-Light | Pridi-Medium | Pridi-SemiBold
+RL Madena	fraunces	2		RLMadena-Regular | RLMadena | RL Madena
+Rubik	nunito	2		Rubik-Regular | Rubik-Bold | Rubik-Black | Rubik | Rubik-Light | Rubik-LightItalic | Rubik-Italic | Rubik-Medium | Rubik-MediumItalic | Rubik-SemiBold | Rubik-SemiBoldItalic | Rubik-BoldItalic | Rubik-ExtraBold | Rubik-ExtraBoldItalic | Rubik-BlackItalic
+Sora	space-grotesk	2		Sora-Regular | Sora-Bold | Sora-ExtraBold | Sora | Sora-Thin | Sora-ExtraLight | Sora-Light | Sora-Medium | Sora-SemiBold
+Space Grotesk	space-grotesk	4		SpaceGrotesk-Regular | SpaceGrotesk-Bold | SpaceGrotesk-Medium | Space Grotesk | SpaceGrotesk-Light | SpaceGrotesk-SemiBold
+SS Soapy Hands	patrick-hand	2		SSSoapyHands-Regular | SS Soapy Hands
+Tecnica	handjet	2		Tecnica55 | Tecnica-Regular | Tecnica
+Teko	oswald	2		Teko-Regular | Teko-Bold | Teko | Teko-Light | Teko-Medium | Teko-SemiBold
+Zen Antique	zen-old-mincho	2		ZenAntique-Regular | Zen Antique
+Alibaba PuHuiTi	noto-sans-cjk	3	region=CN	AlibabaPuHuiTi-Regular | AlibabaPuHuiTi-2-55-Regular | AlibabaPuHuiTiR | AlibabaPuHuiTiB | AlibabaPuHuiTiH | 阿里巴巴普惠体 | Alibaba PuHuiTi
+Antique AN (Morisawa)	shippori-antique	3		AntiqueANStd-Bold | AntiqueANPlusStd-Bold | A-OTF アンチックAN Std B | AP-OTF アンチックAN
+BadaBoom Pro BB	bangers	3		BadaBoomProBB | BadaBoomProBB-Italic | BadaBoomBB | Badaboom BB | BadaBoom Pro BB
+Cafe24 Ssurround	bagel-fat-one	2		Cafe24Ssurround | Cafe24SsurroundOTF | 카페24 써라운드 | Cafe24 Ssurround
+Clip Studio Comic	comic-neue	2		ClipStudioComic-Regular | ClipStudioComic-Bold | ClipStudioComic-Italic | ClipStudioComic-BoldItalic | Clip Studio Comic
+Dela Gothic One	mantou-sans	4		DelaGothicOne-Regular | Dela Gothic One
+DF Girl's Hand	lxgw-marker-gothic	2		DFShaoNvW5-GB | DFPShaoNvW5-GB | DFGirl-W5-WIN-BF | 華康少女文字W5 | 华康少女文字W5 | DF Girl's Hand
+DFLiHei, DFHei (DynaComware)	noto-sans-cjk	3	weight=500 region=TW	DFLiHei-Bd-WIN-BF | DFLiHeiBold | DFHei-Bd-WIN-BF | DFHei-W7 | 華康儷中黑 | 華康儷粗黑 | 華康粗黑體 | DFLiHei
+DFYuan (DynaComware)	chillroundf	3		DFYuan-Md-WIN-BF | DFYuan-Lt-HK-BF | DFYuan-Bd-WIN-BF | 華康中圓體 | 華康粗圓體
+Founder Hei	noto-sans-cjk	3	region=CN	FZHTJW--GB1-0 | FZHTK--GBK1-0 | FZHTFW--GB1-0 | 方正黑体简体 | 方正黑体_GBK | Founder Hei
+Founder Lanting Hei	noto-sans-cjk	3	region=CN	FZLTHJW--GB1-0 | FZLTHK--GBK1-0 | FZLTCHJW--GB1-0 | 方正兰亭黑 | 方正兰亭粗黑 | Founder Lanting Hei
+Founder Shusong	noto-serif-cjk	3	region=CN	FZSSJW--GB1-0 | FZSSK--GBK1-0 | 方正书宋简体 | 方正书宋_GBK | Founder Shusong
+Founder Xiaobiaosong	noto-serif-cjk	3	weight=700 region=CN	FZXBSJW--GB1-0 | FZXBSK--GBK1-0 | 方正小标宋简体 | 方正小标宋_GBK | Founder Xiaobiaosong
+Gen'ei Antique	shippori-antique	3		GenEiAntique-Medium | GenEiAntiqueNv5-M | GenEiAntiquePv5-M | 源暎アンチック | 源暎アンチック v5 | Gen'ei Antique
+Gmarket Sans	noto-sans-cjk	3	region=KR	GmarketSansTTFMedium | GmarketSansTTFBold | GmarketSansTTFLight | GmarketSansMedium | G마켓 산스 | Gmarket Sans | GmarketSansLight | GmarketSansBold
+Gothic MB101	noto-sans-cjk	3	region=JP	GothicMB101Pr6N-Light | GothicMB101Pr6N-Bold | GothicMB101Pr6N-Heavy | GothicMB101Pro-Bold | A-OTF ゴシックMB101 Pr6N | Gothic MB101
+I-OTF Antique Std B	shippori-antique	3		IwaAntStd-Bd | I-OTFアンチックStd B | I-OTF Antique Std B | イワタアンチック体B
+jf open Huninn	chillroundf	3		jf-openhuninn-1.1 | jf-openhuninn-2.0 | jf-openhuninn | jf open 粉圓 | jf open Huninn
+Jua	jua	4		Jua-Regular | 주아체 | Jua
+LXGW WenKai	lxgw-wenkai-gb-lite	4		LXGWWenKai-Regular | LXGWWenKaiTC-Regular | 霞鹜文楷 | 霞鶩文楷 | LXGW WenKai | LXGWWenKai-Light | LXGWWenKai-Medium
+M PLUS Rounded 1c, Rounded M+	zen-maru-gothic	3		RoundedMplus1c-Regular | RoundedMplus1c-Bold | RoundedMplus1c-Black | MPLUSRounded1c-Regular | MPLUSRounded1c-Bold | M PLUS Rounded 1c | Rounded M+ | MPLUSRounded1c-Thin | MPLUSRounded1c-Light | MPLUSRounded1c-Medium | MPLUSRounded1c-ExtraBold | MPLUSRounded1c-Black | Rounded Mplus 1c
+Nanum Barun Gothic	nanum-gothic	3		NanumBarunGothic | NanumBarunGothicBold | 나눔바른고딕 | Nanum Barun Gothic
+Nanum Square	nanum-gothic	3		NanumSquareR | NanumSquareB | NanumSquareEB | 나눔스퀘어 | Nanum Square
+Pretendard	noto-sans-cjk	3	region=KR	Pretendard-Regular | Pretendard-Bold | Pretendard-Black | 프리텐다드 | Pretendard | Pretendard-ExtraBold | Pretendard-Medium | Pretendard-SemiBold | Pretendard-Thin | Pretendard-ExtraLight | Pretendard-Light
+Rodin, New Rodin	noto-sans-cjk	3	region=JP	RodinPro-DB | RodinPro-M | RodinPro-B | RodinPro-EB | RodinPro-UB | NewRodinPro-DB | NewRodinPro-EB | FOT-ロダン Pro | FOT-ニューロダン Pro | Rodin | New Rodin
+Ryumin	zen-old-mincho	3		RyuminPr6N-Light | RyuminPr6N-Regular | RyuminPr6N-Bold | RyuminPro-Light | A-OTF リュウミン Pr6N | Ryumin
+Shin Go	noto-sans-cjk	3	region=JP	ShinGoPro-Medium | ShinGoPr6N-Medium | ShinGoPr6N-Bold | UDShinGoPr6N-Light | A-OTF 新ゴ Pr6N | Shin Go
+Shippori Antique	shippori-antique	4		ShipporiAntique-Regular | ShipporiAntiqueB1-Regular | しっぽりアンチック | Shippori Antique | Shippori Antique B1 | しっぽりアンチックB1
+Yeogi-eottae Jalnan	black-han-sans	2		JalnanOTF | Jalnan | JalnanGothic | 여기어때 잘난체 | Yeogi-eottae Jalnan
+Yoon Gothic	noto-sans-cjk	3	region=KR	YoonGothic | 윤고딕 | -윤고딕130 | -윤고딕140 | -윤고딕330 | Yoon Gothic
+ZCOOL Gaoduanhei	noto-sans-cjk	2	weight=500 region=CN	zcoolgdh | ZhanKuGaoDuanHei | 站酷高端黑 | 站酷高端黑修订151105 | ZCOOL Gaoduanhei
+ZCOOL KuaiLe	zcool-kuaile	4		ZCOOLKuaiLe-Regular | HappyZcool-2016 | 站酷快乐体 | 站酷快乐体2016修订版 | ZCOOL KuaiLe
+851 Chikara Duyoku	yuji-boku	2		851CHIKARA-DZUYOKU-kanaA | 851チカラヅヨク | 851チカラヅヨク-かなA | 851 Chikara Duyoku
+851 Chikara Yowaku	yomogi	2		851CHIKARA-YOWAKU | 851チカラヨワク | 851 Chikara Yowaku
+Babypop	zen-maru-gothic	2	weight=900	BabyPopStd-EB | FOT-ベビポップ Std | FOT-ベビポップ Std EB | Babypop
+Black Han Sans	black-han-sans	4		BlackHanSans-Regular | 검은고딕 | Black Han Sans
+Cafe24 Dangdanghae	black-han-sans	2		Cafe24Dangdanghae | 카페24 당당해 | Cafe24 Dangdanghae
+Cafe24 Simplehae	nanum-pen-script	2		Cafe24Simplehae | 카페24 심플해 | Cafe24 Simplehae
+CC Joe Kubert	troubleside	3		CCJoeKubert-Regular | CCJoeKubertIntl-Regular | CCJoeKubert Intl | Joe Kubert Intl | CC Joe Kubert
+CC Marian Churchland	patrick-hand	2		CCMarianChurchland-Regular | CCMarianChurchlandIntl | CCMarianChurchlandJournal | Marian Churchland Intl | CC Marian Churchland
+Comic Mystery	yuji-boku	1		ComicMysteryStd-DB | FOT-コミックミステリ Std | FOT-コミックミステリ Std DB | Comic Mystery
+Comic Reggae	reggae-one	3		ComicReggaeStd-B | FOT-コミックレゲエ Std | FOT-コミックレゲエ Std B | Comic Reggae
+DF Gothic (Japanese)	noto-sans-cjk	3	weight=900 region=JP	DFGothic-EB | DFPGothic-EB | DFGoThic-SU-WIN-RKSJ-H | ＤＦ特太ゴシック体 | ＤＦ平成ゴシック体W5
+DF Hai Bao	mantou-sans	2		DFHaiBaoW12-GB | DFHaiBao-W12-WIN-BF | 華康海報體W12 | 华康海报体W12 | DF Hai Bao
+DF POP (Chinese)	lxgw-marker-gothic	2		DFPOP1-W7-WIN-BF | DFPOP2-W9-WIN-BF | 華康POP1體W7 | 華康POP2體W9 | 华康POP1体W5
+DF POP1	zen-maru-gothic	2	weight=900	DFPOP1-W9 | DFPPOP1-W9 | DFPOP1-W5 | ＤＦPOP1体 | ＤＦPOP1体W9 | DF-POP1-W9 | DF POP1
+Do Hyeon	do-hyeon	4		DoHyeon-Regular | 도현체 | Do Hyeon
+Founder Cusong	noto-serif-cjk	3	weight=900 region=CN	FZCSJW--GB1-0 | FZCSK--GBK1-0 | 方正粗宋简体 | 方正粗宋_GBK | Founder Cusong
+Founder Cuyuan	chillroundf	2		FZY4JW--GB1-0 | FZY4K--GBK1-0 | 方正粗圆简体 | 方正粗圆_GBK | Founder Cuyuan
+Founder Dabiaosong	noto-serif-cjk	3	weight=900 region=CN	FZDBSJW--GB1-0 | FZDBSK--GBK1-0 | 方正大标宋简体 | Founder Dabiaosong
+Founder Fangsong	lxgw-wenkai-gb-lite	2		FZFSJW--GB1-0 | FZFSK--GBK1-0 | 方正仿宋简体 | 方正仿宋_GBK | Founder Fangsong
+Founder Hupo	mantou-sans	2		FZHPJW--GB1-0 | FZHPK--GBK1-0 | 方正琥珀简体 | Founder Hupo
+Founder Kai	lxgw-wenkai-gb-lite	2		FZKTJW--GB1-0 | FZKTK--GBK1-0 | 方正楷体简体 | 方正楷体_GBK | Founder Kai
+Founder Katong	zcool-kuaile	2		FZKATJW--GB1-0 | FZKATFW--GB1-0 | 方正卡通简体 | Founder Katong
+Founder Miaowu	zcool-kuaile	2		FZMWFont | FZMiaoWuS-GB | 方正喵呜体 | Founder Miaowu
+Founder Pangwa	mantou-sans	2		FZPWJW--GB1-0 | FZPWK--GBK1-0 | 方正胖娃简体 | Founder Pangwa
+Founder Shao'er	zcool-kuaile	2		FZSEJW--GB1-0 | FZSEK--GBK1-0 | 方正少儿简体 | Founder Shao'er
+Founder Xingkai	zhi-mang-xing	2		FZXKJW--GB1-0 | FZXKK--GBK1-0 | 方正行楷简体 | Founder Xingkai
+Founder Zhunyuan	chillroundf	3		FZY3JW--GB1-0 | FZY3K--GBK1-0 | 方正准圆简体 | 方正准圆_GBK | Founder Zhunyuan
+Founder Zongyi	noto-sans-cjk	2	weight=900 region=CN	FZZYJW--GB1-0 | FZZYK--GBK1-0 | 方正综艺简体 | Founder Zongyi
+Futo Go B101	noto-sans-cjk	3	weight=700 region=JP	FutoGoB101Pro-Bold | FutoGoB101Pr6N-Bold | A-OTF 太ゴB101 Pro | Futo Go B101
+Futo Min A101	zen-old-mincho	2	thicken	FutoMinA101Pro-Bold | FutoMinA101Pr6N-Bold | A-OTF 太ミンA101 Pro | Futo Min A101
+g_Comic Horror	yuji-boku	1		g_comichorror_freeR | g_コミックホラー-教漢 | g_コミックホラー恐怖R | g_Comic Horror
+g_Comic Koin	yuji-boku	1		g_comickoin_freeR | g_コミック古印体-教漢 | g_Comic Koin
+Gen Jyuu Gothic	zen-maru-gothic	3		GenJyuuGothic-Regular | GenJyuuGothic-Bold | GenJyuuGothic-Heavy | 源柔ゴシック | Gen Jyuu Gothic
+Gen Sen Rounded	chillroundf	3		GenSenRounded-R | GenSenRounded-M | GenSenRounded-B | GenSenRounded-H | 源泉圓體 | Gen Sen Rounded
+Gen Shin Gothic	noto-sans-cjk	4	region=JP	GenShinGothic-Regular | GenShinGothic-Bold | GenShinGothic-Medium | 源真ゴシック | Gen Shin Gothic
+Gen'ei Kiwami Go	mantou-sans	2		GenEiKiwamiGo-EB | GenEiKiwamiGo | 源暎きわみゴ | Gen'ei Kiwami Go
+Genkai Mincho	zen-old-mincho	1		GenkaiMincho | 源界明朝 | Genkai Mincho
+Hakushu Koin	yuji-boku	1		HakushuuKoin | 白舟古印体 | 白舟古印体教漢 | Hakushu Koin
+Hanyi Le Miao	zcool-kuaile	2		HYLeMiaoTiW | 汉仪乐喵体W | 汉仪乐喵体简 | Hanyi Le Miao
+Hanyi Qihei	noto-sans-cjk	3	region=CN	HYQiHei-55S | HYQiHei-75S | 汉仪旗黑 | 汉仪旗黑-55简 | Hanyi Qihei
+Hanyi Shangwei	zhi-mang-xing	2		HYShangWeiShouShuW | 汉仪尚巍手书W | Hanyi Shangwei
+Hanyi Zhonghei	noto-sans-cjk	3	region=CN	HYb1gj | 汉仪中黑简 | Hanyi Zhonghei
+HarmonyOS Sans	noto-sans-cjk	3	region=CN	HarmonyOS_Sans_SC | HarmonyOS_Sans_SC_Bold | HarmonyOS Sans SC | HarmonyOS Sans
+HY Gothic	noto-sans-cjk	3	region=KR	HYGothic-Light | HYGothic-Bold | HY Gothic
+HY Myeongjo	nanum-myeongjo	3		HYMyeongJo-Light | HYMyeongJo-Medium | HYMyeongJo-Bold | HYMyeongJo-Ultra | HY Myeongjo
+Kei Font	zen-maru-gothic	2	weight=900	keifont | けいふぉんと | Kei Font
+KoPub Batang	nanum-myeongjo	3		KoPubBatangPL | KoPubBatangPM | KoPubBatangPB | KoPubWorldBatangPM | KoPub바탕체 | KoPub Batang
+Kurokane	noto-sans-cjk	2	weight=900 region=JP	KurokaneStd-EB | FOT-くろかね Std | FOT-くろかね Std EB | Kurokane
+Light Novel POP	zen-maru-gothic	2	weight=900	LightNovelPOPv2 | ラノベPOP | ラノベPOP v2 | 07LightNovelPOP | Light Novel POP
+Matisse	zen-old-mincho	2	thicken	MatissePro-DB | MatissePro-B | MatissePro-EB | MatissePro-UB | FOT-マティス Pro | Matisse
+MiSans	noto-sans-cjk	3	region=CN	MiSans-Regular | MiSans-Bold | MiSans-Heavy | MiSans
+Mochiy Pop One	zen-maru-gothic	3	weight=900	MochiyPopOne-Regular | MochiyPopPOne-Regular | Mochiy Pop One | Mochiy Pop P One | モッチーポップ One
+Nanum Square Round	nanum-gothic	2		NanumSquareRoundR | NanumSquareRoundB | 나눔스퀘어라운드 | Nanum Square Round | NanumSquareRound | NanumSquareRoundL
+Pangmen Zhengdao Biaoti	mantou-sans	2		PangMenZhengDao | 庞门正道标题体 | 庞门正道标题体2.0增强版 | Pangmen Zhengdao Biaoti
+Potta One	reggae-one	1		PottaOne-Regular | Potta One | ポッタ
+Reggae One	reggae-one	4		ReggaeOne-Regular | レゲエ | Reggae One | レゲエ One
+RIDIBatang	nanum-myeongjo	3		RIDIBatang | 리디바탕
+RocknRoll One	noto-sans-cjk	2	weight=700 region=JP	RocknRollOne-Regular | ロックンロール | RocknRoll One | ロックンロール One
+S-Core Dream	noto-sans-cjk	3	region=KR	S-CoreDream-4Regular | S-CoreDream-6Bold | S-CoreDream-9Black | 에스코어 드림 | S-Core Dream
+Sandoll Gothic Neo	noto-sans-cjk	3	region=KR	SandollGothicNeo | 산돌고딕 Neo | Sandoll 고딕 Neo1 | Sandoll Gothic Neo
+Seurat	zen-maru-gothic	3		SeuratPro-M | SeuratPro-DB | SeuratPro-B | SeuratProN-DB | FOT-スーラ Pro | FOT-スーラ ProN | Seurat
+Shin Comic Tai	shippori-antique	2		F910ComicW4 | F910新コミック体 | 新コミック体 | Shin Comic Tai
+Shin Maru Go	zen-maru-gothic	3		ShinMGoPro-Regular | ShinMGoPr6N-Regular | ShinMGoPr6N-Bold | A-OTF 新丸ゴ Pr6N | Shin Maru Go
+Shippori Mincho	zen-old-mincho	3		ShipporiMincho-Regular | ShipporiMincho-Bold | ShipporiMincho-ExtraBold | しっぽり明朝 | Shippori Mincho | ShipporiMincho-Medium | ShipporiMincho-SemiBold
+Tanuki Permanent Marker	lxgw-marker-gothic	3		TanukiPermanentMarker | たぬき油性マジック | Tanuki Permanent Marker
+Yasashisa Antique	shippori-antique	3		YasashisaAntique | 07やさしさアンチック | やさしさアンチック | Yasashisa Antique
+Yoon Myeongjo	nanum-myeongjo	3		윤명조 | -윤명조130 | Yoon Myeongjo
+Youshe Biaoti Hei	smiley-sans	3		YouSheBiaoTiHei | 优设标题黑 | Youshe Biaoti Hei
+ZCOOL QingKe HuangYou	wdxl-lubrifont-sc	2		ZCOOLQingKeHuangYou-Regular | zcoolqingkehuangyouti-Regular | 站酷庆科黄油体 | ZCOOL QingKe HuangYou
+ZCOOL XiaoWei	noto-serif-cjk	2	region=CN	ZCOOLXiaoWei-Regular | 站酷小薇 | 站酷小薇LOGO体 | ZCOOL XiaoWei | 站酷小薇体
+Zen Kaku Gothic	noto-sans-cjk	3	region=JP	ZenKakuGothicNew-Regular | ZenKakuGothicNew-Bold | ZenKakuGothicAntique-Regular | ZEN角ゴシックNEW | Zen Kaku Gothic | Zen Kaku Gothic Antique | ZenKakuGothicAntique-Light | ZenKakuGothicAntique-Medium | ZenKakuGothicAntique-Bold | ZenKakuGothicAntique-Black | Zen Kaku Gothic New | ZenKakuGothicNew-Light | ZenKakuGothicNew-Medium | ZenKakuGothicNew-Black
+Zen Maru Gothic	zen-maru-gothic	4		ZenMaruGothic-Regular | ZenMaruGothic-Bold | ZenMaruGothic-Black | Zen Maru Gothic | ZenMaruGothic-Light | ZenMaruGothic-Medium
+2005_iannnnnAMD	itim	2		2005_iannnnnAMD | 2005_iannnnnGMM
+851 Tegaki Zatsu	yomogi	2		851tegakizatsu | 851手書き雑フォント | 851 Tegaki Zatsu
+Anzu Moji	yomogi	2		APJapanesefont | あんずもじ | Anzu Moji
+Aozora Mincho	zen-old-mincho	3		AozoraMincho-Regular | AozoraMincho-Bold | あおぞら明朝 | Aozora Mincho
+Aqua Font	yomogi	2		aquafont | あくあフォント | Aqua Font
+Azuki Font	yomogi	2		azuki_font | あずきフォント | Azuki Font
+Cezanne	noto-sans-cjk	2	region=JP	CezannePro-DB | CezannePro-B | FOT-セザンヌ Pro | Cezanne
+Core Sans	roboto	3		CoreSans-Regular | CoreSans-Bold | CoreSans-Light | Core Sans
+Dabolang round	chillroundf	2		大波浪圓體 | Dabolang round
+DF Liu Li	lxgw-marker-gothic	1		DFLiuLi-W5-WIN-BF | 華康流隸體 | 華康流隸體W5 | DF Liu Li
+DF Maru Gothic	zen-maru-gothic	2		DFMaruGothic-Md | DFMaruGothic-Bd | ＤＦ中丸ゴシック体 | ＤＦ太丸ゴシック体 | DF Maru Gothic
+DF SoGei	noto-sans-cjk	2	region=JP	DFSoGei-W5 | DFSoGei-W7 | ＤＦ綜藝体W5 | DF SoGei
+Founder Caiyun	mantou-sans	1		FZCYJW--GB1-0 | FZCYK--GBK1-0 | 方正彩云简体 | Founder Caiyun
+Founder Lishu	lxgw-wenkai-gb-lite	1		FZLSJW--GB1-0 | FZLSK--GBK1-0 | FZLBJW--GB1-0 | 方正隶书简体 | 方正隶变简体 | Founder Lishu
+Founder Shoujinshu	zhi-mang-xing	1		FZSJSJW--GB1-0 | 方正瘦金书简体 | 方正瘦金书_GBK | Founder Shoujinshu
+Founder Weibei	lxgw-wenkai-gb-lite	1		FZWBJW--GB1-0 | FZWBK--GBK1-0 | 方正魏碑简体 | Founder Weibei
+Founder Xiyuan	chillroundf	2		FZY1JW--GB1-0 | FZY1K--GBK1-0 | 方正细圆简体 | 方正细圆_GBK | Founder Xiyuan
+Gaegu	single-day	2		Gaegu-Regular | Gaegu-Bold | 개구체 | Gaegu | Gaegu-Light | 개구쟁이
+Gen'ei Chikugo Mincho	zen-old-mincho	3		GenEiChikugoMin-R | 源暎ちくご明朝 | 源暎ちくご明朝 v3 | Gen'ei Chikugo Mincho
+Gen'ei M Gothic	noto-sans-cjk	3	region=JP	GenEiMGothic-Regular | GenEiMGothic-Bold | 源暎エムゴ | 源暎エムゴ v2 | Gen'ei M Gothic
+Gen'ei Nu Gothic	noto-sans-cjk	3	weight=800 region=JP	GenEiNuGothic-EB | 源暎Nuゴシック | 源暎Nuゴシック EB | Gen'ei Nu Gothic
+Gowun Dodum	nanum-gothic	2		GowunDodum-Regular | 고운돋움 | Gowun Dodum
+Hachi Maru Pop	yomogi	1		HachiMaruPop-Regular | はちまるポップ | Hachi Maru Pop
+Hakushu Gekiryu	yuji-boku	2		HakusyuGekiryu | 白舟激流 | Hakushu Gekiryu
+Hakushu Gyosho	yuji-boku	2		HakusyuGyosyo | 白舟行書 | 白舟行書教漢 | Hakushu Gyosho
+Hancom Yoon	nanum-gothic	2		HancomYoon-B | 한컴 윤체 B | 한컴 윤체 M | Hancom Yoon
+Hanyi Zhongyuan	chillroundf	3		HYe3gj | 汉仪中圆简 | Hanyi Zhongyuan
+Huxiaobo Nanshen	mantou-sans	1		HuXiaoBo-NanShen | 胡晓波男神体 | Huxiaobo Nanshen
+Huxiaobo Saobao	smiley-sans	1		HuXiaoBoSaoBaoTi | 胡晓波骚包体 | Huxiaobo Saobao
+Ikazuchi	reggae-one	1		IkadutiStd | イカヅチ | G2サンセリフ | Ikazuchi
+JK Gothic	noto-sans-cjk	3	region=JP	JKG-M_3 | JKG-L_3 | JKゴシックM | JKゴシックL | JK Gothic
+Jun	zen-maru-gothic	2		Jun101Pro-Light | Jun34Pro-Medium | Jun501Pro-Bold | A-OTF じゅん Pro 501 | Jun
+Kanteiryu	yuji-boku	1		KanteiryuStd-Ultra | A-OTF 勘亭流 Std | Kanteiryu
+KoPub Dotum	noto-sans-cjk	3	region=KR	KoPubDotumPM | KoPubWorldDotumPM | KoPub돋움체 | KoPub Dotum
+Kurewa round	lxgw-marker-gothic	2		苦累蛙圓體 | Kurewa round
+Kuromame	mantou-sans	2		KuromameStd | くろまめ | Kuromame
+Layiji MaHaNiYom	mali	2		LayijiMaHaNiYomV105 | Layiji MaHaNiYom V 1.2 | Layiji MaHaNiYom
+Markup	pangolin	1		Markup | Markup-Regular
+Nobanchi Kagen	shippori-antique	3		ノバンチカ源 | Nobanchi Kagen
+Onryou	yuji-boku	1		OnryouFont | 怨霊 | 怨霊フォント | Onryou
+OPPO Sans	noto-sans-cjk	3	region=CN	OPPOSans-R | OPPOSans-B | OPPOSans-H | OPPO Sans
+Pop Fury	lxgw-marker-gothic	2		PopFuryStd-B | FOT-ポップフューリ Std | Pop Fury
+Pufu	cherry-bomb-one	2		PuffSolidStd | PuffHolidayStd | プフ ソリッド | プフ ホリデー | Pufu
+Raglan Punch	mantou-sans	2		RaglanStd-UB | FOT-ラグランパンチ Std | Raglan Punch
+Rampart One	mantou-sans	1		RampartOne-Regular | Rampart One | ランパート One
+Rii Pop Kaku	lxgw-marker-gothic	2		RiiPopkkR | RiiPopkk | りいポップ角 R | Rii Pop Kaku
+Rowdy	reggae-one	1		RowdyStd-EB | FOT-ロウディ Std | Rowdy
+Sawarabi Gothic	noto-sans-cjk	3	region=JP	SawarabiGothic-Regular | さわらびゴシック | Sawarabi Gothic
+Shin Seikai CBSK1	lxgw-wenkai-gb-lite	2		ShinseiKaiProCBSK1-CBSK1 | A-OTF 新正楷 Pro CBSK1 | Shin Seikai CBSK1
+Showa Shotai	yuji-boku	2		昭和書体 | 闘龍 | 陽炎 | 影武者 | Showa Shotai
+Skip	noto-sans-cjk	2	weight=700 region=JP	SkipStd-B | SkipStd-D | FOT-スキップ Std | Skip
+Stick	yomogi	1		StickStd-B | FOT-ステッキ Std | Stick | Stick-Regular | ステッキ
+Tamanegi Kaisho Geki	yuji-boku	2		TamanegiKaisyoGeki | 玉ねぎ楷書「激」 | Tamanegi Kaisho Geki
+Tmon Monsori	black-han-sans	2		TmonMonsoriBlack | TmonMonsori | 티몬 몬소리체 | Tmon Monsori
+Train	train-one	4		TrainStd-L | FOT-トレイン Std | Train
+Tsuyukusa Antique	shippori-antique	3		つゆくさアンチック | Tsuyukusa Antique
+Uchikai (naikai)	lxgw-marker-gothic	2		NaikaiFont | NaikaiFont-Regular | 內海字體 | 内海フォント
+UD Kakugo	noto-sans-cjk	3	region=JP	UDKakugo_LargePr6N-DB | UDKakugo_LargePr6N-B | FOT-UD角ゴ_ラージ Pr6N | UD Kakugo
+UD Marugo	zen-maru-gothic	2		UDMarugo_LargePr6N-DB | UDMarugo_LargePr6N-B | FOT-UD丸ゴ_ラージ Pr6N | UD Marugo
+UD Mincho	zen-old-mincho	3		UDMinchoPr6N-DB | FOT-UD明朝 Pr6N | UD Mincho
+UD Shin Maru Go	zen-maru-gothic	2		UDShinMGoPr6N-Regular | UDShinMGoPr6N-Bold | A-OTF UD新丸ゴ Pr6N | UD Shin Maru Go
+Yang-jae display set	east-sea-dokdo	1		양재백두체B | 양재샤넬체M | 양재튼튼체B | 양재둘기체M | Yang-jae display set
+Yonaga Old Mincho	zen-old-mincho	3		YonagaOldMincho | 夜永オールド明朝 | Yonaga Old Mincho
+Anime Ace	troubleside	3		AnimeAce2.0BB | AnimeAce2.0BB-Italic | AnimeAce2.0BB-Bold | AnimeAceBB | Anime Ace 2.0 BB | Anime Ace BB | Anime Ace v3 | Anime Ace
+Badaboom BB (free cut)	bangers	3		BADABB__ | BadaBoomBB-Italic
+Bangers	bangers	4		Bangers-Regular | Bangers
+Birds of Paradise	kaushan-script	2		BirdsofParadisePERSONALUSEONLY | Birds of Paradise
+Caveat	caveat	4		Caveat-Regular | Caveat-Bold | Caveat | Caveat-Medium | Caveat-SemiBold | CaveatRoman-Regular | CaveatRoman-Bold
+Caviar Dreams	jost	3	weight=300	CaviarDreams | Caviar Dreams
+CC Wild Words	troubleside	3		CCWildWords-Regular | CCWildWords-Italic | CCWildWords-BoldItalic | CCWildWordsInt-Regular | WildWords-Regular | Wild Words | CC Wild Words
+Chopin Script	great-vibes	3		ChopinScript | Chopin Script
+Coolvetica	arimo	2		Coolvetica-Regular | CoolveticaRg-Regular | CoolveticaRg-Bold | Coolvetica Rg | Coolvetica
+Dancing Script	dancing-script	4		DancingScript-Regular | DancingScript-Bold | Dancing Script | DancingScript-Medium | DancingScript-SemiBold
+Indie Flower	architects-daughter	2		IndieFlower-Regular | IndieFlower | Indie Flower
+Inter	roboto	3	size=107	Inter-Regular | Inter-Bold | InterVariable | InterDisplay-Bold | Inter | Inter-Italic | Inter-Thin | Inter-ThinItalic | Inter-ExtraLight | Inter-ExtraLightItalic | Inter-Light | Inter-LightItalic | Inter-Medium | Inter-MediumItalic | Inter-SemiBold | Inter-SemiBoldItalic | Inter-BoldItalic | Inter-ExtraBold | Inter-ExtraBoldItalic | Inter-Black | Inter-BlackItalic | Adwaita Sans | AdwaitaSans | InterVariable-Thin | InterVariable-ExtraLight | InterVariable-Light | InterVariable-Medium | InterVariable-SemiBold | InterVariable-Bold | InterVariable-ExtraBold | InterVariable-Black
+Komika Axis	luckiest-guy	3		KomikaAxis | Komika Axis
+Lemon Milk	montserrat	2	capitals	LEMONMILK-Regular | LEMONMILK-Bold | LEMONMILK-Light | LemonMilk | LemonMilkbold | Lemon/Milk | Lemon Milk
+Lobster	pattaya	4		Lobster-Regular | Lobster1.4 | Lobster 1.4 | Lobster
+Luckiest Guy	luckiest-guy	4		LuckiestGuy-Regular | LuckiestGuy | Luckiest Guy
+Montserrat	montserrat	4		Montserrat-Regular | Montserrat-Bold | Montserrat-Black | Montserrat-ExtraBold | Montserrat-SemiBold | Montserrat | Montserrat-Thin | Montserrat-ThinItalic | Montserrat-ExtraLight | Montserrat-ExtraLightItalic | Montserrat-Light | Montserrat-LightItalic | Montserrat-Italic | Montserrat-Medium | Montserrat-MediumItalic | Montserrat-SemiBoldItalic | Montserrat-BoldItalic | Montserrat-ExtraBoldItalic | Montserrat-BlackItalic
+Old London	manufacturing-consent	3		OldLondon | OldLondonAlternate | Old London
+Open Sans	open-sans	4		OpenSans-Regular | OpenSans-Bold | OpenSans-SemiBold | OpenSans-ExtraBold | OpenSans-CondensedBold | Open Sans | OpenSans-Italic | OpenSans-Light | OpenSans-LightItalic | OpenSans-Medium | OpenSans-MediumItalic | OpenSans-SemiBoldItalic | OpenSans-BoldItalic | OpenSans-ExtraBoldItalic | OpenSansRoman-Light | OpenSansRoman-Regular | OpenSansRoman-SemiBold | OpenSansRoman-Bold | OpenSansRoman-ExtraBold | OpenSansRoman-CondensedLight | OpenSansRoman-CondensedRegular | OpenSansRoman-CondensedSemiBold | OpenSansRoman-CondensedBold | OpenSansRoman-CondensedExtraBold | OpenSansItalic-Light | OpenSansItalic-Regular | OpenSansItalic-SemiBold | OpenSansItalic-Bold | OpenSansItalic-ExtraBold | OpenSansItalic-CondensedLight | OpenSansItalic-Condensed | OpenSansItalic-CondensedSemiBold | OpenSansItalic-CondensedBold | OpenSansItalic-CondensedExtraBold | OpenSansLight-Italic | OpenSans
+Oswald	oswald	4		Oswald-Regular | Oswald-Bold | Oswald-Medium | Oswald | Oswald-ExtraLight | Oswald-Light | Oswald-SemiBold
+Pacifico	pacifico	4		Pacifico-Regular | Pacifico
+Permanent Marker	permanent-marker	4		PermanentMarker-Regular | PermanentMarker | Permanent Marker
+Playfair Display	playfair-display	4		PlayfairDisplay-Regular | PlayfairDisplay-Bold | PlayfairDisplay-Black | Playfair Display | PlayfairDisplay-Italic | PlayfairDisplay-Medium | PlayfairDisplay-MediumItalic | PlayfairDisplay-SemiBold | PlayfairDisplay-SemiBoldItalic | PlayfairDisplay-BoldItalic | PlayfairDisplay-ExtraBold | PlayfairDisplay-ExtraBoldItalic | PlayfairDisplay-BlackItalic | PlayfairDisplayRoman-Regular | PlayfairDisplayRoman-Medium | PlayfairDisplayRoman-SemiBold | PlayfairDisplayRoman-Bold | PlayfairDisplayRoman-ExtraBold | PlayfairDisplayRoman-Black | PlayfairDisplayItalic-Regular | PlayfairDisplayItalic-Medium | PlayfairDisplayItalic-SemiBold | PlayfairDisplayItalic-Bold | PlayfairDisplayItalic-ExtraBold | PlayfairDisplayItalic-Black
+Raleway	montserrat	3	width=93	Raleway-Regular | Raleway-Bold | Raleway-Black | Raleway | Raleway-Thin | Raleway-ThinItalic | Raleway-ExtraLight | Raleway-ExtraLightItalic | Raleway-Light | Raleway-LightItalic | Raleway-Italic | Raleway-Medium | Raleway-MediumItalic | Raleway-SemiBold | Raleway-SemiBoldItalic | Raleway-BoldItalic | Raleway-ExtraBold | Raleway-ExtraBoldItalic | Raleway-BlackItalic | RalewayRoman-Thin | RalewayRoman-ExtraLight | RalewayRoman-Light | RalewayRoman-Regular | RalewayRoman-Medium | RalewayRoman-SemiBold | RalewayRoman-Bold | RalewayRoman-ExtraBold | RalewayRoman-Black | RalewayItalic-Thin | RalewayItalic-ExtraLight | RalewayItalic-Light | RalewayItalic-Regular | RalewayItalic-Medium | RalewayItalic-SemiBold | RalewayItalic-Bold | RalewayItalic-ExtraBold | RalewayItalic-Black
+Roboto	roboto	4		Roboto-Regular | Roboto-Bold | Roboto-Medium | Roboto-Black | Roboto-Light | Roboto | Roboto-Thin | Roboto-Italic | Roboto-ThinItalic | Roboto-ExtraLight | Roboto-ExtraLightItalic | Roboto-LightItalic | Roboto-MediumItalic | Roboto-SemiBold | Roboto-SemiBoldItalic | Roboto-BoldItalic | Roboto-ExtraBold | Roboto-ExtraBoldItalic | Roboto-BlackItalic
+Roboto Condensed	roboto	4	width=75	RobotoCondensed-Regular | RobotoCondensed-Bold | Roboto Condensed | RobotoCondensed-Italic | RobotoCondensed-Thin | RobotoCondensed-ThinItalic | RobotoCondensed-ExtraLight | RobotoCondensed-ExtraLightItalic | RobotoCondensed-Light | RobotoCondensed-LightItalic | RobotoCondensed-Medium | RobotoCondensed-MediumItalic | RobotoCondensed-SemiBold | RobotoCondensed-SemiBoldItalic | RobotoCondensed-BoldItalic | RobotoCondensed-ExtraBold | RobotoCondensed-ExtraBoldItalic | RobotoCondensed-Black | RobotoCondensed-BlackItalic | Roboto-CondensedThin | Roboto-CondensedExtraLight | Roboto-CondensedLight | Roboto-CondensedRegular | Roboto-CondensedMedium | Roboto-CondensedSemiBold | Roboto-CondensedBold | Roboto-CondensedExtraBold | Roboto-CondensedBlack | Roboto-CondensedThinItalic | Roboto-CondensedExtraLightItalic | Roboto-CondensedLightItalic | Roboto-CondensedItalic | Roboto-CondensedMediumItalic | Roboto-CondensedSemiBoldItalic | Roboto-CondensedBoldItalic | Roboto-CondensedExtraBoldItalic | Roboto-CondensedBlackItalic
+Waltograph	caveat	1		Waltograph-Regular | WaltographUI-Bold | Waltograph | Walt Disney Script
+28 Days Later	stardos-stencil	1		28DaysLater | 28 Days Later
+Abril Fatface	abril-fatface	4		AbrilFatface-Regular | Abril Fatface
+Action Man	troubleside	3		ActionMan | ActionMan-Bold | ActionManExtended | Action Man
+Akira Expanded	unbounded	3	weight=900	Akira-SuperBold | AkiraExpanded-SuperBold | Akira Expanded
+Allura	great-vibes	3		Allura-Regular | Allura
+Amatic SC	amatic-sc	4		AmaticSC-Regular | AmaticSC-Bold | Amatic SC
+American Captain	bebas-neue	2		AmericanCaptain | American Captain
+Archivo Black	montserrat	2	weight=900	ArchivoBlack-Regular | Archivo Black
+Augie	patrick-hand	2		Augie
+Avengeance	anton	1		AvengeanceHeroicAvenger | AvengeanceMightiestAvenger | Avengeance
+Back Issues BB	troubleside	3		BackIssuesBB | BackIssuesBB-Italic | BackIssuesBB-Bold | Back Issues BB
+Bakso Sapi	luckiest-guy	2		BaksoSapi | Bakso Sapi
+Barlow	roboto	2		Barlow-Regular | Barlow-Bold | BarlowCondensed-Regular | BarlowCondensed-Bold | Barlow | Barlow-Thin | Barlow-ThinItalic | Barlow-ExtraLight | Barlow-ExtraLightItalic | Barlow-Light | Barlow-LightItalic | Barlow-Italic | Barlow-Medium | Barlow-MediumItalic | Barlow-SemiBold | Barlow-SemiBoldItalic | Barlow-BoldItalic | Barlow-ExtraBold | Barlow-ExtraBoldItalic | Barlow-Black | Barlow-BlackItalic | Barlow Condensed | BarlowCondensed-Thin | BarlowCondensed-ThinItalic | BarlowCondensed-ExtraLight | BarlowCondensed-ExtraLightItalic | BarlowCondensed-Light | BarlowCondensed-LightItalic | BarlowCondensed-Italic | BarlowCondensed-Medium | BarlowCondensed-MediumItalic | BarlowCondensed-SemiBold | BarlowCondensed-SemiBoldItalic | BarlowCondensed-BoldItalic | BarlowCondensed-ExtraBold | BarlowCondensed-ExtraBoldItalic | BarlowCondensed-Black | BarlowCondensed-BlackItalic
+Batman Forever	cinzel	1		BatmanForeverAlternate | BatmanForeverOutline | Batman Forever
+Big Noodle Titling	bebas-neue	2		BigNoodleTitling | BigNoodleTitling-Oblique | Big Noodle Titling
+Billabong	pacifico	2		Billabong
+Blacksword	kaushan-script	2		Blacksword
+Blambot Classic	troubleside	3		BlambotClassicBB | BlambotClassicBB-Bold | Blambot Classic
+Blambot Pro	troubleside	3		BlambotPro-Regular | BlambotProLite | Blambot Pro Lite BB | Blambot Pro
+Bleeding Cowboys	sancreek	1		BleedingCowboys | Bleeding Cowboys
+BubbleGum	luckiest-guy	2		BubbleGum
+Burbank Big Condensed	luckiest-guy	2		BurbankBigCondensed-Bold | BurbankBigCondensed-Black | BurbankBigRegular-Black | Burbank Big Condensed
+Capture it	stardos-stencil	2		Captureit | Capture it | Capture it 2
+CC Astro City	troubleside	3		CCAstroCity-Regular | CCAstroCityInt-Regular | CCAstroCity-Italic | CC Astro City
+CC Biff Bam Boom	bangers	2		CCBiffBamBoom-Regular | CC Biff Bam Boom
+CC Comicrazy	troubleside	3		CCComicrazy-Regular | CCComicrazy-Italic | CCComicrazy-Bold | CCComicrazyInt-Regular | CC Comicrazy
+CC Fighting Words	bangers	2		CCFightingWords-Regular | CC Fighting Words
+CC Samaritan	troubleside	3		CCSamaritan-Regular | CCSamaritanTall-Regular | CC Samaritan
+CC Tim Sale Lower	patrick-hand	2		CCTimSaleLower-Regular | CCTimSale-Regular | CC Tim Sale Lower
+Champagne & Limousines	poppins	2	weight=300	Champagne&Limousines | Champagne&Limousines-Bold | Champagne & Limousines
+Cheri	fraunces	2	weight=900	Cheri | CheriLiney
+Cinzel	cinzel	4		Cinzel-Regular | Cinzel-Bold | Cinzel | Cinzel-Medium | Cinzel-SemiBold | Cinzel-ExtraBold | Cinzel-Black | CinzelRoman-Regular | CinzelRoman-Bold | CinzelRoman-Black
+Cloister Black	manufacturing-consent	3	weight=400	CloisterBlack-Light | CloisterBlackBT-Regular | Cloister Black
+Cocogoose	montserrat	2	weight=900	CocogoosePro | Cocogoose | Cocogoose Pro
+Comfortaa	nunito	2		Comfortaa-Regular | Comfortaa-Bold | Comfortaa-Light | Comfortaa | Comfortaa-Medium | Comfortaa-SemiBold
+Comic Neue	comic-neue	4		ComicNeue-Regular | ComicNeue-Bold | ComicNeue-Light | ComicNeueAngular | Comic Neue | ComicNeue-LightItalic | ComicNeue-Italic | ComicNeue-BoldItalic
+Cormorant	eb-garamond	2		Cormorant-Regular | CormorantGaramond-Regular | CormorantGaramond-Bold | Cormorant | Cormorant-Light | Cormorant-LightItalic | Cormorant-Italic | Cormorant-Medium | Cormorant-MediumItalic | Cormorant-SemiBold | Cormorant-SemiBoldItalic | Cormorant-Bold | Cormorant-BoldItalic | Cormorant Garamond | CormorantGaramond-Light | CormorantGaramond-LightItalic | CormorantGaramond-Italic | CormorantGaramond-Medium | CormorantGaramond-MediumItalic | CormorantGaramond-SemiBold | CormorantGaramond-SemiBoldItalic | CormorantGaramond-BoldItalic
+Courgette	kaushan-script	2		Courgette-Regular | Courgette
+Cream Cake	pacifico	2		CreamCakePERSONALUSEONLY | Cream Cake
+Creepster	creepster	4		Creepster-Regular | Creepster
+Digital Strip	troubleside	3		DigitalStrip | DigitalStripBB | Digital Strip 2.0 BB | Digital Strip
+DM Sans	poppins	3	size=95	DMSans-Regular | DMSans-Bold | DM Sans | DMSans-9ptRegular | DMSans-9ptItalic | DMSans-Thin | DMSans-ExtraBlack | DMSans-ExtraBlackItalic | DMSans-ThinItalic | DMSans-ExtraLight | DMSans-ExtraLightItalic | DMSans-Light | DMSans-LightItalic | DMSans-Italic | DMSans-Medium | DMSans-MediumItalic | DMSans-SemiBold | DMSans-SemiBoldItalic | DMSans-BoldItalic | DMSans-ExtraBold | DMSans-ExtraBoldItalic | DMSans-Black | DMSans-BlackItalic
+DS-Digital	dseg7-classic	3		DS-Digital | DS-Digital-Bold | DS-DigitalItalic
+EB Garamond	eb-garamond	4		EBGaramond-Regular | EBGaramond-Bold | EBGaramond12-Regular | EB Garamond | EBGaramond-Italic | EBGaramond-Medium | EBGaramond-MediumItalic | EBGaramond-SemiBold | EBGaramond-SemiBoldItalic | EBGaramond-BoldItalic | EBGaramond-ExtraBold | EBGaramond-ExtraBoldItalic
+Edo	protest-revolution	2		Edo | EdoSZ | Edo SZ
+Ethnocentric	orbitron	2		Ethnocentric-Regular | EthnocentricRg-Regular | EthnocentricRg-Italic | Ethnocentric Rg | Ethnocentric
+Feast of Flesh BB	creepster	2		FeastofFleshBB | FeastofFleshBB-Italic | Feast of Flesh BB
+Figtree	montserrat	3	width=91	Figtree-Regular | Figtree-Bold | Figtree | Figtree-Light | Figtree-LightItalic | Figtree-Italic | Figtree-Medium | Figtree-MediumItalic | Figtree-SemiBold | Figtree-SemiBoldItalic | Figtree-BoldItalic | Figtree-ExtraBold | Figtree-ExtraBoldItalic | Figtree-Black | Figtree-BlackItalic
+Freshman	graduate	2		Freshman
+Gang of Three	protest-revolution	1		GangofThree | Gang of Three
+GeoSansLight	jost	3	weight=300	GeosansLight | GeosansLight-Oblique | GeoSansLight
+Ghastly Panic	creepster	2		GhastlyPanic | Ghastly Panic
+Gloria Hallelujah	patrick-hand	2		GloriaHallelujah | Gloria Hallelujah
+Gobold	oswald	2	weight=700	Gobold-Bold | Gobold | GoboldHighBold
+Great Vibes	great-vibes	4		GreatVibes-Regular | Great Vibes
+Grobold	luckiest-guy	2		GROBOLD | Grobold
+Harry P	cinzel	1		HarryP | Harry P
+Imaginary Friend BB	troubleside	3		ImaginaryFriendBB | ImaginaryFriendBB-Bold | ImaginaryFriendBB-Italic | Imaginary Friend BB
+Janda Manatee	luckiest-guy	2		JandaManateeSolid | JandaManateeBubble | Janda Manatee
+Kaushan Script	kaushan-script	4		KaushanScript-Regular | Kaushan Script
+KG Happy	luckiest-guy	2		KGHAPPY | KGHAPPYSolid | KGHAPPYShadows | KG HAPPY | KG Happy
+KG Red Hands	patrick-hand-sc	2		KGRedHands | KGRedHandsOutline | KG Red Hands
+Komika Hand	comic-neue	2		KomikaHand | KomikaHand-Bold | KomikaHand-Italic | Komika Hand
+Komika Text	comic-neue	2		KomikaText | KomikaText-Bold | KomikaText-Italic | Komika Text
+League Spartan	jost	3	weight=700	LeagueSpartan-Bold | LeagueSpartan-Regular | LeagueSpartan-Black | League Spartan | LeagueSpartan-Thin | LeagueSpartan-ExtraLight | LeagueSpartan-Light | LeagueSpartan-Medium | LeagueSpartan-SemiBold | LeagueSpartan-ExtraBold
+Lobster Two	pattaya	3		LobsterTwo-Bold | Lobster Two | LobsterTwo | LobsterTwo-Italic | LobsterTwo-BoldItalic
+Lora	lora	4		Lora-Regular | Lora-Bold | Lora | Lora-Italic | Lora-Medium | Lora-MediumItalic | Lora-SemiBold | Lora-SemiBoldItalic | Lora-BoldItalic
+Manga Temple	troubleside	3		MangaTemple | MangaTemple-Bold | MangaTemple-Italic | Manga Temple
+Manrope	roboto	2		Manrope-Regular | Manrope-Bold | Manrope | Manrope-ExtraLight | Manrope-Light | Manrope-Medium | Manrope-SemiBold | Manrope-ExtraBold
+Merriweather	lora	2		Merriweather-Regular | Merriweather-Bold | Merriweather-Black | Merriweather | Merriweather-Light | Merriweather-LightItalic | Merriweather-Italic | Merriweather-Medium | Merriweather-MediumItalic | Merriweather-SemiBold | Merriweather-SemiBoldItalic | Merriweather-BoldItalic | Merriweather-ExtraBold | Merriweather-ExtraBoldItalic | Merriweather-BlackItalic
+Minecraft	pixelify-sans	2		Minecraft | MinecraftRegular
+MineCrafter	pixelify-sans	1		Minecrafter | MinecrafterAlt | MineCrafter
+Muthiara	great-vibes	1		Muthiara-DemoVersion | Muthiara
+Obelix Pro	luckiest-guy	2		ObelixPro | ObelixProB-cyr | ObelixProBIt-cyr | Obelix Pro
+Olde English	manufacturing-consent	3		OldeEnglish | OldeEnglish-Regular | Olde English
+Out of Line BB	troubleside	3		OutOfLineBB | OutOfLineBB-Italic | Out of Line BB
+Outfit	jost	2		Outfit-Regular | Outfit-Bold | Outfit | Outfit-Thin | Outfit-ExtraLight | Outfit-Light | Outfit-Medium | Outfit-SemiBold | Outfit-ExtraBold | Outfit-Black
+Pinyon Script	pinyon-script	4		PinyonScript-Regular | Pinyon Script
+Plus Jakarta Sans	poppins	2		PlusJakartaSans-Regular | PlusJakartaSans-Bold | Plus Jakarta Sans | PlusJakartaSans-Italic | PlusJakartaSans-ExtraLight | PlusJakartaSans-ExtraLightItalic | PlusJakartaSans-Light | PlusJakartaSans-LightItalic | PlusJakartaSans-Medium | PlusJakartaSans-MediumItalic | PlusJakartaSans-SemiBold | PlusJakartaSans-SemiBoldItalic | PlusJakartaSans-BoldItalic | PlusJakartaSans-ExtraBold | PlusJakartaSans-ExtraBoldItalic
+Pokemon Solid	luckiest-guy	1		PokemonSolidNormal | PokemonHollowNormal | Pokemon Solid
+Porky's	luckiest-guy	2		Porkys | PorkysHeavy | Porky's
+Press Start 2P	press-start-2p	4		PressStart2P-Regular | Press Start 2P
+Pricedown	luckiest-guy	1		Pricedown | PricedownBl-Regular | Pricedown Bl
+Quicksand	nunito	2		Quicksand-Regular | Quicksand-Bold | Quicksand-Light | Quicksand | Quicksand-Medium | Quicksand-SemiBold
+Road Rage	protest-revolution	2		RoadRage-Regular | Road Rage
+Sacramento	great-vibes	2		Sacramento-Regular | Sacramento
+Samarkan	kaushan-script	1		Samarkan-Normal | Samarkan
+Satisfy	kaushan-script	2		Satisfy-Regular | Satisfy
+Scriptina	pinyon-script	2		Scriptina | ScriptinaPro
+Shadows Into Light	caveat	2		ShadowsIntoLight | Shadows Into Light
+Special Elite	special-elite	4		SpecialElite-Regular | Special Elite
+Star Jedi	orbitron	1		StarJedi | StarJediOutline | StarJediHollow | Star Jedi
+Steelfish	oswald	2	weight=500	SteelfishRg-Regular | SteelfishRg-Bold | Steelfish Rg | Steelfish
+Super Mario 256	luckiest-guy	1		SuperMario256 | Super Mario 256
+The Bold Font	montserrat	2	weight=900	THEBOLDFONT | THE BOLD FONT | The Bold Font
+Transformers Movie	orbitron	1		TransformersMovie | Transformers Movie
+VAG Rounded	nunito	3	weight=800	VAGRoundedStd-Bold | VAGRounded-Bold | VAGRoundedBT-Regular | VAGRundschriftD | VAGRoundedNext-Bold | VAG Rounded
+Varsity	graduate	2		VarsityRegular | Varsity | Varsity Regular
+VCR OSD Mono	vt323	3		VCROSDMono | VCR OSD Mono
+Vogue	jost	2		Vogue
+Work Sans	roboto	2		WorkSans-Regular | WorkSans-Bold | Work Sans | WorkSans-Italic | WorkSans-Thin | WorkSans-ThinItalic | WorkSans-ExtraLight | WorkSans-ExtraLightItalic | WorkSans-Light | WorkSans-LightItalic | WorkSans-Medium | WorkSans-MediumItalic | WorkSans-SemiBold | WorkSans-SemiBoldItalic | WorkSans-BoldItalic | WorkSans-ExtraBold | WorkSans-ExtraBoldItalic | WorkSans-Black | WorkSans-BlackItalic | WorkSansRoman-Thin | WorkSansRoman-ExtraLight | WorkSansRoman-Light | WorkSansRoman-Regular | WorkSansRoman-Medium | WorkSansRoman-SemiBold | WorkSansRoman-Bold | WorkSansRoman-ExtraBold | WorkSansRoman-Black
+Yellowtail	kaushan-script	2		Yellowtail-Regular | Yellowtail
+ACME Secret Agent	comic-neue	2		ACMESecretAgent | ACMESecretAgentBB | ACME Secret Agent BB | ACME Secret Agent
+Bestagon	shantell-sans	2		Bestagon-Regular | Bestagon
+Boba Date	shantell-sans	2		BobaDate-Regular | Boba Date
+Bouncy	luckiest-guy	2		Bouncy-Black | Bouncy
+Boxer Shorts BB	comic-neue	2		BoxerShortsBB | Boxer Shorts BB
+Brendofont	shantell-sans	2		Brendofont
+CC Cheese and Crackers	luckiest-guy	2		CCCheeseAndCrackers-Regular | CC Cheese and Crackers
+CC Chills	creepster	2		CCChills-Regular | CC Chills
+CC Dash Decent	comic-neue	2		CCDashDecent-Regular | CC Dash Decent
+CC Face Front	comic-neue	2		CCFaceFront-Regular | CC Face Front
+CC Hush Hush	patrick-hand	2		CCHushHush-Regular | CC Hush Hush
+CC Meanwhile	comic-neue	2		CCMeanwhile-Regular | CCMeanwhileUncial-Regular | CC Meanwhile
+CC Monologous	patrick-hand	2		CCMonologous-Regular | CC Monologous
+CC Ultimatum	anton	2		CCUltimatum-Regular | CC Ultimatum
+CC Up Up And Away	bangers	2		CCUpUpAndAway-Regular | CC Up Up And Away
+CC Yada Yada Yada	comic-neue	2		CCYadaYadaYada-Regular | CC Yada Yada Yada
+Cloud Splitter BB	comic-neue	2		CloudSplitterBB | Cloud Splitter BB
+Comic Book	comic-neue	2		ComicBook-Regular | Comic Book
+Comix Loud	luckiest-guy	2		ComixLoud | Comix Loud
+Crimson Text	eb-garamond	3		CrimsonText-Regular | CrimsonText-Bold | CrimsonPro-Regular | Crimson Text | Crimson Pro | CrimsonPro-Italic | CrimsonPro-ExtraLight | CrimsonPro-ExtraLightItalic | CrimsonPro-Light | CrimsonPro-LightItalic | CrimsonPro-Medium | CrimsonPro-MediumItalic | CrimsonPro-SemiBold | CrimsonPro-SemiBoldItalic | CrimsonPro-Bold | CrimsonPro-BoldItalic | CrimsonPro-ExtraBold | CrimsonPro-ExtraBoldItalic | CrimsonPro-Black | CrimsonPro-BlackItalic | CrimsonText-Italic | CrimsonText-SemiBold | CrimsonText-SemiBoldItalic | CrimsonText-BoldItalic
+DK Cool Crayon	fredericka-the-great	2		DKCoolCrayon | DK Cool Crayon
+Duty Calls BB	comic-neue	2		DutyCallsBB | Duty Calls BB
+Eraser	fredericka-the-great	2		EraserRegular | EraserDust | Eraser
+Eurocomic BB	comic-neue	2		EurocomicBB | Eurocomic BB
+Friz Quadrata	marcellus	2		FrizQuadrataStd | FrizQuadrataStd-Bold | FrizQuadrataTT | FrizQuadrataITCbyBT-Roman | Friz Quadrata
+Hey Comic	luckiest-guy	2		HeyComic | Hey Comic
+I hate Comic Sans	patrick-hand	2		IhateComicSans | I hate Comic Sans
+In-House Edition (Iconian)	comic-neue	2		InHouseEdition | In-House Edition
+Invulnerable BB	comic-neue	2		InvulnerableBB | Invulnerable BB
+Komika Title	bangers	2		KomikaTitle | KomikaTitle-Axis | KomikaTitle-Boo | KomikaTitle-Paint | Komika Title
+Libre Baskerville	gelasio	2		LibreBaskerville-Regular | LibreBaskerville-Bold | Libre Baskerville | LibreBaskerville-Italic | LibreBaskerville-Medium | LibreBaskerville-MediumItalic | LibreBaskerville-SemiBold | LibreBaskerville-SemiBoldItalic | LibreBaskerville-BoldItalic
+Might Makes Right BB	comic-neue	2		MightMakesRightBB | MightMakesRightProBB | Might Makes Right BB
+Pretzel	shantell-sans	2		Pretzel-Regular | Pretzel
+Saucer BB	orbitron	1		SaucerBB | Saucer BB
+Sequentialist BB	comic-neue	2		SequentialistBB | Sequentialist BB
+SF Comic Script	comic-neue	2		SFComicScript | SFComicScript-Bold | SF Comic Script
+SF Slapstick Comic	comic-neue	2		SFSlapstickComic | SFSlapstickComic-Bold | SF Slapstick Comic
+Spicy Noodles	shantell-sans	2		SpicyNoodles-Regular | Spicy Noodles
+Tekton Pro (in manga)	architects-daughter	2		TektonPro-Regular
+Tight Spot BB	comic-neue	2		TightSpotBB | TightSpotProBB | Tight Spot BB
+Web Letterer BB	comic-neue	2		WebLettererBB | WebLettererBB-Bold | WebLettererProBB | Web Letterer BB
+Whizbang	comic-neue	2		Whizbang-Regular | Whizbang
+WhoopAss	bangers	2		WhoopAss
+CC Wild Words, small letters	comic-neue	2		CCWildWordsLower-Regular
+CC Samaritan, small letters	comic-neue	2		CCSamaritanLower-Regular
+Source Han Serif, Noto Serif CJK, Japanese	zen-old-mincho	3		SourceHanSerif-Regular | SourceHanSerifJP-Regular | NotoSerifCJKjp-Regular | NotoSerifJP-Regular | 源ノ明朝 | 源ノ明朝 JP | Noto Serif JP | NotoSerifJP-ExtraLight | NotoSerifJP-Light | NotoSerifJP-Medium | NotoSerifJP-SemiBold | NotoSerifJP-Bold | NotoSerifJP-ExtraBold | NotoSerifJP-Black | Noto Serif CJK JP | NotoSerifCJKjp-ExtraLight | NotoSerifCJKjp-Light | NotoSerifCJKjp-Medium | NotoSerifCJKjp-SemiBold | NotoSerifCJKjp-Bold | NotoSerifCJKjp-Black | Source Han Serif | SourceHanSerif-ExtraLight | SourceHanSerif-Light | SourceHanSerif-Medium | SourceHanSerif-SemiBold | SourceHanSerif-Bold | SourceHanSerif-Heavy | Source Han Serif JP | SourceHanSerifJP-ExtraLight | SourceHanSerifJP-Light | SourceHanSerifJP-Medium | SourceHanSerifJP-SemiBold | SourceHanSerifJP-Bold | SourceHanSerifJP-Heavy
+Source Han Serif, Noto Serif CJK, Korean	nanum-myeongjo	3		SourceHanSerifK-Regular | SourceHanSerifKR-Regular | NotoSerifKR-Regular | 본명조 | NotoSerifCJKkr-Regular | Noto Serif KR | NotoSerifKR-ExtraLight | NotoSerifKR-Light | NotoSerifKR-Medium | NotoSerifKR-SemiBold | NotoSerifKR-Bold | NotoSerifKR-ExtraBold | NotoSerifKR-Black | Noto Serif CJK KR | NotoSerifCJKkr-ExtraLight | NotoSerifCJKkr-Light | NotoSerifCJKkr-Medium | NotoSerifCJKkr-SemiBold | NotoSerifCJKkr-Bold | NotoSerifCJKkr-Black | Source Han Serif K | SourceHanSerifK-ExtraLight | SourceHanSerifK-Light | SourceHanSerifK-Medium | SourceHanSerifK-SemiBold | SourceHanSerifK-Bold | SourceHanSerifK-Heavy | 본명조 KR | Source Han Serif KR
+Futura Condensed	oswald	2	weight=500	Futura-CondensedMedium
+Futura Condensed ExtraBold	oswald	2	weight=700	Futura-CondensedExtraBold
+Futura PT Condensed	oswald	2	weight=500	FuturaPTCond-Medium
+Avenir Next Condensed	roboto	3	width=75	AvenirNextCondensed-Regular | Avenir Next Condensed | AvenirNextCondensed-Italic | AvenirNextCondensed-UltraLight | AvenirNextCondensed-UltraLightItalic | AvenirNextCondensed-Medium | AvenirNextCondensed-MediumItalic | AvenirNextCondensed-DemiBold | AvenirNextCondensed-DemiBoldItalic | AvenirNextCondensed-Bold | AvenirNextCondensed-BoldItalic | AvenirNextCondensed-Heavy | AvenirNextCondensed-HeavyItalic
+Helvetica Neue Condensed	roboto	3	width=75	HelveticaNeue-CondensedBold | HelveticaNeue-CondensedBlack
+Marker Felt Thin	patrick-hand	3		MarkerFelt-Thin
+Caviar Dreams Bold	jost	3	weight=700	CaviarDreams-Bold
+Nanum Square Round ExtraBold	jua	2		NanumSquareRoundEB
+Komika Text Kaps	troubleside	3		KomikaTextKaps
+SF Pro	roboto	3		SF Pro | SF Pro Text | SF Pro Display | .SF NS | .SF NS Text | .SF NS Display | .SFNS | .SFNSText | .SFNSDisplay | .SFUI | .SFUIText | .SFUIDisplay | .AppleSystemUIFont | SFPro-Ultralight | SFPro-UltralightItalic | SFPro-Thin | SFPro-ThinItalic | SFPro-Light | SFPro-LightItalic | SFPro-Regular | SFPro-RegularItalic | SFPro-Medium | SFPro-MediumItalic | SFPro-Semibold | SFPro-SemiboldItalic | SFPro-Bold | SFPro-BoldItalic | SFPro-Heavy | SFPro-HeavyItalic | SFPro-Black | SFPro-BlackItalic | SFProText-Ultralight | SFProText-UltralightItalic | SFProText-Thin | SFProText-ThinItalic | SFProText-Light | SFProText-LightItalic | SFProText-Regular | SFProText-RegularItalic | SFProText-Medium | SFProText-MediumItalic | SFProText-Semibold | SFProText-SemiboldItalic | SFProText-Bold | SFProText-BoldItalic | SFProText-Heavy | SFProText-HeavyItalic | SFProText-Black | SFProText-BlackItalic | SFProDisplay-Ultralight | SFProDisplay-UltralightItalic | SFProDisplay-Thin | SFProDisplay-ThinItalic | SFProDisplay-Light | SFProDisplay-LightItalic | SFProDisplay-Regular | SFProDisplay-RegularItalic | SFProDisplay-Medium | SFProDisplay-MediumItalic | SFProDisplay-Semibold | SFProDisplay-SemiboldItalic | SFProDisplay-Bold | SFProDisplay-BoldItalic | SFProDisplay-Heavy | SFProDisplay-HeavyItalic | SFProDisplay-Black | SFProDisplay-BlackItalic | .SFNS-Ultralight | .SFNS-UltralightItalic | .SFNS-Thin | .SFNS-ThinItalic | .SFNS-Light | .SFNS-LightItalic | .SFNS-Regular | .SFNS-RegularItalic | .SFNS-Medium | .SFNS-MediumItalic | .SFNS-Semibold | .SFNS-SemiboldItalic | .SFNS-Bold | .SFNS-BoldItalic | .SFNS-Heavy | .SFNS-HeavyItalic | .SFNS-Black | .SFNS-BlackItalic | .SFNSText-Light | .SFNSText-LightItalic | .SFNSText-Medium | .SFNSText-MediumItalic | .SFNSText-Semibold | .SFNSText-SemiboldItalic | .SFNSText-Bold | .SFNSText-BoldItalic | .SFNSText-Heavy | .SFNSText-HeavyItalic | .SFNSText-Italic | .SFNSDisplay-Ultralight | .SFNSDisplay-UltralightItalic | .SFNSDisplay-Thin | .SFNSDisplay-ThinItalic | .SFNSDisplay-Light | .SFNSDisplay-LightItalic | .SFNSDisplay-Medium | .SFNSDisplay-MediumItalic | .SFNSDisplay-Semibold | .SFNSDisplay-SemiboldItalic | .SFNSDisplay-Bold | .SFNSDisplay-BoldItalic | .SFNSDisplay-Heavy | .SFNSDisplay-HeavyItalic | .SFNSDisplay-Black | .SFNSDisplay-BlackItalic | .SFNSDisplay-Italic | .SFNSText-Regular | .SFNSDisplay-Regular | .SFUI-Regular | .SFUIText-Regular | .SFUIDisplay-Regular | .SFUIDisplay-Light
+SF Compact	roboto	3		SF Compact | SF Compact Text | SF Compact Display | .SF Compact Text | .SF Compact Display | SFCompact-Ultralight | SFCompact-UltralightItalic | SFCompact-Thin | SFCompact-ThinItalic | SFCompact-Light | SFCompact-LightItalic | SFCompact-Regular | SFCompact-RegularItalic | SFCompact-Medium | SFCompact-MediumItalic | SFCompact-Semibold | SFCompact-SemiboldItalic | SFCompact-Bold | SFCompact-BoldItalic | SFCompact-Heavy | SFCompact-HeavyItalic | SFCompact-Black | SFCompact-BlackItalic | SFCompactText-Ultralight | SFCompactText-UltralightItalic | SFCompactText-Thin | SFCompactText-ThinItalic | SFCompactText-Light | SFCompactText-LightItalic | SFCompactText-Regular | SFCompactText-Medium | SFCompactText-MediumItalic | SFCompactText-Semibold | SFCompactText-SemiboldItalic | SFCompactText-Bold | SFCompactText-BoldItalic | SFCompactText-Heavy | SFCompactText-HeavyItalic | SFCompactText-Black | SFCompactText-BlackItalic | SFCompactText-Italic | SFCompactDisplay-Ultralight | SFCompactDisplay-Thin | SFCompactDisplay-Light | SFCompactDisplay-Regular | SFCompactDisplay-Medium | SFCompactDisplay-Semibold | SFCompactDisplay-Bold | SFCompactDisplay-Heavy | SFCompactDisplay-Black | .SFCompact-Ultralight | .SFCompact-UltralightItalic | .SFCompact-Thin | .SFCompact-ThinItalic | .SFCompact-Light | .SFCompact-LightItalic | .SFCompact-Regular | .SFCompact-RegularItalic | .SFCompact-Medium | .SFCompact-MediumItalic | .SFCompact-Semibold | .SFCompact-SemiboldItalic | .SFCompact-Bold | .SFCompact-BoldItalic | .SFCompact-Heavy | .SFCompact-HeavyItalic | .SFCompact-Black | .SFCompact-BlackItalic | .SFCompactText-Ultralight | .SFCompactText-UltralightItalic | .SFCompactText-Thin | .SFCompactText-ThinItalic | .SFCompactText-Light | .SFCompactText-LightItalic | .SFCompactText-Regular | .SFCompactText-RegularItalic | .SFCompactText-Medium | .SFCompactText-MediumItalic | .SFCompactText-Semibold | .SFCompactText-SemiboldItalic | .SFCompactText-Bold | .SFCompactText-BoldItalic | .SFCompactText-Heavy | .SFCompactText-HeavyItalic | .SFCompactText-Italic | .SFCompactDisplay-Ultralight | .SFCompactDisplay-Thin | .SFCompactDisplay-Light | .SFCompactDisplay-Regular | .SFCompactDisplay-Medium | .SFCompactDisplay-Semibold | .SFCompactDisplay-Bold | .SFCompactDisplay-Heavy | .SFCompactDisplay-Black
+SF Pro Rounded	nunito	3		SF Pro Rounded | SF Compact Rounded | .SF NS Rounded | .SFNSRounded | .SF Compact Rounded | SFProRounded-Ultralight | SFProRounded-Thin | SFProRounded-Light | SFProRounded-Regular | SFProRounded-Medium | SFProRounded-Semibold | SFProRounded-Bold | SFProRounded-Heavy | SFProRounded-Black | SFCompactRounded-Ultralight | SFCompactRounded-Thin | SFCompactRounded-Light | SFCompactRounded-Regular | SFCompactRounded-Medium | SFCompactRounded-Semibold | SFCompactRounded-Bold | SFCompactRounded-Heavy | SFCompactRounded-Black | .SFNSRounded-Ultralight | .SFNSRounded-Thin | .SFNSRounded-Light | .SFNSRounded-Regular | .SFNSRounded-Medium | .SFNSRounded-Semibold | .SFNSRounded-Bold | .SFNSRounded-Heavy | .SFNSRounded-Black | .SFUIRounded-Regular | .SFCompactRounded-Ultralight | .SFCompactRounded-Thin | .SFCompactRounded-Light | .SFCompactRounded-Regular | .SFCompactRounded-Medium | .SFCompactRounded-Semibold | .SFCompactRounded-Bold | .SFCompactRounded-Heavy | .SFCompactRounded-Black
+SF Mono	jetbrains-mono	3		SF Mono | .SF NS Mono | .SFNSMono | SFMono-Light | SFMono-LightItalic | SFMono-Regular | SFMono-RegularItalic | SFMono-Medium | SFMono-MediumItalic | SFMono-Semibold | SFMono-SemiboldItalic | SFMono-Bold | SFMono-BoldItalic | SFMono-Heavy | SFMono-HeavyItalic | .SFNSMono-Light | .SFNSMono-LightItalic | .SFNSMono-Regular | .SFNSMono-RegularItalic | .SFNSMono-Medium | .SFNSMono-MediumItalic | .SFNSMono-Semibold | .SFNSMono-SemiboldItalic | .SFNSMono-Bold | .SFNSMono-BoldItalic | .SFNSMono-Heavy | .SFNSMono-HeavyItalic | .SFUIMono-Regular
+New York	lora	3		New York | .New York | NewYork-Regular | NewYork-RegularItalic | NewYork-Medium | NewYork-MediumItalic | NewYork-Semibold | NewYork-SemiboldItalic | NewYork-Bold | NewYork-BoldItalic | NewYork-Heavy | NewYork-HeavyItalic | NewYork-Black | NewYork-BlackItalic | NewYorkSmall-Regular | NewYorkSmall-RegularItalic | NewYorkSmall-Medium | NewYorkSmall-MediumItalic | NewYorkSmall-Semibold | NewYorkSmall-SemiboldItalic | NewYorkSmall-Bold | NewYorkSmall-BoldItalic | NewYorkSmall-Heavy | NewYorkSmall-HeavyItalic | NewYorkSmall-Black | NewYorkSmall-BlackItalic | NewYorkMedium-Regular | NewYorkMedium-RegularItalic | NewYorkMedium-Black | NewYorkMedium-Semibold | NewYorkMedium-Bold | NewYorkMedium-Medium | NewYorkMedium-Heavy | NewYorkMedium-SemiboldItalic | NewYorkMedium-HeavyItalic | NewYorkMedium-BoldItalic | NewYorkMedium-MediumItalic | NewYorkMedium-BlackItalic | NewYorkLarge-Regular | NewYorkLarge-RegularItalic | NewYorkLarge-Medium | NewYorkLarge-MediumItalic | NewYorkLarge-Semibold | NewYorkLarge-SemiboldItalic | NewYorkLarge-Bold | NewYorkLarge-BoldItalic | NewYorkLarge-Heavy | NewYorkLarge-HeavyItalic | NewYorkLarge-Black | NewYorkLarge-BlackItalic | NewYorkExtraLarge-Regular | NewYorkExtraLarge-RegularItalic | NewYorkExtraLarge-Medium | NewYorkExtraLarge-MediumItalic | NewYorkExtraLarge-Semibold | NewYorkExtraLarge-SemiboldItalic | NewYorkExtraLarge-Bold | NewYorkExtraLarge-BoldItalic | NewYorkExtraLarge-Heavy | NewYorkExtraLarge-HeavyItalic | NewYorkExtraLarge-Black | NewYorkExtraLarge-BlackItalic | .NewYork-Regular | .NewYork-RegularItalic | .NewYork-Medium | .NewYork-MediumItalic | .NewYork-Semibold | .NewYork-SemiboldItalic | .NewYork-Bold | .NewYork-BoldItalic | .NewYork-Heavy | .NewYork-HeavyItalic | .NewYork-Black | .NewYork-BlackItalic
+Noto Naskh Arabic	amiri	3		Noto Naskh Arabic | NotoNaskhArabic-Regular | NotoNaskhArabic-Medium | NotoNaskhArabic-SemiBold | NotoNaskhArabic-Bold
+Cairo	noto-kufi-arabic	3		Cairo | Cairo-Regular | Cairo-ExtraBlack | Cairo-ExtraLight | Cairo-Light | Cairo-Medium | Cairo-SemiBold | Cairo-Bold | Cairo-ExtraBold | Cairo-Black
+Tajawal	vazirmatn	3		Tajawal | Tajawal-ExtraLight | Tajawal-Light | Tajawal-Regular | Tajawal-Medium | Tajawal-Bold | Tajawal-ExtraBold | Tajawal-Black
+Noto Sans	open-sans	3		Noto Sans | NotoSans-Regular | NotoSans-Italic | NotoSans-Thin | NotoSans-ThinItalic | NotoSans-ExtraLight | NotoSans-ExtraLightItalic | NotoSans-Light | NotoSans-LightItalic | NotoSans-Medium | NotoSans-MediumItalic | NotoSans-SemiBold | NotoSans-SemiBoldItalic | NotoSans-Bold | NotoSans-BoldItalic | NotoSans-ExtraBold | NotoSans-ExtraBoldItalic | NotoSans-Black | NotoSans-BlackItalic
+Noto Serif	lora	3		Noto Serif | NotoSerif-Regular | NotoSerif-Italic | NotoSerif-Thin | NotoSerif-ThinItalic | NotoSerif-ExtraLight | NotoSerif-ExtraLightItalic | NotoSerif-Light | NotoSerif-LightItalic | NotoSerif-Medium | NotoSerif-MediumItalic | NotoSerif-SemiBold | NotoSerif-SemiBoldItalic | NotoSerif-Bold | NotoSerif-BoldItalic | NotoSerif-ExtraBold | NotoSerif-ExtraBoldItalic | NotoSerif-Black | NotoSerif-BlackItalic | NotoSerif
+Liberation Sans	arimo	4		Liberation Sans | LiberationSans-Bold | LiberationSans-BoldItalic | LiberationSans-Italic | LiberationSans
+Liberation Serif	tinos	4		Liberation Serif | LiberationSerif-Bold | LiberationSerif-BoldItalic | LiberationSerif-Italic | LiberationSerif
+Liberation Mono	ibm-plex-mono	3		Liberation Mono | LiberationMono-Bold | LiberationMono-BoldItalic | LiberationMono-Italic | LiberationMono
+DejaVu Sans	open-sans	2	width=109	DejaVu Sans | DejaVuSans-Bold | DejaVuSans-BoldOblique | DejaVuSans-ExtraLight | DejaVuSans-Oblique | DejaVuSans
+DejaVu Serif	lora	2	width=109	DejaVu Serif | DejaVuSerif-Bold | DejaVuSerif-BoldItalic | DejaVuSerif-Italic | DejaVuSerif
+DejaVu Sans Mono	jetbrains-mono	3		DejaVu Sans Mono | DejaVuSansMono-Bold | DejaVuSansMono-BoldOblique | DejaVuSansMono-Oblique | DejaVuSansMono
+Source Serif	gelasio	3	features=lnum	Source Serif Pro | Source Serif 4 | SourceSerifPro-ExtraLight | SourceSerifPro-ExtraLightIt | SourceSerifPro-Light | SourceSerifPro-LightIt | SourceSerifPro-Regular | SourceSerifPro-It | SourceSerifPro-Semibold | SourceSerifPro-SemiboldIt | SourceSerifPro-Bold | SourceSerifPro-BoldIt | SourceSerifPro-Black | SourceSerifPro-BlackIt | SourceSerif4-ExtraLight | SourceSerif4-ExtraLightIt | SourceSerif4-Light | SourceSerif4-LightIt | SourceSerif4-Regular | SourceSerif4-It | SourceSerif4-Semibold | SourceSerif4-SemiboldIt | SourceSerif4-Bold | SourceSerif4-BoldIt | SourceSerif4-Black | SourceSerif4-BlackIt | SourceSerif4Roman-Regular | SourceSerif4Italic-Italic | SourceSerif4Roman-ExtraLight | SourceSerif4Roman-ExtraLightItalic | SourceSerif4Roman-Light | SourceSerif4Roman-LightItalic | SourceSerif4Roman-Italic | SourceSerif4Roman-Medium | SourceSerif4Roman-MediumItalic | SourceSerif4Roman-SemiBold | SourceSerif4Roman-SemiBoldItalic | SourceSerif4Roman-Bold | SourceSerif4Roman-BoldItalic | SourceSerif4Roman-ExtraBold | SourceSerif4Roman-ExtraBoldItalic | SourceSerif4Roman-Black | SourceSerif4Roman-BlackItalic | SourceSerif4Italic-ExtraLight | SourceSerif4Italic-Light | SourceSerif4Italic-Regular | SourceSerif4Italic-Medium | SourceSerif4Italic-SemiBold | SourceSerif4Italic-Bold | SourceSerif4Italic-ExtraBold | SourceSerif4Italic-Black
+IBM Plex Sans	roboto	3		IBM Plex Sans | IBMPlexSans-Regular | IBMPlexSans-Italic | IBMPlexSans-Thin | IBMPlexSans-ThinItalic | IBMPlexSans-ExtraLight | IBMPlexSans-ExtraLightItalic | IBMPlexSans-Light | IBMPlexSans-LightItalic | IBMPlexSans-Medium | IBMPlexSans-MediumItalic | IBMPlexSans-SemiBold | IBMPlexSans-SemiBoldItalic | IBMPlexSans-Bold | IBMPlexSans-BoldItalic | IBMPlexSans-Text | IBMPlexSans-TextItalic
+Ubuntu	roboto	2		Ubuntu | Ubuntu-Light | Ubuntu-LightItalic | Ubuntu-Regular | Ubuntu-Italic | Ubuntu-Medium | Ubuntu-MediumItalic | Ubuntu-Bold | Ubuntu-BoldItalic
+Fira Sans	open-sans	3		Fira Sans | FiraSans-Thin | FiraSans-ThinItalic | FiraSans-ExtraLight | FiraSans-ExtraLightItalic | FiraSans-Light | FiraSans-LightItalic | FiraSans-Regular | FiraSans-Italic | FiraSans-Medium | FiraSans-MediumItalic | FiraSans-SemiBold | FiraSans-SemiBoldItalic | FiraSans-Bold | FiraSans-BoldItalic | FiraSans-ExtraBold | FiraSans-ExtraBoldItalic | FiraSans-Black | FiraSans-BlackItalic
+LXGW WenKai TC	lxgw-wenkai-gb-lite	3		LXGW WenKai TC | LXGWWenKaiGB-Regular | LXGW WenKai GB | LXGWWenKaiTC-Light | LXGWWenKaiTC-Bold | 霞鶩文楷 TC | 霞鹜文楷 TC
+Mitr	kanit	3		Mitr-Regular | Mitr | Mitr-ExtraLight | Mitr-Light | Mitr-Medium | Mitr-SemiBold | Mitr-Bold
+Noto Sans Arabic	vazirmatn	3		NotoSansArabic-Regular | Noto Sans Arabic | NotoSansArabic-Thin | NotoSansArabic-ExtraLight | NotoSansArabic-Light | NotoSansArabic-Medium | NotoSansArabic-SemiBold | NotoSansArabic-Bold | NotoSansArabic-ExtraBold | NotoSansArabic-Black
+Fusion Pixel 12px Mono TC	fusion-pixel-12px-mono-sc	3		Fusion Pixel 12px Mono TC
+Fira Code	jetbrains-mono	3		FiraCode-Regular | Fira Code | FiraCode-Bold | FiraCode-Light | FiraCode-Medium | FiraCode-Retina | FiraCode-SemiBold
+Source Code Pro	jetbrains-mono	3		SourceCodePro-Regular | Source Code Pro | SourceCodePro-Bold | SourceCodePro-BoldIt | SourceCodePro-It | SourceCodePro-ExtraLight | SourceCodePro-ExtraLightItalic | SourceCodePro-Light | SourceCodePro-LightItalic | SourceCodePro-Italic | SourceCodePro-Medium | SourceCodePro-MediumItalic | SourceCodePro-SemiBold | SourceCodePro-SemiBoldItalic | SourceCodePro-BoldItalic | SourceCodePro-ExtraBold | SourceCodePro-ExtraBoldItalic | SourceCodePro-Black | SourceCodePro-BlackItalic | SourceCodePro-BlackIt | SourceCodePro-ExtraLightIt | SourceCodePro-LightIt | SourceCodePro-MediumIt | SourceCodePro-SemiboldIt
+Roboto Mono	jetbrains-mono	3		RobotoMono-Regular | Roboto Mono | RobotoMono-Italic | RobotoMono-Thin | RobotoMono-ThinItalic | RobotoMono-ExtraLight | RobotoMono-ExtraLightItalic | RobotoMono-Light | RobotoMono-LightItalic | RobotoMono-Medium | RobotoMono-MediumItalic | RobotoMono-SemiBold | RobotoMono-SemiBoldItalic | RobotoMono-Bold | RobotoMono-BoldItalic
+Inconsolata	jetbrains-mono	3		Inconsolata-Regular | Inconsolata | Inconsolata-ExtraLight | Inconsolata-Light | Inconsolata-Medium | Inconsolata-SemiBold | Inconsolata-Bold | Inconsolata-ExtraBold | Inconsolata-Black
+Mrs Saint Delafield	pinyon-script	3		MrsSaintDelafield-Regular | Mrs Saint Delafield
+Mountains of Christmas	griffy	3		MountainsofChristmas-Regular | Mountains of Christmas | MountainsofChristmas-Bold
+Caprasimo	fraunces	3	weight=900 SOFT=100 opsz=9	Caprasimo-Regular | Caprasimo

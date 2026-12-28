@@ -4,6 +4,8 @@ from pathlib import Path
 from fontTools import subset
 from fontTools.ttLib import TTFont
 
+from font_forms import JAPANESE, MAINLAND, Punctuation, SpareGlyphs, keep_languages, rename, separate_lookalikes, turned_colon
+
 ROOT = Path(__file__).resolve().parents[2]
 FONTS = ROOT / 'crates/layer-ui-kit/fonts'
 CJK_SOURCE = Path('/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc')
@@ -11,9 +13,9 @@ CJK_TARGET = FONTS / 'noto-sans-cjk/NotoSansCJK-VF-Subset.otf'
 SYMBOLS_SOURCE = Path('/usr/share/fonts/google-noto/NotoSansMath-Regular.ttf')
 SYMBOLS_TARGET = FONTS / 'noto-sans-math/NotoSansMath-Subset.ttf'
 THAI = FONTS / 'noto-sans-thai/NotoSansThai-VF.ttf'
-LANGUAGE_SYSTEMS = {'JAN', 'KOR', 'ZHS', 'ZHT'}
+LANGUAGE_SYSTEMS = {JAPANESE, 'KOR ', MAINLAND, 'ZHT '}
 BLOCKS = [(0x1100, 0x11FF), (0x3000, 0x30FF), (0x3100, 0x312F), (0x3130, 0x318F), (0x31F0, 0x31FF), (0xAC00, 0xD7A3), (0xFF00, 0xFFEF)]
-FEATURES = ['ccmp', 'locl', 'rvrn', 'calt', 'clig', 'liga', 'rlig', 'kern', 'mark', 'mkmk', 'ljmo', 'vjmo', 'tjmo']
+FEATURES = ['ccmp', 'locl', 'rvrn', 'calt', 'clig', 'liga', 'rlig', 'kern', 'mark', 'mkmk', 'ljmo', 'vjmo', 'tjmo', 'vert', 'vrt2', 'palt', 'vpal', 'halt', 'vhal']
 
 
 def double_byte(codec, leads, trails, last=None):
@@ -42,16 +44,16 @@ def everyday_text():
     return chars | catalog_text()
 
 
-def subset_font(font, chars):
+def subset_font(font, chars, glyphs=()):
     options = subset.Options()
     options.layout_features = FEATURES
-    options.drop_tables += ['vhea', 'vmtx', 'VORG', 'VVAR', 'DSIG', 'BASE', 'MATH']
+    options.drop_tables += ['VVAR', 'DSIG', 'BASE', 'MATH']
     options.name_IDs = ['*']
     options.name_languages = ['*']
     options.notdef_outline = True
     subsetter = subset.Subsetter(options)
     mapped = font.getBestCmap()
-    subsetter.populate(unicodes=sorted(ord(char) for char in chars if ord(char) in mapped))
+    subsetter.populate(unicodes=sorted(ord(char) for char in chars if ord(char) in mapped), glyphs=glyphs)
     subsetter.subset(font)
     return font
 
@@ -69,10 +71,12 @@ def main():
     args = parser.parse_args()
     covered = set(TTFont(FONTS / 'adwaita-sans/AdwaitaSans-Regular.ttf').getBestCmap()) | set(TTFont(THAI).getBestCmap())
     cjk = TTFont(args.cjk, fontNumber=0, recalcTimestamp=False)
-    for record in cjk['GSUB'].table.ScriptList.ScriptRecord:
-        record.Script.LangSysRecord = [system for system in record.Script.LangSysRecord if system.LangSysTag.strip() in LANGUAGE_SYSTEMS]
-        record.Script.LangSysCount = len(record.Script.LangSysRecord)
-    cjk = subset_font(cjk, {char for char in everyday_text() if ord(char) not in covered})
+    keep_languages(cjk, LANGUAGE_SYSTEMS)
+    codes, colon = {ord(char) for char in everyday_text()} - covered, turned_colon(cjk)
+    cjk = subset_font(cjk, map(chr, codes | SpareGlyphs.codes(cjk, codes)), [colon])
+    separate_lookalikes(cjk)
+    Punctuation(cjk, spare=SpareGlyphs(cjk, codes)).apply(turned=colon)
+    rename(cjk, 'Capy Sans CJK', 'fewer characters, punctuation by language, similar characters kept apart.')
     save(cjk, CJK_TARGET)
     covered |= set(cjk.getBestCmap())
     save(subset_font(TTFont(args.symbols, recalcTimestamp=False), {char for char in catalog_text() if ord(char) not in covered and char.isprintable()}), SYMBOLS_TARGET)
