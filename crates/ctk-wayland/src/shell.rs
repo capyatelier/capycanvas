@@ -3594,23 +3594,22 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
             wl_keyboard::Event::Key { serial, time, key, state: WEnum::Value(phase) } => {
                 let kc = xkb::Keycode::new(key + 8);
                 let kb = state.xkb_state.as_ref();
-                let keysym = kb.map_or(match key {
+                let without_keymap = match key {
                     1 => ctk::text_edit::KEYSYM_ESCAPE, 14 => ctk::text_edit::KEYSYM_BACKSPACE,
                     28 => ctk::text_edit::KEYSYM_RETURN, _ => 0,
-                }, |kb| shortcut_keysym(kb, kc));
+                };
                 let key = match phase {
                     wl_keyboard::KeyState::Pressed => {
                         state.serials.record_keyboard(serial);
                         let repeat = state.key_repeat.filter(|_| kb.is_some_and(|kb| kb.get_keymap().key_repeats(kc)));
-                        let utf8 = kb.map_or_else(String::new, |kb| kb.key_get_utf8(kc));
-                        let Some((keysym, utf8)) = state.compose.key(keysym, utf8) else {
+                        let Some((keysym, utf8)) = kb.map_or(Some((without_keymap, String::new())), |kb| typed_key(&mut state.compose, kb, kc)) else {
                             state.composed_keys.own(key);
                             return;
                         };
                         ctk::KeyEvent::Press { key: KeyPress { keysym, utf8, modifiers: state.current_modifiers() }, phase: ctk::KeyPhase::Down(repeat) }
                     }
                     wl_keyboard::KeyState::Released if !state.composed_keys.release_reaches_app(key) => return,
-                    wl_keyboard::KeyState::Released => ctk::KeyEvent::End(ctk::KeyEnd::Released(keysym)),
+                    wl_keyboard::KeyState::Released => ctk::KeyEvent::End(ctk::KeyEnd::Released(kb.map_or(without_keymap, |kb| shortcut_keysym(kb, kc)))),
                     _ => return,
                 };
                 state.route_input(RouterInput::Key { key, time_ns: state.keyboard_clock.timestamp_ns(time, monotonic_ns()) }, conn);
@@ -4017,6 +4016,12 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
     }
 }
 
+fn typed_key(compose: &mut crate::text_input::Compose, state: &xkb::State, key: xkb::Keycode) -> Option<(u32, String)> {
+    let own = state.key_get_one_sym(key).into();
+    let (keysym, utf8) = compose.key(own, state.key_get_utf8(key))?;
+    Some((if keysym == own { shortcut_keysym(state, key) } else { keysym }, utf8))
+}
+
 fn shortcut_keysym(state: &xkb::State, key: xkb::Keycode) -> u32 {
     let latin = |keysym: u32| (0x20..=0x7e).contains(&keysym);
     let keysym: u32 = state.key_get_one_sym(key).into();
@@ -4053,6 +4058,20 @@ mod tests {
         assert_eq!(shortcut_keysym(&state, z), u32::from('z'), "Ctrl+Z still undoes on a Russian layout");
         let press = ctk::KeyPress { keysym: shortcut_keysym(&state, z), utf8: state.key_get_utf8(z), modifiers: Default::default() };
         assert_eq!(press.name(), Some(ctk::KeyName { name: "я".into(), latin: Some("z".into()) }));
+    }
+
+    #[test]
+    fn an_accent_key_joins_the_next_letter_with_a_second_layout_set_up() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = xkb::compose::Table::new_from_buffer(&context, "<dead_acute> <e> : \"é\" eacute\n", "C",
+            xkb::compose::FORMAT_TEXT_V1, xkb::compose::COMPILE_NO_FLAGS).ok();
+        let mut compose = crate::text_input::Compose::from_table(table);
+        let keymap = xkb::Keymap::new_from_names(&context, "", "", "de,us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).expect("de and us layouts");
+        let state = xkb::State::new(&keymap);
+        let (accent, e) = (xkb::Keycode::new(13 + 8), xkb::Keycode::new(18 + 8));
+        assert_eq!(typed_key(&mut compose, &state, accent), None);
+        assert_eq!(typed_key(&mut compose, &state, e), Some((0xe9, "é".into())));
+        assert_eq!(typed_key(&mut compose, &state, e), Some((0x65, "e".into())));
     }
 
     use super::*;

@@ -40,7 +40,7 @@ impl Compose {
         Self::from_table(xkb::compose::Table::new_from_locale(context, &locale, xkb::compose::COMPILE_NO_FLAGS).ok())
     }
 
-    fn from_table(table: Option<xkb::compose::Table>) -> Self {
+    pub(crate) fn from_table(table: Option<xkb::compose::Table>) -> Self {
         Self(table.map(|table| xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS)))
     }
 
