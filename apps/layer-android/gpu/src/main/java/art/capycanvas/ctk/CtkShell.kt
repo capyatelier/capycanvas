@@ -11,7 +11,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -151,6 +150,19 @@ object CtkShell {
         val root = FrameLayout(activity).apply {
             setWillNotDraw(false)
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        rootView = root
+        activity.setContentView(root)
+        view.requestFocus()
+        activity.window.apply {
+            @Suppress("DEPRECATION")
+            clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            attributes = attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                rotationAnimation = rotationAnimationForSdk(Build.VERSION.SDK_INT)
+            }
+        }
+        activity.window.decorView.apply {
             setOnApplyWindowInsetsListener { _, insets ->
                 view.onInsetsApplied(insets)
                 WindowInsets.CONSUMED
@@ -173,28 +185,6 @@ object CtkShell {
                     rootWindowInsets?.let { view.onImeInsets(it) }
                 }
             })
-        }
-        rootView = root
-        activity.setContentView(root)
-        view.requestFocus()
-        activity.window.apply {
-            setDecorFitsSystemWindows(false)
-            @Suppress("DEPRECATION")
-            isStatusBarContrastEnforced = false
-            isNavigationBarContrastEnforced = false
-            if (Build.VERSION.SDK_INT < 35) {
-                @Suppress("DEPRECATION")
-                clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-                addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-                @Suppress("DEPRECATION")
-                statusBarColor = Color.TRANSPARENT
-                @Suppress("DEPRECATION")
-                navigationBarColor = Color.TRANSPARENT
-            }
-            attributes = attributes.apply {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                rotationAnimation = rotationAnimationForSdk(Build.VERSION.SDK_INT)
-            }
         }
         applySystemBars(activity)
         activity.registerComponentCallbacks(object : ComponentCallbacks2 {
@@ -298,9 +288,6 @@ object CtkShell {
     }
 
     private fun applySystemBars(activity: Activity) {
-        @Suppress("DEPRECATION")
-        activity.window.isStatusBarContrastEnforced = false
-        activity.window.isNavigationBarContrastEnforced = false
         activity.window.insetsController?.apply {
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             val appearance = if (statusBarLightIcons) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
