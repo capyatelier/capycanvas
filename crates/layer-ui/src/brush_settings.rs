@@ -2892,6 +2892,20 @@ fn picture_colors_choice(
     })
 }
 
+fn tile_preview_style(
+    asset: &str,
+    kind: Option<layer_core::tip_masks::PictureKind>,
+    show_color: bool,
+) -> (Arc<str>, bool) {
+    let colored = kind == Some(layer_core::tip_masks::PictureKind::Rgba) && show_color;
+    let key = if colored {
+        Arc::from(format!("{asset}{}", crate::paper_library::COLOR_TILE_SUFFIX))
+    } else {
+        Arc::from(asset)
+    };
+    (key, colored)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tip_well_view(
     target: TipTarget,
@@ -2942,6 +2956,9 @@ fn tip_well_view(
         args.set("count", count);
         localizer.format(message, &args).into()
     };
+    let can_color = target == TipTarget::Primary
+        && input.paints_color
+        && tool_settings::picture_colors_blocked(PictureColorTarget::Tip, input.brush).is_none();
     let make_tile = |id: Arc<str>, label: Arc<str>, group: BrushPictureGroup| {
         let position = chosen.iter().position(|asset| **asset == *id);
         let action = if on && shape == BrushTipShape::Images {
@@ -2949,9 +2966,21 @@ fn tip_well_view(
         } else {
             BrushSettingsAction::SelectTipImage { target, asset: id.to_string() }
         };
+        let slot_color = position.and_then(|i| current_tip.color_at(i));
+        let default_color = position
+            .and_then(|i| default_tip.default_color_for(&id, current_tip.slot_id_at(i), i))
+            .or_else(|| default_tip.assets().iter().enumerate().find(|(_, asset)| ***asset == *id).and_then(|(i, _)| default_tip.color_at(i)));
+        let kind = tip_picture_kind(input.papers, &id, slot_color, default_color);
+        let active_selected = chosen.iter().enumerate()
+            .filter(|(_, asset)| ***asset == *id)
+            .any(|(i, _)| current_tip.color_at(i) != Some(layer_core::PictureColor::Main));
+        let show_color = can_color && (position.is_none() || active_selected);
+        let (preview_key, colored) = tile_preview_style(&id, kind, show_color);
         let tile = BrushPictureTile::new(id, label, Some(group), crate::UiAction::BrushSettings { action });
         let fits = position.is_some() || !full;
         BrushPictureTile {
+            preview_key,
+            colored,
             selected: position.is_some(),
             order_index: position.filter(|_| shape == BrushTipShape::Images),
             enabled: fits,
@@ -2959,11 +2988,33 @@ fn tip_well_view(
             ..tile
         }
     };
+    let mut recipe_own: Vec<&str> = Vec::new();
+    for asset in current_tip.assets().iter().chain(default_tip.assets()) {
+        if let Some(raw) = layer_core::tip_masks::tip_id_from_asset(asset)
+            && !input.tip_library.iter().any(|entry| entry.id == raw)
+            && !recipe_own.contains(&asset.as_str())
+        {
+            recipe_own.push(asset.as_str());
+        }
+    }
+    let own_count = recipe_own.len();
+    let own_label = |index: usize| -> Arc<str> {
+        if own_count <= 1 {
+            input.title.clone()
+        } else {
+            let mut args = FluentArgs::new();
+            args.set("name", input.title.to_string());
+            args.set("number", index + 1);
+            localizer.format(MessageId::BRUSH_SETTINGS_TIP_NUMBERED, &args).into()
+        }
+    };
     let tiles: Vec<_> = (target == TipTarget::Second)
         .then(|| BrushPictureTile::none(!on, localizer.text(MessageId::RESOURCES_PAPER_NONE), crate::UiAction::SetToolSetting {
             id: "second_mode".into(), value: f32::from(tool_settings::SECOND_MODE_OFF),
         }))
         .into_iter()
+        .chain(recipe_own.into_iter().enumerate()
+            .map(|(index, asset)| make_tile(Arc::from(asset), own_label(index), BrushPictureGroup::Brushes)))
         .chain(input.tip_library.iter()
             .map(|entry| make_tile(Arc::from(layer_core::tip_masks::tip_asset_id(&entry.id)), Arc::from(entry.name.as_str()), BrushPictureGroup::Imported)))
         .chain(BUILTIN_TIP_CATALOG.iter().enumerate()
@@ -3460,10 +3511,24 @@ pub(crate) fn view(
         let choose = |asset: Option<&str>| crate::UiAction::BrushSettings {
             action: BrushSettingsAction::SelectTextureImage { target, asset: asset.map(str::to_owned) },
         };
-        let pick = |id: &str, label: Arc<str>, group| BrushPictureTile {
-            selected: current_texture.asset() == Some(id),
-            preview_side: layer_core::paper::PREVIEW_SIZE as u32,
-            ..BrushPictureTile::new(Arc::from(id), label, Some(group), choose(Some(id)))
+        let can_color_texture = target == TipTarget::Primary
+            && input.paints_color
+            && input.brush.grain.as_ref().is_some_and(layer_core::BrushGrain::follows_stroke)
+            && tool_settings::picture_colors_blocked(PictureColorTarget::Texture, input.brush).is_none();
+        let pick = |id: &str, label: Arc<str>, group| {
+            let selected = current_texture.asset() == Some(id);
+            let default_color = (default_texture.asset() == Some(id)).then(|| default_texture.color()).flatten();
+            let current_color = selected.then(|| current_texture.color()).flatten();
+            let kind = texture_picture_kind(input.papers, id, current_color, default_color);
+            let show_color = can_color_texture && (!selected || current_texture.has_active_color());
+            let (preview_key, colored) = tile_preview_style(id, kind, show_color);
+            BrushPictureTile {
+                preview_key,
+                colored,
+                selected,
+                preview_side: layer_core::paper::PREVIEW_SIZE as u32,
+                ..BrushPictureTile::new(Arc::from(id), label, Some(group), choose(Some(id)))
+            }
         };
         let paper_label = |id: &str| layer_core::paper::built_in_papers().iter().find(|paper| *paper.id == *id)
             .map(|paper| crate::session::effects::resource_label(&paper.label, localizer))
@@ -3496,6 +3561,20 @@ pub(crate) fn view(
         tiles.extend(layer_core::paper::built_in_papers().iter().filter(|paper| paper.texture.is_some()).map(|paper| pick(
             &layer_core::paper::paper_asset_id(&paper.id), crate::session::effects::resource_label(&paper.label, localizer), BrushPictureGroup::of_paper(&paper.id))));
         tiles.extend(input.paper_library.iter().map(|entry| pick(&layer_core::paper::paper_asset_id(&entry.id), Arc::from(entry.name.as_str()), BrushPictureGroup::Imported)));
+        let mut recipe_textures: Vec<&str> = Vec::new();
+        for asset in [current_texture.asset(), default_texture.asset()].into_iter().flatten() {
+            if SavedBrushTexture::custom_file_asset(asset)
+                && let Some(raw) = layer_core::paper::paper_id_from_asset(asset)
+                && !input.paper_library.iter().any(|entry| entry.id == raw)
+                && !recipe_textures.contains(&asset)
+            {
+                recipe_textures.push(asset);
+            }
+        }
+        tiles.extend(recipe_textures.into_iter().map(|asset| BrushPictureTile {
+            preview_side: layer_core::tip_masks::TIP_PREVIEW_SIZE,
+            ..pick(asset, input.title.clone(), BrushPictureGroup::Brushes)
+        }));
         tiles.extend(crate::brush_pictures::own_textures().iter().map(|texture| {
             let tile = pick(texture.asset, texture.label(localizer), BrushPictureGroup::Brushes);
             let tooltip = brought(MessageId::BRUSH_SETTINGS_PICTURES_BRINGS, Some(&tile.label), texture.menu_values);

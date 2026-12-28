@@ -576,7 +576,7 @@ fn history_notices_drawing_switch_curve_cancel_id_monotonicity_and_localization(
     let pixels = vec![180u8; 16 * 16];
     let tip_id = layer_core::tip_masks::tip_identity(16, 16, &pixels);
     let entry = crate::paper_library::PaperEntry { id: tip_id.clone(), name: "DelayedTip".into(), bytes: 256, preview: layer_core::tip_masks::tip_preview_pixels(16, 16, &pixels).into() };
-    curve_s.tip_imported(Some(tip_req), vec![entry], &tip_id, 16, 16, pixels.into()).unwrap();
+    curve_s.tip_imported(Some(tip_req), vec![entry], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 16, 16, pixels.into())).unwrap();
     curve_s.dispatch(UiAction::CurveEditor {
         target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Cancel, point: [100.0, 50.0], extent: [200.0, 200.0], pick_radius: None },
@@ -647,7 +647,7 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
     }).unwrap();
     assert_eq!(cancel_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap(), before_curve);
     let (tip_id, entry, pixels) = make_tip(170);
-    cancel_s.tip_imported(Some(tip_req), vec![entry], &tip_id, 16, 16, pixels.into()).unwrap();
+    cancel_s.tip_imported(Some(tip_req), vec![entry], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 16, 16, pixels.into())).unwrap();
     cancel_s.dispatch(UiAction::CurveEditor {
         target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Cancel, point: [110.0, 30.0], extent: [200.0, 200.0], pick_radius: None },
@@ -674,7 +674,7 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [110.0, 30.0], extent: [200.0, 200.0], pick_radius: None },
     }).unwrap();
     let (tip_id, entry, pixels) = make_tip(190);
-    release_s.tip_imported(Some(tip_req), vec![entry], &tip_id, 16, 16, pixels.into()).unwrap();
+    release_s.tip_imported(Some(tip_req), vec![entry], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 16, 16, pixels.into())).unwrap();
     release_s.dispatch(UiAction::CurveEditor {
         target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Up, point: [110.0, 30.0], extent: [200.0, 200.0], pick_radius: None },

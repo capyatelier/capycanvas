@@ -363,7 +363,7 @@ fn tiles_block<'a>(host: &'a BrushSettingsHost, pictures: &'a BrushPicturesView,
     let (entries, orders) = pictures.shown.iter().filter_map(|&index| pictures.tiles.get(index)).map(|tile| {
         let image_key = tile.icon.is_none().then(|| kind.key(&tile.preview_key));
         (FormEntry {
-            icon: tile.icon.or(tile.badge), image: image_key.and_then(|key| host.form.image(key)), image_key, mask: kind == crate::TileImage::BrushTip,
+            icon: tile.icon.or(tile.badge), image: image_key.and_then(|key| host.form.image(key)), image_key, mask: kind == crate::TileImage::BrushTip && !tile.colored,
             selected: tile.selected, enabled: tile.enabled, ..entry(&tile.label)
         }, tile.order_index)
     }).unzip();

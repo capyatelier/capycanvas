@@ -12385,7 +12385,7 @@ mod tests {
         }).unwrap();
         s.dispatch_workspace_completion(UiAction::Preferences { action: PreferenceAction::ImportKeymap { text: exported_keymap } }).unwrap();
         s.adopt_saved_profile(ProfileTarget::Export { id: export_id }, Ok(ExportProfile::builtin(RgbSpace::DisplayP3))).unwrap();
-        s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone().into()).unwrap();
+        s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 32, 32, tip_pixels.clone().into())).unwrap();
         s.paper_imported(Some(tex_req), None, vec![tex_entry.clone()], &tex_id, tex_source.clone(), tex_mask.clone()).unwrap();
         s.dispatch_workspace_completion(UiAction::BrushLibrary {
             action: BrushLibraryAction::CommitRestoreBackup { pack: Box::new(backup.into_pack().unwrap()), mode: RestoreBackupMode::Merge, skipped: Vec::new() },
@@ -12422,7 +12422,7 @@ mod tests {
             s.state.notice.as_ref().unwrap().text,
             "Workspace ownership needs recovery. Use Save as New Workspace or export a backup."
         );
-        let tip_err = s.tip_imported(Some(tip_req2), vec![tip_entry], &tip_id, 32, 32, tip_pixels.into()).unwrap_err();
+        let tip_err = s.tip_imported(Some(tip_req2), vec![tip_entry], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 32, 32, tip_pixels.into())).unwrap_err();
         assert_eq!(tip_err, "Workspace ownership needs recovery. Use Save as New Workspace or export a backup.");
         s.dispatch(UiAction::CompleteRequest { id: tip_req2, error: None }).unwrap();
     }

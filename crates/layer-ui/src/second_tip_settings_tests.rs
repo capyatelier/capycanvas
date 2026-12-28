@@ -869,7 +869,7 @@ fn two_colors_shows_one_image_and_replaces_only_the_first_slice() {
     s.dispatch(other.action.clone()).unwrap();
     let images = |first: &str| crate::SavedBrushTip::images(vec![first.to_string(), splatter.clone()], layer_core::BrushTipOrder::Random);
     assert_eq!(s.tools.second_tips[&id], images(&other.id), "the dry slices and order stay for later");
-    s.apply_imported_tip_to_brush(id, crate::TipTarget::Second, layer_core::SCATTERED_DOTS_TIP_ASSET.into(), true).unwrap();
+    s.apply_imported_tip_to_brush(id, crate::TipTarget::Second, layer_core::SCATTERED_DOTS_TIP_ASSET.into(), layer_core::tip_masks::PictureKind::Gray, true).unwrap();
     assert_eq!(s.tools.second_tips[&id], images(layer_core::SCATTERED_DOTS_TIP_ASSET), "an import replaces the first image");
 }
 
@@ -908,7 +908,7 @@ fn an_image_import_started_for_several_images_still_adds_after_switching_to_two_
     let pixels = vec![200u8; 32 * 32];
     let custom = layer_core::tip_masks::tip_identity(32, 32, &pixels);
     let entry = crate::paper_library::PaperEntry { id: custom.clone(), name: "Mine".into(), bytes: 512, preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &pixels).into() };
-    s.tip_imported(Some(request), vec![entry], &custom, 32, 32, pixels.into()).unwrap();
+    s.tip_imported(Some(request), vec![entry], &custom, (layer_core::tip_masks::PictureKind::Gray, 32, 32, pixels.into())).unwrap();
     assert_eq!(s.tools.second_tips[&id], crate::SavedBrushTip::images(
         vec![leaf, layer_core::tip_masks::tip_asset_id(&custom)], layer_core::BrushTipOrder::Random,
     ), "the import adds the image it was started for");

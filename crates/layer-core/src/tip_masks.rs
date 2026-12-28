@@ -79,7 +79,25 @@ impl TipPicture {
     }
 
     pub fn preview_pixels(&self) -> Vec<u8> {
-        tip_preview_pixels(self.width, self.height, &self.alpha_mask())
+        match self.kind {
+            PictureKind::Gray => tip_preview_pixels(self.width, self.height, &self.pixels),
+            PictureKind::GrayAlpha | PictureKind::Rgba => {
+                resample_picture(self.kind, self.width, self.height, &self.pixels, TIP_PREVIEW_SIZE, TIP_PREVIEW_SIZE)
+            }
+        }
+    }
+}
+
+pub const fn preview_kind(len: usize) -> Option<PictureKind> {
+    let pixels = (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize;
+    if len == pixels {
+        Some(PictureKind::Gray)
+    } else if len == pixels * 2 {
+        Some(PictureKind::GrayAlpha)
+    } else if len == pixels * 4 {
+        Some(PictureKind::Rgba)
+    } else {
+        None
     }
 }
 
@@ -1589,9 +1607,10 @@ mod tests {
         assert_ne!(rgba_pic.identity(), ga_pic.identity());
 
         let expected_preview = tip_preview_pixels(2, 2, &gray);
+        assert_eq!(gray_pic.preview_pixels(), expected_preview);
         for pic in [&gray_pic, &ga_pic, &rgba_pic] {
             assert_eq!(pic.alpha_mask(), gray);
-            assert_eq!(pic.preview_pixels(), expected_preview);
+            assert_eq!(preview_kind(pic.preview_pixels().len()), Some(pic.kind));
             let png = encode_tip_picture_png(pic.kind, pic.width, pic.height, &pic.pixels).unwrap();
             assert_eq!(decode_tip_picture_png(&png).unwrap(), *pic);
         }
@@ -1907,6 +1926,30 @@ mod tests {
         assert_eq!(down_ga[1], 128);
         assert!(down_ga[0].abs_diff(200) <= 1, "got {down_ga:?}");
         assert_eq!(resample_picture(PictureKind::GrayAlpha, 2, 2, &ga, 2, 2), ga);
+    }
+
+    #[test]
+    fn typed_tip_preview_pixels_keep_gray_mask_and_resample_color_kinds() {
+        let gray = TipPicture { kind: PictureKind::Gray, width: 16, height: 16, pixels: vec![64u8; 256] };
+        let gp = gray.preview_pixels();
+        assert_eq!(preview_kind(gp.len()), Some(PictureKind::Gray));
+        assert_eq!(gp, tip_preview_pixels(16, 16, &gray.pixels));
+
+        let ga = TipPicture { kind: PictureKind::GrayAlpha, width: 16, height: 16, pixels: [180u8, 220].repeat(256) };
+        let gap = ga.preview_pixels();
+        assert_eq!(preview_kind(gap.len()), Some(PictureKind::GrayAlpha));
+        assert!(gap.as_chunks::<2>().0.iter().all(|px| *px == [180, 220]));
+
+        let rgba = TipPicture {
+            kind: PictureKind::Rgba,
+            width: 128,
+            height: 128,
+            pixels: (0..128 * 128).flat_map(|i| if (i % 128) < 64 { [255u8, 0, 0, 255] } else { [0, 0, 0, 0] }).collect(),
+        };
+        let rp = rgba.preview_pixels();
+        assert_eq!(preview_kind(rp.len()), Some(PictureKind::Rgba));
+        assert!(rp.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).all(|px| px[..3] == [255, 0, 0]));
+        assert_eq!(preview_kind(123), None);
     }
 
     #[test]

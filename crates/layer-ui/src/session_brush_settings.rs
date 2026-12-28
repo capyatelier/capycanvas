@@ -724,6 +724,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(bookmarks)
     }
 
+    pub fn tip_tile_preview(&self, id: &str) -> Option<crate::paper_library::TilePreview> {
+        self.papers.tip_tile_preview(id)
+    }
+
     pub fn tip_preview(&self, id: &str) -> Option<crate::paper_library::TilePixels> {
         self.papers.tip_preview(id)
     }
@@ -745,18 +749,34 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub fn texture_preview(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
+    pub fn texture_tile_preview(&self, id: &str) -> Option<crate::paper_library::TilePreview> {
+        use crate::paper_library::{TilePixels, TilePreview};
         let document_paper = match id.strip_prefix(crate::DOCUMENT_PAPER_TEXTURE) {
             Some("") => Some(std::borrow::Cow::Owned(self.active_document_paper_key())),
             Some(rest) => rest.strip_prefix('#').map(std::borrow::Cow::Borrowed),
             None => None,
         };
         if let Some(paper_id) = document_paper {
-            return self.papers.preview(&paper_id).or_else(|| self.papers.preview(layer_core::paper::DEFAULT_PAPER));
+            return self.papers.preview(&paper_id)
+                .or_else(|| self.papers.preview(layer_core::paper::DEFAULT_PAPER))
+                .map(|preview| TilePreview::Pixels(TilePixels::Shared(preview)));
         }
-        if let Some(preview) = layer_core::tip_masks::builtin_stroke_texture_preview(id) { return Some(preview.into()); }
-        let raw = layer_core::paper::paper_id_from_asset(id).unwrap_or(id);
-        self.papers.preview(raw)
+        let (base, _) = crate::paper_library::tile_preview_base(id);
+        if let Some(preview) = layer_core::tip_masks::builtin_stroke_texture_preview(base) {
+            return Some(TilePreview::Pixels(TilePixels::Builtin(preview)));
+        }
+        let raw = layer_core::paper::paper_id_from_asset(base).unwrap_or(base);
+        if let Some(preview) = self.papers.preview(raw) {
+            return Some(TilePreview::Pixels(TilePixels::Shared(preview)));
+        }
+        self.papers.texture_mask_ref(raw).map(TilePreview::Picture)
+    }
+
+    pub fn texture_preview(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
+        match self.texture_tile_preview(id)?.into_pixels() {
+            crate::paper_library::TilePixels::Builtin(preview) => Some(preview.into()),
+            crate::paper_library::TilePixels::Shared(preview) => Some(preview),
+        }
     }
 
     pub fn set_tip_library(&mut self, entries: Vec<crate::paper_library::PaperEntry>) -> Result<UiChange, String> {
@@ -1025,11 +1045,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let _ = self.papers.keep_tip_picture(&id, kind, width, height, pixels);
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_tip(&id);
             }
-            PaperSync::TipImported { entry, id, width, height, pixels } => {
+            PaperSync::TipImported { entry, id, kind, width, height, pixels } => {
                 if let Some(entry) = entry {
                     self.papers.merge_tip_entry(entry);
                 }
-                let _ = self.papers.keep_tip(&id, width, height, pixels);
+                let _ = self.papers.keep_tip_picture(&id, kind, width, height, pixels);
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_tip(&id);
             }
         }
@@ -1091,23 +1111,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         request: Option<u32>,
         entries: Vec<crate::paper_library::PaperEntry>,
         id: &str,
-        width: u32,
-        height: u32,
-        pixels: std::sync::Arc<[u8]>,
+        (kind, width, height, pixels): crate::paper_library::TipMask,
     ) -> Result<UiChange, String> {
         self.papers.set_tip_entries(entries);
-        let (kind, width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
+        let (kind, width, height, shared) = self.papers.keep_tip_picture(id, kind, width, height, pixels).ok_or("Invalid tip image")?;
         let _ = self.try_upload_brush_mask(BrushAssetKind::Tip, id, kind, width, height, shared);
         self.evict_excess_brush_masks();
         self.brush_stamps.invalidate();
         let asset = layer_core::tip_masks::tip_asset_id(id);
         if let Some((preset, target, replace_first)) = self.papers.take_tip_import(request)
-            && !self.queue_or_check_workspace_input(crate::brush_library::QueuedBrushInput::TipImported { preset, target, asset: asset.clone(), replace_first })?
+            && !self.queue_or_check_workspace_input(crate::brush_library::QueuedBrushInput::TipImported { preset, target, asset: asset.clone(), kind, replace_first })?
         {
-            match self.apply_imported_tip_to_brush(preset, target, asset.clone(), replace_first) {
+            match self.apply_imported_tip_to_brush(preset, target, asset.clone(), kind, replace_first) {
                 Ok(()) => {}
                 Err(GateError::Deferred) => {
-                    self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TipImported { preset, target, asset, replace_first });
+                    self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TipImported { preset, target, asset, kind, replace_first });
                 }
                 Err(GateError::Failed(error)) => return Err(error),
             }
@@ -1239,24 +1257,35 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn apply_imported_tip_to_brush(&mut self, preset: u32, target: brush_settings::TipTarget, asset: String, replace_first: bool) -> GateResult<()> {
+    pub(super) fn apply_imported_tip_to_brush(
+        &mut self,
+        preset: u32,
+        target: brush_settings::TipTarget,
+        asset: String,
+        kind: layer_core::tip_masks::PictureKind,
+        replace_first: bool,
+    ) -> GateResult<()> {
         if !self.tools.exists(preset) || !self.tools.type_defaults(preset).is_ok_and(|b| b.is_stamp()) {
             return Ok(());
         }
         let current = self.tools.tip_of(preset, target)?;
         let picture = asset.clone();
+        let color = (target == TipTarget::Primary).then(|| kind.default_color()).flatten();
         let next = match current {
             current if replace_first => current.with_first_image(asset),
             brush_settings::SavedBrushTip::Images { mut assets, order, mut weights, mut colors, mut slot_ids } => {
                 if !assets.contains(&asset) && assets.len() < layer_core::MAX_BRUSH_TIP_IMAGES {
+                    if color.is_some() || !colors.is_empty() {
+                        if colors.is_empty() { colors.resize(assets.len(), None); }
+                        colors.push(color);
+                    }
                     assets.push(asset);
                     if !weights.is_empty() { weights.push(None); }
-                    if !colors.is_empty() { colors.push(None); }
                     if !slot_ids.is_empty() { slot_ids.push(None); }
                 }
                 brush_settings::SavedBrushTip::canonical_images(assets, order, weights, colors, slot_ids)
             }
-            _ => brush_settings::SavedBrushTip::image(asset),
+            _ => brush_settings::SavedBrushTip::Image { asset, color, slot_id: None },
         };
         let before = self.tools.values(preset);
         self.papers.note_choice(crate::paper_library::BrushAssetKind::Tip, &picture);

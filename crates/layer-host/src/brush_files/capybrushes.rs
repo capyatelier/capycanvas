@@ -974,4 +974,112 @@ mod tests {
         write_capybrushes(&mut future_again, &future_read.pack, |_, id| Ok(future_read.pictures[id].clone())).unwrap();
         assert_eq!(read(&future_again).unwrap().pictures, future_read.pictures);
     }
+
+    #[test]
+    fn imported_colored_tip_survives_save_pack_v7_share_reopen_and_missing_picture() {
+        use layer_core::color::{SampleDepth, source::{SourceBuilder, SourceChannels, SourceInterpretation}};
+        use layer_core::tip_masks::{PictureKind, tip_asset_id};
+        use layer_core::PictureColor;
+        use layer_ui::{BrushPictureLibrary, BrushSettingsAction as A, HostRequestKind, TipTarget, UiAction};
+
+        let directory = std::env::temp_dir().join(format!("capy-5c-pack7-{}", PortableId::random()));
+        let mut builder = SourceBuilder::new(
+            [16, 12],
+            SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false },
+            1 << 20,
+        ).unwrap();
+        for y in 0..12 {
+            let row: Vec<u8> = (0..16).flat_map(|x| if x < 12 && y < 10 { [235u8, 45, 25, 220] } else { [0, 0, 0, 0] }).collect();
+            builder.push_row(&row).unwrap();
+        }
+        let source = builder.finish().unwrap();
+
+        let (tip_id, picture, entries) = crate::papers::import_tip(&directory, &source, "Scarlet Leaf", &|| false).unwrap();
+        assert_eq!(picture.kind, PictureKind::Rgba);
+
+        let mut host = crate::NativeHost::new(layer_ui::Platform::Gtk).unwrap();
+        let pb = DefaultBrushPreset::Paintbrush as u32;
+        host.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        host.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+        host.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
+        let own = host.session.state().brush.preset;
+        host.dispatch(UiAction::BrushSettings { action: A::ImportTip { target: TipTarget::Primary } }).unwrap();
+        let req = host.session.state().requests.iter().rev()
+            .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: layer_ui::paper_library::PaperRequest::ImportTip }).then_some(r.id))
+            .unwrap();
+        let capture = host.session.capture_paper(Some(req)).unwrap();
+        host.session.adopt_paper(
+            &capture,
+            Ok(layer_ui::paper_library::PaperResult::TipImported(tip_id.clone(), picture.kind, picture.width, picture.height, picture.pixels.clone().into(), entries.clone())),
+            false,
+        ).unwrap();
+        assert_eq!(host.session.engine().configured_brush().tip_color(0), Some(PictureColor::Picture));
+
+        let saved = host.session.editing_state();
+        let mut reopened = crate::NativeHost::new(layer_ui::Platform::Gtk).unwrap();
+        reopened.session.set_tip_library(crate::papers::list_tips(&directory).unwrap()).unwrap();
+        reopened.session.restore_editing(saved.clone()).unwrap();
+        reopened.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+        let load_req = reopened.session.state().requests.iter().rev()
+            .find_map(|r| matches!(&r.kind, HostRequestKind::Paper { request: layer_ui::paper_library::PaperRequest::LoadTip { id } } if id == &tip_id).then_some(r.id))
+            .unwrap();
+        let task = crate::papers::PaperTask::capture(&reopened.session, Some(load_req), directory.clone()).unwrap();
+        let loaded = task.work(None::<(Cursor<&[u8]>, &str)>, &AtomicBool::new(false), crate::photo_reader::local);
+        task.apply(&mut reopened, loaded, false).unwrap();
+        assert!(reopened.session.paint_ready());
+        assert_eq!(reopened.session.engine().configured_brush().tip_color(0), Some(PictureColor::Picture));
+
+        let loc = Localizer::shared(UiLanguage::English);
+        let pack = host.session.editing_state().tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap();
+        let mut bytes = Vec::new();
+        write_capybrushes(&mut bytes, &pack, |kind, id| {
+            assert_eq!(kind, BrushAssetKind::Tip);
+            crate::papers::read_tip_png(&directory, id).map_err(|_| BrushImportRefusal::MissingAsset)
+        }).unwrap();
+        let decoded = read(&bytes).unwrap();
+        assert_eq!(decoded.pack.brushes.len(), 1);
+        let shared_dir = std::env::temp_dir().join(format!("capy-5c-shared-{}", PortableId::random()));
+        crate::papers::admit_brush_assets(&shared_dir, &decoded.pictures).unwrap();
+
+        let mut shared = crate::NativeHost::new(layer_ui::Platform::Gtk).unwrap();
+        let mut shared_editing = shared.session.editing_state();
+        BrushLibraryOp::ImportPack {
+            files: vec![ImportPackFilePlan { source_name: "shared.capybrushes".into(), pack: decoded.pack, notes: Vec::new() }],
+            skipped: Vec::new(),
+        }.apply(&mut shared_editing.tools, &mut shared_editing.tool_slots, &loc).unwrap();
+        shared.session.restore_editing(shared_editing).unwrap();
+        let imported_id = shared.session.editing_state().tools.own_brush_uids().next().unwrap().0;
+        shared.dispatch(UiAction::SelectBrush { id: imported_id }).unwrap();
+        shared.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+        let shared_tip_id = decoded.pictures.keys().next().unwrap().clone();
+        let load_shared = shared.session.state().requests.iter().rev()
+            .find_map(|r| matches!(&r.kind, HostRequestKind::Paper { request: layer_ui::paper_library::PaperRequest::LoadTip { id } } if id == &shared_tip_id).then_some(r.id))
+            .unwrap();
+        let task = crate::papers::PaperTask::capture(&shared.session, Some(load_shared), shared_dir.clone()).unwrap();
+        let loaded = task.work(None::<(Cursor<&[u8]>, &str)>, &AtomicBool::new(false), crate::photo_reader::local);
+        task.apply(&mut shared, loaded, false).unwrap();
+        assert!(shared.session.paint_ready());
+        assert_eq!(shared.session.engine().configured_brush().tip_color(0), Some(PictureColor::Picture));
+        let shared_asset = tip_asset_id(&shared_tip_id);
+        let tile = shared.session.state().brush_settings.as_ref().unwrap().pictures(BrushPictureLibrary::Tip).unwrap()
+            .tiles.iter().find(|t| t.id.as_ref() == shared_asset).expect("shared recipe tip tile");
+        assert!(tile.colored && tile.selected);
+        assert_eq!(shared.session.tip_preview(&tile.preview_key).unwrap().len(), 64 * 64 * 4);
+
+        let missing_dir = std::env::temp_dir().join(format!("capy-5c-missing-{}", PortableId::random()));
+        let mut missing = crate::NativeHost::new(layer_ui::Platform::Gtk).unwrap();
+        missing.session.restore_editing(saved).unwrap();
+        missing.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+        let miss_req = missing.session.state().requests.iter().rev()
+            .find_map(|r| matches!(&r.kind, HostRequestKind::Paper { request: layer_ui::paper_library::PaperRequest::LoadTip { id } } if id == &tip_id).then_some(r.id))
+            .unwrap();
+        let task = crate::papers::PaperTask::capture(&missing.session, Some(miss_req), missing_dir).unwrap();
+        let miss_res = task.work(None::<(Cursor<&[u8]>, &str)>, &AtomicBool::new(false), crate::photo_reader::local);
+        assert!(miss_res.is_err());
+        task.apply(&mut missing, miss_res, false).unwrap();
+        assert!(missing.session.tip_preview(&tip_asset_id(&tip_id)).is_none());
+
+        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::remove_dir_all(&shared_dir).unwrap();
+    }
 }

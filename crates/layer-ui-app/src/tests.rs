@@ -16073,6 +16073,54 @@ fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_
     }
 }
 
+#[test]
+fn colored_tip_tile_draws_untinted_while_masks_and_second_tip_stay_tinted() {
+    use layer_core::tip_masks::{PictureKind, TipPicture, tip_asset_id};
+    use layer_ui::paper_library::{PaperEntry, PaperRequest, PaperResult};
+    use layer_ui::{BrushPictureLibrary, BrushSettingsAction as A, BrushSettingsSection, PictureColorTarget, TipTarget};
+
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: A::Section { section: BrushSettingsSection::Tip } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: A::ImportTip { target: TipTarget::Primary } }).unwrap();
+    let req = session.state().requests.iter().rev().find_map(|r| matches!(r.kind, layer_ui::HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).unwrap();
+    let capture = session.capture_paper(Some(req)).unwrap();
+    let pic = TipPicture { kind: PictureKind::Rgba, width: 8, height: 8, pixels: [240, 30, 30, 255].repeat(64) };
+    let id = pic.identity();
+    let asset = tip_asset_id(&id);
+    let entry = PaperEntry { id: id.clone(), name: "Crimson".into(), bytes: 512, preview: pic.preview_pixels().into() };
+    session.adopt_paper(&capture, Ok(PaperResult::TipImported(id, PictureKind::Rgba, 8, 8, pic.pixels.into(), vec![entry])), false).unwrap();
+
+    let mut host = WorkspaceHost::new();
+    let mut snap = snap_from(&mut session, None, 1);
+    let tile = snap.brush_settings.as_ref().unwrap().pictures(BrushPictureLibrary::Tip).unwrap().tiles.iter().find(|t| t.id.as_ref() == asset).unwrap().clone();
+    assert!(tile.colored);
+    let colored_tex = crate::TextureNamespace::TileImage.texture(10);
+    host.set_tile_image(crate::TileImage::BrushTip.key(&tile.preview_key), colored_tex);
+    host.update_snapshot(snap.clone(), 2);
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 2);
+    let tint_on = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == colored_tex => Some(*tint),
+        _ => None,
+    }).expect("colored tip tile draws");
+    assert_eq!(tint_on, [1.0; 4]);
+
+    session.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: false } }).unwrap();
+    snap = snap_from(&mut session, Some(&snap), 3);
+    let off_tile = snap.brush_settings.as_ref().unwrap().pictures(BrushPictureLibrary::Tip).unwrap().tiles.iter().find(|t| t.id.as_ref() == asset).unwrap().clone();
+    assert!(!off_tile.colored);
+    let mask_tex = crate::TextureNamespace::TileImage.texture(11);
+    host.set_tile_image(crate::TileImage::BrushTip.key(&off_tile.preview_key), mask_tex);
+    host.update_snapshot(snap.clone(), 4);
+    let built_off = host.build_scene([1200.0, 900.0], 1.0, Some(true), 4);
+    let tint_off = built_off.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == mask_tex => Some(*tint),
+        _ => None,
+    }).expect("colors-off tip tile draws");
+    assert_ne!(tint_off, [1.0; 4]);
+}
+
 const MOUSE: ctk::PointerSource = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
 const PEN: ctk::PointerSource = ctk::PointerSource::Pen { tool_id: 0 };
 const TOUCH: ctk::PointerSource = ctk::PointerSource::Touch { id: 1 };

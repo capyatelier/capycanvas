@@ -2152,7 +2152,7 @@ pub(crate) struct CommittedBrushStep {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum QueuedBrushInput {
     Action(UiAction),
-    TipImported { preset: u32, target: crate::TipTarget, asset: String, replace_first: bool },
+    TipImported { preset: u32, target: crate::TipTarget, asset: String, kind: layer_core::tip_masks::PictureKind, replace_first: bool },
     TextureImported { preset: u32, target: crate::TipTarget, asset: String },
     CommitSpring,
     ResetBrushes,

@@ -110,6 +110,7 @@ pub struct BrushPictureTile {
     pub id: Arc<str>,
     pub preview_key: Arc<str>,
     pub preview_side: u32,
+    pub colored: bool,
     pub label: Arc<str>,
     pub tooltip: Arc<str>,
     pub icon: Option<&'static str>,
@@ -125,7 +126,7 @@ pub struct BrushPictureTile {
 impl BrushPictureTile {
     pub(crate) fn new(id: Arc<str>, label: Arc<str>, group: Option<BrushPictureGroup>, action: UiAction) -> Self {
         Self {
-            preview_side: tip_masks::TIP_PREVIEW_SIZE, preview_key: id.clone(), tooltip: label.clone(), icon: None, badge: None, selected: false, order_index: None, enabled: true,
+            preview_side: tip_masks::TIP_PREVIEW_SIZE, preview_key: id.clone(), colored: false, tooltip: label.clone(), icon: None, badge: None, selected: false, order_index: None, enabled: true,
             imported: group == Some(BrushPictureGroup::Imported), id, label, group, action,
         }
     }

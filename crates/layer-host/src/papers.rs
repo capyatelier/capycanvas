@@ -250,10 +250,12 @@ pub fn import(directory: &Path, source: &SourceImage, name: &str, cancelled: &dy
 }
 
 fn tip_entries(directory: &Path, index: &Index) -> Vec<PaperEntry> {
-    let size = (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE) as usize;
+    let max_preview = (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE * 4) as u64;
     index.tips.iter().filter(|named| valid_paper_id(&named.id)).filter_map(|named| {
         let bytes = std::fs::metadata(tip_image(directory, &named.id)).ok()?.len();
-        let preview = read_bounded(&tip_preview(directory, &named.id), size as u64).ok().filter(|p| p.len() == size)
+        let preview = read_bounded(&tip_preview(directory, &named.id), max_preview)
+            .ok()
+            .filter(|p| layer_core::tip_masks::preview_kind(p.len()).is_some())
             .or_else(|| {
                 let picture = layer_core::tip_masks::decode_tip_picture_png(&read_bounded(&tip_image(directory, &named.id), MAX_PAPER_BYTES).ok()?).ok()?;
                 Some(picture.preview_pixels())
@@ -276,7 +278,7 @@ pub fn store_tip_picture(
     let _guard = LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?;
     let mut index = read_index(directory)?;
     let present = index.tips.iter().any(|named| named.id == id);
-    if !present || load_tip(directory, &id).is_err() {
+    if !present || load_tip_picture(directory, &id).is_err() {
         let prepared = layer_ui::paper_library::prepare_tip_picture(&id, picture, name, &tip_entries(directory, &index))?;
         std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
         atomic_publish(&tip_image(directory, &id), |file| std::io::Write::write_all(file, &prepared.png).map_err(|e| e.to_string()), || Ok(()))?;
@@ -299,12 +301,12 @@ pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name:
     store_tip_picture(directory, &picture, name)
 }
 
-pub type ImportedTip = (String, u32, u32, Vec<u8>, Vec<PaperEntry>);
+pub type ImportedTip = (String, layer_core::tip_masks::TipPicture, Vec<PaperEntry>);
 
 pub fn import_tip(directory: &Path, source: &SourceImage, name: &str, cancelled: &dyn Fn() -> bool) -> Result<ImportedTip, PaperLibraryError> {
-    let (width, height, pixels) = layer_ui::paper_library::library_tip(source, cancelled)?;
-    let (id, entries) = store_tip(directory, width, height, &pixels, name)?;
-    Ok((id, width, height, pixels, entries))
+    let picture = layer_ui::paper_library::library_tip(source, cancelled)?;
+    let (id, entries) = store_tip_picture(directory, &picture, name)?;
+    Ok((id, picture, entries))
 }
 
 pub fn load_tip_picture(directory: &Path, id: &str) -> Result<layer_core::tip_masks::TipPicture, String> {
@@ -502,8 +504,8 @@ fn work_native(
         Some(PaperRequest::ImportTip) => {
             let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
             let source = decode_source(file, name, cancelled, decode, localization)?;
-            let (id, width, height, pixels, entries) = import_tip(directory, &source, name, &stopped).map_err(failed)?;
-            PaperResult::TipImported(id, width, height, pixels.into(), entries)
+            let (id, picture, entries) = import_tip(directory, &source, name, &stopped).map_err(failed)?;
+            PaperResult::TipImported(id, picture.kind, picture.width, picture.height, picture.pixels.into(), entries)
         }
         Some(PaperRequest::LoadTip { id }) => {
             let picture = load_tip_picture(directory, id)?;
@@ -639,13 +641,17 @@ pub(crate) mod browser {
         let png = js_sys::Reflect::get(value, &"png".into()).ok()?.dyn_into::<js_sys::Uint8Array>().ok()?;
         let len = png.length() as u64;
         if len == 0 || len > MAX_PAPER_BYTES { return None; }
-        let side = if tip { layer_core::tip_masks::TIP_PREVIEW_SIZE as usize } else { layer_core::paper::PREVIEW_SIZE };
-        let expected = side * side;
         let preview = js_sys::Reflect::get(value, &"preview".into())
             .ok()
             .and_then(|value| value.dyn_into::<js_sys::Uint8Array>().ok())
             .map(|bytes| bytes.to_vec())
-            .filter(|bytes| bytes.len() == expected)
+            .filter(|bytes| {
+                if tip {
+                    layer_core::tip_masks::preview_kind(bytes.len()).is_some()
+                } else {
+                    bytes.len() == layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE
+                }
+            })
             .or_else(|| {
                 let bytes = png.to_vec();
                 if tip {
@@ -774,13 +780,13 @@ pub(crate) mod browser {
         Ok((id, list_store(PAPERS, false).await.map_err(PaperLibraryError::Failed)?))
     }
 
-    async fn store_tip(width: u32, height: u32, pixels: &[u8], name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
-        let id = layer_core::tip_masks::tip_identity(width, height, pixels);
+    async fn store_tip(picture: &layer_core::tip_masks::TipPicture, name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
+        let id = picture.identity();
         let existing = read_record(TIPS, &id).await.map_err(PaperLibraryError::Failed)?;
         let readable = existing.as_ref().is_some_and(|(_, png, _)| layer_ui::paper_library::stored_tip_picture(&id, png).is_ok());
         if !readable {
             let current = list_store(TIPS, true).await.map_err(PaperLibraryError::Failed)?;
-            let prepared = layer_ui::paper_library::prepare_tip(&id, width, height, pixels, name, &current)?;
+            let prepared = layer_ui::paper_library::prepare_tip_picture(&id, picture, name, &current)?;
             put_record(TIPS, &id, &prepared.name, &prepared.png, &prepared.preview).await.map_err(PaperLibraryError::Failed)?;
         }
         Ok((id, list_store(TIPS, true).await.map_err(PaperLibraryError::Failed)?))
@@ -979,9 +985,9 @@ pub(crate) mod browser {
             Some(PaperRequest::ImportTip) => {
                 let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
                 let source = decode_source(file, name, cancelled, decode, localization)?;
-                let (width, height, pixels) = layer_ui::paper_library::library_tip(&source, &stopped).map_err(failed)?;
-                let (id, entries) = store_tip(width, height, &pixels, name).await.map_err(failed)?;
-                PaperResult::TipImported(id, width, height, pixels.into(), entries)
+                let picture = layer_ui::paper_library::library_tip(&source, &stopped).map_err(failed)?;
+                let (id, entries) = store_tip(&picture, name).await.map_err(failed)?;
+                PaperResult::TipImported(id, picture.kind, picture.width, picture.height, picture.pixels.into(), entries)
             }
             Some(PaperRequest::LoadTip { id }) => {
                 if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
@@ -1503,7 +1509,7 @@ mod tests {
 
     #[test]
     fn colored_tip_and_strip_pictures_store_list_silhouettes_and_load_alpha_as_one_ink() {
-        use layer_core::tip_masks::{PictureKind, TipPicture, encode_strip_picture_png, tip_preview_pixels};
+        use layer_core::tip_masks::{PictureKind, TipPicture, encode_strip_picture_png};
         let directory = std::env::temp_dir().join(format!("capy-colored-pictures-{}", layer_core::PortableId::random()));
         let alpha: Vec<u8> = (0..16 * 16).map(|i| if (i / 16) < 8 { 220 } else { 40 }).collect();
         let ga = TipPicture {
@@ -1518,23 +1524,25 @@ mod tests {
             height: 16,
             pixels: alpha.iter().flat_map(|&a| [240u8, 60, 20, a]).collect(),
         };
-        let expected_preview = tip_preview_pixels(16, 16, &alpha);
-
         let (ga_id, _) = store_tip_picture(&directory, &ga, "Two Ink").unwrap();
         let (rgba_id, entries) = store_tip_picture(&directory, &rgba, "Own Color").unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(load_tip_picture(&directory, &ga_id).unwrap(), ga);
         assert_eq!(load_tip_picture(&directory, &rgba_id).unwrap(), rgba);
-        for id in [&ga_id, &rgba_id] {
+        let expected_ga = ga.preview_pixels();
+        let expected_rgba = rgba.preview_pixels();
+        assert_eq!(expected_ga.len(), 64 * 64 * 2);
+        assert_eq!(expected_rgba.len(), 64 * 64 * 4);
+        for (id, expected) in [(&ga_id, &expected_ga), (&rgba_id, &expected_rgba)] {
             let entry = entries.iter().find(|e| &e.id == id).unwrap();
-            assert_eq!(entry.preview.as_ref(), expected_preview.as_slice());
+            assert_eq!(entry.preview.as_ref(), expected.as_slice());
             assert_eq!(load_tip(&directory, id).unwrap(), (16, 16, alpha.clone()));
             std::fs::remove_file(tip_preview(&directory, id)).unwrap();
         }
         let listed = list_tips(&directory).unwrap();
-        for id in [&ga_id, &rgba_id] {
+        for (id, expected) in [(&ga_id, &expected_ga), (&rgba_id, &expected_rgba)] {
             let entry = listed.iter().find(|e| &e.id == id).unwrap();
-            assert_eq!(entry.preview.as_ref(), expected_preview.as_slice());
+            assert_eq!(entry.preview.as_ref(), expected.as_slice());
             assert!(!tip_preview(&directory, id).exists());
         }
 
@@ -1572,6 +1580,35 @@ mod tests {
         task.apply(&mut host, Ok(result), false).unwrap();
         assert!(host.session.paint_ready());
         assert_eq!(read_texture_png(&directory, &strip_sha).unwrap(), strip_png);
+
+        let colored_source = {
+            let mut b = SourceBuilder::new([12, 8], SourceInterpretation { channels: SourceChannels::Rgba, depth: layer_core::color::SampleDepth::U8, profile: Default::default(), profile_assumed: false }, 1 << 20).unwrap();
+            for y in 0..8 {
+                let row: Vec<u8> = (0..12).flat_map(|x| if x < 8 && y < 6 { [220u8, 40, 20, 200] } else { [0, 0, 0, 0] }).collect();
+                b.push_row(&row).unwrap();
+            }
+            b.finish().unwrap()
+        };
+        let (imp_id, imp_pic, imp_entries) = import_tip(&directory, &colored_source, "Red Drop", &|| false).unwrap();
+        assert_eq!((imp_pic.kind, imp_pic.width, imp_pic.height), (PictureKind::Rgba, 12, 12));
+        let imp_entry = imp_entries.iter().find(|e| e.id == imp_id).unwrap();
+        assert_eq!(imp_entry.preview.len(), 64 * 64 * 4);
+        assert_eq!(load_tip_picture(&directory, &imp_id).unwrap(), imp_pic);
+        std::fs::remove_file(tip_preview(&directory, &imp_id)).unwrap();
+        assert_eq!(list_tips(&directory).unwrap().iter().find(|e| e.id == imp_id).unwrap().preview, imp_entry.preview);
+
+        let opaque_tinted = {
+            let mut b = SourceBuilder::new([8, 8], SourceInterpretation { channels: SourceChannels::Rgba, depth: layer_core::color::SampleDepth::U8, profile: Default::default(), profile_assumed: false }, 1 << 20).unwrap();
+            for _ in 0..8 { b.push_row(&[220u8, 40, 20, 255].repeat(8)).unwrap(); }
+            b.finish().unwrap()
+        };
+        let (gray_id, gray_pic, gray_entries) = import_tip(&directory, &opaque_tinted, "Tinted Scan", &|| false).unwrap();
+        assert_eq!(gray_pic.kind, PictureKind::Gray);
+        assert_eq!(gray_entries.iter().find(|e| e.id == gray_id).unwrap().preview.len(), 64 * 64);
+
+        std::fs::remove_file(tip_image(&directory, &imp_id)).unwrap();
+        assert!(load_tip_picture(&directory, &imp_id).is_err());
+        assert!(list_tips(&directory).unwrap().iter().all(|e| e.id != imp_id));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

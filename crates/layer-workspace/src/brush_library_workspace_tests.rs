@@ -1187,7 +1187,7 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
         bytes: 16,
         preview: Arc::from(vec![255u8; 16]),
     };
-    wq.host.session.tip_imported(Some(tip_req), vec![tip_entry], &tip_id, 4, 4, Arc::from(vec![255u8; 16])).unwrap();
+    wq.host.session.tip_imported(Some(tip_req), vec![tip_entry], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 4, 4, Arc::from(vec![255u8; 16]))).unwrap();
     wq.dispatch_without_pump(UiAction::SelectBrush { id: monoline });
     q_tx.try_send(()).unwrap();
     wq.pump();

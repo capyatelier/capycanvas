@@ -153,19 +153,88 @@ pub struct StoredTip {
     pub preview: Vec<u8>,
 }
 
-pub fn library_tip(source: &SourceImage, cancelled: &dyn Fn() -> bool) -> Result<(u32, u32, Vec<u8>), PaperLibraryError> {
-    layer_core::tip_masks::tip_mask_from_source(source, cancelled).map_err(|error|
-        if error == layer_core::paper::CMYK { PaperLibraryError::Unsupported } else { PaperLibraryError::Failed(error) })
+fn srgb_tip_from_source(
+    source: &SourceImage,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<layer_core::tip_masks::TipPicture>, PaperLibraryError> {
+    use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::SourceChannels};
+    if source.interpretation.channels != SourceChannels::Rgba { return Ok(None); }
+    let [src_w, src_h] = source.extent;
+    if src_w == 0 || src_h == 0 { return Err(PaperLibraryError::Failed("Tip image has no pixels".into())); }
+    let direct_srgb = source.interpretation.depth == SampleDepth::U8
+        && source.interpretation.profile == ColorProfile::Builtin(RgbSpace::Srgb);
+    let decoder = (!direct_srgb)
+        .then(|| layer_color::WorkingDecoder::new(&source.interpretation, RgbSpace::Srgb, Default::default()))
+        .transpose()
+        .map_err(PaperLibraryError::Failed)?;
+    let max_dim = src_w.max(src_h);
+    let side = max_dim.clamp(1, layer_core::tip_masks::MAX_TIP_SIDE);
+    let scale = f64::from(side) / f64::from(max_dim);
+    let scaled_w = (f64::from(src_w) * scale).round().clamp(1.0, f64::from(side)) as usize;
+    let scaled_h = (f64::from(src_h) * scale).round().clamp(1.0, f64::from(side)) as usize;
+    let (offset_x, offset_y, side_usize) = ((side as usize - scaled_w) / 2, (side as usize - scaled_h) / 2, side as usize);
+    let mut accum = vec![[0.0_f64; 4]; side_usize * side_usize];
+    let mut counts = vec![0u32; side_usize * side_usize];
+    let (mut rows, mut raw_row) = (source.rows(), vec![0u8; source.row_bytes()]);
+    let mut linear_row = vec![[0.0_f32; 4]; if direct_srgb { 0 } else { src_w as usize }];
+    let (mut any_color, mut any_transparent) = (false, false);
+    let to_u8 = |v: f32| (RgbSpace::Srgb.encode(f64::from(v).clamp(0.0, 1.0)) * 255.0).round() as u8;
+    for sy in 0..src_h {
+        if sy % 32 == 0 && cancelled() { return Err(PaperLibraryError::Failed("Tip import cancelled".into())); }
+        rows.read(sy, &mut raw_row).map_err(PaperLibraryError::Failed)?;
+        let row_base = (offset_y + ((u64::from(sy) * scaled_h as u64) / u64::from(src_h)) as usize).min(side_usize - 1) * side_usize;
+        let mut push = |sx: usize, [r, g, b, a]: [u8; 4], af: f32| {
+            any_transparent |= af < 0.995;
+            any_color |= a > 0 && (r != g || g != b);
+            let dst = row_base + (offset_x + ((sx as u64 * scaled_w as u64) / u64::from(src_w)) as usize).min(side_usize - 1);
+            let af = f64::from(a) / 255.0;
+            accum[dst] = [
+                accum[dst][0] + af,
+                accum[dst][1] + (f64::from(r) / 255.0) * af,
+                accum[dst][2] + (f64::from(g) / 255.0) * af,
+                accum[dst][3] + (f64::from(b) / 255.0) * af,
+            ];
+            counts[dst] += 1;
+        };
+        if let Some(decoder) = &decoder {
+            decoder.decode_pixels(&raw_row, &mut linear_row).map_err(PaperLibraryError::Failed)?;
+            for (sx, px) in linear_row.iter().enumerate() {
+                let af = px[3].clamp(0.0, 1.0);
+                push(sx, [to_u8(px[0]), to_u8(px[1]), to_u8(px[2]), (af * 255.0).round() as u8], af);
+            }
+        } else {
+            for (sx, px) in raw_row.as_chunks::<4>().0.iter().enumerate() {
+                push(sx, *px, f32::from(px[3]) / 255.0);
+            }
+        }
+    }
+    if !any_color || !any_transparent { return Ok(None); }
+    let mut pixels = vec![0u8; side_usize * side_usize * 4];
+    for (dst, (acc, count)) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(accum.into_iter().zip(counts)) {
+        if count == 0 || acc[0] <= 0.0 { continue; }
+        let a = ((acc[0] / f64::from(count)).clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a > 0 {
+            *dst = [
+                ((acc[1] / acc[0]).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((acc[2] / acc[0]).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((acc[3] / acc[0]).clamp(0.0, 1.0) * 255.0).round() as u8,
+                a,
+            ];
+        }
+    }
+    Ok(Some(layer_core::tip_masks::TipPicture { kind: layer_core::tip_masks::PictureKind::Rgba, width: side, height: side, pixels }))
 }
 
-pub fn prepare_tip(id: &str, width: u32, height: u32, pixels: &[u8], name: &str, stored: &[PaperEntry]) -> Result<StoredTip, PaperLibraryError> {
-    let picture = layer_core::tip_masks::TipPicture {
-        kind: layer_core::tip_masks::PictureKind::Gray,
-        width,
-        height,
-        pixels: pixels.to_vec(),
-    };
-    prepare_tip_picture(id, &picture, name, stored)
+pub fn library_tip(source: &SourceImage, cancelled: &dyn Fn() -> bool) -> Result<layer_core::tip_masks::TipPicture, PaperLibraryError> {
+    if source.interpretation.channels == layer_core::color::source::SourceChannels::Cmyk {
+        return Err(PaperLibraryError::Unsupported);
+    }
+    if let Some(colored) = srgb_tip_from_source(source, cancelled)? {
+        return Ok(colored);
+    }
+    let (width, height, pixels) = layer_core::tip_masks::tip_mask_from_source(source, cancelled).map_err(|error|
+        if error == layer_core::paper::CMYK { PaperLibraryError::Unsupported } else { PaperLibraryError::Failed(error) })?;
+    Ok(layer_core::tip_masks::TipPicture { kind: layer_core::tip_masks::PictureKind::Gray, width, height, pixels })
 }
 
 pub fn prepare_tip_picture(
@@ -250,7 +319,7 @@ pub enum PaperResult {
     Imported(Option<u64>, String, SourceImage, Option<TextureMask>, Vec<PaperEntry>),
     TipEntries(Vec<PaperEntry>),
     TipLoaded(String, layer_core::tip_masks::PictureKind, u32, u32, Arc<[u8]>),
-    TipImported(String, u32, u32, Arc<[u8]>, Vec<PaperEntry>),
+    TipImported(String, layer_core::tip_masks::PictureKind, u32, u32, Arc<[u8]>, Vec<PaperEntry>),
 }
 
 pub enum PaperSync {
@@ -262,7 +331,7 @@ pub enum PaperSync {
     PaperImported { entry: Option<PaperEntry>, id: String, image: SourceImage, mask: Option<TextureMask> },
     MergeTipEntries(Vec<PaperEntry>),
     TipLoaded { id: String, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]> },
-    TipImported { entry: Option<PaperEntry>, id: String, width: u32, height: u32, pixels: Arc<[u8]> },
+    TipImported { entry: Option<PaperEntry>, id: String, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]> },
 }
 
 impl PaperResult {
@@ -302,9 +371,10 @@ impl PaperResult {
                 height: *height,
                 pixels: pixels.clone(),
             },
-            Self::TipImported(id, width, height, pixels, entries) => PaperSync::TipImported {
+            Self::TipImported(id, kind, width, height, pixels, entries) => PaperSync::TipImported {
                 entry: entries.iter().find(|entry| entry.id == *id).cloned(),
                 id: id.clone(),
+                kind: *kind,
                 width: *width,
                 height: *height,
                 pixels: pixels.clone(),
@@ -367,8 +437,10 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             Ok(PaperResult::TipEntries(entries)) => self.set_tip_library(entries).map(Some),
             Ok(PaperResult::TipLoaded(id, kind, width, height, pixels)) if !cancelled => self.tip_picture_loaded(&id, kind, width, height, pixels).map(Some),
             Ok(PaperResult::TipLoaded(..)) => Ok(None),
-            Ok(PaperResult::TipImported(id, width, height, pixels, entries)) if !cancelled => self.tip_imported(capture.request, entries, &id, width, height, pixels).map(Some),
-            Ok(PaperResult::TipImported(_, _, _, _, entries)) => self.set_tip_library(entries).map(Some),
+            Ok(PaperResult::TipImported(id, kind, width, height, pixels, entries)) if !cancelled => {
+                self.tip_imported(capture.request, entries, &id, (kind, width, height, pixels)).map(Some)
+            }
+            Ok(PaperResult::TipImported(_, _, _, _, _, entries)) => self.set_tip_library(entries).map(Some),
             Err(_) if cancelled => Ok(None),
             Err(error) => Err(error),
         };
@@ -390,10 +462,39 @@ pub(crate) struct PendingPaper {
     pub image: Option<Image>,
 }
 
+pub const COLOR_TILE_SUFFIX: &str = "#color";
+
+pub fn tile_preview_base(key: &str) -> (&str, bool) {
+    if key.starts_with(layer_core::paper::DOCUMENT_PAPER_ASSET) {
+        return (key, false);
+    }
+    match key.strip_suffix(COLOR_TILE_SUFFIX) {
+        Some(base) => (base, true),
+        None => (key, false),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum TilePixels {
     Builtin(&'static [u8]),
     Shared(Arc<[u8]>),
+}
+
+#[derive(Clone, Debug)]
+pub enum TilePreview {
+    Pixels(TilePixels),
+    Picture(TipMask),
+}
+
+impl TilePreview {
+    pub fn into_pixels(self) -> TilePixels {
+        match self {
+            Self::Pixels(pixels) => pixels,
+            Self::Picture((kind, width, height, pixels)) => TilePixels::Shared(
+                layer_core::tip_masks::TipPicture { kind, width, height, pixels: pixels.to_vec() }.preview_pixels().into(),
+            ),
+        }
+    }
 }
 
 impl std::ops::Deref for TilePixels {
@@ -631,9 +732,6 @@ impl PaperLibrary {
     pub fn keep_tip_picture(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
         self.keep_mask_entry(BrushAssetKind::Tip, id, kind, width, height, pixels)
     }
-    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
-        self.keep_mask_entry(BrushAssetKind::Tip, id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
-    }
     pub fn keep_texture_picture(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
         self.keep_mask_entry(BrushAssetKind::Texture, id, kind, width, height, pixels)
     }
@@ -665,7 +763,16 @@ impl PaperLibrary {
     }
     pub fn tip_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.tips.get(id).cloned()?; self.touch_mask(BrushAssetKind::Tip, id); Some(m) }
     pub fn texture_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.textures.get(id).cloned()?; self.touch_mask(BrushAssetKind::Texture, id); Some(m) }
-    pub fn tip_kind(&self, id: &str) -> Option<layer_core::tip_masks::PictureKind> { self.tips.get(id).map(|t| t.0) }
+    pub fn texture_mask_ref(&self, id: &str) -> Option<TipMask> { self.textures.get(id).cloned() }
+    pub fn tip_kind(&self, id: &str) -> Option<layer_core::tip_masks::PictureKind> {
+        self.tips.get(id).map(|t| t.0).or_else(|| {
+            self.tip_entries
+                .iter()
+                .flatten()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| layer_core::tip_masks::preview_kind(entry.preview.len()))
+        })
+    }
     pub fn texture_kind(&self, id: &str) -> Option<layer_core::tip_masks::PictureKind> { self.textures.get(id).map(|t| t.0) }
     #[cfg(test)]
     pub fn resident_mask_bytes(&self) -> usize { self.resident_mask_bytes }
@@ -681,16 +788,22 @@ impl PaperLibrary {
             .map(|(id, texture)| (id.clone(), texture.clone()))
             .collect()
     }
-    pub fn tip_preview(&self, id: &str) -> Option<TilePixels> {
-        if let Some(preview) = layer_core::tip_masks::builtin_tip_preview(id) {
-            return Some(TilePixels::Builtin(preview));
+    pub fn tip_tile_preview(&self, id: &str) -> Option<TilePreview> {
+        let (base, _) = tile_preview_base(id);
+        if let Some(preview) = layer_core::tip_masks::builtin_tip_preview(base) {
+            return Some(TilePreview::Pixels(TilePixels::Builtin(preview)));
         }
-        let raw = layer_core::tip_masks::tip_id_from_asset(id).unwrap_or(id);
-        self.tip_entries
-            .iter()
-            .flatten()
-            .find(|entry| entry.id == raw)
-            .map(|entry| TilePixels::Shared(entry.preview.clone()))
+        let raw = layer_core::tip_masks::tip_id_from_asset(base).unwrap_or(base);
+        let loaded = self.tips.get(raw);
+        if let Some(entry) = self.tip_entries.iter().flatten().find(|entry| entry.id == raw)
+            && loaded.is_none_or(|tip| layer_core::tip_masks::preview_kind(entry.preview.len()) == Some(tip.0))
+        {
+            return Some(TilePreview::Pixels(TilePixels::Shared(entry.preview.clone())));
+        }
+        loaded.cloned().map(TilePreview::Picture)
+    }
+    pub fn tip_preview(&self, id: &str) -> Option<TilePixels> {
+        self.tip_tile_preview(id).map(TilePreview::into_pixels)
     }
     pub fn image(&self, id: &str) -> Option<&Image> {
         self.images.iter().find(|(entry, _)| entry == id).map(|(_, image)| image)
@@ -771,11 +884,11 @@ mod tests {
         let tip_b = "bb".repeat(32);
         let tex_c = "cc".repeat(32);
         let tip_d = "dd".repeat(32);
-        library.keep_tip(&tip_a, 16, 16, vec![1u8; 256].into()).unwrap();
-        library.keep_tip(&tip_b, 16, 16, vec![2u8; 256].into()).unwrap();
+        library.keep_tip_picture(&tip_a, layer_core::tip_masks::PictureKind::Gray, 16, 16, vec![1u8; 256].into()).unwrap();
+        library.keep_tip_picture(&tip_b, layer_core::tip_masks::PictureKind::Gray, 16, 16, vec![2u8; 256].into()).unwrap();
         library.keep_texture(&tex_c, 16, 16, vec![3u8; 256].into()).unwrap();
         assert!(library.tip_pixels(&tip_a).is_some());
-        library.keep_tip(&tip_d, 16, 16, vec![4u8; 256].into()).unwrap();
+        library.keep_tip_picture(&tip_d, layer_core::tip_masks::PictureKind::Gray, 16, 16, vec![4u8; 256].into()).unwrap();
 
         let mut pinned_tips = BTreeSet::new();
         pinned_tips.insert(tip_b.clone());
@@ -790,5 +903,78 @@ mod tests {
         assert!(library.tip_pixels(&tip_d).is_some());
         assert!(library.texture_pixels(&tex_c).is_none());
         assert!(library.tip_pixels(&tip_a).is_none());
+    }
+
+    #[test]
+    fn library_tip_keeps_visible_srgb_colors_converts_profiles_and_keeps_monochrome_as_mask() {
+        use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceBuilder, SourceChannels, SourceInterpretation}};
+        use layer_core::tip_masks::PictureKind;
+
+        let make = |extent: [u32; 2], channels: SourceChannels, profile: ColorProfile, px: &dyn Fn(u32, u32) -> Vec<u8>| {
+            let mut b = SourceBuilder::new(extent, SourceInterpretation { channels, depth: SampleDepth::U8, profile, profile_assumed: false }, 1 << 24).unwrap();
+            for y in 0..extent[1] {
+                let row: Vec<u8> = (0..extent[0]).flat_map(|x| px(x, y)).collect();
+                b.push_row(&row).unwrap();
+            }
+            b.finish().unwrap()
+        };
+
+        let srgb_rgba = make([8, 6], SourceChannels::Rgba, ColorProfile::Builtin(RgbSpace::Srgb), &|x, _| {
+            if x < 4 { vec![230, 40, 20, 180] } else { vec![10, 200, 30, 0] }
+        });
+        let pic = library_tip(&srgb_rgba, &|| false).unwrap();
+        assert_eq!((pic.kind, pic.width, pic.height), (PictureKind::Rgba, 8, 8));
+        assert_eq!(&pic.pixels[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&pic.pixels[8 * 4..8 * 4 + 4], &[230, 40, 20, 180]);
+        assert_eq!(&pic.pixels[(8 + 5) * 4..(8 + 5) * 4 + 4], &[0, 0, 0, 0]);
+
+        let opaque_rgb = make([10, 6], SourceChannels::Rgb, ColorProfile::Builtin(RgbSpace::Srgb), &|x, _| {
+            if x < 5 { vec![60, 40, 30] } else { vec![252, 248, 245] }
+        });
+        let (mw, mh, mp) = layer_core::tip_masks::tip_mask_from_source(&opaque_rgb, &|| false).unwrap();
+        assert_eq!(library_tip(&opaque_rgb, &|| false).unwrap(), layer_core::tip_masks::TipPicture { kind: PictureKind::Gray, width: mw, height: mh, pixels: mp });
+
+        let opaque_rgba = make([10, 6], SourceChannels::Rgba, ColorProfile::Builtin(RgbSpace::Srgb), &|x, _| {
+            if x < 5 { vec![60, 40, 30, 255] } else { vec![252, 248, 245, 255] }
+        });
+        let (mw, mh, mp) = layer_core::tip_masks::tip_mask_from_source(&opaque_rgba, &|| false).unwrap();
+        assert_eq!(library_tip(&opaque_rgba, &|| false).unwrap(), layer_core::tip_masks::TipPicture { kind: PictureKind::Gray, width: mw, height: mh, pixels: mp });
+
+        let hidden_only = make([8, 8], SourceChannels::Rgba, ColorProfile::Builtin(RgbSpace::Srgb), &|x, _| {
+            if x < 4 { vec![120, 120, 120, 200] } else { vec![255, 0, 0, 0] }
+        });
+        let pic_hidden = library_tip(&hidden_only, &|| false).unwrap();
+        let (mw, mh, mp) = layer_core::tip_masks::tip_mask_from_source(&hidden_only, &|| false).unwrap();
+        assert_eq!(pic_hidden, layer_core::tip_masks::TipPicture { kind: PictureKind::Gray, width: mw, height: mh, pixels: mp });
+
+        let p3_gray = make([4, 4], SourceChannels::Rgba, ColorProfile::Builtin(RgbSpace::DisplayP3), &|x, _| {
+            if x < 2 { vec![140, 140, 140, 255] } else { vec![0, 0, 0, 0] }
+        });
+        assert_eq!(library_tip(&p3_gray, &|| false).unwrap().kind, PictureKind::Gray);
+
+        let p3_green = make([4, 4], SourceChannels::Rgba, ColorProfile::Builtin(RgbSpace::DisplayP3), &|x, _| {
+            if x < 2 { vec![0, 200, 0, 255] } else { vec![0, 0, 0, 0] }
+        });
+        let p3_pic = library_tip(&p3_green, &|| false).unwrap();
+        assert_eq!(p3_pic.kind, PictureKind::Rgba);
+        assert!(p3_pic.pixels[1] > 190 && p3_pic.pixels[0] == 0 && p3_pic.pixels[3] == 255, "P3 green converted to sRGB: {:?}", &p3_pic.pixels[..4]);
+
+        let big_edge = make([600, 300], SourceChannels::Rgba, ColorProfile::Builtin(RgbSpace::Srgb), &|x, _| {
+            if x < 300 { vec![255, 0, 0, 255] } else { vec![0, 0, 0, 0] }
+        });
+        let scaled = library_tip(&big_edge, &|| false).unwrap();
+        assert_eq!((scaled.kind, scaled.width, scaled.height), (PictureKind::Rgba, 512, 512));
+        for px in scaled.pixels.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert_eq!(&px[..3], &[255, 0, 0], "premultiplied downscale leaves no dark fringe");
+            }
+        }
+
+        let cmyk = make([4, 4], SourceChannels::Cmyk, ColorProfile::Builtin(RgbSpace::Srgb), &|_, _| vec![0, 255, 255, 0]);
+        assert_eq!(library_tip(&cmyk, &|| false), Err(PaperLibraryError::Unsupported));
+
+        assert_eq!(tile_preview_base("tip://abc"), ("tip://abc", false));
+        assert_eq!(tile_preview_base("tip://abc#color"), ("tip://abc", true));
+        assert_eq!(tile_preview_base("paper://document#color"), ("paper://document#color", false));
     }
 }

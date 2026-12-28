@@ -93,8 +93,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if closing { self.workspace_access = crate::WorkspaceAccess::Closed; }
                     result
                 }
-                QueuedBrushInput::TipImported { preset, target, asset, replace_first } => self
-                    .apply_imported_tip_to_brush(preset, target, asset, replace_first)
+                QueuedBrushInput::TipImported { preset, target, asset, kind, replace_first } => self
+                    .apply_imported_tip_to_brush(preset, target, asset, kind, replace_first)
                     .map(|()| {
                         self.refresh_brush_settings();
                         self.changed(crate::regions::BRUSH | crate::regions::SETTINGS | crate::regions::HOST, true)

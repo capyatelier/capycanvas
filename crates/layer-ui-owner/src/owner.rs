@@ -9581,6 +9581,67 @@ mod tests {
     }
 
     #[test]
+    fn colored_and_recipe_tiles_upload_premultiplied_rgba_and_silhouettes() {
+        use layer_core::tip_masks::{PictureKind, TIP_PREVIEW_SIZE, TipPicture, tip_asset_id};
+        use layer_ui::paper_library::{COLOR_TILE_SUFFIX, PaperEntry};
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let lib_pic = TipPicture { kind: PictureKind::Rgba, width: 8, height: 8, pixels: [200, 40, 20, 128].repeat(64) };
+        let lib_id = lib_pic.identity();
+        let lib_asset = tip_asset_id(&lib_id);
+        session.set_tip_library(vec![PaperEntry { id: lib_id.clone(), name: "Lib".into(), bytes: 256, preview: lib_pic.preview_pixels().into() }]).unwrap();
+
+        let rec_rgba = TipPicture { kind: PictureKind::Rgba, width: 8, height: 8, pixels: [40, 200, 60, 128].repeat(64) };
+        let rec_rgba_id = rec_rgba.identity();
+        let rec_rgba_asset = tip_asset_id(&rec_rgba_id);
+        let rec_strip_asset = layer_core::paper::paper_asset_id(&rec_rgba_id);
+
+        let rec_ga = TipPicture { kind: PictureKind::GrayAlpha, width: 8, height: 8, pixels: [128, 200].repeat(64) };
+        let rec_ga_id = rec_ga.identity();
+        let rec_ga_asset = tip_asset_id(&rec_ga_id);
+
+        let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+        let mut images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
+        let lib_color_key: Arc<str> = format!("{lib_asset}{COLOR_TILE_SUFFIX}").into();
+        let lib_mask_key: Arc<str> = lib_asset.into();
+        let rec_color_key: Arc<str> = format!("{rec_rgba_asset}{COLOR_TILE_SUFFIX}").into();
+        let rec_strip_key: Arc<str> = format!("{rec_strip_asset}{COLOR_TILE_SUFFIX}").into();
+        let rec_ga_key: Arc<str> = rec_ga_asset.into();
+
+        images.request(&session, vec![
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: lib_color_key.clone(), side: TIP_PREVIEW_SIZE },
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: lib_mask_key.clone(), side: TIP_PREVIEW_SIZE },
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: rec_color_key.clone(), side: TIP_PREVIEW_SIZE },
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTexture, id: rec_strip_key.clone(), side: TIP_PREVIEW_SIZE },
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: rec_ga_key.clone(), side: TIP_PREVIEW_SIZE },
+        ]);
+        let mut uploads = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let OwnerMsg::TileImageReady(CompMsg::UploadTexture { key, rgba, .. }) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected upload") };
+            uploads.insert(key.id, rgba);
+        }
+        assert!(inbox.recv_timeout(Duration::from_millis(150)).is_err(), "recipe assets wait until loaded");
+        assert_eq!(&uploads[&layer_ui_app::TileImage::BrushTip.key(&lib_color_key)][..4], &[100, 20, 10, 128]);
+        assert_eq!(&uploads[&layer_ui_app::TileImage::BrushTip.key(&lib_mask_key)][..4], &[128, 128, 128, 128]);
+
+        session.tip_picture_loaded(&rec_rgba_id, PictureKind::Rgba, 8, 8, rec_rgba.pixels.clone().into()).unwrap();
+        session.texture_picture_loaded(&rec_rgba_id, PictureKind::Rgba, 8, 8, rec_rgba.pixels.into()).unwrap();
+        session.tip_picture_loaded(&rec_ga_id, PictureKind::GrayAlpha, 8, 8, rec_ga.pixels.into()).unwrap();
+        images.retry(&session);
+        for _ in 0..3 {
+            let OwnerMsg::TileImageReady(CompMsg::UploadTexture { key, rgba, .. }) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected upload") };
+            uploads.insert(key.id, rgba);
+        }
+        assert_eq!(&uploads[&layer_ui_app::TileImage::BrushTip.key(&rec_color_key)][..4], &[20, 100, 30, 128]);
+        assert_eq!(&uploads[&layer_ui_app::TileImage::BrushTexture.key(&rec_strip_key)][..4], &[20, 100, 30, 128]);
+        assert_eq!(&uploads[&layer_ui_app::TileImage::BrushTip.key(&rec_ga_key)][..4], &[200, 200, 200, 200]);
+    }
+
+    #[test]
     fn act3_the_drawings_command_asks_the_ui_for_the_drawing_selector() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();

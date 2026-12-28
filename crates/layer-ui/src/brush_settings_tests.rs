@@ -1270,7 +1270,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     let custom_id = layer_core::tip_masks::tip_identity(32, 32, &custom_pixels);
     let custom_preview = layer_core::tip_masks::tip_preview_pixels(32, 32, &custom_pixels);
     let entry = PaperEntry { id: custom_id.clone(), name: "Stamp Leaf".into(), bytes: 512, preview: custom_preview.into() };
-    s.tip_imported(Some(tip_req), vec![entry.clone()], &custom_id, 32, 32, custom_pixels.clone().into()).unwrap();
+    s.tip_imported(Some(tip_req), vec![entry.clone()], &custom_id, (layer_core::tip_masks::PictureKind::Gray, 32, 32, custom_pixels.clone().into())).unwrap();
     s.dispatch(UiAction::CompleteRequest { id: tip_req, error: None }).unwrap();
     let custom_asset = layer_core::tip_masks::tip_asset_id(&custom_id);
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
@@ -2466,7 +2466,7 @@ fn async_tip_and_texture_imports_apply_to_captured_brush_after_brush_switch() {
     };
     s.adopt_paper(
         &tip_capture,
-        Ok(PaperResult::TipImported(tip_id, 32, 32, pixels.into(), vec![tip_entry])),
+        Ok(PaperResult::TipImported(tip_id, layer_core::tip_masks::PictureKind::Gray, 32, 32, pixels.into(), vec![tip_entry])),
         false,
     )
     .unwrap();
@@ -2591,7 +2591,7 @@ fn tip_import_succeeds_after_brush_type_changes_to_stamp() {
         bytes: 512,
         preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &pixels).into(),
     };
-    s.adopt_paper(&capture, Ok(PaperResult::TipImported(id, 32, 32, pixels.into(), vec![entry])), false).unwrap();
+    s.adopt_paper(&capture, Ok(PaperResult::TipImported(id, layer_core::tip_masks::PictureKind::Gray, 32, 32, pixels.into(), vec![entry])), false).unwrap();
     assert!(s.engine.configured_brush().tip.assets().iter().any(|a| a.0.as_ref() == asset));
 }
 
@@ -2617,7 +2617,7 @@ fn restored_brush_with_own_pictures<R: CanvasRenderer>(renderer: R) -> (UiSessio
         bytes: 512,
         preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &tip_pixels).into(),
     };
-    s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone()).unwrap();
+    s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, (layer_core::tip_masks::PictureKind::Gray, 32, 32, tip_pixels.clone())).unwrap();
     s.dispatch(UiAction::CompleteRequest { id: tip_req, error: None }).unwrap();
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture { target: crate::TipTarget::Primary } }).unwrap();
@@ -3405,7 +3405,7 @@ fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero
         bytes: 256,
         preview: vec![128; (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE) as usize].into(),
     };
-    tab_b.tip_imported(None, vec![warm_entry.clone()], &warm_id, 16, 16, warm_pixels).unwrap();
+    tab_b.tip_imported(None, vec![warm_entry.clone()], &warm_id, (layer_core::tip_masks::PictureKind::Gray, 16, 16, warm_pixels)).unwrap();
     let newer_id = "fedcba9876543210".repeat(4);
     let newer_entry = PaperEntry { id: newer_id.clone(), name: "NewerActiveTip".into(), ..warm_entry.clone() };
     tab_b.set_tip_library(vec![warm_entry.clone(), newer_entry]).unwrap();
@@ -3425,7 +3425,7 @@ fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero
     let parked_pixels: Arc<[u8]> = vec![150u8; 256].into();
     let parked_id = layer_core::tip_masks::tip_identity(16, 16, &parked_pixels);
     let parked_entry = PaperEntry { id: parked_id.clone(), name: "Sparkle".into(), ..warm_entry.clone() };
-    let result = PaperResult::TipImported(parked_id.clone(), 16, 16, parked_pixels, vec![warm_entry, parked_entry]);
+    let result = PaperResult::TipImported(parked_id.clone(), layer_core::tip_masks::PictureKind::Gray, 16, 16, parked_pixels, vec![warm_entry, parked_entry]);
     let sync = result.sync_payload(Some(&PaperRequest::ImportTip));
     let _ = tab_b.apply_parked_paper_sync(sync);
     assert_eq!(uploads.load(Ordering::Relaxed), 0, "parked sync with warm caches must do zero GPU re-uploads");
@@ -5546,4 +5546,157 @@ fn use_picture_colors_switch_shows_toggles_folds_resets_and_undoes() {
     assert_eq!(s_unloaded_strip.engine.configured_brush().grain.as_ref().unwrap().color, Some(PictureColor::SecondColor));
 
     let _ = (SavedBrushTexture::Image { asset: rgba_tex_asset, color: None }, SavedBrushTip::image(two_ink_tip_asset));
+}
+
+#[test]
+fn imported_and_recipe_colored_tips_and_strips_keep_colors_reselect_and_show_tiles() {
+    use crate::brush_pictures::{BrushPictureGroup, BrushPictureLibrary};
+    use crate::paper_library::{PaperEntry, PaperRequest, PaperResult, tile_preview_base};
+    use crate::{BrushSettingsAction as A, BrushTipShape, PictureColorTarget, SavedBrushTip, TipTarget};
+    use layer_core::recipe::{table::Value, Engine, Part, Picture, PictureColor, Recipe, Shape, Texture, Tip, TipImage, TipOrder, Tool as RecipeTool, When};
+    use layer_core::tip_masks::{PictureKind, TipPicture, tip_asset_id};
+
+    let rgba_pic = TipPicture { kind: PictureKind::Rgba, width: 8, height: 8, pixels: [240, 40, 20, 220].repeat(64) };
+    let ga_pic = TipPicture { kind: PictureKind::GrayAlpha, width: 8, height: 8, pixels: [180, 220].repeat(64) };
+    let (rgba_id, ga_id) = (rgba_pic.identity(), ga_pic.identity());
+    let (rgba_asset, ga_asset) = (tip_asset_id(&rgba_id), tip_asset_id(&ga_id));
+    let rgba_tex_asset = layer_core::paper::paper_asset_id(&rgba_id);
+    let ga_tex_asset = layer_core::paper::paper_asset_id(&ga_id);
+    let rgba_entry = PaperEntry { id: rgba_id.clone(), name: "Red Stamp".into(), bytes: 512, preview: rgba_pic.preview_pixels().into() };
+
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings { action: A::ImportTip { target: TipTarget::Primary } }).unwrap();
+    let req = s.state.requests.iter().rev().find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).unwrap();
+    let capture = s.capture_paper(Some(req)).unwrap();
+    s.adopt_paper(
+        &capture,
+        Ok(PaperResult::TipImported(rgba_id.clone(), PictureKind::Rgba, 8, 8, rgba_pic.pixels.clone().into(), vec![rgba_entry.clone()])),
+        false,
+    ).unwrap();
+    assert_eq!(s.engine.configured_brush().tip_color(0), Some(PictureColor::Picture));
+    assert!(s.engine.configured_brush().active_picture_colors());
+
+    let tip_tile = |s: &UiSession<Recorder>, lib: BrushPictureLibrary, asset: &str| {
+        s.state.brush_settings.as_ref().unwrap().pictures(lib).unwrap().tiles.iter().find(|t| t.id.as_ref() == asset).cloned().unwrap()
+    };
+    let imported_tile = tip_tile(&s, BrushPictureLibrary::Tip, &rgba_asset);
+    assert!(imported_tile.selected && imported_tile.colored);
+    assert_eq!(tile_preview_base(&imported_tile.preview_key), (rgba_asset.as_str(), true));
+    let mask_tile = tip_tile(&s, BrushPictureLibrary::Tip, layer_core::ROUGH_BLOB_TIP_ASSET);
+    assert!(!mask_tile.colored && mask_tile.preview_key.as_ref() == layer_core::ROUGH_BLOB_TIP_ASSET);
+
+    s.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: false } }).unwrap();
+    let off_tile = tip_tile(&s, BrushPictureLibrary::Tip, &rgba_asset);
+    assert!(!off_tile.colored && off_tile.preview_key.as_ref() == rgba_asset);
+    s.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: true } }).unwrap();
+
+    s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(crate::tool_settings::SECOND_MODE_MASK) }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::ImportTip { target: TipTarget::Second } }).unwrap();
+    let req2 = s.state.requests.iter().rev().find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).unwrap();
+    let cap2 = s.capture_paper(Some(req2)).unwrap();
+    s.adopt_paper(
+        &cap2,
+        Ok(PaperResult::TipImported(rgba_id.clone(), PictureKind::Rgba, 8, 8, rgba_pic.pixels.clone().into(), vec![rgba_entry.clone()])),
+        false,
+    ).unwrap();
+    assert_eq!(s.tools.second_tips.get(&pb), Some(&SavedBrushTip::image(rgba_asset.clone())));
+    let second_tile = tip_tile(&s, BrushPictureLibrary::SecondTip, &rgba_asset);
+    assert!(!second_tile.colored && second_tile.preview_key.as_ref() == rgba_asset);
+
+    s.dispatch(UiAction::BrushSettings { action: A::SetTipShape { target: TipTarget::Primary, shape: BrushTipShape::Images } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::ToggleTipImage { target: TipTarget::Primary, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::ToggleTipImage { target: TipTarget::Primary, asset: rgba_asset.clone() } }).unwrap();
+    assert_eq!(s.engine.configured_brush().tip_color(0), None);
+    s.dispatch(UiAction::BrushSettings { action: A::ToggleTipImage { target: TipTarget::Primary, asset: rgba_asset.clone() } }).unwrap();
+    assert_eq!(s.engine.configured_brush().tip_color(1), Some(PictureColor::Picture));
+
+    let mut cold = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    cold.set_tip_library(vec![rgba_entry]).unwrap();
+    cold.dispatch(UiAction::BrushSettings { action: A::SetTipShape { target: TipTarget::Primary, shape: BrushTipShape::Image } }).unwrap();
+    assert!(tip_tile(&cold, BrushPictureLibrary::Tip, &rgba_asset).colored);
+    cold.dispatch(UiAction::BrushSettings { action: A::SelectTipImage { target: TipTarget::Primary, asset: rgba_asset.clone() } }).unwrap();
+    assert_eq!(cold.tools.tips.get(&pb).and_then(|t| t.color_at(0)), Some(PictureColor::Picture));
+    cold.tip_picture_loaded(&rgba_id, PictureKind::Rgba, 8, 8, rgba_pic.pixels.clone().into()).unwrap();
+    assert_eq!(cold.engine.configured_brush().tip_color(0), Some(PictureColor::Picture));
+    cold.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.4 }).unwrap();
+    let mix_tile = tip_tile(&cold, BrushPictureLibrary::Tip, &rgba_asset);
+    assert!(!mix_tile.colored && mix_tile.preview_key.as_ref() == rgba_asset);
+
+    let install = |name: &str, tip: Tip, texture: Option<Texture>, ribbon: bool| {
+        let mut settings = std::collections::BTreeMap::new();
+        if ribbon { settings.insert("grain_placement", Value::Word("follows_stroke")); }
+        let recipe = Recipe {
+            id: "2233445566778899aabbccddeeff0011".into(),
+            name: name.into(),
+            tool: RecipeTool::Brush,
+            main: Part { id: "main".into(), engine: Engine::Stamp, settings, procreate: Default::default(), curves: Default::default(), tip, texture, rules: Vec::new() },
+            second: None, second_color: None, controls: Vec::new(), info: Default::default(), extra: Default::default(), source: None,
+        };
+        let mut rec = session(Platform::Gtk);
+        let own_id = crate::tools::OWN_BRUSH_FIRST;
+        let own = crate::tools::OwnBrush::from_recipe(pb, recipe.name.clone(), layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap());
+        rec.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
+        rec.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+        rec.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+        rec
+    };
+
+    let mut rec_color_tip = install(
+        "Color Tip",
+        Tip {
+            shape: Shape::Images,
+            order: Some(TipOrder::Repeat),
+            images: vec![TipImage { id: "a".into(), image: rgba_id.clone(), color: Some(PictureColor::Picture), when: When::new(), weight: None, rules: Vec::new() }],
+            second_color: None,
+        },
+        None,
+        false,
+    );
+    assert!(rec_color_tip.tip_preview(&rgba_asset).is_none());
+    rec_color_tip.tip_picture_loaded(&rgba_id, PictureKind::Rgba, 8, 8, rgba_pic.pixels.clone().into()).unwrap();
+    let own_color_tile = tip_tile(&rec_color_tip, BrushPictureLibrary::Tip, &rgba_asset);
+    assert_eq!((own_color_tile.group, own_color_tile.colored, own_color_tile.preview_side), (Some(BrushPictureGroup::Brushes), true, 64));
+    assert_eq!(tile_preview_base(&own_color_tile.preview_key), (rgba_asset.as_str(), true));
+    assert_eq!(rec_color_tip.tip_preview(&own_color_tile.preview_key).unwrap().len(), 64 * 64 * 4);
+
+    let mut rec_color_ribbon = install(
+        "Color Ribbon",
+        Tip { shape: Shape::Round, order: None, images: Vec::new(), second_color: None },
+        Some(Texture { id: "t".into(), picture: Picture::Image(rgba_id.clone()), color: Some(PictureColor::Picture) }),
+        true,
+    );
+    assert!(rec_color_ribbon.texture_preview(&rgba_tex_asset).is_none());
+    rec_color_ribbon.texture_picture_loaded(&rgba_id, PictureKind::Rgba, 8, 8, rgba_pic.pixels.into()).unwrap();
+    let own_color_tex = tip_tile(&rec_color_ribbon, BrushPictureLibrary::Texture, &rgba_tex_asset);
+    assert_eq!((own_color_tex.group, own_color_tex.colored, own_color_tex.preview_side), (Some(BrushPictureGroup::Brushes), true, 64));
+    assert_eq!(tile_preview_base(&own_color_tex.preview_key), (rgba_tex_asset.as_str(), true));
+    assert_eq!(rec_color_ribbon.texture_preview(&own_color_tex.preview_key).unwrap().len(), 64 * 64 * 4);
+
+    let mut rec_two_ink = install(
+        "Two Ink",
+        Tip {
+            shape: Shape::Images,
+            order: Some(TipOrder::Repeat),
+            images: vec![TipImage { id: "a".into(), image: ga_id.clone(), color: Some(PictureColor::SecondColor), when: When::new(), weight: None, rules: Vec::new() }],
+            second_color: None,
+        },
+        None,
+        false,
+    );
+    rec_two_ink.tip_picture_loaded(&ga_id, PictureKind::GrayAlpha, 8, 8, ga_pic.pixels.clone().into()).unwrap();
+    let own_ga_tip = tip_tile(&rec_two_ink, BrushPictureLibrary::Tip, &ga_asset);
+    assert_eq!((own_ga_tip.group, own_ga_tip.colored, own_ga_tip.preview_side), (Some(BrushPictureGroup::Brushes), false, 64));
+    assert_eq!(own_ga_tip.preview_key.as_ref(), ga_asset);
+
+    let mut rec_ga_ribbon = install(
+        "Two Ink Ribbon",
+        Tip { shape: Shape::Round, order: None, images: Vec::new(), second_color: None },
+        Some(Texture { id: "t".into(), picture: Picture::Image(ga_id.clone()), color: Some(PictureColor::SecondColor) }),
+        true,
+    );
+    rec_ga_ribbon.texture_picture_loaded(&ga_id, PictureKind::GrayAlpha, 8, 8, ga_pic.pixels.into()).unwrap();
+    let own_ga_tex = tip_tile(&rec_ga_ribbon, BrushPictureLibrary::Texture, &ga_tex_asset);
+    assert_eq!((own_ga_tex.group, own_ga_tex.colored, own_ga_tex.preview_side), (Some(BrushPictureGroup::Brushes), false, 64));
+    assert_eq!(own_ga_tex.preview_key.as_ref(), ga_tex_asset);
 }
