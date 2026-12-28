@@ -397,7 +397,7 @@ mod tests {
 
                 let _ = m.click(D::QuickMenuNew, FormTarget::Activate);
                 let menu_popup = m.host.active_menu_popup().expect("New Quick Menu opens tab choices menu");
-                let create_action = menu_popup.items.iter().find_map(|i| i.action.clone()).expect("first panel choice");
+                let create_action = menu_popup.items.iter().find_map(|i| i.action.clone()).expect("New Toolbar choice");
                 m.sync([create_action]);
                 assert!(m.hit(D::CancelCapture, FormTarget::Activate).is_some(), "New Quick Menu lands waiting for a key");
                 assert!(m.hit(D::QuickMenuTabs, FormTarget::Toggle(0)).is_none(), "single tab omits remove button");

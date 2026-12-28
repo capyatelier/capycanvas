@@ -132,6 +132,34 @@ fn quick_menu_openers_leave_out_buttons_the_platform_never_reports() {
 }
 
 #[test]
+fn new_toolbar_leads_the_choices_for_a_new_quick_menu_and_a_new_tab() {
+    let s = session(Platform::Gtk);
+    let l = &s.state.localization;
+    for menu in [None, Some(STARTER_QUICK_MENU_ID)] {
+        let sections = s.state.settings.quick_menu_add_tab_sections(&s.state.workspace.layout, menu, l);
+        let tabs: Vec<Vec<_>> = sections
+            .iter()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| match item.action.as_ref().unwrap() {
+                        UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab } } if menu.is_none() => tab.clone(),
+                        UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu: id, tab } } if Some(*id) == menu => tab.clone(),
+                        other => panic!("unexpected choice {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(tabs[0], [QuickMenuNewTab::NewToolbar]);
+        assert_eq!(sections[0][0].label, "New Toolbar");
+        assert!(tabs[1].iter().all(|tab| matches!(tab, QuickMenuNewTab::Panel { .. })));
+        assert!(tabs[2].iter().all(|tab| matches!(tab, QuickMenuNewTab::CopyToolbar { .. })));
+        assert_eq!(tabs.len(), 3);
+        assert!(tabs[1].len() > 1 && !tabs[2].is_empty());
+    }
+}
+
+#[test]
 fn quick_menu_settings_decode_leniently_and_keep_1_0_15_compat() {
     let english = Localizer::shared(UiLanguage::English);
     let released = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.0.15/settings-complete.json");

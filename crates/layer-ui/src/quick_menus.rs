@@ -1240,17 +1240,22 @@ impl Settings {
                 )
             })
             .collect();
-        let mut toolbars = vec![ContextMenuItem::command(
+        let new_toolbar = vec![ContextMenuItem::command(
             l.text(MessageId::QUICK_MENU_NEW_TOOLBAR).to_string(),
             action_for(QuickMenuNewTab::NewToolbar),
         )];
-        for panel in layout.panels.iter().filter(|p| p.id.kind() == PanelKind::Tiles) {
-            toolbars.push(ContextMenuItem::command(
-                panel.title_localized(l),
-                action_for(QuickMenuNewTab::CopyToolbar { source: panel.id }),
-            ));
-        }
-        vec![panels, toolbars]
+        let toolbars = layout
+            .panels
+            .iter()
+            .filter(|p| p.id.kind() == PanelKind::Tiles)
+            .map(|panel| {
+                ContextMenuItem::command(
+                    panel.title_localized(l),
+                    action_for(QuickMenuNewTab::CopyToolbar { source: panel.id }),
+                )
+            })
+            .collect();
+        vec![new_toolbar, panels, toolbars]
     }
 
     pub(crate) fn quick_menu_context_menu(
