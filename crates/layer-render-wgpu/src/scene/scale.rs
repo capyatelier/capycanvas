@@ -1575,7 +1575,7 @@ impl Cache {
             let reduced = (|| -> Result<(), GpuRasterError> {
                 if let Some((finer,changed))=finer {
                     let derived=self.derive(scene,r,encoder,commands,finer,changed)?;
-                    if !derived.is_empty() {self.commit_window(r,encoder)?;}
+                    if !derived.is_empty() || self.derived_records_ready() {self.commit_window(r,encoder)?;}
                     shown=shown.union(texels(derived));
                 }
                 self.reduce_output(scene,r,encoder,commands)
@@ -1906,7 +1906,7 @@ impl Cache {
         let region=self.derivation(finer,changed);
         let Some(input)=finer.reduction_input(region) else {return Ok(PixelRect::EMPTY);};
         let Some(written)=self.reduce_from(scene,r,encoder,commands,input,region)? else {return Ok(PixelRect::EMPTY);};
-        self.cells.lock().unwrap().reduced(self.plan,region,changed,encoder.submission(),finer.pixels.committed_root().and_then(pages::CommittedImage::authored));
+        self.cells.lock().unwrap().reduced(self.plan,region,changed,encoder.submission(),finer.pixels.committed_root());
         self.pixels.derived(written,encoder.submission());
         Ok(region)
     }

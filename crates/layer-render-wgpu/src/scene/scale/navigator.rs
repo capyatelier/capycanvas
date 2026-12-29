@@ -40,12 +40,22 @@ impl Navigator {
     }
     fn held(&self,r:&WgpuRasterizer)->bool {self.view().is_some() && self.cache.as_ref().is_some_and(|cache|cache.held(r))}
     fn behind_contact(&self,display:&Cache)->bool {self.view().is_some() && !self.follows(display) && display.holds_advanced_frame()}
+    fn inheritable(&self,r:&WgpuRasterizer,cache:&Cache)->bool {
+        cache.has_window() && r.scale_display.as_ref().into_iter()
+            .flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
+            .any(|window|window.current_window(cache).is_some())
+    }
     pub(crate) fn outstanding(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
         if !self.visible || self.held(r) || !self.pending() || r.scale_display.as_ref().is_some_and(|display|self.behind_contact(display)) || self.awaits_producer(r) {return None;}
         let Some(cache)=self.cache.as_ref() else {
             return r.scale_display.is_some().then_some(crate::frame_demand::Outstanding::Runnable);
         };
-        cache.cells_demand(r,false).or_else(||cache.residual_demand(r,false))
+        let demand=cache.cells_demand(r,false).or_else(||cache.residual_demand(r,false));
+        if demand==Some(crate::frame_demand::Outstanding::Runnable) || self.inheritable(r,cache) {
+            Some(crate::frame_demand::Outstanding::Runnable)
+        } else {
+            demand
+        }
     }
     fn awaits_producer(&self,r:&WgpuRasterizer)->bool {
         self.cache.as_ref().is_some_and(|cache|r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref())).any(|window|window.produces_for(cache)))
@@ -1940,5 +1950,132 @@ mod tests {
         assert!(r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().same(&old_receipt));
         assert_eq!(step_one(&mut r,fit,&[],&[],0.20,false),(whole,true));
         assert!(!r.navigator.pending());
+    }
+
+    #[test]
+    fn a_parked_navigator_inherits_a_complete_overview_while_display_prefetch_is_refused() {
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+        use layer_render::{CanvasRenderer, FrameDemand};
+        let extent = [4096, 4096];
+        let mut doc = super::super::tests::document_at(extent);
+        let descriptor = doc.composition().color.paint_descriptor();
+        let raster = |rgba: [u8; 4]| {
+            let mut buf = rgba.repeat((PAGE_SIZE * PAGE_SIZE) as usize);
+            let tiles = (0..extent[0] / PAGE_SIZE).flat_map(|x| (0..extent[1] / PAGE_SIZE).map(move |y| [x, y])).map(|coordinate| {
+                buf[0] = rgba[0].saturating_sub(coordinate[0] as u8);
+                buf[1] = rgba[1].saturating_add(coordinate[1] as u8);
+                (TileKey { plane: RasterPlane::Color, coordinate }, RasterTile::backed(TileBlob::encode(descriptor, &buf).unwrap()))
+            }).collect();
+            RasterRevision::backed(RasterData { tiles, ..Default::default() })
+        };
+        let SourceTarget::Paint(paint) = doc.working.target.unwrap() else { unreachable!() };
+        doc.artwork.paint.get_mut(paint).unwrap().raster = raster([220, 20, 20, 255]);
+        let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { host_default_bytes: Some(2 << 30), override_bytes: Some(2 << 30), ..Default::default() });
+        let facts = layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), unified: false, ..Default::default() };
+        let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget.clone()).unwrap();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wake_tx = std::sync::Mutex::new(wake_tx);
+        r.set_preparation_wake(Arc::new(move || { let _ = wake_tx.lock().unwrap().send(()); }));
+
+        let frame = view_frame(&doc, 0.5, 1280, 1024);
+        submit_settled(&mut r, FramePacket { time_seconds: 0., ..frame });
+        crate::test_support::complete(&r);
+        assert!(pixels(&r).iter().all(|px| px[0] > 0.5 && px[2] < 0.2), "initial Navigator must show red");
+        assert!(r.scale_display.as_ref().is_some_and(|d| d.overview.is_some()));
+
+        budget.update_device(r.factory.memory_device(), layer_core::DeviceMemoryFacts { budget_bytes: Some(48 << 20), unified: false, ..Default::default() });
+        r.publish_memory();
+        budget.flush_reports();
+        r.refresh_memory_limits();
+        let non_decoded = r.scene_tiers.display.used().saturating_sub(r.source_tiles.borrow().gpu_bytes());
+        let optional_cap = r.scene_tiers.display.limit().min(r.memory.display_owner().grant().gpu_bytes).saturating_sub(r.scene_tiers.display.floor());
+        let _optional_full = r.scene_tiers.display.charge(optional_cap.saturating_sub(non_decoded).saturating_add(4 << 20));
+        assert_eq!(r.scene_tiers.display.headroom(Class::Navigator), 0);
+
+        let (mut edited, mut gated_a, mut gated_b) = (doc.clone(), doc.clone(), doc.clone());
+        let blue = raster([20, 40, 230, 255]);
+        let blue_data = blue.try_data().unwrap().unwrap();
+        let key_a = TileKey { plane: RasterPlane::Color, coordinate: [15, 14] };
+        let key_b = TileKey { plane: RasterPlane::Color, coordinate: [15, 15] };
+        gated_a.artwork.paint.get_mut(paint).unwrap().raster = RasterRevision::backed(RasterData { tiles: [(key_a, blue_data.tiles[&key_a].clone())].into(), ..Default::default() });
+        gated_b.artwork.paint.get_mut(paint).unwrap().raster = RasterRevision::backed(RasterData { tiles: [(key_b, blue_data.tiles[&key_b].clone())].into(), ..Default::default() });
+        edited.artwork.paint.get_mut(paint).unwrap().raster = blue;
+        let store_a = crate::test_support::GatedStore::new(&layer_core::Editor::new(gated_a).retained_tiles(), false);
+        let store_b = crate::test_support::GatedStore::new(&layer_core::Editor::new(gated_b).retained_tiles(), false);
+        let next = FramePacket { scene: edited.scene(), time_seconds: 0.01, ..frame };
+        let drive = |r: &mut WgpuRasterizer, packet: FramePacket<'_>, stop_at_work: bool, done: &dyn Fn(&WgpuRasterizer) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut steps = 0usize;
+            loop {
+                if stop_at_work && done(r) { break; }
+                match r.next_frame() {
+                    FrameDemand::Animate | FrameDemand::Work => {
+                        steps += 1;
+                        assert!(steps < 256 && std::time::Instant::now() < deadline, "wake loop did not settle: {:?}", r.outstanding_terms());
+                        crate::test_support::submit_ready(r, packet).unwrap();
+                        crate::test_support::complete(r);
+                    }
+                    FrameDemand::WaitUntil(at) => {
+                        let _ = wake_rx.recv_timeout(at.saturating_duration_since(web_time::Instant::now()).min(std::time::Duration::from_millis(200)));
+                        while wake_rx.try_recv().is_ok() {}
+                        assert!(std::time::Instant::now() < deadline, "wake loop timed out: {:?}", r.outstanding_terms());
+                    }
+                    FrameDemand::Wait if done(r) => break,
+                    FrameDemand::Wait => {
+                        let timed_out = wake_rx.recv_timeout(std::time::Duration::from_millis(500)).is_err();
+                        while wake_rx.try_recv().is_ok() {}
+                        if timed_out && (r.settled() || std::time::Instant::now() >= deadline) { break; }
+                    }
+                }
+            }
+        };
+
+        crate::test_support::submit_ready(&mut r, next).unwrap();
+        crate::test_support::complete(&r);
+        drive(&mut r, next, false, &|_| store_a.gate.reads.load(std::sync::atomic::Ordering::Acquire) > 0
+            && store_b.gate.reads.load(std::sync::atomic::Ordering::Acquire) > 0);
+        store_a.gate.entered();
+        store_b.gate.entered();
+        while wake_rx.try_recv().is_ok() {}
+        store_a.gate.release();
+        wake_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("releasing store_a wakes the host");
+        drive(&mut r, next, false, &|r| r.navigator.cache().is_some_and(|nav| nav.refused(r, nav.plan.bounds)
+            && nav.cells_demand(r, false).is_none() && nav.residual_demand(r, false).is_none()));
+        {
+            let nav = r.navigator.cache().unwrap();
+            assert!(nav.refused(&r, nav.plan.bounds) && nav.cells_demand(&r, false).is_none() && nav.residual_demand(&r, false).is_none(),
+                "Navigator's own cell must park under the tight budget: refused={} cells={:?} residual={:?} hr={} used={} gr={} fl={} terms={:?}",
+                nav.refused(&r, nav.plan.bounds), nav.cells_demand(&r, false), nav.residual_demand(&r, false),
+                r.scene_tiers.display.headroom(Class::Navigator), r.scene_tiers.display.used(),
+                r.scene_tiers.display.grant(), r.scene_tiers.display.floor(), r.outstanding_terms());
+            assert!(r.navigator.outstanding(&r).is_none() && r.next_frame() == FrameDemand::Wait);
+        }
+
+        while wake_rx.try_recv().is_ok() {}
+        store_b.gate.release();
+        wake_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("releasing the overview tile wakes the host");
+        crate::test_support::land_decodes(&r);
+        let deferred = FramePacket { composite_all: true, time_seconds: 0.02, ..next };
+        drive(&mut r, deferred, true, &|r| r.scale_display.as_ref().and_then(|d| d.overview.as_ref()).is_some_and(|ov| ov.complete && ov.ready_at(pages::Accuracy::Display)));
+        {
+            let disp = r.scale_display.as_ref().unwrap();
+            let ov = disp.overview.as_ref().unwrap();
+            let nav = r.navigator.cache().unwrap();
+            assert!(ov.complete && ov.ready_at(pages::Accuracy::Display)
+                && ov.pixels.committed_root().and_then(pages::CommittedImage::authored).is_some()
+                && disp.pixels.committed_root().and_then(pages::CommittedImage::authored).is_none(),
+                "overview must stamp itself complete while display's off-screen prefetch stays unstamped");
+            assert!(nav.cells_demand(&r, false).is_none() && nav.residual_demand(&r, false).is_none(), "Navigator's own cell stays parked");
+            assert_eq!(r.navigator.outstanding(&r), Some(crate::frame_demand::Outstanding::Runnable));
+            assert_eq!(r.next_frame(), FrameDemand::Work);
+        }
+
+        let inherit = FramePacket { time_seconds: 0.02, ..next };
+        drive(&mut r, inherit, true, &|r| !r.navigator.pending());
+        assert!(!r.navigator.pending() && r.scale_display.as_ref().unwrap().pixels.committed_root().and_then(pages::CommittedImage::authored).is_none(),
+            "Navigator must inherit the finished overview immediately while display prefetch is still unstamped");
+        drive(&mut r, inherit, false, &|r| !r.navigator.pending() && r.settled());
+        assert!(!r.navigator.pending() && r.navigator.content_revision().is_some() && r.next_frame() == FrameDemand::Wait);
+        assert!(pixels(&r).iter().all(|px| px[2] > 0.5 && px[0] < 0.2), "Navigator must show blue at rest: {:?}", pixels(&r)[0]);
     }
 }

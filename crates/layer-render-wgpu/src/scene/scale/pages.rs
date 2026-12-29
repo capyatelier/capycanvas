@@ -50,6 +50,10 @@ impl WindowSource {
 }
 impl CommittedImage {
     pub(super) fn authored(&self)->Option<layer_core::raster::ContentStamp> {self.authored}
+    pub(super) fn keyed(&self)->bool {self.keyed}
+    pub(super) fn records_in(&self,area:PixelRect)->Vec<Recorded> {
+        self.versions.iter().filter_map(|recorded|recorded.clipped(area)).collect()
+    }
     pub fn image(&self)->&Image {&self.image}
     pub fn view(&self)->&wgpu::TextureView {&self.image.view}
     pub(super) fn whole(&self)->Option<layer_core::BlendSpace> {self.blend.filter(|_|self.complete)}
@@ -524,6 +528,16 @@ fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,req
 fn record_authored_matches(recorded:&Recorded,frame:&SignatureFrame,authored:layer_core::raster::ContentStamp)->bool {
     recorded.authored==authored || frame.authored_revision(&recorded.key.expression).ok()==Some(authored)
         && frame.expected_key(&recorded.key,recorded.region,recorded.input_level).is_ok_and(|expected|recorded.version.authored()==expected.authored())
+}
+fn records_cover(records:&[Recorded],area:PixelRect)->bool {
+    if area.is_empty() {return false;}
+    if let [recorded]=records {return recorded.written.intersect(area)==area;}
+    let mut missing=vec![area];
+    for recorded in records {
+        if recorded.written.intersect(area).is_empty() {continue;}
+        missing=missing.into_iter().flat_map(|part|part.subtract(recorded.written)).filter(|part|!part.is_empty()).collect();
+    }
+    missing.is_empty()
 }
 fn authored_matches(records:&[Recorded],frame:&SignatureFrame,authored:layer_core::raster::ContentStamp,area:PixelRect)->bool {
     if area.is_empty() {return false;}
@@ -1811,7 +1825,7 @@ impl Asked {
     fn no_higher_than(self,earlier:Self)->bool {self.view==earlier.view && (self.moving || !earlier.moving)}
 }
 #[derive(Default)]
-struct Cell {shown:Option<Shown>,current:bool,wait:Option<crate::frame_demand::UnitWait>,refusal:Option<crate::residency::Blocked>,queued:bool,derived:bool,reduced:bool,reduced_from:Option<layer_core::raster::ContentStamp>,waits:Vec<super::super::object_cache::ObjectWait>,lag:Option<PixelRect>,
+struct Cell {shown:Option<Shown>,current:bool,wait:Option<crate::frame_demand::UnitWait>,refusal:Option<crate::residency::Blocked>,queued:bool,derived:bool,reduced:bool,reduced_from:Option<layer_core::raster::ContentStamp>,reduced_records:Vec<Recorded>,waits:Vec<super::super::object_cache::ObjectWait>,lag:Option<PixelRect>,
     selected:Option<ContentVersion>,refused_request:Option<ContentVersion>}
 impl Cell {
     fn showing(shown:Shown)->Self {Self {shown:Some(shown),current:true,lag:Some(PixelRect::EMPTY),..Self::default()}}
@@ -1959,7 +1973,7 @@ impl Cells {
         }
         self.unconfirmed.retain(|(submission,..)|submission.pending());
         for (submission,index) in &self.unconfirmed_reductions {
-            if submission.discarded() && let Some(cell)=self.cells.get_mut(*index) {cell.reduced=false;}
+            if submission.discarded() && let Some(cell)=self.cells.get_mut(*index) {cell.reduced=false;cell.reduced_from=None;cell.reduced_records.clear();}
         }
         self.unconfirmed_reductions.retain(|(submission,..)|submission.pending());
         if self.template.as_ref()!=Some(template) {self.template=Some(template.clone());}
@@ -1970,13 +1984,16 @@ impl Cells {
             .map(|(cell,coordinate)|cell.owed(bounds(coordinate,plan.level,plan.extent).intersect(plan.bounds),changed))
             .fold(PixelRect::EMPTY,PixelRect::union)
     }
-    pub(super) fn reduced(&mut self,plan:display_mips::Plan,region:PixelRect,changed:PixelRect,submission:submission::Submission,source:Option<layer_core::raster::ContentStamp>) {
+    pub(super) fn reduced(&mut self,plan:display_mips::Plan,region:PixelRect,changed:PixelRect,submission:submission::Submission,source:Option<&CommittedImage>) {
         for (index,(cell,coordinate)) in self.cells.iter_mut().zip(coordinates(plan.bounds,plan.level)).enumerate() {
-            let owed=cell.owed(bounds(coordinate,plan.level,plan.extent).intersect(plan.bounds),changed);
+            let area=bounds(coordinate,plan.level,plan.extent).intersect(plan.bounds);
+            let owed=cell.owed(area,changed);
             if owed.is_empty() {continue;}
             let whole=region.intersect(owed)==owed;
             if whole {self.unconfirmed_reductions.push((submission.clone(),index));}
-            cell.reduced=whole;cell.reduced_from=source.filter(|_|whole);
+            cell.reduced=whole;
+            cell.reduced_from=source.filter(|_|whole).and_then(CommittedImage::authored);
+            cell.reduced_records=source.filter(|_|whole).map_or_else(Vec::new,|source|source.records_in(area));
         }
     }
 }
@@ -2166,9 +2183,10 @@ impl Cache {
         }
         Ok(selection)
     }
+    pub(super) fn has_window(&self)->bool {self.pixels.root().is_some_and(|image|image.texture.format()==self.precision.format())}
     pub(super) fn ensure_window(&mut self,r:&mut WgpuRasterizer,scene:&Scene,encoder:&mut submission::CommandEncoder)->Result<(),crate::residency::Blocked> {
         let format=self.precision.format();
-        if self.pixels.root().is_some_and(|image|image.texture.format()==format) {return Ok(());}
+        if self.has_window() {return Ok(());}
         let bytes=self.plan.size.map(u64::from).into_iter().product::<u64>()*u64::from(format.block_copy_size(None).unwrap());
         let allowance=self.cell_allowance(r,self.plan.bounds);
         let reservation=self.reserve_window(r,scene,bytes,allowance).inspect_err(|refusal|self.refuse(self.plan.bounds,refusal,allowance))?;
@@ -2186,7 +2204,7 @@ impl Cache {
     }
     pub(super) fn forget_cells(&self) {
         let mut cells=self.cells.lock().unwrap();
-        for cell in &mut cells.cells {cell.shown=None;cell.reduced=false;cell.invalidate();}
+        for cell in &mut cells.cells {cell.shown=None;cell.reduced=false;cell.reduced_from=None;cell.reduced_records.clear();cell.invalidate();}
         cells.unconfirmed.clear();cells.unconfirmed_reductions.clear();
     }
     pub(super) fn copies_ready(&self,r:&WgpuRasterizer,commands:&RegionRecords,copies:&[(usize,Projection,bool)])->bool {
@@ -2235,15 +2253,19 @@ impl Cache {
         let mut written=vec![0u32;(self.geometry.size() as usize-32)/4];
         for (index,cell) in cells.cells.iter().enumerate() {if cell.written() {written[index/32]|=1<<(index%32);}}
         if written.iter().all(|word|*word==0) {return Ok(());}
-        let versions=cells.cells.iter().filter_map(|cell|cell.shown.as_ref().and_then(|shown|shown.recorded.clone())).collect::<Vec<_>>();
+        let versions=cells.cells.iter().flat_map(|cell|if cell.derived && cell.reduced {cell.reduced_records.as_slice()}
+            else {cell.shown.as_ref().and_then(|shown|shown.recorded.as_ref()).map_or(&[][..],std::slice::from_ref)}).cloned().collect::<Vec<_>>();
         let cell_count=cells.cells.len();
         let current=self.gesture.as_ref().filter(|_|cells.cells.iter().all(|cell|cell.derived || !cell.queued && cell.shown.is_some()))
             .map(|_|Current {frame:frame.clone(),derived:false});
         let plan=self.plan;
         let mut shown=cells.cells.iter().zip(coordinates(plan.bounds,plan.level)).filter(|(cell,_)|cell.written()).map(|(cell,coordinate)|(cell,bounds(coordinate,plan.level,plan.extent).intersect(plan.bounds)));
-        let keyed=shown.clone().all(|(cell,area)|cell.keyed(area).is_some());
-        let same=current.is_some() || authored.is_some_and(|authored|shown.all(|(cell,area)|if cell.derived {cell.reduced_from==Some(authored)}
-            else {cell.keyed(area).is_some_and(|recorded|authored_matches(std::slice::from_ref(recorded),&frame,authored,recorded.written))}));
+        let keyed=shown.clone().all(|(cell,area)|if cell.derived {records_cover(&cell.reduced_records,area)}else {cell.keyed(area).is_some()});
+        let same=current.is_some() || authored.is_some_and(|authored|shown.all(|(cell,area)|if cell.derived {
+            cell.reduced_from==Some(authored) || authored_matches(&cell.reduced_records,&frame,authored,area)
+        } else {
+            cell.keyed(area).is_some_and(|recorded|authored_matches(std::slice::from_ref(recorded),&frame,authored,recorded.written))
+        }));
         drop((cells,store));
         let count=written.iter().map(|word|word.count_ones()).sum::<u32>();
         self.complete=count as usize==cell_count;
@@ -2600,11 +2622,11 @@ impl Cache {
             for cell in &mut cells.cells {cell.derive(false);}
             return;
         };
-        let source=finer.pixels.committed_root().and_then(CommittedImage::authored);
+        let source=finer.pixels.committed_root();
         let presented={
             let cells=finer.cells.lock().unwrap();
             let sized=cells.cells.len()==coordinates(finer.plan.bounds,finer.plan.level).count();
-            let committed=finer.pixels.committed_root().is_some();
+            let committed=source.is_some();
             move|area:PixelRect,derived:bool|sized && finer.plan.bounds.intersect(area)==area && (committed || derived) && coordinates(area,finer.plan.level).all(|coordinate| {
                 let cell=&cells.cells[Cells::index(finer.plan,coordinate)];
                 if derived {cell.written()}else {cell.current && cell.shown.is_some()}
@@ -2614,8 +2636,20 @@ impl Cache {
         for (cell,coordinate) in cells.cells.iter_mut().zip(coordinates(self.plan.bounds,self.plan.level)) {
             let (area,derived)=(bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds),cell.derived);
             cell.derive(presented(area,derived));
-            if cell.reduced && area.intersect(changed).is_empty() {cell.reduced_from=source;}
+            if cell.reduced && area.intersect(changed).is_empty() {
+                cell.reduced_from=source.and_then(CommittedImage::authored);
+                cell.reduced_records=source.map_or_else(Vec::new,|source|source.records_in(area));
+            }
         }
+    }
+    pub(super) fn derived_records_ready(&self)->bool {
+        self.pixels.committed_root().is_some_and(|root|!root.keyed()) && self.cells().is_some_and(|(_,cells,_)| {
+            let mut any=false;
+            cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level)).filter(|(cell,_)|cell.written()).all(|(cell,coordinate)| {
+                let area=bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds);
+                if cell.derived {any=true;records_cover(&cell.reduced_records,area)}else {cell.keyed(area).is_some()}
+            }) && any
+        })
     }
     pub(super) fn absorptions(&self,finer:&Cache,changed:PixelRect)->Vec<PixelRect> {
         if finer.plan.level<0 || finer.plan.level>=self.plan.level || changed.is_empty() {return Vec::new();}
