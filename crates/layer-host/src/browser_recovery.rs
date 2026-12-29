@@ -118,9 +118,7 @@ impl BrowserRecovery {
     fn member(&self, key: &str) -> bool { self.recovery.manifest().drawings.iter().any(|drawing| drawing.key == key) }
 
     async fn commit(&mut self, candidate: SessionRecovery) -> Result<(), String> {
-        candidate.manifest().publish_index(&self.window.store).await?;
-        self.recovery = candidate;
-        Ok(())
+        self.recovery.commit_index(candidate, &self.window.store).await
     }
 
     async fn collect(&self) { collect_unreferenced(&self.stores).await; }
