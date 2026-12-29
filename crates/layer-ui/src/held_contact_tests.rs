@@ -952,7 +952,17 @@ fn provisional_display_predicts_pure_undo_redo_and_hides_pending_on_mixed_queue(
     assert!(s3_id.is_some());
     s.pen(event(&s, 7, PenPhase::Down, 0.5));
     s.pen(event(&s, 8, PenPhase::Up, 0.5));
+    let size = s.state.brush.diameter;
+    s.dispatch(UiAction::SetBrushSize { value: size * 2. }).unwrap();
+    assert!(s.renderer_mut().stamp_display.is_empty(), "a brush change behind a waiting contact hides nothing");
+    s.deferred_edits.pop_back();
     invoke(&mut s, CommandId::Undo);
+    assert!(s.renderer_mut().stamp_display.is_empty(), "the first Undo takes back the waiting contact, not the shown stroke");
+    assert!(s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.renderer_mut().stamp_display.hidden, s3_id);
+    invoke(&mut s, CommandId::Redo);
+    assert!(s.renderer_mut().stamp_display.is_empty(), "Redo shows the stroke again before the waiting contact");
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.renderer_mut().stamp_display.hidden, s3_id);
 

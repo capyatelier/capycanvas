@@ -752,11 +752,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (recent, pending) = self.engine.stamp_display_chain();
         let tracked = pending.or(recent);
         let pending_count = usize::from(pending.is_some());
-        let extra_undo = usize::from(
-            self.painted_selections.busy()
-                || self.region_tools.publishing_edit()
-                || self.engine.has_pending_input(),
-        );
+        let publishing = self.painted_selections.busy() || self.region_tools.publishing_edit();
+        let extra_undo = usize::from(publishing || self.engine.has_pending_input());
         let base_undo = self
             .engine
             .undo_len()
@@ -769,62 +766,48 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let mut undo_depth = base_undo;
         let mut redo_depth = base_redo;
-        let chain_len = usize::from(tracked.is_some());
-        let mut chain_visible = chain_len;
-        let mut below_chain_undos = 0usize;
-        let mut predictable = extra_undo == 0;
-        let mut has_deferred = false;
+        let mut done = vec![tracked];
+        done.extend((extra_undo > 0).then_some(None));
+        let mut undone = Vec::new();
+        let mut predictable = !publishing;
+        let mut unsure_undo = false;
 
         for edit in &self.deferred_edits {
             if self.deferred_edit_retired(edit) {
                 continue;
             }
-            has_deferred = true;
             match &edit.input {
-                EditInput::Action(UiAction::Invoke { command: CommandId::Undo }) if predictable => {
-                    if undo_depth > 0 {
+                EditInput::Action(UiAction::Invoke { command: CommandId::Undo }) => {
+                    unsure_undo |= !predictable;
+                    if predictable && undo_depth > 0 {
                         undo_depth -= 1;
                         redo_depth += 1;
-                        if below_chain_undos > 0 {
-                            below_chain_undos += 1;
-                        } else if chain_visible > 0 {
-                            chain_visible -= 1;
-                        } else {
-                            below_chain_undos = 1;
-                        }
+                        undone.push(done.pop().flatten());
                     }
                 }
                 EditInput::Action(UiAction::Invoke { command: CommandId::Redo }) if predictable => {
                     if redo_depth > 0 {
                         undo_depth += 1;
                         redo_depth -= 1;
-                        if below_chain_undos > 0 {
-                            below_chain_undos -= 1;
-                        } else if chain_visible < chain_len {
-                            chain_visible += 1;
-                        }
+                        done.push(undone.pop().flatten());
                     }
                 }
-                _ => {
-                    predictable = false;
+                EditInput::Pen { event, .. } if predictable && self.layer_interaction.tool == LayerCanvasTool::Paint => {
+                    if real(event) && event.phase == PenPhase::Up {
+                        undo_depth += 1;
+                        redo_depth = 0;
+                        done.push(None);
+                        undone.clear();
+                    }
                 }
+                _ => predictable = false,
             }
         }
 
+        let hidden = if done.contains(&tracked) { pending.filter(|_| unsure_undo) } else { tracked };
         if !predictable {
-            return (
-                base_undo > 0,
-                base_redo > 0,
-                layer_render::StampDisplay {
-                    hidden: has_deferred.then_some(pending).flatten(),
-                },
-            );
+            return (base_undo > 0, base_redo > 0, layer_render::StampDisplay { hidden });
         }
-        let hidden = if chain_visible < chain_len {
-            tracked
-        } else {
-            None
-        };
         (
             undo_depth > 0,
             redo_depth > 0,
