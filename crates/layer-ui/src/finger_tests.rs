@@ -2650,3 +2650,233 @@ fn a_finger_stroke_right_after_a_pen_stroke_waits_for_its_own_tool() {
         assert_eq!(s.current_tool_choice(), base, "{mode:?}: the pen keeps its tool");
     }
 }
+
+#[test]
+fn finger_object_handle_and_started_body_drag_do_not_open_color_picker() {
+    use layer_core::authored::{
+        Affine64,
+        text::{TextRange, TextState},
+        vector::{Anchor, Fill, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Style, Subpath},
+    };
+    use crate::session::transform_frame::FrameHandle;
+
+    let make_s = |mode: FingerDrawing| {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+        s.state.camera.zoom = 1.0;
+        s.state.camera.revision += 1;
+        s.state.settings.finger_drawing = mode;
+        s
+    };
+    let mid_of = |b: [f64; 4]| [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
+    let hold_ms = |s: &UiSession<Recorder>| (canvas_hold_ns(s) / 1_000_000) + 150;
+    let drag_with_pause = |s: &mut UiSession<Recorder>, id: u64, from: [f64; 2], small: [f64; 2], end: [f64; 2], t0: u64, tag: &str| {
+        let (p0, p1, p2, pause, fg) = (surface_at(s, from), surface_at(s, small), surface_at(s, end), hold_ms(s), s.state.colors.foreground);
+        finger_sample(s, id, ContactPhase::Down, [p0.x, p0.y], t0);
+        finger_frames(s, t0 + 2);
+        finger_sample(s, id, ContactPhase::Move, [p1.x, p1.y], t0 + 30);
+        finger_frames(s, t0 + 32);
+        for dt in (60..=pause).step_by(60) { finger_frames(s, t0 + 30 + dt); }
+        assert!(s.touch.contacts.single_hold_contact().is_some()
+            && s.touch.contacts.repeat_deadline().is_some_and(|d| d <= 1_000_000_000 + (t0 + 30 + pause) * 1_000_000),
+            "{tag}: hold deadline elapsed while armed");
+        assert!(s.eyedropper.picking.previous.is_none() && s.color_picker_overlay().is_none(), "{tag}: pause opened picker");
+        finger_sample(s, id, ContactPhase::Move, [p2.x, p2.y], t0 + 30 + pause + 30);
+        finger_frames(s, t0 + 30 + pause + 32);
+        finger_sample(s, id, ContactPhase::Up, [p2.x, p2.y], t0 + 30 + pause + 60);
+        finger_frames(s, t0 + 30 + pause + 62);
+        assert!(s.eyedropper.picking.previous.is_none() && s.color_picker_overlay().is_none(), "{tag}: picker stayed closed");
+        assert_eq!(s.state.colors.foreground, fg, "{tag}: color unchanged");
+    };
+    let still_hold_picks = |s: &mut UiSession<Recorder>, id: u64, at: [f64; 2], t0: u64, tag: &str| {
+        let (p, pause) = (surface_at(s, at), hold_ms(s));
+        finger_sample(s, id, ContactPhase::Down, [p.x, p.y], t0);
+        finger_frames(s, t0 + 2);
+        for dt in (60..=pause).step_by(60) { finger_frames(s, t0 + dt); }
+        assert!(s.eyedropper.picking.previous.is_some() && s.color_picker_overlay().is_some(), "{tag}: holding still opens picker");
+        picker_reply(s, [0.2, 0.4, 0.8, 1.]);
+        finger_sample(s, id, ContactPhase::Up, [p.x, p.y], t0 + pause + 30);
+        finger_frames(s, t0 + pause + 32);
+        assert!(s.eyedropper.picking.previous.is_none(), "{tag}: picker closes on lift");
+    };
+    let tap_doc = |s: &mut UiSession<Recorder>, id: u64, at: [f64; 2], t: u64| {
+        let sp = surface_at(s, at);
+        finger_tap(s, id, [sp.x, sp.y], t);
+    };
+    let vec_handle = |s: &UiSession<Recorder>, want: FrameHandle| {
+        s.vector_frame().unwrap().handles(f64::from(s.ruler_reach())).into_iter().find(|(h, _)| *h == want).unwrap().1
+    };
+
+    for (tag, mode, held) in [("text_object", FingerDrawing::Object, true), ("text_draw_move", FingerDrawing::On, false)] {
+        let mut s = make_s(mode);
+        start_text(&mut s);
+        text(&mut s, TextAction::Look { look: TextLook::Size(48.) });
+        write(&mut s, "Hello");
+        text(&mut s, TextAction::Done);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let tid = s.engine.document().scene().vector_layer(layer).unwrap().texts().next().unwrap().id;
+        let bounds = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(tid).unwrap();
+        if held {
+            invoke(&mut s, CommandId::Brush);
+            let at = mid_of(bounds(&s));
+            tap_doc(&mut s, 1, at, 50);
+            assert!(s.finger_object_held());
+        } else {
+            invoke(&mut s, CommandId::Move);
+            s.select_vector_items(layer, [tid].into()).unwrap();
+        }
+        let rot = vec_handle(&s, FrameHandle::Rotate);
+        let (u0, p0) = (s.engine.undo_len(), s.engine.document().scene().vector_layer(layer).unwrap().text_item(tid).unwrap().placement);
+        drag_with_pause(&mut s, 10, rot, [rot[0] + 4., rot[1]], [rot[0] + 40., rot[1] + 20.], 200, &format!("{tag}_handle"));
+        assert_eq!(s.engine.undo_len(), u0 + 1, "{tag}_handle: one undo step");
+        assert_ne!(s.engine.document().scene().vector_layer(layer).unwrap().text_item(tid).unwrap().placement, p0, "{tag}_handle: turn kept");
+
+        let (b2, u1) = (bounds(&s), s.engine.undo_len());
+        let mid2 = mid_of(b2);
+        drag_with_pause(&mut s, 11, mid2, [mid2[0] + 5., mid2[1]], [mid2[0] + 45., mid2[1] + 20.], 2_000, &format!("{tag}_body"));
+        assert_eq!(s.engine.undo_len(), u1 + 1, "{tag}_body: one undo step");
+        let b3 = bounds(&s);
+        assert!((b3[0] - b2[0]).abs() > 20., "{tag}_body: move kept");
+        still_hold_picks(&mut s, 12, mid_of(b3), 4_000, &format!("{tag}_body_still"));
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Object);
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let anchors = [[300., 300.], [440., 300.], [440., 380.], [300., 380.]].map(Anchor::corner);
+        put_paths(&mut s, layer, vec![PathItem::new(ItemId(40), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, true)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })])))]);
+        let bounds = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(ItemId(40)).unwrap();
+        invoke(&mut s, CommandId::Brush);
+        tap_doc(&mut s, 20, [370., 340.], 50);
+        assert!(s.finger_object_held());
+        let (corner, u0, b0) = (vec_handle(&s, FrameHandle::Scale([1., 1.])), s.engine.undo_len(), bounds(&s));
+        drag_with_pause(&mut s, 21, corner, [corner[0] + 4., corner[1] + 2.], [corner[0] + 40., corner[1] + 25.], 200, "shape_handle");
+        assert_eq!(s.engine.undo_len(), u0 + 1, "shape_handle: one undo step");
+        let b1 = bounds(&s);
+        assert!((b1[2] - b0[2]).abs() > 20., "shape_handle: scale kept");
+
+        let (mid, u1) = (mid_of(b1), s.engine.undo_len());
+        drag_with_pause(&mut s, 22, mid, [mid[0] + 5., mid[1]], [mid[0] + 45., mid[1] + 20.], 2_000, "shape_body");
+        assert_eq!(s.engine.undo_len(), u1 + 1, "shape_body: one undo step");
+        let b2 = bounds(&s);
+        assert!((b2[0] - b1[0]).abs() > 20., "shape_body: move kept");
+        still_hold_picks(&mut s, 23, mid_of(b2), 4_000, "shape_body_still");
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Object);
+        let mut img = layer_core::ImageObject::new(layer_core::authored::Image::new(rgba8_source([140, 80], |_, _| [40, 120, 200, 255])));
+        img.affine = Affine64([1., 0., 0., 1., 300., 300.]);
+        let (layer, edit) = s.engine.document().create_object_layer_edit("Pic", img, None, 0).unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        let handle = s.engine.document().scene().object_handle(layer).unwrap();
+        invoke(&mut s, CommandId::Brush);
+        tap_doc(&mut s, 30, [370., 340.], 50);
+        assert!(s.finger_object_held());
+        let handle_doc = |s: &UiSession<Recorder>, idx: usize| s.pointer64(s.object_handle_points()[idx].map(|v| v * s.surface_scale()));
+        let (rot, u0) = (handle_doc(&s, 8), s.engine.undo_len());
+        drag_with_pause(&mut s, 31, rot, [rot[0] + 4., rot[1]], [rot[0] + 40., rot[1] + 20.], 200, "image_rotate");
+        assert_eq!(s.engine.undo_len(), u0 + 1, "image_rotate: one undo step");
+        let a1 = s.engine.document().scene().object(handle).unwrap().affine;
+        assert!(a1.0[1].abs() > 0.1, "image_rotate: turn kept");
+
+        let piv = handle_doc(&s, 9);
+        drag_with_pause(&mut s, 32, piv, [piv[0] + 3., piv[1]], [piv[0] + 25., piv[1] + 10.], 2_000, "image_pivot");
+        let piv_after = handle_doc(&s, 9);
+        assert!((piv_after[0] - piv[0]).hypot(piv_after[1] - piv[1]) > 15., "image_pivot: pivot moved");
+
+        let (body, u1) = (a1.map([20., 20.]), s.engine.undo_len());
+        drag_with_pause(&mut s, 33, body, [body[0] + 5., body[1]], [body[0] + 45., body[1] + 20.], 4_000, "image_body");
+        assert_eq!(s.engine.undo_len(), u1 + 1, "image_body: one undo step");
+        let a2 = s.engine.document().scene().object(handle).unwrap().affine;
+        assert!((a2.0[4] - a1.0[4]).hypot(a2.0[5] - a1.0[5]) > 20., "image_body: move kept");
+        still_hold_picks(&mut s, 34, a2.map([20., 20.]), 6_000, "image_body_still");
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Object);
+        pick_ruler(&mut s, RulerKind::Straight);
+        guide_drag(&mut s, &[[250., 350.], [550., 350.]]);
+        let rid = s.selected_ruler().unwrap().id;
+        let geom = |s: &UiSession<Recorder>| s.engine.document().rulers().find(|r| r.id == rid).unwrap().geometry;
+        invoke(&mut s, CommandId::Brush);
+        tap_doc(&mut s, 40, [400., 350.], 50);
+        assert!(s.finger_object_held());
+        let (end, u0, g0) = (s.selected_ruler().unwrap().geometry.handles().1.unwrap(), s.engine.undo_len(), geom(&s));
+        let ep = [f64::from(end.x), f64::from(end.y)];
+        drag_with_pause(&mut s, 41, ep, [ep[0], ep[1] + 4.], [ep[0], ep[1] + 60.], 200, "ruler_handle");
+        assert_eq!(s.engine.undo_len(), u0 + 1, "ruler_handle: one undo step");
+        let g1 = geom(&s);
+        assert_ne!(g1, g0, "ruler_handle: change kept");
+
+        pick_ruler(&mut s, RulerKind::Straight);
+        let mid_of_ruler = |g: layer_core::RulerGeometry| {
+            let (a, b) = g.handles();
+            let b = b.unwrap();
+            [f64::from(a.x + b.x) * 0.5, f64::from(a.y + b.y) * 0.5]
+        };
+        let (mid, step, u1) = (mid_of_ruler(g1), f64::from(s.touch_policy().slop) * 1.3, s.engine.undo_len());
+        drag_with_pause(&mut s, 42, mid, [mid[0], mid[1] + step], [mid[0], mid[1] + 60.], 2_000, "ruler_body");
+        assert_eq!(s.engine.undo_len(), u1 + 1, "ruler_body: one undo step");
+        let g2 = geom(&s);
+        assert_ne!(g2, g1, "ruler_body: move kept");
+        still_hold_picks(&mut s, 43, mid_of_ruler(g2), 4_000, "ruler_body_still");
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Object);
+        start_text(&mut s);
+        text(&mut s, TextAction::Look { look: TextLook::Size(56.) });
+        write(&mut s, "A B");
+        text(&mut s, TextAction::Done);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let tid = s.engine.document().scene().vector_layer(layer).unwrap().texts().next().unwrap().id;
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [tid].into()).unwrap();
+        invoke(&mut s, CommandId::AdjustLetters);
+        let letter_center = |s: &UiSession<Recorder>| {
+            let ed = s.editable_text_with_transforms(layer, tid).unwrap();
+            let q = super::text_letters::build_letter_geometry(&ed.story, &ed.result).units[0].treated_quads[0];
+            ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap()
+        };
+        let c0 = letter_center(&s);
+        tap_doc(&mut s, 50, c0, 50);
+        assert_eq!(s.letters.picked(), Some(TextRange::new(0, 1)));
+        let ed = s.editable_text_with_transforms(layer, tid).unwrap();
+        let geom = super::text_letters::build_letter_geometry(&ed.story, &ed.result);
+        let rot = super::text_letters::compute_picked_frame(&ed.story, &geom, TextRange::new(0, 1), &ed.plane).unwrap()
+            .frame.handles(f64::from(s.ruler_reach())).into_iter().find(|(h, _)| *h == FrameHandle::Rotate).unwrap().1;
+        let u0 = s.engine.undo_len();
+        drag_with_pause(&mut s, 51, rot, [rot[0] + 4., rot[1]], [rot[0] + 40., rot[1] + 20.], 200, "letter_handle");
+        lay_out(&mut s);
+        assert_eq!(s.engine.undo_len(), u0 + 1, "letter_handle: one undo step");
+        let treatment = |s: &UiSession<Recorder>| match s.engine.document().scene().vector_layer(layer).unwrap().text_item(tid).unwrap().state() {
+            TextState::Editable { story, .. } => story.treatment_at(TextRange::new(0, 1)).cloned().unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(treatment(&s).transform.unwrap().turn.abs() > 0.1, "letter_handle: turn kept");
+
+        let (c2, u1) = (letter_center(&s), s.engine.undo_len());
+        drag_with_pause(&mut s, 52, c2, [c2[0] + 5., c2[1]], [c2[0] + 45., c2[1] + 20.], 2_000, "letter_body");
+        lay_out(&mut s);
+        assert_eq!(s.engine.undo_len(), u1 + 1, "letter_body: one undo step");
+        assert!(treatment(&s).offset.unwrap()[0].value.abs() > 0.2, "letter_body: move kept");
+        let c3 = letter_center(&s);
+        still_hold_picks(&mut s, 53, c3, 4_000, "letter_body_still");
+    }
+
+    for mode in FingerDrawing::ALL {
+        let mut s = make_s(mode);
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let anchors = [[300., 300.], [440., 300.], [440., 380.], [300., 380.]].map(Anchor::corner);
+        put_paths(&mut s, layer, vec![PathItem::new(ItemId(41), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, true)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })])))]);
+        invoke(&mut s, CommandId::Brush);
+        still_hold_picks(&mut s, 60, [370., 340.], 100, &format!("unselected_{mode:?}"));
+        still_hold_picks(&mut s, 61, [800., 500.], 2_000, &format!("canvas_{mode:?}"));
+    }
+}

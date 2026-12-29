@@ -401,6 +401,9 @@ pub(super) struct RulerInteraction {
     pub(super) shape_drag: Option<super::perspective_guides::ShapeDrag>,
     pub(super) choosing: super::ruler_choosing::RulerChoosing,
 }
+impl RulerInteraction {
+    pub(super) fn working_on_object(&self) -> bool { self.drag.as_ref().is_some_and(|d| d.existing && (d.moved || (!d.part.is_body() && !matches!(d.part, Grab::PerspectiveEdge { .. })))) }
+}
 impl Default for RulerInteraction {
     fn default() -> Self {
         Self {

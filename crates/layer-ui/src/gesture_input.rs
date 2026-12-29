@@ -148,8 +148,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    fn finger_working_on_object(&self) -> bool {
+        self.vector_moves.working_on_object() || self.balloons.working_on_object()
+            || self.objects.working_on_object() || self.rulers.working_on_object() || self.letters.working_on_object()
+    }
+
     fn finger_hold_contact(&self) -> Option<(u64, [f32; 2])> {
-        if self.touch.navigation_only || self.touch.contacts.scope() != 0 || self.mode_open() { return None; }
+        if self.touch.navigation_only || self.touch.contacts.scope() != 0 || self.mode_open() || self.finger_working_on_object() { return None; }
         self.touch.contacts.single_hold_contact()
     }
 

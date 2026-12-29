@@ -191,6 +191,9 @@ pub(super) struct TextLetters {
 impl TextLetters {
     pub(super) fn open(&self) -> bool { self.target.is_some() }
     pub(super) fn gesturing(&self) -> bool { self.gesture.is_some() }
+    pub(super) fn working_on_object(&self) -> bool {
+        matches!(&self.gesture, Some(LetterGesture::Transform { .. })) || matches!(&self.gesture, Some(LetterGesture::Move(b)) if b.moved)
+    }
     pub(super) fn dragging(&self) -> bool {
         matches!(self.gesture, Some(LetterGesture::Move(_) | LetterGesture::Transform { .. }))
     }

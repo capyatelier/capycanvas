@@ -83,6 +83,9 @@ pub(super) struct VectorMoves {
 impl VectorMoves {
     pub(super) fn gesturing(&self) -> bool { self.gesture.is_some() }
     pub(super) fn transform_waiting(&self) -> bool { matches!(self.gesture, Some(Gesture::Transform { latest: Some(_), .. })) }
+    pub(super) fn working_on_object(&self) -> bool {
+        matches!(self.gesture, Some(Gesture::Transform { .. } | Gesture::Bracket { .. } | Gesture::Drag { moved: true, nudge: None, .. }))
+    }
 }
 
 impl<R: CanvasRenderer> UiSession<R> {

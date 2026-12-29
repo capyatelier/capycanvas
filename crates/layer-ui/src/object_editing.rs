@@ -46,6 +46,11 @@ pub(super) struct ObjectEditing {
 }
 impl ObjectEditing {
     pub fn dragging(&self) -> bool { self.gesture.as_ref().is_some_and(|gesture| gesture.nudge.is_none()) }
+    pub(super) fn working_on_object(&self) -> bool {
+        self.gesture.as_ref().is_some_and(|g| g.nudge.is_none() && match g.handle {
+            ObjectHandle::Scale(_) | ObjectHandle::Rotate => true, ObjectHandle::Pivot => g.pivot, ObjectHandle::Move => g.moved,
+        })
+    }
     pub fn nudging(&self) -> bool { self.gesture.as_ref().is_some_and(|gesture| gesture.nudge.is_some()) }
     pub fn busy(&self) -> bool { self.gesture.is_some() }
     pub fn placing(&self) -> bool { self.placement.is_some() }
