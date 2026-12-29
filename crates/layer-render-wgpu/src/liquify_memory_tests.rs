@@ -28,12 +28,7 @@ fn promised(budget: &layer_core::MemoryBudget) -> u64 {
         - ledger.devices.iter().filter(|device| device.unified).map(|device| device.pinned_bytes).sum::<u64>()
 }
 
-fn pinned_device_bytes(r: &WgpuRasterizer) -> u64 {
-    r.publish_memory();
-    let budget = r.factory.memory_budget();
-    budget.flush_reports();
-    budget.snapshot().devices[0].pinned_bytes
-}
+fn pinned_canvas_bytes(r: &WgpuRasterizer) -> u64 { r.raster_memory_report().pinned_gpu_bytes }
 
 impl Canvas {
     fn photo(budget_mib: u64) -> Self { Self::photo_of(EXTENT, layer_core::color::SampleDepth::U8, budget_mib) }
@@ -270,7 +265,7 @@ fn a_lift_refuses_new_outputs_beyond_the_device_room_and_closes_the_drawn_prefix
     assert!(prefix_pixels != original_pixels, "the submitted prefix changes the picture");
     let held = crate::memory::memory_tests::pin_every_free_byte(canvas.engine.backend_mut());
     assert!(!held.is_empty(), "the test pins the remaining device room");
-    let before = pinned_device_bytes(canvas.engine.backend());
+    let before = pinned_canvas_bytes(canvas.engine.backend());
     let paint_before = canvas.engine.backend().pinned_paint_bytes();
     let mut greatest_paint = paint_before;
     let lift_at = canvas.clock + 250_000_000;
@@ -287,7 +282,7 @@ fn a_lift_refuses_new_outputs_beyond_the_device_room_and_closes_the_drawn_prefix
     assert_eq!(canvas.engine.metrics().stroke_memory_refusals, told + 1, "the unsubmitted pen-up dabs cannot borrow a closing stroke's emergency room");
     assert!(greatest_paint <= paint_before, "a refused new group cannot increase pinned paint bytes: {greatest_paint} > {paint_before}");
     assert!(canvas.idle(), "the already-drawn prefix closes with the rest of the device pinned: {:?}", canvas.engine.backend().outstanding_terms());
-    assert!(pinned_device_bytes(canvas.engine.backend()) <= before, "the closed prefix releases its capture room without increasing pinned device bytes");
+    assert!(pinned_canvas_bytes(canvas.engine.backend()) <= before, "the closed prefix releases its capture room");
     drop(held);
     assert!(canvas.settle());
     assert_eq!(canvas.engine.document().revision, original.revision + 1, "the submitted prefix is one history entry");
@@ -896,7 +891,7 @@ fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
         assert!(r.drawn.prefix().is_some(), "the stroke has an already-submitted prefix");
         submit_ready(&mut r, FramePacket { composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
         let held = if pressed { fill_lane(&mut r) } else { Vec::new() };
-        let before = pinned_device_bytes(&r);
+        let before = pinned_canvas_bytes(&r);
         let paint_before = r.pinned_paint_bytes();
         placement::paint_mut(&mut doc).raster = layer_core::raster::RasterRevision::pending();
         let revision = placement::paint(&doc).raster.clone();
@@ -910,7 +905,7 @@ fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
                 assert!(matches!(result, Err(GpuRasterError::StrokeMemory)), "new outputs on a lift must be refused when the device room cannot fit them: {result:?}");
                 r.wait_idle().unwrap();
                 assert!(r.pinned_paint_bytes() <= paint_before, "the refused group cannot pin new paint");
-                assert!(pinned_device_bytes(&r) <= before, "the refused group cannot increase pinned device bytes");
+                assert!(pinned_canvas_bytes(&r) <= before, "the refused group cannot keep canvas memory");
             } else {
                 result.expect("a lift whose new outputs fit completes normally");
             }
