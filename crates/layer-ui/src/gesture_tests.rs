@@ -128,6 +128,64 @@ fn phone_fit_ignores_docks_from_the_tablet_layout() {
     assert_eq!(s.state.camera.translation, [0., 400.]);
 }
 
+fn docked_session(platform: Platform, [width, height]: [u32; 2]) -> UiSession<Recorder> {
+    let document = Document::new(layer_core::PortableId::random(), width, height,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let mut s = UiSession::new(Recorder::default(), document, [2800, 1800], platform).unwrap();
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(platform)).unwrap();
+    s.set_viewport([1400., 900.], [2800, 1800]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+    s
+}
+
+fn assert_fills_screen(s: &UiSession<Recorder>, label: &str) {
+    let [width, height] = s.engine.document().composition().size.map(|v| v as f32);
+    let [screen_width, screen_height] = s.state.camera.viewport.map(|v| v as f32);
+    let view = layer_core::Affine(s.state.camera.document_to_surface());
+    let [a, b] = [Point { x: 0., y: 0. }, Point { x: width, y: height }].map(|point| view.map(point));
+    assert!((a.x + b.x - screen_width).abs() < 0.01 && (a.y + b.y - screen_height).abs() < 0.01, "{label}: {a:?}..{b:?} is off center");
+    let [across, down] = [(b.x - a.x).abs() / screen_width, (b.y - a.y).abs() / screen_height];
+    assert!((across.max(down) - 1.).abs() < 1e-4, "{label}: {a:?}..{b:?} leaves room at every edge");
+}
+
+#[test]
+fn zen_mode_fits_to_the_whole_screen_and_leaving_it_fits_beside_the_panels() {
+    for platform in Platform::ALL {
+        for size in [[2000, 800], [800, 2000]] {
+            let label = format!("{platform:?} {size:?}");
+            let mut s = docked_session(platform, size);
+            let beside_panels = s.state.camera.view();
+            invoke(&mut s, CommandId::ZenMode);
+            assert_eq!(s.state.camera.view(), beside_panels, "{label}: entering Zen mode moves the drawing");
+            assert_eq!(s.layout_resolve_input().into_owned().canvas_fit([1400., 900.]), crate::Fit::Screen);
+            quick_pinch(&mut s, false, 0, 80);
+            pinch_frame(&mut s, 620);
+            assert_fills_screen(&s, &label);
+            let filled = s.state.camera.view();
+            invoke(&mut s, CommandId::ZoomOut);
+            invoke(&mut s, CommandId::FitCanvas);
+            assert_eq!(s.state.camera.view(), filled, "{label}");
+            invoke(&mut s, CommandId::ZenMode);
+            assert_eq!(s.state.camera.view(), filled, "{label}: leaving Zen mode moves the drawing");
+            quick_pinch(&mut s, false, 1000, 80);
+            pinch_frame(&mut s, 1620);
+            let fitted = s.state.camera.clone();
+            invoke(&mut s, CommandId::FitCanvas);
+            assert_eq!(s.state.camera.view(), fitted.view(), "{label}");
+            assert_eq!(fitted.view(), beside_panels, "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_drawing_fitted_before_zen_mode_fills_the_screen_when_the_device_turns() {
+    let mut s = docked_session(Platform::Android, [2000, 800]);
+    s.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(true)).unwrap();
+    invoke(&mut s, CommandId::ZenMode);
+    s.set_viewport_rotated([900., 1400.], [1800, 2800], 1).unwrap();
+    assert_fills_screen(&s, "turned in Zen mode");
+}
+
 #[test]
 fn quick_pinch_rounds_the_lift_angle_and_returns_across_the_rotation_seam() {
     for (degrees, sign, quarter) in [(39_f32, 1., 1.), (-39., -1., -1.), (170., 1., -2.)] {

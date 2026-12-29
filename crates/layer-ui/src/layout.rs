@@ -1411,6 +1411,7 @@ impl From<DecodedDockLayout> for DockLayout {
 pub struct LayoutResolveInput<'a> {
     phone_state: crate::PhoneState,
     layout: std::borrow::Cow<'a,DockLayout>,
+    zen_mode: bool,
     zen_peek_edge: Option<Edge>,
     cache: Option<crate::panel_measurements::PanelMeasurementCache>,
 }
@@ -1427,17 +1428,19 @@ struct LayoutResolveWire<'a> {
     measurements: std::borrow::Cow<'a,[PanelMeasurement]>,
     titlebar_insets: [f32;3],
     bottom_inset: f32,
+    #[serde(default)]
+    zen_mode: bool,
     zen_peek_edge: Option<Edge>,
     cache: Option<crate::panel_measurements::PanelMeasurementCache>,
 }
 
 impl<'a> LayoutResolveInput<'a> {
     pub(crate) fn new(layout:&'a DockLayout,zen_peek_edge:Option<Edge>)->Self {
-        Self {layout:std::borrow::Cow::Borrowed(layout),zen_peek_edge,cache:None,phone_state:Default::default()}
+        Self {layout:std::borrow::Cow::Borrowed(layout),zen_mode:false,zen_peek_edge,cache:None,phone_state:Default::default()}
     }
     pub fn with_layout<'b>(&self, layout: &'b DockLayout) -> LayoutResolveInput<'b> {
         LayoutResolveInput { layout: std::borrow::Cow::Borrowed(layout), phone_state: self.phone_state.clone(),
-            zen_peek_edge: self.zen_peek_edge, cache: self.cache.clone() }
+            zen_mode: self.zen_mode, zen_peek_edge: self.zen_peek_edge, cache: self.cache.clone() }
     }
     pub fn for_divider_drag(&self, viewport: [f32; 2]) -> Self {
         let Some(cache) = self.cache.as_ref().filter(|cache| cache.context.is_some()) else { return self.clone(); };
@@ -1462,6 +1465,10 @@ impl<'a> LayoutResolveInput<'a> {
         self.phone_state = state;
         self
     }
+    pub fn with_zen(mut self, zen_mode: bool) -> Self {
+        self.zen_mode = zen_mode;
+        self
+    }
     pub fn phone_state(&self) -> crate::PhoneState { self.phone_state.clone() }
     pub fn with_phone_insets(&self, live: crate::PhoneWindowInsets, viewport: [f32; 2]) -> LayoutResolveInput<'_> {
         let mut phone_state = self.phone_state.clone();
@@ -1469,6 +1476,7 @@ impl<'a> LayoutResolveInput<'a> {
         LayoutResolveInput {
             layout: std::borrow::Cow::Borrowed(self.layout.as_ref()),
             phone_state,
+            zen_mode: self.zen_mode,
             zen_peek_edge: self.zen_peek_edge,
             cache: self.cache.clone(),
         }
@@ -1477,7 +1485,7 @@ impl<'a> LayoutResolveInput<'a> {
         self.phone_state.resolve(&self.layout, viewport)
     }
     pub fn canvas_fit(&self, viewport: [f32; 2]) -> crate::Fit {
-        if self.layout.bands.iter().any(|band| band.alignment.is_none()) && self.phone_presentation(viewport).is_none() {
+        if !self.zen_mode && self.layout.bands.iter().any(|band| band.alignment.is_none()) && self.phone_presentation(viewport).is_none() {
             crate::Fit::WorkArea
         } else {
             crate::Fit::Screen
@@ -1485,7 +1493,7 @@ impl<'a> LayoutResolveInput<'a> {
     }
     pub fn into_owned(self) -> LayoutResolveInput<'static> {
         LayoutResolveInput { layout: std::borrow::Cow::Owned(self.layout.into_owned()),
-            phone_state: self.phone_state, zen_peek_edge: self.zen_peek_edge, cache: self.cache }
+            phone_state: self.phone_state, zen_mode: self.zen_mode, zen_peek_edge: self.zen_peek_edge, cache: self.cache }
     }
     pub(crate) fn keeps(&self,group:u32)->bool {
         self.layout.shows_in_zen(group)
@@ -1568,7 +1576,7 @@ impl Default for LayoutResolveInput<'static> {
 }
 impl From<DockLayout> for LayoutResolveInput<'static> {
     fn from(layout: DockLayout) -> Self {
-        Self { layout: std::borrow::Cow::Owned(layout), phone_state: Default::default(), zen_peek_edge: None, cache: None }
+        Self { layout: std::borrow::Cow::Owned(layout), phone_state: Default::default(), zen_mode: false, zen_peek_edge: None, cache: None }
     }
 }
 impl std::ops::Deref for LayoutResolveInput<'_> {
@@ -1589,7 +1597,7 @@ impl Serialize for LayoutResolveInput<'_> {
             column_scroll:std::borrow::Cow::Borrowed(&layout.column_scroll),
             column_open:layout.column_stacks.iter().map(|stack|(stack.column,stack.open_column)).collect(),
             measurements:std::borrow::Cow::Borrowed(&layout.measurements),
-            titlebar_insets:layout.titlebar_insets,bottom_inset:layout.bottom_inset,zen_peek_edge:self.zen_peek_edge,cache:self.cache.clone(),
+            titlebar_insets:layout.titlebar_insets,bottom_inset:layout.bottom_inset,zen_mode:self.zen_mode,zen_peek_edge:self.zen_peek_edge,cache:self.cache.clone(),
         }.serialize(serializer)
     }
 }
@@ -1610,7 +1618,7 @@ impl<'de> Deserialize<'de> for LayoutResolveInput<'_> {
         layout.header_presentation=wire.header_presentation.into_owned();
         layout.column_scroll=wire.column_scroll.into_owned();layout.measurements=wire.measurements.into_owned();
         layout.titlebar_insets=wire.titlebar_insets;layout.bottom_inset=wire.bottom_inset;
-        Ok(Self {layout:std::borrow::Cow::Owned(layout),zen_peek_edge:wire.zen_peek_edge,cache:wire.cache,phone_state:wire.phone_state})
+        Ok(Self {layout:std::borrow::Cow::Owned(layout),zen_mode:wire.zen_mode,zen_peek_edge:wire.zen_peek_edge,cache:wire.cache,phone_state:wire.phone_state})
     }
 }
 

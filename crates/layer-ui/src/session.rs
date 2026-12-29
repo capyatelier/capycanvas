@@ -16453,7 +16453,7 @@ mod tests {
             if visibility == 0 {
                 assert!(!s.state.workspace.zen_mode, "{platform:?}: hidden columns cannot consume Escape");
                 assert_eq!(s.state.workspace.layout, layout);
-                assert_eq!(s.state.camera, camera);
+                assert_eq!(s.state.camera.view(), camera.view());
             } else {
                 assert!(s.state.workspace.zen_mode, "{platform:?}: a visible owner closes before Zen exits");
                 assert!(s.state.workspace.layout.column_stack(column).open_column.is_none());
@@ -16529,7 +16529,7 @@ mod tests {
                         assert!(!reply.handled);
                     }
                     assert_eq!(s.state.workspace.layout, layout);
-                    assert_eq!(s.state.camera, camera);
+                    assert_eq!(s.state.camera.view(), camera.view());
                     assert!(!invoke(&mut s, CommandId::ZenMode).canvas_wake);
                     assert!(!chrome(&mut s, ChromeEvent::Refresh, ChromeFacts::default()).chrome_hidden);
                     assert!(!s.state.workspace.zen_mode);

@@ -67,11 +67,13 @@ impl Camera {
     }
 
     pub(crate) fn fits(&self, document: [u32; 2]) -> bool {
-        let mut fitted = self.clone();
-        fitted.fit_document(document, fitted.fit);
-        (fitted.zoom - self.zoom).abs() <= 1e-5 * self.zoom.max(1.0)
-            && (fitted.translation[0] - self.translation[0]).abs() <= 0.05
-            && (fitted.translation[1] - self.translation[1]).abs() <= 0.05
+        [Fit::WorkArea, Fit::Screen].into_iter().any(|fit| {
+            let mut fitted = self.clone();
+            fitted.fit_document(document, fit);
+            (fitted.zoom - self.zoom).abs() <= 1e-5 * self.zoom.max(1.0)
+                && (fitted.translation[0] - self.translation[0]).abs() <= 0.05
+                && (fitted.translation[1] - self.translation[1]).abs() <= 0.05
+        })
     }
 
     pub fn opening(&self, document: [u32; 2], fit: Fit) -> Self {

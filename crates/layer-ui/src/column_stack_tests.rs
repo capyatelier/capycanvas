@@ -1055,6 +1055,7 @@ fn layout_resolve_input_roundtrips_runtime_geometry_and_zen_across_viewports() {
             for viewport in [[1800.,1100.],[1100.,700.],[640.,480.],[1500.,900.]] {
                 let expected=s.layout(viewport);
                 assert_eq!(serde_json::to_value(input.resolve(viewport)).unwrap(),serde_json::to_value(&expected).unwrap());
+                assert_eq!(input.canvas_fit(viewport),s.layout_resolve_input().canvas_fit(viewport));
                 assert!(expected.groups.iter().any(|g|g.panels.len()>1));
                 for group in &expected.groups {assert_eq!(group.zen_kept,s.zen_keeps(group.id));}
             }

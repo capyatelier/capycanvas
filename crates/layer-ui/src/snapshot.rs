@@ -673,7 +673,8 @@ impl UiSnapshot {
             layer_context_receipt: None,
             layout_input: Arc::new(
                 crate::LayoutResolveInput::from(state.workspace.layout.clone())
-                    .with_phone(state.phone.clone()),
+                    .with_phone(state.phone.clone())
+                    .with_zen(state.workspace.zen_mode),
             ),
             stats: Arc::new(None), stats_observation: None, stats_revision: 0,
             recording_button: RecordingButton::default(),
@@ -941,7 +942,8 @@ impl UiSnapshot {
             layout_input: if layout_dirty {
                 Arc::new(
                     crate::LayoutResolveInput::from(state.workspace.layout.clone())
-                        .with_phone(state.phone.clone()),
+                        .with_phone(state.phone.clone())
+                        .with_zen(state.workspace.zen_mode),
                 )
             } else {
                 Arc::clone(&self.layout_input)

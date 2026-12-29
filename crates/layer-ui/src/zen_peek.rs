@@ -20,6 +20,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn layout_presentation_input(&self)->crate::LayoutResolveInput<'_> {
         crate::LayoutResolveInput::new(&self.state.workspace.layout,self.zen_peek.edge).with_phone(self.state.phone.clone())
+            .with_zen(self.state.workspace.zen_mode)
     }
     pub fn zen_keeps(&self, group: u32) -> bool {
         self.layout_presentation_input().keeps(group)
