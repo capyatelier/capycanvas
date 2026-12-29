@@ -420,11 +420,11 @@ impl WgpuRasterizer {
         Ok((source,held))
     }
     fn yield_to_lane(&mut self,raster:u64,display:u64)->Option<crate::residency::Batch> {
-        let deficit=|r:&Self|r.raster_tiers.raster.used().saturating_add(raster).saturating_sub(r.raster_tiers.raster.limit());
+        let deficit=self.raster_tiers.raster.used().saturating_add(raster).saturating_sub(self.raster_tiers.raster.limit());
         let shown=&self.scene_tiers.display;
-        let trimmed=self.trim_display_by(self.scene.as_deref(),deficit(self).max(shown.used().saturating_add(display).saturating_sub(shown.limit())));
+        let trimmed=self.trim_display_by(self.scene.as_deref(),deficit.max(shown.used().saturating_add(display).saturating_sub(shown.limit())));
         self.factory.memory_budget().flush_reports();
-        self.memory.lend(self.raster_tiers.raster.used(),raster,if deficit(self)==0 {0}else {u64::MAX});
+        self.memory.lend(self.raster_tiers.raster.used(),raster,u64::MAX);
         self.publish_memory();self.factory.memory_budget().flush_reports();
         trimmed
     }

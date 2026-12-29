@@ -75,6 +75,22 @@ pub(crate) fn pin_every_free_byte(r: &mut WgpuRasterizer) -> Vec<crate::residenc
     pinned
 }
 
+#[test]
+fn a_waiting_stroke_keeps_the_displays_loan_when_its_freed_pages_land_first() {
+    let doc = document();
+    let mut r = renderer(doc.composition().color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), [512, 512]));
+    complete(&r);
+    let mut pinned = pin_every_free_byte(&mut r);
+    let bytes = 2 << 20;
+    let freed = pinned.iter_mut().find(|held| held.bytes() > bytes).unwrap().split(bytes).unwrap();
+    r.memory.lend(r.raster_tiers.raster.used(), bytes, 0);
+    assert!(r.try_group(bytes, 0, crate::frame_demand::Allowance::Fresh).is_err());
+    drop(freed);
+    r.yield_to_lane(bytes, 0);
+    assert!(r.try_group(bytes, 0, crate::frame_demand::Allowance::Fresh).is_ok(), "the freed bytes fit the stroke that waited for them");
+}
+
 pub(crate) fn lower_memory_to_floor(r: &mut WgpuRasterizer) {
     let budget = r.factory.memory_budget().clone();
     while budget.ram_limit_bytes() > 384 << 20 {
