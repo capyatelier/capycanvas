@@ -2216,6 +2216,7 @@ struct ActiveSliderDrag<Id> {
     vertical: bool,
     initial_value: f32,
     optimistic_value: f32,
+    contact: PointerSource,
 }
 
 #[derive(Clone, Debug)]
@@ -2241,6 +2242,12 @@ impl<Id: Eq + Hash> SliderController<Id> {
         self.active.is_some() || self.optimistic.values().any(|(_, seq)| seq.is_some())
     }
     pub(crate) fn is_dragging(&self) -> bool { self.active.is_some() }
+    pub(crate) fn accepts(&self, source: PointerSource) -> bool {
+        self.active.as_ref().is_none_or(|a| a.contact == source)
+    }
+    pub(crate) fn is_dragging_by(&self, source: PointerSource) -> bool {
+        self.active.as_ref().is_some_and(|a| a.contact == source)
+    }
 
     fn set_value(&mut self, id: Id, value: f32, release_seq: Option<u64>) {
         self.optimistic.insert(id, (value, release_seq));
@@ -2250,7 +2257,7 @@ impl<Id: Eq + Hash> SliderController<Id> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_drag(
         &mut self, id: Id, track: Rect, vertical: bool,
-        initial_value: f32, pos: [f32; 2], resolve: impl FnOnce(f32) -> f32,
+        initial_value: f32, pos: [f32; 2], contact: PointerSource, resolve: impl FnOnce(f32) -> f32,
     ) -> f32
     where
         Id: Clone,
@@ -2258,7 +2265,7 @@ impl<Id: Eq + Hash> SliderController<Id> {
         let next = resolve(slider_fraction(track, vertical, pos));
         self.optimistic.insert(id.clone(), (next, None));
         self.active = Some(ActiveSliderDrag {
-            id, track, vertical, initial_value, optimistic_value: next,
+            id, track, vertical, initial_value, optimistic_value: next, contact,
         });
         self.revision = self.revision.wrapping_add(1);
         next
@@ -2425,7 +2432,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     }
 
     pub fn gesture_id_for_event(&mut self, event: &PointerEvent, alloc_id: impl FnOnce() -> u64) -> u64 {
-        if event.phase == PointerPhase::Down {
+        if event.phase == PointerPhase::Down && self.controller.accepts(event.source) {
             self.gesture_id = alloc_id();
         }
         self.gesture_id
@@ -2490,12 +2497,13 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     {
         match event.phase {
             PointerPhase::Down => {
+                if !self.controller.accepts(event.source) { return None; }
                 let hit = hit?;
                 self.metas.insert(hit.id.clone(), hit.meta.clone());
                 let initial = self.controller.optimistic_value(hit.id).unwrap_or(hit.value);
                 let next = self.controller.begin_drag(
                     hit.id.clone(), hit.track, hit.vertical, initial,
-                    event.pos, |frac| resolve(hit.meta, initial, frac),
+                    event.pos, event.source, |frac| resolve(hit.meta, initial, frac),
                 );
                 self.drag = Some(TrackDrag::begin(hit.track, hit.vertical, self.precise_hold, event).0);
                 Some(
@@ -2505,7 +2513,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 )
             }
             PointerPhase::Move => {
-                if !self.controller.is_dragging() { return None; }
+                if !self.controller.is_dragging_by(event.source) { return None; }
                 let pos = self.drag.as_mut().map_or(event.pos, |d| d.mapped_pos(event));
                 let metas = &self.metas;
                 let mut resp = Update::consumed();
@@ -2520,7 +2528,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 Some(resp)
             }
             PointerPhase::Up => {
-                if !self.controller.is_dragging() { return None; }
+                if !self.controller.is_dragging_by(event.source) { return None; }
                 let pos = self.drag.take().map_or(event.pos, |mut d| d.mapped_pos(event));
                 let metas = &self.metas;
                 let (id, next) =
@@ -2534,7 +2542,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 )
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                if !self.controller.is_dragging() { return None; }
+                if !self.controller.is_dragging_by(event.source) { return None; }
                 Some(self.cancel(|id, phase, val| make_msg(id, phase, val)))
             }
         }
@@ -2546,6 +2554,7 @@ struct ThumbDragState {
     track: ScrollbarTrack,
     origin_y: f32,
     start_offset_y: f32,
+    contact: PointerSource,
 }
 
 const SCROLL_REACH: f32 = 400.0;
@@ -2767,6 +2776,7 @@ impl ScrollView {
     ) -> Option<Update<Msg>> {
         match event.phase {
             PointerPhase::Down => {
+                if self.thumb_drag.is_some_and(|td| td.contact != event.source) { return None; }
                 let track = track?;
                 if !track.band().contains(event.pos) { return None; }
                 let presented = self.presented_offset_y();
@@ -2778,18 +2788,19 @@ impl ScrollView {
                     self.apply_offset(warped, track.max_offset, &mut u);
                     self.revision = self.revision.wrapping_add(1);
                 }
-                self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.presented_offset_y() });
+                self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.presented_offset_y(), contact: event.source });
                 Some(u)
             }
             PointerPhase::Move => {
-                let td = self.thumb_drag?;
+                let td = self.thumb_drag.filter(|td| td.contact == event.source)?;
                 let next = td.track.drag_offset(td.start_offset_y, event.pos[1] - td.origin_y);
                 let mut u = Update::consumed().with_rebuild();
                 self.apply_offset(next, td.track.max_offset, &mut u);
                 Some(u)
             }
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                self.thumb_drag.take()?;
+                if self.thumb_drag.is_none_or(|td| td.contact != event.source) { return None; }
+                self.thumb_drag = None;
                 self.revision = self.revision.wrapping_add(1);
                 Some(
                     Update::consumed()

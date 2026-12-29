@@ -149,6 +149,7 @@ pub enum NumberFieldState {
         current: f64,
         fine: bool,
         drag: ScrubDrag,
+        contact: crate::PointerSource,
     },
     Editing {
         field: TextField,
@@ -180,6 +181,13 @@ impl NumberFieldState {
 
     pub fn is_scrubbing(&self) -> bool {
         matches!(self, Self::Scrubbing { .. })
+    }
+
+    pub(crate) fn contact(&self) -> Option<crate::PointerSource> {
+        match self {
+            Self::Scrubbing { contact, .. } => Some(*contact),
+            _ => None,
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -262,6 +270,9 @@ impl NumberFieldState {
         scale: f32,
         policy: &dyn NumberFieldPolicy,
     ) -> NumberFieldOutcome {
+        if self.contact().is_some_and(|c| c != event.source) {
+            return NumberFieldOutcome::Ignored;
+        }
         match event.phase {
             PointerPhase::Down => {
                 if self.is_editing() {
@@ -275,6 +286,7 @@ impl NumberFieldState {
                     current: current_value,
                     fine: event.modifiers.shift,
                     drag: ScrubDrag { start_y: event.pos[1], moved: false },
+                    contact: event.source,
                 };
                 NumberFieldOutcome::Capture
             }
@@ -591,6 +603,7 @@ struct ActiveBarSlider<K, P> {
     origin: f64,
     current: f64,
     phase: BarSliderPhase,
+    contact: crate::PointerSource,
 }
 
 impl<K: Clone, P: NumberFieldPolicy> ActiveBarSlider<K, P> {
@@ -609,7 +622,7 @@ pub struct NumericControlsState<K, P> {
     dial: Option<ActiveDial<K, P>>,
     range: Option<ActiveRange<K, P>>,
     bar_slider: Option<ActiveBarSlider<K, P>>,
-    pending_label: Option<(K, Rect, P)>,
+    pending_label: Option<(K, Rect, P, crate::PointerSource)>,
 }
 
 impl<K, P> Default for NumericControlsState<K, P> {
@@ -706,10 +719,19 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         self.field.as_mut().and_then(|f| f.state.ime_state())
     }
 
+    fn active_contact(&self) -> Option<crate::PointerSource> {
+        if let Some((_, _, _, contact)) = self.pending_label { return Some(contact); }
+        if let Some(bar) = &self.bar_slider { return Some(bar.contact); }
+        if let Some(contact) = self.range.as_ref().and_then(|r| r.state.contact()) { return Some(contact); }
+        if let Some(contact) = self.dial.as_ref().and_then(|d| d.state.contact()) { return Some(contact); }
+        self.field.as_ref().and_then(|f| f.state.contact().or_else(|| f.state.field().and_then(TextField::contact)))
+    }
+
     pub fn pointer(
         &mut self, event: &PointerEvent, scale: f32,
         target: impl FnOnce() -> Option<NumericTarget<K, P>>,
     ) -> Option<NumericControlsUpdate<K>> {
+        if self.active_contact().is_some_and(|c| c != event.source) { return None; }
         if event.phase != PointerPhase::Down { return self.continue_pointer(event, scale); }
         Some(match target()? {
             NumericTarget::Readout(field) => self.begin_field(field, event),
@@ -766,17 +788,18 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             return out;
         }
         if event.source.contact_device().is_some() {
-            self.pending_label = Some((id, rect, policy));
+            self.pending_label = Some((id, rect, policy, event.source));
             out = out.with_capture();
         }
         out
     }
 
     fn continue_label(&mut self, event: &PointerEvent) -> Option<NumericControlsUpdate<K>> {
-        let (pending_id, rect, policy) = self.pending_label.take()?;
+        if self.pending_label.as_ref().is_none_or(|(_, _, _, c)| *c != event.source) { return None; }
+        let (pending_id, rect, policy, contact) = self.pending_label.take()?;
         match event.phase {
             PointerPhase::Move | PointerPhase::Down => {
-                self.pending_label = Some((pending_id, rect, policy));
+                self.pending_label = Some((pending_id, rect, policy, contact));
                 Some(Update::consumed())
             }
             PointerPhase::Up => {
@@ -901,6 +924,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             origin,
             current: origin,
             phase: BarSliderPhase::PendingNumber { down_pos: event.pos },
+            contact: event.source,
         };
         if !bar.on_number {
             active.start_track(event, &mut out);
@@ -1082,7 +1106,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         event: &PointerEvent,
         scale: f32,
     ) -> Option<NumericControlsUpdate<K>> {
-        if event.phase == PointerPhase::Down {
+        if event.phase == PointerPhase::Down || self.active_contact() != Some(event.source) {
             return None;
         }
         if let Some(out) = self.continue_label(event) {
@@ -1936,5 +1960,63 @@ mod tests {
             let up = send(s2, PointerPhase::Up, [handle_x + 40.0, 13.0], 1_085 * ms);
             assert!(up.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { id: "black", .. })), "{label}: clean double tap resets on release: {up:?}");
         }
+    }
+
+    #[test]
+    fn numeric_controls_and_widgets_ignore_other_contacts_while_dragging() {
+        let vp = [400.0, 400.0];
+        let rect = Rect::new(20.0, 20.0, 200.0, 32.0);
+        let policy = LinearNumberPolicy::new(0.0, 100.0, 1.0, 1);
+        let mouse = crate::PointerSource::Mouse { button: MouseButton::Primary };
+        let touch = crate::PointerSource::Touch { id: 1 };
+        let ev = |source, phase, pos, t| PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
+
+        let mut ctrls = NumericControlsState::new();
+        let _ = ctrls.begin_field(
+            NumericFieldBegin { id: "f", rect, value: 50.0, font_size: 13.0, scale: 1.0, policy, bar: None },
+            &ev(mouse, PointerPhase::Down, [60.0, 36.0], 1),
+        );
+        for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+            assert!(ctrls.continue_pointer(&ev(touch, phase, [60.0, 200.0], 2), 1.0).is_none(), "scrubbing must ignore touch {phase:?}");
+        }
+        assert!(ctrls.continue_pointer(&ev(mouse, PointerPhase::Up, [60.0, 36.0], 3), 1.0).is_some());
+
+        let mut ctrls = NumericControlsState::new();
+        let _ = ctrls.begin_field(
+            NumericFieldBegin { id: "b", rect, value: 50.0, font_size: 13.0, scale: 1.0, policy, bar: Some(NumericBarGesture { track: rect, on_number: false }) },
+            &ev(mouse, PointerPhase::Down, [100.0, 36.0], 1),
+        );
+        for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+            assert!(ctrls.continue_pointer(&ev(touch, phase, [200.0, 36.0], 2), 1.0).is_none(), "bar slider must ignore touch {phase:?}");
+        }
+        assert!(ctrls.continue_pointer(&ev(mouse, PointerPhase::Up, [120.0, 36.0], 3), 1.0).is_some());
+
+        let mut ctrls = NumericControlsState::new();
+        let dial_rect = Rect::new(20.0, 20.0, 80.0, 80.0);
+        let _ = ctrls.begin_dial(
+            NumericDialBegin { id: "d", rect: dial_rect, value: 0.0, policy: LinearNumberPolicy::new(0.0, 360.0, 1.0, 0) },
+            &ev(mouse, PointerPhase::Down, [90.0, 60.0], 1),
+        );
+        for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+            assert!(ctrls.continue_pointer(&ev(touch, phase, [60.0, 90.0], 2), 1.0).is_none(), "dial must ignore touch {phase:?}");
+        }
+        assert!(ctrls.continue_pointer(&ev(mouse, PointerPhase::Up, [60.0, 90.0], 3), 1.0).is_some());
+
+        let mut ctrls = NumericControlsState::new();
+        let _ = ctrls.begin_range(
+            NumericRangeBegin { ids: ["lo", "hi"], rect, values: [20.0, 80.0], policies: [policy, policy], vertical: false },
+            &ev(mouse, PointerPhase::Down, [60.0, 36.0], 1),
+        );
+        for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+            assert!(ctrls.continue_pointer(&ev(touch, phase, [180.0, 36.0], 2), 1.0).is_none(), "range slider must ignore touch {phase:?}");
+        }
+        assert!(ctrls.continue_pointer(&ev(mouse, PointerPhase::Up, [80.0, 36.0], 3), 1.0).is_some());
+
+        let mut ctrls = NumericControlsState::new();
+        let _ = ctrls.begin_label("l", rect, policy, &ev(mouse, PointerPhase::Down, [60.0, 36.0], 1));
+        for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+            assert!(ctrls.continue_pointer(&ev(touch, phase, [60.0, 36.0], 2), 1.0).is_none(), "label hold must ignore touch {phase:?}");
+        }
+        assert!(ctrls.continue_pointer(&ev(mouse, PointerPhase::Up, [60.0, 36.0], 3), 1.0).is_some());
     }
 }

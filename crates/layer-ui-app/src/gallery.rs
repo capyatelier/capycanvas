@@ -956,7 +956,9 @@ impl GalleryScreenComponent {
             let over = part == Some(GalleryPart::RenameField);
             let rename_id = ctx.state().gallery_rename_id;
             let update = ctx.state_mut().gallery_rename.pointer(event, over);
-            return self.translate_rename_update(rename_id, update);
+            if update.consumed || over {
+                return self.translate_rename_update(rename_id, update);
+            }
         }
         if let Some(update) = handle_sidebar_resize(ctx, part, event) {
             return update;
@@ -1050,6 +1052,7 @@ impl GalleryScreenComponent {
         let gallery = &snap.gallery;
         self.sync_drag_state(gallery, snap.acked_action_seq, event.now_ns);
         if Pickup::Immediate.lifts(event) {
+            if self.is_dragging() { return None; }
             let GalleryPart::Item(source) = part? else { return None };
             if !tile_pickup(gallery, GalleryPart::Item(source)).is_some_and(|p| p.lifts(event)) { return None; }
             let index = *self.ensure_key_cache(gallery).0.indices.get(&source)?;
@@ -1063,7 +1066,8 @@ impl GalleryScreenComponent {
             self.drag_select_mode = gallery.select_mode;
             return Some(self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Lift { key: source, moving, grab: cell, event }));
         }
-        self.is_dragging().then(|| self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Pointer(event)))
+        (self.drag.contact() == Some(event.source))
+            .then(|| self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Pointer(event)))
     }
 
     fn moving_with(&self, gallery: &GalleryView, grabbed: usize) -> Vec<usize> {
@@ -10408,5 +10412,156 @@ mod tests {
             gallery_actions(&up.ops),
             vec![GalleryAction::Stack { targets: vec![sample_ref("Beta"), sample_ref("Alpha")], into_stack: None }]
         );
+    }
+
+    #[test]
+    fn finger_card_drag_and_mouse_sidebar_resize_stay_independent_when_finger_lifts_first() {
+        use layer_ui::gallery::SIDEBAR_WIDTH;
+        let viewport = [1440.0_f32, 900.0_f32];
+        let (mut host, base, mut view) = sidebar_gallery(viewport);
+        view.select_mode = true;
+        view.items = (0..6).map(|i| sample_drawing(&format!("D{i}"), false, false)).collect();
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        for t in [1_000_000_000u64, 2_000_000_000] {
+            let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        }
+
+        let touch = ctk::PointerSource::Touch { id: 1 };
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let first = gallery_part_rect(&host, item_part(&host, 0));
+        let fourth = gallery_part_rect(&host, item_part(&host, 3));
+        let start = rect_center(first);
+        let drop_at = [fourth.max_x() - 3.0, rect_center(fourth)[1]];
+
+        let mut t = 3_000_000_000u64;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Down, start, viewport, t));
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, [start[0] + 20.0, start[1]], viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, [SIDEBAR_WIDTH, 500.0], viewport, t));
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [SIDEBAR_WIDTH + 60.0, 500.0], viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, drop_at, viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let finger_up = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Up, drop_at, viewport, t));
+        assert!(
+            saved_sidebar_widths(&finger_up.ops).is_empty(),
+            "lifting the finger must not end the mouse sidebar resize: {:?}",
+            saved_sidebar_widths(&finger_up.ops)
+        );
+        assert_eq!(
+            gallery_actions(&finger_up.ops),
+            vec![GalleryAction::Reorder {
+                items: vec![GalleryItemKey::Drawing { target: sample_ref("D0") }],
+                before: Some(GalleryItemKey::Drawing { target: sample_ref("D4") }),
+            }],
+            "lifting the finger must still complete the card drag"
+        );
+
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [SIDEBAR_WIDTH + 80.0, 500.0], viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let mouse_up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, [SIDEBAR_WIDTH + 80.0, 500.0], viewport, t));
+        assert_eq!(saved_sidebar_widths(&mouse_up.ops), vec![SIDEBAR_WIDTH + 80.0]);
+    }
+
+    #[test]
+    fn finger_card_drag_and_mouse_scrollbar_drag_stay_independent_in_either_release_order() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let scroll_key = layer_ui_kit::components::gallery::gallery_scroll_key();
+        let touch = ctk::PointerSource::Touch { id: 1 };
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        for finger_first in [false, true] {
+            let mut host = gallery_host(viewport, selecting(60));
+            let first = gallery_part_rect(&host, item_part(&host, 0));
+            let fourth = gallery_part_rect(&host, item_part(&host, 3));
+            let bar = gallery_part_rect(&host, GalleryPart::Scrollbar);
+            let card_start = rect_center(first);
+            let bar_x = bar.x + bar.width * 0.5;
+            let bar_start = [bar_x, bar.y + 12.0];
+            let bar_mid = [bar_x, bar.y + 140.0];
+            let bar_low = [bar_x, bar.y + 240.0];
+
+            let mut t = 2_000_000_000u64;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Down, card_start, viewport, t));
+            t += 16_000_000;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, [card_start[0] + 20.0, card_start[1]], viewport, t));
+            let _ = host.build_scene(viewport, 1.0, Some(false), t);
+
+            t += 16_000_000;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, bar_start, viewport, t));
+            let _ = host.build_scene(viewport, 1.0, Some(false), t);
+            t += 16_000_000;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, bar_start, viewport, t));
+            t += 16_000_000;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, bar_mid, viewport, t));
+            let _ = host.build_scene(viewport, 1.0, Some(false), t);
+            let scrolled_mid = host.scroll_offset(scroll_key);
+            assert!(scrolled_mid > 100.0, "finger_first={finger_first}: mouse scrollbar drag must scroll while finger holds card: {scrolled_mid}");
+
+            if !finger_first {
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, bar_mid, viewport, t));
+                let _ = host.build_scene(viewport, 1.0, Some(false), t);
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, bar_low, viewport, t));
+                let _ = host.build_scene(viewport, 1.0, Some(false), t);
+                assert!(
+                    (host.scroll_offset(scroll_key) - scrolled_mid).abs() < 1.0,
+                    "mouse release must end scrollbar drag while finger holds card: before={scrolled_mid} after={}",
+                    host.scroll_offset(scroll_key)
+                );
+
+                let drop_at = [fourth.max_x() - 3.0, rect_center(fourth)[1]];
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, drop_at, viewport, t));
+                let _ = host.build_scene(viewport, 1.0, Some(false), t);
+                t += 16_000_000;
+                let up = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Up, drop_at, viewport, t));
+                assert!(
+                    matches!(gallery_actions(&up.ops).as_slice(), [GalleryAction::Reorder { items, .. }] if items == &[GalleryItemKey::Drawing { target: sample_ref("D0") }]),
+                    "finger releasing last must still drop the card: {:?}",
+                    gallery_actions(&up.ops)
+                );
+            } else {
+                let drop_at = [fourth.max_x() - 3.0, rect_center(fourth)[1]];
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, drop_at, viewport, t));
+                let _ = host.build_scene(viewport, 1.0, Some(false), t);
+                t += 16_000_000;
+                let up = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Up, drop_at, viewport, t));
+                assert!(
+                    matches!(gallery_actions(&up.ops).as_slice(), [GalleryAction::Reorder { items, .. }] if items == &[GalleryItemKey::Drawing { target: sample_ref("D0") }]),
+                    "finger releasing first must drop the card: {:?}",
+                    gallery_actions(&up.ops)
+                );
+                assert!(
+                    (host.scroll_offset(scroll_key) - scrolled_mid).abs() < 1.0,
+                    "finger release must not move scrollbar: before={scrolled_mid} after={}",
+                    host.scroll_offset(scroll_key)
+                );
+
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, bar_low, viewport, t));
+                let _ = host.build_scene(viewport, 1.0, Some(false), t);
+                let scrolled_low = host.scroll_offset(scroll_key);
+                assert!(
+                    scrolled_low > scrolled_mid + 50.0,
+                    "mouse scrollbar drag must stay active after finger lifts: mid={scrolled_mid} low={scrolled_low}"
+                );
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, bar_low, viewport, t));
+                t += 16_000_000;
+                let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, bar_start, viewport, t));
+                assert!((host.scroll_offset(scroll_key) - scrolled_low).abs() < 1.0);
+            }
+        }
     }
 }

@@ -43,15 +43,20 @@ pub struct RangeSliderState {
     pub focused_handle: u8,
     origin: [f32; 2],
     grab_offset: f32,
+    contact: Option<crate::PointerSource>,
 }
 
 impl RangeSliderState {
     pub const fn new() -> Self {
-        Self { active_handle: None, focused_handle: 0, origin: [0.0, 1.0], grab_offset: 0.0 }
+        Self { active_handle: None, focused_handle: 0, origin: [0.0, 1.0], grab_offset: 0.0, contact: None }
     }
 
     pub fn is_dragging(&self) -> bool {
         self.active_handle.is_some()
+    }
+
+    pub(crate) fn contact(&self) -> Option<crate::PointerSource> {
+        self.active_handle.and(self.contact)
     }
 
     pub fn set_focused_handle(&mut self, handle: u8) {
@@ -99,6 +104,9 @@ impl RangeSliderState {
         let sign = if vertical { -1.0_f32 } else { 1.0_f32 };
         let coord_of = |v: f32| origin_coord + sign * v.clamp(0.0, 1.0) * span;
         let norm_of = |c: f32| (sign * (c - origin_coord) / span).clamp(0.0, 1.0);
+        if self.contact().is_some_and(|c| c != event.source) {
+            return RangeSliderOutcome::Ignored;
+        }
         match event.phase {
             PointerPhase::Down => {
                 let low_c = coord_of(values[0]);
@@ -115,6 +123,7 @@ impl RangeSliderState {
                 self.active_handle = Some(handle);
                 self.focused_handle = handle;
                 self.origin = values;
+                self.contact = Some(event.source);
                 if dist.abs() <= GRAB_RADIUS {
                     self.grab_offset = dist;
                     RangeSliderOutcome::Changed {
@@ -149,6 +158,7 @@ impl RangeSliderState {
                 let Some(handle) = self.active_handle.take() else {
                     return RangeSliderOutcome::Ignored;
                 };
+                self.contact = None;
                 let mut next = values;
                 next[usize::from(handle)] = norm_of(axis_pos - self.grab_offset);
                 RangeSliderOutcome::Changed {
@@ -185,6 +195,7 @@ impl RangeSliderState {
     }
 
     pub fn cancel(&mut self) -> RangeSliderOutcome {
+        self.contact = None;
         if self.active_handle.take().is_some() {
             RangeSliderOutcome::Restored(self.origin)
         } else {

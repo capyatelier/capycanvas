@@ -126,6 +126,7 @@ impl<S> ReorderDrag<S> {
     }
 
     pub fn source(&self) -> &S { &self.drag.payload }
+    pub fn contact(&self) -> PointerSource { self.contact }
     pub fn press(&self) -> [f32; 2] { self.drag.origin() }
     pub fn point(&self) -> [f32; 2] { self.drag.current() }
     pub fn is_released(&self) -> bool { self.drag.is_released() }

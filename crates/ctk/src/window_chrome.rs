@@ -525,7 +525,7 @@ impl<C: Copy> WindowControls<C> {
 pub struct WindowChromeInteraction {
     chrome: WindowChromeState,
     pending_move: Option<([f32; 2], PressGrant)>,
-    tracking_drag: bool,
+    tracking_drag: Option<crate::PointerSource>,
 }
 
 impl WindowChromeInteraction {
@@ -548,10 +548,11 @@ impl WindowChromeInteraction {
     }
 
     pub fn drag_region_move(&mut self, event: &PointerEvent) -> Option<Option<WindowCommand>> {
+        if self.tracking_drag.is_some_and(|c| c != event.source) { return None; }
         let (origin, _) = self.pending_move.as_ref()?;
         if event.moved_past(*origin) {
             let (_, grant) = self.pending_move.take()?;
-            self.tracking_drag = false;
+            self.tracking_drag = None;
             Some(Some(WindowCommand::StartMove(grant)))
         } else {
             Some(None)
@@ -560,18 +561,18 @@ impl WindowChromeInteraction {
 
     pub fn drag_region_secondary_click(&mut self, pos: [f32; 2]) -> Option<WindowCommand> {
         self.pending_move = None;
-        self.tracking_drag = false;
+        self.tracking_drag = None;
         self.chrome.capabilities.window_menu.then_some(WindowCommand::ShowWindowMenu { position: pos })
     }
 
     pub fn cancel(&mut self) -> bool {
         let had_move = self.pending_move.take().is_some();
-        let had_drag = std::mem::replace(&mut self.tracking_drag, false);
+        let had_drag = self.tracking_drag.take().is_some();
         had_move || had_drag
     }
     pub fn clear_pending_move(&mut self) {
         self.pending_move = None;
-        self.tracking_drag = false;
+        self.tracking_drag = None;
     }
 
     pub fn handle_pointer<Msg>(
@@ -583,6 +584,7 @@ impl WindowChromeInteraction {
     ) -> Option<Update<Msg>> {
         match event.phase {
             PointerPhase::Down if is_drag_region => {
+                if self.tracking_drag.is_some_and(|c| c != event.source) { return None; }
                 let grant = event.take_press_grant();
                 if event.is_double_click() {
                     self.clear_pending_move();
@@ -593,7 +595,7 @@ impl WindowChromeInteraction {
                     });
                 }
                 self.pending_move = grant.map(|g| (event.pos, g));
-                self.tracking_drag = true;
+                self.tracking_drag = Some(event.source);
                 Some(Update::consumed().with_capture())
             }
             PointerPhase::Down if control.is_some() => {
@@ -604,7 +606,7 @@ impl WindowChromeInteraction {
             PointerPhase::Move => match self.drag_region_move(event) {
                 Some(Some(cmd)) => Some(Update::consumed().with_window_command(cmd).with_rebuild().with_release()),
                 Some(None) => Some(Update::consumed()),
-                None if self.tracking_drag => Some(Update::consumed()),
+                None if self.tracking_drag == Some(event.source) => Some(Update::consumed()),
                 None => None,
             },
             PointerPhase::Up => {
@@ -616,14 +618,14 @@ impl WindowChromeInteraction {
                     }
                     Some(u)
                 } else {
-                    self.cancel().then(|| Update::consumed().with_release())
+                    (self.tracking_drag == Some(event.source) && self.cancel()).then(|| Update::consumed().with_release())
                 }
             }
             PointerPhase::Cancel | PointerPhase::Leave if control.is_some() => {
                 Some(Update::consumed().with_release())
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                self.cancel().then(|| Update::consumed().with_release())
+                (self.tracking_drag == Some(event.source) && self.cancel()).then(|| Update::consumed().with_release())
             }
             _ => None,
         }
@@ -1147,5 +1149,25 @@ mod tests {
             assert!((rs[0].1.x - (right_pill.x + 6.0)).abs() < 1e-4);
             assert!(((rs[1].1.max_x() - rs[0].1.x) - right_w).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn window_chrome_title_drag_ignores_other_contacts() {
+        let vp = [800.0, 600.0];
+        let mut chrome = WindowChromeInteraction::new();
+        let touch = PointerSource::Touch { id: 1 };
+        let down = PointerEvent::from_source(MOUSE, PointerPhase::Down, [120.0, 20.0], vp, 1)
+            .with_press_grant(Some(PressGrant::from_native_boundary(crate::PressAuthority::new(1, 1))));
+        let u = chrome.handle_pointer::<()>(true, None, &down, Interaction::PRESSED);
+        assert!(u.is_some_and(|u| u.consumed));
+
+        for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+            let foreign = PointerEvent::from_source(touch, phase, [300.0, 20.0], vp, 2);
+            assert!(chrome.handle_pointer::<()>(true, None, &foreign, Interaction::NONE).is_none(), "touch {phase:?} must be ignored");
+        }
+
+        let moved = PointerEvent::from_source(MOUSE, PointerPhase::Move, [160.0, 20.0], vp, 3);
+        let u = chrome.handle_pointer::<()>(true, None, &moved, Interaction::PRESSED).unwrap();
+        assert!(u.ops.iter().any(|op| matches!(op, crate::UpdateOp::WindowCommand(WindowCommand::StartMove(_)))), "mouse drag must still start window move");
     }
 }

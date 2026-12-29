@@ -252,26 +252,30 @@ impl<K> DirectDrag<K> {
         settle_on_leave: bool,
         ack_floor: impl FnOnce() -> u64,
     ) -> Option<DirectStep> {
+        let active = |d: &&mut Self| d.is_held() && d.accepts(event.source);
         match event.phase {
             PointerPhase::Down => {
+                if slot.as_ref().is_some_and(|d| d.is_held() && !d.accepts(event.source)) {
+                    return None;
+                }
                 let (payload, anchor) = start()?;
                 *slot = Some(Self::pointer(payload, event, anchor));
                 Some(DirectStep::Down)
             }
             PointerPhase::Move => {
-                slot.as_mut().filter(|d| d.is_held())?.move_free(event.pos, event.device_ns, event.now_ns);
+                slot.as_mut().filter(active)?.move_free(event.pos, event.device_ns, event.now_ns);
                 Some(DirectStep::Move)
             }
             PointerPhase::Up => {
-                let handoff = slot.as_mut().filter(|d| d.is_held())?.release_free_at(event.pos, event.device_ns, event.now_ns, ack_floor());
+                let handoff = slot.as_mut().filter(active)?.release_free_at(event.pos, event.device_ns, event.now_ns, ack_floor());
                 Some(DirectStep::Up(handoff))
             }
             PointerPhase::Cancel | PointerPhase::Leave if settle_on_leave && event.is_window_leave() => {
-                let handoff = slot.as_mut().filter(|d| d.is_held())?.release_at(None, &GlideSpec::FREE, event.device_ns, event.now_ns, false, ack_floor());
+                let handoff = slot.as_mut().filter(active)?.release_at(None, &GlideSpec::FREE, event.device_ns, event.now_ns, false, ack_floor());
                 Some(DirectStep::Up(handoff))
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                slot.as_mut().filter(|d| d.is_held())?.cancel(ack_floor());
+                slot.as_mut().filter(active)?.cancel(ack_floor());
                 Some(DirectStep::Cancel)
             }
         }
@@ -1483,6 +1487,47 @@ mod tests {
         assert!(!drag.can_retire(40 * MS, 6) && drag.can_retire(40 * MS, 7));
         drag.retarget([310.0, 40.0], 40 * MS, true);
         assert_eq!((drag.position(40 * MS), drag.can_retire(40 * MS, 7)), ([310.0, 40.0], true));
+    }
+
+    #[test]
+    fn track_slot_ignores_events_from_other_contacts() {
+        let vp = [800.0, 600.0];
+        let mouse_primary = PointerSource::Mouse { button: crate::MouseButton::Primary };
+        let others = [
+            PointerSource::Touch { id: 1 },
+            PointerSource::Pen { tool_id: 2 },
+            PointerSource::Mouse { button: crate::MouseButton::Secondary },
+        ];
+        for settle_on_leave in [false, true] {
+            let mut slot = None;
+            let down = PointerEvent::from_source(mouse_primary, PointerPhase::Down, [100.0, 50.0], vp, 0);
+            let track = |slot: &mut Option<DirectDrag<()>>, ev: &PointerEvent, allow_start: bool| {
+                let start = || allow_start.then_some(((), [100.0, 50.0]));
+                if settle_on_leave {
+                    DirectDrag::track_slot_settle_on_leave(slot, start, ev, || 0)
+                } else {
+                    DirectDrag::track_slot(slot, start, ev, || 0)
+                }
+            };
+            assert_eq!(track(&mut slot, &down, true), Some(DirectStep::Down));
+            for other in others {
+                for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+                    let ev = PointerEvent::from_source(other, phase, [320.0, 120.0], vp, 16 * MS);
+                    assert_eq!(track(&mut slot, &ev, true), None, "settle={settle_on_leave} {other:?} {phase:?} must be ignored");
+                    assert!(slot.as_ref().is_some_and(DirectDrag::is_held));
+                    assert_eq!(slot.as_ref().unwrap().current(), [100.0, 50.0]);
+                }
+            }
+            let mv = PointerEvent::from_source(mouse_primary, PointerPhase::Move, [160.0, 50.0], vp, 32 * MS);
+            assert_eq!(track(&mut slot, &mv, false), Some(DirectStep::Move));
+            assert_eq!(slot.as_ref().unwrap().current(), [160.0, 50.0]);
+            let restart = PointerEvent::from_source(mouse_primary, PointerPhase::Down, [220.0, 50.0], vp, 40 * MS);
+            assert_eq!(track(&mut slot, &restart, true), Some(DirectStep::Down));
+            assert_eq!(slot.as_ref().unwrap().origin(), [220.0, 50.0]);
+            let up = PointerEvent::from_source(mouse_primary, PointerPhase::Up, [260.0, 50.0], vp, 48 * MS);
+            assert!(matches!(track(&mut slot, &up, false), Some(DirectStep::Up(_))));
+            assert!(slot.as_ref().is_some_and(DirectDrag::is_released));
+        }
     }
 
     #[test]

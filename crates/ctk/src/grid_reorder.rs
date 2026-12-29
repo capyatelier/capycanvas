@@ -294,6 +294,10 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
         self.held.as_ref().map(|held| (held.grabbed, held.reorder.ghost()))
     }
 
+    pub fn contact(&self) -> Option<crate::PointerSource> {
+        self.held.as_ref().map(|held| held.reorder.contact())
+    }
+
     pub fn landing(&self, now_ns: u64) -> Option<K> {
         self.landing.filter(|&(_, until)| now_ns < until).map(|(key, _)| key)
     }

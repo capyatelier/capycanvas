@@ -149,7 +149,8 @@ fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
     let mut ctrl: SliderController<u32> = SliderController::new();
     let track = Rect::new(10.0, 20.0, 200.0, 6.0);
 
-    let v0 = ctrl.begin_drag(1, track, false, 0.5, [110.0, 23.0], |f| f);
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let v0 = ctrl.begin_drag(1, track, false, 0.5, [110.0, 23.0], mouse, |f| f);
     assert!((v0 - 0.5).abs() < 1e-4);
     assert!(ctrl.has_active());
 
@@ -169,7 +170,7 @@ fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
     assert!(ctrl.reconcile(5));
     assert!(!ctrl.has_active());
 
-    let _ = ctrl.begin_drag(2, track, false, 0.25, [110.0, 23.0], |f| f);
+    let _ = ctrl.begin_drag(2, track, false, 0.25, [110.0, 23.0], mouse, |f| f);
     let cancelled = ctrl.cancel_drag().expect("cancel drag");
     assert_eq!(cancelled.0, 2);
     assert!((cancelled.1 - 0.25).abs() < 1e-4);
@@ -8721,4 +8722,98 @@ fn hold_pickup_lifts_drag_without_delivering_long_press() {
 
     let up = crate::dispatch_pointer_event(&mut comps, &assembly.hits, &mut shell, &[], touch(PointerPhase::Up, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 50_000_000), |_, _, _, _, _| false, |_, _| ());
     assert_eq!(up.intents_vec(), [Ev::Up]);
+}
+
+#[test]
+fn scrollbar_thumb_drag_ignores_other_contacts_and_allows_same_contact_restart() {
+    let vp = [300.0, 400.0];
+    let track = crate::widget::ScrollbarTrack {
+        viewport: Rect::new(0.0, 0.0, 300.0, 400.0),
+        trough: Rect::new(290.0, 4.0, 6.0, 392.0),
+        thumb_height: 98.0,
+        max_offset: 1200.0,
+        band_floor: 280.0,
+    };
+    let mut scroll = ScrollView::new(ScrollAreaKey(77));
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let touch = PointerSource::Touch { id: 1 };
+    let thumb = track.thumb(0.0);
+    let start = [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5];
+
+    let down: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, start, vp, 1), Some(track));
+    assert!(down.is_some_and(|u| u.consumed) && scroll.has_active_drag());
+    let mv: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Move, [start[0], start[1] + 50.0], vp, 2), Some(track));
+    assert!(mv.is_some_and(|u| u.consumed));
+    let after_mouse = scroll.presented_offset_y();
+    assert!(after_mouse > 100.0);
+
+    for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+        let foreign: Option<Update<()>> = scroll.handle_scrollbar_pointer(
+            &PointerEvent::from_source(touch, phase, [start[0], start[1] + 250.0], vp, 3),
+            Some(track),
+        );
+        assert!(foreign.is_none(), "touch {phase:?} must be ignored during mouse scrollbar drag");
+        assert!(scroll.has_active_drag(), "touch {phase:?} must keep mouse scrollbar drag active");
+        assert_eq!(scroll.presented_offset_y(), after_mouse, "touch {phase:?} must not scroll");
+    }
+
+    let restart: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [start[0], start[1] + 50.0], vp, 4), Some(track));
+    assert!(restart.is_some_and(|u| u.consumed) && scroll.has_active_drag());
+    let mv2: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Move, [start[0], start[1] + 90.0], vp, 5), Some(track));
+    assert!(mv2.is_some_and(|u| u.consumed) && scroll.presented_offset_y() > after_mouse);
+    let up: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [start[0], start[1] + 90.0], vp, 6), Some(track));
+    assert!(up.is_some_and(|u| u.consumed) && !scroll.has_active_drag());
+}
+
+#[test]
+fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
+    let vp = [300.0, 100.0];
+    let track = Rect::new(20.0, 20.0, 200.0, 24.0);
+    let mut group: SliderGroup<u32, ()> = SliderGroup::with_filter(|_| true);
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let touch = PointerSource::Touch { id: 1 };
+    let hit = |val| Some(SliderHit { id: &1u32, track, vertical: false, value: val, meta: &() });
+
+    let down = group.handle_pointer(
+        &PointerEvent::from_source(mouse, PointerPhase::Down, [70.0, 32.0], vp, 1),
+        hit(0.0),
+        || 1,
+        |_, _, f| f,
+        |id, phase, v| (*id, phase, v),
+    );
+    assert!(down.is_some_and(|u| u.consumed) && group.is_dragging());
+    let after_mouse = group.optimistic_value(&1).unwrap();
+    assert!((after_mouse - 0.25).abs() < 1e-3);
+
+    for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
+        let foreign = group.handle_pointer(
+            &PointerEvent::from_source(touch, phase, [200.0, 32.0], vp, 2),
+            hit(after_mouse),
+            || 2,
+            |_, _, f| f,
+            |id, phase, v| (*id, phase, v),
+        );
+        assert!(foreign.is_none(), "touch {phase:?} must be ignored while mouse drags slider");
+        assert!(group.is_dragging(), "touch {phase:?} must not end mouse slider drag");
+        assert_eq!(group.optimistic_value(&1), Some(after_mouse), "touch {phase:?} must not alter value");
+    }
+
+    let restart = group.handle_pointer(
+        &PointerEvent::from_source(mouse, PointerPhase::Down, [120.0, 32.0], vp, 3),
+        hit(after_mouse),
+        || 3,
+        |_, _, f| f,
+        |id, phase, v| (*id, phase, v),
+    );
+    assert!(restart.is_some_and(|u| u.consumed) && group.is_dragging());
+    assert!((group.optimistic_value(&1).unwrap() - 0.5).abs() < 1e-3);
+    let up = group.handle_pointer(
+        &PointerEvent::from_source(mouse, PointerPhase::Up, [170.0, 32.0], vp, 4),
+        None,
+        || 4,
+        |_, _, f| f,
+        |id, phase, v| (*id, phase, v),
+    );
+    assert!(up.is_some_and(|u| u.consumed) && !group.is_dragging());
+    assert!((group.optimistic_value(&1).unwrap() - 0.75).abs() < 1e-3);
 }

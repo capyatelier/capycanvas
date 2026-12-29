@@ -32,17 +32,21 @@ pub enum DialOutcome {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DialState {
-    active: bool,
+    active: Option<crate::PointerSource>,
     origin_deg: f64,
     last_pointer_deg: Option<f64>,
 }
 
 impl DialState {
     pub const fn new() -> Self {
-        Self { active: false, origin_deg: 0.0, last_pointer_deg: None }
+        Self { active: None, origin_deg: 0.0, last_pointer_deg: None }
     }
 
     pub fn is_dragging(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(crate) fn contact(&self) -> Option<crate::PointerSource> {
         self.active
     }
 
@@ -93,6 +97,9 @@ impl DialState {
         current_deg: f64,
         default_deg: Option<f64>,
     ) -> DialOutcome {
+        if self.active.is_some_and(|c| c != event.source) {
+            return DialOutcome::Ignored;
+        }
         match event.phase {
             PointerPhase::Down => {
                 if event.is_double_click() {
@@ -103,7 +110,7 @@ impl DialState {
                         fallback_deg,
                     };
                 }
-                self.active = true;
+                self.active = Some(event.source);
                 self.origin_deg = current_deg;
                 if let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) {
                     self.last_pointer_deg = Some(raw);
@@ -114,7 +121,7 @@ impl DialState {
                 }
             }
             PointerPhase::Move => {
-                if !self.active {
+                if self.active.is_none() {
                     return DialOutcome::Ignored;
                 }
                 let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) else {
@@ -133,10 +140,9 @@ impl DialState {
                 DialOutcome::Changed { degrees: next, commit: false }
             }
             PointerPhase::Up => {
-                if !self.active {
+                if self.active.take().is_none() {
                     return DialOutcome::Ignored;
                 }
-                self.active = false;
                 self.last_pointer_deg = None;
                 if event.is_double_click() {
                     return DialOutcome::DoubleTapReset {
@@ -156,7 +162,7 @@ impl DialState {
         current_deg: f64,
         default_deg: Option<f64>,
     ) -> DialOutcome {
-        if key.keysym == KEYSYM_ESCAPE && self.active {
+        if key.keysym == KEYSYM_ESCAPE && self.active.is_some() {
             return self.cancel();
         }
         if key.keysym == KEYSYM_HOME {
@@ -180,8 +186,7 @@ impl DialState {
     }
 
     pub fn cancel(&mut self) -> DialOutcome {
-        if self.active {
-            self.active = false;
+        if self.active.take().is_some() {
             self.last_pointer_deg = None;
             DialOutcome::Restored(self.origin_deg)
         } else {

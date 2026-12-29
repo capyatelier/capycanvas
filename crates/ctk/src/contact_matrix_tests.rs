@@ -195,7 +195,7 @@ impl Component for MatrixComponent {
             }
             (MatrixOwner::Slider, ComponentInput::Pointer(ev, _)) => match ev.phase {
                 PointerPhase::Down => {
-                    let v = self.slider.begin_drag(1, hit_rect, false, 0.5, ev.pos, |f| f);
+                    let v = self.slider.begin_drag(1, hit_rect, false, 0.5, ev.pos, ev.source, |f| f);
                     Update::intent(MatrixMsg::SliderMoved((v * 100.0).round() as i32)).with_capture()
                 }
                 PointerPhase::Move => {
