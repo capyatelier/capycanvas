@@ -409,6 +409,7 @@ pub struct UiSession<R: CanvasRenderer> {
     settings_changed: bool,
     deferred_change: UiChange,
     pen_contact: bool,
+    live_pen_device: Option<u64>,
     discarded_contacts: Vec<u64>,
     rendering_suspended: bool,
     frame_clock: Option<(u64, web_time::Instant)>,
@@ -757,6 +758,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             settings_changed: false,
             deferred_change: UiChange::default(),
             pen_contact: false,
+            live_pen_device: None,
             pen_input: Default::default(),
             finger: finger_input::FingerInput::new(platform),
             discarded_contacts: Vec::new(),
@@ -6811,6 +6813,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         .then(|| self.state.camera.input_transform().map(event.surface_position))
         .filter(|point| point.x.is_finite() && point.y.is_finite());
         let result = self.pen_inner(event);
+        if result.is_ok()
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+        {
+            match event.phase {
+                PenPhase::Down if self.live_pen_contact() => self.live_pen_device = Some(event.device_id),
+                PenPhase::Up | PenPhase::Cancel if self.live_pen_device == Some(event.device_id) => {
+                    self.live_pen_device = None;
+                }
+                _ => {}
+            }
+        }
         if result.is_ok() && let Some(end_doc) = end_doc {
             self.note_stroke_up(checkpoint_before, end_doc);
         }
@@ -9915,19 +9929,29 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn canvas_contact_idle(&self) -> bool { self.contact_idle(false) }
     fn navigation_idle(&self) -> bool { self.contact_idle(true) }
+    fn non_paint_pen_contact(&self) -> bool {
+        self.painted_selections.has_contact()
+            || self.straight_line_active()
+            || self.vector_contact()
+            || self.object_motion.is_some()
+            || self.layer_interaction.gradient_before.is_some()
+            || !self.path_allows_navigation()
+            || self.objects.dragging()
+    }
+    pub(super) fn live_pen_contact(&self) -> bool {
+        self.pen_contact || self.region_tools.has_live_contact() || self.non_paint_pen_contact()
+    }
+    fn non_paint_canvas_contact(&self) -> bool {
+        self.non_paint_pen_contact()
+            || self.effect_gesture.is_some()
+            || self.selection_masks.quick_property_gesture.is_some()
+            || self.sdr_gesture.is_some()
+    }
     fn contact_idle(&self, navigation: bool) -> bool {
-        !self.painted_selections.has_contact()
-            && !self.straight_line_active()
+        !self.non_paint_canvas_contact()
             && !self.deferred_contact().unwrap_or(self.pen_contact)
-            && !self.vector_contact()
-            && self.effect_gesture.is_none()
             && !self.trial_handle_dragging()
-            && self.object_motion.is_none()
-            && self.layer_interaction.gradient_before.is_none()
-            && self.selection_masks.quick_property_gesture.is_none()
-            && self.sdr_gesture.is_none()
-            && (if navigation { self.path_allows_navigation() } else { self.layer_interaction.path.is_empty() })
-            && !self.objects.dragging()
+            && (navigation || self.layer_interaction.path.is_empty())
     }
     fn path_allows_navigation(&self) -> bool {
         self.layer_interaction.path.is_empty()

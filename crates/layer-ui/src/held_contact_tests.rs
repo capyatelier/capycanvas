@@ -1430,3 +1430,232 @@ fn keyboard_redo_behind_paint_stroke_undo_and_layer_action_restores_paint_stroke
     assert_eq!(s.engine.undo_len(), 1, "keyboard Redo behind Paint+Undo+SelectAllLayers must restore stroke A");
     assert_eq!(s.engine.redo_len(), 0, "stroke A must no longer remain in redo");
 }
+
+#[test]
+fn live_pen_up_goes_ahead_of_queued_layer_select_for_selection_and_other_tools() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let layer_a_id = crate::occurrence_token(layer_a);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let layer_b_id = crate::occurrence_token(layer_b);
+    layer(&mut s, LayerAction::Select { id: layer_a_id, mask: false });
+    settle(&mut s);
+
+    invoke(&mut s, CommandId::SelectionBrush);
+    let pen_at = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, x: f32| {
+        let mut e = event(s, seq, phase, 1.0);
+        e.surface_position = layer_core::Point { x, y: 100.0 };
+        s.pen(e);
+    };
+    let reply_paint = |s: &mut UiSession<Recorder>, value: u32| {
+        let id = s.engine.backend().selection_updates.last().unwrap().id;
+        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: true,
+            request_id: id,
+            pixels: std::sync::Arc::new(
+                layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![value]).unwrap(),
+            ),
+        });
+    };
+
+    pen_at(&mut s, 1, PenPhase::Down, 100.0);
+    pen_at(&mut s, 2, PenPhase::Up, 110.0);
+    s.frame(2, 2).unwrap();
+    invoke(&mut s, CommandId::SelectionEditing);
+    pen_at(&mut s, 3, PenPhase::Down, 140.0);
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::Select { id: layer_b_id, mask: false },
+    })
+    .unwrap();
+
+    reply_paint(&mut s, 0xff00_00ff);
+    s.frame(3, 3).unwrap();
+    s.frame(4, 4).unwrap();
+    assert!(s.painted_selections.has_contact(), "stroke B must be live in painted_selections");
+    assert_eq!(s.deferred_edits.len(), 1, "LayerAction::Select must still wait for stroke B");
+
+    pen_at(&mut s, 4, PenPhase::Move, 155.0);
+    pen_at(&mut s, 5, PenPhase::Up, 160.0);
+    s.frame(5, 5).unwrap();
+    assert!(!s.painted_selections.has_contact(), "B's Up must go ahead of waiting LayerAction::Select");
+    reply_paint(&mut s, 0x8080_8080);
+    s.frame(6, 6).unwrap();
+    s.frame(7, 7).unwrap();
+    assert!(!s.painted_selections.busy());
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_b));
+
+    layer(&mut s, LayerAction::Select { id: layer_a_id, mask: false });
+    invoke(&mut s, CommandId::Deselect);
+    invoke(&mut s, CommandId::SelectionBrush);
+    pen_at(&mut s, 6, PenPhase::Down, 100.0);
+    pen_at(&mut s, 7, PenPhase::Up, 110.0);
+    s.frame(8, 8).unwrap();
+    invoke(&mut s, CommandId::RectangleSelect);
+    pen_at(&mut s, 8, PenPhase::Down, 80.0);
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::Select { id: layer_b_id, mask: false },
+    })
+    .unwrap();
+    reply_paint(&mut s, 0xff00_00ff);
+    s.frame(9, 9).unwrap();
+    s.frame(10, 10).unwrap();
+    assert_eq!(s.deferred_edits.len(), 1, "LayerAction::Select must wait behind live Rectangle contact");
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_a));
+    pen_at(&mut s, 9, PenPhase::Move, 140.0);
+    pen_at(&mut s, 10, PenPhase::Up, 140.0);
+    s.frame(11, 11).unwrap();
+    assert!(s.deferred_edits.is_empty(), "Rectangle Up must go ahead of waiting LayerAction::Select");
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_b));
+}
+
+#[test]
+fn opacity_slider_drag_finishes_cleanly_after_queued_selection_capture() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let layer_a_id = crate::occurrence_token(layer_a);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let layer_b_id = crate::occurrence_token(layer_b);
+    layer(&mut s, LayerAction::Select { id: layer_a_id, mask: false });
+    settle(&mut s);
+
+    invoke(&mut s, CommandId::SelectionBrush);
+    let extent = s.engine.document().composition().size;
+    let pen_at = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, x: f32| {
+        let mut e = event(s, seq, phase, 1.0);
+        e.surface_position = layer_core::Point { x, y: 100.0 };
+        s.pen(e);
+    };
+    pen_at(&mut s, 1, PenPhase::Down, 100.0);
+    pen_at(&mut s, 2, PenPhase::Up, 110.0);
+    s.frame(2, 2).unwrap();
+    assert!(s.painted_selections.busy(), "selection capture must be pending");
+
+    let opacity_offer = s
+        .test_controls()
+        .find_action(
+            ControlSurface::LayerProperties,
+            &UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer_a_id, opacity: 0.0 } },
+        )
+        .expect("layer opacity offer");
+    let cid = UiSession::<Recorder>::test_contact_id(7);
+    let gesture = |phase, opacity| UiAction::Effect {
+        action: EffectAction::Gesture {
+            phase,
+            action: Box::new(EffectAction::LayerOpacity { layer: layer_a_id, opacity }),
+        },
+    };
+    s.dispatch_user_action(ControlInput::down(
+        opacity_offer,
+        cid,
+        s.state.phone.turn_generation,
+        gesture(ContactPhase::Down, 0.8),
+    ))
+    .unwrap();
+    s.dispatch_user_action(ControlInput::moved(cid, gesture(ContactPhase::Move, 0.4))).unwrap();
+    s.dispatch_user_action(ControlInput::up(cid, gesture(ContactPhase::Up, 0.4))).unwrap();
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::Select { id: layer_b_id, mask: false },
+    })
+    .unwrap();
+    assert!(s.deferred_edits.len() >= 4, "opacity gesture and follow-up must wait for selection capture");
+
+    let id = s.engine.backend().selection_updates.last().unwrap().id;
+    let words = vec![u32::MAX; (extent[0].div_ceil(4) * extent[1]) as usize];
+    s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+        changed: true,
+        request_id: id,
+        pixels: Arc::new(layer_core::SelectionPixels::bytes(extent, [0, 0, extent[0], extent[1]], words).unwrap()),
+    });
+    settle(&mut s);
+
+    assert!(s.effect_gesture.is_none(), "opacity slider gesture must finish instead of deadlocking on its own Down");
+    assert!(s.deferred_edits.is_empty(), "queued opacity tail and follow-up LayerAction::Select must drain");
+    assert!(
+        (s.engine.document().artwork.occurrences.get(layer_a).unwrap().opacity - 0.4).abs() < 1e-4,
+        "opacity drag must apply to layer A"
+    );
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_b), "later command after opacity drag must run");
+}
+
+#[test]
+fn fill_up_goes_ahead_of_queued_layer_select_after_selection_capture() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let layer_a_id = crate::occurrence_token(layer_a);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let layer_b_id = crate::occurrence_token(layer_b);
+    layer(&mut s, LayerAction::Select { id: layer_a_id, mask: false });
+    settle(&mut s);
+
+    let extent = s.engine.document().composition().size;
+    let [a, b, c, d, tx, ty] = s.camera().document_to_surface();
+    let doc_point = layer_core::Point {
+        x: (extent[0] as f32 * 0.5).floor() + 0.5,
+        y: (extent[1] as f32 * 0.5).floor() + 0.5,
+    };
+    let surface_seed = layer_core::Point {
+        x: a * doc_point.x + c * doc_point.y + tx,
+        y: b * doc_point.x + d * doc_point.y + ty,
+    };
+    let pen_seed = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase| {
+        let mut e = event(s, seq, phase, 1.0);
+        e.surface_position = surface_seed;
+        s.pen(e);
+    };
+
+    invoke(&mut s, CommandId::SelectionBrush);
+    pen_seed(&mut s, 1, PenPhase::Down);
+    pen_seed(&mut s, 2, PenPhase::Up);
+    s.frame(2, 2).unwrap();
+    assert!(s.painted_selections.busy());
+
+    invoke(&mut s, CommandId::Fill);
+    pen_seed(&mut s, 3, PenPhase::Down);
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::Select { id: layer_b_id, mask: false },
+    })
+    .unwrap();
+
+    let id = s.engine.backend().selection_updates.last().unwrap().id;
+    let words = vec![u32::MAX; (extent[0].div_ceil(4) * extent[1]) as usize];
+    s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+        changed: true,
+        request_id: id,
+        pixels: Arc::new(layer_core::SelectionPixels::bytes(extent, [0, 0, extent[0], extent[1]], words.clone()).unwrap()),
+    });
+    s.frame(3, 3).unwrap();
+    s.frame(4, 4).unwrap();
+    assert!(s.region_tools.publishing_edit(), "Fill Down must start a live Fill gesture");
+    assert_eq!(s.deferred_edits.len(), 1, "LayerAction::Select must wait behind live Fill gesture");
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_a));
+
+    let fill_req = s.renderer_mut().region_requests.last().expect("Fill region request").request_id;
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+        next: None,
+        translucent_seed: false,
+        colour_on_solid: false,
+        gaps: None,
+        underfill: None,
+        request_id: fill_req,
+        tonal_sample: None,
+        pixels: Arc::new(layer_core::SelectionPixels::bytes(extent, [0, 0, extent[0], extent[1]], words).unwrap()),
+        placement: layer_core::Affine::IDENTITY,
+    });
+    s.frame(5, 5).unwrap();
+    assert!(s.region_tools.publishing_edit(), "Fill preview waits for Up before committing");
+
+    let checkpoint_before_up = s.engine.checkpoint();
+    pen_seed(&mut s, 4, PenPhase::Up);
+    settle(&mut s);
+    assert!(!s.region_tools.publishing_edit(), "Fill Up must jump ahead of Select and commit the Fill");
+    assert_ne!(s.engine.checkpoint(), checkpoint_before_up, "Fill must commit to layer A");
+    assert!(s.deferred_edits.is_empty(), "queued LayerAction::Select must drain after Fill commits");
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_b));
+}

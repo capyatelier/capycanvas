@@ -264,6 +264,9 @@ impl RegionTools {
     }
     pub(super) fn idle(&self) -> bool { !self.requesting() && self.target.is_none() && self.trace.is_none() && self.gesture.is_none() }
     pub fn requesting(&self) -> bool { self.pending || self.queued.is_some() }
+    pub(super) fn has_live_contact(&self) -> bool {
+        self.contact.is_some() || self.gesture.as_ref().is_some_and(|g| !g.released)
+    }
     pub fn publishing_edit(&self) -> bool {
         self.trace.is_some() || self.gesture.is_some() || self.lines.waiting() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas))
     }

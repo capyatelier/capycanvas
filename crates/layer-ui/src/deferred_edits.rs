@@ -640,7 +640,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if starts_contact(event) { return None; }
         let start = match self.held_contact(event.device_id) {
             Some(index) => index + 1,
-            None if self.pen_contact || event.flags.contains(layer_engine::SampleFlags::CORRECTION) => 0,
+            None if self.pen_contact
+                || (self.live_pen_device == Some(event.device_id) && self.live_pen_contact())
+                || event.flags.contains(layer_engine::SampleFlags::CORRECTION) => 0,
             None => return None,
         };
         Some(start + self.deferred_edits.iter().skip(start)
@@ -980,6 +982,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn deferred_edit_waits(&self, edit: &DeferredEdit) -> bool {
+        if matches!(
+            &edit.input,
+            EditInput::Action(UiAction::Control { input })
+                if !matches!(input, ControlInput::Down { .. })
+                    && input.contact_id().is_some_and(|id| self.controls.has_active_contact(id))
+        ) {
+            return false;
+        }
         let preview = match &edit.input {
             EditInput::Action(action) => self.deferred_action_preview(action),
             EditInput::Pen { .. } => None,
@@ -994,7 +1004,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.engine.live_edit_settle_pending()
                 && preview.is_some_and(|action| detaches_live_edit(action, self.edit_last_stroke.enabled)))
             || (preview.is_some_and(|action| !configures_brush(action))
-                && (self.pen_contact || self.painting_selection() || self.region_tools.publishing_edit()
+                && (self.live_pen_contact() || self.painting_selection() || self.region_tools.publishing_edit()
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
     }
     pub(super) fn deferred_edits_runnable(&self) -> bool {
