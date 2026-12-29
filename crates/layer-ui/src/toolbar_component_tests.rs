@@ -860,13 +860,10 @@ fn slider_readouts_have_numeric_values_units_and_localized_labels() {
     }
     for axis in [Axis::Horizontal, Axis::Vertical] {
         for style in [TileStyle::Small, TileStyle::Medium, TileStyle::Large, TileStyle::MediumLabeled, TileStyle::Labeled] {
-            for (value, long) in [("0.5", false), ("24", false), ("99", false), ("100", true), ("430", true), ("999", true), ("1000", true), ("2048", true)] {
-                let metrics = toolbar_slider_readout_metrics(style, axis, value);
-                assert_eq!(metrics.units_below, axis == Axis::Vertical
-                    && (style == TileStyle::Small || (style == TileStyle::Medium && long)), "{axis:?}/{style:?}/{value}");
-                assert_eq!(metrics.inset, PANEL_CONTROL_METRICS.field_padding);
-                assert!(metrics.extent >= PANEL_CONTROL_METRICS.control_height * 2.);
-            }
+            let metrics = toolbar_slider_readout_metrics(style, axis);
+            assert_eq!(metrics.units_below, axis == Axis::Vertical && matches!(style, TileStyle::Small | TileStyle::Medium), "{axis:?}/{style:?}");
+            assert_eq!(metrics.inset, PANEL_CONTROL_METRICS.field_padding);
+            assert!(metrics.extent >= PANEL_CONTROL_METRICS.control_height * 2.);
         }
     }
 }

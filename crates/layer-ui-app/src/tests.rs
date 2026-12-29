@@ -2875,7 +2875,7 @@ fn brush_rails_allocate_the_native_thumb_and_fit_the_value_and_unit_together() {
                     && r.rect[1] >= bounds.y && r.rect[1] < bounds.y + 54.).unwrap();
                 let size = run("18");
                 let strength = run("100");
-                assert!(strength.font_size < size.font_size);
+                assert_eq!(strength.font_size, size.font_size);
                 for (value, unit) in [(size, run("px")), (strength, run("%"))] {
                     assert_eq!(value.font_size, unit.font_size);
                     assert_eq!(unit.rect[1] - value.rect[1] - value.rect[3], layer_ui::PANEL_COMPOUND_SPACING);

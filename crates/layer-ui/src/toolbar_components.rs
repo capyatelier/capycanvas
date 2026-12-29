@@ -683,11 +683,9 @@ pub struct ToolbarSliderReadoutMetrics {
     pub extent: f32,
 }
 
-pub fn toolbar_slider_readout_metrics(style: TileStyle, axis: Axis, value: &str) -> ToolbarSliderReadoutMetrics {
-    let units_below = axis == Axis::Vertical && (style == TileStyle::Small
-        || (style == TileStyle::Medium && value.bytes().filter(u8::is_ascii_digit).count() >= 3));
+pub fn toolbar_slider_readout_metrics(style: TileStyle, axis: Axis) -> ToolbarSliderReadoutMetrics {
     ToolbarSliderReadoutMetrics {
-        units_below,
+        units_below: axis == Axis::Vertical && matches!(style, TileStyle::Small | TileStyle::Medium),
         inset: PANEL_CONTROL_METRICS.field_padding,
         gap: PANEL_COMPOUND_SPACING,
         extent: toolbar_slider_readout_extent(style.size()[usize::from(axis == Axis::Vertical)], axis),

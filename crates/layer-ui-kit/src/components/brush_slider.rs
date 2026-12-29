@@ -31,6 +31,7 @@ const FROST_THUMB_RIM_ALPHA: [f32; 2] = [0.72, 0.56];
 const UNIT_ALPHA: f32 = 0.65;
 const TITLE_FONT_RATIO: f32 = 0.75;
 const MIN_READOUT_FONT_PX: f32 = 8.0;
+const REFERENCE_READOUT: &str = "00.0";
 pub const BRUSH_SLIDER_GRAB_ZONE_HALF_MM: f32 = 5.0;
 const BRUSH_SLIDER_PRECISE_DOUBLE_TAP_REACH: f32 = 24.0;
 
@@ -555,7 +556,7 @@ impl BrushWedgeSlider<'_> {
                 .finish();
         }
         if !self.geom.show_value { return; }
-        let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, if self.geom.vertical { Axis::Vertical } else { Axis::Horizontal }, self.value_text);
+        let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, if self.geom.vertical { Axis::Vertical } else { Axis::Horizontal });
         let alpha = if disabled { m.form.disabled_opacity } else { 1.0 };
         let val_color = c.text.with_alpha(alpha);
         let unit_color = c.text.with_alpha(UNIT_ALPHA * alpha);
@@ -588,19 +589,22 @@ impl BrushWedgeSlider<'_> {
         let has_unit = !self.unit.is_empty();
         let stacked = has_unit && readout_metrics.units_below;
         let gap = if has_unit { readout_metrics.gap } else { 0. };
-        let value_width = tabular_width(self.value_text, base_body);
-        let fit_value_width = value_width.max(tabular_width("00.0", base_body));
         let unit_width = ctx.measure_text(self.unit, base_body, None).width.ceil();
-        let (width, height, fixed_x, fixed_y) = if stacked {
-            (fit_value_width.max(unit_width), 2. * base_body.line_height, 0., gap)
-        } else { (fit_value_width + unit_width, base_body.line_height, gap, 0.) };
-        let fit = ((avail_w - fixed_x) / width.max(1.))
+        let readout_width = |value: &str| {
+            let value_width = tabular_width(value, base_body);
+            if stacked { value_width.max(unit_width) } else { value_width + unit_width }.max(1.)
+        };
+        let (height, fixed_x, fixed_y) = if stacked { (2. * base_body.line_height, 0., gap) } else { (base_body.line_height, gap, 0.) };
+        let text_x = cap.x + readout_metrics.gap;
+        let text_w = (cap.width - 2. * readout_metrics.gap).max(8.);
+        let fit = ((avail_w - fixed_x) / readout_width(REFERENCE_READOUT))
+            .min((text_w - fixed_x) / readout_width(self.value_text))
             .min((content_h - 2. * inset - fixed_y) / height.max(1.)).clamp(0.01, 1.);
         let val_style = TypeStyle { size: base_body.size * fit, line_height: (base_body.line_height * fit).ceil(), ..base_body };
         if stacked {
             let total_h = 2. * val_style.line_height + gap;
             let top = content_y + ((content_h - total_h) / 2.).floor();
-            let val_r = Rect::new(cap.x + inset, top, avail_w, val_style.line_height);
+            let val_r = Rect::new(text_x, top, text_w, val_style.line_height);
             let unit_r = val_r.translate(0., val_style.line_height + gap);
             ctx.declare(val_r)
                 .text(self.value_text, val_style, val_color, TextAlign::Center)
@@ -612,23 +616,23 @@ impl BrushWedgeSlider<'_> {
             let val_w = tabular_width(self.value_text, val_style);
             let unit_w = ctx.measure_text(self.unit, val_style, None).width;
             let gap = readout_metrics.gap;
-            let total_w = (val_w + gap + unit_w).min(avail_w);
-            let start_x = cap.x + inset + (avail_w - total_w) * 0.5;
+            let total_w = (val_w + gap + unit_w).min(text_w);
+            let start_x = text_x + (text_w - total_w) * 0.5;
             let vy = content_y + (content_h - val_style.line_height) * 0.5;
-            ctx.declare(Rect::new(start_x, vy, val_w.min(avail_w), val_style.line_height))
+            ctx.declare(Rect::new(start_x, vy, val_w.min(text_w), val_style.line_height))
                 .text(self.value_text, val_style, val_color, TextAlign::Start)
                 .text_tabular_nums(true)
                 .max_lines(Some(1))
                 .finish();
             let ux = start_x + val_w + gap;
-            if ux < cap.max_x() - inset {
-                self.paint_unit(ctx, Rect::new(ux, vy, (cap.max_x() - inset - ux).max(4.0), val_style.line_height), unit_w, val_style, unit_color, TextAlign::Start);
+            if ux < text_x + text_w {
+                self.paint_unit(ctx, Rect::new(ux, vy, (text_x + text_w - ux).max(4.0), val_style.line_height), unit_w, val_style, unit_color, TextAlign::Start);
             }
         } else {
             let val_r = Rect::new(
-                cap.x + inset,
+                text_x,
                 content_y + (content_h - val_style.line_height) * 0.5,
-                avail_w,
+                text_w,
                 val_style.line_height,
             );
             ctx.declare(val_r)
@@ -1797,66 +1801,41 @@ mod tests {
     }
 
     #[test]
-    fn vertical_brush_slider_readouts_keep_stable_scale_and_baseline_while_scrubbing() {
+    fn brush_slider_readouts_keep_their_size_and_place_while_scrubbing() {
         let theme = CapyTheme::dark_default();
-        let rect = Rect::new(0.0, 0.0, 36.0, 220.0);
-        let geom = BrushSliderGeometry::compute(
-            rect,
-            Axis::Vertical,
-            TileStyle::Small,
-            ToolbarSliderStyle { show_value: true, expand: false },
-            BrushSliderMount::Tile,
-        );
-        let text_runs = |binding: ToolbarNumericBinding, value_text: &str, unit: &str| {
-            let (_, cmds) = capture([120.0, 260.0], |ctx| {
-                BrushWedgeSlider {
-                    binding,
-                    geom,
-                    tile_style: TileStyle::Small,
-                    value_text,
-                    unit,
-                    on_screen: false,
-                    title: "",
-                    bookmarks: &[],
-                    thumb_transform: TransformId::ROOT,
-                    state: Interaction::NONE,
-                    cap_state: Interaction::NONE,
+        for axis in [Axis::Vertical, Axis::Horizontal] {
+            for tile_style in [TileStyle::Small, TileStyle::Medium, TileStyle::Large, TileStyle::MediumLabeled, TileStyle::Labeled] {
+                let rect = if axis == Axis::Vertical { Rect::new(0., 0., tile_style.size()[0], 480.) } else { Rect::new(0., 0., 480., tile_style.size()[1]) };
+                let geom = BrushSliderGeometry::compute(rect, axis, tile_style,
+                    ToolbarSliderStyle { show_value: true, expand: false }, BrushSliderMount::Tile);
+                let readout = |binding: ToolbarNumericBinding, value_text: &str, unit: &str| {
+                    let context = format!("{axis:?} {tile_style:?} {value_text} {unit}");
+                    let (body_width, cmds) = capture([500., 500.], |ctx| {
+                        BrushWedgeSlider {
+                            binding, geom, tile_style, value_text, unit, on_screen: false, title: "", bookmarks: &[],
+                            thumb_transform: TransformId::ROOT, state: Interaction::NONE, cap_state: Interaction::NONE,
+                        }.paint(ctx, &theme);
+                        ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(value_text,
+                            ctk_scene::TextStyle::from(theme.metrics.typography.body).with_tabular_nums(true))).width
+                    });
+                    let runs: Vec<_> = cmds.iter().filter_map(|cmd| match cmd { DrawCmd::TextRun(run) => Some(run), _ => None }).collect();
+                    let [value, unit] = runs[..] else { panic!("{context}: {runs:?}") };
+                    let scale = value.font_size / theme.metrics.typography.body.size;
+                    assert!(value.rect.x >= geom.cap_rect.x && unit.rect.max_x() <= geom.cap_rect.max_x(), "{context} leaves its tile: {runs:?}");
+                    assert!(body_width * scale <= value.rect.width + 0.5, "{context} is cut off: {runs:?}");
+                    [value.font_size, value.rect.y, unit.font_size, unit.rect.y]
+                };
+                let steady = readout(ToolbarNumericBinding::BrushSize, "22.6", "px");
+                for (binding, unit, values) in [
+                    (ToolbarNumericBinding::BrushSize, "px", &["0.5", "9", "21", "99", "100", "999", "1000", "2048", "9999"][..]),
+                    (ToolbarNumericBinding::BrushStrength, "%", &["0", "9", "50", "99", "100"]),
+                ] {
+                    for value in values {
+                        assert_eq!(readout(binding, value, unit), steady, "{axis:?} {tile_style:?} readout jumps at {value} {unit}");
+                    }
                 }
-                .paint(ctx, &theme)
-            });
-            cmds.into_iter()
-                .filter_map(|cmd| match cmd {
-                    DrawCmd::TextRun(run) => Some((run.rect, run.style().font_size, run.text.to_string())),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let size_ref = text_runs(ToolbarNumericBinding::BrushSize, "22.6", "px");
-        assert_eq!(size_ref.len(), 2);
-        for value in ["0.5", "9", "21", "22.6", "99", "100", "999"] {
-            let runs = text_runs(ToolbarNumericBinding::BrushSize, value, "px");
-            assert_eq!(runs.len(), 2, "brush size {value}");
-            assert_eq!(
-                (runs[0].0, runs[0].1, runs[1].0, runs[1].1),
-                (size_ref[0].0, size_ref[0].1, size_ref[1].0, size_ref[1].1),
-                "brush size readout jumped on {value}: {runs:?} vs {size_ref:?}",
-            );
-        }
-
-        let wide = text_runs(ToolbarNumericBinding::BrushSize, "2048", "px");
-        assert_eq!(wide.len(), 2);
-        assert!(wide[0].1 < size_ref[0].1, "4-digit size should still shrink to fit: {wide:?} vs {size_ref:?}");
-        assert!(wide[0].0.x >= geom.cap_rect.x && wide[0].0.max_x() <= geom.cap_rect.max_x());
-
-        for value in ["0", "9", "50", "99", "100"] {
-            let runs = text_runs(ToolbarNumericBinding::BrushStrength, value, "%");
-            assert_eq!(runs.len(), 2, "brush strength {value}");
-            assert_eq!(
-                (runs[0].0, runs[0].1, runs[1].0, runs[1].1),
-                (size_ref[0].0, size_ref[0].1, size_ref[1].0, size_ref[1].1),
-                "brush strength readout differs from brush size on {value}: {runs:?} vs {size_ref:?}",
-            );
+                readout(ToolbarNumericBinding::BrushSize, "10000", "px");
+            }
         }
     }
 

@@ -168,7 +168,7 @@ pub fn toolbar_ui(request: ToolbarUiRequest, localizer: &Localizer) -> Result<se
         ToolbarUiRequest::SliderPlacement { handle, strip, viewport, axis, side } => json!(toolbar_slider_preview_placement(handle, strip, viewport, axis, side)),
         ToolbarUiRequest::SliderReadout { style, axis, control, value } => {
             let text = control.compact_value(value);
-            json!({"value":text, "unit":control.unit, "metrics":toolbar_slider_readout_metrics(style, axis, &text)})
+            json!({"value":text, "unit":control.unit, "metrics":toolbar_slider_readout_metrics(style, axis)})
         }
         ToolbarUiRequest::SliderSpec { control } => {
             json!(control.slider().ok_or("Not a slider")?.numeric())
@@ -213,8 +213,7 @@ fn slider_queries_publish_styled_geometry_and_unit_placement() {
                 let readout = toolbar_ui(ToolbarUiRequest::SliderReadout { style, axis, control: control.clone(), value }, &localizer).unwrap();
                 assert_eq!(readout["value"], control.compact_value(value));
                 assert_eq!(readout["unit"], "px");
-                assert_eq!(readout["metrics"]["units_below"], axis == Axis::Vertical
-                    && (style == TileStyle::Small || (style == TileStyle::Medium && value >= 100.)));
+                assert_eq!(readout["metrics"]["units_below"], axis == Axis::Vertical && matches!(style, TileStyle::Small | TileStyle::Medium));
             }
             let slider_style = ToolbarSliderStyle { show_value: true, expand: true };
             let bounds = toolbar_ui(ToolbarUiRequest::SliderLayout { width: 400., height: 400., axis, style, slider_style, grip: true }, &localizer).unwrap();

@@ -48,12 +48,13 @@ a number and its unit above a vertical track, or before a horizontal track.
 The readout appears only when the slider is at least four tiles long along its
 track axis. Shorter sliders give that space back to the track without changing
 Show value; the readout returns when the slider grows.
-Small vertical sliders put `px`, the Size on screen icon or `%` below the number. Medium vertical sliders
-also stack the unit when the value has three or more digits; shorter values and
-other presentations keep them together on one line. The standard font size is
+Small and Medium vertical sliders put `px`, the Size on screen icon or `%` below the
+number; other presentations keep them together on one line. The standard font size is
 retained whenever it fits.
-Numbers and units shrink together only as needed, using native glyph measurements,
-with a 6-pixel content inset and the shared compound gap between them. Small and
+Numbers and units share one size and position for every value a slider can reach,
+so Size and Strength match and nothing moves during a drag. That size fits `00.0`
+in a 6-pixel content inset, with the shared compound gap before the unit; longer
+numbers use part of the inset. Small and
 Medium vertical headers reserve two control rows; horizontal headers reserve enough
 width for the value and unit. Both sliders present the value directly, without a tip preview, extra
 graphic, color or text shadow. The headers use the toolbar's existing surface
