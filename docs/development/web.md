@@ -56,8 +56,8 @@ alone or beside other tabs stays closed and is swept (`--site=DIR` reuses a buil
 `node apps/layer-web-gpu/smoke/gallery-open-smoke.mjs` (`--site=DIR` reuses a built site) opens a starter painting cold and warm and checks that every frame after the preview lands stays within a few levels of the canvas, so the hand-over shows no wash;
 `node apps/layer-web-gpu/smoke/launch-view-smoke.mjs` (`--site=DIR` reuses a built site) checks that the canvas and the gallery are saved as the last view, that reloading from the gallery paints the splash in the gallery colours and shows no canvas frame, and that reloading from a drawing reopens it;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
-Chromium and checks that a worker encoded its tiles and that Transform shows it
-at 50% zoom, opens on it and applies a flip;
+Chromium and checks that a worker encoded its tiles, that Transform shows it
+at 50% zoom, opens on it and applies a flip, and that dropped textures are destroyed;
 `node apps/layer-web-gpu/smoke/watercolor-shader-smoke.mjs` validates the composed Watercolor WGSL module at 4 px and 8 px in WebGPU/Tint;
 `cargo test -p layer-render-wgpu --lib wgsl_parenthesizes` checks every renderer WGSL file for shifts and bitwise operators that browsers require in parentheses and native wgpu accepts without;
 `node apps/layer-web-gpu/smoke/watercolor-wet-flow-smoke.mjs` (`--site=DIR` reuses a built site) lifts a moving Watercolor stroke and checks that wet flow keeps scheduling frames and presenting without cursor input;

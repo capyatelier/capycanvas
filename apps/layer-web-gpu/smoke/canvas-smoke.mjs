@@ -51,15 +51,38 @@ try {
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
   await cdp.call('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true});
+  await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source: `window.textures = {destroyed: 0, collected: []};
+    const {createTexture} = GPUDevice.prototype, {destroy} = GPUTexture.prototype, live = new WeakMap();
+    const registry = new FinalizationRegistry(texture => { if (!texture.destroyed) window.textures.collected.push(texture.label); });
+    GPUDevice.prototype.createTexture = function (descriptor) {
+      const texture = createTexture.call(this, descriptor), record = {label: descriptor.label, destroyed: false};
+      live.set(texture, record); registry.register(texture, record);
+      return texture;
+    };
+    GPUTexture.prototype.destroy = function () {
+      const record = live.get(this);
+      if (record && !record.destroyed) { record.destroyed = true; window.textures.destroyed += 1; }
+      return destroy.call(this);
+    };
+    window.sweeps = new FinalizationRegistry(() => { window.swept = true; });`});
   const loaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   const {changed, chunkTiles} = await cdp.evaluate('window.smoke');
+  await cdp.evaluate('window.sweeps.register({}, 0)');
+  for (let sweep = 0; sweep < 20 && !await cdp.evaluate('window.swept'); sweep++) {
+    await cdp.call('HeapProfiler.collectGarbage');
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  const {destroyed, collected} = await cdp.evaluate('window.textures');
   assert.deepEqual(cdp.errors, []);
+  assert.ok(await cdp.evaluate('window.swept'), 'the browser collected its garbage');
+  assert.ok(destroyed > 0, 'the canvases destroyed their textures');
+  assert.deepEqual(collected, [], 'every dropped texture was destroyed before the browser collected it');
   assert.ok(changed > 100, `the stroke changed ${changed} canvas pixels`);
   assert.equal(chunkTiles, 2, `the chunk comparison test captured ${chunkTiles} tiles`);
   assert.ok(workers.includes('capy-raster-encode'), `raster tiles were encoded in a worker (workers: ${workers.join(', ') || 'none'})`);
-  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles; Transform flipped it; ${chunkTiles}-tile chunk with comparison tail matched known pattern bytes`);
+  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles; Transform flipped it; ${chunkTiles}-tile chunk with comparison tail matched known pattern bytes; ${destroyed} dropped textures were destroyed`);
 } finally {
   await cdp.close();
   server.close();

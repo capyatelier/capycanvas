@@ -1,0 +1,239 @@
+diff --git a/vendor/wgpu/src/backend/webgpu.rs b/vendor/wgpu/src/backend/webgpu.rs
+index 96d1e65d41..295367b97b 100644
+--- a/vendor/wgpu/src/backend/webgpu.rs
++++ b/vendor/wgpu/src/backend/webgpu.rs
+@@ -96,10 +96,5 @@ pub type DropCallback = Box<dyn FnOnce() + 'static>;
+ 
+-pub(crate) struct DropGuard {
+-    callback: Option<DropCallback>,
+-}
+-
+-impl DropGuard {
+-    fn new(callback: Option<DropCallback>) -> Self {
+-        Self { callback }
+-    }
++pub(crate) enum DropGuard {
++    Owned(webgpu_sys::GpuTexture),
++    External(Option<DropCallback>),
+ }
+@@ -108,4 +103,9 @@ impl Drop for DropGuard {
+     fn drop(&mut self) {
+-        if let Some(cb) = self.callback.take() {
+-            cb();
++        match self {
++            Self::Owned(texture) => texture.destroy(),
++            Self::External(callback) => {
++                if let Some(cb) = callback.take() {
++                    cb();
++                }
++            }
+         }
+@@ -114,2 +114,4 @@ impl Drop for DropGuard {
+ 
++type TextureGuards = Rc<RefCell<Vec<Rc<DropGuard>>>>;
++
+ impl fmt::Debug for DropGuard {
+@@ -660,2 +662,6 @@ fn map_buffer_copy_view(
+ 
++fn texture_guard(view: &crate::TextureView) -> Option<Rc<DropGuard>> {
++    view.texture.inner.as_webgpu().drop_guard.clone()
++}
++
+ fn map_texture_copy_view(
+@@ -1297,2 +1303,3 @@ pub struct WebBindGroup {
+     pub(crate) inner: webgpu_sys::GpuBindGroup,
++    textures: Rc<[Rc<DropGuard>]>,
+     /// Unique identifier for this BindGroup.
+@@ -1388,10 +1395,12 @@ pub struct WebTexture {
+     ///
+-    /// - `None` means wgpu owns the handle: [`Self::destroy`] forwards to
+-    ///   `GpuTexture.destroy()`. (This is the case for textures created via
+-    ///   `device.createTexture` or `surface.getCurrentTexture`.)
+-    /// - `Some(_)` means the handle is externally owned (wrapped via
++    /// - `None` means the canvas owns the handle returned by
++    ///   `surface.getCurrentTexture`: [`Self::destroy`] forwards to
++    ///   `GpuTexture.destroy()` and dropping it does nothing.
++    /// - `Owned` means wgpu created the texture. It is destroyed when the
++    ///   last texture, view, bind group or unsubmitted command buffer that
++    ///   refers to it is dropped, instead of when the browser collects it.
++    /// - `External` means the handle is externally owned (wrapped via
+     ///   [`WebDevice::wrap_external_texture`]). `destroy()` is a no-op, and
+-    ///   the wrapped [`DropCallback`], if any, fires when the last clone of
+-    ///   this `WebTexture` is dropped, signalling that wgpu is done with the
+-    ///   handle.
++    ///   the wrapped [`DropCallback`], if any, fires at that same point,
++    ///   signalling that wgpu is done with the handle.
+     drop_guard: Option<Rc<DropGuard>>,
+@@ -1456,2 +1465,3 @@ pub struct WebCommandEncoder {
+     pub(crate) inner: webgpu_sys::GpuCommandEncoder,
++    textures: TextureGuards,
+     /// Unique identifier for this CommandEncoder.
+@@ -1463,2 +1473,3 @@ pub struct WebComputePassEncoder {
+     pub(crate) inner: webgpu_sys::GpuComputePassEncoder,
++    textures: TextureGuards,
+     /// Unique identifier for this ComputePassEncoder.
+@@ -1470,2 +1481,3 @@ pub struct WebRenderPassEncoder {
+     pub(crate) inner: webgpu_sys::GpuRenderPassEncoder,
++    textures: TextureGuards,
+     /// Unique identifier for this RenderPassEncoder.
+@@ -1477,2 +1489,3 @@ pub struct WebCommandBuffer {
+     pub(crate) inner: webgpu_sys::GpuCommandBuffer,
++    _textures: Vec<Rc<DropGuard>>,
+     /// Unique identifier for this CommandBuffer.
+@@ -1484,2 +1497,3 @@ pub struct WebRenderBundleEncoder {
+     pub(crate) inner: webgpu_sys::GpuRenderBundleEncoder,
++    textures: Vec<Rc<DropGuard>>,
+     /// Unique identifier for this RenderBundleEncoder.
+@@ -1491,2 +1505,3 @@ pub struct WebRenderBundle {
+     pub(crate) inner: webgpu_sys::GpuRenderBundle,
++    textures: Rc<[Rc<DropGuard>]>,
+     /// Unique identifier for this RenderBundle.
+@@ -2065,3 +2080,3 @@ impl WebDevice {
+             inner: texture,
+-            drop_guard: Some(Rc::new(DropGuard::new(drop_callback))),
++            drop_guard: Some(Rc::new(DropGuard::External(drop_callback))),
+             ident: crate::cmp::Identifier::create(),
+@@ -2443,2 +2458,10 @@ impl dispatch::DeviceInterface for WebDevice {
+         let bind_group = self.inner.create_bind_group(&mapped_desc);
++        let textures = desc
++            .entries
++            .iter()
++            .filter_map(|binding| match binding.resource {
++                crate::BindingResource::TextureView(view) => texture_guard(view),
++                _ => None,
++            })
++            .collect();
+ 
+@@ -2446,2 +2469,3 @@ impl dispatch::DeviceInterface for WebDevice {
+             inner: bind_group,
++            textures,
+             ident: crate::cmp::Identifier::create(),
+@@ -2559,4 +2583,4 @@ impl dispatch::DeviceInterface for WebDevice {
+         WebTexture {
++            drop_guard: Some(Rc::new(DropGuard::Owned(texture.clone()))),
+             inner: texture,
+-            drop_guard: None,
+             ident: crate::cmp::Identifier::create(),
+@@ -2648,2 +2672,3 @@ impl dispatch::DeviceInterface for WebDevice {
+             inner: command_encoder,
++            textures: TextureGuards::default(),
+             ident: crate::cmp::Identifier::create(),
+@@ -2687,2 +2712,3 @@ impl dispatch::DeviceInterface for WebDevice {
+             inner: render_bundle_encoder,
++            textures: Vec::new(),
+             ident: crate::cmp::Identifier::create(),
+@@ -3089,3 +3115,3 @@ impl dispatch::TextureInterface for WebTexture {
+     fn destroy(&self) {
+-        if self.drop_guard.is_none() {
++        if !matches!(self.drop_guard.as_deref(), Some(DropGuard::External(_))) {
+             self.inner.destroy();
+@@ -3096,4 +3122,5 @@ impl Drop for WebTexture {
+     fn drop(&mut self) {
+-        // The drop callback for external textures is fired by `DropGuard`'s
+-        // own `Drop` impl when the last `Rc<DropGuard>` clone is released.
++        // Owned textures are destroyed, and the drop callback for external
++        // textures is fired, by `DropGuard`'s own `Drop` impl when the last
++        // `Rc<DropGuard>` clone is released.
+     }
+@@ -3186,2 +3213,14 @@ impl Drop for WebComputePipeline {
+ 
++impl WebCommandEncoder {
++    fn map_texture_copy_view(
++        &self,
++        view: crate::TexelCopyTextureInfo<'_>,
++    ) -> webgpu_sys::GpuTexelCopyTextureInfo {
++        self.textures
++            .borrow_mut()
++            .extend(view.texture.inner.as_webgpu().drop_guard.clone());
++        map_texture_copy_view(view)
++    }
++}
++
+ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+@@ -3229,3 +3268,3 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+                 &map_buffer_copy_view(source),
+-                &map_texture_copy_view(destination),
++                &self.map_texture_copy_view(destination),
+                 &map_extent_3d(copy_size),
+@@ -3243,3 +3282,3 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+             .copy_texture_to_buffer_with_gpu_extent_3d_dict(
+-                &map_texture_copy_view(source),
++                &self.map_texture_copy_view(source),
+                 &map_buffer_copy_view(destination),
+@@ -3258,4 +3297,4 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+             .copy_texture_to_texture_with_gpu_extent_3d_dict(
+-                &map_texture_copy_view(source),
+-                &map_texture_copy_view(destination),
++                &self.map_texture_copy_view(source),
++                &self.map_texture_copy_view(destination),
+                 &map_extent_3d(copy_size),
+@@ -3290,2 +3329,3 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+             inner: compute_pass,
++            textures: self.textures.clone(),
+             ident: crate::cmp::Identifier::create(),
+@@ -3405,2 +3445,11 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+         let render_pass = self.inner.begin_render_pass(&mapped_desc).unwrap();
++        self.textures.borrow_mut().extend(
++            desc.color_attachments
++                .iter()
++                .flatten()
++                .flat_map(|ca| [Some(ca.view), ca.resolve_target])
++                .chain([desc.depth_stencil_attachment.as_ref().map(|dsa| dsa.view)])
++                .flatten()
++                .filter_map(texture_guard),
++        );
+ 
+@@ -3408,2 +3457,3 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+             inner: render_pass,
++            textures: self.textures.clone(),
+             ident: crate::cmp::Identifier::create(),
+@@ -3426,2 +3476,3 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
+             inner: buffer,
++            _textures: self.textures.take(),
+             ident: crate::cmp::Identifier::create(),
+@@ -3553,3 +3604,9 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
+     ) {
+-        let bind_group = bind_group.map(|bind_group| &bind_group.as_webgpu().inner);
++        let bind_group = bind_group.map(|bind_group| {
++            let bind_group = bind_group.as_webgpu();
++            self.textures
++                .borrow_mut()
++                .extend_from_slice(&bind_group.textures);
++            &bind_group.inner
++        });
+ 
+@@ -3649,3 +3706,9 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
+     ) {
+-        let bind_group = bind_group.map(|bind_group| &bind_group.as_webgpu().inner);
++        let bind_group = bind_group.map(|bind_group| {
++            let bind_group = bind_group.as_webgpu();
++            self.textures
++                .borrow_mut()
++                .extend_from_slice(&bind_group.textures);
++            &bind_group.inner
++        });
+ 
+@@ -3910,3 +3973,9 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
+         let mapped = render_bundles
+-            .map(|bundle| bundle.as_webgpu().inner.clone())
++            .map(|bundle| {
++                let bundle = bundle.as_webgpu();
++                self.textures
++                    .borrow_mut()
++                    .extend_from_slice(&bundle.textures);
++                bundle.inner.clone()
++            })
+             .collect::<Vec<webgpu_sys::GpuRenderBundle>>();
+@@ -3940,3 +4009,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
+     ) {
+-        let bind_group = bind_group.map(|bind_group| &bind_group.as_webgpu().inner);
++        let bind_group = bind_group.map(|bind_group| {
++            let bind_group = bind_group.as_webgpu();
++            self.textures.extend_from_slice(&bind_group.textures);
++            &bind_group.inner
++        });
+ 
+@@ -4062,2 +4135,3 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
+             inner: bundle,
++            textures: self.textures.as_slice().into(),
+             ident: crate::cmp::Identifier::create(),
