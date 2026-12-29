@@ -3212,10 +3212,12 @@ mod tests {
         let (notify,notified)=mpsc::channel();
         host.set_wake(Arc::new(move || {let _=notify.send(());}));
         let gpu=host.session.engine().backend().0.as_ref().unwrap();
+        let held=gpu.hold_compiles();
         let mut presenter=layer_render_wgpu::ViewportPresenter::for_surface(gpu,
             wgpu::TextureFormat::Bgra8UnormSrgb,layer_render_wgpu::SdrSurfaceColor::Srgb).unwrap();
         assert!(!host.prepare_canvas_presentation(&presenter));
         assert!(host.dirty);
+        drop(held);
         notified.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         assert!(host.poll_preparation()==layer_render::FrameDemand::Work);
         let gpu=host.session.engine().backend().0.as_ref().unwrap();
