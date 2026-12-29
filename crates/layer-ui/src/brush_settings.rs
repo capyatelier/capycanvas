@@ -3180,13 +3180,8 @@ pub(crate) fn view(
         } else {
             about(id)
         });
-        let note = if id == tool_settings::COLOR_MIXING && works {
-            localizer.text(tool_settings::color_mixing_help(input.brush.wet_mix.mix_space))
-        } else if works && let Some(msg) = tool_settings::grain_choice_note(id, brush) {
-            localizer.text(msg)
-        } else {
-            Arc::from("")
-        };
+        let note = works.then(|| tool_settings::mixing_choice_note(id, brush).or_else(|| tool_settings::grain_choice_note(id, brush))).flatten()
+            .map_or_else(|| Arc::from(""), |note| localizer.text(note));
         target.choices.push(BrushSettingsChoice {
             option: option.clone(),
             description,
@@ -3993,6 +3988,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "charge" => &["load", "paint load"],
         "attack" => &["pressure mix", "wet mix"],
         "blur" => &["soften", "wet blur"],
+        tool_settings::PICKUP => &["clip studio", "average", "one color", "smear"],
         tool_settings::COLOR_MIXING => &["paint", "pigment", "kubelka", "munk", "spectral", "oklab", "linear", "gamma", "classic", "mix"],
         id if PictureColorTarget::for_setting(id).is_some() => &["picture", "color", "colors", "colour"],
         _ => &[],

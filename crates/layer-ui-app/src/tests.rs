@@ -14474,6 +14474,46 @@ fn second_tip_modes_a_brush_cannot_use_say_why_in_the_mode_menu() {
     assert_eq!(rows, expected);
 }
 
+#[test]
+fn each_pickup_choice_shows_its_picture_and_its_name() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WetRound as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Mixing } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let key = crate::TileImage::BrushModes.key("mix_as_one");
+    let waiting = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    assert!(waiting.panels.requested_tile_images.iter().any(|request| request.key() == key), "the bar asks for its pictures");
+    let sheet = crate::TextureNamespace::TileImage.texture(12);
+    host.set_tile_image(key, sheet);
+    for action in waiting.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
+    let opened = dialog_spring_ns(true) + 1_000_000;
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), opened);
+    let pictures: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::Image { texture_id, rect, uv, tint, transform, .. } if *texture_id == sheet => Some((world_rect_of_cmd(&built.scene, *rect, *transform), *uv, *tint)),
+        _ => None,
+    }).collect();
+    assert_eq!(pictures.len(), 2);
+    assert!(pictures[0].1 != pictures[1].1 && pictures[0].2 == pictures[1].2 && pictures[0].2 != [1.0; 4], "one ink, two pictures: {pictures:?}");
+    for (index, label) in ["Across the tip", "One color"].into_iter().enumerate() {
+        let button = node_bounds(&host, dialog_node(DialogItem::Brush(B::Choice("mix_as_one")), T::Option(index)));
+        let picture = pictures[index].0;
+        assert!(picture.x >= button.x && picture.max_x() < button.max_x() && picture.y >= button.y && picture.max_y() <= button.max_y(), "{label}: {picture:?} in {button:?}");
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if &*run.text == label)), "{label}");
+    }
+    let chosen = click_actions(&mut host, dialog_node(DialogItem::Brush(B::Choice("mix_as_one")), T::Option(1)), opened + 1);
+    for action in chosen { session.dispatch(action).unwrap(); }
+    assert!(snap_from(&mut session, Some(&snap), 4).brush_settings.as_ref().unwrap().choice("mix_as_one").unwrap().note.contains("one mixed color"));
+}
+
 fn fading_over(built: &crate::BuiltScene, area: ctk_scene::Rect) -> bool {
     let scene = &built.scene;
     scene.display_list.commands.iter().any(|cmd| {

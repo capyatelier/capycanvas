@@ -10717,12 +10717,15 @@ fn wet_stamp_over_base(base: Dab, style: DabStyle, dabs: &[Dab]) -> Vec<[f32; 4]
 }
 
 fn wet_stamp_over_layer(base_style: DabStyle, base: Dab, style: DabStyle, dabs: &[Dab]) -> Vec<[f32; 4]> {
+    wet_stamp_with(&mut WgpuRasterizer::new_native_headless(Default::default()).unwrap(), base_style, base, style, dabs)
+}
+
+fn wet_stamp_with(r: &mut WgpuRasterizer, base_style: DabStyle, base: Dab, style: DabStyle, dabs: &[Dab]) -> Vec<[f32; 4]> {
     let extent = [128u32, 64u32];
     let doc = paint_document(extent, "wet-over-base");
     let tid = target(&doc);
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     submit_settled(
-        &mut r,
+        r,
         FramePacket {
             reset_layers: true,
             dabs: &[base],
@@ -10731,14 +10734,14 @@ fn wet_stamp_over_layer(base_style: DabStyle, base: Dab, style: DabStyle, dabs: 
         },
     );
     submit_settled(
-        &mut r,
+        r,
         FramePacket {
             dabs,
             dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
             ..packet(doc.scene(), extent)
         },
     );
-    canonical_pixels(&mut r)
+    canonical_pixels(r)
 }
 
 fn wet_test_brush(wet_mix: layer_core::BrushWetMix, accumulation: BrushAccumulation) -> layer_core::BrushSnapshot {
@@ -10896,6 +10899,43 @@ fn a_colourless_wet_stamp_fills_keeps_or_smears_clear_areas_as_chosen() {
     let cleared = [WetTransparency::Fill, WetTransparency::Keep, WetTransparency::Smear].map(|t| alpha(t, &into_clear, 72));
     assert!(painted[0] > 0.99 && painted[1] > 0.99 && painted[2] < 0.7, "dragging clear into paint thins it only with Smear: {painted:?}");
     assert!(cleared[0] > 0.3 && cleared[1] < 0.01 && cleared[2] > 0.3, "dragging paint into clear fills it unless Keep: {cleared:?}");
+}
+
+#[test]
+fn one_color_paints_the_same_whatever_the_brush_keeps_for_separate_colors() {
+    use layer_core::{BrushWetMix, WetTransparency};
+    type Edit = fn(&mut layer_core::BrushSnapshot);
+    let cases: [(&str, Edit); 3] = [
+        ("second tip", |brush| brush.second_brush = Some(layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Multiply, ..Default::default() })),
+        ("multiply", |brush| brush.rendering.blend_mode = BrushBlendMode::Multiply),
+        ("wet edge", |brush| {
+            brush.rendering.wet_edge = 1.0;
+            brush.stabilization.filter = layer_core::InputFilter::Ordered;
+        }),
+    ];
+    let clear = make_dab([64.0, 32.0], 64.0, [0.0, 0.0, 0.0, 1.0], 0.0, 1.0);
+    let ground = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut different = Vec::new();
+    for (label, edit) in cases {
+        let mut paint = |kept: BrushWetMix| {
+            let mut brush = wet_test_brush(Default::default(), BrushAccumulation::Flow);
+            brush.wet_mix = BrushWetMix { charge: 0.5, dilution: 0.2, pull: 0.5, mix_as_one: true, ..kept };
+            edit(&mut brush);
+            let mut dabs: Vec<Dab> = wet_drag(40..92, 0.5, 0.5).into_iter()
+                .map(|dab| Dab { dilution: 0.2, color_rgba_linear: [0.1, 0.2, 0.6, 1.0], ..dab }).collect();
+            if brush.second_brush.is_some() { dabs.push(second_hit(64.0, 32.0, 40.0)); }
+            wet_stamp_with(&mut r, ground.clone(), clear, DabStyle::for_brush(&brush, StrokeTool::Brush), &dabs)
+        };
+        let plain = paint(BrushWetMix::default());
+        let middle = plain[32 * 128 + 64];
+        assert!(middle[3] > 0.3, "{label} paints a clear layer: {middle:?}");
+        for transparency in [WetTransparency::Keep, WetTransparency::Smear] {
+            let kept = paint(BrushWetMix { transparency, blur: 0.5, average: 0.5, over_paint: 0.5, ..Default::default() });
+            if kept != plain { different.push((label, transparency, kept[32 * 128 + 64], middle)); }
+        }
+    }
+    assert!(different.is_empty(), "{different:?}");
 }
 
 fn wet_drag(xs: std::ops::Range<u32>, pull: f32, deposit: f32) -> Vec<Dab> {

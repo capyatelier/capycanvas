@@ -36,18 +36,19 @@ pub struct FormPart<I> { pub item: I, pub target: FormTarget }
 
 pub struct FormOption<'a> { pub label: &'a str, pub face: OptionFace, pub selected: bool, pub enabled: bool }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionFace { Label, Icon(&'static str), IconLabel(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OptionFace { Label, Icon(&'static str), IconLabel(&'static str), Picture(FormPicture) }
 
 impl OptionFace {
-    fn icon(self) -> Option<&'static str> { match self { Self::Label => None, Self::Icon(icon) | Self::IconLabel(icon) => Some(icon) } }
+    fn icon(self) -> Option<&'static str> { match self { Self::Label | Self::Picture(_) => None, Self::Icon(icon) | Self::IconLabel(icon) => Some(icon) } }
     fn labeled(self) -> bool { !matches!(self, Self::Icon(_)) }
 }
 
 fn swatch_reveal_key(id: &impl Hash) -> u64 { hash_key(("swatch-editor", id)) }
 
 fn option_width(option: &FormOption<'_>, labeled: f32, icon: f32, theme: &CapyTheme) -> f32 {
-    match option.face { OptionFace::Label => labeled, OptionFace::Icon(_) => icon, OptionFace::IconLabel(_) => labeled + theme.metrics.icon.md + 4.0 }
+    match option.face { OptionFace::Label => labeled, OptionFace::Icon(_) => icon, OptionFace::IconLabel(_) => labeled + theme.metrics.icon.md + 4.0,
+        OptionFace::Picture(_) => labeled + FormPicture::SIZE[0] + FormPicture::GAP }
 }
 
 pub struct FormAction<'a> { pub label: &'a str, pub icon: &'static str, pub text: bool, pub flat: bool, pub enabled: bool }
@@ -235,7 +236,7 @@ pub struct FormEntry<'a> {
     pub action: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormPicture { pub key: u64, pub texture: Option<u64>, pub uv: Option<[f32; 4]> }
 
 impl FormPicture {
@@ -2013,11 +2014,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Options(options) => {
                 if m.brush_column {
                     let mut widths: Vec<f32> = options.iter().map(|o| {
-                        let tw = ctx.measure_text(o.label, m.label, None).width.ceil();
+                        let text = if matches!(o.face, OptionFace::Picture(_)) { theme.metrics.typography.header } else { m.label };
+                        let tw = ctx.measure_text(o.label, text, None).width.ceil();
                         option_width(o, tw + BRUSH_SEGMENT_PAD_X * 2.0, m.control, theme)
                     }).collect();
                     let sum: f32 = widths.iter().sum();
-                    if sum > control.width && sum > 0.0 {
+                    let roomy = sum <= control.width;
+                    if !roomy && sum > 0.0 {
                         let scale = control.width / sum;
                         for w in &mut widths { *w = (*w * scale).max(16.0); }
                     }
@@ -2036,10 +2039,17 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             node.set_toggled(toggled(option.selected));
                             node
                         });
-                        items.push(SegmentedItem { label: option.face.labeled().then_some(option.label), icon: option.face.icon(), selected: option.selected, state });
+                        let picture = if let OptionFace::Picture(picture) = option.face && roomy { Some(picture) } else { None };
+                        if let Some(FormPicture { key, texture: None, .. }) = picture && let Some(missing) = binding.missing_images.as_deref_mut() { missing.push(key); }
+                        items.push(SegmentedItem { label: (option.face.labeled() && picture.is_none()).then_some(option.label), icon: option.face.icon(), selected: option.selected, state });
                     }
                     SegmentedControl { class: CapySegmented::Linked, rect: seg_rect, items: &items }
-                        .paint_widths(ctx, theme, SegmentedOptions { linked: true, vertical: false }, &widths, |_, _, _| {});
+                        .paint_widths(ctx, theme, SegmentedOptions { linked: true, vertical: false }, &widths, |index, cell, ctx| {
+                            let (OptionFace::Picture(picture), None) = (options[index].face, items[index].label) else { return };
+                            let style = ctk::SegmentedCatalog::segmented_style(theme, CapySegmented::Linked, ctx.tone, items[index].state.with(ctk::Interaction::SELECTED, items[index].selected));
+                            let text = Rect::new(cell.x + BRUSH_SEGMENT_PAD_X, cell.y + (cell.height - style.text.line_height) * 0.5, cell.width - BRUSH_SEGMENT_PAD_X * 2.0, style.text.line_height);
+                            paint_pictured_label(ctx, &picture, options[index].label, cell, text, style.text, style.text_color);
+                        });
                 } else {
                     let (control, class) = if m.boxed || m.panel { (control, CapySegmented::Linked) } else {
                         (Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height), CapySegmented::Well)
@@ -3119,17 +3129,21 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
 }
 
 fn paint_picture_menu<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, class: CapyMenuButton, rect: Rect, label: &str, picture: &FormPicture, state: ctk::Interaction) {
-    let Some(uv) = picture.uv else {
+    if picture.uv.is_none() {
         MenuButton { class, rect, icon: None, label, state }.paint(ctx, theme);
         return;
-    };
+    }
     let style = theme.menu_button_style(class, ctx.tone, state);
     let layout = MenuButton { class, rect, icon: None, label: "", state }.paint(ctx, theme);
+    paint_pictured_label(ctx, picture, label, rect, layout.text_rect, style.text, style.text_color);
+}
+
+fn paint_pictured_label<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, picture: &FormPicture, label: &str, button: Rect, area: Rect, text: TypeStyle, ink: Color) {
     let [width, height] = FormPicture::SIZE;
-    let image = Rect::new(layout.text_rect.x, rect.y + ((rect.height - height) * 0.5).round(), width, height);
-    if let Some(texture) = picture.texture { ctx.declare(image).image(texture, uv, style.text_color).finish(); }
+    let image = Rect::new(area.x, button.y + ((button.height - height) * 0.5).round(), width, height);
+    if let (Some(texture), Some(uv)) = (picture.texture, picture.uv) { ctx.declare(image).image(texture, uv, ink).finish(); }
     let x = image.max_x() + FormPicture::GAP;
-    ctx.declare(Rect { x, width: (layout.text_rect.max_x() - x).max(0.0), ..layout.text_rect }).text(label, style.text, style.text_color, TextAlign::Start)
+    ctx.declare(Rect { x, width: (area.max_x() - x).max(0.0), ..area }).text(label, text, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
 }
 

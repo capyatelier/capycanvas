@@ -6476,12 +6476,15 @@ fn clip_studio_untextured_normal_blend_maps_to_mix_as_one_and_exclusions_keep_le
     assert_eq!((eligible.wet_mix.over_paint, eligible.wet_mix.blur, eligible.wet_mix.average), (0.0, 0.0, 0.0));
     assert_eq!(eligible_rec.main.settings.get("mix_as_one"), Some(&layer_core::recipe::table::Value::Switch(true)));
 
-    let (_, dropped_tex) = import_case(
+    let (dropped_tex_rec, dropped_tex) = import_case(
         ", TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureForPlot INTEGER",
         vec![SqlValue::Blob(tex_ref.clone()), SqlValue::Int(4), SqlValue::Real(20.0), SqlValue::Int(0)],
         true,
     );
     assert!(dropped_tex.wet_mix.mix_as_one && dropped_tex.grain.is_none());
+    for recipe in [&eligible_rec, &dropped_tex_rec] {
+        for key in ["over_paint", "blur", "average_pickup", "wet_transparency"] { assert!(!recipe.main.settings.contains_key(key), "{key}"); }
+    }
 
     let zero_amount_db = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("ZeroAmount".into()), SqlValue::Int(1)]]),

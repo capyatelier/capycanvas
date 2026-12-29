@@ -1768,6 +1768,11 @@ impl BrushWetMix {
         if spacing > 0.06 && spacing <= 0.35 { (spacing / 0.05).ceil().clamp(1.0, 4.0) as usize } else { 1 }
     }
 
+    pub fn in_effect(self) -> Self {
+        if !self.mix_as_one { return self; }
+        Self { blur: 0.0, average: 0.0, over_paint: 0.0, transparency: WetTransparency::Fill, ..self }
+    }
+
     pub fn lays_paint(&self) -> bool {
         self.transparency == WetTransparency::Fill
             && (self.driven || (self.charge > 0.0 || self.mix_as_one) && (self.dilution < 1.0 || self.wetness_jitter > 0.0))
@@ -2261,7 +2266,7 @@ impl BrushSnapshot {
     }
 
     pub fn blends_wet_at_stroke(&self) -> bool {
-        self.mixes_stamp_paint() && self.wet_mix.blends_at_stroke(self.rendering.blend_mode)
+        self.mixes_stamp_paint() && self.wet_mix.in_effect().blends_at_stroke(self.rendering.blend_mode)
     }
 
     pub fn random_tip_turn(&self) -> f32 {

@@ -132,10 +132,11 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   image sets how often it is picked. The frequencies are saved with the images
   (`weights` in `SavedBrushTip::Images`). A list that is missing or can't be read
   means the brush's own frequencies, 100 % for most brushes.
-- **Mode pictures.** The Mode menus of Texture and Second tip show what each mode
-  paints (`BrushModePicture`), drawn once on the owner's worker with the formulas
-  the renderer's tests hold the shaders to (`GrainBlendMode::apply`,
-  `SecondBrushJoin::combine`). Contact and Two colors are approximations.
+- **Mode pictures.** The Mode menus of Texture and Second tip and the Pickup bar
+  of Mixing show what each choice paints (`BrushModePicture`), drawn once on the
+  owner's worker with the formulas the renderer's tests hold the shaders to
+  (`GrainBlendMode::apply`, `SecondBrushJoin::combine`). Contact, Two colors and
+  Pickup are approximations.
 - **Color and Dynamics.** Color rows include a colour button for the second
   colour.
   The Dynamics page (`pen`) lists each input in use as a collapsible heading
@@ -226,6 +227,11 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   from Procreate keep `wet_edge` and `burnt_edge`, which follow Procreate's
   curves, and show both.
   Pressure smoothing appears on brushes using the ordered input filter.
+- **Pickup.** Mixing starts with the choice whether each part of the tip picks up
+  its own color or the whole tip one mixed color (saved as `mix_as_one`). One
+  color dims Transparency, Blur, Covering power and Average pickup; the brush
+  and its recipe keep their values, and `BrushWetMix::in_effect` leaves them out
+  of the stroke.
 - **Color mixing.** Mixing offers a four-button icon radio bar — Pigment
   (Kubelka–Munk), Oklab, Linear light and Gamma-encoded RGB — with each button's
   full name in its tooltip, a reset dot when changed from the brush's default,

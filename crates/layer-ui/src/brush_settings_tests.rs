@@ -1480,6 +1480,7 @@ fn style_only_setting(id: &str) -> bool {
             | "pressure_refill"
             | "color_mixing"
             | "wet_transparency"
+            | "mix_as_one"
             | "second_strength"
             | "spread"
             | "streaks"
@@ -4360,6 +4361,7 @@ fn a_dimmed_setting_names_its_cause_and_the_way_out() {
     let reason = |id: &str, brush: &layer_core::BrushSnapshot| crate::tool_settings::blocked(id, brush).map(|blocked| blocked.text(&english).to_string());
     let plain = paint(&|_| ());
     let mixing = crate::tool_settings::edit_value(&plain, "pull", 0.5).unwrap();
+    let one_color = ["wet_transparency", "mix_as_one"].iter().fold(mixing.clone(), |brush, id| crate::tool_settings::edit_value(&brush, id, 1.0).unwrap());
     let scattered = crate::tool_settings::edit_value(&plain, "scatter_along", 0.5).unwrap();
     let pictured = layer_core::default_brush(DefaultBrushPreset::HogFlat);
     let contact = grain(GrainPlacement::CanvasFixed, GrainBlendMode::Contact);
@@ -4377,6 +4379,10 @@ fn a_dimmed_setting_names_its_cause_and_the_way_out() {
         ("charge_depletion", &mixing, None),
         ("wet_transparency", &plain, Some("Works when Color pickup or Dilution is above 0 %")),
         ("wet_transparency", &mixing, None),
+        ("mix_as_one", &plain, Some("Works when Color pickup or Dilution is above 0 %")),
+        ("mix_as_one", &mixing, None),
+        ("blur", &one_color, Some("Works when Pickup is Across the tip")),
+        ("wet_edge", &one_color, None),
         ("squash_direction", &paint(&|brush| brush.aspect = 1.0), Some("Works when Roundness is below 100 %")),
         ("squash_direction", &paint(&|brush| brush.aspect = 0.5), None),
         ("taper", &plain, None),
@@ -5818,52 +5824,121 @@ fn color_mixing_and_taper_in_brush_settings_can_be_used_right_after_a_brush_swit
     }
 }
 
-#[test]
-fn mix_as_one_has_no_switch_hides_separate_mixing_and_survives_edits() {
-    use crate::BrushSettingsAction as A;
-    assert!(!crate::tool_settings::defined("mix_as_one"));
-    assert!(crate::tool_settings::choice("mix_as_one").is_none());
+const FOR_SEPARATE_COLORS: [(&str, f32); 4] = [("wet_transparency", 1.0), ("blur", 0.25), ("over_paint", 0.3), ("average_pickup", 0.8)];
 
-    let pb = DefaultBrushPreset::Paintbrush as u32;
+fn open_mixing_page(s: &mut UiSession<Recorder>) {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    edit_brush(s, A::Section { section: S::Mixing });
+    edit_brush(s, A::More { section: S::Mixing, fold: crate::BrushSettingsFold::More });
+}
+
+fn mixing_rows(s: &UiSession<Recorder>) -> std::collections::BTreeMap<&'static str, Option<String>> {
+    use crate::BrushSettingsItem as Item;
+    let group = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Mixing).unwrap();
+    group.items().into_iter().map(|item| match item {
+        Item::Row(row) => (row.setting.id, (!row.enabled).then(|| row.setting.details.description.to_string())),
+        Item::Choice(choice) => (choice.id().unwrap(), (!choice.enabled).then(|| choice.description.to_string())),
+        Item::Color(color) => (color.id, None),
+    }).collect()
+}
+
+fn pickup_row(s: &UiSession<Recorder>) -> crate::BrushSettingsChoice {
+    s.state.brush_settings.as_ref().unwrap().choice_or_order(tool_settings::PICKUP).unwrap().clone()
+}
+
+#[test]
+fn one_color_dims_the_settings_for_separate_colors_and_keeps_their_values() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    let set = |id: &str, value| UiAction::SetToolSetting { id: id.into(), value };
+    let mix = |s: &UiSession<Recorder>| s.engine.configured_brush().wet_mix;
+    let changes = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().changes;
+    let mut s = open_brush_settings(DefaultBrushPreset::WetRound);
+    open_mixing_page(&mut s);
+    assert_eq!(shown_ids(&s.state.brush_settings.as_ref().unwrap().shown[0])[..2], ["mix_as_one", "color_mixing"]);
+    let row = pickup_row(&s);
+    let ToolOption::Choice { label, segmented: true, items, .. } = &row.option else { panic!("{:?}", row.option) };
+    assert_eq!((&**label, items.iter().map(|item| (&*item.label, item.selected)).collect::<Vec<_>>()), ("Pickup", vec![("Across the tip", true), ("One color", false)]));
+    assert_eq!((&*row.note, row.in_tool_panel, row.changed), ("Each part of the tip picks up its own color, so strokes get streaks.", Some(false), false));
+
+    for (id, value) in FOR_SEPARATE_COLORS { s.dispatch(set(id, value)).unwrap(); }
+    let (across, counted) = (mix(&s), changes(&s));
+    let whole = layer_core::BrushWetMix { mix_as_one: true, ..across };
+    s.dispatch(set("mix_as_one", 1.0)).unwrap();
+    assert_eq!((mix(&s), changes(&s)), (whole, counted + 1));
+    let row = pickup_row(&s);
+    assert_eq!((&*row.note, row.changed, &*row.default_tooltip), ("The whole tip picks up one mixed color, so strokes stay even.", true, "Default: Across the tip. Click to reset."));
+    for (id, reason) in mixing_rows(&s) {
+        let rests = FOR_SEPARATE_COLORS.iter().any(|(other, _)| *other == id);
+        assert_eq!(reason.as_deref(), rests.then_some("Works when Pickup is Across the tip"), "{id}");
+    }
+
+    edit_brush(&mut s, A::Undo);
+    assert_eq!(mix(&s), across);
+    edit_brush(&mut s, A::Redo);
+    assert_eq!(mix(&s), whole);
+    s.dispatch(set("mix_as_one", 0.0)).unwrap();
+    assert_eq!((mix(&s), changes(&s)), (across, counted));
+    assert!(mixing_rows(&s).values().all(Option::is_none));
+    s.dispatch(set("mix_as_one", 1.0)).unwrap();
+    s.dispatch(UiAction::ResetToolSetting { id: "mix_as_one".into() }).unwrap();
+    assert_eq!((mix(&s), changes(&s)), (across, counted));
+
+    edit_brush(&mut s, A::ShowInToolPanel { setting: "mix_as_one".into() });
+    assert!(s.state.tool_settings_panel().rows.iter().any(|row| matches!(row, ToolPanelRow::Option(ToolOption::Choice { id: "mix_as_one", segmented: false, items, .. }, _) if items.len() == 2)));
+    for query in ["clip studio", "average", "one color", "smear"] {
+        edit_brush(&mut s, A::Search { query: query.into() });
+        assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().any(|group| group.section == S::Mixing && shown_ids(group).contains(&"mix_as_one")), "{query}");
+    }
+}
+
+#[test]
+fn a_saved_one_color_brush_keeps_its_resting_values() {
+    use crate::BrushSettingsAction as A;
     let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
     brush.wet_mix = layer_core::BrushWetMix {
-        charge: 0.25,
-        dilution: 0.5,
-        pull: 0.6,
-        mix_space: layer_core::ColorMixSpace::Classic,
-        mix_as_one: true,
-        ..Default::default()
+        charge: 0.25, dilution: 0.5, pull: 0.6, blur: 0.25, over_paint: 0.3, average: 0.8,
+        transparency: layer_core::WetTransparency::Keep, mix_space: layer_core::ColorMixSpace::Classic, mix_as_one: true, ..Default::default()
     };
     let recipe = layer_core::recipe::from_snapshot(&brush, &"a".repeat(32), "Clip Blend", layer_core::recipe::Tool::Brush, &|a| a.0.to_string()).recipe;
     let saved = layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap();
-
     let mut s = session(Platform::Gtk);
     let own_id = crate::tools::OWN_BRUSH_FIRST;
-    let own = crate::tools::OwnBrush::from_recipe(pb, recipe.name.clone(), saved);
+    let own = crate::tools::OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, recipe.name.clone(), saved);
     s.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+    let stored = |s: &UiSession<Recorder>| s.editing_state().tools.brushes[&own_id].recipe.as_ref().unwrap().text().to_owned();
+    let before = (stored(&s), s.engine.configured_brush().clone());
+
     s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+    open_mixing_page(&mut s);
+    assert_eq!((stored(&s), s.engine.configured_brush().clone()), before);
+    assert!(!s.state.brush_settings.as_ref().unwrap().has_changes && !s.editing_state().tools.overrides.contains_key(&own_id));
 
-    let view = s.state.brush_settings.as_ref().unwrap();
-    let shown: std::collections::BTreeSet<&str> = view.sections.iter().flat_map(shown_ids).collect();
-    for hidden in ["mix_as_one", "over_paint", "blur", "average_pickup", "wet_transparency"] {
-        assert!(!shown.contains(hidden), "{hidden} should not appear for mix_as_one");
+    for (id, value) in [("size", 42.0), ("charge", 0.0), ("dilution", 0.4)] { s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap(); }
+    edit_brush(&mut s, A::UpdateDefault);
+    let settings = serde_json::from_str::<serde_json::Value>(&stored(&s)).unwrap()["parts"][0]["settings"].clone();
+    for (id, value) in [("mix_as_one", serde_json::json!(true)), ("dilution", 0.4.into()), ("blur", 0.25.into()), ("over_paint", 0.3.into()), ("average_pickup", 0.8.into()), ("wet_transparency", "keep".into())] {
+        assert_eq!(settings[id], value, "{id}");
     }
-    for kept in ["charge", "dilution", "pull", "color_mixing"] {
-        assert!(shown.contains(kept), "{kept} should stay visible for mix_as_one");
+    s.dispatch(UiAction::SetToolSetting { id: "mix_as_one".into(), value: 0.0 }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix, layer_core::BrushWetMix { charge: 0.0, dilution: 0.4, mix_as_one: false, ..brush.wet_mix });
+}
+
+#[test]
+fn pickup_is_on_the_mixing_page_of_every_mixing_stamp_and_changes_no_built_in_brush() {
+    use crate::BrushSettingsSection as S;
+    for preset in DefaultBrushPreset::ALL {
+        let s = open_brush_settings(preset);
+        let brush = s.engine.configured_brush();
+        assert_eq!((brush.wet_mix.mix_as_one, brush.wet_mix.in_effect()), (false, brush.wet_mix), "{preset:?}");
+        let view = s.state.brush_settings.as_ref().unwrap();
+        let on = |section, id| view.group(section).is_some_and(|group| shown_ids(group).contains(&id));
+        assert_eq!(on(S::Mixing, "mix_as_one"), brush.is_stamp() && on(S::Mixing, "color_mixing"), "{preset:?}");
+        assert!(!on(S::Main, "mix_as_one"), "{preset:?}");
+        assert!(!s.state.tool_settings_panel().rows.iter().any(|row| matches!(row, ToolPanelRow::Option(ToolOption::Choice { id: "mix_as_one", .. }, _))), "{preset:?}");
+        if on(S::Mixing, "mix_as_one") {
+            let row = pickup_row(&s);
+            assert_eq!((row.enabled, row.in_tool_panel), (brush.mixes_stamp_paint(), Some(false)), "{preset:?}");
+        }
     }
-
-    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 42.0 }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "charge".into(), value: 0.0 }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.4 }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: A::UpdateDefault }).unwrap();
-
-    let live = s.engine.configured_brush();
-    assert!(live.wet_mix.mix_as_one);
-    assert_eq!((live.diameter, live.wet_mix.charge, live.wet_mix.dilution), (42.0, 0.0, 0.4));
-    let stored = s.editing_state().tools.brushes[&own_id].recipe.as_ref().unwrap().text().to_owned();
-    let stored_json: serde_json::Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(stored_json["version"], serde_json::json!(2));
-    assert_eq!(stored_json["parts"][0]["settings"]["mix_as_one"], serde_json::json!(true));
-    assert_eq!(stored_json["parts"][0]["settings"]["dilution"], serde_json::json!(0.4));
 }

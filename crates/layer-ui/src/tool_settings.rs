@@ -749,7 +749,7 @@ pub(crate) fn panel_choice(id: &str, brush: &BrushSnapshot) -> Option<&'static s
     PANEL_CHOICES.into_iter().find(|&choice| choice == id && supports(brush, choice))
 }
 
-const PANEL_CHOICES: [&str; 5] = [TAPER, SCREEN_SIZE, ANTI_ALIASING, ANGLE_FOLLOW, GRAIN_PLACEMENT];
+const PANEL_CHOICES: [&str; 6] = [TAPER, SCREEN_SIZE, ANTI_ALIASING, ANGLE_FOLLOW, GRAIN_PLACEMENT, PICKUP];
 
 pub(crate) fn reads_texture(brush: &BrushSnapshot) -> bool {
     brush.grain.is_some() && takes_texture(brush)
@@ -1720,11 +1720,21 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
         },
     },
     ChoiceSetting {
+        id: PICKUP,
+        label: MessageId::BRUSH_SETTINGS_PICKUP,
+        home: SettingHome::Mixing,
+        toggle: false,
+        applicable: BrushSnapshot::is_stamp,
+        options: || vec![(0, MessageId::BRUSH_SETTINGS_PICKUP_ACROSS_THE_TIP), (1, MessageId::BRUSH_SETTINGS_PICKUP_ONE_COLOR)],
+        get: |b| u8::from(b.wet_mix.mix_as_one),
+        set: |b, v| { b.wet_mix.mix_as_one = v == 1; v <= 1 },
+    },
+    ChoiceSetting {
         id: "wet_transparency",
         label: MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY,
         home: SettingHome::Mixing,
         toggle: false,
-        applicable: |b| b.is_stamp() && !b.wet_mix.mix_as_one,
+        applicable: BrushSnapshot::is_stamp,
         options: || WET_TRANSPARENCIES.iter().map(|(mode, label)| (*mode as u8, *label)).collect(),
         get: |b| b.wet_mix.transparency as u8,
         set: |b, v| WET_TRANSPARENCIES.iter().find(|(mode, _)| *mode as u8 == v).map(|(mode, _)| b.wet_mix.transparency = *mode).is_some(),
@@ -1914,7 +1924,7 @@ const LAYOUT: &[(&str, bool)] = &[
     ("stroke_lightness_jitter", false), ("stroke_secondary_jitter", false),
     ("blend_mode", true), ("overlap", true), ("opacity", true), ("opacity@random", true), ("flow@random", true), ("wet_edge", true), ("burnt_edge", true),
     ("alpha_threshold", false),
-    (COLOR_MIXING, true), ("paint", true), ("pull", true), ("persistence", true), ("dilution", true), ("charge", true), ("charge_depletion", true),
+    (PICKUP, true), (COLOR_MIXING, true), ("paint", true), ("pull", true), ("persistence", true), ("dilution", true), ("charge", true), ("charge_depletion", true),
     ("wet_transparency", false), ("attack", false), ("blur", false), ("wetness_jitter", false), ("over_paint", false), ("average_pickup", false),
 ];
 
@@ -2001,6 +2011,7 @@ pub(crate) fn offered(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
     match id {
         "fade_steps" => brush.senses(BrushSensor::FadeSteps),
         ANTI_ALIASING => choice_in_use(id, brush) || !brush.moves_paint_only() && !matches!(crate::tools::preset(preset), Ok(Airbrush | FineDaggerAirbrush)),
+        PICKUP => color_mixing_in_settings_for(preset, brush),
         id if shown_only_while_set(id) => if choice(id).is_some() { choice_in_use(id, brush) } else { is_in_use(id, brush) },
         _ => true,
     }
@@ -2121,12 +2132,14 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
         "count_jitter" if brush.shape.count <= 1 && !senses("count", brush) => Some(Above(MessageId::BRUSH_SETTINGS_COUNT, "1")),
         "scatter_bias" | "scatter_radial" if zero("scatter_across") && zero("scatter_along") =>
             Some(EitherAbove(MessageId::BRUSH_SETTINGS_SCATTER_ACROSS, MessageId::BRUSH_SETTINGS_SCATTER_ALONG)),
-        "wet_edge" | "burnt_edge" if brush.mixes_stamp_paint() && !brush.wet_mix.lays_paint() => Some(match &brush.wet_mix {
+        "wet_edge" | "burnt_edge" if brush.mixes_stamp_paint() && !brush.wet_mix.in_effect().lays_paint() => Some(match brush.wet_mix.in_effect() {
             mix if mix.transparency != WetTransparency::Fill => Is(MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_FILL),
             mix if !mix.mix_as_one && mix.charge <= 0.0 => Above(MessageId::TOOL_SETTING_CHARGE, "0 %"),
             _ => Below(MessageId::TOOL_SETTING_DILUTION, "100 %"),
         }),
-        COLOR_MIXING | "wet_transparency" | "charge_depletion" | "blur" | "wetness_jitter" | "over_paint" | "average_pickup"
+        "wet_transparency" | "blur" | "over_paint" | "average_pickup" if brush.wet_mix.mix_as_one =>
+            Some(Is(MessageId::BRUSH_SETTINGS_PICKUP, MessageId::BRUSH_SETTINGS_PICKUP_ACROSS_THE_TIP)),
+        PICKUP | COLOR_MIXING | "wet_transparency" | "charge_depletion" | "blur" | "wetness_jitter" | "over_paint" | "average_pickup"
             if !brush.mixes_stamp_paint() => Some(EitherAbove(MessageId::TOOL_SETTING_PULL, MessageId::TOOL_SETTING_DILUTION)),
         _ => blocked_texture(id, brush),
     }
@@ -2329,6 +2342,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_repeat_across" => MessageId::TOOL_SETTING_ABOUT_GRAIN_REPEAT_ACROSS,
         "grain_gaps_stay_empty" => MessageId::TOOL_SETTING_ABOUT_GRAIN_GAPS_STAY_EMPTY,
         "taper" => MessageId::TOOL_SETTING_ABOUT_TAPER,
+        PICKUP => MessageId::TOOL_SETTING_ABOUT_PICKUP,
         "color_mixing" => MessageId::TOOL_SETTING_ABOUT_COLOR_MIXING,
         "wet_transparency" => MessageId::TOOL_SETTING_ABOUT_WET_TRANSPARENCY,
         "charge" => MessageId::TOOL_SETTING_ABOUT_CHARGE,
@@ -2529,15 +2543,21 @@ pub(crate) const COLOR_MIXING_COMMANDS: [crate::CommandId; 4] = [
     crate::CommandId::ColorMixLinear,
     crate::CommandId::ColorMixClassic,
 ];
+pub(crate) const PICKUP: &str = "mix_as_one";
 pub(crate) const NOT_MIXING: &str = "Choose a brush that mixes paint first";
 
-pub(crate) fn color_mixing_help(space: ColorMixSpace) -> MessageId {
-    match space {
-        ColorMixSpace::Paint => MessageId::TOOL_SETTING_COLOR_MIX_HELP_PAINT,
-        ColorMixSpace::Oklab => MessageId::TOOL_SETTING_COLOR_MIX_HELP_OKLAB,
-        ColorMixSpace::LinearRgb => MessageId::TOOL_SETTING_COLOR_MIX_HELP_LINEAR,
-        ColorMixSpace::Classic => MessageId::TOOL_SETTING_COLOR_MIX_HELP_CLASSIC,
-    }
+pub(crate) fn mixing_choice_note(id: &str, brush: &BrushSnapshot) -> Option<MessageId> {
+    Some(match id {
+        PICKUP if brush.wet_mix.mix_as_one => MessageId::TOOL_SETTING_PICKUP_HELP_ONE_COLOR,
+        PICKUP => MessageId::TOOL_SETTING_PICKUP_HELP_ACROSS_THE_TIP,
+        COLOR_MIXING => match brush.wet_mix.mix_space {
+            ColorMixSpace::Paint => MessageId::TOOL_SETTING_COLOR_MIX_HELP_PAINT,
+            ColorMixSpace::Oklab => MessageId::TOOL_SETTING_COLOR_MIX_HELP_OKLAB,
+            ColorMixSpace::LinearRgb => MessageId::TOOL_SETTING_COLOR_MIX_HELP_LINEAR,
+            ColorMixSpace::Classic => MessageId::TOOL_SETTING_COLOR_MIX_HELP_CLASSIC,
+        },
+        _ => return None,
+    })
 }
 
 pub(crate) fn color_mixing(command: crate::CommandId) -> Option<ColorMixSpace> {
@@ -2933,10 +2953,10 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("attack", MessageId::TOOL_SETTING_ATTACK, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.attack)).editor().neutral(1.0),
     Definition::field("pull", MessageId::TOOL_SETTING_PULL, SettingHome::Mixing, NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.pull)),
     Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
-    Definition::field("blur", MessageId::TOOL_SETTING_BLUR, SettingHome::Mixing, NumericControl::percent, |b| (b.is_stamp() && !b.wet_mix.mix_as_one).then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
+    Definition::field("blur", MessageId::TOOL_SETTING_BLUR, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
     Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
-    Definition::field("over_paint", MessageId::TOOL_SETTING_OVER_PAINT, SettingHome::Mixing, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| (b.is_stamp() && !b.wet_mix.mix_as_one).then_some(&mut b.wet_mix.over_paint)).editor().neutral(0.0),
-    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, SettingHome::Mixing, NumericControl::percent, |b| (b.is_stamp() && !b.wet_mix.mix_as_one).then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
+    Definition::field("over_paint", MessageId::TOOL_SETTING_OVER_PAINT, SettingHome::Mixing, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| b.is_stamp().then_some(&mut b.wet_mix.over_paint)).editor().neutral(0.0),
+    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
     Definition::custom("persistence", MessageId::TOOL_SETTING_PERSISTENCE, SettingHome::Mixing, four_times, get_persistence, set_persistence).neutral(0.0),
     Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, SettingHome::Mixing, NumericControl::percent, |_| None).neutral(0.0),
     Definition::field("blend_rate", MessageId::TOOL_SETTING_BLEND_RATE, SettingHome::Blender, blending_speed, |b| blender(b, |_| true).then_some(&mut b.blender.rate)),

@@ -698,7 +698,7 @@ impl DabStyle {
             wet_mix: layer_core::BrushWetMix {
                 charge: brush.target_range(layer_core::BrushTarget::Deposit).1.clamp(0.0, 1.0),
                 dilution: brush.target_range(layer_core::BrushTarget::Dilution).0.clamp(0.0, 1.0),
-                ..brush.wet_mix
+                ..brush.wet_mix.in_effect()
             },
             transport: brush.transport.clone(),
             deform: brush.deform,

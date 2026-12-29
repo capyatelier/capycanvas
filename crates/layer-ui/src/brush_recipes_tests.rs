@@ -11,6 +11,7 @@ use std::path::Path;
 const OWN: u32 = OWN_BRUSH_FIRST;
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const SHARE: usize = 8;
+const NEWER_THAN_RECIPES: [&str; 1] = [crate::tool_settings::PICKUP];
 
 fn own_brush(base: DefaultBrushPreset, saved: Value) -> ToolMemory {
     let mut own = json!({"base": base as u32, "name": "Own", "uid": ID});
@@ -416,7 +417,7 @@ fn a_brush_that_draws_a_line_keeps_its_fade_as_a_distance() {
 
 #[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
-    let own = |id: &&str| !id.starts_with("second_");
+    let own = |id: &&str| !id.starts_with("second_") && !NEWER_THAN_RECIPES.contains(id);
     let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];
     let mixing = [
         "pull", "pull@pressure", "pull@speed", "over_paint", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",

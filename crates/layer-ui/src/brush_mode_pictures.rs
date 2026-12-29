@@ -5,13 +5,14 @@ use serde::Serialize;
 
 use crate::{MessageId, tool_settings};
 
-const SHEETS: [&str; 2] = ["grain_mode", "second_mode"];
 const PICTURE: [f32; 2] = [170.0, 85.0];
 const LARGE: Cells = Cells { size: [170, 85], columns: 3, top: 0, samples: 2 };
 const SMALL: Cells = Cells { size: [64, 32], columns: 8, top: 448, samples: 3 };
 const PAPER_SCALE: f32 = 3.0;
 const GRAIN_DEPTH: f64 = 0.8;
 const SECOND_COLOR_INK: f32 = 0.45;
+const BAND_INK: [f32; 2] = [1.0, 0.3];
+const STREAK_INK: [f32; 4] = [1.0, 0.45, 0.9, 0.25];
 
 struct Cells { size: [usize; 2], columns: usize, top: usize, samples: usize }
 
@@ -26,9 +27,10 @@ pub struct BrushModePicture { pub sheet: &'static str, index: usize }
 
 impl BrushModePicture {
     pub const SHEET_SIDE: u32 = 512;
+    pub const SHEETS: [&'static str; 3] = ["grain_mode", "second_mode", tool_settings::PICKUP];
 
     pub fn new(setting: &str, value: u8) -> Option<Self> {
-        let sheet = SHEETS.into_iter().find(|sheet| *sheet == setting)?;
+        let sheet = Self::SHEETS.into_iter().find(|sheet| *sheet == setting)?;
         modes(sheet).position(|mode| mode == value).map(|index| Self { sheet, index })
     }
 
@@ -86,6 +88,10 @@ fn covers<'a>(sheet: &str, places: &[[f32; 2]]) -> Box<dyn Fn(u8, usize) -> f32 
             }
         });
     }
+    if sheet == tool_settings::PICKUP {
+        let places = places.to_vec();
+        return Box::new(move |mode, at| pickup(places[at], mode == 1));
+    }
     let paper = Paper::new();
     let strokes: Vec<[f32; 3]> = places.iter().map(|&at| { let [stroke, press] = soft_stroke(at); [stroke, press, paper.height(at)] }).collect();
     Box::new(move |mode, at| {
@@ -122,6 +128,15 @@ fn second_tip([x, y]: [f32; 2]) -> f32 {
         }).sum::<f32>() + 11.0;
         [0.5, 0.95][row] * unit((edge - away) / 1.6 + 0.5)
     }).fold(0.0, f32::max)
+}
+
+fn pickup([x, y]: [f32; 2], one_color: bool) -> f32 {
+    let [width, height] = PICTURE;
+    let across = y - height * 0.5;
+    let inside = |radius: f32| unit(radius - (x - x.clamp(46.0, width - 27.0)).hypot(across));
+    let stroke = if one_color { (BAND_INK[0] + BAND_INK[1]) * 0.5 } else { STREAK_INK[((across + 21.0) / 10.5).clamp(0.0, 3.0) as usize] };
+    let bands = BAND_INK[usize::from(across > 0.0)] * unit(x - 6.0) * unit(80.0 - x) * unit(36.0 - across.abs());
+    stroke * inside(21.0) + bands * (1.0 - inside(27.0))
 }
 
 fn soft_stroke([x, y]: [f32; 2]) -> [f32; 2] {
@@ -184,7 +199,7 @@ mod tests {
     #[test]
     fn every_mode_has_its_own_picture_inside_its_own_cell() {
         let side = BrushModePicture::SHEET_SIDE as usize;
-        for sheet in SHEETS {
+        for sheet in BrushModePicture::SHEETS {
             let pixels = BrushModePicture::draw_sheet(sheet);
             assert_eq!(pixels.len(), side * side);
             for cells in [LARGE, SMALL] {

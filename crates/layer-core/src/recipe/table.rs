@@ -306,7 +306,7 @@ const STAMP_PAINTS: Need = Any(&[&[OnEngine(C | M | F)], &[NotTool(&[Tool::Erase
 const STAMP_MIXES: Need = Any(&[&[OnEngine(I | M | F)], &[Mixes(true)]]);
 const FRESH_PAINT: Need = Any(&[&[OnEngine(I)], &[Above("charge")]]);
 const DILUTES: Need = Any(&[&[OnEngine(I)], &[Above("charge")], &[On(&["mix_as_one"])]]);
-const SEPARATE_MIX: Need = Strict(Off(&["mix_as_one"]));
+const SEPARATE_MIX: Need = One(Off(&["mix_as_one"]));
 const PICTURED: Need = Any(&[&[Tip(&[Shape::Images])], &[TipSecondColor]]);
 const NOT_ROUND: Need = Any(&[&[Tip(&[Shape::Images, Shape::Rectangle])], &[TipSecondColor], &[On(&["aspect"])], &[OnEngine(D | C | R)]]);
 
@@ -515,7 +515,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .word_needs(&[("maximum", &[One(OnEngine(S))]), ("gradual", &[One(OnEngine(S))])])
             .varies(P, |s| Setting { means: "What happens where stamps of one stroke overlap: `build_up` gets denser each time, `glaze` stays even, `maximum` keeps the strongest stamp, `gradual` gets denser more slowly, `capped` gets denser up to a limit set by how hard you press.", field: Words(words!(b => b.rendering.accumulation, BrushAccumulation { "build_up" Flow, "glaze" Uniform, "maximum" Max, "gradual" Gradual, "capped" Capped })), ..s }),
         choice("blend_mode", S | I | P, "normal", blend_words!(b => b.rendering.blend_mode), "How the stroke combines with the picture under it.")
-            .main_only(MainOnly::Picture).needs(&[PAINTS, Any(&[&[Mixes(false)], &[Is("blend_mode", &["behind"])], &[Not("wet_transparency", &["smear"])]])]),
+            .main_only(MainOnly::Picture).needs(&[PAINTS, Any(&[&[Mixes(false)], &[Is("blend_mode", &["behind"])], &[Not("wet_transparency", &["smear"])], &[On(&["mix_as_one"])]])]),
         share("charge", S | P, 1.0, Number(|b| &mut b.wet_mix.charge),
             "How much of the color on the brush is new paint. The rest is what it picked up. At 0 the brush only moves paint that is already there.")
             .per_stamp(Target::Deposit).main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS]),
@@ -553,7 +553,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         share("wet_edge", S | P, 0.0, Number(|b| &mut b.rendering.wet_edge),
             "Gathers paint along the edge of the stroke while you draw, like a wash that dries. The middle keeps its color.")
             .main_only(MainOnly::Depth)
-            .needs(&[Any(&[&[Mixes(false)], &[Above("charge")], &[On(&["mix_as_one"])]]), Any(&[&[Mixes(false)], &[Is("wet_transparency", &["fill"])]])])
+            .needs(&[Any(&[&[Mixes(false)], &[Above("charge")], &[On(&["mix_as_one"])]]), Any(&[&[Mixes(false)], &[Is("wet_transparency", &["fill"])], &[On(&["mix_as_one"])]])])
             .varies(P, |s| Setting { main_only: None, means: "Lightens the middle of the stroke and keeps its edge dense, by Procreate's own curve.", ..s }),
     ]),
     ("Color", &[

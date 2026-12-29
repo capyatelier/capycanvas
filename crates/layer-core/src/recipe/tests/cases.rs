@@ -472,7 +472,7 @@ fn size_on_screen_and_hard_ink_need_version_2_and_defaults_are_left_out() {
 }
 
 #[test]
-fn mix_as_one_uses_version_2_hides_separate_mixing_and_survives_edits() {
+fn mix_as_one_uses_version_2_keeps_separate_mixing_and_survives_edits() {
     let base = crate::default_brush(crate::DefaultBrushPreset::Paintbrush);
     let plain_text = write(&from_snapshot(&base, &"0".repeat(32), "Plain", Tool::Brush, &|a| a.0.to_string()).recipe);
     let plain_json: Json = serde_json::from_str(&plain_text).unwrap();
@@ -499,28 +499,18 @@ fn mix_as_one_uses_version_2_hides_separate_mixing_and_survives_edits() {
     assert_eq!(written["parts"][0]["settings"]["mix_as_one"], json!(true));
     assert_eq!(written["parts"][0]["settings"]["charge"], json!(0));
     assert_eq!(written["parts"][0]["settings"]["dilution"], json!(0.4));
-    for hidden in ["over_paint", "blur", "average_pickup", "wet_transparency"] {
-        assert!(written["parts"][0]["settings"].get(hidden).is_none(), "{hidden} should be omitted");
+    for (kept, value) in [("over_paint", json!(0.3)), ("blur", json!(0.25)), ("average_pickup", json!(0.8)), ("wet_transparency", json!("smear"))] {
+        assert_eq!(written["parts"][0]["settings"][kept], value, "{kept}");
     }
     let compiled = compile(&opened(&text), &|_, name| Some(name.into())).unwrap().brush;
     assert!(compiled.wet_mix.mix_as_one && compiled.mixes_stamp_paint());
-    assert_eq!((compiled.wet_mix.charge, compiled.wet_mix.dilution, compiled.wet_mix.pull), (0.0, 0.4, 0.5));
-    assert_eq!((compiled.wet_mix.over_paint, compiled.wet_mix.blur, compiled.wet_mix.average, compiled.wet_mix.transparency), (0.0, 0.0, 0.0, crate::WetTransparency::Fill));
+    assert_eq!(compiled.wet_mix, one.wet_mix);
 
     let mut v1 = written.clone();
     v1["version"] = json!(1);
     assert!(matches!(read(v1.to_string().as_bytes()), Reading::Mistakes(_)));
     let Reading::Recipe(forgiven_v1) = read_saved(v1.to_string().as_bytes(), "One") else { panic!() };
     assert!(!compile(&forgiven_v1, &|_, name| Some(name.into())).unwrap().brush.wet_mix.mix_as_one);
-
-    for (key, value) in [("over_paint", json!(0.3)), ("blur", json!(0.2)), ("average_pickup", json!(0.5)), ("wet_transparency", json!("smear"))] {
-        let mut mixed = written.clone();
-        mixed["parts"][0]["settings"][key] = value;
-        assert!(matches!(read(mixed.to_string().as_bytes()), Reading::Mistakes(_)), "{key}");
-        let Reading::Recipe(repaired) = read_saved(mixed.to_string().as_bytes(), "One") else { panic!("{key}") };
-        assert_eq!(repaired.main.settings.get("mix_as_one"), Some(&Value::Switch(true)), "{key}");
-        assert!(!repaired.main.settings.contains_key(key), "{key}");
-    }
 
     let mut edited = compiled.clone();
     edited.diameter = 48.0;

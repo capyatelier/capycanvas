@@ -1715,7 +1715,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn main_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
         if choice.toggle { return self.switch_option(choice, brush); }
-        if choice.id != tool_settings::ANTI_ALIASING { return self.menu_option(choice, brush); }
+        if choice.id != tool_settings::ANTI_ALIASING { return self.menu_option(choice, brush, false); }
         let localization = &self.state.localization;
         let soft = tool_settings::takes_soft_edges(brush);
         let current = choice.value(brush).min(if soft { u8::MAX } else { 1 });
@@ -1733,7 +1733,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn menu_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
+    fn menu_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot, segmented: bool) -> ToolOption {
         let localization = &self.state.localization;
         let current = choice.value(brush);
         let item = |value: u8, label| crate::ToolSetItem {
@@ -1747,7 +1747,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             choice.options_for(brush).into_iter().map(|(value, label)| item(value, localization.text(label))).collect()
         };
         ToolOption::Choice {
-            id: choice.id, label: tool_settings::short_name(choice.id, choice.label, localization), segmented: choice.id == tool_settings::SECOND_COLOR_SOURCE,
+            id: choice.id, label: tool_settings::short_name(choice.id, choice.label, localization), segmented,
             labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items,
         }
     }
@@ -1927,7 +1927,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && self.second_tip_setting_applies(choice.id)
                 && (choice.id != "squash_direction" || ["roundness", "thickness"].iter().any(|id| tool_settings::supports(brush, id)))
         }).map(|choice| {
-            if choice.id != "second_mode" { return (choice.home, self.main_option(choice, brush)); }
+            match choice.id {
+                "second_mode" => {}
+                tool_settings::SECOND_COLOR_SOURCE | tool_settings::PICKUP => return (choice.home, self.menu_option(choice, brush, true)),
+                _ => return (choice.home, self.main_option(choice, brush)),
+            }
             let current = tool_settings::shown_second_mode(self.state.brush.base, brush, stroke);
             let usable = tool_settings::usable_second_modes(self.state.brush.base, brush, stroke);
             (choice.home, dropdown(choice.id, tool_settings::short_name(choice.id, choice.label, localization), false, choice.options_for(brush).into_iter()

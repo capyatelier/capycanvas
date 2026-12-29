@@ -281,9 +281,12 @@ fn choice_menu<'a>(host: &BrushSettingsHost, id: &str, option: &'a ToolOption) -
     let chosen = items.iter().find(|item| item.selected);
     let label = chosen.map_or("", |item| &*item.label);
     if !items.iter().any(|item| mode_picture(item).is_some()) { return FormControl::Menu(label); }
+    FormControl::PictureMenu(label, form_picture(host, id, chosen.and_then(mode_picture)))
+}
+
+fn form_picture(host: &BrushSettingsHost, id: &str, picture: Option<layer_ui::BrushModePicture>) -> FormPicture {
     let key = crate::TileImage::BrushModes.key(id);
-    let uv = chosen.and_then(mode_picture).map(|picture| picture.uv(FormPicture::SIZE));
-    FormControl::PictureMenu(label, FormPicture { key, texture: host.form.image(key), uv })
+    FormPicture { key, texture: host.form.image(key), uv: picture.map(|picture| picture.uv(FormPicture::SIZE)) }
 }
 
 fn choice_row<'a>(host: &BrushSettingsHost, choice: &'a BrushSettingsChoice) -> Option<FormBlock<'a, DialogItem>> {
@@ -293,7 +296,8 @@ fn choice_row<'a>(host: &BrushSettingsHost, choice: &'a BrushSettingsChoice) -> 
         ToolOption::Choice { segmented: true, items, .. } => FormControl::Options(
             items.iter().map(|item| FormOption {
                 label: &item.label,
-                face: if !item.icon.is_empty() { OptionFace::Icon(item.icon) } else { OptionFace::Label },
+                face: if let Some(picture) = mode_picture(item) { OptionFace::Picture(form_picture(host, id, Some(picture))) }
+                    else if !item.icon.is_empty() { OptionFace::Icon(item.icon) } else { OptionFace::Label },
                 selected: item.selected,
                 enabled: choice.enabled && item.enabled,
             }).collect(),
@@ -923,7 +927,7 @@ fn paint_panel(
         for pictures in BrushPictureLibrary::ALL.into_iter().filter_map(|library| view.pictures(library)) {
             for tile in pictures.tiles.iter().filter(|tile| tile.icon.is_none()) { push(tile_image(pictures.library), &tile.preview_key, tile.preview_side); }
         }
-        for sheet in ["grain_mode", "second_mode"] { push(crate::TileImage::BrushModes, &sheet.into(), layer_ui::BrushModePicture::SHEET_SIDE); }
+        for sheet in layer_ui::BrushModePicture::SHEETS { push(crate::TileImage::BrushModes, &sheet.into(), layer_ui::BrushModePicture::SHEET_SIDE); }
     }
     Some((parts, tile_requests))
 }
