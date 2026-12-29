@@ -1,7 +1,7 @@
 //! Brush-slider bookmarks and asynchronous contact previews.
 use crate::*;
 use layer_core::{BrushSnapshot, BrushTaper, Rect, Stroke, StrokeId, StrokePoint, StrokeTool, TaperMode, Point};
-use layer_render::{CanvasRenderer, BrushStampRequest, DabStyle, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_CONTACTS, MAX_BRUSH_STAMP_SIDE};
+use layer_render::{CanvasRenderer, BrushStampRequest, DabStyle, MAX_BRUSH_STAMP_CONTACTS, MAX_BRUSH_STAMP_SIDE};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -243,8 +243,8 @@ fn stamp_alpha<S:serde::Serializer>(alpha:&[u8],serializer:S)->Result<S::Ok,S::E
 #[derive(Default)]
 pub(crate) struct StampRequests {
     next: u64,
-    flight: Option<(u64, ToolbarContext, PreviewKey, f32)>,
-    ready: Vec<(ToolbarContext, PreviewKey, BrushStamp)>,
+    flight: Option<(u64, ToolbarContext, PreviewKey, f32, Option<ContactId>)>,
+    ready: Vec<(ToolbarContext, PreviewKey, Option<ContactId>, BrushStamp)>,
     failure: Option<String>,
 }
 impl StampRequests {
@@ -558,12 +558,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(swatch) = geometry else { return Err("The preview has no size".into()) };
                 let authored = brush.options.as_deref().and_then(|o| o.preview);
                 swatch_frame = (swatch.bounds(), swatch.frame);
+                let trim = |b: &mut BrushSnapshot, d: f32, factor: f32| {
+                    let old = f32::from(b.shape.count.max(1));
+                    b.shape.count = (old / factor).floor().clamp(old.min(2.0), old) as u8;
+                    let rem = factor * f32::from(b.shape.count) / old;
+                    if rem > 1.0 { b.spacing = (b.spacing.max(0.65 / d.max(1.0)) * rem).clamp(0.005, 10.0); }
+                };
+                let scale_fit = |brush: &mut BrushSnapshot, factor: f32| {
+                    trim(brush, brush.diameter, factor);
+                    if let Some(second) = brush.second_brush.as_mut() {
+                        trim(&mut second.brush, brush.diameter * second.size_ratio as f32, factor);
+                    }
+                };
+                let pad = matches!(purpose, StampPurpose::Pad);
                 let stroke = |mut brush: BrushSnapshot, [scale, lift]: [f32; 2]| {
                     let canvas = [swatch.canvas[0], swatch.canvas[1] * scale];
                     let events = if let Some(p) = authored {
                         if let Some(mut dab) = prepare_authored_preview(&mut brush, p, canvas) {
                             dab.center.y += lift;
-                            return Ok::<_, String>((brush, Vec::new(), vec![dab]));
+                            return Ok::<_, String>((brush, Vec::new(), vec![dab], None));
                         }
                         let mut ev = authored_swatch_events(p);
                         let [sx, sy] = [canvas[0] / crate::PROCREATE_PREVIEW_CANVAS[0], canvas[1] / 324.0];
@@ -577,35 +590,57 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ev.iter_mut().for_each(|event| event.surface_position.y += lift);
                         ev
                     };
-                    let target_dabs = (MAX_BRUSH_PAD_DABS * 7 / 8) as f32;
+                    let shape_strength = shape_only(tool, &brush).then(|| {
+                        if pad { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) } else { 1. }
+                    });
+                    let max_dabs = BrushStampRequest::max_dabs_for(
+                        &DabStyle::for_brush(&brush, StrokeTool::Brush), swatch.bounds(), swatch.frame, shape_strength, pad,
+                    );
                     let mut attempts = 1;
                     loop {
-                        let (resolved, points, mut dabs) = self
+                        let (resolved, points, mut dabs, share) = self
                             .engine()
-                            .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false)
+                            .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false, max_dabs)
                             .map_err(|e| e.to_string())?;
-                        let shape_strength = shape_only(tool, &resolved).then(|| {
-                            if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
-                            else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) }
-                        });
-                        let can_unbounded = authored.is_some() && BrushStampRequest::ordered_swatch_eligible(
-                            &DabStyle::for_brush(&resolved, StrokeTool::Brush),
-                            swatch.bounds(), swatch.frame, shape_strength,
-                        );
-                        if can_unbounded || dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == SWATCH_FIT_ATTEMPTS {
-                            if !can_unbounded { dabs.truncate(MAX_BRUSH_PAD_DABS); }
-                            return Ok::<_, String>((resolved, points, dabs));
+                        let Some(limit) = max_dabs else { return Ok::<_, String>((resolved, points, dabs, None)); };
+                        if share.is_none() && dabs.len() <= limit {
+                            return Ok::<_, String>((resolved, points, dabs, max_dabs));
                         }
-                        brush.spacing = (brush.spacing * dabs.len() as f32 / target_dabs).clamp(0.005, 10.0);
+                        if attempts == SWATCH_FIT_ATTEMPTS {
+                            dabs.truncate(limit);
+                            return Ok::<_, String>((resolved, points, dabs, max_dabs));
+                        }
+                        let est = dabs.len() as f32 / share.unwrap_or(1.0);
+                        let factor = (est / (limit * 2 / 3) as f32).max(if attempts == 1 { 1.25 } else { 1.6 });
+                        scale_fit(&mut brush, factor);
                         attempts += 1;
                     }
                 };
                 let mut placement = [1., 0.];
-                let (mut resolved, mut points, mut dabs) = stroke(brush.clone(), placement)?;
+                let mut fit_brush = brush.clone();
+                let sync_fit = |dst: &mut BrushSnapshot, src: &BrushSnapshot| {
+                    (dst.spacing, dst.shape.count) = (src.spacing, src.shape.count);
+                    if let (Some(d), Some(s)) = (dst.second_brush.as_mut(), src.second_brush.as_ref()) {
+                        (d.brush.spacing, d.brush.shape.count) = (s.brush.spacing, s.brush.shape.count);
+                    }
+                };
+                let (mut resolved, mut points, mut dabs, mut limit) = stroke(fit_brush.clone(), placement)?;
+                sync_fit(&mut fit_brush, &resolved);
                 for _ in 0..SWATCH_FIT_ATTEMPTS {
                     let Some(clear) = swatch.clear_of_text(&dabs, placement) else { break };
+                    if clear[0] == placement[0] && resolved.is_stamp() {
+                        let dy = clear[1] - placement[1];
+                        for p in &mut points { p.position.y += dy; }
+                        for d in &mut dabs { d.center.y += dy; }
+                        break;
+                    }
+                    if let Some(cap) = limit && clear[0] < placement[0] {
+                        let expected = dabs.len() as f32 * (placement[0] / clear[0]);
+                        if expected > cap as f32 { scale_fit(&mut fit_brush, (expected / (cap * 3 / 4) as f32).max(1.0)); }
+                    }
                     placement = clear;
-                    (resolved, points, dabs) = stroke(brush.clone(), placement)?;
+                    (resolved, points, dabs, limit) = stroke(fit_brush.clone(), placement)?;
+                    sync_fit(&mut fit_brush, &resolved);
                 }
                 brush = resolved;
                 (points, dabs)
@@ -636,7 +671,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let shape_strength = shape_only(tool, &brush).then(|| if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
             else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) });
         let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
-        if style.has_active_picture_colors() {
+        if matches!(purpose, StampPurpose::Pad) || style.has_active_picture_colors() {
             style.blend_space = blend_space;
         }
         style.paper = paper.map(|surface| layer_core::paper::PaperBinding { surface, target_offset: [0; 2] });
@@ -646,21 +681,22 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Swatch(_) | StampPurpose::Pad => (1., swatch_frame.1),
         };
         let colored_ground = ground.filter(|_| shape_strength.is_none() && brush.mixes_stamp_paint() && !brush.blends_wet_at_stroke());
-        Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground }, extent))
+        let pad = matches!(purpose, StampPurpose::Pad);
+        Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground, pad }, extent))
     }
 
     pub(crate) fn receive_brush_stamps(&mut self) {
         let context = self.state().toolbar_context();
-        self.brush_stamps.ready.retain(|(owner, key, _)| key.0.kept(*owner, context));
+        self.brush_stamps.ready.retain(|(owner, key, _, _)| key.0.kept(*owner, context));
         while let Some(result) = self.renderer_mut().take_brush_stamp() {
             let image = match result {
                 Ok(image) => image,
                 Err(error) => { self.brush_stamps.flight = None; self.brush_stamps.failure = Some(error.to_string()); return; }
             };
-            if let Some((id, owner, key, extent)) = self.brush_stamps.flight.take_if(|(id, ..)| *id == image.request_id)
+            if let Some((id, owner, key, extent, gesture)) = self.brush_stamps.flight.take_if(|(id, ..)| *id == image.request_id)
                 && key.0.kept(owner, context) {
-                self.brush_stamps.ready.retain(|(_, ready, _)| ready.0 != key.0);
-                self.brush_stamps.ready.push((owner, key, BrushStamp {
+                self.brush_stamps.ready.retain(|(_, ready, _, _)| ready.0 != key.0);
+                self.brush_stamps.ready.push((owner, key, gesture, BrushStamp {
                     request_id: id,
                     pending: false,
                     width: image.width,
@@ -688,21 +724,46 @@ impl<R: CanvasRenderer> UiSession<R> {
         let preview = self.tools.preview_of(self.state().brush.preset)?;
         let ground = self.state().palette.brush_pad_ground().linear_premultiplied();
         let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(pad.stamp(preview, ground)));
+        if self.papers.active_assets_pending(true) && !self.papers.active_assets_failed(true) {
+            self.receive_brush_stamps();
+            if let Some(failure) = self.brush_stamps.failure.take() { return Err(failure); }
+            return Ok(self.brush_stamps.ready.iter()
+                .find(|(owner, ready_key, _, _)| pad_compatible(*owner, ready_key, context, &key))
+                .map(|(_, _, _, stamp)| {
+                    let mut out = stamp.clone();
+                    out.pending = true;
+                    out.view_scale = self.brush_document_scale();
+                    out
+                }));
+        }
         self.stamp_for(context, key, known_request, self.state().brush.tool)
+    }
+
+    fn active_pad_gesture(&self) -> Option<ContactId> {
+        self.controls.active_setting.as_ref().map(|e| e.id)
+            .or_else(|| self.controls.active_brush_curve.as_ref().map(|e| e.id))
     }
 
     pub(crate) fn stamp_for(&mut self, context: ToolbarContext, key: PreviewKey, known_request: Option<u64>, tool: Tool) -> Result<Option<BrushStamp>, String> {
         self.receive_brush_stamps();
         if let Some(failure) = self.brush_stamps.failure.take() { return Err(failure); }
         let strict_key = matches!(key.0, StampPurpose::Pad | StampPurpose::Swatch(_));
-        let slot = self.brush_stamps.ready.iter().position(|(_, ready, _)| ready.0 == key.0);
+        let active_gesture = (key.0 == StampPurpose::Pad).then(|| self.active_pad_gesture()).flatten();
+        let slot = self.brush_stamps.ready.iter().position(|(_, ready, _, _)| ready.0 == key.0);
+        let progress_ok = |owner: ToolbarContext, ready_key: &PreviewKey, ready_gesture: Option<ContactId>| {
+            !strict_key
+                || *ready_key == key
+                || (active_gesture.is_some()
+                    && ready_gesture == active_gesture
+                    && pad_compatible(owner, ready_key, context, &key))
+        };
         let delivered = slot
             .and_then(|slot| self.brush_stamps.ready.get_mut(slot))
-            .filter(|(_, ready_key, stamp)| !stamp.alpha.is_empty() && (!strict_key || *ready_key == key))
-            .map(|(_, _, stamp)| { let alpha = std::mem::take(&mut stamp.alpha); BrushStamp { alpha, ..stamp.clone() } });
+            .filter(|(owner, ready_key, ready_gesture, stamp)| !stamp.alpha.is_empty() && progress_ok(*owner, ready_key, *ready_gesture))
+            .map(|(_, _, _, stamp)| { let alpha = std::mem::take(&mut stamp.alpha); BrushStamp { alpha, ..stamp.clone() } });
         let ready = slot.and_then(|slot| self.brush_stamps.ready.get(slot));
-        let matches_key = ready.is_some_and(|(_, k, _)| *k == key);
-        let current = ready.is_some_and(|(_, _, stamp)|
+        let matches_key = ready.is_some_and(|(_, k, _, _)| *k == key);
+        let current = ready.is_some_and(|(_, _, _, stamp)|
             matches_key &&
             (known_request == Some(stamp.request_id) || delivered.as_ref().is_some_and(|d| d.request_id == stamp.request_id)));
         if self.brush_stamps.flight.is_none() && !current {
@@ -710,16 +771,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             let id = self.brush_stamps.next.wrapping_add(1);
             if self.renderer_mut().request_brush_stamp(id, &request).map_err(|e|e.to_string())? {
                 self.brush_stamps.next = id;
-                self.brush_stamps.flight = Some((id, context, key, extent));
+                self.brush_stamps.flight = Some((id, context, key, extent, active_gesture));
             }
         }
         let fallback = slot
             .and_then(|slot| self.brush_stamps.ready.get(slot))
-            .filter(|(_, _, stamp)| !strict_key || matches_key || known_request == Some(stamp.request_id))
-            .map(|(_, _, stamp)| stamp.clone());
+            .filter(|(_, _, _, stamp)| !strict_key || matches_key || known_request == Some(stamp.request_id))
+            .map(|(_, _, _, stamp)| stamp.clone());
         Ok(delivered.or(fallback)
             .map(|mut stamp| { stamp.pending = !current; stamp.view_scale = self.brush_document_scale(); stamp }))
     }
+}
+
+fn pad_compatible(ready_owner: ToolbarContext, ready_key: &PreviewKey, context: ToolbarContext, key: &PreviewKey) -> bool {
+    ready_owner == context
+        && ready_key.0 == StampPurpose::Pad
+        && key.0 == StampPurpose::Pad
+        && ready_key.4 == key.4
+        && ready_key.3.map(|g| (g.frame, g.ground)) == key.3.map(|g| (g.frame, g.ground))
+        && ready_key.1.active_picture_colors() == key.1.active_picture_colors()
+        && ready_key.1.mixes_stamp_paint() == key.1.mixes_stamp_paint()
+        && ready_key.1.blends_wet_at_stroke() == key.1.blends_wet_at_stroke()
 }
 
 #[cfg(test)]

@@ -144,6 +144,17 @@ pub(crate) struct FinishSecondJob {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SwatchReduceParams {
+    pub src_dst: [u32; 4],
+    pub scale_off: [f32; 4],
+    pub flags: [u32; 4],
+    pub to_srgb0: [f32; 4],
+    pub to_srgb1: [f32; 4],
+    pub to_srgb2: [f32; 4],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ResolveParams {
     pub page_origin_extent: [u32; 4],
@@ -368,6 +379,7 @@ unsafe impl PodBytes for AccumUniform {}
 unsafe impl PodBytes for PaperToothUniform {}
 unsafe impl PodBytes for ResolveParams {}
 unsafe impl PodBytes for FinishSecondParams {}
+unsafe impl PodBytes for SwatchReduceParams {}
 unsafe impl PodBytes for FinishSecondJob {}
 unsafe impl PodBytes for PromoteParams {}
 unsafe impl PodBytes for PromoteReducedParams {}

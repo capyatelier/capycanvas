@@ -1916,6 +1916,7 @@ pub struct ReadbackImage {
 
 pub const MAX_BRUSH_STAMP_CONTACTS: usize = 192;
 pub const MAX_BRUSH_PAD_DABS: usize = 2048;
+pub const MAX_PAD_STAMP_DABS: usize = 6000;
 pub const MAX_BRUSH_STAMP_SIDE: u32 = 1024;
 
 #[derive(Clone, Debug)]
@@ -1926,6 +1927,7 @@ pub struct BrushStampRequest {
     pub shape_strength: Option<f32>,
     pub size: [u32; 2],
     pub colored_ground: Option<[f32; 4]>,
+    pub pad: bool,
 }
 
 impl BrushStampRequest {
@@ -1944,7 +1946,23 @@ impl BrushStampRequest {
     }
 
     pub fn is_ordered_swatch_preview(&self) -> bool {
-        Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength)
+        !self.pad && Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength)
+    }
+
+    pub fn is_chunked_preview(&self) -> bool {
+        self.max_dabs() != Some(MAX_BRUSH_PAD_DABS)
+    }
+
+    pub fn max_dabs_for(
+        style: &DabStyle, bounds: layer_core::Rect, size: [u32; 2], shape_strength: Option<f32>, pad: bool,
+    ) -> Option<usize> {
+        if !pad && Self::ordered_swatch_eligible(style, bounds, size, shape_strength) { None }
+        else if pad && style.is_stamp() && !style.stamp_wet_mix() && shape_strength.is_none() { Some(MAX_PAD_STAMP_DABS) }
+        else { Some(MAX_BRUSH_PAD_DABS) }
+    }
+
+    pub fn max_dabs(&self) -> Option<usize> {
+        Self::max_dabs_for(&self.style, self.bounds, self.size, self.shape_strength, self.pad)
     }
 }
 

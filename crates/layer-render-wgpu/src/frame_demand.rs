@@ -473,7 +473,8 @@ impl WgpuRasterizer {
     fn frame_results_ready(&self) -> bool {
         self.color_sample_ready() || self.selection_paint_ready() || self.region_results_awaited()
             || self.outline_map_readback_ready()
-            || self.filter_previews_ready() || self.effect_validation_pending() || self.brush_stamp_ready()
+            || self.filter_previews_ready() || self.effect_validation_pending()
+            || if self.has_pending_submission() { self.brush_stamp_arrived() } else { self.brush_stamp_ready() }
     }
     fn demand_with(&self, worker: bool) -> FrameDemand {
         let stamp = self.stamp();

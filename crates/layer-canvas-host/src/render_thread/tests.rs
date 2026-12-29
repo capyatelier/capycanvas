@@ -4928,6 +4928,7 @@ fn a_brush_preview_whose_paper_bakes_after_startup_arrives_without_canvas_frames
     assert!(style.is_stamp());
     let request = layer_render::BrushStampRequest {
         style, dabs, bounds: layer_core::Rect::from_extent([256, 128]), shape_strength: None, size: [256, 128], colored_ground: None,
+        pad: false,
     };
     assert!(harness.worker.request_brush_stamp(3, &request).unwrap());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -4940,6 +4941,62 @@ fn a_brush_preview_whose_paper_bakes_after_startup_arrives_without_canvas_frames
     };
     harness.stop();
     assert_eq!(image.unwrap().request_id, 3);
+}
+
+#[test]
+fn a_chunked_pad_strip_arrives_during_60hz_canvas_frames_without_making_frames_late() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+    (brush.diameter, brush.spacing) = (120., 0.05);
+    let points: Vec<_> = (0..=40).map(|i| layer_core::StrokePoint {
+        position: layer_core::Point { x: 160. + i as f32 * 59., y: 160. }, pressure: 1., tilt: [0.; 2], twist: 0., elapsed_micros: i * 4000,
+    }).collect();
+    let stroke = layer_core::Stroke::new(layer_core::StrokeId(1), harness.target, layer_core::StrokeTool::Brush, brush.clone(), Arc::from(points)).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, harness.document.composition().color.space, &mut dabs);
+    let request = layer_render::BrushStampRequest {
+        style: layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush), dabs,
+        bounds: layer_core::Rect::from_extent([2680, 320]), shape_strength: None, size: [536, 64], colored_ground: None, pad: true,
+    };
+    assert!(harness.worker.request_brush_stamp(1, &request).unwrap());
+    let warm_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while harness.worker.take_brush_stamp().is_none() {
+        assert!(harness.woke_rx.recv_timeout(warm_deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "warm strip timed out");
+    }
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    let (period, start) = (Duration::from_micros(16_667), std::time::Instant::now());
+    let (mut next_tick, mut frames, mut max_lat, mut arrived) = (start, 0u32, Duration::ZERO, None);
+    assert!(harness.worker.request_brush_stamp(2, &request).unwrap());
+    while arrived.is_none() && start.elapsed() < Duration::from_secs(2) {
+        let now = std::time::Instant::now();
+        if now < next_tick {
+            let _ = harness.woke_rx.recv_timeout(next_tick - now);
+            arrived = harness.worker.take_brush_stamp().map(|r| (start.elapsed(), r.unwrap()));
+            continue;
+        }
+        frames += 1;
+        harness.view.document_to_surface[4] = ((frames % 15) + 1) as f32;
+        let sent = std::time::Instant::now();
+        harness.submit_doc(&[], false);
+        let wait_until = sent + Duration::from_millis(200);
+        loop {
+            let rem = wait_until.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "frame {frames} stalled");
+            if harness.presented_rx.recv_timeout(rem.min(Duration::from_millis(2))).is_ok() {
+                max_lat = max_lat.max(sent.elapsed());
+                break;
+            }
+            if let Some(r) = harness.worker.take_brush_stamp() { arrived = Some((start.elapsed(), r.unwrap())); }
+        }
+        next_tick += period;
+        if let Some(r) = harness.worker.take_brush_stamp() { arrived = Some((start.elapsed(), r.unwrap())); }
+    }
+    harness.stop();
+    let (elapsed, image) = arrived.expect("strip must arrive during 60 Hz frames");
+    assert_eq!(image.request_id, 2);
+    assert!(frames >= 2 && elapsed < Duration::from_secs(1) && max_lat < period, "frames={frames} elapsed={elapsed:?} max_lat={max_lat:?}");
 }
 
 struct BrowserWorkerClock(std::sync::Mutex<(u64, HostFrame)>);

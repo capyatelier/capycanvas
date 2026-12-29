@@ -1705,15 +1705,39 @@ impl DabGenerator {
     }
 
     pub fn generate(stroke: &Stroke, space: RgbSpace, output: &mut Vec<Dab>) -> Rect {
+        Self::generate_bounded(stroke, space, output, None).0
+    }
+
+    pub fn generate_bounded(
+        stroke: &Stroke, space: RgbSpace, output: &mut Vec<Dab>, max_dabs: Option<usize>,
+    ) -> (Rect, Option<f32>) {
         let mut generator = Self::new(space);
         generator.reset_for_replay(stroke);
+        generator.set_dab_budget(max_dabs);
         let start = output.len();
+        let (mut done_pts, mut exceeded) = (0usize, false);
         let damage = generator.append_points_checked(
-            &stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output, |_, _| true,
+            &stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output, |g, out| {
+                let total = (out.len() - start) + g.second_hits.len()
+                    + g.second.as_ref().map_or(0, |s| s.staged_taper.len());
+                if g.budget_exceeded() || max_dabs.is_some_and(|cap| total > cap) {
+                    exceeded = true;
+                    return false;
+                }
+                done_pts += 1;
+                true
+            },
         );
+        if exceeded {
+            generator.drain_second_preview(output);
+            let share = ((done_pts as f32 - 0.5).max(0.5) / stroke.points.len().max(1) as f32).clamp(1e-4, 1.0);
+            return (damage, Some(share));
+        }
         let damage = damage.union(generator.finish(&stroke.brush, output));
         let damage = if generator.shape_final(&stroke.brush, output, start) { damage.union(damage_for_dabs(&output[start..])) } else { damage };
-        damage.union(generator.drain_second(output))
+        let damage = damage.union(generator.drain_second(output));
+        let share = max_dabs.filter(|&cap| output.len() - start > cap).map(|_| 1.0);
+        (damage, share)
     }
 
     /// Close the last sub-spacing segment using the final pressure/pose. This
@@ -1836,7 +1860,13 @@ impl DabGenerator {
     }
 
     fn forward_second(&mut self, f: impl FnOnce(&mut SecondGenerator, &mut Vec<Dab>) -> Rect) -> Rect {
+        if self.budget_exceeded { return Rect::EMPTY; }
         let Some(second) = self.second.as_mut() else { return Rect::EMPTY; };
+        if let Some(limit) = self.dab_budget {
+            let used = self.budget_emitted + self.second_hits.len() + second.staged_taper.len();
+            if used >= limit { self.budget_exceeded = true; return Rect::EMPTY; }
+            second.generator.dab_budget = Some(limit.saturating_sub(self.budget_emitted));
+        }
         let mut raw = std::mem::take(&mut second.scratch);
         raw.clear();
         f(second, &mut raw);

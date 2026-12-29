@@ -181,7 +181,10 @@ impl BrushPreviewUpload {
     pub fn enabled(&self) -> bool { self.token.is_some() }
 
     pub fn poll<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, uploads: &mut BrushTextureUploads) {
-        if session.engine().has_active_stroke() { return; }
+        let engine = session.engine();
+        if engine.has_active_stroke() || engine.live_edit_work_pending() || engine.live_edit_settle_pending() {
+            return;
+        }
         let Some(token) = self.token else { return };
         if !self.pending {
             uploads.resume_preview(self.source);

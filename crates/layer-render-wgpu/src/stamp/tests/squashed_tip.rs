@@ -112,7 +112,7 @@ fn squashed_fine_lines_keep_long_contrast_without_short_aliasing_across_consumer
     }
 
     let preview = |r: &mut WgpuRasterizer, style: DabStyle, dabs: Vec<Dab>, bounds: Rect, id: u64| {
-        stamp_preview_readback(r, BrushStampRequest { style, dabs, bounds, shape_strength: None, size: [128, 128], colored_ground: None }, id)
+        stamp_preview_readback(r, BrushStampRequest { style, dabs, bounds, shape_strength: None, size: [128, 128], colored_ground: None, pad: false }, id)
     };
     for (label, bounds, radii) in [
         ("preview 1x 4:1", Rect::from_extent([128, 128]), [32.0, 8.0]),
@@ -324,6 +324,7 @@ fn unsquashed_picture_tips_stay_at_main_mip_level() {
         shape_strength: None,
         size: [128, 128],
         colored_ground: None,
+        pad: false,
     };
     let prev = stamp_preview_readback(&mut r, req, 7010);
     let (plo, phi) = range_along(|t| f32::from(prev.bytes[64 * 128 + (64.0 + t) as usize]) / 255.0, 4);

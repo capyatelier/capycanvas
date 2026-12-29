@@ -429,7 +429,7 @@ pub struct UiSession<R: CanvasRenderer> {
     text_motion: Option<text_motion::TextMotion>,
     preview_target: u64,
     paper_preview: effects::PaperPreview,
-    papers: crate::paper_library::PaperLibrary,
+    pub(crate) papers: crate::paper_library::PaperLibrary,
     pub(crate) profiles: crate::saved_profiles::SavedProfiles,
     object_motion: Option<object_motion::ObjectMotion>,
     property_editor:effects::PropertyEditorState,

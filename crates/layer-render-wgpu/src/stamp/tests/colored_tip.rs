@@ -873,6 +873,7 @@ fn live_commit_update_last_stroke_cancel_undo_previews_and_warmup() {
         shape_strength: None,
         size: [192, 80],
         colored_ground: None,
+        pad: false,
     };
     let rgba_img = stamp_preview_readback(&mut r_prev, req, 1001);
     assert_eq!(rgba_img.stride, 192 * 4);
@@ -888,6 +889,7 @@ fn live_commit_update_last_stroke_cancel_undo_previews_and_warmup() {
         shape_strength: Some(1.0),
         size: [192, 80],
         colored_ground: None,
+        pad: false,
     };
     let a8_img = stamp_preview_readback(&mut r_prev, shape_req, 1002);
     assert_eq!(a8_img.stride, 192);
@@ -950,6 +952,7 @@ fn normal_second_preview_with_finished_pass_matches_canvas_across_both_slots() {
         shape_strength: None,
         size: extent,
         colored_ground: None,
+        pad: false,
     }, 1010);
     assert_eq!(preview.stride, extent[0] * 4);
     let premul_srgb = |px: [f32; 4]| -> [u8; 4] {
@@ -1214,6 +1217,7 @@ fn colored_strip_bent_bar_odd_repeat_depths_tiny_cone_split_swatch_and_live_fina
             shape_strength: None,
             size: [192, 96],
             colored_ground: None,
+            pad: false,
         },
         2001,
     );
@@ -1231,6 +1235,7 @@ fn colored_strip_bent_bar_odd_repeat_depths_tiny_cone_split_swatch_and_live_fina
             shape_strength: Some(1.0),
             size: [192, 96],
             colored_ground: None,
+            pad: false,
         },
         2002,
     );

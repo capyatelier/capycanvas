@@ -9,6 +9,7 @@ fn swatch(r: &mut WgpuRasterizer, id: u64, dabs: Vec<Dab>) -> layer_render::Read
         size: [264, 81],
         colored_ground: None,
         dabs,
+        pad: false,
     }, id);
     assert_eq!([image.width, image.height], [264, 81]);
     assert!([264, 1056].contains(&image.stride));
@@ -184,6 +185,7 @@ fn colored_swatch_bounds_edge_and_second_passes_and_reaches_last_hit() {
         size: [192, 128],
         colored_ground: None,
         dabs,
+        pad: false,
     }, 713);
     let pairs = crate::test_support::take_brush_stamp_pairs();
     assert!(
@@ -209,6 +211,7 @@ fn v1_pooling_isolated_only_and_no_burn() {
             style, bounds: Rect::from_extent([1060, 324]), shape_strength: None,
             size: [264, 81], colored_ground: None,
             dabs: vec![make_dab([530., 162.], 80., [1.; 4], 0.5, 1.)],
+            pad: false,
         }, id);
         let a = value(&image, 132, 40)[3];
         eprintln!("{mode:?} alpha byte {a} expected {expected}");
@@ -225,6 +228,7 @@ fn non_ordered_preview_still_rejects_over_dab_limit() {
     let err = r.request_brush_stamp(716, &BrushStampRequest {
         style, bounds: Rect::from_extent([1060, 324]), shape_strength: None,
         size: [264, 81], colored_ground: None, dabs,
+        pad: false,
     });
     assert!(matches!(err, Err(GpuRasterError::InvalidImage)), "{err:?}");
 }
@@ -240,6 +244,7 @@ fn b09_b22_b25_tile_choice_is_bounded_after_slicing() {
     let req = BrushStampRequest {
         style:super::ordered_tip::ordered(BrushAccumulation::Flow), dabs,
         bounds:Rect::from_extent([1060,324]), shape_strength:None, size:[264,81], colored_ground:None,
+        pad: false,
     };
     crate::test_support::take_brush_stamp_pairs();
     stamp_preview_readback(&mut r,req.clone(),930);
@@ -266,6 +271,7 @@ fn ordered_preview_splits_one_oversized_first_dab() {
         style, bounds: Rect::from_extent([2048,1024]), size: [256,128],
         dabs: vec![make_dab([1024.,512.],1536.,[1.;4],0.75,1.)],
         shape_strength: None, colored_ground: None,
+        pad: false,
     };
     crate::test_support::take_brush_stamp_pairs();
     let start = crate::test_support::PassCounts::snapshot();

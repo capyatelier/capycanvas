@@ -4537,6 +4537,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.record_builder_sample(event);
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn resolve_preview_stroke(
         &self,
         brush: &BrushSnapshot,
@@ -4544,9 +4545,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         surface_to_document: [f32; 6],
         input_scale: f32,
         apply_calibration: bool,
-    ) -> Result<(BrushSnapshot, Vec<layer_core::StrokePoint>, Vec<Dab>), layer_core::DocumentError> {
+        max_dabs: Option<usize>,
+    ) -> Result<(BrushSnapshot, Vec<layer_core::StrokePoint>, Vec<Dab>, Option<f32>), layer_core::DocumentError> {
         let Some(&first) = events.first() else {
-            return Ok((brush.clone(), Vec::new(), Vec::new()));
+            return Ok((brush.clone(), Vec::new(), Vec::new(), None));
         };
         let resolved = Self::resolve_brush_for_input(brush, &first, false, Some(input_scale)).into_owned();
         let mut ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true, false);
@@ -4576,8 +4578,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.ordered_context = Some(ordered_context);
         stroke.pen_up = true;
         let mut dabs = Vec::new();
-        DabGenerator::generate(&stroke, self.document().composition().color.space, &mut dabs);
-        Ok((stroke.brush, stroke.points.to_vec(), dabs))
+        let (_, overflow) = DabGenerator::generate_bounded(&stroke, self.document().composition().color.space, &mut dabs, max_dabs);
+        Ok((stroke.brush, stroke.points.to_vec(), dabs, overflow))
     }
 
     pub(crate) fn event_transform(&self, event: &PenEvent) -> ViewTransform {
@@ -15796,8 +15798,8 @@ mod tests {
             );
             let surface_to_document = transform.surface_to_document;
             let input_scale = live.view().document_to_surface[0].hypot(live.view().document_to_surface[1]);
-            let (_, _, preview_dabs) = live
-                .resolve_preview_stroke(&brush, &events, surface_to_document, input_scale, true)
+            let (_, _, preview_dabs, _) = live
+                .resolve_preview_stroke(&brush, &events, surface_to_document, input_scale, true, None)
                 .unwrap();
             assert_eq!(preview_dabs, live_dabs, "{preset:?} {tool:?} {taper_mode:?}");
         }

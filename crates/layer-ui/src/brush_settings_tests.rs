@@ -1002,7 +1002,7 @@ fn preview_without_wet_mix_keeps_dormant_colors_off_and_swatch_generation_tracks
 #[test]
 fn a_dense_preview_strip_stays_within_the_dab_budget() {
     use crate::BrushSettingsAction;
-    let mut s = pad_session(DefaultBrushPreset::Paintbrush);
+    let mut s = pad_session(DefaultBrushPreset::WatercolorWash);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
     let request = pad_request(&mut s);
@@ -1889,15 +1889,16 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
         canvas.engine.set_brush(brush.clone()).unwrap();
         let mut brush = brush.clone();
         let sample = crate::swatch_stroke(&preview, &mut brush, crate::PREVIEW_CANVAS.map(|side| side as f32));
-        let (_, _, dabs) = canvas
+        let (_, _, dabs, _) = canvas
             .engine
-            .resolve_preview_stroke(&brush, &sample, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0, false)
+            .resolve_preview_stroke(&brush, &sample, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0, false, None)
             .unwrap();
         dabs
     };
-    let dabs_close = |a: &[layer_render::Dab], b: &[layer_render::Dab]| -> bool {
-        if b.len() > layer_render::MAX_BRUSH_PAD_DABS {
-            return !a.is_empty() && a.len() <= layer_render::MAX_BRUSH_PAD_DABS;
+    let dabs_close = |req: &layer_render::BrushStampRequest, b: &[layer_render::Dab]| -> bool {
+        let a = &req.dabs;
+        if let Some(cap) = req.max_dabs() && b.len() > cap {
+            return !a.is_empty() && a.len() <= cap;
         }
         a.len() == b.len()
             && a.iter().zip(b).all(|(x, y)| {
@@ -1983,7 +1984,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let before_pad = pad_request(&mut s);
             let before_canvas = canvas_dabs_for(&before_brush, preview);
             assert!(
-                dabs_close(&before_pad.dabs, &before_canvas),
+                dabs_close(&before_pad, &before_canvas),
                 "{preset:?} row {id}: strip dabs diverged from canvas dabs before edit (len {} vs {})",
                 before_pad.dabs.len(),
                 before_canvas.len()
@@ -2001,7 +2002,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
             let after_canvas = canvas_dabs_for(&after_brush, preview);
-            if !dabs_close(&after_pad.dabs, &after_canvas) {
+            if !dabs_close(&after_pad, &after_canvas) {
                 failures.push(format!("{preset:?} row {id}: strip dabs diverged from canvas dabs after edit"));
             }
             let pad_changed = before_pad.dabs != after_pad.dabs;
@@ -2047,7 +2048,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
             let after_canvas = canvas_dabs_for(&after_brush, preview);
-            if !dabs_close(&after_pad.dabs, &after_canvas) {
+            if !dabs_close(&after_pad, &after_canvas) {
                 failures.push(format!("{preset:?} choice {id}: strip dabs diverged from canvas dabs"));
             }
             let pad_changed = before_pad.dabs != after_pad.dabs;
@@ -5745,4 +5746,115 @@ fn an_eraser_goes_back_to_ink_after_a_stamp_setting_changed() {
         assert_eq!(s.engine.configured_brush(), &ink, "{back:?}");
         assert!(!s.state.brush_settings.as_ref().unwrap().has_changes, "{back:?}");
     }
+}
+
+#[test]
+fn dry_script_strip_keeps_every_dab_without_inflating_spacing() {
+    use crate::BrushSettingsAction;
+    for preset in [DefaultBrushPreset::DryScript, DefaultBrushPreset::SplitLiner] {
+        let mut s = pad_session(preset);
+        s.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() },
+        }).unwrap();
+        let req = pad_request(&mut s);
+        let mut brush = s.shown_brush();
+        let preview = s.tools.preview_of(preset as u32).unwrap();
+        let events = crate::swatch_stroke(&preview, &mut brush, [2680., 320.]);
+        let (_, _, expected, _) = s.engine
+            .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false, None).unwrap();
+        assert!(expected.len() > layer_render::MAX_BRUSH_PAD_DABS && expected.len() <= layer_render::MAX_PAD_STAMP_DABS);
+        assert_eq!(req.dabs.len(), expected.len(), "{preset:?}");
+        assert!(req.dabs.iter().zip(&expected).all(|(a, b)| {
+            (a.center.x - b.center.x).abs() <= 1e-3 && (a.center.y - b.center.y).abs() <= 1e-3
+                && (a.radii[0] - b.radii[0]).abs() <= 1e-3 && (a.radii[1] - b.radii[1]).abs() <= 1e-3
+                && a.is_second_tip() == b.is_second_tip()
+        }));
+        if preset == DefaultBrushPreset::DryScript {
+            s.dispatch(UiAction::SetToolSetting { id: "screen_size".into(), value: 1. }).unwrap();
+            let at_100 = pad_request(&mut s);
+            s.dispatch(UiAction::SetZoom { zoom: 4. }).unwrap();
+            assert_eq!(pad_request(&mut s).dabs, at_100.dabs);
+            s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.005 }).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 100. }).unwrap();
+            let bounded = pad_request(&mut s);
+            assert!(!bounded.dabs.is_empty() && bounded.dabs.len() <= layer_render::MAX_PAD_STAMP_DABS);
+        } else {
+            let orig_spacing = req.style.spacing;
+            s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 100. }).unwrap();
+            let bounded = pad_request(&mut s);
+            assert!(!bounded.dabs.is_empty() && bounded.dabs.len() <= layer_render::MAX_PAD_STAMP_DABS);
+            assert!(bounded.style.spacing <= orig_spacing * 3.0, "SplitLiner trims count before spacing: {} vs {orig_spacing}", bounded.style.spacing);
+        }
+    }
+}
+
+#[test]
+fn pad_delivers_strip_after_brush_texture_load_fails() {
+    use crate::{BrushSettingsAction, BrushSettingsSection, paper_library::{PaperEntry, PaperRequest}};
+    let mut donor = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    donor.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+    donor.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture { target: crate::TipTarget::Primary } }).unwrap();
+    let import_id = donor.state.requests.iter()
+        .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::Import { layer: None } }).then_some(r.id)).unwrap();
+    let src = gray_texture_source(99);
+    let custom_id = crate::paper_library::paper_identity(&src).unwrap();
+    let mask = crate::paper_library::texture_mask(&src);
+    let entry = PaperEntry { id: custom_id.clone(), name: "Missing".into(), bytes: 256, preview: vec![99; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into() };
+    donor.paper_imported(Some(import_id), None, vec![entry], &custom_id, src, mask).unwrap();
+    donor.dispatch(UiAction::CompleteRequest { id: import_id, error: None }).unwrap();
+
+    let mut cold = UiSession::blank(StampRecorder::default(), [1200, 900], Platform::Gtk).unwrap();
+    cold.restore_editing(donor.editing_state()).unwrap();
+    cold.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    cold.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    let load_id = cold.state.requests.iter()
+        .find_map(|r| matches!(&r.kind, HostRequestKind::Paper { request: PaperRequest::Load { id } } if id == &custom_id).then_some(r.id)).unwrap();
+    assert!(cold.brush_pad_stamp(None).unwrap().is_none() && cold.renderer_mut().requests.is_empty());
+
+    cold.dispatch(UiAction::CompleteRequest { id: load_id, error: Some("missing texture".into()) }).unwrap();
+    assert!(cold.brush_pad_stamp(None).unwrap().is_none());
+    let req_id = cold.renderer_mut().requests.last().unwrap().0;
+    cold.renderer_mut().complete(req_id, 91);
+    let delivered = cold.brush_pad_stamp(None).unwrap().unwrap();
+    assert_eq!((delivered.request_id, delivered.pending, delivered.alpha[0]), (req_id, false, 91));
+}
+
+#[test]
+fn pad_delivers_advancing_pictures_during_slider_drag_and_exact_on_release() {
+    use crate::BrushSettingsAction;
+    let mut s = pad_session(DefaultBrushPreset::DryFlat);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    let drag = |s: &mut UiSession<StampRecorder>, phase, value, gesture_id| {
+        s.dispatch(UiAction::ToolSettingContact { id: "spacing".into(), phase, value: Some(value), gesture_id }).unwrap();
+    };
+    assert!(s.brush_pad_stamp(None).unwrap().is_none());
+    let first_id = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(first_id, 20);
+    let base = s.brush_pad_stamp(None).unwrap().unwrap();
+    assert_eq!((base.request_id, base.pending, base.alpha[0]), (first_id, false, 20));
+
+    drag(&mut s, ContactPhase::Down, 0.15, 42);
+    let _ = s.brush_pad_stamp(Some(base.request_id)).unwrap();
+    let id_a = s.renderer_mut().requests.last().unwrap().0;
+    drag(&mut s, ContactPhase::Move, 0.30, 42);
+    s.renderer_mut().complete(id_a, 88);
+    let mid = s.brush_pad_stamp(Some(base.request_id)).unwrap().unwrap();
+    assert_eq!((mid.request_id, mid.pending, mid.alpha[0]), (id_a, true, 88));
+    let id_b = s.renderer_mut().requests.last().unwrap().0;
+
+    drag(&mut s, ContactPhase::Up, 0.45, 42);
+    s.renderer_mut().complete(id_b, 140);
+    let after_up = s.brush_pad_stamp(Some(mid.request_id)).unwrap();
+    assert!(after_up.as_ref().is_none_or(|st| st.request_id != id_b || st.alpha.is_empty()));
+    let id_final = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(id_final, 210);
+    let exact = s.brush_pad_stamp(Some(mid.request_id)).unwrap().unwrap();
+    assert_eq!((exact.request_id, exact.pending, exact.alpha[0]), (id_final, false, 210));
+
+    drag(&mut s, ContactPhase::Down, 0.20, 99);
+    let _ = s.brush_pad_stamp(Some(exact.request_id)).unwrap();
+    let pre_switch = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(pre_switch, 177);
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Crosshatch as u32 }).unwrap();
+    assert!(s.brush_pad_stamp(None).unwrap().is_none());
 }

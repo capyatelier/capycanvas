@@ -1549,6 +1549,7 @@ fn request_brush_stamp_serves_moved_stamp_presets() {
             shape_strength: None,
             size: [128, 128],
             colored_ground: None,
+            pad: false,
         };
         let req_id = id as u64 + 1;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -6049,6 +6050,7 @@ fn m2_review_grain_and_moving_grain_regressions() {
         shape_strength: None,
         size: [64, 64],
         colored_ground: None,
+        pad: false,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(9001, &preview_req).unwrap() {
@@ -6498,6 +6500,7 @@ fn m2_recheck_gate_grain_and_preview_regressions() {
         shape_strength: None,
         size: [64, 64],
         colored_ground: None,
+        pad: false,
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !r.request_brush_stamp(777, &req).unwrap() {
@@ -9371,6 +9374,7 @@ fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
         shape_strength: None,
         size: extent,
         colored_ground: None,
+        pad: false,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(4242, &preview_req).unwrap() {
@@ -9589,6 +9593,7 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
                 shape_strength: None,
                 size: [192, 128],
                 colored_ground: None,
+                pad: false,
             };
             let id = 9001;
             loop {
@@ -9758,6 +9763,7 @@ fn paintbrush_preview_strip_matches_downsampled_canvas_stroke() {
                 shape_strength: None,
                 size: [ow, oh],
                 colored_ground: None,
+                pad: false,
             };
             loop {
                 if r.request_brush_stamp(req_id, &req).unwrap() {
@@ -10566,7 +10572,7 @@ fn an_aliased_one_pixel_wet_tap_picks_up_the_pixel_it_paints() {
 }
 
 fn stamp_preview_readback(r: &mut WgpuRasterizer, request: BrushStampRequest, id: u64) -> layer_render::ReadbackImage {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(if crate::software_adapter_tests() { 180 } else { 15 });
     while !r.request_brush_stamp(id, &request).unwrap() {
         assert!(Instant::now() < deadline, "preview request timed out");
         std::thread::sleep(Duration::from_millis(1));
@@ -10588,6 +10594,7 @@ fn stamp_preview_alpha(r: &mut WgpuRasterizer, style: DabStyle, dabs: Vec<Dab>, 
         shape_strength: None,
         size: [64, 64],
         colored_ground: None,
+        pad: false,
     };
     let image = stamp_preview_readback(r, request, id);
     let channels = (image.stride / image.width).max(1) as usize;
@@ -11557,6 +11564,7 @@ fn wet_stamp_golden_models_and_strip_matches_canvas() {
         shape_strength: None,
         size: [128, 64],
         colored_ground: None,
+        pad: false,
     };
     while !r.request_brush_stamp(11, &req).unwrap() {
         r.advance_papers(true, None).unwrap();
@@ -12440,6 +12448,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
             shape_strength: None,
             size: extent,
             colored_ground: Some(ground),
+            pad: false,
         };
         while !r.request_brush_stamp(req_id, &req).unwrap() {
             r.advance_papers(true, None).unwrap();
@@ -12544,6 +12553,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
         shape_strength: None,
         size: mip_extent,
         colored_ground: None,
+        pad: false,
     };
     while !r.request_brush_stamp(206, &mreq).unwrap() {
         r.advance_papers(true, None).unwrap();
@@ -12758,7 +12768,7 @@ fn second_tip_stroke_across_slot_and_page_seams_is_seamless() {
 }
 
 fn second_tip_strip(r: &mut WgpuRasterizer, id: u64, style: DabStyle, dabs: Vec<Dab>) -> Vec<u8> {
-    let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent([128, 128]), shape_strength: None, size: [128, 128], colored_ground: None };
+    let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent([128, 128]), shape_strength: None, size: [128, 128], colored_ground: None, pad: false };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(id, &req).unwrap() {
         assert!(Instant::now() < deadline, "strip compile timeout");
@@ -13189,6 +13199,7 @@ fn wet_stamp_tight_spacing_bounds_wet_work_per_submission_in_strokes_previews_an
         shape_strength: None,
         size: extent,
         colored_ground: None,
+        pad: false,
     };
     while !r_big.request_brush_stamp(1, &preview).unwrap() {
         assert!(Instant::now() < deadline, "dense wet preview was not accepted");
@@ -15051,6 +15062,7 @@ fn contact_mode_zero_below_threshold_gaps_stay_empty_and_follows_stroke_uv() {
                 shape_strength: None,
                 size: extent,
                 colored_ground: None,
+                pad: false,
             };
             let prev = stamp_preview_readback(&mut r, req, 13);
             let ch = (prev.stride / prev.width).max(1) as usize;
@@ -15785,11 +15797,13 @@ fn follows_stroke_swatch_non_square_wet_scale_and_seeded_phase() {
         style: style.clone(), dabs: dabs.clone(),
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
         shape_strength: None, size: [128, 64], colored_ground: None,
+        pad: false,
     }, 401);
     let nonsq = stamp_preview_readback(&mut r, BrushStampRequest {
         style: style.clone(), dabs: dabs.clone(),
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
         shape_strength: None, size: [256, 64], colored_ground: None,
+        pad: false,
     }, 402);
     let sq_left = sq.bytes[(32 * sq.stride + 40) as usize];
     let sq_right = sq.bytes[(32 * sq.stride + 96) as usize];
@@ -15823,11 +15837,13 @@ fn follows_stroke_swatch_non_square_wet_scale_and_seeded_phase() {
             style: dry_seeded.clone(), dabs: dabs.clone(),
             bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
             shape_strength: None, size: [128, 64], colored_ground: None,
+            pad: false,
         }, req_base);
         let wet_sw = stamp_preview_readback(&mut r, BrushStampRequest {
             style: seeded, dabs: dabs.clone(),
             bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
             shape_strength: None, size: [128, 64], colored_ground: None,
+            pad: false,
         }, req_base + 1);
         let doc_live = doc_with_color([128, 64], color);
         let tlive = target(&doc_live);
@@ -15866,11 +15882,13 @@ fn follows_stroke_swatch_non_square_wet_scale_and_seeded_phase() {
         style: legacy_sw_none, dabs: legacy_dabs.clone(),
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
         shape_strength: None, size: [128, 64], colored_ground: None,
+        pad: false,
     }, 420);
     let sw_seed = stamp_preview_readback(&mut r, BrushStampRequest {
         style: legacy_sw_seeded, dabs: legacy_dabs,
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
         shape_strength: None, size: [128, 64], colored_ground: None,
+        pad: false,
     }, 421);
     assert_eq!(sw_none.bytes, sw_seed.bytes, "non-Follows swatch must pass None seed and preserve old jitter behaviour");
 }
@@ -15945,6 +15963,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         style: phase_style.clone(), dabs: vec![pd0, pd1],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 503);
     let strip_alpha = |img: &layer_render::ReadbackImage, x: usize, y: usize| -> u8 {
         if img.stride >= img.width * 4 {
@@ -15969,12 +15988,14 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         style: dry_phase_style.clone(), dabs: vec![pd0],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 505);
     assert!(strip_alpha(&dry_ord_sw, 56, 64) == 0 && strip_alpha(&dry_ord_sw, 72, 64) > 200, "ordered dry swatch must keep fade.xy offset");
     let dry_strip = stamp_preview_readback(&mut r, BrushStampRequest {
         style: dry_phase_style, dabs: vec![pd0],
         bounds: Rect { min: Point { x: 1.0, y: 0.0 }, max: Point { x: 129.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 506);
     assert!(strip_alpha(&dry_strip, 55, 64) == 0 && strip_alpha(&dry_strip, 71, 64) > 200, "ordered dry strip preview must keep fade.xy offset");
 
@@ -15997,6 +16018,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         style: height_style.clone(), dabs: vec![hd],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 512);
     let ah_strip = f32::from(strip_h.bytes[64 * strip_h.stride as usize + 64]) / 255.0;
     assert!((ah - expected_ord_h).abs() < 0.02, "ordered wet Height committed {ah} expected ordered {expected_ord_h} (not native 0.30)");
@@ -16031,6 +16053,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         style: diff_style, dabs: vec![dd],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 516);
     assert_eq!(ad, 0.0, "ordered wet extended Difference(14) at tip=1 g=1 d=1 must be 0, not native Multiply 1");
     assert_eq!(add, 0.0, "ordered dry extended Difference(14) at tip=1 g=1 d=1 must be 0");
@@ -16048,6 +16071,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         style: ctrl_style.clone(), dabs: vec![ctrl_dab],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 521);
     for (idx, (native_grain, placement, mode)) in [
         (false, GrainPlacement::CanvasFixed, GrainBlendMode::Contact),
@@ -16072,6 +16096,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
             style: bad, dabs: vec![ctrl_dab],
             bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
             shape_strength: None, size: [128, 128], colored_ground: None,
+            pad: false,
         }, 535 + idx as u64);
         assert_eq!(bad_sw.bytes, ctrl_sw.bytes, "disabled combination ({native_grain},{placement:?},{mode:?}) must be inert on swatch");
     }
@@ -16088,6 +16113,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         style: ord_ctrl.clone(), dabs: vec![ctrl_dab],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 546);
     for (idx, (placement, mode)) in [
         (GrainPlacement::FollowsStroke, GrainBlendMode::Multiply),
@@ -16107,6 +16133,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
             style: ord_bad, dabs: vec![ctrl_dab],
             bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
             shape_strength: None, size: [128, 128], colored_ground: None,
+            pad: false,
         }, 552 + idx as u64);
         assert_eq!(ord_bad_sw.bytes, ord_ctrl_sw.bytes, "ordered disabled ({placement:?},{mode:?}) must be inert on swatch");
     }
@@ -16392,11 +16419,13 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
         style: dry_off.clone(), dabs: vec![dab_off],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 702);
     let _ = stamp_preview_readback(&mut r_off, BrushStampRequest {
         style: wet_off.clone(), dabs: vec![dab_off_w],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 703);
     assert!(r_off.pipelines.stamp.accum_paper.iter().flatten().all(|p| !p.ready()));
     assert!(r_off.pipelines.stamp.wet_deposit_paper.iter().all(|p| !p.ready()));
@@ -16472,11 +16501,13 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
                     style: st0, dabs: dabs.clone(),
                     bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                     shape_strength: None, size: [128, 128], colored_ground: None,
+                    pad: false,
                 }, 712 + case_idx as u64 * 10);
                 let sw_mid = stamp_preview_readback(&mut r, BrushStampRequest {
                     style: st_mid, dabs: dabs.clone(),
                     bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                     shape_strength: None, size: [128, 128], colored_ground: None,
+                    pad: false,
                 }, 713 + case_idx as u64 * 10);
                 assert_eq!(strip_alpha(&sw0, 64, 64), 0, "wet={wet} strip H=0");
                 assert_eq!(strip_alpha(&sw_mid, 64, 64), 255, "wet={wet} strip H=0.5");
@@ -16495,6 +16526,7 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
                         style: st_top, dabs: top_dabs.clone(),
                         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                         shape_strength: None, size: [128, 128], colored_ground: None,
+                        pad: false,
                     }, 745 + case_idx as u64 * 10 + h_idx as u64);
                     let got = f32::from(strip_alpha(&sw_top, 64, 64)) / 255.0;
                     assert!((got - 0.955).abs() < 0.02, "wet={wet} h={h_idx} strip top got {got}");
@@ -16515,6 +16547,7 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
                         style: st_gap, dabs: gap_dabs,
                         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                         shape_strength: None, size: [128, 128], colored_ground: None,
+                        pad: false,
                     }, 790 + (case_idx * 10 + g_idx) as u64);
                     assert_eq!(strip_alpha(&sw_gap, 64, 64), 0, "wet={wet} strip gaps C={c} P={p}");
                 }
@@ -16533,6 +16566,7 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
                     style: st_unclamped, dabs: miss_dabs,
                     bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                     shape_strength: None, size: [128, 128], colored_ground: None,
+                    pad: false,
                 }, 825 + case_idx as u64);
                 assert_eq!(strip_alpha(&sw_miss, 64, 64), 0, "wet={wet} strip P=0 unclamped miss");
             }
@@ -16590,11 +16624,13 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
                     style: base, dabs: vec![d0],
                     bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                     shape_strength: None, size: [128, 128], colored_ground: None,
+                    pad: false,
                 }, 900 + idx as u64 * 2);
                 let sw_dormant = stamp_preview_readback(&mut r, BrushStampRequest {
                     style: dormant, dabs: vec![d0],
                     bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
                     shape_strength: None, size: [128, 128], colored_ground: None,
+                    pad: false,
                 }, 901 + idx as u64 * 2);
                 assert_eq!(sw_base.bytes, sw_dormant.bytes, "dormant paper_tooth case {idx} drifted on strip");
             }
@@ -16698,6 +16734,7 @@ fn paper_tooth_mapping_transforms_fallbacks_and_journeys() {
         style: st_aniso.clone(), dabs: vec![dab_at(64.0, 64.0)],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [128, 128], colored_ground: None,
+        pad: false,
     }, 1003);
     for y in 48..80u32 {
         for x in 48..80u32 {
@@ -16719,6 +16756,7 @@ fn paper_tooth_mapping_transforms_fallbacks_and_journeys() {
         style: st_aniso_wet, dabs: vec![dab_at(64.0, 64.0)],
         bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
         shape_strength: None, size: [88, 88], colored_ground: None,
+        pad: false,
     }, 1005);
     assert_wet_paper_strip(&px_aniso_wet, &sw_aniso_wet, "wet strip offset invert");
 
@@ -16734,6 +16772,7 @@ fn paper_tooth_mapping_transforms_fallbacks_and_journeys() {
         style: st_mini, dabs: vec![dab_at(64.0, 64.0)],
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
         shape_strength: None, size: [32, 32], colored_ground: None,
+        pad: false,
     }, 1006);
     let mini_vals: Vec<f32> = (13..19u32).map(|x| f32::from(strip_alpha(&sw_mini, x, 16)) / 255.0).collect();
     let spread = mini_vals.iter().copied().fold(0.0_f32, f32::max) - mini_vals.iter().copied().fold(1.0_f32, f32::min);
@@ -17006,6 +17045,7 @@ fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
         style: st_half, dabs: vec![dab_at(64.0, 64.0)],
         bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
         shape_strength: None, size: [88, 88], colored_ground: None,
+        pad: false,
     }, 1201);
     assert_eq!((pixel_at(&px_half, 128, 60, 64)[3] * 255.0).round() as i32, 0);
     assert_eq!(strip_alpha(&sw_half, 40, 44), 0);
@@ -17032,6 +17072,7 @@ fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
         style: st_aniso, dabs: vec![dab_at(64.0, 64.0)],
         bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
         shape_strength: None, size: [88, 88], colored_ground: None,
+        pad: false,
     }, 1203);
     assert_wet_paper_strip(&px_aniso, &sw_aniso, "rotated anisotropic shared wet strip");
 
@@ -17054,6 +17095,7 @@ fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
         style: st_unequal, dabs: vec![dab_at(64.0, 64.0)],
         bounds: Rect { min: Point { x: 41.75, y: 20.0 }, max: Point { x: 85.75, y: 108.0 } },
         shape_strength: None, size: [88, 88], colored_ground: None,
+        pad: false,
     }, 1205);
     let (mut saw_empty, mut saw_filled) = (false, false);
     for y in 28..60u32 {
@@ -17223,4 +17265,195 @@ fn blended_wet_stroke_mixes_alone_and_blends_once_over_the_layer() {
     let mpx = canonical_pixels(&mut r);
     let (shown, hidden) = (pixel_at(&mpx, extent[0], 36, 32), pixel_at(&mpx, extent[0], 84, 32));
     assert!(shown[3] > 0.99 && shown[0] < 0.42 && shown[0] > 0.20 && hidden[3] < 1e-4, "layer mask: {shown:?} / {hidden:?}");
+}
+
+fn premul_srgb_u8(lin: [f32; 4]) -> [u8; 4] {
+    let a = f64::from(lin[3].clamp(0.0, 1.0));
+    let mut out = [0u8; 4];
+    if a > 1e-5 {
+        for c in 0..3 {
+            let s = RgbSpace::Srgb.encode((f64::from(lin[c]) / a).clamp(0.0, 1.0));
+            out[c] = (s * a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    out
+}
+
+fn reduce_linear_area(src_lin: &[[f32; 4]], [src_w, src_h]: [usize; 2], [dst_w, dst_h]: [usize; 2], want_rgba: bool) -> Vec<u8> {
+    let (inv_kx, inv_ky) = (src_w as f64 / dst_w as f64, src_h as f64 / dst_h as f64);
+    let area = inv_kx * inv_ky;
+    let mut out = vec![0u8; dst_w * dst_h * if want_rgba { 4 } else { 1 }];
+    for dy in 0..dst_h {
+        let (ay, by) = (dy as f64 * inv_ky, (dy + 1) as f64 * inv_ky);
+        let (y0, y1) = (ay.floor() as usize, (by.ceil() as usize).min(src_h));
+        for dx in 0..dst_w {
+            let (ax, bx) = (dx as f64 * inv_kx, (dx + 1) as f64 * inv_kx);
+            let (x0, x1) = (ax.floor() as usize, (bx.ceil() as usize).min(src_w));
+            let mut sum = [0.0f64; 4];
+            for sy in y0..y1 {
+                let wy = ((sy + 1) as f64).min(by) - (sy as f64).max(ay);
+                for sx in x0..x1 {
+                    let w = (((sx + 1) as f64).min(bx) - (sx as f64).max(ax)) * wy;
+                    let p = src_lin[sy * src_w + sx];
+                    for c in 0..4 { sum[c] += f64::from(p[c]) * w; }
+                }
+            }
+            let avg = sum.map(|v| (v / area) as f32);
+            if want_rgba {
+                let dst = (dy * dst_w + dx) * 4;
+                out[dst..dst + 4].copy_from_slice(&premul_srgb_u8(avg));
+            } else {
+                out[dy * dst_w + dx] = (avg[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    out
+}
+
+fn region_pad_errors(
+    strip: &[u8], reference: &[u8], [w, h]: [usize; 2], channels: usize, ground_left: Option<[u8; 4]>, x_range: std::ops::Range<usize>,
+) -> (f64, f64, usize) {
+    let mut diffs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut union = 0usize;
+    for y in 0..h {
+        for x in x_range.clone() {
+            let i = (y * w + x) * channels;
+            let base = if x < w / 2 { ground_left.unwrap_or([0; 4]) } else { [0; 4] };
+            if (0..channels).all(|c| strip[i + c] == base[c] && reference[i + c] == base[c]) { continue; }
+            union += 1;
+            for c in 0..channels { diffs[c].push(strip[i + c].abs_diff(reference[i + c])); }
+        }
+    }
+    if union == 0 { return (0.0, 0.0, 0); }
+    let (mut mae, mut p99) = (0.0f64, 0.0f64);
+    for d in &mut diffs[..channels] {
+        d.sort_unstable();
+        mae = mae.max(d.iter().map(|&v| f64::from(v)).sum::<f64>() / d.len() as f64);
+        p99 = p99.max(f64::from(d[((d.len() - 1) * 99) / 100]));
+    }
+    (mae, p99, union)
+}
+
+#[test]
+fn pad_strip_matches_independently_reduced_canvas_stroke() {
+    use layer_core::{BrushSnapshot, DefaultBrushPreset as P, DocumentNames, PortableId, StrokeTool, default_brush};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, ViewTransform, input_queue};
+    use layer_render::ViewState;
+
+    let (src, dst) = ([2680u32, 320u32], [672u32, 80u32]);
+    let make_doc = || {
+        let mut doc = Document::new(PortableId::random(), src[0], src[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        let color = doc.composition().color;
+        let scene = doc.scene();
+        let backdrop = *scene.constant_backdrop().first().unwrap();
+        let effect = scene.effect(backdrop).unwrap();
+        let key = effect.program.constant_color.as_deref().unwrap();
+        let idx = effect.program.parameters.iter().position(|p| p.key.as_ref() == key).unwrap();
+        let layer_core::OccurrenceContent::Effect(eh) = scene.occurrence(backdrop).unwrap().content else { unreachable!() };
+        doc.artwork.effects.get_mut(eh).unwrap().values[idx] =
+            layer_core::EffectValue::Color(layer_core::color::RgbColor::from_linear(color.space, [0.0; 4]).unwrap());
+        doc
+    };
+
+    let mut colored_dry = default_brush(P::Crosshatch);
+    colored_dry.color_rgba_linear = [0.62, 0.14, 0.08, 1.0];
+    colored_dry.color_dynamics.secondary_color_rgba_linear = [0.06, 0.34, 0.72, 1.0];
+    let pic_asset = AssetId::from("test:pad-color-tip");
+    let pic_pixels: Vec<u8> = (0..32 * 32).flat_map(|i| {
+        let (x, y) = ((i % 32) as f32 - 15.5, (i / 32) as f32 - 15.5);
+        let a = if x.hypot(y) < 14.0 { 255 } else { 0 };
+        if x < 0.0 { [210, 60, 40, a] } else { [40, 130, 220, a] }
+    }).collect();
+    colored_dry.tip = BrushTip::Mask(pic_asset.clone());
+    colored_dry.tip_colors = std::sync::Arc::from([Some(layer_core::PictureColor::Picture)]);
+    let dry_case = |p: P| {
+        let mut b = default_brush(p);
+        b.color_rgba_linear = [0.012, 0.012, 0.014, 1.0];
+        b
+    };
+
+    let cases: [(&str, BrushSnapshot, bool); 6] = [
+        ("DryScript", dry_case(P::DryScript), false),
+        ("Rake", dry_case(P::Rake), false),
+        ("ParallelLines", dry_case(P::ParallelLines), false),
+        ("DryFlat", dry_case(P::DryFlat), false),
+        ("Crosshatch", dry_case(P::Crosshatch), false),
+        ("ColoredDryTip", colored_dry, true),
+    ];
+
+    let doc0 = make_doc();
+    let color = doc0.composition().color;
+    let pic_src = layer_core::ProjectAsset::from_packed([32, 32], PixelFormat::Rgba8Unorm, pic_pixels.into()).unwrap();
+    let mut r_canvas = WgpuRasterizer::new_native_headless(color).unwrap();
+    r_canvas.prepare_project_asset(&pic_asset, pic_src.clone()).unwrap();
+    let view = ViewState { width_px: src[0], height_px: src[1], document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+    let (mut input, consumer) = input_queue(16_384);
+    let mut engine = CanvasEngine::new(r_canvas, doc0, consumer, view, ViewTransform::IDENTITY).unwrap();
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+    engine.render_frame().unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+    let mut r_strip = WgpuRasterizer::new_native_headless(color).unwrap();
+    r_strip.prepare_project_asset(&pic_asset, pic_src).unwrap();
+
+    let (mut seq, mut total_events, mut req_id, mut failures) = (0u64, 0u64, 9_100u64, Vec::new());
+    for (idx, (label, brush, want_rgba)) in cases.into_iter().enumerate() {
+        if idx > 0 {
+            engine.replace_document_idle(make_doc());
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+        let preview = layer_ui::BrushPreview::for_diameter(brush.diameter);
+        let mut stroke_brush = brush.clone();
+        let events = layer_ui::swatch_stroke(&preview, &mut stroke_brush, [src[0] as f32, src[1] as f32]);
+        let (resolved, _, dabs, _) = engine
+            .resolve_preview_stroke(&stroke_brush, &events, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0, false, None)
+            .unwrap();
+        let paper = resolved.needs_document_paper().then(|| {
+            let doc = engine.document();
+            layer_core::paper::PaperBinding { surface: doc.paper(doc.working.target).into(), target_offset: [0; 2] }
+        });
+        let mut style = DabStyle::for_brush(&resolved, StrokeTool::Brush);
+        style.blend_space = engine.document().composition().blend;
+        style.paper = paper;
+
+        engine.set_brush(stroke_brush).unwrap();
+        engine.set_tool(StrokeTool::Brush);
+        let count = events.len() as u64;
+        for (i, mut ev) in events.into_iter().enumerate() {
+            seq += 1;
+            ev.sequence = seq;
+            input.push(ev).unwrap();
+            if i % 8 == 0 || i + 1 == count as usize { engine.render_frame().unwrap(); }
+        }
+        total_events += count;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while engine.metrics().input_events < total_events || engine.has_pending_input() || engine.has_pending_document_edits() {
+            assert!(Instant::now() < deadline, "{label}: canvas stroke timed out");
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.render_frame().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        let reference = reduce_linear_area(&canonical_pixels(engine.backend_mut()), [src[0] as usize, src[1] as usize], [dst[0] as usize, dst[1] as usize], want_rgba);
+
+        req_id += 1;
+        crate::test_support::take_brush_stamp_pairs();
+        let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent(src), shape_strength: None, size: dst, colored_ground: None, pad: true };
+        let strip = stamp_preview_readback(&mut r_strip, req, req_id);
+        let pairs = crate::test_support::take_brush_stamp_pairs();
+        let channels = if want_rgba { 4usize } else { 1usize };
+        assert_eq!(([strip.width, strip.height], strip.stride), (dst, dst[0] * channels as u32), "{label}");
+        assert!(!pairs.is_empty() && pairs.iter().all(|&p| (1..=layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION).contains(&p)), "{label}: {pairs:?}");
+
+        let (w, h) = (dst[0] as usize, dst[1] as usize);
+        for (region, range) in [("L", 0..w / 2), ("R", w / 2..w), ("LE", 0..w / 3), ("RE", (w * 2) / 3..w)] {
+            let (mae, p99, union) = region_pad_errors(&strip.bytes, &reference, [w, h], channels, None, range);
+            if mae > 1.0 || p99 > 3.0 {
+                failures.push(format!("{label}/{region}: mae={mae:.3} p99={p99:.1} (union={union})"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "strip diverged from reduced canvas:\n{}", failures.join("\n"));
 }

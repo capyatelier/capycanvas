@@ -3461,12 +3461,18 @@ impl Worker {
                         .send(Reply::Thumbnail(image.map_err(error)?))
                         .map_err(error)?;
                 }
-                if let Some(image) = self.renderer.take_brush_stamp() {
+                let canvas_idle = pending_frames.is_empty() && !receiver.frame_due() && !self.renderer.has_pending_submission();
+                let stamp_image = if canvas_idle {
+                    self.renderer.take_brush_stamp()
+                } else {
+                    self.renderer.take_arrived_brush_stamp()
+                };
+                if let Some(image) = stamp_image {
                     stamp_flight = false;
                     reply.send(Reply::BrushStamp(image.map_err(error))).map_err(error)?;
                     notify_brush_stamp(&self.wake, &self.presented_chrome);
                 }
-                if !stamp_flight && pending_frames.is_empty() && !receiver.frame_due()
+                if !stamp_flight && canvas_idle
                     && let Some((id,request)) = pending_stamp.as_ref()
                 {
                     match self.renderer.request_brush_stamp(*id,request) {

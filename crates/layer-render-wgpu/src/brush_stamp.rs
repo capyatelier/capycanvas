@@ -1,6 +1,6 @@
 use super::*;
 use layer_core::Rect;
-use layer_render::{BrushStampRequest, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_SIDE, MAX_STAMP_PAIRS_PER_SUBMISSION};
+use layer_render::{BrushStampRequest, MAX_BRUSH_STAMP_SIDE, MAX_STAMP_PAIRS_PER_SUBMISSION};
 use std::collections::VecDeque;
 use wgpu::util::DeviceExt;
 
@@ -89,7 +89,7 @@ impl BrushStamps {
     fn request(&mut self,r:&mut WgpuRasterizer,id:u64,request:&BrushStampRequest)->Result<bool,GpuRasterError> {
         if self.pending.is_some() {return Ok(false);}
         let [width,height]=request.size;
-        if (request.dabs.len() > MAX_BRUSH_PAD_DABS && !request.is_ordered_swatch_preview())
+        if request.max_dabs().is_some_and(|max| request.dabs.len() > max)
             || request.bounds.is_empty() || width % 4 != 0
             || !(4..=MAX_BRUSH_STAMP_SIDE).contains(&width) || !(1..=MAX_BRUSH_STAMP_SIDE).contains(&height)
             || [request.bounds.min.x,request.bounds.min.y,request.bounds.max.x,request.bounds.max.y]
@@ -276,13 +276,24 @@ impl WgpuRasterizer {
     }
     pub(super) fn brush_stamp_pending(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.is_some())}
     pub(super) fn brush_stamp_ready(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.as_ref().is_some_and(stamp::StampPreview::ready))}
+    pub(super) fn brush_stamp_arrived(&self)->bool {
+        matches!(self.brush_stamps.as_ref().and_then(|s| s.pending.as_ref()), Some(stamp::StampPreview::Reading(delivery)) if delivery.arrived())
+    }
+    pub fn take_arrived_brush_stamp(&mut self)->Option<Result<ReadbackImage,GpuRasterError>> {
+        let stamps = self.brush_stamps.as_mut()?;
+        let stamp::StampPreview::Reading(delivery) = stamps.pending.as_ref()? else { return None };
+        let result = delivery.take()?;
+        stamps.pending = None;
+        Some(result)
+    }
     pub(super) fn poll_brush_stamp(&mut self)->Option<Result<ReadbackImage,GpuRasterError>> {
+        if let Some(result) = self.take_arrived_brush_stamp() { return Some(result); }
         let preview=match self.brush_stamps.as_mut()?.pending.take()? {
             stamp::StampPreview::Contact(contact)=>self.step_contact_stamp(contact),
             preview=>self.step_stamp_preview(preview),
         };
-        if let stamp::StampPreview::Reading(delivery)=&preview && let Some(result)=delivery.take() {return Some(result);}
-        self.brush_stamps.as_mut()?.pending=Some(preview);None
+        self.brush_stamps.as_mut()?.pending=Some(preview);
+        self.take_arrived_brush_stamp()
     }
 }
 
@@ -290,6 +301,7 @@ impl WgpuRasterizer {
 mod tests {
     use super::*;
     use layer_core::{DefaultBrushPreset, Point, Rect, SourceTarget, Stroke, StrokeId, StrokePoint, StrokeTool};
+    use layer_render::MAX_BRUSH_PAD_DABS;
 
     #[test]
     fn stamp_uses_valid_shared_coverage() {
@@ -402,6 +414,7 @@ mod tests {
                     shape_strength: brush.moves_paint_only().then_some(1.0),
                     size: [width, height],
                     colored_ground: None,
+                    pad: true,
                 };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 while !r.request_brush_stamp(req_id, &req).unwrap() {
@@ -419,7 +432,12 @@ mod tests {
                 let mut max_x = 0u32;
                 for y in 0..height {
                     for x in 0..width {
-                        if img.bytes[(y * width + x) as usize] > 4 {
+                        let a = if img.stride == width * 4 {
+                            img.bytes[(y * img.stride + x * 4 + 3) as usize]
+                        } else {
+                            img.bytes[(y * img.stride + x) as usize]
+                        };
+                        if a > 4 {
                             min_x = min_x.min(x);
                             max_x = max_x.max(x);
                         }
@@ -468,6 +486,7 @@ mod tests {
             shape_strength: None,
             size,
             colored_ground: None,
+            pad: false,
         };
         assert!(!request.style.is_stamp());
         let whole = u64::from(size[0] * size[1]) * (request.dabs.len() as u64 + 1);

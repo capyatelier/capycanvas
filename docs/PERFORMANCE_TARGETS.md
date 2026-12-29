@@ -253,6 +253,11 @@ measured on low and mid tiers:
   done, median: Leafield 36.5 → 27.8 ms, 64 px Charcoal Dust 37.5 → 29.6 ms. On the
   TCL 9491G no stamp moves after the start of a stroke (before: 16 frames in three
   Pastel Stipple strokes, 22 in one of Charcoal Dust).
+- Stroke at the top of Brush Settings painted by the canvas passes (2026-12-29,
+  `77f7b496ab` → this change, TB336FU, two rounds): interface frames/s while
+  Strength is dragged: Dry Script 40.7 → 67.7, Rake 34.1 → 72.6,
+  Dry Flat 40.8 → 75.4, Airbrush 50.0 → 72.5. Mixing brushes keep the old route:
+  Painting Knife 72.7 and Oil Paint 56.0, which misses 60.
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at

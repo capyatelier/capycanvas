@@ -1,6 +1,6 @@
 use super::binning::{
     AccumUniform, CopyParams, FinishSecondParams, PaperToothUniform, PromoteParams,
-    PromoteReducedParams, ResolveParams, WetDepositUniform, WetPickupUniform,
+    PromoteReducedParams, ResolveParams, SwatchReduceParams, WetDepositUniform, WetPickupUniform,
 };
 use super::pool::StorageMode;
 use crate::{Deferred, PipelineDevice, bindings, compose_wgsl, working_color};
@@ -964,6 +964,7 @@ pub(crate) struct StampPipelines {
     pub promote_reduced_layout: crate::bindings::Layout,
     pub copy_slots_layout: crate::bindings::Layout,
     pub finish_second_layout: crate::bindings::Layout,
+    pub swatch_reduce_layout: crate::bindings::Layout,
     pub wet_seed_layout: crate::bindings::Layout,
     pub wet_pickup_layout: crate::bindings::Layout,
     pub wet_pickup_gather_layout: crate::bindings::Layout,
@@ -986,6 +987,7 @@ pub(crate) struct StampPipelines {
     pub resolve_ordered_second: [[Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()]; 2],
     pub resolve_wet_second: [[[Deferred<wgpu::ComputePipeline>; WET_MODES.len()]; 2]; 2],
     pub finish_second: Deferred<wgpu::ComputePipeline>,
+    pub swatch_reduce: Deferred<wgpu::ComputePipeline>,
     pub resolve_mask: [Deferred<wgpu::ComputePipeline>; 2],
     pub resolve_mask_f32: [Deferred<wgpu::ComputePipeline>; 2],
     pub resolve_mask_reduced_single: Deferred<wgpu::ComputePipeline>,
@@ -1153,6 +1155,21 @@ impl StampPipelines {
                 bindings::sampler(4, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
             ],
         );
+        let swatch_reduce_layout = bindings::layout(
+            device,
+            "stamp swatch reduce",
+            &[
+                bindings::buffer(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Uniform,
+                    false,
+                    NonZeroU64::new(std::mem::size_of::<SwatchReduceParams>() as u64),
+                ),
+                bindings::texture(1, wgpu::ShaderStages::COMPUTE, false),
+                bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+            ],
+        );
         let wet_seed_layout = bindings::layout(
             device,
             "stamp wet seed",
@@ -1233,6 +1250,7 @@ impl StampPipelines {
         let promote_reduced_pl_layout = pl("stamp promote reduced layout", &[Some(&promote_reduced_layout)]);
         let copy_slots_pl_layout = pl("stamp copy slots layout", &[Some(&copy_slots_layout)]);
         let finish_second_pl_layout = pl("stamp finish second layout", &[Some(&finish_second_layout)]);
+        let swatch_reduce_pl_layout = pl("stamp swatch reduce layout", &[Some(&swatch_reduce_layout)]);
         let wet_seed_pl_layout = pl("stamp wet seed layout", &[Some(&wet_seed_layout)]);
         let wet_pickup_pl_layout = pl("stamp wet pickup layout", &[Some(&wet_pickup_layout), Some(target_layout)]);
         let wet_pickup_gather_pl_layout = pl("stamp wet pickup gather layout", &[Some(&wet_pickup_gather_layout)]);
@@ -1328,6 +1346,8 @@ impl StampPipelines {
         ]);
         let finish_second_shader = Deferred::wgsl(device, "stamp finish second", finish_second_wgsl());
         let finish_second = Deferred::compute(device, "stamp finish second", &finish_second_pl_layout, &finish_second_shader, "main");
+        let swatch_reduce_shader = Deferred::wgsl(device, "stamp swatch reduce", include_str!("swatch_reduce.wgsl"));
+        let swatch_reduce = Deferred::compute(device, "stamp swatch reduce", &swatch_reduce_pl_layout, &swatch_reduce_shader, "main");
         let mask_shader = Deferred::wgsl(device, "stamp resolve mask", resolve_wgsl(space, sampling, StorageMode::Scalar, ResolveOut::Mask));
         let resolve_mask = [
             Deferred::compute(device, "stamp resolve mask", &resolve_mask_pl_layout, &mask_shader, "main"),
@@ -1404,6 +1424,7 @@ impl StampPipelines {
             promote_reduced_layout,
             copy_slots_layout,
             finish_second_layout,
+            swatch_reduce_layout,
             wet_seed_layout,
             wet_pickup_layout,
             wet_pickup_gather_layout,
@@ -1426,6 +1447,7 @@ impl StampPipelines {
             resolve_ordered_second,
             resolve_wet_second,
             finish_second,
+            swatch_reduce,
             resolve_mask,
             resolve_mask_f32,
             resolve_mask_reduced_single,
@@ -1944,6 +1966,7 @@ mod tests {
             check(&format!("stamp resolve mask {mode:?}"), &src, &[]);
             check(&format!("stamp resolve mask edged {mode:?}"), &src, RESOLVE_EDGED_ONLY);
         }
+        check("stamp swatch reduce", include_str!("swatch_reduce.wgsl"), &[]);
     }
 
     #[test]
