@@ -633,6 +633,9 @@ object CtkShell {
             return TextConnection(this)
         }
 
+        override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean =
+            isHistoryShortcutWhileTyping(textInput.enabled, keyCode, event.metaState) && key(event, event.action == KeyEvent.ACTION_DOWN) || super.onKeyPreIme(keyCode, event)
+
         override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = key(event, true) || super.onKeyDown(keyCode, event)
 
         override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean = key(event, false) || super.onKeyUp(keyCode, event)
@@ -1090,6 +1093,9 @@ object CtkShell {
 internal fun rotationAnimationForSdk(sdkInt: Int): Int =
     if (sdkInt >= 35) WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT
     else WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS
+
+internal fun isHistoryShortcutWhileTyping(typing: Boolean, keyCode: Int, metaState: Int): Boolean =
+    typing && metaState and KeyEvent.META_CTRL_ON != 0 && (keyCode == KeyEvent.KEYCODE_Z || keyCode == KeyEvent.KEYCODE_Y)
 
 internal fun resolvedSurfaceRotation(surfaceRotation: Int, surfaceDisplayId: Int, displayId: Int, displayRotation: Int): Int =
     if (displayId != surfaceDisplayId) displayRotation else surfaceRotation
