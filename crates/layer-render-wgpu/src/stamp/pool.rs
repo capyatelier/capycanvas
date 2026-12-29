@@ -197,7 +197,6 @@ impl SlotPool {
                         _ => true,
                     });
                 }
-                self.retired.retain(|(_, s, res)| !s.is_empty() || *res != 0);
             } else if self.speculative_retire[i].0.submitted() {
                 self.speculative_retire.swap_remove(i);
             } else {
@@ -230,16 +229,14 @@ impl SlotPool {
 
     pub fn reclaim_completed(&mut self) {
         self.reconcile();
-        let mut i = 0;
-        while i < self.retired.len() {
-            if self.retired[i].0.complete() || self.retired[i].0.discarded() {
-                let (_, slots, res) = self.retired.swap_remove(i);
-                self.free.extend(slots);
-                self.reserved = self.reserved.saturating_sub(res);
-            } else {
-                i += 1;
+        self.retired.retain_mut(|(submission, slots, reserved)| {
+            let finished = submission.complete() || submission.discarded();
+            if finished || submission.submitted() {
+                self.free.append(slots);
+                self.reserved = self.reserved.saturating_sub(std::mem::take(reserved));
             }
-        }
+            !finished
+        });
     }
 
     pub fn force_reclaim_all(&mut self) {

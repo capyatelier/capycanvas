@@ -23,6 +23,15 @@ pub(crate) fn settle(engine: &mut CanvasEngine<WgpuRasterizer>) {
     });
 }
 
+pub(crate) fn ready_brush(engine: &mut CanvasEngine<WgpuRasterizer>, brush: &BrushSnapshot) {
+    let document = engine.document().clone();
+    engine.backend_mut().prepare_startup(&document, brush, false).unwrap();
+    wait_until("the brush must be ready before pen-down", || {
+        engine.backend().drive_shader_compilation();
+        if engine.backend_mut().poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
+    });
+}
+
 pub(crate) fn tiles(engine: &CanvasEngine<WgpuRasterizer>) -> BTreeMap<TileKey, Vec<u8>> {
     paint(engine.document())
         .raster
@@ -287,12 +296,7 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
             settle(&mut e);
             draw(&mut e, &mut input, &underlay, 4);
             e.set_brush(brush.clone()).unwrap();
-            let document = e.document().clone();
-            e.backend_mut().prepare_startup(&document, &brush, false).unwrap();
-            wait_until("the selected brush is prepared before pen-down", || {
-                e.backend().drive_shader_compilation();
-                if e.backend_mut().poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
-            });
+            ready_brush(&mut e, &brush);
             e.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
             let (stream, correction) = if replayed { let (est, corr) = estimated(&events, 60); (est.into_iter().map(to_surface).collect::<Vec<_>>(), Some(to_surface(corr))) }
                 else { (events.iter().copied().map(to_surface).collect(), None) };
@@ -732,12 +736,7 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
         let mut e = CanvasEngine::new(r, doc, consumer, fit, xform).unwrap();
         e.set_tool(layer_core::StrokeTool::Eraser);
         e.set_brush(eraser.clone()).unwrap();
-        let document = e.document().clone();
-        e.backend_mut().prepare_startup(&document, &eraser, false).unwrap();
-        wait_until("eraser pipelines ready before pen-down", || {
-            e.backend().drive_shader_compilation();
-            if e.backend_mut().poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
-        });
+        ready_brush(&mut e, &eraser);
         e.set_instant_feedback(InstantFeedbackConfig {
             enabled: true,
             use_platform_prediction: false,

@@ -2083,7 +2083,7 @@ impl StampEngine {
     fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, demand: &[(StorageMode, usize)]) -> bool {
         let Some(total) = demand.iter().try_fold(0u64, |sum, &(mode, count)| {
             let reclaimed = self.active.as_ref().filter(|a| {
-                a.last_preview_submission.as_ref().is_none_or(|sub| sub.complete())
+                a.last_preview_submission.as_ref().is_none_or(|sub| sub.submitted())
             }).map_or(0, |a| {
                 usize::from(a.storage == mode) * (a.preview_slots.len() + a.display_preview_slots.len())
                     + usize::from(mode == StorageMode::Scalar) * field_slot_count(&a.preview_fields)

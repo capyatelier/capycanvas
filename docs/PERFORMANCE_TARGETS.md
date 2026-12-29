@@ -258,6 +258,13 @@ measured on low and mid tiers:
   Strength is dragged: Dry Script 40.7 → 67.7, Rake 34.1 → 72.6,
   Dry Flat 40.8 → 75.4, Airbrush 50.0 → 72.5. Mixing brushes keep the old route:
   Painting Knife 72.7 and Oil Paint 56.0, which misses 60.
+- First stamp kept on screen while the pen rests (2026-12-29, `d9ad472952` → this
+  change). TCL 9491G, 2560 × 1440, pen held for 600 ms, three clips each, frames
+  without the stamp after it was first shown: 512 px Pastel Stipple 4 → 0, 300 px
+  Charcoal Dust 4 → 0, 2000 px Spatter 8 → 0, 1500 px Airbrush 0 → 0. TB336FU, photo
+  at Fit, old, new, new, old, updates/s: 512 px Spray 75.9 → 77.8, 1024 px Airbrush
+  53.9 → 52.5. Counting runs with late input: 512 px Pastel Stipple 5.3–6.1 → 5.6–6.1,
+  Charcoal Dust 9.1–9.3 → 7.9–8.9, Oil Paint 60.9–64.6 → 59.5–62.9.
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at
