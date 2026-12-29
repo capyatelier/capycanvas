@@ -55,7 +55,9 @@ evicting it and loading it again changes no pixel.
 The undo step is recorded without waiting for the GPU. Its tiles are promises,
 each settled once with bytes or a failure. Readback follows presentation, in
 chunks of 16 MiB with up to four mapped at a time, and 4 to 16 threads compress
-them. New commits wait while 16 batches or more than 240 MiB are pending.
+them. New commits wait while 16 batches or more than 240 MiB are pending. An edit
+above 64 MiB is captured in parts of that size, one being compressed while the
+next is recorded. The promises settle only when every part is complete.
 
 A page can be evicted only after its tile has settled. A readback therefore
 never waits for memory: it is what makes its own pages evictable, so it may go

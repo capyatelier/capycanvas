@@ -4963,7 +4963,7 @@ impl WgpuRasterizer {
         view: Option<layer_render::ViewState>
     ) -> bool {
         !self.stamp.merge_pending()
-            && pending.capture.as_ref().is_none_or(|c| c.complete())
+            && pending.capture.as_ref().is_none_or(|c| c.complete() && c.outputs_empty())
             && pending.frame.previews.is_empty()
             && !self.stamp.display_dirty()
             && !self.stamp.has_hidden_display()
@@ -5138,6 +5138,11 @@ impl WgpuRasterizer {
             }
             self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
             self.telemetry.submitted(&self.queue);
+            if !healing && !stamp_merging && let Some(capture) = &mut pending.capture {
+                self.flush_native_window(capture)?;
+            }
+            let ready_commit = ready_commit && pending.capture.as_ref().is_none_or(|capture| capture.outputs_empty());
+            let urgent_finish = urgent_finish && pending.capture.as_ref().is_none_or(|capture| capture.outputs_empty());
             self.reconcile_stamp_frame();
             if urgent_finish || (!healing && self.can_finish_stamp_settlement(&pending, Some(view))) {
                 return self.finish_urgent_stamp_settlement(pending);

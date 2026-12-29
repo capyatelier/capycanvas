@@ -465,7 +465,13 @@ impl RestorePreflight {
         Self {key,commit,native:None,awaits_capture,targets,failure,consumed:false,dependencies_retired:false,starts:Vec::new(),transforms,preview:None,originals:None,growth:None,refused:None,wait:Default::default(),prefix:None,footprint:0}
     }
     fn complete(&self)->bool {self.failure.is_some() || self.targets.iter().flatten().all(TargetRestore::complete)}
-    fn waiting(&self)->bool {!self.complete() || self.failure.is_none() && (self.refused.is_some() || matches!(self.key,Key::Originals {..}))}
+    fn waiting(&self)->bool {
+        !self.complete()
+            || self.failure.is_none()
+                && (self.refused.is_some()
+                    || matches!(self.key,Key::Originals {..})
+                    || self.awaits_capture && self.native.is_none() && !matches!(self.wait,crate::frame_demand::UnitWait::Ready(_)))
+    }
     fn cursor(&self)->usize {self.targets.iter().flatten().map(|target|target.next).sum()}
 }
 fn rectangular_preview_pages<'a>(outputs:&'a [(SourceTarget,Output)],batch:&'a DabBatch,extent:[u32;2])->impl Iterator<Item=[u32;2]>+'a {
@@ -1357,8 +1363,19 @@ impl WgpuRasterizer {
             Some(Key::Frame {outputs,..})=>outputs.clone(),_=>return true,
         };
         match self.prepare_native_admission(packet.scene,&outputs,self.non_stamp_publication(packet)) {
-            Ok(admission)=>{self.restore_preflight.as_mut().unwrap().native=Some(admission);true},
-            Err(error) if error.is_preparation_pending()=>false,
+            Ok(admission)=>{
+                let restore=self.restore_preflight.as_mut().unwrap();
+                restore.native=Some(admission);
+                restore.wait=Default::default();
+                true
+            },
+            Err(error) if error.is_preparation_pending()=>{
+                if self.restore_preflight.as_ref().is_some_and(|restore|restore.refused.is_none()) {
+                    let published=self.raster_declarations();
+                    self.restore_preflight.as_mut().unwrap().wait=crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Declaration(published));
+                }
+                false
+            },
             Err(error)=>{self.restore_preflight.as_mut().unwrap().failure=Some(error);true},
         }
     }

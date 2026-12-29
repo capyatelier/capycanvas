@@ -1780,13 +1780,16 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
         let physical = r.telemetry().resident_bytes;
         let device = budget.snapshot().devices[0].limit_bytes;
         assert!(physical.saturating_add(pin) <= device, "the capture exceeded the device limit: physical {physical} beside a {pin} byte pin, limit {device}");
-        if let Some(job) = r.settling.as_ref().and_then(|pending| pending.capture.as_ref()) {
-            let used = r.raster_tiers.raster.used();
-            let started = *settling_use.get_or_insert(used);
-            assert!(used <= started, "a capture window was held beside its predecessor: raster storage grew from {started} to {used} while settling");
-            let comparison_bytes = job.frame.capture.as_ref().and_then(|capture| capture.comparisons.as_ref())
+        if let Some(pending) = r.settling.as_ref() {
+            let comparison_bytes = pending.capture.as_ref().and_then(|job| job.frame.capture.as_ref()?.comparisons.as_ref())
+                .or_else(|| pending.native_admission.as_ref()?.comparisons.as_ref())
                 .map_or(0, |comparisons| comparisons.len() as u64 * crate::native_tiles::comparison::RESULT_BYTES);
             max_comparisons = max_comparisons.max(comparison_bytes);
+            if pending.capture.is_some() {
+                let used = r.raster_tiers.raster.used();
+                let started = *settling_use.get_or_insert(used);
+                assert!(used <= started, "a capture window was held beside its predecessor: raster storage grew from {started} to {used} while settling");
+            }
         }
         if presentation.is_some() && worker_holds_window(&r) && r.outstanding_terms().contains(&settle_sleeps) {
             held_rollover = true;
@@ -1826,8 +1829,12 @@ fn a_stroke_over_more_native_output_than_one_publication_commits_in_bounded_wind
     dab.radii = [8192.; 2];
     let style = layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) };
     let batch = crate::test_support::dab_batch(id, style, layer_core::Rect::from_extent(extent));
-    let window = |r: &WgpuRasterizer| r.settling.as_ref().and_then(|pending| pending.capture.as_ref()?.frame.capture.as_ref())
-        .map_or(0, |capture| capture.outputs.iter().map(|output| tile_output_bytes(&output.tile)).sum::<u64>());
+    let window = |r: &WgpuRasterizer| {
+        let open = r.settling.as_ref().and_then(|pending| pending.capture.as_ref()?.frame.capture.as_ref())
+            .map_or(0, |capture| capture.outputs.iter().map(|output| tile_output_bytes(&output.tile)).sum::<u64>());
+        let staged = r.raster.as_ref().and_then(|rt| rt.worker.as_ref()).map_or(0, |w| w.staging.used());
+        open.max(staged)
+    };
     let memory = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(32 << 30), ..Default::default() });
     let device = layer_core::DeviceMemoryFacts { budget_bytes: Some(32 << 30), ..Default::default() };
     let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, device, memory).unwrap();
@@ -2193,4 +2200,258 @@ fn queued_ink_then_stamp_stroke_saves_both_strokes_intact() {
             "hold={hold_worker} multi={multi_window}: live pixels after eviction must match both strokes"
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn large_inline_capture_streams_parts_with_overlap_and_recycles_within_worker_cap() {
+    let extent = [4096, 4096];
+    let mut doc = paint_document(extent, "Stream overlap");
+    set_color(&mut doc, DocumentColor { depth: SampleDepth::F32, ..Default::default() });
+    let id = target(&doc);
+    let mut dab = crate::layer_tests::dab([0.3, 0.6, 0.2, 1.]);
+    dab.center = layer_core::Point { x: 2048., y: 2048. };
+    dab.radii = [4096.; 2];
+    let style = layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) };
+    let batch = crate::test_support::dab_batch(id, style, layer_core::Rect::from_extent(extent));
+    let memory = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(8 << 30), ..Default::default() });
+    let device = layer_core::DeviceMemoryFacts { budget_bytes: Some(8 << 30), ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, device, memory).unwrap();
+    let v = view([256; 2]);
+    crate::test_support::submit_ready(&mut r, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+
+    let mut stroke = doc.clone();
+    paint_mut(&mut stroke).raster = RasterRevision::pending();
+    let revision = paint(&stroke).raster.clone();
+    let frame = FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(stroke.scene(), extent) };
+
+    let mut presentation = Some(r.prioritize_raster_presentation());
+    let (mut saw_part_while_recording, mut saw_overlap, mut max_staging, mut window_admissions) = (false, false, 0u64, 0u64);
+    crate::test_support::submit_ready(&mut r, frame).unwrap();
+    assert!(r.settling.is_some(), "256 MiB stroke must stream across parts instead of blocking inline");
+
+    wait_until("streaming 256 MiB stroke finishes", || {
+        if revision.try_data().is_some() {
+            return Ok(());
+        }
+        let before = crate::test_support::PassCounts::snapshot();
+        r.poll_pending(v).unwrap();
+        if r.settling.is_some() {
+            window_admissions += crate::test_support::PassCounts::snapshot().delta(before).raster_admissions;
+        }
+        if let Some(worker) = r.raster.as_ref().and_then(|rt| rt.worker.as_ref()) {
+            let pending_batches = worker.pending.used();
+            let staging = worker.staging.used();
+            max_staging = max_staging.max(staging);
+            if let Some(job) = r.settling.as_ref().and_then(|p| p.capture.as_ref()) {
+                if pending_batches >= 1 && !job.pending.is_empty() {
+                    saw_part_while_recording = true;
+                }
+                if pending_batches >= 2 && presentation.is_some() {
+                    saw_overlap = true;
+                }
+            }
+        }
+        if presentation.is_some() && saw_overlap && !r.settling_ready() {
+            presentation = None;
+        }
+        r.wait_idle().unwrap();
+        Err((saw_part_while_recording, saw_overlap, max_staging, r.settling.is_some()))
+    });
+    drop(presentation);
+
+    assert!(saw_part_while_recording, "worker must receive finished part while remaining tiles are still recording");
+    assert!(saw_overlap, "second part must encode and hand off while first part is still on the worker");
+    assert!(max_staging <= MAX_CAPTURE_BYTES - CAPTURE_CHUNK, "worker staging exceeded ceiling: {max_staging}");
+    assert_eq!(window_admissions, 0, "later parts must recycle earlier parts without fresh raster admissions");
+
+    let actual = backing(&revision);
+    assert_eq!(actual.len(), 256);
+
+    let mut reference = crate::memory::memory_tests::renderer_in_budget(
+        doc.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(8 << 30), ..Default::default() },
+        layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(8 << 30), ..Default::default() }),
+    ).unwrap();
+    crate::test_support::submit_ready(&mut reference, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+    let mut ref_stroke = doc.clone();
+    paint_mut(&mut ref_stroke).raster = RasterRevision::pending();
+    let ref_rev = paint(&ref_stroke).raster.clone();
+    crate::test_support::submit_settled(
+        &mut reference,
+        FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(ref_stroke.scene(), extent) },
+    );
+    assert_eq!(actual, backing(&ref_rev));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn short_tablet_strokes_stay_single_part_and_long_canvas_strokes_stream_cleanly() {
+    let style = layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) };
+    let v = view([256; 2]);
+    for depth in [SampleDepth::U8, SampleDepth::F32] {
+        let extent = [2048, 2048];
+        for diameter in [512.0_f32, 1024.0, 2048.0] {
+            let mut doc = paint_document(extent, "Short stroke");
+            set_color(&mut doc, DocumentColor { depth, ..Default::default() });
+            let id = target(&doc);
+            let mut r = crate::memory::memory_tests::renderer(
+                doc.composition().color,
+                layer_core::DeviceMemoryFacts { unified: true, budget_bytes: Some(2 << 30), ..Default::default() },
+            ).unwrap();
+            crate::test_support::submit_ready(&mut r, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+            let mut stroke = doc.clone();
+            paint_mut(&mut stroke).raster = RasterRevision::pending();
+            let revision = paint(&stroke).raster.clone();
+            let dab = crate::tests::test_dab([1024., 1024.], [0.8, 0.2, 0.1, 1.], diameter / 2.);
+            let batch = crate::test_support::dab_batch(id, style.clone(), dab.bounds());
+            let subs_before = r.metrics.submissions;
+            let hold = r.prioritize_raster_presentation();
+            crate::test_support::submit_ready(
+                &mut r,
+                FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(stroke.scene(), extent) },
+            ).unwrap();
+            assert!(r.settling.is_none(), "{depth:?} {diameter} px must stay inline single-part");
+            assert_eq!(r.metrics.submissions - subs_before, 1, "{depth:?} {diameter} px must stay 1 submission");
+            assert_eq!(r.raster.as_ref().unwrap().worker.as_ref().unwrap().pending.used(), 1, "{depth:?} {diameter} px must send 1 worker batch");
+            drop(hold);
+            let data = revision.wait_data().unwrap();
+            for tile in data.tiles.values() {
+                tile.wait_backing().unwrap();
+            }
+        }
+    }
+
+    for (extent, depth, expected_parts) in [
+        ([6000, 4000], SampleDepth::U8, 2usize),
+        ([6000, 4000], SampleDepth::F32, 7usize),
+        ([9504, 6336], SampleDepth::U8, 4usize),
+    ] {
+        let mut doc = paint_document(extent, "Long canvas stroke");
+        set_color(&mut doc, DocumentColor { depth, ..Default::default() });
+        let id = target(&doc);
+        let memory = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(8 << 30), ..Default::default() });
+        let device = layer_core::DeviceMemoryFacts { budget_bytes: Some(8 << 30), ..Default::default() };
+        let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, device, memory).unwrap();
+        crate::test_support::submit_ready(&mut r, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+        let mut stroke = doc.clone();
+        paint_mut(&mut stroke).raster = RasterRevision::pending();
+        let revision = paint(&stroke).raster.clone();
+        let mut dab = crate::layer_tests::dab([0.4, 0.2, 0.7, 1.]);
+        dab.center = layer_core::Point { x: extent[0] as f32 / 2., y: extent[1] as f32 / 2. };
+        dab.radii = [extent[0] as f32, extent[1] as f32];
+        let batch = crate::test_support::dab_batch(id, style.clone(), layer_core::Rect::from_extent(extent));
+        let subs_before = r.metrics.submissions;
+        let mut turns = 0usize;
+        let mut max_staging = 0u64;
+        crate::test_support::submit_ready(
+            &mut r,
+            FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(stroke.scene(), extent) },
+        ).unwrap();
+        assert!(r.settling.is_some());
+        let expected_tiles = extent[0].div_ceil(PAGE_SIZE) as usize * extent[1].div_ceil(PAGE_SIZE) as usize;
+        let mut parts = 0usize;
+        let mut prev_pending_tiles = expected_tiles;
+        wait_until("long canvas stroke finishes", || {
+            if revision.try_data().is_some() {
+                return Ok(());
+            }
+            let prev_outputs = r.settling.as_ref().and_then(|p| p.capture.as_ref()).map_or(0, |j| j.frame.capture.as_ref().map_or(0, |c| c.outputs.len()));
+            r.poll_pending(v).unwrap();
+            turns += 1;
+            if let Some(worker) = r.raster.as_ref().and_then(|rt| rt.worker.as_ref()) {
+                max_staging = max_staging.max(worker.staging.used());
+            }
+            if let Some(job) = r.settling.as_ref().and_then(|p| p.capture.as_ref()) {
+                let cur_outputs = job.frame.capture.as_ref().map_or(0, |c| c.outputs.len());
+                if (prev_outputs > 0 && cur_outputs == 0) || (job.pending.len() < prev_pending_tiles && cur_outputs == 0) {
+                    parts += 1;
+                }
+                prev_pending_tiles = job.pending.len();
+            } else if prev_outputs > 0 {
+                parts += 1;
+            }
+            r.wait_idle().unwrap();
+            Err((turns, parts))
+        });
+        let data = revision.wait_data().unwrap();
+        assert_eq!(data.tiles.len(), expected_tiles);
+        for tile in data.tiles.values() {
+            tile.wait_backing().unwrap();
+        }
+        assert_eq!(parts, expected_parts, "{extent:?} {depth:?} expected {expected_parts} parts");
+        assert!(max_staging <= MAX_CAPTURE_BYTES - CAPTURE_CHUNK, "{extent:?} {depth:?} staging={max_staging}");
+        assert!(r.metrics.submissions > subs_before);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_mid_stream_worker_failure_fails_the_whole_stroke_with_no_half_saved_revision() {
+    let extent = [4096, 4096];
+    let mut doc = paint_document(extent, "Mid-stream failure");
+    set_color(&mut doc, DocumentColor { depth: SampleDepth::F32, ..Default::default() });
+    let id = target(&doc);
+    let style = layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) };
+    let v = view([256; 2]);
+    let memory = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(8 << 30), ..Default::default() });
+    let device = layer_core::DeviceMemoryFacts { budget_bytes: Some(8 << 30), ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, device, memory).unwrap();
+    crate::test_support::submit_ready(&mut r, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+
+    let mut base_doc = doc.clone();
+    paint_mut(&mut base_doc).raster = RasterRevision::pending();
+    let base_dab = crate::tests::test_dab([128., 128.], [0.1, 0.8, 0.2, 1.], 64.);
+    let base_batch = crate::test_support::dab_batch(id, style.clone(), base_dab.bounds());
+    crate::test_support::submit_settled(
+        &mut r,
+        FramePacket { dabs: &[base_dab], dab_batches: std::slice::from_ref(&base_batch), view: v, ..crate::test_support::packet(base_doc.scene(), extent) },
+    );
+    let pre_data = r.native_edit.as_ref().unwrap().backing[&id].clone();
+
+    let mut stroke = base_doc.clone();
+    paint_mut(&mut stroke).raster = RasterRevision::pending();
+    let revision = paint(&stroke).raster.clone();
+    let mut dab = crate::layer_tests::dab([0.9, 0.1, 0.2, 1.]);
+    dab.center = layer_core::Point { x: 2048., y: 2048. };
+    dab.radii = [4096.; 2];
+    let batch = crate::test_support::dab_batch(id, style, layer_core::Rect::from_extent(extent));
+    crate::test_support::submit_ready(
+        &mut r,
+        FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(stroke.scene(), extent) },
+    ).unwrap();
+    assert!(r.settling.is_some());
+
+    let mut handed_first = false;
+    let hold = r.prioritize_raster_presentation();
+    wait_until("first part hands off to worker while more tiles remain", || {
+        r.poll_pending(v).unwrap();
+        r.wait_idle().unwrap();
+        let worker_busy = r.raster.as_ref().and_then(|rt| rt.worker.as_ref()).is_some_and(|w| w.pending.used() >= 1);
+        let more = r.settling.as_ref().and_then(|p| p.capture.as_ref()).is_some_and(|j| !j.pending.is_empty());
+        if worker_busy && more {
+            handed_first = true;
+            return Ok(());
+        }
+        Err((worker_busy, more))
+    });
+    assert!(handed_first);
+    drop(hold);
+
+    wait_until("first part finishes saving on worker", || {
+        if r.raster.as_ref().and_then(|rt| rt.worker.as_ref()).is_some_and(|w| w.pending.used() == 0) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Err(())
+    });
+    assert!(r.settling.as_ref().and_then(|p| p.capture.as_ref()).is_some_and(|j| !j.pending.is_empty()));
+
+    r.raster.as_ref().unwrap().set_backing_error(Some("mid-stream save error".into()));
+    let err = r.poll_pending(v).expect_err("mid-stream worker error must fail the stroke");
+    assert!(matches!(err, GpuRasterError::Effect(_)), "unexpected error: {err:?}");
+    assert!(r.settling.is_none(), "failed mid-stream stroke must clear settling");
+    assert!(matches!(revision.try_data(), Some(Err(_))), "failed mid-stream stroke must not publish a half-saved revision");
+    assert!(r.raster.as_ref().unwrap().targets[&id].revision.failed(), "failed mid-stream stroke must mark target revision failed");
+    assert!(Arc::ptr_eq(&r.native_edit.as_ref().unwrap().backing[&id], &pre_data), "backing must stay on pre-stroke revision with no half-saved tiles");
 }
