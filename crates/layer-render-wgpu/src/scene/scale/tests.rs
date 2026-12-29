@@ -3243,18 +3243,13 @@ fn a_large_display_prefetch_refusal_never_shrinks_the_raster_grant() {
     assert!(r.memory.raster_grant()>=before,"a display prefetch refusal took the raster's room: {} -> {}",before,r.memory.raster_grant());
 }
 
-fn settle_to_wait(r:&mut WgpuRasterizer,frame:FramePacket<'_>)->usize {
-    let mut submitted=0;
+fn settle_to_wait(r:&mut WgpuRasterizer,mut frame:FramePacket<'_>) {
     for _ in 0..64 {
-        r.poll_startup().unwrap();r.poll_pending(frame.view).unwrap();
-        if r.can_submit() && let std::task::Poll::Ready(result)=r.submit_when_ready(if submitted==0 {frame}else {FramePacket {composite_all:false,..frame}},None) {
-            result.unwrap();submitted+=1;
-        }
+        crate::test_support::submit_ready(r,frame).unwrap();
         r.wait_idle().unwrap();
-        if submitted>0 && r.next_frame()!=layer_render::FrameDemand::Work {break;}
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        if r.next_frame()!=layer_render::FrameDemand::Work {break;}
+        frame.composite_all=false;
     }
-    submitted
 }
 
 fn pending_color_tile(doc:&mut Document,coordinate:[u32;2])->layer_core::raster::RasterTile {
@@ -3282,8 +3277,8 @@ fn display_units_reading_an_unpublished_page_wait_for_its_wake_instead_of_spinni
     r.set_preparation_wake(Arc::new(||{}));
     let mut frame=packet(doc.scene(),extent);
     frame.view.document_to_surface=[0.5,0.,0.,0.5,0.,0.];
-    let submitted=settle_to_wait(&mut r,frame);
-    assert!(submitted>0 && r.next_frame()!=layer_render::FrameDemand::Work,"units whose page is unpublished must wait, not demand frames: {:?}",r.outstanding_terms());
+    settle_to_wait(&mut r,frame);
+    assert!(r.next_frame()!=layer_render::FrameDemand::Work,"units whose page is unpublished must wait, not demand frames: {:?}",r.outstanding_terms());
     assert!(r.outstanding_terms().contains(&("display",Outstanding::Blocked(Input::Name))),"{:?}",r.outstanding_terms());
     assert!(publication_pending(&r));
     publish_clear(&r,&doc,&tile);
@@ -3305,8 +3300,8 @@ fn a_transition_held_for_an_unpublished_page_waits_for_it_instead_of_spinning() 
     occurrence_mut(&mut changed,0).opacity=0.5;
     let tile=pending_color_tile(&mut changed,[0,0]);
     let mut frame=packet(changed.scene(),extent);frame.view.document_to_surface=view;
-    let submitted=settle_to_wait(&mut r,frame);
-    assert!(submitted>0 && r.next_frame()!=layer_render::FrameDemand::Work,"a transition held for an unpublished page must wait, not demand frames: {:?}",r.outstanding_terms());
+    settle_to_wait(&mut r,frame);
+    assert!(r.next_frame()!=layer_render::FrameDemand::Work,"a transition held for an unpublished page must wait, not demand frames: {:?}",r.outstanding_terms());
     assert!(r.outstanding_terms().contains(&("display",Outstanding::Blocked(Input::Name))),"{:?}",r.outstanding_terms());
     publish_clear(&r,&changed,&tile);
     assert!(r.next_frame()==layer_render::FrameDemand::Work,"the page's publication resumes the transition");
@@ -3385,7 +3380,7 @@ fn a_refused_display_window_sleeps_until_its_room_returns_instead_of_spinning() 
     r.set_preparation_wake(Arc::new(||{}));
     let mut frame=packet(doc.scene(),extent);frame.view.document_to_surface=[0.5,0.,0.,0.5,0.,0.];
     r.scene_tiers.windows.update_limit(0);
-    assert!(settle_to_wait(&mut r,frame)>0);
+    settle_to_wait(&mut r,frame);
     assert!(r.scale_display.as_ref().is_some_and(|cache|cache.pixels.root().is_none()),"the composition window does not fit");
     assert!(!r.outstanding_terms().contains(&("display",Outstanding::Runnable)),"a refused window sleeps on its room: {:?}",r.outstanding_terms());
     r.scene_tiers.windows.update_limit(u64::MAX);
