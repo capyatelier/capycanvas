@@ -155,7 +155,10 @@ and treats its `lowMemory` as pressure (`crates/layer-core/src/memory_budget/sys
 `onTrimMemory` and `onLowMemory` arrive as pressure through
 `crates/ctk-android/src/lifecycle.rs`.
 Linux reads cgroup `memory.high` as pressure and the web halves its budget after
-a GPU out-of-memory error; the other signals above are not subscribed yet.
+a GPU out-of-memory error. On Windows, DXGI's budget change event makes the
+sampler read the new budget at once (`BudgetWatch` in
+`crates/layer-render-wgpu/src/display_memory.rs`). The other signals above are
+not subscribed yet.
 
 ### Computing the budget
 

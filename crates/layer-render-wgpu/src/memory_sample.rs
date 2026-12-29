@@ -1,12 +1,12 @@
 use layer_render::{MemoryBudgetSummary, MemoryPeak, MemorySnapshot, ProcessMemory, ProcessMemoryKind};
 use layer_core::{MemoryBudget, MemoryDevice, MemoryFacts, DeviceMemoryFacts};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::Duration;
 use web_time::Instant;
 
 pub(super) struct MemorySampler {
     snapshot: Arc<Mutex<Option<Sample>>>,
-    updates: Option<mpsc::SyncSender<()>>,
+    updates: Option<Arc<mpsc::SyncSender<()>>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for MemorySampler {
@@ -15,6 +15,7 @@ impl Drop for MemorySampler {
         if let Some(worker)=self.worker.take() { let _=worker.join(); }
     }
 }
+type OfferChanged = Box<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 struct Sample { memory: MemorySnapshot, budget: Arc<MemoryBudgetSummary> }
 impl MemorySampler {
@@ -25,7 +26,7 @@ impl MemorySampler {
             let snapshot = budget.snapshot();
             Sample { memory: MemorySnapshot { sampled_at: Instant::now(), process: None, gpu: None },
                 budget: Arc::new(MemoryBudgetSummary::new(&snapshot, id)) }
-        }, |sample| sample, move |sample| {
+        }, |sample| sample, move |sample, _| {
             refresh.flush_reports();
             let snapshot = refresh.snapshot();
             sample.budget = Arc::new(MemoryBudgetSummary::new(&snapshot, id));
@@ -34,7 +35,14 @@ impl MemorySampler {
     pub fn new(device: wgpu::Device, budget: MemoryBudget, id: MemoryDevice) -> Self {
         let mut peak = 0;
         let refresh = budget.clone();
-        Self::with_updates(move || {
+        #[cfg(target_os = "windows")]
+        let (watched, offering) = (device.clone(), device.clone());
+        Self::with_watch(move |changed| {
+            #[cfg(target_os = "windows")]
+            return crate::display_memory::BudgetWatch::new(&watched, changed);
+            #[cfg(not(target_os = "windows"))]
+            drop(changed);
+        }, move || {
             let mut process = process_memory();
             if let Some(memory) = &mut process {
                 peak = peak.max(memory.bytes);
@@ -51,26 +59,48 @@ impl MemorySampler {
             let facts = DeviceMemoryFacts::default();
             (MemorySnapshot { sampled_at: Instant::now(), process, gpu },
                 layer_core::memory_budget::system_facts(), facts, capacity)
-        }, move |reading| publish(&budget, id, reading), move |sample| {
+        }, move |reading| publish(&budget, id, reading), move |sample, offer_changed| {
+            #[cfg(target_os = "windows")]
+            if offer_changed && let Some(gpu) = crate::display_memory::usage(&offering) {
+                sample.memory.gpu = Some(gpu);
+                refresh.update_offer(id, gpu.budget);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = offer_changed;
             refresh.flush_reports();
             let snapshot=refresh.snapshot();
             sample.budget=Arc::new(MemoryBudgetSummary::new(&snapshot, id));
         })
     }
-    fn with_updates<T: Send + 'static>(mut query: impl FnMut() -> T + Send + 'static,
-        mut finish: impl FnMut(T) -> Sample + Send + 'static, mut refresh: impl FnMut(&mut Sample) + Send + 'static) -> Self {
+    fn with_updates<T: Send + 'static>(query: impl FnMut() -> T + Send + 'static,
+        finish: impl FnMut(T) -> Sample + Send + 'static, refresh: impl FnMut(&mut Sample, bool) + Send + 'static) -> Self {
+        Self::with_watch(|_| {}, query, finish, refresh)
+    }
+    fn with_watch<T: Send + 'static, W>(watch: impl FnOnce(OfferChanged) -> W + Send + 'static, mut query: impl FnMut() -> T + Send + 'static,
+        mut finish: impl FnMut(T) -> Sample + Send + 'static, mut refresh: impl FnMut(&mut Sample, bool) + Send + 'static) -> Self {
         let snapshot = Arc::new(Mutex::new(None));
         let publish = Arc::downgrade(&snapshot);
         let (updates, received) = mpsc::sync_channel(1);
+        let updates = Arc::new(updates);
+        let stale = Arc::new(AtomicBool::new(false));
+        let changed: OfferChanged = Box::new({
+            let (updates, stale) = (Arc::downgrade(&updates), stale.clone());
+            move || {
+                stale.store(true, Ordering::Release);
+                if let Some(updates) = updates.upgrade() { let _ = updates.try_send(()); }
+            }
+        });
         let worker = std::thread::Builder::new().name("memory samples".into()).spawn(move || {
+            let _watch = watch(changed);
             let mut sample=None;
             let mut next=Instant::now();
             loop {
                 if publish.strong_count()==0 {break;}
+                let offer_changed=stale.swap(false,Ordering::AcqRel);
                 let reading=(sample.is_none() || Instant::now()>=next).then(&mut query);
                 let Some(snapshot)=publish.upgrade() else {break;};
                 if let Some(reading)=reading {sample=Some(finish(reading));next=Instant::now()+Duration::from_secs(1);}
-                else {refresh(sample.as_mut().unwrap());}
+                else {refresh(sample.as_mut().unwrap(),offer_changed);}
                 *snapshot.lock().unwrap()=sample.clone();drop(snapshot);
                 match received.recv_timeout(next.saturating_duration_since(Instant::now())) {
                     Ok(())|Err(mpsc::RecvTimeoutError::Timeout)=>{},
@@ -173,7 +203,7 @@ mod tests {
             started.send(()).unwrap();
             held.recv().unwrap();
             MemorySnapshot { sampled_at: Instant::now(), process: None, gpu: None }
-        }, sample, |_| {});
+        }, sample, |_, _| {});
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(sampler.snapshot().is_none());
         let guard = sampler.snapshot.lock().unwrap();
@@ -197,11 +227,11 @@ mod tests {
             held.recv().unwrap();
             MemorySnapshot { sampled_at: Instant::now(), process: Some(ProcessMemory {
                 kind: ProcessMemoryKind::Resident, bytes: 999, peak: MemoryPeak::Lifetime(999) }), gpu: None }
-        }, sample, |_| {});
+        }, sample, |_, _| {});
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         let old_state = Arc::downgrade(&retired.snapshot);
         let retired=std::thread::spawn(move || drop(retired));
-        let replacement = MemorySampler { snapshot: Arc::new(Mutex::new(None)), updates: Some(mpsc::sync_channel(1).0), worker: None };
+        let replacement = MemorySampler { snapshot: Arc::new(Mutex::new(None)), updates: Some(Arc::new(mpsc::sync_channel(1).0)), worker: None };
         release.send(()).unwrap();
         retired.join().unwrap();
         done.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -218,7 +248,7 @@ mod tests {
             let _=&captured;
             let _=queried.send(());
             MemorySnapshot {sampled_at:Instant::now(),process:None,gpu:None}
-        },sample,|_| {});
+        },sample,|_,_| {});
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(Arc::strong_count(&owner),2);
         drop(sampler);
@@ -236,7 +266,7 @@ mod tests {
         let sampler=MemorySampler::with_updates(move||{
             let number=count.fetch_add(1,Ordering::Relaxed);if number==0 {started.send(()).unwrap();held.recv().unwrap();}
             MemorySnapshot {sampled_at:Instant::now(),process:None,gpu:None}
-        },sample,move|sample|{
+        },sample,move|sample,_|{
             refresh.flush_reports();let snapshot=refresh.snapshot();
             sample.budget=Arc::new(MemoryBudgetSummary::new(&snapshot,device));
             updated.send((snapshot.ram_physical_bytes,sample.memory.sampled_at)).unwrap();
@@ -254,6 +284,38 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_offer_is_read_at_once_and_leaves_the_ram_schedule_alone() {
+        #[derive(Debug, PartialEq)]
+        enum Read { Everything(Instant), Offer(bool) }
+        let (given, notifier) = mpsc::channel();
+        let (read, readings) = mpsc::channel();
+        let everything = read.clone();
+        let sampler = MemorySampler::with_watch(move |changed| given.send(changed).unwrap(), move || {
+            everything.send(Read::Everything(Instant::now())).unwrap();
+            MemorySnapshot { sampled_at: Instant::now(), process: None, gpu: None }
+        }, sample, move |_, changed| read.send(Read::Offer(changed)).unwrap());
+        let next = || readings.recv_timeout(Duration::from_secs(5)).unwrap();
+        let changed = notifier.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Read::Everything(first) = next() else { panic!("the first reading reads everything") };
+        let mut offers = 0;
+        let second = loop {
+            changed();
+            match next() {
+                Read::Offer(changed) => { assert!(changed); offers += 1; }
+                Read::Everything(at) => break at,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(offers > 3, "only {offers} changed offers were read between two ticks");
+        assert!(second - first >= Duration::from_millis(900), "changed offers hurried the RAM reading: {:?}", second - first);
+        while { sampler.request_update(); next() != Read::Offer(false) } {}
+        drop(sampler);
+        while readings.try_recv().is_ok() {}
+        changed();
+        assert!(readings.recv_timeout(Duration::from_secs(5)).is_err(), "a stopped sampler reads nothing");
+    }
+
+    #[test]
     fn budget_facts_update_without_a_stats_reader() {
         let budget = MemoryBudget::new();
         let id = budget.register_device(Default::default());
@@ -268,7 +330,7 @@ mod tests {
             let result = publish(&budget, id, reading);
             published.send(()).unwrap();
             result
-        }, |_| {});
+        }, |_, _| {});
         done.recv_timeout(Duration::from_secs(5)).unwrap();
         let snapshot = observed.snapshot();
         assert!(snapshot.ram_limit_bytes > 0);

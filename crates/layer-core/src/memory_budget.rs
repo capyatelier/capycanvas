@@ -493,6 +493,13 @@ impl MemoryBudget {
         if let Some(current) = state.devices.get_mut(&device) { *current = sampled; }
         self.rebalance(state);
     }
+    pub fn update_offer(&self, device: MemoryDevice, budget_bytes: Option<u64>) {
+        let mut state = self.0.state.lock().unwrap();
+        let Some(sampled) = state.devices.get_mut(&device).filter(|sampled| sampled.facts.budget_bytes != budget_bytes) else { return; };
+        sampled.facts.budget_bytes = budget_bytes;
+        sampled.limit_bytes = device_limit(sampled.facts, sampled.ours_bytes);
+        self.rebalance(state);
+    }
     pub fn unregister_device(&self, device: MemoryDevice) {
         let mut state = self.0.state.lock().unwrap();
         state.retired_devices.insert(device);
@@ -601,7 +608,7 @@ fn reserve(facts: MemoryFacts) -> u64 {
     facts.low_memory_bytes.unwrap_or_else(|| fraction(facts.total_bytes.unwrap_or(0), if facts.tablet {15} else {10},100).max(if facts.tablet {768 * MIB} else {1024 * MIB}))
 }
 #[derive(Clone, Copy)]
-struct SampledDevice { facts: DeviceMemoryFacts, limit_bytes: u64, slack_bytes: u64 }
+struct SampledDevice { facts: DeviceMemoryFacts, ours_bytes: u64, limit_bytes: u64, slack_bytes: u64 }
 fn device_limit(facts: DeviceMemoryFacts, ours: u64) -> u64 {
     let ceiling = facts.budget_bytes.map_or_else(|| facts.heap_bytes.map_or(u64::MAX, |bytes| bytes / 2), |bytes| fraction(bytes,80,100));
     ceiling.saturating_sub(facts.fixed_bytes.max(facts.usage_bytes.unwrap_or(0).saturating_sub(ours)))
@@ -669,7 +676,8 @@ impl State {
     }
     fn sampled(&self,device:MemoryDevice,facts:DeviceMemoryFacts)->SampledDevice {
         let owned=self.owned_gpu(device);
-        SampledDevice {facts,limit_bytes:device_limit(facts,owned.max(facts.allocated_bytes)),slack_bytes:facts.allocated_bytes.saturating_sub(owned)}
+        let ours_bytes=owned.max(facts.allocated_bytes);
+        SampledDevice {facts,ours_bytes,limit_bytes:device_limit(facts,ours_bytes),slack_bytes:facts.allocated_bytes.saturating_sub(owned)}
     }
     fn gpu_ceiling(&self,id:u64)->u64 {
         let Some(device)=self.owners[&id].device.and_then(|device|self.devices.get(&device)) else {return 0;};
@@ -884,6 +892,27 @@ mod tests {
             assert_eq!(evicted.1,256*MIB,"unified={unified}: a cache does not grow into slack");
             assert_eq!((full.2,evicted.2),(!unified,!unified),"unified={unified}: slack holds no room for an import");
         }
+    }
+    #[test]
+    fn a_changed_offer_moves_the_limit_alone_and_an_unchanged_one_does_nothing() {
+        let budget=MemoryBudget::with_facts(MemoryFacts {override_bytes:Some(16*GIB),..facts()});
+        let device=budget.register_device(Default::default());
+        let display=owner(&budget,MemoryClass::Visible,Some(device),0,0);
+        display.report(MemoryReport {gpu_bytes:200*MIB,demand_gpu_bytes:4*GIB,..Default::default()});
+        let sampled=DeviceMemoryFacts {budget_bytes:Some(1000*MIB),usage_bytes:Some(400*MIB),allocated_bytes:300*MIB,..Default::default()};
+        budget.update_device(device,sampled);
+        let read=||{let device=&budget.snapshot().devices[0];(device.limit_bytes,device.slack_bytes)};
+        assert_eq!(read(),(700*MIB,100*MIB));
+        display.report(MemoryReport {gpu_bytes:350*MIB,demand_gpu_bytes:4*GIB,..Default::default()});
+        budget.update_offer(device,Some(500*MIB));
+        assert_eq!(read(),(300*MIB,100*MIB),"what others use stays as the last full reading found it");
+        let rebalanced=REBALANCES.with(std::cell::Cell::get);
+        budget.update_offer(device,Some(500*MIB));
+        assert_eq!(REBALANCES.with(std::cell::Cell::get),rebalanced,"a repeated signal recomputes nothing");
+        budget.update_offer(device,Some(0));
+        assert_eq!(read().0,0);
+        budget.update_offer(device,Some(1000*MIB));
+        assert_eq!(read().0,700*MIB,"an offer that returns brings the limit back");
     }
     #[test]
     fn a_device_limit_holds_between_samples_whatever_the_app_releases_or_allocates() {

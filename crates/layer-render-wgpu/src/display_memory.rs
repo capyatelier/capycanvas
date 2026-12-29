@@ -1,5 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use layer_render::{GpuMemory, GpuMemoryKind};
+#[cfg(target_os = "windows")]
+use windows::{core::Owned, Win32::{Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+    Graphics::Dxgi::{CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, IDXGIAdapter3, IDXGIFactory4},
+    System::Threading::{CreateEventW, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEDEFAULT}}};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn usage(device: &wgpu::Device) -> Option<GpuMemory> {
@@ -53,11 +57,9 @@ fn vulkan_topology(device: &wgpu::Device) -> Option<(Option<u64>, bool)> {
 
 #[cfg(target_os = "windows")]
 fn dx12_topology(device: &wgpu::Device) -> Option<(Option<u64>, bool)> {
-    use windows::Win32::Graphics::{Direct3D12::{D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_DATA_ARCHITECTURE1},
-        Dxgi::{CreateDXGIFactory1, IDXGIFactory4, IDXGIAdapter3}};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_DATA_ARCHITECTURE1};
+    let adapter = dx12_adapter(device)?;
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let adapter: IDXGIAdapter3 = unsafe { factory.EnumAdapterByLuid(hal.raw_device().GetAdapterLuid()) }.ok()?;
     let description = unsafe { adapter.GetDesc1() }.ok()?;
     let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
     let unified = unsafe { hal.raw_device().CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,
@@ -119,27 +121,81 @@ fn vulkan_memory(device: &wgpu::Device) -> Option<VulkanHeap> {
         .map(|(i, heap)| VulkanHeap { bytes: budget.heap_usage[i], budget: budget.heap_budget[i], size: heap.size }))
 }
 
-
-
 #[cfg(target_os = "windows")]
-fn dx12_memory(device: &wgpu::Device) -> Option<GpuMemory> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4,
-        IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL};
+fn dx12_adapter(device: &wgpu::Device) -> Option<IDXGIAdapter3> {
     // The guard retains the renderer's live device. Query the matching adapter,
     // not an arbitrary monitor or the amount of installed/shared video memory.
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let adapter: IDXGIAdapter3 = unsafe {
-        factory.EnumAdapterByLuid(hal.raw_device().GetAdapterLuid())
-    }.ok()?;
+    unsafe { factory.EnumAdapterByLuid(hal.raw_device().GetAdapterLuid()) }.ok()
+}
+
+#[cfg(target_os = "windows")]
+fn dx12_memory(device: &wgpu::Device) -> Option<GpuMemory> {
+    let adapter = dx12_adapter(device)?;
     let mut memory = Default::default();
     unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory) }.ok()?;
     Some(GpuMemory { kind: GpuMemoryKind::DxgiLocal, bytes: memory.CurrentUsage, budget: Some(memory.Budget) })
 }
 
+#[cfg(target_os = "windows")]
+pub(super) struct BudgetWatch {
+    adapter: IDXGIAdapter3,
+    cookie: u32,
+    wait: HANDLE,
+    kept: Option<(Owned<HANDLE>, Box<Box<dyn Fn() + Send + Sync>>)>,
+}
+
+#[cfg(target_os = "windows")]
+impl BudgetWatch {
+    pub(super) fn new(device: &wgpu::Device, changed: Box<dyn Fn() + Send + Sync>) -> Option<Self> {
+        let adapter = dx12_adapter(device)?;
+        let changed = Box::new(changed);
+        let event = unsafe { Owned::new(CreateEventW(None, false, false, None).ok()?) };
+        let cookie = unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(*event) }.ok()?;
+        let context = (&raw const *changed).cast();
+        let mut watch = Self { adapter, cookie, wait: HANDLE::default(), kept: None };
+        let signal = *event;
+        watch.kept = Some((event, changed));
+        unsafe { RegisterWaitForSingleObject(&mut watch.wait, signal, Some(budget_changed), Some(context), INFINITE, WT_EXECUTEDEFAULT) }.ok()?;
+        Some(watch)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for BudgetWatch {
+    fn drop(&mut self) {
+        unsafe {
+            self.adapter.UnregisterVideoMemoryBudgetChangeNotification(self.cookie);
+            if !self.wait.is_invalid() && UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE)).is_err() { std::mem::forget(self.kept.take()); }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn budget_changed(context: *mut std::ffi::c_void, _timed_out: bool) {
+    // SAFETY: `UnregisterWaitEx` ends every callback before the watch frees its context.
+    unsafe { (*context.cast::<Box<dyn Fn() + Send + Sync>>())() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_budget_watch_reports_its_event_until_it_is_dropped() {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::DX12;
+        let adapter = pollster::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap();
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let (changed, reports) = std::sync::mpsc::channel();
+        let watch = BudgetWatch::new(&device, Box::new(move || { let _ = changed.send(()); })).expect("Direct3D 12 announces budget changes");
+        unsafe { windows::Win32::System::Threading::SetEvent(*watch.kept.as_ref().unwrap().0) }.unwrap();
+        reports.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        drop(watch);
+        while reports.try_recv().is_ok() {}
+        assert_eq!(reports.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected), "a dropped watch keeps its callback alive");
+    }
     #[test]
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     fn vulkan_usage_preserves_raw_values_while_heap_selection_clamps_size() {
