@@ -230,6 +230,15 @@ measured on low and mid tiers:
   66.4 → 73.3, Thick Oil Paint 51.5 → 52.3, Brightling 49.3 → 51.5 and Granulating
   Wash 51.8 → 54.8; the last three stay shared misses. 1024 px Sea Sponge 48.1 → 53.8,
   Toothbrush Spray 38.1 → 39.7 and Dragged Charcoal 23.8 → 28.3 miss as before.
+- True stamps ahead of the pen (2026-12-28, `900063984f` → `ea0f46b2c5`; TB336FU
+  standing in for the TCL, photo at Fit, strokes with input on time only): the
+  preview shows each stamp at its full size and place, not at 75% size drawn
+  toward the pen. 1024 px Airbrush 58.1 → 51.7 paint frames/s, GPU time 15.7 → 18.0 ms per
+  frame, stamp due to shown 55 → 63 ms median; Broad Charcoal 70.2 → 63.8, 13.0 →
+  14.4 ms and 43 → 51 ms. Airbrush misses by more than before. 512 px Broad
+  Charcoal, Airbrush, Rake and Oil Paint hold. Pastel Stipple 512 px goes from
+  58.2 to 17.5 paint frames/s because the preview no longer redraws a stamp that
+  is never painted; due to shown is 80 → 90 ms with one usable stroke after.
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at
