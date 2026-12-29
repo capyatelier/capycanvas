@@ -596,6 +596,20 @@ impl ControlGlyph {
         Self::Symbol(ctk_scene::IconId::from_static(icon))
     }
 
+    pub fn for_icon(icon: &'static str, colors: ColorPair) -> Self {
+        if icon == ToolbarControl::Color.icon() {
+            Self::Colors(colors)
+        } else {
+            Self::static_symbol(icon)
+        }
+    }
+
+    pub fn for_icon_sized(icon: &'static str, colors: ColorPair, color_size: f32, symbol_size: f32) -> (Self, f32) {
+        let glyph = Self::for_icon(icon, colors);
+        let size = if matches!(glyph, Self::Colors(_)) { color_size } else { symbol_size };
+        (glyph, size)
+    }
+
     pub(super) fn paint_in<T, O>(
         self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon_size: f32, tint: Color, state: Interaction,
     ) -> Rect {
@@ -1151,6 +1165,60 @@ pub fn tool_action_button_width<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyThem
     (tool_action_content_width(theme, icon, ctx.measure_text(label, style, None).width, changed_dot) + PANEL_CONTROL_METRICS.field_padding * 2.0).ceil()
 }
 
+pub fn paint_check_circle<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    rect: Rect,
+    fill: Color,
+    border: ctk::Border,
+    checked_icon: Option<(Color, f32)>,
+) {
+    ctx.declare(rect).circle().fill(fill).border(border).finish();
+    if let Some((ink, size)) = checked_icon {
+        ctx.declare(rect).icon(crate::CAPY_ICONS.check, ink, Some(size)).finish();
+    }
+}
+
+pub struct CenteredIconLabel<'a> {
+    pub icon: Option<&'static str>,
+    pub icon_size: f32,
+    pub gap: f32,
+    pub label: &'a str,
+    pub style: TypeStyle,
+    pub ink: Color,
+    pub pad_x: f32,
+    pub trailing_w: f32,
+    pub align_pixels: bool,
+}
+
+pub fn paint_centered_icon_label<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    rect: Rect,
+    spec: CenteredIconLabel<'_>,
+) -> Rect {
+    let raw_w = ctx.measure_text(spec.label, spec.style, None).width;
+    let lead = if spec.icon.is_some() { spec.icon_size + spec.gap } else { 0.0 };
+    let inner_w = (rect.width - spec.pad_x * 2.0).max(0.0);
+    let (text_w, x) = if spec.align_pixels {
+        let tw = raw_w.ceil().min(inner_w);
+        let x = rect.x + spec.pad_x + ((inner_w - tw - lead - spec.trailing_w) * 0.5).round().max(0.0);
+        (tw, x)
+    } else {
+        let total_w = (lead + raw_w + spec.trailing_w).min(inner_w).max(0.0);
+        (raw_w, rect.x + (rect.width - total_w) * 0.5)
+    };
+    let snap = |v: f32| if spec.align_pixels { v.round() } else { v };
+    if let Some(icon) = spec.icon {
+        let ir = Rect::new(x, rect.y + snap((rect.height - spec.icon_size) * 0.5), spec.icon_size, spec.icon_size);
+        ctx.declare(ir).icon(icon, spec.ink, Some(spec.icon_size)).finish();
+    }
+    let tx = x + lead;
+    let avail = (rect.max_x() - spec.pad_x - spec.trailing_w - tx).max(0.0);
+    let tr_w = if spec.align_pixels { text_w } else { avail.min(text_w + 2.0) };
+    let tr = Rect::new(tx, rect.y + snap((rect.height - spec.style.line_height) * 0.5), tr_w, spec.style.line_height);
+    paint_text_styled(ctx, tr, spec.label, spec.style, spec.ink, if spec.align_pixels { TextAlign::Center } else { TextAlign::Start }, Some(1));
+    tr
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_tool_action_button<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
@@ -1167,19 +1235,18 @@ pub fn paint_tool_action_button<T, O>(
     Button::new(CapyButton::PanelAction, rect).state(state).paint(ctx, theme);
     let fg = if disabled { c.text.with_alpha(0.45) } else { c.text };
     let style = if bold { m.typography.header } else { m.typography.body };
-    let text_w = ctx.measure_text(label, style, None).width;
     let dot_w = if changed_dot { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0.0 };
-    let pad = PANEL_CONTROL_METRICS.field_padding;
-    let total_w = tool_action_content_width(theme, icon, text_w, changed_dot).min(rect.width - pad * 2.0).max(0.0);
-    let mut x = rect.x + (rect.width - total_w) * 0.5;
-    if let Some(name) = icon {
-        let ir = Rect::new(x, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
-        ctx.declare(ir).icon(name, fg, None).finish();
-        x += m.icon.md + m.spacing.md;
-    }
-    let avail_text_w = (rect.max_x() - pad - dot_w - x).max(0.0);
-    let tr = Rect::new(x, rect.y + (rect.height - style.line_height) * 0.5, avail_text_w.min(text_w + 2.0), style.line_height);
-    paint_text_styled(ctx, tr, label, style, fg, TextAlign::Start, Some(1));
+    let tr = paint_centered_icon_label(ctx, rect, CenteredIconLabel {
+        icon,
+        icon_size: m.icon.md,
+        gap: m.spacing.md,
+        label,
+        style,
+        ink: fg,
+        pad_x: PANEL_CONTROL_METRICS.field_padding,
+        trailing_w: dot_w,
+        align_pixels: false,
+    });
     if changed_dot {
         paint_changed_dot(ctx, theme, [
             (tr.max_x() + m.spacing.md).min(rect.max_x() - m.spacing.md - BRUSH_SETTING_DOT_SIZE),
@@ -3614,5 +3681,60 @@ mod tests {
         let slider_label = match &slider[0] { ToolPanelRow::Number(n) => n.setting.label.clone(), _ => unreachable!() };
         let slider_pop = ToolSettingsList::with_title(&slider, 220., m, &slider_label);
         assert_eq!(slider_pop.height(), m.slider_row_height(), "single slider pop-ups keep their normal layout");
+    }
+
+    #[test]
+    fn toolbar_color_panel_paints_symbol_while_color_control_paints_color_pair() {
+        use ctk::{Component, Components, SceneAssembly};
+        use ctk_scene::{DrawCmd, TransformTree};
+        use layer_ui::{ColorState, Panel, TileStyle, ToolChoice, ToolbarControl};
+
+        struct Probe {
+            choice: ToolChoice,
+            colors: ColorPair,
+        }
+        impl Component for Probe {
+            type Key = u8;
+            type BuildCtx<'a> = CapyTheme;
+            type EventCtx<'a> = ();
+            type Target = u8;
+            type Msg = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+                ToolbarButton {
+                    rect: Rect::new(8.0, 8.0, 44.0, 44.0),
+                    style: TileStyle::Medium,
+                    state: Interaction::default(),
+                    key: 1,
+                    drawer_source: None,
+                }.paint(out, inputs.current_frame(), &self.choice, self.colors, |_, _, _| {});
+            }
+        }
+
+        let paint = |control: ToolbarControl| -> Vec<DrawCmd> {
+            let theme = CapyTheme::light_default();
+            let color_state = ColorState::default();
+            let colors = ColorPair::new(&color_state, 0.0, layer_core::color::hdr::SdrRendition::default());
+            let choice = ToolChoice {
+                control,
+                label: "Color".into(),
+                icon: control.icon(),
+                description: String::new(),
+                selected: false,
+            };
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(Probe { choice, colors });
+            let mut asm = SceneAssembly::new(TransformTree::new(), [100.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_scene(&theme, [100.0, 100.0], 1.0, &mut asm.splice_target());
+            asm.list.commands
+        };
+
+        let panel_cmds = paint(ToolbarControl::Panel { panel: Panel::Color });
+        assert!(panel_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })), "Color panel tile paints its symbol");
+        assert!(!panel_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { .. })), "Color panel tile does not paint ColorPair swatches");
+
+        let control_cmds = paint(ToolbarControl::Color);
+        assert!(!control_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })), "Color control tile paints ColorPair instead of symbol");
+        assert!(control_cmds.iter().filter(|cmd| matches!(cmd, DrawCmd::StrokeQuad { .. })).count() >= 2, "Color control paints both color discs");
     }
 }

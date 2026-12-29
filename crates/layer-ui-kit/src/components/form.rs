@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -14,10 +14,14 @@ use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAl
 
 use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
+use super::card_grid::{CardDragHost, FormCardGrid, card_grid_height, paint_card_grid};
 use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle, scroll_top_fade_opacity, with_scroll_top_fade};
 use super::field::FieldFrame;
 use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text, zero_fill};
 use super::quick_menu_picture::{paint_quick_menu_row, quick_menu_row_height, quick_menu_rows_height};
+
+pub use super::card_grid::{CardGridKind, CardPicture, FormCard};
+pub use super::panel_drawings::QuickMenuVisuals;
 
 use crate::theme::{CapyCheckbox, CapySlider};
 use crate::components::curve::CurveEditor;
@@ -25,7 +29,7 @@ use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Action(usize), Grip(usize), Surface, Slider, Reset, Row, Reason, Label, Eye, Pen, Readout, Value }
+pub enum FormTarget { Activate, Option(usize), Card(u64), CardGrip(u64), Step(i8), Field, Toggle(usize), MenuAnchor(usize), Action(usize), Grip(usize), Surface, Slider, Reset, Row, Reason, Label, Eye, Pen, Readout, Value }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -242,7 +246,7 @@ impl FormPicture {
 pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: Option<bool>, pub enabled: bool, pub ink: ToggleInk }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToggleInk { Plain, Eye, Link, Input }
+pub enum ToggleInk { Plain, Menu(bool), Eye, Link, Input }
 
 pub struct FormEditor<'a, I> { pub id: I, pub field: Option<&'a TextField>, pub invalid: bool }
 
@@ -430,6 +434,7 @@ pub enum FormBlock<'a, I> {
     Links { id: I, entries: Vec<FormEntry<'a>> },
     Destinations { id: I, entries: Vec<FormEntry<'a>> },
     QuickMenus { id: I, list: FormQuickMenus<'a> },
+    Cards { id: I, grid: Box<FormCardGrid<'a, I>> },
     Picks { id: I, entries: Vec<FormEntry<'a>> },
     Ordered { id: I, rows: Vec<FormOrdered<'a, I>>, drag: Option<OrderedDrag> },
     Chips { id: I, entries: Vec<FormEntry<'a>> },
@@ -453,6 +458,7 @@ pub struct FormQuickMenus<'a> {
     pub menus: &'a [layer_ui::QuickMenuListRow],
     pub opens_with: &'a str,
     pub not_set: &'a str,
+    pub visuals: QuickMenuVisuals<'a>,
 }
 
 pub struct FormLibrary<'a, I> {
@@ -485,7 +491,7 @@ impl<I> FormBlock<'_, I> {
             Self::Heading(_) | Self::GroupHeader { .. } | Self::SectionHeading { .. } | Self::Title(_) | Self::Lead(_)
             | Self::Note(_) | Self::Caption { .. } | Self::Error(_) | Self::TypeFooter(_) | Self::Break
             | Self::More { .. } | Self::List { .. } | Self::Checks { .. } | Self::Choices { .. } | Self::Links { .. }
-            | Self::Destinations { .. } | Self::QuickMenus { .. } | Self::Picks { .. } | Self::Chips { .. } | Self::Strip { .. }
+            | Self::Destinations { .. } | Self::QuickMenus { .. } | Self::Cards { .. } | Self::Picks { .. } | Self::Chips { .. } | Self::Strip { .. }
             | Self::Tiles { .. } | Self::Library(_) | Self::Well { .. } | Self::Comparison { .. } | Self::Picker { .. }
             | Self::Image { .. } | Self::Preview { .. } | Self::Document { .. } => false,
         }
@@ -504,7 +510,7 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::Number(row) => hash_key((kind, &row.id)),
             Self::Library(library) => hash_key((kind, &library.id)),
             Self::More { id, .. }
-            | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Destinations { id, .. } | Self::QuickMenus { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
+            | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Destinations { id, .. } | Self::QuickMenus { id, .. } | Self::Cards { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } | Self::Document { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
             Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Faded(_) | Self::Break => hash_key((kind, index)),
@@ -684,6 +690,7 @@ impl Metrics {
         match ink {
             ToggleInk::Eye => [self.f.eye_width, self.control],
             ToggleInk::Input => [self.f.input_button; 2],
+            ToggleInk::Menu(_) => [self.f.field_height; 2],
             ToggleInk::Plain | ToggleInk::Link => [self.control; 2],
         }
     }
@@ -998,11 +1005,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     && matches!(prev, Some(FormBlock::Inline { cells, .. }) if readout_line(cells)) => m.f.readout_row_gap,
                 _ if !m.boxed => m.group_gap,
                 FormBlock::Flat(_) => m.f.sheet_gap,
+                FormBlock::Note(_) if matches!(prev, Some(FormBlock::Cards { .. })) => m.f.sheet_gap + m.note_gap,
                 FormBlock::Lead(_) | FormBlock::Note(_) | FormBlock::Error(_) | FormBlock::Caption { .. } => m.note_gap,
                 FormBlock::Heading(_) | FormBlock::GroupHeader { .. } | FormBlock::SectionHeading { .. } => m.group_gap,
                 _ if boxed && open.is_none() && matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Inline { .. })) => m.f.sheet_gap,
                 FormBlock::Inline { .. } if matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Lead(_))) => m.f.sheet_gap,
-                _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. }) => m.group_gap,
+                _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. } | FormBlock::Cards { .. }) => m.group_gap,
                 _ => 0.0,
             };
             let mut separator = false;
@@ -1082,6 +1090,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Picks { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Mark),
                 FormBlock::Destinations { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Open),
                 FormBlock::QuickMenus { list, .. } => quick_menu_rows_height(ctx, theme, list, w),
+                FormBlock::Cards { grid, .. } => card_grid_height(grid, w),
                 FormBlock::Links { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Next),
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },
@@ -1471,7 +1480,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let full = Rect::new(rect.x, area.y, rect.width, area.height);
                         ctx.hit(full, (binding.bind)(FormPart { item: setting.row.id, target: row_target(setting.row.enabled) }, setting.row.description).0);
                     }
-                    let pad = if m.boxed && !setting.toggles.is_empty() { m.f.row_pad[0] } else { 0.0 };
+                    let pad = if m.boxed && !setting.toggles.is_empty() {
+                        if setting.toggles.last().is_some_and(|t| matches!(t.ink, ToggleInk::Menu(_))) {
+                            ((area.height - m.f.field_height) * 0.5).max(0.0)
+                        } else {
+                            m.f.row_pad[0]
+                        }
+                    } else { 0.0 };
                     let row = Rect::new(area.x, area.y, area.width - m.trailing(setting) - pad, area.height);
                     self.paint_row(ctx, theme, &m, &setting.row, setting.reset, row, radii, binding, false);
                     if let Some(eye) = &setting.eye {
@@ -1484,6 +1499,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let [width, height] = m.toggle_size(toggle.ink);
                         let r = Rect::new(x + m.gap, area.y + (area.height - height) * 0.5, width, height);
                         x = r.max_x();
+                        if matches!(toggle.ink, ToggleInk::Menu(_)) {
+                            let anchor = Rect::new(r.x, area.y, (area.max_x() - r.x).max(r.width), area.height);
+                            ctx.hit(anchor, (binding.bind)(FormPart { item: setting.row.id, target: FormTarget::MenuAnchor(index) }, "").0);
+                        }
                         paint_toggle(ctx, theme, binding, FormPart { item: setting.row.id, target: FormTarget::Toggle(index) }, toggle, r);
                     }
                 }
@@ -1500,6 +1519,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     |i, r| labeled_node(Role::Button, "", list.menus[i].accessible_label(list.opens_with, list.not_set), Some(r)),
                     |ctx, i, cell, state, boxed| paint_quick_menu_row(ctx, theme, list, &list.menus[i], cell, state, boxed),
                 ),
+                FormBlock::Cards { id, grid } => paint_card_grid(ctx, theme, binding, *id, grid, area, cell_visible),
                 FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, cell_visible, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
                     let om = Metrics { pad: m.f.ordered_pad, ..m };
@@ -1550,14 +1570,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             };
                             if row.grip {
                                 let r = slot(grip_width);
-                                let (hit, node) = (binding.bind)(part(FormTarget::Grip(index)), "");
-                                let cursor = ctk::CursorRole::Handle { lifted: drag.is_some() }.icon();
-                                MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }
-                                    .bind(ctx, binding.owner, r, binding.clip);
-                                if ctx.declares_a11y() {
-                                    ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", row.entry.label, Some(r)));
-                                }
-                                paint_reorder_grip(ctx, theme, r);
+                                paint_bound_reorder_grip(ctx, theme, binding, part(FormTarget::Grip(index)), r, row.entry.label, drag.is_some(), true);
                             }
                             if let Some(toggle) = &row.toggle {
                                 let r = slot(m.control);
@@ -2168,18 +2181,22 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, tip,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
-                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
+                if tint.0[3] > 0.0 || state.is_focus_visible() {
+                    ctx.declare(area).radii(radii).fill(tint).focus_ring(theme.focus_ring(state)).finish();
+                }
                 let ink = if !row.enabled { m.off } else if *destructive { theme.palette.destructive } else { m.fg };
                 let style = TypeStyle { weight: m.heading.weight, ..m.label };
-                let size = theme.metrics.icon.md;
-                let text = ctx.measure_text(label, style, None).width.ceil().min(area.width);
-                let lead = if icon.is_some() { size + m.f.suffix_gap } else { 0.0 };
-                let x = area.x + ((area.width - text - lead) * 0.5).round().max(0.0);
-                if let Some(icon) = icon {
-                    ctx.declare(Rect::new(x, area.y + ((area.height - size) * 0.5).round(), size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
-                }
-                let line = Rect::new(x + lead, area.y + ((area.height - style.line_height) * 0.5).round(), text, style.line_height);
-                ctx.declare(line).text(*label, style, ink, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+                let _ = super::controls::paint_centered_icon_label(ctx, area, super::controls::CenteredIconLabel {
+                    icon: *icon,
+                    icon_size: theme.metrics.icon.md,
+                    gap: m.f.suffix_gap,
+                    label,
+                    style,
+                    ink,
+                    pad_x: 0.0,
+                    trailing_w: 0.0,
+                    align_pixels: true,
+                });
             }
             FormControl::Action(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
@@ -2624,7 +2641,7 @@ fn paint_stage<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, stage:
 const ROW_HOVER: f32 = 0.03;
 const ROW_PRESS: f32 = 0.08;
 
-fn bind_control<O: Copy + Eq + Hash, I>(
+pub(super) fn bind_control<O: Copy + Eq + Hash, I>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, binding: &mut FormBinding<'_, O, I>, part: FormPart<I>, rect: Rect, enabled: bool,
     focus: MountedFocus, node: impl FnOnce(Rect) -> Node,
 ) -> Interaction {
@@ -2632,7 +2649,7 @@ fn bind_control<O: Copy + Eq + Hash, I>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bind_tipped_control<O: Copy + Eq + Hash, I>(
+pub(super) fn bind_tipped_control<O: Copy + Eq + Hash, I>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, binding: &mut FormBinding<'_, O, I>, part: FormPart<I>, rect: Rect, enabled: bool,
     focus: MountedFocus, tip: &str, node: impl FnOnce(Rect) -> Node,
 ) -> Interaction {
@@ -2798,6 +2815,35 @@ pub fn paint_reorder_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
         .icon("layer-grip-symbolic", theme.palette.secondary_text, Some(size)).finish();
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_bound_reorder_grip<O: Copy + Eq + Hash, I>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    theme: &CapyTheme,
+    binding: &mut FormBinding<'_, O, I>,
+    part: FormPart<I>,
+    rect: Rect,
+    label: &str,
+    lifted: bool,
+    interactive: bool,
+) {
+    let state = if interactive {
+        let (hit, node) = (binding.bind)(part, "");
+        let cursor = ctk::CursorRole::Handle { lifted }.icon();
+        MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }
+            .bind(ctx, binding.owner, rect, binding.clip);
+        if ctx.declares_a11y() {
+            ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, rect, binding.clip, || labeled_node(Role::Button, "", label, Some(rect)));
+        }
+        ctx.interaction_for_owned(&binding.owner, &hit, Some(node))
+    } else {
+        Interaction::default()
+    };
+    if let Some(ring) = theme.focus_ring(state) {
+        ctx.declare(rect).radius(theme.metrics.radius.control).shape(ctk_scene::ShapeKind::Squircle).focus_ring(Some(ring)).finish();
+    }
+    paint_reorder_grip(ctx, theme, rect);
+}
+
 pub fn paint_reorder_feedback<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect, insert_y: f32, ghost: Rect, label: &str) {
     ctx.declare(Rect::new(list.x, insert_y - 1.0, list.width, 2.0)).fill(theme.palette.accent).finish();
     ctk::PickupGhost { rect: ghost, removing: false }.paint(ctx, theme, |ctx, rect| {
@@ -2866,7 +2912,15 @@ fn paint_toggle<O: Copy + Eq + Hash, I>(
         _ if toggle.on != Some(false) && toggle.enabled => text,
         _ => theme.palette.secondary_text.with_alpha(0.5),
     };
-    ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
+    let visual = match toggle.ink {
+        ToggleInk::Menu(true) => state.with(Interaction::PRESSED, true),
+        _ => state,
+    };
+    ctx.declare(rect)
+        .radii(Radii::uniform(theme.metrics.radius.control))
+        .fill(theme.state_tint(Color::TRANSPARENT, visual, 0.08, 0.16))
+        .focus_ring(theme.focus_ring(state))
+        .finish();
     let size = theme.metrics.icon.md;
     ctx.declare(Rect::new(rect.x + (rect.width - size) * 0.5, rect.y + (rect.height - size) * 0.5, size, size)).icon(toggle.icon, ink, Some(size)).finish();
 }
@@ -2928,7 +2982,7 @@ fn paint_offscreen<O: Copy + Eq + Hash, I>(
     binding.strip = strip;
 }
 
-fn paint_visible<O: Copy + Eq + Hash, I>(
+pub(super) fn paint_visible<O: Copy + Eq + Hash, I>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     binding: &mut FormBinding<'_, O, I>,
     rect: Rect,
@@ -3493,6 +3547,7 @@ pub enum FormEvent<I> {
     Escape(Option<(I, String)>),
     Press(NodeId),
     Reorder { item: I, from: usize, to: usize },
+    ReorderCards { item: I, order: Vec<u64> },
     Contact { item: I, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect, source: PointerSource, secondary: bool, double_first: Option<[f32; 2]> },
     Reset(I),
     Scrub { item: I, phase: PointerPhase, pixels: f32, modifiers: KeyModifiers },
@@ -3540,6 +3595,9 @@ pub struct FormHost<I: Eq + Hash> {
     layer_scroll: ScrollView,
     strip_scroll: ScrollView,
     drag: Option<(I, OrderedListDrag)>,
+    card_drag: Box<CardDragHost<I>>,
+    last_pulse: Cell<u64>,
+    last_ack: u64,
     contact: Option<SurfacePress<I>>,
     page: (u64, u8),
     rail_page: u64,
@@ -3559,7 +3617,7 @@ struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SettleSpec, vert
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
-            fields: HashMap::new(), documents: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None,
+            fields: HashMap::new(), documents: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, card_drag: Box::default(), last_pulse: Cell::new(0), last_ack: 0, contact: None,
             layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: ctk::AsyncResults::default(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, swipe: None,
         }
     }
@@ -3598,6 +3656,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             }
             self.parent_scrolls.retain(|&(_, level, _)| level < depth);
             self.swipe = self.swipe.take().filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
+            self.card_drag.clear();
             let _ = self.sliders.cancel(|_, _, _| ());
             let _ = self.sliders.discard_optimistic_where(|_| true);
         }
@@ -3668,7 +3727,14 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn discard_slider_value(&mut self, id: &I) -> bool { self.sliders.discard_optimistic_where(|item| item == id) }
     pub fn discard_all_sliders(&mut self) -> bool { self.sliders.discard_optimistic_where(|_| true) }
 
-    pub fn acknowledge(&mut self, acked_action_seq: u64) -> bool { self.sliders.reconcile(acked_action_seq) }
+    pub fn acknowledge(&mut self, acked_action_seq: u64, now_ns: u64, card_keys: impl FnOnce(I) -> Option<Vec<u64>>) -> bool {
+        self.last_ack = acked_action_seq;
+        let sliders = self.sliders.reconcile(acked_action_seq);
+        let cards = self.card_drag.sync(acked_action_seq, now_ns, card_keys);
+        sliders || cards
+    }
+    pub fn card_drag(&self) -> &CardDragHost<I> { &self.card_drag }
+    pub fn highlights(&self) -> &Cell<u64> { &self.last_pulse }
 
     fn slide(&mut self, pressed: Option<(FormPart<I>, Rect, &NumericControl, f32)>, event: &PointerEvent, release_seq: impl FnOnce() -> u64)
         -> Option<Update<FormEvent<I>>> {
@@ -3760,6 +3826,10 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     pub fn input(&mut self, pressed: Option<FormPress<'_, I>>, event: &PointerEvent, focused: Option<NodeId>, seq: impl FnOnce() -> u64) -> Update<FormEvent<I>> {
+        let mut seq = Some(seq);
+        if let Some(drag) = self.card_drag.input(pressed.as_ref().map(|p| (p.part, p.rect)), event, &mut self.scroll, self.last_ack, || seq.take().expect("seq once")()) {
+            return drag;
+        }
         if let Some(drag) = self.drag(event) { return drag; }
         let lift = pressed.as_ref().and_then(|press| match press.part.target {
             FormTarget::Grip(row) if Pickup::Immediate.lifts(event) => Some(row),
@@ -3768,7 +3838,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         }.zip(press.reorder.clone()).map(|(from, (rows, count))| (press.part.item, from, rows, count)));
         if let Some(lift) = lift.and_then(|(item, from, rows, count)| self.lift(item, from, rows, count, event)) { return lift; }
         let slider = pressed.as_ref().and_then(|press| press.slider.map(|(numeric, value)| (press.part, press.rect, numeric, value)));
-        if let Some(slide) = self.slide(slider, event, seq) { return slide; }
+        if let Some(slide) = self.slide(slider, event, || seq.take().expect("seq once")()) { return slide; }
         self.pointer(pressed.map(|press| (press.part, press.rect)), event, focused)
     }
 
@@ -3840,9 +3910,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         }
     }
 
-    pub fn key(&mut self, focused: Option<NodeId>, surface: Option<I>, key: &KeyPress) -> Update<FormEvent<I>> {
+    pub fn key(&mut self, focused: Option<NodeId>, surface: Option<I>, key: &KeyPress, now_ns: u64) -> Update<FormEvent<I>> {
         let escape = dialog_key(key) == DialogKey::Escape;
         self.key_searched = None;
+        if escape && self.card_drag.is_held() {
+            let _ = self.card_drag.cancel(now_ns);
+            return Update::consumed().with_release().with_rebuild();
+        }
         if let Some(command) = ctk::text_edit::clipboard_command(key).filter(|_| focused_in(&mut self.fields, focused).is_none()) {
             return Update::intent(FormEvent::Clipboard(command));
         }
@@ -4465,15 +4539,15 @@ mod tests {
         host.field(1).unwrap().set_node(width);
         let shortcut = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
 
-        let _ = host.key(Some(name), None, &shortcut(0x61));
-        let cut = host.key(Some(name), None, &shortcut(0x78));
+        let _ = host.key(Some(name), None, &shortcut(0x61), 0);
+        let cut = host.key(Some(name), None, &shortcut(0x78), 0);
         assert!(cut.effects_iter().eq([&Effect::WriteClipboardText("Harbor".into())]));
         assert!(cut.intents_iter().eq([&FormEvent::Text(0, TextFieldEvent::Edited(String::new()))]));
 
         let shown = host.field(1).unwrap().value();
-        let _ = host.key(Some(width), None, &shortcut(0x61));
-        assert!(host.key(Some(width), None, &shortcut(0x63)).effects_iter().eq([&Effect::WriteClipboardText(shown)]));
-        assert!(host.key(Some(width), None, &shortcut(0x76)).effects_iter().eq([&Effect::ReadClipboardText(width)]));
+        let _ = host.key(Some(width), None, &shortcut(0x61), 0);
+        assert!(host.key(Some(width), None, &shortcut(0x63), 0).effects_iter().eq([&Effect::WriteClipboardText(shown)]));
+        assert!(host.key(Some(width), None, &shortcut(0x76), 0).effects_iter().eq([&Effect::ReadClipboardText(width)]));
         let _ = host.ime(Some(width), &ImeEvent { commit: Some("800".into()), ..ImeEvent::default() });
         assert!(host.blur(width).intents_iter().eq([&FormEvent::Number(1, 800.)]));
     }
@@ -4491,9 +4565,9 @@ mod tests {
         let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value)) => *value, other => panic!("{other:?}") };
         assert!((dragged - 0.75).abs() < 0.01);
 
-        assert!(!host.acknowledge(40), "a snapshot from before the release does not move the slider back");
+        assert!(!host.acknowledge(40, 0, |_| None), "a snapshot from before the release does not move the slider back");
         assert_eq!(host.slider_value(7, 0.1), dragged);
-        assert!(host.acknowledge(41));
+        assert!(host.acknowledge(41, 0, |_| None));
         assert_eq!(host.slider_value(7, 0.5), 0.5, "once acknowledged the published value wins");
     }
 
@@ -4552,10 +4626,10 @@ mod tests {
         assert!(clicked.intents_iter().next().is_none() && clicked.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(focus) if *focus == node)));
         assert_ne!(host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request, request);
         let up = KeyPress { keysym: KEYSYM_UP, utf8: String::new(), modifiers: KeyModifiers { shift: true, ..Default::default() } };
-        assert!(matches!(host.key(Some(node), None, &up).intents_iter().next(), Some(FormEvent::Step { item: 0, steps: 1., modifiers }) if modifiers.shift));
+        assert!(matches!(host.key(Some(node), None, &up, 0).intents_iter().next(), Some(FormEvent::Step { item: 0, steps: 1., modifiers }) if modifiers.shift));
 
         let left = KeyPress { keysym: ctk::text_edit::KEYSYM_LEFT, utf8: String::new(), modifiers: KeyModifiers::default() };
-        assert!(matches!(host.key(Some(NodeId(31)), Some(7), &left).intents_iter().next(), Some(FormEvent::Key { item: 7, .. })));
+        assert!(matches!(host.key(Some(NodeId(31)), Some(7), &left, 0).intents_iter().next(), Some(FormEvent::Key { item: 7, .. })));
         let surface_rect = Rect::new(0., 0., 100., 100.);
         struct FormComp {
             rect: Rect,

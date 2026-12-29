@@ -443,6 +443,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         let viewport = inputs.read(|ctx| ctx.frame().viewport);
         let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
         let _open_menu = inputs.read(|ctx| open_canvas_menu(ctx.state()));
+        let dialog_menu = inputs.read(|ctx| open_dialog_menu_item(ctx.state()));
         let copied = inputs.read(|ctx| ctx.state().copied);
         let phone_key = phone.clone();
         let _layout_ext = inputs.read(move |ctx| {
@@ -465,7 +466,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                 form_key,
             ))
         });
-        inputs.publish((out, mount, kind, phone, loc, theme, viewport, scrollbars, copied), |ctx, (out, mount, kind, phone, loc, theme, viewport, scrollbars, copied)| {
+        inputs.publish((out, mount, kind, phone, loc, theme, viewport, scrollbars, copied, dialog_menu), |ctx, (out, mount, kind, phone, loc, theme, viewport, scrollbars, copied, dialog_menu)| {
             use layer_ui_kit::components::header::overlays::{
                 measure_canvas_panel, paint_canvas_panel_body, paint_command_search_body,
             };
@@ -505,7 +506,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                             loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE),
                         );
                         let pres = snap.dialog_presentation(DialogRole::Editor, viewport, Some(&phone), ctx.frame().dialog_visible);
-                        if let Some(page) = dialog_model.pages(&state.dialogs, (&back, &cancel, &apply, &done), pres, &state.allocator, &scrollbars, copied).last() {
+                        if let Some(page) = dialog_model.pages((snap, &state.dialogs), (&back, &cancel, &apply, &done), pres, (&state.allocator, &scrollbars), (copied, dialog_menu)).last() {
                             let dialog = layer_ui_kit::components::header::ids::page_dialog_node(0);
                             let policy = state.phone.sheet.policy(&phone, kind, state.phone.keyboard_focused);
                             let measured = measure_canvas_panel(out, ComponentKey::Popups, &phone, &policy, &theme, page);
@@ -567,6 +568,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let screen_error = inputs.read_ref(|ctx| error_in_popups(ctx).then(|| ctx.frame().snapshot?.host.host_error.as_ref()).flatten());
     let copied = inputs.read(error_copied);
+    let dialog_menu = inputs.read(|ctx| open_dialog_menu_item(ctx.state()));
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .filter(|_| inputs.current_frame().state().command_search.field().is_open())
         .map(|search| command_search_paint(inputs.current_frame().state(), search, &scrollbars));
@@ -575,9 +577,13 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let phone = frame.resolved.and_then(|r| r.phone.as_ref());
     let (back, cancel, apply, done) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE));
-    let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
-    let pages: Vec<_> = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars, state.copied))
-        .map(|page| PageDialog { presentation: if page.intent.role == DialogRole::Alert { alert } else { page.presentation }, ..page }).collect();
+    let pages: Vec<_> = match frame.snapshot {
+        Some(snap) => OpenDialog::beneath(snap).into_iter().chain(OpenDialog::of(snap))
+            .flat_map(|dialog| dialog.pages((snap, &state.dialogs), (&back, &cancel, &apply, &done), editor, (&state.allocator, &scrollbars), (state.copied, dialog_menu)))
+            .map(|page| PageDialog { presentation: if page.intent.role == DialogRole::Alert { alert } else { page.presentation }, ..page })
+            .collect(),
+        None => Vec::new(),
+    };
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
@@ -636,6 +642,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
 pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent)
     -> Option<ctk::DirectionalClaim<crate::scene::CapyComponent>> {
     if !ctk::DirectSwipe::<()>::accepts_source(ev.source) || leaf.owner != ComponentKey::Popups { return None; }
+    if ctx.parts().form_part(leaf.target).is_some_and(|p| matches!(p.target, FormTarget::Grip(_) | FormTarget::CardGrip(_))) { return None; }
     let state = ctx.state();
     let open_dialog = ctx.snapshot().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?;
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some())
@@ -741,9 +748,49 @@ fn tool_preview_pointer(ctx: &mut CapyEventCtx<'_>, pressed: Option<LocalHit>, e
     }
 }
 
+pub(crate) fn handle_popups_secondary(ctx: &CapyEventCtx<'_>, ev: &ctk::SecondaryClickEvent) -> Update<AppIntent> {
+    if !ev.source.is_secondary() {
+        return Update::ignored();
+    }
+    let Some(capture) = ctx.snapshot().and_then(|s| s.preferences.as_ref().as_ref()).and_then(|p| p.capture.as_ref()) else {
+        return Update::ignored();
+    };
+    if !capture.accepts_secondary_click() {
+        return Update::ignored();
+    }
+    let chord = layer_ui::KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, crate::command_modifiers(ev.modifiers));
+    Update::intent(AppIntent::from(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::RecordShortcut { chord },
+    }))
+}
+
 pub(crate) fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, pressed_part: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
+    if ev.source.is_secondary() {
+        return ctk::press_hold_update(
+            ev,
+            || {
+                let accepts = ctx.snapshot()
+                    .and_then(|s| s.preferences.as_ref().as_ref())
+                    .and_then(|p| p.capture.as_ref())
+                    .is_some_and(layer_ui::ShortcutCapture::accepts_secondary_click);
+                if !accepts {
+                    return Update::ignored();
+                }
+                let chord = layer_ui::KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, crate::command_modifiers(ev.modifiers));
+                Update::intent(AppIntent::from(UiAction::Preferences {
+                    action: layer_ui::PreferenceAction::CaptureButton { chord, pressed: true },
+                })).with_capture()
+            },
+            || {
+                let chord = layer_ui::KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, layer_ui::Modifiers::default());
+                Update::intent(AppIntent::from(UiAction::Preferences {
+                    action: layer_ui::PreferenceAction::CaptureButton { chord, pressed: false },
+                }))
+            },
+        );
+    }
     if ctx.state().dialogs.swiping() { return swipe_pointer(ctx, ev); }
     if let Some(update) = tool_preview_pointer(ctx, pressed_part.or(hit), ev) { return update; }
     let on_sheet_grip = hit.and_then(|h| ctx.parts().form_part(h)).is_some_and(|p| p.item == DialogItem::SheetGrip);
@@ -802,6 +849,10 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event, &state.dialogs)),
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
+        (FormEvent::ReorderCards { item, order }, _) => {
+            let live = state.snapshot.as_deref().or_else(|| ctx.snapshot()).filter(|s| s.progress.is_none()).and_then(OpenDialog::of);
+            action(live.and_then(|d| d.reorder_cards(item, &order)))
+        }
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane_in(ctx), focused.or_else(|| dialog.focused_item(ctx.focused())))),
         (FormEvent::Contact { item, phase, point, start, rect, .. }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
         (FormEvent::Slide(item, _, value), Some(dialog)) => action(dialog.number(item, f64::from(value))),
@@ -875,8 +926,19 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
     match node { Some(node) => update.with_focus(node), None => update }
 }
 
+fn open_dialog_menu_item(state: &HostState) -> Option<DialogItem> {
+    match state.popups.open_menu_key() {
+        Some(AppPopupKey::Dialog(item) | AppPopupKey::DialogValue(item)) => Some(*item),
+        _ => None,
+    }
+}
+
 fn open_dialog_menu(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit, node: Option<NodeId>, model: layer_ui::ContextMenu) -> Update<AppIntent> {
-    let value = ctx.rect_of(LocalHit::probe(hit.mount, OverlayPart::Form(FormPart { target: FormTarget::Value, ..part }).part_key()));
+    let target = match part.target {
+        FormTarget::Toggle(index) => FormTarget::MenuAnchor(index),
+        _ => FormTarget::Value,
+    };
+    let value = ctx.rect_of(LocalHit::probe(hit.mount, OverlayPart::Form(FormPart { target, ..part }).part_key()));
     let (anchor, key) = match value {
         Some(value) => (value, AppPopupKey::DialogValue(part.item)),
         None => (ctx.rect_of(hit).unwrap_or_default(), AppPopupKey::Dialog(part.item)),
@@ -961,7 +1023,8 @@ fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppInt
         if let Some(node) = dialog.and_then(|dialog| dialog.search_arrow(focused, key)).filter(|_| !editing.is_some_and(ctk::TextField::is_composing)) {
             return Update::consumed().with_focus(node);
         }
-        let form = ctx.state_mut().dialogs.key(focused, surface, key);
+        let now = ctx.now_ns();
+        let form = ctx.state_mut().dialogs.key(focused, surface, key, now);
         form_update(ctx, form)
     })
 }

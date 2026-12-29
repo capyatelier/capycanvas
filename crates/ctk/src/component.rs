@@ -186,6 +186,7 @@ pub trait Component: Sized {
         _f: impl FnOnce(&mut dyn ScrollParent<Self::Msg>) -> R,
     ) -> Option<R> { None }
     fn takes_wheel(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
+    fn takes_secondary_press(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
     fn can_reuse(&self) -> bool { true }
     fn presence(&self, _ctx: &Self::BuildCtx<'_>) -> Presence { Presence::Live }
@@ -933,6 +934,7 @@ impl<C: Component> Components<C> {
             && !self.dispatcher.matches_capture_in(ContactLane::Touch, event.source)
     }
     pub fn captured_owner(&self) -> Option<C::Key> { self.dispatcher.captured_owner() }
+    pub fn captured_primary_owner(&self) -> Option<C::Key> { self.dispatcher.captured_primary_owner() }
     pub fn captured_owner_in(&self, lane: ContactLane) -> Option<C::Key> {
         self.dispatcher.captured_owner_in(lane)
     }
@@ -1548,6 +1550,15 @@ impl<C: Component> Components<C> {
         self.route_pointer_entry(ctx, None, false, event, hit)
     }
 
+    pub(crate) fn matches_capture_in(&self, lane: ContactLane, source: PointerSource) -> bool {
+        self.dispatcher.matches_capture_in(lane, source)
+    }
+
+    pub fn takes_secondary_click(&self, ctx: &C::EventCtx<'_>, source: PointerSource, target: &C::Target) -> bool {
+        self.dispatcher.matches_capture_in(ContactLane::of(source), source)
+            || C::takes_secondary_press(ctx, target)
+    }
+
     pub(crate) fn route_mounted_pointer<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits: &OwnedHits<C::Target, C::Key>,
         scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
@@ -1770,6 +1781,7 @@ impl<C: Component> Components<C> {
         let lane = ContactLane::of(event.source);
         let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
         let is_down = event.phase == PointerPhase::Down;
+        let is_secondary = event.source.is_secondary();
         let prev_focused = self.focus.focused();
         let prev_takes_text = self.focus.focused_takes_text();
         let hit_owner = hit.as_ref().map(|(r, _)| r.owner.clone());
@@ -1785,13 +1797,18 @@ impl<C: Component> Components<C> {
         let curve = self.corner_curve;
         let hit_ref = hit.as_ref();
         let mut contact_dismissed = false;
+        let allow_secondary = is_down && hit.as_ref().is_some_and(|(r, _)| C::takes_secondary_press(ctx, &r.target));
         let (mut resp, transition) = self.dispatcher.dispatch_pointer(
-            &event, hit_owner.clone(),
+            &event, hit_owner.clone(), allow_secondary,
             |owner, ev| {
                 let Some(&idx) = index.get(&owner) else { return Update::ignored() };
                 let is_touch = ev.source.is_touch();
                 match ev.phase {
                     PointerPhase::Down => {
+                        if ev.source.is_secondary() {
+                            let (routed, rect) = hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
+                            return entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, Interaction::NONE));
+                        }
                         let pair = hit_ref.map(|(r, _)| (r.owner.clone(), r.target.clone()));
                         if !preserve_hover {
                             interaction.sync_hover(is_touch, pair.clone());
@@ -1840,6 +1857,9 @@ impl<C: Component> Components<C> {
                         handled
                     }
                     PointerPhase::Move | PointerPhase::Up => {
+                        if ev.source.is_secondary() {
+                            return entries[idx].handle(ctx, None, Rect::ZERO, ComponentInput::Pointer(ev, Interaction::NONE));
+                        }
                         let over_physical = interaction.pressed_in(lane).is_some_and(|(pk, pt)| {
                             hit_ref.is_some_and(|(r, _)| r.owner == *pk && r.target == *pt)
                         });
@@ -1926,7 +1946,7 @@ impl<C: Component> Components<C> {
             self.dispatcher.mark_touch_exclusive();
         }
         let held = event.held_at(event.now_ns);
-        if is_down && resp.requests_capture() && event.gesture.is_none()
+        if is_down && !is_secondary && resp.requests_capture() && event.gesture.is_none()
             && let Some(hit) = hit.filter(|(routed, _)| crate::allows_long_press(event.source) || C::holds_from_mouse(ctx, &routed.target)) {
             let context = C::holds_for_context(ctx, &hit.0.target);
             if context || resp.long_press {
@@ -1935,7 +1955,7 @@ impl<C: Component> Components<C> {
         }
         if !self.dispatcher.has_lane_capture(lane) { self.interaction.take_pressed_in(lane); }
         self.sync_contact(lane);
-        let combined = self.finish_pointer_focus(ctx, is_down, hit_owner, lane, (prev_focused, prev_takes_text), resp);
+        let combined = self.finish_pointer_focus(ctx, is_down && !is_secondary, hit_owner, lane, (prev_focused, prev_takes_text), resp);
         self.hold_pointer(held, combined.pointer_tick);
         (combined, transition)
     }
@@ -2606,6 +2626,7 @@ impl ScrollView {
     }
 
     pub fn viewport(&self) -> Rect { self.bound.map_or(Rect::ZERO, |b| b.viewport_rect) }
+    pub fn binding(&self) -> Option<ScrollBinding> { self.bound }
 
     pub fn scroll_by<Msg>(&mut self, delta_y: f32) -> Update<Msg> {
         match self.bound {

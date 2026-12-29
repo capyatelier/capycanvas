@@ -165,7 +165,10 @@ sheet keep their own scrolling and row swipes.
 - Pen drags scroll lists like touch; mouse drags never pan lists.
 - A reorder drag resting at a list's scrolling edge keeps scrolling: its owner
   returns `Update::with_pointer_tick` with `ReorderDrag::edge_scroll_due`, and
-  ctk redelivers the captured pointer at that time. The gallery grid uses it.
+  ctk redelivers the captured pointer at that time. The gallery grid, saved
+  palettes and Quick Menu tab cards share `ctk::GridDrag` for grid reordering
+  (tab cards drag immediately with mouse or from their corner grip, and after a
+  hold on touch or pen).
 - Panel scrollbars appear for mouse interaction. Pen and touch hide them and
   leave the panel edge available to grab handles. Switching devices preserves
   the scroll position and viewport size.

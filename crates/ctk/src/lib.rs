@@ -66,7 +66,7 @@ pub use dispatch::{
     PALM_ZONE_SHORT_SIDE_FRACTION, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry, PalmPolicy,
     PalmTouch, PenTouchAction, ContainerDrag, ContainerHandle, PointerEvent, PointerPhase, PointerSource, RIGHT_HAND_ZONE_END_DEG,
     RIGHT_HAND_ZONE_START_DEG, ScrollInput, TapBinding, TapRole, TouchDecision, TouchRisk,
-    UNKNOWN_HAND_ZONE_END_DEG, UNKNOWN_HAND_ZONE_START_DEG, button_pointer_update, click_button_pointer,
+    UNKNOWN_HAND_ZONE_END_DEG, UNKNOWN_HAND_ZONE_START_DEG, button_pointer_update, click_button_pointer, press_hold_update,
 };
 pub use epoch::{
     DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSlot, PopupSurfaceSpec, ShellEpochs,
@@ -115,7 +115,7 @@ pub use pointer::{
     CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
-pub use grid_reorder::{Arrangement, GridDrag, GridEvent, GridHit, GridStep, slide_rect};
+pub use grid_reorder::{Arrangement, GridDrag, GridEvent, GridHit, GridStep, locate_grid, locate_visible_slot, slide_rect};
 pub use reorder::{CopyBadge, DropIndicator, DropSlot, GhostScope, Pickup, PickupGhost, PullOut, PullStep, RemoveTarget, ReorderDrag, ReorderStep, SLOT_REST_NS, SPRING_LOAD_NS, StackDropZone, drop_slot, reorder_index};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,

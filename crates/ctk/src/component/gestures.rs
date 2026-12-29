@@ -64,6 +64,7 @@ impl GestureOffers {
     pub const TAP: Self = Self(1);
     pub const HOLD: Self = Self(2);
     pub const HOLD_DRAG: Self = Self(Self::HOLD.0 | Self::DRAG_AFTER_HOLD);
+    pub const HOLD_PICKUP: Self = Self(Self::DRAG_AFTER_HOLD);
     pub const MULTI_TAP: Self = Self(16);
     pub const MULTI_HOLD: Self = Self(32);
     pub const TRANSFORM: Self = Self(64);
@@ -171,7 +172,7 @@ impl GestureOffers {
         self.0 & match intent {
             Intent::Tap(1) => Self::TAP.0,
             Intent::Tap(_) => Self::MULTI_TAP.0,
-            Intent::Hold if fingers == 1 => Self::HOLD.0,
+            Intent::Hold if fingers == 1 => Self::HOLD.0 | Self::DRAG_AFTER_HOLD,
             Intent::Hold => Self::MULTI_HOLD.0,
             Intent::Drag(Axis::Horizontal) => Self::HORIZONTAL_BIT,
             Intent::Drag(Axis::Vertical) => Self::VERTICAL_BIT,
@@ -284,6 +285,7 @@ pub(super) struct MountedContacts<C: Component> {
     scroll_chain: Option<ScrollChain<C>>,
     caught_offset: Option<f32>,
     hold_drag: bool,
+    hold_context: bool,
     held: bool,
     suppressed: bool,
     left: bool,
@@ -296,7 +298,7 @@ pub(super) struct MountedContacts<C: Component> {
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, press: None, directional: None, directional_axes: [false; 2], scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, held: false, suppressed: false, left: false, tap_retired: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false }
+            winner: None, press: None, directional: None, directional_axes: [false; 2], scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, hold_context: false, held: false, suppressed: false, left: false, tap_retired: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false }
     }
     pub(super) fn take_scroll_chain(&mut self) -> Option<ScrollChain<C>> { self.scroll_chain.take() }
     pub(super) fn is_direct(&self) -> bool { self.direct != DirectMode::None }
@@ -443,15 +445,16 @@ impl<C: Component> MountedContacts<C> {
         }
         let Some(((hit, rect), offers, local, scroll)) = self.taker(intent) else {
             let may_tap = intent == Intent::Transform && self.taker(Intent::Tap(fingers as u8)).is_some();
-            (self.hold_drag, self.winner, self.suppressed) = (false, None, !may_tap);
+            (self.hold_drag, self.hold_context, self.winner, self.suppressed) = (false, false, None, !may_tap);
             return Selection::None;
         };
         (self.winner, self.suppressed) = (Some(((hit.clone(), rect), intent)), false);
         if !local && scroll && matches!(intent, Intent::Drag(_)) {
-            self.hold_drag = false;
+            (self.hold_drag, self.hold_context) = (false, false);
             return Selection::ViewportChain;
         }
         self.hold_drag = intent == Intent::Hold && offers.0 & GestureOffers::DRAG_AFTER_HOLD != 0;
+        self.hold_context = intent == Intent::Hold && offers.0 & GestureOffers::HOLD.0 != 0;
         Selection::Standard
     }
 }
@@ -578,13 +581,13 @@ impl<C: Component> Components<C> {
             }
         };
         if leaf_exit && !has_declared_hold { arm_inert(self, g); return out; }
-        let undecided = (g.hold_drag, g.suppressed);
+        let undecided = (g.hold_drag, g.hold_context, g.suppressed);
         if g.select(Intent::Hold) == Selection::None { g.suppressed = true; self.settle_press(lane, g); return out; }
         let Some(((hit, stored_rect), _)) = g.winner.clone() else { return out };
         if !self.target_is_live(&hit.target) { self.suppress_dead_target(lane, g); return out; }
         let live_rect = hits_and_scrolls.and_then(|(h, s)| h.target_bounds(s, &hit.owner, &hit.target, stored_rect)).map_or(stored_rect, |(r, _)| r);
         let mut declined = false;
-        if !g.hold_drag || g.holds() {
+        if !g.hold_drag || (g.hold_context && g.holds()) {
             let ev = g.event(Intent::Hold, PointerPhase::Move, true, at.now_ns, at.device_ns);
             let input = if g.paths.len() == 1 && let Some(down) = &g.down {
                 ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns: at.now_ns })
@@ -602,10 +605,13 @@ impl<C: Component> Components<C> {
                 out.0.merge(update);
             }
             g.held = g.hold_drag && !declined;
+        } else if g.hold_drag && !g.hold_context {
+            self.interaction.clicks[lane.index()].clear();
+            g.held = true;
         }
         if declined {
             g.winner = None;
-            (g.hold_drag, g.suppressed) = undecided;
+            (g.hold_drag, g.hold_context, g.suppressed) = undecided;
             if leaf_exit { arm_inert(self, g); } else { g.recognizer.decline_hold(); }
         } else {
             g.recognizer.advance(at.device_ns);
@@ -1095,6 +1101,9 @@ impl<C: Component> Components<C> {
         let id = contact_id(event.source);
         let mut down_path = None;
         if self.gestures[lane.index()].is_none() {
+            if event.source.is_secondary() {
+                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+            }
             let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && !self.dispatcher.has_lane_capture(lane)) else {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
             };
@@ -1109,7 +1118,7 @@ impl<C: Component> Components<C> {
             }
             let has_competitor = directional.is_some()
                 || pending_parent.is_some()
-                || path.first().is_some_and(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::MULTI_TAP.0 | GestureOffers::HOLD.0) != 0)
+                || path.first().is_some_and(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::MULTI_TAP.0 | GestureOffers::HOLD.0 | GestureOffers::DRAG_AFTER_HOLD) != 0)
                 || path.iter().skip(1).any(|(_, offers)| offers.competes_with_tap());
             if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) && !has_competitor {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);

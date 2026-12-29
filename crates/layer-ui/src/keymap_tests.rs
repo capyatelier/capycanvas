@@ -216,7 +216,7 @@ fn keymap_files_round_trip_with_a_preview() {
     assert_eq!(preview.title, "Clip Studio Paint Style");
     assert_eq!(preview.unavailable, ["command.FutureThing"]);
     assert!(preview.changed.iter().any(|c| c.starts_with("Undo:")), "{preview:?}");
-    assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Sample color → Pan")), "{preview:?}");
+    assert!(preview.changed.iter().any(|c| c.starts_with("Pen button 1: Sample color → Pan")), "{preview:?}");
     assert!(preview.changed.iter().any(|c| c.starts_with(&format!("{}: O → O / K", CommandId::Move.label()))), "{preview:?}");
     assert!(preview.added.iter().any(|c| c == "Paint with transparency: C"), "{preview:?}");
     assert!(preview.removed.iter().any(|c| c == "Redo: Volume Down"), "{preview:?}");
@@ -359,11 +359,11 @@ fn shortcut_page_categories_filters_and_key_search() {
     preference(&mut s, PreferenceAction::ShortcutShow { show: ShortcutShow::All });
 
     let triggers: Vec<_> = view.shortcut_page.triggers.iter().map(|t| (t.label.as_str(), t.action.as_str())).collect();
-    assert_eq!(triggers[0], ("Lower side button", "Sample color"), "pen buttons come first, beside the eraser end");
+    assert_eq!(triggers[0], ("Pen button 1", "Sample color"), "pen buttons come first, beside the eraser end");
     assert_eq!(triggers[3], ("Two-finger tap", "Undo"));
-    preference(&mut s, PreferenceAction::Search { query: "lower side".into() });
+    preference(&mut s, PreferenceAction::Search { query: "pen button 1".into() });
     let results = s.preferences().unwrap().search_results;
-    assert!(results.iter().any(|r| r.title == "Lower side button"
+    assert!(results.iter().any(|r| r.title == "Pen button 1"
         && matches!(&r.action, PreferenceAction::OpenResult { action, .. } if **action == PreferenceAction::Page { page: SettingsPage::Input })));
     preference(&mut s, PreferenceAction::Page { page: SettingsPage::Shortcuts });
     assert!(s.preferences().unwrap().shortcut_page.category.is_none());

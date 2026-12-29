@@ -78,7 +78,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.tilt_calibration.unbound_response=false;self.tilt_calibration.unbound_axes=false;self.sync_tilt_curves();
     }
     pub(crate) fn open_tilt_calibration(&mut self) {
-        self.state.settings_open=false;self.state.preferences=PreferencesState::default();
+        self.close_settings();
         if self.tilt_calibration.editor.source().is_some(){return;}
         if self.pressure_calibration.source().is_some() {self.pressure_action(PressureCalibrationAction::Cancel);}
         self.tilt_calibration.axes=TiltAxes::default();self.tilt_calibration.unbound_response=false;self.tilt_calibration.unbound_axes=false;self.tilt_calibration.unbound_drag=None;

@@ -348,7 +348,8 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     let focused = ctx.focused();
     let surface = (focused.is_some() && focused == OverlayPart::Form(part(CalibrationItem::Curve, FormTarget::Surface)).node()).then_some(item(CalibrationItem::Curve));
     if surface.is_none() && ctk::dialog_key(key) == ctk::DialogKey::Swallow { return Update::ignored(); }
-    let form = ctx.state_mut().calibration.form.key(focused, surface, key);
+    let now = ctx.now_ns();
+    let form = ctx.state_mut().calibration.form.key(focused, surface, key, now);
     form_update(ctx, form)
 }
 

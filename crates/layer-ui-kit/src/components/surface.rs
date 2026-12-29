@@ -51,11 +51,7 @@ fn dock_tab_items<T, O>(
         let show_icon = presentation.is_none_or(|p| p.show_icon);
         let show_name = presentation.is_none_or(|p| p.show_name);
         let width = if show_name { ctx.measure_text(&label, style.text, None).width } else { 0.0 };
-        let (icon, icon_size) = if icon == layer_ui::ToolbarControl::Color.icon() {
-            (ControlGlyph::Colors(frame.colors), ColorPair::NATURAL_SIZE)
-        } else {
-            (ControlGlyph::static_symbol(icon), theme.metrics.icon.sm)
-        };
+        let (icon, icon_size) = ControlGlyph::for_icon_sized(icon, frame.colors, ColorPair::NATURAL_SIZE, theme.metrics.icon.sm);
         let mut item = DockTabItem {
             natural_w: dock_tab_width(theme, ctx.tone, width, icon_size, show_icon, show_name),
             label, icon, icon_size, active: panel == frame.dragged_tab.map_or(active, |(p, _, _)| p), show_icon, show_name,

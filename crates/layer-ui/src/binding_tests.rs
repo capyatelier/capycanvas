@@ -62,7 +62,7 @@ fn a_pen_button_holds_any_tool_or_brush_and_returns() {
     let third = triggers.iter().find(|t| t.id == "pen.button.tertiary").unwrap();
     assert_eq!((third.section.as_str(), third.action.as_str()), ("Pen buttons", "Pencil"));
     let pencil = s.preferences().unwrap().shortcuts.into_iter().find(|r| r.id == "command.Pencil").unwrap();
-    assert_eq!(pencil.gestures, ["Third side button"]);
+    assert_eq!(pencil.gestures, ["Pen button 3"]);
 }
 
 #[test]
@@ -273,13 +273,13 @@ fn pen_buttons_choose_hold_or_one_shot_actions_per_kind_of_tool() {
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
     preference(&mut s, PreferenceAction::EditPenButton { trigger: "pen.button.primary".into() });
     let editor = s.preferences().unwrap().pen_button_editor.unwrap();
-    assert_eq!((editor.label.as_str(), editor.actions.len()), ("Lower side button", 1));
+    assert_eq!((editor.label.as_str(), editor.actions.len()), ("Pen button 1", 1));
     preference(&mut s, PreferenceAction::PenButtonPerTool { trigger: "pen.button.primary".into(), per_tool: true });
     assert_eq!(s.preferences().unwrap().pen_button_editor.unwrap().actions.len(), 11);
     for (category, action) in [(ToolCategory::Drawing, "command.Eyedropper"), (ToolCategory::Selection, "command.Undo")] {
         preference(&mut s, PreferenceAction::OpenPenButtonPicker { trigger: "pen.button.primary".into(), category: Some(category) });
         let picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
-        assert!(picker.title.starts_with("Lower side button · "));
+        assert!(picker.title.starts_with("Pen button 1 · "));
         let actions: Vec<_> = picker.sections.iter().flat_map(|s| &s.actions).collect();
         assert!(actions.iter().any(|a| a.id == "command.Undo") && actions.iter().any(|a| a.id == "command.Hand" && a.label == "Pan"));
         preference(&mut s, PreferenceAction::ChooseAction { id: action.into() });

@@ -1023,16 +1023,13 @@ pub(crate) fn paint_select_check<T, O>(
 ) {
     let fill = if selected { tokens.check_selected_fill } else { tokens.check_fill };
     let border = if selected { ctk::Border::NONE } else { tokens.check_border };
-    ctx.declare(rect)
-        .circle()
-        .fill(fill)
-        .border(border)
-        .finish();
-    if selected {
-        ctx.declare(rect)
-            .icon(crate::CAPY_ICONS.check, tokens.check_selected_icon, Some(rect.width * 0.6))
-            .finish();
-    }
+    super::controls::paint_check_circle(
+        ctx,
+        rect,
+        fill,
+        border,
+        selected.then_some((tokens.check_selected_icon, rect.width * 0.6)),
+    );
 }
 
 pub(crate) fn button_node(author_id: impl Into<String>, label: &str, rect: Rect) -> Node {

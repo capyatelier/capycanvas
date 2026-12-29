@@ -940,6 +940,10 @@ where
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
+    if components.matches_capture_in(ContactLane::of(event.source), event.source) {
+        out.consumed = true;
+        return out;
+    }
     components.clear_double_click();
     let hit = hits.routed_hit_scrolled(event.pos, scrolls);
     if hit.as_ref().is_some_and(|(h, _)| !components.target_is_live(&h.target)) { return out; }

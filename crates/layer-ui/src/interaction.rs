@@ -422,6 +422,7 @@ pub(crate) struct Interaction {
     pub modifier_holds: Vec<(String, String)>,
     /// Modifier keys an explicit tool choice ended, ignored until released.
     pub suppressed: Vec<String>,
+    pub capture_suppressed: Vec<String>,
     pub spring: Option<Spring>,
     pub hold_base: Option<ToolChoice>,
     /// The current and previous tools the artist chose, ignoring holds.

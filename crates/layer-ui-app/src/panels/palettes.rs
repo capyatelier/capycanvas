@@ -45,14 +45,13 @@ fn palette_keys(library: &ColorLibrary, palette: u64) -> Vec<u64> {
 
 fn palette_locate(mut geom: PaletteSwatchGeometry, count: usize, pos: [f32; 2], scroll_y: f32, arr: &ctk::Arrangement<u64>) -> GridHit<u64, ()> {
     (geom.built_offset, geom.swatch_count) = (scroll_y, count);
-    if !geom.visible_grid().contains(pos) { return GridHit::Outside; }
-    let Some(slot) = geom.slot_at(pos) else { return GridHit::Keep };
-    let cell = geom.grid.cell(slot);
-    let local = [pos[0] - geom.grid_rect.x, pos[1] - (geom.grid_rect.y - scroll_y)];
-    if local[0] < cell.x || local[0] >= cell.x + cell.width || local[1] < cell.y || local[1] >= cell.y + cell.height {
-        return GridHit::Keep;
-    }
-    if slot >= count { GridHit::Before(None) } else { GridHit::Before(arr.before_for_slot(slot)) }
+    ctk::locate_visible_slot(geom.visible_grid(), pos, count, |p| {
+        let slot = geom.slot_at(p)?;
+        let cell = geom.grid.cell(slot);
+        let local = [p[0] - geom.grid_rect.x, p[1] - (geom.grid_rect.y - scroll_y)];
+        (local[0] >= cell.x && local[0] < cell.x + cell.width && local[1] >= cell.y && local[1] < cell.y + cell.height)
+            .then_some(slot)
+    }, arr)
 }
 
 #[derive(Clone, Debug, PartialEq)]

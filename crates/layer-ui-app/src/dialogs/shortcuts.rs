@@ -170,8 +170,7 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::ResetShortcut, _) => action(PreferenceAction::ResetShortcut { id: editor(view)?.id.clone() }),
         (D::CancelCapture, _) => action(PreferenceAction::CancelShortcut),
         (D::ConfirmCapture, _) => {
-            let pending_opener = view.quick_menus.detail.as_ref().is_some_and(|d| d.has_pending_opener);
-            let capture = view.capture.as_ref().filter(|capture| (capture.chord.is_some() || pending_opener) && capture.error.is_none())?;
+            let capture = view.capture.as_ref().filter(|capture| capture.chord.is_some() && capture.error.is_none())?;
             action(PreferenceAction::ConfirmShortcut { replace: capture.conflict.is_some() })
         }
         _ => None,
@@ -192,11 +191,11 @@ pub(super) fn search_key(item: D, key: &ctk::KeyPress) -> Option<UiAction> {
     Some(preference(PreferenceAction::SearchShortcutKey { chord: ShortcutKeyInput { chord, latin } }))
 }
 
-pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Option<Form<'a, D>> {
+pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>, open_menu: Option<D>) -> Option<Form<'a, D>> {
     if let Some(editor) = pen(view) { return Some(pen_form(view, editor)); }
     if !shown(view) { return None; }
     if let Some(editor) = modifier(view) { return Some(modifier_form(view, editor)); }
-    Some(page_form(view, fields))
+    Some(page_form(view, fields, open_menu))
 }
 
 pub(super) fn sheet<'a>(
@@ -230,7 +229,7 @@ fn label<'a>(view: &'a PreferencesView, spec: &'a ShortcutRow) -> &'a str {
     if spec.shortcut.is_empty() && spec.modified { &view.shortcut_copy.disabled } else { &spec.shortcut }
 }
 
-fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a, D> {
+fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>, open_menu: Option<D>) -> Form<'a, D> {
     let (page, copy) = (&view.shortcut_page, &view.shortcut_copy);
     let mut blocks = Vec::new();
     if page.category.is_none() {
@@ -241,7 +240,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
                 control: FormControl::Menu(preset), enabled: true },
             eye: None,
             reset: None,
-            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: None, enabled: true, ink: ToggleInk::Plain }],
+            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: None, enabled: true, ink: ToggleInk::Menu(open_menu == Some(D::ShortcutKeymap)) }],
         }));
         blocks.push(FormBlock::Heading(&copy.title));
         let context = page.contexts.iter().find(|c| c.category == page.context).map_or("", |c| c.label.as_str());
@@ -346,7 +345,7 @@ pub(super) fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a Shortcu
     let prompt = FormEntry { detail: &capture.notice, icon: view.capture_icon.map(layer_ui::ShortcutCaptureIcon::icon_name),
         warning: view.capture_icon == Some(layer_ui::ShortcutCaptureIcon::Warning), ..entry(&capture.shortcut) };
     let confirm = cell(D::ConfirmCapture, copy.confirm(capture), FormControl::Accent(copy.confirm(capture)), Caption::Hidden, 0.0);
-    let ready = (capture.chord.is_some() || view.quick_menus.detail.as_ref().is_some_and(|d| d.has_pending_opener)) && capture.error.is_none();
+    let ready = capture.chord.is_some() && capture.error.is_none();
     blocks.push(cells(vec![cell(D::CaptureShortcut, "", FormControl::Card(prompt), Caption::Hidden, 1.0),
         cell(D::CancelCapture, &copy.cancel, FormControl::Action(&copy.cancel), Caption::Hidden, 0.0),
         layer_ui_kit::components::form::FormCell { row: FormRow { enabled: ready, ..confirm.row }, ..confirm }]));
@@ -522,7 +521,7 @@ mod tests {
         m.sync(confirm);
         assert_eq!(bindings(&mut m), Some((id, before + 1)), "the recorded shortcut is saved");
         let view = m.view();
-        assert!(form(&view, &FormHost::default()).is_some_and(|page| page.blocks.iter().any(|block| matches!(block, FormBlock::Setting(_)))),
+        assert!(form(&view, &FormHost::default(), None).is_some_and(|page| page.blocks.iter().any(|block| matches!(block, FormBlock::Setting(_)))),
             "SE-1: the shortcut list stays under the editor sheet");
         let back = m.click(D::ShortcutSheetClose, FormTarget::Activate);
         assert!(matches!(&back[..], [UiAction::Preferences { action: PreferenceAction::CloseShortcutEditor }]));
@@ -579,9 +578,10 @@ mod tests {
     #[test]
     fn touch_trigger_rows_join_their_preference_group_like_gtk() {
         let mut m = Mounted::open(SettingsPage::Touch, VIEWPORT);
+        let snap = snapshot_of(&mut m.session);
         let view = m.view();
         let fields = FormHost::default();
-        let form = super::super::preferences_form(&view, &fields, None);
+        let form = super::super::preferences_form(&snap, &view, &fields, None, None);
         let names: Vec<String> = form.blocks.iter().map(|block| match block {
             FormBlock::Heading(title) => format!("# {title}"),
             FormBlock::Row(row) => row.label.to_string(),
@@ -656,7 +656,7 @@ mod tests {
         let view = m.view();
         let capture = view.capture.as_ref().unwrap();
         assert_eq!(title(&view), Some(capture.label.as_str()), "SE-10: the modifier capture is its own sheet titled by the key");
-        assert!(!form(&view, &FormHost::default()).unwrap().blocks.iter().any(|block| matches!(block, FormBlock::Row(FormRow { id: D::CaptureShortcut, .. }))),
+        assert!(!form(&view, &FormHost::default(), None).unwrap().blocks.iter().any(|block| matches!(block, FormBlock::Row(FormRow { id: D::CaptureShortcut, .. }))),
             "the recorder is not inline on the modifier page");
         assert_eq!(m.click(D::ShortcutSheetClose, FormTarget::Activate), [preference(PreferenceAction::CancelShortcut)]);
     }
@@ -944,7 +944,7 @@ mod tests {
         let mut view = snapshot_of(&mut { m }.session).preferences.as_ref().clone().unwrap();
         view.keymap.outdated = true;
         let fields = FormHost::default();
-        let form = page_form(&view, &fields);
+        let form = page_form(&view, &fields, None);
         assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Setting(FormSetting { row: FormRow { id: D::ShortcutKeymap, description, .. }, toggles, .. })
             if *description == &*view.shortcut_copy.updated && toggles.len() == 1)), "S-10: an outdated preset says Updated beside its options button");
         assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Inline { cells, .. }
@@ -959,7 +959,7 @@ mod tests {
         view.keymap.import = Some(layer_ui::keymaps::KeymapImportPreview { title: "Import".into(), heading: "Import keymap?".into(), body: "Adds 2 shortcuts".into(),
             cancel_label: "Cancel".into(), import_label: "Import".into(), added: Vec::new(), changed: Vec::new(), removed: Vec::new(), unavailable: Vec::new() });
         let (fields, pool) = (FormHost::default(), ctk::StableTransformPool::default());
-        assert!(!page_form(&view, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == "Adds 2 shortcuts")));
+        assert!(!page_form(&view, &fields, None).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == "Adds 2 shortcuts")));
         let scrollbars = ctk::ScrollbarReveal::default();
         let prompt = import_prompt(&view, &fields, layer_ui::DialogPresentation::Floating(layer_ui::Bounds { x: 0.0, y: 0.0, width: VIEWPORT[0], height: VIEWPORT[1] }), &pool, &scrollbars).expect("an alert layer");
         assert_eq!((prompt.title, prompt.end.map(|end| end.label)), ("Import keymap?", Some("Import")));
@@ -973,7 +973,7 @@ mod tests {
         m.sync([modifier_category()]);
         let view = m.view();
         let fields = FormHost::default();
-        assert!(page_form(&view, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == &*view.shortcut_copy.hold_key_help)));
+        assert!(page_form(&view, &fields, None).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == &*view.shortcut_copy.hold_key_help)));
     }
 
     #[test]
@@ -995,7 +995,7 @@ mod tests {
         assert!(m.session.set_localization(layer_ui::Localizer::shared(layer_ui::UiLanguage::German)));
         m.sync([preference(PreferenceAction::SearchShortcuts { query: "ansicht vertikal".into() })]);
         let (view, fields) = (m.view(), FormHost::default());
-        let form = page_form(&view, &fields);
+        let form = page_form(&view, &fields, None);
         let first = form.blocks.iter().position(|block| matches!(block, FormBlock::Setting(FormSetting { row: FormRow { id: D::Shortcut(..), .. }, .. }))).unwrap();
         assert!(matches!(form.blocks[first - 1], FormBlock::Heading("Ansicht")));
     }
@@ -1041,7 +1041,7 @@ mod tests {
         assert_eq!(ed.id, undo_id);
         let form = editor_form(&view, ed);
         assert!(
-            form.blocks.iter().any(|b| matches!(b, FormBlock::Error(msg) if msg.contains("Quick Menu"))),
+            form.blocks.iter().any(|b| matches!(b, FormBlock::Error(msg) if msg.contains("Essentials"))),
             "Undo editor shows Quick Menu refusal reason: {:?}",
             view.error
         );
@@ -1079,7 +1079,7 @@ mod tests {
         assert!(row.subtitle.ends_with(&row.scope_caption));
         m.sync([preference(PreferenceAction::ShortcutCategory { id: Some(row.group.clone()) })]);
         let (view, fields) = (m.view(), FormHost::default());
-        assert!(page_form(&view, &fields).blocks.iter().any(|block| matches!(block,
+        assert!(page_form(&view, &fields, None).blocks.iter().any(|block| matches!(block,
             FormBlock::Setting(FormSetting { row: FormRow { label, description, .. }, .. }) if *label == row.label && *description == row.subtitle)));
         let mut m = Mounted::open(SettingsPage::Touch, VIEWPORT);
         let pick = m.click(D::Trigger(0, 0), FormTarget::Activate);
@@ -1126,7 +1126,7 @@ mod tests {
         let view = m.view();
         let category = &view.shortcut_page.categories[1];
         let fields = FormHost::default();
-        let form = page_form(&view, &fields);
+        let form = page_form(&view, &fields, None);
         assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Links { id: D::ShortcutCategories, entries }
             if entries[1].label == category.label && entries[1].detail == category.count_label)));
         let row = m.hit(D::ShortcutCategories, FormTarget::Option(1)).expect("category row");

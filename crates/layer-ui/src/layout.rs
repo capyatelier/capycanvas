@@ -299,8 +299,8 @@ fn toolbar_lanes(length: f32, tiles: &[ToolbarTile], along: f32, gap: f32, axis:
 /// Rows are shared by floating toolboxes, wider edge bars and drawer bodies.
 /// Separators and contextual options occupy an entire row; other items pack
 /// left-to-right. Minimum/preferred heights keep short options in the last row.
-struct ToolbarRow {
-    items: Vec<(usize, f32, f32)>,
+pub(crate) struct ToolbarRow {
+    pub(crate) items: Vec<(usize, f32, f32)>,
     min_height: f32,
     preferred_height: f32,
     full_width: bool,
@@ -314,7 +314,7 @@ fn toolbar_columns(content_width: f32, tile_width: f32, gap: f32) -> usize {
         .max(1.) as usize
 }
 
-fn toolbar_rows(width: f32, tiles: &[ToolbarTile], style: TileStyle) -> Vec<ToolbarRow> {
+pub(crate) fn toolbar_rows(width: f32, tiles: &[ToolbarTile], style: TileStyle) -> Vec<ToolbarRow> {
     let [w, h] = style.size();
     let gap = style.gap();
     let columns = toolbar_columns(width, w, gap);

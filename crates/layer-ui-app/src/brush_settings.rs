@@ -240,7 +240,7 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     let form = &mut state.brush_settings.form;
     form.sync_with_rail((page, depth), rail_page, values, focused, font_size);
     let acked = snap.map_or(0, |snap| snap.acked_action_seq);
-    form.acknowledge(acked);
+    form.acknowledge(acked, 0, |_| None);
     ctk::DirectDrag::reconcile_slot(&mut state.brush_settings.drag, 0, acked);
 }
 
@@ -1742,7 +1742,8 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     });
     if let Some((surface_item, epoch)) = surface_curve {
         if curve_key(epoch, key).is_some() {
-            let form = ctx.state_mut().brush_settings.form.key(focused, Some(surface_item), key);
+            let now = ctx.now_ns();
+            let form = ctx.state_mut().brush_settings.form.key(focused, Some(surface_item), key, now);
             return form_update(ctx, form);
         }
         if ctk::dialog_key(key) != ctk::DialogKey::Escape {
@@ -1764,7 +1765,8 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     if ctk::dialog_key(key) == ctk::DialogKey::Swallow && ctx.state().brush_settings.form.focused(focused).is_none() {
         return Update::ignored();
     }
-    let form = ctx.state_mut().brush_settings.form.key(focused, None, key);
+    let now = ctx.now_ns();
+    let form = ctx.state_mut().brush_settings.form.key(focused, None, key, now);
     form_update(ctx, form)
 }
 

@@ -1361,6 +1361,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                     false
                 }
             }
+            QuickMenuUndoItem::RestoreStarter { previous, saved_tab } => {
+                let mut menus = self.state.settings.effective_quick_menus(&l).into_owned();
+                menus.retain(|m| m.id != STARTER_QUICK_MENU_ID);
+                self.state.settings.quick_menu_tabs.remove(&STARTER_QUICK_MENU_ID);
+                if let Some((index, mut old_menu)) = previous {
+                    if let Some(openers) = &mut old_menu.openers {
+                        openers.retain(|o| !self.state.settings.opener_claimed_by_other(old_menu.id, o, platform, &l));
+                    }
+                    Self::deduplicate_toolbar_ids(&menus, &mut old_menu.tabs)?;
+                    let valid_saved = saved_tab.filter(|k| old_menu.tabs.iter().any(|t| t.key() == *k));
+                    menus.insert(index.min(menus.len()), old_menu);
+                    if let Some(tab_key) = valid_saved {
+                        self.state.settings.quick_menu_tabs.entry(STARTER_QUICK_MENU_ID).or_insert(tab_key);
+                    }
+                }
+                self.state.settings.quick_menus = Some(menus);
+                true
+            }
         };
         if !changed {
             self.retire_quick_menu_notice();
@@ -1397,6 +1415,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 },
                 size: None,
             }),
+            QuickMenuNewTab::StarterToolbar => {
+                let mut tab = starter_quick_menu(l).tabs.into_iter().next().unwrap();
+                if let QuickMenuTabContent::Toolbar { id, .. } = &mut tab.content {
+                    *id = next_toolbar_id;
+                }
+                Ok(tab)
+            }
             QuickMenuNewTab::CopyToolbar { source } => {
                 let config = self.state.workspace.layout.panel(*source)?;
                 if source.kind() != PanelKind::Tiles {
@@ -1481,7 +1506,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if already && self.open_quick_menu_id() != Some(menu) {
                     self.quick_menu.last_tabs.insert(menu, target_key);
                 }
-                Ok(self.changed(regions | regions::CUSTOMIZATION, false))
+                if self.state.settings_open && self.state.preferences.page == SettingsPage::QuickMenus {
+                    self.state.preferences.close_quick_menu_picker();
+                    if !already {
+                        self.state.preferences.highlight_quick_menu(QuickMenuHighlightTarget::Tab(menu, target_key));
+                    }
+                }
+                Ok(self.changed(regions | regions::CUSTOMIZATION | regions::SETTINGS, false))
             }
             QuickMenuAction::RemoveTab { menu, panel } => {
                 let is_open = self.open_quick_menu_id() == Some(menu);
@@ -1554,18 +1585,31 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::RestoreStarter => {
-                if self.state.settings.has_starter_quick_menu() {
+                if !self.state.settings.can_restore_starter(self.state.platform, &self.state.localization) {
                     return Ok(self.changed(0, false));
                 }
                 let mut starter = starter_quick_menu(&self.state.localization);
-                let regions = self.mutate_quick_menus(|menus, _, _| {
-                    if menus.len() >= MAX_QUICK_MENUS {
+                let regions = self.mutate_quick_menus(|menus, tabs, _| {
+                    let previous = menus
+                        .iter()
+                        .position(|m| m.id == STARTER_QUICK_MENU_ID)
+                        .map(|index| (index, menus.remove(index)));
+                    if previous.is_none() && menus.len() >= MAX_QUICK_MENUS {
                         return Err("Quick menu limit reached".into());
                     }
+                    let saved_tab = tabs.remove(&STARTER_QUICK_MENU_ID);
                     Self::deduplicate_toolbar_ids(menus, &mut starter.tabs)?;
-                    menus.insert(0, starter);
-                    Ok(Some(None))
+                    let at = previous.as_ref().map_or(0, |(index, _)| (*index).min(menus.len()));
+                    menus.insert(at, starter);
+                    let undo = QuickMenuUndo {
+                        item: QuickMenuUndoItem::RestoreStarter { previous, saved_tab },
+                        reopen: None,
+                    };
+                    Ok(Some(Some((MessageId::QUICK_MENU_RESTORED_STARTER, String::new(), undo))))
                 })?;
+                if self.state.settings_open && self.state.preferences.page == SettingsPage::QuickMenus {
+                    self.state.preferences.highlight_quick_menu(QuickMenuHighlightTarget::Menu(STARTER_QUICK_MENU_ID));
+                }
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::AddOpener { menu, opener, replace } => {
@@ -1601,16 +1645,33 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::ReorderTabs { menu, order } => {
                 let regions = self.mutate_quick_menus(|menus, _, _| {
                     let target = menus.iter_mut().find(|m| m.id == menu).ok_or("Unknown quick menu")?;
-                    if order.len() != target.tabs.len() {
-                        return Err("Invalid tab order".into());
-                    }
-                    let mut reordered = Vec::with_capacity(order.len());
+                    let mut ordered = Vec::with_capacity(order.len());
                     for key in &order {
-                        let tab = target.tabs.iter().find(|t| t.key() == *key).cloned().ok_or("Invalid tab order")?;
-                        if reordered.iter().any(|t: &QuickMenuTab| t.key() == *key) {
-                            return Err("Invalid tab order".into());
+                        if target.tabs.iter().any(|t| t.key() == *key) && !ordered.contains(key) {
+                            ordered.push(*key);
                         }
-                        reordered.push(tab);
+                    }
+                    let mut leading = Vec::new();
+                    let mut trailing: std::collections::HashMap<QuickMenuTabKey, Vec<QuickMenuTab>> = std::collections::HashMap::new();
+                    let mut anchor = None;
+                    for tab in &target.tabs {
+                        let key = tab.key();
+                        if ordered.contains(&key) {
+                            anchor = Some(key);
+                        } else if let Some(prev) = anchor {
+                            trailing.entry(prev).or_default().push(tab.clone());
+                        } else {
+                            leading.push(tab.clone());
+                        }
+                    }
+                    let mut reordered = leading;
+                    for key in ordered {
+                        if let Some(tab) = target.tabs.iter().find(|t| t.key() == key) {
+                            reordered.push(tab.clone());
+                        }
+                        if let Some(rest) = trailing.remove(&key) {
+                            reordered.extend(rest);
+                        }
                     }
                     if reordered == target.tabs {
                         return Ok(None);
@@ -1618,7 +1679,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     target.tabs = reordered;
                     Ok(Some(None))
                 })?;
-                Ok(self.changed(regions, false))
+                Ok(self.changed(regions | regions::SETTINGS, false))
             }
             QuickMenuAction::SetTabSize { menu, tab, size } => {
                 let clean = clean_quick_menu_tab_size(size);
@@ -1641,18 +1702,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     *current_style = style;
                     *tab_size = None;
-                    Ok(Some(None))
-                })?;
-                Ok(self.changed(regions, false))
-            }
-            QuickMenuAction::RenameToolbar { menu, toolbar, name } => {
-                let clean = clean_quick_menu_toolbar_name(&name).ok_or("Invalid quick menu toolbar name")?;
-                let regions = self.mutate_quick_menus(|menus, _, _| {
-                    let (_, _, _, current) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
-                    if *current == clean {
-                        return Ok(None);
-                    }
-                    *current = clean;
                     Ok(Some(None))
                 })?;
                 Ok(self.changed(regions, false))

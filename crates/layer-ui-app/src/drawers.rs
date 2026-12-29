@@ -2933,7 +2933,7 @@ mod tests {
             .find(|(id, _)| *id == quick_menu_drawer_node_id())
             .map(|(_, node)| node)
             .expect("quick menu drawer node in a11y tree");
-        assert_eq!(drawer_node.label(), Some("Quick Menu"), "drawer group has menu title");
+        assert_eq!(drawer_node.label(), Some("Essentials"), "drawer group has menu title");
 
         let focused_open = host.focused_a11y_node().expect("keyboard open focuses first item");
         assert_ne!(focused_open, crate::a11y::DRAWING_CANVAS_NODE_ID);

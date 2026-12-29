@@ -1762,10 +1762,10 @@ impl WorkspaceHost {
     }
     pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
         let captured = self.components.captured_owner();
-        let cancel_slider = matches!(captured, Some(ComponentKey::PhoneSliders))
+        let cancel_capture = matches!(captured, Some(ComponentKey::PhoneSliders))
             || captured.and_then(|key| self.components.mount_id(&key))
                 .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount));
-        if cancel_slider {
+        if cancel_capture {
             let mut win = WindowOutcome::default();
             let now_ns = self.state.phone.last_now_ns();
             let focused = self.components.focused_node();
@@ -2485,31 +2485,11 @@ impl WorkspaceHost {
         let changed = self.close_menu_popup();
         UiEventOutcome { consumed: changed, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }
-    fn record_modifier_secondary_click(&self, source: PointerSource, modifiers: KeyModifiers) -> Option<UiEventOutcome> {
-        if !source.is_secondary() {
-            return None;
-        }
-        let capture = self.state.snapshot.as_deref()?.preferences.as_ref().as_ref()?.capture.as_ref()?;
-        if capture.id != layer_ui::MODIFIER_CAPTURE {
-            return None;
-        }
-        let chord = layer_ui::KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, crate::command_modifiers(modifiers));
-        Some(UiEventOutcome {
-            consumed: true,
-            ops: vec![ctk::OutcomeOp::Action(crate::SessionCommand::Ui(
-                UiAction::Preferences { action: layer_ui::PreferenceAction::RecordShortcut { chord } },
-            ))],
-            ..Default::default()
-        })
-    }
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
         self.secondary_click_for_sample(event, (scene_seq, captured, None))
     }
     pub fn secondary_click_for_sample(&mut self, event: SecondaryClickEvent, (scene_seq, captured, transforms): PresentedScene<'_>) -> UiEventOutcome {
         let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
-        if let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
-            return merge_snapped_outcome(snapped, out);
-        }
         let geometry_seq = if snapped.is_some() { 0 } else if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at((geometry_seq, captured, transforms)) else {
             return snapped.unwrap_or_default();
@@ -2517,8 +2497,15 @@ impl WorkspaceHost {
         self.pending_layer_context = None;
         self.sync_popup_viewport(layout.usable_viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
-        let text_entry = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).and_then(|(routed, _)| self.components.focus().entries()
-            .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node));
+        let hit = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets);
+        let takes_secondary = hit.as_ref().is_some_and(|(routed, _)| {
+            let ctx = CapyEventCtx::with_layout(&mut self.state, layout.clone(), &self.scroll_offsets, focused, now_ns);
+            self.components.takes_secondary_click(&ctx, event.source, &routed.target)
+        });
+        let text_entry = (!takes_secondary)
+            .then(|| hit.as_ref().and_then(|(routed, _)| self.components.focus().entries()
+                .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node)))
+            .flatten();
         let contact = self.chrome_contact(&layout, event.pos, layout.viewport, false);
         if let Some(node) = text_entry {
             self.begin_chrome_contact(contact.as_ref());
@@ -2741,7 +2728,7 @@ impl WorkspaceHost {
         let focused = self.focused_input_owner();
         let composing = focused.filter(|_| self.components.focus().is_ime_composing());
         let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
-        let capture = self.components.captured_owner();
+        let capture = self.components.captured_primary_owner();
         let priority = [composing, popup, capture];
         for (index, &owner) in priority.iter().enumerate() {
             if let Some(target) = owner && !priority[..index].contains(&owner)
@@ -2949,7 +2936,7 @@ impl WorkspaceHost {
             return self.open_text_edit_menu(entry.node, anchor, now_ns);
         }
         let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
-        let capture = self.components.captured_owner();
+        let capture = self.components.captured_primary_owner();
         let priority = [composing, popup, capture];
         for (index, &owner) in priority.iter().enumerate() {
             if let Some(target) = owner && !priority[..index].contains(&owner)
@@ -3466,9 +3453,6 @@ impl WorkspaceHost {
             None
         };
         let chrome = self.state.window_chrome.chrome();
-        if down && let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
-            return merge_snapped_outcome(snapped, out);
-        }
         let lead_inset = if chrome.rtl { chrome.insets.safe_area.right } else { chrome.insets.safe_area.left };
         let edge_back_event = event.with_phase(event.phase).with_policy(self.components.gesture_policy());
         match self.edge_back.pointer(&edge_back_event, self.gallery_edge_back_enabled(), chrome.rtl, lead_inset) {

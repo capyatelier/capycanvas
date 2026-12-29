@@ -1,11 +1,11 @@
 use ctk::{Border, BoxShadow, Interaction, PaintCtx, SurfaceCatalog, SurfaceTone, TabBarCatalog, TypeStyle};
-use ctk_scene::{Color, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle, TextWrap};
-use layer_core::color::hdr::SdrRendition;
-use layer_ui::{ColorState, QuickMenuListRow, QuickMenuListTab, QuickMenuPreviewTile, QuickMenuTabPreview, TOOLBAR_PADDING, TileStyle, ToolbarControl};
+use ctk_scene::{Color, IconId, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle, TextWrap};
+use layer_ui::{Panel, QuickMenuListRow, QuickMenuListTab, QuickMenuPreviewTileKind, QuickMenuTabPreview, TileStyle};
 
-use super::charts::paint_color_wheel_disc;
+use super::card_grid::paint_highlight_tint;
 use super::controls::{ColorPair, ControlGlyph, TileButton, TileSurface};
 use super::form::{FormQuickMenus, paint_badge_pill, selection};
+use super::panel_drawings::{QuickMenuVisuals, paint_panel_drawing};
 use crate::theme::{CapySurface, CapyTabBar, CapyTheme, QUICK_MENU_LIGHT_PAPER};
 
 const PANEL_SIZE: [f32; 2] = [176.0, 108.0];
@@ -28,6 +28,80 @@ fn paint_wrapped<T, O>(ctx: &mut PaintCtx<'_, T, O>, rect: Rect, text: &str, sty
     ctx.declare(rect).text(text, style, ink, TextAlign::Start).text_wrap(TEXT_WRAP).max_lines(None).finish();
 }
 
+pub(super) fn menu_card_shadows(theme: &CapyTheme, scale: f32) -> [BoxShadow; 2] {
+    let sa = if theme.palette.dark { 0.34 } else { 0.16 };
+    [
+        BoxShadow { color: theme.palette.shadow.with_alpha(sa * 0.5), offset: [0.0, (1.0 * scale).max(0.5)], blur: (3.0 * scale).max(1.5), spread: 0.0 },
+        BoxShadow { color: theme.palette.shadow.with_alpha(sa), offset: [0.0, (4.0 * scale).max(1.5)], blur: (12.0 * scale).max(4.0), spread: 0.0 },
+    ]
+}
+
+pub(super) fn paint_quick_menu_tab_preview<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect, preview: &QuickMenuTabPreview, visuals: QuickMenuVisuals<'_>, max_scale: f32,
+) {
+    let pt = theme.with_opaque_panels();
+    let pair = ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition);
+    let sep_ink = pt.palette.text.with_alpha(if pt.palette.dark { 0.22 } else { 0.14 });
+    let soft_fill = pt.palette.text.with_alpha(if pt.palette.dark { 0.11 } else { 0.08 });
+    match preview {
+        QuickMenuTabPreview::Toolbar { width, height, tiles } if !tiles.is_empty() => {
+            let s = (body.width / (*width).max(1.0)).min(body.height / (*height).max(1.0)).min(max_scale).max(0.01);
+            let (ox, oy) = (body.x + (body.width - width * s) * 0.5, body.y + (body.height - height * s) * 0.5);
+            for (idx, tile) in tiles.iter().enumerate() {
+                let cell = Rect::new(ox + tile.bounds.x * s, oy + tile.bounds.y * s, tile.bounds.width * s, tile.bounds.height * s);
+                let icon_sz = (cell.width.min(cell.height) * 0.55).clamp(10.0, TileStyle::Medium.icon_size() as f32);
+                match tile.kind {
+                    QuickMenuPreviewTileKind::Divider => {
+                        let dh = (1.5 * s).clamp(1.0, 2.0);
+                        ctx.declare(Rect::new(cell.x, cell.y + (cell.height - dh) * 0.5, cell.width, dh)).radius(dh * 0.5).fill(sep_ink).finish();
+                    }
+                    QuickMenuPreviewTileKind::Color => {
+                        TileButton::new(cell, ControlGlyph::Colors(pair), icon_sz, Interaction::default(), TileSurface::Toolbar).paint(ctx, &pt);
+                    }
+                    QuickMenuPreviewTileKind::Slider => {
+                        let vertical = cell.height >= cell.width;
+                        let frac = if idx % 2 == 0 { 0.38 } else { 0.68 };
+                        if vertical {
+                            let tw = (cell.width * 0.38).clamp(4.0, 8.0);
+                            let tr = Rect::new(cell.x + (cell.width - tw) * 0.5, cell.y + 3.0, tw, (cell.height - 6.0).max(12.0));
+                            let fh = tr.height * frac;
+                            let knob = (tw * 1.45).clamp(7.0, 12.0);
+                            ctx.declare(tr).radius(tw * 0.5).fill(soft_fill).finish();
+                            ctx.declare(Rect::new(tr.x, tr.max_y() - fh, tr.width, fh)).radius(tw * 0.5).fill(pt.palette.text).finish();
+                            ctx.declare(Rect::new(tr.x + (tr.width - knob) * 0.5, tr.max_y() - fh - knob * 0.5, knob, knob)).circle().fill(pt.palette.panel_opaque).border(ctk::Border::new(pt.palette.text, 1.5)).finish();
+                        } else {
+                            let th = (cell.height * 0.38).clamp(4.0, 8.0);
+                            let tr = Rect::new(cell.x + 3.0, cell.y + (cell.height - th) * 0.5, (cell.width - 6.0).max(12.0), th);
+                            let fw = tr.width * frac;
+                            let knob = (th * 1.45).clamp(7.0, 12.0);
+                            ctx.declare(tr).radius(th * 0.5).fill(soft_fill).finish();
+                            ctx.declare(Rect::new(tr.x, tr.y, fw, tr.height)).radius(th * 0.5).fill(pt.palette.text).finish();
+                            ctx.declare(Rect::new(tr.x + fw - knob * 0.5, tr.y + (tr.height - knob) * 0.5, knob, knob)).circle().fill(pt.palette.panel_opaque).border(ctk::Border::new(pt.palette.text, 1.5)).finish();
+                        }
+                    }
+                    QuickMenuPreviewTileKind::Icon { icon } => {
+                        TileButton::new(cell, ControlGlyph::static_symbol(icon), icon_sz, Interaction::default(), TileSurface::Toolbar).paint(ctx, &pt);
+                    }
+                }
+            }
+        }
+        QuickMenuTabPreview::Toolbar { .. } => {
+            let s = (body.width / 80.0).min(body.height / 52.0).clamp(0.01, 1.0);
+            let (ox, oy) = (body.x + (body.width - 80.0 * s) * 0.5, body.y + (body.height - 52.0 * s) * 0.5);
+            for i in 0..6 {
+                let cell = Rect::new(ox + (i % 3) as f32 * 28.0 * s, oy + (i / 3) as f32 * 28.0 * s, 24.0 * s, 24.0 * s);
+                ctx.declare(cell).radius(6.0 * s).shape(ShapeKind::Squircle).fill(soft_fill).finish();
+                if i == 0 {
+                    let ps = (14.0 * s).max(8.0);
+                    ctx.declare(Rect::new(cell.x + (cell.width - ps) * 0.5, cell.y + (cell.height - ps) * 0.5, ps, ps))
+                        .icon_id(IconId::from_static("layer-plus-symbolic"), pt.palette.text, Some(ps)).finish();
+                }
+            }
+        }
+        QuickMenuTabPreview::Panel { panel } => paint_panel_drawing(ctx, &pt, body, *panel, visuals),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct QuickMenuPicture<'a> { tabs: &'a [QuickMenuListTab] }
 
@@ -36,13 +110,8 @@ impl<'a> QuickMenuPicture<'a> {
 
     fn natural_size(&self, theme: &CapyTheme) -> [f32; 2] {
         let [bw, bh] = match self.tabs.first().map(|tab| &tab.preview) {
-            Some(QuickMenuTabPreview::Toolbar { columns, tiles }) if !tiles.is_empty() => {
-                let (tile, gap, cols) = (TileStyle::Medium.size()[0], TileStyle::Medium.gap(), usize::from((*columns).max(1)));
-                let rows = tiles.len().div_ceil(cols);
-                [cols as f32 * tile + cols.saturating_sub(1) as f32 * gap + 2.0 * TOOLBAR_PADDING,
-                 rows as f32 * tile + rows.saturating_sub(1) as f32 * gap + 2.0 * TOOLBAR_PADDING]
-            }
-            Some(QuickMenuTabPreview::ColorWheel) => WHEEL_SIZE,
+            Some(QuickMenuTabPreview::Toolbar { width, height, tiles }) if !tiles.is_empty() => [*width, *height],
+            Some(QuickMenuTabPreview::Panel { panel: Panel::Color }) => WHEEL_SIZE,
             _ => PANEL_SIZE,
         };
         if self.has_tabs() { [bw.max(self.tabs.len().min(MAX_WIDTH_TABS) as f32 * theme.metrics.tab_icon_only_width), theme.metrics.tab_bar_height + bh] } else { [bw, bh] }
@@ -54,22 +123,17 @@ impl<'a> QuickMenuPicture<'a> {
         [(nw * scale).round().max(1.0), (nh * scale).round().max(1.0)]
     }
 
-    fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+    fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, visuals: QuickMenuVisuals<'_>) {
         if rect.is_empty() { return; }
         let scale = (rect.width / self.natural_size(theme)[0].max(1.0)).max(0.01);
         let pt = theme.with_opaque_panels();
         let panel_style = pt.surface_style(CapySurface::Panel, SurfaceTone::Opaque);
         let radius = (pt.metrics.radius.surface * scale).clamp(6.0, pt.metrics.radius.surface);
         let radii = Radii::uniform(radius);
-        let sa = if theme.palette.dark { 0.34 } else { 0.16 };
-        ctx.box_shadows(rect, radii, &[
-            BoxShadow { color: theme.palette.shadow.with_alpha(sa * 0.5), offset: [0.0, (1.0 * scale).max(0.5)], blur: (3.0 * scale).max(1.5), spread: 0.0 },
-            BoxShadow { color: theme.palette.shadow.with_alpha(sa), offset: [0.0, (4.0 * scale).max(1.5)], blur: (12.0 * scale).max(4.0), spread: 0.0 },
-        ]);
+        ctx.box_shadows(rect, radii, &menu_card_shadows(theme, scale));
         ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).fill(pt.palette.panel_opaque).finish();
 
-        let colors = ColorState::default();
-        let pair = ColorPair::new(&colors, 0.0, SdrRendition::default());
+        let pair = ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition);
         let tab_h = if self.has_tabs() { (pt.metrics.tab_bar_height * scale).round().max(12.0).min(rect.height * 0.4) } else { 0.0 };
         if tab_h > 0.0 {
             let (strip, strip_radii) = (Rect::new(rect.x, rect.y, rect.width, tab_h), Radii::new(radius, radius, 0.0, 0.0));
@@ -85,7 +149,7 @@ impl<'a> QuickMenuPicture<'a> {
                     let tx = strip.x + i as f32 * tab_w;
                     let cell_w = if i == 0 { fw } else { tab_w };
                     if i > 0 && tx + cell_w > strip.max_x() + 1e-3 { break; }
-                    let (glyph, sz) = if tab.icon == ToolbarControl::Color.icon() { (ControlGlyph::Colors(pair), color_sz) } else { (ControlGlyph::static_symbol(tab.icon), icon_sz) };
+                    let (glyph, sz) = ControlGlyph::for_icon_sized(tab.icon, pair, color_sz, icon_sz);
                     let sz = sz.min(cell_w).min(tab_h);
                     let ir = Rect::new(tx + (cell_w - sz) * 0.5, strip.y + (tab_h - sz) * 0.5, sz, sz);
                     glyph.paint_at(ctx, &pt, ir, if i == 0 { active.icon_color } else { idle.icon_color }, Interaction::default().with(Interaction::SELECTED, i == 0));
@@ -94,36 +158,8 @@ impl<'a> QuickMenuPicture<'a> {
         }
 
         let body = Rect::new(rect.x, rect.y + tab_h, rect.width, (rect.height - tab_h).max(0.0));
-        match self.tabs.first().map(|tab| &tab.preview) {
-            Some(QuickMenuTabPreview::Toolbar { columns, tiles }) if !tiles.is_empty() => {
-                let (cols, rows) = (usize::from((*columns).max(1)), tiles.len().div_ceil(usize::from((*columns).max(1))));
-                let (pad, gap) = (TOOLBAR_PADDING * scale, TileStyle::Medium.gap() * scale);
-                let side = ((body.width - pad * 2.0 - gap * cols.saturating_sub(1) as f32).max(1.0) / cols as f32)
-                    .min((body.height - pad * 2.0 - gap * rows.saturating_sub(1) as f32).max(1.0) / rows as f32);
-                let ox = body.x + (body.width - (cols as f32 * side + cols.saturating_sub(1) as f32 * gap)) * 0.5;
-                let oy = body.y + (body.height - (rows as f32 * side + rows.saturating_sub(1) as f32 * gap)) * 0.5;
-                let icon_sz = (TileStyle::Medium.icon_size() as f32 * scale).clamp(11.0, TileStyle::Medium.icon_size() as f32);
-                for (i, tile) in tiles.iter().enumerate() {
-                    let cell = Rect::new(ox + (i % cols) as f32 * (side + gap), oy + (i / cols) as f32 * (side + gap), side, side);
-                    let glyph = match *tile { QuickMenuPreviewTile::Color => ControlGlyph::Colors(pair), QuickMenuPreviewTile::Icon { icon } => ControlGlyph::static_symbol(icon) };
-                    TileButton::new(cell, glyph, icon_sz, Interaction::default(), TileSurface::Toolbar).paint(ctx, &pt);
-                }
-            }
-            Some(QuickMenuTabPreview::Toolbar { .. }) => {
-                let s = (body.height * 0.28).clamp(14.0, 26.0);
-                let ir = Rect::new(body.x + (body.width - s) * 0.5, body.y + (body.height - s) * 0.5, s, s);
-                ctx.declare(ir).icon_id(ctk_scene::IconId::from_static("layer-plus-symbolic"), pt.palette.secondary_text, Some(s)).finish();
-            }
-            Some(QuickMenuTabPreview::ColorWheel) => {
-                let s = (body.width.min(body.height) - (TOOLBAR_PADDING * 1.5 * scale).max(3.0) * 2.0).max(8.0);
-                paint_color_wheel_disc(ctx, Rect::new(body.x + (body.width - s) * 0.5, body.y + (body.height - s) * 0.5, s, s), &colors, 0.0, SdrRendition::default());
-            }
-            Some(QuickMenuTabPreview::Panel { icon }) => {
-                let s = (body.height * 0.44).clamp(16.0, 48.0).min(body.width * 0.6);
-                let ir = Rect::new(body.x + (body.width - s) * 0.5, body.y + (body.height - s) * 0.5, s, s);
-                ctx.declare(ir).icon_id(ctk_scene::IconId::from_static(icon), pt.palette.text, Some(s)).finish();
-            }
-            None => {}
+        if let Some(tab) = self.tabs.first() {
+            paint_quick_menu_tab_preview(ctx, theme, body, &tab.preview, visuals, scale);
         }
         if panel_style.border.width > 0.0 && panel_style.border.color.0[3] > 0.0 {
             ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).border(panel_style.border).finish();
@@ -247,9 +283,11 @@ pub(super) fn paint_quick_menu_row<T, O>(
 ) {
     let (m, c, laid) = (&theme.metrics, &theme.palette, layout_row(ctx, theme, list, row, cell.width));
     let (fill, border) = selection(theme, false, state);
-    ctx.declare(cell).radii(boxed.unwrap_or(Radii::uniform(m.radius.control))).fill(fill).border(border).finish();
+    let radii = boxed.unwrap_or(Radii::uniform(m.radius.control));
+    ctx.declare(cell).radii(radii).fill(fill).border(border).finish();
+    paint_highlight_tint(ctx, theme, list.visuals.highlights, row.highlight, cell, radii);
     if let Some(stage) = laid.stage { paint_quick_menu_paper_backdrop(ctx, theme, stage.translate(cell.x, cell.y), m.form.list_radius); }
-    QuickMenuPicture { tabs: &row.tabs }.paint(ctx, theme, laid.picture.translate(cell.x, cell.y));
+    QuickMenuPicture { tabs: &row.tabs }.paint(ctx, theme, laid.picture.translate(cell.x, cell.y), list.visuals);
     paint_wrapped(ctx, laid.title.translate(cell.x, cell.y), row.tabs.first().map_or("", |t| t.title.as_str()), laid.title_style, c.text);
     if let Some((text, r)) = laid.other { paint_wrapped(ctx, r.translate(cell.x, cell.y), text.as_str(), m.display.subtitle, c.secondary_text); }
     if let Some(r) = laid.not_set {
@@ -270,7 +308,8 @@ mod tests {
     use accesskit::NodeId;
     use ctk::{Component, Components, LocalHit, PaintCtx, SceneAssembly, hash_key};
     use ctk_scene::{DrawCmd, Rect, TextWrap, TransformId, TransformTree};
-    use layer_ui::{QuickMenuListRow, QuickMenuListTab, QuickMenuTabPreview};
+    use layer_core::color::hdr::SdrRendition;
+    use layer_ui::{ColorState, Panel, QuickMenuListRow, QuickMenuListTab, QuickMenuTabPreview};
 
     use super::*;
     use crate::components::form::{Form, FormBinding, FormBlock, FormPart, FormQuickMenus, FormStyle};
@@ -279,6 +318,7 @@ mod tests {
     fn unbroken_name_and_long_shortcut_wrap_within_row_and_match_measured_height_at_390px() {
         let theme = CapyTheme::light_default();
         let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let colors = ColorState::default();
         let long_name = "W".repeat(64);
         let long_other = "Z".repeat(48);
         let long_shortcut = format!("Ctrl+Shift+Alt+Super+{}", "K".repeat(48));
@@ -286,21 +326,24 @@ mod tests {
             QuickMenuListRow {
                 id: 1,
                 tabs: vec![
-                    QuickMenuListTab { title: long_name.clone(), icon: "layer-tool-brush-symbolic", preview: QuickMenuTabPreview::ColorWheel },
-                    QuickMenuListTab { title: long_other.clone(), icon: "layer-layers-symbolic", preview: QuickMenuTabPreview::Panel { icon: "layer-layers-symbolic" } },
+                    QuickMenuListTab { title: long_name.clone(), icon: "layer-tool-brush-symbolic", preview: QuickMenuTabPreview::Panel { panel: Panel::Color } },
+                    QuickMenuListTab { title: long_other.clone(), icon: "layer-layers-symbolic", preview: QuickMenuTabPreview::Panel { panel: Panel::Layers } },
                 ],
                 openers: vec![long_shortcut.clone()],
+                highlight: None,
             },
             QuickMenuListRow {
                 id: 2,
-                tabs: vec![QuickMenuListTab { title: "Second".into(), icon: "layer-layers-symbolic", preview: QuickMenuTabPreview::Panel { icon: "layer-layers-symbolic" } }],
+                tabs: vec![QuickMenuListTab { title: "Second".into(), icon: "layer-layers-symbolic", preview: QuickMenuTabPreview::Panel { panel: Panel::Layers } }],
                 openers: Vec::new(),
+                highlight: None,
             },
         ];
 
         struct Probe<'a> {
             theme: &'a CapyTheme,
             loc: &'a layer_ui::Localizer,
+            colors: &'a ColorState,
             rows: &'a [QuickMenuListRow],
             row_heights: Vec<f32>,
             slot_area: Rect,
@@ -315,11 +358,12 @@ mod tests {
             fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
                 let width = *inputs.current_frame();
                 let mount = out.mount_id(&1).unwrap();
-                let list = FormQuickMenus { menus: self.rows, opens_with: "Opens with", not_set: "Not set" };
+                let visuals = QuickMenuVisuals { colors: self.colors, headroom: 0.0, rendition: SdrRendition::default(), palette: &[], loc: self.loc, highlights: None };
+                let list = FormQuickMenus { menus: self.rows, opens_with: "Opens with", not_set: "Not set", visuals };
                 let form = Form { blocks: vec![FormBlock::QuickMenus { id: 1u8, list }] };
                 let layout = form.layout(out, self.theme, width, FormStyle::Preferences);
                 let col = layout.slots[0].area;
-                let measure_list = FormQuickMenus { menus: self.rows, opens_with: "Opens with", not_set: "Not set" };
+                let measure_list = FormQuickMenus { menus: self.rows, opens_with: "Opens with", not_set: "Not set", visuals };
                 self.row_heights = self.rows.iter().map(|row| quick_menu_row_height(out, self.theme, &measure_list, row, col.width)).collect();
                 self.slot_area = col;
                 let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
@@ -346,6 +390,7 @@ mod tests {
             comps.push(Probe {
                 theme: &theme,
                 loc: &loc,
+                colors: &colors,
                 rows: slice,
                 row_heights: Vec::new(),
                 slot_area: Rect::ZERO,
@@ -405,12 +450,14 @@ mod tests {
     #[test]
     fn tab_strip_stops_before_first_tab_that_does_not_fit_whole() {
         let theme = CapyTheme::light_default();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let colors = ColorState::default();
         let tabs: Vec<_> = (0..7).map(|i| QuickMenuListTab {
             title: format!("Tab {i}"),
             icon: "layer-layers-symbolic",
-            preview: QuickMenuTabPreview::Panel { icon: "layer-layers-symbolic" },
+            preview: QuickMenuTabPreview::Panel { panel: Panel::Layers },
         }).collect();
-        struct StripProbe<'a> { theme: &'a CapyTheme, tabs: &'a [QuickMenuListTab], rect: Rect }
+        struct StripProbe<'a> { theme: &'a CapyTheme, loc: &'a layer_ui::Localizer, colors: &'a ColorState, tabs: &'a [QuickMenuListTab], rect: Rect }
         impl Component for StripProbe<'_> {
             type Key = u8;
             type Target = LocalHit;
@@ -419,12 +466,13 @@ mod tests {
             type EventCtx<'a> = ();
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
-                QuickMenuPicture { tabs: self.tabs }.paint(out, self.theme, self.rect);
+                let visuals = QuickMenuVisuals { colors: self.colors, headroom: 0.0, rendition: SdrRendition::default(), palette: &[], loc: self.loc, highlights: None };
+                QuickMenuPicture { tabs: self.tabs }.paint(out, self.theme, self.rect, visuals);
             }
         }
         let rect = Rect::new(10.0, 10.0, 68.0, 60.0);
         let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-        comps.push(StripProbe { theme: &theme, tabs: &tabs, rect });
+        comps.push(StripProbe { theme: &theme, loc: &loc, colors: &colors, tabs: &tabs, rect });
         let mut asm = SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_scene(&(), [200.0, 200.0], 1.0, &mut asm.splice_target());
 

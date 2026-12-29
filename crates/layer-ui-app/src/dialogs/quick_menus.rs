@@ -1,13 +1,14 @@
 use layer_ui::{
-    ContextMenu, PreferenceAction, PreferencesView, QuickMenuAction, QuickMenuTabKey, SettingsPage,
-    UiAction, UiSnapshot,
+    ContextMenu, ContextMenuItem, PreferenceAction, PreferencesView, QuickMenuAction,
+    QuickMenuPickerMode, QuickMenuTabKey, SettingsPage, UiAction, UiSnapshot,
 };
+use layer_ui_kit::components::card_grid::FormCardGrid;
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormHost, FormOrdered, FormQuickMenus, FormRow,
-    FormTarget, FormToggle, ToggleInk,
+    CardGridKind, CardPicture, Form, FormBlock, FormCard, FormHost, FormQuickMenus, FormRow,
+    FormSetting, FormTarget, FormToggle, QuickMenuVisuals, ToggleInk,
 };
 
-use super::{Activation, DialogItem as D, add_button, entry, remove_row, row, shortcuts};
+use super::{Activation, DialogItem as D, add_button};
 
 fn preference(action: PreferenceAction) -> UiAction {
     UiAction::Preferences { action }
@@ -21,124 +22,211 @@ pub(super) fn shown(view: &PreferencesView) -> bool {
     view.page == SettingsPage::QuickMenus && !view.showing_results
 }
 
-pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Option<Form<'a, D>> {
+fn card<'a>(id: u64, picture: CardPicture<'a>, title: &'a str) -> FormCard<'a> {
+    FormCard {
+        id,
+        picture,
+        icon: None,
+        title,
+        subtitle: "",
+        tip: "",
+        button: None,
+        actions: None,
+        grip: false,
+        remove: None,
+        checked: false,
+        enabled: true,
+        destructive: false,
+        pulse: None,
+    }
+}
+
+fn tab_card_id(menu: u32, key: QuickMenuTabKey) -> u64 {
+    ctk::hash_key(("qm-tab", menu, key))
+}
+
+pub(super) fn form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: &'a FormHost<D>, open_menu: Option<D>) -> Option<Form<'a, D>> {
     if !shown(view) {
         return None;
     }
+    let (headroom, rendition) = crate::panels::color::snapshot_color_display(snap, None);
+    let palette = snap.brush.color_library.active_palette().swatches.as_slice();
+    let visuals = QuickMenuVisuals {
+        colors: &snap.brush.colors,
+        headroom,
+        rendition,
+        palette,
+        loc: &snap.settings.localization,
+        highlights: Some(fields.highlights()),
+    };
     let page = &view.quick_menus;
     let copy = &page.copy;
     let mut blocks = Vec::new();
-    let Some(detail) = &page.detail else {
-        if !page.menus.is_empty() {
-            blocks.push(FormBlock::QuickMenus {
-                id: D::QuickMenuList,
-                list: FormQuickMenus {
-                    menus: &page.menus,
-                    opens_with: &copy.opens_with,
-                    not_set: &copy.not_set,
-                },
+
+    if let Some(picker) = &page.picker {
+        for (gi, group) in picker.groups.iter().enumerate() {
+            blocks.push(FormBlock::Heading(&group.title));
+            blocks.push(FormBlock::Cards {
+                id: D::QuickMenuPickerGroup(gi as u8),
+                grid: Box::new(FormCardGrid {
+                    kind: CardGridKind::Pictures,
+                    cards: group.items.iter().enumerate().map(|(ii, item)| FormCard {
+                        icon: Some(item.icon),
+                        checked: item.already_added,
+                        enabled: !item.already_added,
+                        ..card(ctk::hash_key(("qm-pick", gi, ii)), CardPicture::TabPreview(&item.preview), &item.title)
+                    }).collect(),
+                    trailing: None,
+                    visuals,
+                    drag: None,
+                }),
             });
         }
-        blocks.push(FormBlock::Row(FormRow {
+        return Some(Form { blocks });
+    }
+
+    if let Some(opener_page) = &page.opener_page {
+        let box_card = if let Some(conflict) = &opener_page.conflict {
+            FormCard {
+                subtitle: &conflict.detail,
+                tip: &conflict.label,
+                actions: Some([(&copy.cancel, true), (&copy.replace, true)]),
+                ..card(
+                    ctk::hash_key(("qm-conflict", opener_page.menu)),
+                    CardPicture::Opener { opener: &conflict.opener, key_parts: &conflict.key_parts },
+                    if conflict.key_parts.is_empty() { &conflict.label } else { "" },
+                )
+            }
+        } else {
+            card(
+                ctk::hash_key(("qm-listen", opener_page.menu)),
+                CardPicture::ListenDevices,
+                opener_page.message.as_deref().unwrap_or(&opener_page.prompt),
+            )
+        };
+        blocks.push(FormBlock::Cards {
+            id: D::QuickMenuOpenerBox,
+            grid: Box::new(FormCardGrid { kind: CardGridKind::Single, cards: vec![box_card], trailing: None, visuals, drag: None }),
+        });
+        if !opener_page.finger_taps.is_empty() {
+            blocks.push(FormBlock::Heading(&copy.or_finger_tap));
+            blocks.push(FormBlock::Cards {
+                id: D::QuickMenuOpenerTaps,
+                grid: Box::new(FormCardGrid {
+                    kind: CardGridKind::Taps,
+                    cards: opener_page.finger_taps.iter().enumerate().map(|(i, tap)| FormCard {
+                        subtitle: &tap.detail,
+                        enabled: tap.enabled,
+                        ..card(
+                            ctk::hash_key(("qm-tap", i)),
+                            CardPicture::Opener { opener: &tap.opener, key_parts: &[] },
+                            &tap.label,
+                        )
+                    }).collect(),
+                    trailing: None,
+                    visuals,
+                    drag: None,
+                }),
+            });
+        }
+        blocks.push(FormBlock::Note(&copy.pen_button_note));
+        return Some(Form { blocks });
+    }
+
+    if let Some(detail) = &page.detail {
+        blocks.push(FormBlock::Heading(&copy.opens_with));
+        blocks.push(FormBlock::Cards {
+            id: D::QuickMenuOpeners,
+            grid: Box::new(FormCardGrid {
+                kind: CardGridKind::Keys,
+                cards: detail.openers.iter().map(|opener| FormCard {
+                    tip: &opener.label,
+                    remove: Some(&opener.remove_label),
+                    pulse: opener.highlight,
+                    ..card(
+                        ctk::hash_key(("qm-opener", detail.id, &opener.opener)),
+                        CardPicture::Opener { opener: &opener.opener, key_parts: &opener.key_parts },
+                        if opener.key_parts.is_empty() { &opener.label } else { "" },
+                    )
+                }).collect(),
+                trailing: Some(card(ctk::hash_key(("qm-add-opener", detail.id)), CardPicture::Plus, &copy.add_opener)),
+                visuals,
+                drag: None,
+            }),
+        });
+        blocks.push(FormBlock::Heading(&copy.tabs));
+        blocks.push(FormBlock::Cards {
+            id: D::QuickMenuTabs,
+            grid: Box::new(FormCardGrid {
+                kind: CardGridKind::Tabs,
+                cards: detail.tabs.iter().map(|tab| FormCard {
+                    icon: Some(tab.icon),
+                    button: tab.is_toolbar.then_some((copy.edit_tools.as_str(), tab.can_edit_tools)),
+                    grip: detail.tabs.len() > 1,
+                    remove: tab.can_remove.then_some(tab.remove_label.as_str()),
+                    pulse: tab.highlight,
+                    ..card(
+                        tab_card_id(detail.id, tab.key),
+                        CardPicture::TabPreview(&tab.preview),
+                        &tab.title,
+                    )
+                }).collect(),
+                trailing: detail.can_add_tab.then(|| card(ctk::hash_key(("qm-add-tab", detail.id)), CardPicture::Plus, &copy.add_tab)),
+                visuals,
+                drag: Some(fields.card_drag()),
+            }),
+        });
+        blocks.push(FormBlock::Break);
+        blocks.push(FormBlock::Cards {
+            id: D::QuickMenuDelete,
+            grid: Box::new(FormCardGrid {
+                kind: CardGridKind::Single,
+                cards: vec![FormCard {
+                    icon: Some("user-trash-symbolic"),
+                    destructive: true,
+                    ..card(ctk::hash_key(("qm-delete", detail.id)), CardPicture::None, &copy.delete_menu)
+                }],
+                trailing: None,
+                visuals,
+                drag: None,
+            }),
+        });
+        return Some(Form { blocks });
+    }
+
+    if !page.menus.is_empty() {
+        blocks.push(FormBlock::QuickMenus {
+            id: D::QuickMenuList,
+            list: FormQuickMenus {
+                menus: &page.menus,
+                opens_with: &copy.opens_with,
+                not_set: &copy.not_set,
+                visuals,
+            },
+        });
+    }
+    blocks.push(FormBlock::Setting(FormSetting {
+        row: FormRow {
             id: D::QuickMenuNew,
             label: "",
             description: "",
             control: add_button(&copy.new_menu),
             enabled: page.can_create,
-        }));
-        if page.show_restore_starter {
-            blocks.push(FormBlock::Row(FormRow {
-                id: D::QuickMenuRestoreStarter,
-                label: "",
-                description: "",
-                control: FormControl::Action(&copy.restore_starter),
-                enabled: page.can_create,
-            }));
-        }
-        return Some(Form { blocks });
-    };
-
-    blocks.push(FormBlock::Heading(&copy.opens_with));
-    for (index, opener) in detail.openers.iter().enumerate() {
-        blocks.push(remove_row(D::QuickMenuOpener(index as u8), &opener.label, &copy.remove_opener));
-    }
-    if detail.adding_opener
-        && let Some(capture) = view
-            .capture
-            .as_ref()
-            .filter(|c| c.id == layer_ui::quick_menu_action_id(detail.id))
-    {
-        shortcuts::capture_blocks(view, capture, &mut blocks);
-        if !detail.opener_choices.is_empty() {
-            blocks.push(FormBlock::Choices {
-                id: D::QuickMenuOpenerChoices,
-                entries: detail
-                    .opener_choices
-                    .iter()
-                    .map(|choice| FormEntry {
-                        detail: &choice.detail,
-                        ..entry(&choice.label)
-                    })
-                    .collect(),
-            });
-        }
-    } else {
-        blocks.push(row(D::QuickMenuAddOpener, "", add_button(&copy.add_opener)));
-        blocks.extend(view.error.as_deref().map(FormBlock::Error));
-    }
-
-    blocks.push(FormBlock::Heading(&copy.tabs));
-    blocks.push(FormBlock::Ordered {
-        id: D::QuickMenuTabs,
-        rows: detail
-            .tabs
-            .iter()
-            .map(|tab| FormOrdered {
-                entry: FormEntry {
-                    icon: Some(tab.icon),
-                    ..entry(&tab.title)
-                },
-                action: tab.is_toolbar.then_some((copy.edit_tools.as_str(), tab.can_edit_tools)),
-                toggle: tab.can_remove.then_some(FormToggle {
-                    icon: "user-trash-symbolic",
-                    label: &copy.remove_tab,
-                    on: None,
-                    enabled: true,
-                    ink: ToggleInk::Plain,
-                }),
-                grip: detail.tabs.len() > 1,
-                editor: None,
-            })
-            .collect(),
-        drag: fields.ordered(D::QuickMenuTabs),
-    });
-    blocks.push(FormBlock::Row(FormRow {
-        id: D::QuickMenuAddTab,
-        label: "",
-        description: "",
-        control: add_button(&copy.add_tab),
-        enabled: detail.can_add_tab,
-    }));
-    blocks.push(FormBlock::Break);
-    blocks.push(row(
-        D::QuickMenuDelete,
-        "",
-        FormControl::Button {
-            label: &copy.delete_menu,
-            icon: Some("user-trash-symbolic"),
-            destructive: true,
-            tip: "",
         },
-    ));
+        eye: None,
+        reset: None,
+        toggles: vec![FormToggle {
+            icon: "layer-more-symbolic",
+            label: &copy.options,
+            on: None,
+            enabled: true,
+            ink: ToggleInk::Menu(open_menu == Some(D::QuickMenuNew)),
+        }],
+    }));
     Some(Form { blocks })
 }
 
-pub(super) fn activate(
-    view: &PreferencesView,
-    item: D,
-    target: FormTarget,
-    snapshot: &UiSnapshot,
-) -> Option<Activation> {
+pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> Option<Activation> {
     if !shown(view) {
         return None;
     }
@@ -149,109 +237,104 @@ pub(super) fn activate(
             let menu = page.menus.get(index)?.id;
             Some(Activation::Action(preference(PreferenceAction::EditQuickMenu { menu })))
         }
-        (D::QuickMenuNew, _) if page.can_create => {
-            let sections = snapshot.settings.settings.quick_menu_add_tab_sections(
-                &snapshot.layout.workspace.layout,
-                None,
-                &snapshot.settings.localization,
-            );
-            Some(Activation::Menu(ContextMenu {
-                title: copy.new_menu.clone(),
-                sections,
-            }))
+        (D::QuickMenuNew, FormTarget::Toggle(0)) => Some(Activation::Menu(ContextMenu {
+            title: copy.options.clone(),
+            sections: vec![vec![ContextMenuItem {
+                enabled: page.can_restore_starter,
+                ..ContextMenuItem::command(copy.restore_starter.clone(), quick_menu(QuickMenuAction::RestoreStarter))
+            }]],
+        })),
+        (D::QuickMenuNew, FormTarget::Activate) if page.can_create => {
+            Some(Activation::Action(preference(PreferenceAction::OpenQuickMenuPicker { menu: None })))
         }
-        (D::QuickMenuRestoreStarter, _) if page.show_restore_starter && page.can_create => {
-            Some(Activation::Action(quick_menu(QuickMenuAction::RestoreStarter)))
+        (D::QuickMenuPickerGroup(gi), FormTarget::Option(ii)) => {
+            let picker = page.picker.as_ref()?;
+            let item = picker.groups.get(usize::from(gi))?.items.get(ii)?;
+            if item.already_added {
+                return None;
+            }
+            let action = match picker.mode {
+                QuickMenuPickerMode::NewMenu => QuickMenuAction::CreateMenu { tab: item.tab.clone() },
+                QuickMenuPickerMode::AddTab { menu } => QuickMenuAction::AddTab { menu, tab: item.tab.clone() },
+            };
+            Some(Activation::Action(quick_menu(action)))
         }
-        (D::QuickMenuOpener(index), _) => {
-            let detail = page.detail.as_ref()?;
-            let opener = detail.openers.get(usize::from(index))?.opener.clone();
-            Some(Activation::Action(quick_menu(QuickMenuAction::RemoveOpener {
-                menu: detail.id,
-                opener,
+        (D::QuickMenuOpenerBox, FormTarget::Action(0)) => {
+            Some(Activation::Action(preference(PreferenceAction::DismissQuickMenuOpenerConflict)))
+        }
+        (D::QuickMenuOpenerBox, FormTarget::Action(1)) => {
+            Some(Activation::Action(preference(PreferenceAction::ConfirmShortcut { replace: true })))
+        }
+        (D::QuickMenuOpenerTaps, FormTarget::Option(index)) => {
+            let opener_page = page.opener_page.as_ref()?;
+            let tap = opener_page.finger_taps.get(index).filter(|t| t.enabled)?;
+            Some(Activation::Action(preference(PreferenceAction::PickQuickMenuOpener {
+                menu: opener_page.menu,
+                opener: tap.opener.clone(),
             })))
         }
-        (D::QuickMenuAddOpener, _) => {
+        (D::QuickMenuOpeners, FormTarget::Option(index)) => {
+            let detail = page.detail.as_ref()?;
+            let opener = detail.openers.get(index)?.opener.clone();
+            Some(Activation::Action(preference(PreferenceAction::BeginQuickMenuOpener {
+                menu: detail.id,
+                replace: Some(opener),
+            })))
+        }
+        (D::QuickMenuOpeners, FormTarget::Toggle(index)) => {
+            let detail = page.detail.as_ref()?;
+            let opener = detail.openers.get(index)?.opener.clone();
+            Some(Activation::Action(quick_menu(QuickMenuAction::RemoveOpener { menu: detail.id, opener })))
+        }
+        (D::QuickMenuOpeners, FormTarget::Activate) => {
             let detail = page.detail.as_ref()?;
             Some(Activation::Action(preference(PreferenceAction::BeginQuickMenuOpener {
                 menu: detail.id,
-            })))
-        }
-        (D::QuickMenuOpenerChoices, FormTarget::Option(index)) => {
-            let detail = page.detail.as_ref()?;
-            let choice = detail.opener_choices.get(index)?;
-            Some(Activation::Action(preference(PreferenceAction::PickQuickMenuOpener {
-                menu: detail.id,
-                opener: choice.opener.clone(),
+                replace: None,
             })))
         }
         (D::QuickMenuTabs, FormTarget::Action(index)) => {
             let detail = page.detail.as_ref()?;
             let tab = detail.tabs.get(index).filter(|t| t.can_edit_tools)?;
-            Some(Activation::Action(quick_menu(QuickMenuAction::EditTools {
-                menu: detail.id,
-                tab: tab.key,
-            })))
+            Some(Activation::Action(quick_menu(QuickMenuAction::EditTools { menu: detail.id, tab: tab.key })))
         }
         (D::QuickMenuTabs, FormTarget::Toggle(index)) => {
             let detail = page.detail.as_ref()?;
             let tab = detail.tabs.get(index).filter(|t| t.can_remove)?;
-            Some(Activation::Action(quick_menu(QuickMenuAction::RemoveTab {
-                menu: detail.id,
-                panel: tab.panel,
-            })))
+            Some(Activation::Action(quick_menu(QuickMenuAction::RemoveTab { menu: detail.id, panel: tab.panel })))
         }
-        (D::QuickMenuAddTab, _) => {
+        (D::QuickMenuTabs, FormTarget::Activate) => {
             let detail = page.detail.as_ref().filter(|d| d.can_add_tab)?;
-            let sections = snapshot.settings.settings.quick_menu_add_tab_sections(
-                &snapshot.layout.workspace.layout,
-                Some(detail.id),
-                &snapshot.settings.localization,
-            );
-            Some(Activation::Menu(ContextMenu {
-                title: copy.add_tab.clone(),
-                sections,
-            }))
+            Some(Activation::Action(preference(PreferenceAction::OpenQuickMenuPicker { menu: Some(detail.id) })))
         }
-        (D::QuickMenuDelete, _) => {
+        (D::QuickMenuDelete, FormTarget::Option(0)) => {
             let detail = page.detail.as_ref()?;
-            Some(Activation::Action(quick_menu(QuickMenuAction::DeleteMenu {
-                menu: detail.id,
-            })))
+            Some(Activation::Action(quick_menu(QuickMenuAction::DeleteMenu { menu: detail.id })))
         }
         _ => None,
     }
 }
 
-pub(super) fn reorderable(view: &PreferencesView, item: D) -> Option<usize> {
+pub(super) fn card_keys(view: &PreferencesView, item: D) -> Option<Vec<u64>> {
     if !shown(view) || item != D::QuickMenuTabs {
         return None;
     }
-    view.quick_menus
-        .detail
-        .as_ref()
-        .filter(|detail| detail.tabs.len() > 1)
-        .map(|detail| detail.tabs.len())
+    let detail = view.quick_menus.detail.as_ref()?;
+    Some(detail.tabs.iter().map(|tab| tab_card_id(detail.id, tab.key)).collect())
 }
 
-pub(super) fn reorder(view: &PreferencesView, from: usize, to: usize) -> Option<UiAction> {
-    if !shown(view) {
+pub(super) fn reorder_cards(view: &PreferencesView, item: D, order: &[u64]) -> Option<UiAction> {
+    if !shown(view) || item != D::QuickMenuTabs {
         return None;
     }
     let detail = view.quick_menus.detail.as_ref()?;
-    if from >= detail.tabs.len() || to > detail.tabs.len() {
-        return None;
-    }
-    let mut order: Vec<QuickMenuTabKey> = detail.tabs.iter().map(|t| t.key).collect();
-    let moved = order.remove(from);
-    let target = if to > from { to - 1 } else { to }.min(order.len());
-    if target == from {
-        return None;
-    }
-    order.insert(target, moved);
+    let mapped: Vec<QuickMenuTabKey> = order
+        .iter()
+        .filter_map(|&id| detail.tabs.iter().find(|t| tab_card_id(detail.id, t.key) == id).map(|t| t.key))
+        .collect();
     Some(quick_menu(QuickMenuAction::ReorderTabs {
         menu: detail.id,
-        order,
+        order: mapped,
     }))
 }
 
@@ -308,6 +391,16 @@ mod tests {
                 }).flatten()
             })
         }
+        fn tab_id(&self, index: usize) -> u64 {
+            let detail = self.session.preferences().unwrap().quick_menus.detail.unwrap();
+            tab_card_id(detail.id, detail.tabs[index].key)
+        }
+        fn tab_card(&self, index: usize) -> Option<ctk_scene::Rect> {
+            self.hit(D::QuickMenuTabs, FormTarget::Card(self.tab_id(index)))
+        }
+        fn tab_grip(&self, index: usize) -> Option<ctk_scene::Rect> {
+            self.hit(D::QuickMenuTabs, FormTarget::CardGrip(self.tab_id(index)))
+        }
         fn click(&mut self, item: D, target: FormTarget) -> Vec<UiAction> {
             let vp = self.viewport;
             for delta in std::iter::repeat_n(60.0_f32, 50).chain(std::iter::repeat_n(-80.0_f32, 80)) {
@@ -330,6 +423,26 @@ mod tests {
         }
     }
 
+    fn escape_key() -> ctk::text_edit::KeyPress {
+        ctk::text_edit::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: ctk::text_edit::KeyModifiers::default(),
+        }
+    }
+
+    fn key_input(key: &str, pressed: bool) -> layer_ui::UiInput {
+        layer_ui::UiInput::Key {
+            key: key.to_owned(),
+            latin: None,
+            pressed,
+            repeat: false,
+            modifiers: layer_ui::Modifiers::default(),
+            editing: false,
+            divider: None,
+        }
+    }
+
     #[test]
     fn quick_menu_preferences_desktop_and_phone_light_and_dark_end_to_end() {
         for (platform, viewport) in [(Platform::Gtk, [1400.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
@@ -337,69 +450,101 @@ mod tests {
                 let mut m = Mounted::open(platform, viewport, dark);
                 let list_row = m.hit(D::QuickMenuList, FormTarget::Option(0)).expect("starter row");
                 assert!(m.hit(D::QuickMenuNew, FormTarget::Activate).is_some());
-                assert!(m.hit(D::QuickMenuRestoreStarter, FormTarget::Activate).is_none());
+                let more_btn = m.hit(D::QuickMenuNew, FormTarget::Toggle(0)).expect("more button");
+                let expected_side = layer_ui_kit::CapyTheme::light_default().metrics.form.field_height;
+                assert_eq!((more_btn.width, more_btn.height), (expected_side, expected_side));
+                let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
+                let more = m.host.active_menu_popup().expect("options menu");
+                assert!(!more.items[0].enabled, "Restore Essentials disabled when unchanged");
+                let gap = layer_ui_kit::CapyTheme::light_default().popup_menu_style(layer_ui_kit::CapyMenu::Value, None).anchor_gap;
+                let row_r = m.hit(D::QuickMenuNew, FormTarget::Activate).expect("new row");
+                let card_right = more_btn.max_x() + (row_r.height - more_btn.height) * 0.5;
+                let menu_r = more.placed_rect(ctk_scene::Rect::from_size(viewport));
+                assert!((menu_r.max_x() - card_right).abs() < 1.5, "menu right-aligned with card: menu={menu_r:?}, card_right={card_right}");
+                assert!((menu_r.y - (row_r.max_y() + gap)).abs() < 1.5, "menu sits below row with shared gap: menu={menu_r:?}, row={row_r:?}, gap={gap}");
+                let built_open = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
+                let has_pressed_fill = built_open.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                    ctk_scene::DrawCmd::QuadSdf { fill, .. } if fill[3] > 0.05 && {
+                        let r = cmd.world_bounds(&built_open.scene.transforms);
+                        (r.x - more_btn.x).abs() < 1.0 && (r.y - more_btn.y).abs() < 1.0
+                            && (r.width - more_btn.width).abs() < 1.0 && (r.height - more_btn.height).abs() < 1.0
+                    }
+                ));
+                assert!(has_pressed_fill, "more button keeps pressed fill while menu is open");
+                let _ = m.host.key_event(&escape_key(), m.t + 2);
                 if viewport[0] <= 400.0 {
-                    let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
+                    let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 2);
                     let mut title_rect = None;
                     let mut openers_rect = None;
                     for (run, rect) in built.scene.text_runs_in_view() {
                         if rect.y >= list_row.y && rect.y < list_row.max_y() {
-                            if run.text.contains("Quick Menu") {
+                            if run.text.contains("Essentials") {
                                 title_rect = Some(rect);
-                            } else if run.text.contains("Right-click") || run.text.contains("Upper") || run.text.starts_with("Y") {
+                            } else if run.text.contains("Right-click") || run.text.contains("Pen button") || run.text.starts_with("Y") {
                                 openers_rect = Some(rect);
                             }
                         }
                     }
                     let tr = title_rect.expect("390px row paints menu title");
                     let or = openers_rect.expect("390px row paints openers");
-                    assert!(tr.width > 120.0 && or.width > 60.0, "both lines have readable width: title={tr:?}, openers={or:?}");
+                    assert!(tr.width > 100.0 && or.width > 60.0, "both lines have readable width: title={tr:?}, openers={or:?}");
                     assert!(or.y > tr.y, "openers sit below menu name on narrow screens: title={tr:?}, openers={or:?}");
                 }
 
                 let open_detail = m.click(D::QuickMenuList, FormTarget::Option(0));
                 m.sync(open_detail);
-                assert!(m.hit(D::QuickMenuAddOpener, FormTarget::Activate).is_some());
+                assert!(m.hit(D::QuickMenuOpeners, FormTarget::Activate).is_some());
+                assert!(m.hit(D::QuickMenuOpeners, FormTarget::Option(0)).is_some());
                 assert!(m.hit(D::QuickMenuTabs, FormTarget::Action(0)).is_some(), "toolbar tab has Edit Tools");
                 assert!(m.hit(D::QuickMenuTabs, FormTarget::Action(1)).is_none(), "panel tab omits Edit Tools");
                 assert!(m.hit(D::QuickMenuTabs, FormTarget::Toggle(0)).is_some(), "multi-tab menu shows remove");
 
-                let begin = m.click(D::QuickMenuAddOpener, FormTarget::Activate);
+                let begin = m.click(D::QuickMenuOpeners, FormTarget::Activate);
                 m.sync(begin);
-                assert!(m.hit(D::CaptureShortcut, FormTarget::Activate).is_some() || m.hit(D::CancelCapture, FormTarget::Activate).is_some());
-                let choices = &m.session.preferences().unwrap().quick_menus.detail.unwrap().opener_choices;
-                assert!(
-                    !choices.iter().any(|c| c.opener == layer_ui::QuickMenuOpener::RightClick
-                        || c.opener == layer_ui::QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() }),
-                    "already-assigned buttons are omitted from Add choices"
-                );
-                assert!(m.hit(D::QuickMenuOpenerChoices, FormTarget::Option(0)).is_some(), "first remaining choice is clickable");
-                let cancel = m.click(D::CancelCapture, FormTarget::Activate);
-                m.sync(cancel);
-                assert!(m.hit(D::QuickMenuAddOpener, FormTarget::Activate).is_some());
+                assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_some());
+                assert!(m.hit(D::QuickMenuOpenerTaps, FormTarget::Option(0)).is_some());
+                let host_esc = m.host.key_event(&escape_key(), m.t + 5);
+                assert!(!host_esc.consumed, "Key page lets shell forward Escape to session");
+                let _ = m.session.input(key_input("escape", true)).unwrap();
+                m.sync([]);
+                let _ = m.session.input(key_input("escape", false)).unwrap();
+                assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none());
+                assert!(m.hit(D::QuickMenuOpeners, FormTarget::Activate).is_some());
 
-                let grip = m.hit(D::QuickMenuTabs, FormTarget::Grip(0)).expect("reorder grip");
-                let row2 = m.hit(D::QuickMenuTabs, FormTarget::Option(2)).expect("target row");
+                let grip = m.tab_grip(0).expect("reorder grip");
+                let card2 = m.tab_card(2).expect("target card");
                 let g_pt = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
-                let d_pt = [g_pt[0], row2.y + row2.height * 0.8];
+                let d_pt = [card2.x + card2.width * 0.5, card2.y + card2.height * 0.5];
                 let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, g_pt, viewport, m.t + 10);
                 let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, d_pt, viewport, m.t + 20);
                 let dropped: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, d_pt, viewport, m.t + 30).into_ui_actions().collect();
                 assert!(dropped.iter().any(|a| matches!(a, UiAction::QuickMenu { action: QuickMenuAction::ReorderTabs { menu, .. } } if *menu == STARTER_QUICK_MENU_ID)));
                 m.sync(dropped);
 
-                let delete = m.click(D::QuickMenuDelete, FormTarget::Activate);
+                let delete = m.click(D::QuickMenuDelete, FormTarget::Option(0));
                 m.sync(delete);
-                assert!(m.hit(D::QuickMenuRestoreStarter, FormTarget::Activate).is_some(), "Restore Starter appears when starter is gone");
+                let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
+                let more = m.host.active_menu_popup().expect("options menu");
+                assert!(more.items[0].enabled, "Restore Essentials enabled when starter is gone");
+                let _ = m.host.key_event(&escape_key(), m.t + 40);
 
-                let _ = m.click(D::QuickMenuNew, FormTarget::Activate);
-                let menu_popup = m.host.active_menu_popup().expect("New Quick Menu opens tab choices menu");
-                let create_action = menu_popup.items.iter().find_map(|i| i.action.clone()).expect("New Toolbar choice");
-                m.sync([create_action]);
-                assert!(m.hit(D::CancelCapture, FormTarget::Activate).is_some(), "New Quick Menu lands waiting for a key");
+                let open_picker = m.click(D::QuickMenuNew, FormTarget::Activate);
+                m.sync(open_picker);
+                assert!(m.session.preferences().unwrap().quick_menus.picker.is_some());
+                assert!(m.hit(D::QuickMenuPickerGroup(0), FormTarget::Option(0)).is_some());
+                let back: Vec<_> = m.host.key_event(&escape_key(), m.t + 50).into_ui_actions().collect();
+                m.sync(back);
+                assert!(m.session.preferences().unwrap().quick_menus.menus.is_empty(), "backing out of picker creates nothing");
+
+                let open_picker = m.click(D::QuickMenuNew, FormTarget::Activate);
+                m.sync(open_picker);
+                let pick = m.click(D::QuickMenuPickerGroup(0), FormTarget::Option(0));
+                m.sync(pick);
+                assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_some(), "New Quick Menu lands on Key page");
+                let _ = m.session.input(key_input("escape", true)).unwrap();
+                m.sync([]);
+                let _ = m.session.input(key_input("escape", false)).unwrap();
                 assert!(m.hit(D::QuickMenuTabs, FormTarget::Toggle(0)).is_none(), "single tab omits remove button");
-                let cancel_new = m.click(D::CancelCapture, FormTarget::Activate);
-                m.sync(cancel_new);
 
                 m.sync([preference(PreferenceAction::CloseQuickMenu)]);
                 for _ in 1..layer_ui::MAX_QUICK_MENUS {
@@ -409,12 +554,18 @@ mod tests {
                 }
                 m.sync([preference(PreferenceAction::CloseQuickMenu)]);
                 assert!(m.hit(D::QuickMenuNew, FormTarget::Activate).is_none(), "New Quick Menu disabled at cap");
-                assert!(m.hit(D::QuickMenuRestoreStarter, FormTarget::Activate).is_none(), "Restore Starter disabled at cap");
+                let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
+                let more_full = m.host.active_menu_popup().expect("options menu");
+                assert!(!more_full.items[0].enabled, "Restore Essentials disabled at cap");
+                let _ = m.host.key_event(&escape_key(), m.t + 70);
+
                 let extra_id = m.session.preferences().unwrap().quick_menus.menus.last().unwrap().id;
                 m.sync([quick_menu(QuickMenuAction::DeleteMenu { menu: extra_id })]);
-                let restore = m.click(D::QuickMenuRestoreStarter, FormTarget::Activate);
-                m.sync(restore);
-                assert!(m.hit(D::QuickMenuRestoreStarter, FormTarget::Activate).is_none());
+                let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
+                let restore_action = m.host.active_menu_popup().unwrap().items[0].action.clone().unwrap();
+                assert!(m.host.close_menu_popup());
+                m.sync([restore_action]);
+                assert!(!m.session.preferences().unwrap().quick_menus.can_restore_starter);
 
                 let open_starter = m.click(D::QuickMenuList, FormTarget::Option(0));
                 m.sync(open_starter);
@@ -454,7 +605,7 @@ mod tests {
                 let row0 = m.hit(D::QuickMenuList, FormTarget::Option(0)).expect("lone starter row");
                 let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
                 assert!(has_polyline(&built, row0), "lone menu paints paper brush strokes");
-                let title_r = built.scene.text_runs_in_view().into_iter().find(|(run, r)| in_box(*r, row0) && run.text.as_ref() == "Quick Menu").unwrap().1;
+                let title_r = built.scene.text_runs_in_view().into_iter().find(|(run, r)| in_box(*r, row0) && run.text.as_ref() == "Essentials").unwrap().1;
                 let pic_r = built.scene.display_list.commands.iter().filter_map(|c| match c {
                     DrawCmd::Icon { icon, .. } if icon.as_str() == "pencil" => {
                         let r = c.world_bounds(&built.scene.transforms);
@@ -473,7 +624,7 @@ mod tests {
                 }).count();
                 assert_eq!(hits_in_row, 1, "picture adds no hit targets");
                 let tree = m.host.build_accessibility_tree();
-                assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Quick Menu, Tool Set, Tools, Color, Palettes. Opens with Y"))));
+                assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Essentials, Tool Set, Tools, Color, Palettes. Opens with Y"))));
             }
         }
 
@@ -502,15 +653,9 @@ mod tests {
         assert!(!m.click(D::QuickMenuList, FormTarget::Option(layer_ui::MAX_QUICK_MENUS - 1)).is_empty(), "32 menus scroll to the last row");
 
         let mut de = Mounted::open(Platform::Android, [390.0, 844.0], false);
-        let de_loc = Localizer::shared(UiLanguage::German);
-        de.session.set_localization(de_loc.clone());
-        de.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::NewToolbar })).unwrap();
+        de.session.set_localization(Localizer::shared(UiLanguage::German));
+        de.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::StarterToolbar })).unwrap();
         let new_id = de.session.preferences().unwrap().quick_menus.menus.last().unwrap().id;
-        let tb_id = match de.session.state().settings.effective_quick_menus(&de_loc).last().unwrap().tabs[0].key() {
-            QuickMenuTabKey::Toolbar { id } => id,
-            _ => unreachable!(),
-        };
-        de.session.dispatch(quick_menu(QuickMenuAction::RenameToolbar { menu: new_id, toolbar: tb_id, name: "Schnellauswahlwerkzeuge".into() })).unwrap();
         de.session.dispatch(quick_menu(QuickMenuAction::AddTab { menu: new_id, tab: QuickMenuNewTab::Panel { panel: Panel::ToolSettings } })).unwrap();
         de.sync([preference(PreferenceAction::CloseQuickMenu)]);
         let built_de = de.host.build_scene([390.0, 844.0], 1.0, Some(false), de.t + 1);
@@ -523,6 +668,384 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quick_menu_tab_card_drag_mouse_touch_pen_grip_smooth_slide_and_glide() {
+        for (platform, viewport) in [(Platform::Gtk, [1400.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
+            let mut m = Mounted::open(platform, viewport, false);
+            m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+
+            let id0 = m.tab_id(0);
+            let id1 = m.tab_id(1);
+            let card0 = m.hit(D::QuickMenuTabs, FormTarget::Card(id0)).unwrap();
+            let card1 = m.hit(D::QuickMenuTabs, FormTarget::Card(id1)).unwrap();
+            let start = [card0.x + card0.width * 0.5, card0.y + card0.height * 0.4];
+            let over1 = [card1.x + card1.width * 0.5, card1.y + card1.height * 0.4];
+
+            m.t += 16_000_000;
+            let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, m.t);
+            m.t += 16_000_000;
+            let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0] + 16.0, start[1]], viewport, m.t);
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            m.t += 16_000_000;
+            let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, over1, viewport, m.t);
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            m.t += 50_000_000;
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            let mid_card1 = m.hit(D::QuickMenuTabs, FormTarget::Card(id1)).unwrap();
+            assert!(
+                mid_card1.x > card0.x + 2.0 && mid_card1.x < card1.x - 2.0,
+                "neighbour must slide smoothly mid-drag on {platform:?}: start={}, mid={}, target={}",
+                card1.x, mid_card1.x, card0.x
+            );
+
+            let release_pos = [over1[0] + 24.0, over1[1] + 20.0];
+            m.t += 16_000_000;
+            let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, release_pos, viewport, m.t);
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            m.t += 16_000_000;
+            let dropped: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, release_pos, viewport, m.t).into_ui_actions().collect();
+            assert!(dropped.iter().any(|a| matches!(a, UiAction::QuickMenu { action: QuickMenuAction::ReorderTabs { .. } })));
+            for a in dropped {
+                m.session.dispatch(a).unwrap();
+            }
+            m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            m.t += 50_000_000;
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            let landing_card = m.hit(D::QuickMenuTabs, FormTarget::Card(id0)).unwrap();
+            assert!(
+                (landing_card.x - card1.x).abs() > 2.0 || (landing_card.y - card1.y).abs() > 2.0,
+                "dropped card must glide on release instead of snapping: landing={landing_card:?}, slot={card1:?}"
+            );
+            m.t += 400_000_000;
+            let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+            let settled_card = m.hit(D::QuickMenuTabs, FormTarget::Card(id0)).unwrap();
+            assert!((settled_card.x - card1.x).abs() < 1.0 && (settled_card.y - card1.y).abs() < 1.0);
+
+            for use_pen in [false, true] {
+                let c0 = m.tab_card(0).unwrap();
+                let c1 = m.tab_card(1).unwrap();
+                let p0 = [c0.x + c0.width * 0.5, c0.y + c0.height * 0.4];
+                let p1 = [c1.x + c1.width * 0.5, c1.y + c1.height * 0.4];
+                m.t += 16_000_000;
+                if use_pen {
+                    let _ = m.host.pen_event_with_tool(1, ContactPhase::Down, p0, viewport, m.t);
+                } else {
+                    let _ = m.host.touch_event(1, ContactPhase::Down, p0, viewport, m.t);
+                }
+                let _ = m.host.next_timer_ns().expect("hold drag timer");
+                m.t += 600_000_000;
+                let _ = m.host.tick_timers(m.t);
+                let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+                m.t += 16_000_000;
+                let _ = if use_pen {
+                    m.host.pen_event_with_tool(1, ContactPhase::Move, p1, viewport, m.t)
+                } else {
+                    m.host.touch_event(1, ContactPhase::Move, p1, viewport, m.t)
+                };
+                let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+                m.t += 16_000_000;
+                let out: Vec<_> = (if use_pen {
+                    m.host.pen_event_with_tool(1, ContactPhase::Up, p1, viewport, m.t)
+                } else {
+                    m.host.touch_event(1, ContactPhase::Up, p1, viewport, m.t)
+                }).into_ui_actions().collect();
+                assert!(out.iter().any(|a| matches!(a, UiAction::QuickMenu { action: QuickMenuAction::ReorderTabs { .. } })),
+                    "hold body drag reorders (pen={use_pen})");
+                m.sync(out);
+
+                let g0 = m.tab_grip(0).unwrap();
+                let c1 = m.tab_card(1).unwrap();
+                let gp = [g0.x + g0.width * 0.5, g0.y + g0.height * 0.5];
+                let dp = [c1.x + c1.width * 0.5, c1.y + c1.height * 0.5];
+                m.t += 16_000_000;
+                let _ = if use_pen {
+                    m.host.pen_event_with_tool(2, ContactPhase::Down, gp, viewport, m.t)
+                } else {
+                    m.host.touch_event(2, ContactPhase::Down, gp, viewport, m.t)
+                };
+                m.t += 16_000_000;
+                let _ = if use_pen {
+                    m.host.pen_event_with_tool(2, ContactPhase::Move, dp, viewport, m.t)
+                } else {
+                    m.host.touch_event(2, ContactPhase::Move, dp, viewport, m.t)
+                };
+                let _ = m.host.build_scene(viewport, 1.0, Some(false), m.t);
+                m.t += 16_000_000;
+                let out: Vec<_> = (if use_pen {
+                    m.host.pen_event_with_tool(2, ContactPhase::Up, dp, viewport, m.t)
+                } else {
+                    m.host.touch_event(2, ContactPhase::Up, dp, viewport, m.t)
+                }).into_ui_actions().collect();
+                assert!(out.iter().any(|a| matches!(a, UiAction::QuickMenu { action: QuickMenuAction::ReorderTabs { .. } })),
+                    "immediate grip drag reorders ({platform:?} pen={use_pen})");
+                m.sync(out);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_menu_tab_card_drag_escape_scroll_and_remove_mid_landing() {
+        let vp = [1200.0, 520.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        for panel in [layer_ui::Panel::Sizes, layer_ui::Panel::Brushes, layer_ui::Panel::Navigator, layer_ui::Panel::Histogram] {
+            m.session.dispatch(quick_menu(QuickMenuAction::AddTab {
+                menu: STARTER_QUICK_MENU_ID,
+                tab: layer_ui::QuickMenuNewTab::Panel { panel },
+            })).unwrap();
+        }
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+
+        let initial_order: Vec<_> = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.iter().map(|t| t.key).collect();
+        let c0 = m.tab_card(0).unwrap();
+        let c1 = m.tab_card(1).unwrap();
+        let p0 = [c0.x + c0.width * 0.5, c0.y + c0.height * 0.4];
+        let p1 = [c1.x + c1.width * 0.5, c1.y + c1.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, p1, vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 16_000_000;
+        let esc = m.host.key_event(&escape_key(), m.t);
+        assert!(esc.consumed && esc.into_ui_actions().next().is_none(), "Escape cancels drag without leaving page");
+        assert!(m.session.preferences().unwrap().quick_menus.detail.is_some());
+        let _ = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, p1, vp, m.t + 16_000_000);
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let after_cancel: Vec<_> = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.iter().map(|t| t.key).collect();
+        assert_eq!(after_cancel, initial_order);
+
+        let c0 = m.tab_card(0).unwrap();
+        let c1 = m.tab_card(1).unwrap();
+        let p0 = [c0.x + c0.width * 0.5, c0.y + c0.height * 0.4];
+        let p1 = [c1.x + c1.width * 0.5, c1.y + c1.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, p1, vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(m.host.has_pointer_capture());
+        m.t += 16_000_000;
+        let cancel_out = m.host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, p1, vp, m.t);
+        assert!(!m.host.has_pointer_capture(), "router cancel on blur/rotation releases drag capture");
+        assert!(cancel_out.into_ui_actions().next().is_none(), "router cancel cancels drag without reordering");
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let after_blur: Vec<_> = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.iter().map(|t| t.key).collect();
+        assert_eq!(after_blur, initial_order);
+
+        let c0 = m.tab_card(0).unwrap();
+        let c1 = m.tab_card(1).unwrap();
+        let p0 = [c0.x + c0.width * 0.5, c0.y + c0.height * 0.4];
+        let p1 = [c1.x + c1.width * 0.5, c1.y + c1.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, p1, vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let dragged_panel = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs[0].panel;
+        m.session.dispatch(quick_menu(QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: dragged_panel })).unwrap();
+        m.t += 16_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let release_removed: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, p1, vp, m.t + 16_000_000).into_ui_actions().collect();
+        assert!(release_removed.is_empty(), "removing dragged tab mid-drag drops no reorder");
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let after_held_remove = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.len();
+        assert_eq!(after_held_remove, initial_order.len() - 1);
+
+        let (scroll_key, _) = content_scroll(&m.host);
+        let c0 = m.tab_card(0).unwrap();
+        let p0 = [c0.x + c0.width * 0.5, c0.y + c0.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, [p0[0] + 18.0, p0[1]], vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 16_000_000;
+        let _ = m.host.scroll_event(p0, [0.0, 260.0], m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(m.host.scroll_offset(scroll_key) > 50.0, "wheel scrolls mid-drag");
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, [p0[0] + 18.0, p0[1] + 20.0], vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 16_000_000;
+        let dropped: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, [p0[0] + 18.0, p0[1] + 20.0], vp, m.t).into_ui_actions().collect();
+        assert!(dropped.iter().any(|a| matches!(a, UiAction::QuickMenu { action: QuickMenuAction::ReorderTabs { .. } })),
+            "scrolled drag drops into scrolled slot");
+        for a in dropped {
+            m.session.dispatch(a).unwrap();
+        }
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let removed_panel = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.iter()
+            .find(|t| t.can_remove).unwrap().panel;
+        m.session.dispatch(quick_menu(QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: removed_panel })).unwrap();
+        m.t += 40_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert_eq!(m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.len(), after_held_remove - 1);
+    }
+
+    #[test]
+    fn quick_menu_key_page_capture_conflicts_replace_change_mac_and_suppression() {
+        let vp = [1400.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+
+        let add = m.click(D::QuickMenuOpeners, FormTarget::Activate);
+        m.sync(add);
+        let same = m.session.input(key_input("y", true)).unwrap();
+        assert!(same.handled);
+        m.sync([]);
+        let page = m.session.preferences().unwrap().quick_menus.opener_page.unwrap();
+        assert!(page.message.as_deref().is_some_and(|msg| msg.contains("Y")), "same-menu message shown: {:?}", page.message);
+        let _ = m.session.input(key_input("y", false)).unwrap();
+
+        let tap_conflict = m.click(D::QuickMenuOpenerTaps, FormTarget::Option(0));
+        m.sync(tap_conflict);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.as_ref().and_then(|p| p.conflict.as_ref()).is_some());
+        let cancel = m.click(D::QuickMenuOpenerBox, FormTarget::Action(0));
+        m.sync(cancel);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.as_ref().unwrap().conflict.is_none());
+        let tap_again = m.click(D::QuickMenuOpenerTaps, FormTarget::Option(0));
+        m.sync(tap_again);
+        let replace = m.click(D::QuickMenuOpenerBox, FormTarget::Action(1));
+        m.sync(replace);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none(), "Replace saves and closes Key page");
+        assert!(m.session.preferences().unwrap().quick_menus.detail.as_ref().unwrap().openers.iter().any(|o| o.highlight.is_some()));
+
+        let change = m.click(D::QuickMenuOpeners, FormTarget::Option(0));
+        m.sync(change);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.as_ref().unwrap().title.starts_with("Change"));
+        let before_len = m.session.preferences().unwrap().quick_menus.detail.as_ref().unwrap().openers.len();
+        let _ = m.session.input(key_input("f6", true)).unwrap();
+        m.sync([]);
+        let _ = m.session.input(key_input("f6", false)).unwrap();
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none());
+        let prefs = m.session.preferences().unwrap();
+        let openers = &prefs.quick_menus.detail.as_ref().unwrap().openers;
+        assert_eq!(openers.len(), before_len, "Change replaces opener in place");
+        assert!(openers.iter().any(|o| matches!(&o.opener, layer_ui::QuickMenuOpener::Key { chord } if chord.key == "f6")));
+
+        let remove_rc = m.click(D::QuickMenuOpeners, FormTarget::Toggle(1));
+        m.sync(remove_rc);
+        let add_rc = m.click(D::QuickMenuOpeners, FormTarget::Activate);
+        m.sync(add_rc);
+        let down_actions: Vec<_> = m.host.pointer_event(ContactPhase::Down, PointerButton::Secondary, [700.0, 450.0], vp, m.t + 10).into_ui_actions().collect();
+        assert!(!down_actions.is_empty(), "bare right-click captured immediately on Down");
+        m.sync(down_actions);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none(), "right-click saved and closed Key page");
+        assert!(m.session.preferences().unwrap().quick_menus.detail.as_ref().unwrap().openers.iter().any(|o| o.opener == layer_ui::QuickMenuOpener::RightClick));
+
+        m.sync([UiAction::CloseSettings]);
+        let up_actions: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Secondary, [700.0, 450.0], vp, m.t + 20).into_ui_actions().collect();
+        for a in up_actions {
+            m.session.dispatch(a).unwrap();
+        }
+        assert!(m.session.state().customization.quick_menu.is_none(), "releasing captured right-click must not open quick menu");
+        let fresh_down = m.session.input(layer_ui::UiInput::Pointer {
+            id: 1,
+            kind: layer_ui::PointerKind::Mouse,
+            phase: ContactPhase::Down,
+            button: PointerButton::Secondary,
+            position: [400.0, 300.0],
+            time_ns: 100_000_000,
+        }).unwrap();
+        assert!(fresh_down.handled);
+        let fresh_up = m.session.input(layer_ui::UiInput::Pointer {
+            id: 1,
+            kind: layer_ui::PointerKind::Mouse,
+            phase: ContactPhase::Up,
+            button: PointerButton::Secondary,
+            position: [400.0, 300.0],
+            time_ns: 120_000_000,
+        }).unwrap();
+        assert!(fresh_up.handled);
+        assert!(m.session.state().customization.quick_menu.is_some(), "next fresh right-click on canvas opens quick menu");
+
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
+        let undo_id = m.session.preferences().unwrap().shortcuts.iter()
+            .find(|i| !i.bindings.is_empty()).unwrap().id.clone();
+        m.sync([preference(PreferenceAction::BeginShortcut { id: undo_id })]);
+        let ignored_rc = m.host.pointer_event(ContactPhase::Down, PointerButton::Secondary, [700.0, 450.0], vp, m.t + 30);
+        assert!(ignored_rc.into_ui_actions().next().is_none(), "ordinary shortcut capture ignores right-click");
+
+        m.sync([UiAction::OpenSettings { page: SettingsPage::QuickMenus }]);
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        let add_pen = m.click(D::QuickMenuOpeners, FormTarget::Activate);
+        m.sync(add_pen);
+        let pen_add = m.session.input(layer_ui::UiInput::PenButton { button: layer_ui::PenButton::Tertiary, pressed: true }).unwrap();
+        assert!(pen_add.handled);
+        m.sync([]);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none());
+        let _ = m.session.input(layer_ui::UiInput::PenButton { button: layer_ui::PenButton::Tertiary, pressed: false }).unwrap();
+
+        let mut mac = Mounted::open(Platform::Mac, vp, false);
+        mac.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        let mac_add = mac.click(D::QuickMenuOpeners, FormTarget::Activate);
+        mac.sync(mac_add);
+        assert!(mac.session.preferences().unwrap().quick_menus.opener_page.as_ref().unwrap().finger_taps.is_empty());
+        assert!(mac.hit(D::QuickMenuOpenerTaps, FormTarget::Option(0)).is_none());
+    }
+
+    #[test]
+    fn quick_menu_restore_essentials_undo_single_tab_wide_and_picker_dimming() {
+        let mut m = Mounted::open(Platform::Gtk, [1400.0, 900.0], false);
+        m.sync([quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } })]);
+        let custom_id = m.session.preferences().unwrap().quick_menus.detail.as_ref().unwrap().id;
+        m.sync([preference(PreferenceAction::CloseQuickMenu)]);
+        m.sync([quick_menu(QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: layer_ui::Panel::Palettes })]);
+        assert!(m.session.preferences().unwrap().quick_menus.can_restore_starter);
+
+        let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
+        let restore = m.host.active_menu_popup().unwrap().items[0].action.clone().unwrap();
+        assert!(m.host.close_menu_popup());
+        m.sync([restore]);
+        assert!(!m.session.preferences().unwrap().quick_menus.can_restore_starter);
+        assert!(m.session.preferences().unwrap().quick_menus.menus.iter().any(|menu| menu.id == custom_id), "other menus kept");
+        assert!(m.session.preferences().unwrap().quick_menus.menus[0].highlight.is_some());
+        let undo_id = snapshot_of(&mut m.session).host.notice.as_ref().expect("restore notice").id;
+        m.sync([UiAction::Notice { id: undo_id, accept: true, action: Some(layer_ui::NoticeActionId::Undo) }]);
+        assert!(m.session.preferences().unwrap().quick_menus.can_restore_starter, "Undo reverts Restore Essentials");
+
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        let three_col_w = m.tab_card(0).unwrap().width;
+        let open_add_tab = m.click(D::QuickMenuTabs, FormTarget::Activate);
+        m.sync(open_add_tab);
+        let prefs = m.session.preferences().unwrap();
+        let picker = prefs.quick_menus.picker.as_ref().unwrap();
+        let color_pos = picker.groups.iter().enumerate().find_map(|(gi, g)| {
+            g.items.iter().position(|i| i.already_added).map(|ii| (gi, ii))
+        }).expect("already-added panel in Add Tab picker");
+        assert!(m.hit(D::QuickMenuPickerGroup(color_pos.0 as u8), FormTarget::Option(color_pos.1)).is_none(), "checked panel is unclickable");
+        assert!(m.hit(D::QuickMenuPickerGroup(0), FormTarget::Option(0)).is_some(), "New Toolbar remains enabled");
+
+        m.sync([preference(PreferenceAction::CloseQuickMenuPicker)]);
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: custom_id })]);
+        let desktop_add = m.hit(D::QuickMenuTabs, FormTarget::Activate).unwrap();
+        let built = m.host.build_scene([1400.0, 900.0], 1.0, Some(false), m.t + 1);
+        let sizes_card = built.scene.display_list.commands.iter().filter_map(|c| match c {
+            ctk_scene::DrawCmd::QuadSdf { rect, .. } => {
+                let r = c.world_bounds(&built.scene.transforms);
+                (r.height > 250.0 && r.width > three_col_w * 1.8 && (r.y - desktop_add.y).abs() < 2.0).then_some(*rect)
+            }
+            _ => None,
+        }).next();
+        assert!(sizes_card.is_some(), "single-tab desktop card is wide beside Add Tab");
+
+        let mut phone = Mounted::open(Platform::Android, [390.0, 844.0], false);
+        phone.sync([quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } })]);
+        phone.sync([preference(PreferenceAction::CancelShortcut)]);
+        let phone_add = phone.hit(D::QuickMenuTabs, FormTarget::Activate).unwrap();
+        assert!((phone_add.height - 64.0).abs() < 1.0, "phone single-tab Add Tab is 64px tall: {phone_add:?}");
+        assert!(phone_add.width > 300.0, "phone single-tab Add Tab is full width: {phone_add:?}");
     }
 
     fn tab_key(shift: bool) -> ctk::text_edit::KeyPress {
@@ -813,5 +1336,477 @@ mod tests {
         );
         assert!(!clicked.consumed, "disabled offscreen form control must ignore Click");
         assert!(clicked.into_ui_actions().next().is_none());
+    }
+
+    #[test]
+    fn quick_menu_tab_quick_second_drop_before_ack_keeps_both_moves() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        let initial: Vec<_> = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.iter().map(|t| t.key).collect();
+        assert_eq!(initial.len(), 5);
+        let [a, b, c, d, e] = [initial[0], initial[1], initial[2], initial[3], initial[4]];
+
+        let r0 = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(STARTER_QUICK_MENU_ID, a))).unwrap();
+        let r2 = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(STARTER_QUICK_MENU_ID, c))).unwrap();
+        let p0 = [r0.x + r0.width * 0.5, r0.y + r0.height * 0.4];
+        let p2 = [r2.x + r2.width * 0.5, r2.y + r2.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, p2, vp, m.t);
+        m.t += 16_000_000;
+        let first_actions: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, p2, vp, m.t).into_ui_actions().collect();
+        assert_eq!(
+            first_actions,
+            [quick_menu(QuickMenuAction::ReorderTabs { menu: STARTER_QUICK_MENU_ID, order: vec![b, c, a, d, e] })]
+        );
+
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let c_rect = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(STARTER_QUICK_MENU_ID, c))).unwrap();
+        let b_rect = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(STARTER_QUICK_MENU_ID, b))).unwrap();
+        let pc = [c_rect.x + c_rect.width * 0.5, c_rect.y + c_rect.height * 0.4];
+        let pb = [b_rect.x + b_rect.width * 0.5, b_rect.y + b_rect.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, pc, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, pb, vp, m.t);
+        m.t += 16_000_000;
+        let second_actions: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, pb, vp, m.t).into_ui_actions().collect();
+        assert_eq!(
+            second_actions,
+            [quick_menu(QuickMenuAction::ReorderTabs { menu: STARTER_QUICK_MENU_ID, order: vec![c, b, a, d, e] })]
+        );
+
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        let a_rect = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(STARTER_QUICK_MENU_ID, a))).unwrap();
+        let slot0_rect = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(STARTER_QUICK_MENU_ID, c))).unwrap();
+        let pa = [a_rect.x + a_rect.width * 0.5, a_rect.y + a_rect.height * 0.4];
+        let pslot0 = [slot0_rect.x + slot0_rect.width * 0.5, slot0_rect.y + slot0_rect.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, pa, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, pslot0, vp, m.t);
+        m.t += 16_000_000;
+        let third_actions: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, pslot0, vp, m.t).into_ui_actions().collect();
+        assert_eq!(
+            third_actions,
+            [quick_menu(QuickMenuAction::ReorderTabs { menu: STARTER_QUICK_MENU_ID, order: vec![a, c, b, d, e] })]
+        );
+    }
+
+    #[test]
+    fn quick_menu_tab_drag_ends_cleanly_when_other_tab_disappears_or_grid_unmounts() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } }),
+            preference(PreferenceAction::CancelShortcut),
+        ]);
+        let menu_id = m.session.preferences().unwrap().quick_menus.detail.unwrap().id;
+        m.sync([
+            quick_menu(QuickMenuAction::AddTab { menu: menu_id, tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Brushes } }),
+        ]);
+        let r0 = m.tab_card(0).unwrap();
+        let r1 = m.tab_card(1).unwrap();
+        let p0 = [r0.x + r0.width * 0.5, r0.y + r0.height * 0.4];
+        let p1 = [r1.x + r1.width * 0.5, r1.y + r1.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, p1, vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(m.host.has_pointer_capture());
+
+        m.session.dispatch(quick_menu(QuickMenuAction::RemoveTab { menu: menu_id, panel: layer_ui::Panel::Brushes })).unwrap();
+        m.t += 16_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+
+        m.t += 16_000_000;
+        let up_actions: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, p1, vp, m.t).into_ui_actions().collect();
+        assert!(up_actions.is_empty());
+        assert!(!m.host.has_pointer_capture(), "releasing after peer tab disappears must release capture");
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(!m.host.has_active_drag(), "card must not stay lifted after peer disappears");
+    }
+
+    #[test]
+    fn quick_menu_tab_drop_over_header_cancels_without_reordering_hidden_tab() {
+        let vp = [1200.0, 420.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        for panel in [layer_ui::Panel::Sizes, layer_ui::Panel::Brushes, layer_ui::Panel::Navigator, layer_ui::Panel::Histogram] {
+            m.session.dispatch(quick_menu(QuickMenuAction::AddTab {
+                menu: STARTER_QUICK_MENU_ID,
+                tab: layer_ui::QuickMenuNewTab::Panel { panel },
+            })).unwrap();
+        }
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        let (scroll_key, binding) = content_scroll(&m.host);
+        let center = [binding.viewport_rect.x + binding.viewport_rect.width * 0.5, binding.viewport_rect.y + binding.viewport_rect.height * 0.5];
+        m.t += 16_000_000;
+        let _ = m.host.scroll_event(center, [0.0, 260.0], m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(m.host.scroll_offset(scroll_key) > 150.0);
+
+        let visible_card = (3..7).find_map(|i| {
+            let r = m.tab_card(i)?;
+            (r.y >= binding.viewport_rect.y && r.y + 40.0 < binding.viewport_rect.max_y()).then_some(r)
+        }).expect("visible scrolled tab card");
+        let start = [visible_card.x + visible_card.width * 0.5, visible_card.y + 30.0];
+        let over_header = [start[0], (binding.viewport_rect.y - 24.0).max(4.0)];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, over_header, vp, m.t);
+        m.t += 16_000_000;
+        let actions: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, over_header, vp, m.t).into_ui_actions().collect();
+        assert!(actions.is_empty(), "dropping over the header must cancel without reordering hidden tabs: {actions:?}");
+    }
+
+    #[test]
+    fn quick_menu_screen_reader_and_keyboard_focus_rings() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.host.set_accessibility_active(true);
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+
+        let tree = m.host.build_accessibility_tree();
+        let node_of = |item: D, target: FormTarget| -> accesskit::Node {
+            let id = OverlayPart::Form(FormPart { item, target }).node().unwrap();
+            tree.nodes.iter().find(|(n, _)| *n == id).map(|(_, node)| node.clone())
+                .unwrap_or_else(|| panic!("missing a11y node for {item:?} {target:?}"))
+        };
+        assert!(!node_of(D::QuickMenuOpeners, FormTarget::Option(0)).label().unwrap_or("").is_empty());
+        assert!(!node_of(D::QuickMenuOpeners, FormTarget::Toggle(0)).label().unwrap_or("").is_empty());
+        assert!(!node_of(D::QuickMenuOpeners, FormTarget::Activate).label().unwrap_or("").is_empty());
+        let grip0_target = FormTarget::CardGrip(m.tab_id(0));
+        assert!(!node_of(D::QuickMenuTabs, grip0_target).label().unwrap_or("").is_empty());
+        assert!(!node_of(D::QuickMenuTabs, FormTarget::Action(0)).label().unwrap_or("").is_empty());
+        assert!(!node_of(D::QuickMenuTabs, FormTarget::Toggle(0)).label().unwrap_or("").is_empty());
+        assert!(!node_of(D::QuickMenuTabs, FormTarget::Activate).label().unwrap_or("").is_empty());
+        assert!(!node_of(D::QuickMenuDelete, FormTarget::Option(0)).label().unwrap_or("").is_empty());
+
+        let targets = [
+            OverlayPart::Form(FormPart { item: D::QuickMenuOpeners, target: FormTarget::Option(0) }).node().unwrap(),
+            OverlayPart::Form(FormPart { item: D::QuickMenuOpeners, target: FormTarget::Toggle(0) }).node().unwrap(),
+            OverlayPart::Form(FormPart { item: D::QuickMenuTabs, target: grip0_target }).node().unwrap(),
+            OverlayPart::Form(FormPart { item: D::QuickMenuTabs, target: FormTarget::Action(0) }).node().unwrap(),
+            OverlayPart::Form(FormPart { item: D::QuickMenuDelete, target: FormTarget::Option(0) }).node().unwrap(),
+        ];
+        for target_node in targets {
+            m.host.set_focused_a11y_node_keyboard(Some(target_node));
+            m.t += 16_000_000;
+            let frame = m.host.build_scene(vp, 1.0, Some(false), m.t);
+            let has_focus_ring = frame.scene.display_list.commands.iter().any(|cmd| {
+                matches!(cmd, ctk_scene::DrawCmd::StrokeQuad { width, .. } if (*width - 2.0).abs() < 0.2)
+            });
+            assert!(has_focus_ring, "focused node {target_node:?} must draw a visible focus ring");
+        }
+
+        m.sync([preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None })]);
+        let listen_tree = m.host.build_accessibility_tree();
+        let label_id = OverlayPart::Form(FormPart { item: D::QuickMenuOpenerBox, target: FormTarget::Label }).node().unwrap();
+        let prompt_node = listen_tree.nodes.iter().find(|(n, _)| *n == label_id).map(|(_, n)| n).expect("listen prompt a11y node");
+        assert!(prompt_node.label().is_some_and(|l| !l.is_empty()));
+
+        let _ = m.session.input(key_input("y", true)).unwrap();
+        let _ = m.session.input(key_input("y", false)).unwrap();
+        m.sync([]);
+        let dup_tree = m.host.build_accessibility_tree();
+        let dup_node = dup_tree.nodes.iter().find(|(n, _)| *n == label_id).map(|(_, n)| n).expect("already-opens a11y node");
+        assert!(dup_node.label().is_some_and(|l| l.contains("already opens")));
+
+        let tap_click = m.click(D::QuickMenuOpenerTaps, FormTarget::Option(0));
+        m.sync(tap_click);
+        let conflict_tree = m.host.build_accessibility_tree();
+        let conflict_node = conflict_tree.nodes.iter().find(|(n, _)| *n == label_id).map(|(_, n)| n).expect("conflict a11y node");
+        assert!(conflict_node.label().is_some_and(|l| l.contains("Now")));
+        assert!(conflict_node.description().is_some_and(|d| !d.is_empty()));
+        let cancel_id = OverlayPart::Form(FormPart { item: D::QuickMenuOpenerBox, target: FormTarget::Action(0) }).node().unwrap();
+        let replace_id = OverlayPart::Form(FormPart { item: D::QuickMenuOpenerBox, target: FormTarget::Action(1) }).node().unwrap();
+        assert!(conflict_tree.nodes.iter().any(|(n, node)| *n == cancel_id && node.label().is_some_and(|l| !l.is_empty())));
+        assert!(conflict_tree.nodes.iter().any(|(n, node)| *n == replace_id && node.label().is_some_and(|l| !l.is_empty())));
+        m.host.set_focused_a11y_node_keyboard(Some(cancel_id));
+        m.t += 16_000_000;
+        let cancel_frame = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(cancel_frame.scene.display_list.commands.iter().any(|cmd| {
+            matches!(cmd, ctk_scene::DrawCmd::StrokeQuad { width, .. } if (*width - 2.0).abs() < 0.2)
+        }));
+    }
+
+    #[test]
+    fn quick_menu_highlight_fires_again_after_reopening_preferences() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        let accent = layer_ui_kit::CapyTheme::light_default().palette.accent.0;
+        let has_highlight_tint = |cmds: &[ctk_scene::DrawCmd]| {
+            cmds.iter().any(|cmd| {
+                matches!(cmd, ctk_scene::DrawCmd::QuadSdf { fill, shape: ctk_scene::ShapeKind::Squircle, .. }
+                    if (fill[0] - accent[0]).abs() < 0.05
+                        && (fill[1] - accent[1]).abs() < 0.05
+                        && (fill[2] - accent[2]).abs() < 0.05
+                        && fill[3] > 0.08 && fill[3] <= 0.17)
+            })
+        };
+
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        m.sync([preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None })]);
+        let _ = m.session.input(key_input("f6", true)).unwrap();
+        let _ = m.session.input(key_input("f6", false)).unwrap();
+        m.t += 16_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let first_frame = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(has_highlight_tint(&first_frame.scene.display_list.commands), "first highlight must paint");
+
+        m.sync([UiAction::CloseSettings]);
+        m.sync([UiAction::OpenSettings { page: SettingsPage::QuickMenus }]);
+        m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+        m.sync([preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None })]);
+        let _ = m.session.input(key_input("f7", true)).unwrap();
+        let _ = m.session.input(key_input("f7", false)).unwrap();
+        m.t += 16_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let second_frame = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert!(has_highlight_tint(&second_frame.scene.display_list.commands), "highlight must fire again after Preferences is reopened");
+    }
+
+    #[test]
+    fn quick_menu_dimmed_picture_cards_fade_under_one_veil() {
+        use ctk_scene::DrawCmd;
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID }),
+            preference(PreferenceAction::OpenQuickMenuPicker { menu: Some(STARTER_QUICK_MENU_ID) }),
+        ]);
+        let built = m.host.build_scene(vp, 1.0, Some(false), m.t + 1);
+        let commands = &built.scene.display_list.commands;
+        let bounds = |c: &DrawCmd| c.world_bounds(&built.scene.transforms);
+        let theme = layer_ui_kit::CapyTheme::light_default();
+        let veil = theme.with_opaque_panels().palette.panel_opaque.with_alpha(1.0 - theme.metrics.form.disabled_opacity).0;
+        let veiled_strokes = commands.iter().enumerate().filter(|(at, c)| matches!(c, DrawCmd::Polyline { .. })
+            && commands[*at..].iter().any(|over| matches!(over, DrawCmd::QuadSdf { fill, .. } if *fill == veil)
+                && [[bounds(c).x, bounds(c).y], [bounds(c).max_x(), bounds(c).max_y()]].into_iter().all(|p| bounds(over).contains(p)))).count();
+        assert_eq!(veiled_strokes, 2, "both brush strokes of the added Tool Set card");
+    }
+
+    #[test]
+    fn quick_menu_already_assigned_finger_tap_is_disabled_and_dimmed() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.host.set_accessibility_active(true);
+        m.sync([
+            preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID }),
+            preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None }),
+        ]);
+        let pick = m.click(D::QuickMenuOpenerTaps, FormTarget::Option(0));
+        m.sync(pick);
+        let confirm = m.click(D::QuickMenuOpenerBox, FormTarget::Action(1));
+        m.sync(confirm);
+
+        m.sync([preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None })]);
+        assert!(m.hit(D::QuickMenuOpenerTaps, FormTarget::Option(0)).is_none(), "assigned finger tap must not be clickable");
+        assert!(m.hit(D::QuickMenuOpenerTaps, FormTarget::Option(1)).is_some(), "unassigned finger tap remains clickable");
+        let tree = m.host.build_accessibility_tree();
+        let tap0 = OverlayPart::Form(FormPart { item: D::QuickMenuOpenerTaps, target: FormTarget::Option(0) }).node().unwrap();
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tap0).expect("disabled tap in a11y tree");
+        assert!(node.is_disabled(), "assigned finger tap must be disabled in a11y tree");
+        assert!(!node.supports_action(accesskit::Action::Click));
+    }
+
+    #[test]
+    fn quick_menu_tab_drop_after_another_tab_disappears_reorders_remaining_tabs() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } }),
+            preference(PreferenceAction::CancelShortcut),
+        ]);
+        let menu_id = m.session.preferences().unwrap().quick_menus.detail.unwrap().id;
+        m.sync([
+            quick_menu(QuickMenuAction::AddTab { menu: menu_id, tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Brushes } }),
+            quick_menu(QuickMenuAction::AddTab { menu: menu_id, tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Color } }),
+        ]);
+        let a_rect = m.tab_card(0).unwrap();
+        let b_rect = m.tab_card(1).unwrap();
+        let pa = [a_rect.x + a_rect.width * 0.5, a_rect.y + a_rect.height * 0.4];
+        let pb = [b_rect.x + b_rect.width * 0.5, b_rect.y + b_rect.height * 0.4];
+
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, pa, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, [pa[0] + 18.0, pa[1]], vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+
+        m.session.dispatch(quick_menu(QuickMenuAction::RemoveTab { menu: menu_id, panel: layer_ui::Panel::Brushes })).unwrap();
+        m.t += 16_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, pb, vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 16_000_000;
+        let dropped: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, pb, vp, m.t).into_ui_actions().collect();
+        assert_eq!(
+            dropped,
+            [quick_menu(QuickMenuAction::ReorderTabs {
+                menu: menu_id,
+                order: vec![
+                    QuickMenuTabKey::Panel { panel: layer_ui::Panel::Color },
+                    QuickMenuTabKey::Panel { panel: layer_ui::Panel::Sizes },
+                ],
+            })]
+        );
+        m.sync(dropped);
+        m.sync([
+            preference(PreferenceAction::CloseQuickMenu),
+            preference(PreferenceAction::EditQuickMenu { menu: menu_id }),
+        ]);
+        let keys: Vec<_> = m.session.preferences().unwrap().quick_menus.detail.unwrap().tabs.iter().map(|t| t.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                QuickMenuTabKey::Panel { panel: layer_ui::Panel::Color },
+                QuickMenuTabKey::Panel { panel: layer_ui::Panel::Sizes },
+            ]
+        );
+    }
+
+    #[test]
+    fn quick_menu_second_pickup_hold_lifts_same_card_after_confirmation_repaints() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } }),
+            preference(PreferenceAction::CancelShortcut),
+        ]);
+        let menu_id = m.session.preferences().unwrap().quick_menus.detail.unwrap().id;
+        m.sync([
+            quick_menu(QuickMenuAction::AddTab { menu: menu_id, tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Brushes } }),
+            quick_menu(QuickMenuAction::AddTab { menu: menu_id, tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Color } }),
+        ]);
+        let a = QuickMenuTabKey::Panel { panel: layer_ui::Panel::Sizes };
+        let b = QuickMenuTabKey::Panel { panel: layer_ui::Panel::Brushes };
+        let c = QuickMenuTabKey::Panel { panel: layer_ui::Panel::Color };
+
+        let slot0 = m.tab_card(0).unwrap();
+        let slot1 = m.tab_card(1).unwrap();
+        let slot2 = m.tab_card(2).unwrap();
+        let p0 = [slot0.x + slot0.width * 0.5, slot0.y + slot0.height * 0.4];
+        let p1 = [slot1.x + slot1.width * 0.5, slot1.y + slot1.height * 0.4];
+        let p2 = [slot2.x + slot2.width * 0.5, slot2.y + slot2.height * 0.4];
+
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, vp, m.t);
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Move, PointerButton::Primary, p2, vp, m.t);
+        m.t += 16_000_000;
+        let first_drop: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, p2, vp, m.t).into_ui_actions().collect();
+        assert_eq!(first_drop, [quick_menu(QuickMenuAction::ReorderTabs { menu: menu_id, order: vec![b, c, a] })]);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 400_000_000;
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+
+        let a_now = m.hit(D::QuickMenuTabs, FormTarget::Card(tab_card_id(menu_id, a))).unwrap();
+        let pa_now = [a_now.x + a_now.width * 0.5, a_now.y + a_now.height * 0.4];
+        m.t += 16_000_000;
+        let _ = m.host.touch_event(1, ContactPhase::Down, pa_now, vp, m.t);
+        let _ = m.host.next_timer_ns().expect("hold timer armed");
+        m.t += 600_000_000;
+        let _ = m.host.tick_timers(m.t);
+
+        for action in first_drop {
+            m.session.dispatch(action).unwrap();
+        }
+        m.t += 16_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+
+        m.t += 16_000_000;
+        let _ = m.host.touch_event(1, ContactPhase::Move, p1, vp, m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        m.t += 16_000_000;
+        let second_drop: Vec<_> = m.host.touch_event(1, ContactPhase::Up, p1, vp, m.t).into_ui_actions().collect();
+        assert_eq!(second_drop, [quick_menu(QuickMenuAction::ReorderTabs { menu: menu_id, order: vec![b, a, c] })]);
+    }
+
+    #[test]
+    fn quick_menu_right_click_in_focused_search_field_records_while_listening_and_opens_menu_otherwise() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } }),
+            preference(PreferenceAction::ToggleSearch { open: true }),
+        ]);
+        let field = m.hit(D::Search, FormTarget::Field).expect("sidebar search field");
+        let pt = [field.x + field.width * 0.5, field.y + field.height * 0.5];
+        m.t += 16_000_000;
+        let _ = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, vp, m.t);
+        let _ = m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, vp, m.t + 1);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t + 2);
+
+        m.t += 16_000_000;
+        let sec = ctk::SecondaryClickEvent {
+            source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+            pos: pt,
+            modifiers: ctk::KeyModifiers::default(),
+            now_ns: m.t,
+        };
+        let while_listening = m.host.secondary_click_for_scene(sec, 0, None);
+        assert!(m.host.active_menu_popup().is_none(), "no text context menu while listening");
+        let actions: Vec<_> = while_listening.into_ui_actions().collect();
+        assert_eq!(
+            actions,
+            [preference(PreferenceAction::RecordShortcut {
+                chord: layer_ui::KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, layer_ui::Modifiers::default()),
+            })]
+        );
+
+        m.sync([preference(PreferenceAction::CancelShortcut)]);
+        m.t += 16_000_000;
+        let sec2 = ctk::SecondaryClickEvent { now_ns: m.t, ..sec };
+        let _ = m.host.secondary_click_for_scene(sec2, 0, None);
+        assert!(m.host.active_menu_popup().is_some(), "text context menu opens when not listening");
+    }
+
+    #[test]
+    fn quick_menu_escape_closes_conflict_while_right_button_held_and_later_release_does_nothing() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } }),
+        ]);
+        let box_rect = m.hit(D::QuickMenuOpenerTaps, FormTarget::Option(0)).expect("opener page");
+        let pt = [box_rect.x + 20.0, box_rect.y - 60.0];
+
+        m.t += 16_000_000;
+        let down: Vec<_> = m.host.pointer_event(ContactPhase::Down, PointerButton::Secondary, pt, vp, m.t).into_ui_actions().collect();
+        assert!(!down.is_empty());
+        m.sync(down);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.is_some());
+        assert!(m.host.has_pointer_capture());
+
+        m.t += 16_000_000;
+        let esc = m.host.key_event(&escape_key(), m.t);
+        assert!(!esc.consumed, "Escape must reach the listening session instead of cancelling the held right button");
+        assert!(m.host.has_pointer_capture(), "ctk keeps the secondary press until release");
+        let _ = m.session.input(key_input("escape", true)).unwrap();
+        let _ = m.session.input(key_input("escape", false)).unwrap();
+        m.sync([]);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none(), "conflict page closed on Escape");
+
+        m.t += 16_000_000;
+        let up: Vec<_> = m.host.pointer_event(ContactPhase::Up, PointerButton::Secondary, pt, vp, m.t).into_ui_actions().collect();
+        assert!(!m.host.has_pointer_capture(), "secondary release clears capture");
+        m.sync(up);
+        assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none());
+        assert!(m.session.state().customization.quick_menu.is_none(), "late release does not open a quick menu");
     }
 }

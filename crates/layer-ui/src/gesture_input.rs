@@ -202,12 +202,42 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn pen_button(&mut self, button: PenButton, pressed: bool, reply: &mut InputReply) -> Result<(), String> {
         let trigger = button.trigger();
         if !pressed {
+            let was_suppressed = self.release_suppressed_input(trigger);
             self.quick_menu_release_pen(button);
+            if was_suppressed {
+                reply.handled = true;
+                return Ok(());
+            }
             if self.interaction.navigation.as_ref().map(|(token, _)| token.as_str()) == Some(trigger) {
                 self.interaction.navigation = None;
                 reply.handled = true;
             }
             reply.handled |= self.release_hold(trigger);
+            return Ok(());
+        }
+        if let Some(menu) = self.state.preferences.quick_menu_capture_id()
+            && self.state.settings_open
+        {
+            reply.handled = true;
+            if self.input_suppressed(trigger) {
+                return Ok(());
+            }
+            if crate::shortcut_page::triggers(self.state.platform).any(|t| t.id == trigger) {
+                let change = self.capture_pressed_input(
+                    Some(trigger),
+                    PreferenceAction::PickQuickMenuOpener {
+                        menu,
+                        opener: QuickMenuOpener::Gesture { trigger: trigger.into() },
+                    },
+                )?;
+                reply.change = reply.change.merged(change);
+            } else {
+                self.suppress_input(trigger);
+            }
+            return Ok(());
+        }
+        if self.input_suppressed(trigger) {
+            reply.handled = true;
             return Ok(());
         }
         if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some() {

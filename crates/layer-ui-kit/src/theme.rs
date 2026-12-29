@@ -1607,6 +1607,7 @@ pub enum CapyButton {
     WindowClose,
     PaneHeader,
     ColorStrip,
+    CardAction,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -2164,6 +2165,7 @@ impl ButtonCatalog for CapyTheme {
         let (hover_a, press_a) = match class {
             CapyButton::Header | CapyButton::PaneHeader => (0.10, 0.16),
             CapyButton::Standard => (FLAT_BUTTON_TINT[0], FLAT_BUTTON_TINT[1]),
+            CapyButton::CardAction => (0.05, 0.11),
             _ => (0.08, 0.16),
         };
         match class {
@@ -2286,6 +2288,12 @@ impl ButtonCatalog for CapyTheme {
                 s.fill = if sel || pre { c.alert_controls[2] } else if hov { c.alert_controls[1] } else { c.settings };
                 (s.shape, s.radius) = (ShapeKind::Squircle, m.radius.surface);
                 set_fg(&mut s, c.view_foreground);
+            }
+            CapyButton::CardAction => {
+                s.fill = alpha_over(c.panel_opaque, c.text, if c.dark { 0.09 } else { 0.05 });
+                s.pill = false;
+                s.text = TypeStyle { size: 14.0, line_height: 18.0, weight: 600.0 };
+                s.pad_x = m.spacing.md;
             }
             CapyButton::Raised | CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response => {
                 s.fill = match class {

@@ -158,11 +158,11 @@ shortcut-three-finger-tap = Ketuk tiga jari
 
 shortcut-four-finger-tap = Ketuk empat jari
 
-shortcut-lower-side-button = Tombol samping bawah
+shortcut-lower-side-button = Tombol pena 1
 
-shortcut-upper-side-button = Tombol samping atas
+shortcut-upper-side-button = Tombol pena 2
 
-shortcut-third-side-button = Tombol samping ketiga
+shortcut-third-side-button = Tombol pena 3
 
 shortcut-list-and = { $rest } dan { $last }
 

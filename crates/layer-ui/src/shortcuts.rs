@@ -642,6 +642,31 @@ impl ShortcutCaptureIcon {
     }
 }
 impl ShortcutCapture {
+    pub(crate) fn listening(id: String, label: String, prompt: String) -> Self {
+        Self {
+            id,
+            label,
+            chord: None,
+            shortcut: prompt,
+            keys: Vec::new(),
+            conflict: None,
+            error: None,
+            existing: false,
+            notice: String::new(),
+        }
+    }
+    pub(crate) fn reset_listening(&mut self, prompt: String) {
+        self.chord = None;
+        self.keys.clear();
+        self.conflict = None;
+        self.error = None;
+        self.existing = false;
+        self.notice.clear();
+        self.shortcut = prompt;
+    }
+    pub fn accepts_secondary_click(&self) -> bool {
+        self.id == MODIFIER_CAPTURE || crate::parse_quick_menu_action_id(&self.id).is_some()
+    }
     pub fn confirm_message(&self) -> crate::MessageId {
         match (self.existing, self.conflict.is_some()) {
             (true, _) => crate::MessageId::NATIVE_SHORTCUTS_OPEN,

@@ -991,6 +991,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn state(&self) -> &UiState {
         &self.state
     }
+    pub(crate) fn close_settings(&mut self) {
+        self.state.settings_open = false;
+        self.state.preferences.close();
+    }
     pub fn color_edit_context(&self) -> ColorEditContext {
         let mask = self.selection_masks.target();
         let colors = if mask.is_some() { &self.selection_masks.colors } else { &self.state.colors };
@@ -1704,13 +1708,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             let scale = self.quick_menu_scale();
             let logical = [position[0] / scale, position[1] / scale];
             match *phase {
+                ContactPhase::Down
+                    if self.state.settings_open
+                        && self.state.preferences.capture.as_ref().is_some_and(ShortcutCapture::accepts_secondary_click) =>
+                {
+                    let chord = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, self.interaction.modifiers);
+                    reply.change = reply.change.merged(self.capture_pressed_input(
+                        Some(crate::shortcuts::RIGHT_MOUSE_BUTTON),
+                        PreferenceAction::RecordShortcut { chord },
+                    )?);
+                    reply.handled = true;
+                    *button = PointerButton::Other;
+                }
                 ContactPhase::Down => {
                     let allowed = !self.state.settings_open
                         && !self.interaction.facts.popup_open
                         && self.state.command_search.is_none()
                         && self.interaction.pointer.is_none()
                         && !self.stroke_contact_held()
-                        && self.interaction.secondary_pointer.is_none();
+                        && self.interaction.secondary_pointer.is_none()
+                        && !self.input_suppressed(crate::shortcuts::RIGHT_MOUSE_BUTTON);
                     let effective = if allowed {
                         let name = crate::shortcuts::RIGHT_MOUSE_BUTTON.to_string();
                         if !self.interaction.pressed.contains(&name) {
@@ -1765,7 +1782,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .map_or(PointerButton::Other, |(_, effective)| effective);
                 }
                 ContactPhase::Up | ContactPhase::Cancel => {
+                    let was_suppressed = self.release_suppressed_input(crate::shortcuts::RIGHT_MOUSE_BUTTON);
                     if let Some(track) = self.quick_menu.right_click.take_if(|t| t.id == *id)
+                        && !was_suppressed
                         && *phase == ContactPhase::Up
                         && !track.moved
                         && !self.interaction.pointer.is_some_and(|p| p.navigation.is_some_and(|n| n.dragged))
@@ -1780,6 +1799,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         *button = effective;
                         secondary_release = true;
                     } else {
+                        if was_suppressed {
+                            reply.handled = true;
+                        }
                         *button = PointerButton::Other;
                     }
                 }
@@ -1795,6 +1817,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match input {
             UiInput::CursorLeave => {
+                self.clear_pen_button_suppression();
                 let preview = self.state.color_picker.preview.is_some();
                 self.cursor_input(None);
                 reply.change = self.changed(if preview { regions::COLOR_PREVIEW } else { 0 }, true);
@@ -2013,6 +2036,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     _ => {}
                 }
                 reply.change = self.apply_modifiers(next_modifiers)?;
+                let key_norm = shortcut_key(&key, latin.as_deref()).to_ascii_lowercase();
+                let name = KeyChord::new(&key_norm, Modifiers::default()).key;
+                if pressed && self.state.preferences.capture.is_none() && self.input_suppressed(&name) {
+                    reply.handled = true;
+                    return Ok(reply);
+                }
                 // Native editors/IMEs own their text. Elsewhere in settings,
                 // printable keys start search with the original case intact.
                 if pressed
@@ -2035,8 +2064,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return Ok(reply);
                     }
                 }
-                let key = shortcut_key(&key, latin.as_deref()).to_ascii_lowercase();
-                let name = KeyChord::new(&key, Modifiers::default()).key;
+                let key = key_norm;
                 let hold_allowed = !editing
                     && divider.is_none()
                     && !self.state.settings_open
@@ -2046,12 +2074,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.interaction.pressed.push(name.clone());
                 } else if !pressed {
                     self.interaction.pressed.retain(|k| *k != name);
+                    let was_suppressed = self.release_suppressed_input(&name);
                     self.quick_menu_release_key(&name);
                     reply.change = reply.change.merged(self.release_navigation(&name)?);
                     reply.change = reply.change.merged(self.release_spring(&name));
                     let (change, changed) = self.sync_modifier_keys(hold_allowed)?;
                     reply.change = reply.change.merged(change);
-                    reply.handled |= changed;
+                    reply.handled |= changed || was_suppressed;
                 }
                 if hold_allowed && !self.quick_menu_is_open() && self.navigation_key(&key, pressed, &mut reply)? { return Ok(reply); }
                 let nudges = hold_allowed
@@ -2105,14 +2134,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if pressed {
                     if self.state.preferences.capture.is_some() {
                         if !repeat {
-                            self.state.preferences.record(
-                                &self.state.settings,
-                                KeyChord::new(&key, modifiers),
-                                self.state.platform,
-                                &self.state.localization,
-                            );
+                            let chord = KeyChord::new(&key, modifiers);
+                            let suppress = (!KeyChord::modifier(&chord.key)
+                                || chord.key == "escape"
+                                || self.state.preferences.capture.as_ref().is_some_and(|c| c.id == crate::shortcuts::MODIFIER_CAPTURE))
+                                .then_some(name.as_str());
+                            let change = self.capture_pressed_input(suppress, PreferenceAction::RecordShortcut { chord })?;
+                            reply.change = reply.change.merged(change);
                         }
-                        reply.change = reply.change.merged(self.changed(regions::SETTINGS, false));
                         reply.handled = true;
                         return Ok(reply);
                     }
@@ -2354,6 +2383,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reply.change = self.release_keys()?;
             }
             UiInput::Blur => {
+                self.interaction.capture_suppressed.clear();
                 self.quick_menu_clear_pointer();
                 self.quick_menu_cancel_hold();
                 let qm_cancel = self.quick_menu_cancel_interaction();
@@ -6234,6 +6264,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.request(HostRequestKind::ImportKeymap)?;
                 (HOST, false)
             }
+            UiAction::Preferences {
+                action: PreferenceAction::CaptureButton { chord, pressed },
+            } => {
+                if !pressed {
+                    self.release_suppressed_input(&chord.key);
+                    return Ok(UiChange { revision: self.state.revision, ..Default::default() });
+                }
+                if !self.state.settings_open
+                    || !self.state.preferences.capture.as_ref().is_some_and(ShortcutCapture::accepts_secondary_click)
+                {
+                    return Ok(UiChange { revision: self.state.revision, ..Default::default() });
+                }
+                let token = chord.key.clone();
+                return Ok(self.capture_pressed_input(Some(&token), PreferenceAction::RecordShortcut { chord })?);
+            }
             UiAction::Preferences { action } => {
                 if !self.state.settings_open
                     && !matches!(
@@ -6374,8 +6419,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::QuickMenu { action } => return self.quick_menu_action(action),
             UiAction::CloseSettings => {
-                self.state.settings_open = false;
-                self.state.preferences = PreferencesState::default();
+                self.close_settings();
                 (SETTINGS, false)
             }
         };
@@ -8393,8 +8437,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     0
                 };
                 if self.tilt_calibration.editor.source().is_some() {self.tilt_action(TiltCalibrationAction::Panel{action:PressureCalibrationAction::Cancel});}
-                self.state.settings_open = false;
-                self.state.preferences = PreferencesState::default();
+                self.close_settings();
                 self.pressure_calibration.open(crate::next_dialog_id(), &self.state.settings.pressure_curve);
                 self.refresh_pressure_calibration();
                 Ok((SETTINGS | PRESSURE_CALIBRATION | TILT_CALIBRATION | closed, false))

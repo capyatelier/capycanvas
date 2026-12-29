@@ -185,6 +185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.navigation_tap = false;
         self.interaction.keys.clear();
         self.interaction.pressed.clear();
+        self.interaction.capture_suppressed.retain(|k| k.starts_with("pen.button."));
         self.interaction.secondary_pointer = None;
         let mut change = self.apply_modifiers(Modifiers::default())?;
         let (mod_change, _) = self.sync_modifier_keys(false)?;
@@ -202,6 +203,37 @@ impl<R: CanvasRenderer> UiSession<R> {
             change = change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
         }
         Ok(change)
+    }
+
+    pub(super) fn suppress_input(&mut self, token: &str) {
+        if !self.interaction.capture_suppressed.iter().any(|k| k == token) {
+            self.interaction.capture_suppressed.push(token.to_owned());
+        }
+    }
+
+    pub(super) fn release_suppressed_input(&mut self, token: &str) -> bool {
+        let before = self.interaction.capture_suppressed.len();
+        self.interaction.capture_suppressed.retain(|k| k != token);
+        self.interaction.capture_suppressed.len() != before
+    }
+
+    pub(super) fn input_suppressed(&self, token: &str) -> bool {
+        self.interaction.capture_suppressed.iter().any(|k| k == token)
+    }
+
+    pub(super) fn clear_pen_button_suppression(&mut self) {
+        self.interaction.capture_suppressed.retain(|k| !k.starts_with("pen.button."));
+    }
+
+    pub(super) fn capture_pressed_input(
+        &mut self,
+        token: Option<&str>,
+        action: PreferenceAction,
+    ) -> Result<UiChange, String> {
+        if let Some(token) = token {
+            self.suppress_input(token);
+        }
+        self.dispatch(UiAction::Preferences { action })
     }
 
     /// Put the modifier keys that are fully held into effect; more specific
@@ -241,7 +273,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             Vec::new()
         };
         self.interaction.suppressed.retain(|token| active.iter().any(|(_, t, _)| t == token));
-        active.retain(|(_, token, _)| !self.interaction.suppressed.contains(token));
+        active.retain(|(keys, token, _)| {
+            !self.interaction.suppressed.contains(token)
+                && !keys.iter().any(|k| self.interaction.capture_suppressed.contains(k))
+        });
         let snapshot = active.clone();
         active.retain(|(keys, _, _)| {
             !snapshot.iter().any(|(other, _, _)| other.len() > keys.len() && keys.iter().all(|k| other.contains(k)))

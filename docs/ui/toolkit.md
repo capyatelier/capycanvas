@@ -13,7 +13,7 @@ top of them.
 
 | Layer | Crate | Responsibility |
 | --- | --- | --- |
-| Toolkit | `ctk` | Components, layout, hit testing, focus, the accessibility tree, animation, overlays, text editing, pointer and gesture dispatch. Forbids `unsafe`. |
+| Toolkit | `ctk` | Components, layout, hit testing, focus, the accessibility tree, animation, overlays, text editing, grid reorder (`grid_reorder::{Arrangement, GridDrag, GridHit, slide_rect}`), pointer and gesture dispatch. Forbids `unsafe`. |
 | | `ctk-scene` | Windowless scene model: geometry (`Radii::capsule`, `Radii::inset`, `PopupOutline::radii`, re-exported `display_geometry::CornerCurve`), properties, damage and cursors. |
 | | `ctk-render` | The `wgpu` renderer for scenes: compositor, layer cache, text, icons and path masks. |
 | | `ctk-runtime` | The traits a shell implements, the input router, lifecycle, frame pacing, IME and platform services. |

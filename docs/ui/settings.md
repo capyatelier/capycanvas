@@ -315,10 +315,10 @@ classes. Bluetooth support alone does not make a device compatible.
 
 The Touch page maps finger taps and Pen & Mouse maps pen side buttons to the same
 shortcut definitions, and the Quick Menus page manages each quick menu's tabs and
-openers (keys, right-click, pen side buttons and finger taps). By default a two-finger tap undoes, a three-finger tap redoes, and the pen's lower
-side button samples color while held, while the starter quick menu opens with Y, right-click
-(except in Clip Studio Paint Style) and the pen's upper side button. Four-finger taps and the third
-side button on Linux do nothing until chosen. An unbound side button stays with the tablet driver and the host's
+openers (keys, right-click, pen buttons and finger taps). By default a two-finger tap undoes, a three-finger tap redoes, and Pen button 1
+samples color while held, while the starter quick menu (**Essentials**) opens with Y, right-click
+(except in Clip Studio Paint Style) and Pen button 2. Four-finger taps and Pen button 3
+on Linux do nothing until chosen. An unbound pen button stays with the tablet driver and the host's
 previous behavior. Tap overrides are stored under `gestures`, keyed by trigger ID.
 An empty value turns off a default. Quick menus are stored in `quick_menus` and each menu's last tab in `quick_menu_tabs`.
 
@@ -405,10 +405,10 @@ Side-button presses and releases arrive as `pen_button` input, never as pen
 samples. They use the same hold lifecycle as held keys. A button pressed during
 a stroke changes the tool only after the stroke ends, and blur releases it.
 Linux reports the Wayland tablet tool's `BTN_STYLUS`, `BTN_STYLUS2` and
-`BTN_STYLUS3` as the lower, upper and third buttons. Windows reports the Windows
-Ink barrel button as the lower button, in hover and in contact, and has no upper
-button, so Windows lists only the lower one. The Web, Android and Apple clients
-deliver no side buttons. Each client with a pen reports its eraser end as the Eraser
+`BTN_STYLUS3` as Pen button 1, 2 and 3. Windows reports the Windows
+Ink barrel button as Pen button 1, in hover and in contact, and has no second
+button, so Windows lists only Pen button 1. Android, macOS and Web report Pen
+button 1 and 2, and iPadOS delivers no side buttons yet. Each client with a pen reports its eraser end as the Eraser
 tool: Wayland's eraser tool type on Linux, `PEN_FLAG_ERASER` and
 `PEN_FLAG_INVERTED` on Windows, Android's eraser tool type, pointer `buttons`
 bit 32 on Web and `NSPointingDeviceType.eraser` in the ctk Apple client.

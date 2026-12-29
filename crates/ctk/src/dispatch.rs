@@ -88,6 +88,12 @@ pub enum PointerPhase {
     Leave,
 }
 
+impl PointerPhase {
+    pub const fn ends_contact(self) -> bool {
+        matches!(self, Self::Up | Self::Cancel | Self::Leave)
+    }
+}
+
 impl From<contact_gestures::Phase> for PointerPhase {
     fn from(phase: contact_gestures::Phase) -> Self {
         use contact_gestures::Phase as P;
@@ -626,6 +632,18 @@ pub fn button_pointer_update<I>(event: &PointerEvent, on_click: impl FnOnce() ->
     }
 }
 
+pub fn press_hold_update<I>(
+    event: &PointerEvent,
+    on_down: impl FnOnce() -> Update<I>,
+    on_end: impl FnOnce() -> Update<I>,
+) -> Update<I> {
+    match event.phase {
+        PointerPhase::Down => on_down(),
+        PointerPhase::Move => Update::consumed(),
+        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => on_end().with_release(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureCursorPolicy { PressedTarget, UnderPointer, Fixed(CursorIcon) }
 
@@ -970,6 +988,15 @@ impl<K> InputDispatcher<K> {
             .find_map(|lane| self.captures[lane.index()].as_ref().map(|c| c.owner.clone()))
     }
 
+    pub fn captured_primary_owner(&self) -> Option<K>
+    where
+        K: Clone,
+    {
+        ContactLane::PRIORITY
+            .into_iter()
+            .find_map(|lane| self.captures[lane.index()].as_ref().filter(|c| !c.source.is_secondary()).map(|c| c.owner.clone()))
+    }
+
     pub(crate) fn captured_owner_in(&self, lane: ContactLane) -> Option<K>
     where
         K: Clone,
@@ -1112,17 +1139,16 @@ impl<K> InputDispatcher<K> {
         &mut self,
         event: &PointerEvent,
         hit_owner: Option<K>,
+        allow_secondary: bool,
         mut route_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where K: Clone {
         let lane = ContactLane::of(event.source);
         match event.phase {
             PointerPhase::Down => {
-                if matches!(
-                    event.source,
-                    PointerSource::Mouse { button }
-                        if !matches!(button, MouseButton::Primary | MouseButton::Middle)
-                ) {
+                if matches!(event.source, PointerSource::Mouse { button: MouseButton::Other })
+                    || (event.source.is_secondary() && (!allow_secondary || self.captures[lane.index()].is_some()))
+                {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 if event.source.is_touch() && self.captures[lane.index()].is_some() {

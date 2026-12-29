@@ -29,7 +29,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 
     let down_a = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [800.0, 600.0], 1_000_000);
     let (r1, tr1) = disp.dispatch_pointer::<&str>(
-        &down_a, Some(Owner::PanelA),
+        &down_a, Some(Owner::PanelA), false,
         |owner, ev| {
             assert_eq!(owner, Owner::PanelA);
             assert_eq!(ev.phase, PointerPhase::Down);
@@ -44,7 +44,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let second_touch =
         PointerEvent::touch(2, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 2_000_000);
     let (r_ignored, tr_ign) = disp.dispatch_pointer::<&str>(
-        &second_touch, Some(Owner::PanelB),
+        &second_touch, Some(Owner::PanelB), false,
         |_, _| panic!("secondary touch must not steal active touch capture"),
     );
     assert!(!r_ignored.consumed);
@@ -54,7 +54,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let second_up =
         PointerEvent::touch(2, PointerPhase::Up, [200.0, 20.0], [800.0, 600.0], 2_500_000);
     let (r_up2, tr_up2) = disp.dispatch_pointer::<&str>(
-        &second_up, None,
+        &second_up, None, false,
         |_, _| panic!("second finger Up must not reach active touch owner"),
     );
     assert!(!r_up2.consumed);
@@ -64,7 +64,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let cancel_a =
         PointerEvent::touch(1, PointerPhase::Cancel, [30.0, 20.0], [800.0, 600.0], 3_000_000);
     let (_, tr_c) = disp.dispatch_pointer::<&str>(
-        &cancel_a, None,
+        &cancel_a, None, false,
         |owner, ev| {
             cancelled.push((owner, ev.phase, ev.source));
             Update::consumed()
@@ -79,7 +79,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 
     let down_b = PointerEvent::touch(3, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 4_000_000);
     let (r_b, _) = disp.dispatch_pointer::<&str>(
-        &down_b, Some(Owner::PanelB),
+        &down_b, Some(Owner::PanelB), false,
         |owner, _| {
             assert_eq!(owner, Owner::PanelB);
             Update::consumed().with_capture()
@@ -90,7 +90,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 
     let leave = PointerEvent::touch(3, PointerPhase::Leave, [0.0, 0.0], [800.0, 600.0], 5_000_000);
     let _ = disp.dispatch_pointer::<&str>(
-        &leave, None,
+        &leave, None, false,
         |owner, ev| {
             cancelled.push((owner, ev.phase, ev.source));
             Update::ignored()
@@ -110,7 +110,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         6_000_000,
     );
     let _ = disp.dispatch_pointer::<&str>(
-        &down_mouse, Some(Owner::PanelA),
+        &down_mouse, Some(Owner::PanelA), false,
         |_, _| Update::consumed().with_capture(),
     );
     assert!(disp.has_capture());
@@ -123,7 +123,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         6_500_000,
     );
     let (_, tr_mid) = disp.dispatch_pointer::<&str>(
-        &middle_up, None,
+        &middle_up, None, false,
         |_, _| panic!("middle mouse Up must not terminate primary mouse capture"),
     );
     assert_eq!(tr_mid, crate::CaptureTransition::Unchanged);
@@ -5675,6 +5675,7 @@ fn fixed_capture_cursor_policy_applies_to_hovering_sources_only() {
     let (_, tr) = disp.dispatch_pointer(
         &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [100.0, 100.0], 0),
         Some(ToyKey::Button),
+        false,
         |_, _| Update::<()>::consumed().with_capture_cursor(CursorIcon::Grabbing),
     );
     assert_eq!(tr, crate::CaptureTransition::Started(mouse, crate::CaptureCursorPolicy::Fixed(CursorIcon::Grabbing)));
@@ -8555,4 +8556,169 @@ fn paint_ctx_offscreen_keeps_focus_and_a11y_without_drawing_hits_or_changing_tra
     assert!(a11y_ids.contains(&vis_node));
     assert!(a11y_ids.contains(&near_node));
     assert!(a11y_ids.contains(&far_node));
+}
+
+#[test]
+fn secondary_press_capture_tracks_until_up_or_cancel_without_setting_contact() {
+    use crate::{ComponentInput, KeyModifiers, SceneAssembly, WindowShell};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ev {
+        Down(MouseButton),
+        Move(MouseButton),
+        Up(MouseButton),
+        Cancel(MouseButton),
+        SecondaryClick,
+    }
+
+    struct SecComp;
+    impl Component for SecComp {
+        type Key = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = bool;
+        type Target = u8;
+        type Msg = Ev;
+        fn key(&self) -> u8 { 1 }
+        fn takes_secondary_press(ctx: &bool, target: &u8) -> bool { *ctx && *target == 1 }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            out.hit(Rect::new(0.0, 0.0, 100.0, 100.0), 1);
+        }
+        fn handle(&mut self, _: &mut bool, _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Ev> {
+            match input {
+                ComponentInput::Pointer(ev, _) => {
+                    let PointerSource::Mouse { button } = ev.source else { return Update::ignored() };
+                    match ev.phase {
+                        PointerPhase::Down => Update::intent(Ev::Down(button)).with_capture(),
+                        PointerPhase::Move => Update::intent(Ev::Move(button)),
+                        PointerPhase::Up => Update::intent(Ev::Up(button)).with_release(),
+                        PointerPhase::Cancel | PointerPhase::Leave => Update::intent(Ev::Cancel(button)).with_release(),
+                    }
+                }
+                ComponentInput::SecondaryClick(_) => Update::intent(Ev::SecondaryClick),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [100.0, 100.0];
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(SecComp);
+    let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(1, 1, [1; 3], ctk_scene::CornerCurve::SQUIRCLE);
+
+    let down = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 10),
+        |_, _, _, _, _| false, |_, _| false,
+    );
+    assert!(down.intents_vec().is_empty() && !comps.has_capture());
+
+    let down = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 20),
+        |_, _, _, _, _| false, |_, _| true,
+    );
+    assert_eq!(down.intents_vec(), [Ev::Down(MouseButton::Secondary)]);
+    assert!(comps.has_capture());
+    assert_eq!(comps.captured_owner(), Some(1));
+    assert_eq!(comps.captured_primary_owner(), None);
+    assert!(comps.takes_secondary_click(&false, PointerSource::Mouse { button: MouseButton::Secondary }, &1));
+    assert_eq!(comps.contact(), None);
+
+    let dup_sec = crate::dispatch_secondary_click(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        crate::SecondaryClickEvent { source: PointerSource::Mouse { button: MouseButton::Secondary }, pos: [50.0, 50.0], modifiers: KeyModifiers::default(), now_ns: 21 },
+        |_| false, |_, _| true,
+    );
+    assert!(dup_sec.consumed && dup_sec.intents_vec().is_empty());
+
+    let mv = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Move, [60.0, 60.0], vp, 30),
+        |_, _, _, _, _| false, |_, _| false,
+    );
+    assert_eq!(mv.intents_vec(), [Ev::Move(MouseButton::Secondary)]);
+
+    let up = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Up, [60.0, 60.0], vp, 40),
+        |_, _, _, _, _| false, |_, _| false,
+    );
+    assert_eq!(up.intents_vec(), [Ev::Up(MouseButton::Secondary)]);
+    assert!(!comps.has_capture());
+    assert!(!comps.takes_secondary_click(&false, PointerSource::Mouse { button: MouseButton::Secondary }, &1));
+    assert!(comps.takes_secondary_click(&true, PointerSource::Mouse { button: MouseButton::Secondary }, &1));
+
+    let _ = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 50),
+        |_, _, _, _, _| false, |_, _| true,
+    );
+    assert_eq!(comps.captured_primary_owner(), Some(1));
+    let sec_during_primary = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 60),
+        |_, _, _, _, _| false, |_, _| true,
+    );
+    assert!(sec_during_primary.intents_vec().is_empty());
+    let primary_up = crate::dispatch_pointer_event(
+        &mut comps, &assembly.hits, &mut shell, &[],
+        PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 70),
+        |_, _, _, _, _| false, |_, _| true,
+    );
+    assert_eq!(primary_up.intents_vec(), [Ev::Up(MouseButton::Primary)]);
+}
+
+#[test]
+fn hold_pickup_lifts_drag_without_delivering_long_press() {
+    use crate::{ComponentInput, GestureOffers, LeafOffers, SceneAssembly, TooltipCatalog, WindowShell};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ev { LongPress, Lifted, Moved, Up }
+
+    struct PickupComp;
+    impl Component for PickupComp {
+        type Key = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = u8;
+        type Msg = Ev;
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            (GestureOffers::TAP | GestureOffers::HOLD_PICKUP).into()
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            out.hit(Rect::new(0.0, 0.0, 120.0, 120.0), 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Ev> {
+            match input {
+                ComponentInput::LongPress(_) => Update::intent(Ev::LongPress),
+                ComponentInput::Pointer(ev, _) => match ev.phase {
+                    PointerPhase::Down if crate::Pickup::Hold.lifts(ev) => Update::intent(Ev::Lifted).with_capture(),
+                    PointerPhase::Move => Update::intent(Ev::Moved),
+                    PointerPhase::Up => Update::intent(Ev::Up).with_release(),
+                    _ => Update::ignored(),
+                },
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [120.0, 120.0];
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(PickupComp);
+    let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(1, 1, [1; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let tip = crate::DefaultTheme::dark().tooltip_style(crate::DefaultClass, crate::SurfaceTone::Opaque);
+
+    let touch = |phase, pos, t| PointerEvent::touch(1, phase, pos, vp, t).with_device_ns(t);
+    let _ = crate::dispatch_pointer_event(&mut comps, &assembly.hits, &mut shell, &[], touch(PointerPhase::Down, [40.0, 40.0], 10_000_000), |_, _, _, _, _| false, |_, _| ());
+    let tick = crate::dispatch_timers(&mut comps, &mut shell, 10_000_000 + crate::LONG_PRESS_NS + 10_000_000, &tip, |_| ());
+    assert!(tick.intents_vec().is_empty(), "pickup hold must not emit LongPress");
+
+    let mv = crate::dispatch_pointer_event(&mut comps, &assembly.hits, &mut shell, &[], touch(PointerPhase::Move, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 30_000_000), |_, _, _, _, _| false, |_, _| ());
+    assert_eq!(mv.intents_vec(), [Ev::Lifted, Ev::Moved]);
+
+    let up = crate::dispatch_pointer_event(&mut comps, &assembly.hits, &mut shell, &[], touch(PointerPhase::Up, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 50_000_000), |_, _, _, _, _| false, |_, _| ());
+    assert_eq!(up.intents_vec(), [Ev::Up]);
 }

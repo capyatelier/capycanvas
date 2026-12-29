@@ -15,6 +15,46 @@ use crate::widget::ScrollBinding;
 
 const LANDING_NS: u64 = MotionTokens::DEFAULT.row_shift.as_nanos() as u64;
 
+pub fn locate_visible_slot<K: Copy + Eq + Hash>(
+    visible: Rect,
+    pos: [f32; 2],
+    count: usize,
+    slot_at: impl FnOnce([f32; 2]) -> Option<usize>,
+    arr: &Arrangement<K>,
+) -> GridHit<K, ()> {
+    if !visible.contains(pos) {
+        return GridHit::Outside;
+    }
+    match slot_at(pos) {
+        None => GridHit::Keep,
+        Some(slot) if slot >= count => GridHit::Before(None),
+        Some(slot) => GridHit::Before(arr.before_for_slot(slot)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn locate_grid<K: Copy + Eq + Hash>(
+    grid: &crate::Grid,
+    bounds: Rect,
+    viewport: Rect,
+    count: usize,
+    has_trailing: bool,
+    pos: [f32; 2],
+    scroll_y: f32,
+    arr: &Arrangement<K>,
+) -> GridHit<K, ()> {
+    let screen = bounds.translate(0.0, -scroll_y);
+    let visible = if viewport.is_empty() { screen } else { screen.intersect(viewport) };
+    let total = count + usize::from(has_trailing);
+    locate_visible_slot(
+        visible,
+        pos,
+        count,
+        |p| grid.slot_at(bounds.width, [p[0] - bounds.x, p[1] - (bounds.y - scroll_y)], total),
+        arr,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arrangement<K> {
     rest: Vec<K>,
@@ -1379,5 +1419,39 @@ mod tests {
             let _ = drag.slot_at(&keys, slot);
         }
         assert_eq!(OPS.with(Cell::get), 0, "visible slot lookup does zero key comparisons");
+    }
+
+    #[test]
+    fn locate_grid_rejects_points_outside_visible_viewport_and_maps_slots_and_trailing() {
+        let grid = crate::Grid::responsive_clamped(320.0, 1.0, 3, 3, 10.0, 100.0).gap(10.0, 10.0);
+        let bounds = Rect::new(20.0, 50.0, 320.0, grid.height(7));
+        let viewport = Rect::new(20.0, 120.0, 320.0, 220.0);
+        let keys = [1u64, 2, 3, 4, 5, 6];
+        let arr = Arrangement::lift(&keys, vec![4], 4).unwrap();
+        let scroll_y = 110.0;
+
+        let hidden_row0 = [70.0, 80.0];
+        assert_eq!(
+            locate_grid(&grid, bounds, viewport, keys.len(), true, hidden_row0, scroll_y, &arr),
+            GridHit::Outside
+        );
+
+        let visible_slot3 = [70.0, 140.0];
+        assert_eq!(
+            locate_grid(&grid, bounds, viewport, keys.len(), true, visible_slot3, scroll_y, &arr),
+            GridHit::Before(arr.before_for_slot(3))
+        );
+
+        let gutter = [125.0, 140.0];
+        assert_eq!(
+            locate_grid(&grid, bounds, viewport, keys.len(), true, gutter, scroll_y, &arr),
+            GridHit::Keep
+        );
+
+        let trailing_slot6 = [70.0, 210.0];
+        assert_eq!(
+            locate_grid(&grid, bounds, viewport, keys.len(), true, trailing_slot6, scroll_y, &arr),
+            GridHit::Before(None)
+        );
     }
 }

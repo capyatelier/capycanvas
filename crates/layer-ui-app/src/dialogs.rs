@@ -48,7 +48,7 @@ pub enum DialogItem {
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture, EditorGestures,
-    QuickMenuList, QuickMenuNew, QuickMenuRestoreStarter, QuickMenuOpener(u8), QuickMenuAddOpener, QuickMenuOpenerChoices, QuickMenuTabs, QuickMenuAddTab, QuickMenuDelete,
+    QuickMenuList, QuickMenuNew, QuickMenuPickerGroup(u8), QuickMenuOpeners, QuickMenuOpenerBox, QuickMenuOpenerTaps, QuickMenuTabs, QuickMenuDelete,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorPick, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -238,9 +238,9 @@ impl<'a> OpenDialog<'a> {
                 Some(_) => 1,
             },
             Self::Preferences(view) => {
-                let about_depth = view.navigation.about.len().saturating_sub(1) as u8;
-                if about_depth > 0 {
-                    about_depth + u8::from(single_pane && view.page_requested)
+                let extra = view.navigation.about.len().max(view.navigation.quick_menus.len()).saturating_sub(1) as u8;
+                if extra > 0 {
+                    extra + u8::from(single_pane && view.page_requested)
                 } else {
                     u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage)
                 }
@@ -262,6 +262,8 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => ctk::hash_key(("preferences", (!view.showing_results).then_some(view.page), self.subpage(single_pane), view.showing_results,
                 shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some(),
                 view.quick_menus.detail.as_ref().map(|d| d.id),
+                view.quick_menus.picker.as_ref().map(|p| p.mode),
+                view.quick_menus.opener_page.as_ref().map(|o| o.menu),
                 view.credits.is_some(), view.credits.as_ref().and_then(|c| c.detail.as_ref()).map(|d| (d.section, d.index)))),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.id, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
@@ -375,7 +377,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
         if let Self::Preferences(view) = self
             && quick_menus::shown(view)
-            && view.quick_menus.detail.as_ref().is_some_and(|d| d.adding_opener)
+            && view.quick_menus.opener_page.is_some()
         {
             return Some(preference(PreferenceAction::CancelShortcut));
         }
@@ -596,7 +598,7 @@ impl<'a> OpenDialog<'a> {
             }
             (Self::Preferences(view), item, target) if let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
             (Self::Preferences(view), item, target) if let Some(activation) = credits::activate(view, item, target) => Some(activation),
-            (Self::Preferences(view), item, target) if let Some(activation) = quick_menus::activate(view, item, target, snapshot) => Some(activation),
+            (Self::Preferences(view), item, target) if let Some(activation) = quick_menus::activate(view, item, target) => Some(activation),
             (Self::Preferences(view), D::Search, T::Activate) => Some(Activation::Action(preference(PreferenceAction::ToggleSearch { open: !view.searching }))),
             (Self::Preferences(view), D::Pages, T::Option(index)) => Some(Activation::Action(preference(PreferenceAction::Page { page: view.pages.get(index)?.id }))),
             (Self::Preferences(view), D::Results, T::Option(index)) => Some(Activation::Action(preference(view.search_results.get(index)?.action.clone()))),
@@ -820,7 +822,13 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn reorderable(&self, item: DialogItem) -> Option<usize> {
         match self {
             Self::Workspace(view) => workspace::reorderable(view, item).then_some(view.rows.len()),
-            Self::Preferences(view) => quick_menus::reorderable(view, item),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn card_keys(&self, item: DialogItem) -> Option<Vec<u64>> {
+        match self {
+            Self::Preferences(view) => quick_menus::card_keys(view, item),
             _ => None,
         }
     }
@@ -828,7 +836,13 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn reorder(&self, from: usize, to: usize) -> Option<UiAction> {
         match self {
             Self::Workspace(view) => workspace::reorder(view, from, to),
-            Self::Preferences(view) => quick_menus::reorder(view, from, to),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn reorder_cards(&self, item: DialogItem, order: &[u64]) -> Option<UiAction> {
+        match self {
+            Self::Preferences(view) => quick_menus::reorder_cards(view, item, order),
             _ => None,
         }
     }
@@ -856,8 +870,8 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn page(
-        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal, copied: Option<CopyTarget>,
+        &self, (snap, fields): (&'a UiSnapshot, &'a FormHost<DialogItem>), labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
+        (pool, scrollbars): (&'a StableTransformPool<PropertyTarget>, &'a ctk::ScrollbarReveal), (copied, open_menu): (Option<CopyTarget>, Option<DialogItem>),
     ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
         let single_pane = presentation.single_pane();
         let (intent, title, natural, side, form) = match *self {
@@ -881,12 +895,12 @@ impl<'a> OpenDialog<'a> {
                 };
                 let (side, form) = if single_pane && !subpage {
                     (search.map(|form| PageSidebar { kind: PaneKind::TopBar, title: "", start: None, bar: None, form }),
-                        if view.showing_results { preferences_form(view, fields, copied) } else { Form { blocks: vec![pages] } })
+                        if view.showing_results { preferences_form(snap, view, fields, copied, open_menu) } else { Form { blocks: vec![pages] } })
                 } else if single_pane {
-                    (None, preferences_form(view, fields, copied))
+                    (None, preferences_form(snap, view, fields, copied, open_menu))
                 } else {
                     (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(search_toggle(view)), bar: search, form: Form { blocks: vec![pages] } }),
-                        preferences_form(view, fields, copied))
+                        preferences_form(snap, view, fields, copied, open_menu))
                 };
                 (view.dialog, title, layer_ui::PREFERENCES_DIALOG_SIZE, side, form)
             }
@@ -1069,8 +1083,8 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn pages(
-        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal, copied: Option<CopyTarget>,
+        &self, (snap, fields): (&'a UiSnapshot, &'a FormHost<DialogItem>), labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
+        (pool, scrollbars): (&'a StableTransformPool<PropertyTarget>, &'a ctk::ScrollbarReveal), state: (Option<CopyTarget>, Option<DialogItem>),
     ) -> Vec<PageDialog<'a, DialogItem, PropertyTarget>> {
         let prompt = match self {
             Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, scrollbars),
@@ -1079,7 +1093,7 @@ impl<'a> OpenDialog<'a> {
                 .or_else(|| shortcuts::import_prompt(view, fields, presentation, pool, scrollbars)),
             _ => None,
         };
-        self.page(fields, labels, presentation, pool, scrollbars, copied).into_iter().chain(prompt).collect()
+        self.page((snap, fields), labels, presentation, (pool, scrollbars), state).into_iter().chain(prompt).collect()
     }
 
     pub(crate) fn slider(&self, item: DialogItem) -> Option<(&'a NumericControl, f32)> {
@@ -1908,10 +1922,10 @@ fn preference_swatch_commit(view: &PreferencesView, id: layer_ui::PreferenceId, 
     Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Text(text.trim().to_owned()) }))
 }
 
-fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
-    if let Some(form) = shortcuts::form(view, fields) { return form; }
+fn preferences_form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>, open_menu: Option<DialogItem>) -> Form<'a, DialogItem> {
+    if let Some(form) = shortcuts::form(view, fields, open_menu) { return form; }
     if let Some(form) = credits::form(view, fields) { return form; }
-    if let Some(form) = quick_menus::form(view, fields) { return form; }
+    if let Some(form) = quick_menus::form(snap, view, fields, open_menu) { return form; }
     if view.showing_results {
         if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Lead(&view.no_results)] }; }
         return Form { blocks: vec![FormBlock::Destinations { id: DialogItem::Results, entries: view.search_results.iter()

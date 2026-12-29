@@ -198,6 +198,13 @@ impl Component for CapyComponent {
         let key = ctx.layout().parts.scroll_key(*hit)?;
         ctx.state_mut().scroll_view_mut(key)
     }
+    fn takes_secondary_press(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
+        ctx.layout().parts.with_overlay(*hit, |_| ()).is_some()
+            && ctx.snapshot()
+                .and_then(|s| s.preferences.as_ref().as_ref())
+                .and_then(|p| p.capture.as_ref())
+                .is_some_and(layer_ui::ShortcutCapture::accepts_secondary_click)
+    }
     fn drag_claims(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> ctk::GestureOffers {
         use ctk::GestureOffers as G;
         use layer_ui_kit::drag_roles as R;
@@ -857,6 +864,7 @@ impl CapyComponent {
             }
             (Self::Launch, _) => Update::consumed(),
             (Self::Popups | Self::PhoneScrim, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, hit_target, ev),
+            (Self::Popups, I::SecondaryClick(ev)) => crate::overlays::handle_popups_secondary(ctx, &ev),
             (Self::Popups, I::Key(key, phase)) => handle_popups_key(ctx, key, phase, ctx.now_ns()),
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
@@ -1222,7 +1230,7 @@ pub(crate) fn update_snapshot(
     if let Some(node) = crate::dialogs::search_focus(state.snapshot.as_deref(), &next, components.focused_node()) {
         components.focus_when_mounted(node);
     }
-    state.dialogs.acknowledge(next.acked_action_seq);
+    state.dialogs.acknowledge(next.acked_action_seq, now_ns, |item| dialog.and_then(|d| d.card_keys(item)));
     let was_brush_page = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref()).map(|v| v.page);
     let was_brush_open = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref())
         .is_some_and(|v| v.available || v.page == layer_ui::LibraryPage::Library);
