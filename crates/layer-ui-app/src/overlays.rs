@@ -371,7 +371,7 @@ pub(crate) fn build_phone_scrim(inputs: &mut crate::scene::BuildInputs<'_, '_>, 
             let mut parts = if notice_key.is_some() || workspace_key.is_some() {
                 let area = Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] };
                 mount_dialogs(out, ComponentKey::PhoneScrim, mount, loc.as_ref(), &theme, DialogView::<DialogItem, PropertyTarget> {
-                    area, viewport, presentation: DialogPresentation::Floating,
+                    area, viewport, presentation: DialogPresentation::Floating(area),
                     notice: notice_key.as_ref().map(|(notice, placement, transform)| NoticeToast { notice, placement: *placement, transform: *transform }),
                     error: None, workspace: workspace_key.as_ref().map(|(status, placement)| (status, *placement)),
                     search: None, alert: None, pages: Vec::new(), progress: None, transforms: &transforms,
@@ -504,7 +504,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                             loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
                             loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE),
                         );
-                        let pres = snap.dialog_presentation(DialogRole::Editor, viewport, Some(&phone));
+                        let pres = snap.dialog_presentation(DialogRole::Editor, viewport, Some(&phone), ctx.frame().dialog_visible);
                         if let Some(page) = dialog_model.pages(&state.dialogs, (&back, &cancel, &apply, &done), pres, &state.allocator, &scrollbars, copied).last() {
                             let dialog = layer_ui_kit::components::header::ids::page_dialog_node(0);
                             let policy = state.phone.sheet.policy(&phone, kind, state.phone.keyboard_focused);
@@ -554,7 +554,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
     let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
-    let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
+    let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, ctx.frame().dialog_visible, DialogRole::Alert));
+    let editor = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, ctx.frame().dialog_visible, DialogRole::Editor));
     let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
     let notice_placement = inputs.read(popup_notice_placement);
     let screen_notice = inputs.read_ref(move |ctx| {
@@ -572,7 +573,6 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let ctx = inputs.current_frame();
     let (frame, state) = (ctx.frame(), ctx.state());
     let phone = frame.resolved.and_then(|r| r.phone.as_ref());
-    let editor = presentation(frame.snapshot, frame.resolved, viewport, DialogRole::Editor);
     let (back, cancel, apply, done) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE));
     let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
@@ -812,11 +812,11 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
     })
 }
 
-pub(crate) fn presentation(snap: Option<&UiSnapshot>, resolved: Option<&layer_ui::ResolvedLayout>, viewport: [f32; 2], role: DialogRole) -> DialogPresentation {
+pub(crate) fn presentation(snap: Option<&UiSnapshot>, resolved: Option<&layer_ui::ResolvedLayout>, viewport: [f32; 2], visible: Bounds, role: DialogRole) -> DialogPresentation {
     let phone = resolved.and_then(|r| r.phone.as_ref());
     snap.map_or_else(
-        || layer_ui::dialog_presentation_for_phone(role, viewport, phone, Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] }),
-        |snap| snap.dialog_presentation(role, viewport, phone),
+        || layer_ui::dialog_presentation_for_phone(role, viewport, phone, visible),
+        |snap| snap.dialog_presentation(role, viewport, phone, visible),
     )
 }
 
@@ -825,11 +825,13 @@ pub(crate) fn shows_page(state: &HostState) -> bool {
 }
 
 fn single_pane(state: &HostState) -> bool {
-    presentation(state.snapshot.as_deref(), state.layout.resolved.as_deref(), state.last_viewport, DialogRole::Editor).single_pane()
+    let vp = state.last_viewport;
+    presentation(state.snapshot.as_deref(), state.layout.resolved.as_deref(), vp, Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] }, DialogRole::Editor).single_pane()
 }
 
 fn single_pane_in(ctx: &CapyEventCtx<'_>) -> bool {
-    presentation(ctx.snapshot(), ctx.hit_layout().resolved.as_deref(), ctx.state().last_viewport, DialogRole::Editor).single_pane()
+    let vp = ctx.state().last_viewport;
+    presentation(ctx.snapshot(), ctx.hit_layout().resolved.as_deref(), vp, Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] }, DialogRole::Editor).single_pane()
 }
 
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
@@ -1266,7 +1268,7 @@ fn build_phone_popup(
         }, missing)
     };
 
-    let alert_as_sheet = !matches!(view.presentation, layer_ui::DialogPresentation::Floating);
+    let alert_as_sheet = !view.presentation.is_floating();
 
     if alert_as_sheet && let Some(progress) = view.progress.take() {
         let overlay = out.begin_overlay();

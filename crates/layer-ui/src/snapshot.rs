@@ -415,13 +415,9 @@ impl UiSnapshot {
         role: crate::DialogRole,
         viewport: [f32; 2],
         phone: Option<&crate::PhoneLayout>,
+        visible: crate::Bounds,
     ) -> crate::DialogPresentation {
-        crate::dialog_presentation_for_phone(
-            role,
-            viewport,
-            phone,
-            crate::Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] },
-        )
+        crate::dialog_presentation_for_phone(role, viewport, phone, visible)
     }
 
     pub fn context_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {

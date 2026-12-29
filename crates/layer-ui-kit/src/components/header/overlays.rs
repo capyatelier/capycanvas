@@ -814,7 +814,7 @@ pub struct DialogView<'a, I = (), K = ()> {
 impl<I, K> DialogView<'_, I, K> {
     fn motion(&self, dialog: NodeId, presentation: DialogPresentation) -> DialogMotion {
         let present = match presentation {
-            DialogPresentation::Floating => ctk::Presented::Floating,
+            DialogPresentation::Floating(_) => ctk::Presented::Floating,
             DialogPresentation::Page(_) => ctk::Presented::Page,
             DialogPresentation::CanvasPanel(_) => ctk::Presented::BottomSheet,
         };
@@ -854,10 +854,22 @@ pub fn presented_frame(
     presentation: DialogPresentation, viewport: [f32; 2], width: f32, inset: f32, gap: f32,
     heights: impl FnOnce(f32) -> [f32; 3],
 ) -> DialogFrame {
+    presented_frame_aligned(presentation, viewport, width, inset, gap, DialogAlign::Center, heights)
+}
+
+fn presented_frame_aligned(
+    presentation: DialogPresentation, viewport: [f32; 2], width: f32, inset: f32, gap: f32, align: DialogAlign,
+    heights: impl FnOnce(f32) -> [f32; 3],
+) -> DialogFrame {
     let screen = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
     let frame = |area: Rect, width: f32, align| DialogFrame { area, width, align, inset, gap };
     match presentation {
-        DialogPresentation::Floating => frame(screen, width, DialogAlign::Center),
+        DialogPresentation::Floating(visible) => {
+            let natural = frame(screen, width, align);
+            let card = natural.layout(heights(natural.content_width())).card;
+            let fitted = bounds_to_rect(layer_ui::fit_floating_bounds(rect_to_bounds(card), viewport, visible));
+            if fitted == card { natural } else { frame(fitted, fitted.width, DialogAlign::Top) }
+        }
         DialogPresentation::Page(bounds) => frame(bounds_to_rect(bounds), bounds.width, DialogAlign::Fill),
         DialogPresentation::CanvasPanel(_) => {
             let natural = frame(screen, width, DialogAlign::Center);
@@ -872,9 +884,15 @@ pub fn presented_frame(
 
 fn page_frame(presentation: DialogPresentation, viewport: [f32; 2], natural: [f32; 2], inset: f32, gap: f32) -> DialogFrame {
     let area = match presentation {
-        DialogPresentation::Floating => {
+        DialogPresentation::Floating(visible) => {
             let [width, height] = [0, 1].map(|axis| layer_ui::floating_dialog_width(viewport[axis], natural[axis]));
-            Rect::new(((viewport[0] - width) * 0.5).round(), ((viewport[1] - height) * 0.5).round(), width, height)
+            let placed = Bounds {
+                x: ((viewport[0] - width) * 0.5).round(),
+                y: ((viewport[1] - height) * 0.5).round(),
+                width,
+                height,
+            };
+            bounds_to_rect(layer_ui::fit_floating_bounds(placed, viewport, visible))
         }
         DialogPresentation::Page(bounds) | DialogPresentation::CanvasPanel(bounds) => bounds_to_rect(bounds),
     };
@@ -884,7 +902,7 @@ fn page_frame(presentation: DialogPresentation, viewport: [f32; 2], natural: [f3
 fn alert_frame<I, K>(page: &PageDialog<'_, I, K>) -> Option<bool> {
     match (page.intent.role, page.intent.frame, page.presentation) {
         (layer_ui::DialogRole::CanvasPanel, _, _) => Some(false),
-        (_, layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating | DialogPresentation::CanvasPanel(_)) => Some(prefer_wide),
+        (_, layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating(_) | DialogPresentation::CanvasPanel(_)) => Some(prefer_wide),
         _ => None,
     }
 }
@@ -894,7 +912,7 @@ struct PageChrome { plain: bool, header: f32, pad: [f32; 3], title: f32, footer_
 impl PageChrome {
     fn of<I, K>(page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> Self {
         let f = &theme.metrics.form;
-        let plain = page.intent.frame == layer_ui::DialogFrame::Plain && page.presentation == DialogPresentation::Floating;
+        let plain = page.intent.frame == layer_ui::DialogFrame::Plain && page.presentation.is_floating();
         let margin = if page.style == FormStyle::Preferences { f.page_margin } else { f.sheet_margin };
         let title = if plain && !page.title.is_empty() { page_title_style(theme).line_height + f.page_title_gap } else { 0.0 };
         let footer_top = if page.intent.frame == layer_ui::DialogFrame::Plain { theme.metrics.spacing.separator + f.footer_rule_pad } else { f.footer_pad[0] };
@@ -919,7 +937,7 @@ fn page_title_style(theme: &CapyTheme) -> TypeStyle { theme.metrics.typography.t
 
 fn page_header_height<I, K>(page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> f32 {
     let f = &theme.metrics.form;
-    let header = if page.presentation == DialogPresentation::Floating { 2.0 * (f.nav_row_margin + f.nav_row_pad + theme.metrics.icon.md * 0.5) } else { f.header_height };
+    let header = if page.presentation.is_floating() { 2.0 * (f.nav_row_margin + f.nav_row_pad + theme.metrics.icon.md * 0.5) } else { f.header_height };
     if page.subtitle.is_some_and(|s| !s.is_empty()) { header.max(54.0) } else { header }
 }
 
@@ -1077,10 +1095,10 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         let [message, _, footer] = content.heights(out, &style, width, child);
         [message, page.form.height(out, theme, width, page.style), footer]
     };
-    let presentation = if sheet { page.presentation } else { DialogPresentation::Floating };
+    let presentation = page.presentation;
     let width = if sheet { alert.width.min(theme.metrics.form.sheet_width) } else { alert.width };
-    let mut frame = presented_frame(presentation, viewport, width, spacing.inset, 0.0, heights);
-    if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
+    let align = if sheet && presentation.is_floating() { ctk::DialogAlign::Bottom } else { DialogAlign::Center };
+    let frame = presented_frame_aligned(presentation, viewport, width, spacing.inset, 0.0, align, heights);
     let layout = frame.layout(heights(frame.content_width()));
     let travel = (viewport[1] - layout.card.y).max(1.0);
     let pull = page.stack.map(|(_, swipe)| swipe).filter(|_| sheet).and_then(|swipe| {
@@ -1334,25 +1352,35 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
                 &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
             buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
         }
-        let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
+        let content = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
         let [top, side, bottom] = chrome.pad;
         let width = match page.style {
-            FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
-            FormStyle::Sheet | FormStyle::ToolSheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel | FormStyle::BrushColumn => (body.width - side * 2.0).max(0.0),
+            FormStyle::Preferences => layer_ui::preferences_content_width(content.width, 0.0),
+            FormStyle::Sheet | FormStyle::ToolSheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel | FormStyle::BrushColumn => (content.width - side * 2.0).max(0.0),
         };
-        let heading = Rect::new(body.x + ((body.width - width) * 0.5).floor(), body.y + top, width, chrome.title);
-        let column = Rect::new(heading.x, heading.max_y(), width, body.height);
-        let height = page.form.height(ctx, theme, width, page.style) + top + chrome.title + bottom;
+        let heading = Rect::new(content.x + ((content.width - width) * 0.5).floor(), content.y + top, width, chrome.title);
+        let (body, form_top) = if chrome.title > 0.0 {
+            let y = heading.max_y().min(content.max_y());
+            (Rect::new(content.x, y, content.width, (content.max_y() - y).max(0.0)), 0.0)
+        } else {
+            (content, top)
+        };
+        let column = Rect::new(heading.x, body.y + form_top, width, body.height);
+        let height = page.form.height(ctx, theme, width, page.style) + form_top + bottom;
         let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: body, content_height: height,
             scrollbars: page.scrollbars };
-        page.page.paint_in(ctx, style, body, still, |ctx| page.scroll.paint(ctx, theme, area, target, |ctx, _| {
+        page.page.paint_in(ctx, style, content, still, |ctx| {
             if chrome.title > 0.0 {
                 let title = page_title_style(theme);
-                ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
+                ctx.with_clip(content, Radii::ZERO, |ctx| {
+                    ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
+                });
             }
-            page.form.paint(ctx, theme, column, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
-        }));
+            page.scroll.paint(ctx, theme, area, target, |ctx, _| {
+                page.form.paint(ctx, theme, column, page.style,
+                    &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
+            });
+        });
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
             let sep = theme.metrics.spacing.separator;
             ctx.declare(Rect::new(body.x, body.y, body.width, sep))
@@ -2225,7 +2253,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 const PHONE_SEARCH_ROW_GAP: f32 = 2.0;
 
 enum SearchHostMode {
-    Floating { viewport: [f32; 2], placed: Rect, transform: TransformId },
+    Floating { viewport: [f32; 2], visible: Bounds, placed: Rect, transform: TransformId },
     Embedded { viewport: [f32; 2], rect: Rect, compact_rows: bool, retiring: bool },
 }
 
@@ -2243,7 +2271,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
     let search = paint.view;
     let dialog_theme;
     let (theme, viewport, frame, transform, row_gap) = match mode {
-        SearchHostMode::Floating { viewport, placed, transform } => {
+        SearchHostMode::Floating { viewport, placed, transform, .. } => {
             dialog_theme = theme.for_drawer(Some(layer_ui::DrawerScale::ONE));
             let d = &dialog_theme.metrics.drawer;
             let frame = DialogFrame { area: placed, width: placed.width, align: DialogAlign::Top, inset: d.padding, gap: d.set_row_gap };
@@ -2322,12 +2350,19 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
             result_prefix: "command-result-",
         },
     };
-    if matches!(mode, SearchHostMode::Floating { .. }) {
+    if let SearchHostMode::Floating { visible, .. } = mode {
         let (area, margin) = (dialog.frame.area, theme.metrics.drawer.padding);
         dialog.frame.area.height = (area.height - margin).max(0.0);
         let lift = dialog.layout_for(out, theme, layer_ui::COMMAND_SEARCH_RESULT_LIMIT, 1).body_overflow
             .min(area.y - COMMAND_SEARCH_STYLE.top_min as f32).max(0.0);
         dialog.frame.area = Rect::new(area.x, area.y - lift, area.width, (area.height - margin).max(0.0) + lift);
+        let card = dialog.layout(out, theme).card;
+        let reserve = dialog.layout_for(out, theme, if show_results { layer_ui::COMMAND_SEARCH_RESULT_LIMIT } else { 0 }, 1).card;
+        let natural = Rect::new(card.x, card.y, card.width, card.height.max(reserve.height));
+        let fitted = bounds_to_rect(layer_ui::fit_floating_bounds(rect_to_bounds(natural), viewport, visible));
+        if fitted != natural {
+            dialog.frame.area = fitted;
+        }
     }
     let mut make_result = |index: usize| {
         let cmd = &search.results[index];
@@ -2374,6 +2409,7 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K: Clone + E
         theme,
         SearchHostMode::Floating {
             viewport: view.viewport,
+            visible: view.presentation.visible(),
             placed,
             transform: (view.transforms)(a11y::COMMAND_BAR_NODE_ID),
         },
@@ -3270,7 +3306,7 @@ mod tests {
             comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                 let page = PageDialog {
                     intent: layer_ui::DialogIntent::editor(None),
-                    presentation: layer_ui::DialogPresentation::Floating,
+                    presentation: layer_ui::DialogPresentation::Floating(layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] }),
                     class: CapyDialog::Modal,
                     name: "Settings",
                     title: "General",
@@ -3315,7 +3351,7 @@ mod tests {
                     DialogView {
                         area: layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] },
                         viewport: vp,
-                        presentation: layer_ui::DialogPresentation::Floating,
+                        presentation: layer_ui::DialogPresentation::Floating(layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] }),
                         notice: None,
                         error: None,
                         workspace: None,
@@ -3439,5 +3475,31 @@ mod tests {
             assert_eq!(has_close_part, expect_close);
             assert_eq!(has_close_icon, expect_close);
         }
+    }
+
+    #[test]
+    fn presented_frame_lifts_and_shrinks_floating_dialogs_above_keyboard() {
+        let vp = [1210.0, 834.0];
+        let full = layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] };
+        let visible = layer_ui::Bounds { x: 0.0, y: 24.0, width: vp[0], height: vp[1] - 24.0 - 428.0 };
+
+        let short = [60.0, 0.0, 60.0];
+        let f_full = presented_frame(layer_ui::DialogPresentation::Floating(full), vp, 360.0, 24.0, 0.0, |_| short);
+        let l_full = f_full.layout(short);
+        assert_eq!(l_full.card.y, ((vp[1] - l_full.card.height) * 0.5).round());
+
+        let f_kb = presented_frame(layer_ui::DialogPresentation::Floating(visible), vp, 360.0, 24.0, 0.0, |_| short);
+        let l_kb = f_kb.layout(short);
+        assert_eq!(l_kb.card.height, l_full.card.height);
+        assert_eq!(l_kb.card.max_y(), 394.0);
+
+        let tall = [60.0, 420.0, 60.0];
+        let f_tall = presented_frame(layer_ui::DialogPresentation::Floating(visible), vp, 360.0, 24.0, 0.0, |_| tall);
+        let l_tall = f_tall.layout(tall);
+        assert_eq!(l_tall.card.y, 24.0);
+        assert_eq!(l_tall.card.max_y(), 394.0);
+        assert_eq!(l_tall.header.height, 60.0);
+        assert_eq!(l_tall.footer.height, 60.0);
+        assert!(l_tall.body_overflow > 0.0);
     }
 }

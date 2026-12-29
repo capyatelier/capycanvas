@@ -873,6 +873,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
     pub(crate) usable_viewport: Rect,
+    pub(crate) dialog_visible: layer_ui::Bounds,
     pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
     pub(crate) window_control_order: ctk::WindowControlOrder,

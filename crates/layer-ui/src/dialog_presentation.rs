@@ -107,15 +107,21 @@ impl DialogIntent {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 #[serde(tag = "kind", content = "bounds", rename_all = "snake_case")]
 pub enum DialogPresentation {
-    Floating,
+    Floating(Bounds),
     Page(Bounds),
     CanvasPanel(Bounds),
 }
 impl DialogPresentation {
+    pub fn is_floating(self) -> bool { matches!(self, Self::Floating(_)) }
     pub fn single_pane(self) -> bool { matches!(self, Self::Page(_)) }
+    pub fn visible(self) -> Bounds {
+        match self {
+            Self::Floating(bounds) | Self::Page(bounds) | Self::CanvasPanel(bounds) => bounds,
+        }
+    }
     pub fn bounds(self, measured: impl FnOnce() -> [f32; 2]) -> Option<Bounds> {
         match self {
-            Self::Floating => None,
+            Self::Floating(_) => None,
             Self::Page(bounds) => Some(bounds),
             Self::CanvasPanel(area) => {
                 let measured = measured();
@@ -125,6 +131,34 @@ impl DialogPresentation {
             }
         }
     }
+}
+
+pub fn fit_floating_bounds(placed: Bounds, viewport: [f32; 2], visible: Bounds) -> Bounds {
+    let open = visible.x > 0.0
+        || visible.y > 0.0
+        || visible.x + visible.width < viewport[0]
+        || visible.y + visible.height < viewport[1];
+    if !open {
+        return placed;
+    }
+    let margin = crate::COMMAND_SEARCH_STYLE.inset as f32;
+    let left = visible.x.max(0.0).ceil();
+    let right = (visible.x + visible.width).min(viewport[0]).floor().max(left);
+    let width = placed.width.min(right - left);
+    let x = if placed.x >= left && placed.x + width <= right {
+        placed.x
+    } else {
+        placed.x.clamp(left, (right - width).floor().max(left))
+    };
+    let top = visible.y.max(margin).ceil();
+    let bottom = (visible.y + visible.height - margin).floor().max(top);
+    let height = placed.height.min(bottom - top);
+    let y = if placed.y >= top && placed.y + height <= bottom {
+        placed.y
+    } else {
+        placed.y.min((bottom - height).floor()).max(top)
+    };
+    Bounds { x, y, width, height }
 }
 
 pub fn calibration_extent(area: [f32; 2], natural: [f32; 2]) -> [f32; 2] {
@@ -235,6 +269,11 @@ impl UiState {
     }
 }
 
+fn floating_bounds(viewport: [f32; 2], visible: Bounds) -> Bounds {
+    let screen = Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] };
+    screen.intersection(visible).unwrap_or(screen)
+}
+
 pub fn dialog_presentation_for_phone(
     role: DialogRole,
     viewport: [f32; 2],
@@ -245,9 +284,9 @@ pub fn dialog_presentation_for_phone(
         let screen = Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] };
         return DialogPresentation::CanvasPanel(screen.intersection(visible).filter(|area| area.height >= crate::HEADER_HEIGHT.min(screen.height)).unwrap_or(screen));
     }
-    let Some(phone) = phone else { return DialogPresentation::Floating; };
+    let Some(phone) = phone else { return DialogPresentation::Floating(floating_bounds(viewport, visible)); };
     match role {
-        DialogRole::Alert => DialogPresentation::Floating,
+        DialogRole::Alert => DialogPresentation::Floating(floating_bounds(viewport, visible)),
         DialogRole::CanvasPanel => DialogPresentation::CanvasPanel(
             phone
                 .clear_area
@@ -266,9 +305,9 @@ pub fn dialog_presentation_in(role: DialogRole, viewport: [f32; 2], insets: [f32
         let screen = Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] };
         return DialogPresentation::CanvasPanel(screen.intersection(visible).filter(|area| area.height >= crate::HEADER_HEIGHT.min(screen.height)).unwrap_or(screen));
     }
-    let Some(work_area) = work_area else { return DialogPresentation::Floating; };
+    let Some(work_area) = work_area else { return DialogPresentation::Floating(floating_bounds(viewport, visible)); };
     match role {
-        DialogRole::Alert => DialogPresentation::Floating,
+        DialogRole::Alert => DialogPresentation::Floating(floating_bounds(viewport, visible)),
         DialogRole::CanvasPanel => DialogPresentation::CanvasPanel(work_area.intersection(visible)
             .filter(|area| area.height >= crate::HEADER_HEIGHT.min(work_area.height)).unwrap_or(work_area)),
         DialogRole::Editor => {
@@ -441,7 +480,7 @@ mod tests {
     #[test]
     fn only_canvas_panels_measure_their_content() {
         let area = Bounds { x: 8., y: 12., width: 400., height: 600. };
-        for (presentation, expected) in [(DialogPresentation::Floating, None),
+        for (presentation, expected) in [(DialogPresentation::Floating(area), None),
             (DialogPresentation::Page(area), Some(area))] {
             assert_eq!(presentation.bounds(|| panic!("fixed page bounds never measure content")), expected);
         }
@@ -454,7 +493,7 @@ mod tests {
     }
     #[test]
     fn only_editor_pages_require_one_navigation_pane() {
-        for (presentation, single) in [(DialogPresentation::Floating, false),
+        for (presentation, single) in [(DialogPresentation::Floating(Bounds::default()), false),
             (DialogPresentation::Page(Bounds::default()), true),
             (DialogPresentation::CanvasPanel(Bounds::default()), false)] {
             assert_eq!(presentation.single_pane(), single);
@@ -556,5 +595,47 @@ mod tests {
             dialog_presentation_for_phone(DialogRole::Editor, [844., 390.], Some(&land), full_land),
             DialogPresentation::Page(Bounds { x: 44., y: 0., width: 776., height: 374. })
         );
+    }
+
+    #[test]
+    fn floating_presentation_preserves_visible_bounds_and_fits_above_keyboard() {
+        let land_vp = [1210., 834.];
+        let land_visible = Bounds { x: 0., y: 24., width: 1210., height: 834. - 24. - 428. };
+        assert_eq!(
+            dialog_presentation_for_phone(DialogRole::Editor, land_vp, None, land_visible),
+            DialogPresentation::Floating(land_visible)
+        );
+        assert_eq!(
+            dialog_presentation_in(DialogRole::Alert, land_vp, [0.; 4], [0.; 4], None, land_visible),
+            DialogPresentation::Floating(land_visible)
+        );
+
+        let new_land = Bounds { x: 245., y: 167., width: 720., height: 500. };
+        let full_land = Bounds { x: 0., y: 0., width: 1210., height: 834. };
+        assert_eq!(fit_floating_bounds(new_land, land_vp, full_land), new_land);
+        assert_eq!(
+            fit_floating_bounds(new_land, land_vp, Bounds { x: 0., y: 0., width: 1210., height: 406. }),
+            Bounds { x: 245., y: 12., width: 720., height: 382. }
+        );
+        assert_eq!(
+            fit_floating_bounds(new_land, land_vp, land_visible),
+            Bounds { x: 245., y: 24., width: 720., height: 370. }
+        );
+
+        let port_vp = [834., 1210.];
+        let new_port = Bounds { x: 57., y: 355., width: 720., height: 500. };
+        assert_eq!(
+            fit_floating_bounds(new_port, port_vp, Bounds { x: 0., y: 24., width: 834., height: 1210. - 24. - 340. }),
+            new_port
+        );
+        assert_eq!(
+            fit_floating_bounds(new_port, port_vp, Bounds { x: 0., y: 24., width: 834., height: 1210. - 24. - 408. }),
+            Bounds { x: 57., y: 290., width: 720., height: 500. }
+        );
+
+        let alert_land = Bounds { x: 438., y: 294., width: 333.5, height: 246.25 };
+        let fitted_alert = fit_floating_bounds(alert_land, land_vp, land_visible);
+        assert_eq!(fitted_alert.y, 147.);
+        assert!(fitted_alert.y + fitted_alert.height <= 394.);
     }
 }

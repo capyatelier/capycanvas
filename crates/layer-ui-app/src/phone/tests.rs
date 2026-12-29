@@ -1314,7 +1314,7 @@ fn steer7_insert_tools_landscape_form_editor_insets_and_split_window_pills() {
         ..Default::default()
     });
     ed.apply([UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }]);
-    let pres = crate::overlays::presentation(Some(&ed.snap), ed.host.resolved_layout(), ed.viewport, layer_ui::DialogRole::Editor);
+    let pres = crate::overlays::presentation(Some(&ed.snap), ed.host.resolved_layout(), ed.viewport, Bounds { x: 0.0, y: 0.0, width: ed.viewport[0], height: ed.viewport[1] }, layer_ui::DialogRole::Editor);
     match pres {
         layer_ui::DialogPresentation::Page(b) | layer_ui::DialogPresentation::CanvasPanel(b) => {
             assert!(b.x >= 24.0 - 0.5, "phone editor page honours left 24px gesture inset: {b:?}");
@@ -20695,4 +20695,288 @@ fn palette_drag_wheel_reaims_when_phone_sheet_scrolls_around_it() {
     }).expect("release after phone sheet wheel emits reorder");
     assert_ne!(before_target, Some(aim_id));
     assert_ne!(before_target, Some(next_id));
+}
+
+fn overlay_part_rect(
+    h: &PhoneHarness,
+    pred: impl Fn(&crate::overlays::OverlayPart) -> bool,
+) -> Option<ctk_scene::Rect> {
+    let layout = h.host.latest_layout();
+    layout.hits.iter().find_map(|(rect, hit)| {
+        layout.parts.with_overlay(*hit, |p| pred(p).then_some(*rect)).flatten()
+    })
+}
+
+fn dialog_card_rect(h: &PhoneHarness) -> ctk_scene::Rect {
+    overlay_part_rect(h, |p| *p == crate::overlays::OverlayPart::DialogCard).expect("DialogCard mounted")
+}
+
+fn dialog_header_rect(h: &PhoneHarness, action: layer_ui::DialogHeaderAction) -> ctk_scene::Rect {
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    overlay_part_rect(h, |p| {
+        matches!(p, crate::overlays::OverlayPart::Form(FormPart { item: DialogItem::Header(a), target: FormTarget::Activate }) if *a == action)
+    }).expect("dialog header action mounted")
+}
+
+fn text_run_rect(built: &crate::BuiltScene, needle: &str) -> Option<ctk_scene::Rect> {
+    built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if run.text.as_ref() == needle => Some(cmd.world_bounds(&built.scene.transforms)),
+        _ => None,
+    })
+}
+
+fn keyboard_insets(bottom: f32, safe_top: f32, safe_bottom: f32) -> ctk::WindowInsets {
+    ctk::WindowInsets {
+        safe_area: ctk::EdgeInsets { top: safe_top, bottom: safe_bottom, ..Default::default() },
+        keyboard: ctk::EdgeInsets { bottom, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn floating_new_drawing_stays_above_keyboard_in_landscape_tablet() {
+    use crate::dialogs::DialogItem;
+    use layer_ui::{DialogHeaderAction, NewDrawingAction};
+
+    for (safe_top, expected_top) in [(0.0, 12.0), (24.0, 24.0)] {
+        let mut h = open_new_drawing(Platform::Ios, [1210.0, 834.0]);
+        let name_at = dialog_field_rect(&h, DialogItem::Name).expect("Name visible before keyboard");
+        let acts = h.tap(PhoneHarness::center(name_at));
+        h.apply(acts);
+
+        h.set_insets(keyboard_insets(428.0, safe_top, 20.0));
+        let built = h.frame();
+        let card = dialog_card_rect(&h);
+        let cancel = dialog_header_rect(&h, DialogHeaderAction::Cancel);
+        let create = dialog_header_rect(&h, DialogHeaderAction::Primary);
+        let name = dialog_field_rect(&h, DialogItem::Name).expect("Name visible above keyboard");
+        let title_before = text_run_rect(&built, "New drawing").expect("New drawing title drawn");
+
+        let visible_bottom = 834.0 - 428.0;
+        assert!((card.y - expected_top).abs() < 0.5, "safe_top={safe_top}: expected card.y={expected_top}, got {card:?}");
+        assert!((card.max_y() - (visible_bottom - 12.0)).abs() < 0.5, "safe_top={safe_top}: expected card.max_y()={}, got {card:?}", visible_bottom - 12.0);
+        for (label, r) in [("title", title_before), ("Name", name), ("Cancel", cancel), ("Create", create)] {
+            assert!(r.y >= expected_top - 0.5 && r.max_y() <= visible_bottom - 12.0 + 0.5, "safe_top={safe_top}: {label} {r:?} must fit inside [{expected_top}, {}]", visible_bottom - 12.0);
+        }
+
+        h.wheel(PhoneHarness::center(card), 240.0);
+        let scrolled_built = h.frame();
+        let title_after = text_run_rect(&scrolled_built, "New drawing").expect("New drawing title stays visible when scrolled");
+        assert!((title_after.y - title_before.y).abs() < 0.5, "plain title must stay pinned while middle scrolls: before={title_before:?} after={title_after:?}");
+
+        let create_acts = h.tap(PhoneHarness::center(create));
+        assert!(create_acts.iter().any(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Create, .. })), "tap on Create must reach it: {create_acts:?}");
+    }
+
+    let mut cancel_h = open_new_drawing(Platform::Ios, [1210.0, 834.0]);
+    cancel_h.set_insets(keyboard_insets(428.0, 24.0, 20.0));
+    let cancel = dialog_header_rect(&cancel_h, DialogHeaderAction::Cancel);
+    let cancel_acts = cancel_h.tap(PhoneHarness::center(cancel));
+    assert!(cancel_acts.iter().any(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Cancel, .. })), "tap on Cancel must reach it: {cancel_acts:?}");
+
+    let mut rev_h = open_new_drawing(Platform::Ios, [1210.0, 834.0]);
+    let res_before = dialog_field_rect(&rev_h, DialogItem::Resolution).expect("Resolution visible before keyboard");
+    let acts = rev_h.tap(PhoneHarness::center(res_before));
+    rev_h.apply(acts);
+    let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    chrome.insets = keyboard_insets(428.0, 24.0, 20.0);
+    rev_h.host.set_window_chrome(chrome);
+    let _ = rev_h.frame();
+    if let Some(due) = rev_h.host.next_timer_ns() {
+        let _ = rev_h.host.tick_timers(due);
+        let _ = rev_h.frame();
+    }
+    let res_after = dialog_field_rect(&rev_h, DialogItem::Resolution).expect("Resolution revealed in shrunk floating dialog");
+    let create_after = dialog_header_rect(&rev_h, DialogHeaderAction::Primary);
+    assert!(res_after.max_y() <= create_after.y + 0.5 && res_after.max_y() <= 834.0 - 428.0 - 12.0 + 0.5, "revealed Resolution {res_after:?} must sit above footer {create_after:?} and keyboard");
+}
+
+#[test]
+fn floating_new_drawing_portrait_tablet_340_stays_put_and_408_moves_without_shrinking() {
+    use layer_ui::DialogHeaderAction;
+
+    let mut h = open_new_drawing(Platform::Ios, [834.0, 1210.0]);
+    let before = dialog_card_rect(&h);
+
+    h.set_insets(keyboard_insets(340.0, 24.0, 20.0));
+    assert_eq!(dialog_card_rect(&h), before, "834x1210 with 340px keyboard must not move New drawing");
+
+    h.set_insets(keyboard_insets(408.0, 24.0, 20.0));
+    let moved = dialog_card_rect(&h);
+    assert_eq!(moved.width, before.width);
+    assert_eq!(moved.height, before.height, "834x1210 with 408px keyboard must keep size");
+    assert_eq!(moved.x, before.x);
+    assert!((moved.max_y() - (1210.0 - 408.0 - 12.0)).abs() < 0.5, "expected max_y={}, got {moved:?}", 1210.0 - 408.0 - 12.0);
+    let cancel = dialog_header_rect(&h, DialogHeaderAction::Cancel);
+    let create = dialog_header_rect(&h, DialogHeaderAction::Primary);
+    assert!(cancel.max_y() <= 1210.0 - 408.0 - 12.0 + 0.5 && create.max_y() <= 1210.0 - 408.0 - 12.0 + 0.5);
+}
+
+#[test]
+fn floating_alert_progress_and_command_search_stay_above_keyboard() {
+    use crate::overlays::OverlayPart;
+    use crate::panels::SessionCommand;
+
+    let mut alert_land = PhoneHarness::new(Platform::Ios, [1210.0, 834.0], 1.0, WorkspacePreset::Painter);
+    alert_land.host.set_workspace_close_recovery(true);
+    let _ = alert_land.frame();
+    alert_land.set_insets(keyboard_insets(428.0, 24.0, 20.0));
+    let card = dialog_card_rect(&alert_land);
+    let keep = overlay_part_rect(&alert_land, |p| *p == OverlayPart::WorkspaceCloseRecoveryAction { discard: false }).expect("Keep open button");
+    let discard = overlay_part_rect(&alert_land, |p| *p == OverlayPart::WorkspaceCloseRecoveryAction { discard: true }).expect("Discard button");
+    assert!(card.y >= 24.0 - 0.5 && card.max_y() <= 834.0 - 428.0 - 12.0 + 0.5, "landscape alert above keyboard: {card:?}");
+    assert!(keep.max_y() <= 834.0 - 428.0 - 12.0 + 0.5 && discard.max_y() <= 834.0 - 428.0 - 12.0 + 0.5);
+    let _ = alert_land.touch(1, PointerPhase::Down, PhoneHarness::center(keep), 2);
+    let up = alert_land.touch(1, PointerPhase::Up, PhoneHarness::center(keep), 20);
+    assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false)))), "alert button hit reached command: {:?}", up.ops);
+
+    let mut alert_port = PhoneHarness::new(Platform::Ios, [834.0, 1210.0], 1.0, WorkspacePreset::Painter);
+    alert_port.host.set_workspace_close_recovery(true);
+    let _ = alert_port.frame();
+    let alert_before = dialog_card_rect(&alert_port);
+    alert_port.set_insets(keyboard_insets(408.0, 24.0, 20.0));
+    assert_eq!(dialog_card_rect(&alert_port), alert_before, "portrait alert with 408px keyboard must not move");
+    let keep_p = overlay_part_rect(&alert_port, |p| *p == OverlayPart::WorkspaceCloseRecoveryAction { discard: false }).expect("portrait Keep open");
+    assert!(keep_p.max_y() <= 1210.0 - 408.0 - 12.0 + 0.5);
+
+    let show_progress = |h: &mut PhoneHarness| {
+        Arc::make_mut(&mut h.snap).progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
+        h.host.update_snapshot(h.snap.clone(), h.now);
+        h.now += layer_ui::snapshot::JOB_SHOW_DELAY_NS;
+        let _ = h.host.tick_timers(h.now);
+        let _ = h.frame();
+    };
+    let set_kb_chrome = |h: &mut PhoneHarness, insets: ctk::WindowInsets| {
+        let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+        let _ = h.frame();
+    };
+
+    let mut prog_land = PhoneHarness::new(Platform::Ios, [1210.0, 834.0], 1.0, WorkspacePreset::Painter);
+    show_progress(&mut prog_land);
+    set_kb_chrome(&mut prog_land, keyboard_insets(428.0, 24.0, 20.0));
+    let p_card = dialog_card_rect(&prog_land);
+    let p_cancel = overlay_part_rect(&prog_land, |p| *p == OverlayPart::ProgressCancel { job: 7 }).expect("progress Cancel button");
+    assert!(p_card.y >= 24.0 - 0.5 && p_card.max_y() <= 834.0 - 428.0 - 12.0 + 0.5, "landscape progress above keyboard: {p_card:?}");
+    assert!(p_cancel.max_y() <= 834.0 - 428.0 - 12.0 + 0.5);
+    let _ = prog_land.touch(1, PointerPhase::Down, PhoneHarness::center(p_cancel), 2);
+    let p_up = prog_land.touch(1, PointerPhase::Up, PhoneHarness::center(p_cancel), 20);
+    assert!(p_up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::CancelRequest(7)))), "progress Cancel hit reached command: {:?}", p_up.ops);
+
+    let mut prog_port = PhoneHarness::new(Platform::Ios, [834.0, 1210.0], 1.0, WorkspacePreset::Painter);
+    show_progress(&mut prog_port);
+    let prog_before = dialog_card_rect(&prog_port);
+    set_kb_chrome(&mut prog_port, keyboard_insets(408.0, 24.0, 20.0));
+    assert_eq!(dialog_card_rect(&prog_port), prog_before, "portrait progress with 408px keyboard must not move");
+    let p_cancel_p = overlay_part_rect(&prog_port, |p| *p == OverlayPart::ProgressCancel { job: 7 }).expect("portrait progress Cancel");
+    assert!(p_cancel_p.max_y() <= 1210.0 - 408.0 - 12.0 + 0.5);
+
+    let mut search_land = PhoneHarness::new(Platform::Ios, [1210.0, 834.0], 1.0, WorkspacePreset::Painter);
+    search_land.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    search_land.set_insets(keyboard_insets(428.0, 24.0, 20.0));
+    let s_card = dialog_card_rect(&search_land);
+    let s_input = overlay_part_rect(&search_land, |p| *p == OverlayPart::CommandSearchInput).expect("CommandSearchInput");
+    assert!(s_card.y >= 24.0 - 0.5 && s_card.max_y() <= 834.0 - 428.0 - 12.0 + 0.5, "landscape tablet command search above keyboard: {s_card:?}");
+    assert!(s_input.y >= 24.0 - 0.5 && s_input.max_y() <= 834.0 - 428.0 - 12.0 + 0.5);
+
+    let mut search_port = PhoneHarness::new(Platform::Ios, [834.0, 1210.0], 1.0, WorkspacePreset::Painter);
+    search_port.apply([
+        UiAction::Invoke { command: CommandId::SearchCommands },
+        UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "undo".into() } },
+    ]);
+    let search_before = dialog_card_rect(&search_port);
+    search_port.set_insets(keyboard_insets(340.0, 24.0, 20.0));
+    assert_eq!(dialog_card_rect(&search_port), search_before, "portrait tablet command search with 340px keyboard and few results must not move");
+}
+
+#[test]
+fn floating_new_drawing_keyboard_round_trip_keeps_place_focus_and_text() {
+    use crate::dialogs::DialogItem;
+
+    let mut h = open_new_drawing(Platform::Ios, [1210.0, 834.0]);
+    let name_at = dialog_field_rect(&h, DialogItem::Name).expect("Name visible");
+    let acts = h.tap(PhoneHarness::center(name_at));
+    h.apply(acts);
+    let _ = type_char(&mut h, 'a');
+    let _ = type_char(&mut h, 'b');
+    let _ = h.frame();
+
+    let card_before = dialog_card_rect(&h);
+    let focused_before = h.host.focused_a11y_node().expect("Name focused");
+    let ime_before = h.host.ime_state();
+    assert!(ime_before.enabled && ime_before.surrounding_text.ends_with("ab"));
+
+    h.set_insets(keyboard_insets(428.0, 24.0, 20.0));
+    let card_428 = dialog_card_rect(&h);
+    assert!(card_428.max_y() <= 834.0 - 428.0 - 12.0 + 0.5, "moved above 428px keyboard: {card_428:?}");
+    assert_eq!(h.host.focused_a11y_node(), Some(focused_before));
+    let ime_428 = h.host.ime_state();
+    assert!(ime_428.enabled && ime_428.keyboard_request == ime_before.keyboard_request && ime_428.surrounding_text == ime_before.surrounding_text);
+
+    let _ = type_char(&mut h, 'c');
+    let _ = h.frame();
+    h.set_insets(keyboard_insets(340.0, 24.0, 20.0));
+    let card_340 = dialog_card_rect(&h);
+    assert!(card_340.max_y() <= 834.0 - 340.0 - 12.0 + 0.5, "moved above 340px keyboard: {card_340:?}");
+    assert_eq!(h.host.focused_a11y_node(), Some(focused_before));
+    assert!(h.host.ime_state().enabled && h.host.ime_state().keyboard_request == ime_before.keyboard_request);
+
+    h.set_insets(keyboard_insets(0.0, 24.0, 20.0));
+    let card_after = dialog_card_rect(&h);
+    assert_eq!(card_after, card_before, "keyboard 0 -> 428 -> 340 -> 0 restores exact card place");
+    assert_eq!(h.host.focused_a11y_node(), Some(focused_before), "focus kept across keyboard round trip");
+    let ime_after = h.host.ime_state();
+    assert!(ime_after.enabled && ime_after.keyboard_request == ime_before.keyboard_request);
+    assert!(ime_after.surrounding_text.ends_with("abc"), "typed text kept, got {:?}", ime_after.surrounding_text);
+    assert!(h.snap.document.new_drawing.is_some(), "dialog stays open without committing or cancelling");
+}
+
+#[test]
+fn no_keyboard_dialog_placement_matches_exact_baseline_across_platforms_and_rtl() {
+    let cases = [
+        ("desktop", Platform::Gtk, [1400.0, 900.0], ctk::WindowInsets::default(), ctk_scene::Rect::new(340.0, 200.0, 720.0, 500.0)),
+        ("tablet-land", Platform::Ios, [1210.0, 834.0], keyboard_insets(0.0, 24.0, 20.0), ctk_scene::Rect::new(245.0, 167.0, 720.0, 500.0)),
+        ("tablet-port", Platform::Ios, [834.0, 1210.0], keyboard_insets(0.0, 24.0, 20.0), ctk_scene::Rect::new(57.0, 355.0, 720.0, 500.0)),
+        ("phone", Platform::Android, [390.0, 844.0], ctk::WindowInsets::default(), ctk_scene::Rect::new(0.0, 0.0, 390.0, 844.0)),
+    ];
+    for (label, platform, viewport, insets, expected) in cases {
+        for rtl in [false, true] {
+            let mut h = open_new_drawing(platform, viewport);
+            let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default()).with_rtl(rtl);
+            chrome.insets = insets;
+            h.host.set_window_chrome(chrome);
+            h.settle();
+            let built = h.frame();
+            assert_eq!(dialog_card_rect(&h), expected, "{label} rtl={rtl}: New drawing card must not move without keyboard");
+            if platform != Platform::Android {
+                let title = text_run_rect(&built, "New drawing").expect("plain title drawn");
+                assert!((title.y - (expected.y + 18.0)).abs() < 0.5, "{label} rtl={rtl}: plain title y unchanged: {title:?}");
+            }
+        }
+    }
+
+    for (label, viewport, insets) in [
+        ("desktop", [1400.0, 900.0], ctk::WindowInsets::default()),
+        ("tablet-land", [1210.0, 834.0], keyboard_insets(0.0, 24.0, 20.0)),
+    ] {
+        let mut s_zero = PhoneHarness::new(Platform::Ios, viewport, 1.0, WorkspacePreset::Painter);
+        s_zero.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        let card_zero = dialog_card_rect(&s_zero);
+        let mut s_safe = PhoneHarness::new(Platform::Ios, viewport, 1.0, WorkspacePreset::Painter);
+        s_safe.set_insets(insets);
+        s_safe.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        assert_eq!(dialog_card_rect(&s_safe), card_zero, "{label}: command search unchanged without keyboard");
+
+        let mut a_zero = PhoneHarness::new(Platform::Ios, viewport, 1.0, WorkspacePreset::Painter);
+        a_zero.host.set_workspace_close_recovery(true);
+        let _ = a_zero.frame();
+        let acard_zero = dialog_card_rect(&a_zero);
+        let mut a_safe = PhoneHarness::new(Platform::Ios, viewport, 1.0, WorkspacePreset::Painter);
+        a_safe.set_insets(insets);
+        a_safe.host.set_workspace_close_recovery(true);
+        let _ = a_safe.frame();
+        assert_eq!(dialog_card_rect(&a_safe), acard_zero, "{label}: alert unchanged without keyboard");
+    }
 }

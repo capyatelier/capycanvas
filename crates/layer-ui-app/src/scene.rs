@@ -1211,7 +1211,8 @@ pub(crate) fn update_snapshot(
     state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
     let _ = state.configuration_sliders.reconcile(next.acked_action_seq);
     let dialog = crate::dialogs::OpenDialog::of(&next);
-    let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
+    let vp = state.last_viewport;
+    let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), vp, layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] }, layer_ui::DialogRole::Editor).single_pane();
     let values = dialog.as_ref().map(|dialog| dialog.field_values(single_pane)).unwrap_or_default();
     let drafted = state.dialogs.sync(dialog.map_or((0, 0), |dialog| (dialog.page_key(single_pane), dialog.depth(single_pane))), values, components.focused_node(), CAPY_METRICS.typography.body.size);
     if let Some(node) = drafted.and_then(|item| crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
@@ -1894,10 +1895,15 @@ pub(crate) fn build_scene_inner(
     let phone_settings_bar_effect = assembly.effects.push(Some(if settings_bar_stays_in_zen { canvas_chrome_effect } else { zen_effect }), phone_settings_bar_opacity);
     let mut splice = assembly.splice_target();
     let usable_viewport = crate::host::usable_popup_rect(viewport, chrome.insets);
+    let dialog_visible = if chrome.insets.keyboard.bottom > 0.0 {
+        layer_ui_kit::rect_to_bounds(usable_viewport)
+    } else {
+        layer_ui::Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] }
+    };
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges, splice_moved: &splice_moved,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, usable_viewport, want_inventory: inventory.is_some(),
+        zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, usable_viewport, dialog_visible, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.has_layout_motion(),

@@ -959,7 +959,7 @@ mod tests {
         let (fields, pool) = (FormHost::default(), ctk::StableTransformPool::default());
         assert!(!page_form(&view, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == "Adds 2 shortcuts")));
         let scrollbars = ctk::ScrollbarReveal::default();
-        let prompt = import_prompt(&view, &fields, layer_ui::DialogPresentation::Floating, &pool, &scrollbars).expect("an alert layer");
+        let prompt = import_prompt(&view, &fields, layer_ui::DialogPresentation::Floating(layer_ui::Bounds { x: 0.0, y: 0.0, width: VIEWPORT[0], height: VIEWPORT[1] }), &pool, &scrollbars).expect("an alert layer");
         assert_eq!((prompt.title, prompt.end.map(|end| end.label)), ("Import keymap?", Some("Import")));
         assert_eq!(activate(&view, D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate).map(|a| matches!(a,
             Activation::Action(UiAction::Preferences { action: PreferenceAction::ConfirmKeymapImport }))), Some(true));
