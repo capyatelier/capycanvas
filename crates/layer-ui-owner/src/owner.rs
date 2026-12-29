@@ -6792,6 +6792,7 @@ mod tests {
     #[test]
     fn a_deferred_pinch_readout_is_delivered_when_the_owner_wakes_past_its_deadline() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.hold_lane("capy-file-requests", true);
         owner.turn();
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
@@ -6833,6 +6834,7 @@ mod tests {
         assert_eq!(owner.frame_demand(), Demand::Wait);
         let delivered: Vec<_> = owner.ui_messages().into_iter().filter_map(|msg| match msg { UiMsg::Snapshot(snap) => Some(snap.glass_prepared), _ => None }).collect();
         assert!(!delivered.is_empty() && delivered.iter().all(|&prepared| prepared), "a readiness dip that ended before the deferred send is not delivered: {delivered:?}");
+        owner.hold_lane("capy-file-requests", false);
     }
 
     #[derive(Default)]
