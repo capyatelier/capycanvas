@@ -1431,6 +1431,16 @@ enum Reply {
 }
 
 const MEMORY_REFUSED: BackendError = BackendError("Not enough memory to finish this edit");
+const WORKER_UNAVAILABLE: BackendError = BackendError("Selection worker unavailable");
+fn selection_reply_error(err: <WgpuRasterizer as CanvasRenderer>::Error) -> String {
+    if WgpuRasterizer::is_memory_refusal(&err) {
+        MEMORY_REFUSED.0.into()
+    } else if WgpuRasterizer::is_renderer_unavailable(&err) {
+        WORKER_UNAVAILABLE.0.into()
+    } else {
+        error(err)
+    }
+}
 pub const SCREEN_CHECK_DELAY: Duration = Duration::from_millis(250);
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2384,6 +2394,7 @@ impl CanvasRenderer for RenderWorker {
             .preflight_image_object_affine(scene,object,affine,view).map_err(|_|BackendError("Image sampling request is unsupported"))
     }
     fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
+    fn is_renderer_unavailable(error: &Self::Error) -> bool { *error == WORKER_UNAVAILABLE || error.0 == "GPU worker stopped" }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> {
         let next = self.memory_refusals + 1;
         let refusals = self.report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2572,11 +2583,13 @@ impl CanvasRenderer for RenderWorker {
         let _ = self.send(Command::RetireStrokeSources);
     }
     fn paint_selection(&mut self, update: &layer_render::SelectionPaint) -> Result<bool,Self::Error> {
-        self.ready().map_err(|_| BackendError("Selection worker unavailable"))?;
+        self.ready().map_err(|_| WORKER_UNAVAILABLE)?;
         if let Some(ack) = self.selection_ack.take() {
             return ack.map_err(|message| {
                 if message == MEMORY_REFUSED.0 {
                     MEMORY_REFUSED
+                } else if message == WORKER_UNAVAILABLE.0 {
+                    WORKER_UNAVAILABLE
                 } else {
                     ctk_loop::report_error(format_args!("Selection paint: {message}"));
                     BackendError("Selection painting failed")
@@ -2595,6 +2608,8 @@ impl CanvasRenderer for RenderWorker {
             r.map_err(|message| {
                 if message == MEMORY_REFUSED.0 {
                     MEMORY_REFUSED
+                } else if message == WORKER_UNAVAILABLE.0 {
+                    WORKER_UNAVAILABLE
                 } else {
                     BackendError("Selection capture failed")
                 }
@@ -2692,6 +2707,8 @@ impl CanvasRenderer for RenderWorker {
             result.map_err(|message| {
                 if message == MEMORY_REFUSED.0 {
                     MEMORY_REFUSED
+                } else if message == WORKER_UNAVAILABLE.0 {
+                    WORKER_UNAVAILABLE
                 } else {
                     BackendError("Region detection failed")
                 }
@@ -3530,11 +3547,11 @@ impl Worker {
                         .map_err(error)?;
                 }
                 if let Some(result) = self.renderer.take_selection_paint() {
-                    reply.send(Reply::SelectionPaint(selection_generation, result.map_err(error))).map_err(error)?;
+                    reply.send(Reply::SelectionPaint(selection_generation, result.map_err(selection_reply_error))).map_err(error)?;
                 }
                 if let Some(region) = self.renderer.take_region() {
                     reply
-                        .send(Reply::Region(region_generation, region.map_err(error)))
+                        .send(Reply::Region(region_generation, region.map_err(selection_reply_error)))
                         .map_err(error)?;
                 }
                 if let Some(map) = self.renderer.take_outline_map() {
@@ -3842,7 +3859,7 @@ impl Worker {
                         reply
                             .send(Reply::Region(generation, Err(result
                                 .err()
-                                .map(error)
+                                .map(selection_reply_error)
                                 .unwrap_or_else(|| "Region detector is busy".into()))))
                             .map_err(error)?;
                     }
@@ -4996,7 +5013,7 @@ impl Worker {
             }
             Ok(false) => Ok(Some((generation, update))),
             Err(err) => {
-                reply.send(Reply::SelectionPaintAck(generation, Err(error(err)))).map_err(error)?;
+                reply.send(Reply::SelectionPaintAck(generation, Err(selection_reply_error(err)))).map_err(error)?;
                 self.report_frame(report);
                 Ok(None)
             }

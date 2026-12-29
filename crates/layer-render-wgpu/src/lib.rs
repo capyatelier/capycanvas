@@ -4158,6 +4158,9 @@ impl CanvasRenderer for WgpuRasterizer {
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { self.wet.set_evaporation(evaporation); }
     fn is_preparation_pending(error: &Self::Error) -> bool { error.is_preparation_pending() }
     fn is_memory_refusal(error: &Self::Error) -> bool { matches!(error, GpuRasterError::StrokeMemory | GpuRasterError::WholeDrawingFilter { .. }) }
+    fn is_renderer_unavailable(error: &Self::Error) -> bool {
+        matches!(error, GpuRasterError::AdapterUnavailable | GpuRasterError::HardwareAdapterRequired | GpuRasterError::DeviceRequest(_) | GpuRasterError::WaitFailed(_))
+    }
     fn adopt_committed_pages(&mut self, previous:&mut Self) {
         #[cfg(not(target_arch="wasm32"))]
         self.adopt_raster_preparation_wake(previous);

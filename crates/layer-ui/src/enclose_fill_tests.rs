@@ -833,6 +833,43 @@ mod enclose_fill_checks {
     }
 
     #[test]
+    fn enclose_fill_keyboard_redo_behind_undo_restores_fill() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::EncloseFill);
+        invoke(&mut s, CommandId::SelectionEditing);
+        let target = s.engine.document().active_target().unwrap();
+        let original = s.engine.document().target_raster(target).unwrap().identity();
+        enclose(&mut s);
+        s.frame(1, 1).unwrap();
+        let request = s.renderer_mut().region_requests.last().unwrap().clone();
+        invoke(&mut s, CommandId::Undo);
+        assert!(!s.command(CommandId::Redo).enabled);
+        let redo_reply = s
+            .input(UiInput::Key {
+                key: "z".into(),
+                latin: Some("z".into()),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers { command: true, shift: true, ..Modifiers::default() },
+                editing: false,
+                divider: None,
+            })
+            .unwrap();
+        assert!(redo_reply.handled);
+        reply(&mut s, &request);
+        for tick in 2..=6 {
+            s.frame(tick, tick).unwrap();
+        }
+        assert_ne!(
+            s.engine.document().target_raster(target).unwrap().identity(),
+            original,
+            "keyboard Redo behind Enclose Fill + Undo must restore the fill"
+        );
+        assert!(s.engine.can_undo());
+        assert!(!s.engine.can_redo());
+    }
+
+    #[test]
     fn enclose_fill_stationary_contacts_and_empty_results_preserve_redo() {
         let mut s = session(Platform::Gtk);
         layer(&mut s, LayerAction::New { group: false, clipped: false });

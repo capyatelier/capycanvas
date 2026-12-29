@@ -865,6 +865,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.deferrable(preview) { return false; }
         if !configures_brush(preview) { self.cancel_selection_contact(); }
         let pending = self.edits_pending(preview);
+        if pending
+            && (self.painting_selection() || (self.deferred_pen_count > 0 && self.paints_selection()))
+            && mode_command(preview) == Some(CommandId::Redo)
+            && !self.command_flags(CommandId::Redo).0
+        {
+            return true;
+        }
         let capture = match if pending { Ok(None) } else { self.action_capture(preview) } {
             Ok(capture) => capture,
             Err(cause) => { self.notify(cause); return true; }

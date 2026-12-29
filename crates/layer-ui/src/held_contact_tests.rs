@@ -1392,3 +1392,41 @@ fn held_colored_strip_swap_and_failure_preserve_pinning_phase_and_inks() {
         st.grain.as_ref().and_then(|g| g.texture.as_ref()).map(|a| a.0.as_ref()) == Some(asset_b.as_str())
     }));
 }
+
+#[test]
+fn keyboard_redo_behind_paint_stroke_undo_and_layer_action_restores_paint_stroke() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.frame(1, 1).unwrap();
+    s.renderer_mut().hold_captures = true;
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Up, 0.5));
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert!(s.engine.raster_edit_pending());
+
+    invoke(&mut s, CommandId::Undo);
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::SelectAllLayers { selected: true },
+    })
+    .unwrap();
+    assert!(!s.command(CommandId::Redo).enabled);
+
+    let redo_reply = s
+        .input(UiInput::Key {
+            key: "z".into(),
+            latin: Some("z".into()),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers { command: true, shift: true, ..Modifiers::default() },
+            editing: false,
+            divider: None,
+        })
+        .unwrap();
+    assert!(redo_reply.handled, "Redo shortcut behind ordinary paint queue must be accepted");
+
+    s.renderer_mut().hold_captures = false;
+    settle(&mut s);
+    assert!(!s.engine.raster_edit_pending());
+    assert_eq!(s.engine.undo_len(), 1, "keyboard Redo behind Paint+Undo+SelectAllLayers must restore stroke A");
+    assert_eq!(s.engine.redo_len(), 0, "stroke A must no longer remain in redo");
+}

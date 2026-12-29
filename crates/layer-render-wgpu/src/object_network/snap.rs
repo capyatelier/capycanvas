@@ -781,6 +781,7 @@ impl AreaSettle {
                     wait => Ok(wait),
                 }
             }
+            GpuRasterError::CaptureBudget { .. } => Err(GpuRasterError::StrokeMemory),
             GpuRasterError::NotReady | GpuRasterError::NotPublished => {
                 Ok(frame_demand::UnitWait::input(awaiting.unwrap_or_else(|| frame_demand::Producer::decode(r))))
             }

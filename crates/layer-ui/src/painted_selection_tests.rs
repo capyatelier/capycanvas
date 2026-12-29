@@ -1135,23 +1135,66 @@ mod painted_selection_checks {
 
     #[test]
     fn two_undos_take_back_two_strokes_even_when_the_first_left_nothing() {
-        let mut s = snapping_session();
-        invoke(&mut s, CommandId::SelectAll);
-        invoke(&mut s, CommandId::Deselect);
-        let depth = s.engine.undo_len();
-        let mut tick = 2;
-        lift_snap_stroke(&mut s, 100., tick);
-        tick += 1;
-        lift_snap_stroke(&mut s, 140., tick);
-        invoke(&mut s, CommandId::Undo);
-        invoke(&mut s, CommandId::Undo);
-        let req = s.engine.backend().look_wish.clone().expect("first stroke asks look");
-        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
-        tick += 1;
-        s.frame(tick, tick).unwrap();
-        settle_snap_stroke(&mut s, disc_at(150., 300., 50.), 255, &mut tick);
-        assert!(s.engine.document().working.selection.is_none());
-        assert_eq!(s.engine.undo_len(), depth);
+        for refusal in ["look", "paint", "capture"] {
+            let mut s = snapping_session();
+            invoke(&mut s, CommandId::SelectAll);
+            invoke(&mut s, CommandId::Deselect);
+            let depth = s.engine.undo_len();
+            let mut tick = 2;
+            lift_snap_stroke(&mut s, 100., tick);
+            tick += 1;
+            lift_snap_stroke(&mut s, 140., tick);
+            invoke(&mut s, CommandId::Undo);
+            invoke(&mut s, CommandId::Undo);
+            let req = s.engine.backend().look_wish.clone().expect("first stroke asks look");
+            match refusal {
+                "look" => {
+                    s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                "paint" => {
+                    s.engine.backend_mut().look_replies.push_back(look_for(&req, disc_at(110., 300., 50.)));
+                    s.engine.backend_mut().selection_paint_refusal = true;
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                "capture" => {
+                    s.engine.backend_mut().look_replies.push_back(look_for(&req, disc_at(110., 300., 50.)));
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                    s.engine.backend_mut().selection_refusal = true;
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(s.painted_selections.busy(), "{refusal}: second stroke must remain queued after first stroke refusal");
+            settle_snap_stroke(&mut s, disc_at(150., 300., 50.), 255, &mut tick);
+            assert!(s.engine.document().working.selection.is_none(), "{refusal}: Deselect must not be undone");
+            assert_eq!(s.engine.undo_len(), depth, "{refusal}: undo depth must stay at Deselect");
+        }
+        for refusal in ["paint", "capture"] {
+            let mut s = session(Platform::Gtk);
+            invoke(&mut s, CommandId::SelectionBrush);
+            send(&mut s, PenPhase::Down, 100.);
+            send(&mut s, PenPhase::Up, 120.);
+            send(&mut s, PenPhase::Down, 140.);
+            send(&mut s, PenPhase::Up, 160.);
+            if refusal == "paint" {
+                s.engine.backend_mut().selection_paint_refusal = true;
+                s.frame(1, 1).unwrap();
+            } else {
+                s.frame(1, 1).unwrap();
+                s.engine.backend_mut().selection_refusal = true;
+                s.frame(2, 2).unwrap();
+            }
+            s.frame(3, 3).unwrap();
+            reply(&mut s, 0xff00_00ff);
+            s.frame(4, 4).unwrap();
+            assert!(s.engine.document().working.selection.is_some(), "{refusal}: plain second stroke must survive first stroke refusal");
+            assert_eq!(s.engine.undo_len(), 1, "{refusal}: plain second stroke must commit one undo step");
+        }
     }
 
     #[test]
@@ -2108,6 +2151,121 @@ mod painted_selection_checks {
         }
     }
     #[test]
+    fn undo_and_redo_for_refused_or_empty_selection_stroke_leave_older_redo_untouched() {
+        for case in ["refused", "unchanged"] {
+            let mut s = snapping_session();
+            invoke(&mut s, CommandId::SelectAll);
+            invoke(&mut s, CommandId::Deselect);
+            invoke(&mut s, CommandId::Undo);
+            assert!(s.engine.document().working.selection.is_some());
+            assert!(s.engine.can_redo());
+            let depth = s.engine.undo_len();
+            let mut tick = 2;
+            invoke(&mut s, CommandId::SelectionSubtract);
+            lift_snap_stroke(&mut s, 100., tick);
+            invoke(&mut s, CommandId::Undo);
+            invoke(&mut s, CommandId::Redo);
+            let req = s.engine.backend().look_wish.clone().expect("snap look");
+            match case {
+                "refused" => {
+                    s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                "unchanged" => {
+                    answer_looks(&mut s, disc_at(110., 300., 50.), &mut tick);
+                    let last = s.engine.backend().selection_updates.last().expect("finish update");
+                    assert!(last.finish, "{case}: snap stroke must reach finish");
+                    let id = last.id;
+                    s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+                        changed: false,
+                        request_id: id,
+                        pixels: Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0]).unwrap()),
+                    });
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            for _ in 0..4 {
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+            }
+            assert!(!s.painted_selections.busy(), "{case}: stroke B must finish");
+            assert!(
+                s.engine.document().working.selection.is_some(),
+                "{case}: Undo+Redo for a vanished stroke must not apply the older Deselect redo"
+            );
+            assert_eq!(s.engine.undo_len(), depth, "{case}: undo depth must stay at SelectAll");
+            assert!(s.engine.can_redo(), "{case}: older Deselect redo entry must survive");
+        }
+    }
+
+    #[test]
+    fn undo_undo_and_undo_redo_undo_over_vanished_snap_stroke_never_apply_stale_redo() {
+        for sequence in ["undo_undo", "undo_redo_undo"] {
+            for case in ["refused", "unchanged"] {
+                let mut s = snapping_session();
+                invoke(&mut s, CommandId::SelectAll);
+                invoke(&mut s, CommandId::Deselect);
+                invoke(&mut s, CommandId::Undo);
+                assert!(s.engine.document().working.selection.is_some());
+                assert!(s.engine.can_redo());
+                let mut tick = 2;
+                invoke(&mut s, CommandId::SelectionSubtract);
+                lift_snap_stroke(&mut s, 100., tick);
+                assert!(!s.command(CommandId::Redo).enabled, "{sequence}/{case}: Redo must stay off while B waits");
+
+                invoke(&mut s, CommandId::Undo);
+                assert!(!s.command(CommandId::Redo).enabled, "{sequence}/{case}: Redo must stay off even after Undo over waiting B");
+                if sequence == "undo_redo_undo" {
+                    invoke(&mut s, CommandId::Redo);
+                }
+                invoke(&mut s, CommandId::Undo);
+
+                let req = s.engine.backend().look_wish.clone().expect("snap look");
+                match case {
+                    "refused" => {
+                        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
+                        tick += 1;
+                        s.frame(tick, tick).unwrap();
+                    }
+                    "unchanged" => {
+                        answer_looks(&mut s, disc_at(110., 300., 50.), &mut tick);
+                        let last = s.engine.backend().selection_updates.last().expect("finish update");
+                        assert!(last.finish, "{sequence}/{case}: snap stroke must reach finish");
+                        let id = last.id;
+                        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+                            changed: false,
+                            request_id: id,
+                            pixels: Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0]).unwrap()),
+                        });
+                        tick += 1;
+                        s.frame(tick, tick).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                for _ in 0..4 {
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                assert!(!s.painted_selections.busy(), "{sequence}/{case}: stroke B must finish");
+                assert!(
+                    s.engine.document().working.selection.is_none(),
+                    "{sequence}/{case}: second Undo must undo SelectAll (never applying stale Deselect)"
+                );
+                assert_eq!(s.engine.undo_len(), 0, "{sequence}/{case}: SelectAll undone");
+                assert!(s.engine.can_redo(), "{sequence}/{case}: SelectAll stays in redo");
+                invoke(&mut s, CommandId::Redo);
+                assert!(
+                    s.engine.document().working.selection.is_some(),
+                    "{sequence}/{case}: Redo must restore SelectAll"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn discard_closed_document_clears_snap_marks_even_when_idle() {
         let mut s = snapping_session();
         let mut tick = 2;
@@ -2128,5 +2286,54 @@ mod painted_selection_checks {
             0,
             "discarding a closed document must clear retained Snap marks even when no stroke is active"
         );
+    }
+
+    #[test]
+    fn non_memory_selection_paint_error_retires_only_failing_stroke_notifying_once_and_letting_next_finish() {
+        for phase in ["paint", "capture"] {
+            let mut s = snapping_session();
+            let mut tick = 2;
+            lift_snap_stroke(&mut s, 100., tick);
+            tick += 1;
+            lift_snap_stroke(&mut s, 140., tick);
+            assert!(s.painted_selections.busy());
+            match phase {
+                "paint" => {
+                    s.engine.backend_mut().selection_paint_error = Some("Selection painting failed");
+                    answer_looks(&mut s, disc_at(110., 300., 50.), &mut tick);
+                }
+                "capture" => {
+                    answer_looks(&mut s, disc_at(110., 300., 50.), &mut tick);
+                    assert!(s.engine.backend().selection_updates.last().is_some_and(|u| u.finish));
+                    s.engine.backend_mut().selection_capture_error = Some("Selection capture failed");
+                    tick += 1;
+                    s.frame(tick, tick).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                notice_text(&s).is_some_and(|t| t.contains("Selection")),
+                "{phase}: non-memory error must surface its notice once"
+            );
+            assert!(s.painted_selections.busy(), "{phase}: stroke B must stay queued after stroke A retires");
+            let notice_before = s.state.notice.as_ref().map(|n| n.text.clone());
+            s.engine.backend_mut().selection_updates.clear();
+            settle_snap_stroke(&mut s, disc_at(150., 300., 50.), 255, &mut tick);
+            assert!(!s.painted_selections.busy(), "{phase}: stroke B must finish cleanly");
+            assert!(s.engine.document().working.selection.is_some(), "{phase}: stroke B selection must commit");
+            assert_eq!(s.engine.undo_len(), 1, "{phase}: only stroke B commits one undo step");
+            assert_eq!(s.state.notice.as_ref().map(|n| n.text.clone()), notice_before);
+        }
+
+        let mut s = snapping_session();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        let req = s.engine.backend().look_wish.clone().expect("look request");
+        s.engine.backend_mut().look_replies.push_back(look_for(&req, disc_at(110., 300., 50.)));
+        s.engine.backend_mut().selection_paint_error = Some("Selection worker unavailable");
+        tick += 1;
+        let err = s.frame(tick, tick);
+        assert!(err.is_err(), "worker-unavailable error must propagate instead of silently retiring the stroke");
+        assert!(s.painted_selections.busy(), "worker-unavailable error must keep stroke A for replay after recovery");
     }
 }

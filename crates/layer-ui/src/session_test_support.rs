@@ -55,6 +55,9 @@ pub(crate) struct Recorder {
     pub(crate) selection_updates: Vec<layer_render::SelectionPaint>,
     pub(crate) selection_reply: Option<layer_render::SelectionPaintResult>,
     pub(crate) selection_refusal: bool,
+    pub(crate) selection_paint_refusal: bool,
+    pub(crate) selection_paint_error: Option<&'static str>,
+    pub(crate) selection_capture_error: Option<&'static str>,
     pub(crate) selection_wait: bool,
     pub(crate) region_requests: Vec<layer_render::RegionRequest>,
     pub(crate) region_fill_seed:Option<(SourceTarget,Point)>,
@@ -156,6 +159,7 @@ impl CanvasRenderer for Recorder {
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { self.watercolor_evaporations.push(evaporation); }
     type Error = BackendError;
     fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSAL }
+    fn is_renderer_unavailable(error: &Self::Error) -> bool { error.0 == "Selection worker unavailable" }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.memory_refusals.is_empty()).then(|| self.memory_refusals.remove(0)) }
     fn skipped_filter_previews(&self) -> u64 { self.filter_limits[0] }
     fn refused_filter_bakes(&self) -> u64 { self.filter_limits[1] }
@@ -303,9 +307,13 @@ impl CanvasRenderer for Recorder {
         self.prepared_liquify = targets;
     }
     fn paint_selection(&mut self,update:&layer_render::SelectionPaint)->Result<bool,Self::Error> {
-        self.selection_updates.push(update.clone()); Ok(!self.selection_wait)
+        self.selection_updates.push(update.clone());
+        if let Some(msg) = self.selection_paint_error.take() { return Err(BackendError(msg)); }
+        if std::mem::take(&mut self.selection_paint_refusal) { return Err(BackendError(MEMORY_REFUSAL)); }
+        Ok(!self.selection_wait)
     }
     fn take_selection_paint(&mut self)->Option<Result<layer_render::SelectionPaintResult,Self::Error>> {
+        if let Some(msg) = self.selection_capture_error.take() { return Some(Err(BackendError(msg))); }
         if std::mem::take(&mut self.selection_refusal) {return Some(Err(BackendError(MEMORY_REFUSAL)));}
         self.selection_reply.take().map(Ok)
     }

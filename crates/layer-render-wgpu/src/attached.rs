@@ -22,6 +22,7 @@ impl CanvasRenderer for AttachedRenderer {
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { if let Some(gpu) = self.0.as_deref_mut() { gpu.set_watercolor_evaporation(evaporation); } }
     fn is_preparation_pending(error: &Self::Error) -> bool { WgpuRasterizer::is_preparation_pending(error) }
     fn is_memory_refusal(error: &Self::Error) -> bool { WgpuRasterizer::is_memory_refusal(error) }
+    fn is_renderer_unavailable(error: &Self::Error) -> bool { WgpuRasterizer::is_renderer_unavailable(error) }
     fn preflight_image_object_affine(&self, scene: layer_core::SceneView<'_>, object: layer_core::authored::ImageObjectHandle,
         affine: layer_core::authored::Affine64, view: layer_render::ViewState,
     ) -> Result<(), Self::Error> {

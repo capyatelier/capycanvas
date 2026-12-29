@@ -3851,3 +3851,82 @@ fn failed_edge_shader_ends_stroke_with_error_and_lets_plain_stroke_work() {
     assert!(reply.changed);
     assert_eq!(value(&Selection::pixels(reply.pixels), 64, 64), 255);
 }
+
+#[test]
+fn capture_budget_exceeded_in_area_settle_refuses_as_stroke_memory_letting_next_stroke_succeed() {
+    use layer_core::authored::*;
+    let extent = [1536u32, 1536];
+    let mut artwork = Artwork::new(extent).unwrap();
+    let image = Image::new(layer_core::color::source::rgba8_source([256; 2], |x, y| {
+        if (x as f32 - 128.).hypot(y as f32 - 128.) < 70. { [210, 60, 40, 255] } else { [240, 240, 240, 255] }
+    }));
+    let stack = artwork.compositions.get(artwork.root).unwrap().result;
+    for _ in 0..80 {
+        let mut object = ImageObject::new(image.clone());
+        object.interpolation = ImageInterpolation::Nearest;
+        object.affine = Affine64([f64::from(extent[0]) / 256., 0., 0., f64::from(extent[1]) / 256., 0., 0.]);
+        let object = artwork.objects.insert(PortableId::random(), object).unwrap();
+        let owner = artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Objects(object), "Image")).unwrap();
+        artwork.stacks.get_mut(stack).unwrap().entries.push(owner);
+    }
+    let doc = layer_core::Document::from_artwork(artwork).unwrap();
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), [256, 256]) });
+    r.document_extent = extent;
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let (gw, gh) = (64usize, 64usize);
+    let mut cells = vec![0.0f32; gw * gh];
+    let mut marks = vec![0u8; gw * gh];
+    for y in 0..gh {
+        for x in 0..gw {
+            let d = 20. - (x as f32 - 32.).hypot(y as f32 - 32.);
+            cells[y * gw + x] = (d * 0.5).clamp(-6., 6.);
+            if (x as f32 - 32.).hypot(y as f32 - 32.) < 5. { marks[y * gw + x] = 1; }
+        }
+    }
+    pollster::block_on(r.compilation.prepare_all(
+        r.recipes.selection_paint.pipelines.iter()
+            .chain(r.selection_clip.pipelines())
+            .chain(object_network::edge_pipelines(&r.device).iter()),
+    )).unwrap();
+
+    let mut offset_req = request(1750, Selection::empty(), SelectionPaintMode::Add, 1.);
+    offset_req.dabs.clear();
+    offset_req.area = Some(Arc::new(layer_render::PaintArea {
+        region: [80, 80, 1280, 1280],
+        side: 256,
+        cells: Arc::from(cells.clone()),
+        settle: Some(layer_render::PaintSettle { source: source.clone(), marks: Arc::from(marks.clone()), antialias: true }),
+    }));
+    offset_req.finish = true;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let err = loop {
+        assert!(std::time::Instant::now() < deadline, "offset 80-layer settle timed out");
+        match r.paint_selection(&offset_req) {
+            Ok(true) => panic!("320 MiB offset capture must refuse above 256 MiB capture budget"),
+            Ok(false) => {
+                let _ = r.device.poll(wgpu::PollType::Poll);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(err, GpuRasterError::StrokeMemory, "capture budget refusal in AreaSettle must classify as StrokeMemory");
+
+    let mut aligned_req = request(1751, Selection::empty(), SelectionPaintMode::Add, 1.);
+    aligned_req.dabs.clear();
+    aligned_req.area = Some(Arc::new(layer_render::PaintArea {
+        region: [0, 0, 256, 256],
+        side: 256,
+        cells: Arc::from(cells),
+        settle: Some(layer_render::PaintSettle { source, marks: Arc::from(marks), antialias: true }),
+    }));
+    aligned_req.finish = true;
+    while !r.paint_selection(&aligned_req).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "aligned B settle timed out");
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let reply = crate::test_support::wait_until("aligned B capture timed out", || r.take_selection_paint().ok_or(())).unwrap();
+    assert!(reply.changed);
+}

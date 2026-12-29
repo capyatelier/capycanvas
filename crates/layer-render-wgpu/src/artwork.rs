@@ -312,9 +312,7 @@ impl Capture {
         let bytes = scene::Scene::capture_image_bound(packet.scene, region);
         let limit = self.image_limit.unwrap_or(256 * 1024 * 1024);
         if bytes > limit {
-            return Err(GpuRasterError::Color(format!(
-                "Artwork query requires {bytes} bytes of filter images; its limit is {limit} bytes"
-            )));
+            return Err(GpuRasterError::CaptureBudget { required: bytes, limit });
         }
         Ok((window, bytes))
     }

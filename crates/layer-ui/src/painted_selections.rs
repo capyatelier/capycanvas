@@ -661,11 +661,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             .and_then(|g| g.region.as_mut())
         {
             if !job.started {
-                job.started = self
-                    .engine
-                    .backend_mut()
-                    .request_region(layer_render::RegionTask::Mask(job.request.clone()))
-                    .map_err(error)?;
+                match self.engine.backend_mut().request_region(layer_render::RegionTask::Mask(job.request.clone())) {
+                    Ok(started) => job.started = started,
+                    Err(cause) if R::is_renderer_unavailable(&cause) => return Err(error(cause)),
+                    Err(cause) => return Ok(changed | self.retire_selection_error(cause)),
+                }
                 return Ok(changed);
             }
             if !job.paint && self.engine.raster_backing_pending() { return Ok(changed); }
@@ -673,8 +673,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(changed);
             };
             let result = match result {
-                Err(cause) if R::is_memory_refusal(&cause) => return Ok(changed | self.refuse_selection_memory()),
-                result => result.map_err(error)?,
+                Ok(result) => result,
+                Err(cause) if R::is_renderer_unavailable(&cause) => return Err(error(cause)),
+                Err(cause) => return Ok(changed | self.retire_selection_error(cause)),
             };
             let layer_render::RegionOutput::Mask(result)=result else{return Err("Unexpected mask region capture".into());};
             if result.request_id != job.request.request_id {
@@ -708,11 +709,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.engine.raster_backing_pending()
             && let Some(result) = self.engine.backend_mut().take_selection_paint()
         {
-            let gesture = self.painted_selections.gestures.pop_front().unwrap();
             let result = match result {
-                Err(cause) if R::is_memory_refusal(&cause) => return Ok(changed | self.refuse_selection_memory()),
-                result => result.map_err(error)?,
+                Ok(result) => result,
+                Err(cause) if R::is_renderer_unavailable(&cause) => return Err(error(cause)),
+                Err(cause) => return Ok(changed | self.retire_selection_error(cause)),
             };
+            let gesture = self.painted_selections.gestures.pop_front().unwrap();
             if result.request_id != gesture.id {
                 return Err("Unexpected selection capture".into());
             }
@@ -870,19 +872,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 match self.engine.backend_mut().paint_selection(update) {
                     Ok(true) => { gesture.capturing = update.finish; gesture.update = None; }
                     Ok(false) => {}
-                    Err(cause) if R::is_memory_refusal(&cause) => return Ok(changed | self.refuse_selection_memory()),
-                    Err(cause) => return Err(error(cause)),
+                    Err(cause) if R::is_renderer_unavailable(&cause) => return Err(error(cause)),
+                    Err(cause) => return Ok(changed | self.retire_selection_error(cause)),
                 }
             }
         }
         Ok(changed)
     }
-    fn refuse_selection_memory(&mut self) -> u32 {
-        self.painted_selections.renderer_replaced();
+    fn retire_selection_error(&mut self, cause: R::Error) -> u32 {
+        let _ = self.painted_selections.gestures.pop_front();
         self.engine.backend_mut().cancel_selection_paint();
-        self.engine.backend_mut().prepare_look(None);
+        self.clear_look();
         self.selection_stroke_left_nothing();
-        self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
+        if R::is_memory_refusal(&cause) {
+            self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
+        } else {
+            self.notify(error(cause));
+        }
         regions::COMMANDS
     }
 }
