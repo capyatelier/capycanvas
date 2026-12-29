@@ -832,6 +832,7 @@ brush-library-import-note-sut-missing-materials = Alcune punte o texture di Clip
 brush-library-import-note-sut-mm-ppi = Le dimensioni in millimetri dei pennelli sono state convertite a 350 PPI.
 brush-library-import-note-sut-preview-tips = Le punte usano le immagini di anteprima del file Clip Studio.
 brush-library-import-note-sut-watercolor-edges = I bordi acquerello non sono supportati e sono stati disattivati.
+brush-library-import-note-sut-pixel-edges = Le punte fatte di immagini non possono usare l’antialiasing “Nessuno”, quindi usano “Debole”.
 brush-library-import-note-sut-dual-brush = I pennelli doppi di Clip Studio vengono importati solo con il pennello principale.
 brush-library-import-note-sut-ribbon-color = Alcuni nastri di Clip Studio non hanno potuto mantenere i propri colori e dipingono con un solo colore.
 brush-library-import-note-procreate-damaged-brushes = { $count ->

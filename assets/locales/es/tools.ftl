@@ -832,6 +832,7 @@ brush-library-import-note-sut-missing-materials = No se incluyeron algunas punta
 brush-library-import-note-sut-mm-ppi = Los tamaños de pincel en milímetros se convirtieron a 350 PPI.
 brush-library-import-note-sut-preview-tips = Las puntas usan imágenes de vista previa del archivo de Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Los bordes de acuarela no son compatibles y se desactivaron.
+brush-library-import-note-sut-pixel-edges = Las puntas hechas con imágenes no admiten «Ninguno» en el suavizado de contornos, así que usan «Débil».
 brush-library-import-note-sut-dual-brush = Los pinceles dobles de Clip Studio se importan solo con su pincel principal.
 brush-library-import-note-sut-ribbon-color = Algunas cintas de Clip Studio no pudieron conservar sus colores y pintan con un solo color.
 brush-library-import-note-procreate-damaged-brushes = { $count ->

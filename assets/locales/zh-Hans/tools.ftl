@@ -814,6 +814,7 @@ brush-library-import-note-sut-missing-materials = 未包含部分 Clip Studio �
 brush-library-import-note-sut-mm-ppi = 毫米画笔大小已按 350 PPI 换算。
 brush-library-import-note-sut-preview-tips = 笔尖使用了 Clip Studio 文件中的预览图。
 brush-library-import-note-sut-watercolor-edges = 不支持水彩边缘效果，已关闭。
+brush-library-import-note-sut-pixel-edges = 由图片制成的笔尖无法使用抗锯齿“无”，因此改用“弱”。
 brush-library-import-note-sut-dual-brush = Clip Studio 双重画笔仅导入主画笔。
 brush-library-import-note-sut-ribbon-color = 部分 Clip Studio 丝带无法保留颜色，将以单色绘制。
 brush-library-import-note-procreate-damaged-brushes = 已跳过 { $count } 支损坏的画笔。

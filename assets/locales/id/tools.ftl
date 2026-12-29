@@ -977,6 +977,7 @@ brush-library-import-note-sut-missing-materials = Beberapa ujung atau tekstur Cl
 brush-library-import-note-sut-mm-ppi = Ukuran kuas milimeter dikonversi pada 350 PPI.
 brush-library-import-note-sut-preview-tips = Ujung kuas menggunakan gambar pratinjau dari file Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Tepi cat air tidak didukung dan dinonaktifkan.
+brush-library-import-note-sut-pixel-edges = Ujung kuas dari gambar tidak bisa memakai penghalusan tepi “Tidak ada”, jadi memakai “Lemah”.
 brush-library-import-note-sut-dual-brush = Kuas ganda Clip Studio hanya diimpor dengan kuas utamanya.
 brush-library-import-note-sut-ribbon-color = Beberapa pita Clip Studio tidak dapat mempertahankan warnanya dan melukis dengan satu warna.
 brush-library-import-note-procreate-damaged-brushes = { $count } kuas rusak dan dilewati.

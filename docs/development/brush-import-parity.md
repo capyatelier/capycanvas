@@ -75,7 +75,8 @@ the minimum in the file, and the tip turns up to half a turn either way.
 | Start and end | **Silent.** Only size taper imports, and only eligible brushes use it. Taper stays off when both ends are off, or when an end is on but changes nothing | Taper on opacity, flow and other targets |
 | Blend modes | **Silent.** Multiply imports when colour mixing is off; other blend modes become Normal | The remaining modes |
 | Colour jitter | **Silent.** On one-colour brushes, stroke hue, saturation and brightness and evenly random tip hue, saturation and brightness import. Older brushes can vary toward the secondary colour on each tip, and newer ones once per stroke, mixed by RGB numbers as Clip Studio does. Other combinations are lost | Each colour control |
-| Other settings | **Silent.** The anti-aliasing level, the sub tool's own pressure graph and the switch that adjusts flow by gap are lost | Each setting |
+| Anti-aliasing | Weak, Medium and Strong import. None imports on round tips; picture tips use Weak instead, reported | Whole-pixel picture tips, and Clip Studio's way of shrinking pictures |
+| Other settings | **Silent.** The sub tool's own pressure graph and the switch that adjusts flow by gap are lost | Each setting |
 | Missing materials | A material's exact path is read first, then a partial match. Missing images are skipped: without a tip image the brush is round, and without paper the stroke is plain. Failed lookups are reported; missing references can pass silently | — |
 | Preview images | The original tip or paper is read first; if it can't be, a preview can stand in. Only some previews are recognised, and the report names tips even when only the paper uses one | — |
 | Millimetre sizes | The drawing's resolution when available, otherwise 350 PPI; the fallback is reported | — |

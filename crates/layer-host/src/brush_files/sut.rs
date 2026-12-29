@@ -1518,6 +1518,11 @@ pub fn read_sut(
         if darkens_once {
             settings.insert("overlap".into(), BrushAccumulation::Max as u8 as f32);
         }
+        match num("antialias") {
+            Some(0.0) if !matches!(tip, SavedBrushTip::Round) => push_note(&mut notes, BrushImportNote::SutPixelEdgesLeftOff),
+            Some(level @ (0.0 | 2.0 | 3.0)) => { settings.insert("anti_aliasing".into(), level as f32); }
+            _ => {}
+        }
         if num("brushusewateredge").is_some_and(|v| v != 0.0) {
             push_note(&mut notes, BrushImportNote::SutWatercolorEdgesLeftOff);
         }

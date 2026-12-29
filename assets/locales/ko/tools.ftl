@@ -814,6 +814,7 @@ brush-library-import-note-sut-missing-materials = 일부 Clip Studio 끝이나 �
 brush-library-import-note-sut-mm-ppi = 밀리미터 브러시 크기는 350 PPI 기준으로 변환했습니다.
 brush-library-import-note-sut-preview-tips = 브러시 끝에 Clip Studio 파일의 미리 보기 이미지를 사용합니다.
 brush-library-import-note-sut-watercolor-edges = 수채 경계는 지원되지 않아 껐습니다.
+brush-library-import-note-sut-pixel-edges = 이미지로 된 브러시 끝은 앤티앨리어싱 “없음”을 쓸 수 없어 “약”을 사용합니다.
 brush-library-import-note-sut-dual-brush = Clip Studio 이중 브러시는 기본 브러시만 가져옵니다.
 brush-library-import-note-sut-ribbon-color = 일부 Clip Studio 리본은 색상을 유지할 수 없어 한 가지 색으로 그립니다.
 brush-library-import-note-procreate-damaged-brushes = 손상된 브러시 { $count }개를 건너뛰었습니다.

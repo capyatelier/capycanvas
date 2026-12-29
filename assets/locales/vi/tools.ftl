@@ -814,6 +814,7 @@ brush-library-import-note-sut-missing-materials = Một số đầu cọ hoặc 
 brush-library-import-note-sut-mm-ppi = Kích thước cọ theo milimét đã được quy đổi ở mức 350 PPI.
 brush-library-import-note-sut-preview-tips = Đầu cọ sử dụng ảnh xem trước từ tệp Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Mép màu nước không được hỗ trợ và đã bị tắt.
+brush-library-import-note-sut-pixel-edges = Đầu cọ làm từ ảnh không dùng được mức khử răng cưa “Không”, vì vậy dùng “Yếu”.
 brush-library-import-note-sut-dual-brush = Cọ kép của Clip Studio chỉ được nhập với cọ chính.
 brush-library-import-note-sut-ribbon-color = Một số dải ruy-băng Clip Studio không thể giữ màu và vẽ bằng một màu.
 brush-library-import-note-procreate-damaged-brushes = Đã bỏ qua { $count } cọ bị hỏng.

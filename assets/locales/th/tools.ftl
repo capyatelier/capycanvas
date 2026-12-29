@@ -813,6 +813,7 @@ brush-library-import-note-sut-missing-materials = ไม่มีปลายแ
 brush-library-import-note-sut-mm-ppi = แปลงขนาดแปรงหน่วยมิลลิเมตรที่ 350 PPI
 brush-library-import-note-sut-preview-tips = ปลายแปรงใช้ภาพตัวอย่างจากไฟล์ Clip Studio
 brush-library-import-note-sut-watercolor-edges = ไม่รองรับขอบสีน้ำและได้ปิดไว้
+brush-library-import-note-sut-pixel-edges = ปลายแปรงที่เป็นรูปภาพใช้การลดรอยหยักแบบ “ไม่มี” ไม่ได้ จึงใช้ “น้อย” แทน
 brush-library-import-note-sut-dual-brush = แปรงคู่ของ Clip Studio จะนำเข้าเฉพาะแปรงหลักเท่านั้น
 brush-library-import-note-sut-ribbon-color = ริบบอนของ Clip Studio บางรายการไม่สามารถเก็บสีไว้ได้ จึงระบายด้วยสีเดียว
 brush-library-import-note-procreate-damaged-brushes = ข้ามแปรงที่เสียหาย { $count } อัน

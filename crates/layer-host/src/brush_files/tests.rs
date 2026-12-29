@@ -2465,6 +2465,29 @@ fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
 }
 
 #[test]
+fn a_clip_studio_brush_keeps_its_anti_aliasing_level() {
+    use layer_core::AntiAliasingStrength::{Medium, Strong, Weak};
+    let pattern = [vec![0u8; 6], utf16le("0:data:block"), vec![0, 0]].concat();
+    let tip = layer_core::tip_masks::encode_tip_png(64, 64, &[255; 64 * 64]).unwrap();
+    for (pictured, level, expected) in [
+        (0, 0, (false, Weak)), (0, 1, (true, Weak)), (0, 2, (true, Medium)), (0, 3, (true, Strong)), (0, 4, (true, Weak)),
+        (1, 0, (true, Weak)), (1, 1, (true, Weak)), (1, 2, (true, Medium)), (1, 3, (true, Strong)),
+    ] {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Pen".into()), SqlValue::Int(1)]]),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, AntiAlias INTEGER)",
+                vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(pictured), SqlValue::Blob(pattern.clone()), SqlValue::Int(level)]]),
+            ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:block".into()), SqlValue::Blob(tip.clone())]]),
+        ]);
+        let read = read_sut(&db, "edge.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let rendering = read.manifest.brushes[0].to_snapshot().unwrap().rendering;
+        assert_eq!((rendering.anti_aliasing, rendering.anti_aliasing_strength), expected, "pictured={pictured} level={level}");
+        let noted: &[_] = if (pictured, level) == (1, 0) { &[BrushImportNote::SutPixelEdgesLeftOff] } else { &[] };
+        assert_eq!(read.notes, noted, "pictured={pictured} level={level}");
+    }
+}
+
+#[test]
 fn a_clip_studio_watercolor_edge_is_left_off_with_a_note() {
     let read = |edge: i64| {
         let db = test_database(&[
@@ -3379,6 +3402,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::SutPhysicalSizeDefaultPpi,
         BrushImportNote::SutPreviewTips,
         BrushImportNote::SutWatercolorEdgesLeftOff,
+        BrushImportNote::SutPixelEdgesLeftOff,
         BrushImportNote::SutDualBrushLeftOut,
         BrushImportNote::SutRibbonColorLeftOff,
         BrushImportNote::ProcreateDamagedBrushes { count: 1 },

@@ -814,6 +814,7 @@ brush-library-import-note-sut-missing-materials = 一部の Clip Studio 先端�
 brush-library-import-note-sut-mm-ppi = ミリメートル単位のブラシサイズは 350 PPI で変換しました。
 brush-library-import-note-sut-preview-tips = ブラシ先端には Clip Studio ファイル内のプレビュー画像を使用しています。
 brush-library-import-note-sut-watercolor-edges = 水彩境界は非対応のためオフにしました。
+brush-library-import-note-sut-pixel-edges = 画像のブラシ先端ではアンチエイリアス「なし」を使えないため、「弱」になります。
 brush-library-import-note-sut-dual-brush = Clip Studio のデュアルブラシはメインのブラシのみ読み込みます。
 brush-library-import-note-sut-ribbon-color = 一部の Clip Studio リボンは色を保持できず、単色で描きます。
 brush-library-import-note-procreate-damaged-brushes = { $count } 件の破損したブラシをスキップしました。

@@ -833,6 +833,7 @@ brush-library-import-note-sut-missing-materials = Some Clip Studio tips or textu
 brush-library-import-note-sut-mm-ppi = Millimeter brush sizes were converted at 350 PPI.
 brush-library-import-note-sut-preview-tips = Brush tips use preview images from the Clip Studio file.
 brush-library-import-note-sut-watercolor-edges = Watercolor edges aren't supported and were left off.
+brush-library-import-note-sut-pixel-edges = Tips made of pictures can't use anti-aliasing None, so they use Weak.
 brush-library-import-note-sut-dual-brush = Clip Studio dual brushes import with their main brush only.
 brush-library-import-note-sut-ribbon-color = Some Clip Studio ribbons couldn't keep their colors and paint in one color.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
