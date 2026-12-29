@@ -19,11 +19,12 @@ from examples import Library, make_example
 from model import NOT_A_POINT, SelectionModel
 from selecting import MEAN, MOST_POINTS, PAINTED_SHARE, STD, as_hint, best_guess, in_picture, keep_points, stroke_change
 from shrink import narrow, round_weights, settled
-from strokes import next_stroke, painted_area
+from strokes import Stroke, next_stroke, painted_area
 
 OUTLINE_POINTS, SCATTERED_POINTS = 6000, 2000
 STARTS_SELECTED = 0.15
 LATER_STROKES = 0.5
+UNFINISHED = 0.6, 0.25
 NOTICE = "Apache License 2.0. MobileSAM, changed by Capy Canvas: see LICENSE-MobileSAM."
 
 
@@ -47,8 +48,10 @@ class Examples(torch.utils.data.IterableDataset):
         worker = torch.utils.data.get_worker_info()
         library, rng = Library(self.recipe["pictures"], self.recipe["mix"]), np.random.default_rng([self.recipe["seed"], worker.id if worker else 0])
         while True:
-            image, target, trusted, earlier = make_example(library, self.recipe["size"], rng)
-            yield tuple(torch.from_numpy(part.copy()) for part in (image, target, trusted, earlier, points_to_check(target, rng)))
+            size = int(rng.choice(self.recipe["sizes"], p=self.recipe["size_odds"]))
+            for _ in range(self.recipe["batch"]):
+                image, target, trusted, earlier = make_example(library, size, rng)
+                yield tuple(torch.from_numpy(part.copy()) for part in (image, target, trusted, earlier, points_to_check(target, rng)))
 
 
 def look_up(maps, points):
@@ -95,6 +98,8 @@ class Painter:
             stroke = next_stroke(self.selected[number], self.wanted[number], self.ignored[number], self.rng, float(self.rng.uniform(0.3, 0.75)))
             if stroke is None:
                 continue
+            if self.rng.random() < UNFINISHED[bool(points)] and len(stroke.path) > 2:
+                stroke = Stroke(stroke.path[: max(1, round(len(stroke.path) * self.rng.uniform(0.05, 1)))], stroke.radius, stroke.adding)
             active.append(number)
             area = painted_area(stroke, (self.side, self.side), PAINTED_SHARE)
             self.strokes[number] = area, stroke.adding
@@ -125,7 +130,8 @@ class Painter:
 
 def paint_and_score(model, batch, recipe, rng):
     image, target, trusted, earlier, points = (part.cuda(non_blocking=True) for part in batch)
-    painter = Painter(target, trusted, earlier, recipe["size"], rng)
+    size = image.shape[1]
+    painter = Painter(target, trusted, earlier, size, rng)
     pixels = ((image.permute(0, 3, 1, 2).float() - MEAN.cuda()) / STD.cuda()).to(memory_format=torch.channels_last)
     reading = model.image_encoder(pixels)
     weights = [1.0] + [LATER_STROKES] * int(rng.integers(0, recipe["strokes"]))
@@ -136,7 +142,7 @@ def paint_and_score(model, batch, recipe, rng):
             break
         rows = torch.tensor(active, device="cuda")
         prompt = painter.prompt(active)
-        guesses, ratings = model.decode([part[rows] for part in reading], size=recipe["size"], **prompt)
+        guesses, ratings = model.decode([part[rows] for part in reading], size=size, **prompt)
         guesses, ratings = guesses.float(), ratings.float()
         costs, rating_costs, quality = score_guesses(guesses, ratings, target[rows], trusted[rows], points[rows])
         loss = loss + weight * (costs[:, 0] * 0.5 + costs[:, 1:].amin(1) + rating_costs.mean(1)).sum() / sum(weights) / len(target)
@@ -152,7 +158,14 @@ def groups(model, recipe):
     known = {id(value) for value in encoder + added}
     decoder = [value for value in model.parameters() if id(value) not in known]
     rate = recipe["rate"]
-    return [dict(params=encoder, top=rate * recipe["encoder_rate"]), dict(params=decoder, top=rate), dict(params=added, top=rate * 5)]
+    rates = (encoder, rate * recipe["encoder_rate"]), (decoder, rate), (added, rate * recipe["added_rate"])
+    return [dict(params=params, top=top) for params, top in rates if top]
+
+
+def round_trained(model, recipe):
+    for name, part in model.named_children():
+        if recipe["encoder_rate"] or name != "image_encoder":
+            round_weights(part, recipe["bits"])
 
 
 def fingerprint(path):
@@ -181,12 +194,14 @@ def main():
     if recipe["hidden"]:
         narrow(model, recipe["hidden"])
     if recipe["bits"]:
-        round_weights(model, recipe["bits"])
+        round_trained(model, recipe)
     model = model.cuda().to(memory_format=torch.channels_last).train()
     for part in model.modules():
         if isinstance(part, torch.nn.BatchNorm2d):
             part.eval()
     average = copy.deepcopy(model).eval()
+    if not recipe["encoder_rate"]:
+        model.image_encoder.requires_grad_(False)
     optimizer = torch.optim.AdamW(groups(model, recipe), lr=0, weight_decay=0.01, betas=(0.9, 0.98), fused=True)
     batches = iter(torch.utils.data.DataLoader(Examples(recipe), batch_size=recipe["batch"], num_workers=recipe["workers"], pin_memory=True, prefetch_factor=3))
     started, waited, recent, resting = time.time(), 0.0, deque(maxlen=600), 0.0

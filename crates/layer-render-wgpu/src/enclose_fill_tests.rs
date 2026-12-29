@@ -919,7 +919,7 @@ fn swept_footprint(r:&mut WgpuRasterizer)->Selection {
             twist_radians:0.,distance:0.,phase,tool:ToolKind::Pen,flags:SampleFlags::PRIMARY},&mut dabs);
     }
     let paint=layer_render::SelectionPaint {id:71,before:Arc::new(Selection::empty()),mode:layer_render::SelectionPaintMode::Add,
-        opacity:1.,gray:1.,gradient:None,style:stroke.style(),dabs,enclosed:None,finish:false,restart:false};
+        opacity:1.,gray:1.,gradient:None,style:stroke.style(),dabs,enclosed:None,area:None,finish:false,restart:false};
     assert!(super::selection_painting::paint(r, &paint).unwrap());
     let footprint=super::selection_painting::receive(r,paint);
     let layer_core::SelectionShape::Pixels(pixels)=&footprint.shape else {panic!("captured footprint")};

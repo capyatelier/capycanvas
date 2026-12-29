@@ -8618,26 +8618,12 @@ fn stale_startup_reply_is_ignored_and_presenter_replacement_bumps_generation() {
     assert!(detached_worker.glass_ready());
 }
 
-fn snap_stroke(document: &layer_core::Document) -> layer_render::RegionTask {
-    let corner = |x, y| layer_core::Point { x, y };
-    let footprint = layer_core::Selection::polygon(vec![corner(8., 8.), corner(24., 8.), corner(24., 24.), corner(8., 24.)]).unwrap();
-    layer_render::RegionTask::Snap(Box::new(layer_render::SnapSelectionRequest {
-        request_id: 1,
-        source: layer_render::RegionSource::Scene { snapshot: document.snapshot(), scope: layer_core::SceneScope::All },
-        strokes: Arc::from([layer_render::SnapStroke { footprint: Arc::new(footprint), adding: true }]),
-        points: Arc::from([layer_render::SnapPoint { x: 16.0, y: 16.0, adding: true }]),
-        previous: None,
-        antialias: true,
-    }))
-}
-
 #[test]
-fn a_waiting_snap_stroke_outlives_a_failed_load_and_counts_its_shaders_after_a_good_one() {
-    let mut harness = QuietWorker::start([64, 64], false);
-    let extent = harness.document.composition().size;
+fn live_snap_stroke_runs_from_pen_down_to_committed_selection_with_answers_during_stroke() {
+    let extent = [256u32, 192];
+    let mut harness = QuietWorker::start(extent, false);
     assert!(harness.worker.snap_selection_available(extent));
     assert!(!harness.worker.object_weights_loaded());
-    assert!(harness.worker.request_region(snap_stroke(&harness.document)).unwrap());
     harness.worker.load_object_weights(Arc::from(&b"not a network"[..])).unwrap();
     assert!(harness.worker.object_weights_loaded());
 
@@ -8654,28 +8640,234 @@ fn a_waiting_snap_stroke_outlives_a_failed_load_and_counts_its_shaders_after_a_g
     assert!(!harness.worker.object_weights_loaded(), "failed load must reset object_weights_loaded");
     assert!(!harness.worker.take_object_weights_failure(), "failure flag clears once taken");
 
-    let weights = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/selection.bin")).unwrap();
-    harness.worker.load_object_weights(weights.into()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let mut counts = Vec::new();
-    let region = loop {
-        assert!(std::time::Instant::now() < deadline, "the stroke never finished: {counts:?}");
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
-        harness.worker.ready().unwrap();
-        if let Some(region) = harness.worker.take_region() { break region; }
-        let progress = harness.worker.snap_loading_progress();
-        assert!(counts.is_empty() || progress.is_some(), "the count ended before the outline: {counts:?}");
-        counts.extend(progress);
-    };
-    region.unwrap();
-    assert!(!counts.is_empty() && counts.is_sorted() && counts.iter().all(|(done, total)| done < total), "{counts:?}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while harness.worker.snap_loading_progress().is_some() {
-        assert!(std::time::Instant::now() < deadline, "the count outlived the outline");
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
-        harness.worker.ready().unwrap();
+    let mut document = harness.document;
+    let SourceTarget::Paint(handle) = document.working.target.unwrap() else { unreachable!() };
+    document.artwork.paint.get_mut(handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            let d = (x as f32 - 96.0).hypot(y as f32 - 96.0);
+            if d <= 44.0 { [215, 110, 62, 255] } else { [36, 56, 92, 255] }
+        }).into(),
+    ));
+
+    let weights = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/selection.bin"),
+    )
+    .unwrap();
+    let mut session = layer_ui::UiSession::new(harness.worker, document, extent, layer_ui::Platform::Gtk).unwrap();
+    session.renderer_mut().load_object_weights(weights.into()).unwrap();
+    for command in [
+        layer_ui::CommandId::SelectionBrush,
+        layer_ui::CommandId::SelectionSnap,
+        layer_ui::CommandId::ActualPixels,
+    ] {
+        session.dispatch(layer_ui::UiAction::Invoke { command }).unwrap();
     }
-    harness.stop();
+    let mut tick = 1u64;
+    let pump = |session: &mut layer_ui::UiSession<RenderWorker>, woke: &mpsc::Receiver<()>, tick: &mut u64| {
+        *tick += 1;
+        let ns = *tick * 16_000_000;
+        let _ = session.frame(ns, ns).unwrap();
+        let _ = woke.recv_timeout(Duration::from_millis(20));
+    };
+    let doc_snap = session.engine().document().clone();
+    let brush_snap = session.engine().brush().clone();
+    session.renderer_mut().prepare_startup(doc_snap, brush_snap, false).unwrap();
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    pump(&mut session, &harness.woke_rx, &mut tick);
+    while !session.renderer_mut().showing_drawing()
+        || !session.engine().backend().paint_ready(session.engine().document(), session.engine().brush(), false)
+    {
+        assert!(std::time::Instant::now() < settle_deadline, "initial canvas frame never presented");
+        pump(&mut session, &harness.woke_rx, &mut tick);
+    }
+
+    let pen = |session: &mut layer_ui::UiSession<RenderWorker>, seq: u64, phase: layer_engine::PenPhase, pos: [f32; 2]| {
+        let m = session.state().camera.document_to_surface();
+        let sp = layer_core::Point { x: m[0] * pos[0] + m[2] * pos[1] + m[4], y: m[1] * pos[0] + m[3] * pos[1] + m[5] };
+        session.pen(layer_engine::PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: seq * 16_000_000,
+            view_revision: session.state().camera.revision,
+            surface_position: sp,
+            pressure: 1.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase,
+            tool: layer_engine::ToolKind::Pen,
+            flags: layer_engine::SampleFlags::PRIMARY,
+        });
+    };
+
+    pen(&mut session, 1, layer_engine::PenPhase::Down, [84.0, 96.0]);
+    pen(&mut session, 2, layer_engine::PenPhase::Move, [96.0, 96.0]);
+    pump(&mut session, &harness.woke_rx, &mut tick);
+    let first_look_id = session.renderer_mut().look_request_id.expect("first look requested while pen is down");
+
+    let live_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut moved_again = false;
+    let mut second_look_id = None;
+    while std::time::Instant::now() < live_deadline {
+        pump(&mut session, &harness.woke_rx, &mut tick);
+        if !moved_again && session.renderer_mut().looks.is_empty() && session.renderer_mut().snap_loading_progress().is_none() {
+            pen(&mut session, 3, layer_engine::PenPhase::Move, [108.0, 96.0]);
+            moved_again = true;
+            pump(&mut session, &harness.woke_rx, &mut tick);
+        }
+        if let Some(id) = session.renderer_mut().look_request_id && id != first_look_id {
+            second_look_id = Some(id);
+            break;
+        }
+    }
+    assert!(
+        second_look_id.is_some(),
+        "first look must finish and trigger a follow-up look while the pen is still down"
+    );
+    assert!(session.engine().document().working.selection.is_none(), "not yet committed while pen is down");
+
+    pen(&mut session, 4, layer_engine::PenPhase::Up, [108.0, 96.0]);
+    let commit_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while session.engine().document().working.selection.is_none()
+        || session.stroke_lifecycle() != layer_ui::StrokeLifecycle::Idle
+    {
+        assert!(std::time::Instant::now() < commit_deadline, "snap stroke never committed after lift");
+        pump(&mut session, &harness.woke_rx, &mut tick);
+    }
+
+    let sel = session.engine().document().working.selection.clone().expect("committed selection");
+    assert_eq!(session.engine().undo_len(), 1, "one undo step");
+    assert_eq!(session.renderer_mut().snap_loading_progress(), None);
+    assert!(sel.coverage_at(layer_core::Point { x: 96.5, y: 96.5 }) > 0.9, "center of disc selected");
+    assert!(sel.coverage_at(layer_core::Point { x: 10.5, y: 10.5 }) < 0.1, "background top-left excluded");
+    assert!(sel.coverage_at(layer_core::Point { x: 240.5, y: 180.5 }) < 0.1, "background bottom-right excluded");
+    let (mut inter, mut union) = (0usize, 0usize);
+    for y in 0..extent[1] {
+        for x in 0..extent[0] {
+            let got = sel.coverage_at(layer_core::Point { x: x as f32 + 0.5, y: y as f32 + 0.5 }) > 0.5;
+            let want = (x as f32 - 96.0).hypot(y as f32 - 96.0) <= 44.0;
+            if got && want { inter += 1; }
+            if got || want { union += 1; }
+        }
+    }
+    let iou = inter as f64 / union.max(1) as f64;
+    let retirement = session.renderer_mut().stop();
+    let stop_until = std::time::Instant::now() + Duration::from_secs(5);
+    while !retirement.is_complete() && std::time::Instant::now() < stop_until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(iou > 0.85, "committed selection IoU {iou:.4} against synthetic disc too low");
+}
+
+#[test]
+fn selection_paint_settle_advances_on_worker_without_per_step_session_polls() {
+    let extent = [2048u32, 2048];
+    let harness = QuietWorker::start_with_viewport(extent, [256, 256], false, CanvasPlatform::test());
+    let mut document = harness.document;
+    let SourceTarget::Paint(handle) = document.working.target.unwrap() else { unreachable!() };
+    document.artwork.paint.get_mut(handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            let small = (x as f32 - 100.0).hypot(y as f32 - 100.0) <= 44.0;
+            let large = (x as f32 - 1024.0).hypot(y as f32 - 1024.0) <= 320.0;
+            if small || large { [220, 90, 55, 255] } else { [35, 55, 95, 255] }
+        }).into(),
+    ));
+    let mut session = layer_ui::UiSession::new(harness.worker, document.clone(), [256, 256], layer_ui::Platform::Gtk).unwrap();
+    let mut tick = 1u64;
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !session.renderer_mut().showing_drawing() {
+        assert!(std::time::Instant::now() < settle_deadline, "initial canvas frame never presented");
+        tick += 1;
+        let ns = tick * 16_000_000;
+        let _ = session.frame(ns, ns).unwrap();
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(20));
+    }
+
+    let run_square = |session: &mut layer_ui::UiSession<RenderWorker>, id: u64, region: [u32; 4], center: [f32; 2], radius: f32| -> usize {
+        let [rx, ry, rw, rh] = region;
+        let side = if rw.max(rh) <= 256 { 256 } else { 384 };
+        let [gw, gh] = layer_render::small_shape(rw, rh, side / 4);
+        let mut cells = vec![0.0f32; (gw * gh) as usize];
+        let mut marks = vec![0u8; (gw * gh) as usize];
+        for cy in 0..gh {
+            let py = ry as f32 + (cy as f32 + 0.5) * (rh as f32 / gh as f32);
+            for cx in 0..gw {
+                let px = rx as f32 + (cx as f32 + 0.5) * (rw as f32 / gw as f32);
+                let d = (radius + 6.0) - (px - center[0]).hypot(py - center[1]);
+                cells[(cy * gw + cx) as usize] = (d * 0.25).clamp(-6.0, 6.0);
+                if (px - center[0]).hypot(py - center[1]) <= radius * 0.35 {
+                    marks[(cy * gw + cx) as usize] = 1;
+                }
+            }
+        }
+        let mut style = layer_render::DabStyle::for_brush(
+            session.engine().brush(),
+            layer_core::StrokeTool::Brush,
+        );
+        style.execution = layer_core::BrushExecution::Dry;
+        style.selection = None;
+        let update = layer_render::SelectionPaint {
+            id,
+            before: Arc::new(layer_core::Selection::empty()),
+            mode: layer_render::SelectionPaintMode::Add,
+            opacity: 1.0,
+            gray: 0.5,
+            style,
+            gradient: None,
+            dabs: Vec::new(),
+            enclosed: None,
+            area: Some(Arc::new(layer_render::PaintArea {
+                region,
+                side,
+                cells: Arc::from(cells),
+                settle: Some(layer_render::PaintSettle {
+                    source: layer_render::RegionSource::Scene {
+                        snapshot: session.engine().document().snapshot(),
+                        scope: layer_core::authored::SceneScope::All,
+                    },
+                    marks: Arc::from(marks),
+                    antialias: true,
+                }),
+            })),
+            finish: true,
+            restart: false,
+        };
+        while harness.woke_rx.try_recv().is_ok() {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut polls = 0usize;
+        let mut applied = false;
+        let result = loop {
+            polls += 1;
+            if !applied {
+                applied = session.renderer_mut().paint_selection(&update).unwrap();
+            }
+            if applied && let Some(res) = session.renderer_mut().take_selection_paint() {
+                break res.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "square {region:?} settle timed out after {polls} polls");
+            harness.woke_rx.recv_timeout(Duration::from_secs(5)).expect("worker never woke host for selection paint");
+            while harness.woke_rx.try_recv().is_ok() {}
+        };
+        assert!(result.changed);
+        assert!(
+            layer_core::Selection::pixels(result.pixels)
+                .coverage_at(layer_core::Point { x: center[0] + 0.5, y: center[1] + 0.5 })
+                > 0.9
+        );
+        polls
+    };
+
+    let warm = run_square(&mut session, 900, [20, 20, 160, 160], [100.0, 100.0], 44.0);
+    let polls_160 = run_square(&mut session, 901, [20, 20, 160, 160], [100.0, 100.0], 44.0);
+    let polls_2048 = run_square(&mut session, 902, [0, 0, 2048, 2048], [1024.0, 1024.0], 320.0);
+    eprintln!("session polls: warm={warm}, 160px={polls_160}, 2048px={polls_2048}");
+    let retirement = session.renderer_mut().stop();
+    let stop_until = std::time::Instant::now() + Duration::from_secs(5);
+    while !retirement.is_complete() && std::time::Instant::now() < stop_until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(polls_160 <= 4, "160 px square needed {polls_160} session polls (expected <= 4)");
+    assert!(polls_2048 <= 4, "2048 px square needed {polls_2048} session polls (expected <= 4)");
 }
 
 #[test]
@@ -8793,6 +8985,53 @@ fn late_outline_map_for_old_wish_is_dropped_and_pause_keeps_generation() {
     let delivered = worker.take_outline_map().expect("current map B is delivered");
     assert!(delivered.map.covers_region(wish_b.region));
     assert_eq!(worker.next_frame(), FrameDemand::Wait);
+}
+
+#[test]
+fn look_requests_keep_generation_until_cleared_and_queue_in_order() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        256,
+        256,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    let (mut worker, _commands, _chrome, reply) = channels(document.composition().color);
+    let source = layer_render::RegionSource::Scene {
+        snapshot: document.snapshot(),
+        scope: layer_core::SceneScope::All,
+    };
+    let req_a = layer_render::LookRequest {
+        id: 1,
+        stroke: 1,
+        source: source.clone(),
+        region: [0, 0, 128, 128],
+        side: 256,
+        points: Arc::from([]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let req_b = layer_render::LookRequest { id: 2, ..req_a.clone() };
+
+    worker.prepare_look(Some(&req_a));
+    let gen_a = worker.look_generation;
+    worker.prepare_look(Some(&req_b));
+    assert_eq!(worker.look_generation, gen_a);
+
+    reply.send(Reply::Look(gen_a, layer_render::Look::refused(&req_a))).unwrap();
+    reply.send(Reply::Look(gen_a, layer_render::Look::refused(&req_b))).unwrap();
+    let _ = worker.ready();
+    assert_eq!(worker.next_frame(), FrameDemand::Work);
+    assert_eq!(worker.take_look().map(|l| l.id), Some(1));
+    assert_eq!(worker.next_frame(), FrameDemand::Work);
+    assert_eq!(worker.take_look().map(|l| l.id), Some(2));
+    assert_eq!(worker.next_frame(), FrameDemand::Wait);
+
+    worker.prepare_look(None);
+    assert_ne!(worker.look_generation, gen_a);
+    reply.send(Reply::Look(gen_a, layer_render::Look::refused(&req_a))).unwrap();
+    let _ = worker.ready();
+    assert_eq!(worker.next_frame(), FrameDemand::Wait);
+    assert!(worker.take_look().is_none());
 }
 
 #[test]

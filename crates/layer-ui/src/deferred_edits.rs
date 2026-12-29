@@ -45,7 +45,7 @@ enum SwitchInput {
 }
 #[derive(Clone, Default)]
 pub(super) struct SwitchContacts {
-    request: std::sync::Weak<()>,
+    pub(super) request: std::sync::Weak<()>,
     contacts: Vec<u64>,
     carried: Vec<u64>,
     pen_contact: Option<u64>,
@@ -962,7 +962,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let EditInput::Action(action) = &edit.input else { return None; };
         self.deferred_action_preview(action).and_then(mode_command)
     }
-    fn deferred_edit_retired(&self, edit: &DeferredEdit) -> bool {
+    pub(super) fn deferred_edit_retired(&self, edit: &DeferredEdit) -> bool {
         self.state.document_file.close_ready || self.rendering_suspended
             || edit.drawing != (self.engine.document().owner, self.state.document_file.epoch)
     }

@@ -105,11 +105,10 @@ impl RendererFactory {
         *self.0.object_weights.lock().unwrap() = Some(loaded);
         Ok(())
     }
-    pub(super) fn snap_working_bytes(&self, extent: [u32; 2]) -> u64 {
-        let limits = self.0.device.limits();
+    pub(super) fn snap_working_bytes(&self) -> u64 {
         let eb = if self.0.device.features().contains(wgpu::Features::SHADER_F16) { 2 } else { 4 };
         let weights_bytes = self.0.object_weights.lock().unwrap().as_ref().map(|w| w.buffer_bytes());
-        object_network::snap_working_bytes(extent, &limits, eb, weights_bytes)
+        object_network::snap_working_bytes(eb, weights_bytes)
     }
     pub(super) fn refuse_object_network(&self) { self.0.object_network_refused.store(true, Ordering::Release); }
     pub fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
@@ -118,10 +117,10 @@ impl RendererFactory {
             return false;
         }
         let limits = self.0.device.limits();
-        if !flood::fits(extent, &limits) || !object_network::snap_fits(extent, &limits) {
+        if !object_network::snap_fits(extent, &limits) {
             return false;
         }
-        self.0.budget.ram_limit_bytes() >= self.snap_working_bytes(extent)
+        self.0.budget.ram_limit_bytes() >= self.snap_working_bytes()
     }
     pub fn device(&self) -> &wgpu::Device { &self.0.device }
     pub fn on_device_lost(&self) -> impl Fn(String) + Send + Sync + 'static { let loss = self.0.shared.loss.clone(); move |message| loss.report(message) }

@@ -2,14 +2,16 @@
   "pictures": "pictures",
   "start": "weights/start.safetensors",
   "result": "weights/trained.safetensors",
-  "size": 768,
+  "sizes": [768],
+  "size_odds": [1],
   "batch": 12,
   "workers": 3,
   "rate": 0.0001,
   "encoder_rate": 0.3,
+  "added_rate": 5,
   "strokes": 6,
   "mix": {
-    "composed": 0.10,
+    "composed": 0.1,
     "photos": 0.35,
     "paintings": 0.3,
     "pieces": 0.25

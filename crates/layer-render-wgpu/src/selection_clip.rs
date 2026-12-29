@@ -7,6 +7,18 @@ use std::{
 };
 use wgpu::util::DeviceExt;
 
+type CachedPixels = (Weak<layer_core::SelectionPixels>, wgpu::Buffer, u64);
+
+pub(crate) fn addressing_wgsl() -> &'static str {
+    let src = include_str!("selection_clip.wgsl");
+    &src[..src.find("\nstruct BrushSelection").unwrap()]
+}
+
+pub(crate) fn binding_wgsl() -> &'static str {
+    let src = include_str!("selection_clip.wgsl");
+    &src[src.find("\nstruct BrushSelection").unwrap() + 1..]
+}
+
 pub(super) struct SelectionClip {
     pipelines: Arc<Pipelines>,
     pub buffer: Option<wgpu::Buffer>,
@@ -16,7 +28,7 @@ pub(super) struct SelectionClip {
     region: Option<PixelRect>,
     extent: Option<[u32; 2]>,
     charge: crate::residency::Charge,
-    pixels: BTreeMap<usize, (Weak<layer_core::SelectionPixels>, wgpu::Buffer, u64)>,
+    pixels: BTreeMap<usize, CachedPixels>,
     pixel_clock: u64,
     pixels_charge: crate::residency::Charge,
 }
@@ -56,7 +68,11 @@ impl Pipelines {
             immediate_size: 0,
         });
         let pipeline = |entry| Deferred::compute(device, "rasterize packed selection", &pipeline_layout, &shader, entry);
-        let resample_shader = Deferred::wgsl(device, "resampled selection coverage", include_str!("selection_resample.wgsl"));
+        let resample_shader = Deferred::wgsl(
+            device,
+            "resampled selection coverage",
+            compose_wgsl(&[addressing_wgsl(), include_str!("selection_resample.wgsl")]),
+        );
         Self {
             crossings: pipeline("crossings"),
             fill: pipeline("fill"),
@@ -85,7 +101,18 @@ impl SelectionClip {
     pub fn matches(&self, extent: [u32; 2], geometry: &Arc<layer_core::Selection>) -> bool {
         self.extent == Some(extent)
             && self.region.is_none()
-            && self.geometry.as_ref().is_some_and(|old| old == geometry)
+            && self.geometry.as_ref().is_some_and(|old| old.content_version().identity() == geometry.content_version().identity())
+    }
+
+    pub fn take_buffer(&mut self) -> Option<wgpu::Buffer> {
+        let buffer = self.buffer.take()?;
+        self.binding = None;
+        self.buffer_shared = false;
+        self.geometry = None;
+        self.region = None;
+        self.extent = None;
+        self.charge.resize(0);
+        Some(buffer)
     }
 
     pub fn share_buffer(&mut self) {
@@ -97,13 +124,10 @@ impl SelectionClip {
     pub fn storage_bytes(&self) -> u64 {
         self.charge.bytes() + self.pixels_charge.bytes()
     }
-    fn prune_pixels(&mut self) {
+    pub(super) fn prune_pixels(&mut self) {
         self.pixels
             .retain(|_, (owner, _, _)| owner.strong_count() != 0);
-        let mut bytes = self.pixels.values().map(|(_, b, _)| b.size()).sum::<u64>();
-        // Undo owns CPU coverage; keeping every history entry on the GPU can
-        // retain gigabytes at photographic sizes. Recent masks avoid uploads,
-        // while evicted masks are restored losslessly on demand.
+        let mut bytes: u64 = self.pixels.values().map(|(_, b, _)| b.size()).sum();
         while bytes > 128 * 1024 * 1024 && self.pixels.len() > 1 {
             let key = *self
                 .pixels
@@ -114,6 +138,11 @@ impl SelectionClip {
             bytes -= self.pixels.remove(&key).unwrap().1.size();
         }
         self.pixels_charge.resize(bytes);
+    }
+
+    pub(super) fn release_unused(&mut self, keep: &[&wgpu::Buffer]) {
+        self.pixels.retain(|_, (_, b, _)| keep.iter().any(|k| *k == b));
+        self.prune_pixels();
     }
 
     /// Share recent GPU coverage with consumers. Older undo masks and renderer
@@ -137,12 +166,22 @@ impl SelectionClip {
         device: &wgpu::Device,
         pixels: &Arc<layer_core::SelectionPixels>,
     ) -> wgpu::Buffer {
-        if let Some((_, buffer, used)) = self.pixels.get_mut(&(Arc::as_ptr(pixels) as usize)) {
+        let ptr = Arc::as_ptr(pixels) as usize;
+        if let Some((_, buffer, used)) = self.pixels.get_mut(&ptr) {
             self.pixel_clock += 1;
             *used = self.pixel_clock;
             return buffer.clone();
         }
-        let buffer = pixel_region_buffer(device, pixels, PixelRect::full(pixels.extent()));
+        let buffer = if pixels.is_paged() {
+            let buf = build_paged_buffer(device, pixels);
+            #[cfg(test)] crate::test_support::PassCounts {
+                buffer_writes: 1, selection_gpu_alloc: buf.size(), selection_gpu_write: buf.size(),
+                selection_cpu_alloc: buf.size(), selection_cpu_pages: pixels.paged_layout().map_or(0, |l| l.pages.len() as u64), ..Default::default()
+            }.record();
+            buf
+        } else {
+            pixel_region_buffer(device, pixels, PixelRect::full(pixels.extent()))
+        };
         self.remember_pixels(pixels, buffer.clone());
         buffer
     }
@@ -168,7 +207,7 @@ impl SelectionClip {
     ) -> Result<(), GpuRasterError> {
         if self.extent == Some(extent)
             && self.region == region
-            && self.geometry.as_ref().is_some_and(|old| old == geometry)
+            && self.geometry.as_ref().is_some_and(|old| old.content_version().identity() == geometry.content_version().identity())
         {
             return Ok(());
         }
@@ -203,7 +242,17 @@ impl SelectionClip {
             layer_core::SelectionShape::Pixels(p) => p.pixels_per_word(),
             _ => 8,
         };
+        let paged_translation = region.is_none()
+            && translation
+            && matches!(&geometry.shape, layer_core::SelectionShape::Pixels(p) if p.is_paged());
+        let paged_bytes = if paged_translation {
+            let layer_core::SelectionShape::Pixels(pixels) = &geometry.shape else { unreachable!() };
+            Some(pixels.gpu_buffer_bytes())
+        } else {
+            None
+        };
         let format = match &geometry.shape {
+            layer_core::SelectionShape::Pixels(p) if paged_translation => p.gpu_format(),
             layer_core::SelectionShape::Pixels(p) => p.coverage_format(),
             _ => 1,
         };
@@ -223,8 +272,6 @@ impl SelectionClip {
                 } else {
                     pixel_rect(source, pixels.extent())
                 };
-                // Retain complete source words. No coverage is rasterized or
-                // interpolated on the CPU, including partial right-edge words.
                 PixelRect::new(
                     bounds.min_x() / packing * packing,
                     bounds.min_y(),
@@ -246,8 +293,17 @@ impl SelectionClip {
         let words =
             (u64::from(bounds.width().div_ceil(packing)) * u64::from(bounds.height())).max(1);
         let scratch = if copy_edges.len() > 1 { words } else { 0 };
-        let bytes = (32 + (words + scratch) * 4).next_multiple_of(16);
+        let bytes = if let Some(paged_bytes) = paged_bytes {
+            paged_bytes
+        } else {
+            (32 + (words + scratch) * 4).next_multiple_of(16)
+        };
+        let cached_source = !translation
+            && matches!(&geometry.shape, layer_core::SelectionShape::Pixels(p)
+                if self.pixels.get(&(Arc::as_ptr(p) as usize)).is_some_and(|(w, _, _)| w.strong_count() != 0)
+                    && p.gpu_buffer_bytes() <= device.limits().max_storage_buffer_binding_size);
         let source_bytes = match &geometry.shape {
+            layer_core::SelectionShape::Pixels(p) if cached_source || (region.is_none() && p.is_paged()) => p.gpu_buffer_bytes(),
             layer_core::SelectionShape::Pixels(_) => (32
                 + u64::from(source_region.width().div_ceil(packing))
                     * u64::from(source_region.height())
@@ -259,8 +315,7 @@ impl SelectionClip {
         let columns = device.limits().max_compute_workgroups_per_dimension;
         if bytes.max(source_bytes) > device.limits().max_storage_buffer_binding_size
             || (edges.len() / 4).div_ceil(columns as usize) > columns as usize
-            || bounds.height() > device.limits().max_compute_workgroups_per_dimension
-            || bounds.width().div_ceil(512) > device.limits().max_compute_workgroups_per_dimension
+            || (!paged_translation && (bounds.height() > columns || bounds.width().div_ceil(512) > columns))
         {
             return Err(GpuRasterError::SizeOverflow);
         }
@@ -310,7 +365,7 @@ impl SelectionClip {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_SRC,
         });
         if let layer_core::SelectionShape::Pixels(pixels) = &geometry.shape {
-            let source = if region.is_some() {
+            let source = if region.is_some() && !cached_source {
                 pixel_region_buffer(device, pixels, source_region)
             } else {
                 self.pixel_buffer(device, pixels)
@@ -318,7 +373,8 @@ impl SelectionClip {
             let buffer = self.buffer.as_ref().unwrap();
             encoder.copy_buffer_to_buffer(&params, 0, buffer, 0, 32);
             if translation {
-                encoder.copy_buffer_to_buffer(&source, 32, buffer, 32, words * 4);
+                let copy_len = if paged_translation { bytes - 32 } else { words * 4 };
+                encoder.copy_buffer_to_buffer(&source, 32, buffer, 32, copy_len);
             } else if !bounds.is_empty() {
                 let words = bounds.width().div_ceil(packing);
                 self.dispatch_resample(device, encoder, &params, &source, buffer, None, [words, bounds.height()]);
@@ -457,39 +513,82 @@ fn resample_rows(rows: [[f32; 3]; 3]) -> impl Iterator<Item = u8> {
         .flat_map(f32::to_ne_bytes)
 }
 
+pub(super) fn page_words_for<'a>(
+    extent: [u32; 2],
+    base: &layer_core::SelectionPageBase,
+    pages: &'a layer_core::SelectionPages,
+    coord: [u32; 2],
+) -> std::borrow::Cow<'a, [u32]> {
+    if let Some((page, _)) = pages.get(&coord) {
+        return std::borrow::Cow::Borrowed(page);
+    }
+    let mut out = vec![0u32; layer_core::SELECTION_PAGE_WORDS];
+    let (oy, col0) = (coord[1] * layer_core::SELECTION_PAGE_SIZE, (coord[0] * 64) as usize);
+    let valid_cols = (extent[0].div_ceil(4) as usize).saturating_sub(col0).min(64);
+    if valid_cols > 0 {
+        for ly in 0..extent[1].saturating_sub(oy).min(layer_core::SELECTION_PAGE_SIZE) {
+            base.copy_row_words(extent, oy + ly, col0, &mut out[ly as usize * 64..ly as usize * 64 + valid_cols]);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+pub(super) fn paged_header_table(extent: [u32; 2], layout: &layer_core::PagedLayout) -> Vec<u32> {
+    let [pw, ph] = layout.grid;
+    let mut words = vec![0u32; 8 + (pw * ph) as usize];
+    words[..8].copy_from_slice(&[0, 0, extent[0], extent[1], 0, layout.format, 0, 0]);
+    for (idx, &coord) in layout.pages.iter().enumerate() {
+        words[8 + (coord[1] * pw + coord[0]) as usize] = idx as u32 + 1;
+    }
+    words
+}
+
+fn build_paged_buffer(
+    device: &wgpu::Device,
+    pixels: &layer_core::SelectionPixels,
+) -> wgpu::Buffer {
+    let extent = pixels.extent();
+    let layout = pixels.paged_layout().unwrap();
+    let (base, pages) = pixels.paged_parts().unwrap();
+    let mut bytes = Vec::with_capacity(layout.byte_size as usize);
+    bytes.extend_from_slice(crate::stamp::binning::as_bytes(&paged_header_table(extent, &layout)));
+    for &coord in &layout.pages {
+        bytes.extend_from_slice(crate::stamp::binning::as_bytes(&page_words_for(extent, base, pages, coord)));
+    }
+    bytes.resize(layout.byte_size as usize, 0);
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("paged selection pixels"),
+        contents: &bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    })
+}
+
 fn pixel_region_buffer(
     device: &wgpu::Device,
     pixels: &layer_core::SelectionPixels,
     bounds: PixelRect,
 ) -> wgpu::Buffer {
     let packing = pixels.pixels_per_word();
-    let stride = pixels.extent()[0].div_ceil(packing) as usize;
     let width = bounds.width().div_ceil(packing) as usize;
     let mut bytes = Vec::with_capacity(32 + width * bounds.height() as usize * 4);
-    for value in [
-        bounds.min_x(),
-        bounds.min_y(),
-        bounds.width(),
-        bounds.height(),
-        0,
-        pixels.coverage_format(),
-        0,
-        0,
-    ] {
-        bytes.extend(value.to_ne_bytes());
-    }
-    for y in bounds.min_y() as usize..bounds.max_y() as usize {
-        let start = y * stride + bounds.min_x() as usize / packing as usize;
-        for word in &pixels.words()[start..start + width] {
-            bytes.extend(word.to_ne_bytes());
-        }
+    bytes.extend_from_slice(crate::stamp::binning::as_bytes(&[bounds.min_x(), bounds.min_y(), bounds.width(), bounds.height(), 0, pixels.coverage_format(), 0, 0]));
+    let col_start = bounds.min_x() as usize / packing as usize;
+    let mut row = vec![0u32; width];
+    for y in bounds.min_y()..bounds.max_y() {
+        pixels.copy_row_words(y, col_start, &mut row);
+        bytes.extend_from_slice(crate::stamp::binning::as_bytes(&row));
     }
     bytes.resize(bytes.len().max(36).next_multiple_of(16), 0);
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("windowed selection pixels"),
         contents: &bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    })
+    });
+    #[cfg(test)] crate::test_support::PassCounts {
+        buffer_writes: 1, selection_gpu_alloc: buffer.size(), selection_gpu_write: buffer.size(),
+        selection_cpu_alloc: buffer.size(), ..Default::default()
+    }.record();
+    buffer
 }
 
 fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {

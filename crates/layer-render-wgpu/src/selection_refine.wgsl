@@ -17,10 +17,13 @@ fn incoming_at(p: vec2<i32>) -> f32 {
     let q = p - vec2<i32>(incoming.rect.xy);
     var value = 0.;
     if all(q >= vec2<i32>(0)) && all(q < vec2<i32>(incoming.rect.zw)) {
-        let bytes = incoming.info.y == 2u;
-        let count = select(8u,4u,bytes);
-        let word = u32(q.y)*((incoming.rect.z+count-1u)/count)+u32(q.x)/count;
-        value = f32((incoming.values[word] >> ((u32(q.x)%count)*(32u/count))) & select(15u,255u,bytes))/select(4.,255.,bytes);
+        let uq = vec2<u32>(q);
+        let format = incoming.info.y;
+        var slot = 0u;
+        if format >= 3u { slot = incoming.values[selection_table_index(incoming.rect.zw, uq)]; }
+        var word = 0u;
+        if format < 3u || slot != 0u { word = incoming.values[selection_word_index(incoming.rect.zw, format, uq, slot)]; }
+        value = selection_decode_word(format, uq.x, slot, word);
     }
     return select(value,1.-value,incoming.info.x != 0u);
 }
@@ -41,10 +44,13 @@ fn previous_at(p: vec2<f32>) -> f32 {
     let q = vec2<i32>(floor(p-bitcast<vec2<f32>>(previous.info.zw)))-vec2<i32>(previous.rect.xy);
     var value = 0.;
     if all(q >= vec2<i32>(0)) && all(q < vec2<i32>(previous.rect.zw)) {
-        let bytes = previous.info.y == 2u;
-        let count = select(8u,4u,bytes);
-        let word = u32(q.y)*((previous.rect.z+count-1u)/count)+u32(q.x)/count;
-        value = f32((previous.values[word] >> ((u32(q.x)%count)*(32u/count))) & select(15u,255u,bytes))/select(4.,255.,bytes);
+        let uq = vec2<u32>(q);
+        let format = previous.info.y;
+        var slot = 0u;
+        if format >= 3u { slot = previous.values[selection_table_index(previous.rect.zw, uq)]; }
+        var word = 0u;
+        if format < 3u || slot != 0u { word = previous.values[selection_word_index(previous.rect.zw, format, uq, slot)]; }
+        value = selection_decode_word(format, uq.x, slot, word);
     }
     return select(value,1.-value,previous.info.x != 0u);
 }

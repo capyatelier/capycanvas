@@ -126,7 +126,7 @@ impl Pipelines {
         let grid = include_str!("grid.wgsl");
         let solid = include_str!("solid.wgsl");
         let working = crate::working_color::shader(device);
-        let pages = [&working, grid, solid, include_str!("pages.wgsl")].join("\n");
+        let pages = [&working, grid, solid, crate::selection_clip::addressing_wgsl(), include_str!("pages.wgsl")].join("\n");
         Self {
             pages: Module::new(device, "refine edge pages", &[(0, Uniform), (1, Write), (2, Read), (3, Read), (4, Write), (5, Page)], pages.clone(), PAGE_ENTRIES),
             paint: Module::new(device, "refine edge colors", &[(0, Uniform), (3, Read), (4, Read), (5, Painted)], pages, ["paint"]),

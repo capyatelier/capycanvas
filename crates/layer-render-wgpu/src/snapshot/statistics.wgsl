@@ -137,16 +137,17 @@ fn luminance_bin(value:Wide,alpha:FloatNumber)->u32 {
 fn selected(world:vec2<u32>)->bool {
     if selection.info.y==0u {return true;}
     let p=vec2<i32>(floor(vec2<f32>(world)+vec2<f32>(0.5)-bitcast<vec2<f32>>(selection.info.zw)))-vec2<i32>(selection.rect.xy);
-    var covered=false;
+    var coverage=0.;
     if all(p>=vec2<i32>(0)) && all(p<vec2<i32>(selection.rect.zw)) {
-        let bytes=selection.info.y==2u;let shift=select(3u,2u,bytes);let count=1u<<shift;
-        let bits=select(4u,8u,bytes);let word=u32(p.y)*((selection.rect.z+count-1u)>>shift)+(u32(p.x)>>shift);
-        covered=((selection.values[word]>>((u32(p.x)&(count-1u))*bits))&select(15u,255u,bytes))!=0u;
-        if selection.info.x!=0u {
-            return ((selection.values[word]>>((u32(p.x)&(count-1u))*bits))&select(15u,255u,bytes))<select(4u,255u,bytes);
-        }
+        let q=vec2<u32>(p);
+        let format=selection.info.y;
+        var slot=0u;
+        if format>=3u {slot=selection.values[selection_table_index(selection.rect.zw,q)];}
+        var word=0u;
+        if format<3u || slot!=0u {word=selection.values[selection_word_index(selection.rect.zw,format,q,slot)];}
+        coverage=selection_decode_word(format,q.x,slot,word);
     }
-    return covered || selection.info.x!=0u;
+    return select(coverage,1.-coverage,selection.info.x!=0u)>0.;
 }
 fn grid_begin(p:vec2<u32>)->vec2<u32> {
     let extent=area.flags.xy;let size=min(extent,vec2(256u));

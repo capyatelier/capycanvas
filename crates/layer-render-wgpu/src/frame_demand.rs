@@ -370,6 +370,7 @@ impl WgpuRasterizer {
             emit("paper shade", self.paper_work_outstanding())?;
             emit("startup", self.startup_outstanding())?;
             emit("regions", self.regions_outstanding())?;
+            emit("selection paint", self.selection_paint_outstanding())?;
             emit("pen-down tiles", gated(self.pen_down_warm_due()))?;
             emit("liquify sources", self.liquify_sources_due().then_some(Runnable))?;
             emit("watercolor", self.wet.demand())?;
@@ -416,7 +417,7 @@ impl WgpuRasterizer {
     fn term_counts(&self, decodes: bool, term: &'static str) -> bool { decodes || !matches!(term, "held decode results" | "decodes") }
     fn record(&self, outlook: &mut Outlook, term: &'static str, state: Outstanding) {
         match state {
-            Outstanding::Runnable if term == "startup" => outlook.worker = true,
+            Outstanding::Runnable if matches!(term, "startup" | "selection paint") => outlook.worker = true,
             Outstanding::Runnable if matches!(term, "settling" | "stamp display") => outlook.local = true,
             Outstanding::Runnable => outlook.frame = true,
             Outstanding::Blocked(input) if !self.wakes(input) => outlook.local = true,
@@ -472,7 +473,7 @@ impl WgpuRasterizer {
     }
     fn frame_results_ready(&self) -> bool {
         self.color_sample_ready() || self.selection_paint_ready() || self.region_results_awaited()
-            || self.outline_map_readback_ready()
+            || self.network_work_readback_ready()
             || self.filter_previews_ready() || self.effect_validation_pending()
             || if self.has_pending_submission() { self.brush_stamp_arrived() } else { self.brush_stamp_ready() }
     }

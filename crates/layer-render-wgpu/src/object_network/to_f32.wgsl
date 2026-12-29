@@ -100,6 +100,75 @@ fn preprocess_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+@compute @workgroup_size(8, 8, 1)
+fn downsample_half_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tw = p.size.x;
+    let th = p.size.y;
+    let htw = p.size.z;
+    let hth = p.size.w;
+    let row_u32 = p.aux.x;
+    if gid.x >= htw || gid.y >= hth {
+        return;
+    }
+    let x0 = i32(gid.x * 2u);
+    let x1 = min(x0 + 1, i32(tw) - 1);
+    let y0 = i32(gid.y * 2u);
+    let y1 = min(y0 + 1, i32(th) - 1);
+    let rgb = (tex_rgb255(vec2<i32>(x0, y0))
+        + tex_rgb255(vec2<i32>(x1, y0))
+        + tex_rgb255(vec2<i32>(x0, y1))
+        + tex_rgb255(vec2<i32>(x1, y1))) * (0.25 / 255.0);
+    out_u32[(gid.y * row_u32) + gid.x] = pack4x8unorm(vec4<f32>(rgb, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn preprocess_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dst_size = p.size.x;
+    let ww = p.size.y;
+    let hh = p.size.z;
+    let y_start = p.size.w & 65535u;
+    let y_end = (p.size.w >> 16u) & 65535u;
+    let rx = p.aux.x & 65535u;
+    let ry = (p.aux.x >> 16u) & 65535u;
+    let rw = p.aux.y & 65535u;
+    let rh = (p.aux.y >> 16u) & 65535u;
+    let half_w = p.aux.z & 65535u;
+    let half_h = (p.aux.z >> 16u) & 65535u;
+    let dx = gid.x;
+    let dy = y_start + gid.y;
+    if dx >= ww || dy >= y_end {
+        return;
+    }
+    let scale_x = f32(rw) / f32(ww);
+    let scale_y = f32(rh) / f32(hh);
+    let sx0 = (f32(rx) + select(f32(dx) * scale_x, 0.0, dx == 0u)) * 0.5;
+    let sx1 = (f32(rx) + select(f32(dx + 1u) * scale_x, f32(rw), (dx + 1u) == ww)) * 0.5;
+    let sy0 = (f32(ry) + select(f32(dy) * scale_y, 0.0, dy == 0u)) * 0.5;
+    let sy1 = (f32(ry) + select(f32(dy + 1u) * scale_y, f32(rh), (dy + 1u) == hh)) * 0.5;
+    let ix_lo = u32(floor(sx0));
+    let ix_hi = min(u32(ceil(sx1)), half_w);
+    let iy_lo = u32(floor(sy0));
+    let iy_hi = min(u32(ceil(sy1)), half_h);
+    var sum_rgb = vec3<f32>(0.0);
+    var sum_w = 0.0;
+    for (var iy = iy_lo; iy < iy_hi; iy = iy + 1u) {
+        let wy = min(f32(iy + 1u), sy1) - max(f32(iy), sy0);
+        for (var ix = ix_lo; ix < ix_hi; ix = ix + 1u) {
+            let wx = min(f32(ix + 1u), sx1) - max(f32(ix), sx0);
+            let wt = max(wx * wy, 0.0);
+            if wt > 0.0 {
+                sum_rgb = sum_rgb + ((textureLoad(src_tex, vec2<i32>(i32(ix), i32(iy)), 0).rgb * 255.0) * wt);
+                sum_w = sum_w + wt;
+            }
+        }
+    }
+    let base = ((dy * dst_size) + dx) * 4u;
+    out[base] = sum_rgb.x;
+    out[base + 1u] = sum_rgb.y;
+    out[base + 2u] = sum_rgb.z;
+    out[base + 3u] = sum_w;
+}
+
 fn attn_bias_at(ab_v2: u32, head: u32, n_tok: u32, win: u32, qy: u32, qx: u32, ky: u32, kx: u32) -> f32 {
     let dy = u32(abs(i32(qy) - i32(ky)));
     let dx = u32(abs(i32(qx) - i32(kx)));

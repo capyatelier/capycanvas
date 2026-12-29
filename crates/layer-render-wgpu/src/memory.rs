@@ -723,6 +723,11 @@ impl WgpuRasterizer {
         self.sync_raster_report();
         self.factory.memory_budget().flush_reports();
         if self.raster_tiers.raster.used().saturating_sub(self.raster_buffers.transfer.used())<=self.memory.raster_grant() {return;}
+        let mut keep: Vec<&wgpu::Buffer> = self.display_selection.iter().map(|(_, b)| b).collect();
+        if let Some(active) = self.selection_painter.as_ref().and_then(|p| p.active.as_ref()) {
+            keep.push(&active.before_buffer);
+        }
+        self.selection_clip.release_unused(&keep);
         let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
         self.evict_raster(self.raster_excess(),&[],&[],&mut encoder);
         self.sync_raster_report();

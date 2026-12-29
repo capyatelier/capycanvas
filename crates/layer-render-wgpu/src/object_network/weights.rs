@@ -6,13 +6,6 @@ use wgpu::util::DeviceExt;
 pub(super) const MAGIC: [u8; 4] = *b"CMSW";
 pub(super) const FORMAT_VERSION: u32 = 4;
 
-pub(super) const IMG_SIZE: u32 = layer_render::OUTLINE_MAP_SIDE;
-pub(super) const S2: u32 = IMG_SIZE / 2;
-pub(super) const S4: u32 = IMG_SIZE / 4;
-pub(super) const S8: u32 = IMG_SIZE / 8;
-pub(super) const S16: u32 = IMG_SIZE / 16;
-pub(super) const N_CELLS: u32 = S16 * S16;
-
 pub(super) const PATCH0_C: u32 = 32;
 pub(super) const WIDTHS: [u32; 4] = [64, 128, 160, 320];
 pub(super) const STAGE_DEPTHS: [usize; 4] = [2, 2, 6, 2];
@@ -177,15 +170,17 @@ impl TensorMap {
     }
 
     pub(super) fn verify_all_steps(&self) -> Result<(), GpuRasterError> {
+        let side = layer_render::OUTLINE_MAP_SIDE;
         let mut reading = VecDeque::new();
-        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), false, [IMG_SIZE, IMG_SIZE])?;
-        let answer = super::answer::build_answer_steps(self, 1, 2, true, 0, true)?;
+        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), side, false, [side, side])?;
+        let answer = super::answer::build_answer_steps(self, side, 1, 2, true, 0, true)?;
         Self::verify_quant_kinds(reading.iter().chain(&answer))
     }
 
     pub(super) fn verify_outline_steps(&self) -> Result<(), GpuRasterError> {
+        let side = layer_render::OUTLINE_MAP_SIDE;
         let mut reading = VecDeque::new();
-        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), true, [IMG_SIZE, IMG_SIZE])?;
+        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), side, true, [side, side])?;
         Self::verify_quant_kinds(reading.iter())
     }
 

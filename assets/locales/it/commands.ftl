@@ -837,6 +837,5 @@ commands-selection-snap-mask-unavailable = Esci dalla Maschera veloce o dal live
 commands-selection-snap-unavailable = Aggancia ai bordi non è disponibile per questa tela o questo dispositivo
 commands-selection-snap-angles-constrained = Disattiva “Vincola bordi a 45°” per agganciare ai bordi
 commands-selection-snap-load-failed = Impossibile caricare Aggancia ai bordi. Riprova.
-commands-selection-snap-nothing-found = Nessuna selezione. Dipingi più all’interno del soggetto.
 command-correct-line = Correggi linea
 commands-alias-correct-line = ispessire assottigliare spessore levigare pizzicare ridisegnare linea vettoriale

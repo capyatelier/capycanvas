@@ -112,6 +112,8 @@ pub(crate) mod tonal_selection;
 #[path = "selection_tools.rs"]
 pub(crate) mod selection_tools;
 pub use selection_tools::{SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
+#[path = "painted_looks.rs"]
+mod painted_looks;
 #[path = "painted_selections.rs"]
 mod painted_selections;
 #[path = "vector_lines.rs"]
@@ -7428,7 +7430,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.region_tools.runnable()
             || self.selection_masks.refine.as_ref().is_some_and(|d| d.unsettled())
             || self.vector_simplify.as_ref().is_some_and(|draft| draft.working())
-            || self.painted_selections.busy()
+            || self.painted_selections_runnable()
             || self.deferred_edits_runnable()
             || self.content_bounds.busy()
             || self.conversion_busy()

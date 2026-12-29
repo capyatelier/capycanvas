@@ -69,15 +69,29 @@ def brushes(name):
     return np.random.default_rng(zlib.crc32(name.encode()))
 
 
-def select_from_nothing(folder, model, size, test):
+def on_page(folder, test, larger, image, *areas):
+    if larger == 1:
+        return image, *areas
+    height, width = image.shape[:2]
+    others = [other for other in records("test") if other["set"] == test["set"]]
+    around = read(folder, others[brushes(test["picture"]).integers(len(others))])[0]
+    page = cv2.resize(around, (round(width * larger), round(height * larger)), interpolation=cv2.INTER_LINEAR)
+    top, left = (page.shape[0] - height) // 2, (page.shape[1] - width) // 2
+    page[top : top + height, left : left + width] = image
+    rest = (top, page.shape[0] - height - top), (left, page.shape[1] - width - left)
+    return page, *(np.pad(area, rest) for area in areas)
+
+
+def select_from_nothing(folder, model, size, larger, test):
     image, wanted = read(folder, test)
-    selection, rng, scores = PaintedSelection(model(), image, size), brushes(test["outline"]), []
+    found = outline_found(outline_map(model(), image, size), wanted) if model().outline_decoder and larger == 1 else None
+    image, wanted = on_page(folder, test, larger, image, wanted)
+    selection, rng, scores = PaintedSelection(model(), image), brushes(test["outline"]), []
     for _ in range(STROKES):
         stroke = next_stroke(selection.selected, wanted, np.zeros_like(wanted), rng, BRUSH)
         if stroke:
             selection.paint(stroke)
         scores.append((overlap(selection.selected, wanted), outline_match(selection.selected, wanted)))
-    found = outline_found(outline_map(model(), image, size), wanted) if model().outline_decoder else math.nan
     return dict(kind=test["kind"], outline_of=test["outline"], overlap=[score[0] for score in scores], outline=[score[1] for score in scores], found=found)
 
 
@@ -101,13 +115,14 @@ def mistake_to_fix(folder, kind, test, rng):
     return (image, wanted ^ blob, wanted), blob.sum() >= SMALLEST_BLOB
 
 
-def correct(folder, model, size, job):
+def correct(folder, model, larger, job):
     kind, test = job
     rng = brushes(kind + test["outline"])
     (image, start, wanted), enough = mistake_to_fix(folder, kind, test, rng)
     if not enough:
         return None
-    selection, left = PaintedSelection(model(), image, size), []
+    image, start, wanted = on_page(folder, test, larger, image, start, wanted)
+    selection, left = PaintedSelection(model(), image), []
     selection.coverage = start.astype(np.float32)
     for _ in range(STROKES):
         stroke = next_stroke(selection.selected, wanted, np.zeros_like(wanted), rng, BRUSH)
@@ -141,8 +156,9 @@ def report(selected, corrected):
     lines = [f"{'From nothing':<20}{'pictures':>9}{'1 stroke':>10}{'3 strokes':>10}{'outline':>10}{'95 % by 3':>11}{'map finds it':>14}"]
     for kind in sorted({row["kind"] for row in selected}):
         rows = [row for row in selected if row["kind"] == kind]
+        found = [row["found"] for row in rows if row["found"] is not None]
         after = [np.mean([row[score][strokes - 1] for row in rows]) for score, strokes in (("overlap", 1), ("overlap", 3), ("outline", 3))]
-        lines.append(f"{kind:<20}{len(rows):>9}{after[0]:>10.3f}{after[1]:>10.3f}{after[2]:>10.3f}{np.mean([row['overlap'][2] >= GOOD for row in rows]):>11.0%}{np.mean([row['found'] for row in rows]):>14.0%}")
+        lines.append(f"{kind:<20}{len(rows):>9}{after[0]:>10.3f}{after[1]:>10.3f}{after[2]:>10.3f}{np.mean([row['overlap'][2] >= GOOD for row in rows]):>11.0%}" + (f"{np.mean(found):>14.0%}" if found else ""))
     lines.append(f"\n{'Corrections':<20}{'pictures':>9}{'fixed by 1':>11}{'made worse':>11}{'error left after 1, 2, 3':>26}")
     for kind in sorted({row["kind"] for row in corrected}):
         left = np.array([row["left"] for row in corrected if row["kind"] == kind])
@@ -155,13 +171,14 @@ def main():
     asked.add_argument("weights")
     asked.add_argument("result")
     asked.add_argument("--set", choices=("tuning", "final"), default="tuning")
+    asked.add_argument("--page", type=float, default=1, help="how many times wider and higher than the picture the page is")
     asked.add_argument("--workers", type=int, default=4)
     asked = asked.parse_args()
-    recipe = json.loads(Path("recipe.json").read_text())
+    recipe = json.loads(Path("outline-recipe.json").read_text())
     folder, model, tests = Path(recipe["pictures"]), Loaded(asked.weights), [test for test in records("test") if test["set"] == asked.set]
     with ProcessPoolExecutor(asked.workers) as workers:
-        selected = list(workers.map(partial(select_from_nothing, folder, model, recipe["size"]), [test for test in tests if not test["whole"]]))
-        corrected = [row for row in workers.map(partial(correct, folder, model, recipe["size"]), corrections(tests)) if row]
+        selected = list(workers.map(partial(select_from_nothing, folder, model, recipe["size"], asked.page), [test for test in tests if not test["whole"]]))
+        corrected = [row for row in workers.map(partial(correct, folder, model, asked.page), corrections(tests)) if row]
     Path(asked.result).write_text(json.dumps(dict(selected=selected, corrected=corrected)))
     print(report(selected, corrected))
 

@@ -1,6 +1,6 @@
 import json
 import math
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 import cv2
@@ -11,9 +11,13 @@ cv2.setNumThreads(1)
 
 SOLID = 0.5
 OUTLINE_SLACK = 0.006
-SMALLEST_SHARE, LARGEST_SHARE = 0.004, 0.85
+SMALLEST_SHARE, LARGEST_SHARE = 0.004, 0.96
+OPEN, REUSED = 12, 0.67
+MOST_TRIES = 1000
+NO_SUBJECT = f"None of {MOST_TRIES} pictures had a usable subject. Outlines must be filled: white inside, black outside."
+SETTLED, FIRST, ROOM, FIRST_LOOK, SMALLEST_FRAME = 0.5, 0.4, 1.5, 16, 96
 LEAST_VISIBLE = 0.45
-PIECE_CHANGES = 0.6, 0.25, 0.15
+PIECE_CHANGES = 0.42, 0.18, 0.1, 0.3
 TWO_SUBJECTS = 0.3
 PADDING = (124, 116, 104)
 
@@ -200,9 +204,10 @@ class Library:
         self.folder = Path(folder)
         index = json.loads((self.folder / index).read_text())
         self.cutouts, self.outlined, self.backdrops = index["cutouts"], index["outlined"], index["backdrops"]
+        self.opened = deque(maxlen=OPEN)
         self.cutout_odds = np.array([entry["weight"] for entry in self.cutouts], float)
         self.cutout_odds /= self.cutout_odds.sum()
-        self.composed_share = mix["composed"] / sum(mix.values())
+        self.composed_share, self.shapes_share = (mix.get(made, 0) / sum(mix.values()) for made in ("composed", "shapes"))
         totals = Counter()
         for entry in self.outlined:
             totals[entry["group"]] += entry["weight"]
@@ -300,14 +305,53 @@ def wanted_change(entry, outline, rng):
     if entry["whole"]:
         whole = np.maximum(outline(entry["whole"]), subject)
         rest = whole * (1 - subject)
-        return [(rest, whole), (whole, rest), (subject, whole)][rng.choice(3, p=PIECE_CHANGES)]
+        return [(rest, whole), (whole, rest), (subject, whole), (subject, np.zeros_like(subject))][rng.choice(4, p=PIECE_CHANGES)]
     if entry["beside"] and rng.random() < TWO_SUBJECTS:
         both = np.maximum(outline(entry["beside"][rng.integers(len(entry["beside"]))]), subject)
         return (both, subject) if rng.random() < 0.5 else (subject, both)
     return subject, np.zeros_like(subject)
 
 
-def outlined_picture(library, size, rng):
+def frame(target, earlier, rng):
+    height, width = target.shape
+    longest = max(height, width)
+    changed = ((target > SOLID) != (earlier > SOLID)).astype(np.uint8)
+    depth = cv2.distanceTransform(np.pad(changed, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    if depth.max() < 2:
+        return None
+    kind = rng.random()
+    if kind < SETTLED:
+        ys, xs = np.nonzero(np.maximum(target, earlier) > SOLID)
+        side = ROOM * max(np.ptp(ys), np.ptp(xs), 1) * math.exp(rng.uniform(-0.35, 0.35))
+        middle = np.array([(xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2]) + rng.uniform(-0.12, 0.12, 2) * side
+    elif kind < SETTLED + FIRST:
+        ys, xs = np.nonzero(depth > 0.4 * depth.max())
+        at = rng.integers(len(ys))
+        side = FIRST_LOOK * depth.max() * rng.uniform(0.3, 0.75) * math.exp(rng.uniform(-0.25, 0.25))
+        middle = np.array([xs[at], ys[at]]) + rng.uniform(-0.1, 0.1, 2) * side
+    else:
+        side, middle = longest * rng.uniform(0.6, 1.0), np.array([width, height]) / 2 + rng.uniform(-0.2, 0.2, 2) * longest
+    side = min(max(side, SMALLEST_FRAME), longest)
+    w, h = min(round(side), width), min(round(side), height)
+    x, y = (int(np.clip(round(at - length / 2), 0, whole - length)) for at, length, whole in zip(middle, (w, h), (width, height)))
+    return x, y, w, h
+
+
+def look(image, target, earlier, size, rng):
+    place = frame(target, earlier, rng)
+    if place is None:
+        return None
+    x, y, w, h = place
+    image, target, earlier = (layer[y : y + h, x : x + w] for layer in (image, target, earlier))
+    scale = size / max(w, h)
+    shape = max(1, min(size, round(w * scale))), max(1, min(size, round(h * scale)))
+    image, target, earlier = (cv2.resize(layer, shape, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR) for layer in (image, target, earlier))
+    if rng.random() < 0.5:
+        image, target, earlier = image[:, ::-1], target[:, ::-1], earlier[:, ::-1]
+    return image, target, earlier
+
+
+def open_picture(library, rng):
     entry = library.outlined[rng.choice(len(library.outlined), p=library.outlined_odds)]
     image = read_rgb(library.folder / entry["file"])
     if image is None:
@@ -316,20 +360,22 @@ def outlined_picture(library, size, rng):
     def outline(name):
         return cv2.resize(cv2.imread(str(library.folder / name), cv2.IMREAD_GRAYSCALE), image.shape[1::-1], interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255
 
-    target, earlier = wanted_change(entry, outline, rng)
-    ys, xs = np.nonzero(np.maximum(target, earlier) > SOLID)
-    if len(ys) < 200:
+    return image, outline, entry
+
+
+def outlined_picture(library, size, rng):
+    if len(library.opened) >= OPEN and rng.random() < REUSED:
+        opened = library.opened[rng.integers(len(library.opened))]
+    else:
+        opened = open_picture(library, rng)
+        if opened is None:
+            return None
+        library.opened.append(opened)
+    image, outline, entry = opened
+    seen = look(image, *wanted_change(entry, outline, rng), size, rng)
+    if seen is None:
         return None
-    longest = max(image.shape[:2])
-    scale = size / longest
-    if rng.random() < 0.75:
-        scale *= rng.uniform(1, min(2.6, max(1.01, longest / max(np.ptp(ys), np.ptp(xs), 1))))
-    image, target, earlier = resized(image, scale), resized(target, scale), resized(earlier, scale)
-    corner = np.array([ys.mean(), xs.mean()]) * scale - size / 2 + rng.uniform(-size / 6, size / 6, 2)
-    y, x = (int(np.clip(at, 0, max(0, length - size))) for at, length in zip(corner, target.shape))
-    image, target, earlier = (layer[y : y + size, x : x + size] for layer in (image, target, earlier))
-    if rng.random() < 0.5:
-        image, target, earlier = image[:, ::-1], target[:, ::-1], earlier[:, ::-1]
+    image, target, earlier = seen
     slack = np.ones((2 * round(size * OUTLINE_SLACK) + 1,) * 2, np.uint8)
     solid = (target > SOLID).astype(np.uint8)
     trusted = (cv2.dilate(solid, slack) == cv2.erode(solid, slack)).astype(np.float32)
@@ -337,9 +383,83 @@ def outlined_picture(library, size, rng):
     return image, np.pad(target, padding), np.pad(trusted, padding), np.pad(earlier, padding)
 
 
+def composed_picture(library, size, rng):
+    made = composite(library, 768, rng)
+    seen = made and look(made[0], made[1], made[3], size, rng)
+    if not seen:
+        return None
+    image, target, earlier = seen
+    return image, target, np.ones((size, size), np.float32), earlier
+
+
+def shape_outline(rng):
+    kind, turn = rng.random(), rng.uniform(0, 2 * math.pi)
+    if kind < 0.25:
+        around, reach = np.linspace(0, 2 * math.pi, 48, endpoint=False), np.ones(48)
+    elif kind < 0.6:
+        around = np.sort(rng.uniform(0, 2 * math.pi, rng.integers(3, 8)))
+        reach = rng.uniform(0.6, 1, len(around))
+    else:
+        around = np.linspace(0, 2 * math.pi, 96, endpoint=False)
+        waves = range(1, rng.integers(3, 7))
+        reach = 1 + sum(rng.uniform(-0.5, 0.5) / wave * np.sin(wave * around + rng.uniform(0, 2 * math.pi)) for wave in waves)
+        reach = reach.clip(0.2) / reach.max()
+    points = np.stack([np.cos(around) * reach, np.sin(around) * reach * rng.uniform(0.12, 1) ** 0.7], -1)
+    return points @ np.array([[math.cos(turn), math.sin(turn)], [-math.sin(turn), math.cos(turn)]])
+
+
+def shape_color(colors, rng):
+    if colors and rng.random() < 0.35:
+        return (colors[rng.integers(len(colors))] * rng.uniform(0.65, 1.35) + rng.uniform(-0.04, 0.04, 3)).clip(0.01, 1)
+    return rng.random(3) if rng.random() < 0.7 else np.full(3, rng.random())
+
+
+def paint_shape(image, color, shade, cover):
+    x, y, width, height = cv2.boundingRect(cover)
+    part = slice(y, y + height), slice(x, x + width)
+    share = cover[part].astype(np.float32) / 255
+    lay_over(image[part], np.float32(color) * (shade[part] * share)[..., None], share)
+
+
+def shapes_picture(library, size, rng):
+    side, count = 640, int(rng.integers(3, 16))
+    image, owner, colors = np.empty((side, side, 3), np.float32), np.zeros((side, side), np.int32), [shape_color([], rng)]
+    image[:] = colors[0]
+    ink, inked, biggest = np.float32(rng.uniform(0, 0.25, 3)), rng.random() < 0.45, rng.uniform(0.25, 0.9)
+    width = int(rng.integers(1, 7))
+    for number in range(1, count + 1):
+        points = shape_outline(rng) * side * rng.uniform(0.08, biggest) * 0.7 + rng.uniform(0.05, 0.95, 2) * side
+        corners, cover = [np.round(points * 16).astype(np.int32)], np.zeros((side, side), np.uint8)
+        cv2.fillPoly(cover, corners, 255, cv2.LINE_AA, 4)
+        colors.append(np.float32(shape_color(colors, rng)))
+        shade = 1 + (smooth_noise((side, side), int(rng.integers(1, 5)), rng) - 0.5) * rng.uniform(0, 0.5) * (rng.random() < 0.6)
+        paint_shape(image, colors[-1], shade, cover)
+        if inked:
+            line = np.zeros((side, side), np.uint8)
+            cv2.polylines(line, corners, True, 255, width, cv2.LINE_AA, 4)
+            paint_shape(image, ink, np.ones((side, side), np.float32), line)
+        owner[cover > 127] = number
+    if rng.random() < 0.5:
+        image = image * (1 + (smooth_noise((side, side), int(rng.integers(40, 200)), rng)[..., None] - 0.5) * rng.uniform(0.02, 0.3))
+    _, pieces, boxes, _ = cv2.connectedComponentsWithStats((owner == rng.permutation(np.unique(owner))[0]).astype(np.uint8), connectivity=4)
+    if len(boxes) < 2:
+        return None
+    target, earlier = (pieces == 1 + boxes[1:, cv2.CC_STAT_AREA].argmax()).astype(np.float32), np.zeros((side, side), np.float32)
+    if rng.random() < 0.25:
+        beside = (owner == rng.integers(0, count + 1)).astype(np.float32)
+        both = np.maximum(target, beside)
+        target, earlier = (both, target) if rng.random() < 0.5 else (target, both)
+    seen = look(image, target, earlier, size, rng)
+    if seen is None:
+        return None
+    image, target, earlier = seen
+    padding = ((0, size - target.shape[0]), (0, size - target.shape[1]))
+    return image, np.pad(target, padding), np.ones((size, size), np.float32), np.pad(earlier, padding)
+
+
 def make_example(library, size, rng):
-    while True:
-        source = composite if rng.random() < library.composed_share else outlined_picture
+    for _ in range(MOST_TRIES):
+        source = rng.choice([composed_picture, shapes_picture, outlined_picture], p=[library.composed_share, library.shapes_share, 1 - library.composed_share - library.shapes_share])
         example = source(library, size, rng)
         if example is None:
             continue
@@ -348,3 +468,4 @@ def make_example(library, size, rng):
             finished = np.full((size, size, 3), PADDING, np.uint8)
             finished[: image.shape[0], : image.shape[1]] = finish(image, rng)
             return finished, target.astype(np.float32), trusted, earlier.astype(np.float32)
+    raise ValueError(NO_SUBJECT)

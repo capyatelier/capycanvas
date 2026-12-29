@@ -68,9 +68,6 @@ pub(super) struct RegionRequests {
     planned: f64,
     submitted: u64,
     areas: Option<areas::AreasJob>,
-    snap: Option<object_network::SnapJob>,
-    pub(super) snap_recipes: Option<Arc<compile::Needs>>,
-    pub(super) snap_loading: bool,
     strip: Option<strips::StripJob>,
     strip_pipelines: Option<Arc<crate::analysis_compute::Pipelines>>,
     refine: Option<refine_edge::RefineJob>,
@@ -114,7 +111,6 @@ impl RegionRequests {
         self.flood.storage_bytes()
             + self.raw.storage_bytes()
             + self.areas.as_ref().map_or(0,areas::AreasJob::storage_bytes)
-            + self.snap.as_ref().map_or(0, object_network::SnapJob::storage_bytes)
             + self.strip.as_ref().map_or(0, strips::StripJob::storage_bytes)
             + self.refine.as_ref().map_or(0, refine_edge::RefineJob::storage_bytes)
             + self.cache.as_ref().map_or(0,|cache|cache.seeds.size())
@@ -145,9 +141,6 @@ impl RegionRequests {
             latest: None,
             footprint: 0,
             areas: None,
-            snap: None,
-            snap_recipes: None,
-            snap_loading: false,
             strip: None,
             strip_pipelines: None,
             refine: None,
@@ -172,7 +165,6 @@ impl RegionRequests {
         self.compiling = None;
         self.awaiting = None;
         self.areas = None;
-        self.snap = None;
         self.strip = None;
         self.refine = None;
         self.running = None;
@@ -183,18 +175,7 @@ impl RegionRequests {
         }
     }
     fn active(&self) -> bool {
-        self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() || self.snap.is_some() || self.strip.is_some() || self.refine.is_some()
-    }
-    pub(super) fn snap_recipes(&mut self, r: &WgpuRasterizer) -> Result<Option<Arc<compile::Needs>>, GpuRasterError> {
-        if self.snap_recipes.is_none() && let Some(weights) = r.factory.object_weights() {
-            let mut recipes = compile::Needs::default();
-            recipes.selection_paint(r);
-            recipes.compute.extend(object_network::snap_pipelines(&r.device, &weights)?);
-            recipes.compute.extend(self.flood.marked_area_pipelines().cloned());
-            recipes.compute.extend(self.refiner(r).stage_pipelines([], false).cloned());
-            self.snap_recipes = Some(Arc::new(recipes));
-        }
-        Ok(self.snap_recipes.clone())
+        self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() || self.strip.is_some() || self.refine.is_some()
     }
     fn refiner(&mut self, r: &WgpuRasterizer) -> &mut selection_refine::SelectionRefiner {
         self.refiner.get_or_insert_with(|| selection_refine::SelectionRefiner::new(&r.device, &r.queue))
@@ -513,9 +494,6 @@ impl RegionRequests {
             if ready() { Outstanding::Runnable } else { Outstanding::Blocked(Input::Gpu) }
         };
         if let Some(job) = &self.areas {
-            return job.demand(r);
-        }
-        if let Some(job) = &self.snap {
             return job.demand(r);
         }
         if let Some(job) = &self.strip {
@@ -1071,7 +1049,7 @@ impl WgpuRasterizer {
             Arc::new(recipes)
         });
         let Some(mut regions)=self.regions.take() else {return;};
-        if regions.areas.is_some() || regions.snap.is_some() || regions.strip.is_some() || regions.refine.is_some() {self.keep_regions(regions);return;}
+        if regions.areas.is_some() || regions.strip.is_some() || regions.refine.is_some() {self.keep_regions(regions);return;}
         if invalid && regions.pending.is_none() && regions.waiting.is_none() && regions.running.is_none() {
             regions.raw.cancel();regions.flood.cancel_lines();
             if regions.cache.as_ref().is_some_and(|cache|!cache.ready) {regions.cache=None;}
@@ -1115,7 +1093,6 @@ impl WgpuRasterizer {
     pub(super) fn region_results_awaited(&self) -> bool {
         self.regions.as_ref().is_some_and(|r| r.pending.is_some() || r.running.is_some()
             || r.areas.as_ref().is_some_and(areas::AreasJob::awaits_result)
-            || r.snap.as_ref().is_some_and(|job| job.awaits_result(self))
             || r.strip.as_ref().is_some_and(strips::StripJob::awaits_result)
             || r.refine.as_ref().is_some_and(|job| job.awaits_result() || r.pace.lock().unwrap().in_flight > 0)
             || r.waiting.as_ref().is_some_and(|(_,wait)|matches!(wait,frame_demand::UnitWait::Ready(_))))
@@ -1127,24 +1104,6 @@ impl WgpuRasterizer {
         self.regions
             .as_ref()
             .is_some_and(|regions| regions.active())
-    }
-    pub(super) fn prepare_snap(&mut self) -> Result<(), GpuRasterError> {
-        let mut regions = self.regions.take().unwrap_or_else(|| RegionRequests::new(self));
-        let recipes = regions.snap_recipes(self);
-        self.keep_regions(regions);
-        if let Some(recipes) = recipes? { recipes.require(&self.compilation, startup::OTHER); }
-        Ok(())
-    }
-    pub(super) fn snap_loading(&self) -> Option<(u16, u16)> {
-        let regions = self.regions.as_ref()?;
-        let recipes = regions.snap_recipes.as_ref()?;
-        let (loading, stages) = match &regions.snap {
-            Some(job) => (regions.snap_loading, job.stages_done()),
-            None if regions.active() => (regions.snap_loading, object_network::SnapJob::STAGES),
-            None => (!recipes.ready(), 0),
-        };
-        let (ready, shaders) = recipes.progress();
-        loading.then_some((ready + stages, shaders + object_network::SnapJob::STAGES + 1))
     }
     pub(super) fn cancel_region(&mut self) {
         if let Some(mut regions) = self.regions.take() {
@@ -1166,7 +1125,6 @@ impl WgpuRasterizer {
         if regions.active() {self.keep_regions(regions);return Ok(false);}
         regions.sampling=region_sources::Sampling::Transparent;
         regions.cache_request=None;regions.scope=None;
-        regions.snap_loading=regions.snap_recipes.as_ref().is_some_and(|recipes|!recipes.ready());
         if let RegionTask::Fill {request,..}=&task {
             let refinement=RegionRequests::refinement(request);
             let prepare_ends=refinement.close_gaps && request.fill.as_ref().is_none_or(|fill|fill.reach!=Some(0));
@@ -1181,7 +1139,6 @@ impl WgpuRasterizer {
         let (source_ref, fill) = match &task {
             RegionTask::Fill { request, target, .. } => (&request.source, Some(*target)),
             RegionTask::Mask(request) | RegionTask::FlatAreas(request) => (&request.source, None),
-            RegionTask::Snap(request) => (&request.source, None),
             RegionTask::EdgeStrip(request) => (&request.source, None),
             RegionTask::RefineEdge(request) => (&request.source, None),
         };
@@ -1194,20 +1151,6 @@ impl WgpuRasterizer {
             RegionTask::Mask(request)=>regions.start(self,request,frame_demand::Allowance::Fresh),
             RegionTask::FlatAreas(request)=>{regions.areas=Some(areas::AreasJob::new(request));Ok(true)},
             RegionTask::EdgeStrip(request) => strips::StripJob::new(self, request).map(|job| { regions.strip = Some(job); true }),
-            RegionTask::Snap(request) => {
-                if self.document_extent.contains(&0) || !self.factory.snap_selection_available(self.document_extent) {
-                    Err(GpuRasterError::ExtentUnsupported)
-                } else {
-                    let already = self.object_reading_storage_bytes() + regions.flood.storage_bytes();
-                    let needed = self.factory.snap_working_bytes(self.document_extent).saturating_sub(already);
-                    if self.factory.memory_budget().import_headroom_bytes() < needed {
-                        Err(GpuRasterError::StrokeMemory)
-                    } else {
-                        regions.snap = Some(object_network::SnapJob::new(*request, self.document_extent));
-                        Ok(true)
-                    }
-                }
-            }
             RegionTask::RefineEdge(request) => {
                 if self.document_extent.contains(&0) || self.factory.adapter().get_info().backend == wgpu::Backend::Gl {
                     Err(GpuRasterError::ExtentUnsupported)
@@ -1239,41 +1182,6 @@ impl WgpuRasterizer {
             if result.is_err() { regions.cancel(); }
             self.keep_regions(regions);
             return result.transpose();
-        }
-        if self.regions.as_ref()?.snap.is_some() {
-            let mut regions = self.regions.take().unwrap();
-            let mut job = regions.snap.take().unwrap();
-            let res: Result<(), GpuRasterError> = match job.advance(self, &mut regions) {
-                Ok(object_network::SnapAdvance::Pending) => {
-                    regions.snap = Some(job);
-                    Ok(())
-                }
-                Ok(object_network::SnapAdvance::Refine(handoff)) => {
-                    match job.prepare_refinement(self, regions.refiner(self), handoff) {
-                        Ok((encoder, refine_job, request_id)) => {
-                            let running = Running {
-                                flood: flood::Chunks::default(),
-                                then: Then::Refine(refine_job),
-                                request_id,
-                                probe: None,
-                                placement: layer_core::Affine::IDENTITY,
-                                levels: Vec::new(),
-                                underfill: None,
-                                next: None,
-                            };
-                            regions.advance(self, encoder, running)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            if res.is_err() {
-                regions.cancel();
-                self.refuse_failed_object_network();
-            }
-            self.keep_regions(regions);
-            return res.err().map(Err);
         }
         let regions=self.regions.as_mut()?;regions.pieces=regions.pace.lock().unwrap().pieces;
         if regions.refine.is_some() {

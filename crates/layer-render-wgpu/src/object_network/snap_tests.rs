@@ -1,28 +1,23 @@
-use super::snap::{Dispatch, DispatchGrid, EdgeConfig, EdgeInputs, EdgeSolve, SnapPipelines};
+use super::snap::{EdgeConfig, EdgeInputs, EdgeSolve, SnapPipelines};
 use super::steps::pipelines;
 use super::weights::small_shape;
 use crate::{
     WgpuRasterizer,
     analysis_compute::{Params, buffer},
-    compile::tests::{ordered_demands, queued_recipes, requested},
     layer_tests::placement,
     submission::CommandEncoder,
     test_support,
 };
 use layer_core::{
-    Document, DocumentNames, Point, Selection, SelectionPixels,
+    Document, DocumentNames,
     authored::{PortableId, SceneScope},
     color::source::rgba8_source,
 };
-use layer_render::{
-    CanvasRenderer, RegionOutput, RegionSource, RegionTask, SnapPoint, SnapSelectionRequest,
-    SnapStroke,
-};
+use layer_render::{CanvasRenderer, LookRequest, RegionSource, SnapPoint};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 const EDGE_CASES_BIN: &[u8] = include_bytes!("../fixtures/snap_edge_cases.bin");
-const SYNTH_STROKES_BIN: &[u8] = include_bytes!("../fixtures/snap_synth_strokes.bin");
 const WORKING_SIDE: u32 = 1024;
 
 fn readback_u32_range(r: &WgpuRasterizer, src: &wgpu::Buffer, offset_words: u64, count: usize) -> Vec<u32> {
@@ -52,6 +47,31 @@ fn readback_u32_range(r: &WgpuRasterizer, src: &wgpu::Buffer, offset_words: u64,
         .collect();
     drop(data);
     staging.unmap();
+    out
+}
+
+fn extract_hard_mask(r: &WgpuRasterizer, snap: &SnapPipelines, solve: &EdgeSolve, chosen: &wgpu::Buffer, w: u32, h: u32) -> Vec<bool> {
+    let stride = w.div_ceil(32);
+    let plane = stride * h;
+    let stride4 = w.div_ceil(4);
+    let settled = buffer(&r.device, 32 + u64::from(stride4) * u64::from(h) * 4, "edge test settled");
+    let mut enc = CommandEncoder::new(&r.device, &Default::default());
+    enc.copy_buffer_to_buffer(chosen, 0, &solve.edge_masks, u64::from(plane) * 2 * 4, u64::from(plane) * 4);
+    snap.buf(
+        &r.device, &mut enc, "edge_extract_coverage",
+        Params { size: [w, h, w.div_ceil(16), stride], aux: [plane, stride4, 0, 0], ..Default::default() },
+        [Some(&solve.tile_map), solve.pool_a.as_ref(), Some(&solve.edge_masks), Some(&settled)],
+        [stride4.div_ceil(8), h.div_ceil(8)],
+    );
+    enc.submit(&r.queue);
+    let words = readback_u32_range(r, &settled, 8, (stride4 * h) as usize);
+    let mut out = vec![false; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let word = words[(y * stride4 + x / 4) as usize];
+            out[(y * w + x) as usize] = ((word >> ((x % 4) * 8)) & 0xff) != 0;
+        }
+    }
     out
 }
 
@@ -289,7 +309,7 @@ fn run_edge_case_gpu(r: &mut WgpuRasterizer, snap: &SnapPipelines, case: &SynthC
     let reach = (f64::from(sw.max(sh)) / 256.0).round_ties_even() as u32 + 1;
     let mut coarse = EdgeSolve::new(
         &r.device,
-        EdgeConfig { w: sw, h: sh, sw, sh, reach, is_fine: false },
+        EdgeConfig { origin: [0, 0], w: sw, h: sh, sw, sh, reach, paged_rgb: false, from_coarse: false },
     );
     loop {
         let mut enc = CommandEncoder::new(&r.device, &Default::default());
@@ -315,22 +335,8 @@ fn run_edge_case_gpu(r: &mut WgpuRasterizer, snap: &SnapPipelines, case: &SynthC
         }
     }
 
-    let final_masks = if !needs_fine {
-        let stride = w.div_ceil(32);
-        let plane = stride * h;
-        let mut enc = CommandEncoder::new(&r.device, &Default::default());
-        snap.dispatch(&r.device, &mut enc, Dispatch {
-            entry: "edge_extract_wanted",
-            params: Params { size: [w, h, w.div_ceil(16), stride], aux: [plane, 0, 0, 0], ..Default::default() },
-            in0: Some(&coarse.tile_map),
-            in1: Some(&coarse.pool_a),
-            out0: Some(&coarse.edge_masks),
-            out1: Some(&chosen_buf),
-            texture: None,
-            grid: DispatchGrid::Direct([stride.div_ceil(8), h.div_ceil(8)]),
-        });
-        enc.submit(&r.queue);
-        readback_u32_range(r, &coarse.edge_masks, u64::from(plane) * 2, plane as usize)
+    if !needs_fine {
+        extract_hard_mask(r, snap, &coarse, &chosen_buf, w, h)
     } else {
         let s_stride = sw.div_ceil(32);
         let s_plane = s_stride * sh;
@@ -339,26 +345,18 @@ fn run_edge_case_gpu(r: &mut WgpuRasterizer, snap: &SnapPipelines, case: &SynthC
         let coarse_line = buffer(&r.device, u64::from(sw * sh) * 4, "case coarse line");
         let fine_chosen = buffer(&r.device, u64::from(full_plane) * 4, "case fine chosen");
         let mut enc = CommandEncoder::new(&r.device, &Default::default());
-        snap.dispatch(&r.device, &mut enc, Dispatch {
-            entry: "edge_extract_coarse",
-            params: Params { size: [sw, sh, sw.div_ceil(16), s_stride], aux: [s_plane, 0, 0, 0], ..Default::default() },
-            in0: Some(&coarse.tile_map),
-            in1: Some(&coarse.pool_a),
-            out0: Some(&coarse_line),
-            out1: Some(&coarse.edge_masks),
-            texture: None,
-            grid: DispatchGrid::Direct([sw.div_ceil(8), sh.div_ceil(8)]),
-        });
-        snap.dispatch(&r.device, &mut enc, Dispatch {
-            entry: "upsample_line_chosen",
-            params: Params { size: [sw, sh, w, h], aux: [full_stride, 0, 0, 0], ..Default::default() },
-            in0: Some(&coarse_line),
-            in1: None,
-            out0: Some(&fine_chosen),
-            out1: None,
-            texture: None,
-            grid: DispatchGrid::Direct([full_stride.div_ceil(8), h.div_ceil(8)]),
-        });
+        snap.buf(
+            &r.device, &mut enc, "edge_extract_coarse",
+            Params { size: [sw, sh, sw.div_ceil(16), s_stride], aux: [s_plane, 0, 0, 0], ..Default::default() },
+            [Some(&coarse.tile_map), coarse.pool_a.as_ref(), Some(&coarse_line), Some(&coarse.edge_masks)],
+            [sw.div_ceil(8), sh.div_ceil(8)],
+        );
+        snap.buf(
+            &r.device, &mut enc, "upsample_line_chosen",
+            Params { size: [sw, sh, w, h], aux: [full_stride, 0, 0, 0], ..Default::default() },
+            [Some(&coarse_line), None, Some(&fine_chosen), None],
+            [full_stride.div_ceil(8), h.div_ceil(8)],
+        );
         enc.submit(&r.queue);
 
         let mut doc = Document::new(
@@ -385,7 +383,7 @@ fn run_edge_case_gpu(r: &mut WgpuRasterizer, snap: &SnapPipelines, case: &SynthC
         let fine_reach = (1.5 / scale).round_ties_even().max(1.0) as u32;
         let mut fine = EdgeSolve::new(
             &r.device,
-            EdgeConfig { w, h, sw, sh, reach: fine_reach, is_fine: true },
+            EdgeConfig { origin: [0, 0], w, h, sw, sh, reach: fine_reach, paged_rgb: true, from_coarse: true },
         );
         loop {
             test_support::settle_decodes(r);
@@ -406,6 +404,8 @@ fn run_edge_case_gpu(r: &mut WgpuRasterizer, snap: &SnapPipelines, case: &SynthC
                 Ok(done) => {
                     r.uploads.finish(&enc);
                     enc.submit(&r.queue);
+                    fine.finish_step(r);
+                    test_support::complete(r);
                     if done {
                         break;
                     }
@@ -418,30 +418,8 @@ fn run_edge_case_gpu(r: &mut WgpuRasterizer, snap: &SnapPipelines, case: &SynthC
                 Err(err) => panic!("fine step failed: {err:?}"),
             }
         }
-        let mut enc = CommandEncoder::new(&r.device, &Default::default());
-        snap.dispatch(&r.device, &mut enc, Dispatch {
-            entry: "edge_extract_wanted",
-            params: Params { size: [w, h, w.div_ceil(16), full_stride], aux: [full_plane, 0, 0, 0], ..Default::default() },
-            in0: Some(&fine.tile_map),
-            in1: Some(&fine.pool_a),
-            out0: Some(&fine.edge_masks),
-            out1: Some(&fine_chosen),
-            texture: None,
-            grid: DispatchGrid::Direct([full_stride.div_ceil(8), h.div_ceil(8)]),
-        });
-        enc.submit(&r.queue);
-        readback_u32_range(r, &fine.edge_masks, u64::from(full_plane) * 2, full_plane as usize)
-    };
-
-    let stride = w.div_ceil(32);
-    let mut out = vec![false; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let word = final_masks[(y * stride + x / 32) as usize];
-            out[(y * w + x) as usize] = ((word >> (x % 32)) & 1) != 0;
-        }
+        extract_hard_mask(r, snap, &fine, &fine_chosen, w, h)
     }
-    out
 }
 
 #[test]
@@ -519,261 +497,6 @@ fn thin_1x4096_picture_exact_line_succeeds() {
     assert!((1800..=2200).contains(&selected), "expected ~2000 selected pixels on 1x4096, got {selected}");
 }
 
-fn selection_from_u8_mask(w: u32, h: u32, mask: &[u8]) -> Arc<Selection> {
-    let stride = w.div_ceil(4);
-    let mut words = vec![0u32; (stride * h) as usize];
-    let mut bounds = [w, h, 0u32, 0u32];
-    for y in 0..h {
-        for x in 0..w {
-            if mask[(y * w + x) as usize] != 0 {
-                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
-                bounds[0] = bounds[0].min(x);
-                bounds[1] = bounds[1].min(y);
-                bounds[2] = bounds[2].max(x + 1);
-                bounds[3] = bounds[3].max(y + 1);
-            }
-        }
-    }
-    let pixels = Arc::new(SelectionPixels::bytes([w, h], bounds, words).unwrap());
-    Arc::new(Selection::pixels(pixels))
-}
-
-fn points_along_path(path: &[[f32; 2]], radius: f32, max_side: u32, adding: bool) -> Vec<SnapPoint> {
-    if path.len() == 1 {
-        return vec![SnapPoint { x: path[0][0], y: path[0][1], adding }];
-    }
-    let mut lengths = vec![0.0f32; path.len()];
-    for i in 1..path.len() {
-        let dx = path[i][0] - path[i - 1][0];
-        let dy = path[i][1] - path[i - 1][1];
-        lengths[i] = lengths[i - 1] + dx.hypot(dy);
-    }
-    let total = *lengths.last().unwrap();
-    let step = (radius * 1.5).max(max_side as f32 / 20.0);
-    let count = ((total / step).round_ties_even() as i32 + 1).clamp(2, 5) as usize;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let target = (i as f32 + 0.5) / count as f32 * total;
-        let seg = lengths
-            .windows(2)
-            .position(|w| target <= w[1])
-            .unwrap_or(path.len() - 2);
-        let span = lengths[seg + 1] - lengths[seg];
-        let t = if span > 0.0 { (target - lengths[seg]) / span } else { 0.0 };
-        out.push(SnapPoint {
-            x: path[seg][0] + (path[seg + 1][0] - path[seg][0]) * t,
-            y: path[seg][1] + (path[seg + 1][1] - path[seg][1]) * t,
-            adding,
-        });
-    }
-    out
-}
-
-fn run_snap_task_measuring_peak(r: &mut WgpuRasterizer, req: SnapSelectionRequest) -> (Arc<Selection>, u64) {
-    assert!(r.request_region(RegionTask::Snap(Box::new(req))).unwrap());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let weights_bytes = r.factory.object_weights().map_or(0, |w| w.buffer_bytes());
-    let mut peak = 0u64;
-    loop {
-        let cur = weights_bytes
-            + r.object_reading_storage_bytes()
-            + r.regions.as_ref().map_or(0, |reg| reg.storage_bytes());
-        peak = peak.max(cur);
-        if let Some(res) = r.take_region() {
-            let RegionOutput::Mask(mask) = res.unwrap() else {
-                panic!("expected mask output");
-            };
-            return (Arc::new(Selection::pixels(mask.pixels)), peak);
-        }
-        test_support::complete(r);
-        assert!(std::time::Instant::now() < deadline, "snap task timed out");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
-fn shipped_weights_bytes() -> Arc<[u8]> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/selection.bin");
-    std::fs::read(&path)
-        .unwrap_or_else(|err| panic!("missing shipped selection weights at {}: {err}", path.display()))
-        .into()
-}
-
-fn unpack_bit_mask(bytes: &[u8], count: usize) -> Vec<u8> {
-    (0..count).map(|i| u8::from(((bytes[i / 8] >> (i % 8)) & 1) != 0)).collect()
-}
-
-#[test]
-fn synthetic_whole_stroke_matches_painted_selection_and_fits_working_bytes() {
-    assert_eq!(&SYNTH_STROKES_BIN[..4], b"SSS1");
-    let u32_at = |o: usize| u32::from_le_bytes(SYNTH_STROKES_BIN[o..o + 4].try_into().unwrap());
-    let f32_at = |o: usize| f32::from_le_bytes(SYNTH_STROKES_BIN[o..o + 4].try_into().unwrap());
-    let (w, h, count) = (u32_at(4), u32_at(8), u32_at(12) as usize);
-    assert_eq!((w, h, count), (256, 192, 3));
-    let mut off = 16usize;
-    let mut spec = Vec::with_capacity(count);
-    for _ in 0..count {
-        let n_pts = u32_at(off) as usize;
-        let radius = f32_at(off + 4);
-        let adding = u32_at(off + 8) != 0;
-        off += 12;
-        let mut path = Vec::with_capacity(n_pts);
-        for _ in 0..n_pts {
-            path.push([f32_at(off), f32_at(off + 4)]);
-            off += 8;
-        }
-        spec.push((path, radius, adding));
-    }
-    let pix = (w * h) as usize;
-    let bit_bytes = pix.div_ceil(8);
-    let mut refs = Vec::with_capacity(count);
-    for _ in 0..count {
-        let area = unpack_bit_mask(&SYNTH_STROKES_BIN[off..off + bit_bytes], pix);
-        off += bit_bytes;
-        let cov = unpack_bit_mask(&SYNTH_STROKES_BIN[off..off + bit_bytes], pix);
-        off += bit_bytes;
-        refs.push((area, cov));
-    }
-    assert_eq!(off, SYNTH_STROKES_BIN.len());
-
-    let mut doc = Document::new(
-        PortableId::random(),
-        w,
-        h,
-        DocumentNames { paint: "Art".into(), paper: "Paper".into() },
-    );
-    placement::set_source(
-        &mut doc,
-        rgba8_source([w, h], |x, y| {
-            let nv = noise_val(x, y, 7);
-            let (dx_a, dy_a) = (x as f32 - 86.0, y as f32 - 96.0);
-            let (dx_b, dy_b) = (x as f32 - 170.0, y as f32 - 96.0);
-            let base = if dx_b * dx_b + dy_b * dy_b <= 44.0 * 44.0 {
-                [235i32, 205, 95]
-            } else if dx_a * dx_a + dy_a * dy_a <= 50.0 * 50.0 {
-                [215, 110, 62]
-            } else {
-                [36 + (x * 24 / w) as i32, 56 + (y * 24 / h) as i32, 92 + (x * 20 / w) as i32]
-            };
-            [
-                (base[0] + nv).clamp(0, 255) as u8,
-                (base[1] + nv).clamp(0, 255) as u8,
-                (base[2] + nv).clamp(0, 255) as u8,
-                255,
-            ]
-        }),
-    );
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    r.load_object_weights(shipped_weights_bytes()).unwrap();
-    test_support::submit_settled(&mut r, test_support::packet(doc.scene(), [w, h]));
-
-    let source = RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    let mut strokes: Vec<SnapStroke> = Vec::new();
-    let mut points: Vec<SnapPoint> = Vec::new();
-    let mut prev: Option<Arc<Selection>> = None;
-    let estimated_working = r.factory.snap_working_bytes([w, h]);
-    let mut max_peak = 0u64;
-
-    for (idx, ((path, radius, adding), (area_ref, cov_ref))) in spec.iter().zip(refs.iter()).enumerate() {
-        let fp = selection_from_u8_mask(w, h, area_ref);
-        points.retain(|p| {
-            p.adding == *adding
-                || fp.coverage_at(Point {
-                    x: p.x.round().clamp(0.0, (w - 1) as f32) + 0.5,
-                    y: p.y.round().clamp(0.0, (h - 1) as f32) + 0.5,
-                }) <= 0.5
-        });
-        points.extend(points_along_path(path, *radius, w.max(h), *adding));
-        if points.len() > 24 {
-            let drop_n = points.len() - 24;
-            points.drain(..drop_n);
-        }
-        strokes.push(SnapStroke { footprint: fp, adding: *adding });
-        let (sel, peak) = run_snap_task_measuring_peak(
-            &mut r,
-            SnapSelectionRequest {
-                request_id: (idx + 1) as u64,
-                source: source.clone(),
-                strokes: Arc::from(strokes.as_slice()),
-                points: Arc::from(points.as_slice()),
-                previous: prev.clone(),
-                antialias: true,
-            },
-        );
-        max_peak = max_peak.max(peak);
-        let (mut inter, mut union, mut only_gpu, mut only_ref) = (0usize, 0usize, 0usize, 0usize);
-        for y in 0..h {
-            for x in 0..w {
-                let p = Point { x: x as f32 + 0.5, y: y as f32 + 0.5 };
-                let g = sel.coverage_at(p) > 0.5;
-                let e = cov_ref[(y * w + x) as usize] != 0;
-                if g && e { inter += 1; }
-                if g || e { union += 1; }
-                if g && !e { only_gpu += 1; }
-                if e && !g { only_ref += 1; }
-                if let Some(prev_sel) = &prev {
-                    let c0 = prev_sel.coverage_at(p);
-                    let c1 = sel.coverage_at(p);
-                    if *adding {
-                        assert!(c1 + 1e-4 >= c0, "stroke {} (add) removed coverage at ({x},{y}): {c0} -> {c1}", idx + 1);
-                    } else {
-                        assert!(c1 <= c0 + 1e-4, "stroke {} (sub) added coverage at ({x},{y}): {c0} -> {c1}", idx + 1);
-                    }
-                }
-            }
-        }
-        let iou = inter as f64 / union.max(1) as f64;
-        eprintln!(
-            "synth stroke {} ({}): iou={iou:.5} only_gpu={only_gpu} only_ref={only_ref}",
-            idx + 1,
-            if *adding { "Add" } else { "Subtract" },
-        );
-        assert!(iou >= 0.99, "synth stroke {} overlap {iou:.5} < 0.99", idx + 1);
-        prev = Some(sel);
-    }
-
-    assert!(
-        max_peak > 0 && max_peak <= estimated_working,
-        "observed peak {max_peak} must be within snap_working_bytes {estimated_working}"
-    );
-    assert!(
-        estimated_working <= max_peak * 2 + (8 << 20),
-        "snap_working_bytes {estimated_working} overshoots observed peak {max_peak} by too much"
-    );
-
-    let mut soft_words = vec![0u32; (w.div_ceil(4) * h) as usize];
-    for y in 8..36u32 {
-        for x in 204..244u32 {
-            let v = (((x - 204) + (y - 8)) * 255 / 68).min(255);
-            soft_words[(y * w.div_ceil(4) + x / 4) as usize] |= v << ((x % 4) * 8);
-        }
-    }
-    let soft_prev = Arc::new(Selection::pixels(Arc::new(
-        SelectionPixels::bytes([w, h], [204, 8, 244, 36], soft_words).unwrap(),
-    )));
-    let fp1 = selection_from_u8_mask(w, h, &refs[0].0);
-    let (sel_soft, _) = run_snap_task_measuring_peak(
-        &mut r,
-        SnapSelectionRequest {
-            request_id: (count + 1) as u64,
-            source,
-            strokes: Arc::from([SnapStroke { footprint: fp1, adding: true }]),
-            points: Arc::from(points_along_path(&spec[0].0, spec[0].1, w.max(h), true)),
-            previous: Some(soft_prev.clone()),
-            antialias: true,
-        },
-    );
-    for y in 8..36u32 {
-        for x in 204..244u32 {
-            let p = Point { x: x as f32 + 0.5, y: y as f32 + 0.5 };
-            assert_eq!(
-                (sel_soft.coverage_at(p) * 255.0).round() as u8,
-                (soft_prev.coverage_at(p) * 255.0).round() as u8,
-                "soft selection elsewhere altered at ({x},{y})"
-            );
-        }
-    }
-}
-
 #[test]
 fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
     let (w, h) = (4096u32, 4096u32);
@@ -828,10 +551,10 @@ fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
     let painted_buf = buffer(&r.device, u64::from(full_plane) * 2 * 4, "comb empty painted");
     let coarse_buf = make_buf(&r.device, "comb coarse line", &coarse_line_f32);
 
-    let run_once = |r: &mut WgpuRasterizer| -> (Vec<u32>, Vec<u32>) {
+    let run_once = |r: &mut WgpuRasterizer| -> (Vec<bool>, Vec<u32>) {
         let mut fine = EdgeSolve::new(
             &r.device,
-            EdgeConfig { w, h, sw, sh, reach: 6, is_fine: true },
+            EdgeConfig { origin: [0, 0], w, h, sw, sh, reach: 6, paged_rgb: true, from_coarse: true },
         );
         loop {
             test_support::settle_decodes(r);
@@ -852,6 +575,8 @@ fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
                 Ok(done) => {
                     r.uploads.finish(&enc);
                     enc.submit(&r.queue);
+                    fine.finish_step(r);
+                    test_support::complete(r);
                     if done {
                         break;
                     }
@@ -864,19 +589,7 @@ fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
                 Err(err) => panic!("comb fine step failed: {err:?}"),
             }
         }
-        let mut enc = CommandEncoder::new(&r.device, &Default::default());
-        snap.dispatch(&r.device, &mut enc, Dispatch {
-            entry: "edge_extract_wanted",
-            params: Params { size: [w, h, w.div_ceil(16), full_stride], aux: [full_plane, 0, 0, 0], ..Default::default() },
-            in0: Some(&fine.tile_map),
-            in1: Some(&fine.pool_a),
-            out0: Some(&fine.edge_masks),
-            out1: Some(&chosen_buf),
-            texture: None,
-            grid: DispatchGrid::Direct([full_stride.div_ceil(8), h.div_ceil(8)]),
-        });
-        enc.submit(&r.queue);
-        let wanted = readback_u32_range(r, &fine.edge_masks, u64::from(full_plane) * 2, full_plane as usize);
+        let wanted = extract_hard_mask(r, &snap, &fine, &chosen_buf, w, h);
         let tiles = readback_u32_range(r, &fine.tile_map, 0, (w.div_ceil(16) * h.div_ceil(16)) as usize);
         (wanted, tiles)
     };
@@ -897,144 +610,32 @@ fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
             if tiles1[(ty * tiles_w + tx) as usize] != 0 {
                 continue;
             }
-            let wx = (tx / 2) as usize;
-            let shift = (tx % 2) * 16;
-            let mask16 = 0xffffu32 << shift;
-            assert_eq!(
-                wanted1[row + wx] & mask16,
-                chosen_words[row + wx] & mask16,
-                "unslotted tile ({tx},{ty}) at y={y} must equal enlarged coarse line"
-            );
+            for lx in 0..16u32 {
+                let x = tx * 16 + lx;
+                let expected = ((chosen_words[row + (x / 32) as usize] >> (x % 32)) & 1) != 0;
+                assert_eq!(
+                    wanted1[(y * w + x) as usize],
+                    expected,
+                    "unslotted tile ({tx},{ty}) at ({x},{y}) must equal enlarged coarse line"
+                );
+            }
             dropped_band_pixels += 16;
         }
     }
     assert!(dropped_band_pixels > 100_000, "comb must leave overflowed band tiles for fallback check");
 }
 
-fn snap_stroke(document: &Document, previous: Option<Arc<Selection>>) -> RegionTask {
-    RegionTask::Snap(Box::new(SnapSelectionRequest {
-        request_id: 1,
-        source: RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All },
-        strokes: Arc::from([SnapStroke { footprint: selection_from_u8_mask(64, 64, &[1; 64 * 64]), adding: true }]),
-        points: Arc::from([SnapPoint { x: 32., y: 32., adding: true }]),
-        previous,
-        antialias: true,
-    }))
+fn shipped_weights_bytes() -> Arc<[u8]> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/selection.bin");
+    std::fs::read(&path)
+        .unwrap_or_else(|err| panic!("missing shipped selection weights at {}: {err}", path.display()))
+        .into()
 }
 
 #[test]
-fn choosing_snap_prepares_every_shader_a_stroke_uses() {
+fn snap_availability_and_shader_loading_progress_and_permanent_failure() {
     let extent = [64, 64];
-    let document = placement::paint_document(extent, "Prepared Snap");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    r.load_object_weights(shipped_weights_bytes()).unwrap();
-    r.prepare_object_reading(Some(&RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All }));
-    test_support::wait_until("Snap's shaders are prepared", || {
-        test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
-        let ready = r.regions.as_ref().and_then(|regions| regions.snap_recipes.as_ref()).is_some_and(|recipes| recipes.ready());
-        (ready && r.object_reading_info().is_some_and(|reading| reading.completed_passes == reading.encoder_passes)).then_some(()).ok_or(())
-    });
-    for previous in [None, Some(selection_from_u8_mask(64, 64, &[1; 64 * 64]))] {
-        assert!(r.request_region(snap_stroke(&document, previous)).unwrap());
-        test_support::wait_until("a stroke finishes", || {
-            test_support::complete(&r);
-            let region = r.take_region();
-            assert_eq!(queued_recipes(&r.compilation), 0, "a stroke after preparation builds no shader");
-            assert_eq!(r.snap_loading_progress(), None);
-            region.ok_or(())
-        }).unwrap();
-    }
-}
-
-#[test]
-fn the_marks_of_a_stroke_are_prepared_before_the_rest_of_snap() {
-    let extent = [64, 64];
-    let document = placement::paint_document(extent, "Snap marks first");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    r.load_object_weights(shipped_weights_bytes()).unwrap();
-    test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
-    assert_eq!(r.snap_loading_progress(), None);
-    let mut marks = crate::compile::Needs::default();
-    marks.selection_paint(&r);
-    let marks: Vec<_> = marks.compute.iter().filter(|recipe| !recipe.ready()).map(|recipe| recipe.identity()).collect();
-    assert!(!marks.is_empty());
-    let _held = r.compilation.batch();
-    r.prepare_snap().unwrap();
-    let queued = ordered_demands(&r.compilation, crate::startup::OTHER);
-    assert!(queued.len() > marks.len());
-    assert_eq!(queued[..marks.len()], marks);
-    let counted = r.snap_loading_progress();
-    assert!(counted.is_some_and(|(done, total)| done < total));
-    assert!(r.request_region(snap_stroke(&document, None)).unwrap());
-    assert_eq!(r.snap_loading_progress(), counted, "a stroke's request keeps the count");
-}
-
-#[test]
-fn a_stroke_before_preparation_requests_every_shader_at_once_and_counts_them() {
-    let extent = [64, 64];
-    let document = placement::paint_document(extent, "Unprepared Snap");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    r.load_object_weights(shipped_weights_bytes()).unwrap();
-    test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
-    assert_eq!(r.snap_loading_progress(), None);
-    assert!(r.request_region(snap_stroke(&document, None)).unwrap());
-    assert!(r.take_region().is_none());
-    let recipes = r.regions.as_ref().unwrap().snap_recipes.clone().unwrap();
-    assert!(recipes.compute.iter().all(|recipe| recipe.ready() || requested(&r.compilation, recipe, crate::startup::BRUSH)));
-    let mut counts = vec![r.snap_loading_progress().expect("the first stroke waits for its shaders")];
-    let mut after_shaders = 0;
-    test_support::wait_until("the first stroke finishes", || {
-        test_support::complete(&r);
-        if let Some(region) = r.take_region() { return Ok(region); }
-        after_shaders += usize::from(recipes.ready());
-        counts.push(r.snap_loading_progress().expect("the first stroke counts until its outline arrives"));
-        Err(())
-    }).unwrap();
-    assert!(after_shaders > 1);
-    assert!(counts.is_sorted() && counts.iter().all(|(done, total)| done < total), "{counts:?}");
-    assert_eq!(r.snap_loading_progress(), None);
-}
-
-#[test]
-fn a_network_shader_that_fails_for_good_ends_the_stroke_and_refuses_snap() {
-    let extent = [64, 64];
-    let document = placement::paint_document(extent, "Failing network");
-    let source = RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All };
-    let first = |r: &WgpuRasterizer| pipelines(&r.device).snap(&r.device).all().first().unwrap().clone();
-    let last = |r: &WgpuRasterizer| pipelines(&r.device).snap(&r.device).all().last().unwrap().clone();
-    type Shader<'a> = &'a dyn Fn(&WgpuRasterizer) -> crate::deferred::Deferred<wgpu::ComputePipeline>;
-    let cases: [(&str, Shader, bool); 3] = [("reading", &first, true), ("edge", &last, true), ("background reading", &first, false)];
-    for (name, shader, stroke) in cases {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        r.load_object_weights(shipped_weights_bytes()).unwrap();
-        test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
-        assert!(r.snap_selection_available(extent));
-        shader(&r).fail("refused by the driver");
-        if stroke {
-            assert!(r.request_region(snap_stroke(&document, None)).unwrap());
-            let result = test_support::wait_until(name, || {
-                test_support::complete(&r);
-                r.take_region().ok_or(())
-            });
-            assert_eq!(result.err(), Some(crate::GpuRasterError::Effect("refused by the driver".into())), "{name}");
-        } else {
-            r.prepare_object_reading(Some(&source));
-            test_support::wait_until(name, || {
-                test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
-                (!r.snap_selection_available(extent)).then_some(()).ok_or(())
-            });
-        }
-        assert!(!r.region_pending() && r.object_reading_info().is_none(), "{name}: nothing is left running");
-        assert!(!r.snap_selection_available(extent), "{name}");
-        r.prepare_object_reading(Some(&source));
-        test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
-        assert!(!r.outstanding_terms().iter().any(|(term, _)| *term == "regions"), "{name}: nothing is left waiting");
-    }
-}
-
-#[test]
-fn snap_availability_is_static_headroom_drop_finishes_and_reading_reuses_across_unrelated_changes() {
-    let extent = [64, 64];
+    let document = placement::paint_document(extent, "Snap look");
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     assert!(r.snap_selection_available(extent));
     assert!(!r.object_weights_loaded());
@@ -1050,126 +651,348 @@ fn snap_availability_is_static_headroom_drop_finishes_and_reading_reuses_across_
     r.load_object_weights(shipped_weights_bytes()).unwrap();
     assert!(r.object_weights_loaded());
     assert!(r.snap_selection_available(extent));
+    test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+    assert_eq!(r.snap_loading_progress(), None);
 
+    let source = RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All };
+    let req = LookRequest {
+        id: 1,
+        stroke: 1,
+        source: source.clone(),
+        region: [0, 0, 64, 64],
+        side: 256,
+        points: Arc::from([SnapPoint { x: 32.0, y: 32.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let held = r.compilation.batch();
+    r.prepare_look(Some(&req));
+    r.step_object_prefetch().unwrap();
+    assert!(r.snap_loading_progress().is_some_and(|(done, total)| done < total));
+    drop(held);
+    let look = test_support::wait_until("cold look finishes", || {
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        test_support::complete(&r);
+        r.take_look().ok_or(())
+    });
+    assert!(look.guesses.is_some());
+    assert_eq!(r.snap_loading_progress(), None);
+
+    let mut r_fail = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r_fail.load_object_weights(shipped_weights_bytes()).unwrap();
+    test_support::submit_settled(&mut r_fail, test_support::packet(document.scene(), extent));
+    pipelines(&r_fail.device).snap(&r_fail.device).all().first().unwrap().fail("refused by the driver");
+    r_fail.prepare_look(Some(&LookRequest { id: 2, ..req }));
+    let refused = test_support::wait_until("failed shader refuses look", || {
+        r_fail.step_object_prefetch().unwrap();
+        r_fail.compilation.drive();
+        r_fail.take_look().ok_or(())
+    });
+    assert!(refused.guesses.is_none());
+    let _ = r_fail.refuse_failed_object_network();
+    assert!(!r_fail.snap_selection_available(extent));
+}
+
+#[test]
+fn edge_settle_rgb_passes_only_capture_outline_band_pages() {
+    let extent = [2048u32, 2048];
     let mut doc = Document::new(
         PortableId::random(),
         extent[0],
         extent[1],
-        DocumentNames { paint: "Art".into(), paper: "Paper".into() },
+        DocumentNames { paint: "Ring".into(), paper: "Paper".into() },
     );
-    let base_layer = doc.scene().order()[0];
-    placement::set_source(&mut doc, rgba8_source(extent, |x, _| if x < 32 { [220, 60, 60, 255] } else { [60, 60, 220, 255] }));
-    let (_, extra_target) = test_support::add_paint(&mut doc.artwork, "Unrelated", extent);
-    let mut doc = Document::from_artwork(doc.artwork).unwrap();
+    placement::set_source(
+        &mut doc,
+        rgba8_source(extent, |x, y| {
+            if (x as f32 - 1024.0).hypot(y as f32 - 1024.0) <= 140.0 {
+                [230, 80, 60, 255]
+            } else {
+                [35, 55, 95, 255]
+            }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let snap = pipelines(&r.device).snap(&r.device).clone();
+    pollster::block_on(r.compilation.prepare_all(snap.all().iter())).unwrap();
     test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
 
-    let ref_source = RegionSource::Scene {
-        snapshot: doc.snapshot(),
-        scope: SceneScope::Members(vec![base_layer].into()),
-    };
-    r.prepare_object_reading(Some(&ref_source));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while r.object_reading_info().is_none_or(|i| i.completed_passes < i.encoder_passes) {
-        test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
-        test_support::complete(&r);
-        assert!(std::time::Instant::now() < deadline, "background object reading did not complete");
-    }
-    let rev_after_read = r.object_reading_info().unwrap().revision;
-    let mut panned = test_support::packet(doc.scene(), extent);
-    panned.view.document_to_surface = [2.0, 0.0, 0.0, 2.0, 12.0, -8.0];
-    test_support::submit_settled(&mut r, panned);
-    assert_eq!(r.object_reading_info().unwrap().revision, rev_after_read);
-
-    let sel = Selection::polygon(vec![
-        Point { x: 4.0, y: 4.0 },
-        Point { x: 24.0, y: 4.0 },
-        Point { x: 24.0, y: 24.0 },
-        Point { x: 4.0, y: 24.0 },
-    ])
-    .unwrap();
-    let mut working = doc.working.clone();
-    working.selection = Some(sel);
-    doc.apply(layer_core::Edit::Working(working)).unwrap();
-    let ref_after_sel = RegionSource::Scene {
-        snapshot: doc.snapshot(),
-        scope: SceneScope::Members(vec![base_layer].into()),
-    };
-    r.prepare_object_reading(Some(&ref_after_sel));
-    test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
-    assert_eq!(r.object_reading_info().unwrap().revision, rev_after_read);
-
-    let layer_core::authored::SourceTarget::Paint(extra_paint) = extra_target else {
-        unreachable!()
-    };
-    let mut extra_src = doc.artwork.paint.get(extra_paint).unwrap().clone();
-    extra_src.base = Some(layer_core::authored::PaintBase::new(
-        rgba8_source(extent, |_, _| [0, 255, 0, 255]).into(),
-    ));
-    let change = layer_core::authored::RecordChange::replace(&doc.artwork.paint, extra_paint, Some(extra_src)).unwrap();
-    doc.apply(layer_core::Edit::Paint(change)).unwrap();
-    let ref_after_unrelated = RegionSource::Scene {
-        snapshot: doc.snapshot(),
-        scope: SceneScope::Members(vec![base_layer].into()),
-    };
-    r.prepare_object_reading(Some(&ref_after_unrelated));
-    test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
-    assert_ne!(r.artwork_revision, rev_after_read);
-    assert_eq!(r.object_reading_info().unwrap().revision, rev_after_read);
-
-    placement::set_source(&mut doc, rgba8_source(extent, |_, y| if y < 32 { [20, 200, 20, 255] } else { [200, 200, 20, 255] }));
-    let ref_after_sampled = RegionSource::Scene {
-        snapshot: doc.snapshot(),
-        scope: SceneScope::Members(vec![base_layer].into()),
-    };
-    r.prepare_object_reading(Some(&ref_after_sampled));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while r.object_reading_info().is_none_or(|i| i.revision == rev_after_read || i.completed_passes < i.encoder_passes) {
-        test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
-        test_support::complete(&r);
-        assert!(std::time::Instant::now() < deadline, "renewed reading did not complete");
-    }
-    assert_ne!(r.object_reading_info().unwrap().revision, rev_after_read);
-
-    let fp_mask = {
-        let mut m = vec![0u8; (extent[0] * extent[1]) as usize];
-        for y in 8..24u32 {
-            for x in 8..24u32 {
-                m[(y * extent[0] + x) as usize] = 1;
+    let side = 384u32;
+    let [gw, gh] = layer_render::small_shape(extent[0], extent[1], side / 4);
+    let mut cells = vec![0.0f32; (gw * gh) as usize];
+    let mut marks = vec![0u8; (gw * gh) as usize];
+    for cy in 0..gh {
+        let py = (cy as f32 + 0.5) * (extent[1] as f32 / gh as f32);
+        for cx in 0..gw {
+            let px = (cx as f32 + 0.5) * (extent[0] as f32 / gw as f32);
+            let d = 148.0 - (px - 1024.0).hypot(py - 1024.0);
+            cells[(cy * gw + cx) as usize] = (d * 0.25).clamp(-6.0, 6.0);
+            if (px - 1024.0).hypot(py - 1024.0) <= 40.0 {
+                marks[(cy * gw + cx) as usize] = 1;
             }
         }
-        selection_from_u8_mask(extent[0], extent[1], &m)
+    }
+    let area = layer_render::PaintArea {
+        region: [0, 0, extent[0], extent[1]],
+        side,
+        cells: Arc::from(cells),
+        settle: None,
     };
-    let req_with_id = |id: u64| SnapSelectionRequest {
-        request_id: id,
-        source: ref_after_sampled.clone(),
-        strokes: Arc::from([SnapStroke { footprint: fp_mask.clone(), adding: true }]),
-        points: Arc::from([SnapPoint { x: 16.0, y: 16.0, adding: true }]),
-        previous: None,
+    let settle_cfg = layer_render::PaintSettle {
+        source: RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        marks: Arc::from(marks),
         antialias: true,
     };
 
-    let drain_before = budget.admit_import(budget.import_headroom_bytes().saturating_sub(1024 * 1024)).unwrap();
-    assert!(matches!(
-        r.request_region(RegionTask::Snap(Box::new(req_with_id(10)))),
-        Err(crate::GpuRasterError::StrokeMemory)
-    ));
-    drop(drain_before);
-
-    assert!(r.request_region(RegionTask::Snap(Box::new(req_with_id(11)))).unwrap());
-    let _ = r.take_region();
-    let drain_during = budget.admit_import(budget.import_headroom_bytes().saturating_sub(1024 * 1024)).unwrap();
+    let passes_before = r.metrics.command_passes;
+    let mut job = super::snap::AreaSettle::new(&mut r, 1, &area, &settle_cfg).unwrap();
+    let mut steps = 0usize;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let finished = loop {
-        if let Some(res) = r.take_region() {
-            let RegionOutput::Mask(mask) = res.unwrap() else {
-                panic!("expected mask output");
-            };
-            break Selection::pixels(mask.pixels);
+    let settled = loop {
+        test_support::settle_decodes(&mut r);
+        if let Some((buf, _)) = job.step(&mut r).unwrap() {
+            break buf;
+        }
+        steps += 1;
+        test_support::complete(&r);
+        assert!(std::time::Instant::now() < deadline, "edge settle timed out");
+    };
+    let passes = r.metrics.command_passes - passes_before;
+    eprintln!("2048x2048 compact disc settle: steps={steps}, command_passes={passes}");
+    assert!(passes < 420, "expected outline-band-only RGB passes (<420 total incl. 320 edge iter passes), got {passes} over {steps} steps");
+    assert!(steps < 30, "expected fewer than 30 steps for compact outline in 2048x2048, got {steps}");
+    let stride4 = extent[0].div_ceil(4);
+    let words = readback_u32_range(&r, &settled, 8, (stride4 * extent[1]) as usize);
+    let at = |x: u32, y: u32| ((words[(y * stride4 + x / 4) as usize] >> ((x % 4) * 8)) & 255) as u8;
+    assert_eq!(at(1024, 1024), 255);
+    assert_eq!(at(1024 + 146, 1024), 0);
+    assert_eq!(at(100, 100), 0);
+}
+
+#[test]
+fn edge_settle_simultaneous_gpu_storage_stays_within_reservation() {
+    for extent in [[2048u32, 2048], [2048, 32]] {
+        let mut doc = Document::new(
+            PortableId::random(),
+            extent[0],
+            extent[1],
+            DocumentNames { paint: "Overlap".into(), paper: "Paper".into() },
+        );
+        let cx0 = extent[0] as f32 * 0.5;
+        let cy0 = extent[1] as f32 * 0.5;
+        let rad = (extent[0].min(extent[1]) as f32 * 0.35).max(8.0);
+        placement::set_source(
+            &mut doc,
+            rgba8_source(extent, |x, y| {
+                if (x as f32 - cx0).hypot(y as f32 - cy0) <= rad {
+                    [225, 70, 55, 255]
+                } else {
+                    [40, 60, 100, 255]
+                }
+            }),
+        );
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let snap = pipelines(&r.device).snap(&r.device).clone();
+        pollster::block_on(r.compilation.prepare_all(snap.all().iter())).unwrap();
+        test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
+
+        let side = 384u32;
+        let [gw, gh] = layer_render::small_shape(extent[0], extent[1], side / 4);
+        let mut cells = vec![0.0f32; (gw * gh) as usize];
+        let mut marks = vec![0u8; (gw * gh) as usize];
+        for cy in 0..gh {
+            let py = (cy as f32 + 0.5) * (extent[1] as f32 / gh as f32);
+            for cx in 0..gw {
+                let px = (cx as f32 + 0.5) * (extent[0] as f32 / gw as f32);
+                let d = (rad + 6.0) - (px - cx0).hypot(py - cy0);
+                cells[(cy * gw + cx) as usize] = (d * 0.25).clamp(-6.0, 6.0);
+                if (px - cx0).hypot(py - cy0) <= rad * 0.3 {
+                    marks[(cy * gw + cx) as usize] = 1;
+                }
+            }
+        }
+        let area = layer_render::PaintArea {
+            region: [0, 0, extent[0], extent[1]],
+            side,
+            cells: Arc::from(cells),
+            settle: None,
+        };
+        let settle_cfg = layer_render::PaintSettle {
+            source: RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+            marks: Arc::from(marks),
+            antialias: true,
+        };
+        let capture_page = crate::texture_bytes_for(
+            wgpu::Extent3d { width: crate::PAGE_SIZE, height: crate::PAGE_SIZE, depth_or_array_layers: 1 },
+            1,
+            wgpu::TextureDimension::D2,
+            r.device.working_format(),
+        );
+        let mut job = super::snap::AreaSettle::new(&mut r, 1, &area, &settle_cfg).unwrap();
+        let reserved = job.reserved_bytes();
+        if extent == [2048, 2048] {
+            assert!(reserved < 75 << 20, "2048x2048 reservation should reuse/free coarse pool instead of inflating: {reserved}");
+        }
+        let mut peak_simultaneous = 0u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut step_num = 0usize;
+        loop {
+            test_support::settle_decodes(&mut r);
+            let prev_bufs = job.live_buffers();
+            let prev_capture = job.uses_capture_page();
+            let res = job.step(&mut r).unwrap();
+            let mut union = prev_bufs;
+            for b in job.live_buffers() {
+                if !union.iter().any(|old| old == &b) {
+                    union.push(b);
+                }
+            }
+            if let Some((ref settled, _)) = res && !union.iter().any(|old| old == settled) {
+                union.push(settled.clone());
+            }
+            let cap = if prev_capture || job.uses_capture_page() { capture_page } else { 0 };
+            let simultaneous = union.iter().map(wgpu::Buffer::size).sum::<u64>() + cap;
+            peak_simultaneous = peak_simultaneous.max(simultaneous);
+            assert!(
+                simultaneous <= reserved,
+                "{extent:?} step {step_num}: simultaneous GPU storage {simultaneous} exceeds reservation {reserved}"
+            );
+            if res.is_some() {
+                break;
+            }
+            step_num += 1;
+            test_support::complete(&r);
+            assert!(std::time::Instant::now() < deadline, "edge settle timed out");
+        }
+        eprintln!("{extent:?} settle: reserved={reserved}, peak_simultaneous={peak_simultaneous}");
+    }
+}
+
+#[test]
+fn edge_settle_reservation_held_through_escape_and_final_consumer_until_gpu_retirement() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let extent = [256u32, 256];
+    let mut doc = Document::new(
+        PortableId::random(),
+        extent[0],
+        extent[1],
+        DocumentNames { paint: "Lifetime".into(), paper: "Paper".into() },
+    );
+    placement::set_source(
+        &mut doc,
+        rgba8_source(extent, |x, y| {
+            if (x as f32 - 128.0).hypot(y as f32 - 128.0) <= 60.0 {
+                [230, 80, 60, 255]
+            } else {
+                [35, 55, 95, 255]
+            }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    assert_ne!(r.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let snap = pipelines(&r.device).snap(&r.device).clone();
+    pollster::block_on(
+        r.compilation.prepare_all(
+            snap.all()
+                .iter()
+                .chain(r.recipes.selection_paint.pipelines.iter())
+                .chain(r.selection_clip.pipelines()),
+        ),
+    )
+    .unwrap();
+    test_support::submit_settled(&mut r, test_support::packet(doc.scene(), extent));
+    let (busy_cancel, mut busy_finish) = {
+        let (_, _, f) = test_support::bounded_outstanding_gpu_work(&r);
+        (f(1), Some(f(1)))
+    };
+
+    let [gw, gh] = layer_render::small_shape(extent[0], extent[1], 64);
+    let mut cells = vec![0.0f32; (gw * gh) as usize];
+    let mut marks = vec![0u8; (gw * gh) as usize];
+    for cy in 0..gh {
+        let py = (cy as f32 + 0.5) * (extent[1] as f32 / gh as f32);
+        for cx in 0..gw {
+            let px = (cx as f32 + 0.5) * (extent[0] as f32 / gw as f32);
+            cells[(cy * gw + cx) as usize] = ((64.0 - (px - 128.0).hypot(py - 128.0)) * 0.25).clamp(-6.0, 6.0);
+            if (px - 128.0).hypot(py - 128.0) <= 20.0 {
+                marks[(cy * gw + cx) as usize] = 1;
+            }
+        }
+    }
+    let make_req = |id: u64| layer_render::SelectionPaint {
+        id,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.0,
+        gradient: None,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        dabs: Vec::new(),
+        enclosed: None,
+        area: Some(Arc::new(layer_render::PaintArea {
+            region: [0, 0, extent[0], extent[1]],
+            side: 256,
+            cells: Arc::from(cells.clone()),
+            settle: Some(layer_render::PaintSettle {
+                source: RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+                marks: Arc::from(marks.clone()),
+                antialias: true,
+            }),
+        })),
+        finish: true,
+        restart: false,
+    };
+
+    let budget = r.factory.memory_budget().clone();
+    let headroom_before = budget.import_headroom_bytes();
+
+    let req_cancel = make_req(901);
+    r.queue.submit([busy_cancel]);
+    assert!(!r.paint_selection(&req_cancel).unwrap());
+    let expected_reserved = r.selection_painter.as_ref().unwrap().active.as_ref().unwrap().settle_reserved_bytes().unwrap();
+    assert!(expected_reserved > 0);
+    let done_cancel = Arc::new(AtomicBool::new(false));
+    let done_cancel_cb = done_cancel.clone();
+    r.queue.on_submitted_work_done(move || done_cancel_cb.store(true, Ordering::Release));
+    r.cancel_selection_paint();
+    let still_in_flight = !done_cancel.load(Ordering::Acquire);
+    let headroom_after_cancel = budget.import_headroom_bytes();
+    assert!(still_in_flight, "GPU work finished before cancel headroom check");
+    assert!(
+        headroom_after_cancel <= headroom_before - expected_reserved,
+        "cancel dropped edge reservation while GPU work was still in flight: before={headroom_before}, after={headroom_after_cancel}, expected_reserved={expected_reserved}"
+    );
+    test_support::complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    assert_eq!(budget.import_headroom_bytes(), headroom_before, "headroom must return completely after cancel retirement");
+
+    let req_finish = make_req(902);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let on_last = r.selection_painter.as_ref().and_then(|p| p.active.as_ref()).is_some_and(|a| a.settle_on_last_chunk());
+        if on_last && let Some(cmd) = busy_finish.take() {
+            r.queue.submit([cmd]);
+        }
+        let finished = r.paint_selection(&req_finish).unwrap();
+        if finished {
+            let done_finish = Arc::new(AtomicBool::new(false));
+            let done_finish_cb = done_finish.clone();
+            r.queue.on_submitted_work_done(move || done_finish_cb.store(true, Ordering::Release));
+            let still_in_flight = !done_finish.load(Ordering::Acquire);
+            let headroom_after_finish = budget.import_headroom_bytes();
+            assert!(still_in_flight, "GPU work finished before final consumer headroom check");
+            assert!(
+                headroom_after_finish <= headroom_before - expected_reserved,
+                "final consumer dropped edge reservation while GPU still read settled buffer: before={headroom_before}, after={headroom_after_finish}, expected_reserved={expected_reserved}"
+            );
+            break;
         }
         test_support::complete(&r);
-        assert!(std::time::Instant::now() < deadline, "in-flight snap job stalled after headroom drop");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    };
-    drop(drain_during);
-    assert!(finished.coverage_at(Point { x: 16.5, y: 16.5 }) > 0.5);
+        assert!(std::time::Instant::now() < deadline, "finish settle timed out");
+    }
+    let _ = test_support::wait_until("selection capture timed out", || r.take_selection_paint().ok_or(())).unwrap();
+    test_support::complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    assert_eq!(budget.import_headroom_bytes(), headroom_before, "headroom must return completely after final consumer retirement");
 }

@@ -226,9 +226,13 @@ impl<'a> Accounting<'a> {
     pub(super) fn charge_selection(&mut self, selection: &Selection) -> usize {
         match &selection.shape {
             SelectionShape::Pixels(pixels) => {
-                if self.selections.insert(pixels.words().as_ptr() as usize) {
-                    pixels.words().len().saturating_mul(4)
-                } else { 0 }
+                let mut total = 0usize;
+                pixels.history_owners(&mut |ptr, bytes| {
+                    if self.selections.insert(ptr) {
+                        total = total.saturating_add(bytes);
+                    }
+                });
+                total
             }
             SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => paths.iter().map(|path| {
                 if self.selections.insert(path.as_ptr() as usize) {

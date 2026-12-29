@@ -2797,12 +2797,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn apply_edit(&mut self, edit: Edit) -> Result<(), DocumentError> {
-        self.apply_edit_inner(edit, None)
+        self.apply_edit_inner(edit, None, false)
+    }
+    pub fn apply_changed_edit(&mut self, edit: Edit) -> Result<(), DocumentError> {
+        self.apply_edit_inner(edit, None, true)
     }
     pub fn apply_reserved_edit(&mut self, edit: Edit, reservation: layer_core::MemoryReservation) -> Result<(), DocumentError> {
-        self.apply_edit_inner(edit, Some(reservation))
+        self.apply_edit_inner(edit, Some(reservation), false)
     }
-    fn apply_edit_inner(&mut self, mut edit: Edit, reservation: Option<layer_core::MemoryReservation>) -> Result<(), DocumentError> {
+    fn apply_edit_inner(&mut self, mut edit: Edit, reservation: Option<layer_core::MemoryReservation>, known_changed: bool) -> Result<(), DocumentError> {
         self.clear_liquify_preview();
         self.require_renderer_color(edit.resulting_color(self.document().composition().color))?;
         self.require_edit_handed_off(&edit)?;
@@ -2859,6 +2862,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let rebuild = rebuild_needed(self.document(), &edit);
         let changes_composite = edit.changes_image(self.editor.document());
         if let Some(reservation) = reservation { self.editor.perform_reserved(edit, reservation)?; }
+        else if known_changed { self.editor.perform_changed(edit)?; }
         else { self.editor.perform(edit)?; }
         self.release_completed_stroke();
         self.invalidate_live_edit();

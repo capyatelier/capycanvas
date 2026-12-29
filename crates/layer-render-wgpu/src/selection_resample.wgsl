@@ -19,11 +19,13 @@ const UNCOVERED = -1e38;
 fn at(p: vec2<i32>) -> f32 {
     let q = p - vec2<i32>(source.rect.xy);
     if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(source.rect.zw)) { return 0.; }
-    let bytes = source.info.y == 2u;
-    let count = select(8u,4u,bytes);
-    let bits = 32u/count;
-    let word = u32(q.y) * ((source.rect.z + count-1u) / count) + u32(q.x) / count;
-    return f32((source.values[word] >> ((u32(q.x) % count) * bits)) & select(15u,255u,bytes)) / select(4.,255.,bytes);
+    let uq = vec2<u32>(q);
+    let format = source.info.y;
+    var slot = 0u;
+    if format >= 3u { slot = source.values[selection_table_index(source.rect.zw, uq)]; }
+    var word = 0u;
+    if format < 3u || slot != 0u { word = source.values[selection_word_index(source.rect.zw, format, uq, slot)]; }
+    return selection_decode_word(format, uq.x, slot, word);
 }
 
 fn coverage(p: vec2<f32>) -> f32 {

@@ -1201,7 +1201,6 @@ mod snapped_line_checks {
         let mut s = snapping(Platform::Gtk, CommandId::Lasso);
         invoke(&mut s, CommandId::ActualPixels);
         frame(&mut s);
-        assert!(s.engine.backend().object_reading_preparation.is_none());
         let wish = s.engine.backend().outline_map_wish.clone().expect("lasso requests outline map");
         assert!(!wish.paused);
 
@@ -1468,7 +1467,7 @@ mod snapped_line_checks {
         invoke(&mut big, CommandId::SelectionSnap);
         frame(&mut big);
         assert!(big.engine.backend().outline_map_wish.is_none());
-        assert!(big.engine.backend().object_reading_preparation.is_some(), "Paint selection keeps its own reading");
+        assert!(big.engine.backend().look_wish.is_none(), "Paint selection does not read until a stroke starts");
     }
 
     #[test]

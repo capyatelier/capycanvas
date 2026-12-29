@@ -487,7 +487,7 @@ pub(super) struct DocumentFiles {
     replace_in_place: bool,
     replace_after: Option<bool>,
     pub(super) pending: Option<(u32, Option<(CaptureCheckpoint, DocumentLocation)>)>,
-    close_after: bool,
+    pub(super) close_after: bool,
     close_revision: Option<u64>,
     pending_copy: Option<DocumentRequestCopy>,
     pub(super) cut: Option<clipboard::PendingCut>,
@@ -1691,6 +1691,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.defer_publication(blurred.change);
         }
         self.abandon_region();
+        self.clear_look();
+        self.painted_selections.clear_marks();
+        if self.painted_selections.busy() {
+            self.painted_selections.renderer_replaced();
+            self.engine.backend_mut().cancel_selection_paint();
+        }
         self.end_color_contact();
         let _ = self.return_to_artwork();
         self.finish_document_retirement();

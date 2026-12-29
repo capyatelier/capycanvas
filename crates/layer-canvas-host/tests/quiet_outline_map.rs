@@ -467,6 +467,39 @@ fn straddling_quiet_deadline_runs_without_external_wake() {
 }
 
 #[test]
+fn look_finishes_between_frames_before_the_canvas_is_quiet() {
+    let mut harness = QuietOutlineHarness::start([512, 512]);
+    harness.clock.freeze_at(harness.clock.current_ns() + 100_000_000);
+    harness.view.document_to_surface[4] = 1.;
+    harness.submit_doc(false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(15)).is_ok());
+    harness.settle_frames(Instant::now() + Duration::from_secs(15));
+
+    harness.worker.warm_looks();
+    let wish = harness.wish(false);
+    harness.worker.prepare_look(Some(&layer_render::LookRequest {
+        id: 1,
+        stroke: 1,
+        source: wish.source,
+        region: [0, 0, 512, 512],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 128., y: 256., adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let look = loop {
+        assert!(Instant::now() < deadline, "the look waited for a drawn frame or a quiet canvas");
+        let _ = harness.worker.ready().unwrap();
+        if let Some(look) = harness.worker.take_look() { break look; }
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(20));
+    };
+    assert_eq!(look.id, 1);
+    assert!(look.guesses.is_some());
+    harness.stop();
+}
+
+#[test]
 fn pausing_outline_map_stops_quiet_steps_and_resuming_finishes() {
     let mut harness = QuietOutlineHarness::start([512, 512]);
     harness.warm_outline_shaders();

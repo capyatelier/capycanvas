@@ -30,25 +30,6 @@ fn mask_bit(plane_off: u32, stride: u32, x: u32, y: u32) -> bool {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn copy_small_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let src_w = p.size.x;
-    let src_h = p.size.y;
-    let tx0 = p.size.z;
-    let ty0 = p.size.w;
-    let tw = p.aux.x;
-    let th = p.aux.y;
-    if gid.x >= tw || gid.y >= th {
-        return;
-    }
-    let gx = tx0 + gid.x;
-    let gy = ty0 + gid.y;
-    if gx >= src_w || gy >= src_h {
-        return;
-    }
-    out0[(gy * src_w) + gx] = pack_rgb8(tex_rgb255(vec2<i32>(i32(gid.x), i32(gid.y))));
-}
-
-@compute @workgroup_size(8, 8, 1)
 fn accum_small_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sw = p.size.x;
     let sh = p.size.y;

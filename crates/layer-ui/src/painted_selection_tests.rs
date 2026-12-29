@@ -673,48 +673,98 @@ mod painted_selection_checks {
         assert_eq!(s.engine.checkpoint(),checkpoint);
     }
 
-    fn snap_reply(s: &mut UiSession<Recorder>, mask_byte: u8) {
-        let req = s.engine.backend().snap_requests.last().unwrap().clone();
+    fn look_for(req: &layer_render::LookRequest, inside: impl Fn([f32; 2]) -> bool) -> layer_render::Look {
+        let valid = layer_render::small_shape(req.region[2], req.region[3], req.side / 4);
+        let (vw, vh) = (valid[0] as usize, valid[1] as usize);
+        let cw = req.region[2] as f32 / vw as f32;
+        let ch = req.region[3] as f32 / vh as f32;
+        let mut guesses = Vec::with_capacity(4 * vw * vh);
+        for _ in 0..4 {
+            for y in 0..vh {
+                for x in 0..vw {
+                    let pt = [req.region[0] as f32 + (x as f32 + 0.5) * cw, req.region[1] as f32 + (y as f32 + 0.5) * ch];
+                    guesses.push(if inside(pt) { 6.0 } else { -6.0 });
+                }
+            }
+        }
+        let previous = req.previous.as_ref().map(|sel| {
+            let mut prev = Vec::with_capacity(vw * vh);
+            for y in 0..vh {
+                for x in 0..vw {
+                    let pt = Point { x: req.region[0] as f32 + (x as f32 + 0.5) * cw, y: req.region[1] as f32 + (y as f32 + 0.5) * ch };
+                    prev.push(sel.coverage_at(pt));
+                }
+            }
+            std::sync::Arc::from(prev)
+        });
+        layer_render::Look {
+            id: req.id,
+            region: req.region,
+            side: req.side,
+            valid,
+            guesses: Some(std::sync::Arc::from(guesses)),
+            ratings: [0.9; 4],
+            previous,
+        }
+    }
+
+    fn snap_paint_reply(s: &mut UiSession<Recorder>, mask_byte: u8, x0: u32, y0: u32) {
+        let update = s.engine.backend().selection_updates.last().unwrap().clone();
         let extent = s.engine.document().composition().size;
         let stride = extent[0].div_ceil(4);
         let mut words = vec![0u32; (stride * extent[1]) as usize];
-        let val = u32::from(mask_byte);
-        let word = val | (val << 8) | (val << 16) | (val << 24);
-        for y in 0..8u32 {
-            words[(y * stride) as usize] = word;
-        }
-        s.engine.backend_mut().region_reply = Some(layer_render::RegionResult {
-            request_id: req.request_id,
-            pixels: std::sync::Arc::new(
-                layer_core::SelectionPixels::bytes(extent, [0, 0, 4, 8], words).unwrap(),
-            ),
-            placement: layer_core::Affine::IDENTITY,
-            underfill: None,
-            gaps: None,
-            tonal_sample: None,
-            next: None,
-            colour_on_solid: false,
-            translucent_seed: false,
+        let bounds = if mask_byte == 0 {
+            [0; 4]
+        } else {
+            for y in y0..(y0 + 16).min(extent[1]) {
+                for x in x0..(x0 + 16).min(extent[0]) {
+                    words[(y * stride + x / 4) as usize] |= u32::from(mask_byte) << ((x % 4) * 8);
+                }
+            }
+            [x0, y0, (x0 + 16).min(extent[0]), (y0 + 16).min(extent[1])]
+        };
+        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: mask_byte != 0,
+            request_id: update.id,
+            pixels: std::sync::Arc::new(layer_core::SelectionPixels::bytes(extent, bounds, words).unwrap()),
         });
     }
 
-    fn snap_footprint_reply(s: &mut UiSession<Recorder>, x0: u32, y0: u32) {
-        let id = s.engine.backend().selection_updates.last().unwrap().id;
-        let extent = s.engine.document().composition().size;
-        let stride = extent[0].div_ceil(4);
-        let mut words = vec![0u32; (stride * extent[1]) as usize];
-        for y in y0..(y0 + 16).min(extent[1]) {
-            for x in x0..(x0 + 16).min(extent[0]) {
-                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
-            }
+    fn answer_looks(s: &mut UiSession<Recorder>, inside: impl Fn([f32; 2]) -> bool, tick: &mut u64) -> usize {
+        let mut answered = 0;
+        let mut last_id = None;
+        for _ in 0..24 {
+            let Some(req) = s.engine.backend().look_wish.clone() else { break; };
+            if last_id == Some(req.id) { break; }
+            last_id = Some(req.id);
+            let reply = look_for(&req, &inside);
+            s.engine.backend_mut().look_replies.push_back(reply);
+            answered += 1;
+            *tick += 1;
+            s.frame(*tick, *tick).unwrap();
         }
-        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
-            changed: true,
-            request_id: id,
-            pixels: std::sync::Arc::new(
-                layer_core::SelectionPixels::bytes(extent, [x0, y0, (x0 + 16).min(extent[0]), (y0 + 16).min(extent[1])], words).unwrap(),
-            ),
-        });
+        answered
+    }
+
+    fn settle_snap_stroke(s: &mut UiSession<Recorder>, inside: impl Fn([f32; 2]) -> bool, mask_byte: u8, tick: &mut u64) {
+        for _ in 0..24 {
+            let _ = answer_looks(s, &inside, tick);
+            if s.engine.backend().selection_updates.last().is_some_and(|u| u.finish) {
+                break;
+            }
+            *tick += 1;
+            s.frame(*tick, *tick).unwrap();
+        }
+        assert!(s.engine.backend().selection_updates.last().is_some_and(|u| u.finish), "snap stroke never finished");
+        snap_paint_reply(s, mask_byte, 96, 96);
+        for _ in 0..4 {
+            *tick += 1;
+            s.frame(*tick, *tick).unwrap();
+        }
+    }
+
+    fn disc_at(cx: f32, cy: f32, r: f32) -> impl Fn([f32; 2]) -> bool {
+        move |[x, y]| (x - cx).hypot(y - cy) < r
     }
 
     fn has_tool_extra(s: &UiSession<Recorder>, target: &str) -> bool {
@@ -725,51 +775,76 @@ mod painted_selection_checks {
     }
 
     #[test]
-    fn snap_footprint_queues_region_commits_one_undo_step_and_skips_loop_fill() {
+    fn snap_live_area_arrives_while_painting_settles_on_lift_with_one_undo_and_skips_loop_fill_and_symmetry() {
         let mut s = session(Platform::Gtk);
         s.frame(0, 0).unwrap();
-        assert!(s.engine.backend().object_reading_preparation.is_none());
+        assert!(s.engine.backend().look_wish.is_none());
 
         invoke(&mut s, CommandId::SelectionBrush);
         s.frame(1, 1).unwrap();
-        assert!(s.engine.backend().object_reading_preparation.is_none());
+        assert!(s.engine.backend().look_wish.is_none());
 
         invoke(&mut s, CommandId::SelectionSnap);
         s.frame(2, 2).unwrap();
         assert!(s.selection_tools.options.brush.snap);
-        assert!(s.engine.backend().object_reading_preparation.is_some());
+        assert!(s.engine.backend().look_wish.is_none(), "no look until a stroke starts");
 
         s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 40. }).unwrap();
         let before_undo = s.engine.undo_len();
 
         let pts = [(100., 100.), (140., 100.), (140., 140.), (100., 140.), (100., 100.)];
-        for (idx, (x, y)) in pts.iter().enumerate() {
-            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == pts.len() { PenPhase::Up } else { PenPhase::Move };
+        for (idx, (x, y)) in pts[..4].iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else { PenPhase::Move };
             let mut e = event(&s, 1, phase, 0.8);
             e.surface_position = Point { x: *x, y: *y };
             s.pen(e);
         }
-        s.frame(3, 3).unwrap();
-        let paint = s.engine.backend().selection_updates.last().unwrap().clone();
-        assert_eq!(*paint.before, layer_core::Selection::empty());
-        assert!(paint.enclosed.is_none());
-        assert_eq!(paint.mode, layer_render::SelectionPaintMode::Add);
-        assert!(!paint.dabs.is_empty());
-        assert!((paint.dabs[0].radii[0] - 16.0).abs() < 0.25);
+        let mut tick = 3;
+        s.frame(tick, tick).unwrap();
+        assert!(s.painted_selections.has_contact(), "pen is still down");
+        let first_paint = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert_eq!(*first_paint.before, layer_core::Selection::empty());
+        assert!(first_paint.enclosed.is_none());
+        assert!(first_paint.area.is_none(), "before first look answer only painted footprint shows");
+        assert!(!first_paint.finish);
+        assert_eq!(first_paint.mode, layer_render::SelectionPaintMode::Add);
+        assert!((first_paint.dabs[0].radii[0] - 16.0).abs() < 0.25);
 
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(4, 4).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 1);
-        let req = &s.engine.backend().snap_requests[0];
-        assert!(req.strokes[0].adding);
+        let req = s.engine.backend().look_wish.clone().expect("look asked while pen is down");
+        assert_eq!(req.side, 256);
         assert!(req.previous.is_none());
         assert!(!req.points.is_empty());
-        assert_eq!(req.strokes.len(), 1);
 
-        snap_reply(&mut s, 255);
-        s.frame(5, 5).unwrap();
+        let subject = disc_at(120., 120., 60.);
+        assert!(answer_looks(&mut s, &subject, &mut tick) >= 1);
+        assert!(s.painted_selections.has_contact(), "live area arrived while pen is still down");
+        let live_paint = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert!(!live_paint.finish);
+        let live_area = live_paint.area.as_ref().expect("live area passed to SelectionPainter while pen is down");
+        assert!(live_area.settle.is_none(), "live update must not settle before lift");
+        assert!(live_area.cells.iter().any(|&v| v > 0.0), "live area selects inside subject");
+
+        let mut up = event(&s, 1, PenPhase::Up, 0.8);
+        up.surface_position = Point { x: pts[4].0, y: pts[4].1 };
+        s.pen(up);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, &subject, 255, &mut tick);
+
+        let settle_paint = s.engine.backend().selection_updates.iter().rev().find(|u| u.finish).unwrap();
+        assert!(settle_paint.enclosed.is_none(), "Snap skips loop fill");
+        assert!(settle_paint.area.as_ref().is_some_and(|a| a.settle.is_some()), "final update carries settle");
         assert!(s.engine.document().working.selection.is_some());
         assert_eq!(s.engine.undo_len(), before_undo + 1);
+        assert!(s.engine.backend().look_wish.is_some(), "last look stays retained after stroke finishes");
+
+        let cleared_before = s.engine.backend().look_cleared;
+        invoke(&mut s, CommandId::Brush);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.backend().look_wish.is_none());
+        assert!(s.engine.backend().look_cleared > cleared_before, "leaving Snap clears kept look readings");
+
         invoke(&mut s, CommandId::Undo);
         assert!(s.engine.document().working.selection.is_none());
         assert_eq!(s.engine.undo_len(), before_undo);
@@ -777,69 +852,45 @@ mod painted_selection_checks {
 
     #[test]
     fn snap_orders_second_stroke_ignores_undo_late_answer_document_switch_and_renderer_replace() {
-        let mut s = session(Platform::Gtk);
-        invoke(&mut s, CommandId::SelectionBrush);
-        invoke(&mut s, CommandId::SelectionSnap);
-        s.frame(1, 1).unwrap();
+        let mut s = snapping_session();
+        let subject = disc_at(120., 300., 50.);
+        let mut tick = 2;
 
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(2, 2).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        lift_snap_stroke(&mut s, 100., tick);
+        assert_eq!(s.engine.backend().look_requests.len(), 1);
 
-        send(&mut s, PenPhase::Down, 140.);
-        send(&mut s, PenPhase::Up, 160.);
-        s.frame(4, 4).unwrap();
-        snap_footprint_reply(&mut s, 136, 96);
-        s.frame(5, 5).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
+        assert_eq!(s.engine.backend().look_requests.len(), 1, "second stroke waits for first");
 
-        snap_reply(&mut s, 255);
-        s.frame(6, 6).unwrap();
+        settle_snap_stroke(&mut s, &subject, 255, &mut tick);
         let after_first = s.engine.document().working.selection.clone().expect("first selection");
-        s.frame(7, 7).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 2);
-        assert!(s.engine.backend().snap_requests[1].previous.is_some());
-        assert_eq!(s.engine.backend().snap_requests[1].strokes.len(), 2);
+        assert!(s.engine.backend().look_requests.len() >= 2, "second stroke starts after first commits");
+        let second_req = s.engine.backend().look_requests.last().unwrap();
+        assert!(second_req.previous.is_some());
+        assert!(second_req.points.len() >= 2, "second stroke sees earlier stroke points");
 
         invoke(&mut s, CommandId::Undo);
-        snap_reply(&mut s, 200);
-        s.frame(8, 8).unwrap();
-        s.frame(9, 9).unwrap();
+        settle_snap_stroke(&mut s, &subject, 200, &mut tick);
         assert_eq!(s.engine.document().working.selection.as_ref(), Some(&after_first));
 
         invoke(&mut s, CommandId::Undo);
         assert!(s.engine.document().working.selection.is_none());
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(10, 10).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(11, 11).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 3);
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
         invoke(&mut s, CommandId::Undo);
-        snap_reply(&mut s, 220);
-        s.frame(12, 12).unwrap();
-        s.frame(13, 13).unwrap();
+        settle_snap_stroke(&mut s, &subject, 220, &mut tick);
         assert!(s.engine.document().working.selection.is_none());
 
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(14, 14).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(15, 15).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 4);
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
         s.replace_renderer(Recorder::default()).unwrap();
         assert!(!s.region_tools.busy());
         assert!(!s.painted_selections.busy());
 
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(16, 16).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(17, 17).unwrap();
-        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
+        assert_eq!(s.engine.backend().look_requests.len(), 1);
         let new_doc = Document::new(
             layer_core::PortableId::random(),
             128,
@@ -848,6 +899,7 @@ mod painted_selection_checks {
         );
         s.discard_closed_document(new_doc);
         assert!(!s.region_tools.busy());
+        assert!(!s.painted_selections.busy());
         assert!(s.engine.document().working.selection.is_none());
     }
 
@@ -869,12 +921,43 @@ mod painted_selection_checks {
         s.frame(tick, tick).unwrap();
     }
     fn answer_snap_stroke(s: &mut UiSession<Recorder>, value: u8, tick: u64) {
-        if s.painted_selections.busy() {
-            snap_footprint_reply(s, 96, 96);
-            s.frame(tick, tick).unwrap();
-        }
-        snap_reply(s, value);
-        for tick in tick + 1..tick + 4 { s.frame(tick, tick).unwrap(); }
+        let mut t = tick;
+        settle_snap_stroke(s, disc_at(120., 300., 60.), value, &mut t);
+    }
+
+    #[test]
+    fn snap_taking_off_a_part_and_correcting_over_a_spill() {
+        let mut s = snapping_session();
+        let mut tick = 2;
+        let body = disc_at(200., 300., 60.);
+        let spill = |p: [f32; 2]| body(p) || disc_at(280., 300., 40.)(p);
+
+        pen_at(&mut s, 1, PenPhase::Down, [190., 300.]);
+        pen_at(&mut s, 2, PenPhase::Move, [280., 300.]);
+        pen_at(&mut s, 3, PenPhase::Up, [280., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, spill, 255, &mut tick);
+        let first_sel = s.engine.document().working.selection.clone().expect("first selection with spill");
+
+        invoke(&mut s, CommandId::SelectionSubtract);
+        pen_at(&mut s, 4, PenPhase::Down, [280., 300.]);
+        pen_at(&mut s, 5, PenPhase::Up, [285., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+
+        let paint = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert_eq!(paint.mode, layer_render::SelectionPaintMode::Subtract);
+        assert_eq!(*paint.before, first_sel);
+        let req = s.engine.backend().look_wish.clone().expect("correction asks look");
+        assert!(req.previous.is_some());
+        assert!(req.points.iter().any(|p| !p.adding && p.x > 270.), "correction sends subtract point");
+        assert!(req.points.iter().filter(|p| p.adding).all(|p| p.x < 268.), "overpainted add points are dropped");
+        assert!(req.marks.iter().any(|&[add, _]| add > 0.5), "earlier add marks remain away from spill");
+        assert!(req.marks.iter().any(|&[_, sub]| sub > 0.5), "new subtract marks are sent");
+
+        settle_snap_stroke(&mut s, body, 200, &mut tick);
+        assert_eq!(s.engine.undo_len(), 2);
     }
 
     #[test]
@@ -883,19 +966,17 @@ mod painted_selection_checks {
             let mut s = snapping_session();
             edit_preference(&mut s, PreferenceId::FingerDrawing, PreferenceValue::Choice(1));
             lift_snap_stroke(&mut s, 100., 2);
-            snap_footprint_reply(&mut s, 96, 96);
-            s.frame(3, 3).unwrap();
-            let land = |s: &mut UiSession<Recorder>| {
-                snap_reply(s, 255);
-                for tick in 4..8 { s.frame(tick, tick).unwrap(); }
+            let mut tick = 4;
+            let land = |s: &mut UiSession<Recorder>, tick: &mut u64| {
+                settle_snap_stroke(s, disc_at(110., 300., 50.), 255, tick);
             };
             finger_sample(&mut s, 1, ContactPhase::Down, [400., 300.], 100);
-            if landed { land(&mut s); }
+            if landed { land(&mut s, &mut tick); }
             finger_sample(&mut s, 2, ContactPhase::Down, [550., 300.], 130);
             for step in 1..5 { finger_sample(&mut s, 2, ContactPhase::Move, [550. + 20. * step as f32, 300.], 130 + step * 10); }
             for (id, x) in [(1, 400.), (2, 630.)] { finger_sample(&mut s, id, ContactPhase::Up, [x, 300.], 190 + id); }
             finger_frames(&mut s, 200);
-            if !landed { land(&mut s); }
+            if !landed { land(&mut s, &mut tick); }
             assert!(s.engine.document().working.selection.is_some(), "landed {landed}");
             assert_eq!(s.engine.undo_len(), 1, "landed {landed}");
         }
@@ -903,19 +984,20 @@ mod painted_selection_checks {
 
     #[test]
     fn commands_after_a_lifted_snap_stroke_wait_for_it_or_leave_it_alone() {
-        for solving in [false, true] {
+        for settling in [false, true] {
             for command in [CommandId::SelectionSubtract, CommandId::SelectionSnap, CommandId::Undo, CommandId::Brush, CommandId::Deselect] {
-                let case = format!("{command:?}, solving {solving}");
+                let case = format!("{command:?}, settling {settling}");
                 let mut s = snapping_session();
-                lift_snap_stroke(&mut s, 100., 2);
-                answer_snap_stroke(&mut s, 255, 3);
+                let mut tick = 2;
+                lift_snap_stroke(&mut s, 100., tick);
+                settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
                 let first = s.engine.document().working.selection.clone().expect("first selection");
                 let depth = s.engine.undo_len();
 
-                lift_snap_stroke(&mut s, 140., 10);
-                if solving {
-                    snap_footprint_reply(&mut s, 136, 96);
-                    s.frame(11, 11).unwrap();
+                tick += 1;
+                lift_snap_stroke(&mut s, 140., tick);
+                if settling {
+                    answer_looks(&mut s, disc_at(150., 300., 50.), &mut tick);
                 }
                 invoke(&mut s, command);
                 let brush = &s.selection_tools.options.brush;
@@ -924,7 +1006,7 @@ mod painted_selection_checks {
                     CommandId::SelectionSnap => assert!(!brush.snap, "{case}: the switch shows at once"),
                     _ => {}
                 }
-                answer_snap_stroke(&mut s, 200, 12);
+                settle_snap_stroke(&mut s, disc_at(150., 300., 50.), 200, &mut tick);
                 let now = s.engine.document().working.selection.clone();
                 match command {
                     CommandId::Undo => {
@@ -949,82 +1031,84 @@ mod painted_selection_checks {
     #[test]
     fn a_plain_stroke_after_turning_snap_off_builds_on_the_snapped_result() {
         let mut s = snapping_session();
-        lift_snap_stroke(&mut s, 100., 2);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
         invoke(&mut s, CommandId::SelectionSnap);
         let painted = s.engine.backend().selection_updates.len();
-        lift_snap_stroke(&mut s, 140., 4);
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
         assert_eq!(s.engine.backend().selection_updates.len(), painted, "it waits for the answer");
-        snap_reply(&mut s, 255);
-        s.frame(5, 5).unwrap();
-        s.frame(6, 6).unwrap();
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         let snapped = s.engine.document().working.selection.clone().expect("snapped selection");
         assert_eq!(*s.engine.backend().selection_updates.last().unwrap().before, snapped);
     }
 
     #[test]
-    fn escape_withdraws_the_newest_lifted_snap_stroke_and_keeps_the_one_before() {
+    fn escape_cancels_during_stroke_and_withdraws_newest_lifted_stroke_keeping_earlier() {
         let mut s = snapping_session();
-        lift_snap_stroke(&mut s, 100., 2);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
-        lift_snap_stroke(&mut s, 140., 4);
+        let mut tick = 2;
+
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Move, 120.);
+        s.frame(tick, tick).unwrap();
+        assert!(s.painted_selections.has_contact());
+        assert!(s.engine.backend().look_wish.is_some());
+        let cancels_before = s.engine.backend().selection_cancels;
         escape(&mut s);
         assert!(!s.painted_selections.busy());
-        assert!(s.region_tools.snapping());
-        snap_reply(&mut s, 255);
-        s.frame(5, 5).unwrap();
+        assert!(s.engine.backend().look_wish.is_none());
+        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 1);
+        send(&mut s, PenPhase::Up, 120.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.document().working.selection.is_none());
+
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
+        escape(&mut s);
+        assert!(s.painted_selections.busy(), "first lifted stroke stays");
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_some());
-        lift_snap_stroke(&mut s, 180., 6);
+        assert!(!s.painting_selection());
+
+        let look_count = s.engine.backend().look_requests.len();
+        tick += 1;
+        lift_snap_stroke(&mut s, 180., tick);
         escape(&mut s);
         assert!(!s.painting_selection());
-        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        assert!(s.engine.backend().look_wish.is_none());
+        assert_eq!(s.engine.backend().look_requests.len(), look_count + 1);
     }
 
     #[test]
     fn escape_withdraws_a_plain_stroke_that_waits_for_a_snapped_one() {
         let mut s = snapping_session();
-        lift_snap_stroke(&mut s, 100., 2);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
         invoke(&mut s, CommandId::SelectionSnap);
-        lift_snap_stroke(&mut s, 140., 4);
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
         escape(&mut s);
-        assert!(!s.painted_selections.busy());
-        snap_reply(&mut s, 255);
-        s.frame(5, 5).unwrap();
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_some());
-    }
-
-    #[test]
-    fn escape_withdraws_a_plain_stroke_before_the_snapped_one_is_read() {
-        let mut s = snapping_session();
-        lift_snap_stroke(&mut s, 100., 2);
-        invoke(&mut s, CommandId::SelectionSnap);
-        lift_snap_stroke(&mut s, 140., 3);
-        escape(&mut s);
-        answer_snap_stroke(&mut s, 255, 4);
-        assert!(s.engine.document().working.selection.is_some());
-        for tick in 9..12 { s.frame(tick, tick).unwrap(); }
         assert!(!s.painting_selection(), "only the plain stroke is withdrawn");
     }
 
     #[test]
     fn escape_withdraws_a_stroke_that_waits_behind_a_setting() {
         let mut s = snapping_session();
-        lift_snap_stroke(&mut s, 100., 2);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
         invoke(&mut s, CommandId::SelectionEditing);
-        lift_snap_stroke(&mut s, 140., 4);
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
         escape(&mut s);
-        assert!(s.region_tools.snapping());
-        answer_snap_stroke(&mut s, 255, 5);
-        s.frame(9, 9).unwrap();
+        assert!(s.painted_selections.has_snap());
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_some());
         assert!(!s.painting_selection());
-        assert_eq!(s.engine.backend().snap_requests.len(), 1);
         assert!(s.command(CommandId::SelectionEditing).selected);
     }
 
@@ -1033,16 +1117,15 @@ mod painted_selection_checks {
         for undo_after in [false, true] {
             let mut s = snapping_session();
             let depth = s.engine.undo_len();
-            lift_snap_stroke(&mut s, 100., 2);
-            snap_footprint_reply(&mut s, 96, 96);
-            s.frame(3, 3).unwrap();
+            let mut tick = 2;
+            lift_snap_stroke(&mut s, 100., tick);
             invoke(&mut s, CommandId::Undo);
-            lift_snap_stroke(&mut s, 140., 4);
+            tick += 1;
+            lift_snap_stroke(&mut s, 140., tick);
             if undo_after { invoke(&mut s, CommandId::Undo); }
             escape(&mut s);
-            assert!(s.region_tools.snapping());
-            answer_snap_stroke(&mut s, 255, 5);
-            for tick in 9..12 { s.frame(tick, tick).unwrap(); }
+            assert!(s.painted_selections.has_snap());
+            settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
             assert!(!s.painting_selection());
             assert!(s.engine.document().working.selection.is_none());
             assert_eq!(s.engine.undo_len(), depth);
@@ -1051,25 +1134,22 @@ mod painted_selection_checks {
     }
 
     #[test]
-    fn two_undos_take_back_two_strokes_even_when_the_first_found_nothing() {
+    fn two_undos_take_back_two_strokes_even_when_the_first_left_nothing() {
         let mut s = snapping_session();
         invoke(&mut s, CommandId::SelectAll);
         invoke(&mut s, CommandId::Deselect);
         let depth = s.engine.undo_len();
-        lift_snap_stroke(&mut s, 100., 2);
-        lift_snap_stroke(&mut s, 140., 3);
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
         invoke(&mut s, CommandId::Undo);
         invoke(&mut s, CommandId::Undo);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(4, 4).unwrap();
-        let extent = s.engine.document().composition().size;
-        snap_reply(&mut s, 0);
-        let empty = layer_core::SelectionPixels::bytes(extent, [0; 4], vec![0; (extent[0].div_ceil(4) * extent[1]) as usize]).unwrap();
-        s.engine.backend_mut().region_reply.as_mut().unwrap().pixels = std::sync::Arc::new(empty);
-        s.frame(5, 5).unwrap();
-        s.frame(6, 6).unwrap();
-        answer_snap_stroke(&mut s, 255, 7);
-        for tick in 11..14 { s.frame(tick, tick).unwrap(); }
+        let req = s.engine.backend().look_wish.clone().expect("first stroke asks look");
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, disc_at(150., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_none());
         assert_eq!(s.engine.undo_len(), depth);
     }
@@ -1077,12 +1157,10 @@ mod painted_selection_checks {
     #[test]
     fn leaving_the_window_keeps_a_lifted_snap_stroke() {
         let mut s = snapping_session();
-        lift_snap_stroke(&mut s, 100., 2);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
         s.input(UiInput::Blur).unwrap();
-        snap_reply(&mut s, 255);
-        s.frame(4, 4).unwrap();
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_some());
     }
 
@@ -1091,15 +1169,15 @@ mod painted_selection_checks {
         let mut s = snapping_session();
         lift_snap_stroke(&mut s, 100., 2);
         answer_snap_stroke(&mut s, 255, 3);
-        lift_snap_stroke(&mut s, 140., 10);
+        lift_snap_stroke(&mut s, 140., 20);
         invoke(&mut s, CommandId::Undo);
         invoke(&mut s, CommandId::SelectionSnap);
         s.interaction.modifiers.alt = true;
         send(&mut s, PenPhase::Down, 100.);
         send(&mut s, PenPhase::Up, 120.);
         s.interaction.modifiers.alt = false;
-        answer_snap_stroke(&mut s, 200, 11);
-        s.frame(20, 20).unwrap();
+        answer_snap_stroke(&mut s, 200, 21);
+        s.frame(40, 40).unwrap();
         assert_eq!(s.engine.backend().selection_updates.last().unwrap().mode, layer_render::SelectionPaintMode::Subtract);
     }
 
@@ -1128,93 +1206,225 @@ mod painted_selection_checks {
     }
 
     #[test]
-    fn a_snap_stroke_that_finds_nothing_says_so_and_adds_no_undo_step() {
+    fn a_waiting_snap_stroke_asks_for_no_frames_and_holds_back_speculative_shaders() {
+        let mut s = snapping_session();
+        let mut tick = 1;
+        let mut settle = |s: &mut UiSession<Recorder>| for _ in 0..4 { tick += 1; s.frame(tick, tick).unwrap(); };
+        let answer = |s: &mut UiSession<Recorder>| {
+            let wish = s.engine.backend().look_wish.clone().unwrap();
+            s.engine.backend_mut().look_replies.push_back(look_for(&wish, disc_at(110., 300., 50.)));
+            wish.id
+        };
+        let waits = |s: &UiSession<Recorder>, state: &str| {
+            assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait, "{state}");
+            assert_eq!(s.engine.backend().shader_idle.get(), (true, false), "{state}");
+        };
+        pen_at(&mut s, 1, PenPhase::Down, [100., 300.]);
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+        settle(&mut s);
+        waits(&s, "the first look is out");
+        let mut answered = None;
+        for _ in 0..8 {
+            if answered == Some(s.engine.backend().look_wish.as_ref().unwrap().id) { break; }
+            answered = Some(answer(&mut s));
+            settle(&mut s);
+            waits(&s, "the pen is held still");
+        }
+        s.engine.backend_mut().selection_wait = true;
+        pen_at(&mut s, 2, PenPhase::Move, [130., 300.]);
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+        settle(&mut s);
+        waits(&s, "the renderer has the last change");
+        s.engine.backend_mut().selection_wait = false;
+        settle(&mut s);
+        answer(&mut s);
+        settle(&mut s);
+        pen_at(&mut s, 3, PenPhase::Up, [130., 300.]);
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+        settle(&mut s);
+        for _ in 0..8 {
+            waits(&s, "the pen is up");
+            if s.engine.backend().selection_updates.last().unwrap().finish { break; }
+            answer(&mut s);
+            settle(&mut s);
+        }
+        snap_paint_reply(&mut s, 255, 96, 260);
+        settle(&mut s);
+        assert!(s.engine.document().working.selection.is_some());
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
+    }
+
+    #[test]
+    fn an_answer_that_arrives_with_the_renderers_reply_shows_under_a_pen_held_still() {
+        let mut s = snapping_session();
+        s.engine.backend_mut().selection_wait = true;
+        pen_at(&mut s, 1, PenPhase::Down, [100., 300.]);
+        for tick in 2..6 { s.frame(tick, tick).unwrap(); }
+        let wish = s.engine.backend().look_wish.clone().unwrap();
+        s.engine.backend_mut().look_replies.push_back(look_for(&wish, disc_at(110., 300., 50.)));
+        s.engine.backend_mut().selection_wait = false;
+        s.frame(6, 6).unwrap();
+        for tick in 7..12 {
+            if s.frame_demand() == layer_render::FrameDemand::Wait { break; }
+            s.frame(tick, tick).unwrap();
+        }
+        assert!(s.engine.backend().selection_updates.last().unwrap().area.is_some());
+    }
+
+    #[test]
+    fn refused_look_without_earlier_answer_ends_with_notice_and_after_earlier_answer_keeps_it() {
         let mut s = snapping_session();
         invoke(&mut s, CommandId::SelectAll);
         invoke(&mut s, CommandId::Deselect);
         let depth = s.engine.undo_len();
-        assert!(depth > 0);
-        lift_snap_stroke(&mut s, 100., 2);
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
-        snap_reply(&mut s, 0);
-        let extent = s.engine.document().composition().size;
-        let empty = layer_core::SelectionPixels::bytes(extent, [0; 4], vec![0; (extent[0].div_ceil(4) * extent[1]) as usize]).unwrap();
-        s.engine.backend_mut().region_reply.as_mut().unwrap().pixels = std::sync::Arc::new(empty);
-        invoke(&mut s, CommandId::SelectionEditing);
+        let mut tick = 2;
+
+        lift_snap_stroke(&mut s, 100., tick);
+        let req = s.engine.backend().look_wish.clone().expect("first look");
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
         invoke(&mut s, CommandId::Undo);
-        s.frame(4, 4).unwrap();
-        s.frame(5, 5).unwrap();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
         assert!(s.engine.document().working.selection.is_none());
-        assert_eq!(s.engine.undo_len(), depth, "Undo was meant for the stroke that found nothing");
-        assert_eq!(s.state.notice.as_ref().unwrap().text, s.localization().text(MessageId::COMMANDS_SELECTION_SNAP_NOTHING_FOUND).as_ref());
+        assert_eq!(s.engine.undo_len(), depth, "deferred Undo was spent by refused stroke");
+        assert_eq!(
+            s.state.notice.as_ref().unwrap().text,
+            s.localization().text(MessageId::DOCUMENTS_TOO_LARGE_MEMORY).as_ref()
+        );
+
+        s.state.notice = None;
+        pen_at(&mut s, 1, PenPhase::Down, [120., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req1 = s.engine.backend().look_wish.clone().expect("first look while pen down");
+        s.engine.backend_mut().look_replies.push_back(look_for(&req1, disc_at(120., 300., 50.)));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.backend().selection_updates.last().unwrap().area.is_some());
+
+        pen_at(&mut s, 2, PenPhase::Move, [160., 300.]);
+        pen_at(&mut s, 3, PenPhase::Up, [160., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req2 = s.engine.backend().look_wish.clone().expect("second look after move");
+        assert_ne!(req2.id, req1.id);
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req2));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.state.notice.is_none(), "refusal after an earlier answer keeps that answer without notice");
+        let settle_update = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert!(settle_update.finish && settle_update.area.as_ref().is_some_and(|a| a.settle.is_some()));
+        snap_paint_reply(&mut s, 255, 96, 260);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+
+        s.engine.backend_mut().selection_refusal = true;
+        tick += 1;
+        lift_snap_stroke(&mut s, 200., tick);
+        settle_snap_stroke(&mut s, disc_at(210., 300., 50.), 255, &mut tick);
+        assert_eq!(
+            s.state.notice.as_ref().unwrap().text,
+            s.localization().text(MessageId::DOCUMENTS_TOO_LARGE_MEMORY).as_ref()
+        );
+    }
+
+    #[test]
+    fn selection_or_sampled_layer_changing_under_a_snap_stroke_ends_it_cleanly() {
+        let mut s = snapping_session();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        let req = s.engine.backend().look_wish.clone().expect("look in flight");
+
+        let mut working = s.engine.document().working.clone();
+        working.selection = Some(rectangle([10., 10., 40., 40.]));
+        s.engine.apply_edit(layer_core::Edit::Working(working)).unwrap();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(!s.painted_selections.busy(), "selection change under stroke ends it");
+        assert!(s.engine.backend().look_wish.is_none());
+        s.engine.backend_mut().look_replies.push_back(look_for(&req, disc_at(110., 300., 50.)));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert_eq!(s.engine.document().working.selection, Some(rectangle([10., 10., 40., 40.])));
+
+        invoke(&mut s, CommandId::Deselect);
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
+        let owner = s.engine.document().working.occurrence.unwrap();
+        let move_edit = s.engine.document().move_layers_edit(&[(owner, [16, 0])]).unwrap();
+        s.engine.apply_edit(move_edit).unwrap();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(!s.painted_selections.busy(), "sampled layer change under stroke ends it");
+        assert!(s.engine.document().working.selection.is_none());
     }
 
     #[test]
     fn snap_marks_survive_undo_and_redo_and_reset_on_clear_or_other_tool() {
-        let mut s = session(Platform::Gtk);
-        invoke(&mut s, CommandId::SelectionBrush);
-        invoke(&mut s, CommandId::SelectionSnap);
-        s.frame(1, 1).unwrap();
+        let mut s = snapping_session();
+        let subject = disc_at(140., 300., 90.);
+        let mut tick = 2;
 
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(2, 2).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
-        snap_reply(&mut s, 255);
-        s.frame(4, 4).unwrap();
-        assert_eq!(s.engine.backend().snap_requests[0].strokes.len(), 1);
+        pen_at(&mut s, 1, PenPhase::Down, [100., 300.]);
+        pen_at(&mut s, 2, PenPhase::Up, [120., 300.]);
+        s.frame(tick, tick).unwrap();
+        let req1 = s.engine.backend().look_wish.clone().unwrap();
+        assert!(req1.points.iter().all(|p| p.x <= 130.));
+        settle_snap_stroke(&mut s, &subject, 255, &mut tick);
 
-        send(&mut s, PenPhase::Down, 140.);
-        send(&mut s, PenPhase::Up, 160.);
-        s.frame(5, 5).unwrap();
-        snap_footprint_reply(&mut s, 136, 96);
-        s.frame(6, 6).unwrap();
-        assert_eq!(s.engine.backend().snap_requests[1].strokes.len(), 2);
-        snap_reply(&mut s, 200);
-        s.frame(7, 7).unwrap();
+        pen_at(&mut s, 3, PenPhase::Down, [140., 300.]);
+        pen_at(&mut s, 4, PenPhase::Up, [160., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req2 = s.engine.backend().look_wish.clone().unwrap();
+        assert!(req2.points.iter().any(|p| p.x < 125.), "second stroke keeps first stroke's marks");
+        assert!(req2.points.iter().any(|p| p.x > 135.));
+        settle_snap_stroke(&mut s, &subject, 200, &mut tick);
 
         invoke(&mut s, CommandId::Undo);
         invoke(&mut s, CommandId::Redo);
-        send(&mut s, PenPhase::Down, 180.);
-        send(&mut s, PenPhase::Up, 200.);
-        s.frame(8, 8).unwrap();
-        snap_footprint_reply(&mut s, 176, 96);
-        s.frame(9, 9).unwrap();
-        assert_eq!(s.engine.backend().snap_requests[2].strokes.len(), 3);
-        snap_reply(&mut s, 180);
-        s.frame(10, 10).unwrap();
+        pen_at(&mut s, 5, PenPhase::Down, [180., 300.]);
+        pen_at(&mut s, 6, PenPhase::Up, [200., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req3 = s.engine.backend().look_wish.clone().unwrap();
+        assert!(req3.points.iter().any(|p| p.x < 125.), "Redo brings back first stroke's marks");
+        assert!(req3.points.iter().any(|p| (135.0..165.0).contains(&p.x)), "Redo brings back second stroke's marks");
+        settle_snap_stroke(&mut s, &subject, 180, &mut tick);
 
         invoke(&mut s, CommandId::Undo);
-        send(&mut s, PenPhase::Down, 180.);
-        send(&mut s, PenPhase::Up, 200.);
-        s.frame(11, 11).unwrap();
-        snap_footprint_reply(&mut s, 176, 96);
-        s.frame(12, 12).unwrap();
-        assert_eq!(s.engine.backend().snap_requests[3].strokes.len(), 3);
-        snap_reply(&mut s, 170);
-        s.frame(13, 13).unwrap();
+        pen_at(&mut s, 7, PenPhase::Down, [180., 300.]);
+        pen_at(&mut s, 8, PenPhase::Up, [200., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req4 = s.engine.backend().look_wish.clone().unwrap();
+        assert!(req4.points.iter().any(|p| p.x < 125.), "Undo restores prior version's marks");
+        assert!(req4.points.iter().any(|p| (135.0..165.0).contains(&p.x)));
+        settle_snap_stroke(&mut s, &subject, 170, &mut tick);
 
         invoke(&mut s, CommandId::SelectAll);
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(14, 14).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(15, 15).unwrap();
-        assert_eq!(s.engine.backend().snap_requests[4].strokes.len(), 1);
-        assert!(s.engine.backend().snap_requests[4].previous.is_some());
-        snap_reply(&mut s, 160);
-        s.frame(16, 16).unwrap();
+        pen_at(&mut s, 9, PenPhase::Down, [100., 300.]);
+        pen_at(&mut s, 10, PenPhase::Up, [120., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req5 = s.engine.backend().look_wish.clone().unwrap();
+        assert!(req5.previous.is_some());
+        assert!(req5.points.iter().all(|p| p.x < 130.), "SelectAll resets earlier marks");
+        settle_snap_stroke(&mut s, &subject, 160, &mut tick);
 
         invoke(&mut s, CommandId::Deselect);
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(17, 17).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(18, 18).unwrap();
-        assert_eq!(s.engine.backend().snap_requests[5].strokes.len(), 1);
-        assert!(s.engine.backend().snap_requests[5].previous.is_none());
+        pen_at(&mut s, 11, PenPhase::Down, [100., 300.]);
+        pen_at(&mut s, 12, PenPhase::Up, [120., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req6 = s.engine.backend().look_wish.clone().unwrap();
+        assert!(req6.previous.is_none());
+        assert!(req6.points.iter().all(|p| p.x < 130.), "Deselect resets earlier marks");
+        settle_snap_stroke(&mut s, &subject, 150, &mut tick);
     }
 
     #[test]
@@ -1304,32 +1514,6 @@ mod painted_selection_checks {
     }
 
     #[test]
-    fn snap_keep_points_drops_covered_opposite_points_and_keeps_same_side() {
-        let extent = [64u32, 64];
-        let stride = extent[0].div_ceil(4);
-        let mut words = vec![0u32; (stride * extent[1]) as usize];
-        for y in 10..20u32 {
-            for x in 10..20u32 {
-                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
-            }
-        }
-        let area = layer_core::Selection::pixels(std::sync::Arc::new(
-            layer_core::SelectionPixels::bytes(extent, [10, 10, 20, 20], words).unwrap(),
-        ));
-        let existing = vec![
-            layer_render::SnapPoint { x: 14.2, y: 14.8, adding: true },
-            layer_render::SnapPoint { x: 40.0, y: 40.0, adding: true },
-            layer_render::SnapPoint { x: 12.0, y: 12.0, adding: false },
-        ];
-        let kept = painted_selections::snap_keep_points(&existing, false, &area, &[[15.0, 15.0]]);
-        assert_eq!(kept.len(), 3);
-        assert!(kept.iter().any(|p| p.x == 40.0 && p.adding));
-        assert!(kept.iter().any(|p| p.x == 12.0 && !p.adding));
-        assert!(kept.iter().any(|p| p.x == 15.0 && !p.adding));
-        assert!(!kept.iter().any(|p| p.x == 14.2));
-    }
-
-    #[test]
     fn snap_loads_selection_model_lazily_handles_failure_clears_tint_and_retries_on_next_stroke() {
         let mut s = session(Platform::Gtk);
         s.engine.backend_mut().object_weights_loaded = Some(false);
@@ -1349,17 +1533,15 @@ mod painted_selection_checks {
         assert!(!s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel)));
 
         let cancels_before = s.engine.backend().selection_cancels;
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(4, 4).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(5, 5).unwrap();
+        let mut tick = 4;
+        lift_snap_stroke(&mut s, 100., tick);
         let retry_req = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("stroke retries model load");
         assert_eq!(s.engine.backend().selection_cancels, cancels_before);
-        assert!(s.region_tools.snapping());
+        assert!(s.painted_selections.snap_lifted());
+        assert!(s.engine.backend().look_wish.is_none(), "no look asked before weights arrive");
 
         s.complete_selection_model_load(retry_req, None).unwrap();
-        assert!(!s.region_tools.snapping());
+        assert!(!s.painted_selections.busy());
         assert_eq!(s.engine.backend().selection_cancels, cancels_before + 1);
         assert_eq!(
             s.state.notice.as_ref().unwrap().text,
@@ -1367,64 +1549,45 @@ mod painted_selection_checks {
         );
 
         s.state.notice = None;
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(6, 6).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(7, 7).unwrap();
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
         let ok_req = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("next stroke tries again");
+        assert!(s.engine.backend().look_wish.is_none(), "waits for late weights");
         s.complete_selection_model_load(ok_req, Some(std::sync::Arc::from(&b"weights"[..]))).unwrap();
         assert!(s.state.notice.is_none());
         assert_eq!(s.engine.backend().loaded_object_weights.len(), 1);
         assert!(s.engine.backend().object_weights_loaded());
-        snap_reply(&mut s, 255);
-        s.frame(8, 8).unwrap();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.backend().look_wish.is_some(), "late weights let waiting stroke ask its look");
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_some());
-        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 2);
-
-        s.engine.backend_mut().region_request_refusal = true;
-        send(&mut s, PenPhase::Down, 140.);
-        send(&mut s, PenPhase::Up, 160.);
-        s.frame(9, 9).unwrap();
-        snap_footprint_reply(&mut s, 136, 96);
-        s.frame(10, 10).unwrap();
-        assert!(!s.region_tools.snapping());
-        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 3);
-        assert_eq!(
-            s.state.notice.as_ref().unwrap().text,
-            s.localization().text(MessageId::DOCUMENTS_TOO_LARGE_MEMORY).as_ref()
-        );
     }
 
     #[test]
     fn a_stroke_the_device_cannot_snap_ends_with_the_reason_and_the_next_one_selects_what_it_paints() {
-        let mut s = session(Platform::Gtk);
-        invoke(&mut s, CommandId::SelectionBrush);
-        invoke(&mut s, CommandId::SelectionSnap);
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(1, 1).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(2, 2).unwrap();
-        assert!(s.region_tools.snapping());
+        let mut s = snapping_session();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        let req = s.engine.backend().look_wish.clone().expect("look asked");
 
-        snap_reply(&mut s, 255);
-        s.engine.backend_mut().region_fails = true;
         s.engine.backend_mut().snap_unavailable = true;
-        s.frame(3, 3).unwrap();
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
         assert!(!s.painting_selection() && s.canvas_idle(), "nothing keeps the app waiting");
         let reason = s.localization().text(MessageId::COMMANDS_SELECTION_SNAP_UNAVAILABLE).to_string();
         assert_eq!(s.state.notice.as_ref().unwrap().text, reason);
         assert_eq!(s.command_disabled_reason(CommandId::SelectionSnap), Some(reason));
 
-        let requests = s.engine.backend().snap_requests.len();
-        send(&mut s, PenPhase::Down, 140.);
-        send(&mut s, PenPhase::Up, 160.);
-        s.frame(4, 4).unwrap();
-        snap_footprint_reply(&mut s, 136, 96);
-        s.frame(5, 5).unwrap();
+        let requests = s.engine.backend().look_requests.len();
+        tick += 1;
+        lift_snap_stroke(&mut s, 140., tick);
+        snap_paint_reply(&mut s, 255, 136, 96);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
         assert!(s.engine.document().working.selection.is_some());
-        assert_eq!(s.engine.backend().snap_requests.len(), requests);
+        assert_eq!(s.engine.backend().look_requests.len(), requests);
     }
 
     #[test]
@@ -1442,18 +1605,16 @@ mod painted_selection_checks {
         send(&mut s, PenPhase::Up, 120.);
         s.frame(2, 2).unwrap();
         let loading = |progress| Some(crate::BrushLoadingView { label: MessageId::COMMON_LOADING_SNAP, progress });
-        assert!(!s.region_tools.snapping());
-        assert_eq!(s.brush_loading(), loading(Some(0.25)), "the notice does not wait for the stroke's marks");
-        snap_footprint_reply(&mut s, 96, 96);
+        assert_eq!(s.brush_loading(), loading(Some(0.25)));
 
         s.engine.backend_mut().snap_loading = None;
         s.frame(3, 3).unwrap();
-        assert_eq!(s.brush_loading(), loading(None));
+        assert_eq!(s.brush_loading(), loading(None), "notice stays while weights are still unloaded");
         s.complete_selection_model_load(load, Some(std::sync::Arc::from(&b"valid"[..]))).unwrap();
         s.engine.backend_mut().snap_loading = Some((1, 4));
-        assert_eq!(s.brush_loading(), loading(Some(0.25)));
+        assert_eq!(s.brush_loading(), loading(Some(0.25)), "notice shows shader progress");
         s.engine.backend_mut().snap_loading = None;
-        assert!(s.region_tools.snapping());
+        assert!(s.painted_selections.snap_lifted());
         assert_eq!(s.brush_loading(), None, "a loaded Snap works without the notice");
 
         s.engine.backend_mut().snap_loading = Some((2, 4));
@@ -1464,32 +1625,30 @@ mod painted_selection_checks {
     }
 
     #[test]
-    fn snap_reads_only_while_paint_selection_with_snap_is_active() {
-        let mut s = session(Platform::Gtk);
-        invoke(&mut s, CommandId::SelectionBrush);
-        invoke(&mut s, CommandId::SelectionSnap);
-        s.frame(1, 1).unwrap();
-        assert!(s.engine.backend().object_reading_preparation.is_some());
+    fn ordinary_brush_strokes_never_ask_for_a_look_and_switching_away_clears_it() {
+        let mut s = snapping_session();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
+        assert!(s.engine.backend().look_wish.is_some());
 
         invoke(&mut s, CommandId::Brush);
-        s.frame(2, 2).unwrap();
-        assert!(s.engine.backend().object_reading_preparation.is_none());
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.backend().look_wish.is_none());
 
         for stroke in 0..3u64 {
             let x = 60. + stroke as f32 * 24.;
             send(&mut s, PenPhase::Down, x);
             send(&mut s, PenPhase::Move, x + 10.);
             send(&mut s, PenPhase::Up, x + 16.);
-            s.frame(3 + stroke, 3 + stroke).unwrap();
+            tick += 1;
+            s.frame(tick, tick).unwrap();
             assert!(
-                s.engine.backend().object_reading_preparation.is_none(),
-                "ordinary brush stroke {stroke} must not request an object reading"
+                s.engine.backend().look_wish.is_none(),
+                "ordinary brush stroke {stroke} must not ask for a look"
             );
         }
-
-        invoke(&mut s, CommandId::SelectionBrush);
-        s.frame(10, 10).unwrap();
-        assert!(s.engine.backend().object_reading_preparation.is_some());
     }
 
     #[test]
@@ -1502,20 +1661,18 @@ mod painted_selection_checks {
         s.frame(1, 1).unwrap();
 
         let cancels_before = s.engine.backend().selection_cancels;
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(2, 2).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(3, 3).unwrap();
-        assert!(s.region_tools.snapping());
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        assert!(s.painted_selections.snap_lifted());
 
         s.complete_selection_model_load(req1, Some(std::sync::Arc::from(&b"not a network"[..]))).unwrap();
-        assert!(s.region_tools.snapping());
+        assert!(s.painted_selections.snap_lifted());
         assert!(s.engine.backend().object_weights_loaded());
 
         s.engine.backend_mut().object_weights_failed = true;
-        s.frame(4, 4).unwrap();
-        assert!(!s.region_tools.snapping());
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(!s.painted_selections.busy());
         assert!(!s.engine.backend().object_weights_loaded());
         assert_eq!(s.engine.backend().selection_cancels, cancels_before + 1);
         assert_eq!(
@@ -1524,16 +1681,14 @@ mod painted_selection_checks {
         );
 
         s.state.notice = None;
-        send(&mut s, PenPhase::Down, 100.);
-        send(&mut s, PenPhase::Up, 120.);
-        s.frame(5, 5).unwrap();
-        snap_footprint_reply(&mut s, 96, 96);
-        s.frame(6, 6).unwrap();
+        tick += 1;
+        lift_snap_stroke(&mut s, 100., tick);
         let req2 = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("next stroke retries after render-thread rejection");
         s.complete_selection_model_load(req2, Some(std::sync::Arc::from(&b"valid"[..]))).unwrap();
         assert!(s.engine.backend().object_weights_loaded());
-        snap_reply(&mut s, 255);
-        s.frame(7, 7).unwrap();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
         assert!(s.engine.document().working.selection.is_some());
     }
 
@@ -1555,12 +1710,12 @@ mod painted_selection_checks {
         invoke(&mut s, CommandId::SelectionBrush);
         invoke(&mut s, CommandId::SelectionSnap);
         s.frame(1, 1).unwrap();
-        let before = s.engine.backend().object_reading_preparation.clone().unwrap();
+        let before = s.snap_reading_source().unwrap();
 
         s.dispatch(UiAction::Layer { action: LayerAction::Clear { id: crate::session::occurrence_token(layer) } }).unwrap();
         assert_eq!(s.engine.document().scene().vector_handle(layer), Some(handle));
         s.frame(2, 2).unwrap();
-        let after = s.engine.backend().object_reading_preparation.clone().unwrap();
+        let after = s.snap_reading_source().unwrap();
         assert_ne!(before, after);
         assert!(!before.same_content(&after), "same-handle vector shape edit must invalidate Paint selection reading");
     }
@@ -1581,7 +1736,7 @@ mod painted_selection_checks {
         invoke(&mut s, CommandId::SelectionSnap);
         invoke(&mut s, CommandId::SelectionEditing);
         s.frame(1, 1).unwrap();
-        let before = s.engine.backend().object_reading_preparation.clone().unwrap();
+        let before = s.snap_reading_source().unwrap();
         assert!(matches!(before, layer_render::RegionSource::Scene { scope: layer_core::SceneScope::RawObjects(id), .. } if id == photo));
 
         s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(group), mask: false } }).unwrap();
@@ -1589,8 +1744,389 @@ mod painted_selection_checks {
         s.engine.apply_edit(move_edit).unwrap();
         s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(photo), mask: false } }).unwrap();
         s.frame(2, 2).unwrap();
-        let after = s.engine.backend().object_reading_preparation.clone().unwrap();
+        let after = s.snap_reading_source().unwrap();
         assert_ne!(before, after);
         assert!(!before.same_content(&after), "moving the parent group must invalidate Editing reading for an image object child");
+    }
+
+    fn large_snapping_session() -> UiSession<Recorder> {
+        let mut s = snapping_session();
+        let doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            1600,
+            1200,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        s.discard_closed_document(doc);
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 48. }).unwrap();
+        s.frame(1, 1).unwrap();
+        s
+    }
+
+    fn pen_doc(s: &mut UiSession<Recorder>, phase: PenPhase, x: f32, y: f32) {
+        let mut e = event(s, 1, phase, 0.8);
+        let [sx, sy] = s.state.camera.document_to_surface64([f64::from(x), f64::from(y)]);
+        e.surface_position = Point { x: sx as f32, y: sy as f32 };
+        s.pen(e);
+    }
+
+    #[test]
+    fn snap_large_subject_asks_once_at_768_after_lift_and_commits_one_undo_step() {
+        let mut s = large_snapping_session();
+        let large = disc_at(800., 600., 360.);
+        let undo_before = s.engine.undo_len();
+        let mut tick = 2;
+
+        pen_doc(&mut s, PenPhase::Down, 760., 600.);
+        pen_doc(&mut s, PenPhase::Move, 840., 600.);
+        s.frame(tick, tick).unwrap();
+
+        let mut down_sides = Vec::new();
+        for _ in 0..16 {
+            let Some(req) = s.engine.backend().look_wish.clone() else { break; };
+            if down_sides.last().is_some_and(|&(id, _)| id == req.id) { break; }
+            assert!(req.side < 768, "768 look must not run before pen lifts, got side={}", req.side);
+            down_sides.push((req.id, req.side));
+            s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        }
+        assert!(down_sides.iter().any(|&(_, side)| side == 384));
+        assert!(s.engine.backend().selection_updates.last().and_then(|u| u.area.as_ref()).is_some_and(|a| a.side == 384 && a.settle.is_none()));
+        assert_eq!(s.engine.undo_len(), undo_before);
+
+        let updates_before_lift = s.engine.backend().selection_updates.len();
+        pen_doc(&mut s, PenPhase::Up, 840., 600.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+
+        let last_req = loop {
+            let req = s.engine.backend().look_wish.clone().expect("look asked after lift");
+            if req.side == 768 { break req; }
+            assert!(!s.engine.backend().selection_updates.last().unwrap().finish);
+            s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        };
+        assert_eq!(last_req.side, 768);
+        assert_eq!(last_req.marks.len(), 192 * 192);
+        assert!(s.painted_selections.snap_lifted());
+        assert!(
+            s.engine.backend().selection_updates[updates_before_lift..].iter().all(|u| !u.finish && u.area.is_some()),
+            "live area stays visible without finishing or flickering during 768 look"
+        );
+
+        s.engine.backend_mut().look_replies.push_back(look_for(&last_req, &large));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(last_req.id), "no second 768 look asked");
+        let final_update = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert!(final_update.finish);
+        let final_area = final_update.area.as_ref().expect("final settle area");
+        assert_eq!(final_area.side, 768);
+        assert_eq!(final_area.cells.len(), final_area.grid()[0] as usize * final_area.grid()[1] as usize);
+        assert_eq!(final_area.settle.as_ref().unwrap().marks.len(), final_area.cells.len());
+
+        snap_paint_reply(&mut s, 255, 600, 500);
+        for _ in 0..4 {
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        }
+        assert!(!s.painted_selections.busy());
+        assert_eq!(s.engine.undo_len(), undo_before + 1);
+    }
+
+    #[test]
+    fn snap_second_stroke_or_waiting_command_skips_last_look_and_commits_with_shown_answer() {
+        let mut s = large_snapping_session();
+        let large = disc_at(800., 600., 360.);
+        let mut tick = 2;
+
+        pen_doc(&mut s, PenPhase::Down, 760., 600.);
+        pen_doc(&mut s, PenPhase::Up, 840., 600.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req_768 = loop {
+            let req = s.engine.backend().look_wish.clone().expect("look asked");
+            if req.side == 768 { break req; }
+            s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        };
+        assert!(!s.engine.backend().selection_updates.last().unwrap().finish);
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
+
+        pen_doc(&mut s, PenPhase::Down, 300., 300.);
+        pen_doc(&mut s, PenPhase::Up, 320., 300.);
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let first_finish = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert!(first_finish.finish, "first stroke settles immediately when second stroke queues");
+        assert_eq!(first_finish.area.as_ref().unwrap().side, 384, "commits with shown 384 answer");
+        snap_paint_reply(&mut s, 255, 600, 500);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert_eq!(s.engine.undo_len(), 1);
+
+        let second_req = s.engine.backend().look_wish.clone().expect("second stroke asks its own look");
+        assert_ne!(second_req.id, req_768.id);
+        s.engine.backend_mut().look_replies.push_back(look_for(&req_768, &large));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(second_req.id), "stale skipped 768 reply must not reach second stroke");
+
+        settle_snap_stroke(&mut s, disc_at(310., 300., 40.), 255, &mut tick);
+        assert_eq!(s.engine.undo_len(), 2);
+
+        pen_doc(&mut s, PenPhase::Down, 760., 600.);
+        pen_doc(&mut s, PenPhase::Up, 840., 600.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        loop {
+            let req = s.engine.backend().look_wish.clone().expect("look asked");
+            if req.side == 768 { break; }
+            s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        }
+        invoke(&mut s, CommandId::Lasso);
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let cmd_finish = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert!(cmd_finish.finish && cmd_finish.area.as_ref().unwrap().side == 384, "waiting tool change skips 768 look");
+        snap_paint_reply(&mut s, 255, 600, 500);
+        for _ in 0..4 {
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        }
+        assert_eq!(s.engine.undo_len(), 3);
+        assert_eq!(s.layer_interaction.tool.selection_tool(), Some(SelectionTool::Lasso));
+    }
+
+    #[test]
+    fn snap_memory_refusal_on_last_look_commits_with_shown_answer_and_no_notice() {
+        let mut s = large_snapping_session();
+        let large = disc_at(800., 600., 360.);
+        let mut tick = 2;
+
+        pen_doc(&mut s, PenPhase::Down, 760., 600.);
+        pen_doc(&mut s, PenPhase::Up, 840., 600.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let req_768 = loop {
+            let req = s.engine.backend().look_wish.clone().expect("look asked");
+            if req.side == 768 { break req; }
+            s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        };
+
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req_768));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.state.notice.is_none(), "refusal on 768 last look must raise no notice");
+        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(req_768.id), "must not ask a second time");
+        let final_update = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert!(final_update.finish);
+        assert_eq!(final_update.area.as_ref().unwrap().side, 384);
+
+        snap_paint_reply(&mut s, 255, 600, 500);
+        for _ in 0..4 {
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+        }
+        assert!(!s.painted_selections.busy());
+        assert!(s.state.notice.is_none());
+        assert_eq!(s.engine.undo_len(), 1);
+    }
+
+    #[test]
+    fn snap_outside_tap_makes_no_edit_and_exiting_reentering_stroke_clips_cleanly() {
+        let mut s = snapping_session();
+        invoke(&mut s, CommandId::SelectAll);
+        invoke(&mut s, CommandId::Deselect);
+        let depth = s.engine.undo_len();
+        s.engine.backend_mut().selection_updates.clear();
+        s.engine.backend_mut().look_wish = None;
+
+        pen_doc(&mut s, PenPhase::Down, -100., 200.);
+        pen_doc(&mut s, PenPhase::Up, -100., 200.);
+        invoke(&mut s, CommandId::Undo);
+        s.frame(2, 2).unwrap();
+        s.frame(3, 3).unwrap();
+        assert!(s.engine.backend().look_wish.is_none(), "wholly outside tap must not ask look");
+        assert!(s.engine.backend().selection_updates.is_empty(), "wholly outside tap must not paint selection");
+        assert!(!s.painted_selections.busy());
+        assert!(s.engine.document().working.selection.is_none(), "Deselect must not be undone");
+        assert_eq!(s.engine.undo_len(), depth);
+
+        let mut tick = 4;
+        pen_doc(&mut s, PenPhase::Down, -100., 200.);
+        s.frame(tick, tick).unwrap();
+        assert!(s.engine.backend().look_wish.is_none(), "pen down outside page must not ask look yet");
+        pen_doc(&mut s, PenPhase::Move, 40., 200.);
+        pen_doc(&mut s, PenPhase::Up, 40., 200.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let entered = s.engine.backend().look_wish.clone().expect("entering page asks look");
+        assert!(entered.points.iter().any(|p| p.x > 0. && p.x < 40. && (p.y - 200.).abs() < 2.));
+        settle_snap_stroke(&mut s, disc_at(30., 200., 35.), 255, &mut tick);
+        assert!(s.engine.document().working.selection.is_some());
+
+        invoke(&mut s, CommandId::Deselect);
+        s.engine.backend_mut().look_wish = None;
+        tick += 1;
+        pen_doc(&mut s, PenPhase::Down, 40., 200.);
+        pen_doc(&mut s, PenPhase::Move, -120., 200.);
+        pen_doc(&mut s, PenPhase::Move, -120., 320.);
+        pen_doc(&mut s, PenPhase::Move, 40., 320.);
+        pen_doc(&mut s, PenPhase::Up, 40., 320.);
+        s.frame(tick, tick).unwrap();
+        let req = s.engine.backend().look_wish.clone().expect("exiting/reentering stroke asks look");
+        let [rx, ry, rw, rh] = req.region;
+        let [gw, gh] = layer_render::small_shape(rw, rh, req.side / 4);
+        let s4 = (req.side / 4) as usize;
+        let mark_at = |x: f32, y: f32| {
+            let cx = (((x - rx as f32) / (rw as f32 / gw as f32)).floor() as usize).min(gw as usize - 1);
+            let cy = (((y - ry as f32) / (rh as f32 / gh as f32)).floor() as usize).min(gh as usize - 1);
+            req.marks[cy * s4 + cx][0]
+        };
+        assert!(mark_at(20., 200.) > 0.5, "first on-page crossing must be marked");
+        assert!(mark_at(20., 320.) > 0.5, "second on-page crossing must be marked");
+        assert_eq!(mark_at(1., 260.), 0.0, "off-page segment must not mark the left border");
+        assert!(req.points.iter().any(|p| (p.y - 200.).abs() < 2.), "points={:?}", req.points);
+        assert!(req.points.iter().any(|p| (p.y - 320.).abs() < 2.), "points={:?}", req.points);
+        assert!(req.points.iter().all(|p| !(p.x < 1. && (220.0..300.0).contains(&p.y))), "no border prompts between crossings: {:?}", req.points);
+    }
+
+    #[test]
+    fn snap_marks_share_immutable_strokes_and_cap_retained_bytes() {
+        let mut s = snapping_session();
+        let subject = disc_at(140., 300., 90.);
+        let mut tick = 2;
+
+        pen_at(&mut s, 1, PenPhase::Down, [100., 300.]);
+        pen_at(&mut s, 2, PenPhase::Up, [120., 300.]);
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, &subject, 255, &mut tick);
+        let v1 = s.engine.document().working.selection.as_ref().unwrap().content_version();
+        let s1 = s.painted_selections.marks_for(v1).unwrap();
+        assert_eq!(s1.len(), 1);
+
+        pen_at(&mut s, 3, PenPhase::Down, [140., 300.]);
+        pen_at(&mut s, 4, PenPhase::Up, [160., 300.]);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, &subject, 200, &mut tick);
+        let v2 = s.engine.document().working.selection.as_ref().unwrap().content_version();
+        let s2 = s.painted_selections.marks_for(v2).unwrap();
+        assert_eq!(s2.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&s1[0], &s2[0]), "subsequent snap strokes must share immutable earlier strokes");
+
+        let mut store = painted_selections::PaintedSelections::default();
+        let mut accumulated = Vec::new();
+        for i in 0..80u32 {
+            let mut stroke = painted_looks::PaintedStroke::new([4000, 3000], true, [100.0, 100.0, 16.0]);
+            let path: Vec<_> = (1..=5_000).map(|step| [100.0 + (step as f32) * 0.5, 100.0 + (i % 50) as f32]).collect();
+            stroke.follow(&path);
+            for p in &path {
+                stroke.cover([p[0], p[1], 16.0]);
+            }
+            accumulated.push(std::sync::Arc::new(stroke));
+            if accumulated.len() > 32 {
+                accumulated.remove(0);
+            }
+            let ver = layer_core::Selection::pixels(
+                std::sync::Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![i + 1]).unwrap()),
+            )
+            .content_version();
+            store.remember_marks(ver, accumulated.clone());
+            assert!(
+                store.retained_mark_bytes() <= 8 << 20,
+                "retained mark bytes {} exceeded 8 MiB cap at stroke {i}",
+                store.retained_mark_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn queued_snap_stroke_tags_its_looks_with_its_own_stroke_id() {
+        let mut s = snapping_session();
+        let subject = disc_at(140., 300., 90.);
+        let mut tick = 2;
+
+        pen_at(&mut s, 1, PenPhase::Down, [100., 300.]);
+        pen_at(&mut s, 2, PenPhase::Up, [120., 300.]);
+        s.frame(tick, tick).unwrap();
+        let stroke_a = s.engine.backend().look_requests.last().expect("stroke A look").stroke;
+
+        pen_at(&mut s, 3, PenPhase::Down, [130., 300.]);
+        pen_at(&mut s, 4, PenPhase::Up, [150., 300.]);
+
+        settle_snap_stroke(&mut s, &subject, 255, &mut tick);
+        assert!(s.painted_selections.busy(), "stroke B must stay queued behind stroke A");
+        let paint_a = s.engine.backend().selection_updates.iter().find(|u| u.finish).expect("stroke A finish").id;
+        assert_eq!(stroke_a, paint_a);
+
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let stroke_b = s.engine.backend().look_requests.last().expect("stroke B look").stroke;
+        assert_ne!(stroke_b, stroke_a, "queued stroke B must tag its looks with a fresh stroke ID");
+
+        settle_snap_stroke(&mut s, &subject, 200, &mut tick);
+        let paint_b = s.engine.backend().selection_updates.iter().rev().find(|u| u.finish).expect("stroke B finish").id;
+        assert_eq!(stroke_b, paint_b);
+    }
+
+    #[test]
+    fn escape_cancels_first_held_snap_stroke_while_down_and_after_lift() {
+        for lifted in [false, true] {
+            let mut s = snapping_session();
+            let mut tick = 2;
+            s.engine.backend_mut().painting_unready = true;
+            send(&mut s, PenPhase::Down, 100.);
+            send(&mut s, PenPhase::Move, 120.);
+            if lifted {
+                send(&mut s, PenPhase::Up, 120.);
+            }
+            assert!(s.holding_input(), "lifted={lifted}: first Snap contact must be held while unready");
+            escape(&mut s);
+            if !lifted {
+                send(&mut s, PenPhase::Up, 120.);
+            }
+            s.engine.backend_mut().painting_unready = false;
+            for _ in 0..4 {
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+            }
+            assert!(!s.holding_input(), "lifted={lifted}: Escape must clear the waiting Snap contact");
+            assert!(!s.painted_selections.busy(), "lifted={lifted}: cancelled held Snap contact must not enter painted_selections");
+            assert!(s.engine.backend().look_requests.is_empty(), "lifted={lifted}: cancelled held Snap contact must not ask for a Look");
+            assert!(s.engine.backend().selection_updates.is_empty(), "lifted={lifted}: cancelled held Snap contact must not paint");
+        }
+    }
+    #[test]
+    fn discard_closed_document_clears_snap_marks_even_when_idle() {
+        let mut s = snapping_session();
+        let mut tick = 2;
+        lift_snap_stroke(&mut s, 100., tick);
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
+        assert!(!s.painted_selections.busy());
+        assert!(s.painted_selections.retained_mark_bytes() > 0);
+
+        let replacement = layer_core::Document::new(
+            layer_core::PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        s.discard_closed_document(replacement);
+        assert_eq!(
+            s.painted_selections.retained_mark_bytes(),
+            0,
+            "discarding a closed document must clear retained Snap marks even when no stroke is active"
+        );
     }
 }

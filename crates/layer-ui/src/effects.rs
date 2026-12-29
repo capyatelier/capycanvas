@@ -101,13 +101,11 @@ pub(super) fn validate_catalog_labels(catalog: &layer_core::EffectCatalog, l: &L
 impl<B: CanvasRenderer> UiSession<B> {
     pub(crate) fn update_shader_idle(&mut self) {
         self.storage_activity.set_busy(!self.rendering_suspended && (!self.painter_idle() || self.operation.transforming() || self.workspace_transition || self.drawing_switch_pending));
-        let idle = self.filter_previews_idle() && !self.state.settings_open;
-        let speculative_idle = idle && !self.region_tools.requesting() && self.frame_demand_raw() == layer_render::FrameDemand::Wait;
-        self.engine.backend().shader_idle(idle, speculative_idle);
+        self.sync_shader_idle(self.frame_demand_raw());
     }
     pub fn sync_shader_idle(&self, demand: layer_render::FrameDemand) {
         let idle = self.filter_previews_idle() && !self.state.settings_open;
-        let speculative_idle = idle && !self.region_tools.requesting() && demand == layer_render::FrameDemand::Wait;
+        let speculative_idle = idle && !self.region_tools.requesting() && !self.painted_selections.busy() && demand == layer_render::FrameDemand::Wait;
         self.engine.backend().shader_idle(idle, speculative_idle);
     }
     pub(crate) fn filter_list_open(&self) -> bool {

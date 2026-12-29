@@ -45,6 +45,8 @@ struct PaperShade { tile: vec4<f32>, light: vec4<f32>, paper: vec4<f32>, state: 
 @group(0) @binding(20) var kept_level: texture_2d<f32>;
 @group(0) @binding(21) var fill_before: texture_2d<f32>;
 @group(0) @binding(22) var coarse_level: texture_2d<f32>;
+@group(0) @binding(23) var paint_map: texture_2d<u32>;
+@group(0) @binding(24) var paint_pages: texture_2d<u32>;
 
 // The backing buffer follows the display's native orientation. All artwork,
 // cursor and UI geometry continues to use the host's logical viewport.
@@ -254,12 +256,46 @@ fn canvas_linear(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(sdr_decode(c.rgb / c.a, CANVAS_SPACE) * c.a, c.a);
 }
 
+fn selection_paint_at(p: vec2<u32>) -> i32 {
+    let table = (vec2<u32>(camera.offset_document.zw) + 255u) >> vec2<u32>(8u);
+    let page = p >> vec2<u32>(8u);
+    if any(page >= table) || any(page >= textureDimensions(paint_map)) { return -1; }
+    let slot = textureLoad(paint_map, vec2<i32>(page), 0).r;
+    if slot == 0u { return -1; }
+    let idx = slot - 1u;
+    let cols = textureDimensions(paint_pages).x >> 6u;
+    let tx = (idx % cols) * 64u + ((p.x & 255u) >> 2u);
+    let ty = (idx / cols) * 256u + (p.y & 255u);
+    let word = textureLoad(paint_pages, vec2<i32>(i32(tx), i32(ty)), 0).r;
+    return i32((word >> ((p.x & 3u) * 8u)) & 255u);
+}
+fn paint_area_at(p: vec2<f32>, row0: i32, r: vec4<u32>, grid: vec2<u32>) -> f32 {
+    let q = p - vec2<f32>(r.xy);
+    if any(q < vec2<f32>(0.)) || any(q >= vec2<f32>(r.zw)) { return 0.; }
+    let scale = vec2<f32>(grid) / vec2<f32>(r.zw);
+    let f = q * scale - .5;
+    let i = vec2<i32>(floor(f));
+    let t = f - vec2<f32>(i);
+    let hi = vec2<i32>(grid) - 1;
+    let p0 = clamp(i, vec2<i32>(0), hi);
+    let p1 = clamp(i + 1, vec2<i32>(0), hi);
+    let v00 = bitcast<f32>(textureLoad(paint_map, vec2<i32>(p0.x, row0 + p0.y), 0).r);
+    let v10 = bitcast<f32>(textureLoad(paint_map, vec2<i32>(p1.x, row0 + p0.y), 0).r);
+    let v01 = bitcast<f32>(textureLoad(paint_map, vec2<i32>(p0.x, row0 + p1.y), 0).r);
+    let v11 = bitcast<f32>(textureLoad(paint_map, vec2<i32>(p1.x, row0 + p1.y), 0).r);
+    let g = mix(mix(v00, v10, t.x), mix(v01, v11, t.x), t.y);
+    let grad = length(vec2<f32>(mix(v10 - v00, v11 - v01, t.y), mix(v01 - v00, v11 - v10, t.x)) * scale);
+    return select(select(0., 1., g > 0.), clamp(.5 + g / grad, 0., 1.), grad > 1e-5);
+}
 fn selection_at(q: vec2<i32>) -> f32 {
     if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(selection.rect.zw)) { return 0.; }
-    let bytes = selection.info.y == 2u;
-    let count = select(8u,4u,bytes);
-    let word = u32(q.y) * ((selection.rect.z+count-1u)/count) + u32(q.x)/count;
-    return f32((selection.values[word] >> ((u32(q.x)%count)*(32u/count))) & select(15u,255u,bytes))/select(4.,255.,bytes);
+    let uq = vec2<u32>(q);
+    let format = selection.info.y;
+    var slot = 0u;
+    if format >= 3u { slot = selection.values[selection_table_index(selection.rect.zw, uq)]; }
+    var word = 0u;
+    if format < 3u || slot != 0u { word = selection.values[selection_word_index(selection.rect.zw, format, uq, slot)]; }
+    return selection_decode_word(format, uq.x, slot, word);
 }
 // Clipping resamples coverage placed with a scale or rotation bilinearly, so
 // the outline does too; translated pixels keep their exact edges.
@@ -282,14 +318,46 @@ fn selection_sample(p: vec2<f32>) -> vec3<f32> {
 }
 fn selection_coverage(p: vec2<f32>) -> f32 {
     if any(p < vec2<f32>(0.)) || any(p >= camera.offset_document.zw) { return 0.; }
-    var covered = 0.;
+    var base = 0.;
     if resampled_selection() {
-        covered = selection_sample(p).x;
+        base = selection_sample(p).x;
     } else {
         let local = vec2<f32>(dot(camera.selection_inverse.xz, p), dot(camera.selection_inverse.yw, p)) + camera.selection.xy;
-        covered = selection_at(vec2<i32>(floor(local)) - vec2<i32>(selection.rect.xy));
+        base = selection_at(vec2<i32>(floor(local)) - vec2<i32>(selection.rect.xy));
     }
-    return select(covered,1.-covered,camera.selection.w > .5);
+    base = select(base, 1. - base, camera.selection.w > .5);
+    let ip = vec2<u32>(floor(p));
+    let painted = selection_paint_at(ip);
+    var result = select(base, f32(painted) / 255., painted >= 0);
+    let table = (vec2<u32>(camera.offset_document.zw) + 255u) >> vec2<u32>(8u);
+    let dims = textureDimensions(paint_map);
+    if dims.x >= 9u && dims.y > table.y {
+        let hy = i32(table.y);
+        let rw = textureLoad(paint_map, vec2<i32>(2, hy), 0).r;
+        let rh = textureLoad(paint_map, vec2<i32>(3, hy), 0).r;
+        let vw = textureLoad(paint_map, vec2<i32>(4, hy), 0).r;
+        let vh = textureLoad(paint_map, vec2<i32>(5, hy), 0).r;
+        if rw > 0u && rh > 0u && vw > 0u && vh > 0u {
+            let r = vec4<u32>(
+                textureLoad(paint_map, vec2<i32>(0, hy), 0).r,
+                textureLoad(paint_map, vec2<i32>(1, hy), 0).r,
+                rw, rh,
+            );
+            let a = paint_area_at(vec2<f32>(ip) + .5, hy + 1, r, vec2<u32>(vw, vh));
+            if a > 0. {
+                let mode = textureLoad(paint_map, vec2<i32>(6, hy), 0).r;
+                let opacity = bitcast<f32>(textureLoad(paint_map, vec2<i32>(7, hy), 0).r);
+                let gray = bitcast<f32>(textureLoad(paint_map, vec2<i32>(8, hy), 0).r);
+                var area_v = a;
+                if mode == 2u { area_v = mix(base, gray, a * opacity); }
+                if mode == 0u { area_v = base + (1. - base) * a * opacity; }
+                if mode == 1u { area_v = base * (1. - a * opacity); }
+                area_v = round(clamp(area_v, 0., 1.) * 255.) / 255.;
+                if painted < 0 || abs(area_v - base) > abs(result - base) { result = area_v; }
+            }
+        }
+    }
+    return result;
 }
 fn selected(p: vec2<f32>) -> bool { return selection_coverage(p) >= .5; }
 // The outline crosses a pixel where half coverage lies within dx or dy of p.
@@ -297,7 +365,7 @@ fn selected(p: vec2<f32>) -> bool { return selection_coverage(p) >= .5; }
 // from one sample and its gradient, away from the document's edges.
 fn outlined(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> bool {
     let reach = abs(dx) + abs(dy);
-    if resampled_selection() && all(p - reach >= vec2<f32>(0.)) && all(p + reach < camera.offset_document.zw) {
+    if resampled_selection() && selection_paint_at(vec2<u32>(floor(p))) < 0 && all(p - reach >= vec2<f32>(0.)) && all(p + reach < camera.offset_document.zw) {
         let sample = selection_sample(p);
         return abs(sample.x - .5) < max(abs(dot(sample.yz, dx)), abs(dot(sample.yz, dy)));
     }

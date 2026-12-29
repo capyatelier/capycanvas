@@ -6,27 +6,33 @@ struct Packed { rect: vec4<u32>, info: vec4<u32>, values: array<u32> }
 @group(0) @binding(4) var<storage, read> solid: array<vec2<u32>>;
 @group(0) @binding(5) var painted: texture_storage_2d<rgba32float, write>;
 
-fn word_of(rect: vec4<u32>, info: vec4<u32>, p: vec2<u32>) -> vec2<u32> {
-    let q = vec2<i32>(floor(vec2<f32>(p) + .5 - bitcast<vec2<f32>>(info.zw))) - vec2<i32>(rect.xy);
-    if info.y == 0u || any(q < vec2<i32>(0)) || any(q >= vec2<i32>(rect.zw)) { return vec2<u32>(ABSENT, 0u); }
-    let count = select(8u, 4u, info.y == 2u);
-    return vec2<u32>(u32(q.y) * ((rect.z + count - 1u) / count) + u32(q.x) / count, u32(q.x) % count);
-}
-fn unpacked(info: vec4<u32>, word: u32, place: u32) -> f32 {
-    let value = select(f32((word >> (place * 4u)) & 15u) / 4., f32((word >> (place * 8u)) & 255u) / 255., info.y == 2u);
-    return select(value, 1. - value, info.x != 0u);
-}
 fn opening_at(p: vec2<u32>) -> f32 {
-    let at = word_of(opening.rect, opening.info, p);
-    var word = 0u;
-    if at.x != ABSENT { word = opening.values[at.x]; }
-    return unpacked(opening.info, word, at.y);
+    let q = vec2<i32>(floor(vec2<f32>(p) + .5 - bitcast<vec2<f32>>(opening.info.zw))) - vec2<i32>(opening.rect.xy);
+    var value = 0.;
+    if opening.info.y != 0u && all(q >= vec2<i32>(0)) && all(q < vec2<i32>(opening.rect.zw)) {
+        let uq = vec2<u32>(q);
+        let format = opening.info.y;
+        var slot = 0u;
+        if format >= 3u { slot = opening.values[selection_table_index(opening.rect.zw, uq)]; }
+        var word = 0u;
+        if format < 3u || slot != 0u { word = opening.values[selection_word_index(opening.rect.zw, format, uq, slot)]; }
+        value = selection_decode_word(format, uq.x, slot, word);
+    }
+    return select(value, 1. - value, opening.info.x != 0u);
 }
 fn opened_at(p: vec2<u32>) -> bool {
-    let at = word_of(open_area.rect, open_area.info, p);
-    var word = 0u;
-    if at.x != ABSENT { word = open_area.values[at.x]; }
-    return unpacked(open_area.info, word, at.y) > 0.;
+    let q = vec2<i32>(floor(vec2<f32>(p) + .5 - bitcast<vec2<f32>>(open_area.info.zw))) - vec2<i32>(open_area.rect.xy);
+    var value = 0.;
+    if open_area.info.y != 0u && all(q >= vec2<i32>(0)) && all(q < vec2<i32>(open_area.rect.zw)) {
+        let uq = vec2<u32>(q);
+        let format = open_area.info.y;
+        var slot = 0u;
+        if format >= 3u { slot = open_area.values[selection_table_index(open_area.rect.zw, uq)]; }
+        var word = 0u;
+        if format < 3u || slot != 0u { word = open_area.values[selection_word_index(open_area.rect.zw, format, uq, slot)]; }
+        value = selection_decode_word(format, uq.x, slot, word);
+    }
+    return select(value, 1. - value, open_area.info.x != 0u) > 0.;
 }
 
 @compute @workgroup_size(8, 8)

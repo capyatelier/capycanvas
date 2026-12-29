@@ -73,7 +73,7 @@ fn selection_contact() -> layer_render::SelectionPaint {
         id: 1, before: Arc::new(layer_core::Selection::empty()),
         mode: layer_render::SelectionPaintMode::Add, opacity: 1., gray: 0.5,
         style: crate::tests::test_style(BrushExecution::Dry), gradient: None,
-        dabs: vec![contact], enclosed: None, finish: false, restart: false,
+        dabs: vec![contact], enclosed: None, area: None, finish: false, restart: false,
     }
 }
 

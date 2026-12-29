@@ -839,6 +839,5 @@ commands-selection-snap-mask-unavailable = Saia da Máscara rápida ou da camada
 commands-selection-snap-unavailable = Encaixar nas bordas não está disponível para esta tela ou este dispositivo
 commands-selection-snap-angles-constrained = Desative “Restringir bordas a 45°” para encaixar nas bordas
 commands-selection-snap-load-failed = Não foi possível carregar Encaixar nas bordas. Tente novamente.
-commands-selection-snap-nothing-found = Nada foi selecionado. Tente pintar mais para dentro do objeto.
 command-correct-line = Corrigir linha
 commands-alias-correct-line = engrossar afinar largura suavizar beliscar redesenhar linha vetorial

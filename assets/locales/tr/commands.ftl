@@ -835,6 +835,5 @@ commands-selection-snap-mask-unavailable = Kenarlara hizalamak için Hızlı mas
 commands-selection-snap-unavailable = Kenarlara hizalama bu tuval veya cihaz için kullanılamıyor
 commands-selection-snap-angles-constrained = Kenarlara hizalamak için “Kenarları 45° ile sınırla” seçeneğini kapatın
 commands-selection-snap-load-failed = Kenarlara hizala yüklenemedi. Tekrar deneyin.
-commands-selection-snap-nothing-found = Hiçbir şey seçilmedi. Nesnenin daha içini boyamayı deneyin.
 command-correct-line = Çizgiyi düzelt
 commands-alias-correct-line = kalınlaştır incelt çizgi kalınlığı yumuşat çimdikle yeniden çiz vektör

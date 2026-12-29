@@ -259,6 +259,8 @@ impl Capture {
         }
         let (texture, view) = self.target.clone().unwrap();
         self.region_into(r, packet, region, &texture, encoder)?.uncertified();
+        #[cfg(test)]
+        crate::test_support::PassCounts { capture_regions: 1, ..Default::default() }.record();
         Ok(source_access::RawTile { texture: texture.into(), view })
     }
     /// Capture `region` into the top-left prefix of `destination`, a working

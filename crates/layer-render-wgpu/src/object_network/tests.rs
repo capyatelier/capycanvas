@@ -1,7 +1,7 @@
 use super::answer::{AnswerStep, DecodeRequest, DecodedMasks, PreviousMask, PromptPoint, build_answer_steps};
-use super::reading::{ReadingJob, ReadingStatus, Runner, RunnerState, preprocess_dst_range, push_neural_steps, scaled_valid_extent};
+use super::reading::{Reading, ReadingJob, preprocess_dst_range, push_neural_steps, scaled_valid_extent};
 use super::steps::{ACT_NONE, Builder, Dispatch, PipeKey, RES_NONE, pipelines};
-use super::weights::{FORMAT_VERSION, IMG_SIZE, MAGIC, TensorMap, Weights};
+use super::weights::{FORMAT_VERSION, MAGIC, TensorMap, Weights};
 use crate::analysis_compute::{Params, buffer};
 use crate::layer_tests::placement::{self, paint_document};
 use crate::local_tone::read_buffer_async;
@@ -59,11 +59,12 @@ fn prepare_keys(r: &WgpuRasterizer, keys: &[PipeKey]) {
 }
 
 fn prepare_for_weights(r: &WgpuRasterizer, weights: &Weights) {
+    let side = layer_render::OUTLINE_MAP_SIDE;
     let eb = pipelines(&r.device).elem_bytes();
     let mut steps = VecDeque::new();
-    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), false, [IMG_SIZE, IMG_SIZE]).unwrap();
-    steps.extend(build_answer_steps(&weights.tensors, 1, eb, true, 0, true).unwrap());
-    steps.extend(build_answer_steps(&weights.tensors, 1, eb, false, 0, false).unwrap());
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), side, false, [side, side]).unwrap();
+    steps.extend(build_answer_steps(&weights.tensors, side, 1, eb, true, 0, true).unwrap());
+    steps.extend(build_answer_steps(&weights.tensors, side, 1, eb, false, 0, false).unwrap());
     let mut keys = vec![PipeKey::PreprocessTile, PipeKey::FinalizeImage];
     for step in &steps {
         step.push_keys(&mut keys);
@@ -95,7 +96,7 @@ fn load_ref(path: &str) -> RefFixture {
     let u32_at = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
     assert_eq!(u32_at(4), 2);
     let img_size = u32_at(8);
-    assert_eq!(img_size, IMG_SIZE);
+    assert!(img_size >= 16 && img_size.is_multiple_of(16));
     let (w, h, ww, hh) = (u32_at(12), u32_at(16), u32_at(20), u32_at(24));
     let n_pts = u32_at(28) as usize;
     let mut off = 32usize;
@@ -135,9 +136,9 @@ fn load_ref(path: &str) -> RefFixture {
     RefFixture { img_size, w, h, ww, hh, rgb, x_pad, pts, emb, masks1, scores1, prev_mask, marks, masks2, scores2 }
 }
 
-fn begin_from_normalized(r: &mut WgpuRasterizer, weights: Arc<Weights>, region: [u32; 4], x_pad: &[f32]) {
+fn make_from_normalized(r: &mut WgpuRasterizer, weights: Arc<Weights>, side: u32, region: [u32; 4], x_pad: &[f32]) -> Box<ReadingJob> {
     prepare_keys(r, &[PipeKey::MaskInPack]);
-    let job = ReadingJob::new(&r.device, weights, r.artwork_revision, region, None, None).unwrap();
+    let job = ReadingJob::new(&r.device, weights, side, r.artwork_revision, region, None, None).unwrap();
     let bytes: Vec<u8> = x_pad.iter().flat_map(|v| v.to_le_bytes()).collect();
     let src_buf = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("object network test x_pad"),
@@ -145,7 +146,7 @@ fn begin_from_normalized(r: &mut WgpuRasterizer, weights: Arc<Weights>, region: 
         usage: wgpu::BufferUsages::STORAGE,
     });
     let mut encoder = CommandEncoder::new(&r.device, &Default::default());
-    let pix = IMG_SIZE * IMG_SIZE;
+    let pix = side * side;
     pipelines(&r.device).encode(
         &r.device,
         &mut encoder,
@@ -160,40 +161,37 @@ fn begin_from_normalized(r: &mut WgpuRasterizer, weights: Arc<Weights>, region: 
     );
     encoder.submit(&r.queue);
     let _ = r.device.wait_queue();
-    r.object_reading = Some(Runner(RunnerState::Running(Box::new(job))));
+    Box::new(job)
 }
 
-fn run_to_ready(r: &mut WgpuRasterizer) -> usize {
+fn run_reading_job(r: &mut WgpuRasterizer, mut job: Box<ReadingJob>) -> (Box<Reading>, usize) {
     let mut calls = 0usize;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { let _ = tx.send(()); });
     loop {
-        match r.step_object_reading().unwrap() {
-            ReadingStatus::Ready => {
+        let (next, outcome) = r.step_reading_job(job, crate::compile::Class::Visible, "object network test reading");
+        match outcome.unwrap() {
+            Some(submission) => {
                 let _ = r.device.wait_queue();
-                return calls;
+                return (next.finish(submission), calls);
             }
-            ReadingStatus::Running => {
+            None => {
+                job = next;
                 calls += 1;
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "object reading timed out after {calls} calls: {:?}",
-                    r.object_reading_info()
-                );
+                assert!(std::time::Instant::now() < deadline, "object reading timed out after {calls} calls");
                 r.compilation.drive();
-                if r.object_reading_saturated() {
+                if job.run.saturated() {
                     let _ = r.device.on_next_completion(&wake);
                     let _ = rx.recv_timeout(std::time::Duration::from_millis(2));
                 }
             }
-            other => panic!("unexpected reading status: {other:?}"),
         }
     }
 }
 
-fn run_answer(r: &mut WgpuRasterizer, request: &DecodeRequest<'_>) -> Result<DecodedMasks, GpuRasterError> {
-    let mut job = r.begin_object_answer(request)?;
+fn run_answer(r: &mut WgpuRasterizer, reading: &Reading, request: &DecodeRequest<'_>) -> Result<DecodedMasks, GpuRasterError> {
+    let mut job = r.begin_answer_for_reading(reading, request, None)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { let _ = tx.send(()); });
@@ -212,7 +210,6 @@ fn run_answer(r: &mut WgpuRasterizer, request: &DecodeRequest<'_>) -> Result<Dec
                     let _ = rx.recv_timeout(std::time::Duration::from_millis(2));
                 }
             }
-            AnswerStep::Stale => return Err(GpuRasterError::Invariant("object reading is stale")),
         }
     }
 }
@@ -481,24 +478,20 @@ fn reference_q4() {
     assert!(weights.tensor_bit_counts()[3] > 0);
     assert!(weights.tensor_bit_counts()[2] > 0);
 
-    begin_from_normalized(&mut r, weights.clone(), [0, 0, fixture.w, fixture.h], &fixture.x_pad);
-    let chunks = run_to_ready(&mut r);
-    let info = r.object_reading_info().unwrap();
-    assert_eq!(info.valid, [fixture.ww, fixture.hh]);
+    let job = make_from_normalized(&mut r, weights.clone(), fixture.img_size, [0, 0, fixture.w, fixture.h], &fixture.x_pad);
+    let (reading, chunks) = run_reading_job(&mut r, job);
+    assert_eq!(reading.valid, [fixture.ww, fixture.hh]);
 
-    let emb_gpu = match r.object_reading.as_ref().unwrap() {
-        Runner(RunnerState::Ready(rd)) => read_activations(&r, &rd.emb),
-        _ => unreachable!(),
-    };
+    let emb_gpu = read_activations(&r, &reading.emb);
     let emb_diff = max_abs_diff(&emb_gpu, &fixture.emb);
 
-    let dec1_none = run_answer(&mut r, &DecodeRequest {
+    let dec1_none = run_answer(&mut r, &reading, &DecodeRequest {
         points: &fixture.pts, marks: None, previous_mask: None,
     }).unwrap();
     let m1_none = read_f32s(&r, &dec1_none.masks);
     let s1_none = read_f32s(&r, &dec1_none.scores);
 
-    let dec1_neg = run_answer(&mut r, &DecodeRequest {
+    let dec1_neg = run_answer(&mut r, &reading, &DecodeRequest {
         points: &fixture.pts,
         marks: Some(&zero_marks_buf),
         previous_mask: Some(PreviousMask { buffer: &prev_empty_buf, index: 0 }),
@@ -507,7 +500,7 @@ fn reference_q4() {
     let empty_rule_diff = max_abs_diff(&m1_none, &m1_neg);
     assert!(empty_rule_diff < 1e-3, "all-negative previous mask diverged from None by {empty_rule_diff}");
 
-    let dec2 = run_answer(&mut r, &DecodeRequest {
+    let dec2 = run_answer(&mut r, &reading, &DecodeRequest {
         points: &fixture.pts,
         marks: Some(&marks_buf),
         previous_mask: Some(PreviousMask { buffer: &prev_buf, index: 0 }),
@@ -524,9 +517,9 @@ fn reference_q4() {
         "Q4 GPU (f16={use_f16}): file_mib={:.3} bits={:?} chunks={chunks} enc_passes={} dec1_passes={} dec2_passes={} peak_mib={:.2} retained_mib={:.2} emb_max_diff={emb_diff:.6} mask1_sign={:.3}% mask2_sign={:.3}% score1_diff={score1_diff:.6} score2_diff={score2_diff:.6} empty_rule_diff={empty_rule_diff:.6}",
         bytes.len() as f64 / (1024.0 * 1024.0),
         weights.tensor_bit_counts(),
-        info.encoder_passes, dec1_none.passes, dec2.passes,
-        info.peak_bytes as f64 / (1024.0 * 1024.0),
-        info.retained_bytes as f64 / (1024.0 * 1024.0),
+        reading.encoder_passes, dec1_none.passes, dec2.passes,
+        reading.peak_bytes as f64 / (1024.0 * 1024.0),
+        reading.retained_bytes() as f64 / (1024.0 * 1024.0),
         agree1 * 100.0, agree2 * 100.0,
     );
 
@@ -563,37 +556,26 @@ fn composed_region_stepping_staleness_and_drop() {
 
     let weights = Weights::from_bytes(&r.device, &std::fs::read(&q4_path).unwrap()).unwrap();
     prepare_for_weights(&r, &weights);
-    assert_eq!(r.object_reading_status(), ReadingStatus::Empty);
-    r.begin_object_reading(weights.clone(), [0, 0, fixture.w, fixture.h], None).unwrap();
-    assert_eq!(r.object_reading_status(), ReadingStatus::Running);
-    let running_bytes = r.object_reading_storage_bytes();
-    let expected_retained = r.object_reading_info().unwrap().retained_bytes;
+    let frame = r.artwork_frame.clone().unwrap();
+    let job = Box::new(ReadingJob::new(&r.device, weights.clone(), layer_render::OUTLINE_MAP_SIDE, r.artwork_revision, [0, 0, fixture.w, fixture.h], None, Some(frame)).unwrap());
+    let running_bytes = job.storage_bytes();
+    let expected_retained = job.retained_bytes;
     assert!(running_bytes > expected_retained);
     assert!(running_bytes >= 28 << 20);
-    assert!(!r.object_reading_ready());
-    assert!(matches!(
-        r.begin_object_answer(&DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }),
-        Err(GpuRasterError::NotReady)
-    ));
 
-    let chunks = run_to_ready(&mut r);
+    let (reading, chunks) = run_reading_job(&mut r, job);
     assert!(chunks >= 1);
-    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
-    assert!(r.object_reading_ready());
-    assert_eq!(r.object_reading_storage_bytes(), expected_retained);
+    assert_eq!(reading.retained_bytes(), expected_retained);
     assert!(expected_retained <= 12 << 20);
 
-    let emb_gpu = match r.object_reading.as_ref().unwrap() {
-        Runner(RunnerState::Ready(rd)) => read_activations(&r, &rd.emb),
-        _ => unreachable!(),
-    };
+    let emb_gpu = read_activations(&r, &reading.emb);
     let emb_diff = max_abs_diff(&emb_gpu, &fixture.emb);
-    let dec = run_answer(&mut r, &DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).unwrap();
+    let dec = run_answer(&mut r, &reading, &DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).unwrap();
     let m1_gpu = read_f32s(&r, &dec.masks);
     let agree1 = mask_sign_agree(&m1_gpu, &fixture.masks1);
     eprintln!(
         "Composed region ({}x{} -> {}, f16={}): chunks={chunks} emb_max_diff={emb_diff:.6} mask1_sign={:.3}% retained_mib={:.2}",
-        fixture.w, fixture.h, IMG_SIZE, pipelines(&r.device).use_f16,
+        fixture.w, fixture.h, fixture.img_size, pipelines(&r.device).use_f16,
         agree1 * 100.0, expected_retained as f64 / (1024.0 * 1024.0),
     );
     assert!(emb_diff < 3e-2, "composed region emb diff {emb_diff}");
@@ -611,7 +593,7 @@ fn composed_region_stepping_staleness_and_drop() {
         contents: &prev_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     });
-    let dec_chain = run_answer(&mut r, &DecodeRequest {
+    let dec_chain = run_answer(&mut r, &reading, &DecodeRequest {
         points: &fixture.pts,
         marks: Some(&marks_buf),
         previous_mask: Some(PreviousMask { buffer: &prev_buf, index: 0 }),
@@ -620,30 +602,18 @@ fn composed_region_stepping_staleness_and_drop() {
     let agree2 = mask_sign_agree(&m2_gpu, &fixture.masks2);
     assert!(agree2 >= 0.999, "chained prev-mask+marks sign agreement {:.3}%", agree2 * 100.0);
 
-    let job_to_cancel = r.begin_object_answer(&DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).unwrap();
+    let job_to_cancel = r.begin_answer_for_reading(&reading, &DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }, None).unwrap();
     assert!(job_to_cancel.storage_bytes() > 0);
     let AnswerStep::Running(job_to_cancel) = r.step_object_answer(job_to_cancel).unwrap() else {
         panic!("expected answer job to take more than one step");
     };
     drop(job_to_cancel);
 
-    let job_to_stale = r.begin_object_answer(&DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).unwrap();
-    let AnswerStep::Running(job_to_stale) = r.step_object_answer(job_to_stale).unwrap() else {
-        panic!("expected answer job to take more than one step");
-    };
-
+    let (before_resolved, _, _) = r.resolve_snap_frame(&layer_render::RegionSource::Composite).unwrap();
     placement::set_source(&mut doc, layer_core::color::source::rgba8_source(extent, |_, _| [10, 20, 30, 255]));
     submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
-    assert!(matches!(r.step_object_answer(job_to_stale).unwrap(), AnswerStep::Stale));
-    assert_eq!(r.object_reading_status(), ReadingStatus::Stale);
-    assert!(!r.object_reading_ready());
-    assert_eq!(r.step_object_reading().unwrap(), ReadingStatus::Stale);
-    assert!(r.begin_object_answer(&DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).is_err());
-
-    r.cancel_object_reading();
-    assert_eq!(r.object_reading_status(), ReadingStatus::Empty);
-    assert_eq!(r.object_reading_storage_bytes(), 0);
-    assert!(r.object_reading_info().is_none());
+    let (after_resolved, _, _) = r.resolve_snap_frame(&layer_render::RegionSource::Composite).unwrap();
+    assert!(!crate::region_requests::same_region_source(&r, &before_resolved, &after_resolved));
 }
 
 #[test]
@@ -658,14 +628,15 @@ fn answer_interleaves_with_other_submissions() {
     submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
     let weights = Weights::from_bytes(&r.device, &std::fs::read(&q4_path).unwrap()).unwrap();
     prepare_for_weights(&r, &weights);
-    r.begin_object_reading(weights, [0, 0, extent[0], extent[1]], None).unwrap();
-    run_to_ready(&mut r);
+    let frame = r.artwork_frame.clone().unwrap();
+    let job = Box::new(ReadingJob::new(&r.device, weights, layer_render::OUTLINE_MAP_SIDE, r.artwork_revision, [0, 0, extent[0], extent[1]], None, Some(frame)).unwrap());
+    let (reading, _) = run_reading_job(&mut r, job);
 
     let pts = [
         PromptPoint { x: 64.0, y: 48.0, label: 1 },
         PromptPoint { x: 16.0, y: 12.0, label: 0 },
     ];
-    let job = r.begin_object_answer(&DecodeRequest { points: &pts, marks: None, previous_mask: None }).unwrap();
+    let job = r.begin_answer_for_reading(&reading, &DecodeRequest { points: &pts, marks: None, previous_mask: None }, None).unwrap();
     let AnswerStep::Running(mut job) = r.step_object_answer(job).unwrap() else {
         panic!("expected answer to span multiple steps");
     };
@@ -693,7 +664,6 @@ fn answer_interleaves_with_other_submissions() {
                     let _ = r.device.wait_queue();
                 }
             }
-            AnswerStep::Stale => panic!("unexpected stale answer"),
         }
     };
     let mut done_enc = CommandEncoder::new(&r.device, &wgpu::CommandEncoderDescriptor { label: Some("answer done marker") });
@@ -706,7 +676,7 @@ fn answer_interleaves_with_other_submissions() {
     let _ = r.device.wait_queue();
 
     assert!(steps >= 2, "expected multiple answer steps, got {steps}");
-    assert_eq!(masks.size, IMG_SIZE / 4);
+    assert_eq!(masks.size, layer_render::OUTLINE_MAP_SIDE / 4);
     assert_eq!(*order.lock().unwrap(), vec!["second", "answer_done"]);
 }
 
@@ -730,13 +700,14 @@ fn preprocess_area_and_subrect_matches_cpu() {
     prepare_keys(&r, &[PipeKey::PreprocessTile, PipeKey::FinalizeImage]);
     submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), doc_ext) }).unwrap();
 
-    let [ww, hh] = scaled_valid_extent(src_w, src_h);
-    assert_eq!(ww, IMG_SIZE);
-    assert!(hh < IMG_SIZE);
+    let side = layer_render::OUTLINE_MAP_SIDE;
+    let [ww, hh] = scaled_valid_extent(src_w, src_h, side);
+    assert_eq!(ww, side);
+    assert!(hh < side);
 
     let eb = pipes.elem_bytes();
-    let buf_a = buffer(&r.device, u64::from(IMG_SIZE) * u64::from(IMG_SIZE) * 16, "area a");
-    let buf_b = buffer(&r.device, u64::from(IMG_SIZE) * u64::from(IMG_SIZE) * 4 * eb, "area b");
+    let buf_a = buffer(&r.device, u64::from(side) * u64::from(side) * 16, "area a");
+    let buf_b = buffer(&r.device, u64::from(side) * u64::from(side) * 4 * eb, "area b");
     let frame = r.artwork_frame.clone().unwrap();
     let mut capture = artwork::Capture::default();
     let mut encoder = CommandEncoder::new(&r.device, &Default::default());
@@ -755,7 +726,7 @@ fn preprocess_area_and_subrect_matches_cpu() {
             let (dx0, dx1) = preprocess_dst_range(tx0, tw, src_w, ww, false);
             let (dy0, dy1) = preprocess_dst_range(ty0, th, src_h, hh, false);
             let params = Params {
-                size: [IMG_SIZE, ww, hh, src_w | (src_h << 16)],
+                size: [side, ww, hh, src_w | (src_h << 16)],
                 aux: [tx0 | (ty0 << 16), tw | (th << 16), dx0 | (dy0 << 16), 0],
                 ..Default::default()
             };
@@ -780,11 +751,11 @@ fn preprocess_area_and_subrect_matches_cpu() {
         &mut encoder,
         Dispatch {
             key: PipeKey::FinalizeImage,
-            params: Params { size: [IMG_SIZE, ww, hh, IMG_SIZE << 16], ..Default::default() },
+            params: Params { size: [side, ww, hh, side << 16], ..Default::default() },
             inputs: [Some(&buf_a), None, None],
             output: &buf_b,
             texture: None,
-            groups: [IMG_SIZE.div_ceil(8), IMG_SIZE.div_ceil(8)],
+            groups: [side.div_ceil(8), side.div_ceil(8)],
         },
     );
     r.uploads.finish(&encoder);
@@ -796,8 +767,8 @@ fn preprocess_area_and_subrect_matches_cpu() {
     let mean = [123.675f64, 116.28, 103.53];
     let std = [58.395f64, 57.12, 57.375];
     let mut max_err = 0.0f64;
-    for &(dx, dy) in &[(0u32, 0u32), (150, 75), (383, 180), (IMG_SIZE - 1, hh - 1), (400, hh + 10)] {
-        let base = ((dy * IMG_SIZE + dx) * 4) as usize;
+    for &(dx, dy) in &[(0u32, 0u32), (150, 75), (383, 180), (side - 1, hh - 1), (400, hh + 10)] {
+        let base = ((dy * side + dx) * 4) as usize;
         assert_eq!(gpu[base + 3], 0.0);
         if dx >= ww || dy >= hh {
             for c in 0..3 {
@@ -850,22 +821,18 @@ fn f32_fallback_without_shader_f16() {
     let bytes = std::fs::read(&q4_path).expect("read weights");
     let weights = Weights::from_bytes(&r.device, &bytes).unwrap();
     prepare_for_weights(&r, &weights);
-    begin_from_normalized(&mut r, weights, [0, 0, fixture.w, fixture.h], &fixture.x_pad);
-    run_to_ready(&mut r);
-    let info = r.object_reading_info().unwrap();
-    let emb_gpu = match r.object_reading.as_ref().unwrap() {
-        Runner(RunnerState::Ready(rd)) => read_activations(&r, &rd.emb),
-        _ => unreachable!(),
-    };
+    let job = make_from_normalized(&mut r, weights, fixture.img_size, [0, 0, fixture.w, fixture.h], &fixture.x_pad);
+    let (reading, _) = run_reading_job(&mut r, job);
+    let emb_gpu = read_activations(&r, &reading.emb);
     let emb_diff = max_abs_diff(&emb_gpu, &fixture.emb);
-    let dec1 = run_answer(&mut r, &DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).unwrap();
+    let dec1 = run_answer(&mut r, &reading, &DecodeRequest { points: &fixture.pts, marks: None, previous_mask: None }).unwrap();
     let m1 = read_f32s(&r, &dec1.masks);
     let s1 = read_f32s(&r, &dec1.scores);
     let agree1 = mask_sign_agree(&m1, &fixture.masks1);
     let score1_diff = max_abs_diff(&s1, &fixture.scores1);
     eprintln!(
         "F32 fallback Q4: retained_mib={:.2} emb_max_diff={emb_diff:.6} mask1_sign={:.3}% score1_diff={score1_diff:.6}",
-        info.retained_bytes as f64 / (1024.0 * 1024.0), agree1 * 100.0,
+        reading.retained_bytes() as f64 / (1024.0 * 1024.0), agree1 * 100.0,
     );
     assert!(emb_diff < 2e-2, "f32 fallback emb_diff={emb_diff}");
     assert!(agree1 >= 0.999, "f32 fallback mask1_sign={:.4}%", agree1 * 100.0);
@@ -904,14 +871,16 @@ fn cold_compile_runs_off_thread() {
     submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
     let weights = Weights::from_bytes(&r.device, &std::fs::read(&weights_path).unwrap()).unwrap();
 
-    r.begin_object_reading(weights, [0, 0, extent[0], extent[1]], None).unwrap();
+    let frame = r.artwork_frame.clone().unwrap();
+    let job = Box::new(ReadingJob::new(&r.device, weights, layer_render::OUTLINE_MAP_SIDE, r.artwork_revision, [0, 0, extent[0], extent[1]], None, Some(frame)).unwrap());
     let tc = std::time::Instant::now();
-    assert_eq!(r.step_object_reading().unwrap(), ReadingStatus::Running);
+    let (job, outcome) = r.step_reading_job(job, crate::compile::Class::Visible, "cold compile test");
+    assert!(outcome.unwrap().is_none());
     assert!(tc.elapsed().as_secs_f64() * 1e6 < 20_000.0);
-    run_to_ready(&mut r);
+    let (reading, _) = run_reading_job(&mut r, job);
 
     let pts = [PromptPoint { x: 64.0, y: 48.0, label: 1 }];
-    let mut job = r.begin_object_answer(&DecodeRequest { points: &pts, marks: None, previous_mask: None }).unwrap();
+    let mut job = r.begin_answer_for_reading(&reading, &DecodeRequest { points: &pts, marks: None, previous_mask: None }, None).unwrap();
     let tc = std::time::Instant::now();
     let AnswerStep::Running(next) = r.step_object_answer(job).unwrap() else {
         panic!("expected cold answer to wait on off-thread compilation");
@@ -925,7 +894,6 @@ fn cold_compile_runs_off_thread() {
                 job = next;
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            AnswerStep::Stale => panic!("unexpected stale answer"),
         }
     }
 }
@@ -977,9 +945,10 @@ fn outline_map_matches_pytorch_reference() {
     .unwrap();
     let weights = Weights::from_bytes(&r.device, &shipped_selection_weights()).unwrap();
     assert!(weights.has_outline());
+    let side = layer_render::OUTLINE_MAP_SIDE;
     let eb = pipelines(&r.device).elem_bytes();
     let mut steps = VecDeque::new();
-    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), true, [fixture.ww, fixture.hh]).unwrap();
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), side, true, [fixture.ww, fixture.hh]).unwrap();
     let mut keys = vec![PipeKey::MaskInPack];
     steps.iter().for_each(|step| step.push_keys(&mut keys));
     prepare_keys(&r, &keys);
@@ -994,7 +963,7 @@ fn outline_map_matches_pytorch_reference() {
         usage: wgpu::BufferUsages::STORAGE,
     });
     let mut encoder = CommandEncoder::new(&r.device, &Default::default());
-    let pix = IMG_SIZE * IMG_SIZE;
+    let pix = side * side;
     pipelines(&r.device).encode(
         &r.device,
         &mut encoder,
@@ -1127,27 +1096,29 @@ fn outline_map_drop_frees_buffers_and_leaves_paint_selection_reading_untouched()
     let (_before_map, peak_before) = drive_outline_map(&mut r, &doc, extent, &wish);
     assert!(peak_before > 0);
     assert_eq!(r.outline_map_storage_bytes(), 0);
-    assert_eq!(r.object_reading_status(), ReadingStatus::Empty);
+    assert_eq!(r.look_storage_bytes(), 0);
 
     r.prepare_outline_map(None);
-    r.prepare_object_reading(Some(&source));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while r.object_reading_status() != ReadingStatus::Ready {
-        crate::test_support::submit_settled(&mut r, packet(doc.scene(), extent));
-        r.compilation.drive();
-        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
-    }
-    let reading_info = r.object_reading_info().unwrap();
-    let reading_bytes = r.object_reading_storage_bytes();
+    let look_req = layer_render::LookRequest {
+        id: 1,
+        stroke: 1,
+        source: source.clone(),
+        region: [0, 0, extent[0], extent[1]],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 64., y: 48., adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let look = drive_look(&mut r, &look_req);
+    assert!(look.guesses.is_some());
+    let reading_bytes = r.look_storage_bytes();
     assert!(reading_bytes > 0);
 
     let crop_wish = layer_render::OutlineMapWish { source: source.clone(), region: [8, 8, 112, 80], paused: false };
     let (_after_map, peak_after) = drive_outline_map(&mut r, &doc, extent, &crop_wish);
     assert!(peak_after > 0);
     assert_eq!(r.outline_map_storage_bytes(), 0);
-    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
-    assert_eq!(r.object_reading_info(), Some(reading_info));
-    assert_eq!(r.object_reading_storage_bytes(), reading_bytes);
+    assert_eq!(r.look_storage_bytes(), reading_bytes);
 
     let drop_wish = layer_render::OutlineMapWish { source: source.clone(), region: [4, 4, 120, 88], paused: false };
     r.prepare_outline_map(Some(&drop_wish));
@@ -1171,8 +1142,7 @@ fn outline_map_drop_frees_buffers_and_leaves_paint_selection_reading_untouched()
 
     r.prepare_outline_map(None);
     assert_eq!(r.outline_map_storage_bytes(), 0, "dropping wish halfway frees every outline buffer");
-    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
-    assert_eq!(r.object_reading_info(), Some(reading_info));
+    assert_eq!(r.look_storage_bytes(), reading_bytes);
 
     let stripped = strip_outline_tensors(&shipped_selection_weights());
     let mut r_old = WgpuRasterizer::new_native_headless(DocumentColor {
@@ -1192,86 +1162,8 @@ fn outline_map_drop_frees_buffers_and_leaves_paint_selection_reading_untouched()
     assert!(r_old.take_outline_map().is_none());
     assert!(r_old.snap_selection_available(extent));
 
-    r_old.prepare_object_reading(Some(&source));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while r_old.object_reading_status() != ReadingStatus::Ready {
-        crate::test_support::submit_settled(&mut r_old, packet(doc.scene(), extent));
-        r_old.compilation.drive();
-        assert!(std::time::Instant::now() < deadline, "paint reading with old weights timed out");
-    }
-}
-
-#[test]
-fn refused_paint_reading_tile_parks_without_asking_for_frames_or_submitting() {
-    use layer_render::CanvasRenderer;
-    let extent = [128u32, 128u32];
-    let mut doc = paint_document(extent, "refused paint tile");
-    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
-        space: RgbSpace::Srgb,
-        depth: SampleDepth::F32,
-    })
-    .unwrap();
-    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
-    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
-    let _ = r.device.wait_queue();
-    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait, "settled terms={:?}", r.outstanding_terms());
-
-    placement::set_source(
-        &mut doc,
-        layer_core::color::source::rgba8_source(extent, |_, _| [200, 80, 60, 255]),
-    );
-    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    r.prepare_object_reading(Some(&source));
-
-    let used = r.scene_tiers.display.used();
-    r.scene_tiers.display.set_limit(used, 0);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        r.prefetch_object_reading(false).unwrap();
-        r.compilation.drive();
-        let _ = r.device.wait_queue();
-        let parked = matches!(
-            &r.object_reading,
-            Some(Runner(RunnerState::Running(job)))
-                if matches!(job.run.pipelines_ready(&r.compilation, crate::startup::OTHER), Ok(true))
-                    && matches!(job.run.steps.front(), Some(super::steps::Step::PreprocessTile { .. }))
-                    && !matches!(job.wait, crate::frame_demand::UnitWait::Reclaim(..))
-        );
-        if parked {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "timed out reaching refused tile");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    r.prefetch_object_reading(false).unwrap();
-    let _ = r.device.wait_queue();
-
-    assert_eq!(r.object_reading_info().unwrap().completed_passes, 0);
-    assert_eq!(
-        r.object_reading_outstanding(),
-        None,
-        "refused tile with nothing retiring must leave reading demand quiet"
-    );
-    assert_eq!(
-        r.next_frame(),
-        layer_render::FrameDemand::Wait,
-        "refused tile with nothing retiring must leave frame demand quiet: terms={:?}",
-        r.outstanding_terms()
-    );
-    let passes_before = r.metrics.command_passes;
-    let uploads_before = r.metrics.source_upload_submissions;
-    r.prefetch_object_reading(false).unwrap();
-    assert_eq!(r.step_object_reading().unwrap(), ReadingStatus::Running);
-    assert_eq!(r.metrics.command_passes, passes_before);
-    assert_eq!(r.metrics.source_upload_submissions, uploads_before);
-
-    r.scene_tiers.display.set_limit(used + 256 * 1024 * 1024, 0);
-    assert_eq!(
-        r.object_reading_outstanding(),
-        Some(crate::frame_demand::Outstanding::Runnable),
-        "releasing display room wakes the parked reading"
-    );
+    let old_look = drive_look(&mut r_old, &look_req);
+    assert!(old_look.guesses.is_some());
 }
 
 #[test]
@@ -1297,7 +1189,7 @@ fn ready_outline_map_demands_frame_work_until_taken() {
     };
     r.prepare_outline_map(Some(&wish));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while r.outline_map_ready.is_none() {
+    while r.network_work.outline_ready.is_none() {
         assert!(std::time::Instant::now() < deadline, "outline map never reached ready slot");
         r.step_object_prefetch().unwrap();
         r.compilation.drive();
@@ -1341,7 +1233,7 @@ fn refused_outline_map_tile_ends_as_done_and_frees_buffers() {
     r.scene_tiers.display.set_limit(used, 0);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while !r.outline_map_job.as_ref().is_some_and(|job| matches!(job.state, super::reading::OutlineState::Done)) {
+    while r.network_work.outline_done.is_none() {
         assert!(std::time::Instant::now() < deadline, "timed out reaching refused outline tile");
         r.step_object_prefetch().unwrap();
         r.compilation.drive();
@@ -1378,16 +1270,19 @@ fn outline_pack_compile_failure_disables_only_outline_map_not_paint_selection() 
     r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
     let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    r.prepare_object_reading(Some(&source));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while r.object_reading_status() != ReadingStatus::Ready {
-        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
-        r.step_object_prefetch().unwrap();
-        r.compilation.drive();
-        let _ = r.device.poll(wgpu::PollType::Poll);
-    }
-    let reading_info = r.object_reading_info().unwrap();
-    let reading_bytes = r.object_reading_storage_bytes();
+    let look_req = layer_render::LookRequest {
+        id: 1,
+        stroke: 1,
+        source: source.clone(),
+        region: [0, 0, extent[0], extent[1]],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 64., y: 48., adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let first_look = drive_look(&mut r, &look_req);
+    assert!(first_look.guesses.is_some());
+    let reading_bytes = r.look_storage_bytes();
     assert!(reading_bytes > 0);
 
     let broken = crate::Deferred::pipeline(|_| -> crate::Compilation<wgpu::ComputePipeline> {
@@ -1416,27 +1311,13 @@ fn outline_pack_compile_failure_disables_only_outline_map_not_paint_selection() 
     assert_eq!(r.outline_map_outstanding(), None);
     assert_eq!(r.outline_map_storage_bytes(), 0);
     assert!(r.take_outline_map().is_none());
-    assert_eq!(
-        r.object_reading_status(),
-        ReadingStatus::Ready,
-        "OutlinePack failure must keep Paint selection reading ready"
-    );
-    assert_eq!(r.object_reading_info(), Some(reading_info));
-    assert_eq!(r.object_reading_storage_bytes(), reading_bytes);
+    assert_eq!(r.look_storage_bytes(), reading_bytes);
     assert!(
         r.snap_selection_available(extent),
         "OutlinePack failure must not disable Paint selection or color snapping"
     );
-    let answer = run_answer(
-        &mut r,
-        &DecodeRequest {
-            points: &[PromptPoint { x: 64., y: 48., label: 1 }],
-            marks: None,
-            previous_mask: None,
-        },
-    )
-    .unwrap();
-    assert!(!read_f32s(&r, &answer.scores).is_empty());
+    let second_look = drive_look(&mut r, &layer_render::LookRequest { id: 2, ..look_req });
+    assert!(second_look.guesses.is_some());
 
     let other_wish = layer_render::OutlineMapWish {
         source,
@@ -1466,16 +1347,8 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
     r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
     let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    r.prepare_object_reading(Some(&source));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while r.object_reading_status() != ReadingStatus::Ready {
-        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
-        r.step_object_prefetch().unwrap();
-        r.compilation.drive();
-        let _ = r.device.poll(wgpu::PollType::Poll);
-    }
 
-    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes());
+    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), layer_render::OUTLINE_MAP_SIDE);
     let capture_page = crate::texture_bytes_for(
         wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
         1,
@@ -1501,7 +1374,6 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
         "headroom below outline_peak + capture_page must refuse starting the outline map"
     );
     assert_eq!(r.outline_map_outstanding(), None);
-    assert_eq!(r.object_reading_status(), ReadingStatus::Ready);
 
     drop(pressure);
     let wish2 = layer_render::OutlineMapWish {
@@ -1512,7 +1384,7 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
     r.prepare_outline_map(Some(&wish2));
     r.step_object_prefetch().unwrap();
     assert!(r.outline_map_storage_bytes() > 0, "with room restored, outline map allocates");
-    assert!(!r.outline_map_in_flight(), "first step before OutlinePack compiles submits nothing");
+    assert!(!r.network_work_in_flight(), "first step before OutlinePack compiles submits nothing");
     assert!(
         budget.snapshot().reserved_bytes >= required,
         "running outline map must hold its budget reservation of at least {required} bytes, got {}",
@@ -1532,13 +1404,13 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
         assert!(std::time::Instant::now() < deadline, "outline map never submitted neural compute");
         r.step_object_prefetch().unwrap();
         let on_neural = matches!(
-            &r.outline_map_job,
-            Some(super::reading::OutlineJob {
+            &r.network_work.active,
+            Some(super::reading::ActiveJob::Outline {
                 state: super::reading::OutlineState::Running(job),
                 ..
             }) if job.completed_passes > 1
         );
-        if on_neural && r.outline_map_in_flight() {
+        if on_neural && r.network_work_in_flight() {
             if r.outline_map_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
                 r.step_object_prefetch().unwrap();
             }
@@ -1572,8 +1444,8 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
         assert!(std::time::Instant::now() < deadline, "outline map never reached Readback");
         r.step_object_prefetch().unwrap();
         if matches!(
-            &r.outline_map_job,
-            Some(super::reading::OutlineJob { state: super::reading::OutlineState::Readback(..), .. })
+            &r.network_work.active,
+            Some(super::reading::ActiveJob::Outline { state: super::reading::OutlineState::Readback(..), .. })
         ) {
             break;
         }
@@ -1583,14 +1455,14 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
         }
     }
     let reserved_in_readback = budget.snapshot().reserved_bytes;
-    let arrived_early = r.outline_map_readback_ready();
+    let arrived_early = r.network_work_readback_ready();
     assert!(
         arrived_early || reserved_in_readback >= required,
         "readback must keep reservation counted until mapping ends, got {reserved_in_readback}"
     );
     let _ = r.device.wait_queue();
     let finish_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !r.outline_map_readback_ready() {
+    while !r.network_work_readback_ready() {
         assert!(std::time::Instant::now() < finish_deadline, "readback mapping did not end");
         let _ = r.device.poll(wgpu::PollType::Poll);
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1621,15 +1493,7 @@ fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishe
     r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
     let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    r.prepare_object_reading(Some(&source));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while r.object_reading_status() != ReadingStatus::Ready {
-        assert!(std::time::Instant::now() < deadline, "paint reading timed out");
-        r.step_object_prefetch().unwrap();
-        r.compilation.drive();
-        let _ = r.device.poll(wgpu::PollType::Poll);
-    }
-    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes());
+    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), layer_render::OUTLINE_MAP_SIDE);
     let capture_page = crate::texture_bytes_for(
         wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
         1,
@@ -1652,18 +1516,19 @@ fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishe
         region: [0, 0, 120, 88],
         paused: false,
     };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     r.prepare_outline_map(Some(&wish_a));
     loop {
         assert!(std::time::Instant::now() < deadline, "wish A never submitted neural compute");
         r.step_object_prefetch().unwrap();
         let on_neural = matches!(
-            &r.outline_map_job,
-            Some(super::reading::OutlineJob {
+            &r.network_work.active,
+            Some(super::reading::ActiveJob::Outline {
                 state: super::reading::OutlineState::Running(job),
                 ..
             }) if job.completed_passes > 1
         );
-        if on_neural && r.outline_map_in_flight() {
+        if on_neural && r.network_work_in_flight() {
             if r.outline_map_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
                 r.step_object_prefetch().unwrap();
             }
@@ -1673,7 +1538,7 @@ fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishe
         let _ = r.device.poll(wgpu::PollType::Poll);
     }
 
-    let Some(super::reading::OutlineJob { state: super::reading::OutlineState::Running(job), .. }) = &r.outline_map_job else { panic!("wish A is not running") };
+    let Some(super::reading::ActiveJob::Outline { state: super::reading::OutlineState::Running(job), .. }) = &r.network_work.active else { panic!("wish A is not running") };
     let retiring = job.reservation.clone();
     r.prepare_outline_map(Some(&wish_b));
     assert_eq!(
@@ -1682,7 +1547,7 @@ fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishe
         "new wish while cancelled job still holds reservation must wait on GPU"
     );
     assert!(
-        r.outline_map_in_flight(),
+        r.network_work_in_flight(),
         "retiring cancelled outline map reservation must count as in flight"
     );
     assert_eq!(
@@ -1692,7 +1557,7 @@ fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishe
     );
     r.step_object_prefetch().unwrap();
     assert!(
-        !matches!(&r.outline_map_job, Some(super::reading::OutlineJob { state: super::reading::OutlineState::Done, .. })),
+        r.network_work.outline_done.is_none(),
         "new wish behind our own retiring reservation must not be marked Done"
     );
     drop(retiring);
@@ -1740,7 +1605,7 @@ fn outline_map_device_loss_clears_paused_running_and_readback_states() {
         r.prepare_outline_map(Some(&wish));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         if mode == "readback" {
-            while !r.outline_map_in_flight() || r.outline_map_storage_bytes() == 0 || r.outline_map_storage_bytes() > 1024 * 1024 {
+            while !r.network_work_in_flight() || r.outline_map_storage_bytes() == 0 || r.outline_map_storage_bytes() > 1024 * 1024 {
                 assert!(std::time::Instant::now() < deadline, "did not reach readback state");
                 r.step_object_prefetch().unwrap();
                 r.compilation.drive();
@@ -1763,10 +1628,10 @@ fn outline_map_device_loss_clears_paused_running_and_readback_states() {
         assert_eq!(r.outline_map_storage_bytes(), 0, "{mode}: device loss must release outline map buffers");
         assert_eq!(r.outline_map_outstanding(), None, "{mode}: device loss must leave demand quiet");
         assert!(r.take_outline_map().is_none(), "{mode}: device loss must yield no reply");
-        assert!(r.outline_map_wish.is_none(), "{mode}: device loss must drop the wish");
+        assert!(r.network_work.outline_wish.is_none(), "{mode}: device loss must drop the wish");
 
         r.prepare_outline_map(Some(&wish));
-        assert!(r.outline_map_wish.is_none(), "{mode}: lost device must ignore new wishes");
+        assert!(r.network_work.outline_wish.is_none(), "{mode}: lost device must ignore new wishes");
         assert_eq!(r.outline_map_storage_bytes(), 0);
         assert_eq!(r.outline_map_outstanding(), None);
     }
@@ -1853,8 +1718,8 @@ fn paused_outline_map_keeps_step_cursor_across_frames_then_resumes() {
     };
     r.prepare_outline_map(Some(&wish));
 
-    let running_cursor = |r: &WgpuRasterizer| match r.outline_map_job.as_ref().map(|j| &j.state) {
-        Some(super::reading::OutlineState::Running(job)) => Some(job.completed_passes),
+    let running_cursor = |r: &WgpuRasterizer| match &r.network_work.active {
+        Some(super::reading::ActiveJob::Outline { state: super::reading::OutlineState::Running(job), .. }) => Some(job.completed_passes),
         _ => None,
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -1918,7 +1783,7 @@ fn outline_map_handles_tiny_1x3_and_3x1_crops_65536_refusal_and_f32_without_f16(
         };
         r.prepare_outline_map(Some(&wish));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !matches!(r.outline_map_job.as_ref().map(|j| &j.state), Some(super::reading::OutlineState::Done)) {
+        while r.network_work.outline_done.is_none() {
             assert!(std::time::Instant::now() < deadline, "tiny crop {region:?} timed out");
             r.step_object_prefetch().unwrap();
             r.compilation.drive();
@@ -2076,13 +1941,13 @@ fn outline_map_waits_for_resized_canvas_frame_without_resending_wish() {
 
     assert_eq!(r.outline_map_outstanding(), None, "demand must wait until the renderer has the wished canvas size");
     r.step_object_prefetch().unwrap();
-    assert!(r.outline_map_job.is_none(), "a wish waiting for a resized frame must not become Done");
+    assert!(r.network_work.active.is_none() && r.network_work.outline_done.is_none(), "a wish waiting for a resized frame must not become Done");
     assert_eq!(r.outline_map_storage_bytes(), 0);
 
     submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(resized.scene(), enlarged) }).unwrap();
     let _ = r.device.wait_queue();
     assert!(
-        r.outline_map_outstanding().is_some() || r.outline_map_ready.is_some(),
+        r.outline_map_outstanding().is_some() || r.network_work.outline_ready.is_some(),
         "matching resized frame must make the pending wish eligible"
     );
 
@@ -2106,73 +1971,10 @@ fn outline_map_waits_for_resized_canvas_frame_without_resending_wish() {
     r.prepare_outline_map(Some(&invalid));
     r.step_object_prefetch().unwrap();
     assert!(
-        matches!(&r.outline_map_job, Some(super::reading::OutlineJob { state: super::reading::OutlineState::Done, .. })),
+        r.network_work.outline_done.is_some(),
         "real out-of-bounds refusal with matching canvas size must stay Done"
     );
     assert_eq!(r.outline_map_outstanding(), None);
-}
-
-#[test]
-fn paint_selection_contact_pauses_quiet_reading_prefetch_while_pending_answer_stays_eligible() {
-    use layer_render::CanvasRenderer;
-    let extent = [128u32, 96u32];
-    let mut doc = paint_document(extent, "paint contact gate");
-    placement::set_source(
-        &mut doc,
-        layer_core::color::source::rgba8_source(extent, |x, _| if x < 64 { [220, 60, 40, 255] } else { [240, 240, 240, 255] }),
-    );
-    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
-        space: RgbSpace::Srgb,
-        depth: SampleDepth::F32,
-    })
-    .unwrap();
-    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
-    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
-    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    r.prepare_object_reading(Some(&source));
-
-    let mut dab = crate::layer_tests::dab([1.; 4]);
-    dab.radii = [12.; 2];
-    dab.flow = 1.;
-    dab.hardness = 1.;
-    let contact = layer_render::SelectionPaint {
-        id: 1,
-        before: Arc::new(layer_core::Selection::empty()),
-        mode: layer_render::SelectionPaintMode::Add,
-        opacity: 1.,
-        gray: 0.5,
-        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
-        gradient: None,
-        dabs: vec![dab],
-        enclosed: None,
-        finish: false,
-        restart: false,
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !r.paint_selection(&contact).unwrap() {
-        assert!(std::time::Instant::now() < deadline, "selection_paint compilation timed out");
-        r.compilation.drive();
-    }
-    while !r.compilation.is_idle() {
-        assert!(std::time::Instant::now() < deadline, "compilation did not idle");
-        r.compilation.drive();
-    }
-
-    assert_eq!(r.object_reading_outstanding(), None, "held Paint selection contact must pause quiet prefetch");
-    r.step_object_prefetch().unwrap();
-    assert!(r.object_reading.is_none(), "step_object_prefetch must not start reading while Paint contact is held");
-    assert_eq!(
-        r.snap_reading_demand(&source, extent),
-        Some(crate::frame_demand::Outstanding::Runnable),
-        "an actual pending Snap answer stays eligible"
-    );
-
-    r.cancel_selection_paint();
-    assert_eq!(
-        r.object_reading_outstanding(),
-        Some(crate::frame_demand::Outstanding::Runnable),
-        "releasing Paint contact resumes quiet reading prefetch"
-    );
 }
 
 #[test]
@@ -2199,7 +2001,7 @@ fn outline_map_is_not_handed_out_after_device_loss_before_poll_pending() {
     r.prepare_outline_map(Some(&wish));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while r.outline_map_ready.is_none() {
+    while r.network_work.outline_ready.is_none() {
         assert!(std::time::Instant::now() < deadline, "outline map did not become ready");
         r.step_object_prefetch().unwrap();
         r.compilation.drive();
@@ -2211,7 +2013,7 @@ fn outline_map_is_not_handed_out_after_device_loss_before_poll_pending() {
         r.take_outline_map().is_none(),
         "a ready outline map must not be handed out after device loss before poll_pending"
     );
-    assert!(r.outline_map_ready.is_none());
+    assert!(r.network_work.outline_ready.is_none());
 }
 
 fn strip_outline_tensors(bytes: &[u8]) -> Vec<u8> {
@@ -2286,4 +2088,2021 @@ fn retired_reservation_marker_clears_only_after_budget_can_readmit() {
     }
     drop(tx);
     dropper.join().unwrap();
+}
+
+const LOOK_REF_BIN: &[u8] = include_bytes!("../fixtures/look_ref.bin");
+
+fn make_look_scene_doc() -> (layer_core::Document, [u32; 2]) {
+    let extent = [440u32, 320u32];
+    let mut doc = paint_document(extent, "look ref scene");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            let (xi, yi) = (x as i64, y as i64);
+            let mut px = [(55 + x / 4) as u8, (85 + y / 4) as u8, (135 + ((x ^ y) & 15)) as u8, 255];
+            if (xi - 170).pow(2) + (yi - 140).pow(2) <= 68i64.pow(2) { px = [215, 95, 65, 255]; }
+            if ((xi - 310) * 48).pow(2) + ((yi - 195) * 75).pow(2) <= (75i64 * 48).pow(2) { px = [225, 190, 55, 255]; }
+            if (45..135).contains(&x) && (185..285).contains(&y) { px = [45, 185, 155, 255]; }
+            px
+        }),
+    );
+    (doc, extent)
+}
+
+fn make_look_prev_selection() -> Arc<layer_core::Selection> {
+    let (w, h) = (440u32, 320u32);
+    let stride = w.div_ceil(4);
+    let mut words = vec![0u32; (stride * h) as usize];
+    let mut bounds = [w, h, 0u32, 0u32];
+    for y in 0..h {
+        for x in 0..w {
+            let (xi, yi) = (x as i64, y as i64);
+            let inside = (xi - 170).pow(2) + (yi - 140).pow(2) <= 50i64.pow(2)
+                || ((60..120).contains(&x) && (195..270).contains(&y));
+            if inside {
+                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
+                bounds[0] = bounds[0].min(x);
+                bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(x + 1);
+                bounds[3] = bounds[3].max(y + 1);
+            }
+        }
+    }
+    Arc::new(layer_core::Selection::pixels(Arc::new(
+        layer_core::SelectionPixels::bytes([w, h], bounds, words).unwrap(),
+    )))
+}
+
+fn drive_look(r: &mut WgpuRasterizer, req: &layer_render::LookRequest) -> layer_render::Look {
+    use layer_render::CanvasRenderer;
+    r.prepare_look(Some(req));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            crate::test_support::complete(r);
+            return look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn look_matches_pytorch_reference_across_sides_shapes_and_offsets() {
+    use layer_render::CanvasRenderer;
+    let data = LOOK_REF_BIN;
+    assert_eq!(&data[..4], b"CMLK");
+    let mut off = 4usize;
+    let take_u32 = |off: &mut usize| -> u32 {
+        let v = u32::from_le_bytes(data[*off..*off + 4].try_into().unwrap());
+        *off += 4;
+        v
+    };
+    let take_f32 = |off: &mut usize| -> f32 { f32::from_bits(take_u32(off)) };
+    let take_f16s = |off: &mut usize, count: usize| -> Vec<f32> {
+        let end = *off + count * 2;
+        let out = data[*off..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(|b| f16_to_f32(u16::from_le_bytes(b)))
+            .collect();
+        *off = end;
+        out
+    };
+    assert_eq!(take_u32(&mut off), 1);
+    let n_cases = take_u32(&mut off) as usize;
+    assert_eq!(n_cases, 3);
+
+    let (doc, extent) = make_look_scene_doc();
+    let prev_sel = make_look_prev_selection();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+
+    for case_idx in 0..n_cases {
+        let side = take_u32(&mut off);
+        let region = [take_u32(&mut off), take_u32(&mut off), take_u32(&mut off), take_u32(&mut off)];
+        let valid = [take_u32(&mut off), take_u32(&mut off)];
+        let has_prev = take_u32(&mut off) != 0;
+        let n_pts = take_u32(&mut off) as usize;
+        let n_discs = take_u32(&mut off) as usize;
+        let mut points = Vec::with_capacity(n_pts);
+        for _ in 0..n_pts {
+            let x = take_f32(&mut off);
+            let y = take_f32(&mut off);
+            let adding = take_u32(&mut off) != 0;
+            points.push(layer_render::SnapPoint { x, y, adding });
+        }
+        let s4 = (side / 4) as usize;
+        let mut marks = vec![[0.0f32; 2]; s4 * s4];
+        for _ in 0..n_discs {
+            let (cx, cy, rad, ch) = (take_u32(&mut off) as i64, take_u32(&mut off) as i64, take_u32(&mut off) as i64, take_u32(&mut off) as usize);
+            for y in 0..valid[1] as i64 {
+                for x in 0..valid[0] as i64 {
+                    if (x - cx).pow(2) + (y - cy).pow(2) <= rad.pow(2) {
+                        marks[y as usize * s4 + x as usize][ch] = 1.0;
+                        marks[y as usize * s4 + x as usize][1 - ch] = 0.0;
+                    }
+                }
+            }
+        }
+        let ref_ratings = [take_f32(&mut off), take_f32(&mut off), take_f32(&mut off), take_f32(&mut off)];
+        let plane = (valid[0] * valid[1]) as usize;
+        let ref_guesses = take_f16s(&mut off, 4 * plane);
+        let ref_prev = has_prev.then(|| take_f16s(&mut off, plane));
+
+        let req = layer_render::LookRequest {
+            id: case_idx as u64 + 1,
+            stroke: case_idx as u64 + 1,
+            source: source.clone(),
+            region,
+            side,
+            points: Arc::from(points),
+            marks: Arc::from(marks),
+            previous: has_prev.then(|| prev_sel.clone()),
+        };
+        let look = drive_look(&mut r, &req);
+        assert_eq!(look.id, req.id);
+        assert_eq!(look.region, region);
+        assert_eq!(look.side, side);
+        assert_eq!(look.valid, valid);
+        let gpu_guesses = look.guesses.as_deref().expect("look produced guesses");
+        assert_eq!(gpu_guesses.len(), 4 * plane);
+        for g in 0..4 {
+            assert_eq!(look.guess(g).unwrap().len(), plane);
+        }
+        assert!(look.guess(4).is_none());
+
+        let mae: f64 = gpu_guesses.iter().zip(&ref_guesses).map(|(g, r)| (g - r).abs() as f64).sum::<f64>() / gpu_guesses.len() as f64;
+        let rating_diff = max_abs_diff(&look.ratings, &ref_ratings);
+        if let Some(ref_prev) = ref_prev {
+            let gpu_prev = look.previous.as_deref().expect("look returned shrunk previous");
+            assert_eq!(gpu_prev.len(), plane);
+            let prev_diff = max_abs_diff(gpu_prev, &ref_prev);
+            assert!(prev_diff <= 1e-2, "case {case_idx} side={side} prev_diff={prev_diff}");
+        } else {
+            assert!(look.previous.is_none());
+        }
+        assert!(rating_diff <= 1e-2, "case {case_idx} side={side} rating_diff={rating_diff}");
+        for (idx, (&g, &rf)) in gpu_guesses.iter().zip(&ref_guesses).enumerate() {
+            if rf.abs() >= 0.25 {
+                assert_eq!(
+                    g > 0.0,
+                    rf > 0.0,
+                    "case {case_idx} side={side} idx={idx} sign mismatch: gpu={g} ref={rf}"
+                );
+            }
+        }
+        assert!(mae < 0.09, "case {case_idx} side={side} mae={mae:.6} >= 0.09");
+    }
+    assert_eq!(off, data.len());
+}
+
+#[test]
+fn look_reuses_reading_in_same_square_and_newer_request_replaces_waiting_one() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let make_req = |id: u64, x: f32, y: f32| layer_render::LookRequest {
+        id,
+        stroke: 1,
+        source: source.clone(),
+        region: [40, 20, 280, 280],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x, y, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+
+    let req1 = make_req(1, 170.0, 140.0);
+    r.prepare_look(Some(&req1));
+    let mut saw_reading_1 = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let look1 = loop {
+        assert!(std::time::Instant::now() < deadline, "look 1 timed out");
+        r.step_object_prefetch().unwrap();
+        if matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(j)) if matches!(j.state, super::reading::LookState::Reading(_))) {
+            saw_reading_1 = true;
+        }
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() { break look; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(saw_reading_1);
+    assert_eq!(look1.id, 1);
+    assert!(look1.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 1);
+
+    let req2 = make_req(2, 185.0, 145.0);
+    let req3 = make_req(3, 195.0, 150.0);
+    let req4 = make_req(4, 205.0, 155.0);
+    r.prepare_look(Some(&req2));
+    r.step_object_prefetch().unwrap();
+    assert!(
+        matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(j)) if j.request.id == 2 && !matches!(j.state, super::reading::LookState::Reading(_))),
+        "same-square look 2 must skip Reading and run Answer directly"
+    );
+
+    r.prepare_look(Some(&req3));
+    r.prepare_look(Some(&req4));
+    assert_eq!(r.network_work.look_wish.as_ref().map(|w| w.id), Some(4));
+    assert!(matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(j)) if j.request.id == 2));
+
+    let mut received = Vec::new();
+    let mut saw_reading_again = false;
+    while received.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "queued looks timed out");
+        r.step_object_prefetch().unwrap();
+        if matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(j)) if matches!(j.state, super::reading::LookState::Reading(_))) {
+            saw_reading_again = true;
+        }
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            assert!(look.guesses.is_some());
+            received.push(look.id);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!saw_reading_again, "same-square looks must reuse the cached reading");
+    assert_eq!(received, vec![2, 4], "running look 2 must finish and waiting look 4 must replace look 3");
+    assert!(r.take_look().is_none());
+}
+
+#[test]
+fn late_completion_reports_do_not_shrink_the_pieces_and_a_fast_gpu_gets_larger_ones() {
+    use super::steps::{PASS_NOMINAL_MS, SUBMISSION_MS, paced};
+    let after = |busy_ms: fn(f64) -> f64| (0..200).fold(1., |slowness, _| {
+        let nominal_ms = (SUBMISSION_MS / slowness).max(PASS_NOMINAL_MS);
+        paced(slowness, nominal_ms, busy_ms(nominal_ms))
+    });
+    assert_eq!(after(|nominal_ms| nominal_ms * 0.5 + 6.), 1.);
+    assert!(after(|nominal_ms| nominal_ms * 0.05) < 0.06);
+}
+
+#[test]
+fn look_runs_during_selection_paint_in_small_steps_without_waiting() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+
+    let mut dab = crate::layer_tests::dab([1.; 4]);
+    dab.radii = [12.; 2];
+    dab.flow = 1.;
+    dab.hardness = 1.;
+    let contact = layer_render::SelectionPaint {
+        id: 1,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.,
+        gray: 0.5,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        gradient: None,
+        dabs: vec![dab],
+        enclosed: None,
+        area: None,
+        finish: false,
+        restart: false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !r.paint_selection(&contact).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "selection_paint compile timed out");
+        r.compilation.drive();
+    }
+    let outline_wish = layer_render::OutlineMapWish { source: source.clone(), region: [0, 0, extent[0], extent[1]], paused: false };
+    r.prepare_outline_map(Some(&outline_wish));
+    let req = layer_render::LookRequest {
+        id: 7,
+        stroke: 7,
+        source,
+        region: [40, 20, 280, 280],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    r.prepare_look(Some(&req));
+    assert_eq!(r.outline_map_outstanding(), None, "outline map pauses during selection paint");
+    assert!(r.look_outstanding().is_some(), "look runs while selection paint contact is held");
+
+    let mut frames_with_reading_progress = 0usize;
+    let mut last_passes = 0usize;
+    let look = loop {
+        assert!(std::time::Instant::now() < deadline, "look during selection paint timed out");
+        submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+        if let Some(super::reading::ActiveJob::Look(j)) = &r.network_work.active
+            && let super::reading::LookState::Reading(rjob) = &j.state
+            && rjob.completed_passes > last_passes
+        {
+            frames_with_reading_progress += 1;
+            last_passes = rjob.completed_passes;
+        }
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(look.id, 7);
+    assert!(look.guesses.is_some());
+    assert!(frames_with_reading_progress >= 2, "look must advance incrementally across frames, not block in one frame");
+    assert!(r.selection_painter.as_ref().is_some_and(|p| p.active.is_some()));
+    r.cancel_selection_paint();
+}
+
+#[test]
+fn look_handles_refused_memory_changed_picture_and_device_loss_cleanly() {
+    use layer_render::CanvasRenderer;
+    let (mut doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let budget = r.factory.memory_budget().clone();
+    let headroom = budget.import_headroom_bytes();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let req_refused = layer_render::LookRequest {
+        id: 10,
+        stroke: 10,
+        source: layer_render::RegionSource::Composite,
+        region: [40, 20, 280, 280],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let required = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req_refused, true, capture_page);
+    assert!(headroom > required);
+    let pressure = budget.admit_import(headroom - (required - 4096)).unwrap();
+    r.prepare_look(Some(&req_refused));
+    r.step_object_prefetch().unwrap();
+    let refused = r.take_look().expect("memory refusal must return a look without guesses");
+    assert_eq!(refused.id, 10);
+    assert!(refused.guesses.is_none());
+    assert!(refused.previous.is_none());
+    assert_eq!(r.look_storage_bytes(), 0);
+    drop(pressure);
+    assert_eq!(budget.snapshot().reserved_bytes, 0);
+
+    let req_live = layer_render::LookRequest { id: 11, ..req_refused.clone() };
+    let look_live = drive_look(&mut r, &req_live);
+    assert!(look_live.guesses.is_some());
+    assert!(r.look_storage_bytes() > 0);
+    assert_eq!(budget.snapshot().reserved_bytes, r.look_storage_bytes());
+    placement::set_source(&mut doc, layer_core::color::source::rgba8_source(extent, |_, _| [10, 20, 30, 255]));
+    crate::test_support::submit_settled(&mut r, packet(doc.scene(), extent));
+    assert_eq!(r.look_storage_bytes(), 0, "changed picture must clear cached look reading");
+    assert_eq!(budget.snapshot().reserved_bytes, 0);
+
+    let snap_a = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let req_a = layer_render::LookRequest { id: 12, source: snap_a, ..req_refused.clone() };
+    let _ = drive_look(&mut r, &req_a);
+    assert!(r.look_storage_bytes() > 0);
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    assert_eq!(r.look_storage_bytes(), 0);
+    assert_eq!(budget.snapshot().reserved_bytes, 0);
+
+    let snap_b = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let req_run = layer_render::LookRequest { id: 13, source: snap_b.clone(), ..req_refused.clone() };
+    let req_wait = layer_render::LookRequest { id: 14, source: snap_b, ..req_refused };
+    r.prepare_look(Some(&req_run));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while r.look_storage_bytes() == 0 {
+        assert!(std::time::Instant::now() < deadline, "look never allocated before device loss");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    r.prepare_look(Some(&req_wait));
+    r.factory.on_device_lost()("Canvas GPU stopped (Unknown): look test".into());
+    let _ = r.poll_pending(packet(doc.scene(), extent).view);
+    assert_eq!(r.look_storage_bytes(), 0);
+    assert_eq!(r.look_outstanding(), None);
+    assert!(r.take_look().is_none());
+    assert!(r.network_work.look_wish.is_none());
+    r.prepare_look(Some(&req_wait));
+    assert!(r.network_work.look_wish.is_none());
+    assert_eq!(r.look_storage_bytes(), 0);
+}
+
+#[test]
+fn look_keeps_three_reserved_readings_ignores_answered_id_and_evicts_oldest_under_pressure() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let budget = r.factory.memory_budget().clone();
+    let make_req = |id: u64, region: [u32; 4], side: u32| layer_render::LookRequest {
+        id,
+        stroke: 1,
+        source: source.clone(),
+        region,
+        side,
+        points: Arc::from([layer_render::SnapPoint { x: (region[0] + region[2] / 2) as f32, y: (region[1] + region[3] / 2) as f32, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let run_counting_reads = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> (layer_render::Look, bool) {
+        r.prepare_look(Some(req));
+        let mut read = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            if matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(j)) if matches!(j.state, super::reading::LookState::Reading(_))) {
+                read = true;
+            }
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                crate::test_support::complete(r);
+                return (look, read);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    let sq_a = [20, 20, 180, 180];
+    let sq_b = [120, 40, 180, 180];
+    let extra_sqs: [[u32; 4]; 6] = [
+        [220, 60, 180, 180],
+        [40, 60, 180, 180],
+        [140, 80, 180, 180],
+        [200, 100, 180, 180],
+        [100, 120, 180, 180],
+        [160, 140, 180, 180],
+    ];
+    let sq_d = [60, 100, 180, 180];
+    let sq_e = [80, 80, 180, 180];
+
+    let (la1, r1) = run_counting_reads(&mut r, &make_req(1, sq_a, 256));
+    assert!(r1 && la1.guesses.is_some());
+    let one_kept = r.look_storage_bytes();
+    assert!(one_kept > 0);
+    assert_eq!(budget.snapshot().reserved_bytes, one_kept);
+
+    let (lb, r2) = run_counting_reads(&mut r, &make_req(2, sq_b, 256));
+    assert!(r2 && lb.guesses.is_some());
+    for (idx, sq) in extra_sqs.iter().enumerate() {
+        let (lx, rx) = run_counting_reads(&mut r, &make_req(3 + idx as u64, *sq, 256));
+        assert!(rx && lx.guesses.is_some());
+    }
+    assert_eq!(r.network_work.look_readings.len(), 8);
+    assert_eq!(budget.snapshot().reserved_bytes, one_kept * 8);
+
+    let req_a4 = make_req(10, sq_a, 256);
+    let (la4, r4) = run_counting_reads(&mut r, &req_a4);
+    assert!(!r4 && la4.guesses.is_some(), "square A must still be cached across eight squares");
+
+    r.prepare_look(Some(&req_a4));
+    assert_eq!(r.look_outstanding(), None, "asking again with an already-answered id must do nothing");
+    r.step_object_prefetch().unwrap();
+    assert!(r.take_look().is_none());
+
+    let (la5, r5) = run_counting_reads(&mut r, &make_req(11, sq_a, 256));
+    assert!(!r5 && la5.guesses.is_some(), "new id on square A after its answer must reuse kept reading");
+    assert_eq!(r.network_work.look_readings.len(), 8);
+
+    let (ld, r6) = run_counting_reads(&mut r, &make_req(12, sq_d, 256));
+    assert!(r6 && ld.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 8);
+    let (_, r7) = run_counting_reads(&mut r, &make_req(13, sq_a, 256));
+    assert!(!r7, "eviction must drop oldest square B, not recently used square A");
+    assert!(r.network_work.look_readings.iter().all(|k| k.reading.region != sq_b));
+
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let req_e = make_req(14, sq_e, 256);
+    let peak_e = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req_e, true, capture_page);
+    let headroom = budget.import_headroom_bytes();
+    assert!(headroom > peak_e);
+    let hold_some = budget.admit_import(headroom - (peak_e - one_kept / 2)).unwrap();
+    let (le, re) = run_counting_reads(&mut r, &req_e);
+    assert!(re && le.guesses.is_some(), "evicting oldest kept reading must let new look succeed");
+    assert_eq!(r.network_work.look_readings.len(), 8);
+    assert_eq!(r.network_work.look_readings[6].reading.region, sq_a);
+    assert_eq!(r.network_work.look_readings[7].reading.region, sq_e);
+    drop(hold_some);
+
+    let req_f = make_req(15, sq_b, 384);
+    let peak_f = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req_f, true, capture_page);
+    let headroom2 = budget.import_headroom_bytes();
+    assert!(peak_f > one_kept * 8 + 4096);
+    let hold_all = budget.admit_import(headroom2 - (peak_f - one_kept * 8 - 4096)).unwrap();
+    let (lf, _) = run_counting_reads(&mut r, &req_f);
+    assert!(lf.guesses.is_none(), "when room still lacks after evicting all kept readings, look returns refused");
+    assert!(r.network_work.look_readings.is_empty(), "refusal must have evicted every kept reading first");
+    assert_eq!(r.look_storage_bytes(), 0);
+    drop(hold_all);
+    assert_eq!(budget.snapshot().reserved_bytes, 0);
+}
+
+#[test]
+fn look_answers_same_id_after_evaluation_changes_mid_look() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let req = layer_render::LookRequest {
+        id: 77,
+        stroke: 77,
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [60, 30, 200, 200],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    r.prepare_look(Some(&req));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "look never began reading");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(job)) if matches!(&job.state, super::reading::LookState::Reading(rj) if rj.completed_passes > 0)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    r.submit(FramePacket { blend_space: layer_core::BlendSpace::Perceptual, ..packet(doc.scene(), extent) }).unwrap();
+    loop {
+        assert!(std::time::Instant::now() < deadline, "look {} timed out after evaluation change", req.id);
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            assert_eq!(look.id, req.id);
+            assert!(look.guesses.is_some(), "same id must still get an answer after evaluation change");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn look_768_preserves_smaller_kept_readings_under_memory_pressure_and_reuses_warmed_shaders() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let make_req = |id: u64, region: [u32; 4], side: u32| layer_render::LookRequest {
+        id,
+        stroke: 1,
+        source: source.clone(),
+        region,
+        side,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+
+    let l1 = drive_look(&mut r, &make_req(1, [40, 20, 240, 240], 256));
+    assert!(l1.guesses.is_some());
+    let l2 = drive_look(&mut r, &make_req(2, [0, 0, extent[0], extent[1]], 384));
+    assert!(l2.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 2);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let edge = super::edge_pipelines(&r.device);
+    while !edge.iter().all(crate::deferred::Deferred::ready) {
+        assert!(std::time::Instant::now() < deadline, "warmed snap shaders never finished");
+        r.compilation.drive();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let req_768 = make_req(3, [0, 0, extent[0], extent[1]], 768);
+    let eb = pipelines(&r.device).elem_bytes();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: crate::PAGE_SIZE, height: crate::PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let peak_768 = super::reading::look_peak_bytes(eb, &req_768, true, capture_page);
+    let budget = r.factory.memory_budget().clone();
+    let headroom = budget.import_headroom_bytes();
+    let drain = budget.admit_import(headroom - (peak_768 - 4096)).unwrap();
+    let refused = drive_look(&mut r, &req_768);
+    assert!(refused.guesses.is_none(), "768 look over budget must refuse cleanly");
+    assert_eq!(r.network_work.look_readings.len(), 2, "768 refusal must keep the two smaller readings");
+    assert!(r.network_work.look_readings.iter().all(|k| k.reading.side <= 384));
+    assert!(r.snap_selection_available(extent), "384 tool remains available");
+    drop(drain);
+
+    let req_768_ok = make_req(4, [0, 0, extent[0], extent[1]], 768);
+    r.prepare_look(Some(&req_768_ok));
+    r.step_object_prefetch().unwrap();
+    assert_eq!(r.snap_loading_progress(), None, "768 shaders must already be ready after first look");
+    let l4 = loop {
+        assert!(std::time::Instant::now() < deadline, "768 look timed out");
+        r.step_object_prefetch().unwrap();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() { break look; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(l4.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 3);
+
+    for (idx, xy) in [(10, 10), (30, 10), (50, 10), (70, 10), (90, 10), (110, 10)].into_iter().enumerate() {
+        let lx = drive_look(&mut r, &make_req(5 + idx as u64, [xy.0, xy.1, 200, 200], 256));
+        assert!(lx.guesses.is_some());
+    }
+    assert_eq!(r.network_work.look_readings.len(), 8);
+    assert!(
+        r.network_work.look_readings.iter().all(|k| k.reading.side <= 384),
+        "kept 768 reading must be evicted first rather than pushing out smaller readings"
+    );
+}
+
+#[test]
+fn animated_scene_pins_one_evaluation_through_looks_and_edge_settle_while_rejecting_real_edits() {
+    use layer_render::CanvasRenderer;
+    let (mut doc, extent) = make_look_scene_doc();
+    let mut grain = layer_core::EffectInstance::new(
+        layer_core::bundled_effect_catalog().get("film_grain").unwrap().program(),
+    );
+    grain.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
+    grain.set("amount", layer_core::EffectValue::Number(45.0)).unwrap();
+    let grain_id = doc.artwork.effects.insert(
+        layer_core::authored::PortableId::random(),
+        layer_core::authored::EffectApplication::new(grain.program, grain.values, extent),
+    ).unwrap();
+    let grain_occ = doc.artwork.occurrences.insert(
+        layer_core::authored::PortableId::random(),
+        layer_core::authored::Occurrence::new(layer_core::authored::OccurrenceContent::Effect(grain_id), "Grain"),
+    ).unwrap();
+    let stack = doc.composition().result;
+    doc.artwork.stacks.get_mut(stack).unwrap().entries.insert(0, grain_occ);
+    let edit = layer_core::Edit::Stack(layer_core::authored::RecordChange {
+        handle: stack,
+        id: doc.artwork.stacks.id(stack).unwrap(),
+        value: doc.artwork.stacks.get(stack).cloned(),
+    });
+    doc.apply(edit).unwrap();
+    assert!(crate::animates(doc.scene()), "test scene must animate");
+
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    let mut t = 1.0f32;
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, time_seconds: t, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let req1 = layer_render::LookRequest {
+        id: 101,
+        stroke: 501,
+        source: source.clone(),
+        region: [40, 20, 240, 200],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    r.prepare_look(Some(&req1));
+    r.step_object_prefetch().unwrap();
+    let mut look1 = None;
+    for _ in 0..200 {
+        t += 0.016;
+        r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            look1 = Some(look);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let look1 = look1.expect("look 1 must finish even when animation time advances on every step");
+    assert_eq!(look1.id, 101);
+    assert!(look1.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 1);
+    let kept_rev = r.network_work.look_readings[0].reading.revision;
+
+    let req2 = layer_render::LookRequest {
+        id: 102,
+        points: Arc::from([layer_render::SnapPoint { x: 165.0, y: 135.0, adding: true }]),
+        ..req1.clone()
+    };
+    r.prepare_look(Some(&req2));
+    let mut look2 = None;
+    for _ in 0..200 {
+        t += 0.016;
+        r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            look2 = Some(look);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let look2 = look2.expect("look 2 must finish while animation advances");
+    assert_eq!(look2.id, 102);
+    assert!(look2.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 1);
+    assert_eq!(r.network_work.look_readings[0].reading.revision, kept_rev, "second look must reuse pinned reading");
+
+    let [vw, vh] = look1.valid;
+    let cells = Arc::from(look1.guess(0).unwrap().to_vec());
+    let marks = Arc::from(vec![0u8; (vw * vh) as usize]);
+    let paint_req = |src: layer_render::RegionSource| layer_render::SelectionPaint {
+        id: 501,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.0,
+        gradient: None,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        dabs: Vec::new(),
+        enclosed: None,
+        area: Some(Arc::new(layer_render::PaintArea {
+            region: req1.region,
+            side: req1.side,
+            cells: Arc::clone(&cells),
+            settle: Some(layer_render::PaintSettle { source: src, marks: Arc::clone(&marks), antialias: true }),
+        })),
+        finish: true,
+        restart: false,
+    };
+    let req_settle = paint_req(source.clone());
+    let mut submitted = false;
+    let mut settled_animated = None;
+    for _ in 0..400 {
+        t += 0.016;
+        r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if !submitted && r.paint_selection(&req_settle).unwrap() {
+            submitted = true;
+        }
+        if submitted && let Some(res) = r.take_selection_paint() {
+            let animated_pixels = res.unwrap().pixels;
+
+            let mut frozen = WgpuRasterizer::new_native_headless(DocumentColor {
+                space: RgbSpace::Srgb,
+                depth: SampleDepth::F32,
+            })
+            .unwrap();
+            crate::test_support::submit_settled(&mut frozen, FramePacket { reset_layers: true, time_seconds: 1.0, ..packet(doc.scene(), extent) });
+            let frozen_req = paint_req(layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All });
+            while !frozen.paint_selection(&frozen_req).unwrap() {
+                frozen.compilation.drive();
+                let _ = frozen.device.poll(wgpu::PollType::Poll);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let frozen_pixels = loop {
+                let _ = frozen.device.poll(wgpu::PollType::Poll);
+                if let Some(res) = frozen.take_selection_paint() { break res.unwrap().pixels; }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(animated_pixels.words(), frozen_pixels.words(), "edge settle must use the stroke's pinned t=1.0 evaluation");
+            settled_animated = Some(animated_pixels);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(settled_animated.is_some(), "edge settle readback must complete while animation advances");
+
+    let comp_req = layer_render::LookRequest {
+        id: 103,
+        stroke: 502,
+        source: layer_render::RegionSource::Composite,
+        region: [0, 0, extent[0], extent[1]],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    r.prepare_look(Some(&comp_req));
+    let mut started_reading = false;
+    for _ in 0..200 {
+        t += 0.016;
+        r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(job)) if matches!(&job.state, super::reading::LookState::Reading(rj) if rj.completed_passes > 0)) {
+            started_reading = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(started_reading, "composite look should start reading");
+    let amount_idx = doc.artwork.effects.get(grain_id).unwrap().program.parameters.iter().position(|p| p.key.as_ref() == "amount").unwrap();
+    doc.artwork.effects.get_mut(grain_id).unwrap().values[amount_idx] = layer_core::EffectValue::Number(0.0);
+    doc.revision += 1;
+    t += 0.016;
+    r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+    assert!(r.network_work.look_readings.is_empty(), "real edit of source must invalidate kept readings");
+    let mut look3 = None;
+    for _ in 0..200 {
+        t += 0.016;
+        r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            look3 = Some(look);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let look3 = look3.expect("composite look must finish after real edit restarts it");
+    assert_eq!(look3.id, 103);
+    assert!(look3.guesses.is_some());
+}
+
+fn animated_grain_scene_doc() -> (layer_core::Document, [u32; 2]) {
+    let (mut doc, extent) = make_look_scene_doc();
+    let mut grain = layer_core::EffectInstance::new(
+        layer_core::bundled_effect_catalog().get("film_grain").unwrap().program(),
+    );
+    grain.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
+    grain.set("amount", layer_core::EffectValue::Number(45.0)).unwrap();
+    let grain_id = doc.artwork.effects.insert(
+        layer_core::authored::PortableId::random(),
+        layer_core::authored::EffectApplication::new(grain.program, grain.values, extent),
+    ).unwrap();
+    let grain_occ = doc.artwork.occurrences.insert(
+        layer_core::authored::PortableId::random(),
+        layer_core::authored::Occurrence::new(layer_core::authored::OccurrenceContent::Effect(grain_id), "Grain"),
+    ).unwrap();
+    let stack = doc.composition().result;
+    doc.artwork.stacks.get_mut(stack).unwrap().entries.insert(0, grain_occ);
+    let edit = layer_core::Edit::Stack(layer_core::authored::RecordChange {
+        handle: stack,
+        id: doc.artwork.stacks.id(stack).unwrap(),
+        value: doc.artwork.stacks.get(stack).cloned(),
+    });
+    doc.apply(edit).unwrap();
+    assert!(crate::animates(doc.scene()));
+    (doc, extent)
+}
+
+fn run_animated_look(
+    r: &mut WgpuRasterizer,
+    doc: &layer_core::Document,
+    extent: [u32; 2],
+    req: &layer_render::LookRequest,
+    t: &mut f32,
+) -> layer_render::Look {
+    use layer_render::CanvasRenderer;
+    r.prepare_look(Some(req));
+    for _ in 0..200 {
+        *t += 0.016;
+        r.submit(FramePacket { time_seconds: *t, ..packet(doc.scene(), extent) }).unwrap();
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            return look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("animated look {} did not finish", req.id);
+}
+
+fn settle_animated_selection(
+    r: &mut WgpuRasterizer,
+    doc: &layer_core::Document,
+    extent: [u32; 2],
+    req: &layer_render::SelectionPaint,
+    t: &mut f32,
+) -> Arc<layer_core::SelectionPixels> {
+    use layer_render::CanvasRenderer;
+    let mut submitted = false;
+    for _ in 0..400 {
+        *t += 0.016;
+        r.submit(FramePacket { time_seconds: *t, ..packet(doc.scene(), extent) }).unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if !submitted && r.paint_selection(req).unwrap() {
+            submitted = true;
+        }
+        if submitted && let Some(res) = r.take_selection_paint() {
+            return res.unwrap().pixels;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("animated edge settle {} did not complete readback", req.id);
+}
+
+fn settle_frozen_selection(
+    doc: &layer_core::Document,
+    extent: [u32; 2],
+    req: &layer_render::SelectionPaint,
+    frozen_time: f32,
+) -> Arc<layer_core::SelectionPixels> {
+    use layer_render::CanvasRenderer;
+    let mut frozen = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    crate::test_support::submit_settled(
+        &mut frozen,
+        FramePacket { reset_layers: true, time_seconds: frozen_time, ..packet(doc.scene(), extent) },
+    );
+    while !frozen.paint_selection(req).unwrap() {
+        frozen.compilation.drive();
+        let _ = frozen.device.poll(wgpu::PollType::Poll);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    loop {
+        let _ = frozen.device.poll(wgpu::PollType::Poll);
+        if let Some(res) = frozen.take_selection_paint() {
+            return res.unwrap().pixels;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn animated_second_stroke_in_same_square_and_fresh_square_after_clock_moves_uses_fresh_time() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = animated_grain_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    let mut t = 1.0f32;
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, time_seconds: t, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let same_region = [40, 20, 240, 200];
+    let make_paint = |id: u64, region: [u32; 4], look: &layer_render::Look| {
+        let [vw, vh] = look.valid;
+        let cells = Arc::from(look.guess(0).unwrap().to_vec());
+        let marks = Arc::from(vec![0u8; (vw * vh) as usize]);
+        layer_render::SelectionPaint {
+            id,
+            before: Arc::new(layer_core::Selection::empty()),
+            mode: layer_render::SelectionPaintMode::Add,
+            opacity: 1.0,
+            gray: 0.0,
+            gradient: None,
+            style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+            dabs: Vec::new(),
+            enclosed: None,
+            area: Some(Arc::new(layer_render::PaintArea {
+                region,
+                side: 256,
+                cells,
+                settle: Some(layer_render::PaintSettle { source: source.clone(), marks, antialias: true }),
+            })),
+            finish: true,
+            restart: false,
+        }
+    };
+
+    let req_a = layer_render::LookRequest {
+        id: 201,
+        stroke: 501,
+        source: source.clone(),
+        region: same_region,
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let look_a = run_animated_look(&mut r, &doc, extent, &req_a, &mut t);
+    let rev_a = r.network_work.look_readings[0].reading.revision;
+    let time_a = r.network_work.look_readings[0].reading.frame_eval.as_ref().unwrap().time;
+    assert!((time_a - 1.016).abs() < 0.05, "stroke A must pin near t=1.0, got {time_a}");
+    let paint_a = make_paint(501, same_region, &look_a);
+    let pixels_a = settle_animated_selection(&mut r, &doc, extent, &paint_a, &mut t);
+    assert_eq!(pixels_a.words(), settle_frozen_selection(&doc, extent, &paint_a, time_a).words());
+    assert!(r.network_work.look_pinned_eval.is_none(), "completed stroke must release its pinned animated evaluation");
+    assert!(r.network_work.look_readings.is_empty(), "completed stroke must expire its animated kept reading");
+
+    t = 5.0;
+    r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+    let req_b = layer_render::LookRequest { id: 202, stroke: 502, ..req_a.clone() };
+    let look_b = run_animated_look(&mut r, &doc, extent, &req_b, &mut t);
+    let kept_b = r.network_work.look_readings.last().expect("stroke B reading");
+    let time_b = kept_b.reading.frame_eval.as_ref().unwrap().time;
+    assert!(time_b >= 5.0, "second stroke in same square must not reuse stroke A's t={time_a} reading, got {time_b}");
+    assert_ne!(kept_b.reading.revision, rev_a, "second stroke in same square must re-read animated scene");
+    let paint_b = make_paint(502, same_region, &look_b);
+    let pixels_b = settle_animated_selection(&mut r, &doc, extent, &paint_b, &mut t);
+    assert_eq!(pixels_b.words(), settle_frozen_selection(&doc, extent, &paint_b, time_b).words());
+
+    t = 9.0;
+    r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+    let fresh_region = [20, 10, 220, 190];
+    let req_c = layer_render::LookRequest { id: 203, stroke: 503, region: fresh_region, ..req_a };
+    let look_c = run_animated_look(&mut r, &doc, extent, &req_c, &mut t);
+    let time_c = r.network_work.look_readings.last().unwrap().reading.frame_eval.as_ref().unwrap().time;
+    assert!(time_c >= 9.0, "fresh square on later stroke must evaluate at t>=9.0, got {time_c}");
+    let paint_c = make_paint(503, fresh_region, &look_c);
+    let pixels_c = settle_animated_selection(&mut r, &doc, extent, &paint_c, &mut t);
+    assert_eq!(pixels_c.words(), settle_frozen_selection(&doc, extent, &paint_c, time_c).words());
+}
+
+#[test]
+fn animated_stroke_queued_before_first_settles_gets_fresh_time_while_first_keeps_its_pin() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = animated_grain_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    let mut t = 1.0f32;
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, time_seconds: t, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let region = [40, 20, 240, 200];
+
+    let req_a = layer_render::LookRequest {
+        id: 301,
+        stroke: 601,
+        source: source.clone(),
+        region,
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let look_a = run_animated_look(&mut r, &doc, extent, &req_a, &mut t);
+    let time_a = r.network_work.look_readings[0].reading.frame_eval.as_ref().unwrap().time;
+    let [vw, vh] = look_a.valid;
+    let paint_a = layer_render::SelectionPaint {
+        id: 601,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.0,
+        gradient: None,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        dabs: Vec::new(),
+        enclosed: None,
+        area: Some(Arc::new(layer_render::PaintArea {
+            region,
+            side: 256,
+            cells: Arc::from(look_a.guess(0).unwrap().to_vec()),
+            settle: Some(layer_render::PaintSettle {
+                source: source.clone(),
+                marks: Arc::from(vec![0u8; (vw * vh) as usize]),
+                antialias: true,
+            }),
+        })),
+        finish: true,
+        restart: false,
+    };
+
+    let mut submitted_a = r.paint_selection(&paint_a).unwrap();
+    t = 7.0;
+    r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+    let pixels_a = loop {
+        t += 0.016;
+        r.submit(FramePacket { time_seconds: t, ..packet(doc.scene(), extent) }).unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if !submitted_a && r.paint_selection(&paint_a).unwrap() {
+            submitted_a = true;
+        }
+        if submitted_a && let Some(res) = r.take_selection_paint() {
+            break res.unwrap().pixels;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(
+        pixels_a.words(),
+        settle_frozen_selection(&doc, extent, &paint_a, time_a).words(),
+        "stroke A must finish settling with its own pinned evaluation even after clock jumps to 7.0"
+    );
+
+    let req_b = layer_render::LookRequest { id: 302, stroke: 602, ..req_a };
+    let look_b = run_animated_look(&mut r, &doc, extent, &req_b, &mut t);
+    let time_b = r.network_work.look_readings.last().unwrap().reading.frame_eval.as_ref().unwrap().time;
+    assert!(time_b >= 7.0, "queued stroke B starting after A settles must evaluate at t>=7.0, got {time_b}");
+    let [vw_b, vh_b] = look_b.valid;
+    let paint_b = layer_render::SelectionPaint {
+        id: 602,
+        area: Some(Arc::new(layer_render::PaintArea {
+            region,
+            side: 256,
+            cells: Arc::from(look_b.guess(0).unwrap().to_vec()),
+            settle: Some(layer_render::PaintSettle {
+                source,
+                marks: Arc::from(vec![0u8; (vw_b * vh_b) as usize]),
+                antialias: true,
+            }),
+        })),
+        ..paint_a
+    };
+    let pixels_b = settle_animated_selection(&mut r, &doc, extent, &paint_b, &mut t);
+    assert_eq!(pixels_b.words(), settle_frozen_selection(&doc, extent, &paint_b, time_b).words());
+}
+
+#[test]
+fn active_look_during_selection_paint_never_reports_selection_paint_blocked_on_gpu() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    r.set_preparation_wake(Arc::new(|| {}));
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let mut dab = crate::layer_tests::dab([1.; 4]);
+    dab.center = layer_core::Point { x: 170.0, y: 140.0 };
+    dab.radii = [8.0; 2];
+    let contact = layer_render::SelectionPaint {
+        id: 7,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.5,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        gradient: None,
+        dabs: vec![dab],
+        enclosed: None,
+        area: None,
+        finish: false,
+        restart: false,
+    };
+    while !r.paint_selection(&contact).unwrap() {
+        r.compilation.drive();
+    }
+    let _held = r.compilation.batch();
+    let req = layer_render::LookRequest {
+        id: 7,
+        stroke: 7,
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [40, 20, 280, 280],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    r.prepare_look(Some(&req));
+    r.step_object_prefetch().unwrap();
+    assert!(matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(_))));
+    assert!(!r.look_retiring());
+    assert_eq!(r.selection_paint_outstanding(), None);
+    let _ = r.outlook(r.stamp());
+}
+
+#[test]
+fn half_page_4x_square_matches_cpu_half_size_average_within_one_level() {
+    use layer_render::CanvasRenderer;
+    let extent = [1027u32, 1025u32];
+    let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+        if x == 0 {
+            [0, 0, 0, 255]
+        } else if x == extent[0] - 1 || y == extent[1] - 1 {
+            [250, 20, 230, 255]
+        } else if x < 512 && y < 512 {
+            [240, ((x * 255) / 512) as u8, ((y * 255) / 512) as u8, 255]
+        } else {
+            [((x * 3 + y * 5) % 256) as u8, ((x * 7 + 40) % 256) as u8, ((y * 11 + 80) % 256) as u8, 255]
+        }
+    };
+    let mut doc = paint_document(extent, "half-page-accuracy");
+    placement::set_source(&mut doc, layer_core::color::source::rgba8_source(extent, pixel_at));
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+
+    let [half_w, half_h] = [extent[0].div_ceil(2), extent[1].div_ceil(2)];
+    let mut cpu_half = vec![[0u8; 3]; (half_w * half_h) as usize];
+    for hy in 0..half_h {
+        let y0 = hy * 2;
+        let y1 = (y0 + 1).min(extent[1] - 1);
+        for hx in 0..half_w {
+            let x0 = hx * 2;
+            let x1 = (x0 + 1).min(extent[0] - 1);
+            let samples = [pixel_at(x0, y0), pixel_at(x1, y0), pixel_at(x0, y1), pixel_at(x1, y1)];
+            let mut avg = [0u8; 3];
+            for c in 0..3 {
+                let s: u32 = samples.iter().map(|p| u32::from(p[c])).sum();
+                avg[c] = ((s as f32 * 0.25).round().clamp(0.0, 255.0)) as u8;
+            }
+            cpu_half[(hy * half_w + hx) as usize] = avg;
+        }
+    }
+
+    for (idx, region) in [[1, 1, 1024, 1024], [3, 1, 1024, 1024], [0, 0, 1027, 1025]].into_iter().enumerate() {
+        let side = 256u32;
+        let req = layer_render::LookRequest {
+            id: 400 + idx as u64,
+            stroke: 400,
+            source: source.clone(),
+            region,
+            side,
+            points: Arc::from([layer_render::SnapPoint { x: 500.0, y: 500.0, adding: true }]),
+            marks: Arc::from([]),
+            previous: None,
+        };
+        r.prepare_look(Some(&req));
+        r.try_start_look();
+        let Some(super::reading::ActiveJob::Look(mut job)) = r.network_work.active.take() else {
+            panic!("case {idx}: look job did not start");
+        };
+        let super::reading::LookState::Reading(mut rjob) = job.state else {
+            panic!("case {idx}: expected Reading state");
+        };
+        let cut = rjob
+            .run
+            .steps
+            .iter()
+            .position(|s| matches!(s, super::steps::Step::Work(w) if matches!(w.kind, super::steps::WorkKind::FinalizeImage { .. })))
+            .expect("FinalizeImage step");
+        rjob.run.steps.truncate(cut);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let (next, outcome) = r.step_reading_job(rjob, crate::compile::Class::Visible, "half page accuracy test");
+            rjob = next;
+            match outcome.unwrap() {
+                Some(_) => {
+                    let _ = r.device.wait_queue();
+                    break;
+                }
+                None => {
+                    assert!(std::time::Instant::now() < deadline, "case {idx}: timed out");
+                    r.compilation.drive();
+                    let _ = r.device.poll(wgpu::PollType::Poll);
+                }
+            }
+        }
+        let [ww, hh] = rjob.valid;
+        let raw = pollster::block_on(read_buffer_async(&r.device, &r.queue, rjob.scratch[0].as_ref().unwrap())).unwrap();
+        let vals: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        let [rx, ry, rw, rh] = region;
+        let (scale_x, scale_y) = (rw as f32 / ww as f32, rh as f32 / hh as f32);
+        let mut max_diff = 0.0f32;
+        for dy in 0..hh {
+            let sy0 = (ry as f32 + dy as f32 * scale_y) * 0.5;
+            let sy1 = (ry as f32 + (dy + 1) as f32 * scale_y) * 0.5;
+            let (iy_lo, iy_hi) = (sy0.floor() as u32, (sy1.ceil() as u32).min(half_h));
+            for dx in 0..ww {
+                let sx0 = (rx as f32 + dx as f32 * scale_x) * 0.5;
+                let sx1 = (rx as f32 + (dx + 1) as f32 * scale_x) * 0.5;
+                let (ix_lo, ix_hi) = (sx0.floor() as u32, (sx1.ceil() as u32).min(half_w));
+                let mut sum = [0.0f32; 3];
+                let mut sum_w = 0.0f32;
+                for iy in iy_lo..iy_hi {
+                    let wy = ((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0);
+                    for ix in ix_lo..ix_hi {
+                        let wx = ((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0);
+                        let wt = (wx * wy).max(0.0);
+                        if wt > 0.0 {
+                            let c = cpu_half[(iy * half_w + ix) as usize];
+                            for k in 0..3 {
+                                sum[k] += f32::from(c[k]) * wt;
+                            }
+                            sum_w += wt;
+                        }
+                    }
+                }
+                let base = ((dy * side + dx) * 4) as usize;
+                let gpu_w = vals[base + 3];
+                assert!(gpu_w > 0.0 && sum_w > 0.0);
+                for k in 0..3 {
+                    let diff = (vals[base + k] / gpu_w - sum[k] / sum_w).abs();
+                    max_diff = max_diff.max(diff);
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1.0,
+            "case {idx} region={region:?}: GPU half-size average differed from CPU half-size average by {max_diff} levels"
+        );
+        job.state = super::reading::LookState::Reading(rjob);
+        drop(job);
+    }
+}
+
+#[test]
+fn half_page_chain_captures_only_missing_tiles_and_survives_selection_change() {
+    use layer_render::CanvasRenderer;
+    let extent = [1536u32, 1024u32];
+    let mut doc = paint_document(extent, "half-page-chain");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x > 400 && x < 1100 && y > 200 && y < 800 { [210, 80, 50, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let drive = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> (layer_render::Look, u64) {
+        let before = crate::test_support::PassCounts::snapshot();
+        r.prepare_look(Some(req));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let look = loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                break look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        (look, crate::test_support::PassCounts::snapshot().delta(before).capture_regions)
+    };
+    let make_req = |id: u64, src: &layer_render::RegionSource, region: [u32; 4], side: u32, prev: Option<Arc<layer_core::Selection>>| {
+        layer_render::LookRequest {
+            id,
+            stroke: 500,
+            source: src.clone(),
+            region,
+            side,
+            points: Arc::from([layer_render::SnapPoint { x: (region[0] + region[2] / 2) as f32, y: (region[1] + region[3] / 2) as f32, adding: true }]),
+            marks: Arc::from([]),
+            previous: prev,
+        }
+    };
+
+    let (l1, c1) = drive(&mut r, &make_req(501, &source, [0, 0, 1024, 1024], 256, None));
+    assert!(l1.guesses.is_some());
+    assert_eq!(c1, 16, "first 1024x1024 square must capture its 16 tiles");
+
+    let (l2, c2) = drive(&mut r, &make_req(502, &source, [256, 0, 1024, 1024], 256, None));
+    assert!(l2.guesses.is_some());
+    assert_eq!(c2, 4, "second square must capture only its 4 missing tiles, got {c2}");
+
+    let (l3, c3) = drive(&mut r, &make_req(503, &source, [512, 0, 1024, 1024], 256, None));
+    assert!(l3.guesses.is_some());
+    assert_eq!(c3, 4, "third square must capture only its 4 missing tiles, got {c3}");
+
+    let (l4, c4) = drive(&mut r, &make_req(504, &source, [0, 0, 1536, 1024], 384, None));
+    assert!(l4.guesses.is_some());
+    assert_eq!(c4, 0, "full-page 4x square after all tiles are filled must capture 0 tiles, got {c4}");
+
+    let sel = Arc::new(layer_core::Selection::full());
+    let edit = doc.selection_edit(layer_core::SelectionTarget::Current, (*sel).clone()).unwrap();
+    doc.apply(edit).unwrap();
+    crate::test_support::submit_settled(&mut r, packet(doc.scene(), extent));
+    r.set_selection_outline(Some(&sel)).unwrap();
+    let sel_source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let (l5, c5) = drive(&mut r, &make_req(505, &sel_source, [0, 0, 1024, 1024], 128, Some(sel)));
+    assert!(l5.guesses.is_some());
+    assert_eq!(c5, 0, "changing selection must keep the half-size copy (0 captures), got {c5}");
+
+    placement::set_source(&mut doc, layer_core::color::source::rgba8_source(extent, |_, _| [40, 120, 200, 255]));
+    crate::test_support::submit_settled(&mut r, packet(doc.scene(), extent));
+    let edited_source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let (l6, c6) = drive(&mut r, &make_req(506, &edited_source, [0, 0, 1024, 1024], 256, None));
+    assert!(l6.guesses.is_some());
+    assert_eq!(c6, 16, "editing the picture must empty the half-size copy and recapture 16 tiles, got {c6}");
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    assert_eq!(r.look_storage_bytes(), 0, "putting Snap away must free the half-size copy and kept readings");
+    assert_eq!(r.factory.memory_budget().snapshot().reserved_bytes, 0);
+}
+
+#[test]
+fn half_page_refused_memory_still_answers_and_evicts_before_kept_readings() {
+    use layer_render::CanvasRenderer;
+    let extent = [1024u32, 1024u32];
+    let mut doc = paint_document(extent, "half-page-budget");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x > 256 && x < 768 && y > 256 && y < 768 { [220, 70, 40, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let budget = r.factory.memory_budget().clone();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let req1 = layer_render::LookRequest {
+        id: 601,
+        stroke: 600,
+        source: source.clone(),
+        region: [0, 0, 1024, 1024],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 512.0, y: 512.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let peak = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req1, true, capture_page);
+    let headroom = budget.import_headroom_bytes();
+    assert!(headroom > peak + 256 * 1024);
+    let squeeze = budget.admit_import(headroom - peak - 128 * 1024).unwrap();
+    r.prepare_look(Some(&req1));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let look1 = loop {
+        assert!(std::time::Instant::now() < deadline, "refused half-page fallback timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(look1.guesses.is_some(), "refused half-page budget must still answer from full-size page tiles");
+    drop(squeeze);
+
+    let req2 = layer_render::LookRequest { id: 602, region: [0, 0, 1024, 1024], side: 128, ..req1 };
+    r.prepare_look(Some(&req2));
+    let look2 = loop {
+        assert!(std::time::Instant::now() < deadline, "second look timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(look2.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 2);
+    let bytes_before = r.look_storage_bytes();
+    let mut tries = 0usize;
+    assert!(r.retry_evicting_look(None, |_| { tries += 1; (tries > 1).then_some(()) }).is_some());
+    assert_eq!(
+        r.network_work.look_readings.len(),
+        2,
+        "first memory eviction must give back the half-size copy before any kept reading"
+    );
+    assert!(r.look_storage_bytes() < bytes_before);
+}
+
+#[test]
+fn snap_correction_looks_reuse_resident_pixel_buffer_without_cpu_uploads() {
+    use layer_render::CanvasRenderer;
+    let extent = [1024u32, 1024u32];
+    let mut doc = paint_document(extent, "snap-correction-resident-prev");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x > 200 && x < 820 && y > 200 && y < 820 { [210, 80, 50, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+
+    let rect = layer_core::Selection::polygon(vec![
+        layer_core::Point { x: 128., y: 128. },
+        layer_core::Point { x: 896., y: 128. },
+        layer_core::Point { x: 896., y: 896. },
+        layer_core::Point { x: 128., y: 896. },
+    ])
+    .unwrap();
+    let mut paint_req = layer_render::SelectionPaint {
+        id: 700,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.0,
+        gradient: None,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        dabs: Vec::new(),
+        enclosed: Some(Arc::new(rect)),
+        area: None,
+        finish: true,
+        restart: false,
+    };
+    while !r.paint_selection(&paint_req).unwrap() {
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let painted = crate::test_support::wait_until("resident selection capture", || r.take_selection_paint().ok_or(())).unwrap();
+    assert!(painted.changed, "initial resident selection must be captured and cached");
+    let resident_pixels = painted.pixels;
+    let sel_identity = Arc::new(layer_core::Selection::pixels(resident_pixels.clone()));
+    let sel_translated = Arc::new(sel_identity.transformed(layer_core::Affine::translation(layer_core::Point { x: 32.0, y: -16.0 })).unwrap());
+    let sel_inverted = Arc::new(layer_core::Selection { inverted: true, ..(*sel_identity).clone() });
+    let sel_scaled = Arc::new(
+        sel_identity
+            .transformed(layer_core::Affine([0.5, 0.0, 0.0, 0.5, 0.0, 0.0]))
+            .unwrap(),
+    );
+    paint_req.finish = false;
+    drop(paint_req);
+
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let drive = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> layer_render::Look {
+        r.prepare_look(Some(req));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                return look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    let before = crate::test_support::PassCounts::snapshot();
+    let req1 = layer_render::LookRequest {
+        id: 701,
+        stroke: 701,
+        source: source.clone(),
+        region: [0, 0, 1024, 1024],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 512.0, y: 512.0, adding: false }]),
+        marks: Arc::from([]),
+        previous: Some(sel_identity.clone()),
+    };
+    let l1 = drive(&mut r, &req1);
+    let req2 = layer_render::LookRequest { id: 702, region: [0, 0, 1024, 1024], side: 384, ..req1.clone() };
+    let l2 = drive(&mut r, &req2);
+    let req3 = layer_render::LookRequest { id: 703, previous: Some(sel_translated), ..req1.clone() };
+    let l3 = drive(&mut r, &req3);
+    let req4 = layer_render::LookRequest { id: 704, previous: Some(sel_inverted), ..req1.clone() };
+    let l4 = drive(&mut r, &req4);
+    let req5 = layer_render::LookRequest { id: 705, previous: Some(sel_scaled.clone()), ..req1.clone() };
+    let l5 = drive(&mut r, &req5);
+    let req6 = layer_render::LookRequest { id: 706, region: [0, 0, 1024, 1024], side: 384, previous: Some(sel_scaled.clone()), ..req1.clone() };
+    let l6 = drive(&mut r, &req6);
+    let sel_scaled_odd_inv = Arc::new(layer_core::Selection {
+        inverted: true,
+        ..sel_identity
+            .transformed(layer_core::Affine([0.5, 0.0, 0.0, 0.5, 0.5, 0.0]))
+            .unwrap()
+    });
+    let req7 = layer_render::LookRequest { id: 707, stroke: 707, previous: Some(sel_scaled_odd_inv.clone()), ..req1.clone() };
+    let l7 = drive(&mut r, &req7);
+    let paint_req = layer_render::SelectionPaint {
+        id: 708,
+        before: sel_scaled_odd_inv.clone(),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.0,
+        gradient: None,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        dabs: vec![],
+        enclosed: None,
+        area: None,
+        finish: false,
+        restart: false,
+    };
+    while !r.paint_selection(&paint_req).unwrap() {
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    assert!(r.selection_painter.as_ref().and_then(|p| p.active.as_ref()).is_some_and(|a| a.before_resolved));
+    let req8 = layer_render::LookRequest { id: 708, stroke: 708, previous: Some(sel_scaled_odd_inv), ..req1 };
+    let l8 = drive(&mut r, &req8);
+    let counts = crate::test_support::PassCounts::snapshot().delta(before);
+
+    assert_eq!(
+        counts.selection_cpu_alloc, 0,
+        "correction looks on resident paged selection must pack 0 CPU bytes, got {}",
+        counts.selection_cpu_alloc
+    );
+    assert_eq!(counts.selection_gpu_write, 0, "correction looks must upload 0 selection bytes");
+    let p1 = l1.previous.as_ref().expect("previous grid 1");
+    let p2 = l2.previous.as_ref().expect("previous grid 2");
+    let p3 = l3.previous.as_ref().expect("previous grid 3");
+    let p4 = l4.previous.as_ref().expect("previous grid 4");
+    let p5 = l5.previous.as_ref().expect("previous grid 5");
+    let p6 = l6.previous.as_ref().expect("previous grid 6");
+    let p7 = l7.previous.as_ref().expect("previous grid 7");
+    let p8 = l8.previous.as_ref().expect("previous grid 8");
+    assert!(p1[32 * 64 + 32] > 0.9 && p1[2 * 64 + 2] < 0.1, "identity center selected, corner clear");
+    assert!(p2[48 * 96 + 48] > 0.9 && p2[2 * 96 + 2] < 0.1, "384 look center selected, corner clear");
+    assert!(p3[32 * 64 + 9] < 0.1 && p3[32 * 64 + 57] > 0.9, "translated selection shifts by (+32, -16)");
+    assert!(p4[32 * 64 + 32] < 0.1 && p4[2 * 64 + 2] > 0.9, "inverted selection flips center and corner");
+    assert!(p5[16 * 64 + 16] > 0.9 && p5[48 * 64 + 48] < 0.1, "half-scale selection maps [128..896] to [64..448]");
+    assert!(p6[24 * 96 + 24] > 0.9 && p6[72 * 96 + 72] < 0.1, "384 half-scale look maps [128..896] to [64..448]");
+    assert!(p8 == p7, "look before and during painting must give the exact same previous grid for inverted odd-edge half-scale selection");
+}
+
+#[test]
+fn half_page_skips_when_capture_headroom_tight_and_evicts_under_mid_look_and_readback_pressure() {
+    use layer_render::CanvasRenderer;
+    let extent = [1024u32, 1024u32];
+    let mut doc = paint_document(extent, "half-page-spare-budget");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x > 256 && x < 768 && y > 256 && y < 768 { [220, 70, 40, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let budget = r.factory.memory_budget().clone();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let half_bytes = 512u64 * 512 * 4;
+    let make_req = |id: u64, side: u32| layer_render::LookRequest {
+        id,
+        stroke: id,
+        source: source.clone(),
+        region: [0, 0, 1024, 1024],
+        side,
+        points: Arc::from([layer_render::SnapPoint { x: 512.0, y: 512.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let req1 = make_req(801, 256);
+    let peak = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req1, true, capture_page);
+    let headroom = budget.import_headroom_bytes();
+    assert!(headroom > peak + half_bytes + 256 * 1024 * 1024);
+    let squeeze = budget.admit_import(headroom - peak - half_bytes - 512 * 1024).unwrap();
+    r.prepare_look(Some(&req1));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let look1 = loop {
+        assert!(std::time::Instant::now() < deadline, "tight-headroom look timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(look1.guesses.is_some(), "tight headroom must still answer");
+    assert!(
+        r.network_work.half_page.is_none(),
+        "half-page copy must be skipped when remaining headroom would fall below 256 MiB capture limit"
+    );
+    drop(squeeze);
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    let req2 = make_req(802, 256);
+    r.prepare_look(Some(&req2));
+    r.try_start_look();
+    assert!(r.network_work.half_page.is_some(), "ample headroom must admit half-page copy");
+    let mut pressured = None;
+    let look2 = loop {
+        assert!(std::time::Instant::now() < deadline, "mid-look pressure timed out");
+        if pressured.is_none()
+            && let Some(super::reading::ActiveJob::Look(job)) = &r.network_work.active
+            && let super::reading::LookState::Reading(rjob) = &job.state
+            && !rjob.run.steps.iter().any(|s| {
+                matches!(s, super::steps::Step::FillHalfTile { .. })
+                    || matches!(s, super::steps::Step::Work(w) if matches!(w.kind, super::steps::WorkKind::PreprocessHalf { .. }))
+            })
+        {
+            let other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, None);
+            let over = budget.import_headroom_bytes().saturating_add(512 * 1024);
+            other.report(layer_core::MemoryReport { ram_bytes: over, pinned_ram_bytes: over, ..Default::default() });
+            pressured = Some(other);
+        }
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(pressured.is_some(), "test must apply pressure after half-page sampling finishes");
+    assert!(look2.guesses.is_some(), "mid-look RAM pressure must evict unused half-page copy and succeed");
+    assert!(r.network_work.half_page.is_none(), "half-page copy must have been evicted to keep reading");
+    drop(pressured);
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    let req3 = make_req(803, 256);
+    r.prepare_look(Some(&req3));
+    let look3 = loop {
+        assert!(std::time::Instant::now() < deadline, "readback setup look timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(look3.guesses.is_some() && r.network_work.half_page.is_some());
+    crate::test_support::complete(&r);
+
+    let paint_req = layer_render::SelectionPaint {
+        id: 804,
+        before: Arc::new(layer_core::Selection::empty()),
+        mode: layer_render::SelectionPaintMode::Add,
+        opacity: 1.0,
+        gray: 0.0,
+        gradient: None,
+        style: crate::tests::test_style(layer_core::BrushExecution::Dry),
+        dabs: vec![{
+            let mut d = crate::layer_tests::dab([1.; 4]);
+            d.center = layer_core::Point { x: 100., y: 100. };
+            d.radii = [20.; 2];
+            d
+        }],
+        enclosed: None,
+        area: None,
+        finish: true,
+        restart: false,
+    };
+    let readback_other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, None);
+    let tighten = budget.import_headroom_bytes().saturating_sub(32 * 1024);
+    readback_other.report(layer_core::MemoryReport { ram_bytes: tighten, pinned_ram_bytes: tighten, ..Default::default() });
+    assert!(r.network_work.half_page.is_some());
+    while !r.paint_selection(&paint_req).unwrap() {
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let _ = r.device.wait_queue();
+    let maps_before = crate::test_support::PassCounts::snapshot();
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let captured = loop {
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(res) = r.take_selection_paint() {
+            break res;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "readback must evict half-page copy immediately instead of stalling on WaitRam"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let evict_maps = crate::test_support::PassCounts::snapshot().delta(maps_before).selection_readback_maps;
+    drop(readback_other);
+    let reply = captured.expect("readback must evict half-page copy before refusing a 64 KiB page");
+    assert!(reply.changed);
+    assert!(r.network_work.half_page.is_none(), "half-page copy must be evicted to satisfy selection readback");
+    assert_eq!(evict_maps, 1, "readback eviction must map the buffer once after freeing memory, not per attempt");
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    let refuse_other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, None);
+    let tighten2 = budget.import_headroom_bytes().saturating_sub(32 * 1024);
+    refuse_other.report(layer_core::MemoryReport { ram_bytes: tighten2, pinned_ram_bytes: tighten2, ..Default::default() });
+    let paint_req2 = layer_render::SelectionPaint { id: 805, ..paint_req };
+    while !r.paint_selection(&paint_req2).unwrap() {
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let _ = r.device.wait_queue();
+    let maps_before2 = crate::test_support::PassCounts::snapshot();
+    let refused = loop {
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(res) = r.take_selection_paint() {
+            break res;
+        }
+        assert!(std::time::Instant::now() < deadline, "terminal readback refusal timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let refuse_maps = crate::test_support::PassCounts::snapshot().delta(maps_before2).selection_readback_maps;
+    drop(refuse_other);
+    assert_eq!(refused.unwrap_err(), GpuRasterError::StrokeMemory);
+    assert_eq!(refuse_maps, 0, "terminal readback refusal with nothing to evict must not re-map the buffer on poll");
+}
+
+#[test]
+fn warm_half_page_is_released_when_capture_headroom_tight_for_next_stroke() {
+    use layer_core::authored::*;
+    use layer_render::CanvasRenderer;
+    let extent = [2048u32, 2048u32];
+    let mut artwork = Artwork::new(extent).unwrap();
+    let image = Image::new(layer_core::color::source::rgba8_source([256; 2], |x, y| {
+        if (x as f32 - 128.).hypot(y as f32 - 128.) < 70. { [210, 60, 40, 255] } else { [240, 240, 240, 255] }
+    }));
+    let stack = artwork.compositions.get(artwork.root).unwrap().result;
+    let mut object = ImageObject::new(image);
+    object.interpolation = ImageInterpolation::Nearest;
+    object.affine = Affine64([f64::from(extent[0]) / 256., 0., 0., f64::from(extent[1]) / 256., 0., 0.]);
+    let object = artwork.objects.insert(PortableId::random(), object).unwrap();
+    let owner = artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Objects(object), "Image")).unwrap();
+    artwork.stacks.get_mut(stack).unwrap().entries.push(owner);
+    let doc = layer_core::Document::from_artwork(artwork).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), [256, 256]) });
+    r.document_extent = extent;
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let budget = r.factory.memory_budget().clone();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let drive = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> layer_render::Look {
+        r.prepare_look(Some(req));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                return look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    let req_a = layer_render::LookRequest {
+        id: 810,
+        stroke: 810,
+        source: source.clone(),
+        region: [0, 0, 1024, 1024],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 512.0, y: 512.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let look_a = drive(&mut r, &req_a);
+    assert!(look_a.guesses.is_some());
+    assert!(r.network_work.half_page.is_some(), "stroke A must retain the warm half-page copy");
+    let _ = r.device.wait_queue();
+
+    let req_b = layer_render::LookRequest {
+        id: 811,
+        stroke: 811,
+        source,
+        region: [1024, 1024, 1024, 1024],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 1536.0, y: 1536.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let peak_b = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req_b, true, capture_page);
+    let other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, None);
+    let squeeze = budget.import_headroom_bytes().saturating_sub(peak_b + 512 * 1024);
+    other.report(layer_core::MemoryReport { ram_bytes: squeeze, pinned_ram_bytes: squeeze, ..Default::default() });
+    let look_b = drive(&mut r, &req_b);
+    drop(other);
+    assert!(look_b.guesses.is_some(), "stroke B must release the warm half-page copy when headroom is P + 512 KiB and answer its first look");
+    assert!(r.network_work.half_page.is_none(), "warm half-page copy must be released when capture headroom is below 256 MiB");
+}
+
+#[test]
+fn warm_half_page_covering_next_look_is_kept_below_capture_limit() {
+    use layer_render::CanvasRenderer;
+    let extent = [1536u32, 1536u32];
+    let mut doc = paint_document(extent, "warm-half-page-covered");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x > 384 && x < 1152 && y > 384 && y < 1152 { [210, 60, 40, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let budget = r.factory.memory_budget().clone();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let drive = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> layer_render::Look {
+        r.prepare_look(Some(req));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                return look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    let req_a = layer_render::LookRequest {
+        id: 820,
+        stroke: 820,
+        source: source.clone(),
+        region: [0, 0, 1536, 1536],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 768.0, y: 768.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let look_a = drive(&mut r, &req_a);
+    assert!(look_a.guesses.is_some());
+    assert!(r.network_work.half_page.is_some(), "full-page first look must populate the half-page copy");
+    let _ = r.device.wait_queue();
+
+    let req_b = layer_render::LookRequest {
+        id: 821,
+        stroke: 821,
+        source,
+        region: [0, 0, 1280, 1280],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 640.0, y: 640.0, adding: false }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let peak_b = super::reading::look_peak_bytes(pipelines(&r.device).elem_bytes(), &req_b, true, capture_page);
+    let other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, None);
+    let squeeze = budget.import_headroom_bytes().saturating_sub(peak_b + 64 * 1024 * 1024);
+    other.report(layer_core::MemoryReport { ram_bytes: squeeze, pinned_ram_bytes: squeeze, ..Default::default() });
+    let before = crate::test_support::PassCounts::snapshot();
+    let look_b = drive(&mut r, &req_b);
+    let captured_tiles = crate::test_support::PassCounts::snapshot().delta(before).capture_regions;
+    drop(other);
+    assert!(look_b.guesses.is_some(), "covered smaller look must succeed below the capture limit");
+    assert_eq!(captured_tiles, 0, "covered half-page copy must answer with zero new tile captures");
+    assert!(r.network_work.half_page.is_some(), "warm half-page copy covering all tiles must not be discarded");
 }

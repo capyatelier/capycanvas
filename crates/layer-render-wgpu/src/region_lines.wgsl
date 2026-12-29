@@ -789,11 +789,13 @@ fn barrier_plane(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgr
         let segment=trail_segment(index);let p=trail_point(segment,index);if !valid(p){return;}
         if line.core.y!=0u {
             let base=line.core.x;let q=vec2<i32>(floor(vec2<f32>(p)+.5-bitcast<vec2<f32>>(vec2(second[base+6u],second[base+7u]))))-vec2<i32>(vec2(second[base],second[base+1u]));
-            let size=vec2(second[base+2u],second[base+3u]);let bytes=second[base+5u]==2u;
-            let count=select(8u,4u,bytes);let bits=select(4u,8u,bytes);var covered=false;
+            let size=vec2(second[base+2u],second[base+3u]);let format=second[base+5u];var covered=false;
             if all(q>=vec2<i32>(0)) && all(q<vec2<i32>(size)) {
-                let word=u32(q.y)*((size.x+count-1u)/count)+u32(q.x)/count;
-                covered=((second[base+8u+word]>>((u32(q.x)%count)*bits))&select(15u,255u,bytes))!=0u;
+                let uq=vec2<u32>(q);var slot=0u;
+                if format>=3u {slot=second[base+8u+selection_table_index(size,uq)];}
+                var word=0u;
+                if format<3u || slot!=0u {word=second[base+8u+selection_word_index(size,format,uq,slot)];}
+                covered=selection_decode_word(format,uq.x,slot,word)>0.;
             }
             if covered==(second[base+4u]!=0u) {return;}
         }

@@ -3910,7 +3910,7 @@ impl<'a> RootInventory<'a> {
         owners.extend(self.meshes.iter().map(|m|(3,Arc::as_ptr(m) as usize as u64)));
         for selection in &self.selections {
             match &selection.shape {
-                SelectionShape::Pixels(p)=>{owners.insert((6,p.words().as_ptr() as usize as u64));},
+                SelectionShape::Pixels(p)=>{p.history_owners(&mut |ptr, _| { owners.insert((6, ptr as u64)); });},
                 SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _)=>owners.extend(paths.iter().map(|p|(7,p.as_ptr() as usize as u64))),
             }
         }
@@ -4302,6 +4302,9 @@ impl Editor {
     pub fn perform(&mut self, edit: Edit) -> Result<(), DocumentError> {
         self.perform_with_history_budget(edit, self.document.memory.history_bytes())
     }
+    pub fn perform_changed(&mut self, edit: Edit) -> Result<(), DocumentError> {
+        self.perform_with_history_budget_inner(edit, self.document.memory.history_bytes(), true)
+    }
     pub fn perform_reserved(&mut self, edit: Edit, reservation: MemoryReservation) -> Result<(), DocumentError> {
         if !reservation.active() { return self.perform(edit); }
         self.document.memory.reservation = Some(reservation);
@@ -4376,13 +4379,21 @@ impl Editor {
         edit: Edit,
         budget: usize,
     ) -> Result<(), DocumentError> {
+        self.perform_with_history_budget_inner(edit, budget, false)
+    }
+    fn perform_with_history_budget_inner(
+        &mut self,
+        edit: Edit,
+        budget: usize,
+        known_changed: bool,
+    ) -> Result<(), DocumentError> {
         fn empty(e: &Edit) -> bool {
             matches!(e,Edit::Batch(es) if es.iter().all(empty))
         }
         if empty(&edit) {
             return Ok(());
         }
-        if edit.navigation(&self.document) {
+        if !known_changed && edit.navigation(&self.document) {
             self.document.apply(edit)?;
             return Ok(());
         }

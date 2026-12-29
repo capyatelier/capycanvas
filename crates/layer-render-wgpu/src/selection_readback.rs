@@ -22,6 +22,19 @@ struct Captured {
     seals: Vec<layer_render::RegionSeal>,
     next:Option<[u32;2]>,
 }
+fn copy_words(bytes: &[u8], offset: usize, count: usize) -> std::sync::Arc<[u32]> {
+    let source = &bytes[offset..offset + count * 4];
+    let mut words = std::sync::Arc::<[u32]>::new_uninit_slice(count);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            source.as_ptr(),
+            std::sync::Arc::get_mut(&mut words).unwrap().as_mut_ptr().cast::<u8>(),
+            source.len(),
+        );
+        words.assume_init()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_coverage(bytes:&[u8],extent:[u32;2],byte_coverage:bool,coverage_size:u64,underfill_offset:Option<u64>,seal_records:usize,seed_offset:Option<u64>,next:bool,budget:&layer_core::MemoryBudget)->Result<Captured,GpuRasterError> {
     let read=|offset:usize|u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap());
@@ -29,24 +42,13 @@ fn read_coverage(bytes:&[u8],extent:[u32;2],byte_coverage:bool,coverage_size:u64
     let band_count=extent[0].div_ceil(8) as usize*extent[1] as usize;
     let words=count as u64+underfill_offset.map_or(0,|_|band_count as u64);
     let _admission=budget.admit_import(words.saturating_mul(4)).ok_or(GpuRasterError::StrokeMemory)?;
-    let copy_words=|offset:usize,count:usize| {
-        let source=&bytes[offset..offset+count*4];
-        let mut words=std::sync::Arc::<[u32]>::new_uninit_slice(count);
-        // SAFETY: the fresh, uniquely owned allocation has count
-        // u32 slots. Copy exactly that many initialized bytes;
-        // every u32 bit pattern is valid, in native byte order.
-        unsafe {
-            std::ptr::copy_nonoverlapping(source.as_ptr(),std::sync::Arc::get_mut(&mut words).unwrap().as_mut_ptr().cast::<u8>(),source.len());
-            words.assume_init()
-        }
-    };
     let bounds_at=|offset:usize|if read(offset+16)==0 {[0;4]}else{std::array::from_fn(|i|read(offset+i*4))};
     let bounds=bounds_at(coverage_size as usize);
-    let words=copy_words(32,count);
+    let words=copy_words(bytes,32,count);
     let pixels=if byte_coverage {layer_core::SelectionPixels::bytes(extent,bounds,words)}else{layer_core::SelectionPixels::new(extent,bounds,words)}
         .map_err(|error|GpuRasterError::MapFailed(error.to_string()))?;
     let underfill=underfill_offset.map(|offset|
-        layer_core::SelectionPixels::new(extent,bounds_at(offset as usize-32),copy_words(offset as usize,band_count))
+        layer_core::SelectionPixels::new(extent,bounds_at(offset as usize-32),copy_words(bytes,offset as usize,band_count))
             .map(std::sync::Arc::new).map_err(|error|GpuRasterError::MapFailed(error.to_string()))).transpose()?;
     let extra_start=underfill_offset.map_or(coverage_size as usize+32,|offset|offset as usize+band_count*4);
     let coord=|value:u32|[value&65535,value>>16];
@@ -82,4 +84,141 @@ pub(super) fn capture_selection<T:Send+'static>(
         });
         let _=tx.send(result);
     });
+}
+
+pub(super) struct PaintedPageCapture {
+    pub page_count: usize,
+    pub capture_size: u64,
+    pub extent: [u32; 2],
+    pub base: layer_core::SelectionPageBase,
+    pub before_pages: layer_core::SelectionPages,
+    pub unchanged: std::sync::Arc<layer_core::SelectionPixels>,
+    pub invert_before_pages: bool,
+    pub resolved_base: bool,
+    pub max_storage_binding: u64,
+    pub request_id: u64,
+}
+
+pub(super) struct RamWait {
+    pub capture: Box<PaintedPageCapture>,
+    pub seen: u64,
+    pub until: u64,
+}
+
+pub(super) enum MappedCapture {
+    Ready(layer_render::SelectionPaintResult),
+    NeedMemory(Box<PaintedPageCapture>, u64),
+    WaitRam(RamWait),
+}
+
+fn try_read_painted_pages(
+    bytes: &[u8],
+    capture: PaintedPageCapture,
+    budget: &layer_core::MemoryBudget,
+    brake_until: Option<u64>,
+    evict_first: bool,
+) -> Result<MappedCapture, GpuRasterError> {
+    let read = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let page_bytes = layer_core::SELECTION_PAGE_WORDS * 4;
+    let data_start = 32 + capture.page_count * 32;
+    let changed_indices: Vec<usize> = (0..capture.page_count).filter(|&i| read(32 + i * 32 + 16) & 1 != 0).collect();
+    if changed_indices.is_empty() {
+        return Ok(MappedCapture::Ready(layer_render::SelectionPaintResult {
+            request_id: capture.request_id, pixels: capture.unchanged, changed: false,
+        }));
+    }
+    let changed_coords: std::collections::BTreeSet<[u32; 2]> = if capture.invert_before_pages {
+        changed_indices.iter().map(|&i| [read(32 + i * 32 + 20), read(32 + i * 32 + 24)]).collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let resolved_bytes = if capture.resolved_base { (bytes.len() - capture.capture_size as usize) as u64 } else { 0 };
+    let extra_pages = if capture.invert_before_pages {
+        capture.before_pages.keys().filter(|coord| !changed_coords.contains(*coord)).count() as u64
+    } else {
+        0
+    } + changed_indices.len() as u64;
+    let needed = resolved_bytes.saturating_add(extra_pages.saturating_mul(page_bytes as u64));
+    let _admission = match budget.admit_import(needed) {
+        Some(ok) => ok,
+        None if evict_first => return Ok(MappedCapture::NeedMemory(Box::new(capture), needed)),
+        None => match budget.release_required_brake(brake_until) {
+            Some(seen) => match budget.admit_import(needed) {
+                Some(ok) => ok,
+                None => return Ok(MappedCapture::WaitRam(RamWait {
+                    capture: Box::new(capture), seen, until: brake_until.unwrap_or_else(|| seen.saturating_add(3)),
+                })),
+            },
+            None => return Err(GpuRasterError::StrokeMemory),
+        },
+    };
+    let PaintedPageCapture {
+        capture_size, extent, mut base, before_pages: mut pages,
+        invert_before_pages, resolved_base, max_storage_binding, request_id, ..
+    } = capture;
+    if resolved_base {
+        let word_count = extent[0].div_ceil(4) as usize * extent[1] as usize;
+        let resolved_pixels = std::sync::Arc::new(
+            layer_core::SelectionPixels::bytes_from_words(extent, copy_words(bytes, capture_size as usize, word_count))
+                .map_err(|error| GpuRasterError::MapFailed(error.to_string()))?,
+        );
+        base = layer_core::SelectionPageBase::Flat(resolved_pixels);
+    } else if invert_before_pages {
+        let mut inverted = layer_core::SelectionPages::new();
+        for (coord, (words, _)) in pages {
+            if changed_coords.contains(&coord) { continue; }
+            let (comp, bounds) = layer_core::SelectionPixels::complement_page_words(extent, coord, &words);
+            if !base.page_bytes_equal(extent, coord, &comp) { inverted.insert(coord, (comp, bounds)); }
+        }
+        pages = inverted;
+    }
+    for i in changed_indices {
+        let at = 32 + i * 32;
+        let (flags, coord) = (read(at + 16), [read(at + 20), read(at + 24)]);
+        let bounds = if flags & 2 != 0 { [read(at), read(at + 4), read(at + 8), read(at + 12)] } else { [0; 4] };
+        let words = copy_words(bytes, data_start + i * page_bytes, layer_core::SELECTION_PAGE_WORDS);
+        let matches_base = match &base {
+            layer_core::SelectionPageBase::Uniform(0 | 255) => flags & 4 == 0,
+            _ => base.page_bytes_equal(extent, coord, &words),
+        };
+        if matches_base { pages.remove(&coord); } else { pages.insert(coord, (words, bounds)); }
+    }
+    let pixels = layer_core::SelectionPixels::from_pages(extent, base, pages)
+        .map_err(|error| GpuRasterError::MapFailed(error.to_string()))?;
+    if pixels.gpu_buffer_bytes() > max_storage_binding {
+        return Err(GpuRasterError::StrokeMemory);
+    }
+    Ok(MappedCapture::Ready(layer_render::SelectionPaintResult { request_id, pixels: std::sync::Arc::new(pixels), changed: true }))
+}
+
+pub(super) fn read_mapped_pages(
+    buffer: &wgpu::Buffer,
+    size: u64,
+    capture: PaintedPageCapture,
+    budget: &layer_core::MemoryBudget,
+    brake_until: Option<u64>,
+    evict_first: bool,
+) -> Result<MappedCapture, GpuRasterError> {
+    #[cfg(test)]
+    crate::test_support::PassCounts { selection_readback_maps: 1, ..Default::default() }.record();
+    let result = buffer.slice(..size).get_mapped_range()
+        .map_err(|e| GpuRasterError::MapFailed(e.to_string()))
+        .and_then(|data| try_read_painted_pages(&data, capture, budget, brake_until, evict_first));
+    if !matches!(result, Ok(MappedCapture::WaitRam(_) | MappedCapture::NeedMemory(..))) { buffer.unmap(); }
+    result
+}
+
+pub(super) fn capture_painted_pages(
+    device: &crate::PipelineDevice,
+    budget: layer_core::MemoryBudget,
+    buffer: &wgpu::Buffer,
+    size: u64,
+    capture: PaintedPageCapture,
+    tx: mpsc::Sender<Result<MappedCapture, GpuRasterError>>,
+) {
+    crate::raster::map_async_with(
+        device, None, buffer, size,
+        move |ready| read_mapped_pages(ready, size, capture, &budget, None, true),
+        move |result| { let _ = tx.send(result); },
+    );
 }

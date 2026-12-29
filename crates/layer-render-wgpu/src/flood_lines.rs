@@ -101,7 +101,7 @@ impl Lines {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label:Some("region line stages"),bind_group_layouts:&[Some(&layout)],immediate_size:0,
         });
-        let shader=Deferred::wgsl(device,"region line stages",compose_wgsl(&[&working_color::shader(device),include_str!("region_lines.wgsl")]));
+        let shader=Deferred::wgsl(device,"region line stages",compose_wgsl(&[&working_color::shader(device),selection_clip::addressing_wgsl(),include_str!("region_lines.wgsl")]));
         let pipelines=STAGES.into_iter().map(|entry|(entry,Deferred::compute(device,entry,&pipeline_layout,&shader,entry))).collect();
         let colour_layout=crate::bindings::layout(device,"area colours",&[
             crate::bindings::buffer(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Uniform,false,wgpu::BufferSize::new(PARAMS)),
@@ -755,7 +755,7 @@ mod tests {
     #[test]
     fn region_line_function_arrays_fit_small_gpu_stacks() {
         let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let source=compose_wgsl(&[&working_color::shader(&r.device),include_str!("region_lines.wgsl")]);
+        let source=compose_wgsl(&[&working_color::shader(&r.device),selection_clip::addressing_wgsl(),include_str!("region_lines.wgsl")]);
         let module=naga::front::wgsl::parse_str(&source).unwrap();
         let mut sizes=naga::proc::Layouter::default();sizes.update(module.to_ctx()).unwrap();
         let functions=module.functions.iter().map(|(_,function)|function).chain(module.entry_points.iter().map(|entry|&entry.function));

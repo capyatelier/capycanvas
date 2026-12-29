@@ -26,10 +26,8 @@ pub trait SelectionResourceReader {
 pub(crate) fn validate_selection_metadata(selection: &Selection) -> Result<(), String> {
     if selection.affine.inverse().is_none() { return Err("Invalid selection transform".into()); }
     if let SelectionShape::Pixels(pixels) = &selection.shape {
-        let extent = pixels.extent(); let [x0, y0, x1, y1] = pixels.bounds();
-        if extent.contains(&0) || extent.iter().any(|v| *v > crate::MAX_EXTENT)
-            || x0 > x1 || y0 > y1 || x1 > extent[0] || y1 > extent[1]
-            || u64::from(extent[0].div_ceil(pixels.pixels_per_word())) * u64::from(extent[1]) != pixels.words().len() as u64 {
+        let extent = pixels.extent();
+        if extent.iter().any(|v| *v > crate::MAX_EXTENT) || pixels.validate().is_err() {
             return Err("Invalid selection descriptor".into());
         }
         Ok(())

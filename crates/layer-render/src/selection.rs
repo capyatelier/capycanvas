@@ -10,6 +10,37 @@ pub enum SelectionPaintMode {
     Gray,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintSettle {
+    pub source: crate::RegionSource,
+    pub marks: Arc<[u8]>,
+    pub antialias: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintArea {
+    pub region: [u32; 4],
+    pub side: u32,
+    pub cells: Arc<[f32]>,
+    pub settle: Option<PaintSettle>,
+}
+impl PaintArea {
+    pub fn grid(&self) -> [u32; 2] {
+        crate::small_shape(self.region[2], self.region[3], (self.side / 4).max(1))
+    }
+    pub fn is_valid(&self) -> bool {
+        let [_, _, rw, rh] = self.region;
+        if rw == 0 || rh == 0 || rw > 65535 || rh > 65535 || self.side < 16 || !self.side.is_multiple_of(16) {
+            return false;
+        }
+        let [vw, vh] = self.grid();
+        let expected = (vw as usize).checked_mul(vh as usize);
+        expected == Some(self.cells.len())
+            && self.cells.iter().all(|v| v.is_finite())
+            && self.settle.as_ref().is_none_or(|s| s.marks.len() == self.cells.len())
+    }
+}
+
 /// Repeated updates with the same ID accumulate one gesture. Finish captures a
 /// single immutable result; cancellation drops provisional coverage. The caller
 /// drains that result before starting a gesture based on the resulting selection.
@@ -23,10 +54,9 @@ pub struct SelectionPaint {
     pub style: DabStyle,
     pub gradient: Option<SelectionGradient>,
     pub dabs: Vec<Dab>,
-    /// Enclosed Selection Brush area or an explicitly filled mask region.
     pub enclosed: Option<Arc<Selection>>,
+    pub area: Option<Arc<PaintArea>>,
     pub finish: bool,
-    /// Replace an already displayed provisional footprint (final end taper).
     pub restart: bool,
 }
 #[derive(Clone, Debug)]
@@ -44,6 +74,8 @@ impl SelectionPaint {
             .all(|v| v.is_finite() && (0. ..=1.).contains(&v))
             && self.before.validate().is_ok()
             && self.enclosed.as_ref().is_none_or(|s| s.validate().is_ok())
+            && self.area.as_ref().is_none_or(|a| a.is_valid() && (a.settle.is_none() || self.finish))
+            && !(self.area.is_some() && self.enclosed.is_some())
             && self.gradient.as_ref().is_none_or(|g| {
                 [g.start.x, g.start.y, g.end.x, g.end.y]
                     .into_iter()

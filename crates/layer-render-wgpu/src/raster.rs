@@ -382,6 +382,27 @@ fn cause_of(loss:&crate::pipeline_device::DeviceLoss,cause:String)->RasterFailur
     if loss.error().is_some() {RasterFailure::Stopped(cause)} else {RasterFailure::Failed(cause)}
 }
 
+pub(crate) fn map_async_with<T: 'static>(
+    device: &PipelineDevice,
+    encoder: Option<&wgpu::CommandEncoder>,
+    buffer: &wgpu::Buffer,
+    size: wgpu::BufferAddress,
+    parse: impl FnOnce(&wgpu::Buffer) -> Result<T, GpuRasterError> + Send + 'static,
+    reply: impl FnOnce(Result<T, GpuRasterError>) + Send + 'static,
+) {
+    let ready = buffer.clone();
+    let reply = Reply(Some(reply), std::marker::PhantomData);
+    let mapped = move |result: Result<(), wgpu::BufferAsyncError>| {
+        reply.send(result.map_err(|e| GpuRasterError::MapFailed(e.to_string())).and_then(|()| parse(&ready)));
+    };
+    #[cfg(not(target_arch="wasm32"))]
+    let mapped = device.callback(mapped);
+    #[cfg(target_arch="wasm32")]
+    let mapped = move |result| { mapped(result); crate::pipeline_device::post_completion(); };
+    if let Some(encoder) = encoder { encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Read, ..size, mapped); }
+    else { buffer.slice(..size).map_async(wgpu::MapMode::Read, mapped); device.request_poll(); }
+}
+
 /// Maps the first `size` bytes, parses them and unmaps before replying, so a
 /// persistent staging buffer stays reusable after a failed mapped-range access.
 pub(crate) fn map_then<T: 'static>(
@@ -392,27 +413,13 @@ pub(crate) fn map_then<T: 'static>(
     parse: impl FnOnce(&[u8]) -> Result<T, GpuRasterError> + Send + 'static,
     reply: impl FnOnce(Result<T, GpuRasterError>) + Send + 'static,
 ) {
-    let ready = buffer.clone();
-    let reply = Reply(Some(reply), std::marker::PhantomData);
-    let mapped = move |result:Result<(),wgpu::BufferAsyncError>| {
-        let parsed = result
+    map_async_with(device, encoder, buffer, size, move |ready| {
+        let parsed = ready.slice(..size).get_mapped_range()
             .map_err(|e| GpuRasterError::MapFailed(e.to_string()))
-            .and_then(|()| {
-                let data = ready
-                    .slice(..size)
-                    .get_mapped_range()
-                    .map_err(|e| GpuRasterError::MapFailed(e.to_string()))?;
-                parse(&data)
-            });
+            .and_then(|data| parse(&data));
         ready.unmap();
-        reply.send(parsed);
-    };
-    #[cfg(not(target_arch="wasm32"))]
-    let mapped=device.callback(mapped);
-    #[cfg(target_arch="wasm32")]
-    let mapped=move |result| {mapped(result);crate::pipeline_device::post_completion();};
-    if let Some(encoder)=encoder {encoder.map_buffer_on_submit(buffer,wgpu::MapMode::Read,..size,mapped);}
-    else {buffer.slice(..size).map_async(wgpu::MapMode::Read,mapped);device.request_poll();}
+        parsed
+    }, reply);
 }
 
 struct Reply<T,F:FnOnce(Result<T,GpuRasterError>)>(Option<F>,std::marker::PhantomData<fn(T)>);

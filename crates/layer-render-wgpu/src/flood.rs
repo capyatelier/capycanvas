@@ -24,10 +24,10 @@ pub(super) struct Flood {
     trail:Option<([u32;2],wgpu::Buffer)>,
     unlabeled: wgpu::Buffer,
 }
-const STAGES: [&str; 14] = ["initialize", "merge", "mark_exterior", "export_border", "seam_merge", "propagate_flags", "resolve_seed", "component_mask", "finish_attempt", "restore_components", "pack", "area_tokens", "mark_touched", "marked_mask"];
+const STAGES: [&str; 12] = ["initialize", "merge", "mark_exterior", "export_border", "seam_merge", "propagate_flags", "resolve_seed", "component_mask", "finish_attempt", "restore_components", "pack", "area_tokens"];
 fn stages(enclosed: bool, contiguous: bool) -> impl Iterator<Item = &'static str> {
     STAGES.into_iter().filter(move |entry| match *entry {
-        "area_tokens" | "mark_touched" | "marked_mask" => false,
+        "area_tokens" => false,
         "resolve_seed" | "finish_attempt" => contiguous && !enclosed,
         "restore_components"=>enclosed,
         _=>true,
@@ -103,15 +103,6 @@ pub(super) struct Areas {
     pub windows:Vec<(u32,[u32;4])>,
     labels:Labels,
 }
-enum MarkedPhase {
-    Label(usize),
-    Join,
-    Replay(usize),
-}
-pub(crate) struct MarkedAreas {
-    areas: Areas,
-    phase: MarkedPhase,
-}
 /// Word offsets of the label storage: window parents or a bit plane, border
 /// slots, exterior flags, window marks and the seed.
 #[derive(Clone, Copy)]
@@ -153,9 +144,6 @@ fn perimeter([w, h]: [u32; 2]) -> u64 {
 pub(super) fn fits(extent: [u32; 2], limits: &wgpu::Limits) -> bool {
     !extent.contains(&0) && Labels::new(extent, limits).is_some()
         && lines::fits(extent,limits)
-}
-pub(crate) fn labels_bytes(extent: [u32; 2], limits: &wgpu::Limits) -> Option<u64> {
-    Labels::new(extent, limits).map(|labels| labels.words * 4)
 }
 impl Flood {
     pub fn storage_bytes(&self) -> u64 {
@@ -259,11 +247,6 @@ impl Flood {
     pub fn area_pipelines(&self)->impl Iterator<Item=&Deferred<wgpu::ComputePipeline>> {
         self.lines.area_pipelines().chain(["initialize","merge","mark_exterior","export_border","seam_merge","propagate_flags","area_tokens"].map(|entry|&self.pipelines[entry]))
     }
-    pub fn marked_area_pipelines(&self) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        ["initialize", "merge", "mark_touched", "export_border", "seam_merge", "propagate_flags", "marked_mask"]
-            .map(|entry| &self.pipelines[entry])
-            .into_iter()
-    }
     pub fn prepare_areas(&self,compiler:&compile::Scope,priority:startup::Class)->bool {
         self.lines.prepare_cache(compiler,priority) & compiler.require(self.area_pipelines(),priority)
     }
@@ -307,51 +290,6 @@ impl Flood {
         let labels=areas.labels;
         encoder.clear_buffer(self.labels.as_ref().unwrap(),labels.marks*4,Some((labels.seed-labels.marks)*4));
         self.area_stages(input,encoder,areas,at,output,tokens,&["initialize","merge","mark_exterior","area_tokens"]);
-    }
-    pub fn step_marked_areas(
-        &mut self,
-        device: &PipelineDevice,
-        encoder: &mut crate::submission::CommandEncoder,
-        extent: [u32; 2],
-        mask: &wgpu::Buffer,
-        state: &mut Option<MarkedAreas>,
-    ) -> Result<bool, GpuRasterError> {
-        if state.is_none() {
-            *state = Some(MarkedAreas {
-                areas: self.prepare_area_labels(device, encoder, extent)?,
-                phase: MarkedPhase::Label(0),
-            });
-        }
-        let job = state.as_mut().unwrap();
-        let labels = job.areas.labels;
-        let single = job.areas.windows.len() == 1;
-        match job.phase {
-            MarkedPhase::Label(at) => {
-                encoder.clear_buffer(self.labels.as_ref().unwrap(), labels.marks * 4, Some((labels.seed - labels.marks) * 4));
-                if single {
-                    self.area_stages_with((device, mask), encoder, &job.areas, 0, ([0; 4], &self.unused_output), &["initialize", "merge", "mark_touched", "marked_mask"]);
-                    return Ok(true);
-                }
-                self.area_stages_with((device, mask), encoder, &job.areas, at, ([0; 4], &self.unused_output), &["initialize", "merge", "mark_touched", "export_border"]);
-                job.phase = if at + 1 < job.areas.windows.len() { MarkedPhase::Label(at + 1) } else { MarkedPhase::Join };
-                Ok(false)
-            }
-            MarkedPhase::Join => {
-                self.area_stages_with((device, mask), encoder, &job.areas, 0, ([0; 4], &self.unused_output), &["seam_merge", "propagate_flags"]);
-                job.phase = MarkedPhase::Replay(0);
-                Ok(false)
-            }
-            MarkedPhase::Replay(at) => {
-                encoder.clear_buffer(self.labels.as_ref().unwrap(), labels.marks * 4, Some((labels.seed - labels.marks) * 4));
-                self.area_stages_with((device, mask), encoder, &job.areas, at, ([0; 4], &self.unused_output), &["initialize", "merge", "mark_touched", "marked_mask"]);
-                if at + 1 < job.areas.windows.len() {
-                    job.phase = MarkedPhase::Replay(at + 1);
-                    Ok(false)
-                } else {
-                    Ok(true)
-                }
-            }
-        }
     }
     #[allow(clippy::too_many_arguments)]
     fn area_stages(&self,input:&Input<'_>,encoder:&mut crate::submission::CommandEncoder,areas:&Areas,at:usize,output:[u32;4],tokens:&wgpu::Buffer,entries:&[&str]) {

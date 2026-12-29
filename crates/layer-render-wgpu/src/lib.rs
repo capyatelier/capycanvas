@@ -1165,6 +1165,7 @@ pub struct WgpuRasterizer {
     live_edit_outcomes: std::collections::VecDeque<layer_render::LiveEditOutcome>,
     selection_clip: selection_clip::SelectionClip,
     display_selection: Option<(layer_core::Selection, wgpu::Buffer)>,
+    collected_display_previous: Option<Option<(layer_core::Selection, wgpu::Buffer)>>,
     pending_display_selection: Option<(layer_core::Selection,frame_demand::UnitWait)>,
     held_frame: Option<frame_demand::UnitWait>,
     /// Counts replacements of the displayed selection; the latest one
@@ -1334,12 +1335,7 @@ pub struct WgpuRasterizer {
     retouch: Option<Box<retouch_sources::RetouchSources>>,
     liquify: Option<Box<liquify::Liquify>>,
     liquify_sources: Option<liquify_sources::LiquifySources>,
-    object_reading: Option<object_network::Runner>,
-    object_reading_prepared: Option<layer_render::RegionSource>,
-    outline_map_wish: Option<layer_render::OutlineMapWish>,
-    outline_map_job: Option<object_network::OutlineJob>,
-    outline_map_ready: Option<layer_render::OutlineMap>,
-    outline_map_reservation: std::sync::Weak<()>,
+    network_work: object_network::NetworkWork,
     watercolor_layout: bindings::Layout,
     style_buffer: wgpu::Buffer,
     style_bind_group: wgpu::BindGroup,
@@ -1593,6 +1589,7 @@ impl WgpuRasterizer {
             stamp: Box::new(stamp::StampEngine::new(&scene_tiers.display)),
             selection_clip,
             display_selection: None,
+            collected_display_previous: None,
             pending_display_selection: None,
             held_frame: None,
             display_selection_revision: 0,
@@ -1769,12 +1766,7 @@ impl WgpuRasterizer {
             retouch: None,
             liquify: None,
             liquify_sources: None,
-            object_reading: None,
-            object_reading_prepared: None,
-            outline_map_wish: None,
-            outline_map_job: None,
-            outline_map_ready: None,
-            outline_map_reservation: std::sync::Weak::new(),
+            network_work: object_network::NetworkWork::default(),
             watercolor_layout,
             style_buffer,
             style_bind_group,
@@ -3569,11 +3561,21 @@ impl WgpuRasterizer {
 }
 
 impl WgpuRasterizer {
+    pub(crate) fn presented_selection(&self) -> Option<(layer_core::Affine, bool, &wgpu::Buffer)> {
+        if let Some(active) = self.selection_painter.as_ref().and_then(|p| p.active.as_ref()) {
+            return Some((layer_core::Affine::IDENTITY, !active.before_resolved && active.before_selection.inverted, &active.before_buffer));
+        }
+        self.display_selection.as_ref().map(|(s, b)| {
+            let affine = if matches!(s.shape, layer_core::SelectionShape::Pixels(_)) { s.affine } else { layer_core::Affine::IDENTITY };
+            (affine, s.inverted, b)
+        })
+    }
     fn replace_display_selection(
         &mut self,
         selection: Option<&layer_core::Selection>,
     ) -> Result<(), GpuRasterError> {
         self.pending_display_selection = None;
+        self.collected_display_previous = None;
         if let Some(selection) = selection
             && let layer_core::SelectionShape::Pixels(pixels) = &selection.shape
         {
@@ -3582,10 +3584,10 @@ impl WgpuRasterizer {
                     "Invalid selection transform",
                 ));
             }
-            if let Some((old, _)) = self.display_selection.as_mut().filter(|(old, _)| old.shape == selection.shape) {
+            if let Some((old, _)) = self.display_selection.as_mut().filter(|(old, _)| old.shape_version().identity() == selection.shape_version().identity()) {
                 old.clone_from(selection);
             } else {
-                if 32 + pixels.words().len() as u64 * 4
+                if pixels.gpu_buffer_bytes()
                     > self.device.limits().max_storage_buffer_binding_size
                 {
                     return Err(GpuRasterError::SizeOverflow);
@@ -3594,7 +3596,7 @@ impl WgpuRasterizer {
                 self.display_selection = Some((selection.clone(), buffer));
             }
         } else if let Some(selection) = selection.filter(|_| self.selection_overlay.is_some_and(|o|o.active)) {
-            if self.display_selection.as_ref().is_none_or(|(old,_)| old != selection) {
+            if self.display_selection.as_ref().is_none_or(|(old,_)| old.content_version().identity() != selection.content_version().identity()) {
                 self.compilation.check()?;
                 if !self.compilation.require(self.selection_clip.pipelines().into_iter().take(2), startup::BRUSH) {
                     let needs=compile::Needs {compute:self.selection_clip.pipelines().into_iter().take(2).cloned().collect(),..Default::default()};
@@ -3877,7 +3879,7 @@ impl WgpuRasterizer {
         self.stamp.cancel_all();
         self.stamp.force_reclaim_all();
         self.stamp_reservation = None;
-        self.outline_map_device_lost();
+        self.network_work_device_lost();
         self.device.post_completion();
     }
     fn gpu_results_pending(&self) -> bool { self.frame_results_pending() || self.thumbnails_pending() }
@@ -3888,8 +3890,7 @@ impl WgpuRasterizer {
     fn frame_results_pending(&self) -> bool {
         self.wash_work.is_some() || self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             || self.color_sample_pending() || self.selection_paint_pending() || self.region_pending()
-            || self.object_reading_in_flight()
-            || self.outline_map_in_flight()
+            || self.network_work_in_flight()
             || self.filter_previews_pending() || self.effect_validation_pending() || self.brush_stamp_pending() || self.fill_preview_in_flight()
             || self.scene.as_deref().is_some_and(scene::Scene::objects_in_flight)
     }
@@ -4414,9 +4415,11 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn prepare_liquify(&mut self, targets: Vec<SourceTarget>) { self.select_liquify_targets(targets); }
     fn prepare_regions(&mut self,regions:Option<&layer_render::RegionPreparation>) {self.prepare_region_cache(regions);}
-    fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) { self.set_object_reading_source(source); }
     fn prepare_outline_map(&mut self, wish: Option<&layer_render::OutlineMapWish>) { self.set_outline_map_wish(wish); }
     fn take_outline_map(&mut self) -> Option<layer_render::OutlineMap> { self.take_outline_map_ready() }
+    fn warm_looks(&mut self) { self.warm_look_pipelines(); }
+    fn prepare_look(&mut self, request: Option<&layer_render::LookRequest>) { self.set_look_request(request); }
+    fn take_look(&mut self) -> Option<layer_render::Look> { self.take_look_ready() }
     fn take_retouch_miss(&mut self) -> Option<StrokeId> {
         self.retouch.as_mut()?.take_miss()
     }
@@ -4487,11 +4490,12 @@ impl CanvasRenderer for WgpuRasterizer {
         &mut self,
         selection: Option<&layer_core::Selection>,
     ) -> Result<(), Self::Error> {
-        if self.selection_painter.as_ref().is_some_and(|p| p.active.is_some()) { return Ok(()); }
         let before = self.display_selection.as_ref().map(|(s, _)| s.clone());
         let result = self.replace_display_selection(selection);
         let after = self.display_selection.as_ref().map(|(s, _)| s);
-        if before.as_ref() != after {
+        if before.as_ref().map(|s| s.content_version().identity())
+            != after.map(|s| s.content_version().identity())
+        {
             self.display_selection_damage = outline_damage(before.as_ref(), after, self.document_extent);
             self.display_selection_revision = self.display_selection_revision.wrapping_add(1);
         }
@@ -4500,10 +4504,18 @@ impl CanvasRenderer for WgpuRasterizer {
     fn paint_selection(&mut self, update: &layer_render::SelectionPaint) -> Result<bool,Self::Error> { self.update_selection_paint(update) }
     fn take_selection_paint(&mut self) -> Option<Result<layer_render::SelectionPaintResult,Self::Error>> { self.poll_selection_paint() }
     fn cancel_selection_paint(&mut self) {
-        let had = self.selection_painter.is_some() || self.display_selection.is_some();
+        let active_id = self.selection_painter.as_ref().and_then(|p| p.active.as_ref().map(|a| a.id));
+        let had = self.selection_painter.as_ref().is_some_and(|p| p.active.is_some() || p.pending.is_some());
+        if let Some(selection_paint::PendingCapture::WaitingRam(readback, ..)) = self.selection_painter.as_ref().and_then(|p| p.pending.as_ref()) {
+            readback.unmap();
+        }
         self.selection_painter = None;
-        self.display_selection = None;
-        self.pending_display_selection = None;
+        if let Some(id) = active_id { self.end_snap_stroke_eval(id); }
+        if let Some(previous) = self.collected_display_previous.take() {
+            self.display_selection = previous;
+            self.display_selection_damage = PixelRect::full(self.document_extent);
+            self.display_selection_revision = self.display_selection_revision.wrapping_add(1);
+        }
         if had {
             self.selection_paint_revision = self.selection_paint_revision.wrapping_add(1);
             self.selection_paint_damage = PixelRect::full(self.document_extent);
@@ -6424,7 +6436,7 @@ impl WgpuRasterizer {
         test_support::observe_submitted_artwork(FramePacket {dab_batches:original_batches,..packet}, artwork_revision_before, self.artwork_revision);
         self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
-        self.prefetch_object_reading(busy_interactive)?;
+        self.step_look()?;
         self.prefetch_outline_map(busy_interactive)?;
         self.compose_ink(changed);
         self.preview_producer = if reuse_preview {preview_producer}else {Some(publication)}.filter(|_| preview_retained);

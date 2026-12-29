@@ -16,31 +16,26 @@ fn packed_sel_at(x: i32, y: i32) -> f32 {
     let ry = i32(in0[1]);
     let rw = i32(in0[2]);
     let rh = i32(in0[3]);
-    let inv = in0[4] != 0u;
+    let inv = (in0[4] != 0u) != ((p.aux.w & 1u) != 0u);
     let fmt = in0[5];
     if fmt == 0u {
         return 0.0;
     }
-    let ox = bitcast<f32>(in0[6]);
-    let oy = bitcast<f32>(in0[7]);
+    let ox = select(bitcast<f32>(in0[6]), p.values.x, (p.aux.w & 2u) != 0u);
+    let oy = select(bitcast<f32>(in0[7]), p.values.y, (p.aux.w & 2u) != 0u);
     let qx = i32(floor((f32(x) + 0.5) - ox)) - rx;
     let qy = i32(floor((f32(y) + 0.5) - oy)) - ry;
     var val = 0.0;
     if qx >= 0 && qy >= 0 && qx < rw && qy < rh {
-        let is_byte = fmt == 2u;
-        let per = select(8u, 4u, is_byte);
-        let row_w = (u32(rw) + per - 1u) / per;
-        let word = in0[8u + (u32(qy) * row_w) + (u32(qx) / per)];
-        let shift = (u32(qx) % per) * select(4u, 8u, is_byte);
-        let mask = select(15u, 255u, is_byte);
-        val = f32((word >> shift) & mask) / select(4.0, 255.0, is_byte);
+        let size = vec2<u32>(u32(rw), u32(rh));
+        let uq = vec2<u32>(u32(qx), u32(qy));
+        var slot = 0u;
+        if fmt >= 3u { slot = in0[8u + selection_table_index(size, uq)]; }
+        var word = 0u;
+        if fmt < 3u || slot != 0u { word = in0[8u + selection_word_index(size, fmt, uq, slot)]; }
+        val = selection_decode_word(fmt, uq.x, slot, word);
     }
     return select(val, 1.0 - val, inv);
-}
-
-fn bit_in0(plane: u32, stride: u32, x: u32, y: u32) -> bool {
-    let w = in0[plane + (y * stride) + (x >> 5u)];
-    return ((w >> (x & 31u)) & 1u) != 0u;
 }
 
 fn bit_in1(plane: u32, stride: u32, x: u32, y: u32) -> bool {
@@ -48,7 +43,7 @@ fn bit_in1(plane: u32, stride: u32, x: u32, y: u32) -> bool {
     return ((w >> (x & 31u)) & 1u) != 0u;
 }
 
-fn area_average(dx: u32, dy: u32, w: u32, h: u32, dw: u32, dh: u32, stride: u32, plane: u32, mode: u32) -> vec2<f32> {
+fn area_average_sel(dx: u32, dy: u32, w: u32, h: u32, dw: u32, dh: u32, rx: u32, ry: u32) -> f32 {
     let sx0 = f32(dx) * (f32(w) / f32(dw));
     let sx1 = f32(dx + 1u) * (f32(w) / f32(dw));
     let sy0 = f32(dy) * (f32(h) / f32(dh));
@@ -58,30 +53,18 @@ fn area_average(dx: u32, dy: u32, w: u32, h: u32, dw: u32, dh: u32, stride: u32,
     let iy_lo = u32(floor(sy0));
     let iy_hi = min(u32(ceil(sy1)), h);
     var s0 = 0.0;
-    var s1 = 0.0;
     var sw = 0.0;
     for (var iy = iy_lo; iy < iy_hi; iy = iy + 1u) {
         let wy = min(f32(iy + 1u), sy1) - max(f32(iy), sy0);
         for (var ix = ix_lo; ix < ix_hi; ix = ix + 1u) {
             let wt = max((min(f32(ix + 1u), sx1) - max(f32(ix), sx0)) * wy, 0.0);
-            if wt <= 0.0 {
-                continue;
+            if wt > 0.0 {
+                s0 = s0 + (packed_sel_at(i32(ix + rx), i32(iy + ry)) * wt);
+                sw = sw + wt;
             }
-            if mode == 0u {
-                if bit_in0(0u, stride, ix, iy) {
-                    s0 = s0 + wt;
-                }
-                if bit_in0(plane, stride, ix, iy) {
-                    s1 = s1 + wt;
-                }
-            } else {
-                s0 = s0 + (packed_sel_at(i32(ix), i32(iy)) * wt);
-            }
-            sw = sw + wt;
         }
     }
-    let inv = 1.0 / max(sw, 1e-6);
-    return vec2<f32>(s0 * inv, s1 * inv);
+    return s0 / max(sw, 1e-6);
 }
 
 fn valid_word_mask(w: u32, wx: u32) -> u32 {
@@ -244,86 +227,6 @@ fn finalize_small_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn apply_stroke_bits(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = p.size.x;
-    let h = p.size.y;
-    let stride = p.size.z;
-    let plane = p.size.w;
-    let adding = p.aux.x != 0u;
-    let write_stroke = p.aux.y != 0u;
-    let stroke_plane = p.aux.z;
-    let wx = gid.x;
-    let y = gid.y;
-    if wx >= stride || y >= h {
-        return;
-    }
-    let x0 = wx * 32u;
-    var bits = 0u;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-        let x = x0 + i;
-        if x >= w {
-            break;
-        }
-        if packed_sel_at(i32(x), i32(y)) > 0.5 {
-            bits = bits | (1u << i);
-        }
-    }
-    let idx = (y * stride) + wx;
-    if adding {
-        out0[idx] = out0[idx] | bits;
-        out0[plane + idx] = out0[plane + idx] & (~bits);
-    } else {
-        out0[idx] = out0[idx] & (~bits);
-        out0[plane + idx] = out0[plane + idx] | bits;
-    }
-    if write_stroke {
-        out1[stroke_plane + idx] = bits;
-    }
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn pack_selection_bits(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = p.size.x;
-    let h = p.size.y;
-    let stride = p.size.z;
-    let dst_plane = p.size.w;
-    let wx = gid.x;
-    let y = gid.y;
-    if wx >= stride || y >= h {
-        return;
-    }
-    let x0 = wx * 32u;
-    var bits = 0u;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-        let x = x0 + i;
-        if x >= w {
-            break;
-        }
-        if packed_sel_at(i32(x), i32(y)) > 0.5 {
-            bits = bits | (1u << i);
-        }
-    }
-    out0[dst_plane + (y * stride) + wx] = bits;
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn shrink_marks(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dx = gid.x;
-    let dy = gid.y;
-    let side = p.aux.z;
-    if dx >= side || dy >= side {
-        return;
-    }
-    var avg = vec2<f32>(0.0);
-    if dx < p.aux.x && dy < p.aux.y {
-        avg = area_average(dx, dy, p.size.x, p.size.y, p.aux.x, p.aux.y, p.size.z, p.size.w, 0u);
-    }
-    let cell = (dy * side) + dx;
-    out0[cell * 2u] = bitcast<u32>(select(0.0, 1.0, avg.x > 0.3));
-    out0[(cell * 2u) + 1u] = bitcast<u32>(select(0.0, 1.0, avg.y > 0.3));
-}
-
-@compute @workgroup_size(8, 8, 1)
 fn shrink_previous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx = gid.x;
     let dy = gid.y;
@@ -333,126 +236,117 @@ fn shrink_previous(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var cov = 0.0;
     if dx < p.aux.x && dy < p.aux.y {
-        cov = area_average(dx, dy, p.size.x, p.size.y, p.aux.x, p.aux.y, 0u, 0u, 1u).x;
+        cov = area_average_sel(dx, dy, p.size.x, p.size.y, p.aux.x, p.aux.y, p.size.z, p.size.w);
     }
     out0[(dy * side) + dx] = bitcast<u32>(((cov * 2.0) - 1.0) * 8.0);
 }
 
-var<workgroup> bg_add: array<f32, 64>;
-var<workgroup> bg_sub: array<f32, 64>;
-var<workgroup> bg_hit: array<vec4<f32>, 64>;
-var<workgroup> bg_miss: array<vec4<f32>, 64>;
-var<workgroup> bg_area: array<vec4<f32>, 64>;
-
-@compute @workgroup_size(64, 1, 1)
-fn pick_best_guess(@builtin(local_invocation_index) lane: u32) {
-    let side = p.size.x;
-    let vw = p.size.y;
-    let vh = p.size.z;
-    let plane = side * side;
-    let total = vw * vh;
-    var s_add = 0.0;
-    var s_sub = 0.0;
-    var hit = vec4<f32>(0.0);
-    var miss = vec4<f32>(0.0);
-    var area = vec4<f32>(0.0);
-    for (var idx = lane; idx < total; idx = idx + 64u) {
-        let y = idx / vw;
-        let x = idx - (y * vw);
-        let cell = (y * side) + x;
-        let a = bitcast<f32>(in1[cell * 2u]);
-        let s = bitcast<f32>(in1[(cell * 2u) + 1u]);
-        s_add = s_add + a;
-        s_sub = s_sub + s;
-        let c = vec4<f32>(
-            select(0.0, 1.0, bitcast<f32>(in0[cell]) > 0.0),
-            select(0.0, 1.0, bitcast<f32>(in0[plane + cell]) > 0.0),
-            select(0.0, 1.0, bitcast<f32>(in0[(plane * 2u) + cell]) > 0.0),
-            select(0.0, 1.0, bitcast<f32>(in0[(plane * 3u) + cell]) > 0.0),
-        );
-        hit = hit + (c * a);
-        miss = miss + (c * s);
-        area = area + c;
+@compute @workgroup_size(8, 8, 1)
+fn upsample_area(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let vw = p.size.x;
+    let vh = p.size.y;
+    let ew = p.size.z;
+    let eh = p.size.w;
+    let stride = p.aux.x;
+    let wx = gid.x;
+    let dy = gid.y;
+    if wx >= stride || dy >= eh {
+        return;
     }
-    bg_add[lane] = s_add;
-    bg_sub[lane] = s_sub;
-    bg_hit[lane] = hit;
-    bg_miss[lane] = miss;
-    bg_area[lane] = area;
-    workgroupBarrier();
-    for (var step = 32u; step > 0u; step = step >> 1u) {
-        if lane < step {
-            bg_add[lane] = bg_add[lane] + bg_add[lane + step];
-            bg_sub[lane] = bg_sub[lane] + bg_sub[lane + step];
-            bg_hit[lane] = bg_hit[lane] + bg_hit[lane + step];
-            bg_miss[lane] = bg_miss[lane] + bg_miss[lane + step];
-            bg_area[lane] = bg_area[lane] + bg_area[lane + step];
+    let x0 = wx * 32u;
+    var chosen = 0u;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        let dx = x0 + i;
+        if dx >= ew {
+            break;
         }
-        workgroupBarrier();
-    }
-    if lane == 0u {
-        let denom_a = max(bg_add[0], 1.0);
-        let denom_s = max(bg_sub[0], 1.0);
-        let h_v = bg_hit[0];
-        let m_v = bg_miss[0];
-        let a_v = bg_area[0];
-        var best = 0u;
-        var best_score = -1e30;
-        for (var g = 0u; g < 4u; g = g + 1u) {
-            let rating = bitcast<f32>(out0[g]);
-            let score = (rating + (h_v[g] / denom_a)) - (m_v[g] / denom_s) + (0.04 * log2(max(a_v[g], 1.0)));
-            if score > best_score {
-                best_score = score;
-                best = g;
-            }
+        let g = sample_bilinear_in0(vw, vh, dx, dy, ew, eh);
+        out0[(dy * ew) + dx] = bitcast<u32>(0.075 * clamp(g, -6.0, 6.0));
+        if g > 0.0 {
+            chosen = chosen | (1u << i);
         }
-        out1[0] = best;
     }
+    out1[(dy * stride) + wx] = chosen;
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn upsample_guess(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let side = p.size.x;
-    let vw = p.size.y;
-    let vh = p.size.z;
-    let sw = p.aux.x;
-    let sh = p.aux.y;
-    let stride = p.aux.z;
+fn upsample_marks(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let vw = p.size.x;
+    let vh = p.size.y;
+    let ew = p.size.z;
+    let eh = p.size.w;
+    let stride = p.aux.x;
+    let plane = p.aux.y;
     let wx = gid.x;
     let dy = gid.y;
-    if wx >= stride || dy >= sh {
+    if wx >= stride || dy >= eh {
         return;
     }
-    let best = in1[0];
-    let plane = best * side * side;
-    let fy = ((f32(dy) + 0.5) * (f32(vh) / f32(sh))) - 0.5;
-    let iy = i32(floor(fy));
-    let ty = fy - f32(iy);
-    let y0 = u32(clamp(iy, 0, i32(vh) - 1));
-    let y1 = u32(clamp(iy + 1, 0, i32(vh) - 1));
-    let x0_base = wx * 32u;
-    var chosen_word = 0u;
+    let cy = min(u32(floor(((f32(dy) + 0.5) * f32(vh)) / f32(eh))), vh - 1u);
+    let x0 = wx * 32u;
+    var add_w = 0u;
+    var sub_w = 0u;
     for (var i = 0u; i < 32u; i = i + 1u) {
-        let dx = x0_base + i;
-        if dx >= sw {
+        let dx = x0 + i;
+        if dx >= ew {
             break;
         }
-        let fx = ((f32(dx) + 0.5) * (f32(vw) / f32(sw))) - 0.5;
-        let ix = i32(floor(fx));
-        let tx = fx - f32(ix);
-        let x0 = u32(clamp(ix, 0, i32(vw) - 1));
-        let x1 = u32(clamp(ix + 1, 0, i32(vw) - 1));
-        let v00 = bitcast<f32>(in0[plane + (y0 * side) + x0]);
-        let v10 = bitcast<f32>(in0[plane + (y0 * side) + x1]);
-        let v01 = bitcast<f32>(in0[plane + (y1 * side) + x0]);
-        let v11 = bitcast<f32>(in0[plane + (y1 * side) + x1]);
-        let g = mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
-        out0[(dy * sw) + dx] = bitcast<u32>(0.075 * clamp(g, -6.0, 6.0));
-        if g > 0.0 {
-            chosen_word = chosen_word | (1u << i);
+        let cx = min(u32(floor(((f32(dx) + 0.5) * f32(vw)) / f32(ew))), vw - 1u);
+        let ci = (cy * vw) + cx;
+        let m = (in0[ci >> 2u] >> ((ci & 3u) * 8u)) & 3u;
+        if (m & 1u) != 0u {
+            add_w = add_w | (1u << i);
+        }
+        if (m & 2u) != 0u {
+            sub_w = sub_w | (1u << i);
         }
     }
-    out1[(dy * stride) + wx] = chosen_word;
+    let idx = (dy * stride) + wx;
+    out0[idx] = add_w;
+    out0[plane + idx] = sub_w;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn edge_extract_coverage(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = p.size.x;
+    let h = p.size.y;
+    let tiles_w = p.size.z;
+    let stride = p.size.w;
+    let plane = p.aux.x;
+    let stride4 = p.aux.y;
+    let antialias = p.aux.z != 0u;
+    let w4 = gid.x;
+    let y = gid.y;
+    if w4 >= stride4 || y >= h {
+        return;
+    }
+    let x0 = w4 * 4u;
+    let ty_off = (y >> 4u) * tiles_w;
+    let ly = y & 15u;
+    var packed = 0u;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let x = x0 + i;
+        if x >= w {
+            break;
+        }
+        let entry = in0[ty_off + (x >> 4u)];
+        var val = 0.0;
+        if entry != 0u {
+            let slot = entry - 1u;
+            let p_idx = (ly * 16u) + (x & 15u);
+            val = bitcast<f32>(in1[(slot * 1024u) + (p_idx * 4u)]);
+        } else {
+            let idx = (y * stride) + (x >> 5u);
+            let bit = 1u << (x & 31u);
+            let on = ((out0[plane + idx] | (out0[idx] & out0[(plane * 2u) + idx])) & bit) != 0u;
+            val = select(0.0, 1.0, on);
+        }
+        if !antialias {
+            val = select(0.0, 1.0, val > 0.5);
+        }
+        packed = packed | (u32(round(clamp(val, 0.0, 1.0) * 255.0)) << (i * 8u));
+    }
+    out1[8u + (y * stride4) + w4] = packed;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -479,38 +373,6 @@ fn upsample_line_chosen(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     out0[(y * stride) + wx] = bits;
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn shrink_painted_coarse(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let sw = p.aux.x;
-    let sh = p.aux.y;
-    let dst_stride = p.aux.z;
-    let dst_plane = p.aux.w;
-    let wx = gid.x;
-    let dy = gid.y;
-    if wx >= dst_stride || dy >= sh {
-        return;
-    }
-    let x0_base = wx * 32u;
-    var add_word = 0u;
-    var sub_word = 0u;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-        let dx = x0_base + i;
-        if dx >= sw {
-            break;
-        }
-        let avg = area_average(dx, dy, p.size.x, p.size.y, sw, sh, p.size.z, p.size.w, 0u);
-        if avg.x > 0.5 {
-            add_word = add_word | (1u << i);
-        }
-        if avg.y > 0.5 {
-            sub_word = sub_word | (1u << i);
-        }
-    }
-    let idx = (dy * dst_stride) + wx;
-    out0[idx] = add_word;
-    out0[dst_plane + idx] = sub_word;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -621,6 +483,76 @@ fn edge_mark_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     out0[(ty * tiles_w) + tx] = select(0u, 1u, any);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn edge_mark_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ew = p.size.x;
+    let eh = p.size.y;
+    let rw = p.size.z;
+    let rh = p.size.w;
+    let stride = p.aux.x;
+    let plane = p.aux.y;
+    let tiles_w = p.aux.z;
+    let tiles_h = p.aux.w;
+    let pages_w = (rw + 255u) >> 8u;
+    let pages_h = (rh + 255u) >> 8u;
+    let px = gid.x;
+    let py = gid.y;
+    if px >= pages_w || py >= pages_h {
+        return;
+    }
+    let tx0 = px * 256u;
+    let ty0 = py * 256u;
+    let tx1 = min(tx0 + 256u, rw);
+    let ty1 = min(ty0 + 256u, rh);
+    var dx0 = tx0;
+    var dx1 = tx1;
+    var dy0 = ty0;
+    var dy1 = ty1;
+    if ew != rw || eh != rh {
+        dx0 = (tx0 * ew) / rw;
+        dx1 = min(((tx1 * ew) + rw - 1u) / rw, ew);
+        dy0 = (ty0 * eh) / rh;
+        dy1 = min(((ty1 * eh) + rh - 1u) / rh, eh);
+    }
+    var needed = 0u;
+    if dx0 < dx1 && dy0 < dy1 {
+        let t_x0 = select((dx0 - 2u) >> 4u, 0u, dx0 < 2u);
+        let t_x1 = min((dx1 + 1u) >> 4u, tiles_w - 1u);
+        let t_y0 = select((dy0 - 2u) >> 4u, 0u, dy0 < 2u);
+        let t_y1 = min((dy1 + 1u) >> 4u, tiles_h - 1u);
+        for (var ty = t_y0; ty <= t_y1 && needed == 0u; ty = ty + 1u) {
+            let row = ty * tiles_w;
+            for (var tx = t_x0; tx <= t_x1; tx = tx + 1u) {
+                if in1[row + tx] != 0u {
+                    needed = 1u;
+                    break;
+                }
+            }
+        }
+        if needed == 0u {
+            let ring = plane * 2u;
+            let kw_lo = dx0 >> 5u;
+            let kw_hi = (dx1 - 1u) >> 5u;
+            for (var y = dy0; y < dy1 && needed == 0u; y = y + 1u) {
+                let row = ring + (y * stride);
+                for (var kw = kw_lo; kw <= kw_hi; kw = kw + 1u) {
+                    let word = in0[row + kw];
+                    if word == 0u { continue; }
+                    let b_lo = select(0u, dx0 & 31u, kw == kw_lo);
+                    let b_hi = select(31u, (dx1 - 1u) & 31u, kw == kw_hi);
+                    let cnt = (b_hi - b_lo) + 1u;
+                    let mask = select((1u << cnt) - 1u, 0xffffffffu, cnt >= 32u) << b_lo;
+                    if (word & mask) != 0u {
+                        needed = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out0[(py * pages_w) + px] = needed;
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -1055,128 +987,4 @@ fn edge_extract_coarse(@builtin(global_invocation_id) gid: vec3<u32>) {
         val = select(0.0, 1.0, ((w >> (x & 31u)) & 1u) != 0u);
     }
     out0[(y * sw) + x] = bitcast<u32>(val);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn edge_extract_wanted(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = p.size.x;
-    let h = p.size.y;
-    let tiles_w = p.size.z;
-    let stride = p.size.w;
-    let plane = p.aux.x;
-    let wx = gid.x;
-    let y = gid.y;
-    if wx >= stride || y >= h {
-        return;
-    }
-    let idx = (y * stride) + wx;
-    let near_w = out0[idx];
-    let inside_w = out0[plane + idx];
-    let fallback_w = inside_w | (near_w & out1[idx]);
-    let x0 = wx * 32u;
-    var bits = 0u;
-    let ty_off = (y >> 4u) * tiles_w;
-    let ly = y & 15u;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-        let x = x0 + i;
-        if x >= w {
-            break;
-        }
-        let entry = in0[ty_off + (x >> 4u)];
-        var on = false;
-        if entry != 0u {
-            let slot = entry - 1u;
-            let p_idx = (ly * 16u) + (x & 15u);
-            on = bitcast<f32>(in1[(slot * 1024u) + (p_idx * 4u)]) > 0.5;
-        } else {
-            on = ((fallback_w >> i) & 1u) != 0u;
-        }
-        if on {
-            bits = bits | (1u << i);
-        }
-    }
-    out0[(plane * 2u) + idx] = bits;
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn build_touching_inputs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = p.size.x;
-    let h = p.size.y;
-    let stride = p.size.z;
-    let plane = p.size.w;
-    let adding = p.aux.x != 0u;
-    let wx = gid.x;
-    let y = gid.y;
-    if wx >= stride || y >= h {
-        return;
-    }
-    let idx = (y * stride) + wx;
-    let vm = valid_word_mask(w, wx);
-    let guess_w = out0[(plane * 2u) + idx] & vm;
-    let add_w = in0[idx] & vm;
-    let sub_w = in0[plane + idx] & vm;
-    let prev_w = in1[idx] & vm;
-    let stroke_w = in1[plane + idx] & vm;
-    let wanted_w = (guess_w | add_w) & (~sub_w) & vm;
-    var area_w = 0u;
-    var seed_w = 0u;
-    if adding {
-        area_w = wanted_w & (~prev_w);
-        seed_w = stroke_w & (~prev_w);
-    } else {
-        area_w = prev_w & (~wanted_w);
-        seed_w = stroke_w & prev_w;
-    }
-    out0[idx] = area_w | seed_w;
-    out0[plane + idx] = seed_w;
-    out0[(plane * 2u) + idx] = wanted_w;
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn soft_change(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = p.size.x;
-    let h = p.size.y;
-    let stride_bits = p.size.z;
-    let stride4 = p.size.w;
-    let adding = p.aux.x != 0u;
-    let wanted_plane = p.aux.y * 2u;
-    let w4 = gid.x;
-    let y = gid.y;
-    if w4 >= stride4 || y >= h {
-        return;
-    }
-    let x0 = w4 * 4u;
-    var packed = 0u;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        let x = x0 + i;
-        if x >= w {
-            break;
-        }
-        var on = bit_in0(0u, stride_bits, x, y);
-        if !on {
-            let wanted = bit_in0(wanted_plane, stride_bits, x, y);
-            let eligible = select(!wanted, wanted, adding);
-            if eligible {
-                var near_chg = false;
-                for (var dy = -2; dy <= 2; dy = dy + 1) {
-                    let ny = i32(y) + dy;
-                    if ny < 0 || ny >= i32(h) {
-                        continue;
-                    }
-                    let span = select(2, 0, abs(dy) == 2);
-                    for (var dx = -span; dx <= span; dx = dx + 1) {
-                        let nx = i32(x) + dx;
-                        if nx >= 0 && nx < i32(w) && bit_in0(0u, stride_bits, u32(nx), u32(ny)) {
-                            near_chg = true;
-                        }
-                    }
-                }
-                on = near_chg;
-            }
-        }
-        if on {
-            packed = packed | (255u << (i * 8u));
-        }
-    }
-    out0[8u + (y * stride4) + w4] = packed;
 }

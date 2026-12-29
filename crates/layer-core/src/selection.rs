@@ -83,33 +83,362 @@ pub enum SelectionMode {
 
 type SelectionChunks = Arc<[Resource<[u8]>]>;
 
+pub const SELECTION_PAGE_SIZE: u32 = 256;
+pub const SELECTION_PAGE_WORDS: usize = (SELECTION_PAGE_SIZE as usize * SELECTION_PAGE_SIZE as usize) / 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagedLayout {
+    pub format: u32,
+    pub grid: [u32; 2],
+    pub pages: Vec<[u32; 2]>,
+    pub byte_size: u64,
+}
+
+pub fn paged_selection_bytes(grid: [u32; 2], page_count: u32) -> u64 {
+    let table = u64::from(grid[0]) * u64::from(grid[1]) * 4;
+    (32 + table + u64::from(page_count) * (SELECTION_PAGE_WORDS as u64 * 4))
+        .max(36)
+        .next_multiple_of(16)
+}
+
+#[derive(Clone, Debug)]
+pub enum SelectionPageBase {
+    Uniform(u8),
+    Flat(Arc<SelectionPixels>),
+}
+
+impl SelectionPageBase {
+    pub fn gpu_format(&self) -> u32 {
+        match self {
+            Self::Uniform(255) => 4,
+            _ => 3,
+        }
+    }
+    fn same_owner(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Uniform(a), Self::Uniform(b)) => a == b,
+            (Self::Flat(a), Self::Flat(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    pub fn copy_row_words(&self, extent: [u32; 2], y: u32, col_start: usize, out: &mut [u32]) {
+        match self {
+            Self::Uniform(0) => out.fill(0),
+            Self::Uniform(fill) => {
+                let filled = u32::from_ne_bytes([*fill; 4]);
+                out.fill(filled);
+                let last_col = col_start + out.len() - 1;
+                if (last_col + 1) * 4 > extent[0] as usize {
+                    out[out.len() - 1] = uniform_fill_word(*fill, extent[0], last_col);
+                }
+            }
+            Self::Flat(flat) => flat.copy_row_words(y, col_start, out),
+        }
+    }
+    pub fn page_bytes_equal(&self, extent: [u32; 2], coord: [u32; 2], words: &[u32]) -> bool {
+        let ox = coord[0] * SELECTION_PAGE_SIZE;
+        let oy = coord[1] * SELECTION_PAGE_SIZE;
+        let valid_w = extent[0].saturating_sub(ox).min(SELECTION_PAGE_SIZE);
+        let valid_h = extent[1].saturating_sub(oy).min(SELECTION_PAGE_SIZE);
+        let valid_cols = valid_w.div_ceil(4) as usize;
+        if valid_cols == 0 || valid_h == 0 { return true; }
+        let col0 = (coord[0] * 64) as usize;
+        let last_mask = row_valid_mask(extent[0], col0 + valid_cols - 1);
+        let mut row = [0u32; 64];
+        for ly in 0..valid_h {
+            self.copy_row_words(extent, oy + ly, col0, &mut row[..valid_cols]);
+            let page_row = &words[ly as usize * 64..ly as usize * 64 + valid_cols];
+            if page_row[..valid_cols - 1] != row[..valid_cols - 1]
+                || (page_row[valid_cols - 1] & last_mask) != (row[valid_cols - 1] & last_mask)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn paged_layout_for(
+    extent: [u32; 2],
+    base: &SelectionPageBase,
+    coords: impl IntoIterator<Item = [u32; 2]>,
+) -> PagedLayout {
+    let grid = [
+        extent[0].div_ceil(SELECTION_PAGE_SIZE),
+        extent[1].div_ceil(SELECTION_PAGE_SIZE),
+    ];
+    let format = base.gpu_format();
+    let mut set: std::collections::BTreeSet<[u32; 2]> = coords.into_iter().collect();
+    match base {
+        SelectionPageBase::Uniform(0 | 255) => {}
+        SelectionPageBase::Uniform(_) => {
+            for py in 0..grid[1] {
+                for px in 0..grid[0] {
+                    set.insert([px, py]);
+                }
+            }
+        }
+        SelectionPageBase::Flat(flat) => {
+            let page_bounds = flat.flat_page_bounds();
+            for py in 0..grid[1] {
+                for px in 0..grid[0] {
+                    let b = page_bounds[(py * grid[0] + px) as usize];
+                    if b[0] < b[2] && b[1] < b[3] {
+                        set.insert([px, py]);
+                    }
+                }
+            }
+        }
+    }
+    let ordered: Vec<[u32; 2]> = set.into_iter().collect();
+    let byte_size = paged_selection_bytes(grid, ordered.len() as u32);
+    PagedLayout { format, grid, pages: ordered, byte_size }
+}
+
+fn row_valid_mask(width: u32, col: usize) -> u32 {
+    let x0 = (col * 4) as u32;
+    if x0 >= width { return 0; }
+    let valid = (width - x0).min(4);
+    if valid == 4 { u32::MAX } else { (1u32 << (valid * 8)) - 1 }
+}
+
+fn scan_byte_words_bounds(extent: [u32; 2], words: &[u32]) -> ([u32; 4], Vec<[u32; 4]>) {
+    let stride = extent[0].div_ceil(4) as usize;
+    let pw = extent[0].div_ceil(SELECTION_PAGE_SIZE);
+    let ph = extent[1].div_ceil(SELECTION_PAGE_SIZE);
+    let mut pages = vec![[u32::MAX, u32::MAX, 0u32, 0u32]; (pw * ph) as usize];
+    let mut overall = [u32::MAX, u32::MAX, 0u32, 0u32];
+    for y in 0..extent[1] {
+        let py = y / SELECTION_PAGE_SIZE;
+        let row = &words[y as usize * stride..(y as usize + 1) * stride];
+        for (col, &w) in row.iter().enumerate() {
+            if w == 0 { continue; }
+            let x = col as u32 * 4;
+            let x0 = x + w.trailing_zeros() / 8;
+            let x1 = (x + 4 - w.leading_zeros() / 8).min(extent[0]);
+            overall[0] = overall[0].min(x0);
+            overall[2] = overall[2].max(x1);
+            overall[1] = overall[1].min(y);
+            overall[3] = (y + 1).max(overall[3]);
+            let p = &mut pages[(py * pw + (col / 64) as u32) as usize];
+            p[0] = p[0].min(x0);
+            p[2] = p[2].max(x1);
+            p[1] = p[1].min(y);
+            p[3] = (y + 1).max(p[3]);
+        }
+    }
+    for p in &mut pages {
+        if p[0] == u32::MAX { *p = [0; 4]; }
+    }
+    if overall[0] == u32::MAX { overall = [0; 4]; }
+    (overall, pages)
+}
+
+pub type SelectionPages = std::collections::BTreeMap<[u32; 2], (Arc<[u32]>, [u32; 4])>;
+
+#[derive(Clone, Debug)]
+enum CoverageStorage {
+    Flat {
+        words: Resource<[u32]>,
+        exact_bounds: Arc<OnceLock<[u32; 4]>>,
+        page_bounds: Arc<OnceLock<Arc<[[u32; 4]]>>>,
+    },
+    Paged {
+        base: SelectionPageBase,
+        pages: SelectionPages,
+        id: crate::raster::ContentName,
+        flat: Arc<OnceLock<Resource<[u32]>>>,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SelectionPixelsWire {
+    byte_coverage: bool,
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    words: Resource<[u32]>,
+}
+
 /// Immutable coverage survives subsequent edits, undo and renderer recreation.
 /// Nibble masks pack eight 0..4 coverage samples per word; refined masks pack
 /// four 0..255 coverage bytes. Rows pad their final word with zero coverage.
 /// Pixels are produced by the GPU; this type validates and retains their data.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct SelectionPixels {
     /// Feathered selections retain full 8-bit coverage, four pixels per word.
     byte_coverage: bool,
     extent: [u32; 2],
     bounds: [u32; 4],
-    words: Resource<[u32]>,
-    #[serde(skip)]
+    storage: CoverageStorage,
     package_chunks: Arc<OnceLock<SelectionChunks>>,
-    #[serde(skip)]
     package_chunk_ids: Arc<OnceLock<Arc<[crate::authored::PortableId]>>>,
-    #[serde(skip)]
     words_validated: Arc<OnceLock<()>>,
-    #[serde(skip)]
     package_validated: Arc<OnceLock<()>>,
+}
+impl serde::Serialize for SelectionPixels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SelectionPixelsWire {
+            byte_coverage: self.byte_coverage,
+            extent: self.extent,
+            bounds: self.bounds,
+            words: self.words_resource().clone(),
+        }
+        .serialize(serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for SelectionPixels {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = SelectionPixelsWire::deserialize(deserializer)?;
+        Ok(Self {
+            byte_coverage: wire.byte_coverage,
+            extent: wire.extent,
+            bounds: wire.bounds,
+            storage: CoverageStorage::Flat {
+                words: wire.words,
+                exact_bounds: Arc::default(),
+                page_bounds: Arc::default(),
+            },
+            package_chunks: Arc::default(),
+            package_chunk_ids: Arc::default(),
+            words_validated: Arc::default(),
+            package_validated: Arc::default(),
+        })
+    }
 }
 impl PartialEq for SelectionPixels {
     fn eq(&self, other: &Self) -> bool {
-        self.byte_coverage == other.byte_coverage && self.extent == other.extent
-            && self.bounds == other.bounds && self.words == other.words
+        if self.byte_coverage != other.byte_coverage || self.extent != other.extent || self.bounds != other.bounds {
+            return false;
+        }
+        match (&self.storage, &other.storage) {
+            (CoverageStorage::Flat { words: a, .. }, CoverageStorage::Flat { words: b, .. }) => a == b,
+            (CoverageStorage::Paged { id: a, .. }, CoverageStorage::Paged { id: b, .. }) if a == b => true,
+            (
+                CoverageStorage::Paged { base: ba, pages: pa, .. },
+                CoverageStorage::Paged { base: bb, pages: pb, .. },
+            ) if ba.same_owner(bb) => {
+                let coords: std::collections::BTreeSet<[u32; 2]> =
+                    pa.keys().chain(pb.keys()).copied().collect();
+                for coord in coords {
+                    match (pa.get(&coord), pb.get(&coord)) {
+                        (Some((wa, _)), Some((wb, _))) => {
+                            if Arc::ptr_eq(wa, wb) { continue; }
+                            if !page_words_equal(self.extent, coord, wa, wb) { return false; }
+                        }
+                        (Some((wa, _)), None) => {
+                            if !bb.page_bytes_equal(self.extent, coord, wa) { return false; }
+                        }
+                        (None, Some((wb, _))) => {
+                            if !ba.page_bytes_equal(self.extent, coord, wb) { return false; }
+                        }
+                        (None, None) => unreachable!(),
+                    }
+                }
+                true
+            }
+            (CoverageStorage::Paged { base: SelectionPageBase::Flat(bf), pages, .. }, CoverageStorage::Flat { words: other_words, .. })
+                if matches!(&bf.storage, CoverageStorage::Flat { words: bw, .. } if Arc::ptr_eq(bw.storage(), other_words.storage())) =>
+            {
+                pages.iter().all(|(&coord, (words, _))| SelectionPageBase::Flat(bf.clone()).page_bytes_equal(self.extent, coord, words))
+            }
+            (CoverageStorage::Flat { words: self_words, .. }, CoverageStorage::Paged { base: SelectionPageBase::Flat(bf), pages, .. })
+                if matches!(&bf.storage, CoverageStorage::Flat { words: bw, .. } if Arc::ptr_eq(bw.storage(), self_words.storage())) =>
+            {
+                pages.iter().all(|(&coord, (words, _))| SelectionPageBase::Flat(bf.clone()).page_bytes_equal(other.extent, coord, words))
+            }
+            _ => {
+                let stride = self.stride();
+                let mut a_row = vec![0u32; stride];
+                let mut b_row = vec![0u32; stride];
+                for y in 0..self.extent[1] {
+                    self.copy_row_words(y, 0, &mut a_row);
+                    other.copy_row_words(y, 0, &mut b_row);
+                    if a_row != b_row {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
 }
 impl Eq for SelectionPixels {}
+fn page_words_equal(extent: [u32; 2], coord: [u32; 2], a: &[u32], b: &[u32]) -> bool {
+    let ox = coord[0] * SELECTION_PAGE_SIZE;
+    let oy = coord[1] * SELECTION_PAGE_SIZE;
+    let valid_w = extent[0].saturating_sub(ox).min(SELECTION_PAGE_SIZE);
+    let valid_h = extent[1].saturating_sub(oy).min(SELECTION_PAGE_SIZE);
+    let valid_cols = valid_w.div_ceil(4) as usize;
+    if valid_cols == 0 || valid_h == 0 { return true; }
+    let last_mask = row_valid_mask(extent[0], (coord[0] * 64) as usize + valid_cols - 1);
+    for ly in 0..valid_h as usize {
+        let ra = &a[ly * 64..ly * 64 + valid_cols];
+        let rb = &b[ly * 64..ly * 64 + valid_cols];
+        if ra[..valid_cols - 1] != rb[..valid_cols - 1]
+            || (ra[valid_cols - 1] & last_mask) != (rb[valid_cols - 1] & last_mask)
+        {
+            return false;
+        }
+    }
+    true
+}
+fn union_bounds(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    if a[0] >= a[2] || a[1] >= a[3] { return b; }
+    if b[0] >= b[2] || b[1] >= b[3] { return a; }
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+fn uniform_fill_word(fill: u8, width: u32, col: usize) -> u32 {
+    if fill == 0 { return 0; }
+    let mask = row_valid_mask(width, col);
+    if mask == 0 { return 0; }
+    u32::from_ne_bytes([fill; 4]) & mask
+}
+fn absent_page_bounds(extent: [u32; 2], pages: &SelectionPages) -> [u32; 4] {
+    let pw = extent[0].div_ceil(SELECTION_PAGE_SIZE);
+    let ph = extent[1].div_ceil(SELECTION_PAGE_SIZE);
+    if (pages.len() as u64) >= u64::from(pw) * u64::from(ph) {
+        return [0; 4];
+    }
+    let absent_x = |px: u32| (0..ph).any(|py| !pages.contains_key(&[px, py]));
+    let absent_y = |py: u32| (0..pw).any(|px| !pages.contains_key(&[px, py]));
+    let x0 = (0..pw).find(|&px| absent_x(px)).unwrap() * SELECTION_PAGE_SIZE;
+    let x1 = (((0..pw).rev().find(|&px| absent_x(px)).unwrap() + 1) * SELECTION_PAGE_SIZE).min(extent[0]);
+    let y0 = (0..ph).find(|&py| absent_y(py)).unwrap() * SELECTION_PAGE_SIZE;
+    let y1 = (((0..ph).rev().find(|&py| absent_y(py)).unwrap() + 1) * SELECTION_PAGE_SIZE).min(extent[1]);
+    [x0, y0, x1, y1]
+}
+fn paged_bounds(
+    extent: [u32; 2],
+    base: &SelectionPageBase,
+    pages: &SelectionPages,
+) -> [u32; 4] {
+    match base {
+        SelectionPageBase::Uniform(0) => pages
+            .values()
+            .fold([0u32; 4], |acc, &(_, pb)| union_bounds(acc, pb)),
+        SelectionPageBase::Uniform(_) => {
+            let pages_union = pages
+                .values()
+                .fold([0u32; 4], |acc, &(_, pb)| union_bounds(acc, pb));
+            union_bounds(pages_union, absent_page_bounds(extent, pages))
+        }
+        SelectionPageBase::Flat(flat) => {
+            let pw = extent[0].div_ceil(SELECTION_PAGE_SIZE);
+            let ph = extent[1].div_ceil(SELECTION_PAGE_SIZE);
+            let base_bounds = flat.flat_page_bounds();
+            let mut bounds = [0u32; 4];
+            for py in 0..ph {
+                for px in 0..pw {
+                    let pb = pages
+                        .get(&[px, py])
+                        .map_or(base_bounds[(py * pw + px) as usize], |(_, b)| *b);
+                    bounds = union_bounds(bounds, pb);
+                }
+            }
+            bounds
+        }
+    }
+}
 pub(crate) struct PackageWindow { pub stride: usize, pub rows: std::ops::Range<usize>, pub columns: std::ops::Range<usize> }
 impl PackageWindow {
     pub(crate) fn new(extent: [u32; 2], [x0, y0, x1, y1]: [u32; 4], byte_coverage: bool) -> Self {
@@ -135,6 +464,76 @@ impl SelectionPixels {
     ) -> Result<Self, DocumentError> {
         Self::with_coverage(extent, bounds, words.into(), true)
     }
+    pub fn bytes_from_words(
+        extent: [u32; 2],
+        words: impl Into<Arc<[u32]>>,
+    ) -> Result<Self, DocumentError> {
+        let words: Arc<[u32]> = words.into();
+        let expected = u64::from(extent[0].div_ceil(4)) * u64::from(extent[1]);
+        if extent.contains(&0) || words.len() as u64 != expected {
+            return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+        }
+        let (bounds, pages) = scan_byte_words_bounds(extent, &words);
+        Ok(Self {
+            extent,
+            bounds,
+            storage: CoverageStorage::Flat {
+                words: words.into(),
+                exact_bounds: Arc::new(OnceLock::from(bounds)),
+                page_bounds: Arc::new(OnceLock::from(Arc::<[[u32; 4]]>::from(pages))),
+            },
+            byte_coverage: true,
+            package_chunks: Arc::default(),
+            package_chunk_ids: Arc::default(),
+            words_validated: Arc::new(OnceLock::from(())),
+            package_validated: Arc::default(),
+        })
+    }
+    pub fn from_pages(
+        extent: [u32; 2],
+        base: SelectionPageBase,
+        pages: SelectionPages,
+    ) -> Result<Self, DocumentError> {
+        if extent.contains(&0) {
+            return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+        }
+        let pw = extent[0].div_ceil(SELECTION_PAGE_SIZE);
+        let ph = extent[1].div_ceil(SELECTION_PAGE_SIZE);
+        let base = match base {
+            SelectionPageBase::Uniform(fill) => SelectionPageBase::Uniform(fill),
+            SelectionPageBase::Flat(flat) => {
+                flat.validate()?;
+                if !flat.byte_coverage || flat.is_paged() || flat.extent != extent {
+                    return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+                }
+                SelectionPageBase::Flat(flat)
+            }
+        };
+        for (&[px, py], (words, page_bounds)) in &pages {
+            let [bx0, by0, bx1, by1] = *page_bounds;
+            if px >= pw || py >= ph || words.len() != SELECTION_PAGE_WORDS
+                || bx0 > bx1 || by0 > by1 || bx1 > extent[0] || by1 > extent[1]
+            {
+                return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+            }
+        }
+        let bounds = paged_bounds(extent, &base, &pages);
+        Ok(Self {
+            byte_coverage: true,
+            extent,
+            bounds,
+            storage: CoverageStorage::Paged {
+                base,
+                pages,
+                id: crate::raster::ContentName::fresh(),
+                flat: Arc::default(),
+            },
+            package_chunks: Arc::default(),
+            package_chunk_ids: Arc::default(),
+            words_validated: Arc::new(OnceLock::from(())),
+            package_validated: Arc::default(),
+        })
+    }
     fn with_coverage(
         extent: [u32; 2],
         bounds: [u32; 4],
@@ -144,7 +543,11 @@ impl SelectionPixels {
         let value = Self {
             extent,
             bounds,
-            words: words.into(),
+            storage: CoverageStorage::Flat {
+                words: words.into(),
+                exact_bounds: Arc::default(),
+                page_bounds: Arc::default(),
+            },
             byte_coverage,
             package_chunks: Arc::default(),
             package_chunk_ids: Arc::default(),
@@ -154,18 +557,193 @@ impl SelectionPixels {
         value.validate()?;
         Ok(value)
     }
+    pub(crate) fn flat_page_bounds(&self) -> &[[u32; 4]] {
+        let CoverageStorage::Flat { words, exact_bounds, page_bounds } = &self.storage else {
+            unreachable!("flat_page_bounds only applies to flat byte coverage");
+        };
+        page_bounds.get_or_init(|| {
+            let (overall, pages) = scan_byte_words_bounds(self.extent, words);
+            let _ = exact_bounds.set(overall);
+            Arc::<[[u32; 4]]>::from(pages)
+        })
+    }
+    fn stride(&self) -> usize {
+        self.extent[0].div_ceil(self.pixels_per_word()) as usize
+    }
+    pub fn complement_page_words(extent: [u32; 2], coord: [u32; 2], words: &[u32]) -> (Arc<[u32]>, [u32; 4]) {
+        let ox = coord[0] * SELECTION_PAGE_SIZE;
+        let oy = coord[1] * SELECTION_PAGE_SIZE;
+        let valid_w = extent[0].saturating_sub(ox).min(SELECTION_PAGE_SIZE);
+        let valid_h = extent[1].saturating_sub(oy).min(SELECTION_PAGE_SIZE);
+        let valid_cols = valid_w.div_ceil(4) as usize;
+        let col0 = (coord[0] * 64) as usize;
+        let mut out = vec![0u32; SELECTION_PAGE_WORDS];
+        let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+        for ly in 0..valid_h {
+            let row_off = ly as usize * 64;
+            for c in 0..valid_cols {
+                let mask = row_valid_mask(extent[0], col0 + c);
+                let w = (!words[row_off + c]) & mask;
+                out[row_off + c] = w;
+                if w != 0 {
+                    let x = ox + c as u32 * 4;
+                    bounds[0] = bounds[0].min(x + w.trailing_zeros() / 8);
+                    bounds[2] = bounds[2].max(x + 4 - w.leading_zeros() / 8);
+                    bounds[1] = bounds[1].min(oy + ly);
+                    bounds[3] = (oy + ly + 1).max(bounds[3]);
+                }
+            }
+        }
+        let page_bounds = if bounds[0] == u32::MAX { [0; 4] } else { bounds };
+        (Arc::from(out), page_bounds)
+    }
+    fn materialize_flat(&self) -> Resource<[u32]> {
+        let stride = self.stride();
+        let mut out = vec![0u32; stride * self.extent[1] as usize];
+        for y in 0..self.extent[1] {
+            self.copy_row_words(y, 0, &mut out[y as usize * stride..(y as usize + 1) * stride]);
+        }
+        Arc::<[u32]>::from(out).into()
+    }
+    fn words_resource(&self) -> &Resource<[u32]> {
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => words,
+            CoverageStorage::Paged { flat, .. } => flat.get_or_init(|| self.materialize_flat()),
+        }
+    }
+    pub fn is_paged(&self) -> bool {
+        matches!(self.storage, CoverageStorage::Paged { .. })
+    }
+    pub fn paged_parts(&self) -> Option<(&SelectionPageBase, &SelectionPages)> {
+        match &self.storage {
+            CoverageStorage::Paged { base, pages, .. } => Some((base, pages)),
+            CoverageStorage::Flat { .. } => None,
+        }
+    }
+    pub fn paged_layout(&self) -> Option<PagedLayout> {
+        let CoverageStorage::Paged { base, pages, .. } = &self.storage else { return None; };
+        Some(paged_layout_for(self.extent, base, pages.keys().copied()))
+    }
+    pub fn gpu_format(&self) -> u32 {
+        match &self.storage {
+            CoverageStorage::Flat { .. } => self.coverage_format(),
+            CoverageStorage::Paged { base, .. } => base.gpu_format(),
+        }
+    }
+    pub fn gpu_buffer_bytes(&self) -> u64 {
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => (32 + words.len() as u64 * 4).max(36).next_multiple_of(16),
+            CoverageStorage::Paged { .. } => self.paged_layout().unwrap().byte_size,
+        }
+    }
+    pub fn resident_bytes(&self) -> usize {
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => words.len().saturating_mul(4),
+            CoverageStorage::Paged { base, pages, flat, .. } => {
+                let base_bytes = match base {
+                    SelectionPageBase::Uniform(_) => 0,
+                    SelectionPageBase::Flat(p) => p.resident_bytes(),
+                };
+                let flat_bytes = flat.get().map_or(0, |w| w.len().saturating_mul(4));
+                base_bytes
+                    .saturating_add(pages.len().saturating_mul(SELECTION_PAGE_WORDS * 4))
+                    .saturating_add(flat_bytes)
+            }
+        }
+    }
+    pub(crate) fn history_owners(&self, visit: &mut impl FnMut(usize, usize)) {
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => visit(words.as_ptr() as usize, words.len().saturating_mul(4)),
+            CoverageStorage::Paged { base, pages, flat, .. } => {
+                if let SelectionPageBase::Flat(p) = base {
+                    p.history_owners(visit);
+                }
+                for (page, _) in pages.values() {
+                    visit(page.as_ptr() as usize, page.len().saturating_mul(4));
+                }
+                if let Some(words) = flat.get() {
+                    visit(words.as_ptr() as usize, words.len().saturating_mul(4));
+                }
+            }
+        }
+    }
+    pub fn word_at(&self, y: u32, col: usize) -> u32 {
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => words[y as usize * self.stride() + col],
+            CoverageStorage::Paged { base, pages, flat, .. } => {
+                if let Some(words) = flat.get() {
+                    return words[y as usize * self.stride() + col];
+                }
+                let coord = [(col / 64) as u32, y / SELECTION_PAGE_SIZE];
+                if let Some((page, _)) = pages.get(&coord) {
+                    page[(y % SELECTION_PAGE_SIZE) as usize * 64 + col % 64]
+                } else {
+                    let mut word = [0u32; 1];
+                    base.copy_row_words(self.extent, y, col, &mut word);
+                    word[0]
+                }
+            }
+        }
+    }
+    pub fn copy_row_words(&self, y: u32, col_start: usize, out: &mut [u32]) {
+        if out.is_empty() { return; }
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => {
+                let at = y as usize * self.stride() + col_start;
+                out.copy_from_slice(&words[at..at + out.len()]);
+            }
+            CoverageStorage::Paged { base, pages, flat, .. } => {
+                if let Some(words) = flat.get() {
+                    let at = y as usize * self.stride() + col_start;
+                    out.copy_from_slice(&words[at..at + out.len()]);
+                    return;
+                }
+                let py = y / SELECTION_PAGE_SIZE;
+                let row_off = (y % SELECTION_PAGE_SIZE) as usize * 64;
+                let mut done = 0usize;
+                while done < out.len() {
+                    let col = col_start + done;
+                    let px = (col / 64) as u32;
+                    let in_page = col % 64;
+                    let take = (64 - in_page).min(out.len() - done);
+                    let dst = &mut out[done..done + take];
+                    if let Some((page, _)) = pages.get(&[px, py]) {
+                        dst.copy_from_slice(&page[row_off + in_page..row_off + in_page + take]);
+                    } else {
+                        base.copy_row_words(self.extent, y, col, dst);
+                    }
+                    done += take;
+                }
+            }
+        }
+    }
     pub(crate) fn validate(&self) -> Result<(), DocumentError> {
         let [w, h] = self.extent;
         let [x0, y0, x1, y1] = self.bounds;
-        let words = &self.words;
-        if w == 0 || h == 0 || x0 > x1 || y0 > y1 || x1 > w || y1 > h
-            || u64::from(w.div_ceil(self.pixels_per_word())) * u64::from(h) != words.len() as u64
-            // Reject values >4 with eight parallel nibble comparisons.
-            || (!self.byte_coverage && self.words_validated.get().is_none() && words.iter().any(|v| v & 0x88888888 != 0 || ((v >> 2) & (v | (v >> 1)) & 0x11111111) != 0))
-        {
-            return Err(DocumentError::InvalidLayerOperation(
-                "Invalid selection coverage",
-            ));
+        if w == 0 || h == 0 || x0 > x1 || y0 > y1 || x1 > w || y1 > h {
+            return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+        }
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => {
+                if u64::from(w.div_ceil(self.pixels_per_word())) * u64::from(h) != words.len() as u64
+                    || (!self.byte_coverage && self.words_validated.get().is_none() && words.iter().any(|v| v & 0x88888888 != 0 || ((v >> 2) & (v | (v >> 1)) & 0x11111111) != 0))
+                {
+                    return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+                }
+            }
+            CoverageStorage::Paged { base, pages, .. } => {
+                let pw = w.div_ceil(SELECTION_PAGE_SIZE);
+                let ph = h.div_ceil(SELECTION_PAGE_SIZE);
+                if !self.byte_coverage || pages.iter().any(|(&[px, py], (words, _))| px >= pw || py >= ph || words.len() != SELECTION_PAGE_WORDS) {
+                    return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+                }
+                if let SelectionPageBase::Flat(flat) = base {
+                    flat.validate()?;
+                    if !flat.byte_coverage || flat.is_paged() || flat.extent != self.extent {
+                        return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
+                    }
+                }
+            }
         }
         self.words_validated.get_or_init(|| ());
         Ok(())
@@ -176,18 +754,47 @@ impl SelectionPixels {
         if self.extent.iter().any(|v| *v > crate::MAX_EXTENT) { return Err("Oversized selection coverage".into()); }
         let count = self.pixels_per_word();
         let bits = 32 / count;
-        let stride = self.extent[0].div_ceil(count) as usize;
+        let stride = self.stride();
         let [x0, y0, x1, y1] = self.bounds;
-        for (y, row) in self.words.chunks_exact(stride).enumerate() {
-            for (i, word) in row.iter().enumerate() {
-                let start = i as u32 * count;
-                let lo = x0.saturating_sub(start).min(count) * bits;
-                let hi = x1.saturating_sub(start).min(count) * bits;
-                let mask = if y >= y0 as usize && y < y1 as usize && lo < hi {
-                    ((u64::from(u32::MAX) >> (32 - (hi - lo))) << lo) as u32
-                } else { 0 };
-                if word & !mask != 0 {
-                    return Err("Selection bounds omit coverage or row padding is nonzero".into());
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => {
+                for (y, row) in words.chunks_exact(stride).enumerate() {
+                    for (i, word) in row.iter().enumerate() {
+                        let start = i as u32 * count;
+                        let lo = x0.saturating_sub(start).min(count) * bits;
+                        let hi = x1.saturating_sub(start).min(count) * bits;
+                        let mask = if y >= y0 as usize && y < y1 as usize && lo < hi {
+                            ((u64::from(u32::MAX) >> (32 - (hi - lo))) << lo) as u32
+                        } else { 0 };
+                        if word & !mask != 0 {
+                            return Err("Selection bounds omit coverage or row padding is nonzero".into());
+                        }
+                    }
+                }
+            }
+            CoverageStorage::Paged { base, pages, .. } => {
+                if let SelectionPageBase::Flat(p) = base {
+                    p.validate_package()?;
+                }
+                for (&[px, py], (page, _)) in pages {
+                    let ox = px * SELECTION_PAGE_SIZE;
+                    let oy = py * SELECTION_PAGE_SIZE;
+                    for ly in 0..SELECTION_PAGE_SIZE {
+                        let y = oy + ly;
+                        for col in 0..64u32 {
+                            let start = ox + col * 4;
+                            let word = page[ly as usize * 64 + col as usize];
+                            if word == 0 { continue; }
+                            let mask = if y < self.extent[1] && y >= y0 && y < y1 && start < self.extent[0] {
+                                let lo = x0.saturating_sub(start).min(4) * 8;
+                                let hi = x1.min(self.extent[0]).saturating_sub(start).min(4) * 8;
+                                if lo < hi { ((u64::from(u32::MAX) >> (32 - (hi - lo))) << lo) as u32 } else { 0 }
+                            } else { 0 };
+                            if word & !mask != 0 {
+                                return Err("Selection bounds omit coverage or row padding is nonzero".into());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -200,7 +807,11 @@ impl SelectionPixels {
         Ok(self.package_chunks.get_or_init(|| {
             let ids = self.transfer_chunk_ids();
             let window = PackageWindow::new(self.extent, self.bounds, self.byte_coverage);
-            let words: Vec<u32> = window.rows.clone().flat_map(|y| &self.words[y * window.stride + window.columns.start..y * window.stride + window.columns.end]).copied().collect();
+            let width = window.columns.len();
+            let mut words = vec![0u32; window.words()];
+            for (row_idx, y) in window.rows.clone().enumerate() {
+                self.copy_row_words(y as u32, window.columns.start, &mut words[row_idx * width..(row_idx + 1) * width]);
+            }
             words.chunks(SELECTION_CHUNK_BYTES / 4).enumerate().map(|(index, words)| {
                 let mut bytes = vec![0; SELECTION_CHUNK_BYTES];
                 for (word, dest) in words.iter().zip(bytes.as_chunks_mut::<4>().0) {
@@ -243,12 +854,16 @@ impl SelectionPixels {
         value.package_chunks.set(chunks.into()).map_err(|_| "Selection chunk cache already initialized")?;
         Ok(value)
     }
-    pub(crate) fn transfer_words(&self) -> &Arc<[u32]> { self.words.storage() }
+    pub(crate) fn transfer_words(&self) -> &Arc<[u32]> { self.words_resource().storage() }
     pub(crate) fn same_chunk_words(&self, other: &Self, index: usize) -> bool {
         if self.extent != other.extent || self.bounds != other.bounds || self.byte_coverage != other.byte_coverage {
             return false;
         }
-        if Arc::ptr_eq(self.transfer_words(), other.transfer_words()) { return true; }
+        match (&self.storage, &other.storage) {
+            (CoverageStorage::Flat { words: a, .. }, CoverageStorage::Flat { words: b, .. }) if Arc::ptr_eq(a.storage(), b.storage()) => return true,
+            (CoverageStorage::Paged { id: a, .. }, CoverageStorage::Paged { id: b, .. }) if a == b => return true,
+            _ => {}
+        }
         let window = PackageWindow::new(self.extent, self.bounds, self.byte_coverage);
         let width = window.columns.len();
         if width == 0 { return true; }
@@ -257,10 +872,13 @@ impl SelectionPixels {
         let mut remaining = window.words().saturating_sub(offset).min(chunk_words);
         let mut row = window.rows.start + offset / width;
         let mut col = offset % width;
+        let mut a_buf = vec![0u32; width];
+        let mut b_buf = vec![0u32; width];
         while remaining > 0 {
             let take = (width - col).min(remaining);
-            let at = row * window.stride + window.columns.start + col;
-            if self.words[at..at + take] != other.words[at..at + take] { return false; }
+            self.copy_row_words(row as u32, window.columns.start + col, &mut a_buf[..take]);
+            other.copy_row_words(row as u32, window.columns.start + col, &mut b_buf[..take]);
+            if a_buf[..take] != b_buf[..take] { return false; }
             remaining -= take;
             row += 1;
             col = 0;
@@ -273,9 +891,32 @@ impl SelectionPixels {
         let next_ids: Vec<_> = ids.iter().map(|&id| map(id)).collect();
         if next_ids == ids { return None; }
         let chunks = self.package_chunks.get().map(|chunks| {
-            chunks.iter().zip(&next_ids).map(|(c, &id)| if c.id() == id { c.clone() } else { c.alias(id) }).collect()
+            chunks.iter().zip(&next_ids).map(|(c, &id)| if c.id() == id { c.clone() } else { c.alias(id) }).collect::<Vec<_>>()
         });
-        Self::from_verified_words(self.extent, self.bounds, self.byte_coverage, self.words.storage().clone(), next_ids, chunks).ok()
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => Self::from_verified_words(self.extent, self.bounds, self.byte_coverage, words.storage().clone(), next_ids, chunks).ok(),
+            CoverageStorage::Paged { .. } => {
+                if next_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != next_ids.len() {
+                    return None;
+                }
+                let package_chunks: Arc<OnceLock<SelectionChunks>> = Arc::default();
+                let package_validated: Arc<OnceLock<()>> = Arc::default();
+                if let Some(chunks) = chunks {
+                    let _ = package_chunks.set(chunks.into());
+                    let _ = package_validated.set(());
+                }
+                Some(Self {
+                    byte_coverage: self.byte_coverage,
+                    extent: self.extent,
+                    bounds: self.bounds,
+                    storage: self.storage.clone(),
+                    package_chunks,
+                    package_chunk_ids: Arc::new(OnceLock::from(Arc::<[crate::authored::PortableId]>::from(next_ids))),
+                    words_validated: self.words_validated.clone(),
+                    package_validated,
+                })
+            }
+        }
     }
     pub(crate) fn transfer_chunk_ids_if_ready(&self) -> Option<&[crate::authored::PortableId]> {
         (self.package_chunk_ids.get().is_some() || self.package_chunks.get().is_some()).then(|| self.transfer_chunk_ids())
@@ -299,7 +940,7 @@ impl SelectionPixels {
             || chunks.as_ref().is_some_and(|chunks| chunks.len() != ids.len() || chunks.iter().zip(&ids).any(|(chunk, id)| chunk.id() != *id)) {
             return Err("Invalid verified selection descriptor".into());
         }
-        let value = Self { extent, bounds, words:words.into(), byte_coverage, package_chunks: Arc::default(), package_chunk_ids: Arc::new(OnceLock::from(Arc::<[crate::authored::PortableId]>::from(ids))), words_validated: Arc::new(OnceLock::from(())), package_validated: Arc::default() };
+        let value = Self { extent, bounds, storage: CoverageStorage::Flat { words: words.into(), exact_bounds: Arc::default(), page_bounds: Arc::default() }, byte_coverage, package_chunks: Arc::default(), package_chunk_ids: Arc::new(OnceLock::from(Arc::<[crate::authored::PortableId]>::from(ids))), words_validated: Arc::new(OnceLock::from(())), package_validated: Arc::default() };
         if let Some(chunks) = chunks {
             value.package_chunks.set(chunks.into()).map_err(|_| "Selection chunk cache already initialized")?;
             value.package_validated.get_or_init(|| ());
@@ -319,34 +960,103 @@ impl SelectionPixels {
         self.bounds
     }
     pub fn words(&self) -> &[u32] {
-        &self.words
+        self.words_resource()
     }
     /// Exact `[x0, y0, x1, y1]` bounds of the nonzero coverage, scanned
     /// within the stored bounds, which may be conservative. Empty when none.
     pub fn coverage_bounds(&self) -> [u32; 4] {
-        self.coverage_bounds_in(self.bounds)
+        match &self.storage {
+            CoverageStorage::Paged { .. } => self.bounds,
+            CoverageStorage::Flat { exact_bounds, .. } => {
+                *exact_bounds.get_or_init(|| self.coverage_bounds_in(self.bounds))
+            }
+        }
     }
     pub fn coverage_bounds_in(&self, bounds:[u32;4]) -> [u32;4] {
         let count = self.pixels_per_word();
         let bits = 32 / count;
-        let stride = self.extent[0].div_ceil(count) as usize;
         let [x0,y0]=std::array::from_fn(|axis|bounds[axis].max(self.bounds[axis]));
         let [x1,y1]=std::array::from_fn(|axis|bounds[axis+2].min(self.bounds[axis+2]));
         if x0>=x1 || y0>=y1 {return [0;4];}
         let mut result = [u32::MAX, u32::MAX, 0, 0];
-        for y in y0..y1 {
-            let row = &self.words[y as usize * stride..(y as usize + 1) * stride];
-            for (index, &word) in row.iter().enumerate().take(x1.div_ceil(count) as usize).skip((x0 / count) as usize) {
-                let x=index as u32*count;
-                let start=x0.max(x)-x;let end=x1.min(x+count)-x;
-                let word=word&(u32::MAX<<(start*bits))&(u32::MAX>>((count-end)*bits));
-                if word == 0 {
-                    continue;
+        let col_start = (x0 / count) as usize;
+        let col_end = x1.div_ceil(count) as usize;
+        match &self.storage {
+            CoverageStorage::Flat { words, .. } => {
+                let stride = self.stride();
+                for y in y0..y1 {
+                    let row = &words[y as usize * stride..(y as usize + 1) * stride];
+                    for (index, &word) in row.iter().enumerate().take(col_end).skip(col_start) {
+                        let x=index as u32*count;
+                        let start=x0.max(x)-x;let end=x1.min(x+count)-x;
+                        let word=word&(u32::MAX<<(start*bits))&(u32::MAX>>((count-end)*bits));
+                        if word == 0 { continue; }
+                        result[0] = result[0].min(x + word.trailing_zeros() / bits);
+                        result[2] = result[2].max(x + count - word.leading_zeros() / bits);
+                        result[1] = result[1].min(y);
+                        result[3] = y + 1;
+                    }
                 }
-                result[0] = result[0].min(x + word.trailing_zeros() / bits);
-                result[2] = result[2].max(x + count - word.leading_zeros() / bits);
-                result[1] = result[1].min(y);
-                result[3] = y + 1;
+            }
+            CoverageStorage::Paged { base, pages, .. } => {
+                let pw = self.extent[0].div_ceil(SELECTION_PAGE_SIZE);
+                let px0 = x0 / SELECTION_PAGE_SIZE;
+                let px1 = x1.div_ceil(SELECTION_PAGE_SIZE);
+                let py0 = y0 / SELECTION_PAGE_SIZE;
+                let py1 = y1.div_ceil(SELECTION_PAGE_SIZE);
+                for py in py0..py1 {
+                    let wy0 = y0.max(py * SELECTION_PAGE_SIZE);
+                    let wy1 = y1.min((py + 1) * SELECTION_PAGE_SIZE);
+                    for px in px0..px1 {
+                        let wx0 = x0.max(px * SELECTION_PAGE_SIZE);
+                        let wx1 = x1.min((px + 1) * SELECTION_PAGE_SIZE);
+                        if let Some((page, pb)) = pages.get(&[px, py]) {
+                            if pb[0] >= pb[2] || pb[1] >= pb[3] { continue; }
+                            let sx0 = wx0.max(pb[0]);
+                            let sx1 = wx1.min(pb[2]);
+                            let sy0 = wy0.max(pb[1]);
+                            let sy1 = wy1.min(pb[3]);
+                            if sx0 >= sx1 || sy0 >= sy1 { continue; }
+                            let c0 = ((sx0 - px * SELECTION_PAGE_SIZE) / 4) as usize;
+                            let c1 = (sx1 - px * SELECTION_PAGE_SIZE).div_ceil(4) as usize;
+                            for y in sy0..sy1 {
+                                let row = (y - py * SELECTION_PAGE_SIZE) as usize * 64;
+                                for c in c0..c1 {
+                                    let x = px * SELECTION_PAGE_SIZE + c as u32 * 4;
+                                    let start = sx0.max(x) - x;
+                                    let end = sx1.min(x + 4) - x;
+                                    let word = page[row + c] & (u32::MAX << (start * 8)) & (u32::MAX >> ((4 - end) * 8));
+                                    if word == 0 { continue; }
+                                    result[0] = result[0].min(x + word.trailing_zeros() / 8);
+                                    result[2] = result[2].max(x + 4 - word.leading_zeros() / 8);
+                                    result[1] = result[1].min(y);
+                                    result[3] = result[3].max(y + 1);
+                                }
+                            }
+                        } else {
+                            match base {
+                                SelectionPageBase::Uniform(0) => {}
+                                SelectionPageBase::Uniform(_) => {
+                                    result[0] = result[0].min(wx0);
+                                    result[1] = result[1].min(wy0);
+                                    result[2] = result[2].max(wx1);
+                                    result[3] = result[3].max(wy1);
+                                }
+                                SelectionPageBase::Flat(base_flat) => {
+                                    let pb = base_flat.flat_page_bounds()[(py * pw + px) as usize];
+                                    if pb[0] >= pb[2] || pb[1] >= pb[3] { continue; }
+                                    let sub = base_flat.coverage_bounds_in([wx0.max(pb[0]), wy0.max(pb[1]), wx1.min(pb[2]), wy1.min(pb[3])]);
+                                    if sub[0] < sub[2] && sub[1] < sub[3] {
+                                        result[0] = result[0].min(sub[0]);
+                                        result[1] = result[1].min(sub[1]);
+                                        result[2] = result[2].max(sub[2]);
+                                        result[3] = result[3].max(sub[3]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if result[0] == u32::MAX { [0; 4] } else { result }
@@ -370,16 +1080,22 @@ pub struct Selection {
     pub inverted: bool,
 }
 impl Selection {
-    pub fn content_version(&self) -> crate::raster::ContentVersion {
+    pub fn shape_version(&self) -> crate::raster::ContentVersion {
         let name = match &self.shape {
             SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => paths.content_name(),
-            SelectionShape::Pixels(pixels) => pixels.words.content_name(),
+            SelectionShape::Pixels(pixels) => match &pixels.storage {
+                CoverageStorage::Flat { words, .. } => words.content_name(),
+                CoverageStorage::Paged { id, .. } => *id,
+            },
         };
         let guide = self.repeats().into_iter().flat_map(|s| {
             [s.center.x.to_bits(), s.center.y.to_bits(), s.axis.x.to_bits(), s.axis.y.to_bits(), s.mode as u32, u32::from(s.sections)]
         });
-        self.affine.0.into_iter().map(f32::to_bits).chain([u32::from(self.inverted)]).chain(guide)
-            .fold(name.into(), |version, parameter| crate::raster::ContentVersion::derive(u128::from(parameter), &[version]))
+        guide.fold(name.into(), |version, parameter| crate::raster::ContentVersion::derive(u128::from(parameter), &[version]))
+    }
+    pub fn content_version(&self) -> crate::raster::ContentVersion {
+        self.affine.0.into_iter().map(f32::to_bits).chain([u32::from(self.inverted)])
+            .fold(self.shape_version(), |version, parameter| crate::raster::ContentVersion::derive(u128::from(parameter), &[version]))
     }
 
     pub fn coverage_at(&self, point: Point) -> f32 {
@@ -388,10 +1104,10 @@ impl Selection {
         if !p.x.is_finite() || !p.y.is_finite() {return 0.;}
         let coverage=match &self.shape {
             SelectionShape::Pixels(pixels)=> {
-                let [x0,y0,x1,y1]=pixels.bounds();let w=pixels.extent()[0];
+                let [x0,y0,x1,y1]=pixels.bounds();
                 if p.x<x0 as f32 || p.y<y0 as f32 || p.x>=x1 as f32 || p.y>=y1 as f32 {0.}else {
                     let count=pixels.pixels_per_word();let bits=32/count;
-                    let word=pixels.words()[p.y as usize*w.div_ceil(count) as usize+p.x as usize/count as usize];
+                    let word=pixels.word_at(p.y as u32, p.x as usize/count as usize);
                     ((word>>((p.x as u32%count)*bits))&((1<<bits)-1)) as f32/if bits==8 {255.}else{4.}
                 }
             }
@@ -816,5 +1532,119 @@ mod refinement_tests {
     #[test]
     fn withdrawn_refinements_leave_no_history() {
         for current in [false,true] {let mut doc=document();let saved_id=id(&doc,"Mask");let OccurrenceContent::Selection(h)=occurrence(&doc,"Mask").content else{panic!("selection")};doc.artwork.selections.get_mut(h).unwrap().selection=mask(0xff);doc.working.selection=Some(mask(0xff00));let target=if current{SelectionTarget::Current}else{SelectionTarget::Saved(saved_id)};let mut editor=Editor::new(doc);editor.perform(editor.document().ruler_edit(Vec::new()).unwrap()).unwrap();let (original,checkpoint)=(editor.document().clone(),editor.checkpoint());editor.perform(editor.document().selection_edit(target,mask(0xff000000)).unwrap()).unwrap();editor.refine_selection(target,mask(0xff800000),editor.document().revision).unwrap();assert!(editor.withdraw_selection(target,editor.document().revision-1).is_err());editor.withdraw_selection(target,editor.document().revision).unwrap();assert_eq!(editor.document().working.selection,original.working.selection);assert_eq!(editor.document().saved_selection(saved_id),original.saved_selection(saved_id));assert_eq!(editor.checkpoint(),checkpoint);assert!(!editor.can_redo());editor.undo().unwrap();assert!(!editor.can_undo());assert!(editor.withdraw_selection(target,editor.document().revision).is_err());}
+    }
+
+    #[test]
+    fn paged_equality_handles_distinct_ids_and_skips_unchanged_pages() {
+        let extent = [4000u32, 4000];
+        let mut dab_a = vec![u32::MAX; SELECTION_PAGE_WORDS];
+        dab_a[0] = 0;
+        let dab_a: Arc<[u32]> = dab_a.into();
+        let mut dab_b = vec![u32::MAX; SELECTION_PAGE_WORDS];
+        dab_b[64 * 100 + 10] = 0;
+        let dab_b: Arc<[u32]> = dab_b.into();
+
+        let sel_a = SelectionPixels::from_pages(
+            extent,
+            SelectionPageBase::Uniform(255),
+            SelectionPages::from([([4, 4], (dab_a.clone(), [1024, 1024, 1280, 1280]))]),
+        )
+        .unwrap();
+        let sel_a_distinct_id = SelectionPixels::from_pages(
+            extent,
+            SelectionPageBase::Uniform(255),
+            SelectionPages::from([
+                ([4, 4], (Arc::from(dab_a.as_ref()), [1024, 1024, 1280, 1280])),
+                ([1, 1], (Arc::from(vec![u32::MAX; SELECTION_PAGE_WORDS]), [256, 256, 512, 512])),
+            ]),
+        )
+        .unwrap();
+        let sel_b = SelectionPixels::from_pages(
+            extent,
+            SelectionPageBase::Uniform(255),
+            SelectionPages::from([
+                ([4, 4], (dab_a, [1024, 1024, 1280, 1280])),
+                ([4, 15], (dab_b, [1024, 3840, 1280, 4000])),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(sel_a.bounds(), [0, 0, 4000, 4000]);
+        assert_eq!(sel_b.bounds(), [0, 0, 4000, 4000]);
+        assert_eq!(sel_a, sel_a_distinct_id, "distinct IDs with equal coverage must compare equal");
+        let start = std::time::Instant::now();
+        for _ in 0..8 {
+            assert_ne!(sel_a, sel_b);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "8 comparisons of 4000x4000 paged selections sharing base and unchanged page took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn paged_flat_base_rejects_nesting_and_keeps_exact_cached_bounds() {
+        let extent = [512u32, 512];
+        let stride = (extent[0] / 4) as usize;
+        let mut flat_words = vec![0u32; stride * extent[1] as usize];
+        for y in 40..320u32 {
+            for x in 30..400u32 {
+                flat_words[y as usize * stride + (x / 4) as usize] |= 0xffu32 << ((x % 4) * 8);
+            }
+        }
+        let flat = Arc::new(SelectionPixels::bytes_from_words(extent, flat_words).unwrap());
+        assert_eq!(flat.coverage_bounds(), [30, 40, 400, 320]);
+
+        let zero_page: Arc<[u32]> = vec![0u32; SELECTION_PAGE_WORDS].into();
+        let paged = Arc::new(
+            SelectionPixels::from_pages(
+                extent,
+                SelectionPageBase::Flat(flat.clone()),
+                SelectionPages::from([([0, 0], (zero_page.clone(), [0; 4]))]),
+            )
+            .unwrap(),
+        );
+        assert!(
+            SelectionPixels::from_pages(extent, SelectionPageBase::Flat(paged.clone()), SelectionPages::new()).is_err(),
+            "from_pages must refuse a paged base"
+        );
+        let u4 = Arc::new(SelectionPixels::new(extent, [0; 4], vec![0u32; (extent[0] / 8 * extent[1]) as usize]).unwrap());
+        assert!(
+            SelectionPixels::from_pages(extent, SelectionPageBase::Flat(u4), SelectionPages::new()).is_err(),
+            "from_pages must refuse a u4 base"
+        );
+        let wrong_extent = Arc::new(SelectionPixels::bytes([256, 256], [0; 4], vec![0u32; 64 * 256]).unwrap());
+        assert!(
+            SelectionPixels::from_pages(extent, SelectionPageBase::Flat(wrong_extent), SelectionPages::new()).is_err(),
+            "from_pages must refuse a mismatched extent base"
+        );
+
+        let before_resident = paged.resident_bytes();
+        assert_eq!(paged.coverage_bounds(), [30, 40, 400, 320]);
+        assert_eq!(paged.resident_bytes(), before_resident, "coverage_bounds must not materialize flat words");
+        assert_eq!(paged.coverage_bounds(), paged.coverage_bounds_in([0, 0, extent[0], extent[1]]));
+
+        let erased_left = SelectionPixels::from_pages(
+            extent,
+            SelectionPageBase::Flat(flat),
+            SelectionPages::from([
+                ([0, 0], (zero_page.clone(), [0; 4])),
+                ([0, 1], (zero_page, [0; 4])),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(erased_left.coverage_bounds(), [256, 40, 400, 320]);
+        assert_eq!(erased_left.coverage_bounds(), erased_left.coverage_bounds_in([0, 0, extent[0], extent[1]]));
+
+        let flat_ref = SelectionPixels::bytes(extent, erased_left.bounds(), Arc::<[u32]>::from(erased_left.words().to_vec())).unwrap();
+        let mut trace_paged = crate::authored::vector::ContourTrace::new(erased_left.clone());
+        let mut trace_flat = crate::authored::vector::ContourTrace::new(flat_ref.clone());
+        let contours_paged = loop { if let Some(c) = trace_paged.advance(1_000_000) { break c; } };
+        let contours_flat = loop { if let Some(c) = trace_flat.advance(1_000_000) { break c; } };
+        assert_eq!(contours_paged, contours_flat);
+        assert_eq!(
+            erased_left.package_chunks().unwrap().iter().map(|c| c.as_ref()).collect::<Vec<_>>(),
+            flat_ref.package_chunks().unwrap().iter().map(|c| c.as_ref()).collect::<Vec<_>>(),
+        );
     }
 }

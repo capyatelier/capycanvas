@@ -93,7 +93,7 @@ impl EdgeStep {
     }
     fn bytes_added(&self, next: &Self) -> usize {
         self.areas.iter().zip(&next.areas).map(|(before, area)| match area.as_ref().map(|area| &area.shape) {
-            Some(layer_core::SelectionShape::Pixels(pixels)) if before.as_ref().is_none_or(|before| !Arc::ptr_eq(before, area.as_ref().unwrap())) => pixels.words().len() * 4,
+            Some(layer_core::SelectionShape::Pixels(pixels)) if before.as_ref().is_none_or(|before| !Arc::ptr_eq(before, area.as_ref().unwrap())) => pixels.resident_bytes(),
             _ => 0,
         }).sum()
     }

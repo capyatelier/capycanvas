@@ -9,26 +9,22 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import edge
-from selecting import PaintedSelection
+from selecting import FIRST_INPUT, LAST_INPUT, LATER_INPUT, PaintedSelection, Square, first_square
 from strokes import Stroke
 
-SIDE = 768
-
-
-class KnowsTheAnswer(torch.nn.Module):
-    def __init__(self, answer):
+class KnowsColors(torch.nn.Module):
+    def __init__(self):
         super().__init__()
-        small = cv2.resize(answer.astype(np.float32), (SIDE // 4, SIDE // 4 * answer.shape[0] // answer.shape[1]), interpolation=cv2.INTER_AREA)
-        self.answer = torch.zeros(1, 4, SIDE // 4, SIDE // 4) - 6
-        self.answer[..., : small.shape[0], :] = torch.from_numpy(small) * 12 - 6
-        self.hints = []
+        self.nothing, self.sizes, self.hints = False, [], []
 
     def image_encoder(self, pixels):
-        return None
+        self.sizes.append(pixels.shape[-1])
+        return torch.nn.functional.avg_pool2d(pixels[:, :1] - pixels[:, 2:], 4)
 
-    def decode(self, reading, where, kind, previous, size, painted):
+    def decode(self, warmth, where, kind, previous, size, painted):
         self.hints.append(SimpleNamespace(points=where[0].numpy(), kinds=kind[0].tolist(), previous=previous[0, 0].numpy(), painted=painted[0].numpy()))
-        return self.answer, torch.zeros(1, 4)
+        guess = warmth.clamp(-1, 1) * 6
+        return (-guess.abs() - 1 if self.nothing else guess).expand(1, 4, -1, -1), torch.zeros(1, 4)
 
 
 def picture(height=1000, width=4096):
@@ -50,8 +46,8 @@ class Strokes(unittest.TestCase):
         cls.image, cls.subject = picture()
 
     def selection(self):
-        self.model = KnowsTheAnswer(self.subject)
-        return PaintedSelection(self.model, self.image, SIDE)
+        self.model = KnowsColors()
+        return PaintedSelection(self.model, self.image)
 
     def test_large_picture_gets_its_line_at_full_size(self):
         selection = self.selection()
@@ -68,7 +64,7 @@ class Strokes(unittest.TestCase):
         added = selection.coverage.copy()
         self.assertTrue((added >= elsewhere - 1e-6).all())
         self.assertTrue((added[:, 2800:] == elsewhere[:, 2800:].astype(np.float32)).all())
-        self.model.answer = -self.model.answer.abs()
+        self.model.nothing = True
         selection.paint(Stroke(np.array([[1000, 500]], np.float32), 40, False))
         self.assertTrue((selection.coverage <= added).all())
         self.assertFalse(selection.selected[:, :2500].any())
@@ -77,7 +73,7 @@ class Strokes(unittest.TestCase):
     def test_soft_edges_leave_no_rim_behind(self):
         selection = self.selection()
         selection.coverage = cv2.GaussianBlur(self.subject.astype(np.float32), (3, 3), 0)
-        self.model.answer = -self.model.answer.abs()
+        self.model.nothing = True
         selection.paint(Stroke(np.array([[1000, 500], [1400, 500]], np.float32), 50, False))
         self.assertEqual(selection.coverage.max(), 0)
 
@@ -92,9 +88,41 @@ class Strokes(unittest.TestCase):
     def test_next_answer_starts_from_the_finished_line(self):
         selection = self.selection()
         selection.paint(Stroke(np.array([[1200, 500]], np.float32), 40, True))
-        finished = selection.shrink(selection.coverage) * 16 - 8
-        selection.paint(Stroke(np.array([[1100, 500]], np.float32), 40, True))
-        np.testing.assert_allclose(self.model.hints[-1].previous, finished)
+        finished = selection.coverage.copy()
+        stroke = Stroke(np.array([[1100, 500]], np.float32), 40, True)
+        asked = len(self.model.hints)
+        selection.paint(stroke)
+        square = first_square(stroke, selection.page)
+        shown = self.model.hints[asked].previous[: square.grid[1], : square.grid[0]]
+        np.testing.assert_allclose(shown, square.shrink(finished) * 16 - 8, atol=1e-4)
+
+    def test_small_subject_is_read_up_close_and_only_there(self):
+        image = np.full((3000, 4000, 3), (70, 110, 160), np.uint8)
+        subject = np.zeros(image.shape[:2], bool)
+        subject[1400:1480, 2000:2060] = True
+        image[subject], image[:, :1500] = (190, 120, 70), (190, 120, 70)
+        self.model = KnowsColors()
+        selection = PaintedSelection(self.model, image)
+        selection.paint(Stroke(np.array([[2020, 1430], [2040, 1450]], np.float32), 8, True))
+        self.assertEqual(self.model.sizes[0], FIRST_INPUT)
+        self.assertGreater((selection.selected & subject).sum() / (selection.selected | subject).sum(), 0.95)
+        self.assertLess(max(max(square.lengths) for square in selection.readings), 400)
+
+    def test_large_subject_is_followed_to_its_end(self):
+        selection = self.selection()
+        selection.paint(Stroke(np.array([[1000, 450], [1040, 460]], np.float32), 10, True))
+        self.assertEqual(self.model.sizes, [FIRST_INPUT] + [LATER_INPUT] * (len(self.model.sizes) - 2) + [LAST_INPUT])
+        self.assertGreater((selection.selected & self.subject).sum() / (selection.selected | self.subject).sum(), 0.98)
+
+    def test_wider_look_keeps_what_the_closer_one_saw(self):
+        page, wide = (4000, 3000), np.zeros((96, 96), np.float32)
+        close = Square.around((2000, 1500), 320, page, FIRST_INPUT)
+        wider = Square.around((2000, 1500), 640, page, LATER_INPUT)
+        guess = np.full(close.grid[::-1], 5, np.float32)
+        seen = close.seen_from(wider, guess)
+        self.assertEqual(seen.shape, wide.shape)
+        self.assertEqual((np.nanmin(seen), np.nanmax(seen)), (5, 5))
+        self.assertAlmostEqual(float((~np.isnan(seen)).mean()), 0.25, delta=0.02)
 
     def test_thin_picture(self):
         line = edge.exact_line(np.zeros((1, 4096, 3), np.uint8), np.ones((1, 4096), np.float32), np.zeros((2, 1, 4096), bool))

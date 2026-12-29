@@ -272,7 +272,7 @@ pub(crate) mod tests {
         ]);
         let mut shaders: Vec<(String, String, Option<&str>)> = vec![
             ("scene_fold".into(), fold_src.into_owned(), Some("fold_layers")),
-            ("selection_refine".into(), include_str!("selection_refine.wgsl").into(), Some("feather_h")),
+            ("selection_refine".into(), crate::compose_wgsl(&[crate::selection_clip::addressing_wgsl(), include_str!("selection_refine.wgsl")]).into_owned(), Some("feather_h")),
             ("dehaze".into(), crate::dehaze::SOURCE.into(), Some("rank_select")),
         ];
         for pitch in [crate::watercolor::CellPitch::Fine, crate::watercolor::CellPitch::Coarse] {

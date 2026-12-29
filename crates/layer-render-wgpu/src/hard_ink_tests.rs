@@ -120,7 +120,7 @@ impl Sheet {
         let mut update = SelectionPaint {
             id: self.next, before: std::sync::Arc::new(if erased { Selection::full() } else { Selection::empty() }),
             mode: if erased { SelectionPaintMode::Subtract } else { SelectionPaintMode::Add },
-            opacity: 1., gray: 0., gradient: None, style: stroke.style(), dabs: Vec::new(), enclosed: None, finish: false, restart: false,
+            opacity: 1., gray: 0., gradient: None, style: stroke.style(), dabs: Vec::new(), enclosed: None, area: None, finish: false, restart: false,
         };
         for events in events.chunks(5) {
             update.dabs.clear();

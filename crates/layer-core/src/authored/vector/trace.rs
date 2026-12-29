@@ -17,6 +17,7 @@ pub struct ContourTrace {
 impl ContourTrace {
     pub fn new(pixels: SelectionPixels) -> Self {
         let [x0, y0, x1, y1] = pixels.bounds().map(i64::from);
+        let _ = pixels.words();
         Self { pixels, bounds: [x0 - 1, y0 - 1, x1, y1], cursor: [x0 - 1, y0 - 1], links: HashMap::new(), starts: Vec::new(), start: 0,
             following: None, contour: Vec::new(), contours: Vec::new(), area: 0., marching: x0 < x1 && y0 < y1 }
     }
@@ -24,8 +25,8 @@ impl ContourTrace {
         let [x0, y0, x1, y1] = self.pixels.bounds().map(i64::from);
         if x < x0 || y < y0 || x >= x1 || y >= y1 { return 0; }
         let count = self.pixels.pixels_per_word();
-        let stride = self.pixels.extent()[0].div_ceil(count) as usize;
         let bits = 32 / count;
+        let stride = self.pixels.extent()[0].div_ceil(count) as usize;
         ((self.pixels.words()[y as usize * stride + x as usize / count as usize] >> (x as u32 % count * bits)) & ((1 << bits) - 1)) as u8
     }
     fn uniform_run(&self, quota: usize) -> usize {
@@ -38,7 +39,8 @@ impl ContourTrace {
         let run = (end - x - 1).min(self.bounds[2] - x).max(0) as usize;
         if run == 0 { return 0; }
         let stride = self.pixels.extent()[0].div_ceil(count as u32) as usize;
-        let word = |y: i64| if y < y0 || y >= y1 { 0 } else { self.pixels.words()[y as usize * stride + (x / count) as usize] };
+        let words = self.pixels.words();
+        let word = |y: i64| if y < y0 || y >= y1 { 0 } else { words[y as usize * stride + (x / count) as usize] };
         let a = word(y);
         let full = if count == 4 { u32::MAX } else { 0x4444_4444 };
         if (a == 0 || a == full) && word(y + 1) == a { run.min(quota) } else { 0 }

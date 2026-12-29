@@ -12,7 +12,7 @@ pub(crate) const SETTLE_PRESENTATION: Duration = Duration::from_millis(50);
 
 fn milliseconds(duration: Duration) -> f64 { duration.as_secs_f64() * 1000. }
 
-fn busy_ms(earlier_done: Option<Instant>, submitted: Instant, done: Instant) -> f64 {
+pub(crate) fn busy_ms(earlier_done: Option<Instant>, submitted: Instant, done: Instant) -> f64 {
     milliseconds(done.saturating_duration_since(earlier_done.map_or(submitted, |earlier| earlier.max(submitted))))
 }
 

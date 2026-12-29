@@ -834,6 +834,5 @@ commands-selection-snap-mask-unavailable = 請先離開快速遮罩或選取範�
 commands-selection-snap-unavailable = 此畫布或裝置無法使用吸附至邊緣
 commands-selection-snap-angles-constrained = 關閉「將邊緣限制為 45°」後才能吸附至邊緣
 commands-selection-snap-load-failed = 無法載入吸附至邊緣。請重試。
-commands-selection-snap-nothing-found = 未選取任何內容。請在主體更靠內的位置塗抹。
 command-correct-line = 修正線條
 commands-alias-correct-line = 加粗 變細 線寬 平滑 捏合 重繪 向量線條

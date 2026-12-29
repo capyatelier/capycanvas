@@ -41,7 +41,7 @@ pub(super) fn viewport_shader(device: &crate::PipelineDevice, format: wgpu::Text
                 crate::view_color::hdr_shader(device.working_space(), color.primaries()),
                 concat!(include_str!("float_number.wgsl"), "\n", include_str!("guide_luminance.wgsl"), "\n", include_str!("hdr_view.wgsl")),
                 concat!(include_str!("tetrahedron.wgsl"), "\n", include_str!("proof_view.wgsl")),
-                [device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), include_str!("mapped_sample.wgsl"), include_str!("paper_shade.wgsl"), include_str!("present.wgsl")].join("\n").replace("resample.", "camera.mapped."),
+                [device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), include_str!("mapped_sample.wgsl"), include_str!("paper_shade.wgsl"), crate::selection_clip::addressing_wgsl(), include_str!("present.wgsl")].join("\n").replace("resample.", "camera.mapped."),
                 crate::view_color::checker_shader(),
                 include_str!("present_screen.wgsl")
             )
@@ -439,6 +439,9 @@ pub struct ViewportPresenter {
     bind_group: Option<wgpu::BindGroup>,
     selection_buffer: Option<wgpu::Buffer>,
     saved_selection_buffer: Option<wgpu::TextureView>,
+    paint_active_id: Option<u64>,
+    paint_map_view: Option<wgpu::TextureView>,
+    paint_pages_view: Option<wgpu::TextureView>,
     empty_saved_selection:wgpu::TextureView,
     empty_level: wgpu::TextureView,
     composite_view: Option<wgpu::TextureView>,
@@ -896,6 +899,8 @@ impl Recipes {
             crate::bindings::texture(20, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, true),
             crate::bindings::texture(21,wgpu::ShaderStages::FRAGMENT,false),
             crate::bindings::texture(22, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, true),
+            crate::bindings::texture_of(23, wgpu::ShaderStages::FRAGMENT, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
+            crate::bindings::texture_of(24, wgpu::ShaderStages::FRAGMENT, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
         ]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport layout"),
@@ -1515,6 +1520,9 @@ impl ViewportPresenter {
             bind_group: None,
             selection_buffer: None,
             saved_selection_buffer: None,
+            paint_active_id: None,
+            paint_map_view: None,
+            paint_pages_view: None,
             empty_level: device.create_texture(&wgpu::TextureDescriptor { label: Some("empty half-float level"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default()),
             empty_saved_selection: device.create_texture(&wgpu::TextureDescriptor {label:Some("empty saved overlay"),size:wgpu::Extent3d {width:1,height:1,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Uint,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]}).create_view(&Default::default()),
             composite_view: None,
@@ -2246,8 +2254,10 @@ impl ViewportPresenter {
             || self.elevated_damage.iter().any(|d| !d.is_empty())
             || !self.retired_elevated_damage.is_empty()
             || self.bind_group.is_none()
-            || self.selection_buffer.as_ref() != Some(renderer.display_selection.as_ref().map_or(&renderer.unclipped, |(_, b)| b))
+            || self.selection_buffer.as_ref() != Some(renderer.presented_selection().map_or(&renderer.unclipped, |(_, _, b)| b))
             || self.saved_selection_buffer.as_ref() != Some(renderer.selection_previews.texture.as_ref().unwrap_or(&self.empty_saved_selection))
+            || self.paint_map_view.as_ref() != Some(renderer.selection_painter.as_ref().and_then(|p| p.active.as_ref()).map_or(&self.empty_saved_selection, |a| &a.preview_map_view))
+            || self.paint_pages_view.as_ref() != Some(renderer.selection_painter.as_ref().and_then(|p| p.active.as_ref()).map_or(&self.empty_saved_selection, |a| &a.preview_pages_view))
     }
 
     /// The target is a toolkit-owned framebuffer or acquired surface texture.
@@ -3453,10 +3463,17 @@ impl ViewportPresenter {
         let geometry = page.as_ref().map_or(&self.disabled_local_buffer,|page|page.geometry());
         let levels = [composite, next, coarse].map(|view| if view.texture().format() == wgpu::TextureFormat::Rgba16Float { view } else { &self.empty_level });
         let device = &renderer.device;
-        let selection = renderer.display_selection.as_ref();
-        let coverage = selection.map_or(&renderer.unclipped, |(_, buffer)| buffer);
+        let selection = renderer.presented_selection();
+        let paint_active = renderer.selection_painter.as_ref().and_then(|p| p.active.as_ref());
+        let coverage = selection.map_or(&renderer.unclipped, |(_, _, buffer)| buffer);
         let saved = renderer.selection_previews.texture.as_ref().unwrap_or(&self.empty_saved_selection);
-        let selection_changed = self.selection_buffer.as_ref() != Some(coverage);
+        let paint_map = paint_active.map_or(&self.empty_saved_selection, |a| &a.preview_map_view);
+        let paint_pages = paint_active.map_or(&self.empty_saved_selection, |a| &a.preview_pages_view);
+        let paint_id = paint_active.map(|a| a.id);
+        let selection_changed = self.selection_buffer.as_ref() != Some(coverage)
+            || self.paint_active_id != paint_id;
+        let paint_views_changed = self.paint_map_view.as_ref() != Some(paint_map)
+            || self.paint_pages_view.as_ref() != Some(paint_pages);
         let shade = renderer.paper_shade();
         let slope = shade.map_or(&self.shade.flat, |(view, _, _)| view);
         let motion_rebound = self.motion_views.as_ref().map(|views| views.each_ref()) != Some(motion_views);
@@ -3469,7 +3486,7 @@ impl ViewportPresenter {
             || self.coarse_view.as_ref() != Some(coarse)
             || self.next_view.as_ref() != Some(next)
             || self.display_geometry.as_ref() != Some(geometry);
-        if bindings_changed || motion_rebound || selection_changed {
+        if bindings_changed || motion_rebound || selection_changed || paint_views_changed {
             self.bind_group = Some(crate::bindings::group(device, "viewport composite", &self.layout, [
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &self.uniform,
@@ -3498,6 +3515,8 @@ impl ViewportPresenter {
                 wgpu::BindingResource::TextureView(levels[1]),
                 wgpu::BindingResource::TextureView(self.fill_before.as_ref().map_or(&renderer.empty_view,|(_,view)|view)),
                 wgpu::BindingResource::TextureView(levels[2]),
+                wgpu::BindingResource::TextureView(paint_map),
+                wgpu::BindingResource::TextureView(paint_pages),
             ]));
             self.shade.view = Some(slope.clone());
             self.navigator_view = Some(navigator.clone());
@@ -3505,6 +3524,9 @@ impl ViewportPresenter {
             self.document_extent = renderer.document_extent;
             self.selection_buffer = Some(coverage.clone());
             self.saved_selection_buffer = Some(saved.clone());
+            self.paint_active_id = paint_id;
+            self.paint_map_view = Some(paint_map.clone());
+            self.paint_pages_view = Some(paint_pages.clone());
             self.composite_view = Some(composite.clone());
             self.coarse_view = Some(coarse.clone());
             self.next_view = Some(next.clone());
@@ -3528,11 +3550,7 @@ impl ViewportPresenter {
             self.shade.drawn = shade_data;
         }
         let inverse = selection
-            .map_or(layer_core::Affine::IDENTITY, |(s, _)| {
-                if matches!(s.shape, layer_core::SelectionShape::Pixels(_)) {
-                    s.affine.inverse().expect("selection placement validated")
-                } else { layer_core::Affine::IDENTITY }
-            })
+            .map_or(layer_core::Affine::IDENTITY, |(affine, _, _)| affine.inverse().expect("selection placement validated"))
             .0;
         let overlay = renderer.selection_overlay;
         let overlay_color = overlay.map_or([0.;4],|o| o.color);
@@ -3558,8 +3576,8 @@ impl ViewportPresenter {
             surround_linear[3],
             inverse[4],
             inverse[5],
-            f32::from(selection.is_some()),
-            selection.map_or(0., |(s, _)| f32::from(s.inverted)),
+            f32::from(selection.is_some() || paint_active.is_some()),
+            selection.map_or(0., |(_, inverted, _)| f32::from(inverted)),
             inverse[0],
             inverse[1],
             inverse[2],

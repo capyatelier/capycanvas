@@ -139,3 +139,136 @@ fn wgsl_parenthesizes_shift_and_bitwise_operands_like_the_web_compiler_requires(
     assert!(files > 200, "found {files} WGSL files");
     assert!(found.is_empty(), "WGSL mixes operators without parentheses:\n{}", found.join("\n"));
 }
+
+fn barriers_after_uneven_returns(module: &naga::Module, info: &naga::valid::ModuleInfo) -> Vec<String> {
+    use naga::{Expression as E, Statement as S};
+    struct Walk<'a> {
+        function: &'a naga::Function,
+        info: &'a naga::valid::FunctionInfo,
+        tainted: std::collections::BTreeSet<naga::Handle<naga::LocalVariable>>,
+        uneven: bool,
+        found: usize,
+    }
+    impl Walk<'_> {
+        fn local_root(&self, mut expr: naga::Handle<E>) -> Option<naga::Handle<naga::LocalVariable>> {
+            loop {
+                match self.function.expressions[expr] {
+                    E::LocalVariable(lv) => return Some(lv),
+                    E::Access { base, .. } | E::AccessIndex { base, .. } => expr = base,
+                    _ => return None,
+                }
+            }
+        }
+        fn expr_is_uneven(&self, expr: naga::Handle<E>) -> bool {
+            if self.info[expr].uniformity.non_uniform_result.is_none() {
+                return false;
+            }
+            match self.function.expressions[expr] {
+                E::LocalVariable(lv) => self.tainted.contains(&lv),
+                E::Literal(_) | E::Constant(_) | E::Override(_) | E::ZeroValue(_) => false,
+                E::Load { pointer } => self.expr_is_uneven(pointer),
+                E::Unary { expr, .. } | E::As { expr, .. } | E::Splat { value: expr, .. }
+                | E::Swizzle { vector: expr, .. } | E::AccessIndex { base: expr, .. } => self.expr_is_uneven(expr),
+                E::Binary { left, right, .. } | E::Access { base: left, index: right } => {
+                    self.expr_is_uneven(left) || self.expr_is_uneven(right)
+                }
+                E::Select { condition, accept, reject } => {
+                    self.expr_is_uneven(condition) || self.expr_is_uneven(accept) || self.expr_is_uneven(reject)
+                }
+                E::Compose { ref components, .. } => components.iter().any(|&c| self.expr_is_uneven(c)),
+                E::Math { arg, arg1, arg2, arg3, .. } => {
+                    [Some(arg), arg1, arg2, arg3].into_iter().flatten().any(|e| self.expr_is_uneven(e))
+                }
+                _ => true,
+            }
+        }
+        fn block(&mut self, block: &naga::Block, uneven: bool, check: bool) {
+            for statement in block {
+                match statement {
+                    S::Block(inner) => self.block(inner, uneven, check),
+                    S::Store { pointer, value } => {
+                        if (uneven || self.uneven || self.expr_is_uneven(*value))
+                            && let Some(lv) = self.local_root(*pointer)
+                        {
+                            self.tainted.insert(lv);
+                        }
+                    }
+                    S::If { condition, accept, reject } => {
+                        let uneven = uneven || self.expr_is_uneven(*condition);
+                        self.block(accept, uneven, check);
+                        self.block(reject, uneven, check);
+                    }
+                    S::Switch { selector, cases } => {
+                        let uneven = uneven || self.expr_is_uneven(*selector);
+                        for case in cases { self.block(&case.body, uneven, check); }
+                    }
+                    S::Loop { body, continuing, break_if } => {
+                        loop {
+                            let before = (self.tainted.len(), self.uneven);
+                            self.block(body, uneven, false);
+                            self.block(continuing, uneven, false);
+                            let break_uneven = break_if.is_some_and(|c| self.expr_is_uneven(c));
+                            if break_uneven { self.uneven = true; }
+                            if (self.tainted.len(), self.uneven) == before { break; }
+                        }
+                        if check {
+                            self.block(body, uneven, true);
+                            self.block(continuing, uneven, true);
+                        }
+                    }
+                    S::Return { .. } => self.uneven |= uneven,
+                    S::ControlBarrier(_) | S::WorkGroupUniformLoad { .. } if check && (uneven || self.uneven) => {
+                        self.found += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let functions = module.functions.iter().map(|(handle, function)| (function.name.as_deref().unwrap_or("?"), function, &info[handle]));
+    let entries = module.entry_points.iter().enumerate().map(|(index, entry)| (entry.name.as_str(), &entry.function, info.get_entry_point(index)));
+    functions.chain(entries).filter_map(|(name, function, info)| {
+        let mut walk = Walk { function, info, tainted: Default::default(), uneven: false, found: 0 };
+        walk.block(&function.body, false, true);
+        (walk.found > 0).then(|| name.to_owned())
+    }).collect()
+}
+
+#[test]
+fn every_invocation_reaches_the_barriers_of_selection_shaders_as_browsers_require() {
+    let check = |label: &str, source: &str| {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
+        barriers_after_uneven_returns(&module, &info)
+    };
+    let shader = |body: &str| format!("
+        @group(0) @binding(0) var<storage, read_write> counts: array<u32>;
+        @group(0) @binding(1) var<uniform> limit: vec4<u32>;
+        @compute @workgroup_size(64) fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
+            {body} counts[lane] = 1u;
+        }}
+    ");
+    for bad in [
+        "if group.x >= counts[0] { return; } workgroupBarrier();",
+        "if group.x >= counts[0] || group.y >= 256u { return; } workgroupBarrier();",
+        "if lane > 3u { return; } workgroupBarrier();",
+        "if lane > 3u { workgroupBarrier(); }",
+    ] {
+        assert_eq!(check(bad, &shader(bad)), ["main"], "{bad}");
+    }
+    for good in ["if group.x >= limit.x { return; } workgroupBarrier();", "workgroupBarrier(); if lane > 3u { return; }",
+        "for (var step = 32u; step > 0u; step /= 2u) { workgroupBarrier(); }"] {
+        assert_eq!(check(good, &shader(good)), [""; 0], "{good}");
+    }
+    let working = crate::working_color::source(layer_core::color::RgbSpace::Srgb);
+    let addressing = crate::selection_clip::addressing_wgsl();
+    for (label, source) in [
+        ("selection paint", crate::selection_paint::source(&working)),
+        ("selection refine", crate::compose_wgsl(&[addressing, include_str!("selection_refine.wgsl")])),
+        ("snap", crate::compose_wgsl(&[addressing, include_str!("object_network/snap_rw.wgsl")])),
+        ("refine edge", crate::compose_wgsl(&[include_str!("refine_edge/grid.wgsl"), include_str!("refine_edge/solid.wgsl"), include_str!("refine_edge/solve.wgsl")])),
+    ] {
+        assert_eq!(check(label, &source), [""; 0], "{label}: a barrier that some invocations skip fails to compile in browsers");
+    }
+}

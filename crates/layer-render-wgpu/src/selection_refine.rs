@@ -296,7 +296,11 @@ impl SelectionRefiner {
                 bind_group_layouts: &[Some(&bounds_layout)],
                 immediate_size: 0,
             });
-        let shader = Deferred::wgsl(device, "selection feather and modes", include_str!("selection_refine.wgsl"));
+        let shader = Deferred::wgsl(
+            device,
+            "selection feather and modes",
+            compose_wgsl(&[selection_clip::addressing_wgsl(), include_str!("selection_refine.wgsl")]),
+        );
         let pipelines = ["feather_h", "combine", "resize_h", "bounds", "downsample"].map(|entry| {
             let layout = if entry == "bounds" { &bounds_pipeline_layout } else { &pipeline_layout };
             Deferred::compute(device, entry, layout, &shader, entry)

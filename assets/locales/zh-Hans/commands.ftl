@@ -834,6 +834,5 @@ commands-selection-snap-mask-unavailable = 请先退出快速蒙版或选区图�
 commands-selection-snap-unavailable = 此画布或设备无法使用吸附到边缘
 commands-selection-snap-angles-constrained = 关闭“将边缘限制为 45°”后才能吸附到边缘
 commands-selection-snap-load-failed = 无法加载吸附到边缘。请重试。
-commands-selection-snap-nothing-found = 未选中任何内容。请在主体更靠内的位置涂抹。
 command-correct-line = 修正线条
 commands-alias-correct-line = 加粗 变细 线宽 平滑 捏合 重绘 矢量线条

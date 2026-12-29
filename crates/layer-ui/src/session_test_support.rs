@@ -59,7 +59,6 @@ pub(crate) struct Recorder {
     pub(crate) region_requests: Vec<layer_render::RegionRequest>,
     pub(crate) region_fill_seed:Option<(SourceTarget,Point)>,
     pub(crate) flat_requests: Vec<layer_render::RegionRequest>,
-    pub(crate) snap_requests: Vec<layer_render::SnapSelectionRequest>,
     pub(crate) strip_requests: Vec<layer_render::EdgeStripRequest>,
     pub(crate) refine_edge_requests: Vec<layer_render::RefineEdgeRequest>,
     pub(crate) snap_unavailable: bool,
@@ -70,7 +69,10 @@ pub(crate) struct Recorder {
     pub(crate) loaded_object_weights: Vec<std::sync::Arc<[u8]>>,
     pub(crate) region_request_refusal: bool,
     pub(crate) selection_cancels: usize,
-    pub(crate) object_reading_preparation: Option<layer_render::RegionSource>,
+    pub(crate) look_requests: Vec<layer_render::LookRequest>,
+    pub(crate) look_wish: Option<layer_render::LookRequest>,
+    pub(crate) look_replies: std::collections::VecDeque<layer_render::Look>,
+    pub(crate) look_cleared: usize,
     pub(crate) outline_map_wish: Option<layer_render::OutlineMapWish>,
     pub(crate) outline_map_reply: Option<layer_render::OutlineMap>,
     pub(crate) outline_map_requests: usize,
@@ -168,7 +170,19 @@ impl CanvasRenderer for Recorder {
         }
     }
     fn prepare_regions(&mut self, preparation: Option<&layer_render::RegionPreparation>) { self.region_preparation=preparation.cloned(); }
-    fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) { self.object_reading_preparation = source.cloned(); }
+    fn prepare_look(&mut self, request: Option<&layer_render::LookRequest>) {
+        match request {
+            Some(req) => {
+                self.look_requests.push(req.clone());
+                self.look_wish = Some(req.clone());
+            }
+            None => {
+                self.look_wish = None;
+                self.look_cleared += 1;
+            }
+        }
+    }
+    fn take_look(&mut self) -> Option<layer_render::Look> { self.look_replies.pop_front() }
     fn prepare_outline_map(&mut self, wish: Option<&layer_render::OutlineMapWish>) {
         let changed = match (&self.outline_map_wish, wish) {
             (Some(old), Some(new)) => !old.same_target(new),
@@ -315,7 +329,6 @@ impl CanvasRenderer for Recorder {
             layer_render::RegionTask::Fill {request,target,position}=>{self.region_fill_seed=Some((target,position));self.region_requests.push(request);},
             layer_render::RegionTask::Mask(request)=>self.region_requests.push(request),
             layer_render::RegionTask::FlatAreas(request)=>self.flat_requests.push(request),
-            layer_render::RegionTask::Snap(request) => self.snap_requests.push(*request),
             layer_render::RegionTask::EdgeStrip(request) => self.strip_requests.push(request),
             layer_render::RegionTask::RefineEdge(request) => self.refine_edge_requests.push(*request),
         }

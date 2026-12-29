@@ -191,28 +191,32 @@ it. It only selects: it never makes or changes pixels, and nothing leaves the
 device. [`tools/selection-model`](../../tools/selection-model/README.md) holds the
 network's weights, the scripts that train it and its scores.
 
-- `region_tools.rs` asks for `assets/models/selection.bin` the first time Snap is the
-  tool in hand (`HostRequestKind::LoadSelectionModel`); hosts read it as a
+- `region_tools.rs` asks for `assets/models/selection.bin` when Snap is in hand
+  (`HostRequestKind::LoadSelectionModel`); hosts read it as a
   [packaged file](../development/linux.md) off the UI thread.
-- `object_network/` runs it in WGSL. `reading.rs` reads the picture once per source,
-  at most 1,024 px on the long side, in small steps between frames, while Paint
-  selection with Snap is the tool in hand. `answer.rs` answers each lifted stroke from
-  that reading, all earlier strokes and the current selection.
-- `RegionRequests::snap_recipes` lists every shader a stroke uses. They build while the
-  tool is in hand; a stroke that comes first asks for all of them at once, and the
-  settings bar's loading notice counts them, then the stroke's steps until its outline
-  arrives. A new Snap step adds its shaders there.
-- `snap.rs` moves the answer's outline onto the picture's edges at full size, and
-  changes only what the stroke's own answer reaches. The result goes through the same
-  commit as any painted selection: one edit, one undo step.
-- A lifted stroke counts. Commands and plain strokes that follow wait for its answer;
-  Escape alone drops the newest one.
-- Add, Subtract, the pen's eraser and Alt choose adding or taking off. Quick Mask
-  and Selection Layers paint without Snap.
-- OpenGL devices have no Snap. The switch is dimmed and says so.
+- `painted_looks.rs` chooses local squares on the page around the pen (sampled
+  at 256 px network input, stepping to 384 px when the square grows, and taking
+  one finer 768 px network look after the pen lifts on a large subject unless
+  another stroke or waiting command, tool change or save skips it), votes
+  between the four guesses as the pen moves, and computes the changed area on
+  the CPU.
+- `object_network/reading.rs` and `answer.rs` answer `LookRequest` queries in
+  WGSL in small steps during the stroke, keeping up to eight readings for the
+  current source so moves and corrections reuse them.
+- `selection_paint.rs` paints Snap strokes through the same `SelectionPainter`
+  path as plain strokes (`SelectionPaint.area`), showing the smooth live outline
+  while painting and running `EdgeSolve` (`object_network/snap.rs`) inside the
+  square on lift before committing one undo step. The loading notice appears
+  only while weights or shaders load.
+- Add, Subtract, the pen's eraser, Alt and queued strokes behave as in plain
+  Paint selection. Pressing Escape during a stroke cancels it; while any Snap
+  stroke is pending, Escape also withdraws the newest lifted stroke (a lone
+  lifted plain stroke cannot be withdrawn). Quick Mask and Selection Layers
+  paint without Snap. OpenGL devices have no Snap; the switch is dimmed and says
+  so.
 
-`object_network/tests.rs` and `snap_tests.rs` check the numbers against the training
-code's own answers on pictures made in the tests.
+`object_network/tests.rs`, `snap_tests.rs` and `painted_looks_tests.rs` check
+the network, edge step and decision rules against reference fixtures.
 
 ## Paintable coverage and saved masks
 

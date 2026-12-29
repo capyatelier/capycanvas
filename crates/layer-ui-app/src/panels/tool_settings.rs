@@ -3715,7 +3715,6 @@ mod tests {
                     layer_render::RegionTask::Mask(r)
                     | layer_render::RegionTask::Fill { request: r, .. }
                     | layer_render::RegionTask::FlatAreas(r) => r.request_id,
-                    layer_render::RegionTask::Snap(r) => r.request_id,
                     layer_render::RegionTask::EdgeStrip(r) => r.request_id,
                     layer_render::RegionTask::RefineEdge(r) => r.request_id,
                 };

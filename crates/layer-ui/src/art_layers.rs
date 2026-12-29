@@ -1137,24 +1137,30 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn layer_edit(&mut self, edit: Edit) -> Result<(), String> {
         self.layer_edit_with(edit, Vec::new())
     }
+    fn run_layer_edit(&mut self, run: impl FnOnce(&mut CanvasEngine<R>) -> Result<(), layer_core::DocumentError>) -> Result<(), String> {
+        if self.operation.placing() || self.objects.placing() {
+            return Err(self.localization().text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST).to_string());
+        }
+        let previous = self.engine.document().working.selection.clone();
+        run(&mut self.engine).map_err(error)?;
+        if previous.is_some() && self.engine.document().working.selection.is_none() { self.selection_masks.reselect = previous; }
+        Ok(())
+    }
+    pub(super) fn layer_changed_edit(&mut self, edit: Edit) -> Result<(), String> {
+        self.run_layer_edit(|engine| engine.apply_changed_edit(edit))
+    }
     /// Apply `edit` and run `operations` on its result as one undo step.
     pub(super) fn layer_edit_with(&mut self, edit: Edit, operations: Vec<(SourceTarget, layer_core::RasterOperation)>) -> Result<(), String> {
         self.layer_edit_reserved(edit, operations, None)
     }
     pub(super) fn layer_edit_reserved(&mut self, edit: Edit, operations: Vec<(SourceTarget, layer_core::RasterOperation)>,
         reservation: Option<layer_core::MemoryReservation>) -> Result<(), String> {
-        if self.operation.placing() || self.objects.placing() {
-            return Err(self.localization().text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST).to_string());
-        }
-        let previous = self.engine.document().working.selection.clone();
-        match (operations.is_empty(), reservation) {
-            (true, Some(reservation)) => self.engine.apply_reserved_edit(edit, reservation),
-            (true, None) => self.engine.apply_edit(edit),
-            (false, Some(reservation)) => self.engine.insert_with_operations_reserved(vec![edit], operations, None, reservation),
-            (false, None) => self.engine.insert_with_operations(vec![edit], operations, None),
-        }.map_err(error)?;
-        if previous.is_some() && self.engine.document().working.selection.is_none() { self.selection_masks.reselect = previous; }
-        Ok(())
+        self.run_layer_edit(|engine| match (operations.is_empty(), reservation) {
+            (true, Some(reservation)) => engine.apply_reserved_edit(edit, reservation),
+            (true, None) => engine.apply_edit(edit),
+            (false, Some(reservation)) => engine.insert_with_operations_reserved(vec![edit], operations, None, reservation),
+            (false, None) => engine.insert_with_operations(vec![edit], operations, None),
+        })
     }
     pub(super) fn bulk_row_targets(&self, handle: OccurrenceHandle) -> Vec<OccurrenceHandle> {
         let selected = self.selected_layers();
@@ -2518,7 +2524,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let prompt = self.cancel_perspective_prompt() | self.cancel_text_path_choice() | self.cancel_balloon_pick();
         let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
-        let answering = self.region_tools.snapping() || self.region_tools.lines.waiting();
+        let answering = self.region_tools.lines.waiting();
         let region = !answering && self.region_tools.cancellable();
         self.region_tools.lines.drop_open();
         if !answering { self.abandon_region(); }

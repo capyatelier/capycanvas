@@ -1,11 +1,11 @@
-use super::reading::{Runner, RunnerState};
+use super::reading::{Reading, ReservationHold};
 use super::steps::{
     ACT_GELU, ACT_NONE, ACT_RELU, Builder, ConvOp, ConvTOp, DenseOp, LN2D_EPS, LN_EPS, PipeKey,
     RES_NONE, RES_POST_ACT, SimpleOp, Slot, Step, StepRunner,
 };
 use super::weights::{
-    CROSS_INNER, DECODER_HEADS, EMB_DIM, GUESSES, IMG_SIZE, MD0_C, MD3_C, MK0_C, MK3_C, N_CELLS,
-    PE_COUNT, S4, S8, S16, SELF_INNER, TWOWAY_LAYERS, TWOWAY_MLP, TensorMap, UP0_C, UP3_C,
+    CROSS_INNER, DECODER_HEADS, EMB_DIM, GUESSES, MD0_C, MD3_C, MK0_C, MK3_C, PE_COUNT,
+    SELF_INNER, TWOWAY_LAYERS, TWOWAY_MLP, TensorMap, UP0_C, UP3_C,
 };
 use crate::{GpuRasterError, WgpuRasterizer, analysis_compute::buffer};
 use std::collections::VecDeque;
@@ -74,11 +74,12 @@ pub struct DecodedMasks {
 pub struct AnswerJob {
     run: StepRunner,
     bufs: [wgpu::Buffer; D_SLOTS],
+    side: u32,
     revision: u64,
-    check_revision: bool,
     valid: [u32; 2],
     passes: usize,
     storage_bytes: u64,
+    reservation: Option<ReservationHold>,
 }
 
 impl AnswerJob {
@@ -94,29 +95,37 @@ impl AnswerJob {
         self.run.in_flight()
     }
 
+    pub(super) fn pipelines_ready(&self, compilation: &crate::compile::Scope, class: crate::compile::Class) -> Result<bool, GpuRasterError> {
+        self.run.pipelines_ready(compilation, class)
+    }
+
+    pub(super) fn needs(&self) -> &crate::compile::Needs {
+        &self.run.needs
+    }
+
     fn finish(self) -> DecodedMasks {
+        let side = self.side / 4;
         let mut iter = self.bufs.into_iter();
         let masks = iter.nth(D_MASKS_OUT).unwrap();
         let scores = iter.next().unwrap();
-        DecodedMasks { masks, scores, size: S4, valid: self.valid, revision: self.revision, passes: self.passes }
+        DecodedMasks { masks, scores, size: side, valid: self.valid, revision: self.revision, passes: self.passes }
     }
 }
 
 pub enum AnswerStep {
     Running(Box<AnswerJob>),
     Ready(DecodedMasks),
-    Stale,
 }
 
-fn prepare_prompt_points(points: &[PromptPoint], region: [u32; 4]) -> Vec<f32> {
-    let k = IMG_SIZE as f32 / region[2].max(region[3]) as f32;
+fn prepare_prompt_points(points: &[PromptPoint], region: [u32; 4], side: u32) -> Vec<f32> {
+    let k = side as f32 / region[2].max(region[3]) as f32;
     let has_box = points.iter().any(|p| p.label == 2 || p.label == 3);
     let ends_pad = points.last().is_some_and(|p| p.label == -1);
     let extra = usize::from(!has_box && !ends_pad);
     let mut out = Vec::with_capacity((points.len() + extra) * 3);
     for p in points {
-        out.push((p.x + 0.5) * k - 0.5);
-        out.push((p.y + 0.5) * k - 0.5);
+        out.push((p.x - region[0] as f32 + 0.5) * k - 0.5);
+        out.push((p.y - region[1] as f32 + 0.5) * k - 0.5);
         out.push(p.label as f32);
     }
     if extra == 1 {
@@ -127,16 +136,19 @@ fn prepare_prompt_points(points: &[PromptPoint], region: [u32; 4]) -> Vec<f32> {
 
 pub(super) fn build_answer_steps(
     w: &TensorMap,
+    side: u32,
     n_pts: u32,
     eb: u64,
     has_prev: bool,
     prev_off: u64,
     has_marks: bool,
 ) -> Result<VecDeque<Step>, GpuRasterError> {
+    let (s4, s8, s16) = (side / 4, side / 8, side / 16);
+    let n_cells = s16 * s16;
     let total_tok = 1 + GUESSES + n_pts;
     let d4 = EMB_DIM / 4;
-    let mask_plane_f32_bytes = u64::from(S4) * u64::from(S4) * 4;
-    let mask_plane_vec4_bytes = u64::from(S4) * u64::from(S4) * 4 * eb;
+    let mask_plane_f32_bytes = u64::from(s4) * u64::from(s4) * 4;
+    let mask_plane_vec4_bytes = u64::from(s4) * u64::from(s4) * 4 * eb;
 
     let mut steps = VecDeque::new();
     let mut b = Builder::new(&mut steps, w, eb);
@@ -162,7 +174,7 @@ pub(super) fn build_answer_steps(
                 b.get("prompt.not_a_point")?.data_v2(),
                 b.get("decoder.iou_token")?.data_v2(),
             ],
-            values: [IMG_SIZE as f32, 0.0, 0.0, 0.0],
+            values: [side as f32, 0.0, 0.0, 0.0],
             in0: Some(D_PTS),
             use_weights: true,
             in2: None,
@@ -177,7 +189,7 @@ pub(super) fn build_answer_steps(
         b.simple(
             SimpleOp {
                 key: PipeKey::AnyPositive,
-                size: [S4 * S4, 0, 0, 0],
+                size: [s4 * s4, 0, 0, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(D_SCORES),
@@ -191,41 +203,41 @@ pub(super) fn build_answer_steps(
         b.simple(
             SimpleOp {
                 key: PipeKey::MaskInPack,
-                size: [0, S4 * S4, 0, 0],
+                size: [0, s4 * s4, 0, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(D_SCORES),
                 use_weights: false,
                 in2: None,
                 out: D_ATTN_Q,
-                groups: [(S4 * S4).div_ceil(64), 1],
+                groups: [(s4 * s4).div_ceil(64), 1],
             },
             0.002,
         );
         b.conv(ConvOp {
-            pair: b.pair("prompt_encoder.mask_downscaling.0")?, h_in: S4, w_in: S4,
-            h_out: S8, w_out: S8, c_in: 1, c_out: MD0_C, ksz: 2, stride: 2,
+            pair: b.pair("prompt_encoder.mask_downscaling.0")?, h_in: s4, w_in: s4,
+            h_out: s8, w_out: s8, c_in: 1, c_out: MD0_C, ksz: 2, stride: 2,
             act: ACT_NONE, in0: D_ATTN_Q, out: D_ATTN_K,
         });
-        b.norm_same("prompt_encoder.mask_downscaling.1", [S8, S8, MD0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
+        b.norm_same("prompt_encoder.mask_downscaling.1", [s8, s8, MD0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
         b.conv(ConvOp {
-            pair: b.pair("prompt_encoder.mask_downscaling.3")?, h_in: S8, w_in: S8,
-            h_out: S16, w_out: S16, c_in: MD0_C, c_out: MD3_C, ksz: 2, stride: 2,
+            pair: b.pair("prompt_encoder.mask_downscaling.3")?, h_in: s8, w_in: s8,
+            h_out: s16, w_out: s16, c_in: MD0_C, c_out: MD3_C, ksz: 2, stride: 2,
             act: ACT_NONE, in0: D_ATTN_V, out: D_ATTN_K,
         });
-        b.norm_same("prompt_encoder.mask_downscaling.4", [S16, S16, MD3_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
-        b.linear("prompt_encoder.mask_downscaling.6", [N_CELLS, EMB_DIM, MD3_C], ACT_NONE, D_ATTN_V, k_pe)?;
+        b.norm_same("prompt_encoder.mask_downscaling.4", [s16, s16, MD3_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
+        b.linear("prompt_encoder.mask_downscaling.6", [n_cells, EMB_DIM, MD3_C], ACT_NONE, D_ATTN_V, k_pe)?;
         b.simple(
             SimpleOp {
                 key: PipeKey::SelectMaskHint,
-                size: [N_CELLS, d4, 0, 0],
+                size: [n_cells, d4, 0, 0],
                 aux: [no_mask_v2, 0, 0, 0],
                 values: [0.0; 4],
                 in0: Some(k_pe),
                 use_weights: true,
                 in2: Some(D_FLAG),
                 out: D_K_TMP,
-                groups: [d4.div_ceil(64), N_CELLS],
+                groups: [d4.div_ceil(64), n_cells],
             },
             0.004,
         );
@@ -233,32 +245,32 @@ pub(super) fn build_answer_steps(
         b.simple(
             SimpleOp {
                 key: PipeKey::PromptNoMask,
-                size: [N_CELLS, d4, 0, 0],
+                size: [n_cells, d4, 0, 0],
                 aux: [no_mask_v2, 0, 0, 0],
                 values: [0.0; 4],
                 in0: None,
                 use_weights: true,
                 in2: None,
                 out: D_K_TMP,
-                groups: [d4.div_ceil(64), N_CELLS],
+                groups: [d4.div_ceil(64), n_cells],
             },
             0.002,
         );
     }
 
-    b.add(N_CELLS * d4, D_EMB, D_K_TMP, k_pe);
+    b.add(n_cells * d4, D_EMB, D_K_TMP, k_pe);
     if has_marks {
         b.simple(
             SimpleOp {
                 key: PipeKey::MaskInPack,
-                size: [1, S4 * S4, 0, 0],
+                size: [1, s4 * s4, 0, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(D_MARKS),
                 use_weights: false,
                 in2: None,
                 out: D_ATTN_Q,
-                groups: [(S4 * S4).div_ceil(64), 1],
+                groups: [(s4 * s4).div_ceil(64), 1],
             },
             0.002,
         );
@@ -266,18 +278,18 @@ pub(super) fn build_answer_steps(
         b.steps.push_back(Step::Clear { dst: D_ATTN_Q, size: mask_plane_vec4_bytes });
     }
     b.conv(ConvOp {
-        pair: b.pair("prompt_encoder.marks.0")?, h_in: S4, w_in: S4,
-        h_out: S8, w_out: S8, c_in: 2, c_out: MK0_C, ksz: 2, stride: 2,
+        pair: b.pair("prompt_encoder.marks.0")?, h_in: s4, w_in: s4,
+        h_out: s8, w_out: s8, c_in: 2, c_out: MK0_C, ksz: 2, stride: 2,
         act: ACT_NONE, in0: D_ATTN_Q, out: D_ATTN_K,
     });
-    b.norm_same("prompt_encoder.marks.1", [S8, S8, MK0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
+    b.norm_same("prompt_encoder.marks.1", [s8, s8, MK0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
     b.conv(ConvOp {
-        pair: b.pair("prompt_encoder.marks.3")?, h_in: S8, w_in: S8,
-        h_out: S16, w_out: S16, c_in: MK0_C, c_out: MK3_C, ksz: 2, stride: 2,
+        pair: b.pair("prompt_encoder.marks.3")?, h_in: s8, w_in: s8,
+        h_out: s16, w_out: s16, c_in: MK0_C, c_out: MK3_C, ksz: 2, stride: 2,
         act: ACT_GELU, in0: D_ATTN_V, out: D_ATTN_K,
     });
     b.dense(
-        N_CELLS,
+        n_cells,
         DenseOp {
             pair: b.pair("prompt_encoder.marks.5")?, n: EMB_DIM, k: MK3_C, act: ACT_NONE,
             res: RES_POST_ACT, crop_in: false, in_off: 0, out_off: 0, out_w: 0, in_w: 0,
@@ -296,8 +308,8 @@ pub(super) fn build_answer_steps(
             std::mem::swap(&mut q_cur, &mut q_nxt);
         }
         b.add(total_tok * d4, q_cur, D_T, D_Q_PE);
-        b.add(N_CELLS * d4, k_cur, D_PE, k_pe);
-        b.dec_attn(&format!("{p}.cross_attn_token_to_image"), CROSS_INNER, [total_tok, N_CELLS], [D_Q_PE, k_pe, k_cur, D_Q_TMP], ATTN_SCRATCH)?;
+        b.add(n_cells * d4, k_cur, D_PE, k_pe);
+        b.dec_attn(&format!("{p}.cross_attn_token_to_image"), CROSS_INNER, [total_tok, n_cells], [D_Q_PE, k_pe, k_cur, D_Q_TMP], ATTN_SCRATCH)?;
         b.norm_same(&format!("{p}.norm2"), [1, total_tok, EMB_DIM], ACT_NONE, LN_EPS, (D_Q_TMP, Some(q_cur), q_nxt))?;
         std::mem::swap(&mut q_cur, &mut q_nxt);
         b.linear(&format!("{p}.mlp.lin1"), [total_tok, TWOWAY_MLP, EMB_DIM], ACT_RELU, q_cur, D_Q_MLP)?;
@@ -305,23 +317,23 @@ pub(super) fn build_answer_steps(
         b.norm_same(&format!("{p}.norm3"), [1, total_tok, EMB_DIM], ACT_NONE, LN_EPS, (D_Q_TMP, Some(q_cur), q_nxt))?;
         std::mem::swap(&mut q_cur, &mut q_nxt);
         b.add(total_tok * d4, q_cur, D_T, D_Q_PE);
-        b.dec_attn(&format!("{p}.cross_attn_image_to_token"), CROSS_INNER, [N_CELLS, total_tok], [k_pe, D_Q_PE, q_cur, D_K_TMP], ATTN_SCRATCH)?;
-        b.norm_same(&format!("{p}.norm4"), [S16, S16, EMB_DIM], ACT_NONE, LN_EPS, (D_K_TMP, Some(k_cur), k_pe))?;
+        b.dec_attn(&format!("{p}.cross_attn_image_to_token"), CROSS_INNER, [n_cells, total_tok], [k_pe, D_Q_PE, q_cur, D_K_TMP], ATTN_SCRATCH)?;
+        b.norm_same(&format!("{p}.norm4"), [s16, s16, EMB_DIM], ACT_NONE, LN_EPS, (D_K_TMP, Some(k_cur), k_pe))?;
         std::mem::swap(&mut k_cur, &mut k_pe);
     }
 
-    b.add(N_CELLS * d4, k_cur, D_PE, k_pe);
-    b.dec_attn("mask_decoder.transformer.final_attn_token_to_image", CROSS_INNER, [total_tok, N_CELLS], [D_Q_PE, k_pe, k_cur, D_Q_TMP], ATTN_SCRATCH)?;
+    b.add(n_cells * d4, k_cur, D_PE, k_pe);
+    b.dec_attn("mask_decoder.transformer.final_attn_token_to_image", CROSS_INNER, [total_tok, n_cells], [D_Q_PE, k_pe, k_cur, D_Q_TMP], ATTN_SCRATCH)?;
     b.norm_same("mask_decoder.transformer.norm_final_attn", [1, total_tok, EMB_DIM], ACT_NONE, LN_EPS, (D_Q_TMP, Some(q_cur), q_nxt))?;
     std::mem::swap(&mut q_cur, &mut q_nxt);
 
     b.conv_t(ConvTOp {
-        pair: b.pair("mask_decoder.output_upscaling.0")?, h_in: S16, w_in: S16,
+        pair: b.pair("mask_decoder.output_upscaling.0")?, h_in: s16, w_in: s16,
         c_in: EMB_DIM, c_out: UP0_C, act: ACT_NONE, in0: k_cur, skip: D_SKIP8, out: k_pe,
     });
-    b.norm_same("mask_decoder.output_upscaling.1", [S8, S8, UP0_C], ACT_GELU, LN2D_EPS, (k_pe, None, k_cur))?;
+    b.norm_same("mask_decoder.output_upscaling.1", [s8, s8, UP0_C], ACT_GELU, LN2D_EPS, (k_pe, None, k_cur))?;
     b.conv_t(ConvTOp {
-        pair: b.pair("mask_decoder.output_upscaling.3")?, h_in: S8, w_in: S8,
+        pair: b.pair("mask_decoder.output_upscaling.3")?, h_in: s8, w_in: s8,
         c_in: UP0_C, c_out: UP3_C, act: ACT_GELU, in0: k_cur, skip: D_SKIP4, out: D_U0,
     });
 
@@ -349,14 +361,14 @@ pub(super) fn build_answer_steps(
     b.simple(
         SimpleOp {
             key: PipeKey::MaskLogits,
-            size: [S4, S4, UP3_C / 4, GUESSES],
+            size: [s4, s4, UP3_C / 4, GUESSES],
             aux: [0; 4],
             values: [0.0; 4],
             in0: Some(D_U0),
             use_weights: false,
             in2: Some(D_WM),
             out: D_MASKS_OUT,
-            groups: [S4.div_ceil(8), S4.div_ceil(8)],
+            groups: [s4.div_ceil(8), s4.div_ceil(8)],
         },
         0.015,
     );
@@ -382,94 +394,79 @@ pub(super) fn build_answer_steps(
     Ok(steps)
 }
 
-pub(super) fn answer_working_bytes(eb: u64, n_pts: u32) -> u64 {
-    let total_tok = 1 + GUESSES + n_pts;
-    let mask_plane_f32_bytes = u64::from(S4) * u64::from(S4) * 4;
-    let tok_bytes = (u64::from(total_tok) * u64::from(EMB_DIM) * eb).max(16);
-    let q_mlp_bytes = (u64::from(total_tok) * u64::from(TWOWAY_MLP) * eb).max(16);
-    let k_bytes = u64::from(N_CELLS) * u64::from(EMB_DIM) * eb;
-    let attn_bytes = (u64::from(N_CELLS) * u64::from(CROSS_INNER) * eb)
-        .max(u64::from(total_tok) * u64::from(SELF_INNER) * eb);
-    let scores_bytes = mask_plane_f32_bytes
-        .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(N_CELLS.div_ceil(4)) * 16)
-        .max(u64::from(DECODER_HEADS) * u64::from(N_CELLS) * u64::from(total_tok.div_ceil(4)) * 16)
-        .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(total_tok.div_ceil(4)) * 16);
-    let pts_bytes = (u64::from(n_pts) * 12).max(16);
-    let u0_bytes = u64::from(S4) * u64::from(S4) * u64::from(UP3_C) * eb;
-    let h_bytes = u64::from(EMB_DIM) * eb;
-    let wm_bytes = u64::from(GUESSES) * u64::from(UP3_C) * eb;
-    let masks_bytes = u64::from(GUESSES) * mask_plane_f32_bytes;
-    let scores_out_bytes = (u64::from(GUESSES) * 4).max(16);
-    pts_bytes
-        + tok_bytes * 5
-        + q_mlp_bytes
-        + k_bytes * 3
-        + attn_bytes * 4
-        + scores_bytes
-        + 16
-        + u0_bytes
-        + h_bytes * 2
-        + wm_bytes
-        + masks_bytes
-        + scores_out_bytes
+struct AnswerSizes {
+    pts: u64,
+    tok: u64,
+    q_mlp: u64,
+    k: u64,
+    attn: u64,
+    scores: u64,
+    u0: u64,
+    h: u64,
+    wm: u64,
+    masks: u64,
+    scores_out: u64,
+}
+
+impl AnswerSizes {
+    fn for_side(eb: u64, side: u32, n_pts: u32) -> Self {
+        let (s4, s16) = (side / 4, side / 16);
+        let (n_cells, total_tok) = (s16 * s16, 1 + GUESSES + n_pts);
+        let plane = u64::from(s4) * u64::from(s4) * 4;
+        Self {
+            pts: (u64::from(n_pts) * 12).max(16),
+            tok: (u64::from(total_tok) * u64::from(EMB_DIM) * eb).max(16),
+            q_mlp: (u64::from(total_tok) * u64::from(TWOWAY_MLP) * eb).max(16),
+            k: u64::from(n_cells) * u64::from(EMB_DIM) * eb,
+            attn: (u64::from(n_cells) * u64::from(CROSS_INNER) * eb).max(u64::from(total_tok) * u64::from(SELF_INNER) * eb),
+            scores: plane
+                .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(n_cells.div_ceil(4)) * 16)
+                .max(u64::from(DECODER_HEADS) * u64::from(n_cells) * u64::from(total_tok.div_ceil(4)) * 16)
+                .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(total_tok.div_ceil(4)) * 16),
+            u0: u64::from(s4) * u64::from(s4) * u64::from(UP3_C) * eb,
+            h: u64::from(EMB_DIM) * eb,
+            wm: u64::from(GUESSES) * u64::from(UP3_C) * eb,
+            masks: u64::from(GUESSES) * plane,
+            scores_out: (u64::from(GUESSES) * 4).max(16),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.pts + self.tok * 5 + self.q_mlp + self.k * 3 + self.attn * 4 + self.scores + 16 + self.u0 + self.h * 2 + self.wm + self.masks + self.scores_out
+    }
+}
+
+pub(super) fn answer_working_bytes(eb: u64, side: u32, n_pts: u32) -> u64 {
+    AnswerSizes::for_side(eb, side, n_pts).total()
 }
 
 impl WgpuRasterizer {
-    pub fn begin_object_answer(&self, request: &DecodeRequest<'_>) -> Result<Box<AnswerJob>, GpuRasterError> {
-        let (reading, check_revision) = match &self.object_reading {
-            None => return Err(GpuRasterError::NotPublished),
-            Some(runner) if runner.revision_stale(self.artwork_revision) => {
-                return Err(GpuRasterError::Invariant("object reading is stale"));
+    pub(super) fn begin_answer_for_reading(
+        &self,
+        reading: &Reading,
+        request: &DecodeRequest<'_>,
+        reservation: Option<ReservationHold>,
+    ) -> Result<Box<AnswerJob>, GpuRasterError> {
+        let side = reading.side;
+        let plane = u64::from(side / 4) * u64::from(side / 4) * 4;
+        let prev_off = match request.previous_mask {
+            Some(prev) => {
+                let off = u64::from(prev.index) * plane;
+                if off + plane > prev.buffer.size() { return Err(GpuRasterError::InvalidExtent); }
+                off
             }
-            Some(Runner(RunnerState::Running(_))) => return Err(GpuRasterError::NotReady),
-            Some(runner @ Runner(RunnerState::Ready(r))) => (r, !runner.has_source()),
+            None => 0,
         };
-
-        let mask_plane_f32_bytes = u64::from(S4) * u64::from(S4) * 4;
-        let marks_f32_bytes = u64::from(S4) * u64::from(S4) * 2 * 4;
-        let prev_off = if let Some(prev) = request.previous_mask {
-            let off = u64::from(prev.index) * mask_plane_f32_bytes;
-            if off + mask_plane_f32_bytes > prev.buffer.size() {
-                return Err(GpuRasterError::InvalidExtent);
-            }
-            off
-        } else {
-            0
-        };
-        if let Some(marks) = request.marks
-            && marks.size() < marks_f32_bytes
-        {
-            return Err(GpuRasterError::InvalidExtent);
-        }
-
+        if request.marks.is_some_and(|m| m.size() < plane * 2) { return Err(GpuRasterError::InvalidExtent); }
         let eb = reading.pipelines.elem_bytes();
-        let pts_data = prepare_prompt_points(request.points, reading.region);
+        let pts_data = prepare_prompt_points(request.points, reading.region, side);
         let n_pts = (pts_data.len() / 3) as u32;
-        let total_tok = 1 + GUESSES + n_pts;
-
-        let steps = build_answer_steps(
-            &reading.weights.tensors,
-            n_pts,
-            eb,
-            request.previous_mask.is_some(),
-            prev_off,
-            request.marks.is_some(),
-        )?;
-
-        let tok_bytes = (u64::from(total_tok) * u64::from(EMB_DIM) * eb).max(16);
-        let q_mlp_bytes = (u64::from(total_tok) * u64::from(TWOWAY_MLP) * eb).max(16);
-        let k_bytes = u64::from(N_CELLS) * u64::from(EMB_DIM) * eb;
-        let attn_bytes = (u64::from(N_CELLS) * u64::from(CROSS_INNER) * eb)
-            .max(u64::from(total_tok) * u64::from(SELF_INNER) * eb);
-        let scores_bytes = mask_plane_f32_bytes
-            .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(N_CELLS.div_ceil(4)) * 16)
-            .max(u64::from(DECODER_HEADS) * u64::from(N_CELLS) * u64::from(total_tok.div_ceil(4)) * 16)
-            .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(total_tok.div_ceil(4)) * 16);
+        let steps = build_answer_steps(&reading.weights.tensors, side, n_pts, eb, request.previous_mask.is_some(), prev_off, request.marks.is_some())?;
+        let sz = AnswerSizes::for_side(eb, side, n_pts);
         let limits = self.device.limits();
-        if scores_bytes > limits.max_storage_buffer_binding_size || scores_bytes > limits.max_buffer_size {
+        if sz.scores > limits.max_storage_buffer_binding_size || sz.scores > limits.max_buffer_size {
             return Err(GpuRasterError::ExtentUnsupported);
         }
-
         let pts_bytes: Vec<u8> = pts_data.iter().flat_map(|v| v.to_le_bytes()).collect();
         let pts_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("object network points"),
@@ -477,70 +474,43 @@ impl WgpuRasterizer {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let dummy = &reading.pipelines.dummy;
-        let flag_buf = if request.previous_mask.is_some() {
-            buffer(&self.device, 16, "object network flag")
-        } else {
-            dummy.clone()
-        };
-        let u0_bytes = u64::from(S4) * u64::from(S4) * u64::from(UP3_C) * eb;
-        let h_bytes = u64::from(EMB_DIM) * eb;
-        let wm_bytes = u64::from(GUESSES) * u64::from(UP3_C) * eb;
-        let masks_bytes = u64::from(GUESSES) * mask_plane_f32_bytes;
-        let scores_out_bytes = (u64::from(GUESSES) * 4).max(16);
-
+        let flag_buf = if request.previous_mask.is_some() { buffer(&self.device, 16, "object network flag") } else { dummy.clone() };
         let bufs = [
-            reading.emb.clone(),
-            reading.pe.clone(),
-            reading.skip4.clone(),
-            reading.skip8.clone(),
-            pts_buf,
+            reading.emb.clone(), reading.pe.clone(), reading.skip4.clone(), reading.skip8.clone(), pts_buf,
             request.previous_mask.map_or_else(|| dummy.clone(), |p| p.buffer.clone()),
             request.marks.map_or_else(|| dummy.clone(), wgpu::Buffer::clone),
-            buffer(&self.device, tok_bytes, "object network tokens"),
-            buffer(&self.device, tok_bytes, "object network q0"),
-            buffer(&self.device, tok_bytes, "object network q1"),
-            buffer(&self.device, tok_bytes, "object network q pe"),
-            buffer(&self.device, tok_bytes, "object network q tmp"),
-            buffer(&self.device, q_mlp_bytes, "object network q mlp"),
-            buffer(&self.device, k_bytes, "object network k0"),
-            buffer(&self.device, k_bytes, "object network k pe"),
-            buffer(&self.device, k_bytes, "object network k tmp"),
-            buffer(&self.device, attn_bytes, "object network attn q"),
-            buffer(&self.device, attn_bytes, "object network attn k"),
-            buffer(&self.device, attn_bytes, "object network attn v"),
-            buffer(&self.device, attn_bytes, "object network attn out"),
-            buffer(&self.device, scores_bytes, "object network scores"),
+            buffer(&self.device, sz.tok, "object network tokens"),
+            buffer(&self.device, sz.tok, "object network q0"),
+            buffer(&self.device, sz.tok, "object network q1"),
+            buffer(&self.device, sz.tok, "object network q pe"),
+            buffer(&self.device, sz.tok, "object network q tmp"),
+            buffer(&self.device, sz.q_mlp, "object network q mlp"),
+            buffer(&self.device, sz.k, "object network k0"),
+            buffer(&self.device, sz.k, "object network k pe"),
+            buffer(&self.device, sz.k, "object network k tmp"),
+            buffer(&self.device, sz.attn, "object network attn q"),
+            buffer(&self.device, sz.attn, "object network attn k"),
+            buffer(&self.device, sz.attn, "object network attn v"),
+            buffer(&self.device, sz.attn, "object network attn out"),
+            buffer(&self.device, sz.scores, "object network scores"),
             flag_buf,
-            buffer(&self.device, u0_bytes, "object network up"),
-            buffer(&self.device, h_bytes, "object network h0"),
-            buffer(&self.device, h_bytes, "object network h1"),
-            buffer(&self.device, wm_bytes, "object network wm"),
-            buffer(&self.device, masks_bytes, "object network masks"),
-            buffer(&self.device, scores_out_bytes, "object network scores out"),
+            buffer(&self.device, sz.u0, "object network up"),
+            buffer(&self.device, sz.h, "object network h0"),
+            buffer(&self.device, sz.h, "object network h1"),
+            buffer(&self.device, sz.wm, "object network wm"),
+            buffer(&self.device, sz.masks, "object network masks"),
+            buffer(&self.device, sz.scores_out, "object network scores out"),
         ];
-        let storage_bytes = bufs[D_PTS].size()
-            + bufs[D_T..].iter().map(wgpu::Buffer::size).sum::<u64>()
+        let storage_bytes = bufs[D_PTS].size() + bufs[D_T..].iter().map(wgpu::Buffer::size).sum::<u64>()
             - if request.previous_mask.is_some() { 0 } else { dummy.size() };
-
         let run = StepRunner::new(&self.device, reading.weights.clone(), reading.pipelines.clone(), steps);
-        Ok(Box::new(AnswerJob {
-            run,
-            bufs,
-            revision: reading.revision,
-            check_revision,
-            valid: reading.valid,
-            passes: 0,
-            storage_bytes,
-        }))
+        Ok(Box::new(AnswerJob { run, bufs, side, revision: reading.revision, valid: reading.valid, passes: 0, storage_bytes, reservation }))
     }
 
     pub fn step_object_answer(&mut self, mut job: Box<AnswerJob>) -> Result<AnswerStep, GpuRasterError> {
-        if job.check_revision && job.revision != self.artwork_revision {
-            return Ok(AnswerStep::Stale);
-        }
         let progress = {
             let refs: [&wgpu::Buffer; D_SLOTS] = std::array::from_fn(|i| &job.bufs[i]);
-            job.run.step_work(self, crate::compile::Class::Visible, &refs, "object network answer", None)?
+            job.run.step_work(self, crate::compile::Class::Visible, &refs, None, "object network answer", job.reservation.clone())?
         };
         if let Some(p) = progress {
             self.metrics.command_passes += p.command_passes;

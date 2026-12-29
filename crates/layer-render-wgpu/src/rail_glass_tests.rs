@@ -62,6 +62,7 @@ fn rail_glass_cpu_wgsl_validates_in_naga_for_all_output_formats() {
             include_str!("area_sample.wgsl"),
             include_str!("mapped_sample.wgsl"),
             include_str!("paper_shade.wgsl"),
+            crate::selection_clip::addressing_wgsl(),
             include_str!("present.wgsl"),
         ]
         .join("\n")

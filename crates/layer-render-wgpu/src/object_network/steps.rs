@@ -1,4 +1,4 @@
-use super::weights::{AffinePair, DECODER_HEADS, EMB_DIM, IMG_SIZE, NormPair, TensorDesc, TensorMap};
+use super::weights::{AffinePair, DECODER_HEADS, EMB_DIM, NormPair, TensorDesc, TensorMap};
 use crate::{
     GpuRasterError, PipelineDevice,
     analysis_compute::{Params, buffer},
@@ -7,7 +7,7 @@ use crate::{
     submission::{CommandEncoder, Submission},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU32, Ordering}};
 
 pub(super) const ACT_NONE: u32 = 0;
 pub(super) const ACT_GELU: u32 = 1;
@@ -20,12 +20,13 @@ pub(super) const RES_POST_ACT: u32 = 2;
 pub(super) const LN_EPS: f32 = 1e-5;
 pub(super) const LN2D_EPS: f32 = 1e-6;
 
-pub(super) const MAX_IN_FLIGHT: u32 = 2;
-pub(super) const TARGET_SUB_SECS: f64 = 0.0062;
-pub(super) const PASS_OVERHEAD_SECS: f64 = 0.00072;
-const INITIAL_RATE: f64 = 16.0;
-const MIN_RATE: f64 = 1.0;
-const MAX_RATE: f64 = 20_000.0;
+pub(crate) const MAX_IN_FLIGHT: u32 = 2;
+pub(super) const PIECES_IN_FLIGHT: u32 = if cfg!(target_arch = "wasm32") { 8 } else { MAX_IN_FLIGHT };
+pub(crate) const SUBMISSION_MS: f64 = 4.0;
+pub(crate) const PASS_NOMINAL_MS: f64 = 0.72;
+const WORK_NOMINAL_MS: f64 = 62.5;
+const LEAST_SLOWNESS: f64 = 0.001;
+const MOST_SLOWNESS: f64 = 1.0;
 
 pub(super) type Slot = usize;
 
@@ -46,6 +47,8 @@ pub(super) enum PipeKey {
     PromptPeGrid,
     PromptNoMask,
     PreprocessTile,
+    DownsampleHalfTile,
+    PreprocessHalf,
     FinalizeImage,
     MaskInPack,
     AnyPositive,
@@ -73,6 +76,8 @@ impl PipeKey {
             Self::PromptPeGrid => "prompt_pe_grid",
             Self::PromptNoMask => "prompt_no_mask",
             Self::PreprocessTile => "preprocess_tile",
+            Self::DownsampleHalfTile => "downsample_half_tile",
+            Self::PreprocessHalf => "preprocess_half",
             Self::FinalizeImage => "finalize_image",
             Self::MaskInPack => "mask_in_pack",
             Self::AnyPositive => "any_positive",
@@ -115,6 +120,8 @@ impl PipeKey {
         matches!(
             self,
             Self::PreprocessTile
+                | Self::DownsampleHalfTile
+                | Self::PreprocessHalf
                 | Self::WinAttnQk
                 | Self::DecAttnQk
                 | Self::AttnSoftmax
@@ -151,7 +158,7 @@ pub(crate) struct Pipelines {
     texture: wgpu::TextureView,
     pub(super) use_f16: bool,
     pub(super) cache: Mutex<HashMap<PipeKey, Deferred<wgpu::ComputePipeline>>>,
-    measured_rate: Arc<Mutex<f64>>,
+    pub(super) slowness: Arc<Mutex<f64>>,
     snap_pipelines: std::sync::OnceLock<Arc<super::snap::SnapPipelines>>,
 }
 
@@ -228,7 +235,7 @@ impl Pipelines {
             texture,
             use_f16,
             cache: Mutex::new(HashMap::new()),
-            measured_rate: Arc::new(Mutex::new(INITIAL_RATE)),
+            slowness: Arc::new(Mutex::new(1.0)),
             snap_pipelines: std::sync::OnceLock::new(),
         }
     }
@@ -289,9 +296,8 @@ impl Pipelines {
         out
     }
 
-    pub(super) fn rate_cell(&self) -> Arc<Mutex<f64>> {
-        self.measured_rate.clone()
-    }
+
+    pub(crate) fn slowness(&self) -> f64 { *self.slowness.lock().unwrap() }
 
     pub(super) fn encode(&self, device: &PipelineDevice, encoder: &mut CommandEncoder, call: Dispatch<'_>) {
         let pipeline = self.get(device, call.key);
@@ -339,63 +345,44 @@ pub(crate) fn pipelines(device: &PipelineDevice) -> &Arc<Pipelines> {
     device.object_network_pipelines.get_or_init(|| Arc::new(Pipelines::new(device)))
 }
 
-pub(super) struct RateTracker {
-    pub(super) in_flight: u32,
-    completed: Option<web_time::Instant>,
-    pub(super) rate: f64,
-    shared_rate: Arc<Mutex<f64>>,
+#[derive(Clone, Default)]
+pub(crate) struct InFlightCounter(Arc<AtomicU32>);
+
+pub(crate) struct InFlightGuard(Arc<AtomicU32>);
+
+impl InFlightCounter {
+    pub(crate) fn count(&self) -> u32 { self.0.load(Ordering::Acquire) }
+    pub(crate) fn active(&self) -> bool { self.count() > 0 }
+    pub(crate) fn saturated(&self) -> bool { self.count() >= MAX_IN_FLIGHT }
+    pub(crate) fn acquire(&self) -> InFlightGuard {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        InFlightGuard(self.0.clone())
+    }
 }
 
-impl RateTracker {
-    pub(super) fn new(shared_rate: Arc<Mutex<f64>>) -> Self {
-        let rate = *shared_rate.lock().unwrap();
-        Self { in_flight: 0, completed: None, rate, shared_rate }
-    }
+impl Drop for InFlightGuard {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
 
-    fn complete(
-        &mut self,
-        submitted: web_time::Instant,
-        completed: web_time::Instant,
-        work: f64,
-        dispatches: usize,
-        update_rate: bool,
-    ) {
-        let start = self.completed.map_or(submitted, |previous| previous.max(submitted));
-        let busy = completed.saturating_duration_since(start).as_secs_f64();
-        self.completed = Some(completed);
-        if update_rate && work >= 0.04 && dispatches <= 2 && busy >= 0.0002 {
-            let measured = (work / busy).clamp(MIN_RATE, MAX_RATE);
-            self.rate = if busy > 0.008 {
-                (self.rate * 0.5 + measured * 0.5).min(measured * 1.05)
-            } else {
-                self.rate * 0.7 + measured * 0.3
-            }
-            .clamp(MIN_RATE, MAX_RATE);
-            *self.shared_rate.lock().unwrap() = self.rate;
-        }
-    }
+pub(super) fn paced(slowness: f64, nominal_ms: f64, busy_ms: f64) -> f64 {
+    (slowness * 0.75 + busy_ms / nominal_ms * 0.25).clamp(LEAST_SLOWNESS, MOST_SLOWNESS)
 }
 
 pub(super) struct InFlight {
-    tracker: Arc<Mutex<RateTracker>>,
+    _guard: InFlightGuard,
+    slowness: Arc<Mutex<f64>>,
+    nominal_ms: f64,
     submitted: web_time::Instant,
-    work: f64,
-    dispatches: usize,
-    update_rate: bool,
-}
-
-impl InFlight {
-    pub(super) fn new(tracker: &Arc<Mutex<RateTracker>>, work: f64, dispatches: usize, update_rate: bool) -> Self {
-        tracker.lock().unwrap().in_flight += 1;
-        Self { tracker: tracker.clone(), submitted: web_time::Instant::now(), work, dispatches, update_rate }
-    }
+    earlier: Arc<OnceLock<web_time::Instant>>,
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let mut tracker = self.tracker.lock().unwrap();
-        tracker.in_flight -= 1;
-        tracker.complete(self.submitted, web_time::Instant::now(), self.work, self.dispatches, self.update_rate);
+        if self.nominal_ms > 0.0 {
+            let busy_ms = crate::frame_pace::busy_ms(self.earlier.get().copied(), self.submitted, web_time::Instant::now());
+            let mut slowness = self.slowness.lock().unwrap();
+            *slowness = paced(*slowness, self.nominal_ms, busy_ms);
+        }
     }
 }
 
@@ -553,7 +540,8 @@ pub(super) enum WorkKind {
     LayerNorm(LnOp),
     WindowAttn(WindowAttnOp),
     DecAttn(DecAttnOp),
-    FinalizeImage { ww: u32, hh: u32, in0: Slot, out: Slot },
+    PreprocessHalf { side: u32, ww: u32, hh: u32, region: [u32; 4], half_extent: [u32; 2], out: Slot },
+    FinalizeImage { side: u32, ww: u32, hh: u32, in0: Slot, out: Slot },
     Simple(SimpleOp),
 }
 
@@ -570,6 +558,7 @@ pub(super) enum Step {
     Clear { dst: Slot, size: u64 },
     Copy { src: Slot, src_off: u64, dst: Slot, size: u64 },
     PreprocessTile { tx0: u32, ty0: u32, tw: u32, th: u32 },
+    FillHalfTile { tx: u32, ty: u32 },
     Work(WorkStep),
 }
 
@@ -578,6 +567,7 @@ impl Step {
         match self {
             Self::Clear { .. } | Self::Copy { .. } => {}
             Self::PreprocessTile { .. } => out.push(PipeKey::PreprocessTile),
+            Self::FillHalfTile { .. } => out.push(PipeKey::DownsampleHalfTile),
             Self::Work(w) => match w.kind {
                 WorkKind::Dense(op) => out.push(op.key()),
                 WorkKind::ConvKxk(op) => out.push(op.key()),
@@ -591,6 +581,7 @@ impl Step {
                 WorkKind::DecAttn(_) => {
                     out.extend_from_slice(&[PipeKey::DecAttnQk, PipeKey::AttnSoftmax, PipeKey::DecAttnPv]);
                 }
+                WorkKind::PreprocessHalf { .. } => out.push(PipeKey::PreprocessHalf),
                 WorkKind::FinalizeImage { .. } => out.push(PipeKey::FinalizeImage),
             },
         }
@@ -822,6 +813,7 @@ pub(super) struct EncodeCtx<'a> {
     pub(super) pipelines: &'a Pipelines,
     pub(super) weights: &'a wgpu::Buffer,
     pub(super) bufs: &'a [&'a wgpu::Buffer],
+    pub(super) texture: Option<&'a wgpu::TextureView>,
 }
 
 impl<'a> EncodeCtx<'a> {
@@ -971,12 +963,31 @@ fn encode_work_slice(
             );
             3
         }
-        WorkKind::FinalizeImage { ww, hh, in0, out } => {
+        WorkKind::PreprocessHalf { side, ww, hh, region: [rx, ry, rw, rh], half_extent: [half_w, half_h], out } => {
+            ctx.pipelines.encode(
+                ctx.device,
+                encoder,
+                Dispatch {
+                    key: PipeKey::PreprocessHalf,
+                    params: Params {
+                        size: [side, ww, hh, start | (end << 16)],
+                        aux: [rx | (ry << 16), rw | (rh << 16), half_w | (half_h << 16), 0],
+                        ..Default::default()
+                    },
+                    inputs: [None, None, None],
+                    output: b[out],
+                    texture: ctx.texture,
+                    groups: [ww.div_ceil(8), (end - start).div_ceil(8)],
+                },
+            );
+            1
+        }
+        WorkKind::FinalizeImage { side, ww, hh, in0, out } => {
             ctx.dispatch(
                 encoder, PipeKey::FinalizeImage,
-                Params { size: [IMG_SIZE, ww, hh, start | (end << 16)], ..Default::default() },
+                Params { size: [side, ww, hh, start | (end << 16)], ..Default::default() },
                 [Some(b[in0]), None, None], b[out],
-                [IMG_SIZE.div_ceil(8), (end - start).div_ceil(8)],
+                [side.div_ceil(8), (end - start).div_ceil(8)],
             );
             1
         }
@@ -993,7 +1004,7 @@ fn encode_work_slice(
 }
 
 pub(super) struct ChunkStats {
-    pub(super) work: f64,
+    pub(super) nominal_ms: f64,
     pub(super) completed_steps: usize,
     pub(super) dispatches: usize,
 }
@@ -1002,20 +1013,19 @@ pub(super) fn encode_steps(
     ctx: &EncodeCtx<'_>,
     steps: &mut VecDeque<Step>,
     encoder: &mut CommandEncoder,
-    rate: f64,
+    budget_ms: f64,
 ) -> ChunkStats {
-    let mut work = 0.0f64;
-    let mut secs = 0.0f64;
+    let mut nominal_ms = 0.0f64;
     let mut encoded_any = false;
     let mut completed_steps = 0usize;
     let mut dispatches = 0usize;
 
     while let Some(front) = steps.front() {
-        if encoded_any && secs >= TARGET_SUB_SECS {
+        if encoded_any && nominal_ms >= budget_ms {
             break;
         }
         match front {
-            Step::PreprocessTile { .. } => break,
+            Step::PreprocessTile { .. } | Step::FillHalfTile { .. } => break,
             Step::Clear { dst, size } => {
                 let (dst, size) = (*dst, *size);
                 steps.pop_front();
@@ -1030,20 +1040,19 @@ pub(super) fn encode_steps(
                 let (kind, cur, total, granularity, max_slice, step_work) =
                     (ws.kind, ws.cur, ws.total, ws.granularity, ws.max_slice, ws.work);
                 let rem = total - cur;
-                let wpu = step_work / f64::from(total);
-                let spu = wpu / rate;
+                let unit_ms = step_work / f64::from(total) * WORK_NOMINAL_MS;
                 let pass_count = match kind {
                     WorkKind::WindowAttn(_) | WorkKind::DecAttn(_) => 3,
                     _ => 1,
                 };
-                let pass_secs = f64::from(pass_count) * PASS_OVERHEAD_SECS;
-                let avail = (TARGET_SUB_SECS - secs).max(0.0);
+                let pass_ms = f64::from(pass_count) * PASS_NOMINAL_MS;
+                let avail = (budget_ms - nominal_ms).max(0.0);
                 let min_unit = granularity.min(rem);
-                if encoded_any && pass_secs + spu * f64::from(min_unit) > avail {
+                if encoded_any && pass_ms + unit_ms * f64::from(min_unit) > avail {
                     break;
                 }
-                let usable = (avail - pass_secs).max(0.0);
-                let raw = if spu > 0.0 { (usable / spu).floor() as u32 } else { rem };
+                let usable = (avail - pass_ms).max(0.0);
+                let raw = if unit_ms > 0.0 { (usable / unit_ms).floor() as u32 } else { rem };
                 let mut take = (raw / granularity) * granularity;
                 if take == 0 {
                     take = granularity;
@@ -1053,8 +1062,7 @@ pub(super) fn encode_steps(
                 dispatches += encode_work_slice(ctx, encoder, kind, [cur, end]);
                 let Step::Work(ws) = steps.front_mut().unwrap() else { unreachable!() };
                 ws.cur = end;
-                work += wpu * f64::from(take);
-                secs += pass_secs + spu * f64::from(take);
+                nominal_ms += pass_ms + unit_ms * f64::from(take);
                 encoded_any = true;
                 if ws.cur >= total {
                     steps.pop_front();
@@ -1066,7 +1074,7 @@ pub(super) fn encode_steps(
         }
     }
 
-    ChunkStats { work, completed_steps, dispatches }
+    ChunkStats { nominal_ms, completed_steps, dispatches }
 }
 
 pub(super) struct StepRunner {
@@ -1074,7 +1082,7 @@ pub(super) struct StepRunner {
     pub(super) pipelines: Arc<Pipelines>,
     pub(super) needs: compile::Needs,
     pub(super) steps: VecDeque<Step>,
-    pub(super) rate: Arc<Mutex<RateTracker>>,
+    in_flight: InFlightCounter,
 }
 
 pub(super) struct StepProgress {
@@ -1093,16 +1101,15 @@ impl StepRunner {
         steps: VecDeque<Step>,
     ) -> Self {
         let needs = compile::Needs { compute: collect_pipelines(device, &pipelines, &steps), ..Default::default() };
-        let rate = Arc::new(Mutex::new(RateTracker::new(pipelines.rate_cell())));
-        Self { weights, pipelines, needs, steps, rate }
+        Self { weights, pipelines, needs, steps, in_flight: InFlightCounter::default() }
     }
 
     pub(super) fn in_flight(&self) -> u32 {
-        self.rate.lock().unwrap().in_flight
+        self.in_flight.count()
     }
 
     pub(super) fn saturated(&self) -> bool {
-        self.in_flight() >= MAX_IN_FLIGHT
+        self.in_flight.count() >= PIECES_IN_FLIGHT
     }
 
     pub(super) fn pipelines_ready(&self, compilation: &compile::Scope, class: compile::Class) -> Result<bool, GpuRasterError> {
@@ -1113,22 +1120,22 @@ impl StepRunner {
         if !self.pipelines_ready(compilation, class)? {
             return Ok(None);
         }
-        let tracker = self.rate.lock().unwrap();
-        Ok((tracker.in_flight < MAX_IN_FLIGHT).then_some(tracker.rate))
+        Ok((!self.saturated()).then(|| SUBMISSION_MS / *self.pipelines.slowness.lock().unwrap()))
     }
 
     pub(super) fn submit(
         &self,
-        queue: &wgpu::Queue,
+        r: &crate::WgpuRasterizer,
         mut encoder: CommandEncoder,
-        work: f64,
-        dispatches: usize,
-        update_rate: bool,
+        nominal_ms: f64,
     ) -> (Submission, u64) {
         let submission = encoder.submission();
         let command_passes = encoder.pass_count();
-        encoder.hold(InFlight::new(&self.rate, work, dispatches, update_rate));
-        encoder.submit(queue);
+        encoder.hold(InFlight {
+            _guard: self.in_flight.acquire(), slowness: self.pipelines.slowness.clone(), nominal_ms,
+            submitted: web_time::Instant::now(), earlier: r.device.latest_completion(&r.queue),
+        });
+        encoder.submit(&r.queue);
         (submission, command_passes)
     }
 
@@ -1137,17 +1144,18 @@ impl StepRunner {
         r: &crate::WgpuRasterizer,
         class: compile::Class,
         bufs: &[&wgpu::Buffer],
+        texture: Option<&wgpu::TextureView>,
         label: &'static str,
         hold: Option<super::reading::ReservationHold>,
     ) -> Result<Option<StepProgress>, GpuRasterError> {
-        let Some(rate) = self.ready_to_step(&r.compilation, class)? else { return Ok(None); };
+        let Some(budget_ms) = self.ready_to_step(&r.compilation, class)? else { return Ok(None); };
         let mut encoder = CommandEncoder::new(&r.device, &wgpu::CommandEncoderDescriptor { label: Some(label) });
         if let Some(hold) = hold { encoder.hold(hold); }
-        let ctx = EncodeCtx { device: &r.device, pipelines: &self.pipelines, weights: &self.weights.buffer, bufs };
-        let stats = encode_steps(&ctx, &mut self.steps, &mut encoder, rate);
+        let ctx = EncodeCtx { device: &r.device, pipelines: &self.pipelines, weights: &self.weights.buffer, bufs, texture };
+        let stats = encode_steps(&ctx, &mut self.steps, &mut encoder, budget_ms);
         let done = self.steps.is_empty();
         Ok(if encoder.has_work() {
-            let (submission, command_passes) = self.submit(&r.queue, encoder, stats.work, stats.dispatches, true);
+            let (submission, command_passes) = self.submit(r, encoder, stats.nominal_ms);
             Some(StepProgress {
                 submission,
                 command_passes,

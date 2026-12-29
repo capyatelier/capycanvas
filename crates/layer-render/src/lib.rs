@@ -27,7 +27,7 @@ pub use corner_curve::CAPY_CORNER_CURVE;
 pub use display_geometry::{PointHitTest, SharedHitTest};
 pub use panel_mesh::{panel_mesh, panel_mesh_with_coverage};
 pub use cursor_icons::{TOOL_CURSOR_ICONS, TOOL_CURSOR_HOTSPOTS, tool_cursor_marker};
-pub use selection::{SelectionGradient, SelectionOverlay, SelectionPaint, SelectionPaintMode, SelectionPaintResult};
+pub use selection::{PaintArea, PaintSettle, SelectionGradient, SelectionOverlay, SelectionPaint, SelectionPaintMode, SelectionPaintResult};
 pub use outline::{TipOutline, mask_outline};
 pub use tip_bounds::TipBounds;
 pub use telemetry::{FrameRate, FrameRateSource, GlassLatency, PresentationRate, RendererTelemetry, TimingSamples,
@@ -2422,20 +2422,6 @@ pub struct SnapPoint {
     pub y: f32,
     pub adding: bool,
 }
-#[derive(Clone, Debug)]
-pub struct SnapStroke {
-    pub footprint: std::sync::Arc<layer_core::Selection>,
-    pub adding: bool,
-}
-#[derive(Clone, Debug)]
-pub struct SnapSelectionRequest {
-    pub request_id: u64,
-    pub source: RegionSource,
-    pub strokes: std::sync::Arc<[SnapStroke]>,
-    pub points: std::sync::Arc<[SnapPoint]>,
-    pub previous: Option<std::sync::Arc<layer_core::Selection>>,
-    pub antialias: bool,
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct EdgeStrip {
     pub rows: std::sync::Arc<[[f32; 4]]>,
@@ -2530,6 +2516,37 @@ pub struct OutlineMap {
     pub map: std::sync::Arc<EdgeMap>,
 }
 #[derive(Clone, Debug)]
+pub struct LookRequest {
+    pub id: u64,
+    pub stroke: u64,
+    pub source: RegionSource,
+    pub region: [u32; 4],
+    pub side: u32,
+    pub points: std::sync::Arc<[SnapPoint]>,
+    pub marks: std::sync::Arc<[[f32; 2]]>,
+    pub previous: Option<std::sync::Arc<layer_core::Selection>>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub id: u64,
+    pub region: [u32; 4],
+    pub side: u32,
+    pub valid: [u32; 2],
+    pub guesses: Option<std::sync::Arc<[f32]>>,
+    pub ratings: [f32; 4],
+    pub previous: Option<std::sync::Arc<[f32]>>,
+}
+impl Look {
+    pub fn refused(req: &LookRequest) -> Self {
+        Self { id: req.id, region: req.region, side: req.side, valid: small_shape(req.region[2], req.region[3], (req.side / 4).max(1)), guesses: None, ratings: [0.0; 4], previous: None }
+    }
+    pub fn guess(&self, index: usize) -> Option<&[f32]> {
+        let guesses = self.guesses.as_deref()?;
+        let plane = (self.valid[0] as usize).checked_mul(self.valid[1] as usize)?;
+        (index < 4).then(|| &guesses[index * plane..(index + 1) * plane])
+    }
+}
+#[derive(Clone, Debug)]
 pub struct EdgeStripRequest {
     pub request_id: u64,
     pub source: RegionSource,
@@ -2557,7 +2574,7 @@ pub struct RefineEdgeResult {
     pub finished: bool,
 }
 #[derive(Clone,Debug)]
-pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),Snap(Box<SnapSelectionRequest>),EdgeStrip(EdgeStripRequest),RefineEdge(Box<RefineEdgeRequest>)}
+pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),EdgeStrip(EdgeStripRequest),RefineEdge(Box<RefineEdgeRequest>)}
 impl From<RegionRequest> for RegionTask {fn from(request:RegionRequest)->Self {Self::Mask(request)}}
 #[derive(Clone,Debug)]
 pub enum RegionOutput {Mask(RegionResult),FlatAreas {request_id:u64,raster:layer_core::raster::RasterRevision},EdgeStrip {request_id:u64,colors:Vec<[f32;4]>},RefineEdge(RefineEdgeResult)}
@@ -2838,9 +2855,11 @@ pub trait CanvasRenderer {
     fn prepare_retouch(&mut self, _retouch: Option<&RetouchPreparation>) {}
     fn prepare_liquify(&mut self, _targets: Vec<SourceTarget>) {}
     fn prepare_regions(&mut self, _regions: Option<&RegionPreparation>) {}
-    fn prepare_object_reading(&mut self, _source: Option<&RegionSource>) {}
     fn prepare_outline_map(&mut self, _wish: Option<&OutlineMapWish>) {}
     fn take_outline_map(&mut self) -> Option<OutlineMap> { None }
+    fn warm_looks(&mut self) {}
+    fn prepare_look(&mut self, _request: Option<&LookRequest>) {}
+    fn take_look(&mut self) -> Option<Look> { None }
     fn set_fill_preview(&mut self, _preview: Option<FillPreview>) {}
     fn fill_preview_ready(&self)->Option<(u64,u64)> {None}
     fn set_fill_reveal(&mut self, _reveal: Option<FillReveal>) {}

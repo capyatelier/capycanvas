@@ -834,6 +834,5 @@ commands-selection-snap-mask-unavailable = 輪郭にスナップするにはク�
 commands-selection-snap-unavailable = このキャンバスまたは端末では輪郭にスナップを使えません
 commands-selection-snap-angles-constrained = 輪郭にスナップするには「辺の角度を45°単位に制限」をオフにしてください
 commands-selection-snap-load-failed = 輪郭にスナップを読み込めませんでした。もう一度お試しください。
-commands-selection-snap-nothing-found = 何も選択されませんでした。対象のもっと内側を塗ってみてください。
 command-correct-line = 線修正
 commands-alias-correct-line = 線幅 太く 細く 単純化 つまみ 描き直し ベクター

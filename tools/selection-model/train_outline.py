@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from edge import SURE_WEIGHT, settle_outline
-from examples import LARGEST_SHARE, PADDING, SMALLEST_SHARE, SOLID, Library, composite, finish, outlined_picture, to_pixels
+from examples import LARGEST_SHARE, MOST_TRIES, NO_SUBJECT, PADDING, SMALLEST_SHARE, SOLID, Library, composite, finish, outlined_picture, to_pixels
 from model import OutlineDecoder, SelectionModel
 from selecting import MEAN, STD
 from train import save
@@ -36,7 +36,7 @@ def on_color_step(area, pixels, moves):
 
 
 def outline_example(library, size, moves, rng):
-    while True:
+    for _ in range(MOST_TRIES):
         composed = rng.random() < library.composed_share
         example = (composite if composed else outlined_picture)(library, size, rng)
         if example is None or not SMALLEST_SHARE < (example[1] > SOLID).mean() < LARGEST_SHARE:
@@ -52,6 +52,7 @@ def outline_example(library, size, moves, rng):
         inside[:height, :width] = np.max(depths, 0) > 0
         known[MARGIN : height - MARGIN, MARGIN : width - MARGIN] = True
         return picture, away, inside, known, composed
+    raise ValueError(NO_SUBJECT)
 
 
 class OutlineExamples(torch.utils.data.IterableDataset):

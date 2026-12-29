@@ -549,6 +549,88 @@ fn fill_drag_accumulates_each_crossed_region_without_filling_the_dividing_ink() 
 }
 
 #[test]
+fn fill_drag_reaches_second_region_inside_paged_selection() {
+    let extent = [512u32, 256];
+    let alpha = (0..extent[0] * extent[1])
+        .map(|i| {
+            let (x, y) = (i % extent[0], i / extent[0]);
+            f32::from(barrier([260, 40, 480, 180], x, y) || (x == 320 && (40..180).contains(&y)))
+        })
+        .collect::<Vec<_>>();
+    let document = uniform_document(extent, &alpha);
+    let source = RegionSource::Scene {
+        snapshot: document.snapshot(),
+        scope: layer_core::SceneScope::Raw(target(&document)),
+    };
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    frame(&mut r, &document, extent);
+
+    let mut page1 = vec![0u32; layer_core::SELECTION_PAGE_WORDS];
+    for y in 96..104u32 {
+        for x in 290..350u32 {
+            let lx = x - 256;
+            page1[(y * 64 + lx / 4) as usize] |= 0xffu32 << ((lx % 4) * 8);
+        }
+    }
+    let page1_arc: std::sync::Arc<[u32]> = page1.into();
+    let mut flat_words = vec![0u32; (extent[0] / 4 * extent[1]) as usize];
+    for y in 96..104u32 {
+        for x in 290..350u32 {
+            flat_words[(y * (extent[0] / 4) + x / 4) as usize] |= 0xffu32 << ((x % 4) * 8);
+        }
+    }
+    let flat_sel = Selection::pixels(std::sync::Arc::new(
+        layer_core::SelectionPixels::bytes(extent, [290, 96, 350, 104], flat_words).unwrap(),
+    ));
+    let paged_zero = Selection::pixels(std::sync::Arc::new(
+        layer_core::SelectionPixels::from_pages(
+            extent,
+            layer_core::SelectionPageBase::Uniform(0),
+            std::collections::BTreeMap::from([([1, 0], (page1_arc.clone(), [290, 96, 350, 104]))]),
+        )
+        .unwrap(),
+    ));
+    let zero_page: std::sync::Arc<[u32]> = vec![0u32; layer_core::SELECTION_PAGE_WORDS].into();
+    let paged_full = Selection::pixels(std::sync::Arc::new(
+        layer_core::SelectionPixels::from_pages(
+            extent,
+            layer_core::SelectionPageBase::Uniform(255),
+            std::collections::BTreeMap::from([
+                ([0, 0], (zero_page, [0; 4])),
+                ([1, 0], (page1_arc, [290, 96, 350, 104])),
+            ]),
+        )
+        .unwrap(),
+    ));
+
+    let run = |r: &mut WgpuRasterizer, limit: Selection| {
+        let mut query = request(source.clone(), rectangle([0, 0, 1, 1]), exact(), 0.);
+        query.enclosure = None;
+        query.limit = Some(std::sync::Arc::new(limit));
+        query.position = [300, 100];
+        query.fill = Some(Default::default());
+        query.trail = Some(layer_render::RegionTrail {
+            segments: vec![[[300., 100.], [340., 100.]]].into(),
+            continued: false,
+            joined: true,
+        });
+        let first = receive_request(r, query.clone());
+        let next = first.next.expect("drag Fill must cross into the second selected region");
+        assert!((321..350).contains(&next[0]), "unexpected second seed {next:?}");
+        query.continue_at(next);
+        let complete = receive_request(r, query);
+        assert_eq!(complete.next, None);
+        complete.pixels.words().to_vec()
+    };
+
+    let expected = run(&mut r, flat_sel);
+    r.selection_clip.reset();
+    assert_eq!(run(&mut r, paged_zero), expected, "paged format 3 must match flat drag Fill");
+    r.selection_clip.reset();
+    assert_eq!(run(&mut r, paged_full), expected, "paged format 4 must match flat drag Fill");
+}
+
+#[test]
 fn an_area_repeated_at_other_points_joins_the_selection_it_adds_to() {
     let extent=[160,120];
     let alpha=(0..extent[0]*extent[1]).map(|i| {let (x,y)=(i%extent[0],i/extent[0]);
