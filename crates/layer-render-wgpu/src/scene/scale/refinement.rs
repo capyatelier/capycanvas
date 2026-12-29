@@ -384,7 +384,7 @@ impl Cache {
 
     pub(crate) fn draws_next(&self,r:&WgpuRasterizer)->bool {
         use crate::frame_demand::{Input,Outstanding::Blocked};
-        self.outstanding(r).is_some_and(|demand|demand!=Blocked(Input::Residency))
+        self.outstanding(r).is_some_and(|demand|demand!=Blocked(Input::Residency)) || self.reclaiming(r)
     }
     #[expect(clippy::too_many_arguments, reason = "An exact unit shares the frame's scene, encoding and budget with its cell")]
     fn exact_unit(
