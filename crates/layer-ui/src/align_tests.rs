@@ -155,7 +155,8 @@ fn align_commands_have_no_default_shortcuts_and_are_shortcut_assignable() {
     );
     invoke(&mut s, CommandId::KeyboardShortcuts);
     record_shortcut(&mut s, &CommandId::AlignLeft.shortcut_id(), ("l", "l"), true);
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     s.state.settings_open = false;
     assert!(key(&mut s, ("l", "l"), true, true, false).handled);
     assert_eq!(shape_doc_bounds(&s, layer, 2)[0], 20.);
@@ -476,7 +477,8 @@ fn align_layers_waits_for_wet_watercolor_refuses_any_locked_member_and_beats_sha
 
     invoke(&mut s, CommandId::KeyboardShortcuts);
     record_shortcut(&mut s, &CommandId::AlignLeft.shortcut_id(), ("l", "l"), true);
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     s.state.settings_open = false;
     assert!(key(&mut s, ("l", "l"), true, true, false).handled);
     let measured = reply_align_bounds(&mut s, |_| rect(160., 10., 200., 50.));

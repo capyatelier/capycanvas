@@ -300,7 +300,8 @@ fn quick_menu_unified_lookup_and_keymap_import_patch() {
     let target = CommandId::Brush.shortcut_id();
     record_shortcut(&mut s, &target, "y", false);
     assert_eq!(s.preferences().unwrap().capture.unwrap().conflict.as_deref(), Some("Essentials"));
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     assert_eq!(s.state.settings.quick_menu_for_key(&y, Platform::Gtk, &english), None);
 
     preference(&mut s, PreferenceAction::OpenPenButtonPicker { trigger: "pen.button.secondary".into(), category: None });
@@ -999,7 +1000,8 @@ fn quick_menu_undo_puts_back_only_the_removed_item_across_preference_edits_and_r
     let new_key = KeyChord::new("j", Modifiers::default());
     invoke(&mut s, CommandId::KeyboardShortcuts);
     record_shortcut(&mut s, "command.Brush", "j", false);
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     s.dispatch(UiAction::CloseSettings).unwrap();
     assert!(s.state.settings.keys("command.Brush").contains(&new_key));
 
@@ -1028,7 +1030,8 @@ fn quick_menu_undo_puts_back_only_the_removed_item_across_preference_edits_and_r
     let opener_notice = s.state.notice.clone().expect("opener undo notice");
     invoke(&mut s, CommandId::KeyboardShortcuts);
     record_shortcut(&mut s, "command.Brush", "y", false);
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     s.dispatch(UiAction::CloseSettings).unwrap();
     s.dispatch(UiAction::Notice { id: opener_notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
     assert!(s.state.settings.keys("command.Brush").contains(&KeyChord::new("y", Modifiers::default())));
@@ -1220,7 +1223,8 @@ fn quick_menu_preferences_page_search_window_menu_and_edit_tools() {
     let conflict_view = s.preferences().unwrap();
     let conflict = conflict_view.quick_menus.opener_page.as_ref().unwrap().conflict.as_ref().unwrap();
     assert_eq!(conflict.detail, "Now used for Undo");
-    s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+    let confirm = conflict_view.capture.as_ref().unwrap().confirm_action();
+    s.dispatch(UiAction::Preferences { action: confirm }).unwrap();
     assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Android, &s.state.localization), Some(new_id));
     assert!(s.state.settings.gesture_binding("touch.tap.2").is_empty());
 
@@ -1256,7 +1260,7 @@ fn quick_menu_shortcut_editor_effective_right_click_keymap_round_trip_and_atomic
     for chord in [k1.clone(), k2.clone(), k3.clone()] {
         s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: qm_id.clone() } }).unwrap();
         s.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord } }).unwrap();
-        s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: false } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: false, shown: None } }).unwrap();
     }
     let full = s.preferences().unwrap().shortcut_editor.unwrap();
     assert_eq!(full.bindings.len(), crate::shortcuts::MAX_SHORTCUTS);
@@ -1274,7 +1278,8 @@ fn quick_menu_shortcut_editor_effective_right_click_keymap_round_trip_and_atomic
     let brush_id = CommandId::Brush.shortcut_id();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: brush_id } }).unwrap();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: KeyChord::new("y", Modifiers::default()) } }).unwrap();
-    s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    s.dispatch(UiAction::Preferences { action: confirm }).unwrap();
     assert!(s.state.settings.quick_menus.as_ref().unwrap()[0].openers.is_some());
     s.dispatch(UiAction::Preferences { action: PreferenceAction::SelectKeymap { id: "clip-studio".into() } }).unwrap();
     assert_eq!(
@@ -1986,7 +1991,8 @@ fn quick_menu_reset_binding_and_reset_all_keep_single_owner() {
     other_action.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
     other_action.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: redo_id.clone() } }).unwrap();
     other_action.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: undo_key.clone() } }).unwrap();
-    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+    let confirm = other_action.preferences().unwrap().capture.unwrap().confirm_action();
+    other_action.dispatch(UiAction::Preferences { action: confirm }).unwrap();
     other_action.dispatch(UiAction::Preferences { action: PreferenceAction::CloseShortcutEditor }).unwrap();
     other_action.dispatch(UiAction::Preferences { action: PreferenceAction::SearchShortcuts { query: "Undo".into() } }).unwrap();
     assert!(other_action.preferences().unwrap().shortcut_editor.is_none());
@@ -2870,4 +2876,115 @@ fn quick_menu_reorder_tabs_ignores_unknown_keeps_missing_by_neighbour_and_confir
     }).unwrap();
     assert_ne!(noop.regions & crate::regions::SETTINGS, 0, "no-op reorder still confirms so the grid stops waiting");
     assert_eq!(keys(&s), vec![c, a, b, d]);
+}
+
+#[test]
+fn stale_replace_never_unbinds_a_new_owner_for_shortcuts_and_openers() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::KeyboardShortcuts);
+    let undo_id = CommandId::Undo.shortcut_id();
+    let redo_id = CommandId::Redo.shortcut_id();
+    let eraser_id = CommandId::Eraser.shortcut_id();
+    let undo_key = s.state.settings.keys(&undo_id)[0].clone();
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: redo_id.clone() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: undo_key.clone() } }).unwrap();
+    let first_capture = s.preferences().unwrap().capture.unwrap();
+    assert_eq!(first_capture.conflict.as_deref(), Some("Undo"));
+    let stale_replace = first_capture.confirm_action();
+
+    let mut external = s.state.settings.clone();
+    external.shortcuts.insert(undo_id.clone(), Vec::new());
+    external.shortcuts.insert(eraser_id.clone(), vec![undo_key.clone()]);
+    s.dispatch(UiAction::RestoreSettings { settings: Box::new(external) }).unwrap();
+
+    s.dispatch(UiAction::Preferences { action: stale_replace.clone() }).unwrap();
+    assert!(s.state.settings.keys(&eraser_id).contains(&undo_key));
+    assert!(!s.state.settings.keys(&redo_id).contains(&undo_key));
+    let refreshed = s.preferences().unwrap().capture.expect("capture remains open with new owner");
+    assert_eq!(refreshed.conflict.as_deref(), Some("Eraser"));
+
+    let mut freed = s.state.settings.clone();
+    freed.shortcuts.insert(eraser_id.clone(), Vec::new());
+    s.dispatch(UiAction::RestoreSettings { settings: Box::new(freed) }).unwrap();
+    s.dispatch(UiAction::Preferences { action: stale_replace }).unwrap();
+    assert!(s.preferences().unwrap().capture.is_none());
+    assert!(s.state.settings.keys(&redo_id).contains(&undo_key));
+
+    let mut q = session(Platform::Gtk);
+    q.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+    q.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
+    }).unwrap();
+    let menu_b = q.state.settings.effective_quick_menus(&english).last().unwrap().id;
+    q.dispatch(UiAction::Preferences { action: PreferenceAction::CancelShortcut }).unwrap();
+    q.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Navigator } },
+    }).unwrap();
+    let menu_c = q.state.settings.effective_quick_menus(&english).last().unwrap().id;
+    q.dispatch(UiAction::Preferences { action: PreferenceAction::CancelShortcut }).unwrap();
+
+    q.dispatch(UiAction::Preferences {
+        action: PreferenceAction::BeginQuickMenuOpener { menu: menu_b, replace: None },
+    }).unwrap();
+    let y = KeyChord::new("y", Modifiers::default());
+    q.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: y.clone() } }).unwrap();
+    let stale_key = q.preferences().unwrap().capture.unwrap().confirm_action();
+    let mut moved_y = q.state.settings.clone();
+    let _ = moved_y.set_quick_menu_opener(menu_c, QuickMenuOpener::Key { chord: y.clone() }, None, true, Platform::Gtk, &english);
+    q.dispatch(UiAction::RestoreSettings { settings: Box::new(moved_y) }).unwrap();
+    q.dispatch(UiAction::Preferences { action: stale_key }).unwrap();
+    assert_eq!(q.state.settings.quick_menu_for_key(&y, Platform::Gtk, &english), Some(menu_c));
+    assert!(q.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().detail.contains("Navigator"));
+
+    q.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener {
+            menu: menu_b,
+            opener: QuickMenuOpener::Gesture { trigger: "pen.button.primary".into() },
+        },
+    }).unwrap();
+    let stale_pen = q.preferences().unwrap().capture.unwrap().confirm_action();
+    let mut changed_pen = q.state.settings.clone();
+    changed_pen.pen_buttons.insert(
+        "pen.button.primary".into(),
+        [(ToolCategory::Drawing, CommandId::Hand.shortcut_id())].into_iter().collect(),
+    );
+    q.dispatch(UiAction::RestoreSettings { settings: Box::new(changed_pen) }).unwrap();
+    q.dispatch(UiAction::Preferences { action: stale_pen.clone() }).unwrap();
+    assert_eq!(q.state.settings.quick_menu_for_gesture("pen.button.primary", Platform::Gtk, &english), None);
+    assert!(q.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().detail.contains("Pan"));
+    let mut freed_pen = q.state.settings.clone();
+    freed_pen.pen_buttons.insert("pen.button.primary".into(), Default::default());
+    q.dispatch(UiAction::RestoreSettings { settings: Box::new(freed_pen) }).unwrap();
+    q.dispatch(UiAction::Preferences { action: stale_pen }).unwrap();
+    assert_eq!(q.state.settings.quick_menu_for_gesture("pen.button.primary", Platform::Gtk, &english), Some(menu_b));
+
+    q.dispatch(UiAction::Preferences {
+        action: PreferenceAction::BeginQuickMenuOpener { menu: menu_b, replace: None },
+    }).unwrap();
+    q.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener {
+            menu: menu_b,
+            opener: QuickMenuOpener::Gesture { trigger: "touch.tap.2".into() },
+        },
+    }).unwrap();
+    let stale_tap = q.preferences().unwrap().capture.unwrap().confirm_action();
+    let mut moved_tap = q.state.settings.clone();
+    moved_tap.gestures.insert("touch.tap.2".into(), CommandId::Redo.shortcut_id());
+    q.dispatch(UiAction::RestoreSettings { settings: Box::new(moved_tap) }).unwrap();
+    q.dispatch(UiAction::Preferences { action: stale_tap }).unwrap();
+    assert_eq!(q.state.settings.gesture_binding("touch.tap.2"), CommandId::Redo.shortcut_id());
+    assert_eq!(q.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().detail, "Now used for Redo");
+
+    q.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener { menu: menu_b, opener: QuickMenuOpener::RightClick },
+    }).unwrap();
+    let stale_rc = q.preferences().unwrap().capture.unwrap().confirm_action();
+    let mut moved_rc = q.state.settings.clone();
+    let _ = moved_rc.set_quick_menu_opener(menu_c, QuickMenuOpener::RightClick, None, true, Platform::Gtk, &english);
+    q.dispatch(UiAction::RestoreSettings { settings: Box::new(moved_rc) }).unwrap();
+    q.dispatch(UiAction::Preferences { action: stale_rc }).unwrap();
+    assert_eq!(q.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_c));
+    assert!(q.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().detail.contains("Navigator"));
 }

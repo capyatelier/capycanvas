@@ -328,7 +328,7 @@ pub use shortcut_page::{
     ShortcutContextChoice, ShortcutEmpty, ShortcutPageView, ShortcutShow, ShortcutShowChoice, TriggerRow,
 };
 pub use shortcuts::{
-    BindingScope, GAMEPAD_BUTTONS, GESTURE_TRIGGERS, GalleryKey, GestureTrigger, HoldKey, KeyChord, NativeKeyBinding, MODIFIER_CAPTURE, RIGHT_MOUSE_BUTTON, ShortcutAction, ShortcutCapture, ShortcutCaptureIcon, ShortcutDefinition, ShortcutKeyInput, ShortcutRow, TextEditAction, shortcut_definitions, shortcut_key, DEAD_KEY,
+    BindingScope, GAMEPAD_BUTTONS, GESTURE_TRIGGERS, GalleryKey, GestureTrigger, HoldKey, KeyChord, NativeKeyBinding, MODIFIER_CAPTURE, RIGHT_MOUSE_BUTTON, ShortcutAction, ShortcutCapture, ShortcutCaptureIcon, ShortcutDefinition, ShortcutKeyInput, ShortcutRow, ShownConflict, TextEditAction, shortcut_definitions, shortcut_key, DEAD_KEY,
     TextEditMenuItem, text_edit_context_menu, text_edit_menu, text_edit_menu_localized,
 };
 pub use theme::{

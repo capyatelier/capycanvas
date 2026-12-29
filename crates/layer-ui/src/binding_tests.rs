@@ -86,7 +86,7 @@ fn mode_keys_toggle_on_tap_and_last_only_while_held_in_use() {
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
     preference(&mut s, PreferenceAction::AddModifierKey);
     held_key(&mut s, "Shift_L", true, Modifiers::default());
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
     held_key(&mut s, "Shift_L", false, Modifiers { shift: true, ..Modifiers::default() });
     let shift = KeyChord::new("shift", Modifiers::default());
     preference(&mut s, PreferenceAction::OpenModifierPicker { key: shift, category: None });
@@ -105,7 +105,7 @@ fn modifier_keys_choose_an_action_per_kind_of_tool() {
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
     preference(&mut s, PreferenceAction::AddModifierKey);
     held_key(&mut s, "Control_L", true, Modifiers::default());
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
     held_key(&mut s, "Control_L", false, Modifiers { command: true, ..Modifiers::default() });
     preference(&mut s, PreferenceAction::ModifierKeyPerTool { key: control.clone(), per_tool: true });
     let editor = s.preferences().unwrap().modifier_editor.unwrap();
@@ -188,7 +188,8 @@ fn modifier_keys_and_shortcuts_never_share_a_key() {
     preference(&mut s, PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() });
     held_key(&mut s, " ", true, Modifiers::default());
     assert_eq!(s.preferences().unwrap().capture.unwrap().conflict.as_deref(), Some("the modifier key Space"));
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     held_key(&mut s, " ", false, Modifiers::default());
     assert!(!s.state.settings.hold_keys(Platform::Gtk).iter().any(|h| h.key == KeyChord::new(" ", Modifiers::default())), "reassigning takes the key");
     assert!(s.state.settings.keys(&CommandId::Undo.shortcut_id()).contains(&KeyChord::new(" ", Modifiers::default())));

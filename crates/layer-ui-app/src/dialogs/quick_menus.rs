@@ -263,7 +263,8 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             Some(Activation::Action(preference(PreferenceAction::DismissQuickMenuOpenerConflict)))
         }
         (D::QuickMenuOpenerBox, FormTarget::Action(1)) => {
-            Some(Activation::Action(preference(PreferenceAction::ConfirmShortcut { replace: true })))
+            let capture = view.capture.as_ref().filter(|c| c.conflict.is_some())?;
+            Some(Activation::Action(preference(capture.confirm_action())))
         }
         (D::QuickMenuOpenerTaps, FormTarget::Option(index)) => {
             let opener_page = page.opener_page.as_ref()?;
@@ -1808,5 +1809,28 @@ mod tests {
         m.sync(up);
         assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none());
         assert!(m.session.state().customization.quick_menu.is_none(), "late release does not open a quick menu");
+    }
+
+    #[test]
+    fn quick_menu_replace_button_carries_displayed_shortcut_and_owner() {
+        let vp = [1200.0, 900.0];
+        let mut m = Mounted::open(Platform::Gtk, vp, false);
+        m.sync([
+            preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID }),
+            preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None }),
+        ]);
+        let pick = m.click(D::QuickMenuOpenerTaps, FormTarget::Option(0));
+        m.sync(pick);
+        let confirm = m.click(D::QuickMenuOpenerBox, FormTarget::Action(1));
+        assert_eq!(
+            confirm,
+            vec![preference(PreferenceAction::ConfirmShortcut {
+                replace: true,
+                shown: Some(layer_ui::ShownConflict {
+                    shortcut: "Two-finger tap".into(),
+                    owner: "Now used for Undo".into(),
+                }),
+            })]
+        );
     }
 }

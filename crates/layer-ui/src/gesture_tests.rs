@@ -1350,11 +1350,11 @@ fn remote_and_gamepad_keys_share_canonical_names() {
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
     preference(&mut s, PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() });
     key(&mut s, "volumeup", true, false, false);
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
     key(&mut s, "volumeup", false, false, false);
     preference(&mut s, PreferenceAction::BeginShortcut { id: "tool_setting.size.increase".into() });
     key(&mut s, "gamepad_r1", true, false, false);
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
     key(&mut s, "gamepad_r1", false, false, false);
     s.dispatch(UiAction::CloseSettings).unwrap();
     s.pen(event(&s, 1, PenPhase::Down, 1.));

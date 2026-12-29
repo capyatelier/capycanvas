@@ -171,7 +171,7 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::CancelCapture, _) => action(PreferenceAction::CancelShortcut),
         (D::ConfirmCapture, _) => {
             let capture = view.capture.as_ref().filter(|capture| capture.chord.is_some() && capture.error.is_none())?;
-            action(PreferenceAction::ConfirmShortcut { replace: capture.conflict.is_some() })
+            action(capture.confirm_action())
         }
         _ => None,
     }
@@ -1050,7 +1050,10 @@ mod tests {
         m2.sync([
             preference(PreferenceAction::BeginShortcut { id: redo_id.clone() }),
             preference(PreferenceAction::RecordShortcut { chord: undo_key }),
-            preference(PreferenceAction::ConfirmShortcut { replace: true }),
+        ]);
+        let confirm = m2.view().capture.as_ref().unwrap().confirm_action();
+        m2.sync([
+            preference(confirm),
             preference(PreferenceAction::CloseShortcutEditor),
             preference(PreferenceAction::SearchShortcuts { query: "Undo".into() }),
         ]);

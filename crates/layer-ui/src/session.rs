@@ -23069,10 +23069,11 @@ mod tests {
             Some("Redo")
         );
         let before = s.state.settings.clone();
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
         assert_eq!(s.state.settings, before);
         assert!(s.preferences().unwrap().error.is_some());
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+        let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+        preference(&mut s, confirm);
         assert_eq!(
             s.command(CommandId::Brush).shortcut,
             "Ctrl+Y / B",
@@ -23161,11 +23162,11 @@ mod tests {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::KeyboardShortcuts);
         record_shortcut(&mut s, "size.1.5", "k", false);
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
         let shift = KeyChord::new("shift", Modifiers::default());
         preference(&mut s, PreferenceAction::AddModifierKey);
         key(&mut s, "shift_l", true, false, false);
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
         key(&mut s, "shift_l", false, false, false);
         preference(&mut s, PreferenceAction::OpenModifierPicker { key: shift, category: None });
         preference(&mut s, PreferenceAction::ChooseAction { id: "command.Hand".into() });
@@ -23275,7 +23276,8 @@ mod tests {
             let id = CommandId::Brush.shortcut_id();
             preference(&mut s, PreferenceAction::EditShortcut { id: id.clone() });
             record_shortcut(&mut s, &id, "q", false);
-            preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+            let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+            preference(&mut s, confirm);
             preference(
                 &mut s,
                 PreferenceAction::SearchShortcuts { query: "q".into() },
@@ -23317,7 +23319,7 @@ mod tests {
         };
         assert!(!modified(&s));
         record_shortcut(&mut s, &id, "k", false);
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
         assert!(modified(&s));
         preference(
             &mut s,
@@ -23350,7 +23352,7 @@ mod tests {
             "Disabled"
         );
         record_shortcut(&mut s, &id, "b", false);
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
         assert!(
             !modified(&s),
             "Re-recording the default clears the indicator"
@@ -23383,7 +23385,8 @@ mod tests {
             assert_eq!(editor.defaults, ["B"]);
             for name in ["j", "k", "l"] {
                 record_shortcut(&mut s, &id, name, false);
-                preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+                let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+                preference(&mut s, confirm);
                 assert!(s.preferences().unwrap().error.is_none());
             }
             let view = s.preferences().unwrap();
@@ -23407,7 +23410,7 @@ mod tests {
             );
             record_shortcut(&mut s, &id, "j", false);
             let before = s.state.settings.clone();
-            preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+            preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
             assert_eq!(s.state.settings, before, "duplicate addition is atomic");
             preference(&mut s, PreferenceAction::CancelShortcut);
             preference(&mut s, PreferenceAction::ResetShortcut { id });

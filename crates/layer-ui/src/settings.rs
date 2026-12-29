@@ -1136,6 +1136,8 @@ pub enum PreferenceAction {
     },
     ConfirmShortcut {
         replace: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<crate::ShownConflict>,
     },
     RecordShortcut {
         chord: KeyChord,
@@ -2648,11 +2650,21 @@ impl PreferencesState {
             PreferenceAction::CancelShortcut => {
                 self.clear_quick_menu_opener_capture();
             }
-            PreferenceAction::ConfirmShortcut { replace } => {
-                let capture = self
-                    .capture
-                    .as_ref()
-                    .ok_or(localizer.text(MessageId::SETTINGS_NO_SHORTCUT_IS_BEING_RECORDED).to_string())?;
+            PreferenceAction::ConfirmShortcut { replace, shown } => {
+                if self.capture.is_none() {
+                    return Err(localizer.text(MessageId::SETTINGS_NO_SHORTCUT_IS_BEING_RECORDED).to_string().into());
+                }
+                if replace {
+                    self.refresh_capture(settings, platform, localizer);
+                    let capture = self.capture.as_ref().unwrap();
+                    let current = capture.shown_conflict();
+                    if (current.is_some() && current != shown)
+                        || shown.as_ref().is_some_and(|s| s.shortcut != capture.shortcut)
+                    {
+                        return Ok(());
+                    }
+                }
+                let capture = self.capture.as_ref().unwrap();
                 if let Some(opener) = self.pending_quick_menu_opener.clone()
                     && let Some(menu_id) = crate::parse_quick_menu_action_id(&capture.id)
                 {
@@ -3929,7 +3941,7 @@ mod localization_tests {
             state.edit(&mut settings, PreferenceAction::BeginShortcut { id: CommandId::Redo.shortcut_id() }, platform, &english);
             let chord = settings.keys(&CommandId::Undo.shortcut_id()).first().unwrap().clone();
             state.record(&mut settings, chord.clone(), platform, &english);
-            state.edit(&mut settings, PreferenceAction::ConfirmShortcut { replace: false }, platform, &english);
+            state.edit(&mut settings, PreferenceAction::ConfirmShortcut { replace: false, shown: None }, platform, &english);
             let before = settings.clone();
             for &language in SHIPPED_LANGUAGES {
                 let l = Localizer::shared(language);
@@ -3943,7 +3955,9 @@ mod localization_tests {
                 assert_eq!(view.capture.unwrap().notice, state.error.clone().unwrap());
                 assert_eq!(settings, before);
             }
-            state.edit(&mut settings, PreferenceAction::ConfirmShortcut { replace: true }, platform, &english);
+            state.set_localization(&settings, platform, &english);
+            let confirm = state.capture.as_ref().unwrap().confirm_action();
+            state.edit(&mut settings, confirm, platform, &english);
             assert!(state.error.is_none());
             assert!(state.capture.is_none());
             assert!(settings.keys(&CommandId::Redo.shortcut_id()).contains(&chord));
@@ -3972,7 +3986,8 @@ mod localization_tests {
         state.record(&mut settings, enter.clone(), Platform::Web, &japanese);
         state.set_localization(&settings, Platform::Web, &english);
         assert_eq!(state.capture.as_ref().unwrap().chord.as_ref(), Some(&enter));
-        state.edit(&mut settings, PreferenceAction::ConfirmShortcut { replace: true }, Platform::Web, &english);
+        let confirm = state.capture.as_ref().unwrap().confirm_action();
+        state.edit(&mut settings, confirm, Platform::Web, &english);
         assert!(settings.keys(&id).contains(&enter));
         state.edit(&mut settings, PreferenceAction::BeginShortcut { id }, Platform::Web, &english);
         state.set_localization(&settings, Platform::Web, &japanese);

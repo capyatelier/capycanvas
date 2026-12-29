@@ -436,7 +436,7 @@ fn modifier_keys_record_bare_modifiers_and_combinations() {
     held_key(&mut s, " ", true, Modifiers { shift: true, ..Modifiers::default() });
     let capture = s.preferences().unwrap().capture.unwrap();
     assert_eq!(capture.shortcut, "Shift+Space", "the fullest combination held is kept");
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
     let editor = s.preferences().unwrap().modifier_editor.unwrap();
     assert_eq!(editor.label, "Shift+Space");
     assert_eq!(editor.actions.len(), 1, "one action for every tool until asked otherwise");
@@ -457,12 +457,13 @@ fn modifier_keys_record_bare_modifiers_and_combinations() {
     let capture = s.preferences().unwrap().capture.unwrap();
     assert!(capture.existing && capture.notice == "Already a modifier key" && capture.conflict.is_none());
     held_key(&mut s, "Alt_L", false, alt());
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false });
+    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: false, shown: None });
     assert_eq!(s.preferences().unwrap().modifier_editor.unwrap().label, "Alt", "confirming opens the existing key");
     preference(&mut s, PreferenceAction::AddModifierKey);
     held_key(&mut s, "e", true, Modifiers::default());
     assert_eq!(s.preferences().unwrap().capture.unwrap().conflict.as_deref(), Some("Eraser"), "keys used by shortcuts conflict");
-    preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    preference(&mut s, confirm);
     held_key(&mut s, "e", false, Modifiers::default());
     assert!(s.state.settings.keys(&CommandId::Eraser.shortcut_id()).is_empty(), "reassigning takes the key from the shortcut");
     assert_eq!(s.preferences().unwrap().modifier_editor.unwrap().label, "E");

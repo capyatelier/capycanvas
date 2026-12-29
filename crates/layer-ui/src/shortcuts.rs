@@ -610,6 +610,12 @@ pub struct ShortcutRow {
     pub modified: bool,
     pub visible: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownConflict {
+    pub shortcut: String,
+    pub owner: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShortcutCapture {
     pub id: String,
@@ -666,6 +672,16 @@ impl ShortcutCapture {
     }
     pub fn accepts_secondary_click(&self) -> bool {
         self.id == MODIFIER_CAPTURE || crate::parse_quick_menu_action_id(&self.id).is_some()
+    }
+    pub fn shown_conflict(&self) -> Option<ShownConflict> {
+        self.conflict.as_ref().map(|owner| ShownConflict {
+            shortcut: self.shortcut.clone(),
+            owner: owner.clone(),
+        })
+    }
+    pub fn confirm_action(&self) -> crate::PreferenceAction {
+        let shown = self.shown_conflict();
+        crate::PreferenceAction::ConfirmShortcut { replace: shown.is_some(), shown }
     }
     pub fn confirm_message(&self) -> crate::MessageId {
         match (self.existing, self.conflict.is_some()) {

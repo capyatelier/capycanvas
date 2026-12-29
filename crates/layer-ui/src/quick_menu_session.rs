@@ -1216,6 +1216,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.quick_menu.undo = None;
             self.retire_quick_menu_notice();
         }
+        self.state.preferences.refresh_capture(&self.state.settings, self.state.platform, &self.state.localization);
         self.refresh_commands();
         self.refresh_shortcuts(true);
         self.request(HostRequestKind::SaveSettings {

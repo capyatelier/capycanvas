@@ -41,7 +41,8 @@ fn layout_shortcuts_record_and_search_canonical_chords() {
         invoke(&mut s, CommandId::KeyboardShortcuts);
         record_shortcut(&mut s, &CommandId::ZenMode.shortcut_id(), (name, latin), true);
         assert_eq!(s.preferences().unwrap().capture.unwrap().chord.unwrap(), chord(expected, true, false, false));
-        preference(&mut s, PreferenceAction::ConfirmShortcut { replace: true });
+        let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+        preference(&mut s, confirm);
         assert!(s.state.settings.keys(&CommandId::ZenMode.shortcut_id()).contains(&chord(expected, true, false, false)));
         let saved = serde_json::to_value(&s.state.settings).unwrap();
         assert!(saved["shortcuts"][CommandId::ZenMode.shortcut_id()][0].get("latin").is_none());

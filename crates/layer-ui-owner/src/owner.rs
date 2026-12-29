@@ -7589,7 +7589,7 @@ mod tests {
         session.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
         session.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() } }).unwrap();
         dispatch_session_key(&mut session, &key(0x1008ff14), true, None).expect("the play key reaches the session");
-        session.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true, shown: None } }).unwrap();
         session.dispatch(UiAction::CloseSettings).unwrap();
         assert!(session.state().settings.shortcuts[&CommandId::Undo.shortcut_id()].iter().any(|chord| chord.key == "mediaplaypause"));
         session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
@@ -7961,7 +7961,7 @@ mod tests {
         a.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts });
         a.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: "command.Brush".into() } });
         a.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: chord.clone() } });
-        a.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } });
+        a.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true, shown: None } });
         a.finish_host_requests(|_| {});
         let after_a = Settings::restore(&layer_host::storage::read_saved_settings(&roots.settings()).unwrap());
         assert_eq!(after_a.shortcuts.get("command.Brush"), Some(&vec![chord.clone()]), "window A saved its key");
@@ -8026,7 +8026,7 @@ mod tests {
         owner.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts });
         owner.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: "command.Brush".into() } });
         owner.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord } });
-        owner.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } });
+        owner.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true, shown: None } });
         owner.finish_host_requests(|_| {});
 
         assert_eq!((owner.pending_requests(), owner.host_error()), (0, None));
