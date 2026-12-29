@@ -363,6 +363,21 @@ fn gpu_kernel_matches_its_emulation() {
 }
 
 #[test]
+fn a_shape_on_a_tile_edge_left_of_the_window_keeps_its_rows() {
+    let corner = |x, y| Anchor::new([x, y], [0.; 2], [0.; 2], AnchorKind::CORNER);
+    for left in [-32., -16., 0.] {
+        let square = Subpath::new(&[corner(left, 4.), corner(40., 4.), corner(40., 40.), corner(left, 40.)], true);
+        let item = path(vec![square], vec![PaintEntry::Fill(Fill { paint: paint([1.; 4]), unknown: None })], FillRule::NonZero);
+        let geometry = tiles::derive(&item, &frame(0));
+        for column in (left as i32 / 16)..3 {
+            for row in 0..3 {
+                assert!(geometry.tiles.iter().any(|t| t.tile == [column, row]), "{left}: {column}, {row}");
+            }
+        }
+    }
+}
+
+#[test]
 fn clipped_fill_and_stroke_stay_inside_clip_and_bound_geometry_to_visible_chunk() {
     let corners = |points: &[[f64; 2]], closed| Subpath::new(&points.iter().map(|p| Anchor::corner(*p)).collect::<Vec<_>>(), closed);
     let fill_item = path(

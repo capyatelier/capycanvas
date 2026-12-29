@@ -81,7 +81,7 @@ impl Frame {
 
 /// Working buffers that derivations of many paths on one thread share.
 #[derive(Default)]
-pub(crate) struct Scratch { touches: Vec<([i32; 2], u32)>, solids: Vec<[i32; 2]>, runs: Vec<(u32, u32)>, centerline: Vec<([f64; 2], [f64; 2])> }
+pub(crate) struct Scratch { touches: Vec<([i32; 2], u32)>, solids: Vec<[i32; 2]>, runs: Vec<(u32, u32)>, centerline: Vec<([f64; 2], [f64; 2])>, fill: FillBins }
 
 pub(crate) fn derive(path: &PathItem, frame: &Frame) -> LevelGeometry {
     let mut out = LevelGeometry::default();
@@ -125,7 +125,7 @@ pub(crate) fn derive_into(path: &PathItem, frame: &Frame, out: &mut LevelGeometr
             _ => (entry as u32, false),
         };
         if is_fill {
-            fill(out, tile_entry, path, frame);
+            fill_geometry(out, tile_entry, &path.geometry, path.fill_rule, frame, &mut scratch.fill);
         } else if let Some(s) = stroke_ref {
             self::stroke(out, tile_entry, path, s, frame, scratch);
         }
@@ -184,10 +184,10 @@ fn clip_rect(clip: [i32; 4]) -> ([f64; 2], [f64; 2]) {
     ([f64::from(clip[0] * TILE), f64::from(clip[1] * TILE)], [f64::from(clip[2] * TILE), f64::from(clip[3] * TILE)])
 }
 
-fn polylines(path: &PathItem, frame: &Frame) -> Vec<Vec<[f64; 2]>> {
+fn polylines(geometry: &PathGeometry, frame: &Frame) -> Vec<Vec<[f64; 2]>> {
     let cull = frame.max_scale() > 1.;
     let (clip_lo, clip_hi) = clip_rect(frame.clip);
-    path.geometry.subpaths().iter().map(|subpath| {
+    geometry.subpaths().iter().map(|subpath| {
         let mut points = vec![frame.map(subpath.anchor(0).point())];
         for segment in subpath.segments() {
             let mapped = segment.map(|p| frame.map(p));
@@ -204,136 +204,155 @@ fn polylines(path: &PathItem, frame: &Frame) -> Vec<Vec<[f64; 2]>> {
     }).collect()
 }
 
-fn odd(value: f64) -> i64 { 2 * ((value - 1.) * 0.5).round() as i64 + 1 }
+fn odd(value: f64) -> i64 {
+    let half = (value - 1.) * 0.5;
+    let whole = half as i64;
+    let rest = half - whole as f64;
+    2 * (whole + i64::from(rest >= 0.5) - i64::from(rest <= -0.5)) + 1
+}
 fn quantize(p: [f64; 2]) -> [i64; 2] { p.map(|v| odd(v.clamp(-1e12, 1e12) * UNITS)) }
 
-struct FillBins { pieces: Vec<([i32; 2], [u32; 2])>, crossings: Vec<(i32, i64, i32)> }
+#[derive(Default)]
+struct RowBins<T> { found: Vec<(i32, T)>, sorted: Vec<T>, ends: Vec<usize> }
+impl<T: Copy + Default> RowBins<T> {
+    fn sort(&mut self, rows: std::ops::Range<i32>) {
+        self.ends.clear();
+        self.ends.resize(rows.len() + 1, 0);
+        for (row, _) in &self.found { self.ends[(row - rows.start) as usize + 1] += 1; }
+        for row in 1..self.ends.len() { self.ends[row] += self.ends[row - 1]; }
+        self.sorted.clear();
+        self.sorted.resize(self.found.len(), T::default());
+        for (row, value) in self.found.drain(..) {
+            let next = &mut self.ends[(row - rows.start) as usize];
+            self.sorted[*next] = value;
+            *next += 1;
+        }
+    }
+    fn row(&self, index: usize) -> &[T] {
+        &self.sorted[index.checked_sub(1).map_or(0, |above| self.ends[above])..self.ends[index]]
+    }
+}
+
+#[derive(Default)]
+struct FillBins {
+    points: Vec<[i64; 2]>,
+    rings: Vec<usize>,
+    cuts: Vec<(f64, [i64; 2])>,
+    pieces: RowBins<(u32, [u32; 2])>,
+    turns: RowBins<(u32, i32)>,
+    columns: Vec<(u32, i32)>,
+}
 fn clip_edge(bins: &mut FillBins, a: [i64; 2], b: [i64; 2], clip: [i32; 4]) {
-    if clip[0] >= clip[2] || clip[1] >= clip[3] { return; }
+    let [left, top, right, bottom] = clip.map(i64::from);
+    let tile = |p: [i64; 2]| p.map(|v| v.div_euclid(SPAN));
+    let mut piece = |tile: [i64; 2], from: [i64; 2], to: [i64; 2]| {
+        if (left..right).contains(&tile[0]) && (top..bottom).contains(&tile[1]) {
+            let local = |p: [i64; 2]| [0, 1].map(|axis| (p[axis] - tile[axis] * SPAN).clamp(0, SPAN) as u32);
+            let [s, e] = [local(from), local(to)];
+            bins.pieces.found.push((tile[1] as i32, ((tile[0] - left) as u32, [s[0] | s[1] << 16, e[0] | e[1] << 16])));
+        }
+    };
+    if tile(a) == tile(b) {
+        piece(tile(a), a, b);
+        return;
+    }
     let [x0, y0] = a.map(|v| v as f64);
     let [dx, dy] = [(b[0] - a[0]) as f64, (b[1] - a[1]) as f64];
     let (lo_y, hi_y) = (a[1].min(b[1]), a[1].max(b[1]));
     let (lo_x, hi_x) = (a[0].min(b[0]), a[0].max(b[0]));
-    let [cx0, cy0, cx1, cy1] = clip.map(|v| i64::from(v) * SPAN);
-    if hi_y <= cy0 || lo_y >= cy1 { return; }
-    let mut events: Vec<(f64, [i64; 2])> = Vec::new();
+    if hi_y <= top * SPAN || lo_y >= bottom * SPAN { return; }
+    bins.cuts.clear();
     let first_row = lo_y.div_euclid(SPAN) + 1;
     let last_row = (hi_y - 1).div_euclid(SPAN);
-    for row in first_row.max(clip[1] as i64)..=last_row.min(clip[3] as i64) {
+    for row in first_row.max(top)..=last_row.min(bottom) {
         let y = row * SPAN;
         let t = (y as f64 - y0) / dy;
         let x = odd(x0 + t * dx);
-        if row < clip[3] as i64 {
-            bins.crossings.push((row as i32, x, if dy < 0. { 1 } else { -1 }));
+        if row < bottom {
+            let column = (x.div_euclid(SPAN) + 1).max(left);
+            if column < right { bins.turns.found.push((row as i32, ((column - left) as u32, if dy < 0. { 1 } else { -1 }))); }
         }
-        events.push((t, [x, y]));
+        bins.cuts.push((t, [x, y]));
     }
-    if hi_x > cx0 && lo_x < cx1 {
+    if hi_x > left * SPAN && lo_x < right * SPAN {
         let first = lo_x.div_euclid(SPAN) + 1;
         let last = (hi_x - 1).div_euclid(SPAN);
-        for column in first.max(clip[0] as i64)..=last.min(clip[2] as i64) {
+        for column in first.max(left)..=last.min(right) {
             let x = column * SPAN;
             let t = (x as f64 - x0) / dx;
-            events.push((t, [x, odd(y0 + t * dy)]));
+            bins.cuts.push((t, [x, odd(y0 + t * dy)]));
         }
     }
-    events.sort_by(|p, q| p.0.total_cmp(&q.0));
+    bins.cuts.sort_by(|p, q| p.0.total_cmp(&q.0));
     let mut previous = a;
-    for point in events.into_iter().map(|(_, p)| p).chain(std::iter::once(b)) {
-        let mid = [(previous[0] + point[0]).div_euclid(2), (previous[1] + point[1]).div_euclid(2)];
-        let tile = mid.map(|v| v.div_euclid(SPAN) as i32);
-        if (clip[0]..clip[2]).contains(&tile[0]) && (clip[1]..clip[3]).contains(&tile[1]) {
-            let origin = tile.map(|v| i64::from(v) * SPAN);
-            let local = |p: [i64; 2]| [(p[0] - origin[0]).clamp(0, SPAN) as u32, (p[1] - origin[1]).clamp(0, SPAN) as u32];
-            let [s, e] = [local(previous), local(point)];
-            bins.pieces.push((tile, [s[0] | s[1] << 16, e[0] | e[1] << 16]));
-        }
+    for point in bins.cuts.iter().map(|(_, p)| *p).chain(std::iter::once(b)) {
+        piece(tile([0, 1].map(|axis| (previous[axis] + point[axis]).div_euclid(2))), previous, point);
         previous = point;
     }
 }
 
-fn emit_fill(out: &mut LevelGeometry, entry: u32, rule: FillRule, mut bins: FillBins, columns: [i32; 2]) {
-    bins.pieces.sort_by_key(|(tile, _)| (tile[1], tile[0]));
-    bins.crossings.sort_unstable();
-    let rows: std::collections::BTreeSet<i32> = bins.pieces.iter().map(|(t, _)| t[1]).chain(bins.crossings.iter().map(|c| c.0)).collect();
-    let (mut piece, mut crossing) = (0usize, 0usize);
+fn emit_fill(out: &mut LevelGeometry, entry: u32, rule: FillRule, bins: &mut FillBins, clip: [i32; 4]) {
+    let FillBins { pieces, turns, columns, .. } = bins;
+    pieces.sort(clip[1]..clip[3]);
+    turns.sort(clip[1]..clip[3]);
     let kind = if rule == FillRule::EvenOdd { EVEN_ODD } else { NONZERO };
-    for row in rows {
-        while crossing < bins.crossings.len() && bins.crossings[crossing].0 < row { crossing += 1; }
-        while piece < bins.pieces.len() && bins.pieces[piece].0[1] < row { piece += 1; }
-        let mut winding = 0;
-        for column in columns[0]..columns[1] {
-            let left = i64::from(column) * SPAN;
-            while crossing < bins.crossings.len() && bins.crossings[crossing].0 == row && bins.crossings[crossing].1 < left {
-                winding += bins.crossings[crossing].2;
-                crossing += 1;
-            }
-            let start = out.words.len() as u32;
-            while piece < bins.pieces.len() && bins.pieces[piece].0 == [column, row] { out.words.extend_from_slice(&bins.pieces[piece].1); piece += 1; }
-            let count = (out.words.len() as u32 - start) / 2;
+    for (index, row) in (clip[1]..clip[3]).enumerate() {
+        let (pieces, turns) = (pieces.row(index), turns.row(index));
+        if pieces.is_empty() && turns.is_empty() { continue; }
+        columns.clear();
+        columns.resize((clip[2] - clip[0]) as usize, (0, 0));
+        for (column, _) in pieces { columns[*column as usize].0 += 1; }
+        for (column, turn) in turns { columns[*column as usize].1 += turn; }
+        let (mut winding, mut start) = (0, out.words.len() as u32);
+        for (column, (words, turn)) in (clip[0]..clip[2]).zip(columns.iter_mut()) {
+            winding += *turn;
+            let count = std::mem::replace(words, start);
             let inside = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
-            if count > 0 { out.tiles.push(ItemTile { tile: [column, row], entry, kind, backdrop: winding, start, count }); }
-            else if inside { out.tiles.push(ItemTile { tile: [column, row], entry, kind: SOLID, backdrop: winding, start, count: 0 }); }
+            if count > 0 || inside {
+                out.tiles.push(ItemTile { tile: [column, row], entry, kind: if count > 0 { kind } else { SOLID }, backdrop: winding, start, count });
+            }
+            start += 2 * count;
         }
-        while crossing < bins.crossings.len() && bins.crossings[crossing].0 == row { crossing += 1; }
+        out.words.resize(start as usize, 0);
+        for (column, piece) in pieces {
+            let next = &mut columns[*column as usize].0;
+            out.words[*next as usize..][..2].copy_from_slice(piece);
+            *next += 2;
+        }
     }
 }
 
-fn bin_rings(out: &mut LevelGeometry, entry: u32, rule: FillRule, rings: &[Vec<[f64; 2]>], clip: [i32; 4]) {
-    let mut bins = FillBins { pieces: Vec::new(), crossings: Vec::new() };
-    let mut bounds = [f64::INFINITY, f64::NEG_INFINITY];
+fn bin_rings(out: &mut LevelGeometry, entry: u32, rule: FillRule, rings: impl IntoIterator<Item = impl IntoIterator<Item = [f64; 2]>>, clip: [i32; 4], bins: &mut FillBins) {
+    bins.points.clear();
+    bins.rings.clear();
     for ring in rings {
-        let points: Vec<[i64; 2]> = ring.iter().map(|p| quantize(*p)).collect();
-        for p in ring {
-            bounds = [bounds[0].min(p[0]), bounds[1].max(p[0])];
+        bins.points.extend(ring.into_iter().map(quantize));
+        bins.rings.push(bins.points.len());
+    }
+    let Some(&first) = bins.points.first() else { return };
+    let (low, high) = bins.points.iter().fold((first, first), |(low, high), p| ([low[0].min(p[0]), low[1].min(p[1])], [high[0].max(p[0]), high[1].max(p[1])]));
+    let [left, top, right, bottom] = clip.map(i64::from);
+    let ([x0, y0], [x1, y1]) = (low.map(|v| v.div_euclid(SPAN)), high.map(|v| v.div_euclid(SPAN) + 1));
+    let clip = [x0.max(left), y0.max(top), x1.min(right), y1.min(bottom)];
+    if clip[0] >= clip[2] || clip[1] >= clip[3] { return; }
+    let clip = clip.map(|v| v as i32);
+    let (points, rings) = (std::mem::take(&mut bins.points), std::mem::take(&mut bins.rings));
+    bins.pieces.found.reserve(points.len());
+    let mut start = 0;
+    for &end in &rings {
+        let ring = &points[start..end];
+        let closing = ring.last().zip(ring.first()).map(|(&a, &b)| [a, b]);
+        for [a, b] in ring.array_windows().copied().chain(closing) {
+            if a != b { clip_edge(bins, a, b, clip); }
         }
-        for i in 0..points.len() {
-            let (a, b) = (points[i], points[(i + 1) % points.len()]);
-            if a != b {
-                clip_edge(&mut bins, a, b, clip);
-            }
-        }
+        start = end;
     }
-    if bounds[0] > bounds[1] {
-        return;
-    }
-    let columns = [
-        ((bounds[0] / f64::from(TILE)).floor() as i32).max(clip[0]),
-        ((bounds[1] / f64::from(TILE)).floor() as i32 + 1).min(clip[2]),
-    ];
-    if columns[0] < columns[1] {
-        emit_fill(out, entry, rule, bins, columns);
-    }
+    (bins.points, bins.rings) = (points, rings);
+    emit_fill(out, entry, rule, bins, clip);
 }
 
-fn fill(out: &mut LevelGeometry, entry: u32, path: &PathItem, frame: &Frame) {
-    let lines = polylines(path, frame);
-    bin_rings(out, entry, path.fill_rule, &lines, frame.clip);
-}
-
-fn fill_geometry(out: &mut LevelGeometry, entry: u32, geometry: &PathGeometry, rule: FillRule, frame: &Frame) {
-    let cull = frame.max_scale() > 1.;
-    let (clip_lo, clip_hi) = clip_rect(frame.clip);
-    let lines: Vec<Vec<[f64; 2]>> = geometry
-        .subpaths()
-        .iter()
-        .map(|subpath| {
-            let mut points = vec![frame.map(subpath.anchor(0).point())];
-            for segment in subpath.segments() {
-                let mapped = segment.map(|p| frame.map(p));
-                if cull {
-                    let b = segment_bounds(&mapped);
-                    if b[3] <= clip_lo[1] || b[1] >= clip_hi[1] || b[2] < clip_lo[0] - 1. || b[0] >= clip_hi[0] {
-                        points.push(mapped.to);
-                        continue;
-                    }
-                }
-                mapped.flatten(TOLERANCE, |p, _| points.push(p));
-            }
-            points
-        })
-        .collect();
-    bin_rings(out, entry, rule, &lines, frame.clip);
+fn fill_geometry(out: &mut LevelGeometry, entry: u32, geometry: &PathGeometry, rule: FillRule, frame: &Frame, bins: &mut FillBins) {
+    bin_rings(out, entry, rule, polylines(geometry, frame), frame.clip, bins);
 }
 
 fn mask_local_bounds(
@@ -552,15 +571,15 @@ fn derive_plan_range_inner(
                 if iw == 0 || ih == 0 {
                     continue;
                 }
-                let quad = vec![vec![
+                let quad = [
                     fwd.map([0.0, 0.0]),
                     fwd.map([f64::from(iw), 0.0]),
                     fwd.map([f64::from(iw), f64::from(ih)]),
                     fwd.map([0.0, f64::from(ih)]),
-                ]];
+                ];
                 temp.tiles.clear();
                 temp.words.clear();
-                bin_rings(&mut temp, 0, FillRule::NonZero, &quad, frame.clip);
+                bin_rings(&mut temp, 0, FillRule::NonZero, [quad], frame.clip, &mut scratch.fill);
                 if temp.tiles.is_empty() {
                     continue;
                 }
@@ -609,7 +628,7 @@ fn derive_plan_range_inner(
                     temp.words.clear();
                     if let Some(cut_aff) = plan.suffix_affine(cut_mask.suffix) {
                         let cut_frame = Frame { transform: frame.transform.compose(cut_aff), ..*frame };
-                        fill_geometry(&mut temp, 0, &cut_mask.geometry, cut_mask.rule, &cut_frame);
+                        fill_geometry(&mut temp, 0, &cut_mask.geometry, cut_mask.rule, &cut_frame, &mut scratch.fill);
                     } else if let Some(cut_maps) = plan.suffix_maps(cut_mask.suffix) {
                         let base_tol = TOLERANCE / frame.max_scale().max(1e-6);
                         let rough_b = geometry_local_bounds(&cut_mask.geometry, base_tol);
@@ -618,13 +637,7 @@ fn derive_plan_range_inner(
                         let shape = region::flatten_geometry(&cut_mask.geometry, cut_mask.rule, |p| p, cut_tol, &mut next_edge);
                         let mut rings = region::normalize_shape(&shape.rings, shape.rule);
                         rings = map_rings_through_chain(&rings, &cut_maps, base_tol);
-                        if !rings.is_empty() {
-                            let mapped: Vec<Vec<[f64; 2]>> = rings
-                                .iter()
-                                .map(|ring| ring.points.iter().map(|&p| frame.map(p)).collect())
-                                .collect();
-                            bin_rings(&mut temp, 0, FillRule::NonZero, &mapped, frame.clip);
-                        }
+                        bin_rings(&mut temp, 0, FillRule::NonZero, rings.iter().map(|ring| ring.points.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
                     } else {
                         emitted.truncate(scope.emitted_start);
                         continue;
@@ -776,7 +789,7 @@ fn emit_plan_paint(
             return;
         }
         if let Mask::Path { geometry, rule } = plan.mask(mask) {
-            fill_geometry(out, entry, geometry, *rule, &op_frame);
+            fill_geometry(out, entry, geometry, *rule, &op_frame, &mut scratch.fill);
             return;
         }
         let local_tol = TOLERANCE / op_frame.max_scale().max(1e-6);
@@ -787,19 +800,18 @@ fn emit_plan_paint(
             let (lo, hi) = clip_rect(frame.clip);
             budget.visible = Some(inv.map_bounds([lo[0], lo[1], hi[0], hi[1]]));
         }
-        let mapped: Vec<Vec<[f64; 2]>> = if opaque_direct
+        if opaque_direct
             && let Mask::ClosedStroke { mask: inner, stroke: st } = plan.mask(mask)
         {
             let base = resolve_mask_rings(plan, *inner, local_tol, next_edge, mask_cache, budget);
             let rings = region::stroke_rings_unjoined(&base, st, local_tol);
-            rings.iter().map(|ring| ring.points.iter().map(|&p| op_frame.map(p)).collect()).collect()
+            bin_rings(out, entry, FillRule::NonZero, rings.iter().map(|ring| ring.points.iter().map(|&p| op_frame.map(p))), frame.clip, &mut scratch.fill);
         } else {
             let placed = resolve_mask(plan, mask, local_tol, next_edge, mask_cache, budget);
             let to_level = frame_affine(&op_frame);
-            placed.iter().flat_map(|one| one.contours(to_level)).map(Iterator::collect).collect()
-        };
+            bin_rings(out, entry, FillRule::NonZero, placed.iter().flat_map(|one| one.contours(to_level)), frame.clip, &mut scratch.fill);
+        }
         budget.visible = prev_vis;
-        bin_rings(out, entry, FillRule::NonZero, &mapped, frame.clip);
         return;
     }
     let Some(maps) = plan.suffix_maps(suffix) else {
@@ -830,13 +842,7 @@ fn emit_plan_paint(
                 };
                 let unjoined = region::stroke_rings_unjoined(&base_inner, st, step_tol);
                 let mapped_rings = map_rings_through_chain(&unjoined, &maps, final_tol);
-                if !mapped_rings.is_empty() {
-                    let mapped: Vec<Vec<[f64; 2]>> = mapped_rings
-                        .iter()
-                        .map(|ring| ring.points.iter().map(|&p| frame.map(p)).collect())
-                        .collect();
-                    bin_rings(out, entry, FillRule::NonZero, &mapped, frame.clip);
-                }
+                bin_rings(out, entry, FillRule::NonZero, mapped_rings.iter().map(|ring| ring.points.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
                 return;
             }
         }
@@ -856,30 +862,20 @@ fn emit_plan_paint(
         initial
     };
     let mapped_rings = map_rings_through_chain(&base_rings, &maps, final_tol);
-    if !mapped_rings.is_empty() {
-        let mapped: Vec<Vec<[f64; 2]>> = mapped_rings
-            .iter()
-            .map(|ring| ring.points.iter().map(|&p| frame.map(p)).collect())
-            .collect();
-        bin_rings(out, entry, FillRule::NonZero, &mapped, frame.clip);
-    }
+    bin_rings(out, entry, FillRule::NonZero, mapped_rings.iter().map(|ring| ring.points.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
 }
 
 fn stroke(out: &mut LevelGeometry, entry: u32, path: &PathItem, stroke: &Stroke, frame: &Frame, scratch: &mut Scratch) {
     if frame.clip[0] >= frame.clip[2] || frame.clip[1] >= frame.clip[3] { return; }
     if stroke.join != Join::Round || stroke.cap != Cap::Round || !frame.transform.is_identity() {
-        let outline: Vec<Vec<[f64; 2]>> = path
-            .stroke_outline(stroke, TOLERANCE / frame.max_scale())
-            .into_iter()
-            .map(|ring| ring.into_iter().map(|p| frame.map(p)).collect())
-            .collect();
-        bin_rings(out, entry, FillRule::NonZero, &outline, frame.clip);
+        let outline = path.stroke_outline(stroke, TOLERANCE / frame.max_scale());
+        bin_rings(out, entry, FillRule::NonZero, outline.iter().map(|ring| ring.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
         return;
     }
     let half = stroke.width * 0.5 * frame.scale;
     let max_reach = (half * stroke.profile.as_ref().map_or(1., |p| p.max_factor())).max(0.5) + 1.;
     let (clip_lo, clip_hi) = clip_rect(frame.clip);
-    let Scratch { touches, solids, runs, centerline: line } = scratch;
+    let Scratch { touches, solids, runs, centerline: line, .. } = scratch;
     touches.clear();
     solids.clear();
     let base = out.words.len() as u32;
