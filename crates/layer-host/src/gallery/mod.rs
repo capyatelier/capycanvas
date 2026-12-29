@@ -15,6 +15,7 @@ pub use android::{
     android_shared_folder_name,
 };
 pub use folder::{FolderGallery, save_staged};
+#[cfg(not(target_arch = "wasm32"))]
 use folder::save_checked;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
