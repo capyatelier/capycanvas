@@ -35,9 +35,6 @@ pub struct PreparedProof {
     pub result: Result<(Arc<layer_color::ProofLut>, bool), layer_ui::ColorFeatureError>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum RecordingDelivery { Saved, Cancelled }
-
 #[derive(Clone, Debug)]
 pub struct CanvasTouch {
     pub id: u64, pub phase: ContactPhase, pub position_physical: [f32; 2], pub time: ctk_runtime::router::InputTimestamp,
@@ -306,7 +303,9 @@ pub enum OwnerMsg {
     DrawingTabOrderHistory { redo: bool },
     StrokeRecording,
     StrokeRecordingStaged(Result<Option<Vec<u8>>, String>),
-    StrokeRecordingDelivered(Result<RecordingDelivery, String>),
+    StrokeRecordingDelivered(Result<crate::file_delivery::FileDelivery, String>),
+    CrashReport,
+    CrashReportDelivered(Result<crate::file_delivery::FileDelivery, String>),
     RestartCanvas,
     Platform(ctk_runtime::lifecycle::PlatformEvent),
     #[cfg(any(test, feature = "bench"))]

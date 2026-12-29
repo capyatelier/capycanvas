@@ -1,5 +1,5 @@
 //! One GPU context, renderer factory and device-failure watch for native hosts.
-use layer_core::color::{DocumentColor, RgbSpace};
+use layer_core::{color::{DocumentColor, RgbSpace}, run_log};
 use layer_render_wgpu::{RendererFactory, WgpuRasterizer};
 use std::sync::{Arc, OnceLock};
 
@@ -324,11 +324,16 @@ impl DeviceWatch {
         let watch = Self(Arc::new(Watched { released: Some(std::sync::Mutex::new(released)), ..Default::default() }));
         let lost = watch.clone();
         device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed && let Some(log) = run_log::running() { log.note(run_log::Note::CardLost(&format!("({reason:?}) {}", run_log::codes(&message)))); }
             lost.latch(&lost.0.lost, || format!("Canvas GPU stopped ({reason:?}): {message}"));
         });
         let error = watch.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
             let _held = &held;
+            if let Some(log) = run_log::running() {
+                let kind = match &e { wgpu::Error::OutOfMemory { .. } => "out of memory", wgpu::Error::Validation { .. } => "validation", wgpu::Error::Internal { .. } => "internal" };
+                log.note(run_log::Note::CardError(&format!("({kind}) {}", run_log::codes(&e.to_string()))));
+            }
             error.latch(&error.0.error, || e.to_string());
         }));
         watch

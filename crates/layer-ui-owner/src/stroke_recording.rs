@@ -1,9 +1,9 @@
-use crate::{OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
+use crate::{OwnerMsg, OwnerSender, file_delivery::{FileDelivery, choose_and_save}};
 use ctk_runtime::platform::{JobLane, MaybeSend, Outcome};
-use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices};
+use ctk_runtime::services::{FileChooserMode, FileChooserRequest, FileFilter, PlatformServices};
 use layer_engine::recording::{MAX_DURATION_SECS, Recording, RecordingPhase, StopReason, compress};
 use layer_ui::{Localizer, MessageId, snapshot::RecordingButton};
-use std::{io::Write, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) struct RecordingWork {
     owner: OwnerSender,
@@ -96,7 +96,6 @@ impl RecordingWork {
 
     fn choose(&self, loc: &Localizer, staged: Option<Vec<u8>>) {
         let origin = self.origin.as_ref().unwrap().clone();
-        let owner = self.owner.clone();
         let chooser = FileChooserRequest {
             mode: FileChooserMode::Save { name: "stroke-recording.capystrokes".into() },
             title: loc.text(MessageId::NATIVE_COLOR_SAVE_STROKE_RECORDING),
@@ -104,22 +103,13 @@ impl RecordingWork {
             filters: vec![FileFilter { name: loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING_FILE_TYPE), extensions: vec!["capystrokes"] }],
             folder: None,
         };
-        let files = self.files.clone();
-        let _ = self.platform.choose_files(chooser, Box::new(move |result| {
-            let destination = result.map(FileChoice::first).map_err(String::from);
-            files.request_async(|| false, move || deliver(origin, destination, staged), move |outcome| {
-                owner.send(OwnerMsg::StrokeRecordingDelivered(match outcome {
-                    Outcome::Done(delivered) => delivered,
-                    Outcome::Cancelled => Ok(RecordingDelivery::Cancelled),
-                    Outcome::Failed(error) => Err(error),
-                }));
-            });
-        }));
+        choose_and_save(&self.platform, &self.files, &self.owner, chooser,
+            move || staged.map_or_else(|| encode(&origin), Ok), OwnerMsg::StrokeRecordingDelivered);
     }
 
-    pub fn delivered(&mut self, result: Result<RecordingDelivery, String>) -> Result<(), String> {
+    pub fn delivered(&mut self, result: Result<FileDelivery, String>) -> Result<(), String> {
         self.saving = false;
-        if let RecordingDelivery::Saved = result? {
+        if let FileDelivery::Saved = result? {
             self.origin.take().unwrap().lock().unwrap().saved();
         }
         Ok(())
@@ -129,15 +119,4 @@ impl RecordingWork {
 fn encode(origin: &Recording) -> Result<Vec<u8>, String> {
     let data = origin.lock().unwrap().snapshot().map_err(|error| error.to_string())?;
     compress(&data).map_err(|error| error.to_string())
-}
-
-async fn deliver(origin: Recording, destination: Result<Option<FileHandle>, String>, staged: Option<Vec<u8>>) -> Result<RecordingDelivery, String> {
-    let Some(file) = destination? else { return Ok(RecordingDelivery::Cancelled); };
-    let bytes = match staged { Some(bytes) => bytes, None => encode(&origin)? };
-    match file.local_path() {
-        Some(path) => layer_core::package::session_store::atomic_publish(path,
-            |file| file.write_all(&bytes).map_err(|error| error.to_string()), || Ok(()))?,
-        None => file.commit_bytes(bytes).await.map_err(String::from)?,
-    }
-    Ok(RecordingDelivery::Saved)
 }

@@ -778,9 +778,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     let current = head.is_some_and(|head| r.id == head.current.id);
                     WorkspaceRow {
                         subtitle: if current {
-                            message(&self.localization, layer_ui::MessageId::WORKSPACE_HISTORY_CURRENT, &[("date", date(r.timestamp_ms))])
+                            message(&self.localization, layer_ui::MessageId::WORKSPACE_HISTORY_CURRENT, &[("date", layer_core::dates::date(r.timestamp_ms))])
                         } else {
-                            date(r.timestamp_ms)
+                            layer_core::dates::date(r.timestamp_ms)
                         },
                         current,
                         id: r.id.clone(),

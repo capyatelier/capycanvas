@@ -687,6 +687,8 @@ diagnostics-fps-tip = Số khung hình vùng vẽ được hiển thị trong gi
 diagnostics-submitted-fps-tip = Số khung hình vùng vẽ được gửi tới màn hình trong giây vừa qua. Hệ thống này không báo khi nào chúng xuất hiện.
 diagnostics-chart-tip = Thời gian CPU của 120 khung hình gần nhất. Đường nét đứt là ngân sách { $value } ms.
 diagnostics-copy-details = Sao chép chi tiết
+diagnostics-save-crash-report = Lưu báo cáo sự cố
+diagnostics-crash-report-file-type = Tệp văn bản
 
 workspace-slider-show-value = Hiện giá trị
 workspace-slider-expand = Mở rộng cho vừa

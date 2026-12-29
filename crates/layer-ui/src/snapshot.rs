@@ -143,6 +143,9 @@ pub struct RequestProgress {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CrashReportButton { #[default] Unavailable, Ready, Saving }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RecordingButton {
     pub phase: RecordingPhase,
     pub saving: bool,
@@ -232,6 +235,7 @@ pub struct UiSnapshot {
     stats_observation: Option<StatsObservation>,
     stats_revision: u64,
     pub recording_button: RecordingButton,
+    pub crash_report: CrashReportButton,
     pub launch: crate::LaunchView,
     pub startup_backdrop: bool,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
@@ -674,6 +678,7 @@ impl UiSnapshot {
             ),
             stats: Arc::new(None), stats_observation: None, stats_revision: 0,
             recording_button: RecordingButton::default(),
+            crash_report: CrashReportButton::default(),
             launch: crate::LaunchView::SETTLED,
             startup_backdrop: false,
             application_menus: Arc::from([]),
@@ -946,6 +951,7 @@ impl UiSnapshot {
             },
             stats: Arc::clone(&self.stats), stats_observation: self.stats_observation, stats_revision: self.stats_revision,
             recording_button: self.recording_button,
+            crash_report: self.crash_report,
             launch: self.launch,
             startup_backdrop: self.startup_backdrop,
             application_menus: Arc::clone(&self.application_menus),

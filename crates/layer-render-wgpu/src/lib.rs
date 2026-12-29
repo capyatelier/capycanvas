@@ -121,6 +121,8 @@ mod pipeline_device;
 #[cfg(not(target_arch = "wasm32"))]
 mod saved_pipelines;
 #[cfg(not(target_arch = "wasm32"))]
+mod shader_trail;
+#[cfg(not(target_arch = "wasm32"))]
 pub use saved_pipelines::SavedPipelines;
 mod renderer_factory;
 mod memory;

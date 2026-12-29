@@ -2280,6 +2280,11 @@ impl Drop for RenderWorker {
         self.stop();
     }
 }
+fn note_view(view: &ViewState) {
+    let Some(log) = layer_core::run_log::running() else { return; };
+    let [a, b, c, d, ..] = view.document_to_surface;
+    log.view((a * d - b * c).abs().sqrt(), [view.width_px, view.height_px]);
+}
 impl CanvasRenderer for RenderWorker {
     fn wet_status(&mut self) -> layer_render::WetStatus {
         let current = self.in_flight.load(Ordering::Acquire) == 0 && !self.has_pending_submission();
@@ -2387,6 +2392,7 @@ impl CanvasRenderer for RenderWorker {
             self.send(Command::Present(Some(next.clone())))?;
             self.settling_view = Some(next);
             self.view_sent = true;
+            note_view(&view);
         }
         Ok(())
     }
@@ -2832,6 +2838,8 @@ impl CanvasRenderer for RenderWorker {
             None if *self.selection_overlays != layer_core::authored::SelectionOverlays::default() => self.selection_overlays = Arc::default(),
             _ => (),
         }
+        if let Some(log) = layer_core::run_log::running() { log.drawing(packet.document_extent); }
+        note_view(&packet.view);
         self.guarded_rasters.retain(|(raster, _)| raster.try_data().is_none());
         let owner = |target| packet.dab_batches.iter().find(|batch| batch.target == target
             && (batch.stroke_end || matches!(batch.kind, layer_render::DabBatchKind::RasterOperation(_)))).map_or(layer_core::StrokeId(0), |batch| batch.stroke_id);
@@ -4063,6 +4071,11 @@ impl Worker {
                     config.present_mode,
                     config.format
                 );
+                if let Some(log) = layer_core::run_log::running() {
+                    let card = adapter.get_info();
+                    log.note(layer_core::run_log::Note::Card { name: &card.name, api: card.backend.to_str(), driver: &card.driver });
+                    log.note(layer_core::run_log::Note::Surface { present: &format!("{:?}", config.present_mode), format: &format!("{:?}", config.format) });
+                }
                 eprintln!("Canvas color: {:?}; available: {:?}", config.color_space, caps.format_capabilities);
                 (
                     gpu,

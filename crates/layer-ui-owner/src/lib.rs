@@ -5,6 +5,8 @@ pub mod owner;
 pub mod owner_state;
 #[cfg(any(test, feature = "bench"))]
 pub mod bench;
+mod crash_report;
+mod file_delivery;
 mod filter_previews;
 mod fonts;
 mod late_files;

@@ -167,8 +167,8 @@ impl Owner {
     }
 }
 impl Drop for Owner {fn drop(&mut self) {self.shutdown();}}
-fn wait_for_progress(submission_index:Option<wgpu::SubmissionIndex>,poll:impl FnOnce(wgpu::PollType)->Result<wgpu::PollStatus,wgpu::PollError>)->Result<bool,String> {
-    poll(wgpu::PollType::Wait {submission_index,timeout:None}).map(|status|!matches!(status,wgpu::PollStatus::QueueEmpty)).map_err(|error|error.to_string())
+fn wait_for_progress(submission_index:Option<wgpu::SubmissionIndex>,poll:impl FnMut(wgpu::PollType)->Result<wgpu::PollStatus,wgpu::PollError>,lost:impl FnOnce()->Option<String>)->Result<bool,String> {
+    crate::shader_trail::wait(submission_index,poll,lost).map(|status|!matches!(status,wgpu::PollStatus::QueueEmpty)).map_err(|error|error.to_string())
 }
 enum State {New {handle:RetirementHandle,receiver:mpsc::Receiver<Message>},Running(Owner),Retired(RetirementHandle)}
 pub(crate) struct Root {state:Mutex<State>,admitted:Mutex<usize>,drained:Condvar,queue:Arc<OnceLock<wgpu::Queue>>,loss:Arc<crate::pipeline_device::DeviceLoss>}
@@ -212,7 +212,7 @@ impl Binding {
         if matches!(*state,State::New {..}) && !handle.closed() {
             let State::New {receiver,..}=std::mem::replace(&mut *state,State::Retired(handle.clone())) else {unreachable!()};
             let device=device.clone();
-            match Owner::start(move||wait_for_progress(device.next_completion(),|kind|device.poll(kind)),handle.clone(),receiver,root.queue.clone(),root.loss.clone()) {
+            match Owner::start(move||wait_for_progress(device.next_completion(),|kind|device.poll(kind),||crate::display_memory::removed_reason(&device)),handle.clone(),receiver,root.queue.clone(),root.loss.clone()) {
                 Ok(owner)=>*state=State::Running(owner),
                 Err(error)=>{handle.close();panic!("Device poll owner failed: {error}");},
             }
@@ -392,7 +392,7 @@ mod tests {
         let (handle,receiver)=RetirementHandle::channel();
         let polls=Arc::new(AtomicUsize::new(0));
         let (device,counted)=((*r.device).clone(),polls.clone());
-        let mut owner=Owner::start(move|| {counted.fetch_add(1,Ordering::AcqRel);wait_for_progress(device.next_completion(),|kind|device.poll(kind))},
+        let mut owner=Owner::start(move|| {counted.fetch_add(1,Ordering::AcqRel);wait_for_progress(device.next_completion(),|kind|device.poll(kind),||crate::display_memory::removed_reason(&device))},
             handle.clone(),receiver,Arc::new(OnceLock::from(r.queue.clone())),Default::default()).unwrap();
         let (idle,quiet)=mpsc::channel::<()>();
         let before_idle=polls.load(Ordering::Acquire);let _=quiet.recv_timeout(Duration::from_millis(50));
@@ -460,7 +460,7 @@ mod tests {
         let mut owner=Owner::start(move||wait_for_progress(None,|kind| {
             let wgpu::PollType::Wait {timeout,..}=kind else {panic!("the poll owner polled without waiting for progress");};
             let _=sent.send(timeout);Ok(wgpu::PollStatus::QueueEmpty)
-        }),handle.clone(),receiver,Default::default(),Default::default()).unwrap();
+        },||None),handle.clone(),receiver,Default::default(),Default::default()).unwrap();
         handle.flush().unwrap();owner.shutdown();
         let timeouts:Vec<_>=timeouts.try_iter().collect();
         assert!(!timeouts.is_empty(),"the poll owner never waited");
@@ -474,7 +474,7 @@ mod tests {
         let mut owner=Owner::start(move||wait_for_progress(None,|_| {
             if counted.fetch_add(1,Ordering::AcqRel)<3 {panic!("Parent device is lost");}
             Ok(wgpu::PollStatus::QueueEmpty)
-        }),handle.clone(),receiver,Default::default(),Default::default()).unwrap();
+        },||None),handle.clone(),receiver,Default::default(),Default::default()).unwrap();
         let (closed,woken)=mpsc::channel();handle.on_retired(Arc::new(move||{let _=closed.send(());}));
         let retired=woken.recv_timeout(Duration::from_secs(10));
         let joined=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owner.shutdown()));
@@ -499,7 +499,7 @@ mod tests {
         for error in [||wgpu::PollError::Timeout,||wgpu::PollError::WrongSubmissionIndex(2,1)] {
             let (handle,receiver)=RetirementHandle::channel();
             let polls=Arc::new(AtomicUsize::new(0));let counted=polls.clone();
-            let mut owner=Owner::start(move||wait_for_progress(None,|_| {counted.fetch_add(1,Ordering::AcqRel);Err(error())}),handle.clone(),receiver,Default::default(),Default::default()).unwrap();
+            let mut owner=Owner::start(move||wait_for_progress(None,|_| {counted.fetch_add(1,Ordering::AcqRel);Err(error())},||None),handle.clone(),receiver,Default::default(),Default::default()).unwrap();
             let (closed,woken)=mpsc::channel();handle.on_retired(Arc::new(move||{let _=closed.send(());}));
             let retired=woken.recv_timeout(Duration::from_secs(1));
             owner.shutdown();

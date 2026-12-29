@@ -79,6 +79,8 @@ impl Submission {
 pub(crate) struct LatestSubmission {index:Option<wgpu::SubmissionIndex>,completed:std::sync::Arc<std::sync::OnceLock<web_time::Instant>>,observed:bool}
 impl LatestSubmission {
     pub fn record(&mut self,index:&wgpu::SubmissionIndex,completed:std::sync::Arc<std::sync::OnceLock<web_time::Instant>>,observed:bool) {
+        #[cfg(not(target_arch="wasm32"))]
+        crate::shader_trail::sent(index);
         if self.index.as_ref().is_none_or(|latest|latest<=index) {*self=Self {index:Some(index.clone()),completed,observed};}
     }
     pub fn completed(&mut self)->(std::sync::Arc<std::sync::OnceLock<web_time::Instant>>,bool) {(self.completed.clone(),!std::mem::replace(&mut self.observed,true))}

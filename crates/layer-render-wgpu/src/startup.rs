@@ -1030,6 +1030,7 @@ impl WgpuRasterizer {
             brush_done: startup.brush_done,
             brush_total: startup.brush_total,
         };
+        if canvas_ready && let Some(log) = layer_core::run_log::running() { log.follow_shaders(); }
         if canvas_ready && self.scene.is_none() {
             self.scene = Some(scene::Scene::new(self)?);
         }

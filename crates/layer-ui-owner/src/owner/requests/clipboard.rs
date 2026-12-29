@@ -304,6 +304,9 @@ impl HostRequests {
         images: PreparedImages,
         context: &ImagePlacementContext,
     ) -> Result<Option<bool>, String> {
+        if let Some(log) = layer_core::run_log::running() {
+            for (_, image) in images.iter() { log.note(layer_core::run_log::Note::PicturePlaced(image.extent)); }
+        }
         match session.document_request(id.request)? {
             DocumentRequest::Paste { mode: PasteMode::NewImage } => {
                 let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());

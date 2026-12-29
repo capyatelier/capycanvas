@@ -34,7 +34,12 @@ mod host {
         fn init_process(&self) {
             if let Ok(roots) = storage::roots() {
                 let _ = roots.clear_temp();
+                layer_core::run_log::start(roots.run_log(), &layer_ui::build_version());
             }
+        }
+
+        fn crash_facts(&self) -> Option<fn() -> layer_host::crash_report::System> {
+            Some(layer_windows_common::crash_facts::read)
         }
 
         fn platform(&self) -> Platform {
@@ -244,6 +249,7 @@ mod host {
         };
         app.open_files(cli_paths);
         app.run_until_closed(Some(&opens));
+        if let Some(log) = layer_core::run_log::running() { log.flush(); }
         #[cfg(feature = "bench")]
         if let Some(bench) = bench {
             std::process::exit(bench.exit_code());

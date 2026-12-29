@@ -145,6 +145,15 @@ fn dx12_adapter(device: &wgpu::Device) -> Option<IDXGIAdapter3> {
     unsafe { factory.EnumAdapterByLuid(hal.raw_device().GetAdapterLuid()) }.ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn removed_reason(device: &wgpu::Device) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    return unsafe { device.as_hal::<wgpu::hal::api::Dx12>()?.raw_device().GetDeviceRemovedReason() }.err()
+        .map(|error| format!("{:#010x}", error.code().0));
+    #[cfg(not(target_os = "windows"))]
+    { let _ = device; None }
+}
+
 #[cfg(target_os = "windows")]
 fn dx12_memory(device: &wgpu::Device) -> Option<GpuMemory> {
     let adapter = dx12_adapter(device)?;

@@ -469,9 +469,9 @@ fn properties_content_height(props: &LayerPropertiesView, content_width: f32, m:
 }
 
 #[derive(Clone, Copy, Hash)]
-enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), MemoryMeter(usize), Recording, Copy }
+enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), MemoryMeter(usize), Recording, Copy, CrashReport }
 
-fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut visit: impl FnMut(Rect, StatsSlot)) -> f32 {
+fn visit_stats_slots(stats: Option<&StatsView>, crash_report: bool, m: &CapyMetrics, rect: Rect, mut visit: impl FnMut(Rect, StatsSlot)) -> f32 {
     let (rows, chart_after) = stats.map_or((3, 2), |s| (s.rows.len(), s.chart_after_rows.min(s.rows.len())));
     let memory_rows = stats.map_or(&[][..], |s| s.memory.rows.as_slice());
     let plot_h = m.drawer_scaled(stm::PLOT_HEIGHT);
@@ -500,12 +500,13 @@ fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut
     }
     row(m.spacing.separator, group_gap, StatsSlot::Divider);
     row(m.control_height, m.spacing.sm, StatsSlot::Recording);
-    row(m.control_height, 0., StatsSlot::Copy);
+    row(m.control_height, if crash_report { m.spacing.sm } else { 0. }, StatsSlot::Copy);
+    if crash_report { row(m.control_height, 0., StatsSlot::CrashReport); }
     y - rect.y
 }
 
-pub fn stats_content_height(stats: Option<&StatsView>, m: &CapyMetrics) -> f32 {
-    visit_stats_slots(stats, m, Rect::ZERO, |_, _| {})
+pub fn stats_content_height(stats: Option<&StatsView>, crash_report: bool, m: &CapyMetrics) -> f32 {
+    visit_stats_slots(stats, crash_report, m, Rect::ZERO, |_, _| {})
 }
 
 static SIZE_PRESETS: std::sync::LazyLock<Vec<layer_ui::BrushSizePreset>> =
@@ -896,21 +897,23 @@ use super::ElementKind;
 pub struct StatsPanelLayout<'a> {
     pub recording: Rect,
     pub copy: Rect,
+    pub crash_report: Option<Rect>,
     pub tips: Vec<(Rect, &'a layer_ui::Tip)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_stats_panel<'a, T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    stats: Option<&'a StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
+    stats: Option<&'a StatsView>, crash_report: bool, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
 ) -> StatsPanelLayout<'a> {
-    let (mut recording, mut copy) = (Rect::default(), Rect::default());
+    let (mut recording, mut copy, mut report) = (Rect::default(), Rect::default(), None);
     let mut tips = Vec::new();
     let mut tip = |r: Rect, tip: Option<&'a layer_ui::Tip>| if let Some(tip) = tip.filter(|tip| !tip.is_empty()) { tips.push((r, tip)); };
     let samples = stats.map_or(&[][..], |s| s.samples.as_slice());
     let budget = stats.map_or(StatsView::FRAME_BUDGET_MS, |s| if s.budget_ms > 0.0 { s.budget_ms } else { StatsView::FRAME_BUDGET_MS });
     let fallback = [("CPU · ms", "—"), ("GPU · ms", "—"), ("FPS", "—")];
     let memory_title = loc.text(MessageId::DIAGNOSTICS_MEMORY_TITLE);
-    visit_stats_slots(stats, &theme.metrics, rect, |r, slot| match slot {
+    visit_stats_slots(stats, crash_report, &theme.metrics, rect, |r, slot| match slot {
         StatsSlot::Metric(idx) | StatsSlot::MemoryMetric(idx) => {
             let (group, label, value, chip, warning) = if let StatsSlot::MemoryMetric(_) = slot {
                 let row = &stats.unwrap().memory.rows[idx];
@@ -955,8 +958,9 @@ pub fn paint_stats_panel<'a, T, O>(
         }
         StatsSlot::Recording => recording = r,
         StatsSlot::Copy => copy = r,
+        StatsSlot::CrashReport => report = Some(r),
     });
-    StatsPanelLayout { recording, copy, tips }
+    StatsPanelLayout { recording, copy, crash_report: report, tips }
 }
 
 pub fn properties_toggle_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
@@ -3262,7 +3266,7 @@ mod tests {
         }
 
         let m = &crate::CAPY_METRICS;
-        let base_stats = stats_content_height(None, m);
+        let base_stats = stats_content_height(None, false, m);
         let rich = StatsView {
             rows: vec![layer_ui::StatRow { label: "CPU".into(), value: "1".into(), description: String::new(), tip: Default::default() }; 4],
             memory: layer_ui::MeterSection {
@@ -3276,21 +3280,21 @@ mod tests {
             effect_passes: 0, selection_values: 0, selection_previews: 0, budget_ms: StatsView::FRAME_BUDGET_MS,
             chart_label: String::new(), chart_after_rows: 2, report: String::new(),
         };
-        assert!(stats_content_height(Some(&rich), m) > base_stats);
+        assert!(stats_content_height(Some(&rich), false, m) > base_stats);
         for (stats, width) in [(None, 20.0), (None, 220.0), (Some(&rich), 220.0)] {
             let rect = Rect::new(8.0, 12.0, width, 400.0);
             let loc = Localizer::shared(layer_ui::UiLanguage::English);
             let mut last_button = Rect::default();
             let mut text_bounds = Vec::new();
             let cmds = paint_with(|ctx, theme| {
-                last_button = paint_stats_panel(ctx, theme, rect, stats, &loc, accesskit::NodeId(1), |kind, bounds, label| {
+                last_button = paint_stats_panel(ctx, theme, rect, stats, false, &loc, accesskit::NodeId(1), |kind, bounds, label| {
                     if let (ElementKind::TextRun, Some(value)) = (kind, label) {
                         text_bounds.push((bounds, value.to_owned()));
                     }
                 }).copy;
             });
             assert_eq!(last_button.max_y(),
-                rect.y + stats_content_height(stats, m));
+                rect.y + stats_content_height(stats, false, m));
             for (bounds, value) in text_bounds {
                 assert!(cmds.iter().any(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.rect == bounds && run.text.as_ref() == value)),
                     "inventory text {value} must match its painted bounds {bounds:?}");

@@ -6812,6 +6812,27 @@ fn mounted_stats_stroke_recording_uses_one_accessible_button_for_pointer_and_key
 }
 
 #[test]
+fn the_crash_report_button_shows_only_where_the_host_can_read_crashes_and_rests_while_saving() {
+    use layer_ui::snapshot::CrashReportButton;
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    assert!(h.tree().by_id("save-crash-report").is_none());
+    let height = |h: &A11yHarness| crate::panels::measure_panel(&h.snap, Panel::Stats, 320., &layer_ui_kit::CAPY_METRICS).0;
+    let without = height(&h);
+    for (button, saves) in [(CrashReportButton::Ready, true), (CrashReportButton::Saving, false)] {
+        let mut next = (*h.snap).clone();
+        next.crash_report = button;
+        h.with_snapshot(Arc::new(next));
+        assert!(height(&h) > without, "the panel makes room for the button");
+        let tree = h.tree();
+        let (id, node) = tree.req("save-crash-report");
+        assert_eq!((node.label(), node.is_disabled()), (Some("Save crash report"), !saves));
+        assert_eq!(matches!(h.click(id).ops.as_slice(), [AppOutputOp::Action(SessionCommand::CrashReport)]), saves);
+    }
+}
+
+#[test]
 fn mounted_layer_controls_sliders_and_stats_rows_show_their_declared_tooltips() {
     use layer_ui::MessageId;
     let mut h = A11yHarness::windows();

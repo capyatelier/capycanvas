@@ -47,6 +47,7 @@ pub mod profiles;
 pub use preparation::PreparationWake;
 #[cfg(not(target_arch="wasm32"))]
 pub mod scene;
+pub mod crash_report;
 pub mod delivery;
 pub mod export_presets;
 pub mod identity;

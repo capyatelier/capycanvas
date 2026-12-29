@@ -281,6 +281,7 @@ pub trait HostServices: Send + Sync + 'static {
         layer_workspace::Owner::fresh()
     }
     fn system_status(&self) -> Option<SystemStatus>;
+    fn crash_facts(&self) -> Option<fn() -> layer_host::crash_report::System> { None }
     fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
         Ok(None)
@@ -1326,6 +1327,7 @@ impl CapyCtkApp {
             SessionCommand::ReorderDrawingTab { id, before_id } => OwnerMsg::ReorderDrawingTab { id, before_id },
             SessionCommand::DrawingTabOrderHistory { redo } => OwnerMsg::DrawingTabOrderHistory { redo },
             SessionCommand::StrokeRecording => OwnerMsg::StrokeRecording,
+            SessionCommand::CrashReport => OwnerMsg::CrashReport,
             SessionCommand::RestartCanvas => OwnerMsg::RestartCanvas,
             SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },
             SessionCommand::WorkspaceCloseRecovery(discard) => OwnerMsg::RespondWorkspaceCloseRecovery { discard },

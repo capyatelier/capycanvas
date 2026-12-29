@@ -123,6 +123,9 @@ fn publish(budget: &MemoryBudget, id: MemoryDevice, (memory, ram, mut gpu, capac
     budget.update_ram(ram, MemoryBudget::now_ms());
     gpu.allocated_bytes = capacity.unwrap_or(0);
     budget.update_device(id, gpu);
+    if let Some(log) = layer_core::run_log::running() {
+        log.memory(memory.gpu.and_then(|card| Some(layer_core::run_log::CardMemory { used: card.bytes, offered: card.budget? })));
+    }
     let snapshot = budget.snapshot();
     Sample { memory, budget: Arc::new(MemoryBudgetSummary::new(&snapshot, id)) }
 }

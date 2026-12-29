@@ -678,6 +678,8 @@ diagnostics-fps-tip = เฟรมผืนผ้าใบที่แสดง�
 diagnostics-submitted-fps-tip = เฟรมผืนผ้าใบที่ส่งไปยังหน้าจอในวินาทีที่ผ่านมา ระบบนี้ไม่รายงานว่าเฟรมปรากฏเมื่อใด
 diagnostics-chart-tip = เวลา CPU ของ 120 เฟรมล่าสุด เส้นประคืองบเวลา { $value } ms
 diagnostics-copy-details = คัดลอกรายละเอียด
+diagnostics-save-crash-report = บันทึกรายงานข้อขัดข้อง
+diagnostics-crash-report-file-type = ไฟล์ข้อความ
 
 workspace-slider-show-value = แสดงค่า
 workspace-slider-expand = ขยายให้เต็มพื้นที่

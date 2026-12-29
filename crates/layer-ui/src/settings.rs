@@ -1259,7 +1259,7 @@ fn transparency_label(value: crate::Transparency, localizer: &Localizer) -> Stri
     let index = crate::Transparency::CHOICES.iter().position(|choice| choice.0 == value).unwrap();
     localizer.text([MessageId::SETTINGS_OFF, MessageId::SETTINGS_LOW, MessageId::SETTINGS_MEDIUM, MessageId::SETTINGS_HIGH][index]).to_string()
 }
-pub(crate) fn build_version() -> String {
+pub fn build_version() -> String {
     version_label(layer_build_info::beta_version(), layer_build_info::revision(), cfg!(debug_assertions))
 }
 fn version_label(beta: &str, revision: &str, unoptimized: bool) -> String {

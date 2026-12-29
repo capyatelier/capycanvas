@@ -203,22 +203,6 @@ pub fn toolbar_actions(localization: &layer_ui::Localizer, panel: Panel, visible
     .map(|(index, action)| ManagerButton::new(localization, action, idle, index == 0))
     .collect()
 }
-/// Calendar dates are presentation only, never conflict/ownership ordering.
-pub fn date(timestamp_ms: u64) -> String {
-    // Civil date from days since Unix epoch; supports native and Wasm without a
-    // timezone library or host-dependent date arithmetic in manager policy.
-    let z = (timestamp_ms / 86_400_000) as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    format!("{:04}-{:02}-{:02}", y + i64::from(m <= 2), m, d)
-}
-
 pub(crate) fn message(localization: &layer_ui::Localizer, id: layer_ui::MessageId, values: &[(&str, String)]) -> String {
     let mut args = layer_ui::FluentArgs::new();
     for (name, value) in values { args.set(*name, value.as_str()); }

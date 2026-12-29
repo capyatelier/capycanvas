@@ -716,6 +716,8 @@ diagnostics-fps-tip = 直近1秒間に表示されたキャンバスのフレー
 diagnostics-submitted-fps-tip = 直近1秒間に画面へ送信されたキャンバスのフレーム数です。このシステムでは表示された時刻を取得できません。
 diagnostics-chart-tip = 直近120フレームのCPU時間です。破線は{ $value } msの予算です。
 diagnostics-copy-details = 詳細をコピー
+diagnostics-save-crash-report = クラッシュレポートを保存
+diagnostics-crash-report-file-type = テキストファイル
 
 workspace-slider-show-value = 値を表示
 workspace-slider-expand = 空き領域に合わせて拡大

@@ -690,6 +690,8 @@ diagnostics-fps-tip = Fotogrammi della tela mostrati nell’ultimo secondo. 0 fi
 diagnostics-submitted-fps-tip = Fotogrammi della tela inviati allo schermo nell’ultimo secondo. Questo sistema non indica quando compaiono.
 diagnostics-chart-tip = Tempo CPU degli ultimi 120 fotogrammi. La linea tratteggiata è il budget di { $value } ms.
 diagnostics-copy-details = Copia dettagli
+diagnostics-save-crash-report = Salva rapporto sull’arresto anomalo
+diagnostics-crash-report-file-type = File di testo
 
 workspace-slider-show-value = Mostra valore
 workspace-slider-expand = Espandi per riempire

@@ -693,6 +693,8 @@ diagnostics-fps-tip = In der letzten Sekunde angezeigte Leinwandbilder. 0, solan
 diagnostics-submitted-fps-tip = In der letzten Sekunde an den Bildschirm gesendete Leinwandbilder. Dieses System meldet nicht, wann sie erscheinen.
 diagnostics-chart-tip = CPU-Zeit der letzten 120 Bilder. Die gestrichelte Linie ist das Budget von { $value } ms.
 diagnostics-copy-details = Details kopieren
+diagnostics-save-crash-report = Absturzbericht speichern
+diagnostics-crash-report-file-type = Textdatei
 
 workspace-slider-show-value = Wert anzeigen
 workspace-slider-expand = Verfügbaren Platz ausfüllen

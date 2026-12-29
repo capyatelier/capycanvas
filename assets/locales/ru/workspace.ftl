@@ -696,6 +696,8 @@ diagnostics-fps-tip = Кадры холста, показанные за пос�
 diagnostics-submitted-fps-tip = Кадры холста, отправленные на экран за последнюю секунду. Эта система не сообщает, когда они появляются.
 diagnostics-chart-tip = Время CPU за последние 120 кадров. Пунктирная линия — бюджет { $value } мс.
 diagnostics-copy-details = Копировать сведения
+diagnostics-save-crash-report = Сохранить отчёт о сбое
+diagnostics-crash-report-file-type = Текстовый файл
 
 workspace-slider-show-value = Показывать значение
 workspace-slider-expand = Заполнить доступное место

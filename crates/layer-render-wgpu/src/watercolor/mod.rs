@@ -1585,7 +1585,7 @@ impl WetLayer {
             self.tiles.len().div_ceil(64) as u32
         } else { 1 };
         let pass = encoder.watercolor_pass(workgroups, matches!(entry, Entry::BakeSample | Entry::BakeSamplePacked), visits);
-        pass.set_pipeline(self.pipelines.pipelines[entry as usize].compile());
+        pass.set_pipeline(&self.pipelines.pipelines[entry as usize]);
         for (index, group) in groups.iter().enumerate() { pass.set_bind_group(index as u32, *group, if index == 0 { offsets } else { &[] }); }
         if let Some((buffer, offset)) = indirect { pass.dispatch_workgroups_indirect(buffer, offset); }
         else { pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]); }

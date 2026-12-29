@@ -690,6 +690,8 @@ diagnostics-fps-tip = Son saniyede gösterilen tuval kareleri. Tuvalde bir şey 
 diagnostics-submitted-fps-tip = Son saniyede ekrana gönderilen tuval kareleri. Bu sistem karelerin ne zaman göründüğünü bildirmiyor.
 diagnostics-chart-tip = Son 120 karenin CPU süresi. Kesik çizgi { $value } ms bütçesidir.
 diagnostics-copy-details = Ayrıntıları kopyala
+diagnostics-save-crash-report = Çökme raporunu kaydet
+diagnostics-crash-report-file-type = Metin dosyası
 
 workspace-slider-show-value = Değeri göster
 workspace-slider-expand = Boşluğu doldur

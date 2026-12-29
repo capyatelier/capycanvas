@@ -11,6 +11,8 @@ pub use atomic_file::atomic_write_checked;
 mod cancellable;
 pub use cancellable::{Cancellable, cancel};
 pub mod temp_files;
+pub mod dates;
+pub mod run_log;
 pub mod memory_budget;
 mod document_memory;
 pub use document_memory::DocumentMemory;

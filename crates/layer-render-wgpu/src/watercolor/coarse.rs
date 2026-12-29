@@ -886,7 +886,7 @@ impl CoarseState {
         let samp = wgpu::BindingResource::Sampler(linear_sampler);
         let run = |encoder: &mut CommandEncoder, entry: CoarseEntry, group: &wgpu::BindGroup, wg: [u32; 3]| {
             let pass = encoder.watercolor_pass(wg, false, 1);
-            pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+            pass.set_pipeline(&pipelines.pipelines[entry as usize]);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
         };
@@ -1034,7 +1034,7 @@ impl CoarseState {
         let run = |encoder: &mut CommandEncoder, entry: CoarseEntry, group: &wgpu::BindGroup, wg: [u32; 3]| {
             let visits = if entry == CoarseEntry::CarryScales { tile_count.div_ceil(64) } else { 1 };
             let pass = encoder.watercolor_pass(wg, false, visits);
-            pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+            pass.set_pipeline(&pipelines.pipelines[entry as usize]);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
         };
@@ -1401,7 +1401,7 @@ impl CoarseState {
         let run = |encoder: &mut CommandEncoder, entry: CoarseEntry, group: &wgpu::BindGroup, wg: [u32; 3]| {
             let visits = if entry == CoarseEntry::CarryScales { tile_count.div_ceil(64) } else { 1 };
             let pass = encoder.watercolor_pass(wg, false, visits);
-            pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+            pass.set_pipeline(&pipelines.pipelines[entry as usize]);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
         };
@@ -1523,7 +1523,7 @@ impl CoarseState {
                     let z = (sub_end - sub_base) as u32;
                     let vpg = sum_visits.div_ceil(z * 4).max(1);
                     let pass = encoder.watercolor_pass([2, 2, z], false, vpg);
-                    pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+                    pass.set_pipeline(&pipelines.pipelines[entry as usize]);
                     pass.set_bind_group(0, group, &[]);
                     pass.dispatch_workgroups(2, 2, z);
                     sub_base = sub_end;
@@ -1544,7 +1544,7 @@ impl CoarseState {
                     cparam_words[15] = 0;
                     update_cparams(encoder, uploads, &self.cparams, &mut self.last_cparams, cparam_words)?;
                     let pass = encoder.watercolor_pass([2, 2, z], false, 1);
-                    pass.set_pipeline(pipelines.pipelines[CoarseEntry::ApplyForces as usize].compile());
+                    pass.set_pipeline(&pipelines.pipelines[CoarseEntry::ApplyForces as usize]);
                     pass.set_bind_group(0, &apply_groups[u_cur], &[]);
                     pass.dispatch_workgroups(2, 2, z);
                     sub_base += z as usize;
@@ -2185,7 +2185,7 @@ impl CoarseState {
                 })?;
                 self.last_cparams = Some(cparam_words);
                 let pass = encoder.watercolor_pass([2, 2, z], false, 1);
-                pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+                pass.set_pipeline(&pipelines.pipelines[entry as usize]);
                 pass.set_bind_group(0, group, &[]);
                 pass.dispatch_workgroups(2, 2, z);
                 u_cur = 1 - u_cur;
@@ -2202,7 +2202,7 @@ impl CoarseState {
                 })?;
                 self.last_cparams = Some(cparam_words);
                 let pass = encoder.watercolor_pass([2, 2, z], false, 1);
-                pass.set_pipeline(pipelines.pipelines[CoarseEntry::ApplyForces as usize].compile());
+                pass.set_pipeline(&pipelines.pipelines[CoarseEntry::ApplyForces as usize]);
                 pass.set_bind_group(0, &apply_groups[u_cur], &[]);
                 pass.dispatch_workgroups(2, 2, z);
             }

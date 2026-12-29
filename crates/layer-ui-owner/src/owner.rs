@@ -794,6 +794,7 @@ struct OwnerRuntime {
     late_files: Option<LateFiles>,
     navigator: NavigatorRequest,
     recording: crate::stroke_recording::RecordingWork,
+    crash_report: crate::crash_report::CrashReportWork,
     measurement_generation: u64,
     last_measure_style: Option<(OutputScale, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
@@ -1740,13 +1741,14 @@ impl OwnerRuntime {
         }
     }
 
-    fn publish_recording(&mut self, result: Result<(), String>) {
+    fn publish_saves(&mut self, result: Result<(), String>) {
         let mut regions = 0;
         if let Err(error) = result {
             self.session.notify_window(error);
             regions = layer_ui::regions::HOST;
         }
         self.snapshot.recording_button = self.recording.view();
+        self.snapshot.crash_report = self.crash_report.view();
         self.publish_snapshot(UiChange { revision: self.session.state().revision, regions, ..Default::default() }, SnapshotSource::Action);
     }
 
@@ -2992,6 +2994,7 @@ impl OwnerRuntime {
             return;
         }
         self.close_state = WindowCloseState::Closed;
+        if let Some(log) = layer_core::run_log::running() { log.window_closed(); }
         self.shell.send(ShellCmd::CloseWindow);
     }
 
@@ -3432,6 +3435,7 @@ impl OwnerRuntime {
         snap.geometry_epoch = self.applied_geometry.geometry_epoch;
         snap.applied_quarter_turns = self.applied_quarter_turns;
         snap.recording_button = self.snapshot.recording_button;
+        snap.crash_report = self.snapshot.crash_report;
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
@@ -4045,11 +4049,14 @@ impl OwnerRuntime {
             regions: layer_ui::regions::ALL,
             ..Default::default()
         };
-        let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
+        let mut initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
             .publish_session(&mut session, initial_change, 0);
         let drawing_tabs = DrawingTabStore::new(&session);
         let pixel_work = init.loop_host.job_lane("capy-pixels")?;
         let file_work = init.loop_host.job_lane("capy-file-requests")?;
+        let crash_report = crate::crash_report::CrashReportWork::new(owner_tx.clone(), init.platform.clone(), file_work.clone(), init.services.crash_facts());
+        initial_snapshot.crash_report = crash_report.view();
+        if let Some(log) = layer_core::run_log::running() { log.window_opened(); }
         let status_lane = init.loop_host.job_lane("capy-status")?;
         let text_lane = init.loop_host.job_lane("capy-text")?;
         let font_shop = crate::fonts::FontShop::new(init.services.as_ref(), init.loop_host.worker_lane("capy-fonts").ok());
@@ -4148,7 +4155,8 @@ impl OwnerRuntime {
             system: init.platform.system_settings().current(),
             capture_language_key: init.capture_language_key,
             capture_language: None,
-            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform.clone(), file_work),
+            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform.clone(), file_work.clone()),
+            crash_report,
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -5013,15 +5021,23 @@ impl OwnerLoopState {
                     Ok(move || async move { package.encode(&AtomicBool::new(false)).await.map(|(bytes, _)| bytes) })
                 };
                 let result = self.rt.recording.click(session.engine().recording.clone(), picture, now, &self.rt.localization);
-                self.rt.publish_recording(result);
+                self.rt.publish_saves(result);
             }
             OwnerMsg::StrokeRecordingStaged(staged) => {
                 let result = self.rt.recording.staged(staged, &self.rt.localization);
-                self.rt.publish_recording(result);
+                self.rt.publish_saves(result);
             }
             OwnerMsg::StrokeRecordingDelivered(result) => {
                 let result = self.rt.recording.delivered(result);
-                self.rt.publish_recording(result);
+                self.rt.publish_saves(result);
+            }
+            OwnerMsg::CrashReport => {
+                self.rt.crash_report.click(self.rt.session.renderer_stats().report, wall_now_ms(), &self.rt.localization);
+                self.rt.publish_saves(Ok(()));
+            }
+            OwnerMsg::CrashReportDelivered(result) => {
+                let result = self.rt.crash_report.delivered(result);
+                self.rt.publish_saves(result);
             }
             OwnerMsg::Platform(PlatformEvent::Lifecycle(state)) => self.rt.lifecycle(state),
             OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => {
@@ -5410,7 +5426,7 @@ impl ModelApp for OwnerLoopState {
         if let Some(deadline) = self.rt.recording.deadline() {
             if now_wait >= deadline || self.rt.recording.stopped() {
                 let result = self.rt.recording.check_limit(now_wait, &self.rt.localization);
-                self.rt.publish_recording(result);
+                self.rt.publish_saves(result);
                 if let Some(remaining) = self.rt.recording.deadline() { next.at(remaining); }
             } else {
                 next.at(deadline);
@@ -9479,7 +9495,7 @@ mod tests {
 
     #[test]
     fn stroke_recording_save_is_single_flight_keeps_its_origin_and_retries_after_cancel_and_write_failure() {
-        use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
+        use crate::{file_delivery::FileDelivery, stroke_recording::RecordingWork};
         use layer_engine::recording::{Record, Recording, RecordingPhase};
         use ctk_runtime::services::*;
         struct Chooser(mpsc::Sender<Completion<FileChoice>>);
@@ -9549,7 +9565,7 @@ mod tests {
             chosen(Ok(choice.map_or(FileChoice::Cancelled, |path| FileChoice::Selected(vec![FileHandle::local(path)]))));
             let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
             assert_eq!(result.is_ok(), canceled || success);
-            if canceled { assert_eq!(result, Ok(RecordingDelivery::Cancelled)); }
+            if canceled { assert_eq!(result, Ok(FileDelivery::Cancelled)); }
             assert!(opened.try_recv().is_err());
             assert_eq!(button.delivered(result).is_ok(), canceled || success);
             assert!(!button.view().saving);
@@ -9566,7 +9582,7 @@ mod tests {
 
     #[test]
     fn stroke_recordings_save_to_chosen_files_without_a_device_path() {
-        use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
+        use crate::{file_delivery::FileDelivery, stroke_recording::RecordingWork};
         use ctk_runtime::services::*;
         use layer_engine::recording::{Record, Recording, RecordingPhase};
         struct Shared(Arc<Mutex<Vec<u8>>>);
@@ -9601,7 +9617,7 @@ mod tests {
                 button.staged(staged, &loc).unwrap();
             }
             let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
-            assert_eq!(result, Ok(RecordingDelivery::Saved), "save picker empties the file: {empties}");
+            assert_eq!(result, Ok(FileDelivery::Saved), "save picker empties the file: {empties}");
             button.delivered(result).unwrap();
             assert_eq!(chooser.chooser_requests().len(), 1);
             assert_eq!(button.view().phase, RecordingPhase::Idle);
@@ -9612,7 +9628,7 @@ mod tests {
 
     #[test]
     fn a_stroke_recording_saves_after_the_picture_it_started_with() {
-        use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
+        use crate::{file_delivery::FileDelivery, stroke_recording::RecordingWork};
         use ctk_runtime::services::*;
         use layer_engine::recording::{Record, Recording, PICTURE_CHUNK_BYTES};
         struct Waker;
@@ -9634,7 +9650,7 @@ mod tests {
         assert!(messages.recv_timeout(Duration::from_millis(200)).is_err(), "the save waits for the picture");
         release.send(()).unwrap();
         let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
-        assert_eq!(result, Ok(RecordingDelivery::Saved));
+        assert_eq!(result, Ok(FileDelivery::Saved));
         let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
         let chunks: Vec<_> = records.iter().filter_map(|record| match record { Record::Picture(chunk) => Some(chunk.len()), _ => None }).collect();
         assert_eq!(chunks, [PICTURE_CHUNK_BYTES, PICTURE_CHUNK_BYTES, 7]);

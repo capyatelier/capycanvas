@@ -696,6 +696,8 @@ diagnostics-fps-tip = Quadros da tela exibidos no último segundo. 0 enquanto na
 diagnostics-submitted-fps-tip = Quadros da tela enviados ao monitor no último segundo. Este sistema não informa quando eles aparecem.
 diagnostics-chart-tip = Tempo de CPU dos últimos 120 quadros. A linha tracejada é o orçamento de { $value } ms.
 diagnostics-copy-details = Copiar detalhes
+diagnostics-save-crash-report = Salvar relatório de falhas
+diagnostics-crash-report-file-type = Arquivo de texto
 
 workspace-slider-show-value = Mostrar valor
 workspace-slider-expand = Expandir para preencher

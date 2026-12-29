@@ -1267,6 +1267,8 @@ diagnostics-fps-tip = Bingkai kanvas yang ditampilkan dalam satu detik terakhir.
 diagnostics-submitted-fps-tip = Bingkai kanvas yang dikirim ke layar dalam satu detik terakhir. Sistem ini tidak melaporkan kapan bingkai muncul.
 diagnostics-chart-tip = Waktu CPU untuk 120 bingkai terakhir. Garis putus-putus adalah anggaran { $value } ms.
 diagnostics-copy-details = Salin detail
+diagnostics-save-crash-report = Simpan laporan kerusakan
+diagnostics-crash-report-file-type = File teks
 
 workspace-slider-show-value = Tampilkan nilai
 workspace-slider-expand = Perluas untuk mengisi

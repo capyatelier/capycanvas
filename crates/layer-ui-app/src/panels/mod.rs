@@ -45,7 +45,7 @@ pub enum SessionCommand {
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
-    StrokeRecording, RestartCanvas,
+    StrokeRecording, CrashReport, RestartCanvas,
     CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), SessionRecovery(u64, layer_ui::RestoreChoice), CancelRequest(u64),
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
 }
@@ -215,7 +215,7 @@ pub(crate) fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &Cap
         }
         Panel::Sizes => { let (slider, presets) = sizes::sizes_visibility(snap); natural(padded(BrushSizeGrid::new(width, slider, presets, m).height())) }
         Panel::Navigator => ListPanel::navigator_height(width, panel_document_size(snap), m),
-        Panel::Stats => natural(padded(stats_content_height(snap.stats.as_ref().as_ref(), m))),
+        Panel::Stats => natural(padded(stats_content_height(snap.stats.as_ref().as_ref(), stats::offers_crash_report(snap), m))),
         Panel::Proof => natural(layer_ui_kit::components::panel_layout::ProofPanelLayout::natural_height(width, snap.proof_mode, snap.proof_print.busy || snap.proof_print.error.is_some(), m)),
         Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(m, panel == Panel::Waveform), None),
         Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => (panel::DEFAULT_MEASURE_HEIGHT, None),
@@ -607,6 +607,9 @@ impl PanelModule for StandardPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         if self.panel == Panel::Stats && matches!(event, PanelEvent::Activate { part: PanelPart::LocalButton { key }, .. } if *key == stats::recording_key()) {
             return Update::intent(AppIntent::Session(SessionCommand::StrokeRecording));
+        }
+        if self.panel == Panel::Stats && matches!(event, PanelEvent::Activate { part: PanelPart::LocalButton { key }, .. } if *key == stats::crash_report_key()) {
+            return Update::intent(AppIntent::Session(SessionCommand::CrashReport));
         }
         if self.panel == Panel::Stats && let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event && *key == stats::copy_key() {
             return ctx.snapshot.and_then(|snapshot| snapshot.stats.as_ref().as_ref())

@@ -693,6 +693,8 @@ diagnostics-fps-tip = Images de la toile affichées pendant la dernière seconde
 diagnostics-submitted-fps-tip = Images de la toile envoyées à l’écran pendant la dernière seconde. Ce système n’indique pas quand elles apparaissent.
 diagnostics-chart-tip = Temps CPU des 120 dernières images. La ligne pointillée correspond au budget de { $value } ms.
 diagnostics-copy-details = Copier les détails
+diagnostics-save-crash-report = Enregistrer le rapport de plantage
+diagnostics-crash-report-file-type = Fichier texte
 
 workspace-slider-show-value = Afficher la valeur
 workspace-slider-expand = Agrandir pour remplir

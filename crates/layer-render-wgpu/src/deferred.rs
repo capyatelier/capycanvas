@@ -13,6 +13,8 @@ pub(super) enum CompileMode {
 pub(super) enum Compilation<T> {
     Ready(T),
     #[cfg(not(target_arch = "wasm32"))]
+    Named(T, crate::shader_trail::Named),
+    #[cfg(not(target_arch = "wasm32"))]
     Failed(Failure),
     #[cfg(target_arch = "wasm32")]
     Pending(std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>>>>),
@@ -23,9 +25,11 @@ pub(crate) struct Failure {
     pub(crate) transient: bool,
 }
 impl<T> Compilation<T> {
-    pub fn immediate(self) -> Result<T, Failure> {
+    fn immediate(self, #[cfg(not(target_arch = "wasm32"))] named: &OnceLock<crate::shader_trail::Named>) -> Result<T, Failure> {
         match self {
             Self::Ready(value) => Ok(value),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Named(value, name) => { let _ = named.set(name); Ok(value) }
             #[cfg(not(target_arch = "wasm32"))]
             Self::Failed(failure) => Err(failure),
             #[cfg(target_arch = "wasm32")]
@@ -34,16 +38,23 @@ impl<T> Compilation<T> {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn scoped<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Compilation<T> {
+fn scoped<T>(device: &wgpu::Device, label: Option<&str>, create: impl FnOnce() -> T) -> Compilation<T> {
+    let build = label.and_then(crate::shader_trail::Build::begin);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let value = create();
     let validation = pollster::block_on(validation.pop());
     let transient = pollster::block_on(memory.pop()).or(pollster::block_on(internal.pop()));
-    match (validation, transient) {
-        (Some(error), _) => Compilation::Failed(Failure { message: error.to_string(), transient: false }),
-        (None, Some(error)) => Compilation::Failed(Failure { message: error.to_string(), transient: true }),
+    let failure = match (validation, transient) {
+        (Some(error), _) => Some(Failure { message: error.to_string(), transient: false }),
+        (None, Some(error)) => Some(Failure { message: error.to_string(), transient: true }),
+        (None, None) => None,
+    };
+    let named = build.map(|build| build.end(failure.as_ref().map(|failure| failure.message.as_str())));
+    match (failure, named) {
+        (Some(failure), _) => Compilation::Failed(failure),
+        (None, Some(named)) => Compilation::Named(value, named),
         (None, None) => Compilation::Ready(value),
     }
 }
@@ -55,7 +66,7 @@ impl CompileMode {
     ) -> Compilation<wgpu::RenderPipeline> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Immediate => scoped(device, || device.create_render_pipeline(desc)),
+            Self::Immediate => scoped(device, desc.label, || device.create_render_pipeline(desc)),
             #[cfg(target_arch = "wasm32")]
             Self::Async => {
                 Compilation::Pending(Box::pin(device.create_render_pipeline_async(desc)))
@@ -69,7 +80,7 @@ impl CompileMode {
     ) -> Compilation<wgpu::ComputePipeline> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Immediate => scoped(device, || device.create_compute_pipeline(desc)),
+            Self::Immediate => scoped(device, desc.label, || device.create_compute_pipeline(desc)),
             #[cfg(target_arch = "wasm32")]
             Self::Async => {
                 Compilation::Pending(Box::pin(device.create_compute_pipeline_async(desc)))
@@ -86,6 +97,8 @@ type Factory<T> = Box<dyn FnMut(CompileMode) -> Compilation<T>>;
 struct Inner<T> {
     value: OnceLock<T>,
     error: OnceLock<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    named: OnceLock<crate::shader_trail::Named>,
     #[cfg(target_arch = "wasm32")]
     validating: std::cell::Cell<u32>,
     #[cfg(target_arch = "wasm32")]
@@ -149,6 +162,8 @@ impl<T> Deferred<T> {
         Self(Arc::new(Inner {
             value: OnceLock::new(),
             error: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            named: OnceLock::new(),
             #[cfg(target_arch = "wasm32")]
             validating: std::cell::Cell::new(0),
             #[cfg(target_arch = "wasm32")]
@@ -176,7 +191,7 @@ impl<T> Deferred<T> {
         let mode = CompileMode::Async;
         #[cfg(not(target_arch = "wasm32"))]
         let mode = CompileMode::Immediate;
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(mode).immediate())) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(mode).immediate(#[cfg(not(target_arch = "wasm32"))] &self.0.named))) {
             Ok(Ok(value)) => {
                 *factory = None;
                 Ok(self.0.value.get_or_init(|| value))
@@ -243,6 +258,8 @@ impl<T> Deferred<T> {
 impl<T> std::ops::Deref for Deferred<T> {
     type Target = T;
     fn deref(&self) -> &T {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(named) = self.0.named.get() { named.used(); }
         self.compile()
     }
 }

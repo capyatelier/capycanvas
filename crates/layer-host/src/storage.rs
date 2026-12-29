@@ -96,6 +96,9 @@ impl StorageRoots {
     pub fn sessions(&self) -> PathBuf {
         self.state.join("sessions")
     }
+    pub fn run_log(&self) -> PathBuf {
+        self.state.join("run-log")
+    }
     pub fn file_dialogs(&self) -> PathBuf {
         self.state.join("file-dialogs")
     }
