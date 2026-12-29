@@ -33,9 +33,6 @@ impl Compiler {
         self.batch.borrow_mut().take();
     }
 }
-fn workers(parallelism: usize) -> usize {
-    native::workers(parallelism)
-}
 #[test]
 fn repeated_background_requests_promote_one_queue_entry() {
     let compiler = Compiler::with_workers(1).unwrap();

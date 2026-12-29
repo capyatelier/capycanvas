@@ -16469,7 +16469,7 @@ mod tests {
             }
             h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
             h.log.clear();
-            h.recipes_per_startup = 4;
+            h.recipes_per_startup = h.scheduler.slots();
             h.owner.dispatch(UiAction::SelectBrush { id: watercolor_preset });
             h.owner.deliver();
             let _ = h.owner.ui_messages();
@@ -16501,7 +16501,7 @@ mod tests {
         });
         let _ = run_frame(false);
         with_harness(|h| {
-            assert_eq!(h.in_flight.len(), 4, "hidden tab must admit remaining compiles unpaced: {:?}", h.log);
+            assert_eq!(h.in_flight.len(), h.scheduler.slots(), "hidden tab must admit remaining compiles unpaced: {:?}", h.log);
             let now = h.now();
             for job in std::mem::take(&mut h.in_flight) {
                 assert!(h.scheduler.finish(job, now).is_empty());

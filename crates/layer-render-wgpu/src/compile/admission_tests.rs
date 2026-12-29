@@ -131,10 +131,13 @@ fn required_work_uses_reserved_capacity_during_one_optional_compile() {
 
 #[test]
 fn browser_admission_keeps_every_freed_slot_busy_instead_of_waiting_for_a_batch() {
-    let mut queue = Queue::<()>::new(IN_FLIGHT);
+    let mut queue = browser_queue::<()>(Some(8.));
+    let slots = queue.workers;
+    assert_eq!(slots, 3, "a tablet with eight processor threads compiles three shaders at once");
+    assert_eq!(browser_queue::<()>(None).workers, 1);
     let owner = queue.owner();
     let now = Instant::now();
-    for key in 0..IN_FLIGHT * 2 {
+    for key in 0..slots * 2 {
         declare(
             &mut queue,
             owner,
@@ -146,17 +149,17 @@ fn browser_admission_keeps_every_freed_slot_busy_instead_of_waiting_for_a_batch(
             },
         );
     }
-    declare(&mut queue, owner, IN_FLIGHT * 2, Class::Background);
+    declare(&mut queue, owner, slots * 2, Class::Background);
     let mut running = queue.admit(now, true);
     assert_eq!(
         running.len(),
-        IN_FLIGHT,
+        slots,
         "one admission fills every slot across required classes"
     );
     assert!(running.iter().all(|job| job.class.required()));
     assert!(queue.admit(now, true).is_empty());
-    let mut admitted = IN_FLIGHT;
-    while admitted < IN_FLIGHT * 2 {
+    let mut admitted = slots;
+    while admitted < slots * 2 {
         let done = running.remove(0);
         queue.finish(done.key, done.class, done.independent, Ok(()));
         let refill = queue.admit(now, true);
@@ -174,7 +177,7 @@ fn browser_admission_keeps_every_freed_slot_busy_instead_of_waiting_for_a_batch(
     let background = queue.admit(Instant::now() + BACKGROUND_QUIET, true);
     assert_eq!(
         background.iter().map(|job| job.key).collect::<Vec<_>>(),
-        [Key::Recipe(IN_FLIGHT * 2)]
+        [Key::Recipe(slots * 2)]
     );
 }
 
@@ -394,8 +397,9 @@ fn web_compile_pacer_starts_at_most_one_per_frame_with_required_priority() {
     let mut now_ns = 1_000_000_000u64;
     let period_ns = 16_666_667u64;
 
+    let slots = scheduler.slots();
     scheduler.declare_optional(100, start);
-    for recipe in 0..6 {
+    for recipe in 0..slots {
         scheduler.declare_required(recipe, start);
     }
     assert!(wakes.load(Ordering::Acquire) > 0);
@@ -412,7 +416,7 @@ fn web_compile_pacer_starts_at_most_one_per_frame_with_required_priority() {
     assert_eq!(duplicate_wake, CompileFrameWake::Idle);
 
     let mut started = vec![first];
-    for frame in 2..=6u64 {
+    for frame in 2..=slots as u64 {
         now_ns += period_ns;
         let now = start + Duration::from_nanos(period_ns * (frame - 1));
         let wakes_before = wakes.load(Ordering::Acquire);
@@ -432,13 +436,13 @@ fn web_compile_pacer_starts_at_most_one_per_frame_with_required_priority() {
     let after_required = start + Duration::from_millis(100);
     now_ns += period_ns;
     scheduler.note_present(after_required);
-    let (before_quiet, wake) = scheduler.step_frame(7, after_required, now_ns, false);
+    let (before_quiet, wake) = scheduler.step_frame(slots as u64 + 1, after_required, now_ns, false);
     assert_eq!(before_quiet, None);
     assert!(matches!(wake, CompileFrameWake::At(deadline) if deadline > now_ns));
 
     let after_quiet = Instant::now() + QUIET + Duration::from_millis(5);
     now_ns += (QUIET + Duration::from_millis(5)).as_nanos() as u64;
-    let (optional, wake) = scheduler.step_frame(8, after_quiet, now_ns, false);
+    let (optional, wake) = scheduler.step_frame(slots as u64 + 2, after_quiet, now_ns, false);
     let optional = optional.expect("optional compile starts after required work and quiet delay");
     assert_eq!(optional.recipe, 100);
     assert!(!optional.required);
@@ -560,27 +564,28 @@ fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_t
     let mut non_blocking = web_pacer::WebCompileScheduler::new(Arc::new(move || {
         counter.fetch_add(1, Ordering::AcqRel);
     }));
-    let total = web_pacer::WebCompileScheduler::IN_FLIGHT + 4;
+    let slots = non_blocking.slots();
+    let total = slots + 4;
     for recipe in 0..total {
         non_blocking.declare_required(recipe, now);
     }
     let mut in_flight_jobs = Vec::new();
-    for serial in 1..=(web_pacer::WebCompileScheduler::IN_FLIGHT as u64) {
+    for serial in 1..=(slots as u64) {
         let wakes_before = chrome_wakes.load(Ordering::Acquire);
         non_blocking.note_present(now);
         assert!(chrome_wakes.load(Ordering::Acquire) > wakes_before);
         let (job, wake) = non_blocking.step_frame(serial, now, serial * 16_666_667, false);
-        in_flight_jobs.push(job.expect("non-blocking compiles ramp one per presented frame up to IN_FLIGHT"));
+        in_flight_jobs.push(job.expect("non-blocking compiles ramp one per presented frame up to the slots"));
         assert_eq!(non_blocking.in_flight(), serial as usize);
         assert_eq!(wake, CompileFrameWake::Idle);
     }
     non_blocking.note_present(now);
     assert_eq!(
-        non_blocking.step_frame((web_pacer::WebCompileScheduler::IN_FLIGHT + 1) as u64, now, 500_000_000, false),
+        non_blocking.step_frame((slots + 1) as u64, now, 500_000_000, false),
         (None, CompileFrameWake::Idle)
     );
 
-    let mut serial = (web_pacer::WebCompileScheduler::IN_FLIGHT + 2) as u64;
+    let mut serial = (slots + 2) as u64;
     while non_blocking.pending_required() > in_flight_jobs.len() {
         let wakes_before = chrome_wakes.load(Ordering::Acquire);
         let finished = in_flight_jobs.remove(0);
@@ -589,7 +594,7 @@ fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_t
         assert!(chrome_wakes.load(Ordering::Acquire) > wakes_before);
         let (next_job, _) = non_blocking.step_frame(serial, now, serial * 16_666_667, false);
         in_flight_jobs.push(next_job.expect("freed slot admits one job on next presented frame"));
-        assert_eq!(non_blocking.in_flight(), web_pacer::WebCompileScheduler::IN_FLIGHT);
+        assert_eq!(non_blocking.in_flight(), slots);
         serial += 1;
     }
     for job in in_flight_jobs {
@@ -629,11 +634,11 @@ fn web_compile_pacer_idle_requests_frame_hidden_admits_unpaced_and_launch_comple
     }
     assert_eq!(scheduler.pending_required(), 0);
 
-    for recipe in 10..18 {
+    for recipe in 10..10 + scheduler.slots() {
         scheduler.declare_required(recipe, now);
     }
     let unpaced = scheduler.set_hidden(true, now);
-    assert_eq!(unpaced.len(), 8);
+    assert_eq!(unpaced.len(), scheduler.slots());
     for job in unpaced {
         assert!(scheduler.finish(job, now).is_empty());
     }

@@ -402,8 +402,13 @@ fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut f
     }
 }
 
+pub(super) fn workers(parallelism: usize) -> usize {
+    (parallelism * 3).div_ceil(8).clamp(1, if cfg!(target_os = "ios") { 2 } else { 6 })
+}
 #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
-pub(super) const IN_FLIGHT: usize = 16;
+fn browser_queue<W>(hardware_concurrency: Option<f64>) -> Queue<W> {
+    Queue::new(workers(hardware_concurrency.map_or(1, |threads| threads as usize)))
+}
 #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
 const STILL_IN_FLIGHT: usize = 2;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
@@ -975,15 +980,15 @@ pub mod web_pacer {
     }
 
     impl WebCompileScheduler {
-        pub const IN_FLIGHT: usize = super::IN_FLIGHT;
-
         pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-            let mut queue = Queue::new(super::IN_FLIGHT);
+            let mut queue = browser_queue(Some(8.));
             let owner = queue.owner();
             let mut pacer = FramePacer::default();
             let driver_id = pacer.enable(&queue, wake);
             Self { queue, pacer, owner, driver_id }
         }
+
+        pub fn slots(&self) -> usize { self.queue.workers }
 
         pub fn replace_driver(&mut self, wake: Arc<dyn Fn() + Send + Sync>) -> u64 {
             let previous = self.driver_id;

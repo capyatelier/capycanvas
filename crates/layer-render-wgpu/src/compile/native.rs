@@ -62,9 +62,6 @@ pub fn stop_shader_compilers() {
         coordinator.stop(false);
     }
 }
-pub(super) fn workers(parallelism: usize) -> usize {
-    (parallelism * 3).div_ceil(8).clamp(1, if cfg!(target_os = "ios") { 2 } else { 6 })
-}
 impl Coordinator {
     pub(super) fn drive(self: &Arc<Self>) {}
     pub fn new(device: &crate::PipelineDevice) -> Result<Arc<Self>, GpuRasterError> {

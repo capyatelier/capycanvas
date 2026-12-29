@@ -104,9 +104,10 @@ The native compiler workers and browser task runner share the registry and
 admission policy in `compile/`. Renderer scopes cancel their queued demand when dropped.
 Only real dependency requests hold readiness and wake their owner on completion;
 warming keeps its scheduling class without requesting another frame.
-Native hosts run three eighths of `available_parallelism()`, rounded up and
-clamped to one through six, required jobs at once, plus one thread for an
-optional pipeline compile. Only independent required recipes, pipelines and
+Every host runs at most three eighths of its processor threads, rounded up and
+clamped to one through six, required jobs at once. Browsers report the threads as
+`navigator.hardwareConcurrency`. Native hosts add one thread for an optional
+pipeline compile. Only independent required recipes, pipelines and
 built-in brush tips, compile concurrently
 (`brush_tips_are_generated_while_an_unrelated_pipeline_is_still_compiling`).
 Other generic recipes,
@@ -132,8 +133,10 @@ skips standby until those handles are ready. Selecting pixels on a reduced view
 does not compile pipelines on the render owner or block the current canvas.
 
 The browser starts one optional pipeline at a time and one required pipeline
-after each presented frame, with up to 16 in flight. While no frame waits to be
-presented, one required pipeline runs at a time, and two once a second has passed
+after each presented frame, up to that limit: with four of the largest brush
+shaders at once, Chrome's graphics process crashed on a Mali-G52 tablet close to
+the number of memory mappings a process may hold. While no frame waits to be
+presented, one required pipeline runs at a time, and up to two once a second has passed
 since the last presented frame and 200 ms since the last input: WebKit holds back
 a frame until every pipeline in flight is ready. Requested brush masks publish when
 their generation jobs finish. Brush readiness includes their upload. Startup

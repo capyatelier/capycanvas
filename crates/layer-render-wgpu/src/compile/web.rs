@@ -35,7 +35,7 @@ impl CompileFrameDriver {
 impl Coordinator {
     pub fn new(device: &PipelineDevice) -> Result<Arc<Self>, GpuRasterError> {
         Ok(Arc::new(Self {
-            queue: RefCell::new(Queue::new(IN_FLIGHT)),
+            queue: RefCell::new(browser_queue(HARDWARE_CONCURRENCY.with(|threads| *threads))),
             pacer: RefCell::default(),
             device: device.for_recipe(),
             waiting: RefCell::default(),
@@ -154,6 +154,8 @@ extern "C" {
     fn set_timeout(callback: &wasm_bindgen::closure::Closure<dyn FnMut()>, milliseconds: u32) -> i32;
     #[wasm_bindgen(js_name = clearTimeout)]
     fn clear_timeout(id: i32);
+    #[wasm_bindgen(thread_local_v2, js_namespace = navigator, js_name = hardwareConcurrency)]
+    static HARDWARE_CONCURRENCY: Option<f64>;
 }
 async fn changed_or_elapsed(changed: futures_channel::oneshot::Receiver<()>, delay: Duration) {
     let (elapsed, timer) = futures_channel::oneshot::channel();
