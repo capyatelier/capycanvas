@@ -1668,18 +1668,15 @@ fn quad_of(bounds: Rect, inner: Option<Projective>, outer: Affine) -> [Point; 4]
 fn midpoint(a: Point, b: Point) -> Point {
     Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
 }
-/// The handle nearest `p` within `reach`, measured after `to_world`.
-pub(super) fn nearest_handle<H>(handles: impl IntoIterator<Item = (H, Point)>, p: Point, reach: f32, to_world: Affine) -> Option<H> {
+pub(super) fn nearest_handle_with<H>(handles: impl IntoIterator<Item = (H, Point)>, p: Point, to_world: Affine, reach: impl Fn(&H) -> f32) -> Option<H> {
     let world = to_world.map(p);
-    handles
-        .into_iter()
-        .map(|(handle, q)| {
-            let q = to_world.map(q);
-            ((world.x - q.x).hypot(world.y - q.y), handle)
-        })
-        .filter(|(d, _)| *d <= reach)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, handle)| handle)
+    handles.into_iter().map(|(handle, q)| {
+        let q = to_world.map(q);
+        ((world.x - q.x).hypot(world.y - q.y), handle)
+    }).filter(|(d, handle)| *d <= reach(handle)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, handle)| handle)
+}
+pub(super) fn nearest_handle<H>(handles: impl IntoIterator<Item = (H, Point)>, p: Point, reach: f32, to_world: Affine) -> Option<H> {
+    nearest_handle_with(handles, p, to_world, |_| reach)
 }
 pub(super) fn inside_convex(quad: &[Point; 4], p: Point) -> bool {
     let side = |a: Point, b: Point| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
@@ -2058,7 +2055,13 @@ impl Transaction {
         add(top, Point { x: s * distance, y: -c * distance })
     }
     fn hit(&self, p: Point, reach: f32) -> Option<Handle> {
-        nearest_handle(self.handles(reach), p, reach, self.basis)
+        let scale = if self.mode == TransformMode::Free {
+            let world = |q: Point| { let q = self.basis.map(q); [f64::from(q.x), f64::from(q.y)] };
+            super::transform_frame::scale_reach(self.corners().map(world), world(p), f64::from(reach)) as f32
+        } else {
+            reach
+        };
+        nearest_handle_with(self.handles(reach), p, self.basis, |h| if matches!(h, Handle::Scale(_)) { scale } else { reach })
             .or_else(|| inside_convex(&self.corners(), p).then_some(Handle::Move))
     }
     fn drag_pose(&self, drag: &Drag, p: Point, modifiers: Modifiers, aspect: bool) -> Pose {
@@ -2444,5 +2447,117 @@ mod tests {
         let units = next.angle / (std::f32::consts::PI / 12.);
         assert!((units - units.round()).abs() < 0.00001);
         near(next.affine(pivot).map(pivot), pivot);
+    }
+
+    #[test]
+    fn small_frame_scale_handles_clamp_inside_while_preserving_large_frames_and_rotate() {
+        use layer_core::authored::Affine64;
+        use super::super::transform_frame::{Frame, FrameHandle, about, translation};
+        let reach = 12.0_f64;
+        let unclamped = |frame: Frame, point: [f64; 2]| -> Option<FrameHandle> {
+            frame.handles(reach).into_iter()
+                .map(|(h, at)| ((at[0] - point[0]).hypot(at[1] - point[1]), h))
+                .filter(|(d, _)| *d <= reach)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, h)| h)
+        };
+        let build_frame = |w: f64, h: f64, kind: &str| -> Frame {
+            let base = Affine64([w, 0., 0., h, 100., 100.]);
+            let c = base.map([0.5, 0.5]);
+            match kind {
+                "upright" => Frame { unit: base, pivot: c, corners: None },
+                "rotated" => {
+                    let (s, cs) = (std::f64::consts::FRAC_PI_6).sin_cos();
+                    let m = about(c, [cs, s, -s, cs]).compose(base);
+                    Frame { unit: m, pivot: m.map([0.5, 0.5]), corners: None }
+                }
+                "mirrored" => {
+                    let m = translation([c[0], 0.]).compose(Affine64([-1., 0., 0., 1., 0., 0.])).compose(translation([-c[0], 0.])).compose(base);
+                    Frame { unit: m, pivot: m.map([0.5, 0.5]), corners: None }
+                }
+                "bent" => {
+                    let inset = (w * 0.08).min(8.);
+                    let corners = [[100., 100.], [100. + w, 100.], [100. + w - inset, 100. + h], [100. + inset, 100. + h]];
+                    Frame { unit: base, pivot: c, corners: Some(corners) }
+                }
+                _ => unreachable!(),
+            }
+        };
+        let unit_dir = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = d[0].hypot(d[1]);
+            [d[0] / l, d[1] / l]
+        };
+        let is_scale = |h: Option<FrameHandle>| matches!(h, Some(FrameHandle::Scale(_)));
+
+        for kind in ["upright", "rotated", "mirrored", "bent"] {
+            for h in [16.0_f64, 25.0, 48.0, 200.0] {
+                let w = 200.0_f64.max(h);
+                let frame = build_frame(w, h, kind);
+                let top_mid = frame.at([0.5, 0.]);
+                let bot_mid = frame.at([0.5, 1.]);
+                let centre = frame.at([0.5, 0.5]);
+                let corner = frame.at([0., 0.]);
+                let down = unit_dir(top_mid, bot_mid);
+                let right = unit_dir(frame.at([0., 0.5]), frame.at([1., 0.5]));
+                let step = |p: [f64; 2], dir: [f64; 2], d: f64| [p[0] + dir[0] * d, p[1] + dir[1] * d];
+
+                assert!(!is_scale(frame.hit(centre, reach)), "{kind}/{h}: centre must not scale");
+                assert!(is_scale(frame.hit(corner, reach)), "{kind}/{h}: corner itself scales");
+                assert!(is_scale(frame.hit(step(top_mid, down, -8.), reach)), "{kind}/{h}: 8 px outside top handle scales");
+                assert!(is_scale(frame.hit(step(bot_mid, down, 8.), reach)), "{kind}/{h}: 8 px outside bottom handle scales");
+                let rot = frame.handles(reach).into_iter().find(|(k, _)| *k == FrameHandle::Rotate).unwrap().1;
+                assert_eq!(frame.hit(rot, reach), Some(FrameHandle::Rotate), "{kind}/{h}: rotate stays as before");
+                assert_eq!(frame.hit(step(rot, down, 8.), reach), Some(FrameHandle::Rotate), "{kind}/{h}: 8 px inside rotate stays as before");
+
+                for (edge, pt, inward) in [("top", top_mid, down), ("bottom", bot_mid, [-down[0], -down[1]])] {
+                    let in5 = step(pt, inward, 5.0);
+                    assert_eq!(is_scale(frame.hit(in5, reach)), h >= 20.0, "{kind}/{h}/{edge}: 5 px straight inside");
+                    let in5_along10 = step(in5, right, 10.0);
+                    assert_eq!(is_scale(frame.hit(in5_along10, reach)), h >= 48.0, "{kind}/{h}/{edge}: 10 px right & 5 px inside");
+                    let in7 = step(pt, inward, 7.0);
+                    assert_eq!(is_scale(frame.hit(in7, reach)), h >= 48.0, "{kind}/{h}/{edge}: 7 px straight inside");
+                }
+
+                if h >= 48.0 {
+                    let xs: Vec<f64> = (0..=40).map(|i| 80. + (w + 40.) * (i as f64) / 40.).collect();
+                    let ys: Vec<f64> = (0..=40).map(|j| 60. + (h + 80.) * (j as f64) / 40.).collect();
+                    for &x in &xs {
+                        for &y in &ys {
+                            assert_eq!(frame.hit([x, y], reach), unclamped(frame, [x, y]), "{kind}/{h}: grid ({x:.1},{y:.1}) matches unclamped");
+                        }
+                    }
+                }
+            }
+
+            if kind == "bent" {
+                let frame = build_frame(100., 25., "bent");
+                let bl_corner = frame.at([0., 1.]);
+                let outside_quad_inside_aabb = [bl_corner[0] - 7.0, bl_corner[1] - 2.0];
+                assert!(is_scale(frame.hit(outside_quad_inside_aabb, reach)), "bent: outside quad but inside AABB keeps full reach");
+            }
+        }
+
+        for (h, angle, scale_x) in [(25.0_f32, 0.0_f32, 1.0_f32), (25.0, std::f32::consts::FRAC_PI_6, 1.0), (25.0, 0.0, -1.0), (48.0, 0.0, 1.0), (200.0, 0.0, 1.0)] {
+            let mut t = transaction();
+            t.geometry.frame = Rect { min: Point { x: 100., y: 100. }, max: Point { x: 220., y: 100. + h } };
+            t.geometry.pivot = center(t.geometry.frame);
+            t.geometry.pose = Pose { offset: Point::default(), angle, scale: [scale_x, 1.], shear: 0. };
+            let c = t.corners();
+            let top_mid = midpoint(c[0], c[1]);
+            let bot_mid = midpoint(c[3], c[2]);
+            let dy = Point { x: bot_mid.x - top_mid.x, y: bot_mid.y - top_mid.y };
+            let dl = dy.x.hypot(dy.y);
+            let down = Point { x: dy.x / dl, y: dy.y / dl };
+            let dx = Point { x: c[1].x - c[0].x, y: c[1].y - c[0].y };
+            let dxl = dx.x.hypot(dx.y);
+            let right = Point { x: dx.x / dxl, y: dx.y / dxl };
+            let at = |base: Point, along: f32, inward: f32| Point { x: base.x + right.x * along + down.x * inward, y: base.y + right.y * along + down.y * inward };
+            let probe = at(bot_mid, 10., -5.);
+            assert_eq!(matches!(t.hit(probe, 12.), Some(Handle::Scale(_))), h >= 48., "Transaction Free ({h},{angle},{scale_x}): 10 right & 5 inside");
+            assert!(matches!(t.hit(at(top_mid, 0., -8.), 12.), Some(Handle::Scale(_))), "Transaction Free ({h},{angle},{scale_x}): 8 outside");
+            assert!(matches!(t.hit(c[0], 12.), Some(Handle::Scale(_))), "Transaction Free ({h},{angle},{scale_x}): corner");
+            assert!(matches!(t.hit(t.rotate_handle(12.), 12.), Some(Handle::Rotate)), "Transaction Free ({h},{angle},{scale_x}): rotate");
+        }
     }
 }

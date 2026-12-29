@@ -501,7 +501,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let frame = session.frame;
                 session.drag = if session.straighten {
                     Some(CropDrag::Line { from: p, to: p })
-                } else if let Some(side) = nearest_handle(frame.handles(), p, reach, Affine::IDENTITY) {
+                } else if let Some(side) = nearest_handle(frame.handles(), p, super::transform_frame::scale_reach(frame.corners().map(|c| [f64::from(c.x), f64::from(c.y)]), [f64::from(p.x), f64::from(p.y)], f64::from(reach)) as f32, Affine::IDENTITY) {
                     Some(CropDrag::Handle { side, start: frame, at: p })
                 } else {
                     inside_convex(&frame.corners(), p).then_some(CropDrag::Move { press: p, start: frame, at: p })

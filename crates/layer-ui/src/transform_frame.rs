@@ -27,9 +27,14 @@ impl Frame {
         UNIT_HANDLES.into_iter().map(|unit| (FrameHandle::Scale(unit), self.at(unit)))
             .chain([(FrameHandle::Rotate, rotate), (FrameHandle::Pivot, self.pivot)]).collect()
     }
+    pub fn corners(self) -> [[f64; 2]; 4] {
+        self.corners.unwrap_or_else(|| [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|u| self.unit.map(u)))
+    }
     pub fn hit(self, point: [f64; 2], reach: f64) -> Option<FrameHandle> {
+        let scale = scale_reach(self.corners(), point, reach);
         self.handles(reach).into_iter().map(|(handle, at)| ((at[0] - point[0]).hypot(at[1] - point[1]), handle))
-            .filter(|(distance, _)| *distance <= reach).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, handle)| handle)
+            .filter(|(distance, handle)| *distance <= if matches!(handle, FrameHandle::Scale(_)) { scale } else { reach })
+            .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, handle)| handle)
     }
     pub fn delta(self, handle: FrameHandle, press: [f64; 2], point: [f64; 2], shift: bool, aspect: bool, alt: bool) -> Option<Affine64> {
         Some(match handle {
@@ -77,6 +82,26 @@ impl Frame {
     }
 }
 
+pub(super) fn inside_quad(quad: &[[f64; 2]; 4], p: [f64; 2]) -> bool {
+    let side = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let sides = [0, 1, 2, 3].map(|i| side(quad[i], quad[(i + 1) % 4]));
+    if sides.iter().any(|s| *s != 0.) && (sides.iter().all(|s| *s >= 0.) || sides.iter().all(|s| *s <= 0.)) { return true; }
+    let mut inside = false;
+    for i in 0..4 {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) { inside = !inside; }
+    }
+    inside
+}
+pub(super) fn scale_reach(corners: [[f64; 2]; 4], point: [f64; 2], reach: f64) -> f64 {
+    if !inside_quad(&corners, point) { return reach; }
+    let [a, b, c, d] = corners;
+    let dist = |p: [f64; 2], q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+    let mid = |p: [f64; 2], q: [f64; 2]| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+    let short = [dist(a, b), dist(b, c), dist(c, d), dist(d, a), dist(mid(a, b), mid(d, c)), dist(mid(a, d), mid(b, c))]
+        .into_iter().fold(f64::INFINITY, f64::min);
+    reach.min(short * 0.25)
+}
 pub(super) fn translation(delta: [f64; 2]) -> Affine64 { Affine64([1., 0., 0., 1., delta[0], delta[1]]) }
 pub(super) fn about(pivot: [f64; 2], linear: [f64; 4]) -> Affine64 {
     translation(pivot).compose(Affine64([linear[0], linear[1], linear[2], linear[3], 0., 0.])).compose(translation([-pivot[0], -pivot[1]]))

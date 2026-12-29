@@ -1155,6 +1155,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let recipe = path.balloon.as_deref()?;
         let body_key = self.active_balloon_body_key(layer, path_id, recipe);
         let handles = balloon_handles(&path, body_key, to_canvas);
+        let body_reach = recipe.body(body_key).or_else(|| recipe.bodies.first()).map_or(reach, |body| {
+            let m = to_canvas.compose(body_frame_transform(body));
+            let [x, y, w, h] = body.frame;
+            super::transform_frame::scale_reach([[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|q| m.map(q)), point, reach)
+        });
         let priority = |kind: BalloonHandleKind| match kind {
             BalloonHandleKind::TailTip { .. } => 0u8,
             BalloonHandleKind::TailMid { .. } => 1u8,
@@ -1162,7 +1167,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let hit = handles
             .into_iter()
-            .filter(|h| distance(h.canvas_point, point) <= reach)
+            .filter(|h| distance(h.canvas_point, point) <= if matches!(h.kind, BalloonHandleKind::Body { .. }) { body_reach } else { reach })
             .min_by(|a, b| {
                 priority(a.kind)
                     .cmp(&priority(b.kind))

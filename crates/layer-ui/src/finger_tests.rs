@@ -2361,6 +2361,218 @@ fn finger_tool_hold_keeps_concurrent_updates_in_sync() {
     }
 }
 
+#[test]
+fn small_frame_moves_from_inside_and_scales_from_handles_across_finger_pen_and_mouse() {
+    let filled_rect = |id: u64, x0: f64, y0: f64, w: f64, h: f64| {
+        use layer_core::authored::vector::*;
+        let anchors = [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]].map(Anchor::corner);
+        let fill = Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None };
+        PathItem::new(ItemId(id), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, true)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Fill(fill)])))
+    };
+    let make_scene = |zoom: f32, screen_w: f64, screen_h: f64| -> (UiSession<Recorder>, OccurrenceHandle, ItemId, [f64; 4]) {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+        s.state.settings.finger_drawing = FingerDrawing::Object;
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let rect_w = screen_w / f64::from(zoom);
+        let rect_h = screen_h / f64::from(zoom);
+        let x0 = 400.;
+        let y0 = 300.;
+        put_paths(&mut s, layer, vec![filled_rect(90, x0, y0, rect_w, rect_h)]);
+        let mut cam = s.state.camera.clone();
+        cam.zoom = zoom;
+        s.state.camera = cam;
+        s.dispatch(UiAction::SelectLayer { id: occurrence_token(layer) }).unwrap();
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [ItemId(90)].into()).unwrap();
+        let bounds = [x0, y0, x0 + rect_w, y0 + rect_h];
+        (s, layer, ItemId(90), bounds)
+    };
+
+    for screen_h in [25.0_f64, 48.0, 200.0] {
+        let screen_w = 100.0_f64.max(screen_h);
+        let half_w = screen_w * 0.5;
+        let half_h = screen_h * 0.5;
+        let clamped_inside = screen_h < 48.0;
+        let cases = [
+            ("centre", [0.0_f64, 0.0_f64], true, true),
+            ("bottom_right10_in5", [10.0, half_h - 5.0], clamped_inside, true),
+            ("bottom_in7", [0.0, half_h - 7.0], clamped_inside, true),
+            ("top_in7", [0.0, -half_h + 7.0], clamped_inside, true),
+            ("bottom_in5", [0.0, half_h - 5.0], false, true),
+            ("top_in5", [0.0, -half_h + 5.0], false, true),
+            ("corner", [-half_w, -half_h], false, true),
+            ("outside8", [0.0, -half_h - 8.0], false, false),
+        ];
+        for kind in [PointerKind::Touch, PointerKind::Pen, PointerKind::Mouse] {
+            for (label, screen_from_centre, expect_move, inside) in cases {
+                let (mut s, layer, item, bounds) = make_scene(0.34, screen_w, screen_h);
+                let cx = (bounds[0] + bounds[2]) * 0.5;
+                let cy = (bounds[1] + bounds[3]) * 0.5;
+                let c_sp = surface_at(&s, [cx, cy]);
+                if kind == PointerKind::Touch {
+                    invoke(&mut s, CommandId::Brush);
+                    finger_tap(&mut s, 1, [c_sp.x, c_sp.y], 100);
+                    assert!(s.finger_object_held(), "{screen_h}/{kind:?}/{label}: finger hold active");
+                }
+                let start = [c_sp.x + screen_from_centre[0] as f32, c_sp.y + screen_from_centre[1] as f32];
+                let delta_y = if screen_from_centre[1] < 0. { -25. } else { 25. };
+                let end = [start[0] + 40., start[1] + delta_y];
+
+                if kind != PointerKind::Touch {
+                    let hover = PenEvent {
+                        device_id: 1, sequence: 1, timestamp_ns: 1_000_000_050, view_revision: s.state.camera.revision,
+                        surface_position: Point { x: start[0], y: start[1] }, pressure: 0., tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Hover,
+                        tool: if kind == PointerKind::Pen { ToolKind::Pen } else { ToolKind::Mouse }, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.cursor_input(Some(hover));
+                    let mut segs = Vec::new();
+                    s.append_layer_overlay(&mut segs);
+                    let hovered_path = segs.iter().filter(|seg| seg.marker == 1.).count() > 1;
+                    assert_eq!(hovered_path, expect_move && inside, "{screen_h}/{kind:?}/{label}: hover agrees with drag");
+                }
+
+                let before = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap();
+                let bw = before[2] - before[0];
+                let bh = before[3] - before[1];
+                if kind == PointerKind::Touch {
+                    finger_drag(&mut s, 2, start, end, 400);
+                } else {
+                    pointer_stroke(&mut s, kind, 20, start, end, 400);
+                }
+                let after = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap();
+                let aw = after[2] - after[0];
+                let ah = after[3] - after[1];
+                if expect_move {
+                    assert!((aw - bw).abs() < 1.0 && (ah - bh).abs() < 1.0, "{screen_h}/{kind:?}/{label}: expected move, got size ({bw:.1},{bh:.1}) -> ({aw:.1},{ah:.1})");
+                    assert!((after[0] - before[0]).abs() > 20., "{screen_h}/{kind:?}/{label}: moved position");
+                } else {
+                    assert!((aw - bw).abs() > 5. || (ah - bh).abs() > 5., "{screen_h}/{kind:?}/{label}: expected scale, got size ({bw:.1},{bh:.1}) -> ({aw:.1},{ah:.1})");
+                }
+            }
+        }
+    }
+
+    let mut t_sc = session(Platform::Gtk);
+    t_sc.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    t_sc.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    t_sc.state.settings.finger_drawing = FingerDrawing::Object;
+    start_text(&mut t_sc);
+    write(&mut t_sc, "Hello there");
+    text(&mut t_sc, TextAction::Done);
+    let t_layer = t_sc.engine.document().working.occurrence.unwrap();
+    let t_id = t_sc.engine.document().scene().vector_layer(t_layer).unwrap().texts().next().unwrap().id;
+    let tb = t_sc.engine.document().scene().vector_layer(t_layer).unwrap().item_bounds(t_id).unwrap();
+    let mut cam = t_sc.state.camera.clone();
+    cam.zoom = (25.0 / (tb[3] - tb[1])) as f32;
+    t_sc.state.camera = cam;
+    invoke(&mut t_sc, CommandId::Brush);
+    let t_mid = surface_at(&t_sc, [(tb[0] + tb[2]) * 0.5, (tb[1] + tb[3]) * 0.5]);
+    finger_tap(&mut t_sc, 1, [t_mid.x, t_mid.y], 100);
+    assert!(t_sc.finger_object_held(), "small text selected by finger");
+    let t_bot = surface_at(&t_sc, [(tb[0] + tb[2]) * 0.5, tb[3]]);
+    let t_start = [t_bot.x + 10., t_bot.y - 5.];
+    finger_drag(&mut t_sc, 2, t_start, [t_start[0] + 40., t_start[1] + 25.], 300);
+    let tb_after = t_sc.engine.document().scene().vector_layer(t_layer).unwrap().item_bounds(t_id).unwrap();
+    assert!(((tb_after[2] - tb_after[0]) - (tb[2] - tb[0])).abs() < 1.0 && ((tb_after[3] - tb_after[1]) - (tb[3] - tb[1])).abs() < 1.0, "small Hello there text moves instead of scaling");
+    assert!((tb_after[0] - tb[0]).abs() > 20., "small Hello there text shifted");
+
+    for (label, angle, mirror) in [("rotated", std::f64::consts::FRAC_PI_6, false), ("mirrored", 0.0_f64, true)] {
+        for kind in [PointerKind::Touch, PointerKind::Pen, PointerKind::Mouse] {
+            let mut o_sc = session(Platform::Gtk);
+            o_sc.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+            o_sc.state.settings.finger_drawing = FingerDrawing::Object;
+            let (s, c) = angle.sin_cos();
+            let sx = if mirror { -1. } else { 1. };
+            let mut image = layer_core::ImageObject::new(layer_core::authored::Image::new(
+                rgba8_source([200, 25], |_, _| [200, 60, 40, 255]),
+            ));
+            image.affine = layer_core::authored::Affine64([sx * c, sx * s, -s, c, 500., 400.]);
+            let (o_layer, edit) = o_sc.engine.document().create_object_layer_edit("Sticker", image, None, 0).unwrap();
+            o_sc.engine.apply_edit(edit).unwrap();
+            let handle = o_sc.engine.document().scene().object_handle(o_layer).unwrap();
+            let mut cam = o_sc.state.camera.clone();
+            cam.zoom = 1.0;
+            o_sc.state.camera = cam;
+            let a0 = o_sc.engine.document().scene().object(handle).unwrap().affine;
+            let mid = a0.map([100., 12.5]);
+            if kind == PointerKind::Touch {
+                invoke(&mut o_sc, CommandId::Brush);
+                let sp = surface_at(&o_sc, mid);
+                finger_tap(&mut o_sc, 1, [sp.x, sp.y], 100);
+                assert!(o_sc.finger_object_held(), "{label}/{kind:?}: finger holds small object");
+            } else {
+                o_sc.dispatch(UiAction::SelectLayer { id: occurrence_token(o_layer) }).unwrap();
+                invoke(&mut o_sc, CommandId::Move);
+            }
+            let bot_mid = a0.map([100., 25.]);
+            let right_dir = [a0.0[0] * sx, a0.0[1] * sx];
+            let inward_dir = [-a0.0[2], -a0.0[3]];
+            let probe = [bot_mid[0] + right_dir[0] * 10. + inward_dir[0] * 5., bot_mid[1] + right_dir[1] * 10. + inward_dir[1] * 5.];
+            let p_sp = surface_at(&o_sc, probe);
+            let start = [p_sp.x, p_sp.y];
+            let end = [start[0] + 40., start[1] + 25.];
+            if kind == PointerKind::Touch {
+                finger_drag(&mut o_sc, 2, start, end, 400);
+            } else {
+                pointer_stroke(&mut o_sc, kind, 20, start, end, 400);
+            }
+            let a1 = o_sc.engine.document().scene().object(handle).unwrap().affine;
+            assert!((a1.0[0].hypot(a1.0[1]) - a0.0[0].hypot(a0.0[1])).abs() < 1e-2 && (a1.0[2].hypot(a1.0[3]) - a0.0[2].hypot(a0.0[3])).abs() < 1e-2,
+                "{label}/{kind:?}: small image object moved without scaling");
+            assert!((a1.0[4] - a0.0[4]).hypot(a1.0[5] - a0.0[5]) > 20., "{label}/{kind:?}: small image object shifted");
+        }
+    }
+
+    let mut b_sc = session(Platform::Gtk);
+    b_sc.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    b_sc.state.settings.finger_drawing = FingerDrawing::Object;
+    invoke(&mut b_sc, CommandId::Balloon);
+    drag_canvas(&mut b_sc, 10, [400., 300.], [700., 380.]);
+    text(&mut b_sc, TextAction::Done);
+    let b_layer = b_sc.engine.document().working.occurrence.unwrap();
+    invoke(&mut b_sc, CommandId::Move);
+    let b_id = b_sc.engine.document().scene().vector_layer(b_layer).unwrap().records().find_map(|(_, r)| r.path().filter(|p| p.balloon.is_some()).map(|p| p.id)).unwrap();
+    b_sc.select_vector_items(b_layer, [b_id].into()).unwrap();
+    let (_, _, b_path, to_canvas) = b_sc.selected_single_balloon().unwrap();
+    let body_frame = b_path.balloon.as_deref().unwrap().bodies[0].frame;
+    let mut cam = b_sc.state.camera.clone();
+    cam.zoom = (25.0 / (body_frame[3] * to_canvas.0[3].abs())) as f32;
+    b_sc.state.camera = cam;
+    let top_mid = to_canvas.map([body_frame[0] + body_frame[2] * 0.5, body_frame[1]]);
+    let b_top_sp = surface_at(&b_sc, top_mid);
+    let b_start = [b_top_sp.x + 10., b_top_sp.y + 5.];
+    let bb = b_sc.engine.document().scene().vector_layer(b_layer).unwrap().item_bounds(b_id).unwrap();
+    pointer_stroke(&mut b_sc, PointerKind::Mouse, 30, b_start, [b_start[0] + 40., b_start[1] + 25.], 600);
+    let bb_after = b_sc.engine.document().scene().vector_layer(b_layer).unwrap().item_bounds(b_id).unwrap();
+    assert!(((bb_after[2] - bb_after[0]) - (bb[2] - bb[0])).abs() < 1.0 && ((bb_after[3] - bb_after[1]) - (bb[3] - bb[1])).abs() < 1.0, "small balloon moves instead of scaling");
+    assert!((bb_after[0] - bb[0]).abs() > 20., "small balloon shifted");
+    let (_, _, b_path2, to_canvas2) = b_sc.selected_single_balloon().unwrap();
+    let body_frame2 = b_path2.balloon.as_deref().unwrap().bodies[0].frame;
+    let out_sp = surface_at(&b_sc, to_canvas2.map([body_frame2[0] + body_frame2[2] * 0.5, body_frame2[1]]));
+    let b_out = [out_sp.x, out_sp.y - 8.];
+    pointer_stroke(&mut b_sc, PointerKind::Mouse, 35, b_out, [b_out[0], b_out[1] - 30.], 800);
+    let bb_scaled = b_sc.engine.document().scene().vector_layer(b_layer).unwrap().item_bounds(b_id).unwrap();
+    assert!(((bb_scaled[3] - bb_scaled[1]) - (bb_after[3] - bb_after[1])).abs() > 10., "small balloon scales from 8 px outside handle");
+
+    let mut crop = crop_session();
+    invoke(&mut crop, CommandId::Crop);
+    let mut cam = crop.state.camera.clone();
+    cam.zoom = 0.25;
+    crop.state.camera = cam;
+    let small_frame = crop::CropFrame { center: Point { x: 500., y: 400. }, size: [400., 100.], angle: 0. };
+    crop.operation.crop.as_mut().unwrap().set_frame(small_frame);
+    let c_mid = surface_at(&crop, [500., 400.]);
+    let c_start = [c_mid.x + 10., c_mid.y + 7.5];
+    pointer_stroke(&mut crop, PointerKind::Mouse, 40, c_start, [c_start[0] + 30., c_start[1] + 20.], 700);
+    let cf = crop_frame(&crop);
+    assert!((cf.size[0] - 400.).abs() < 1.0 && (cf.size[1] - 100.).abs() < 1.0, "small crop moves instead of scaling: {:?}", cf.size);
+    assert!((cf.center.x - 500.).abs() > 20., "small crop shifted");
+}
+
 fn finger_eraser_with_an_unloaded_image() -> (UiSession<Recorder>, String, std::sync::Arc<[u8]>) {
     let mut s = session(Platform::Android);
     s.set_device_class(DeviceClass::Tablet);
