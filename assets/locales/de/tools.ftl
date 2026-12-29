@@ -211,7 +211,6 @@ tool-setting-distortion = Verzerrung
 tool-setting-drying-time = Trocknungszeit
 tool-setting-edge-width = Kantenbreite
 tool-setting-grain-depth = Texturstärke
-tool-setting-group-bleed = Farbausbreitung
 tool-setting-group-liquify = Verflüssigen
 tool-setting-group-material = Material
 tool-setting-group-blending = Überblendung

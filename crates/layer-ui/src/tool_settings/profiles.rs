@@ -1,10 +1,10 @@
-use crate::localization::MessageId;
+use crate::SettingHome;
 use layer_core::{BlenderKind, LiquifyMode};
 
 pub(crate) struct ControlProfile {
     pub primary: &'static [&'static str],
     pub panel: &'static [&'static str],
-    pub sections: &'static [(&'static str, MessageId)],
+    pub sections: &'static [(&'static str, SettingHome)],
 }
 
 impl ControlProfile {
@@ -15,7 +15,7 @@ impl ControlProfile {
     pub const fn with_sections(
         primary: &'static [&'static str],
         panel: &'static [&'static str],
-        sections: &'static [(&'static str, MessageId)],
+        sections: &'static [(&'static str, SettingHome)],
     ) -> Self {
         Self { primary, panel, sections }
     }
@@ -24,16 +24,16 @@ impl ControlProfile {
         self.primary.iter().position(|&id| id == setting)
     }
 
-    pub fn section(&self, setting: &str) -> Option<(usize, MessageId)> {
-        self.sections.iter().enumerate().find(|(_, (id, _))| *id == setting).map(|(i, (_, group))| (i, *group))
+    pub fn section(&self, setting: &str) -> Option<(usize, SettingHome)> {
+        self.sections.iter().enumerate().find(|(_, (id, _))| *id == setting).map(|(i, (_, home))| (i, *home))
     }
 }
 
-const B: MessageId = MessageId::TOOL_SETTING_GROUP_BLENDER;
+const B: SettingHome = SettingHome::Blender;
 const T: &str = super::TAPER;
 const AA: &str = super::ANTI_ALIASING;
-const SOFT_SECTIONS: &[(&str, MessageId)] = &[("streaks", B), ("grain_depth", B)];
-const PULL_BLENDER: &[(&str, MessageId)] = &[("pull", B)];
+const SOFT_SECTIONS: &[(&str, SettingHome)] = &[("streaks", B), ("grain_depth", B)];
+const PULL_BLENDER: &[(&str, SettingHome)] = &[("pull", B)];
 
 pub(crate) const DRY_PENCIL: ControlProfile = ControlProfile::new(&["grain_depth"], &["opacity", T, "material_hardness"]);
 pub(crate) const DRY_BLOCK: ControlProfile = ControlProfile::new(&["grain_depth"], &["opacity", "material_hardness"]);

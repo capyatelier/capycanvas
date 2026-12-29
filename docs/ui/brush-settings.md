@@ -100,16 +100,19 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Each sidebar row, and each section pill in the narrow layout, shows a section
   icon (`BrushSettingsSection::icon`) before its label. Only sections the brush
   can use appear, and the chosen pill scrolls fully into view with a part of the
-  next one. **Main** is the
-  opening section and holds Size and Strength (which do not count as brush
-  changes), the switches Size on screen and Anti-aliasing where the brush can use
-  them (`tool_settings::main_switch_shows`), every eye-marked (`ToolMemory::panel`, seeded from `panel_defaults`) setting
-  and choice (including Taper) with no More fold, a Reset
+  next one. Every setting names its page where it is defined (`SettingHome`, which
+  has no Main): Size, Size on screen and, below Hardness, Anti-aliasing are on
+  Tip, and Strength leads Stroke. **Main** is the
+  opening section and repeats rows of those pages (`main_page`): Size and
+  Strength (which do not count as brush changes), Size on screen and
+  Anti-aliasing where the brush can use them, and every eye-marked
+  (`ToolMemory::panel`, seeded from `panel_defaults`) setting
+  and choice (including Taper), with no More fold. It also has the tool's
+  commands, a Reset
   action, and quiet source metadata (`OwnBrush::meta`) when present. Choosing a
   section shows its page (`BrushSettingsView::shown`). Change
-  counts and search results are deduplicated so settings mirrored on Main are
-  counted and listed once; searching for taper still finds the taper controls on
-  the Smoothing and taper page. Search also finds rows by other apps' words
+  counts and search read the pages and leave out Main's copies, so each setting
+  is counted and listed once. Search also finds rows by other apps' words
   (jitter, dual brush, wet edges, build-up, fall off, streamline, dry brush and
   more; `aliases` in `brush_settings.rs`), and lists the rows of a page above its
   pictures, whose names it leaves out.
@@ -349,6 +352,7 @@ In `layer-ui`,
 `a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line`,
 `settings_that_cannot_work_wait_under_a_fold_with_their_reason`,
 `a_setting_nobody_needs_shows_only_on_a_brush_that_sets_it`,
+`every_setting_on_main_or_in_the_tool_panel_lives_on_one_other_page`,
 `the_tool_set_brush_menu_offers_what_each_brush_allows_and_acts_on_that_brush`,
 `duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it`,
 `renaming_in_place_belongs_to_own_brushes_and_ends_with_the_brush`,

@@ -211,7 +211,6 @@ tool-setting-distortion = 扭曲
 tool-setting-drying-time = 干燥时间
 tool-setting-edge-width = 边缘宽度
 tool-setting-grain-depth = 纹理强度
-tool-setting-group-bleed = 洇色
 tool-setting-group-liquify = 液化
 tool-setting-group-material = 材质
 tool-setting-group-blending = 混合

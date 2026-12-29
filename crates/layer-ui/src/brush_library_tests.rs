@@ -1730,8 +1730,8 @@ fn main_section_holds_working_and_eye_marked_rows_deduplicates_changes_and_searc
     assert!(view.more.is_empty());
     let main_ids: Vec<_> = view.group(BrushSettingsSection::Main).unwrap().rows.iter().map(|r| r.setting.id).collect();
     assert_eq!(&main_ids[..2], &["size", "flow"]);
-    let tip_ids: Vec<_> = view.group(BrushSettingsSection::Tip).unwrap().rows.iter().map(|r| r.setting.id).collect();
-    assert!(!tip_ids.contains(&"size") && !tip_ids.contains(&"flow"));
+    assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "size"));
+    assert_eq!(view.group(BrushSettingsSection::Stroke).unwrap().rows[0].setting.id, "flow");
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() } }).unwrap();
     let spacing_default = s.state.brush_settings.as_ref().unwrap().row("spacing").unwrap().default;
@@ -1963,7 +1963,7 @@ fn undo_set_reorder_restores_all_displaced_sets() {
 }
 
 #[test]
-fn shared_brush_view_exposes_drying_time_and_liquify_controls_and_search_dedupes_only_duplicates() {
+fn shared_brush_view_exposes_drying_time_and_liquify_controls_and_search_lists_each_once() {
     use crate::{BrushSettingsAction, BrushSettingsSection, WatercolorDrying};
     use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
     let mut s = session(Platform::Gtk);
@@ -1974,11 +1974,11 @@ fn shared_brush_view_exposes_drying_time_and_liquify_controls_and_search_dedupes
     let main = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap();
     assert!(main.rows.iter().any(|r| r.setting.id == "drying_time"));
     assert!(main.actions.iter().all(|a| !matches!(a.command, CommandId::EditBrush | CommandId::ResetBrush)));
-    assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Watercolor).is_none_or(|g| !g.rows.iter().any(|r| r.setting.id == "drying_time")));
+    assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Watercolor).unwrap().rows.iter().any(|r| r.setting.id == "drying_time"));
     brush_settings(&mut s, BrushSettingsAction::Search { query: "Drying".into() }).unwrap();
     let drying_search: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
         .flat_map(|g| g.rows.iter().map(|r| (g.section, r.setting.id))).collect();
-    assert_eq!(drying_search, vec![(BrushSettingsSection::Main, "drying_time")]);
+    assert_eq!(drying_search, vec![(BrushSettingsSection::Watercolor, "drying_time")]);
     brush_settings(&mut s, BrushSettingsAction::Search { query: String::new() }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 45.0 }).unwrap();
     assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
@@ -1994,10 +1994,6 @@ fn shared_brush_view_exposes_drying_time_and_liquify_controls_and_search_dedupes
     if !s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap().rows.iter().any(|r| r.setting.id == "spacing") {
         brush_settings(&mut s, BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() }).unwrap();
     }
-    brush_settings(&mut s, BrushSettingsAction::Search { query: "Main".into() }).unwrap();
-    let main_search: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
-        .flat_map(|g| g.rows.iter().filter(|r| r.setting.id == "spacing").map(|_| g.section)).collect();
-    assert_eq!(main_search, vec![BrushSettingsSection::Main]);
     brush_settings(&mut s, BrushSettingsAction::Search { query: "Spacing".into() }).unwrap();
     let spacing_search: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
         .flat_map(|g| g.rows.iter().filter(|r| r.setting.id == "spacing").map(|_| g.section)).collect();
@@ -2045,7 +2041,7 @@ fn shared_brush_view_exposes_drying_time_and_liquify_controls_and_search_dedupes
     brush_settings(&mut s, BrushSettingsAction::Search { query: "Amount".into() }).unwrap();
     let amount_matches: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
         .flat_map(|g| g.rows.iter().map(|r| (g.section, r.setting.id))).collect();
-    assert_eq!(amount_matches, vec![(BrushSettingsSection::Main, "liquify_amount")]);
+    assert_eq!(amount_matches, vec![(BrushSettingsSection::Liquify, "liquify_amount")]);
 }
 
 #[test]

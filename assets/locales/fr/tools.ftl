@@ -211,7 +211,6 @@ tool-setting-distortion = Distorsion
 tool-setting-drying-time = Temps de séchage
 tool-setting-edge-width = Largeur des bords
 tool-setting-grain-depth = Intensité de la texture
-tool-setting-group-bleed = Diffusion
 tool-setting-group-liquify = Fluidité
 tool-setting-group-material = Matière
 tool-setting-group-blending = Fusion

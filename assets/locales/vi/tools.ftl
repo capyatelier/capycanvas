@@ -211,7 +211,6 @@ tool-setting-distortion = Độ méo
 tool-setting-drying-time = Thời gian khô
 tool-setting-edge-width = Độ rộng biên
 tool-setting-grain-depth = Độ mạnh kết cấu
-tool-setting-group-bleed = Loang
 tool-setting-group-liquify = Biến dạng
 tool-setting-group-material = Chất liệu
 tool-setting-group-blending = Hòa trộn

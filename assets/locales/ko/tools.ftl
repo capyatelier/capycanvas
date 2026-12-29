@@ -211,7 +211,6 @@ tool-setting-distortion = 왜곡
 tool-setting-drying-time = 건조 시간
 tool-setting-edge-width = 가장자리 너비
 tool-setting-grain-depth = 질감 강도
-tool-setting-group-bleed = 번짐
 tool-setting-group-liquify = 왜곡
 tool-setting-group-material = 재질
 tool-setting-group-blending = 혼합

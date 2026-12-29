@@ -211,7 +211,6 @@ tool-setting-distortion = Bozulma
 tool-setting-drying-time = Kuruma süresi
 tool-setting-edge-width = Kenar genişliği
 tool-setting-grain-depth = Doku gücü
-tool-setting-group-bleed = Yayılma
 tool-setting-group-liquify = Sıvılaştırma
 tool-setting-group-material = Malzeme
 tool-setting-group-blending = Karıştırma

@@ -344,7 +344,6 @@ tool-setting-edge-width = Lebar tepi
 
 tool-setting-grain-depth = Kekuatan tekstur
 
-tool-setting-group-bleed = Rembesan
 
 
 tool-setting-group-liquify = Cairkan

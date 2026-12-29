@@ -164,6 +164,7 @@ mod brush_previews;
 pub use brush_mode_pictures::BrushModePicture;
 pub use brush_pictures::{BrushPictureGroup, BrushPictureGroupView, BrushPictureImport, BrushPictureLibrary, BrushPictureTile, BrushPicturesView};
 pub use brush_previews::{BrushPreview, PreviewSample, PREVIEW_CANVAS, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_SIZE, PREVIEW_TILT_ANGLE, PREVIEW_WET_MIX, PROCREATE_PREVIEW_CANVAS, TOOL_PREVIEW_FIRST, bundled_brush_preview, tool_preview_id, tool_preview_ids};
+pub(crate) use brush_settings::SettingHome;
 pub use brush_settings::{
     tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,

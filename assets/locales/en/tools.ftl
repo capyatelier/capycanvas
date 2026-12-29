@@ -211,7 +211,6 @@ tool-setting-distortion = Distortion
 tool-setting-drying-time = Drying time
 tool-setting-edge-width = Edge width
 tool-setting-grain-depth = Texture strength
-tool-setting-group-bleed = Bleed
 tool-setting-group-liquify = Liquify
 tool-setting-group-material = Material
 tool-setting-group-blending = Blending

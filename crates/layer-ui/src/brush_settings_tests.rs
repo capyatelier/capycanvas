@@ -527,7 +527,9 @@ fn a_brush_settings_page_leads_main_with_size_and_strength_in_the_designed_order
     let view = s.state.brush_settings.clone().unwrap();
     let main_head = |view: &crate::BrushSettingsView| view.group(S::Main).unwrap().rows.iter().take(2).map(|row| row.setting.id).collect::<Vec<_>>();
     assert_eq!(main_head(&view), ["size", "flow"]);
-    assert!(view.sections.iter().filter(|g| g.section != S::Main).flat_map(|group| &group.rows).all(|row| !["size", "flow", "strength"].contains(&row.setting.id)), "working rows live only in Main");
+    for (id, home) in [("size", S::Tip), ("flow", S::Stroke)] {
+        assert_eq!(view.group(home).unwrap().rows.iter().find(|row| row.setting.id == id), view.row(id), "{id} is the same row on its own page");
+    }
     assert_eq!((view.section, view.shown.len()), (S::Main, 1));
     assert!(view.more.is_empty(), "Main never hides settings behind More");
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section: S::Tip } }).unwrap();
@@ -4487,7 +4489,7 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                     "roundness" => ids.contains("thickness"),
                     "thickness" => ids.contains("roundness"),
                     "hardness" => !round[tip as usize],
-                    "anti_aliasing" => !tool_settings::main_switch_shows(*preset as u32, own, brush),
+                    "anti_aliasing" => !tool_settings::offered(own, *preset as u32, brush),
                     "corner_sharpness" => !layer_engine::can_sharpen(brush),
                     "edge_roughness" | "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
                     "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),
@@ -4618,13 +4620,14 @@ fn strength_variation_and_fade_steps_stand_where_they_act() {
     let view = s.state.brush_settings.clone().unwrap();
     let blending = shown_ids(view.group(S::Blending).unwrap());
     assert_eq!(blending.iter().position(|id| *id == "flow@random"), blending.iter().position(|id| *id == "opacity@random").map(|index| index + 1));
-    assert_eq!(shown_ids(view.group(S::Stroke).unwrap())[..4], ["spacing", "spacing_jitter", "scatter_across", "scatter_along"]);
+    assert_eq!(shown_ids(view.group(S::Stroke).unwrap())[..5], ["flow", "spacing", "spacing_jitter", "scatter_across", "scatter_along"]);
     assert!(view.row("fade_steps").is_none());
     s.dispatch(UiAction::SetToolSetting { id: "size@fade".into(), value: 0.5 }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
     assert_eq!(shown_ids(view.group(S::Pen).unwrap()), ["fade_steps"]);
     let wash = open_brush_settings(DefaultBrushPreset::WatercolorWash).state.brush_settings.unwrap();
-    assert!(wash.group(S::Stroke).is_none(), "a page with nothing on it goes away");
+    assert_eq!(shown_ids(wash.group(S::Stroke).unwrap()), ["watercolor_strength"]);
+    assert!(wash.group(S::Material).is_none(), "a page with nothing on it goes away");
 }
 
 #[test]

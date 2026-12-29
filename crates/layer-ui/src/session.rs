@@ -8843,6 +8843,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             numeric: NumericControl::watercolor_drying(),
             value: self.state.settings.watercolor_drying.seconds(),
             details: ToolSettingDetails {
+                home: Some(SettingHome::Watercolor),
                 description: self.state.localization.text(MessageId::TOOL_SETTING_ABOUT_DRYING_TIME),
                 ..Default::default()
             },
@@ -9433,8 +9434,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn keeps_offering(&self, id: &str, brush: &layer_core::BrushSnapshot) -> bool {
-        let offered = tool_settings::offered(id, brush) && tool_settings::main_switch_shows(self.state.brush.base, id, brush);
-        (!tool_settings::is_main_switch(id) || self.applies_to_paths(id)) && (offered || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id)))
+        let offered = tool_settings::offered(id, self.state.brush.base, brush);
+        (!tool_settings::needs_pixels(id) || self.applies_to_paths(id)) && (offered || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id)))
     }
 
     pub(super) fn second_tip_setting_applies(&self, id: &str) -> bool {
@@ -9750,8 +9751,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_extra.extend(self.taper_choice());
         }
         let shown = self.state.key_settings.as_deref().unwrap_or_default();
-        let switches = tool_settings::CHOICES.iter().filter(|choice| tool_settings::is_main_switch(choice.id) && shown.contains(&choice.id))
-            .filter(|choice| self.keeps_offering(choice.id, self.engine.configured_brush()))
+        let switches = tool_settings::CHOICES.iter()
+            .filter(|choice| shown.contains(&choice.id) && self.keeps_offering(choice.id, self.engine.configured_brush()))
             .map(|choice| self.switch_option(choice, self.engine.configured_brush())).collect::<Vec<_>>();
         self.state.tool_extra.extend(switches);
         if self.brush_editable()
@@ -11666,6 +11667,7 @@ mod tests {
     include!("eraser_drawer_tests.rs");
     include!("second_tip_settings_tests.rs");
     include!("main_switch_tests.rs");
+    include!("setting_home_tests.rs");
     include!("setting_curve_tests.rs");
     include!("pen_response_tests.rs");
     include!("second_tip_page_tests.rs");
@@ -23768,8 +23770,9 @@ mod tests {
 
         s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
         let bs = s.state.brush_settings.as_ref().unwrap();
-        assert!(bs.group(crate::BrushSettingsSection::Main).is_some_and(|g| g.rows.iter().any(|r| r.setting.id == "drying_time")));
-        assert!(bs.group(crate::BrushSettingsSection::Watercolor).is_none_or(|g| !g.rows.iter().any(|r| r.setting.id == "drying_time")));
+        for section in [crate::BrushSettingsSection::Main, crate::BrushSettingsSection::Watercolor] {
+            assert!(bs.group(section).unwrap().rows.iter().any(|r| r.setting.id == "drying_time"));
+        }
         s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Close }).unwrap();
 
         let save_count = |s: &UiSession<Recorder>| {

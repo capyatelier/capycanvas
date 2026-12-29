@@ -1570,7 +1570,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.layer_interaction.tool == LayerCanvasTool::Paint
                 && (tool_settings::choice(id).is_some_and(|choice| {
                     choice.applies(self.engine.configured_brush())
-                        && (!tool_settings::is_main_switch(id) || self.keeps_offering(id, self.engine.configured_brush()))
+                        && (!tool_settings::needs_pixels(id) || self.keeps_offering(id, self.engine.configured_brush()))
                         && (!tool_settings::is_color_setting(choice.id)
                             || (!self.is_erasing()
                                 && tool_settings::paints_color_for(self.state.brush.base, self.engine.configured_brush())))
@@ -1867,7 +1867,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush = self.engine.configured_brush();
         let mut choices = self.state.tool_extra.iter()
             .filter(|option| matches!(option, ToolOption::Choice { id: tool_settings::TAPER, .. }))
-            .cloned().collect::<Vec<_>>();
+            .map(|option| (SettingHome::Smoothing, option.clone())).collect::<Vec<_>>();
         let localization = &self.state.localization;
         let dropdown = |id, label, segmented, items| ToolOption::Choice { id, label, segmented, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items };
         let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, tooltip: None, label: localization.text(label), icon: "",
@@ -1887,7 +1887,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let second_mode = choice.id == "second_mode";
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_mode(self.state.brush.base, brush, stroke) } else { choice.value(brush) };
-            if choice.toggle {
+            (choice.home, if choice.toggle {
                 self.switch_option(choice, brush)
             } else {
                 let items = tool_settings::angle_follow(choice.id).map(|_| tool_settings::follow_items(choice, brush, localization, |value, label|
@@ -1901,12 +1901,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                             ..item(choice.id, label, value, value == current)
                         }
                     }).collect()))
-            }
+            })
         }).collect::<Vec<_>>();
-        choices.extend(tool_settings::taper_blocked(brush).and_then(|_| self.taper_choice()));
+        choices.extend(tool_settings::taper_blocked(brush).and_then(|_| self.taper_choice()).map(|taper| (SettingHome::Smoothing, taper)));
         choices.extend(choices_for(brush));
         if tool_settings::color_mixing_in_settings_for(self.state.brush.base, brush) {
-            choices.push(self.color_mixing_choice());
+            choices.push((SettingHome::Mixing, self.color_mixing_choice()));
         }
         let empty_curves = std::collections::BTreeMap::new();
         let mut live_curves;
@@ -1977,23 +1977,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             (probe, probe_defaults)
         });
-        let dormant_page = |id: &str, group: &str| id == "hardness" || matches!(
-            brush_settings::BrushSettingsSection::of_setting(id, group),
-            brush_settings::BrushSettingsSection::Texture | brush_settings::BrushSettingsSection::SecondTip
-        );
+        let dormant_page = |id: &str, home| id == "hardness" || matches!(home, SettingHome::Texture | SettingHome::SecondTip);
         let option_id = |option: &ToolOption| match option {
             ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(*id),
             _ => None,
         };
         let (dormant_controls, dormant_choices) = probes.as_ref().map_or_else(Default::default, |(probe, probe_defaults)| (
-            tool_settings::controls_in_groups(self.state.brush.base, probe, localization, dormant_page).into_iter()
-                .filter(|control| dormant_page(control.id, control.group_id)
-                    && self.paint_setting_applies(control.id)
+            tool_settings::controls_in_homes(self.state.brush.base, probe, localization, dormant_page).into_iter()
+                .filter(|control| self.paint_setting_applies(control.id)
                     && !self.state.tool_settings.iter().any(|live| live.id == control.id))
                 .map(|control| control.with_details(probe, Some(probe_defaults), localization))
                 .collect::<Vec<_>>(),
             choices_for(probe).into_iter()
-                .filter(|option| option_id(option).is_some_and(|id| dormant_page(id, "") && !choices.iter().any(|live| option_id(live) == Some(id))))
+                .filter(|(home, option)| option_id(option).is_some_and(|id| dormant_page(id, *home) && !choices.iter().any(|(_, live)| option_id(live) == Some(id))))
                 .collect::<Vec<_>>(),
         ));
         let (probe, probe_defaults) = probes.as_ref().map_or((brush, &defaults), |(probe, probe_defaults)| (probe, probe_defaults));

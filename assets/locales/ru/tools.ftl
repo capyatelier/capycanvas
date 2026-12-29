@@ -211,7 +211,6 @@ tool-setting-distortion = Искажение
 tool-setting-drying-time = Время высыхания
 tool-setting-edge-width = Ширина края
 tool-setting-grain-depth = Сила текстуры
-tool-setting-group-bleed = Растекание
 tool-setting-group-liquify = Пластика
 tool-setting-group-material = Материал
 tool-setting-group-blending = Наложение

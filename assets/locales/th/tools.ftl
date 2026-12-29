@@ -211,7 +211,6 @@ tool-setting-distortion = การบิดเบี้ยว
 tool-setting-drying-time = เวลาแห้ง
 tool-setting-edge-width = ความกว้างขอบ
 tool-setting-grain-depth = ความเข้มพื้นผิว
-tool-setting-group-bleed = สีซึม
 tool-setting-group-liquify = บิดรูป
 tool-setting-group-material = วัสดุ
 tool-setting-group-blending = การผสม

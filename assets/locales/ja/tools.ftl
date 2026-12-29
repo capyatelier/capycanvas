@@ -211,7 +211,6 @@ tool-setting-distortion = ゆがみ
 tool-setting-drying-time = 乾燥時間
 tool-setting-edge-width = 縁の幅
 tool-setting-grain-depth = テクスチャの強さ
-tool-setting-group-bleed = にじみ
 tool-setting-group-liquify = ゆがみ
 tool-setting-group-material = 材質
 tool-setting-group-blending = 合成

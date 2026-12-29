@@ -238,7 +238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn applies_to_paths(&self, setting: &str) -> bool {
         if self.editing_vector_layer().is_none() || self.layer_interaction.tool != LayerCanvasTool::Paint { return true; }
-        if tool_settings::is_main_switch(setting) { return false; }
+        if tool_settings::needs_pixels(setting) { return false; }
         if self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() {
             return setting == "size" && self.state.settings.vector_eraser != VectorEraser::ToIntersection;
         }
