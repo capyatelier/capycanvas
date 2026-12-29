@@ -3340,6 +3340,42 @@ fn a_transition_shows_no_cell_of_the_new_revision_while_another_cell_waits() {
 }
 
 #[test]
+fn a_transition_finishes_the_cells_outside_the_view() {
+    use layer_core::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileBlob,TileKey};
+    let extent=[3072,2048];
+    let mut doc=document_at(extent);
+    let ink=doc.scene().order()[0];
+    let above=copy_paint(&mut doc,0);
+    set_root_entries(&mut doc,vec![above,ink]);
+    let descriptor=doc.composition().color.paint_descriptor();
+    let bytes=256*256*descriptor.bytes_per_pixel().unwrap();
+    let painted=|value:u8| {
+        let tile=RasterTile::backed(TileBlob::encode(descriptor,&vec![value;bytes]).unwrap());
+        let mut data=RasterData::default();
+        for y in 0..extent[1]/256 {for x in 0..extent[0]/256 {data.tiles.insert(TileKey {plane:RasterPlane::Color,coordinate:[x,y]},tile.clone());}}
+        RasterRevision::backed(data)
+    };
+    paint_mut(&mut doc,1).raster=painted(0);
+    fn view(doc:&Document,extent:[u32;2])->FramePacket<'_> {
+        let mut frame=packet(doc.scene(),extent);
+        frame.view=layer_render::ViewState {width_px:256,height_px:256,document_to_surface:[0.25,0.,0.,0.25,0.,0.]};
+        frame.composite_all=false;frame
+    }
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    r.set_preparation_wake(Arc::new(||{}));
+    r.set_navigator_visible(false);
+    layer_render::CanvasRenderer::set_working_layer(&mut r,Some(above));
+    submit_published(&mut r,view(&doc,extent));
+    paint_mut(&mut doc,1).raster=painted(96);
+    doc.revision+=1;reindex(&mut doc);
+    settle_to_wait(&mut r,view(&doc,extent));
+    assert!(r.next_frame()!=layer_render::FrameDemand::Work,"the cells outside the view finish instead of demanding frames: {:?}",r.outstanding_terms());
+    let mut fresh=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_published(&mut fresh,view(&doc,extent));
+    assert!(crate::test_support::max_error(&display_pixels(&r),&display_pixels(&fresh))<1e-5,"every cell shows the new paint");
+}
+
+#[test]
 fn a_cell_parked_on_a_costly_revision_lets_a_cached_cheaper_revision_show_without_new_room() {
     let extent=[1024,512];
     let doc=document_at(extent);

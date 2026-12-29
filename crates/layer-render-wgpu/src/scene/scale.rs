@@ -1429,10 +1429,11 @@ impl Cache {
             let detail=self.detail(r,packet);
             let captures=cell_plan::Footprint::captures(&root,packet.scene,self.plan.level,detail)
                 || (!Arc::ptr_eq(&content,&root) && cell_plan::Footprint::captures(&content,packet.scene,self.plan.level,detail));
+            let required_total=composes.iter().filter(|region|!region.intersect(served).is_empty()).count();
             let mut direct_try=transition && !direct && !preview && selection_held.is_none()
                 && self.evaluation==Evaluation::Display && r.transform_preview.is_none()
                 && (self.graph.parts.is_some() || !settles) && (self.staged.is_empty() || copies.is_empty())
-                && !composes.is_empty() && self.copies_ready(r,commands,&copies) && !captures;
+                && required_total!=0 && self.copies_ready(r,commands,&copies) && !captures;
             let mut planned=Vec::new();
             if direct_try {
                 planned.resize_with(composes.len(),||None);
@@ -1445,7 +1446,6 @@ impl Cache {
                 }
             }
             if direct_try {target=Root::Window;}
-            let required_total=composes.iter().filter(|region|!region.intersect(served).is_empty()).count();
             let mut timed_sources = matches!(destination, Destination::View | Destination::Preview) && !composes.is_empty();
             let (mut completed,sleeping,paired)=loop {
                 let atomic=direct_try && target==Root::Window;
