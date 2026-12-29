@@ -29,12 +29,9 @@ pub(super) async fn read(io:&dyn FileTransport)->Result<Option<PublishedHead>,St
     let entries=io.list("").await?;let mut latest:Option<PublishedHead>=None;let mut failure=None;
     for (slot,name) in NAMES.into_iter().enumerate() {
         if !entries.iter().any(|entry|entry.name==name) {continue;}
-        let result=async {
-            let file=io.open(name,FileAccess::Read).await?;
-            if file.len().await?!=SLOT_BYTES as u64 {return Err("Incomplete drawing head slot".into());}
-            decode(&file.read_at(0,SLOT_BYTES).await?,slot)
-        }.await;
-        match result {
+        let file=io.open(name,FileAccess::Read).await?;
+        let decoded=if file.len().await?==SLOT_BYTES as u64 {decode(&file.read_at(0,SLOT_BYTES).await?,slot)}else {Err("Incomplete drawing head slot".into())};
+        match decoded {
             Ok(head) if latest.as_ref().is_none_or(|latest|head.sequence>latest.sequence)=>latest=Some(head),
             Ok(_)=>{},Err(error)=>failure=Some(error),
         }

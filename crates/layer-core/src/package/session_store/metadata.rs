@@ -96,7 +96,7 @@ mod tests {
     #[derive(Clone,Default)]
     struct Member {visible:Vec<u8>,durable:Option<Vec<u8>>,dirty:bool}
     #[derive(Clone,Default)]
-    struct Disk {files:BTreeMap<String,Member>,writes:usize,faults:Vec<(usize,Fault)>,off:bool,unreadable:bool}
+    struct Disk {files:BTreeMap<String,Member>,writes:usize,faults:Vec<(usize,Fault)>,off:bool,unreadable:Option<&'static str>}
     #[derive(Clone,Default)]
     struct Memory(Arc<Mutex<Disk>>);
     struct MemoryFile {disk:Memory,name:String}
@@ -136,7 +136,7 @@ mod tests {
     impl StoreFile for MemoryFile {
         fn len(&self)->FileFuture<'_,u64> {Box::pin(async {Ok(self.disk.0.lock().unwrap().files[&self.name].visible.len() as u64)})}
         fn read_at(&self,offset:u64,length:usize)->FileFuture<'_,Arc<[u8]>> {Box::pin(async move {
-            let disk=self.disk.0.lock().unwrap();if disk.unreadable {return Err("The file can't be read".into());}
+            let disk=self.disk.0.lock().unwrap();if disk.unreadable==Some(self.name.as_str()) {return Err("The file can't be read".into());}
             disk.files[&self.name].visible.get(offset as usize..offset as usize+length).map(Arc::from).ok_or_else(||"Incomplete read".into())
         })}
         fn write_at<'a>(&'a self,offset:u64,bytes:&'a [u8])->FileFuture<'a,()> {Box::pin(async move {
@@ -231,12 +231,19 @@ mod tests {
         }}
     }
     #[test]
+    fn a_list_that_cannot_be_read_for_a_moment_is_never_taken_for_the_one_before_it() {
+        let disk=released(b"ab");disk.0.lock().unwrap().unreadable=Some("head.0");
+        let (read,added)=(disk.read(),add(&disk.store(),b'c'));
+        disk.0.lock().unwrap().unreadable=None;assert_eq!(disk.read(),Ok(Some(b"ab".to_vec())));
+        assert!(read.is_err() && added.is_err());
+    }
+    #[test]
     fn only_a_first_publication_cut_off_inside_its_head_reads_as_absent() {
         let broken=|slot:&str,length|{let disk=Memory::default();disk.damage(slot,|_|Some(vec![0;length]));disk};
         for length in [0,100,head::SLOT_BYTES] {
             let disk=broken("head.0",length);assert_eq!(disk.read(),Ok(None));
-            disk.0.lock().unwrap().unreadable=length>0;assert_eq!(disk.read().is_err(),length>0,"a failed read proves nothing");
-            disk.0.lock().unwrap().unreadable=false;add(&disk.store(),b'a').unwrap();assert_eq!(disk.read(),Ok(Some(b"a".to_vec())));
+            disk.0.lock().unwrap().unreadable=(length>0).then_some("head.0");assert_eq!(disk.read().is_err(),length>0,"a failed read proves nothing");
+            disk.0.lock().unwrap().unreadable=None;add(&disk.store(),b'a').unwrap();assert_eq!(disk.read(),Ok(Some(b"a".to_vec())));
             let disk=broken("head.1",length);assert!(disk.read().is_err() && add(&disk.store(),b'a').is_err());
         }
         let disk=released(b"ab");for slot in ["head.0","head.1"] {disk.damage(slot,|bytes|Some(vec![0;bytes.len()]));}

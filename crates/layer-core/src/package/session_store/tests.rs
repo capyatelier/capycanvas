@@ -19,6 +19,7 @@
         StorageFull,
         Remove,
         ReadPack(String),
+        ReadHead(String,&'static str),
         List(u64),
     }
     #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -26,6 +27,12 @@
     type HeldRead = (Arc<dyn StoreFile>,u64,usize,Option<u32>,ReadCompletion);
     #[derive(Default)]
     pub(super) struct Control {pub fault:Option<Fault>,pub(super) io:IoCounts,pub(super) space:Option<Option<u64>>,pub(super) count:usize,pub(super) operations:Vec<String>,hold_reads:bool,reads:std::collections::VecDeque<HeldRead>}
+    impl Control {
+        fn refuse(&mut self,name:&str,step:&str)->Result<(),String> {
+            if !matches!(&self.fault,Some(Fault::ReadHead(head,at)) if head==name && *at==step) {return Ok(());}
+            self.fault=None;Err("Injected head read failure".into())
+        }
+    }
     fn controls()->&'static Mutex<BTreeMap<PathBuf,Weak<Transport>>> {
         static CONTROLS:OnceLock<Mutex<BTreeMap<PathBuf,Weak<Transport>>>>=OnceLock::new();CONTROLS.get_or_init(Default::default)
     }
@@ -45,8 +52,11 @@
         }
     }
     impl StoreFile for TransportFile {
-        fn len(&self)->FileFuture<'_,u64> {self.inner.len()}
-        fn read_at(&self,offset:u64,length:usize)->FileFuture<'_,Arc<[u8]>> {self.control.lock().unwrap().io.reads+=1;self.inner.read_at(offset,length)}
+        fn len(&self)->FileFuture<'_,u64> {Box::pin(async {self.control.lock().unwrap().refuse(&self.name,"len")?;self.inner.len().await})}
+        fn read_at(&self,offset:u64,length:usize)->FileFuture<'_,Arc<[u8]>> {Box::pin(async move {
+            {let mut state=self.control.lock().unwrap();state.io.reads+=1;state.refuse(&self.name,"read")?;}
+            self.inner.read_at(offset,length).await
+        })}
         fn write_at<'a>(&'a self,offset:u64,bytes:&'a [u8])->FileFuture<'a,()> {
             Box::pin(async move {
                 if matches!(self.control.lock().unwrap().fault,Some(Fault::StorageFull)) {return Err(crate::package::storage_budget::STORAGE_UNAVAILABLE.into());}
@@ -90,7 +100,7 @@
             Ok(facts)
         })}
         fn open<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {Box::pin(async move {
-            self.control.lock().unwrap().io.opens+=1;
+            {let mut state=self.control.lock().unwrap();state.io.opens+=1;state.refuse(name,"open")?;}
             Ok(Arc::new(TransportFile {inner:self.inner.open(name,access).await?,name:name.into(),control:self.control.clone()}) as Arc<dyn StoreFile>)
         })}
         fn list<'a>(&'a self,name:&'a str)->FileFuture<'a,Vec<DirectoryEntry>> {
@@ -1078,6 +1088,29 @@
             let after=fs::read_dir(directory.0.join("packs")).unwrap().map(|entry| {let entry=entry.unwrap();(entry.path(),entry.metadata().unwrap().len())}).collect::<BTreeMap<_,_>>();
             assert_eq!(after,packs);assert_eq!(marker(&mut store),17);
             assert_eq!(count(&directory.0.join("generations")),1);
+        }
+    }
+
+    #[test]
+    fn a_drawing_whose_newest_head_cannot_be_read_for_a_moment_keeps_its_last_edit_and_undo() {
+        for step in ["open","len","read"] {
+            let directory=Directory::new();let cancel=AtomicBool::new(false);
+            let mut editor=Editor::new(Document::new(PortableId::random(),256,256,DocumentNames {paint:"ink".into(),paper:"paper".into()}));
+            let save=|store:&mut SessionStore,editor:&Editor| {
+                let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
+                store.checkpoint(&capture,json!({}).into(),&cancel).wait().unwrap()
+            };
+            let mut store=open_store(&directory.0).wait().unwrap();save(&mut store,&editor);
+            let target=editor.document().working.target.unwrap();
+            editor.perform(crate::Edit::SetRaster {target,revision:tile_revision(1)}).unwrap();let edited=save(&mut store,&editor);
+            let transport=controls().lock().unwrap()[&store.path].upgrade().unwrap();drop(store);
+            let newest=head_path(&directory.0).file_name().unwrap().to_str().unwrap().to_owned();
+            transport.control.lock().unwrap().fault=Some(Fault::ReadHead(newest,step));
+            let refused=open_store(&directory.0).wait().map(drop);
+            let mut store=open_store(&directory.0).wait().unwrap();
+            let mut restored=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
+            assert_eq!(store.loaded_generation(),Some(edited),"{step}");
+            assert!(restored.undo().unwrap(),"{step}");assert!(refused.is_err(),"{step}");
         }
     }
 
