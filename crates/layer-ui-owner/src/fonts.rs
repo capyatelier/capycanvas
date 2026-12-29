@@ -157,11 +157,11 @@ impl FontShop {
     }
 }
 
-#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+#[cfg(all(any(test, debug_assertions), not(target_arch = "wasm32")))]
 pub(crate) fn checked_in(name: &str) -> Option<Vec<u8>> {
     std::fs::read(format!("{}/../../assets/{}", env!("CARGO_MANIFEST_DIR"), name.replacen("fonts/", "fonts/library/", 1))).ok()
 }
-#[cfg(not(all(debug_assertions, not(target_arch = "wasm32"))))]
+#[cfg(not(all(any(test, debug_assertions), not(target_arch = "wasm32"))))]
 fn checked_in(_name: &str) -> Option<Vec<u8>> { None }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
