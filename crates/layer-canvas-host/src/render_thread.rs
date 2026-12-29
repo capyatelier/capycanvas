@@ -2184,7 +2184,7 @@ impl RenderWorker {
         self.clock.admits_frame(self.in_flight.load(Ordering::Acquire), self.frame_slots(), (self.platform.monotonic_ns)())
     }
     fn frame_slots(&self) -> usize {
-        if self.view_only { 1 } else { self.platform.frames_in_flight }
+        (self.platform.frames_in_flight - usize::from(self.view_only)).max(1)
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn worker_is_retired(&self) -> bool {

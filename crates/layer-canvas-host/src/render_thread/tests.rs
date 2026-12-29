@@ -876,6 +876,11 @@ fn a_view_only_frame_waits_for_an_empty_queue_while_ink_may_queue_behind_one() {
     assert!(!renderer.ready().unwrap(), "a view waits until the frame in flight is taken and shown");
     renderer.in_flight.store(0, Ordering::Release);
     assert!(renderer.ready().unwrap());
+    renderer.platform.frames_in_flight = 3;
+    renderer.in_flight.store(1, Ordering::Release);
+    assert!(renderer.ready().unwrap(), "a view leaves one slot free for ink");
+    renderer.in_flight.store(2, Ordering::Release);
+    assert!(!renderer.ready().unwrap());
 }
 
 #[test]
@@ -8357,12 +8362,14 @@ fn a_drawing_nobody_sees_sends_no_more_frames_than_its_slots_until_the_gpu_finis
     send(&mut owner, &mut worker, shown);
     assert_eq!(owner.in_flight.load(Ordering::Acquire), 0, "once the drawing is on screen, a sent frame frees its slot at once");
 
-    worker.hidden = true;
-    let earlier_work = occupy_gpu(&worker.renderer);
-    send(&mut owner, &mut worker, shown);
-    while owner.in_flight.load(Ordering::Acquire) != 0 { std::thread::sleep(Duration::from_millis(1)); }
-    let finished = worker.renderer.device().poll(wgpu::PollType::Wait { submission_index: Some(earlier_work), timeout: Some(Duration::ZERO) });
-    assert!(finished.is_ok(), "nothing shows a hidden window's frame, so only the GPU can free its slot: {finished:?}");
+    for (hidden, release_after_gpu) in [(true, false), (false, true)] {
+        (worker.hidden, worker.platform.release_after_gpu) = (hidden, release_after_gpu);
+        let earlier_work = occupy_gpu(&worker.renderer);
+        send(&mut owner, &mut worker, shown);
+        while owner.in_flight.load(Ordering::Acquire) != 0 { std::thread::sleep(Duration::from_millis(1)); }
+        let finished = worker.renderer.device().poll(wgpu::PollType::Wait { submission_index: Some(earlier_work), timeout: Some(Duration::ZERO) });
+        assert!(finished.is_ok(), "only the GPU can free the slot of a frame that no display holds back (hidden {hidden}): {finished:?}");
+    }
 }
 
 fn occupy_gpu(renderer: &WgpuRasterizer) -> wgpu::SubmissionIndex {
