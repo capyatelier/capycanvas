@@ -25805,8 +25805,8 @@ fn menus_and_popovers_emit_the_same_glass_command_as_a_drawer() {
     }
 }
 
-#[test]
-fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_margins() {
+mod scroll_default_covers {
+    use super::*;
     use crate::dialogs::DialogItem;
     use crate::overlays::OverlayPart as OP;
     use crate::panels::PanelPart as PP;
@@ -25814,7 +25814,12 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
     use layer_ui::EffectAction;
     use layer_ui_kit::components::form::{FormPart, FormTarget as T};
 
-    let drag = |host: &mut WorkspaceHost, vp: [f32; 2], source: ctk::PointerSource, start: [f32; 2], delta: [f32; 2], t: u64| {
+    const SOURCES: [(&str, ctk::PointerSource); 2] = [
+        ("finger", ctk::PointerSource::Touch { id: 3 }),
+        ("pen", ctk::PointerSource::Pen { tool_id: 9 }),
+    ];
+
+    fn drag(host: &mut WorkspaceHost, vp: [f32; 2], source: ctk::PointerSource, start: [f32; 2], delta: [f32; 2], t: u64) -> (Vec<UiAction>, Option<accesskit::NodeId>, Option<accesskit::NodeId>) {
         let focus_before = host.focused_a11y_node();
         let mut actions = Vec::new();
         let down = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, start, vp, t));
@@ -25829,20 +25834,17 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         let up = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Up, end, vp, t + 100_000_000));
         actions.extend(up.ui_actions().cloned());
         (actions, focus_before, host.focused_a11y_node())
-    };
-    let sources = [
-        ("finger", ctk::PointerSource::Touch { id: 3 }),
-        ("pen", ctk::PointerSource::Pen { tool_id: 9 }),
-    ];
+    }
 
-    {
+    #[test]
+    fn diagnostics_rows() {
         let vp = [1440.0, 560.0];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 560], WorkspacePreset::Illustrator);
         p6_show_panel(&mut session, Panel::Stats);
         let mut snap_val = (*apply_host_measurements(&mut session, vp, 1.0, 1)).clone();
         snap_val.stats = Arc::new(Some(session.renderer_stats()));
         let snap = Arc::new(snap_val);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -25866,11 +25868,12 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn zoom_menu() {
         let vp = [1440.0, 480.0];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 480], WorkspacePreset::Illustrator);
         let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -25931,13 +25934,14 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn gradient_editor() {
         let vp = [1440.0, 520.0];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 520], WorkspacePreset::Illustrator);
         session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "gradient_map".into() } }).unwrap();
         p6_show_panel(&mut session, Panel::Properties);
         let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -25984,12 +25988,13 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn nested_brush_strip() {
         let vp = [390.0, 640.0];
         let mut session = test_session_with_preset(Platform::Android, [390, 640], WorkspacePreset::Illustrator);
         session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
         let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::with_platform(Platform::Android);
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -26015,12 +26020,13 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn color_drawer() {
         let vp = [390.0, 560.0];
         let mut session = test_session_with_preset(Platform::Android, [390, 560], WorkspacePreset::Illustrator);
         session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Panel { panel: Panel::Color } }).unwrap();
         let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::with_platform(Platform::Android);
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -26063,7 +26069,8 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn proof_panel() {
         let vp = [1440.0, 720.0];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
         p6_show_panel(&mut session, Panel::Proof);
@@ -26071,7 +26078,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         snap_val.is_float_document = true;
         snap_val.proof_mode = layer_ui::ProofMode::Sdr;
         let snap = Arc::new(snap_val);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -26094,7 +26101,8 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn color_editor() {
         let vp = [540.0, 440.0];
         let mut session = test_session_with_preset(Platform::Gtk, [540, 440], WorkspacePreset::Illustrator);
         session.dispatch(UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }).unwrap();
@@ -26103,7 +26111,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             .expect("color slot request").id;
         session.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request } }).unwrap();
         let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -26151,13 +26159,14 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn palettes() {
         let vp = [1440.0, 520.0];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 520], WorkspacePreset::Illustrator);
         let group = session.state().workspace.layout.panel_group(Panel::Palettes).expect("palettes group");
         session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Palettes }).unwrap();
         let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
-        for (dev, src) in sources {
+        for (dev, src) in SOURCES {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
@@ -26181,7 +26190,8 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         }
     }
 
-    {
+    #[test]
+    fn every_scrolling_region() {
         let rig = claim_rig();
         let mut probed_total = 0usize;
         let mut failures = Vec::new();
@@ -26194,7 +26204,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
                     ctk::GestureAxis::Vertical => [0.0, -64.0],
                     ctk::GestureAxis::Horizontal => [-64.0, 0.0],
                 };
-                for (dev, src) in sources {
+                for (dev, src) in SOURCES {
                     let layout = base_host.latest_layout();
                     let mut seen_kinds = std::collections::BTreeSet::new();
                     for (rect, hit) in layout.hits.iter() {
