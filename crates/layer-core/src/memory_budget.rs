@@ -134,6 +134,9 @@ struct State {
     facts: MemoryFacts,
     override_bytes: Option<u64>,
     ram_limit: u64,
+    ram_target: u64,
+    last_ram_ms: u64,
+    ram_updates: u64,
     initialized: bool,
     last_growth: u64,
     available_samples: [u64; 3],
@@ -149,7 +152,8 @@ struct State {
     reclaims: Vec<Reclaim>,
     owed: Option<Vec<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
-struct Waiter { owner: u64, gpu_bytes: u64, limit: u64, wake: Arc<dyn Fn() + Send + Sync> }
+enum WaitKind { Working { owner: u64, gpu_bytes: u64, limit: u64 }, Ram(u64) }
+struct Waiter { kind: WaitKind, wake: Arc<dyn Fn() + Send + Sync> }
 struct Reclaim { waiter: u64, owner: u64, epoch: u64 }
 struct Reclaiming<'a> { budget: &'a MemoryBudget, waiter: u64 }
 impl Drop for Reclaiming<'_> {
@@ -229,8 +233,8 @@ impl MemoryOwner {
         if !state.fits_working(self.0.id,gpu_bytes) {
             if let Some(wake)=wake {
                 let limit=state.gpu_working_limit(self.0.id);
-                state.waiters.retain(|waiter|waiter.owner!=self.0.id || !Arc::ptr_eq(&waiter.wake,&wake));
-                state.waiters.push(Waiter {owner:self.0.id,gpu_bytes,limit,wake});
+                state.waiters.retain(|waiter| !matches!(waiter.kind, WaitKind::Working { owner, .. } if owner == self.0.id) || !Arc::ptr_eq(&waiter.wake, &wake));
+                state.waiters.push(Waiter { kind: WaitKind::Working { owner: self.0.id, gpu_bytes, limit }, wake });
                 budget.rebalance(state);
             } else if changed {budget.rebalance(state);}
             return None;
@@ -453,9 +457,47 @@ impl MemoryBudget {
             }
         }
         state.ram_limit = state.ram_limit.min(ceiling);
+        state.ram_target = target.min(ceiling);
+        state.last_ram_ms = now_ms;
+        state.ram_updates = state.ram_updates.wrapping_add(1);
         state.initialized = facts.available_bytes.is_some() || facts.total_bytes.is_some() || facts.host_default_bytes.is_some() || state.override_bytes.or(facts.override_bytes).is_some();
         state.facts = facts;
         self.rebalance(state);
+    }
+    pub fn release_required_brake(&self, wait_until: Option<u64>) -> Option<u64> {
+        let mut state = self.0.state.lock().unwrap();
+        let reserved = reserve(state.facts);
+        let threshold = reserved.saturating_add(reserved / 4);
+        let samples = &state.available_samples[..state.sample_count];
+        let (Some(low), Some(high)) = (samples.iter().min().copied(), samples.iter().max().copied()) else {
+            return None;
+        };
+        let sustained = state.sample_count == 3 && high < reserved;
+        if state.ram_limit >= state.ram_target || state.facts.pressure || state.pressure_trip || sustained || state.facts.available_bytes.is_none() {
+            return None;
+        }
+        let seen = state.ram_updates;
+        if low >= threshold {
+            state.apply_reports();
+            state.ram_limit = state.ram_target;
+            state.last_growth = state.last_ram_ms;
+            state.ram_updates = seen.wrapping_add(1);
+            self.rebalance(state);
+            return Some(seen);
+        }
+        if state.sample_count == 3 && high < threshold {
+            return None;
+        }
+        wait_until.is_none_or(|until| seen < until).then_some(seen)
+    }
+    pub fn wait_ram_update(&self, seen: u64, wake: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+        let mut state = self.0.state.lock().unwrap();
+        if state.ram_updates != seen { return false; }
+        if let Some(wake) = wake {
+            state.waiters.retain(|waiter| !matches!(waiter.kind, WaitKind::Ram(_)) || !Arc::ptr_eq(&waiter.wake, wake));
+            state.waiters.push(Waiter { kind: WaitKind::Ram(seen), wake: wake.clone() });
+        }
+        true
     }
     pub fn set_ram_override(&self, bytes: Option<u64>) {
         let facts = {
@@ -473,8 +515,10 @@ impl MemoryBudget {
         let mut state = self.0.state.lock().unwrap();
         if state.pressure_trip { return; }
         state.ram_limit = (state.ram_limit / 2).max(384 * MIB);
+        state.ram_target = state.ram_target.min(state.ram_limit);
         state.last_growth = Self::now_ms();
         state.pressure_trip = true;
+        state.ram_updates = state.ram_updates.wrapping_add(1);
         self.rebalance(state);
     }
     pub fn register_device(&self, facts: DeviceMemoryFacts) -> MemoryDevice {
@@ -669,10 +713,15 @@ impl State {
         }
         self.reservations.insert(id,reserved);
     }
-    fn settled(&self,waiter:&Waiter)->bool {
-        if !self.owners.contains_key(&waiter.owner) {return true;}
-        let limit=self.gpu_working_limit(waiter.owner);
-        limit<waiter.limit || waiter.gpu_bytes>self.gpu_ceiling(waiter.owner) || self.fits_working(waiter.owner,waiter.gpu_bytes)
+    fn settled(&self, waiter: &Waiter) -> bool {
+        match waiter.kind {
+            WaitKind::Ram(seen) => self.ram_updates != seen,
+            WaitKind::Working { owner, gpu_bytes, limit } => {
+                if !self.owners.contains_key(&owner) { return true; }
+                let now = self.gpu_working_limit(owner);
+                now < limit || gpu_bytes > self.gpu_ceiling(owner) || self.fits_working(owner, gpu_bytes)
+            }
+        }
     }
     fn sampled(&self,device:MemoryDevice,facts:DeviceMemoryFacts)->SampledDevice {
         let owned=self.owned_gpu(device);
@@ -1901,6 +1950,99 @@ mod tests {
         drop(pages);
         let elapsed=started.elapsed();
         assert!(elapsed.as_secs()<10,"admitting and releasing {PAGES} pages took {elapsed:?}");
+    }
+    #[test]
+    fn a_required_claim_releases_a_braked_limit_after_a_dip_while_optional_classes_and_pressure_keep_their_rules() {
+        let p43s = |avail: u64, free_commit: u64, pressure: bool| MemoryFacts {
+            total_bytes: Some(7939 * MIB), available_bytes: Some(avail),
+            process_limit_bytes: Some(9250 * MIB + free_commit), process_used_bytes: Some(9250 * MIB),
+            pressure, ..Default::default()
+        };
+        let braked = |dip_avail: u64, pinned_mib: u64| {
+            let budget = MemoryBudget::with_facts(p43s(3340 * MIB, 1557 * MIB, false));
+            let held = owner(&budget, MemoryClass::Pinned, None, 0, 0);
+            held.report(MemoryReport { ram_bytes: pinned_mib * MIB, pinned_ram_bytes: pinned_mib * MIB, ..Default::default() });
+            budget.update_ram(p43s(dip_avail, 253 * MIB, false), 11_341);
+            budget.update_ram(p43s(2750 * MIB, 1350 * MIB, false), 14_614);
+            (budget, held)
+        };
+
+        let budget = MemoryBudget::with_facts(p43s(3340 * MIB, 1557 * MIB, false));
+        let gpu = budget.register_device(DeviceMemoryFacts { budget_bytes: Some(3969 * MIB), unified: true, ..Default::default() });
+        let scene = owner(&budget, MemoryClass::Visible, Some(gpu), 0, 0);
+        let raster = budget.register_owner(MemoryOwnerKind::RasterPool, MemoryClass::Visible, Some(gpu));
+        let warm = owner(&budget, MemoryClass::Warm, None, 2 * GIB, 0);
+        scene.report(MemoryReport { gpu_bytes: 475 * MIB, pinned_gpu_bytes: 475 * MIB, demand_gpu_bytes: 475 * MIB, ..Default::default() });
+        raster.report(MemoryReport { gpu_bytes: 115 * MIB, pinned_gpu_bytes: 115 * MIB, demand_gpu_bytes: 115 * MIB, ..Default::default() });
+        budget.update_ram(p43s(2750 * MIB, 253 * MIB, false), 11_341);
+        raster.report(MemoryReport { gpu_bytes: 128 * MIB, pinned_gpu_bytes: 128 * MIB, demand_gpu_bytes: 128 * MIB, ..Default::default() });
+        budget.update_ram(p43s(2750 * MIB, 1350 * MIB, false), 14_614);
+        assert_eq!((budget.ram_limit_bytes(), warm.grant().ram_bytes), (843 * MIB, 240 * MIB));
+        assert!(raster.admit_working_through(128 * MIB + 259 * MIB, None).is_none());
+        let seen = budget.release_required_brake(None).expect("rule 1 raises braked limit");
+        assert!(!budget.wait_ram_update(seen, None));
+        assert_eq!(budget.ram_limit_bytes(), 1953 * MIB);
+        assert!(raster.admit_working_through(128 * MIB + 259 * MIB, None).is_some());
+
+        let (optional, _pinned) = braked(2750 * MIB, 590);
+        let opt_warm = owner(&optional, MemoryClass::Warm, None, 2 * GIB, 0);
+        assert_eq!(optional.ram_limit_bytes(), 843 * MIB);
+        optional.update_ram(p43s(2750 * MIB, 1350 * MIB, false), 16_341);
+        assert_eq!(optional.ram_limit_bytes(), 843 * MIB + (843 * MIB) / 10);
+        assert_eq!(opt_warm.grant().ram_bytes, optional.ram_limit_bytes() - 590 * MIB);
+
+        let (dip, _pinned) = braked(1100 * MIB, 590);
+        let seen0 = dip.release_required_brake(None).expect("rule 2 waits while dip is in 3 samples");
+        let until = seen0 + 3;
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wake: Arc<dyn Fn() + Send + Sync> = { let w = wakes.clone(); Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); }) };
+        assert!(dip.wait_ram_update(seen0, Some(&wake)));
+        assert_eq!(dip.ram_limit_bytes(), 843 * MIB);
+        dip.update_ram(p43s(2750 * MIB, 1350 * MIB, false), 15_614);
+        assert_eq!((wakes.load(Ordering::SeqCst), dip.wait_ram_update(seen0, Some(&wake))), (1, false));
+        let seen1 = dip.release_required_brake(Some(until)).expect("dip is still oldest of 3 samples");
+        assert!(dip.wait_ram_update(seen1, Some(&wake)));
+        dip.update_ram(p43s(2750 * MIB, 1350 * MIB, false), 16_614);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        let seen2 = dip.release_required_brake(Some(until)).expect("dip cleared on third sample");
+        assert!(!dip.wait_ram_update(seen2, None));
+        assert_eq!(dip.ram_limit_bytes(), 1940 * MIB);
+
+        let (osc, _pinned) = braked(1100 * MIB, 590);
+        let osc_until = osc.release_required_brake(None).unwrap() + 3;
+        for (i, avail) in [1100 * MIB, 2750 * MIB, 1100 * MIB].into_iter().enumerate() {
+            osc.update_ram(p43s(avail, 1350 * MIB, false), 15_000 + i as u64 * 1000);
+            assert_eq!(osc.release_required_brake(Some(osc_until)).is_some(), i < 2);
+        }
+
+        let steady_low = MemoryBudget::with_facts(p43s(1100 * MIB, 1557 * MIB, false));
+        let sl_pinned = owner(&steady_low, MemoryClass::Pinned, None, 0, 0);
+        sl_pinned.report(MemoryReport { ram_bytes: 900 * MIB, pinned_ram_bytes: 900 * MIB, ..Default::default() });
+        steady_low.update_ram(p43s(1100 * MIB, 0, false), 15_000);
+        steady_low.update_ram(p43s(1100 * MIB, 1557 * MIB, false), 16_000);
+        assert_eq!(steady_low.ram_limit_bytes(), 384 * MIB);
+        assert_eq!(steady_low.release_required_brake(None), None);
+
+        let (pressured, _pinned) = braked(2750 * MIB, 590);
+        pressured.update_ram(p43s(3340 * MIB, 1557 * MIB, true), 15_000);
+        assert_eq!(pressured.release_required_brake(None), None);
+
+        let (sustained, _pinned) = braked(900 * MIB, 900);
+        for t in [15_000, 16_000, 17_000] { sustained.update_ram(p43s(900 * MIB, 1557 * MIB, false), t); }
+        assert_eq!(sustained.release_required_brake(None), None);
+
+        let (oom, _pinned) = braked(1100 * MIB, 590);
+        let oom_seen = oom.release_required_brake(None).unwrap();
+        let oom_wakes = Arc::new(AtomicU64::new(0));
+        let oom_wake: Arc<dyn Fn() + Send + Sync> = { let w = oom_wakes.clone(); Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); }) };
+        assert!(oom.wait_ram_update(oom_seen, Some(&oom_wake)));
+        oom.out_of_memory();
+        assert_eq!((oom_wakes.load(Ordering::SeqCst), oom.release_required_brake(Some(oom_seen + 3))), (1, None));
+
+        let no_avail = MemoryBudget::with_facts(MemoryFacts { host_default_bytes: Some(2 * GIB), ..Default::default() });
+        no_avail.out_of_memory();
+        no_avail.update_ram(MemoryFacts { host_default_bytes: Some(2 * GIB), ..Default::default() }, 60_000);
+        assert_eq!(no_avail.release_required_brake(None), None);
     }
 }
 

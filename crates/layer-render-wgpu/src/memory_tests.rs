@@ -3403,3 +3403,155 @@ fn a_tablet_ellipse_at_fit_keeps_each_predicted_page_s_display_inputs() {
     let rebound: Vec<_> = frames.iter().enumerate().skip(3).filter(|(_, (gathers, entered))| gathers > entered).collect();
     assert!(rebound.is_empty(), "a page that stays in the prediction keeps its display inputs; (frame, (gathers, entered pages)): {rebound:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_during_red_finish() {
+    use layer_core::{DefaultBrushPreset, DeviceMemoryFacts, Point, default_brush};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    use layer_render::CanvasRenderer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let run = |avail_dip: bool, unbounded: bool| -> (u64, u64, Vec<String>, Option<Vec<u8>>) {
+        let extent = [3072u32, 3072];
+        let mut doc = layer_core::Document::new(
+            layer_core::PortableId::random(), extent[0], extent[1],
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let working = doc.scene().order()[0];
+        let target = doc.scene().source_target(working).unwrap();
+        (doc.working.occurrence, doc.working.target) = (Some(working), Some(target));
+
+        let facts_at = |avail: u64, free_commit: u64| MemoryFacts {
+            total_bytes: Some(7939 * MIB), available_bytes: Some(avail),
+            process_limit_bytes: Some(9250 * MIB + free_commit), process_used_bytes: Some(9250 * MIB),
+            override_bytes: unbounded.then_some(4096 * MIB), ..Default::default()
+        };
+        let budget = MemoryBudget::with_facts(facts_at(3340 * MIB, 1557 * MIB));
+        let mut gpu = renderer_in_budget(
+            doc.composition().color,
+            DeviceMemoryFacts { budget_bytes: Some(3969 * MIB), unified: true, ..Default::default() },
+            budget.clone(),
+        ).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wakes_in = wakes.clone();
+        gpu.set_preparation_wake(Arc::new(move || { wakes_in.fetch_add(1, Ordering::AcqRel); let _ = wake_tx.send(()); }));
+        let other = budget.register_owner(Kind::Other, MemoryClass::Pinned, Some(budget.snapshot().devices[0].device));
+
+        let mut red = default_brush(DefaultBrushPreset::Paintbrush);
+        red.stabilization.filter = layer_core::InputFilter::Ordered;
+        red.rendering.alpha_cutoff_mode = layer_core::AlphaCutoffMode::Hard;
+        (red.diameter, red.color_rgba_linear) = (512.0, [0.7, 0.2, 0.2, 1.0]);
+        let mut blue = red.clone();
+        (blue.diameter, blue.color_rgba_linear) = (1200.0, [0.15, 0.25, 0.8, 1.0]);
+
+        crate::test_support::start_up(&mut gpu, &doc, &red, false);
+        let view = layer_render::ViewState { width_px: 512, height_px: 512, document_to_surface: [1.0 / 6.0, 0.0, 0.0, 1.0 / 6.0, 0.0, 0.0] };
+        let inv = ViewTransform { revision: 0, surface_to_document: [6.0, 0.0, 0.0, 6.0, 0.0, 0.0] };
+        let (mut input, consumer) = input_queue(512);
+        let mut engine = CanvasEngine::new(gpu, doc, consumer, view, inv).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        engine.set_brush(red).unwrap();
+
+        let (mut clock, mut seq) = (1_000_000_000u64, 1u64);
+        for _ in 0..40 {
+            engine.backend_mut().poll_startup().unwrap();
+            engine.render_frame_at(clock).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            clock += 16_000_000;
+            if engine.backend().artwork_frame.is_some() && !engine.has_pending_document_edits() && engine.backend().next_frame() == layer_render::FrameDemand::Wait { break; }
+        }
+        engine.backend_mut().wait_idle().unwrap();
+        engine.backend().publish_memory();
+        budget.flush_reports();
+        let baseline_pinned = budget.snapshot().ram_pinned_bytes;
+
+        let mut push_stroke = |engine: &mut CanvasEngine<WgpuRasterizer>, points: &[[f32; 2]], clock: &mut u64| {
+            for (i, &[x, y]) in points.iter().enumerate() {
+                let phase = if i == 0 { PenPhase::Down } else if i + 1 == points.len() { PenPhase::Up } else { PenPhase::Move };
+                let ev = PenEvent {
+                    device_id: 1, sequence: seq, timestamp_ns: *clock, view_revision: 0, phase, tool: ToolKind::Pen,
+                    surface_position: Point { x, y }, pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                    tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+                };
+                engine.capture_queued_contact(ev);
+                input.push(ev).unwrap();
+                seq += 1;
+                *clock += 16_000_000;
+            }
+        };
+
+        let red_pts: Vec<[f32; 2]> = (0..10).map(|i| [140.0 + (i as f32 / 9.0) * 232.0, 256.0]).collect();
+        let blue_pts: Vec<[f32; 2]> = [85.0f32, 256.0, 427.0].iter().enumerate().flat_map(|(row, &y)| {
+            (0..8).map(move |i| { let t = i as f32 / 7.0; [if row % 2 == 0 { 85.0 + t * 342.0 } else { 427.0 - t * 342.0 }, y] })
+        }).collect();
+        push_stroke(&mut engine, &red_pts, &mut clock);
+
+        let (mut blue_queued, mut dipped, mut recovered_samples, mut ram_ms) = (false, false, 0u64, 1_000u64);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            clock += 16_000_000;
+            engine.render_frame_at(clock).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            if !blue_queued && (engine.backend().stamp.merge_pending() || engine.backend().settling.is_some()) {
+                blue_queued = true;
+                engine.set_brush(blue.clone()).unwrap();
+                push_stroke(&mut engine, &blue_pts, &mut clock);
+                if !unbounded {
+                    engine.backend().publish_memory();
+                    budget.flush_reports();
+                    budget.update_ram(facts_at(if avail_dip { 1100 * MIB } else { 2750 * MIB }, 0), ram_ms);
+                    budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
+                    ram_ms += 2_000;
+                    let braked = budget.ram_limit_bytes();
+                    assert!(braked < 650 * MIB, "the dip must brake ram_limit below recovery: {braked}");
+                    let held = braked.saturating_sub(baseline_pinned).saturating_sub(48 * MIB);
+                    other.report(MemoryReport { gpu_bytes: held, pinned_gpu_bytes: held, ..Default::default() });
+                    engine.backend_mut().refresh_memory_limits();
+                    dipped = true;
+                }
+            }
+            if dipped && avail_dip && matches!(engine.backend().lane_hold(), Some(crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Budget(_), _))) && engine.backend().lane_waits() && recovered_samples < 2 {
+                assert_eq!(engine.backend().next_frame(), layer_render::FrameDemand::Wait, "waiting on a budget sample must not poll");
+                let before = wakes.load(Ordering::Acquire);
+                budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms);
+                ram_ms += 1_000;
+                recovered_samples += 1;
+                assert!(wakes.load(Ordering::Acquire) > before, "a budget update must wake the waiting required claim");
+                continue;
+            }
+            if blue_queued && !engine.has_active_stroke() && !engine.has_pending_input() && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending() && !engine.backend().has_pending_submission()
+                && !engine.backend().stamp.merge_pending() && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+            {
+                break;
+            }
+            if engine.backend().next_frame() == layer_render::FrameDemand::Wait {
+                let _ = wake_rx.recv_timeout(std::time::Duration::from_millis(50));
+                while wake_rx.try_recv().is_ok() {}
+            }
+        }
+        engine.backend_mut().wait_idle().unwrap();
+        if !unbounded && avail_dip {
+            assert_eq!(recovered_samples, 2, "availability dip must wait for the two remaining budget samples before raising");
+        }
+        let failures = engine.take_stamp_failures();
+        let data = engine.document().target_raster(target).unwrap().wait_data().unwrap();
+        let center = data.tiles.get(&layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [6, 6] })
+            .map(|tile| tile.wait_backing().unwrap().decode_on_worker().unwrap());
+        (engine.metrics().stroke_memory_refusals, engine.document().revision, failures, center)
+    };
+
+    let (ref_refusals, ref_rev, ref_failures, ref_center) = run(false, true);
+    assert_eq!((ref_refusals, ref_rev), (0, 2));
+    assert!(ref_failures.is_empty(), "unbounded reference failures: {ref_failures:?}");
+    let ref_center = ref_center.expect("unbounded reference must paint the center tile");
+    for avail_dip in [false, true] {
+        let (refusals, rev, failures, center) = run(avail_dip, false);
+        assert_eq!(refusals, 0, "avail_dip={avail_dip}: waiting blue stroke must not be refused against the regrowth brake (rev={rev}, failures={failures:?})");
+        assert!(failures.is_empty(), "avail_dip={avail_dip}: unexpected stamp failures: {failures:?}");
+        assert_eq!(rev, 2, "avail_dip={avail_dip}: blue stroke must publish as revision 2");
+        assert_eq!(center.as_deref(), Some(ref_center.as_slice()), "avail_dip={avail_dip}: blue stroke pixels must match the unbounded reference");
+    }
+}

@@ -82,7 +82,7 @@ impl Demand {
 }
 
 #[derive(Default)]
-struct Lane {refused:Option<crate::residency::Blocked>,end:Option<crate::residency::Search>,wait:crate::frame_demand::UnitWait,owner:Option<(Option<StrokeId>,u64)>,claimant:Option<StrokeId>,generation:u64,wanted:u64,asked:bool,closing:Option<Close>,presented:Option<u64>,lent:u64,base:u64,lendable:u64}
+struct Lane {refused:Option<crate::residency::Blocked>,end:Option<crate::residency::Search>,wait:crate::frame_demand::UnitWait,brake_until:Option<u64>,owner:Option<(Option<StrokeId>,u64)>,claimant:Option<StrokeId>,generation:u64,wanted:u64,asked:bool,closing:Option<Close>,presented:Option<u64>,lent:u64,base:u64,lendable:u64}
 #[derive(Clone, Copy, Default)]
 pub(super) struct CloseFootprint { pub(super) capture: u64, pub(super) finalization: u64 }
 #[derive(Clone,Copy)]
@@ -446,14 +446,23 @@ impl WgpuRasterizer {
     fn hold_lane(&mut self,blocked:crate::residency::Blocked,allowance:crate::frame_demand::Allowance,trimmed:Option<crate::residency::Batch>)->crate::residency::Blocked {
         let batch=(allowance==crate::frame_demand::Allowance::Fresh).then(||crate::residency::Batch::joined(blocked.waiting().cloned().into_iter().chain(trimmed).chain(self.raster_backing_landed()).chain(self.device.transient_display.heap().retiring()))).flatten();
         let blocked=blocked.reclaiming(batch);
-        let wait=crate::frame_demand::UnitWait::refused(blocked.clone(),allowance);
-        let claimant=self.memory.lane.borrow().claimant;
+        let mut wait=crate::frame_demand::UnitWait::refused(blocked.clone(),allowance);
+        let (claimant,limit)={
+            let lane=self.memory.lane.borrow();
+            (lane.claimant,lane.owner.is_some_and(|(owner,_)|owner==lane.claimant).then_some(lane.brake_until).flatten())
+        };
+        let mut brake_until=limit;
+        if matches!(wait,crate::frame_demand::UnitWait::End(None))
+            && let Some(seen)=self.factory.memory_budget().release_required_brake(limit) {
+            brake_until=Some(limit.unwrap_or_else(||seen.saturating_add(3)));
+            wait=crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Budget(seen));
+        }
         if matches!(wait,crate::frame_demand::UnitWait::End(_)) && claimant.is_none() {self.end_lane_wait();return blocked;}
         let generation=self.memory.next_lane_generation();
         let mut lane=self.memory.lane.borrow_mut();
         if lane.end.is_none() {lane.end=Some(crate::residency::Search::open([]));}
         lane.owner=Some((claimant,generation));
-        (lane.refused,lane.wait)=(Some(blocked.clone()),wait);
+        (lane.refused,lane.wait,lane.brake_until)=(Some(blocked.clone()),wait,brake_until);
         drop(lane);self.memory.invalidate_limits();
         blocked
     }
@@ -486,9 +495,13 @@ impl WgpuRasterizer {
         wait.observe(self)
     }
     pub(crate) fn lane_waits(&self)->bool {matches!(self.lane_turn(),crate::frame_demand::Turn::Sleep(_))}
-    pub(crate) fn lane_hold(&self)->Option<crate::frame_demand::UnitWait> {self.lane_waits().then(||self.memory.lane.borrow().wait.clone())}
+    pub(crate) fn lane_hold(&self)->Option<crate::frame_demand::UnitWait> {
+        let wait=self.memory.lane.borrow().wait.clone();
+        (matches!(wait.observe(self),crate::frame_demand::Turn::Sleep(_))
+            || matches!(wait,crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Budget(_),_))).then_some(wait)
+    }
     fn end_lane_wait(&self) {
-        let (ended,end)={let mut lane=self.memory.lane.borrow_mut();lane.wanted=0;lane.wait=Default::default();lane.owner=None;(lane.refused.take().is_some(),lane.end.take())};
+        let (ended,end)={let mut lane=self.memory.lane.borrow_mut();lane.wanted=0;lane.wait=Default::default();lane.brake_until=None;lane.owner=None;(lane.refused.take().is_some(),lane.end.take())};
         drop(end);
         if !ended {return;}
         self.memory.next_lane_generation();

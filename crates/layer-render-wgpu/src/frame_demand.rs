@@ -144,15 +144,15 @@ impl Outstanding {
 pub(crate) enum Allowance { Fresh, Spent }
 
 #[derive(Clone)]
-pub(crate) enum Producer { Compile(Arc<compile::Needs>), RequestCompile(Arc<compile::Needs>), Texture(AssetId), Declaration(u64), Gpu(submission::Submission), Decode(Arc<[crate::object_image_mips::DecodeKey]>), DecodeProgress(u64,Option<crate::object_image_mips::DecodeWait>) }
+pub(crate) enum Producer { Compile(Arc<compile::Needs>), RequestCompile(Arc<compile::Needs>), Texture(AssetId), Declaration(u64), Gpu(submission::Submission), Decode(Arc<[crate::object_image_mips::DecodeKey]>), DecodeProgress(u64,Option<crate::object_image_mips::DecodeWait>), Budget(u64) }
 impl Producer {
     pub(crate) fn decode(r:&WgpuRasterizer)->Self {
         Self::DecodeProgress(r.preparation_progress(),r.moving_decode.as_ref().map(|(_,queue)|queue.wait_receipt()))
     }
     fn input(&self) -> Input {
-        match self { Self::Compile(_) | Self::RequestCompile(_) | Self::Texture(_) => Input::Compile, Self::Declaration(_) => Input::Name, Self::Gpu(_) => Input::Gpu, Self::Decode(_) | Self::DecodeProgress(..) => Input::Decode }
+        match self { Self::Compile(_) | Self::RequestCompile(_) | Self::Texture(_) => Input::Compile, Self::Declaration(_) => Input::Name, Self::Gpu(_) => Input::Gpu, Self::Decode(_) | Self::DecodeProgress(..) => Input::Decode, Self::Budget(_) => Input::Residency }
     }
-    fn pending(&self, r: &WgpuRasterizer) -> bool {
+    fn pending(&self, r: &WgpuRasterizer, wake: Option<&crate::residency::Wake>) -> bool {
         match self {
             Self::Compile(needs) | Self::RequestCompile(needs) => !needs.ready() && r.compilation.check().is_ok(),
             Self::Texture(id) => r.texture_pending(id),
@@ -165,6 +165,7 @@ impl Producer {
             Self::DecodeProgress(progress,receipt) => r.preparation_progress()==*progress
                 && receipt.as_ref().is_none_or(|receipt|r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.waits_on(receipt)))
                 && r.image_decode_waiting(),
+            Self::Budget(seen) => r.factory.memory_budget().wait_ram_update(*seen, wake),
         }
     }
 }
@@ -177,6 +178,7 @@ impl PartialEq for Producer {
             (Self::Gpu(first), Self::Gpu(second)) => first.same(second),
             (Self::Decode(first), Self::Decode(second)) => Arc::ptr_eq(first, second),
             (Self::DecodeProgress(first,queue), Self::DecodeProgress(second,other_queue)) => first==second && queue==other_queue,
+            (Self::Budget(first), Self::Budget(second)) => first == second,
             _ => false,
         }
     }
@@ -253,7 +255,7 @@ impl UnitWait {
             Self::Reclaim(need, _) if need.waiting().is_some_and(|batch| batch.pending_with(wake)) => Turn::Sleep(Input::Residency),
             Self::Reclaim(_, allowance) => Turn::Enter(*allowance),
             Self::Input(Producer::RequestCompile(needs), _) if needs.failed() => Turn::Deliver,
-            Self::Input(producer, _) if producer.pending(r) => Turn::Sleep(producer.input()),
+            Self::Input(producer, _) if producer.pending(r, wake) => Turn::Sleep(producer.input()),
             Self::Input(_, allowance) => Turn::Enter(*allowance),
             Self::Parked(need) => {
                 let releasable = wake.is_none_or(|wake| r.device.on_release(need, wake));
@@ -399,7 +401,7 @@ impl WgpuRasterizer {
             return self.fill_edges_preflight.as_ref().filter(|state| state.pending() && state.serves(fill)).map_or(Some(Outstanding::Runnable), |state| state.demand(self));
         }
         let (_, receipt) = self.fill_preview_shown.as_ref()?;
-        Producer::Gpu(receipt.clone()).pending(self).then_some(Outstanding::Blocked(Input::Gpu))
+        Producer::Gpu(receipt.clone()).pending(self, self.preparation_wake.as_ref()).then_some(Outstanding::Blocked(Input::Gpu))
     }
     pub(crate) fn fill_preview_in_flight(&self) -> bool {
         self.fill_preview_shown.as_ref().is_some_and(|(_, receipt)| receipt.pending())

@@ -1105,7 +1105,7 @@ impl WgpuRasterizer {
             let result=restore.targets.iter_mut().flatten().find(|target|!target.complete()).map_or(Ok(()),|target|target.advance(r,encoder,&mut restore.originals));
             r.restore_preflight=Some(restore);result
         })} else {Err(GpuRasterError::NotReady)};
-        let lane=self.lane_waits() || self.lane_exhausted();
+        let lane=self.lane_hold().is_some() || self.lane_exhausted();
         let restore=self.restore_preflight.as_mut().unwrap();
         if let Some(need)=restore.refused.clone().filter(|_|!lane) {
             restore.wait=if restore.cursor()==restore.footprint {UnitWait::refused(need,allowance)} else {
