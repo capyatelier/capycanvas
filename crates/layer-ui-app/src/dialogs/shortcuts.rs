@@ -89,7 +89,9 @@ fn groups(view: &PreferencesView) -> Vec<(&str, Vec<&ShortcutRow>)> {
     let page = &view.shortcut_page;
     let mut groups: Vec<(&str, Vec<&ShortcutRow>)> = Vec::new();
     for spec in view.shortcuts.iter().filter(|spec| spec.visible) {
-        let title = if page.category.is_some() && !page.filtering { spec.subgroup.as_str() } else { spec.group.as_str() };
+        let title = if page.category.is_some() && !page.filtering { spec.subgroup.as_str() } else {
+            page.categories.iter().find(|category| category.id == spec.group).map_or("", |category| &category.label)
+        };
         match groups.last_mut() {
             Some((last, rows)) if *last == title => rows.push(spec),
             _ => groups.push((title, vec![spec])),
@@ -985,6 +987,17 @@ mod tests {
         let back = m.view().navigation.back.clone().expect("the category page goes back");
         m.sync([preference(back)]);
         assert!(m.view().capture.is_none(), "keys no longer go to a hidden recorder");
+    }
+
+    #[test]
+    fn shortcut_search_headings_follow_the_language() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        assert!(m.session.set_localization(layer_ui::Localizer::shared(layer_ui::UiLanguage::German)));
+        m.sync([preference(PreferenceAction::SearchShortcuts { query: "ansicht vertikal".into() })]);
+        let (view, fields) = (m.view(), FormHost::default());
+        let form = page_form(&view, &fields);
+        let first = form.blocks.iter().position(|block| matches!(block, FormBlock::Setting(FormSetting { row: FormRow { id: D::Shortcut(..), .. }, .. }))).unwrap();
+        assert!(matches!(form.blocks[first - 1], FormBlock::Heading("Ansicht")));
     }
 
     #[test]
