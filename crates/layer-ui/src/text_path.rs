@@ -125,7 +125,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(Track { curve: self.measured_curve(&frame)?, frame, plane, cut })
     }
     fn text_track(&self) -> Option<Track> {
-        if self.letters.open() || self.text_shape.is_some() || self.text_paths.choosing.is_some() { return None; }
+        if self.text_paths.choosing.is_some() || !self.vector_selection_idle() { return None; }
         if self.typing.open() {
             let (frame, plane, cut) = self.typing_path()?;
             return self.track(frame, plane, cut);
@@ -341,7 +341,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let middle = beside(bracket.top, &[(out, 2. * PLUS_PT * unit)]);
                 append_cut_plus(segments, place, middle, up, out, unit);
             }
-            append_handle_marker(segments, place(bracket.grip), false);
+            if self.typing.open() || self.vector_paths_editable() {
+                append_handle_marker(segments, place(bracket.grip), false);
+            }
         }
     }
 }

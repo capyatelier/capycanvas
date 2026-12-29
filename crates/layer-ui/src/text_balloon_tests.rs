@@ -3371,3 +3371,342 @@ fn cut_words_plus_shows_inside_edge_clear_of_handles_for_every_text_kind() {
     text(&mut cs, TextAction::Edit);
     inspect(&cs, "open curve text", 1);
 }
+
+#[test]
+fn moving_balloons_and_texts_hides_handles_like_plain_shapes() {
+    struct OverlayState {
+        dashed: Vec<([f32; 2], [f32; 2])>,
+        solid: Vec<([f32; 2], [f32; 2])>,
+        handles: Vec<[f32; 2]>,
+        active: usize,
+    }
+    let snapshot = |s: &UiSession<Recorder>| -> OverlayState {
+        let mut segs = Vec::new();
+        s.append_layer_overlay(&mut segs);
+        let (mut dashed, mut solid, mut handles, mut active) = (Vec::new(), Vec::new(), Vec::new(), 0);
+        for seg in segs {
+            if seg.marker == 0.0 {
+                dashed.push((seg.from, seg.to));
+            } else if seg.marker == 1.0 {
+                solid.push((seg.from, seg.to));
+            } else if seg.marker == 2.0 || seg.marker == 5.0 {
+                handles.push([(seg.from[0] + seg.to[0]) * 0.5, (seg.from[1] + seg.to[1]) * 0.5]);
+                if seg.marker == 5.0 { active += 1; }
+            }
+        }
+        OverlayState { dashed, solid, handles, active }
+    };
+    let bounds_of = |lines: &[([f32; 2], [f32; 2])]| -> [f32; 4] {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(a, b) in lines {
+            for [x, y] in [a, b] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        [x0, y0, x1, y1]
+    };
+    let to_logical = |s: &UiSession<Recorder>, doc: [f64; 2]| -> [f32; 2] {
+        s.document_to_logical()(Point { x: doc[0] as f32, y: doc[1] as f32 })
+    };
+    let logical_delta = |s: &UiSession<Recorder>, from: [f64; 2], to: [f64; 2]| -> [f32; 2] {
+        let (a, b) = (to_logical(s, from), to_logical(s, to));
+        [b[0] - a[0], b[1] - a[1]]
+    };
+    let send_pen = |s: &mut UiSession<Recorder>, at: u64, phase: PenPhase, doc: [f64; 2]| {
+        let mut e = event(s, at, phase, 0.5);
+        e.surface_position = surface_at(s, doc);
+        e.tool = layer_engine::ToolKind::Mouse;
+        s.pen(e);
+        s.frame(at * 10_000_000, at * 10_000_000).unwrap();
+    };
+    let send_key = |s: &mut UiSession<Recorder>, key_name: &str, pressed: bool, repeat: bool| {
+        s.input(UiInput::Key {
+            latin: None,
+            key: key_name.into(),
+            pressed,
+            repeat,
+            modifiers: Modifiers::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+    };
+    let same_handles = |a: &[[f32; 2]], b: &[[f32; 2]], [dx, dy]: [f32; 2], label: &str| {
+        assert_eq!(a.len(), b.len(), "{label}: handle count {} vs {}", a.len(), b.len());
+        let mut sa: Vec<[f32; 2]> = a.iter().map(|&[x, y]| [x + dx, y + dy]).collect();
+        let mut sb = b.to_vec();
+        let cmp = |p: &[f32; 2], q: &[f32; 2]| p[0].total_cmp(&q[0]).then_with(|| p[1].total_cmp(&q[1]));
+        sa.sort_by(cmp);
+        sb.sort_by(cmp);
+        for (p, q) in sa.iter().zip(&sb) {
+            assert!((p[0] - q[0]).hypot(p[1] - q[1]) <= 2.0, "{label}: handle mismatch expected {p:?}, got {q:?}");
+        }
+    };
+    let check_move_drag = |s: &mut UiSession<Recorder>, clock: &mut u64, label: &str, from: [f64; 2], to: [f64; 2], expected_handles: usize| {
+        let before = snapshot(s);
+        let [dx, dy] = logical_delta(s, from, to);
+        let before_frame = s.vector_frame().unwrap();
+        let frame_before = bounds_of(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|p| {
+            let q = before_frame.unit.map(p);
+            (to_logical(s, q), to_logical(s, q))
+        }));
+        assert_eq!(before.handles.len(), expected_handles, "{label}: before handles");
+        let before_doc = s.engine.document().clone();
+        let before_undo = s.engine.undo_len();
+        let mid = [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])];
+
+        *clock += 10;
+        send_pen(s, *clock, PenPhase::Down, from);
+        send_pen(s, *clock + 1, PenPhase::Move, mid);
+        send_pen(s, *clock + 2, PenPhase::Move, to);
+        let during_esc = snapshot(s);
+        assert!(during_esc.handles.is_empty(), "{label} (esc): handles must hide while moving, got {}", during_esc.handles.len());
+        assert!(during_esc.solid.is_empty(), "{label} (esc): solid overlays must hide while moving, got {}", during_esc.solid.len());
+        assert_eq!(during_esc.dashed.len(), 4, "{label} (esc): only one dashed frame while moving");
+        let moved_b = bounds_of(&during_esc.dashed);
+        assert!(
+            ((moved_b[0] - frame_before[0]) - dx).abs() <= 2.0
+                && ((moved_b[1] - frame_before[1]) - dy).abs() <= 2.0
+                && ((moved_b[2] - frame_before[2]) - dx).abs() <= 2.0
+                && ((moved_b[3] - frame_before[3]) - dy).abs() <= 2.0,
+            "{label} (esc): moving dashed frame {moved_b:?} vs expected shift ({dx},{dy}) from {frame_before:?}"
+        );
+        send_key(s, "escape", true, false);
+        send_key(s, "escape", false, false);
+        let after_esc = snapshot(s);
+        same_handles(&before.handles, &after_esc.handles, [0., 0.], &format!("{label} after escape"));
+        assert_eq!(s.engine.undo_len(), before_undo, "{label}: escape adds no undo");
+        assert!(s.engine.document().artwork == before_doc.artwork, "{label}: escape leaves artwork intact");
+
+        *clock += 20;
+        send_pen(s, *clock, PenPhase::Down, from);
+        send_pen(s, *clock + 1, PenPhase::Move, mid);
+        send_pen(s, *clock + 2, PenPhase::Move, to);
+        let during_up = snapshot(s);
+        assert!(during_up.handles.is_empty(), "{label} (up): handles must hide while moving");
+        assert!(during_up.solid.is_empty(), "{label} (up): solid overlays must hide while moving");
+        assert_eq!(during_up.dashed.len(), 4, "{label} (up): only one dashed frame while moving");
+        send_pen(s, *clock + 3, PenPhase::Up, to);
+        lay_out(s);
+        let after_up = snapshot(s);
+        same_handles(&before.handles, &after_up.handles, [dx, dy], &format!("{label} after release"));
+        assert_eq!(s.engine.undo_len(), before_undo + 1, "{label}: release commits one step");
+    };
+
+    let (mut s, layer, [b1, b2]) = balloons_on_one_layer();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let shape_id = add_path_on_layer(&mut s, layer, closed_rect_subpath([200. - ox, 900. - oy, 180., 140.]));
+    let mut clock = 100u64;
+
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, [shape_id].into()).unwrap();
+    check_move_drag(&mut s, &mut clock, "plain shape / Move", [200., 935.], [300., 995.], 9);
+    invoke(&mut s, CommandId::Undo);
+
+    s.select_vector_items(layer, [b1].into()).unwrap();
+    check_move_drag(&mut s, &mut clock, "one balloon / Move", [600., 600.], [720., 680.], 10);
+    invoke(&mut s, CommandId::Undo);
+
+    invoke(&mut s, CommandId::Balloon);
+    invoke(&mut s, CommandId::ScaleRotate);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+    s.select_vector_items(layer, [b1].into()).unwrap();
+    check_move_drag(&mut s, &mut clock, "one balloon / Transform", [600., 600.], [700., 660.], 10);
+    invoke(&mut s, CommandId::Undo);
+
+    invoke(&mut s, CommandId::Balloon);
+    assert!(snapshot(&s).handles.is_empty() && snapshot(&s).dashed.is_empty(), "one balloon / Balloon tool idle shows no move handles");
+    let before_draw_count = balloon_paths(&s).len();
+    clock += 10;
+    send_pen(&mut s, clock, PenPhase::Down, [1100., 1100.]);
+    send_pen(&mut s, clock + 1, PenPhase::Move, [1260., 1200.]);
+    let during_draw = snapshot(&s);
+    assert!(during_draw.handles.is_empty() && !during_draw.dashed.is_empty(), "Balloon tool draw shows outline without handles");
+    send_key(&mut s, "escape", true, false);
+    send_key(&mut s, "escape", false, false);
+    assert!(snapshot(&s).dashed.is_empty() && balloon_paths(&s).len() == before_draw_count, "Balloon tool Escape cancels draw");
+    clock += 10;
+    send_pen(&mut s, clock, PenPhase::Down, [1100., 1100.]);
+    send_pen(&mut s, clock + 1, PenPhase::Move, [1260., 1200.]);
+    send_pen(&mut s, clock + 2, PenPhase::Up, [1260., 1200.]);
+    lay_out(&mut s);
+    assert_eq!(balloon_paths(&s).len(), before_draw_count + 1);
+    text(&mut s, TextAction::Done);
+    invoke(&mut s, CommandId::Undo);
+
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, [b1, shape_id].into()).unwrap();
+    check_move_drag(&mut s, &mut clock, "balloon + plain shape / Move", [600., 600.], [680., 640.], 9);
+    invoke(&mut s, CommandId::Undo);
+
+    s.select_vector_items(layer, [b1, b2].into()).unwrap();
+    check_move_drag(&mut s, &mut clock, "two balloons / Move", [600., 600.], [690., 650.], 9);
+    invoke(&mut s, CommandId::Undo);
+
+    s.select_vector_items(layer, [b1, shape_id].into()).unwrap();
+    invoke(&mut s, CommandId::GroupObjects);
+    let group_id = *s.selected_vector_items().unwrap().items.iter().next().unwrap();
+    check_move_drag(&mut s, &mut clock, "balloon group / Move", [600., 600.], [670., 630.], 9);
+    invoke(&mut s, CommandId::Undo);
+    s.select_vector_items(layer, [group_id].into()).unwrap();
+    invoke(&mut s, CommandId::EditPoints);
+    s.select_vector_items(layer, [b1].into()).unwrap();
+    check_move_drag(&mut s, &mut clock, "balloon inside entered group / Move", [600., 600.], [670., 630.], 10);
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Undo);
+
+    s.select_vector_items(layer, [b1].into()).unwrap();
+    let before_nudge = snapshot(&s);
+    let nudge_undo = s.engine.undo_len();
+    let nudge_doc = s.engine.document().clone();
+    let step_dx = logical_delta(&s, [0., 0.], [1., 0.])[0];
+    let mut prev_x = None::<f32>;
+    for step in 1..=5 {
+        send_key(&mut s, "arrowright", true, step > 1);
+        let snap = snapshot(&s);
+        assert!(snap.handles.is_empty(), "arrow nudge step {step}: handles must stay hidden without flicker");
+        assert!(snap.solid.is_empty(), "arrow nudge step {step}: solid overlays must stay hidden");
+        assert_eq!(snap.dashed.len(), 4, "arrow nudge step {step}: single moving dashed frame");
+        let bx = bounds_of(&snap.dashed)[0];
+        if let Some(px) = prev_x {
+            assert!(((bx - px) - step_dx).abs() <= 0.5, "arrow nudge step {step}: frame advances monotonically ({px} -> {bx})");
+        }
+        prev_x = Some(bx);
+    }
+    send_key(&mut s, "escape", true, false);
+    send_key(&mut s, "escape", false, false);
+    send_key(&mut s, "arrowright", false, false);
+    same_handles(&before_nudge.handles, &snapshot(&s).handles, [0., 0.], "arrow nudge after escape");
+    assert_eq!(s.engine.undo_len(), nudge_undo);
+    assert!(s.engine.document().artwork == nudge_doc.artwork);
+    for step in 1..=5 {
+        send_key(&mut s, "arrowright", true, step > 1);
+        assert!(snapshot(&s).handles.is_empty(), "arrow nudge commit step {step}: handles hidden");
+    }
+    send_key(&mut s, "arrowright", false, false);
+    same_handles(&before_nudge.handles, &snapshot(&s).handles, [step_dx * 5.0, 0.], "arrow nudge after release");
+    assert_eq!(s.engine.undo_len(), nudge_undo + 1);
+    invoke(&mut s, CommandId::Undo);
+
+    s.select_vector_items(layer, [b1].into()).unwrap();
+    let (_, _, b_path, b_to_canvas) = s.selected_single_balloon().unwrap();
+    let b_handles = super::text_balloon::balloon_handles(&b_path, 1, b_to_canvas);
+    for (tag, kind, shift) in [
+        ("corner", super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 1] }, [45.0, 35.0]),
+        ("side", super::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] }, [45.0, 0.0]),
+        ("tail", super::text_balloon::BalloonHandleKind::TailTip { tail_key: b_path.balloon.as_ref().unwrap().tails[0].key }, [45.0, 35.0]),
+    ] {
+        let start = b_handles.iter().find(|h| h.kind == kind).unwrap().canvas_point;
+        let dest = [start[0] + shift[0], start[1] + shift[1]];
+        let before_h = snapshot(&s);
+        clock += 20;
+        send_pen(&mut s, clock, PenPhase::Down, start);
+        send_pen(&mut s, clock + 1, PenPhase::Move, dest);
+        lay_out(&mut s);
+        let during_h = snapshot(&s);
+        assert_eq!((during_h.handles.len(), during_h.active), (10, 1), "balloon {tag} handle drag keeps handles visible with active handle");
+        assert!(during_h.handles.iter().any(|&p| (p[0] - to_logical(&s, dest)[0]).hypot(p[1] - to_logical(&s, dest)[1]) <= 3.0), "balloon {tag} handle follows pen");
+        send_key(&mut s, "escape", true, false);
+        send_key(&mut s, "escape", false, false);
+        lay_out(&mut s);
+        same_handles(&before_h.handles, &snapshot(&s).handles, [0., 0.], &format!("balloon {tag} handle after escape"));
+    }
+
+    let mut ts = typing_session_sized(1600, 1200);
+    invoke(&mut ts, CommandId::Text);
+    drag_text(&mut ts, 10, layer_engine::ToolKind::Mouse, &[[300., 300.], [440., 340.]]);
+    write(&mut ts, "Text alone test with enough words to overflow the fixed box height");
+    text(&mut ts, TextAction::Done);
+    let (tlayer, tid, ..) = saved_texts(&ts).remove(0);
+    let (tstory, tplace) = {
+        let obj = ts.engine.document().scene().vector_layer(tlayer).unwrap();
+        let item = obj.text_item(tid).unwrap();
+        let TextState::Editable { story, .. } = item.state() else { panic!() };
+        ((**story).clone(), item.placement)
+    };
+    let fixed_frame = Arc::new(layer_core::authored::text::Frame {
+        kind: layer_core::authored::text::FrameKind::Box,
+        size: Some([140., 40.]),
+        sizing: Some(layer_core::authored::text::BoxSizing::Fixed),
+        ..layer_core::authored::text::Frame::point()
+    });
+    ts.queue_text_edit((tlayer, tid), tstory, fixed_frame, tplace, super::text_layout_queue::TextEditMode::Commit, false).unwrap();
+    lay_out(&mut ts);
+    invoke(&mut ts, CommandId::Move);
+    ts.select_vector_items(tlayer, [tid].into()).unwrap();
+    assert_eq!(snapshot(&ts).solid.len(), 3, "overflowing text alone shows rotate stem and cut-off plus when idle");
+    let mut tclock = 100u64;
+    let tc = ts.vector_frame().unwrap().pivot;
+    check_move_drag(&mut ts, &mut tclock, "text alone / Move", tc, [tc[0] + 90., tc[1] + 60.], 9);
+    assert_eq!(snapshot(&ts).solid.len(), 3, "cut-off plus returns after release");
+    invoke(&mut ts, CommandId::Undo);
+    invoke(&mut ts, CommandId::Text);
+    assert!(snapshot(&ts).handles.is_empty() && snapshot(&ts).dashed.is_empty(), "text alone / Text tool closed shows no handles");
+    text(&mut ts, TextAction::Edit);
+    let open_before = snapshot(&ts);
+    let open_b = bounds_of(&open_before.dashed);
+    let to_doc = |p: [f32; 2]| {
+        let sc = ts.surface_scale();
+        let d = ts.state.camera.input_transform().map(Point { x: p[0] * sc, y: p[1] * sc });
+        [f64::from(d.x), f64::from(d.y)]
+    };
+    let border_start = to_doc([(open_b[0] + open_b[2]) * 0.5, open_b[1] - 3.0]);
+    let border_end = [border_start[0] + 80., border_start[1] + 50.];
+    let [bdx, bdy] = logical_delta(&ts, border_start, border_end);
+    tclock += 20;
+    send_pen(&mut ts, tclock, PenPhase::Down, border_start);
+    send_pen(&mut ts, tclock + 1, PenPhase::Move, border_end);
+    let open_during = snapshot(&ts);
+    let moved_open_b = bounds_of(&open_during.dashed);
+    assert!(((moved_open_b[0] - open_b[0]) - bdx).abs() <= 2.0 && ((moved_open_b[1] - open_b[1]) - bdy).abs() <= 2.0, "text alone / Text tool border drag moves frame");
+    same_handles(&open_before.handles, &open_during.handles, [bdx, bdy], "text alone / Text tool border drag moves handles along");
+    send_pen(&mut ts, tclock + 2, PenPhase::Up, border_end);
+    lay_out(&mut ts);
+    text(&mut ts, TextAction::Done);
+
+    let mut cs = typing_session_sized(1600, 1200);
+    invoke(&mut cs, CommandId::NewVectorLayer);
+    let clayer = cs.engine.document().working.occurrence.unwrap();
+    let [cox, coy] = cs.engine.document().scene().occurrence_offset64(clayer);
+    add_path_on_layer(&mut cs, clayer, Subpath::new(&[Anchor::corner([260. - cox, 400. - coy]), Anchor::corner([900. - cox, 400. - coy])], false));
+    invoke(&mut cs, CommandId::Text);
+    click_text(&mut cs, 10, [260., 401.]);
+    write(&mut cs, "Curve");
+    text(&mut cs, TextAction::Done);
+    let (clayer, cid, ..) = saved_texts(&cs).remove(0);
+    invoke(&mut cs, CommandId::Move);
+    cs.select_vector_items(clayer, [cid].into()).unwrap();
+    let mut cclock = 100u64;
+    let cc = cs.vector_frame().unwrap().pivot;
+    assert!(snapshot(&cs).dashed.len() > 4, "text on curve idle shows dashed curve alongside selection frame");
+    check_move_drag(&mut cs, &mut cclock, "text on curve / Move", cc, [cc[0] + 100., cc[1] + 70.], 11);
+    invoke(&mut cs, CommandId::Undo);
+    invoke(&mut cs, CommandId::Text);
+    assert!(snapshot(&cs).handles.is_empty() && snapshot(&cs).dashed.is_empty(), "text on curve / Text tool closed shows no handles");
+    text(&mut cs, TextAction::Edit);
+    let curve_open_before = snapshot(&cs);
+    assert_eq!(curve_open_before.handles.len(), 2, "text on curve / Text tool open shows two bracket handles");
+    let vb = cs.vector_items_bounds(clayer, &[cid].into()).unwrap();
+    let c_start = (-40..80)
+        .map(|dy| [f64::from(vb[0]) + 40.0, f64::from(vb[1]) - f64::from(dy)])
+        .find(|&cand| {
+            let mut h = event(&cs, cclock, PenPhase::Hover, 0.0);
+            h.surface_position = surface_at(&cs, cand);
+            cs.cursor_input(Some(h));
+            cs.text_cursor() == Some(CanvasSystemCursor::Grab)
+        })
+        .expect("border grab point above curve text");
+    cs.cursor_input(None);
+    let c_end = [c_start[0] + 70., c_start[1] + 55.];
+    let [cdx, cdy] = logical_delta(&cs, c_start, c_end);
+    cclock += 20;
+    send_pen(&mut cs, cclock, PenPhase::Down, c_start);
+    send_pen(&mut cs, cclock + 1, PenPhase::Move, c_end);
+    let curve_open_during = snapshot(&cs);
+    same_handles(&curve_open_before.handles, &curve_open_during.handles, [cdx, cdy], "text on curve / Text tool border drag moves bracket handles along");
+    send_pen(&mut cs, cclock + 2, PenPhase::Up, c_end);
+    lay_out(&mut cs);
+    text(&mut cs, TextAction::Done);
+}

@@ -1412,7 +1412,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn cancel_balloon_handle_drag(&mut self) -> bool {
-        let Some(drag) = self.balloons.handle_drag.take() else { return false };
+        let drew = self.balloons.draw.take().is_some();
+        let Some(drag) = self.balloons.handle_drag.take() else {
+            if drew { self.layer_interaction.changed = true; }
+            return drew;
+        };
         self.cancel_pending_text_edit();
         if let Ok(restore) = self.engine.document().vector_object_edit(drag.layer, drag.original_object) {
             let _ = self.engine.preview_edit(restore);
@@ -2210,6 +2214,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return;
         }
+        if !self.vector_selection_idle() { return; }
         self.append_area_cut_plus(segments);
         let Some((layer, path_id, path, to_canvas)) = self.selected_single_balloon() else {
             return;
@@ -2227,9 +2232,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 dist += (b[0] - a[0]).hypot(b[1] - a[1]);
             }
         }
-        for handle in balloon_handles(&path, body_key, to_canvas) {
-            let active = self.balloons.handle_drag.as_ref().is_some_and(|d| d.handle == handle.kind);
-            append_handle_marker(segments, place(handle.canvas_point), active);
+        if self.vector_paths_editable() {
+            for handle in balloon_handles(&path, body_key, to_canvas) {
+                let active = self.balloons.handle_drag.as_ref().is_some_and(|d| d.handle == handle.kind);
+                append_handle_marker(segments, place(handle.canvas_point), active);
+            }
         }
     }
 

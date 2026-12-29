@@ -598,7 +598,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !pressed { return if held.as_deref() == Some(key) { self.finish_vector_move(None).map(|()| true) } else { Ok(false) }; }
         if allowed && key == "escape" && (self.cancel_text_path_choice() || self.cancel_balloon_pick()) { self.refresh_tools(); return Ok(true); }
         if allowed && key == "escape" && held.is_some() { return Ok(self.cancel_vector_move()); }
-        if allowed && !modifiers.command && !modifiers.alt && !modifiers.shift && self.vector_moves.gesture.is_none() && self.editing_vector_layer().is_some() {
+        if allowed && !modifiers.command && !modifiers.alt && !modifiers.shift && self.vector_moves.gesture.is_none() && !self.balloons.dragging() && self.editing_vector_layer().is_some() {
             if key == "escape" && self.layer_interaction.tool == LayerCanvasTool::EditPoints {
                 return self.object_tool(LayerCanvasTool::Move).map(|()| true);
             }
@@ -1136,6 +1136,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
     }
+    pub(super) fn vector_selection_idle(&self) -> bool {
+        !self.letters.open()
+            && self.text_shape.is_none()
+            && !matches!(self.vector_moves.gesture, Some(Gesture::Drag { .. } | Gesture::Transform { .. } | Gesture::Marquee { .. }))
+    }
     pub(super) fn append_vector_move_overlay(&self, segments: &mut Vec<CursorSegment>) {
         let Some(layer) = self.vector_move_layer() else { return };
         let map = self.document_to_logical();
@@ -1160,11 +1165,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.append_hovered_vector_path(layer, segments);
             }
         }
-        let (frame, idle) = match &self.vector_moves.gesture {
-            Some(Gesture::Transform { frame, delta, .. }) => (delta.map_or(*frame, |delta| frame.moved(delta)), false),
-            Some(Gesture::Drag { offset, .. }) => match self.vector_frame() { Some(frame) => (frame.moved(translation(*offset)), false), None => return },
+        let idle = self.vector_selection_idle();
+        let frame = match &self.vector_moves.gesture {
+            Some(Gesture::Transform { frame, delta, .. }) => delta.map_or(*frame, |delta| frame.moved(delta)),
+            Some(Gesture::Drag { offset, .. }) => match self.vector_frame() { Some(frame) => frame.moved(translation(*offset)), None => return },
             _ if self.selected_single_balloon().is_some() => return,
-            _ => match self.vector_frame() { Some(frame) => (frame, true), None => return },
+            _ => match self.vector_frame() { Some(frame) => frame, None => return },
         };
         let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|p| { let [x, y] = frame.unit.map(p); point(x, y) });
         for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 0., scale: 1. }); }
