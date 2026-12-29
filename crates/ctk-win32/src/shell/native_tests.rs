@@ -6,18 +6,6 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, CWPSTRUCT, GetCursor, GetWindowThreadProcessId,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_NULL};
 
-unsafe extern "system" fn observe_cursor(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let msg = unsafe { &*(l.0 as *const CWPSTRUCT) };
-        if msg.message == WM_NULL && msg.wParam.0 == CURSOR_QUERY {
-            OBSERVED_CURSOR.store(unsafe { GetCursor() }.0 as usize, Ordering::SeqCst);
-        }
-    }
-    unsafe { CallNextHookEx(None, code, w, l) }
-}
-const CURSOR_QUERY: usize = 0x4354_4b43;
-static OBSERVED_CURSOR: AtomicUsize = AtomicUsize::new(usize::MAX);
-
 type ShellStep = Option<Box<dyn FnOnce(&RefCell<ShellState>, HWND) + Send>>;
 const SHELL_STEP: usize = 0x4354_4b53;
 
@@ -76,6 +64,15 @@ impl NativeWindow {
     fn message(&self, msg: u32, w: usize, l: isize) {
         unsafe { SendMessageW(self.hwnd(), msg, Some(WPARAM(w)), Some(LPARAM(l))); }
     }
+    fn uninterrupted(&self, batch: &[(u32, usize, isize)]) -> HCURSOR {
+        let (sent, cursor) = mpsc::channel();
+        let batch = batch.to_vec();
+        self.on_shell(move |_, hwnd| {
+            for (msg, w, l) in batch { unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))); } }
+            sent.send(unsafe { GetCursor() }.0 as usize).unwrap();
+        });
+        HCURSOR(cursor.recv().unwrap() as _)
+    }
     fn command(&self, cmd: ShellCmd) {
         self.ready.shell.send(cmd);
         self.message(WM_APP_SHELL_CMD, 0, 0);
@@ -92,16 +89,7 @@ impl NativeWindow {
     fn extent(&self) -> [u32; 2] {
         SurfaceConfigure::from_layout(&self.shared.shell.layout.load(), 1, false, 0).physical_extent()
     }
-    fn cursor(&self) -> HCURSOR {
-        let owner = unsafe { GetWindowThreadProcessId(self.hwnd(), None) };
-        let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, Some(observe_cursor), None, owner) }.unwrap();
-        OBSERVED_CURSOR.store(usize::MAX, Ordering::SeqCst);
-        self.message(WM_NULL, CURSOR_QUERY, 0);
-        unsafe { UnhookWindowsHookEx(hook) }.unwrap();
-        let handle = OBSERVED_CURSOR.load(Ordering::SeqCst);
-        assert_ne!(handle, usize::MAX, "owning Win32 thread did not observe the native cursor");
-        HCURSOR(handle as _)
-    }
+    fn cursor(&self) -> HCURSOR { self.uninterrupted(&[]) }
 }
 
 impl Drop for NativeWindow {
@@ -151,9 +139,7 @@ fn in_window_menu_routes_window_presses_and_nonmodal_panel_preserves_parent_capt
         consume_outside: false,
     });
     window.shared.ui.publish_presented_hits(19, regions.clone());
-    window.message(WM_LBUTTONDOWN, 1, point(100., 100.));
-    window.message(WM_MOUSEMOVE, 1, point(240., 120.));
-    window.message(WM_LBUTTONUP, 0, point(240., 120.));
+    window.uninterrupted(&[(WM_LBUTTONDOWN, 1, point(100., 100.)), (WM_MOUSEMOVE, 1, point(240., 120.)), (WM_LBUTTONUP, 0, point(240., 120.))]);
     let mut packets = Vec::new();
     for message in window.ui.try_iter() {
         match message {
@@ -193,8 +179,8 @@ fn captured_client_reentry_applies_the_current_native_cursor_without_setcursor()
     window.message(WM_LBUTTONDOWN, 1, 20 | (20 << 16));
     window.message(WM_MOUSELEAVE, 0, 0);
     window.command(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Text)));
-    window.message(WM_MOUSEMOVE, 1, 30 | (30 << 16));
-    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap());
+    let cursor = window.uninterrupted(&[(WM_MOUSEMOVE, 1, 30 | (30 << 16))]);
+    assert_eq!(cursor, unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap());
     window.message(WM_LBUTTONUP, 0, 30 | (30 << 16));
 }
 
@@ -447,8 +433,8 @@ fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_sc
 fn pen_hover_from_the_resize_edge_into_the_client_applies_the_requested_cursor() {
     let window = NativeWindow::new("ctk.test.pen-edge-cursor");
     let pen = Some(ctk::CursorDevice::Pen(7));
-    window.message(WM_SETCURSOR, window.hwnd().0 as usize, HTTOP as isize | ((WM_MOUSEMOVE as isize) << 16));
-    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_SIZENS) }.unwrap(), "the top band shows the resize shape");
+    let edge = window.uninterrupted(&[(WM_SETCURSOR, window.hwnd().0 as usize, HTTOP as isize | ((WM_MOUSEMOVE as isize) << 16))]);
+    assert_eq!(edge, unsafe { LoadCursorW(None, IDC_SIZENS) }.unwrap(), "the top band shows the resize shape");
     window.command(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Hidden)));
     window.on_shell(move |cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE, pen));
     assert!(window.cursor().is_invalid(), "a client pen hover applies the canvas cursor without WM_SETCURSOR");
@@ -456,8 +442,8 @@ fn pen_hover_from_the_resize_edge_into_the_client_applies_the_requested_cursor()
     let mut decision = ctk::CursorDecision::uniform(CursorIcon::Hidden);
     decision.devices[0] = Some((ctk::CursorDevice::Pointer, CursorIcon::Text));
     window.command(ShellCmd::SetCursor(decision));
-    window.message(WM_MOUSEMOVE, 0, 30 | (30 << 16));
-    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap(), "the mouse shows its own decision");
+    let cursor = window.uninterrupted(&[(WM_MOUSEMOVE, 0, 30 | (30 << 16))]);
+    assert_eq!(cursor, unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap(), "the mouse shows its own decision");
     window.on_shell(move |cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE, pen));
     assert!(window.cursor().is_invalid(), "the pen shows its own decision");
 }
