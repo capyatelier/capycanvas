@@ -1341,17 +1341,11 @@ fn refused_outline_map_tile_ends_as_done_and_frees_buffers() {
     r.scene_tiers.display.set_limit(used, 0);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    for _ in 0..400 {
+    while !r.outline_map_job.as_ref().is_some_and(|job| matches!(job.state, super::reading::OutlineState::Done)) {
+        assert!(std::time::Instant::now() < deadline, "timed out reaching refused outline tile");
         r.step_object_prefetch().unwrap();
         r.compilation.drive();
         let _ = r.device.wait_queue();
-        if r.outline_map_storage_bytes() == 0 && r.outline_map_outstanding().is_none() {
-            break;
-        }
-        if r.outline_map_outstanding().is_none() && r.outline_map_storage_bytes() > 0 {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "timed out reaching refused outline tile");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(
