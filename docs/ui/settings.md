@@ -103,8 +103,11 @@ the preview; Cancel and Close discard it. **[Pen tilt](pen-tilt.md)** follows, w
 
 **One-finger drag**, in the Touch page's Fingers group on touch platforms (all but macOS),
 offers Auto (default), Draw, Move canvas and Off. Auto draws on phones and
-tablets until a pen first draws, then behaves as Off; desktops keep fingers for
-gestures. Move canvas pans with one finger the way the Hand tool does. Linux and
+tablets until a pen first draws; after that, and on desktops, one finger never
+draws but still works on text, objects, paths and handles. Off blocks
+single-finger changes to the drawing, selection, objects and open text while
+keeping gestures, color-picker holds and navigation tools. Move canvas pans
+with one finger the way the Hand tool does. Linux and
 Windows are desktops regardless of window size. The One-finger drag tile
 (first in Paint's top bar on every touch platform, or from Add Tools…) and the
 finger icon in the phone layout's ☰ menu sheet open the same four choices, then

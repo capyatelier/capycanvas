@@ -470,7 +470,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         if self.filter_trial.is_some() || !self.uses_fill_gesture() {
             self.region_tools.finger=None;return;
         }
-        if phase==ContactPhase::Down && !self.touch.is_active() && self.interaction.pointer.is_none() && !self.state.settings_open {
+        if phase==ContactPhase::Down && self.finger_drawing() && !self.touch.is_active() && self.interaction.pointer.is_none() && !self.state.settings_open {
             self.region_tools.finger=Some(id);let down=self.fill_finger_event(id,PenPhase::Down,position,time_ns);self.admit_pen(down);
         }else if self.region_tools.finger==Some(id) {
             let pen=self.fill_finger_event(id,pen_phase(phase),position,time_ns);self.admit_pen(pen);
@@ -635,6 +635,7 @@ mod tests {
     fn vector_fill_finger_prepares_only_the_active_slot() {
         for platform in Platform::ALL {
             let (mut s,_)=vector_gap_fill_session(platform,&[[100.,100.]],false);
+            s.state.settings.finger_drawing=FingerDrawing::On;
             let point=surface_at(&s,[200.,200.]);
             s.input(UiInput::Pointer {id:41,kind:PointerKind::Touch,button:PointerButton::Primary,
                 position:[point.x,point.y],time_ns:100_000_000,phase:ContactPhase::Down}).unwrap();

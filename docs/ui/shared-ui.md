@@ -591,15 +591,19 @@ renderer-owned composite through the GPU viewport presenter. Only explicit
 exports and visual tests read pixels back. Camera movement uses the same
 forward/inverse transform for drawing and display. Shared `TouchGesture` navigates with two fingers (anchored pan/zoom/rotation),
 ignores late extra fingers and pans until the last lifts; three or more fingers
-never navigate. In Off, including Auto when
-it resolves to Off, one finger drags what Move or Edit Points would take under a
-pen: images, paths, transform handles and anchors; a segment tap adds an anchor. Draw admits
+never navigate. In Auto when it does not draw (after a pen has drawn, or on desktops), one
+finger never draws and never drags a new text box, but still taps and edits
+text, selects or double-taps text and balloons across layers, and drags
+objects, guides, handles, clone source and selected-layer paths or anchors.
+Off prevents stray touches: one finger never claims objects, handles or open
+text and never changes the drawing or selection, while multi-finger gestures,
+color-picker holds, panel edges and navigation tools stay active. Draw admits
 full-pressure finger contacts through the drawing tools. A second finger within
 the tap window, or a picker hold, withdraws the provisional contact without an
 Undo step. Pen contact wins; rejected fingers stay ignored until they lift.
 Move canvas always pans with one finger like the Hand tool, including over
 objects and handles and with Zoom or Rotate selected. Holding still picks a
-color in Off and Move canvas too. Settings → Touch,
+color in every mode. Settings → Touch,
 the One-finger drag tile and the phone ☰ menu sheet choose the mode on every
 touch host.
 Mouse and stylus event collectors remain native.

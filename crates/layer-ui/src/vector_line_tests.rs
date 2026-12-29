@@ -4871,7 +4871,8 @@ fn phone_drawer_stays_open_on_vector_eraser_mode_and_brush_choice() {
 
 fn scaled_vector_session(scale: u32, zoom: f32) -> (Box<UiSession<Recorder>>, OccurrenceHandle) {
     let (mut s, layer) = point_edit_session(Platform::Ios);
-    s.state.settings.finger_drawing = FingerDrawing::Off;
+    s.state.settings.finger_drawing = FingerDrawing::Auto;
+    s.state.settings.pen_seen = true;
     s.set_viewport([800.0, 600.0], [800 * scale, 600 * scale]).unwrap();
     s.state.camera.zoom = zoom * scale as f32;
     s.apply_camera();
@@ -5233,12 +5234,12 @@ fn finger_off_mode_vector_edits_commit_on_up_and_restore_on_cancel() {
     use layer_engine::ToolKind;
 
     let ms = 1_000_000u64;
-    for (mode, pen_seen) in [(FingerDrawing::Off, false), (FingerDrawing::Auto, true)] {
+    for (mode, pen_seen, effective) in [(FingerDrawing::Auto, true, FingerDrawing::Auto), (FingerDrawing::Off, false, FingerDrawing::Off)] {
         let (mut s, layer) = scaled_vector_session(2, 1.0);
         s.set_device_class(DeviceClass::Tablet);
         s.state.settings.finger_drawing = mode;
         s.state.settings.pen_seen = pen_seen;
-        assert_eq!(s.finger_mode(), FingerDrawing::Off);
+        assert_eq!(s.finger_mode(), effective);
         put_paths(&mut s, layer, vec![
             straight(1, &[[100., 300.], [300., 300.], [300., 500.]], false),
             straight(2, &[[500., 300.], [700., 300.]], false),
@@ -5254,6 +5255,21 @@ fn finger_off_mode_vector_edits_commit_on_up_and_restore_on_cancel() {
         let kind_before = kind_of(&s);
         let undo_before = s.engine.undo_len();
         let checkpoint_before = s.engine.checkpoint();
+
+        if effective == FingerDrawing::Off {
+            assert!(!send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 150 * ms]));
+            assert_eq!((kind_of(&s), s.engine.undo_len(), s.engine.checkpoint()), (kind_before, undo_before, checkpoint_before));
+            invoke(&mut s, CommandId::Move);
+            let on_path2 = surface_at(&s, [600., 300.]);
+            assert!(!send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [on_path2; 2], 20, [300 * ms, 350 * ms]));
+            assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([ItemId(1)].into()));
+            assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+            invoke(&mut s, CommandId::AddLayer);
+            invoke(&mut s, CommandId::Pen);
+            let freehand = s.input(test_support::pointer_input(11, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [400., 400.], 500 * ms)).unwrap();
+            assert!(!freehand.paint);
+            continue;
+        }
 
         assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 150 * ms]));
         assert!(s.vector_point_anchor_kinds().is_some());

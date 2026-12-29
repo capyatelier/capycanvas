@@ -1686,6 +1686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Hover => None,
         };
         let Some((layer, item)) = opened else { return Ok(false) };
+        self.typing.touched = event.tool == layer_engine::ToolKind::Finger;
         self.layer_pen(PenEvent { phase: PenPhase::Cancel, ..event })?;
         if self.is_text(layer, item) {
             self.edit_text(layer, item, Some(point))?;

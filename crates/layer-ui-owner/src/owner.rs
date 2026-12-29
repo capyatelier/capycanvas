@@ -17138,6 +17138,22 @@ mod tests {
         touch(&mut owner, 1, ContactPhase::Down, b0_s);
         touch(&mut owner, 1, ContactPhase::Up, b0_s);
         touch(&mut owner, 2, ContactPhase::Down, b0_s);
+        touch(&mut owner, 2, ContactPhase::Up, b0_s);
+        assert_eq!(anchor_kind(&owner), kind_before, "Off mode must leave EditPoints anchor untouched");
+        assert_eq!(owner.session().engine().undo_len(), undo_before);
+
+        dispatch(&mut owner, UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::FingerDrawing,
+                value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == FingerDrawing::Auto).unwrap() as u32),
+            },
+        });
+        owner.settle(32);
+        owner.clock.advance_ms(600);
+
+        touch(&mut owner, 1, ContactPhase::Down, b0_s);
+        touch(&mut owner, 1, ContactPhase::Up, b0_s);
+        touch(&mut owner, 2, ContactPhase::Down, b0_s);
         assert_ne!(anchor_kind(&owner), kind_before, "Off-mode EditPoints Down2 must show anchor kind switch feedback");
         assert_eq!(owner.session().engine().undo_len(), undo_before, "Off-mode EditPoints Down2 must not write history before Up");
         touch(&mut owner, 2, ContactPhase::Cancel, b0_s);

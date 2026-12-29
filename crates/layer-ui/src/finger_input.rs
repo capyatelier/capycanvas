@@ -202,7 +202,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     } else if !self.trying()
                         && (self.finger_drawing()
-                            || (self.finger_mode() == FingerDrawing::Off && self.object_touch_hit(position))
+                            || (self.finger_mode() == FingerDrawing::Auto && self.object_touch_hit(position))
                             || self.finger_types(position))
                         && self.interaction.pointer.is_none()
                         && !self.uses_fill_gesture() && self.navigation_mode().is_none()

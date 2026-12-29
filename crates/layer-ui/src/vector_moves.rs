@@ -113,7 +113,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         Some(super::canvas_hits::VectorHit {
             object, offset, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
-            frame, point_handles, edited_paths,
+            frame, point_handles, edited_paths, picks_texts: move_layer.is_some(),
         })
     }
     pub(super) fn selected_vector_items(&self) -> Option<&VectorItemSelection> {

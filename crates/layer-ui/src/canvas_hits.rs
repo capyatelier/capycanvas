@@ -18,6 +18,7 @@ pub(super) struct VectorHit {
     pub(super) frame: Option<(Frame, f64)>,
     pub(super) point_handles: Vec<[f64; 2]>,
     pub(super) edited_paths: Vec<PathItem>,
+    pub(super) picks_texts: bool,
 }
 
 pub(super) fn vector_candidate_paths(v: &VectorHit, local: [f64; 2]) -> impl Iterator<Item = &PathItem> {
@@ -109,6 +110,11 @@ impl CanvasObjectHitSnapshot {
                                     })
                             })
                             || vector_candidate_paths(v, local).any(|path| path.hit_transformed(transform, inverse, local, v.reach))
+                            || (v.picks_texts && v.object.has_tree_or_text() && v.object.texts().any(|text| {
+                                !text.hidden && !text.locked && v.object.item_bounds(text.id).is_some_and(|[x0, y0, x1, y1]| {
+                                    local[0] >= x0 - v.reach && local[0] <= x1 + v.reach && local[1] >= y0 - v.reach && local[1] <= y1 + v.reach
+                                })
+                            }))
                     })
             }
         }
@@ -153,7 +159,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn canvas_object_hit_snapshot(&self) -> Option<Arc<CanvasObjectHitSnapshot>> {
-        if self.vector_simplify.is_some() { return None; }
+        if self.vector_simplify.is_some() || self.finger_mode() == FingerDrawing::Off { return None; }
         let key = self.canvas_object_hit_key();
         if let Some((cached_key, cached)) = &*self.canvas_object_hits.borrow() && *cached_key == key {
             return cached.clone();

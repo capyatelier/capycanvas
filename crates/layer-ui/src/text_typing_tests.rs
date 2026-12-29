@@ -661,9 +661,11 @@ fn a_side_also_wraps_a_text_that_was_typed_after_a_click() {
 
 #[test]
 fn a_finger_starts_and_leaves_a_text_whatever_fingers_do_elsewhere() {
-    for mode in [FingerDrawing::On, FingerDrawing::Off, FingerDrawing::MoveCanvas] {
+    for (mode, pen_seen) in [(FingerDrawing::On, false), (FingerDrawing::Auto, true), (FingerDrawing::MoveCanvas, false), (FingerDrawing::Off, false)] {
         let mut s = typing_session();
+        s.set_device_class(DeviceClass::Tablet);
         s.state.settings.finger_drawing = mode;
+        s.state.settings.pen_seen = pen_seen;
         invoke(&mut s, CommandId::Text);
         let outside = surface_at(&s, [TEXT_AT[0], TEXT_AT[1] + 120.]);
         let mut now = 0;
@@ -675,7 +677,13 @@ fn a_finger_starts_and_leaves_a_text_whatever_fingers_do_elsewhere() {
         };
         let at = surface_at(&s, TEXT_AT);
         for phase in [ContactPhase::Down, ContactPhase::Up] { touch(&mut s, 1, phase, at); }
-        assert!(s.state.text_typing.is_some(), "a tap starts a text when fingers are {mode:?}");
+        if mode == FingerDrawing::Off {
+            assert!(s.state.text_typing.is_none(), "Off ignores single-finger taps on empty canvas");
+            click_text(&mut s, 10, TEXT_AT);
+            assert!(s.state.text_typing.is_some());
+        } else {
+            assert!(s.state.text_typing.is_some(), "a tap starts a text when fingers are {mode:?}");
+        }
         write(&mut s, "one two");
         for (phase, down) in [(ContactPhase::Down, 0.), (ContactPhase::Move, 60.), (ContactPhase::Up, 60.)] {
             for id in [2, 3] { touch(&mut s, id, phase, Point { x: outside.x + 90. * id as f32, y: outside.y + down }); }
@@ -688,7 +696,7 @@ fn a_finger_starts_and_leaves_a_text_whatever_fingers_do_elsewhere() {
             finger_frames(s, now);
         };
         for phase in [ContactPhase::Down, ContactPhase::Up] { touch(&mut s, phase); }
-        assert!(s.state.text_typing.is_none(), "a tap outside ends it when fingers are {mode:?}");
+        assert_eq!(s.state.text_typing.is_none(), mode != FingerDrawing::Off, "a tap outside ends it except in Off ({mode:?})");
         assert_eq!(saved_words(&s), ["one two"]);
     }
 }

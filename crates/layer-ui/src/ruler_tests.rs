@@ -709,7 +709,8 @@ fn delete_never_lands_where_snap_was() {
 #[test]
 fn a_finger_grabs_guides_while_a_pen_does_the_drawing() {
     let mut s = page_session();
-    s.state.settings.finger_drawing = FingerDrawing::Off;
+    s.state.settings.finger_drawing = FingerDrawing::Auto;
+    s.state.settings.pen_seen = true;
     pick_ruler(&mut s, RulerKind::Symmetry);
     let middle = page_middle(&s);
     let (_, turn) = s.selected_ruler().unwrap().geometry.handles();
@@ -725,6 +726,9 @@ fn a_finger_grabs_guides_while_a_pen_does_the_drawing() {
         down.paint
     };
     assert_eq!([middle, turn.unwrap(), on_line, away].map(|p| grabs(&mut s, p)), [true, true, true, false], "Ruler");
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    assert_eq!([middle, turn.unwrap(), on_line, away].map(|p| grabs(&mut s, p)), [false, false, false, false], "Off");
+    s.state.settings.finger_drawing = FingerDrawing::Auto;
     invoke(&mut s, CommandId::Move);
     assert_eq!([middle, turn.unwrap(), on_line, away].map(|p| grabs(&mut s, p)), [true, true, false, false], "Move");
     invoke(&mut s, CommandId::ShowRulers);
@@ -3012,7 +3016,8 @@ fn perspective_match_picture_corner_draws_square_corrects_across_mouse_finger_th
         }
         painted
     };
-    s.state.settings.finger_drawing = FingerDrawing::Off;
+    s.state.settings.finger_drawing = FingerDrawing::Auto;
+    s.state.settings.pen_seen = true;
     let e0 = s.rulers.matching.as_ref().unwrap().edges[0];
     let e0_len = e0[0].distance(e0[1]);
     let e0_sq = Point { x: e0[0].x + (e0[1].x - e0[0].x) * (32. * unit / e0_len), y: e0[0].y + (e0[1].y - e0[0].y) * (32. * unit / e0_len) };
@@ -3021,13 +3026,18 @@ fn perspective_match_picture_corner_draws_square_corrects_across_mouse_finger_th
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.rulers.matching.as_ref().unwrap().edges[0][0], c0);
 
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    assert!(!touch_drag(&mut s, e0_sq, Point { x: e0_sq.x, y: e0_sq.y - 15. }), "Off ignores perspective match handle");
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges[0][0], c0);
+    s.state.settings.finger_drawing = FingerDrawing::Auto;
+
     assert!(touch_drag(&mut s, c0, Point { x: 410., y: 520. }));
     let edges_5 = s.rulers.matching.as_ref().unwrap().edges.clone();
     assert_eq!(edges_5.len(), 5, "finger at shared corner draws 3rd edge from the exact same corner");
     assert_eq!(edges_5[0][0], c0);
     assert_eq!(edges_5[2][0], c0);
     assert_eq!(edges_5[4][0], c0);
-    assert!(!touch_drag(&mut s, Point { x: 600., y: 260. }, Point { x: 590., y: 500. }), "finger off handles does not draw when FingerDrawing::Off");
+    assert!(!touch_drag(&mut s, Point { x: 600., y: 260. }, Point { x: 590., y: 500. }), "finger off handles does not draw in Auto after pen");
     s.state.settings.finger_drawing = FingerDrawing::On;
     assert!(touch_drag(&mut s, Point { x: 600., y: 260. }, Point { x: 590., y: 500. }));
     assert_eq!(s.rulers.matching.as_ref().unwrap().edges.len(), 6);

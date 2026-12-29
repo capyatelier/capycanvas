@@ -614,8 +614,8 @@ fn pen_detection_excludes_locked_vector_drawing_contacts() {
 
 #[test]
 fn one_finger_drag_resolves_auto_and_reads_saved_modes() {
-    for (device, seen, effective) in [(DeviceClass::Tablet, false, FingerDrawing::On), (DeviceClass::Tablet, true, FingerDrawing::Off),
-        (DeviceClass::Phone, false, FingerDrawing::On), (DeviceClass::Desktop, false, FingerDrawing::Off)] {
+    for (device, seen, effective) in [(DeviceClass::Tablet, false, FingerDrawing::On), (DeviceClass::Tablet, true, FingerDrawing::Auto),
+        (DeviceClass::Phone, false, FingerDrawing::On), (DeviceClass::Desktop, false, FingerDrawing::Auto)] {
         assert_eq!(FingerDrawing::Auto.effective(device, seen), effective);
         for mode in [FingerDrawing::On, FingerDrawing::MoveCanvas, FingerDrawing::Off] { assert_eq!(mode.effective(device, seen), mode); }
     }
@@ -1200,5 +1200,262 @@ fn finished_queued_stroke_before_multi_finger_tap_blocks_redo_and_is_undone_firs
             first_doc.target_raster(target).unwrap().identity(),
             "use_pen={use_pen}: canvas must hold the new stroke, not the redone first stroke"
         );
+    }
+}
+
+#[test]
+fn finger_mode_table_separates_draw_auto_and_off() {
+    use layer_core::authored::vector::ItemId;
+
+    let modes = [
+        ("Draw", FingerDrawing::On, false, FingerDrawing::On),
+        ("Auto", FingerDrawing::Auto, true, FingerDrawing::Auto),
+        ("Off", FingerDrawing::Off, false, FingerDrawing::Off),
+    ];
+    let configure = |s: &mut UiSession<Recorder>, mode: FingerDrawing, seen: bool, eff: FingerDrawing| {
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = mode;
+        s.state.settings.pen_seen = seen;
+        assert_eq!(s.finger_mode(), eff);
+    };
+    let tap = |s: &mut UiSession<Recorder>, id: u64, at: [f32; 2], ms: u64| {
+        finger_sample(s, id, ContactPhase::Down, at, ms);
+        finger_sample(s, id, ContactPhase::Up, at, ms + 40);
+    };
+    let drag = |s: &mut UiSession<Recorder>, id: u64, from: [f32; 2], to: [f32; 2], ms: u64| {
+        finger_sample(s, id, ContactPhase::Down, from, ms);
+        finger_sample(s, id, ContactPhase::Move, [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5], ms + 20);
+        finger_sample(s, id, ContactPhase::Move, to, ms + 40);
+        finger_sample(s, id, ContactPhase::Up, to, ms + 60);
+        finger_frames(s, ms + 62);
+    };
+
+    for (label, mode, seen, eff) in modes {
+        let draws = eff == FingerDrawing::On;
+        let touches_objects = eff != FingerDrawing::Off;
+
+        for command in [CommandId::Brush, CommandId::Eraser, CommandId::RectangleSelect] {
+            let mut s = painted_session();
+            configure(&mut s, mode, seen, eff);
+            invoke(&mut s, command);
+            let (cp, cam, art) = (s.engine.checkpoint(), s.state.camera.view(), s.engine.document().artwork.clone());
+            drag(&mut s, 1, [260., 300.], [380., 360.], 10);
+            if command == CommandId::RectangleSelect {
+                assert_eq!(s.has_selection(), draws, "{label} {command:?}");
+            } else {
+                assert_eq!((s.engine.checkpoint() != cp, s.engine.document().artwork != art), (draws, draws), "{label} {command:?}");
+            }
+            assert_eq!(s.state.camera.view(), cam, "{label} {command:?}");
+        }
+
+        let mut s = painted_session();
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::Fill);
+        let (cp, cam) = (s.engine.checkpoint(), s.state.camera.view());
+        tap(&mut s, 2, [260., 300.], 10);
+        finger_frames(&mut s, 60);
+        assert_eq!(!s.renderer_mut().region_requests.is_empty(), draws, "{label} Fill tap");
+        if !draws { assert_eq!((s.engine.checkpoint(), s.state.camera.view()), (cp, cam), "{label} Fill tap"); }
+
+        let mut s = typing_session();
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::Text);
+        let at = surface_at(&s, TEXT_AT);
+        let outside = surface_at(&s, [TEXT_AT[0], TEXT_AT[1] + 180.]);
+        let (cp0, cam0) = (s.engine.checkpoint(), s.state.camera.view());
+        tap(&mut s, 3, [at.x, at.y], 10);
+        if eff == FingerDrawing::Auto { assert!(s.state.text_typing.is_some(), "{label}: Text tap opens synchronously"); }
+        finger_frames(&mut s, 60);
+        lay_out(&mut s);
+        assert_eq!(s.state.text_typing.is_some(), touches_objects, "{label}: Text tap empty");
+        if !touches_objects { assert_eq!((s.engine.checkpoint(), s.state.camera.view()), (cp0, cam0), "{label}: Off empty tap"); }
+
+        let mut s = typing_session();
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::Text);
+        let (a, b) = (surface_at(&s, TEXT_AT), surface_at(&s, [TEXT_AT[0] + 180., TEXT_AT[1] + 90.]));
+        drag(&mut s, 4, [a.x, a.y], [b.x, b.y], 10);
+        lay_out(&mut s);
+        assert_eq!(s.state.text_typing.is_some(), draws, "{label}: Text drag empty makes box only in Draw");
+        if draws {
+            write(&mut s, "a");
+            assert!(saved_place(&s).1.is_some(), "{label}: Draw drag creates box");
+        } else {
+            assert!(saved_texts(&s).is_empty(), "{label}: no box or text created");
+        }
+
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "hello world");
+        let words_before = typed(&s);
+        configure(&mut s, mode, seen, eff);
+        let (out_a, out_b) = (surface_at(&s, [TEXT_AT[0], TEXT_AT[1] + 180.]), surface_at(&s, [TEXT_AT[0] + 140., TEXT_AT[1] + 180.]));
+        drag(&mut s, 5, [out_a.x, out_a.y], [out_b.x, out_b.y], 10);
+        lay_out(&mut s);
+        assert_eq!(s.state.text_typing.is_some(), !draws, "{label}: drag outside open text keeps open in Auto/Off");
+        if !draws { assert_eq!(typed(&s), words_before, "{label}: drag outside leaves open text intact"); }
+
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "hello world");
+        let (bounds, _) = saved_place(&s);
+        let mid_y = (bounds[1] + bounds[3]) * 0.5;
+        let span = bounds[2] - bounds[0];
+        configure(&mut s, mode, seen, eff);
+        let (left, right) = (surface_at(&s, [bounds[0] + span * 0.25, mid_y]), surface_at(&s, [bounds[0] + span * 0.75, mid_y]));
+        drag(&mut s, 6, [left.x, left.y], [right.x, right.y], 200);
+        lay_out(&mut s);
+        let sel = typed(&s).1;
+        assert_eq!(sel[0] != sel[1], touches_objects, "{label}: drag inside open text selects words");
+        let (edge, pulled) = (surface_at(&s, [bounds[2] + 6., mid_y]), surface_at(&s, [bounds[2] + 90., mid_y]));
+        drag(&mut s, 7, [edge.x, edge.y], [pulled.x, pulled.y], 400);
+        lay_out(&mut s);
+        assert_eq!(saved_place(&s).1.is_some(), touches_objects, "{label}: drag side resizes");
+        let (cp_open, cam_open) = (s.engine.checkpoint(), s.state.camera.view());
+        tap(&mut s, 8, [outside.x, outside.y], 700);
+        finger_frames(&mut s, 760);
+        lay_out(&mut s);
+        assert_eq!(s.state.text_typing.is_none(), touches_objects, "{label}: tap outside ends open text");
+        if !touches_objects { assert_eq!((s.engine.checkpoint(), s.state.camera.view()), (cp_open, cam_open), "{label}: Off tap outside"); }
+
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "alpha");
+        let (b, _) = saved_place(&s);
+        let text_mid = [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
+        text(&mut s, TextAction::Done);
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::Text);
+        let sp = surface_at(&s, text_mid);
+        tap(&mut s, 9, [sp.x, sp.y], 10);
+        if eff == FingerDrawing::Auto { assert!(s.state.text_typing.is_some(), "{label}: Text tap on closed text opens synchronously"); }
+        finger_frames(&mut s, 60);
+        lay_out(&mut s);
+        assert_eq!(s.state.text_typing.is_some(), touches_objects, "{label}: Text tap on closed text");
+
+        let (mut s, vlayer) = vector_session();
+        put_paths(&mut s, vlayer, vec![straight(1, &[[100., 300.], [300., 300.]], false)]);
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::Move);
+        assert_eq!(s.canvas_object_hits().is_some(), touches_objects, "{label}: canvas_object_hits");
+        let (p0, p1) = (surface_at(&s, [200., 300.]), surface_at(&s, [200., 380.]));
+        let before = s.engine.document().scene().vector_layer(vlayer).unwrap().clone();
+        drag(&mut s, 10, [p0.x, p0.y], [p1.x, p1.y], 10);
+        assert_eq!(s.engine.document().scene().vector_layer(vlayer).unwrap() != &before, touches_objects, "{label}: Move drag path");
+        invoke(&mut s, CommandId::EditPoints);
+        s.select_vector_items(vlayer, [ItemId(1)].into()).unwrap();
+        let a0 = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(0).point();
+        let (sp0, sp1) = (surface_at(&s, a0), surface_at(&s, [a0[0], a0[1] + 60.]));
+        let before_pts = s.engine.document().scene().vector_layer(vlayer).unwrap().clone();
+        drag(&mut s, 11, [sp0.x, sp0.y], [sp1.x, sp1.y], 200);
+        assert_eq!(s.engine.document().scene().vector_layer(vlayer).unwrap() != &before_pts, touches_objects, "{label}: EditPoints drag anchor");
+
+        for balloon in [false, true] {
+            for tool in [CommandId::Move, CommandId::EditPoints] {
+                let mut s = typing_session();
+                let (other_layer, target_at) = if balloon {
+                    invoke(&mut s, CommandId::Balloon);
+                    drag_canvas(&mut s, 10, [200., 200.], [440., 360.]);
+                    text(&mut s, TextAction::Done);
+                    (balloon_paths(&s)[0].0, [320., 280.])
+                } else {
+                    start_text(&mut s);
+                    write(&mut s, "other");
+                    let (b, _) = saved_place(&s);
+                    text(&mut s, TextAction::Done);
+                    (saved_texts(&s)[0].0, [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5])
+                };
+                invoke(&mut s, CommandId::NewVectorLayer);
+                let top_layer = s.engine.document().working.occurrence.unwrap();
+                configure(&mut s, mode, seen, eff);
+                invoke(&mut s, tool);
+                let sp = surface_at(&s, target_at);
+                if tool == CommandId::Move && !balloon {
+                    let cam_before = s.state.camera.view();
+                    drag(&mut s, 12, [sp.x, sp.y], [sp.x + 80., sp.y], 10);
+                    if !draws {
+                        assert_eq!((s.engine.document().working.occurrence, s.state.camera.view()), (Some(top_layer), cam_before), "{label}: drag other text");
+                    }
+                    tap(&mut s, 13, [sp.x, sp.y], 500);
+                    finger_frames(&mut s, 550);
+                    assert_eq!((s.engine.document().working.occurrence == Some(other_layer), s.selected_vector_items().is_some()), (touches_objects, touches_objects), "{label}: Move tap other text");
+                    tap(&mut s, 14, [sp.x, sp.y], 620);
+                    if eff == FingerDrawing::Auto {
+                        s.sync_text_typing_view();
+                        assert!(s.state.text_typing.is_some(), "{label}: Move second tap opens synchronously");
+                    }
+                    finger_frames(&mut s, 680);
+                    lay_out(&mut s);
+                    assert_eq!(s.state.text_typing.is_some(), touches_objects, "{label}: Move double tap other text");
+                } else {
+                    tap(&mut s, 15, [sp.x, sp.y], 100);
+                    tap(&mut s, 16, [sp.x, sp.y], 220);
+                    finger_frames(&mut s, 280);
+                    lay_out(&mut s);
+                    assert_eq!(s.state.text_typing.is_some(), touches_objects, "{label} {tool:?} balloon={balloon}: double tap opens");
+                }
+                if !touches_objects { assert_eq!(s.engine.document().working.occurrence, Some(top_layer), "{label}: Off keeps layer"); }
+            }
+        }
+
+        let mut s = filled_selection_session();
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::ScaleRotate);
+        let (tb, tp) = (s.transform_document_bounds(), surface_at(&s, [150., 250.]));
+        drag(&mut s, 20, [tp.x, tp.y], [tp.x + 60., tp.y + 30.], 10);
+        assert_eq!(s.transform_document_bounds() != tb, touches_objects, "{label}: Transform handle");
+
+        let mut s = crop_session();
+        configure(&mut s, mode, seen, eff);
+        invoke(&mut s, CommandId::Crop);
+        let cf = crop_frame(&s);
+        let cc = on_surface(&s, cf.corners()[2]);
+        drag(&mut s, 21, [cc.x, cc.y], [cc.x - 40., cc.y - 30.], 10);
+        assert_eq!(crop_frame(&s) != cf, touches_objects, "{label}: Crop handle");
+
+        let mut s = painted_session();
+        configure(&mut s, mode, seen, eff);
+        s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } }).unwrap();
+        let h0 = s.filter_handle_overlay().unwrap().handles[0].logical;
+        drag(&mut s, 22, h0, [h0[0] + 60., h0[1] + 20.], 10);
+        assert_eq!(s.filter_handle_overlay().unwrap().handles[0].logical != h0, touches_objects, "{label}: Filter handle");
+
+        let mut s = page_session();
+        configure(&mut s, mode, seen, eff);
+        pick_ruler(&mut s, RulerKind::Symmetry);
+        let mid = page_middle(&s);
+        let rm = on_surface(&s, mid);
+        drag(&mut s, 23, [rm.x, rm.y], [rm.x + 50., rm.y], 10);
+        assert_eq!(s.selected_ruler().unwrap().geometry.handles().0 != mid, touches_objects, "{label}: Guide handle");
+
+        let mut s = UiSession::new(Recorder { tiled_sources: true, ..Default::default() },
+            Document::new(layer_core::authored::PortableId::random(), 200, 150, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }),
+            [800, 600], Platform::Web).unwrap();
+        s.place_layer_source("Photo", Arc::unwrap_or_clone(rgba8_source([20, 10], |_, _| [255; 4])), None).unwrap();
+        configure(&mut s, mode, seen, eff);
+        let obj_affine = |s: &UiSession<Recorder>| s.engine.document().scene().object_handle(s.engine.document().working.occurrence.unwrap())
+            .and_then(|h| s.engine.document().object_document_affine(h));
+        let (before_obj, op) = (obj_affine(&s), surface_at(&s, [95., 72.]));
+        drag(&mut s, 24, [op.x, op.y], [op.x + 60., op.y + 30.], 10);
+        assert_eq!(obj_affine(&s) != before_obj, touches_objects, "{label}: Placed image");
+
+        let mut s = clone_session();
+        configure(&mut s, mode, seen, eff);
+        let disc = s.clone_disc().unwrap();
+        let dp = on_surface(&s, disc);
+        drag(&mut s, 25, [dp.x, dp.y], [dp.x + 50., dp.y + 30.], 10);
+        assert_eq!(s.clone_disc().unwrap() != disc, touches_objects, "{label}: Clone source disc");
+
+        if !touches_objects {
+            let cam_before = s.state.camera.view();
+            finger_sample(&mut s, 26, ContactPhase::Down, [dp.x, dp.y], 200);
+            finger_sample(&mut s, 27, ContactPhase::Down, [dp.x + 120., dp.y], 210);
+            finger_sample(&mut s, 26, ContactPhase::Move, [dp.x - 40., dp.y], 240);
+            finger_sample(&mut s, 27, ContactPhase::Move, [dp.x + 160., dp.y], 250);
+            finger_sample(&mut s, 26, ContactPhase::Up, [dp.x - 40., dp.y], 270);
+            finger_sample(&mut s, 27, ContactPhase::Up, [dp.x + 160., dp.y], 280);
+            assert_ne!(s.state.camera.view(), cam_before, "Off: two-finger pinch on an object still navigates");
+            assert_eq!(s.clone_disc().unwrap(), disc, "Off: two-finger pinch on disc does not move disc");
+        }
     }
 }

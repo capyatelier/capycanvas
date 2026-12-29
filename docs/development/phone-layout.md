@@ -354,22 +354,22 @@ both.
 
 ## One-finger drag
 
-Shared Rust implements the modes below on every touch host. Off retains
-gesture-only drawing contacts: color-picker holds, handle/object/path drags and
-Hand navigation. Two fingers navigate (ignoring late extra fingers and panning
-until the last lifts), and two to four fingers tap.
+Shared Rust implements the modes below on every touch host. Holding still picks
+a color and Hand, Zoom and Rotate still work in every mode. Two fingers navigate
+(ignoring late extra fingers and panning until the last lifts), and two to four
+fingers tap.
 
 | Mode | One finger |
 | --- | --- |
-| **Auto** (default) | On phones and tablets, paints until a pen first draws on this installation, then behaves as Off. On desktops, behaves as Off. |
+| **Auto** (default) | On phones and tablets, draws until a pen first draws on this installation. After a pen draws, and on desktops, never draws or drags new boxes, but still taps and edits text and drags objects, paths and handles. |
 | **Draw** | Does what a pen does, with every tool. |
 | **Move canvas** | Always pans the canvas like the Hand tool, including over objects and handles and with Zoom or Rotate selected. Holding still picks a color. |
-| **Off** | Gesture-only behavior. |
+| **Off** | Prevents stray touches: one finger never changes the drawing, selection, objects, handles or open text. Multi-finger gestures, color-picker holds, panel edges and navigation tools still work. |
 
 Every platform starts in Auto. The finger icon in the ☰ menu sheet opens a page
 of the four choices and More Touch Settings…; the One-finger drag tile opens
 the same choices as a menu. Settings → Touch offers them too. Linux counts as
-Desktop at every window size, so Auto stays Off; choose Draw to test finger
+Desktop at every window size, so Auto does not draw; choose Draw to test finger
 painting.
 
 ### When a finger paints

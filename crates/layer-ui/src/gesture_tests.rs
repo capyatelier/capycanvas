@@ -2548,7 +2548,7 @@ fn direct_touch_cancel_matrix_covers_orders_guards_switch_async_and_android_case
     }
 
     let mut fill_s = painted_session();
-    fill_s.state.settings.finger_drawing = FingerDrawing::Off;
+    fill_s.state.settings.finger_drawing = FingerDrawing::On;
     invoke(&mut fill_s, CommandId::Fill);
     let fill_cp = fill_s.engine.checkpoint();
     let fill_art = fill_s.engine.document().artwork.clone();
@@ -2707,7 +2707,7 @@ fn positionless_cancel_prefers_last_real_position_and_cannot_sample_paint_or_rec
     };
 
     let mut fill_s = painted_session();
-    fill_s.state.settings.finger_drawing = FingerDrawing::Off;
+    fill_s.state.settings.finger_drawing = FingerDrawing::On;
     invoke(&mut fill_s, CommandId::Fill);
     let cp0 = fill_s.engine.checkpoint();
     let art0 = fill_s.engine.document().artwork.clone();
@@ -2764,7 +2764,7 @@ fn blur_retains_fill_finger_id_so_finite_cancel_discards_deferred_fill_down() {
     };
 
     let mut s = painted_session();
-    s.state.settings.finger_drawing = FingerDrawing::Off;
+    s.state.settings.finger_drawing = FingerDrawing::On;
     invoke(&mut s, CommandId::Fill);
     s.renderer_mut().painting_unready = true;
     touch(&mut s, 1, ContactPhase::Down, [200., 240.], 10);
@@ -2790,7 +2790,7 @@ fn nonfinite_cancel_cancels_active_fill_gesture_without_blur() {
     };
 
     let mut s = painted_session();
-    s.state.settings.finger_drawing = FingerDrawing::Off;
+    s.state.settings.finger_drawing = FingerDrawing::On;
     invoke(&mut s, CommandId::Fill);
     let cp0 = s.engine.checkpoint();
     let art0 = s.engine.document().artwork.clone();

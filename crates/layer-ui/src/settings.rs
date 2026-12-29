@@ -62,7 +62,6 @@ impl FingerDrawing {
     pub fn effective(self, device: DeviceClass, pen_seen: bool) -> Self {
         match self {
             Self::Auto if device != DeviceClass::Desktop && !pen_seen => Self::On,
-            Self::Auto => Self::Off,
             mode => mode,
         }
     }
