@@ -1810,3 +1810,30 @@ fn a_slot_named_by_something_unknown_keeps_its_bytes_when_the_words_change() {
         assert_eq!(after.slots().len(), if place == "nowhere" { 2 } else { 4 }, "named by {place}");
     }
 }
+
+#[test]
+fn items_edited_in_place_are_the_redrawn_ones_of_a_layer_with_the_same_items() {
+    let slots = || vec![
+        Slot::TextStory(Resource::from(make_story("Hi", vec![], None).canonical_encode().unwrap())),
+        Slot::TextResult(Resource::from(make_result_bytes(1.0))),
+    ];
+    let (first, second) = (make_path(1, 10., 20., 30., 15.), make_path(2, 80., 10., 20., 20.));
+    let text = make_editable_text(3, 0, 1, make_frame_box(60., 30., None, None), &[], translate(15., 25.));
+    let layer = build_vector(vec![Record::Path(first.clone()), Record::Path(second.clone()), Record::Text(Box::new(text.clone()))], slots());
+    let edited = |after: &VectorObject| layer.items_edited_in_place(after).map(|items| items.into_iter().map(|id| id.0).collect::<Vec<_>>());
+    let of = |id: u64| BTreeSet::from([ItemId(id)]);
+
+    assert_eq!(edited(&layer.clone()), Some(vec![]));
+    assert_eq!(edited(&layer.transform_items(&of(2), translate(5., 0.), true).unwrap()), Some(vec![2]));
+    let placed = layer.place_item(ItemId(3), translate(40., 25.)).unwrap();
+    assert_eq!(edited(&placed), Some(vec![3]));
+    assert_eq!(edited(&placed.transform_items(&of(1), translate(0., 9.), true).unwrap()), Some(vec![1, 3]));
+
+    let mut hidden = second.clone();
+    hidden.hidden = true;
+    assert_eq!(edited(&build_vector(vec![Record::Path(first), Record::Path(hidden), Record::Text(Box::new(text))], slots())), None, "an item that disappears leaves its place in the stack");
+    assert_eq!(edited(&layer.arrange(&of(1), Arrange::Back)), None, "another order changes what covers what");
+    assert_eq!(edited(&layer.group_items(&BTreeSet::from([ItemId(1), ItemId(2)])).unwrap().0), None);
+    assert_eq!(edited(&layer.insert_back(vec![Record::Path(make_path(9, 0., 0., 5., 5.))])), None);
+    assert_eq!(edited(&layer.with_transform(translate(1., 0.)).unwrap()), None);
+}

@@ -344,6 +344,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     next_preview_revision: layer_core::Revision,
     rebuild_all: bool,
     composite_all: bool,
+    edited_behind_preview: bool,
     raster_dirty: bool,
     animation_origin_ns: Option<u64>,
     animation_time: f32,
@@ -502,6 +503,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             next_preview_revision: layer_core::Revision::MAX,
             rebuild_all: true,
             composite_all: true,
+            edited_behind_preview: false,
             raster_dirty: false,
             animation_origin_ns: None,
             animation_time: evaluation_context.elapsed,
@@ -582,7 +584,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
-            scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
+            scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,edited_behind_preview:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
             animation_seed:_,effects_paused:_,evaluation_context:_,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
         if self.session_capture_pending() {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
@@ -1380,7 +1382,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let image = edit.changes_image(self.editor.document());
         self.editor.amend(edit)?;
         self.invalidate_live_edit();
-        self.composite_all |= image;
+        self.image_edited(image);
         Ok(())
     }
     pub fn preview_edit(&mut self, edit: Edit) -> Result<(), DocumentError> {
@@ -1404,8 +1406,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(reservation) = reservation { self.editor.preview_reserved(edit, reservation)?; }
         else { self.editor.preview(edit)?; }
         self.invalidate_live_edit();
-        self.composite_all |= image;
+        self.image_edited(image);
         Ok(())
+    }
+    fn image_edited(&mut self, image: bool) {
+        if self.scene_preview.is_some() { self.edited_behind_preview |= image; } else { self.composite_all |= image; }
     }
 
     /// Show `preview` on the canvas until it is replaced or cleared. History
@@ -1839,6 +1844,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.rebuild_all
             || self.rebuild_completed
             || self.composite_all
+            || self.edited_behind_preview
             || self.raster_dirty
             || self.stamp_journal.has_closing()
             || self.stamp_journal.has_ready_head()
@@ -3795,7 +3801,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         } else {
             self.animation_time = frame.time;
             self.evaluation_context = self.backend.evaluation_context();
-            self.composite_all = false;
+            (self.composite_all, self.edited_behind_preview) = (false, false);
             self.raster_dirty = false;
             self.editor.finish_raster_submission();
             let handed = Some((self.document().owner, self.document().revision));
@@ -9125,6 +9131,25 @@ mod tests {
         assert_eq!(engine.document().working.inspect_mask, Some(owner));
         assert!(engine.composite_all);
         assert_eq!(engine.editor.checkpoint(), checkpoint);
+    }
+
+    #[test]
+    fn an_edit_behind_a_scene_preview_waits_for_a_frame_and_recomposites_nothing() {
+        let (_, mut engine) = engine("behind a preview", 64, 64);
+        let owner = engine.document().working.occurrence.unwrap();
+        let resting = Arc::new(engine.document().scene().snapshot());
+        engine.set_scene_preview(Some(ScenePreview { above: owner, scene: resting, full_replace: false }));
+        engine.render_frame().unwrap();
+        assert!(!engine.has_pending_document_edits());
+        let mut faded = engine.document().artwork.occurrences.get(owner).unwrap().clone();
+        faded.opacity = 0.5;
+        engine.preview_edit(Edit::Occurrence(layer_core::RecordChange::replace(&engine.document().artwork.occurrences, owner, Some(faded)).unwrap())).unwrap();
+        assert!(!engine.composite_all, "the canvas shows the preview, not the edited drawing");
+        assert!(engine.has_pending_document_edits(), "parking and captures wait until a frame has seen the edit");
+        engine.render_frame().unwrap();
+        assert!(!engine.has_pending_document_edits());
+        engine.set_scene_preview(None);
+        assert!(engine.composite_all);
     }
 
     #[test]

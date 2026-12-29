@@ -329,6 +329,9 @@ impl BalloonState {
     pub(super) fn dragging(&self) -> bool {
         self.draw.is_some() || self.handle_drag.is_some()
     }
+    pub(super) fn layer_before_drag(&self) -> Option<(OccurrenceHandle, VectorObject)> {
+        self.handle_drag.as_ref().filter(|drag| drag.moved).map(|drag| (drag.layer, drag.original_object.clone())).or_else(|| self.prop_preview.clone())
+    }
 }
 
 fn open_line_geo(p0: [f64; 2], p1: [f64; 2]) -> Result<Arc<PathGeometry>, &'static str> {

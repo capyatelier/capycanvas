@@ -1403,6 +1403,9 @@ pub(super) struct EffectGesture {
     pub(super) paths: Vec<layer_core::authored::vector::Position>,
 }
 impl EffectGesture {
+    pub(super) fn text_layer_before(&self) -> Option<(OccurrenceHandle, layer_core::authored::vector::VectorObject)> {
+        if let PropertyBaseline::Text { handle, value } = &self.original { Some((*handle, value.clone())) } else { None }
+    }
     pub(super) fn is_trial(&self) -> bool {
         matches!(self.original, PropertyBaseline::Trial { .. })
     }

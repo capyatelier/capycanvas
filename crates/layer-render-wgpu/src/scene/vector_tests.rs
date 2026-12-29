@@ -2268,6 +2268,84 @@ fn stacked_shapes_fixture(upper_blend: Option<layer_core::LayerBlend>) -> (layer
     (editor, layer, Arc::new(std::collections::BTreeSet::from([ItemId(2)])))
 }
 
+type GlassScreen = (crate::present::ViewportPresenter, (wgpu::Texture, wgpu::TextureView));
+
+fn glass_screen(r: &WgpuRasterizer, glass: &[crate::BackdropRegion]) -> GlassScreen {
+    let mut presenter = crate::present::ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb).unwrap();
+    presenter.set_backdrop(r, glass, Default::default(), false);
+    (presenter, crate::create_target(r.device(), [600, 450], wgpu::TextureFormat::Rgba8UnormSrgb, "glass over a drag"))
+}
+
+fn show_glass(r: &WgpuRasterizer, (presenter, (texture, target)): &mut GlassScreen, view: layer_render::ViewState) -> Vec<u8> {
+    pollster::block_on(presenter.prepare(r)).unwrap();
+    presenter.present(r, target, view, [1.; 4]).unwrap();
+    crate::layer_tests::page_bytes(r, &*texture)
+}
+
+fn most_apart(a: &[u8], b: &[u8]) -> u8 { a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap() }
+
+#[test]
+fn glass_over_a_text_shows_each_step_while_a_value_is_dragged() {
+    let extent = [600u32, 450u32];
+    let view = layer_render::ViewState { width_px: 600, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let words = |side: f64| {
+        let (story, frame, result) = block_letter(side, [0.9, 0.15, 0.1, 1.]);
+        VectorObject::default().with_text(&story, &frame, &result, &[], layer_core::authored::Affine64([1., 0., 0., 1., 120., 90.])).unwrap()
+    };
+    let (resting, text) = words(100.);
+    let artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (layer, edit) = editor.document().create_vector_layer_edit("Words", resting, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+    let items = Arc::new(std::collections::BTreeSet::from([text]));
+    let glass = [crate::BackdropRegion::rounded([60., 40., 480., 370.], [12.; 4], crate::BackdropRegion::SQUIRCLE)];
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+    let mut screen = glass_screen(&r, &glass);
+    let mut before = show_glass(&r, &mut screen, view);
+    for step in 1..=4 {
+        r.set_edited_layer(Some(layer_render::EditedLayer { owner: layer, items: items.clone(), layer: words(100. + 40. * f64::from(step)).0 }));
+        submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        let shown = show_glass(&r, &mut screen, view);
+        let expected = show_glass(&r, &mut glass_screen(&r, &glass), view);
+        assert!(most_apart(&expected, &before) > 20, "step {step} changes the picture behind the glass");
+        let error = most_apart(&shown, &expected);
+        assert!(error <= 2, "step {step}: the glass differs by {error} from a full redraw");
+        before = shown;
+    }
+}
+
+#[test]
+fn held_glass_waits_for_a_dragged_shape_and_catches_up_after_the_hold() {
+    let extent = [600u32, 450u32];
+    let view = layer_render::ViewState { width_px: 600, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let (editor, layer, items) = stacked_shapes_fixture(None);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+    let glass = [
+        crate::BackdropRegion::rounded([60., 40., 480., 370.], [12.; 4], crate::BackdropRegion::SQUIRCLE),
+        crate::BackdropRegion::rail([545., 120., 50., 200.], 570., [140., 300.], 220., 1., 1., false),
+    ];
+    let mut screen = glass_screen(&r, &glass);
+    let resting = show_glass(&r, &mut screen, view);
+    let step = |r: &mut WgpuRasterizer, screen: &mut GlassScreen, step: u32| {
+        r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([f64::from(step) * 24., f64::from(step) * -12.]) }));
+        submit_ready(r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        show_glass(r, screen, view)
+    };
+    screen.0.set_backdrop_hold(true);
+    for later in 1..=3 {
+        let error = most_apart(&step(&mut r, &mut screen, later), &resting);
+        assert!(error <= 2, "step {later}: held glass changes by {error} under a dragged shape");
+    }
+    screen.0.set_backdrop_hold(false);
+    let shown = step(&mut r, &mut screen, 4);
+    let expected = show_glass(&r, &mut glass_screen(&r, &glass), view);
+    assert!(most_apart(&expected, &resting) > 20, "the shape moved behind the glass");
+    let error = most_apart(&shown, &expected);
+    assert!(error <= 2, "after the hold the glass differs by {error} from a full redraw");
+}
+
 #[test]
 fn moving_shape_keeps_same_layer_shapes_above_and_below_in_stack_order() {
     let extent = [600u32, 450u32];
@@ -2362,6 +2440,86 @@ fn property_edit_shows_every_other_shape_of_the_layer_in_its_place() {
         let after_release = shown(&r);
         let error = close(&during_edit, &after_release);
         assert!(error <= tolerance, "{label}: property edit differs from after release by {error}");
+    }
+}
+
+#[test]
+fn an_edited_text_layer_shows_its_final_picture_while_dragged_and_never_steps_back_on_release() {
+    use layer_core::authored::{Affine64, vector::ItemId};
+    let labelled = |side: f64| {
+        let (story, frame, result) = block_letter(side, [0.9, 0.15, 0.1, 1.]);
+        let (object, text) = VectorObject::default().with_text(&story, &frame, &result, &[], Affine64([1., 0., 0., 1., 120., 90.])).unwrap();
+        let object = object.insert_back(vec![shape(20, [100., 70., 140. + side, 110. + side], [1., 1., 0.9, 1.]), shape(30, [30., 30., 300., 260.], [0.2, 0.6, 0.3, 1.])]);
+        (object, text)
+    };
+    let (resting, text) = labelled(32.);
+    let items = Arc::new(std::collections::BTreeSet::from([ItemId(20), text]));
+    for (label, opacity, above, split) in [
+        ("lone layer", 1., None, true),
+        ("under a normal layer", 1., Some(layer_core::LayerBlend::Normal), true),
+        ("under a multiply layer", 1., Some(layer_core::LayerBlend::Multiply), false),
+        ("see-through layer", 0.5, None, false),
+    ] {
+        let artwork = layer_core::authored::Artwork::new([600, 450]).unwrap();
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        let (layer, edit) = editor.document().create_vector_layer_edit("Words", resting.clone(), None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        let restyle = |editor: &mut layer_core::Editor, layer: OccurrenceHandle, opacity: f32, blend: layer_core::LayerBlend| {
+            let mut occurrence = editor.document().scene().occurrence(layer).unwrap().clone();
+            (occurrence.opacity, occurrence.blend) = (opacity, blend);
+            editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&editor.document().artwork.occurrences, layer, Some(occurrence)).unwrap())).unwrap();
+        };
+        restyle(&mut editor, layer, opacity, layer_core::LayerBlend::Normal);
+        if let Some(blend) = above {
+            let cover = VectorObject::from_records(vec![shape(10, [150., 60., 260., 300.], [0.85, 0.75, 0.55, 0.6])]);
+            let (upper, edit) = editor.document().create_vector_layer_edit("Upper", cover, None, 0).unwrap();
+            editor.perform(edit).unwrap();
+            restyle(&mut editor, upper, 1., blend);
+        }
+        let mut document = editor.document().clone();
+        document.working.vector_items = Some(layer_core::authored::VectorItemSelection { layer, items: items.clone() });
+        let mut engine = engine_for(document.clone());
+        settle(&mut engine);
+        let view = engine.view();
+        let final_picture = |document: &layer_core::Document| { let mut fresh = engine_for(document.clone()); settle(&mut fresh); presented(fresh.backend(), view) };
+        let apart = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let at_rest = |document: &layer_core::Document| {
+            let mut scene = document.scene().snapshot();
+            let handle = scene.view().vector_handle(layer).unwrap();
+            *scene.artwork.vectors.get_mut(handle).unwrap() = resting.clone();
+            Some(layer_engine::ScenePreview { above: layer, scene: Arc::new(scene), full_replace: false })
+        };
+        let mut shapes = engine_for(document);
+        settle(&mut shapes);
+        let composed = shapes.backend().metrics.composited_pixels;
+        shapes.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: Affine64([1., 0., 0., 1., 9., 9.]) }));
+        settle(&mut shapes);
+        let picked_up = shapes.backend().metrics.composited_pixels - composed;
+        let mut last = Vec::new();
+        for (step, side) in [60., 110., 80.].into_iter().enumerate() {
+            let (edited, _) = labelled(side);
+            engine.preview_edit(engine.document().vector_object_edit(layer, edited.clone()).unwrap()).unwrap();
+            if step == 0 { let scene = at_rest(engine.document()); engine.set_scene_preview(scene); }
+            engine.backend_mut().set_edited_layer(Some(layer_render::EditedLayer { owner: layer, items: items.clone(), layer: edited }));
+            let composed = engine.backend().metrics.composited_pixels;
+            settle(&mut engine);
+            assert_eq!(engine.backend().display_motion().is_some(), split, "{label}: route");
+            let composed = engine.backend().metrics.composited_pixels - composed;
+            assert!(!split || composed == if step == 0 { picked_up } else { 0 }, "{label}: step {step} composes as much as a drag of the same shapes, {composed}");
+            last = final_picture(engine.document());
+            let difference = apart(&presented(engine.backend(), view), &last);
+            assert!(difference <= 2, "{label}: step {step} differs from the finished drawing by {difference}");
+        }
+        engine.backend_mut().set_edited_layer(None);
+        engine.set_scene_preview(None);
+        for frame in 0..12 {
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            let difference = apart(&presented(engine.backend(), view), &last);
+            assert!(difference <= 2, "{label}: frame {frame} after release differs by {difference}");
+        }
+        settle(&mut engine);
+        assert!(engine.backend().display_motion().is_none(), "{label}: the moving picture ends with the drag");
     }
 }
 
@@ -3419,103 +3577,103 @@ fn cache_damage_capture_zoom_shear_flip_bands_and_undo() {
     assert!(max_error(&after_undo, &exact_1x) < HALF_FLOAT_ROUNDING, "undo must restore exact rendering");
 }
 
+fn block_letter(side: f64, rgba: [f32; 4]) -> (layer_core::authored::text::Story, layer_core::authored::text::Frame, layer_core::authored::text::TextResult) {
+    use layer_core::authored::text::*;
+    let story = Story::plain(
+        "T",
+        FontDescriptor::new(vec!["Sans".into()]),
+        CharStyle::default(),
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    let frame = Frame::point();
+    let glyph = TextOutline {
+        rule: FillRule::NonZero,
+        contours: vec![OutlineContour {
+            start: [0., 0.],
+            segments: vec![
+                OutlineSegment::Line([side as f32, 0.]),
+                OutlineSegment::Line([side as f32; 2]),
+                OutlineSegment::Line([0., side as f32]),
+                OutlineSegment::Line([0., 0.]),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    let result = TextResult {
+        consumed: TextRange { start: 0, len: 1 },
+        faces: vec![ActualFace {
+            descriptor: story.fonts[0].clone(),
+            axes: Box::default(),
+            synthesis: 0,
+            reason: MatchReason::Exact,
+        }]
+        .into(),
+        fragments: vec![ResultFragment {
+            source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+            origin: [0., side],
+            tangent: [1., 0.],
+            ascent: side,
+            descent: 0.,
+            row: 0,
+            region: 0,
+        }]
+        .into(),
+        clusters: vec![ResultCluster {
+            fragment: 0,
+            source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
+            primary_face: Some(0),
+            bidi_level: 0,
+            origin: [0., side],
+            advance: [side, 0.],
+            stops: vec![
+                CaretStop { offset: 0, caret: [0., side], affinity: CaretAffinity::Downstream },
+                CaretStop { offset: 1, caret: [side, side], affinity: CaretAffinity::Upstream },
+            ]
+            .into(),
+        }]
+        .into(),
+        playback: TextPlayback {
+            stamp: ResultStamp {
+                mode: ResultMode::Native,
+                composer: "test".into(),
+                shaper: "test".into(),
+                unicode: "15.1".into(),
+                data_hash: None,
+            },
+            outlines: vec![glyph].into(),
+            instances: vec![ResultInstance {
+                outline: 0,
+                transform: Affine64::default(),
+                cluster: Some(0),
+                glyph: None,
+            }]
+            .into(),
+            ink: vec![ResultDraw::Shape {
+                coverage: vec![CoverageRef::Instance(0)].into(),
+                paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                    paint: paint(rgba),
+                    unknown: None,
+                })])),
+            }]
+            .into(),
+            silhouette: vec![CoverageRef::Instance(0)].into(),
+        },
+        fit: 1.,
+        hints: Box::default(),
+        unknown_ignorable: Box::default(),
+    };
+    (story, frame, result)
+}
+
 #[test]
 fn live_motion_whole_text_group_and_child_under_cut_opacity_and_interleaved() {
-    use layer_core::authored::text::*;
-
-    let make_text = |rgba: [f32; 4]| {
-        let story = Story::plain(
-            "T",
-            FontDescriptor::new(vec!["Sans".into()]),
-            CharStyle::default(),
-            ParagraphStyle::default(),
-            WritingMode::HorizontalTb,
-        )
-        .unwrap();
-        let frame = Frame::point();
-        let glyph = TextOutline {
-            rule: FillRule::NonZero,
-            contours: vec![OutlineContour {
-                start: [0., 0.],
-                segments: vec![
-                    OutlineSegment::Line([32., 0.]),
-                    OutlineSegment::Line([32., 32.]),
-                    OutlineSegment::Line([0., 32.]),
-                    OutlineSegment::Line([0., 0.]),
-                ]
-                .into(),
-            }]
-            .into(),
-        };
-        let result = TextResult {
-            consumed: TextRange { start: 0, len: 1 },
-            faces: vec![ActualFace {
-                descriptor: story.fonts[0].clone(),
-                axes: Box::default(),
-                synthesis: 0,
-                reason: MatchReason::Exact,
-            }]
-            .into(),
-            fragments: vec![ResultFragment {
-                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
-                origin: [0., 32.],
-                tangent: [1., 0.],
-                ascent: 32.,
-                descent: 0.,
-                row: 0,
-                region: 0,
-            }]
-            .into(),
-            clusters: vec![ResultCluster {
-                fragment: 0,
-                source: ResultRef { base: TextRange { start: 0, len: 1 }, aux: None },
-                primary_face: Some(0),
-                bidi_level: 0,
-                origin: [0., 32.],
-                advance: [32., 0.],
-                stops: vec![
-                    CaretStop { offset: 0, caret: [0., 32.], affinity: CaretAffinity::Downstream },
-                    CaretStop { offset: 1, caret: [32., 32.], affinity: CaretAffinity::Upstream },
-                ]
-                .into(),
-            }]
-            .into(),
-            playback: TextPlayback {
-                stamp: ResultStamp {
-                    mode: ResultMode::Native,
-                    composer: "test".into(),
-                    shaper: "test".into(),
-                    unicode: "15.1".into(),
-                    data_hash: None,
-                },
-                outlines: vec![glyph].into(),
-                instances: vec![ResultInstance {
-                    outline: 0,
-                    transform: Affine64::default(),
-                    cluster: Some(0),
-                    glyph: None,
-                }]
-                .into(),
-                ink: vec![ResultDraw::Shape {
-                    coverage: vec![CoverageRef::Instance(0)].into(),
-                    paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
-                        paint: paint(rgba),
-                        unknown: None,
-                    })])),
-                }]
-                .into(),
-                silhouette: vec![CoverageRef::Instance(0)].into(),
-            },
-            fit: 1.,
-            hints: Box::default(),
-            unknown_ignorable: Box::default(),
-        };
-        (story, frame, result)
-    };
 
     let extent = [256u32, 256u32];
     let view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [1., 0., 0., 1., 0., 0.] };
-    let (st, fr, res) = make_text([0.9, 0.15, 0.1, 1.]);
+    let (st, fr, res) = block_letter(32., [0.9, 0.15, 0.1, 1.]);
     let (obj_t, tid) = VectorObject::default()
         .with_text(&st, &fr, &res, &[], Affine64([1., 0., 0., 1., 30., 30.]))
         .unwrap();
@@ -3648,7 +3806,7 @@ fn live_motion_whole_text_group_and_child_under_cut_opacity_and_interleaved() {
         let mut object = VectorObject::from_records(vec![shape(40, [50., 70., 190., 130.], [0.1, 0.2, 0.9, 1.])]);
         let mut texts = Vec::new();
         for (at, color) in [([60., 80.], [0.9, 0.1, 0.1, 1.]), ([84., 88.], [0.1, 0.8, 0.1, 1.]), ([106., 76.], [0.9, 0.8, 0.1, 0.6])] {
-            let (story, frame, result) = make_text(color);
+            let (story, frame, result) = block_letter(32., color);
             let (next, id) = object.with_text(&story, &frame, &result, &[], translation(at)).unwrap();
             object = next;
             texts.push(id);

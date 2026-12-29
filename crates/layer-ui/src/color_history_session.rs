@@ -1,6 +1,7 @@
 use super::*;
 use crate::color::{ColorHeld, ColorHistory, ColorHold, PaintPair};
 use crate::interaction::{TouchGesture, TouchGestures};
+use layer_core::authored::vector::VectorObject;
 
 #[derive(Default)]
 pub(crate) struct ColorHistories {
@@ -10,12 +11,16 @@ pub(crate) struct ColorHistories {
     touches: TouchGestures,
     claimed: bool,
 }
+impl ColorHistories {
+    pub(super) fn open_text_before_contact(&self) -> Option<(OccurrenceHandle, VectorObject)> { self.contact.as_ref()?.open_text_before.clone() }
+}
 
 struct ColorHistoryContact {
     mask: bool,
     start: ColorState,
     scope: Option<ColorContactScope>,
     held: ColorHeld,
+    open_text_before: Option<(OccurrenceHandle, VectorObject)>,
 }
 
 pub(super) fn paint_edit(action: &UiAction) -> Option<bool> {
@@ -153,7 +158,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.end_color_contact();
                     let _ = self.commit_vector_color_scrub();
                 }
-                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope, held: ColorHeld::default() });
+                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope, held: ColorHeld::default(), open_text_before: self.open_text_layer() });
                 if !mask { self.begin_vector_color_scrub(); }
                 Ok((0, false))
             }

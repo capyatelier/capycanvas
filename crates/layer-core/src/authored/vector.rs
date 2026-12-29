@@ -768,6 +768,13 @@ impl Record {
     pub fn path(&self) -> Option<&PathItem> { if let Self::Path(p) = self { Some(p) } else { None } }
     pub fn text(&self) -> Option<&super::text::TextItem> { if let Self::Text(t) = self { Some(t) } else { None } }
     pub fn group(&self) -> Option<&super::text::GroupItem> { if let Self::Group(g) = self { Some(g) } else { None } }
+    fn draws_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Path(a), Self::Path(b)) => Arc::ptr_eq(&a.geometry, &b.geometry) && Arc::ptr_eq(&a.style, &b.style) && a.fill_rule == b.fill_rule && a.hidden == b.hidden && a.clip == b.clip,
+            (Self::Text(a), Self::Text(b)) => a.placement == b.placement && a.hidden == b.hidden && a.steps == b.steps && a.media == b.media && a.state().same_drawing(b.state()),
+            _ => self == other,
+        }
+    }
     pub fn id(&self) -> Option<ItemId> {
         match self {
             Self::Path(p) => Some(p.id),
@@ -2178,6 +2185,21 @@ impl VectorObject {
     }
     pub fn present(&self, ids: &BTreeSet<ItemId>) -> BTreeSet<ItemId> {
         self.located(ids).into_iter().filter_map(|position| self.record(position)?.id()).collect()
+    }
+    pub fn items_edited_in_place(&self, edited: &Self) -> Option<BTreeSet<ItemId>> {
+        if self.transform() != edited.transform() || self.chunks().len() != edited.chunks().len() { return None; }
+        let mut items = BTreeSet::new();
+        for (before, after) in self.chunks().iter().zip(edited.chunks()).filter(|(before, after)| !before.same_owner(after)) {
+            let (before, after) = (before.records(), after.records());
+            if !before.iter().map(Record::id).eq(after.iter().map(Record::id)) { return None; }
+            items.extend(before.iter().zip(after).filter(|(before, after)| !before.draws_like(after)).filter_map(|(_, after)| after.id()));
+        }
+        if items.is_empty() { return Some(items); }
+        let plans = [self.draw_plan(), edited.draw_plan()];
+        items.iter().all(|id| {
+            let [before, after] = plans.each_ref().map(|plan| plan.item(*id).is_some_and(|item| !item.hidden && !item.op_range.is_empty()));
+            before == after
+        }).then_some(items)
     }
     pub fn items_bounds(&self, ids: &BTreeSet<ItemId>) -> Option<[f64; 4]> {
         if self.has_tree_or_text() {

@@ -126,6 +126,7 @@ pub(crate) struct Recorder {
     pub(crate) vector_preview: Option<layer_render::VectorPreview>,
     pub(crate) vector_motion: Option<layer_render::VectorMotion>,
     pub(crate) vector_motion_paths: Option<std::sync::Arc<[layer_core::authored::vector::PathItem]>>,
+    pub(crate) edited_layer: Option<layer_render::EditedLayer>,
     pub(crate) motion_path_updates: usize,
     pub(crate) memory_refusal_next_frame: bool,
     pub(crate) memory_refusals: Vec<layer_render::Refusal>,
@@ -199,6 +200,7 @@ impl CanvasRenderer for Recorder {
     fn set_clipping_preview(&mut self, shadows:bool, highlights:bool) {self.clipping_previews.push((shadows,highlights));}
     fn set_vector_preview(&mut self, preview: Option<layer_render::VectorPreview>) { self.vector_preview = preview; }
     fn set_vector_motion(&mut self, motion: Option<layer_render::VectorMotion>) { self.vector_motion = motion; }
+    fn set_edited_layer(&mut self, edited: Option<layer_render::EditedLayer>) { self.edited_layer = edited; }
     fn set_vector_motion_paths(&mut self, paths: Option<std::sync::Arc<[layer_core::authored::vector::PathItem]>>) {
         self.motion_path_updates += usize::from(paths.is_some());
         self.vector_motion_paths = paths;

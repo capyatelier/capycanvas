@@ -16,6 +16,7 @@ pub(crate) enum ScenePreviewOwner {
     TextShape,
     RefineEdge,
     OpenText,
+    TextMotion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

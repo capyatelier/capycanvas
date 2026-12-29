@@ -337,6 +337,12 @@ impl TextEditQueue {
         self.pending.as_ref().is_some_and(|p| p.moved().is_some())
     }
 
+    pub(super) fn layer_before_preview(&self) -> Option<(OccurrenceHandle, VectorObject)> {
+        let pending = self.pending.as_ref().filter(|pending| pending.mode == TextEditMode::Preview)?;
+        let before = pending.balloon_edit.as_ref().map(|(_, before)| before).or(pending.before_preview.as_ref())?;
+        Some((pending.layer, before.clone()))
+    }
+
     pub(super) fn has_pending_commit(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.mode == TextEditMode::Commit && p.has_change())
     }

@@ -863,7 +863,7 @@ pub(super) fn edit_damage(before: &VectorObject, after: &VectorObject) -> Vec<[f
 }
 
 type RebuiltMotionKey = (VectorHandle, i32, [u64; 2], [i32; 4]);
-type MotionImageKey = (OccurrenceHandle, Moving, i32, [i64; 2], [u64; 6], Replaced, Option<[u64; 6]>);
+type MotionImageKey = (OccurrenceHandle, Moving, i32, [i64; 2], [u64; 6], Option<MotionEdit>, Option<[u64; 6]>);
 
 #[derive(Default)]
 pub(super) struct Vectors {
@@ -1165,11 +1165,12 @@ pub(crate) fn plan_motion(object: &VectorObject, items: &BTreeSet<ItemId>) -> Mo
     }
     plan
 }
-pub(crate) fn motion_needs_rebuild(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, paths: Option<&[PathItem]>) -> bool {
+pub(crate) fn motion_needs_rebuild(scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, edit: Option<&MotionEdit>) -> bool {
+    if matches!(edit, Some(MotionEdit::Layer(_))) { return true; }
     let Some(object) = scene.vector_layer(owner).filter(|object| object.has_tree_or_text()) else { return false };
     let plan = plan_motion(object, items);
-    plan.needs_rebuild() || paths.is_some_and(|paths| {
-        let drawn: BTreeSet<ItemId> = paths.iter().filter(|path| path.clip.is_none()).map(|path| path.id).collect();
+    plan.needs_rebuild() || edit.is_some_and(|edit| {
+        let drawn: BTreeSet<ItemId> = edit.paths().iter().filter(|path| path.clip.is_none()).map(|path| path.id).collect();
         !plan.units.is_subset(&drawn)
     })
 }
@@ -1183,13 +1184,14 @@ impl RebuiltMotion {
         let resting = motion_bounds(scene, motion.owner, &motion.items);
         Some(Self { layer: None, shift: [0.; 2], units: Arc::new(MotionUnits { between: between.into_iter().collect(), changing: units, nested, resting }) })
     }
-    pub(crate) fn following(self, scene: SceneView<'_>, motion: &layer_render::VectorMotion, paths: Option<&[PathItem]>) -> Option<Self> {
+    pub(crate) fn following(self, scene: SceneView<'_>, motion: &layer_render::VectorMotion, edit: Option<&MotionEdit>) -> Option<Self> {
         let object = scene.vector_layer(motion.owner)?;
         let [a, b, c, d, x, y] = motion.transform.0;
         let mut shift = [0.; 2];
-        let layer = match paths {
-            Some(paths) if !self.units.nested && paths.iter().all(|path| path.clip.is_none()) => None,
-            Some(paths) => Some(object.replace_paths(paths)),
+        let layer = match edit {
+            Some(MotionEdit::Layer(layer)) => Some(Ok(layer.clone())),
+            Some(MotionEdit::Paths(paths)) if !self.units.nested && paths.iter().all(|path| path.clip.is_none()) => None,
+            Some(MotionEdit::Paths(paths)) => Some(object.replace_paths(paths)),
             None if !self.units.nested && [a, b, c, d] == [1., 0., 0., 1.] => {
                 shift = [x, y];
                 Some(Ok(object.clone()))
@@ -1207,10 +1209,10 @@ impl RebuiltMotion {
         Some(Self { layer: layer.map(|layer| layer.unwrap_or_else(|_| object.clone())), shift, ..self })
     }
     fn shifted(&self, offset: [f64; 2]) -> [f64; 2] { [offset[0] + self.shift[0], offset[1] + self.shift[1]] }
-    pub(crate) fn bounds(&self, scene: SceneView<'_>, owner: OccurrenceHandle, paths: Option<&[PathItem]>) -> DocRect {
+    pub(crate) fn bounds(&self, scene: SceneView<'_>, owner: OccurrenceHandle, edit: Option<&MotionEdit>) -> DocRect {
         self.units.resting.union(match &self.layer {
             Some(layer) => layer.items_bounds(&self.units.changing).map_or(DocRect::default(), |bounds| offset_bounds(self.shifted(scene.occurrence_offset64(owner)), bounds)),
-            None => replaced_bounds(scene, owner, paths.unwrap_or_default()),
+            None => replaced_bounds(scene, owner, edited_paths(edit)),
         })
     }
 }
@@ -1254,10 +1256,21 @@ pub(crate) fn has_above(object: &VectorObject, moving: &BTreeSet<ItemId>) -> boo
         records.records()[..end].iter().any(record_visible)
     })
 }
-/// The paths a motion draws instead of the moving ones, compared by identity.
 #[derive(Clone, Debug)]
-pub(crate) struct Replaced(pub Option<Arc<[PathItem]>>);
-impl PartialEq for Replaced { fn eq(&self, other: &Self) -> bool { self.0.as_ref().map(Arc::as_ptr) == other.0.as_ref().map(Arc::as_ptr) } }
+pub(crate) enum MotionEdit { Paths(Arc<[PathItem]>), Layer(VectorObject) }
+impl MotionEdit {
+    pub(crate) fn paths(&self) -> &[PathItem] { if let Self::Paths(paths) = self { paths } else { &[] } }
+}
+impl PartialEq for MotionEdit {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Paths(a), Self::Paths(b)) => Arc::ptr_eq(a, b),
+            (Self::Layer(a), Self::Layer(b)) => a.same_root(b),
+            _ => false,
+        }
+    }
+}
+pub(crate) fn edited_paths(edit: Option<&MotionEdit>) -> &[PathItem] { edit.map_or(&[], MotionEdit::paths) }
 pub(super) struct MotionImage { pub key: MotionImageKey, pub window: DocRect, pub image: super::Image, pub revision: u64 }
 #[derive(Clone)]
 pub(crate) enum VectorSourcePage {
@@ -1627,8 +1640,8 @@ impl Scene {
     pub(super) fn prepare_presented_motion(&mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut crate::submission::CommandEncoder) -> Result<(), GpuRasterError> {
         let presented = r.vector_motion_drawn.as_ref().filter(|_| r.vector_motion_split.is_some()).map(|(motion, bounds)| (motion.owner, Moving(motion.items.clone()), *bounds, Some(motion.transform)))
             .or_else(|| r.vector_prepared.as_ref().map(|((_, (owner, items), bounds), ..)| (*owner, items.clone(), *bounds, None)));
-        let paths = r.vector_motion_paths_drawn.clone().filter(|_| r.vector_motion_drawn.is_some());
-        if paths.is_none() { self.vectors.release_replacements(); }
+        let edit = r.vector_motion_edit_drawn.clone();
+        if edited_paths(edit.as_ref()).is_empty() { self.vectors.release_replacements(); }
         let Some((owner, items, bounds, active_transform)) = presented else {
             if r.vector_motion_drawn.is_none() { self.vectors.release_motion(); }
             return Ok(());
@@ -1643,7 +1656,7 @@ impl Scene {
             texels <= MOTION_PIXELS
         }).unwrap_or(display_mips::MAX_LEVEL as i32);
         let transform = packet.scene.vector_layer(owner).map_or_else(Affine64::default, VectorObject::transform);
-        let key = (owner, items, level, packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), Replaced(paths.clone()), rebuilt_transform);
+        let key = (owner, items, level, packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), edit.clone(), rebuilt_transform);
         if self.vectors.motion.as_ref().is_some_and(|m| m.key == key) || area.is_empty() { return Ok(()); }
         let palette = Self::vector_palette(r, packet);
         let plan = display_mips::Plan::window(extent, level, DocRect::from(area).aligned(display_mips::doc_align(level)).in_frame(extent));
@@ -1653,9 +1666,9 @@ impl Scene {
             return Ok(());
         }
         let image = self.vectors.motion_image(r, plan);
-        let batch = match (&r.vector_motion_rebuilt, &paths) {
-            (Some(rebuilt), _) => self.vectors.rebuilt_motion_batch(rebuilt, paths.as_deref().unwrap_or_default(), packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
-            (None, Some(paths)) => self.vectors.replacement_batch(paths, packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
+        let batch = match (&r.vector_motion_rebuilt, &edit) {
+            (Some(rebuilt), edit) => self.vectors.rebuilt_motion_batch(rebuilt, edited_paths(edit.as_ref()), packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
+            (None, Some(edit)) => self.vectors.replacement_batch(edit.paths(), packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
             (None, None) => self.vectors.motion_batch(packet.scene, owner, &key.1.0, plan.doc_bounds.min, level, plan.size, extent, palette),
         };
         r.encode_clear(encoder, &image.view, "vector motion");

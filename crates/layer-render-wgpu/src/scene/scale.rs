@@ -2315,7 +2315,7 @@ impl Evaluator<'_> {
         let level = working.level;
         let side = display_mips::doc_per_texel(level);
         let align = display_mips::doc_align(level);
-        let paths = self.r.vector_motion_paths_drawn.clone();
+        let edit = self.r.vector_motion_edit_drawn.clone();
         let needs_rebuild = self.r.vector_motion_rebuilt.is_some();
         let Some(inverse) = (if needs_rebuild { Some(layer_core::authored::Affine64::default()) } else { super::vectors::level_transform(&motion, level).inverse() }) else {
             return self.materialize(Value::Color([0.; 4]), output);
@@ -2341,7 +2341,7 @@ impl Evaluator<'_> {
         }
         let transform = self.packet.scene.vector_layer(owner).map_or_else(layer_core::authored::Affine64::default, layer_core::authored::vector::VectorObject::transform);
         let rebuilt_transform = needs_rebuild.then(|| motion.transform.0.map(f64::to_bits));
-        let key = (owner, super::vectors::Moving(motion.items.clone()), level, self.packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), super::vectors::Replaced(paths.clone()), rebuilt_transform);
+        let key = (owner, super::vectors::Moving(motion.items.clone()), level, self.packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), edit.clone(), rebuilt_transform);
         let source = self.unit.motion.iter().chain(self.previous_motion).chain(self.scene.vectors.motion.iter())
             .find(|image| image.key == key && image.window.intersect(needed) == needed)
             .map(|image| (image.image.view.clone(), image.window.min));
@@ -2352,9 +2352,9 @@ impl Evaluator<'_> {
             let plan = display_mips::Plan::window(self.packet.document_extent, level, area);
             let image = self.scene.vectors.motion_image(self.r, plan);
             let palette = Scene::vector_palette(self.r, self.packet);
-            let batch = match (&self.r.vector_motion_rebuilt, &paths) {
-                (Some(rebuilt), _) => self.scene.vectors.rebuilt_motion_batch(rebuilt, paths.as_deref().unwrap_or_default(), self.packet.scene, owner, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
-                (None, Some(paths)) => self.scene.vectors.replacement_batch(paths, self.packet.scene, owner, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+            let batch = match (&self.r.vector_motion_rebuilt, &edit) {
+                (Some(rebuilt), edit) => self.scene.vectors.rebuilt_motion_batch(rebuilt, super::vectors::edited_paths(edit.as_ref()), self.packet.scene, owner, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
+                (None, Some(edit)) => self.scene.vectors.replacement_batch(edit.paths(), self.packet.scene, owner, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
                 (None, None) => self.scene.vectors.motion_batch(self.packet.scene, owner, &motion.items, plan.doc_bounds.min, level, plan.size, self.packet.document_extent, palette),
             };
             self.scene.jobs.push(Job::Clear(image.view.clone(), wgpu::Color::TRANSPARENT));

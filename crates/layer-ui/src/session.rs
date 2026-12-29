@@ -223,6 +223,8 @@ mod text_balloon_properties;
 pub use text_balloon::{BalloonAction, BalloonFitChoice, BalloonShape};
 #[path = "text_path.rs"]
 mod text_path;
+#[path = "text_motion.rs"]
+mod text_motion;
 #[path = "text_shape.rs"]
 mod text_shape;
 pub use text_shape::TextShapeAction;
@@ -423,6 +425,7 @@ pub struct UiSession<R: CanvasRenderer> {
     filter_trial_serial: u64,
     filter_trial_plan_generation: u64,
     scene_preview_owner: Option<filter_trial::ScenePreviewOwner>,
+    text_motion: Option<text_motion::TextMotion>,
     preview_target: u64,
     paper_preview: effects::PaperPreview,
     papers: crate::paper_library::PaperLibrary,
@@ -772,6 +775,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             filter_trial_serial: 0,
             filter_trial_plan_generation: 0,
             scene_preview_owner: None,
+            text_motion: None,
             preview_target: 0,
             paper_preview: Default::default(),
             papers: Default::default(),
@@ -7356,6 +7360,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (trial_regions, _) = self.reconcile_trial();
         changed |= trial_regions;
         let mut transition_changed = self.advance_canvas_transition(now_ns);
+        self.sync_text_motion();
         if let Err(cause)=self.engine.render_frame_for(now_ns,presentation_ns) {
             let cause=error(cause);
             if self.recover_failed_edits(false,Some(&cause))? {
@@ -11298,6 +11303,7 @@ mod tests {
     include!("text_shape_tests.rs");
     include!("text_path_tests.rs");
     include!("text_balloon_tests.rs");
+    include!("text_motion_tests.rs");
     include!("text_convert_tests.rs");
     include!("text_letters_tests.rs");
     include!("text_properties_tests.rs");

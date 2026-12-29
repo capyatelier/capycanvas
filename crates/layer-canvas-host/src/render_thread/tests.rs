@@ -517,6 +517,8 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     let items = Arc::new([ItemId(1)].into());
     renderer.set_vector_motion(Some(layer_render::VectorMotion { owner, items: Arc::clone(&items), transform: Default::default() }));
     renderer.set_vector_motion_paths(Some(paths.clone()));
+    let edited = layer_render::EditedLayer { owner, items: Arc::clone(&items), layer: Default::default() };
+    renderer.set_edited_layer(Some(edited.clone()));
     let selected = layer_core::authored::VectorItemSelection { layer: owner, items };
     renderer.set_vector_selection(Some(&selected));
     renderer.set_working_layer(Some(owner));
@@ -532,6 +534,7 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     assert!(Arc::ptr_eq(&first.overlays.vector_preview.as_ref().unwrap().paths, &paths));
     assert_eq!(first.overlays.vector_motion.as_ref().unwrap().owner, owner);
     assert!(Arc::ptr_eq(first.overlays.vector_motion_paths.as_ref().unwrap(), &paths));
+    assert_eq!(first.overlays.edited_layer, Some(edited));
     assert_eq!((first.overlays.vector_selection.as_ref(), first.overlays.working_layer), (Some(&selected), Some(owner)));
     renderer.set_crop_overlay(None);
     renderer.set_selection_overlay(None);
@@ -539,6 +542,7 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     renderer.set_vector_preview(None);
     renderer.set_vector_motion(None);
     renderer.set_vector_motion_paths(None);
+    renderer.set_edited_layer(None);
     renderer.set_vector_selection(None);
     renderer.set_working_layer(None);
     renderer.set_clipping_preview(false, true);
@@ -552,7 +556,7 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     assert_eq!(second.overlays.paper_generation, 2);
     assert!(second.overlays.selection.is_none() && second.overlays.selection_overlay.is_none());
     assert!(second.overlays.vector_preview.is_none() && second.overlays.vector_motion.is_none());
-    assert!(second.overlays.vector_motion_paths.is_none() && second.overlays.vector_selection.is_none() && second.overlays.working_layer.is_none());
+    assert!(second.overlays.vector_motion_paths.is_none() && second.overlays.edited_layer.is_none() && second.overlays.vector_selection.is_none() && second.overlays.working_layer.is_none());
     assert_eq!(second.overlays.clipping, [false, true]);
 }
 

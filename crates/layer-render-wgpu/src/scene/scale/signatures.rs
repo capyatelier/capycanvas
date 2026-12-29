@@ -14,7 +14,7 @@ pub(crate) struct Declared {
     pub quality: PreviewQuality,
     pub vector_preview: Option<layer_render::VectorPreview>,
     pub vector_motion: Option<layer_render::VectorMotion>,
-    pub vector_motion_paths: Option<Arc<[layer_core::authored::vector::PathItem]>>,
+    pub vector_motion_edit: Option<crate::scene::MotionEdit>,
 }
 impl Declared {
     pub fn live(r:&WgpuRasterizer)->Self {
@@ -292,7 +292,7 @@ impl Prepared {
         declared.vector_preview=declared.vector_preview.or_else(||r.vector_preview.clone());
         if declared.vector_motion.is_none() {
             declared.vector_motion=r.composed_vector_motion().map(|(motion,_)|motion.clone());
-            declared.vector_motion_paths=r.vector_motion_paths_drawn.clone().filter(|_|declared.vector_motion.is_some());
+            declared.vector_motion_edit=r.vector_motion_edit_drawn.clone().filter(|_|declared.vector_motion.is_some());
         }
         let mut scene=packet.scene.snapshot();
         scene.context.phases=Arc::new(packet.scene.order().iter().filter_map(|handle|packet.scene.effect_handle(*handle)
@@ -352,7 +352,10 @@ impl Prepared {
         }).collect::<Result<_,GpuRasterError>>()?;
         let vector_preview=declared.vector_preview.map(|preview| {let version=ContentVersion::derive(0,&preview.paths.iter().map(path_version).collect::<Vec<_>>());(preview,version)});
         let vector_motion=declared.vector_motion.map(|motion| {
-            let inputs:Vec<_>=std::iter::once(ContentVersion::derive(recipe(&motion.items),&[])).chain(declared.vector_motion_paths.iter().flat_map(|paths|paths.iter().map(path_version))).collect();
+            let inputs:Vec<_>=std::iter::once(ContentVersion::derive(recipe(&motion.items),&[])).chain(match &declared.vector_motion_edit {
+                Some(crate::scene::MotionEdit::Layer(layer))=>vec![layer.content_version()],
+                edit=>crate::scene::edited_paths(edit.as_ref()).iter().map(path_version).collect(),
+            }).collect();
             (motion.clone(),ContentVersion::derive(recipe(&motion.transform.0.map(f64::to_bits)),&inputs))
         });
         let mut prepared=Self::from_snapshot(Arc::new(Snapshot {scene:packet.scene.snapshot(),rasters:declared.rasters,captures:declared.captures,

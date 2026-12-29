@@ -1354,6 +1354,8 @@ impl BackdropBlur {
         }
     }
 
+    pub(crate) fn holds(&self) -> bool { self.hold }
+
     pub fn set_hold(&mut self, hold: bool) {
         self.hold = hold;
     }

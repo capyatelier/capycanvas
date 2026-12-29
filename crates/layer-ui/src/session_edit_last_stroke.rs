@@ -29,6 +29,7 @@ pub(crate) struct ActiveSettingEdit {
     pub setting_id: String,
     pub tap: crate::control_offers::BarTap,
     pub kind: SettingEditKind,
+    pub open_text_before: Option<(OccurrenceHandle, layer_core::authored::vector::VectorObject)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -851,6 +852,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap: crate::control_offers::BarTap) -> GateResult<UiChange> {
         let _ = self.cancel_active_setting_edit();
         let before = self.shown_setting_value(&setting_id);
+        let open_text_before = self.open_text_layer();
         let (kind, mut change) = if setting_id == "size" && (self.letters.open() || self.letters.size_scrub_active() || self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
             let gid = self.edit_last_stroke.alloc_gesture_id();
             let (r, wake) = self.edit_selected_vector_width(initial_value, Some(ContactPhase::Down), gid)?.unwrap_or((regions::BRUSH, false));
@@ -901,7 +903,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
         }
         let refresh_step = self.is_step_setting(&setting_id);
-        self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap, kind });
+        self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap, kind, open_text_before });
         if refresh_step && self.refresh_commands() {
             change = change.merged(self.changed(regions::COMMANDS, false));
         }

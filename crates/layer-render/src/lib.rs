@@ -1950,6 +1950,11 @@ pub struct VectorPreview { pub owner: OccurrenceHandle, pub paths: std::sync::Ar
 /// affine applied to where the document places them, without re-deriving them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorMotion { pub owner: OccurrenceHandle, pub items: std::sync::Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>, pub transform: layer_core::authored::Affine64 }
+#[derive(Clone, Debug)]
+pub struct EditedLayer { pub owner: OccurrenceHandle, pub items: std::sync::Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>, pub layer: layer_core::authored::vector::VectorObject }
+impl PartialEq for EditedLayer {
+    fn eq(&self, other: &Self) -> bool { self.owner == other.owner && std::sync::Arc::ptr_eq(&self.items, &other.items) && self.layer.same_root(&other.layer) }
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ThumbnailTarget {Occurrence(OccurrenceHandle),Source(SourceTarget),QuickMask}
@@ -2866,6 +2871,7 @@ pub trait CanvasRenderer {
     /// the layer's coordinates. The layer keeps its own paths until the edit is
     /// applied; None draws the selected paths themselves.
     fn set_vector_motion_paths(&mut self, _paths: Option<std::sync::Arc<[layer_core::authored::vector::PathItem]>>) {}
+    fn set_edited_layer(&mut self, _edited: Option<EditedLayer>) {}
     /// The paths a drag can move next. The renderer prepares their motion while
     /// they stay selected and releases it when the selection clears.
     fn set_vector_selection(&mut self, _selection: Option<&layer_core::authored::VectorItemSelection>) {}

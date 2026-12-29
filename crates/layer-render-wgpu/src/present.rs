@@ -490,6 +490,7 @@ pub struct ViewportPresenter {
     presented_overview_buffer: Option<wgpu::Buffer>,
     presented_selection_overlay: Option<layer_render::SelectionOverlay>,
     presented_motion: Option<([f32; 24], crate::pixel_rect::DocRect, u64)>,
+    glass_motion: Option<([f32; 24], crate::pixel_rect::DocRect, u64)>,
     motion_views: Option<[wgpu::TextureView; 2]>,
     overlays_changed: bool,
     uses_glass: bool,
@@ -1568,6 +1569,7 @@ impl ViewportPresenter {
             presented_view: None,
             presented_selection_overlay: None,
             presented_motion: None,
+            glass_motion: None,
             motion_views: None,
             overlays_changed: false,
             uses_glass: true,
@@ -3686,12 +3688,17 @@ impl ViewportPresenter {
             if !full {for area in reveal_damage.into_iter().flatten(){crate::present_damage::add_region(&mut regions,area);}}
             crate::present_damage::add_region(&mut regions, repaint);
             let motion_now = motion.map(|(_, values, moved, revision)| (values, moved, revision));
-            if !full && (self.presented_motion != motion_now || motion_rebound) {
-                for (_, moved, _) in self.presented_motion.iter().chain(&motion_now) {
-                    crate::present_damage::add_region(&mut regions, crate::present_damage::damage(moved.in_frame(renderer.document_extent), view, self.quarter_turns));
-                }
+            let turns = self.quarter_turns;
+            let motion_damage = |shown: &mut Option<_>| {
+                let before = std::mem::replace(shown, motion_now);
+                (!full && (before != motion_now || motion_rebound)).then_some([before, motion_now]).into_iter().flatten().flatten()
+                    .map(move |(_, moved, _)| crate::present_damage::damage(moved.in_frame(renderer.document_extent), view, turns))
+            };
+            for area in motion_damage(&mut self.presented_motion) {
+                crate::present_damage::add_region(&mut regions, area);
             }
-            self.presented_motion = motion_now;
+            let glass_held = !full && self.backdrop.iter().chain(self.elevated_backdrops.iter().map(|slot| &slot.blur)).any(|blur| blur.holds());
+            let glass_motion_damage = (!glass_held).then(|| motion_damage(&mut self.glass_motion)).into_iter().flatten();
             if !full && previous.selection_revision != renderer.selection_paint_revision {
                 crate::present_damage::add_region(&mut regions,
                     crate::present_damage::damage(renderer.selection_paint_damage, view, self.quarter_turns));
@@ -3707,7 +3714,7 @@ impl ViewportPresenter {
             let content_damage = (!full).then(|| {
                 let selection = (previous.selection_revision != renderer.selection_paint_revision)
                     .then(|| crate::present_damage::damage(renderer.selection_paint_damage, view, self.quarter_turns));
-                [repaint].into_iter().chain(reveal_damage.into_iter().flatten()).chain(selection).chain(outline).filter(|r| !r.is_empty()).collect::<Vec<_>>()
+                [repaint].into_iter().chain(reveal_damage.into_iter().flatten()).chain(glass_motion_damage).chain(selection).chain(outline).filter(|r| !r.is_empty()).collect::<Vec<_>>()
             });
             // A distant Navigator must not turn a short stroke into a nearly
             // full-screen render area. Only merge intersecting damage regions.

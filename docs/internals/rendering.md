@@ -657,6 +657,11 @@ paths, so a width scrub or anchor drag recomposites no pages
 (`replacement_paths_redraw_only_the_moving_image_and_match_the_applied_edit`).
 Applying the edit clears the paths and the motion along with the document change.
 
+An edit that is laid out at every step, such as a dragged text box or speech
+balloon, is in the document already. `UiSession::sync_text_motion` then shows the
+layer from before the drag as a scene preview and hands the edited one to
+`set_edited_layer`, which redraws only its changed items in the moving texture.
+
 ## Native SDR working color
 
 The headless native-document factory is currently a qualification route. The

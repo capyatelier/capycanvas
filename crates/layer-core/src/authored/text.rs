@@ -743,6 +743,13 @@ pub enum TextState {
 }
 impl TextState {
     pub fn is_settled(&self) -> bool { matches!(self, Self::Settled { .. }) }
+    pub(crate) fn same_drawing(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Editable { result: a, .. }, Self::Editable { result: b, .. }) => a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr),
+            (Self::Settled { playback: a }, Self::Settled { playback: b }) => a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

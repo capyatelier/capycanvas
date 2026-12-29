@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Bounds, CanvasSystemCursor, TILE_SIZE, session::{canvas_bar::settings_bar_area, filter_handles::append_handle_marker}};
-use layer_core::authored::text::FrameKind;
+use layer_core::authored::{text::FrameKind, vector::VectorObject};
 use layer_engine::ToolKind;
 
 const OUTLINE_GAP_PT: f64 = 6.;
@@ -14,11 +14,20 @@ pub(super) enum Edge { Border, Side { end: bool } }
 
 pub(super) enum Press {
     Draw { start: [f64; 2], end: [f64; 2] },
-    Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool, changed: bool },
+    Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool },
-    Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool, changed: bool },
+    Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
     ReadingTap { start: [f64; 2], dragged: bool },
     Outside,
+}
+
+impl TextTyping {
+    pub(in crate::session) fn layer_before_drag(&self) -> Option<(OccurrenceHandle, VectorObject)> {
+        match self.press.as_ref()? {
+            Press::Edge { dragged: true, before, .. } | Press::Slide { dragged: true, before, .. } => before.clone(),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Held { frame: Arc<Frame>, placement: Affine64, first_baseline: Option<[f64; 2]>, slip: [f64; 2], plane: TextPlane }
@@ -213,6 +222,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
+    pub(in crate::session) fn open_text_layer(&self) -> Option<(OccurrenceHandle, VectorObject)> {
+        let layer = self.typing.visit.as_ref()?.place?.layer;
+        Some((layer, self.engine.document().scene().vector_layer(layer)?.clone()))
+    }
     fn press_text(&mut self, point: [f64; 2], reach: f64, taps: u8) -> Result<(), String> {
         if self.reading_open() {
             self.typing.press = Some(Press::ReadingTap { start: point, dragged: false });
@@ -231,7 +244,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finish_open_word(true);
         if taps == 1 && self.grab_text_grip(point) { return Ok(()); }
         if let Some((end, foot)) = self.text_bracket_at(point) {
-            self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false, changed: false });
+            self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false, changed: false, before: self.open_text_layer() });
             return Ok(());
         }
         let Some(edge) = self.text_edge(point, reach) else {
@@ -241,7 +254,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let extend = self.interaction.modifiers.shift;
         let tap = match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret };
         if let (Some(edge), Some(visit), Some(plane)) = (edge, &self.typing.visit, self.typing_plane()) {
-            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), tap, dragged: false, changed: false });
+            self.typing.press = Some(Press::Edge { edge, start: point, held: visit.held(edge, plane), tap, dragged: false, changed: false, before: self.open_text_layer() });
             return Ok(());
         }
         self.text_reach(point, tap)?;
@@ -250,7 +263,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn drag_text(&mut self, point: [f64; 2]) -> Result<(), String> {
         let (threshold, least) = (self.vector_drag_threshold(), self.text_size());
-        if let Some(Press::Slide { end, start, foot, dragged, changed }) = &self.typing.press && (*dragged || far(*start, point) > threshold) {
+        if let Some(Press::Slide { end, start, foot, dragged, changed, .. }) = &self.typing.press && (*dragged || far(*start, point) > threshold) {
             let (end, foot, already_changed) = (*end, *foot, *changed);
             let frame = self.text_slid(end, [point[0] + foot[0], point[1] + foot[1]]);
             if let Some(Press::Slide { dragged, .. }) = &mut self.typing.press { *dragged = true; }

@@ -762,6 +762,7 @@ struct Overlays {
     vector_preview: Option<layer_render::VectorPreview>,
     vector_motion: Option<layer_render::VectorMotion>,
     vector_motion_paths: Option<Arc<[layer_core::authored::vector::PathItem]>>,
+    edited_layer: Option<layer_render::EditedLayer>,
     vector_selection: Option<layer_core::authored::VectorItemSelection>,
     working_layer: Option<OccurrenceHandle>,
     clipping: [bool; 2],
@@ -2600,6 +2601,9 @@ impl CanvasRenderer for RenderWorker {
         if self.overlays.vector_motion_paths.as_ref().map(Arc::as_ptr) != paths.as_ref().map(Arc::as_ptr) {
             Arc::make_mut(&mut self.overlays).vector_motion_paths = paths;
         }
+    }
+    fn set_edited_layer(&mut self, edited: Option<layer_render::EditedLayer>) {
+        if self.overlays.edited_layer != edited { Arc::make_mut(&mut self.overlays).edited_layer = edited; }
     }
     fn set_vector_selection(&mut self, selection: Option<&layer_core::authored::VectorItemSelection>) {
         if self.overlays.vector_selection.as_ref() != selection {
@@ -4870,13 +4874,14 @@ impl Worker {
     }
     fn apply_overlays(&mut self, state: &Arc<Overlays>, #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing) -> Result<(), String> {
         if self.overlays.as_ref().is_some_and(|current| Arc::ptr_eq(current, state)) { return Ok(()); }
-        let Overlays { selection, selection_overlay, crop, paper, paper_generation: _, vector_preview, vector_motion, vector_motion_paths, vector_selection, working_layer, clipping } = &**state;
+        let Overlays { selection, selection_overlay, crop, paper, paper_generation: _, vector_preview, vector_motion, vector_motion_paths, edited_layer, vector_selection, working_layer, clipping } = &**state;
         self.renderer.set_selection_overlay(*selection_overlay);
         self.renderer.set_selection_outline(selection.as_ref()).map_err(error)?;
         self.renderer.set_crop_overlay(*crop);
         self.renderer.set_vector_preview(vector_preview.clone());
         self.renderer.set_vector_motion(vector_motion.clone());
         self.renderer.set_vector_motion_paths(vector_motion_paths.clone());
+        self.renderer.set_edited_layer(edited_layer.clone());
         self.renderer.set_vector_selection(vector_selection.as_ref());
         self.renderer.set_working_layer(*working_layer);
         self.renderer.set_clipping_preview(clipping[0], clipping[1]);
