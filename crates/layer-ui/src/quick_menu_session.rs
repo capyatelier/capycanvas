@@ -1326,7 +1326,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             QuickMenuUndoItem::Opener { menu, index, opener } => {
-                if self.state.settings.opener_claimed_by_other(menu, &opener, platform, &l) {
+                if self.state.settings.opener_explicitly_claimed_by_other(menu, &opener, platform, &l) {
                     false
                 } else {
                     self.state.settings.edit_quick_menu_openers(menu, platform, &l, |list| {
@@ -1342,7 +1342,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut menus = self.state.settings.effective_quick_menus(&l).into_owned();
                 if menus.len() < MAX_QUICK_MENUS && !menus.iter().any(|m| m.id == menu.id) {
                     if let Some(openers) = &mut menu.openers {
-                        openers.retain(|o| !self.state.settings.opener_claimed_by_other(menu.id, o, platform, &l));
+                        openers.retain(|o| !self.state.settings.opener_explicitly_claimed_by_other(menu.id, o, platform, &l));
                     }
                     Self::deduplicate_toolbar_ids(&menus, &mut menu.tabs)?;
                     let id = menu.id;
@@ -1368,7 +1368,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.settings.quick_menu_tabs.remove(&STARTER_QUICK_MENU_ID);
                 if let Some((index, mut old_menu)) = previous {
                     if let Some(openers) = &mut old_menu.openers {
-                        openers.retain(|o| !self.state.settings.opener_claimed_by_other(old_menu.id, o, platform, &l));
+                        openers.retain(|o| !self.state.settings.opener_explicitly_claimed_by_other(old_menu.id, o, platform, &l));
                     }
                     Self::deduplicate_toolbar_ids(&menus, &mut old_menu.tabs)?;
                     let valid_saved = saved_tab.filter(|k| old_menu.tabs.iter().any(|t| t.key() == *k));

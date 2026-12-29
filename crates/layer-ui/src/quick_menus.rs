@@ -1075,6 +1075,20 @@ impl Settings {
         )
     }
 
+    pub(crate) fn opener_explicitly_claimed_by_other(
+        &self,
+        menu_id: u32,
+        opener: &QuickMenuOpener,
+        platform: Platform,
+        l: &Localizer,
+    ) -> bool {
+        match self.opener_owner(menu_id, opener, platform, l) {
+            Some(QuickMenuOpenerOwner::Action(_)) => true,
+            Some(QuickMenuOpenerOwner::OtherMenu(_)) => self.explicit_opener_claimed_elsewhere(menu_id, opener),
+            Some(QuickMenuOpenerOwner::SameMenu) | None => false,
+        }
+    }
+
     pub(crate) fn transfer_key_binding(
         &mut self,
         target_id: &str,

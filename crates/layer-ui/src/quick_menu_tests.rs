@@ -2988,3 +2988,66 @@ fn stale_replace_never_unbinds_a_new_owner_for_shortcuts_and_openers() {
     assert_eq!(q.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_c));
     assert!(q.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().detail.contains("Navigator"));
 }
+
+#[test]
+fn undo_restores_menu_right_click_when_essentials_only_holds_it_as_default() {
+    let english = Localizer::shared(UiLanguage::English);
+    let setup = || {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+        s.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
+        }).unwrap();
+        let menu_b = s.state.settings.effective_quick_menus(&english).last().unwrap().id;
+        s.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::AddOpener { menu: menu_b, opener: QuickMenuOpener::RightClick, replace: true },
+        }).unwrap();
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RestoreStarter }).unwrap();
+        assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_b));
+        (s, menu_b)
+    };
+
+    let (mut s, menu_b) = setup();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::RemoveOpener { menu: menu_b, opener: QuickMenuOpener::RightClick },
+    }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    let notice_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_b));
+
+    let (mut s, menu_b) = setup();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: menu_b } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    let notice_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_b));
+
+    let (mut s, menu_b) = setup();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Navigator } },
+    }).unwrap();
+    let menu_c = s.state.settings.effective_quick_menus(&english).last().unwrap().id;
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::RemoveOpener { menu: menu_b, opener: QuickMenuOpener::RightClick },
+    }).unwrap();
+    let notice_id = s.state.notice.as_ref().unwrap().id;
+    let mut external = s.state.settings.clone();
+    let _ = external.set_quick_menu_opener(menu_c, QuickMenuOpener::RightClick, None, true, Platform::Gtk, &english);
+    s.dispatch(UiAction::RestoreSettings { settings: Box::new(external) }).unwrap();
+    s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_c));
+
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::RemoveOpener {
+            menu: STARTER_QUICK_MENU_ID,
+            opener: QuickMenuOpener::Key { chord: KeyChord::new("y", Modifiers::default()) },
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RestoreStarter }).unwrap();
+    let notice_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_key(&KeyChord::new("y", Modifiers::default()), Platform::Gtk, &english), None);
+}
