@@ -6947,7 +6947,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.finish_fill_reveal();
         if self.interaction.pointer.is_some_and(|p| p.paint || p.kind != PointerKind::Mouse)
-            || self.retouch.drag.is_some() || self.touch.is_active() || self.holding_input()
+            || self.retouch.drag.is_some() || self.touch.is_active()
             || !self.navigation_idle() || delta == [0.; 2]
         {
             return Ok(ScrollResult { change: self.changed(0, false), pan_logical: None });
@@ -6979,7 +6979,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !delta_logical.into_iter().chain([dpi]).all(f32::is_finite) || dpi <= 0. { return Err("Invalid glide pan".into()); }
         self.finish_fill_reveal();
         if self.interaction.pointer.is_some_and(|p| p.paint || p.kind != PointerKind::Mouse)
-            || self.retouch.drag.is_some() || self.touch.is_active() || self.holding_input() || !self.navigation_idle()
+            || self.retouch.drag.is_some() || self.touch.is_active() || !self.navigation_idle()
         {
             return Ok(GlidePanStep::default());
         }
@@ -20402,7 +20402,7 @@ mod tests {
         assert!(!s.scroll([400., 400.], [0., -40.], 1., true, false).unwrap().canvas_wake);
         assert_eq!(s.state.camera, before);
         s.pen(event(&s, 2, PenPhase::Cancel, 1.0));
-        assert!(!s.scroll([400., 400.], [0., -40.], 1., true, false).unwrap().canvas_wake);
+        assert!(s.scroll([400., 400.], [0., -40.], 1., true, false).unwrap().canvas_wake);
         s.renderer_mut().painting_unready=false;
         for frame in 2..40 {s.frame(frame*10_000_000,frame*10_000_000).unwrap();}
         assert_eq!(s.engine.metrics().committed_strokes,1);

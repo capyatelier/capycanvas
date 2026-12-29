@@ -82,6 +82,45 @@ fn a_completed_contact_waits_for_painting_before_the_edits_that_follow_it() {
 }
 
 #[test]
+fn the_view_moves_while_a_finished_contact_waits_for_painting() {
+    let drag = |s: &mut UiSession<Recorder>, button| {
+        for (phase, position) in [(ContactPhase::Down, [300., 300.]), (ContactPhase::Move, [360., 340.]), (ContactPhase::Up, [360., 340.])] {
+            assert!(!s.input(pointer_input(71, phase, PointerKind::Mouse, button, position, 0)).unwrap().paint);
+        }
+    };
+    let space = |s: &mut UiSession<Recorder>, pressed| s.input(UiInput::Key { latin: None, key: " ".into(), pressed, repeat: false,
+        modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    type ViewMove<'a> = (&'a str, &'a dyn Fn(&mut UiSession<Recorder>));
+    let moves: [ViewMove; 5] = [
+        ("Space drag", &|s| { space(s, true); drag(s, PointerButton::Primary); space(s, false); }),
+        ("middle button", &|s| drag(s, PointerButton::Pan)),
+        ("wheel zoom", &|s| { s.scroll([300., 300.], [0., -40.], 1., true, false).unwrap(); }),
+        ("trackpad pan", &|s| { s.scroll([300., 300.], [20., 40.], 1., false, false).unwrap(); }),
+        ("two fingers", &|s| {
+            for (phase, y) in [(PenPhase::Down, 300.), (PenPhase::Move, 380.), (PenPhase::Up, 380.)] {
+                for id in [81, 82] { s.touch(id, phase, [id as f32 * 5., y]); }
+            }
+        }),
+    ];
+    let (mut still, mut painted) = (Vec::new(), None);
+    for (name, move_view) in moves {
+        let mut s = held_session();
+        for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] { s.pen(event(&s, sequence, phase, 0.5)); }
+        assert!(s.holding_input());
+        let before = s.state.camera.clone();
+        move_view(&mut s);
+        if s.state.camera.translation == before.translation && s.state.camera.zoom == before.zoom { still.push(name); }
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        assert_eq!(s.engine.metrics().committed_strokes, 1, "{name}");
+        let centers: Vec<_> = s.renderer_mut().recorded_dabs.iter().map(|dab| [dab.center.x, dab.center.y]).collect();
+        assert!(!centers.is_empty());
+        assert_eq!(painted.get_or_insert_with(|| centers.clone()), &centers, "{name} moved the waiting stroke");
+    }
+    assert!(still.is_empty(), "the view stands still for {still:?}");
+}
+
+#[test]
 fn a_held_contact_asks_for_no_frame_until_painting_is_ready() {
     let mut s = held_session();
     for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] {
