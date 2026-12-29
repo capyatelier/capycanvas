@@ -8,6 +8,7 @@ import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {deflateSync} from 'node:zlib';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -131,7 +132,7 @@ const findControl = (label, {belowHeader = true} = {}) => cdp.evaluate(`(() => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && (!${belowHeader} || r.top >= 48);
   });
-  const node = matches.at(-1);
+  const node = matches.findLast(el => el.getAttribute('aria-label') === target) ?? matches.at(-1);
   if (!node) return null;
   const r = node.getBoundingClientRect();
   return {x: r.left + r.width / 2, y: r.top + r.height / 2, label: node.getAttribute('aria-label')};
@@ -147,7 +148,7 @@ const clickControl = async (label, step = label, opts = {}) => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && (!${belowHeader} || r.top >= 48);
     });
-    const node = matches.at(-1);
+    const node = matches.findLast(el => el.getAttribute('aria-label') === target) ?? matches.at(-1);
     if (!node) return false;
     node.click();
     return true;
@@ -216,7 +217,7 @@ const resetAndSeed = async (version, papers, tips) => {
 };
 
 const openBrushSettings = async () => {
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]')?.focus();`);
+  await openDrawing(cdp);
   await until(`(() => {
     const list = document.querySelector('.ctk-a11y [role=list][aria-label="Tool Set"]');
     if (!list) return false;
@@ -233,6 +234,12 @@ const openBrushSettings = async () => {
   await until(`!!document.querySelector('.ctk-a11y [aria-label="Search settings"]')`, 'Brush Settings opened');
 };
 
+const openLibrary = async (section, all) => {
+  await clickControl(section);
+  await clickControl(all);
+  await clickControl('Imported');
+};
+
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
@@ -246,7 +253,7 @@ try {
   await navigate('/');
   await until(launched, 'v1.1.3 launch');
   await openBrushSettings();
-  await clickControl('Texture');
+  await openLibrary('Texture', 'All textures');
   await until(`!!document.querySelector('.ctk-a11y [aria-label="Released Paper"]')`, 'v1.1.3 paper listed');
   assert.equal(await findControl('Broken Paper'), null, 'damaged v1.1.3 paper dropped alone');
   const v1State = await dbInfo();
@@ -267,14 +274,15 @@ try {
   await navigate('/');
   await until(launched, '92dcf575d launch');
   await openBrushSettings();
-  await clickControl('Type');
-  await clickControl('Stamp', 'switch to Stamp brush type');
-  await clickControl('Image', 'tip shape Image');
+  await clickControl('Engine');
+  await clickControl('Stamp', 'switch to Stamp engine');
+  await clickControl('Tip');
+  await openLibrary('Image', 'All tips');
   await until(`!!document.querySelector('.ctk-a11y [aria-label="Star Tip"]')`, 'v2 tip listed');
   assert.equal(await findControl('Damaged Tip'), null, 'damaged tip dropped alone');
   await clickControl('Star Tip');
   await sleep(250);
-  await clickControl('Texture');
+  await openLibrary('Texture', 'All textures');
   await until(`!!document.querySelector('.ctk-a11y [aria-label="Grain Paper"]')`, 'v2 paper listed');
   assert.equal(await findControl('Damaged Paper'), null, 'damaged paper dropped alone');
   await clickControl('Grain Paper');
@@ -301,11 +309,12 @@ try {
   await navigate('/');
   await until(launched, 'relaunch after imports');
   await openBrushSettings();
-  await clickControl('Type');
-  await clickControl('Stamp', 'switch to Stamp brush type after reload');
-  await clickControl('Image', 'tip shape Image after reload');
+  await clickControl('Engine');
+  await clickControl('Stamp', 'switch to Stamp engine after reload');
+  await clickControl('Tip');
+  await openLibrary('Image', 'All tips');
   await until(`!!document.querySelector('.ctk-a11y [aria-label="Imported Tip"]')`, 'imported tip persists across reload');
-  await clickControl('Texture');
+  await openLibrary('Texture', 'All textures');
   await until(`!!document.querySelector('.ctk-a11y [aria-label="Imported Grain"]')`, 'imported texture persists across reload');
   assert.deepEqual(cdp.errors, []);
   console.log('Paper library smoke: v1.1.3 v1 DB preserved read-only, v2 papers/tips loaded with damaged entries dropped alone, and web tip/paper imports persist across reload');

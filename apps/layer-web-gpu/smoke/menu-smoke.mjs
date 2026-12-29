@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -47,15 +48,6 @@ const until = async (expression, step, timeout = 90000) => {
   }
   assert.fail(`${step}: ${expression} never held`);
 };
-const control = (pattern, barOnly = true) => `(() => {
-  const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => {
-    const box = element.getBoundingClientRect();
-    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && (${!barOnly} || box.y < 65);
-  });
-  if (!found) return null;
-  const box = found.getBoundingClientRect();
-  return [box.x + box.width / 2, box.y + box.height / 2];
-})()`;
 const escape = async () => {
   for (const type of ['keyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
 };
@@ -88,10 +80,7 @@ try {
   await sleep(3000);
   assert.equal(await cdp.evaluate("document.getElementById('launch')"), null, 'the splash is gone once the app has started');
   await until(`!!document.querySelector('.ctk-a11y [role=button]')`, 'the UI publishes its controls');
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
-  await tap(...await until(control(/^New(?: drawing)?$/), 'the gallery offers New'));
-  await tap(...await until(control(/^Create$/, false), 'New opens the New drawing dialog'));
-  await until(`[...document.querySelectorAll('.ctk-a11y [aria-label]')].some(element => element.getAttribute('aria-label') === 'Drawing canvas')`, 'New opens a canvas');
+  await openDrawing(cdp);
   await sleep(1000);
   const file = () => tap(73, 23);
   await step(file, true, 'press on File');

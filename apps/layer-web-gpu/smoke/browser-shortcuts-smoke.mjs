@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -62,8 +63,8 @@ try {
     if (!document.getElementById('launch') && document.querySelector('.ctk-a11y [role=button]')) resolve();
     else if (performance.now() - start > 90000) reject(Error('the UI never mounted')); else setTimeout(poll, 50); })(); })`);
   await sleep(1000);
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur();
-    window.__keys = [];
+  await openDrawing(cdp);
+  await cdp.evaluate(`window.__keys = [];
     window.addEventListener('keydown', event => {
       window.__keys.push({key: event.key, code: event.code, ctrl: event.ctrlKey, prevented: event.defaultPrevented});
       if (!event.defaultPrevented && (event.key === 'F5' || (event.ctrlKey && ['r', 't', 'w', 'l'].includes(event.key.toLowerCase())))) {

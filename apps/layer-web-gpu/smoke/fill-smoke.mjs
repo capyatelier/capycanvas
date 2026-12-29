@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const prebuilt = process.argv.find(argument => argument.startsWith('--site='))?.slice('--site='.length);
@@ -67,11 +68,7 @@ try {
   await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await until(`!document.getElementById('launch') && Boolean(document.querySelector('.ctk-a11y [role=button]'))`, 'the app starts');
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
-  await sleep(300);
-  while (!await cdp.evaluate(control(/^Create$/))) await press(/^New(?: drawing)?$/, 'the gallery offers New');
-  await press(/^Create$/, 'New opens the New drawing dialog');
-  await until(control(/^Drawing canvas$/), 'New opens a canvas');
+  await openDrawing(cdp);
   await sleep(1500);
   await press(/^Pen \(P\)/, 'the Pen is in the toolbar');
   const [x, y] = (await until(control(/^Drawing canvas$/), 'the canvas has a place')).at;

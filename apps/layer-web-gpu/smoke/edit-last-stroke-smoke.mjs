@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -170,57 +171,32 @@ const probeScript = (theme) => `(() => {
 })();`;
 
 const runJourney = async (theme, checkStalledReadback) => {
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  await cdp.call('Page.navigate', {url: 'about:blank'});
+  await cdp.call('Storage.clearDataForOrigin', {origin, storageTypes: 'all'});
   workers.length = 0;
   const {identifier} = await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source: probeScript(theme)});
   await cdp.call('Emulation.setEmulatedMedia', {features: [{name: 'prefers-color-scheme', value: theme}]});
   const loaded = cdp.once('Page.loadEventFired', 60000);
-  await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/?theme=${theme}`});
+  await cdp.call('Page.navigate', {url: `${origin}/?theme=${theme}`});
   await loaded;
   await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, `${theme} launch`);
   await sleep(600);
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]')?.focus(); document.activeElement?.blur()`);
-  await sleep(300);
-  const alreadyCanvas = await nodeBox(`document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]')`);
-  if (!alreadyCanvas) {
-    const newBtn = await until(`(() => {
-      const el = [...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(n => /^New(?: drawing)?$/.test(n.getAttribute('aria-label')) && n.getBoundingClientRect().width > 0);
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return {cx: r.left + r.width / 2, cy: r.top + r.height / 2};
-    })()`, `${theme} gallery New button`);
-    await sleep(600);
-    await tap(newBtn.cx, newBtn.cy);
-    const createBtn = await until(`(() => {
-      const el = [...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(n => /^Create$/.test(n.getAttribute('aria-label')) && n.getBoundingClientRect().width > 0);
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return {cx: r.left + r.width / 2, cy: r.top + r.height / 2};
-    })()`, `${theme} New drawing Create button`);
-    await tap(createBtn.cx, createBtn.cy);
-  }
-  await until(`!!document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]')`, `${theme} a11y canvas`);
+  await openDrawing(cdp);
   await sleep(700);
 
-  const brushTool = await nodeBox(`[...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(el => el.getAttribute('aria-label')?.includes('Paint Brush'))`);
-  assert.ok(brushTool, `${theme}: Paint Brush tool button present`);
-  await tap(brushTool.cx, brushTool.cy);
+  const penTool = await nodeBox(`[...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(el => el.getAttribute('aria-label')?.startsWith('Pen ('))`);
+  assert.ok(penTool, `${theme}: Pen tool button present`);
+  await tap(penTool.cx, penTool.cy);
   await sleep(300);
-  const paintChip = await until(`(() => {
-    const el = [...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(n => n.getAttribute('aria-label') === 'Paint' && n.getBoundingClientRect().top > 60 && n.getBoundingClientRect().top < 140);
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return {cx: r.left + r.width / 2, cy: r.top + r.height / 2};
-  })()`, `${theme} Paint set chip`, 10000);
-  await tap(paintChip.cx, paintChip.cy);
-  await sleep(250);
-  const pb = await until(`(() => {
-    const el = [...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(n => n.getAttribute('aria-label') === 'Paintbrush' && n.getBoundingClientRect().width > 0);
+  const gPen = await until(`(() => {
+    const el = [...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(n => n.getAttribute('aria-label') === 'G-Pen' && n.getBoundingClientRect().width > 0);
     if (!el) return null;
     const r = el.getBoundingClientRect();
     return {cx: r.left + r.width / 2, cy: r.top + r.height / 2, selected: el.getAttribute('aria-description') === 'Selected'};
-  })()`, `${theme} Paintbrush preset`, 10000);
-  if (!pb.selected) {
-    await tap(pb.cx, pb.cy);
+  })()`, `${theme} G-Pen preset`, 10000);
+  if (!gPen.selected) {
+    await tap(gPen.cx, gPen.cy);
     await sleep(300);
   }
   const brushDialog = await nodeBox(`document.querySelector('.ctk-a11y [aria-label="Search settings"]')`);

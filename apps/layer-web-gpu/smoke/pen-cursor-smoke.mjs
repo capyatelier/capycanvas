@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -51,6 +52,7 @@ try {
     if (document.getElementById('launch') === null) resolve();
     else if (performance.now() - start > 90000) reject(Error('the app never started')); else setTimeout(poll, 50); })(); })`);
   await sleep(3000);
+  await openDrawing(cdp);
   const header = [73, 23], canvas = [700, 500];
   assert.equal(await cursorAfterHover('mouse', ...header), 'default', 'the mouse shows an arrow over the header');
   for (const pointerType of ['mouse', 'pen']) {

@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -65,7 +66,7 @@ try {
       if (document.querySelector('.ctk-a11y [role=button]')) resolve();
       else if (performance.now() - start > 90000) reject(Error('the UI never mounted its accessibility tree')); else setTimeout(poll, 50); })(); })`);
     await sleep(2000);
-    await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+    await openDrawing(cdp);
     await cdp.call('Input.dispatchMouseEvent', {type: 'mouseMoved', x: 700, y: 500});
     await settled(cursor, 'none', `${name}: the canvas draws its own cursor`);
     await settled(sampling, false, `${name}: the brush is active`);

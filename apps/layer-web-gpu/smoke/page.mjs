@@ -13,3 +13,21 @@ export async function pressAt(cdp, [x, y]) {
   await new Promise(resolve => setTimeout(resolve, 60));
   await mouse({type: 'mouseReleased', buttons: 0});
 }
+export async function openDrawing(cdp) {
+  const shown = async pattern => {
+    for (const start = performance.now(); performance.now() - start < 90000;) {
+      const at = await cdp.evaluate(control(pattern));
+      if (at) return at;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw Error(`${pattern} never showed`);
+  };
+  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+  await shown(/^(?:Drawing canvas|New(?: drawing)?)$/);
+  const open = await cdp.evaluate(control(/^Drawing canvas$/));
+  if (open) return open;
+  while (!await cdp.evaluate(gallerySettled)) await new Promise(resolve => setTimeout(resolve, 100));
+  await pressAt(cdp, await shown(/^New(?: drawing)?$/));
+  await pressAt(cdp, await shown(/^Create$/));
+  return shown(/^Drawing canvas$/);
+}

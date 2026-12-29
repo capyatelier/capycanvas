@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const prebuilt = process.argv.find(argument => argument.startsWith('--site='))?.slice('--site='.length);
@@ -139,15 +140,7 @@ try {
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   await until(`!document.getElementById('launch') && Boolean(document.querySelector('.ctk-a11y [role=button]'))`, 'the app starts');
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
-  await sleep(500);
-
-  while (!await cdp.evaluate(control('button', /^Create$/))) {
-    await tapControl('button', /^New(?: drawing)?$/, 'the gallery offers New');
-    await sleep(300);
-  }
-  await tapControl('button', /^Create$/, 'New opens the New drawing dialog');
-  const [cx, cy] = await until(control(null, /^Drawing canvas$/), 'New opens a canvas');
+  const [cx, cy] = await openDrawing(cdp);
   await sleep(1000);
 
   await tapControl('button', /^Pen \(P\)/, 'the Pen is in the toolbar');
@@ -182,7 +175,7 @@ try {
   assert.ok(saved.text.startsWith('<svg '), 'saved output starts with <svg');
   assert.ok(saved.text.trimEnd().endsWith('</svg>'), 'saved output ends with </svg>');
   assert.match(saved.text, /viewBox="0 0 \d+ \d+"/, 'saved SVG includes canvas viewBox');
-  assert.match(saved.text, /<rect x="0" y="0" width="\d+" height="\d+" fill="#ffffff"\/>/, 'flat paper stays a rect');
+  assert.match(saved.text, /<image x="0" y="0" width="1440" height="900" href="data:image\/png;base64,/, 'textured paper covers the drawing');
 
   const match = saved.text.match(/href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/);
   assert.ok(match, 'painted stroke is embedded as a base64 PNG image');

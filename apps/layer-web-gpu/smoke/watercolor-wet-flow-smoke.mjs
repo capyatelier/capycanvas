@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {openDrawing} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -147,8 +148,7 @@ try {
   await loaded;
   await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, 'launch');
   await sleep(1000);
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]')?.focus()`);
-  await until(`!!document.querySelector('.ctk-a11y [aria-label="Tool Set"]')`, 'a11y tree');
+  await openDrawing(cdp);
   await sleep(250);
   const selected = await cdp.evaluate(`(() => {
     const btn = [...document.querySelectorAll('.ctk-a11y [role=button][aria-label]')].find(el => el.getAttribute('aria-label')?.startsWith('Watercolor'));
