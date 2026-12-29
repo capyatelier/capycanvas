@@ -171,91 +171,75 @@ fn is_unsupported_link_errno(raw: Option<i32>) -> bool {
     )
 }
 
+#[cfg(unix)]
+struct Placeholder<'a> {
+    path: &'a Path,
+    is_dir: bool,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl<'a> Placeholder<'a> {
+    fn claim(path: &'a Path, is_dir: bool) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = if is_dir {
+            fs::create_dir(path)?;
+            fs::symlink_metadata(path)?
+        } else {
+            let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            file.metadata()?
+        };
+        Ok(Self { path, is_dir, dev: meta.dev(), ino: meta.ino() })
+    }
+
+    fn release(self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(current) = fs::symlink_metadata(self.path)
+            && current.dev() == self.dev
+            && current.ino() == self.ino
+        {
+            if self.is_dir && current.is_dir() {
+                let _ = fs::remove_dir(self.path);
+            } else if !self.is_dir && current.is_file() && current.len() == 0 {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    fn rename_from(self, from: &Path) -> std::io::Result<()> {
+        if let Err(err) = fs::rename(from, self.path) {
+            self.release();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         if try_rename_no_replace_syscall(from, to)? {
             return Ok(());
         }
-        move_no_replace_fallback(from, to)
+        let is_dir = fs::symlink_metadata(from)?.is_dir();
+        if !is_dir {
+            match fs::hard_link(from, to) {
+                Ok(()) => {
+                    fs::remove_file(from)?;
+                    return Ok(());
+                }
+                Err(link_err) if link_err.kind() == ErrorKind::AlreadyExists => return Err(link_err),
+                Err(link_err) if is_unsupported_link_errno(link_err.raw_os_error()) => {}
+                Err(link_err) => return Err(link_err),
+            }
+        }
+        Placeholder::claim(to, is_dir)?.rename_from(from)
     }
     #[cfg(windows)]
     {
         move_file_ex_w(from, to, 8)
     }
-}
-
-#[cfg(unix)]
-pub fn move_no_replace_fallback(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::hard_link(from, to) {
-        Ok(()) => {
-            fs::remove_file(from)?;
-            return Ok(());
-        }
-        Err(link_err) if link_err.kind() == ErrorKind::AlreadyExists => return Err(link_err),
-        Err(link_err) if is_unsupported_link_errno(link_err.raw_os_error()) => {}
-        Err(link_err) => return Err(link_err),
-    }
-    if from.is_dir() {
-        if fs::symlink_metadata(to).is_ok() {
-            return Err(std::io::Error::new(ErrorKind::AlreadyExists, "Destination already exists"));
-        }
-        return fs::rename(from, to);
-    }
-    copy_create_new_and_remove(from, to)
-}
-
-#[cfg(unix)]
-fn copy_staged_no_replace_and_remove(
-    from: &Path,
-    to: &Path,
-    copy: impl FnOnce(&mut File, &mut File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(std::io::Error::new(ErrorKind::AlreadyExists, "Destination already exists"));
-    }
-    let parent = to
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut src = File::open(from)?;
-    let (temp_path, mut tmp) = create_temp_file(parent, ".capy-copy").map_err(|err| match err {
-        AtomicPublishError::Io(io) => io,
-        AtomicPublishError::AlreadyExists => {
-            std::io::Error::new(ErrorKind::AlreadyExists, "Temporary file already exists")
-        }
-        AtomicPublishError::Other(msg) => std::io::Error::other(msg),
-    })?;
-    let cleanup = TempCleanup(temp_path);
-    copy(&mut src, &mut tmp)?;
-    crate::package::session_store::sync_file(&tmp)?;
-    drop(tmp);
-    if !try_rename_no_replace_syscall(&cleanup.0, to)? {
-        match fs::hard_link(&cleanup.0, to) {
-            Ok(()) => {}
-            Err(link_err) if link_err.kind() == ErrorKind::AlreadyExists => return Err(link_err),
-            Err(link_err) if is_unsupported_link_errno(link_err.raw_os_error()) => {
-                if fs::symlink_metadata(to).is_ok() {
-                    return Err(std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "Destination already exists",
-                    ));
-                }
-                fs::rename(&cleanup.0, to)?;
-            }
-            Err(link_err) => return Err(link_err),
-        }
-    }
-    let _ = sync_parent_dir(parent);
-    fs::remove_file(from)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-pub fn copy_create_new_and_remove(from: &Path, to: &Path) -> std::io::Result<()> {
-    copy_staged_no_replace_and_remove(from, to, |src, tmp| {
-        std::io::copy(src, tmp).map(drop)
-    })
 }
 
 pub fn can_write_dir(path: &Path) -> bool {
@@ -678,54 +662,107 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn copy_create_new_and_remove_never_overwrites_existing_destination_and_moves_cleanly() {
-        let dir = std::env::temp_dir().join(format!("capy-atomic-fallback-{}", crate::PortableId::random()));
+    fn placeholder_claim_refuses_existing_entries_and_keeps_their_bytes() {
+        let dir = std::env::temp_dir().join(format!("capy-atomic-claim-{}", crate::PortableId::random()));
         fs::create_dir(&dir).unwrap();
-        let src = dir.join("src.capy");
-        let existing = dir.join("existing.capy");
-        let fresh = dir.join("fresh.capy");
-        fs::write(&src, b"new-artwork").unwrap();
-        fs::write(&existing, b"original-artwork").unwrap();
 
-        let err = copy_create_new_and_remove(&src, &existing).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&existing).unwrap(), b"original-artwork");
-        assert_eq!(fs::read(&src).unwrap(), b"new-artwork");
+        let existing_file = dir.join("existing.capy");
+        fs::write(&existing_file, b"original-artwork").unwrap();
+        assert_eq!(Placeholder::claim(&existing_file, false).err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(Placeholder::claim(&existing_file, true).err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing_file).unwrap(), b"original-artwork");
 
-        copy_create_new_and_remove(&src, &fresh).unwrap();
-        assert_eq!(fs::read(&fresh).unwrap(), b"new-artwork");
-        assert!(!src.exists());
+        let existing_dir = dir.join("existing-folder");
+        fs::create_dir(&existing_dir).unwrap();
+        fs::write(existing_dir.join("inside.capy"), b"folder-artwork").unwrap();
+        assert_eq!(Placeholder::claim(&existing_dir, true).err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(Placeholder::claim(&existing_dir, false).err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(existing_dir.join("inside.capy")).unwrap(), b"folder-artwork");
 
         assert!(is_unsupported_link_errno(Some(libc::ENOTSUP)));
         assert!(is_unsupported_link_errno(Some(libc::EOPNOTSUPP)));
         assert!(!is_unsupported_link_errno(Some(libc::EEXIST)));
 
-        let staged_src = dir.join("staged-src.capy");
-        let staged_dst = dir.join("staged-dst.capy");
-        fs::write(&staged_src, b"staged-bytes").unwrap();
-        let failed = copy_staged_no_replace_and_remove(&staged_src, &staged_dst, |_, tmp| {
-            assert!(!staged_dst.exists());
-            tmp.write_all(b"partial")?;
-            Err(std::io::Error::other("simulated crash"))
-        })
-        .unwrap_err();
-        assert_eq!(failed.kind(), ErrorKind::Other);
-        assert!(!staged_dst.exists());
-        assert_eq!(fs::read(&staged_src).unwrap(), b"staged-bytes");
-        assert!(
-            fs::read_dir(&dir)
-                .unwrap()
-                .flatten()
-                .all(|e| !e.file_name().to_string_lossy().starts_with(".capy-copy"))
-        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        copy_staged_no_replace_and_remove(&staged_src, &staged_dst, |src_file, tmp| {
-            assert!(!staged_dst.exists());
-            std::io::copy(src_file, tmp).map(drop)
-        })
-        .unwrap();
-        assert_eq!(fs::read(&staged_dst).unwrap(), b"staged-bytes");
-        assert!(!staged_src.exists());
+    #[cfg(unix)]
+    #[test]
+    fn placeholder_release_keeps_filled_replaced_or_non_empty_entries() {
+        let dir = std::env::temp_dir().join(format!("capy-atomic-release-{}", crate::PortableId::random()));
+        fs::create_dir(&dir).unwrap();
+
+        let empty_file = dir.join("empty.capy");
+        Placeholder::claim(&empty_file, false).unwrap().release();
+        assert!(!empty_file.exists());
+
+        let empty_dir = dir.join("empty-dir");
+        Placeholder::claim(&empty_dir, true).unwrap().release();
+        assert!(!empty_dir.exists());
+
+        let filled_file = dir.join("filled.capy");
+        let claimed = Placeholder::claim(&filled_file, false).unwrap();
+        fs::write(&filled_file, b"rival-bytes").unwrap();
+        claimed.release();
+        assert_eq!(fs::read(&filled_file).unwrap(), b"rival-bytes");
+
+        let replaced_file = dir.join("replaced.capy");
+        let other = dir.join("other-inode.capy");
+        let claimed = Placeholder::claim(&replaced_file, false).unwrap();
+        fs::write(&other, b"").unwrap();
+        fs::rename(&other, &replaced_file).unwrap();
+        claimed.release();
+        assert!(replaced_file.exists());
+
+        let non_empty_dir = dir.join("non-empty-dir");
+        let claimed = Placeholder::claim(&non_empty_dir, true).unwrap();
+        fs::write(non_empty_dir.join("stay.capy"), b"stay").unwrap();
+        claimed.release();
+        assert_eq!(fs::read(non_empty_dir.join("stay.capy")).unwrap(), b"stay");
+
+        let replaced_dir = dir.join("replaced-dir");
+        let other_dir = dir.join("other-dir");
+        let claimed = Placeholder::claim(&replaced_dir, true).unwrap();
+        fs::create_dir(&other_dir).unwrap();
+        fs::rename(&other_dir, &replaced_dir).unwrap();
+        claimed.release();
+        assert!(replaced_dir.is_dir());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placeholder_rename_from_moves_files_and_folders_and_cleans_up_on_failure() {
+        let dir = std::env::temp_dir().join(format!("capy-atomic-rename-{}", crate::PortableId::random()));
+        fs::create_dir(&dir).unwrap();
+
+        let missing_src = dir.join("missing.capy");
+        let dst_missing = dir.join("dst-missing.capy");
+        let err = Placeholder::claim(&dst_missing, false).unwrap().rename_from(&missing_src).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!dst_missing.exists());
+
+        let missing_dir = dir.join("missing-dir");
+        let dst_dir_missing = dir.join("dst-dir-missing");
+        let err = Placeholder::claim(&dst_dir_missing, true).unwrap().rename_from(&missing_dir).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!dst_dir_missing.exists());
+
+        let src_file = dir.join("src.capy");
+        let dst_file = dir.join("dst.capy");
+        fs::write(&src_file, b"artwork-bytes").unwrap();
+        Placeholder::claim(&dst_file, false).unwrap().rename_from(&src_file).unwrap();
+        assert!(!src_file.exists());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"artwork-bytes");
+
+        let src_dir = dir.join("src-folder");
+        let dst_dir = dir.join("dst-folder");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("child.capy"), b"child-bytes").unwrap();
+        Placeholder::claim(&dst_dir, true).unwrap().rename_from(&src_dir).unwrap();
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(dst_dir.join("child.capy")).unwrap(), b"child-bytes");
 
         fs::remove_dir_all(dir).unwrap();
     }

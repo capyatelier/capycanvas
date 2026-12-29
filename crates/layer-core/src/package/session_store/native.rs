@@ -85,7 +85,13 @@ pub(super) fn relocate_session<Owner>(source: &Path, destination: &Path, _owner:
         stores.push(owner);
     }
     #[cfg(windows)] drop((stores, _owner));
-    fs::rename(source, destination).map_err(|e| e.to_string())?;
+    crate::atomic_file::move_no_replace(source, destination).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "The saved session exists in both versions; both copies were kept".into()
+        } else {
+            e.to_string()
+        }
+    })?;
     sync_directory(target)?;
     sync_directory(parent)
 }
@@ -206,7 +212,7 @@ fn relocate_flat_window(root: &Path, packed: &Path, source: &Path, boundary: &mu
     #[cfg(windows)] drop(owners);
     for from in kept { preserve(&from)?; }
     for (from, to) in moves { relocate_session(&from, &to, ())?; boundary("store").map_err(Move::Interrupted)?; }
-    relocate_entry(source, &destination)?; boundary("manifest").map_err(Move::Interrupted)?;
+    relocate_no_replace(source, &destination)?; boundary("manifest").map_err(Move::Interrupted)?;
     relocate_entry(&source.with_extension("lock"), &destination.with_extension("lock"))?; boundary("lock").map_err(Move::Interrupted)
 }
 fn relocate_flat_lock(root: &Path, destination: &Path, boundary: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), Move> {
@@ -226,6 +232,11 @@ fn unused(path: PathBuf, extension: &str) -> Result<PathBuf, String> {
 }
 pub(super) fn relocate_entry(source: &Path, destination: &Path) -> Result<(), String> {
     fs::rename(source, destination).map_err(|e| e.to_string())?;
+    sync_directory(destination.parent().ok_or("Session has no destination directory")?)?;
+    sync_directory(source.parent().ok_or("Session has no parent directory")?)
+}
+fn relocate_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
+    crate::atomic_file::move_no_replace(source, destination).map_err(|e| e.to_string())?;
     sync_directory(destination.parent().ok_or("Session has no destination directory")?)?;
     sync_directory(source.parent().ok_or("Session has no parent directory")?)
 }
