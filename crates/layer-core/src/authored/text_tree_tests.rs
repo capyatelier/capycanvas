@@ -3,9 +3,9 @@ use crate::authored::{
     text::*,
     text_edits::{StoryClip, canonical_frame, normalize_story_input},
     vector::{
-        Anchor, AnchorRef, Arrange, EraseMode, Eraser, Fill, FillRule, ItemId, OpaqueRecord, Paint,
-        PaintEntry, PathGeometry, PathItem, Record, Slot, Stroke, Style, Subpath, TreeTarget,
-        VectorIndex, VectorObject, baked_body_frame,
+        Anchor, AnchorRef, Arrange, COPY_SAFE, EncodedText, EraseMode, Eraser, Fill, FillRule, IGNORABLE, ItemId, OpaqueRecord, Paint,
+        PaintEntry, PathGeometry, PathItem, Record, Slot, Stroke, Style, Subpath, TextUpdate, TreeTarget,
+        UnknownProperty, VectorIndex, VectorObject, baked_body_frame,
     },
 };
 use crate::color::RgbColor;
@@ -15,6 +15,7 @@ use crate::package::{
     text_frame::decode_frame_parsed,
     text_result::encode_result,
     text_story::decode_story_parsed,
+    vector_records::{ValueClass, tag_word},
 };
 use crate::{Document, DocumentNames, Editor};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1778,4 +1779,34 @@ fn patterned_balloon_bodies_follow_arc_length_frame_and_nonzero_rules() {
     let flat_drawn = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([0., 0.]), Anchor::corner([50., 0.]), Anchor::corner([100., 0.])], true)]).unwrap();
     let collapsed_drawn = make_balloon_body(1, [0., 0., 100., 10.], BalloonBodyKind::Drawn { geometry: Arc::new(flat_drawn), rule: FillRule::NonZero });
     assert!(collapsed_drawn.outline().is_err(), "zero-area drawn body must be refused");
+}
+
+#[test]
+fn a_slot_named_by_something_unknown_keeps_its_bytes_when_the_words_change() {
+    let names_layout = Some(Arc::from([UnknownProperty { tag: tag_word(900, IGNORABLE | COPY_SAFE, ValueClass::Slots), value: Arc::from([1u8]) }]));
+    let steps = || Some(Arc::new(StepList { entries: Box::from([StepEntry::Contents { unknown: names_layout.clone() }]) }));
+    let story = make_story("Hi", vec![], None);
+    for place in ["nowhere", "the text", "the steps of the text", "a paint of a path", "the steps of a group"] {
+        let (mut path, mut group) = (make_path(1, 0., 0., 10., 10.), GroupItem::new(ItemId(3)));
+        let mut text = make_editable_text(2, 0, 1, make_frame_box(60., 30., None, None), &[], translate(4., 6.));
+        match place {
+            "the text" => text.unknown = names_layout.clone(),
+            "the steps of the text" => text.steps = steps(),
+            "a paint of a path" => path.style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: names_layout.clone() })])),
+            "the steps of a group" => group.steps = steps(),
+            _ => (),
+        }
+        let before = build_vector(
+            vec![Record::Group(group), Record::Path(path), Record::End, Record::Text(Box::new(text))],
+            vec![Slot::TextStory(Resource::from(story.canonical_encode().unwrap())), Slot::TextResult(Resource::from(make_result_bytes(1.)))],
+        );
+        let TextState::Editable { frame, result: Some(result), .. } = &before.text_item(ItemId(2)).unwrap().state else { panic!() };
+        let mut result = (**result).clone();
+        result.playback.stamp.composer = "next".into();
+        let encoded = EncodedText::new(&story, frame, &result).unwrap();
+        let update = TextUpdate { id: ItemId(2), story: None, frame: None, result: Arc::new(result), media: None, placement: None };
+        let after = before.replace_texts(&[(update, encoded)], None).unwrap();
+        assert_eq!(after.slots()[..2] == before.slots()[..2], place != "nowhere", "named by {place}");
+        assert_eq!(after.slots().len(), if place == "nowhere" { 2 } else { 4 }, "named by {place}");
+    }
 }

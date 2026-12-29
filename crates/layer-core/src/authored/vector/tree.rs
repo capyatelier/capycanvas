@@ -522,20 +522,19 @@ pub(super) fn drop_slots(records: &mut [Record], slots: &mut Vec<Slot>, gone: &B
     slots.retain(|_| slot.next().is_none_or(|slot| !gone.contains(&slot)));
 }
 
-pub(super) struct SlotUses { by_texts: Vec<u32>, by_unknown: usize }
+pub(super) struct SlotUses { by_texts: Vec<u32>, by_unknown: bool }
 
 impl SlotUses {
     pub(super) fn of(records: &[Record], anchor_unknown: &Unknown, slots: usize) -> Self {
-        let mut uses = Self { by_texts: vec![0; slots], by_unknown: usize::from(unknown_references(anchor_unknown).1.is_some()) };
-        for record in records {
-            match record {
-                Record::Text(text) => uses.hold(text),
-                Record::Path(path) => uses.by_unknown += usize::from(unknown_references(&path.unknown).1.is_some()),
-                Record::Group(group) => uses.by_unknown += usize::from(unknown_references(&group.unknown).1.is_some()),
-                Record::Opaque(opaque) => uses.by_unknown += usize::from(opaque.references().1.is_some()),
-                Record::End => (),
-            }
-        }
+        let unknown = |record: &Record| match record {
+            Record::Text(text) => unknown_text_references(text),
+            Record::Path(path) => path.references(),
+            Record::Group(group) => group_references(group),
+            Record::Opaque(opaque) => opaque.references(),
+            Record::End => (0, None),
+        }.1.is_some();
+        let mut uses = Self { by_texts: vec![0; slots], by_unknown: unknown_references(anchor_unknown).1.is_some() || records.iter().any(unknown) };
+        records.iter().filter_map(Record::text).for_each(|text| uses.hold(text));
         uses
     }
     fn slots(text: &TextItem) -> impl Iterator<Item = usize> { [text.story_slot, text.result_slot].into_iter().chain(text.media.iter().copied()) }
@@ -544,13 +543,11 @@ impl SlotUses {
             if slot >= self.by_texts.len() { self.by_texts.resize(slot + 1, 0); }
             self.by_texts[slot] += 1;
         }
-        self.by_unknown += usize::from(unknown_references(&text.unknown).1.is_some());
     }
     pub(super) fn release(&mut self, text: &TextItem) {
         for slot in Self::slots(text) { self.by_texts[slot] -= 1; }
-        self.by_unknown -= usize::from(unknown_references(&text.unknown).1.is_some());
     }
-    pub(super) fn is_free(&self, slot: usize) -> bool { self.by_unknown == 0 && self.by_texts[slot] == 0 }
+    pub(super) fn is_free(&self, slot: usize) -> bool { !self.by_unknown && self.by_texts[slot] == 0 }
 }
 
 pub(super) fn write_text(

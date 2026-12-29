@@ -970,11 +970,13 @@ pub(crate) fn steps_references(steps: Option<&Arc<super::text::StepList>>) -> (u
         super::text::StepEntry::Contents { unknown } | super::text::StepEntry::Map { unknown, .. } => unknown_references(unknown),
     }).fold((0, None), merge_refs)
 }
+fn unknown_text_references(text: &super::text::TextItem) -> (u64, Option<u64>) {
+    merge_refs(steps_references(text.steps.as_ref()), unknown_references(&text.unknown))
+}
 fn text_references(text: &super::text::TextItem) -> (u64, Option<u64>) {
-    let base = merge_refs(steps_references(text.steps.as_ref()), unknown_references(&text.unknown));
     let link_hi = text.links.iter().map(|id| id.0).max().unwrap_or(0);
     let slot_hi = text.media.iter().copied().chain([text.story_slot, text.result_slot]).map(|s| s as u64).max();
-    merge_refs(base, (link_hi, slot_hi))
+    merge_refs(unknown_text_references(text), (link_hi, slot_hi))
 }
 fn group_references(group: &super::text::GroupItem) -> (u64, Option<u64>) {
     merge_refs(steps_references(group.steps.as_ref()), unknown_references(&group.unknown))
