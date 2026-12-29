@@ -270,7 +270,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 translation(delta)
             }
-            handle => return frame.delta(handle, gesture.press, point, modifiers.shift, aspect, modifiers.alt),
+            handle => return frame.delta(handle, gesture.press, point, modifiers, aspect, super::transform_frame::FrameTurn { start: frame.unit.0[1].atan2(frame.unit.0[0]), unit: f64::from(units) }),
         })
     }
     fn move_objects(&mut self, delta: Affine64) -> Result<(), String> {

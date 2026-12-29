@@ -275,7 +275,8 @@ With **Object** on a vector layer, whether or not pixels are selected:
   the rotate handle image layers use. Dragging a side or corner scales the
   selected paths and their outline widths from the opposite edge (Shift keeps
   the proportions, Alt scales about the centre); the rotate handle turns them
-  about their centre (Shift snaps to 15°). Each drag previews live and commits
+  about their centre, pulling gently toward 45° multiples near the handle and
+  turning freely farther out (Shift snaps to 15°). Each drag previews live and commits
   one undo step. Rectangles and ellipses stay live shapes while the transform
   keeps them rectangles and ellipses.
 - Arrow keys nudge the selected paths by one pixel, ten with Shift; a held key

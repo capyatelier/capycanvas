@@ -11527,6 +11527,7 @@ mod tests {
     include!("held_action_tests.rs");
     include!("gesture_tests.rs");
     include!("finger_tests.rs");
+    include!("rotation_snap_tests.rs");
     include!("keymap_tests.rs");
     include!("binding_tests.rs");
     include!("view_tests.rs");

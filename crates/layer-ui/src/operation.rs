@@ -1910,7 +1910,7 @@ impl Transaction {
     }
     fn apply_drag(&mut self, mut drag: Drag, p: Point, modifiers: Modifiers, aspect: bool, units: f32) {
         let snapping = drag.snapping.take();
-        self.apply_geometry_drag(drag.clone(), p, modifiers, aspect);
+        self.apply_geometry_drag(drag.clone(), p, modifiers, aspect, units);
         if let Some(mut snapping) = snapping {
             if !matches!(drag.handle, Handle::Rotate) {
                 let bounds = if matches!(drag.handle, Handle::Move) { Rect::around(self.corners().map(|p| self.basis.map(p))) }
@@ -1965,7 +1965,7 @@ impl Transaction {
                         }
                         _ => p,
                     };
-                    self.apply_geometry_drag(drag.clone(), add(pointer, delta), modifiers, aspect);
+                    self.apply_geometry_drag(drag.clone(), add(pointer, delta), modifiers, aspect, units);
                 }
                 let actual = if matches!(drag.handle, Handle::Move) { Rect::around(self.corners().map(|point| self.basis.map(point))) }
                     else { let point = self.handles(units * 12.).into_iter().find(|(handle, _)| *handle == drag.handle)
@@ -1975,7 +1975,7 @@ impl Transaction {
             if let Some(drag) = &mut self.drag { drag.snapping = Some(snapping); }
         }
     }
-    fn apply_geometry_drag(&mut self, drag: Drag, p: Point, modifiers: Modifiers, aspect: bool) {
+    fn apply_geometry_drag(&mut self, drag: Drag, p: Point, modifiers: Modifiers, aspect: bool, units: f32) {
         if p == drag.press {
             self.geometry = drag.start;
             return;
@@ -2012,7 +2012,7 @@ impl Transaction {
                 self.geometry.inner = Some(inner);
             }
         } else {
-            self.geometry.pose = self.drag_pose(&drag, p, modifiers, aspect);
+            self.geometry.pose = self.drag_pose(&drag, p, modifiers, aspect, units);
         }
     }
     fn drag_quad(&self, drag: &Drag, p: Point, modifiers: Modifiers) -> Option<Projective> {
@@ -2064,7 +2064,7 @@ impl Transaction {
         nearest_handle_with(self.handles(reach), p, self.basis, |h| if matches!(h, Handle::Scale(_)) { scale } else { reach })
             .or_else(|| inside_convex(&self.corners(), p).then_some(Handle::Move))
     }
-    fn drag_pose(&self, drag: &Drag, p: Point, modifiers: Modifiers, aspect: bool) -> Pose {
+    fn drag_pose(&self, drag: &Drag, p: Point, modifiers: Modifiers, aspect: bool, units: f32) -> Pose {
         let mut pose = drag.start.pose;
         let pivot = center(self.geometry.frame);
         match drag.handle {
@@ -2081,13 +2081,9 @@ impl Transaction {
             }
             Handle::Rotate => {
                 let c = pose.affine(pivot).map(drag.start.pivot);
-                pose.angle +=
-                    (p.y - c.y).atan2(p.x - c.x) - (drag.press.y - c.y).atan2(drag.press.x - c.x);
-                if modifiers.shift {
-                    let step = std::f32::consts::PI / 12.;
-                    pose.angle = (pose.angle / step).round() * step;
-                }
-                pose.angle = (pose.angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                let world = |q: Point| { let q = self.basis.map(q); [f64::from(q.x), f64::from(q.y)] };
+                let turn = super::transform_frame::rotate_turn(f64::from(pose.angle), world(c), world(drag.press), world(p), modifiers.shift, f64::from(units)) as f32;
+                pose.angle = (pose.angle + turn + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
                 pose.offset = add(pose.offset, sub(c, pose.affine(pivot).map(drag.start.pivot)));
             }
@@ -2202,9 +2198,9 @@ mod tests {
                 let drag = Drag { handle: Handle::Scale(side), press, current: press, start: t.geometry.clone(), anchor: t.reference_point(), snapping: None };
                 for command in [false, true] {
                     let modifiers = Modifiers { alt: true, command, ..Default::default() };
-                    let unchanged = t.drag_pose(&drag, press, modifiers, false);
+                    let unchanged = t.drag_pose(&drag, press, modifiers, false, 1.);
                     near(unchanged.affine(center).map(t.geometry.pivot), pivot);
-                    let next = t.drag_pose(&drag, add(press, Point { x: 31., y: 19. }), modifiers, false);
+                    let next = t.drag_pose(&drag, add(press, Point { x: 31., y: 19. }), modifiers, false, 1.);
                     near(next.affine(center).map(t.geometry.pivot), pivot);
                     assert!(next.affine(center).inverse().is_some());
                     assert_ne!(next.affine(center), original);
@@ -2223,7 +2219,7 @@ mod tests {
             let press = original.map(local_handle(t.geometry.frame, side));
             let drag = Drag { handle: Handle::Scale(side), press, current: press, start: t.geometry.clone(), anchor: t.reference_point(), snapping: None };
             for command in [false, true] {
-                let next = t.drag_pose(&drag, add(press, Point { x: 31., y: 19. }), Modifiers { alt: true, command, ..Default::default() }, false);
+                let next = t.drag_pose(&drag, add(press, Point { x: 31., y: 19. }), Modifiers { alt: true, command, ..Default::default() }, false, 1.);
                 near(next.affine(center).map(pivot), original.map(pivot));
                 assert!(next.affine(center).inverse().is_some());
                 if pivot == local_handle(t.geometry.frame, side) {
@@ -2328,7 +2324,7 @@ mod tests {
                 });
                 let drag = Drag { handle: Handle::Scale(side), press, current: press, start: t.geometry.clone(), anchor: t.reference_point(), snapping: None };
                 let target = add(press, Point { x: along.x * 0.2, y: along.y * 0.2 });
-                let next = t.drag_pose(&drag, target, command, false);
+                let next = t.drag_pose(&drag, target, command, false, 1.);
                 let fixed = local_handle(t.bounds, side.map(|v| -v));
                 near(original.map(fixed), next.affine(pivot).map(fixed));
                 near(next.affine(pivot).map(local_handle(t.bounds, side)), target);
@@ -2369,7 +2365,7 @@ mod tests {
                                 shift,
                                 ..Default::default()
                             };
-                            let unchanged = t.drag_pose(&drag, press, modifiers, false);
+                            let unchanged = t.drag_pose(&drag, press, modifiers, false, 1.);
                             for p in [t.bounds.min, t.bounds.max] {
                                 near(unchanged.affine(pivot).map(p), original.map(p));
                             }
@@ -2378,6 +2374,7 @@ mod tests {
                                 add(press, Point { x: 50., y: -30. }),
                                 modifiers,
                                 false,
+                                1.,
                             );
                             let fixed = if alt {
                                 pivot
@@ -2423,6 +2420,7 @@ mod tests {
                 add(press, Point { x: delta, y: -150. }),
                 Modifiers::default(),
                 false,
+                1.,
             );
             assert!(next.affine(pivot).inverse().is_some());
         }
@@ -2443,6 +2441,7 @@ mod tests {
                 ..Default::default()
             },
             false,
+            1.,
         );
         let units = next.angle / (std::f32::consts::PI / 12.);
         assert!((units - units.round()).abs() < 0.00001);

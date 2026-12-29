@@ -1142,15 +1142,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(LetterGesture::Transform { base, handle }) = self.letters.gesture.as_ref() else { return Ok(()) };
         let delta_doc = match *handle {
             FrameHandle::Rotate => {
-                let pivot = base.frame.pivot;
-                let mut angle = (point[1] - pivot[1]).atan2(point[0] - pivot[0])
-                    - (base.press[1] - pivot[1]).atan2(base.press[0] - pivot[0]);
-                if modifiers.shift {
-                    let step = std::f64::consts::PI / 12.0;
-                    angle = (angle / step).round() * step;
-                }
-                let (sin, cos) = angle.sin_cos();
-                about(pivot, [cos, sin, -sin, cos])
+                let start = match base.entries.as_slice() {
+                    [entry] => {
+                        let j = base.plane.derivative(entry.pre_pivot_old).unwrap_or_default();
+                        let m = j.compose(entry.outer_affine).compose(entry.basis.matrix_local_to_frame());
+                        let sign = if affine_det(m) < 0.0 { -1.0 } else { 1.0 };
+                        sign * entry.own_transform.turn
+                    }
+                    _ => 0.0,
+                };
+                let Some(delta) = base.frame.delta(FrameHandle::Rotate, base.press, point, modifiers, false, super::transform_frame::FrameTurn { start, unit: f64::from(self.ruler_unit()) }) else { return Ok(()) };
+                delta
             }
             FrameHandle::Scale(h) => {
                 let Some(inv) = base.frame.unit.inverse() else { return Ok(()) };

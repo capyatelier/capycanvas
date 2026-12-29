@@ -1,10 +1,18 @@
+use crate::Modifiers;
 use layer_core::authored::Affine64;
 use layer_render::CursorSegment;
 
 const UNIT_HANDLES: [[f64; 2]; 8] = [[0., 0.], [0.5, 0.], [1., 0.], [1., 0.5], [1., 1.], [0.5, 1.], [0., 1.], [0., 0.5]];
+const SHIFT_TURN_STEP: f64 = std::f64::consts::PI / 12.;
+const HANDLE_CATCH: layer_core::Catch = layer_core::Catch { hold: 8., reach: 28. };
+const PULL_FULL_PX: f64 = 40.;
+const PULL_ZERO_PX: f64 = 120.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum FrameHandle { Move, Scale([f64; 2]), Rotate, Pivot }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FrameTurn { pub start: f64, pub unit: f64 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Frame {
@@ -36,24 +44,23 @@ impl Frame {
             .filter(|(distance, handle)| *distance <= if matches!(handle, FrameHandle::Scale(_)) { scale } else { reach })
             .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, handle)| handle)
     }
-    pub fn delta(self, handle: FrameHandle, press: [f64; 2], point: [f64; 2], shift: bool, aspect: bool, alt: bool) -> Option<Affine64> {
+    pub fn delta(self, handle: FrameHandle, press: [f64; 2], point: [f64; 2], modifiers: Modifiers, aspect: bool, turn: FrameTurn) -> Option<Affine64> {
         Some(match handle {
             FrameHandle::Rotate => {
-                let pivot = self.pivot;
-                let mut angle = (point[1] - pivot[1]).atan2(point[0] - pivot[0]) - (press[1] - pivot[1]).atan2(press[0] - pivot[0]);
-                if shift { let step = std::f64::consts::PI / 12.; angle = (angle / step).round() * step; }
+                let angle = rotate_turn(turn.start, self.pivot, press, point, modifiers.shift, turn.unit);
+                if angle == 0. { return Some(Affine64::default()); }
                 let (sin, cos) = angle.sin_cos();
-                about(pivot, [cos, sin, -sin, cos])
+                about(self.pivot, [cos, sin, -sin, cos])
             }
             FrameHandle::Scale(handle) => {
                 let inverse = self.unit.inverse()?;
-                let anchor = if alt { inverse.map(self.pivot) } else { handle.map(|v| 1. - v) };
+                let anchor = if modifiers.alt { inverse.map(self.pivot) } else { handle.map(|v| 1. - v) };
                 let q = inverse.map(point);
                 let mut scale = [0, 1].map(|axis| {
                     let span = handle[axis] - anchor[axis];
                     if handle[axis] == 0.5 || span == 0. { 1. } else { (q[axis] - anchor[axis]) / span }
                 });
-                if (aspect || shift) && handle[0] != 0.5 && handle[1] != 0.5 {
+                if (aspect || modifiers.shift) && handle[0] != 0.5 && handle[1] != 0.5 {
                     let factor = if (scale[0] - 1.).abs() >= (scale[1] - 1.).abs() { scale[0] } else { scale[1] };
                     scale = [factor; 2];
                 }
@@ -82,6 +89,28 @@ impl Frame {
     }
 }
 
+pub(super) fn rotate_turn(start: f64, pivot: [f64; 2], press: [f64; 2], point: [f64; 2], shift: bool, unit: f64) -> f64 {
+    if point == press { return 0.; }
+    let angle = |p: [f64; 2]| (p[1] - pivot[1]).atan2(p[0] - pivot[0]);
+    let raw = angle(point) - angle(press);
+    let free = start + raw;
+    if shift { return (free / SHIFT_TURN_STEP).round() * SHIFT_TURN_STEP - start; }
+    if raw == 0. { return 0.; }
+    let press_r = (press[0] - pivot[0]).hypot(press[1] - pivot[1]);
+    let point_r = (point[0] - pivot[0]).hypot(point[1] - pivot[1]);
+    let unit = unit.max(f64::MIN_POSITIVE);
+    let beyond = (point_r - press_r) / unit;
+    let strength = if beyond <= PULL_FULL_PX {
+        1.
+    } else if beyond >= PULL_ZERO_PX {
+        0.
+    } else {
+        let t = (beyond - PULL_FULL_PX) / (PULL_ZERO_PX - PULL_FULL_PX);
+        1. - t * t * (3. - 2. * t)
+    };
+    let caught = super::rulers::caught_angle(HANDLE_CATCH, start, free, press_r, unit);
+    free + strength * (caught - free) - start
+}
 pub(super) fn inside_quad(quad: &[[f64; 2]; 4], p: [f64; 2]) -> bool {
     let side = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
     let sides = [0, 1, 2, 3].map(|i| side(quad[i], quad[(i + 1) % 4]));

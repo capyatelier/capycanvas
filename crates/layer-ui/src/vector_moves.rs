@@ -2,12 +2,47 @@ use super::*;
 use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathGeometry, PathItem, Record, VectorIndex, VectorObject}}};
 use layer_render::CursorSegment;
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, sync::Arc};
-use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, text_convert::CONVERSIONS, text_layout_queue::TextEditMode, transform_frame::{Frame, FrameHandle, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
+use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, text_convert::CONVERSIONS, text_layout_queue::TextEditMode, transform_frame::{Frame, FrameHandle, FrameTurn, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
 
 pub(super) const JOIN_TOLERANCE_PX: f64 = 6.;
 pub(super) const PICK_FINGER_PT: f64 = 12.;
 pub(super) const PICK_PRECISE_PT: f64 = 6.;
 pub(super) const DRAG_THRESHOLD_PT: f64 = 3.;
+
+fn affine_steps(steps: Option<&layer_core::authored::text::StepList>) -> Affine64 {
+    let mut acc = Affine64::default();
+    for entry in steps.iter().flat_map(|list| list.entries.iter()) {
+        if let layer_core::authored::text::StepEntry::Map { op, .. } = entry
+            && let layer_core::authored::text::StepOp::Affine(m) = op.as_ref()
+        {
+            acc = m.compose(acc);
+        }
+    }
+    acc
+}
+
+fn vector_rotation_start(object: &VectorObject, items: &BTreeSet<ItemId>) -> f64 {
+    if items.len() != 1 { return 0.; }
+    let Some(&id) = items.iter().next() else { return 0. };
+    let Some(record) = object.find(id).and_then(|at| object.record(at)) else { return 0. };
+    let outer = object.outer_placement(id).unwrap_or_default();
+    match record {
+        Record::Text(text) => {
+            let m = outer.compose(text.placement).compose(affine_steps(text.steps.as_deref()));
+            m.0[1].atan2(m.0[0])
+        }
+        Record::Path(path) => path.shape.as_deref().map_or(0., |shape| {
+            let (sin, cos) = shape.rotation.sin_cos();
+            let u = outer.map_vector([cos, sin]);
+            u[1].atan2(u[0])
+        }),
+        Record::Group(group) => {
+            let m = outer.compose(group.placement).compose(affine_steps(group.steps.as_deref()));
+            m.0[1].atan2(m.0[0])
+        }
+        _ => 0.,
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct OpenLine { path: PathItem, subpath: usize, at_end: bool, pub(super) near: [f64; 2], pub(super) far: [f64; 2] }
@@ -41,7 +76,7 @@ impl VectorTaps {
 enum Gesture {
     Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, copy: bool, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, narrowed_from: Option<BTreeSet<ItemId>> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
-    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, balloon_words: bool, balloons: BTreeSet<ItemId>, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, strayed: bool },
+    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], start_angle: f64, original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, balloon_words: bool, balloons: BTreeSet<ItemId>, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, strayed: bool },
     Bracket { end: bool, foot: [f64; 2], start: [f64; 2], moved: bool },
 }
 
@@ -267,8 +302,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut balloons = original.subtree_balloon_ids(&items);
         let balloon_words = self.text_layout_ref().is_some() && original.has_links() && super::text_balloon::balloons_have_words(&original, &balloons);
         balloons.retain(|id| items.contains(id));
+        let start_angle = vector_rotation_start(&original, &items);
         self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform: translation([0.; 2]) }));
-        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press: point, original, latest: None, delta: None, balloon_words, balloons, tap_item, tap_local, strayed: false })
+        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press: point, start_angle, original, latest: None, delta: None, balloon_words, balloons, tap_item, tap_local, strayed: false })
     }
     pub(super) fn sync_vector_transform(&mut self) {
         let Some(Gesture::Transform { latest, .. }) = &mut self.vector_moves.gesture else { return };
@@ -276,8 +312,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.transform_vector_items(point, modifiers);
     }
     fn transform_vector_items(&mut self, point: [f64; 2], modifiers: Modifiers) {
-        let Some(Gesture::Transform { layer, items, original, motion_items, frame, handle, press, balloon_words, balloons, .. }) = &self.vector_moves.gesture else { return };
-        let Some(transform) = frame.delta(*handle, *press, point, modifiers.shift, false, modifiers.alt) else { return };
+        let unit = f64::from(self.ruler_unit());
+        let Some(Gesture::Transform { layer, items, original, motion_items, frame, handle, press, start_angle, balloon_words, balloons, .. }) = &self.vector_moves.gesture else { return };
+        let Some(transform) = frame.delta(*handle, *press, point, modifiers, false, FrameTurn { start: *start_angle, unit }) else { return };
         let layer = *layer;
         let motion = layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform };
         let reshaped = if *balloon_words && !transform.is_turn_and_even_scale() {

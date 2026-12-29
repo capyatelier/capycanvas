@@ -286,13 +286,17 @@ fn nearest_on([a, b]: [Point; 2], p: Point) -> Point {
 
 fn page_middle(page: Point) -> Point { Point { x: page.x * 0.5, y: page.y * 0.5 } }
 
+pub(super) fn caught_angle(pull: Catch, start: f64, free: f64, radius: f64, unit: f64) -> f64 {
+    let across = unit / radius.max(f64::MIN_POSITIVE);
+    let catch = Catch { hold: (pull.hold * across).min(Catch::TURN.hold), reach: (pull.reach * across).min(Catch::TURN.reach) };
+    let eased = catch.free_near(start, TURN_STEP) - start;
+    catch.near(free + eased, TURN_STEP)
+}
+
 fn caught_end(fixed: Point, held: Point, free: Point, unit: f32) -> Point {
     let angle = |p: Point| f64::from(p.y - fixed.y).atan2(f64::from(p.x - fixed.x));
     let length = f64::from(free.x - fixed.x).hypot(f64::from(free.y - fixed.y));
-    let across = f64::from(unit) / length.max(f64::MIN_POSITIVE);
-    let catch = Catch { hold: (DRAG_CATCH.hold * across).min(Catch::TURN.hold), reach: (DRAG_CATCH.reach * across).min(Catch::TURN.reach) };
-    let eased = catch.free_near(angle(held), TURN_STEP) - angle(held);
-    let (sin, cos) = catch.near(angle(free) + eased, TURN_STEP).sin_cos();
+    let (sin, cos) = caught_angle(DRAG_CATCH, angle(held), angle(free), length, f64::from(unit)).sin_cos();
     Point { x: fixed.x + (length * cos) as f32, y: fixed.y + (length * sin) as f32 }
 }
 
