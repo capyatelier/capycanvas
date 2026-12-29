@@ -7,6 +7,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {control, pressAt} from './page.mjs';
 import {installSessionStoreFixture} from './session-store-fixture.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
@@ -66,8 +67,9 @@ try {
   await cdp.call('Page.enable');
   await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
   await navigate('/seed.html');
+  const released = `(() => { ${writer.replace(/^export /gm, '')}; return createRestartStore(); })()`;
   const sources = await cdp.evaluate(`(async () => {
-    const store = (() => { ${writer.replace(/^export /gm, '')}; return createRestartStore(); })();
+    const store = ${released};
     const payloads = ${JSON.stringify(resources)}.flatMap(({id, bytes}) => { const data = new Uint8Array(bytes), blocks = [];
       for (let offset = 0; offset < data.length; offset += 4 * 1024 * 1024) blocks.push({id: id + '-' + offset / (4 * 1024 * 1024), bytes: data.slice(offset, offset + 4 * 1024 * 1024)});
       return blocks; });
@@ -90,35 +92,78 @@ try {
   const records = await cdp.evaluate(`sessionStoreFixture.index('imports').then(index => ${JSON.stringify(sources)}.map(key => index.current.metadata.records[key]))`);
   for (const [index, record] of records.entries()) assert.deepEqual(record.source, {key: sources[index], generation: 2, sha256: digest(current)});
   const drawings = JSON.stringify(records.map(record => record.drawing));
-  const adopted = `sessionStoreFixture.windows().then(windows => {
+  const adopted = keys => `sessionStoreFixture.windows().then(windows => {
     const listing = windows.filter(({manifest}) => manifest?.drawings.some(drawing => ${drawings}.includes(drawing.key)));
     if (listing.length !== 1) return false;
     const [{manifest}] = listing;
-    return manifest.restoring.length === 0 && manifest.blocked.length === 0 && ${drawings}.every(key => manifest.drawings.some(drawing => drawing.key === key && drawing.id !== 1024 && drawing.id !== 2048))
+    return manifest.restoring.length === 0 && manifest.blocked.length === 0 && ${keys}.every(key => manifest.drawings.some(drawing => drawing.key === key && drawing.id !== 1024 && drawing.id !== 2048))
       && manifest.drawings.some(drawing => String(drawing.id) === String(manifest.active));
   }, () => false)`;
-  await until(adopted, 'one tab adopts both closed windows and restores their drawings');
-  const {targetId} = await cdp.call('Target.createTarget', {url: origin + '/'}, null);
-  const second = (await cdp.call('Target.attachToTarget', {targetId, flatten: true}, null)).sessionId;
-  await cdp.call('Runtime.enable', {}, second);
-  for (let waited = 0; ; waited += 250) {
-    const {result} = await cdp.call('Runtime.evaluate', {expression: launched, returnByValue: true}, second);
-    if (result.value) break;
-    assert.ok(waited < 90000, 'the second tab never started');
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
+  await until(adopted(drawings), 'one tab adopts both closed windows and restores their drawings');
+  const windowsHeld = count => until(`navigator.locks.query().then(({held}) => new Set(held.filter(lock => lock.name.startsWith('capy-session-store:windows/')).map(lock => lock.clientId)).size === ${count})`, `${count} tabs hold a window`);
+  const openTab = async () => {
+    const {targetId} = await cdp.call('Target.createTarget', {url: origin + '/'}, null);
+    const session = (await cdp.call('Target.attachToTarget', {targetId, flatten: true}, null)).sessionId;
+    await cdp.call('Runtime.enable', {}, session);
+    for (let waited = 0; ; waited += 250) {
+      const {result} = await cdp.call('Runtime.evaluate', {expression: launched, returnByValue: true}, session);
+      if (result.value) break;
+      assert.ok(waited < 90000, 'another tab never started');
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    await cdp.call('Page.bringToFront');
+    return targetId;
+  };
+  const relaunch = async () => {
+    await navigate('/');
+    await until(`${launched} && !!document.querySelector('.ctk-a11y [role=button]')`, 'relaunch');
+    await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+    await installSessionStoreFixture(cdp.evaluate);
+    await until(`!!document.querySelector('.ctk-a11y :is([role=region], [aria-label="Drawing canvas"]):not([aria-busy=true])')`, 'the relaunch settles');
+  };
+  const restores = async (keys, step) => {
+    const generation = await until(`sessionStoreFixture.windows().then(windows => Math.max(...windows.map(({manifest}) => manifest?.generation ?? 0)), () => false)`,
+      'the live tab\'s listing is read');
+    await relaunch();
+    await until(`sessionStoreFixture.windows().then(windows => windows.some(({manifest}) => manifest?.generation > ${generation}), () => false)`, 'the relaunch claims the listed window');
+    await until(adopted(keys), step);
+  };
+  const stored = `Promise.all([sessionStoreFixture.windows(), ...${drawings}.map(key => sessionStoreFixture.files(key))]).then(([windows, ...folders]) => folders.map((files, index) => {
+    const names = Object.keys(files), listed = windows.some(({manifest}) => manifest?.drawings.some(drawing => drawing.key === ${drawings}[index]));
+    return [listed && 'listed', names.includes('.retiring') && 'marked', names.join() === '.retired' ? 'swept' : 'kept'].filter(Boolean).join(' ');
+  }).sort().join())`;
+  const reaches = async (expected, step) => {
+    await until(`${stored}.then(value => value === '${expected}', () => false)`, step, 30000).catch(() => {});
+    assert.equal(await cdp.evaluate(stored), expected, step);
+  };
+  const discard = async (...controls) => {
+    for (const pattern of [...controls, /^Discard Changes$/]) await pressAt(cdp, await until(control(pattern), `the canvas offers ${pattern}`));
+  };
+  const second = await openTab();
   await new Promise(resolve => setTimeout(resolve, 5000));
-  await until(adopted, 'a second tab adopts nothing from the live tab');
-  await cdp.call('Target.closeTarget', {targetId}, null);
-  const generation = await until(`sessionStoreFixture.windows().then(windows => Math.max(...windows.map(({manifest}) => manifest?.generation ?? 0)), () => false)`,
-    'the live tab\'s listing is read');
-  await navigate('/');
-  await until(launched, 'relaunch');
-  await installSessionStoreFixture(cdp.evaluate);
-  await until(`sessionStoreFixture.windows().then(windows => windows.some(({manifest}) => manifest?.generation > ${generation}), () => false)`, 'the relaunch claims the listed window');
-  await until(adopted, 'both drawings are restored again after a relaunch');
+  await until(adopted(drawings), 'a second tab adopts nothing from the live tab');
+  await cdp.call('Target.closeTarget', {targetId: second}, null);
+  await restores(drawings, 'both drawings are restored again after a relaunch');
+
+  for (const type of ['rawKeyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
+  await discard(/^Photo$/, /^Close Upgrade drawing/);
+  await reaches('listed kept,swept', 'a drawing closed in the only tab is swept');
+  const [open] = await cdp.evaluate(`sessionStoreFixture.windows().then(windows => windows.flatMap(({manifest}) => manifest?.drawings ?? []).map(drawing => drawing.key))`);
+  await restores(JSON.stringify([open]), 'the drawing left open is restored');
+  await reaches('listed kept,swept', 'the closed drawing stays closed');
+
+  const others = [await openTab(), await openTab()];
+  await windowsHeld(3);
+  await discard(/^File$/, /^Close$/);
+  await reaches('marked kept,swept', 'a drawing closed beside other tabs is marked');
+  await navigate('/seed.html');
+  for (const targetId of others) await cdp.call('Target.closeTarget', {targetId}, null);
+  await windowsHeld(0);
+  await relaunch();
+  await reaches('swept,swept', 'the next start sweeps the drawing instead of importing it again');
+  assert.deepEqual(await cdp.evaluate(`${released}.list()`), [...sources].sort(), 'the released recovery copies are still there');
   assert.deepEqual(cdp.errors, []);
-  console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, and both drawings restore again after a relaunch');
+  console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, both drawings restore again after a relaunch, and a drawing closed alone or beside other tabs stays closed and is swept');
 } finally {
   await cdp.close();
   server.close();

@@ -1,10 +1,10 @@
 use crate::recovery::{Capture, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, Restored, SessionLayout};
 use crate::session_stores::{SessionStores, StoreResult, WindowLease};
 use layer_core::{ProjectLimits, authored::PortableId};
-use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory, holds_checkpoint,
-    import_session_directories_waiting, restore_error, set_restore_error, sync_directory};
+use layer_core::package::{session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory, holds_checkpoint,
+    import_session_directories_waiting, restore_error, set_restore_error, sync_directory}, store_io::NativeTransport};
 use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest,
-    SessionReadError, SessionRecovery};
+    SessionReadError, SessionRecovery, away::{AWAY_FOLDER, AwayList}};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::AtomicBool}, time::UNIX_EPOCH};
 
 const SET_ASIDE: &str = "preserved-";
@@ -65,6 +65,15 @@ impl NativeRoot {
 
     fn shared_gate(&self) -> Result<Option<OwnerLock>, String> {
         (!self.layout.per_window).then(|| self.gate()).transpose()
+    }
+
+    fn outside(&self) -> Result<&Path, String> { self.packed.parent().ok_or_else(|| "Saved sessions have no folder".into()) }
+
+    fn put_away(&self, window: &str) -> Result<BTreeSet<String>, String> {
+        let _reading = self.layout.per_window.then(|| self.gate()).transpose()?;
+        let list = AwayList::storage(Arc::new(NativeTransport::new(self.outside()?.join(AWAY_FOLDER))));
+        pollster::block_on(AwayList::read(&list)).and_then(|list| list.names(self.layout.per_window.then_some(window)))
+            .map_err(|error| format!("Drawings that were put away are kept: {error}"))
     }
 }
 
@@ -139,6 +148,7 @@ impl NativeRoot {
             roots.extend(saved.into_iter().flat_map(|saved| saved.drawings).map(|drawing| drawing.key));
         }
         drop(unconfirmed);
+        roots.extend(self.put_away(window)?);
         Ok(roots)
     }
 }
@@ -191,7 +201,7 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
 
     fn quarantine(&self, window: &NativeWindow<O>, keep: &BTreeSet<String>) -> Result<PathBuf, String> {
         let kept = if self.root.layout.per_window {
-            set_aside_window(&window.stores, &window.manifest, self.root.packed.parent().ok_or("Saved sessions have no folder")?, keep)?
+            set_aside_window(&self.root, &window.stores, &window.manifest, keep)?
         } else {
             set_aside_listed(&window.manifest)?
         };
@@ -200,11 +210,10 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
     }
 
     fn take_released_set_aside(&self, window: &NativeWindow<O>, saved: Option<&SessionManifest>) -> Result<(), String> {
-        let outside = self.root.packed.parent().ok_or("Saved sessions have no folder")?;
         let lists = std::fs::read_dir(&window.stores).map_err(|e| e.to_string())?.flatten().map(|entry| entry.path())
             .filter(|path| path.is_file() && path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE) && !name.ends_with(".lock")))
             .collect::<Vec<_>>();
-        for list in &lists { set_aside_window(&window.stores, list, outside, &named(saved))?; }
+        for list in &lists { set_aside_window(&self.root, &window.stores, list, &named(saved))?; }
         if !lists.is_empty() { self.rebuild_set_aside()?; }
         Ok(())
     }
@@ -216,13 +225,12 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
             let named = self.root.saved_names("", packed, packed, false)?;
             return self.offer(checkpoints(packed)?.into_iter().filter(|drawing| !named.contains(drawing)).collect(), None);
         }
-        let outside = packed.parent().ok_or("Saved sessions have no folder")?;
         for (folder, lists) in released_set_asides(packed, layout) {
             let Ok(Some(_owner)) = (self.claim)(&folder.join(layout.lock)) else { continue };
             if lists.is_empty() { self.offer(checkpoints(&folder)?, Some(&folder))?; }
-            for list in &lists { set_aside_window(&folder, list, outside, &BTreeSet::new())?; }
+            for list in &lists { set_aside_window(&self.root, &folder, list, &BTreeSet::new())?; }
         }
-        for folder in set_aside_folders(outside, layout) {
+        for folder in set_aside_folders(self.root.outside()?, layout) {
             self.offer(checkpoints(&folder)?, Some(&folder))?;
         }
         Ok(())
@@ -269,7 +277,9 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
     }
 }
 
-fn set_aside_window(window: &Path, list: &Path, outside: &Path, keep: &BTreeSet<String>) -> Result<PathBuf, String> {
+fn set_aside_window(root: &NativeRoot, window: &Path, list: &Path, keep: &BTreeSet<String>) -> Result<PathBuf, String> {
+    let outside = root.outside()?;
+    let keep = keep | &root.put_away(&window.file_name().ok_or("A saved window has no name")?.to_string_lossy())?;
     let folder = outside.join(format!("{SET_ASIDE}{}", PortableId::random()));
     create_directory(&folder)?;
     for entry in std::fs::read_dir(window).map_err(|e| e.to_string())? {

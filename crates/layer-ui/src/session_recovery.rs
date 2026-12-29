@@ -1,5 +1,7 @@
 use super::*;
 use layer_core::{authored::ArtworkCapture, package::{ImmutableBacking, session::{EditorCapture, OpenSession, SessionMetadata}}, PortableId, ProjectLimits};
+#[path="session_away.rs"]
+pub mod away;
 #[path="session_import.rs"]
 pub mod import;
 use std::{collections::{BTreeMap, BTreeSet}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
@@ -368,9 +370,8 @@ impl SessionManifest {
     }
     pub async fn publish_index(&self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
         self.validate()?;
-        if let Some(previous)=Self::read_index(store).await? {
-            if previous==*self {return Ok(());}
-            if self.generation<=previous.generation {return Err("A newer session checkpoint is already stored".into());}
+        if let Some(previous)=Self::read_index(store).await? && previous!=*self && self.generation<=previous.generation {
+            return Err("A newer session checkpoint is already stored".into());
         }
         store.publish(&serde_json::to_vec(self).map_err(|error|error.to_string())?).await
     }
@@ -680,6 +681,21 @@ pub(crate) mod tests {
     mod compat {include!("saved_compat.rs");}
     fn manifest()->SessionManifest {
         SessionManifest::default().reconcile(vec![SessionDrawing{id:7,key:"drawing-a".into()},SessionDrawing{id:2,key:"drawing-b".into()}],2,false).unwrap()
+    }
+    #[test]
+    fn an_unchanged_window_list_is_confirmed_by_a_store_that_did_not_write_it() {
+        use layer_core::package::{session_store::MetadataStore,store_io::NativeTransport};
+        let root=std::env::temp_dir().join(format!("capy-window-{}",PortableId::random()));let window=||MetadataStore::new(Arc::new(NativeTransport::new(root.clone())),1024*1024);
+        pollster::block_on(async {
+            let list=manifest();list.publish_index(&window()).await.unwrap();
+            for lost in ["head.0","head.1","head.0"] {
+                let _=std::fs::remove_file(root.join(lost));list.publish_index(&window()).await.unwrap();
+                assert!(root.join("head.0").exists() && root.join("head.1").exists(),"{lost} is written again");
+            }
+            assert_eq!(SessionManifest::read_index(&window()).await.unwrap(),Some(list.clone()));
+            let changed=SessionManifest {clean_exit:!list.clean_exit,..list};assert!(changed.publish_index(&window()).await.is_err(),"another list of the same generation is refused");
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
     fn attempt(manifest:&SessionManifest,id:u64)->SessionRestoreAttempt {*manifest.restoring.iter().find(|attempt|attempt.id==id).unwrap()}
     pub(crate) struct StoredSession(std::path::PathBuf);

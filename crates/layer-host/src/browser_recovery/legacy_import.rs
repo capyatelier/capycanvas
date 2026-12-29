@@ -75,9 +75,9 @@ async fn copy(stores:&SessionStores,record:&ImportRecord,expected:Option<Portabl
     }
 }
 enum Destination {Retired,Copy(Option<PortableId>)}
-async fn destination_generation(record:&ImportRecord)->Result<Option<(Destination,Arc<dyn layer_core::package::store_io::FileTransport>)>,String> {
+async fn destination_generation(record:&ImportRecord,listed:bool)->Result<Option<(Destination,Arc<dyn layer_core::package::store_io::FileTransport>)>,String> {
     let Some(io)=store_transport::transport(&format!("drawings/{}",record.drawing)).await? else {return Ok(None);};
-    if layer_core::package::session_store::store_retired(&*io).await? {return Ok(Some((Destination::Retired,io)));}
+    if layer_core::package::session_store::store_retired(&*io,listed).await? {return Ok(Some((Destination::Retired,io)));}
     let generation=MetadataStore::new(io.clone(),ProjectLimits::for_import().metadata_bytes).generation_id().await.unwrap_or(None);
     Ok(Some((Destination::Copy(generation),io)))
 }
@@ -98,7 +98,7 @@ async fn import_drawing(stores:&SessionStores,index:&MetadataStore,ledger:&mut I
         else {serde_wasm_bindgen::from_value::<Snapshot>(value.clone()).map_err(|error|error.to_string()).and_then(|snapshot|Ok((snapshot.current.version(key)?,snapshot)))};
     let (version,snapshot)=match read {Ok(read)=>read,Err(detail)=>return set_aside(index,ledger,key,detail).await};
     let (current,_existing)=match ledger.records.get(key) {
-        Some(previous)=>match destination_generation(previous).await? {
+        Some(previous)=>match destination_generation(previous,roots.contains(&previous.drawing)).await? {
             Some((Destination::Copy(generation),lease))=>(generation,Some(lease)),
             Some((Destination::Retired,_)) if previous.source==version=>return Ok(None),
             Some((Destination::Retired,lease))=>(None,Some(lease)),None=>return Ok(None),

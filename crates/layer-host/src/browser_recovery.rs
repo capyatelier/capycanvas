@@ -3,7 +3,7 @@ pub mod legacy_import;
 use crate::recovery::{Capture, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, Restored};
 use crate::session_stores::{SessionStores, StoreResult};
 use layer_core::{PortableId, ProjectLimits, package::session_store::{CompactionActivity, MetadataStore}};
-use layer_ui::session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest, SessionRecovery, import::merge_window};
+use layer_ui::session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest, SessionRecovery, away::saved_names, import::merge_window};
 use layer_web_store as transport;
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -20,13 +20,9 @@ pub fn coordinator() -> SessionStores {
 }
 
 pub async fn collect_unreferenced(stores: &SessionStores) {
-    let mut roots: BTreeSet<_> = stores.bindings().into_iter().map(|(_, binding)| binding.key().to_owned()).collect();
-    let (Ok(windows), Ok(drawings)) = (transport::directories("windows").await, transport::directories("drawings").await) else { return };
-    for key in windows {
-        let Ok(Some(io)) = transport::transport(&format!("windows/{key}")).await else { return };
-        let Ok(manifest) = SessionManifest::read_index(&MetadataStore::new(io, WINDOW_BYTES)).await else { return };
-        roots.extend(manifest.into_iter().flat_map(|manifest| manifest.drawings).map(|drawing| drawing.key));
-    }
+    let Ok(drawings) = transport::directories("drawings").await else { return };
+    let Ok((_away, mut roots)) = saved_names(|| transport::directories("windows"), transport::transport).await else { return };
+    roots.extend(stores.bindings().into_iter().map(|(_, binding)| binding.key().to_owned()));
     for key in drawings.into_iter().filter(|key| !roots.contains(key)) { transport::collect_unreferenced(&format!("drawings/{key}")).await; }
 }
 
@@ -45,7 +41,6 @@ pub struct BrowserRecovery {
     stores: SessionStores,
     recovery: SessionRecovery,
     unclean: BTreeSet<String>,
-    held: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -60,7 +55,7 @@ pub async fn open() -> Opened {
     let recovery = SessionRecovery::claim(saved, BTreeMap::new(), None).map_err(|error| OpenFailure { error, opening: std::mem::take(&mut opening) })?;
     collect_unreferenced(&stores).await;
     warnings.retain(|warning| !warning.is_empty());
-    let session = BrowserRecovery { window, stores, recovery, unclean, held: Vec::new(), warnings };
+    let session = BrowserRecovery { window, stores, recovery, unclean, warnings };
     Ok((Box::new(session) as Box<dyn RecoverySession>, opening))
 }
 
@@ -124,13 +119,7 @@ impl BrowserRecovery {
     async fn commit(&mut self, candidate: SessionRecovery) -> Result<(), String> {
         candidate.manifest().publish_index(&self.window.store).await?;
         self.recovery = candidate;
-        for key in std::mem::take(&mut self.held) { self.retire(&key).await; }
         Ok(())
-    }
-
-    async fn retire(&mut self, key: &str) {
-        let retired = match self.stores.retire_copy(key) { Ok(reply) => reply.await.map(drop), Err(error) => Err(error) };
-        if let Err(error) = retired { self.warnings.push(error); }
     }
 
     async fn collect(&self) { collect_unreferenced(&self.stores).await; }
@@ -151,7 +140,10 @@ impl BrowserRecovery {
         let binding = Self::binding(ticket);
         self.stores.adopt_listed(binding, &drawing.key)?;
         match self.stores.restore(binding, ProjectLimits::for_import())?.await? {
-            StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Some(Restored { recovered: self.unclean.contains(&drawing.key) || recovered_previous, drawing, restore })),
+            StoreResult::Restored { session: Some(restore), recovered_previous } => {
+                self.stores.withdraw_retirement(&drawing.key)?.await?;
+                Ok(Some(Restored { recovered: self.unclean.contains(&drawing.key) || recovered_previous, drawing, restore }))
+            }
             StoreResult::Restored { session: None, .. } => Ok(None),
             _ => Err("Unexpected drawing storage reply".into()),
         }
@@ -227,11 +219,11 @@ impl BrowserRecovery {
     }
 
     async fn remove(&mut self, candidate: SessionRecovery, key: &str) -> Result<(), String> {
-        if !matches!(self.stores.withdraw_retirement(key)?.await?, StoreResult::RetirementWithdrawn) {
+        if !matches!(self.stores.prepare_retirement(key)?.await?, StoreResult::RetirementPrepared) {
             return Err("The drawing's copy is still being written; close it again".into());
         }
-        self.held.push(key.to_owned());
         self.commit(candidate).await?;
+        for (id, store) in self.stores.bindings() { if store.key() == key { self.stores.release_binding(id); } }
         self.collect().await;
         Ok(())
     }

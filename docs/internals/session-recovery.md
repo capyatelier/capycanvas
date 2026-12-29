@@ -246,7 +246,10 @@ using metadata references. Interrupted publication leaves
 a complete old or new checkpoint; validated fallback after corruption is treated
 as recovery. Unsupported authored data remains unavailable until its requirements
 are satisfied. Membership has no previous-generation fallback, which
-would resurrect deliberately closed drawings.
+would resurrect deliberately closed drawings. Web window lists and the list of
+put-away drawings write the same head into both slots, so either slot may be lost.
+A store that did not write the current head itself writes it again before it reports
+a publication as saved.
 Publication errors retain whether rename completed. A close cannot be cancelled
 after its membership replacement became visible; a subsequent synchronization
 error is reported while the accepted close completes. Republishing identical
@@ -279,7 +282,9 @@ Before removing membership, publish a retirement intent. The intent leaves an
 indexed drawing usable, including after a cancelled or failed close. Once the
 authoritative manifest excludes its key, cleanup makes retirement terminal, even
 if the process stopped between membership removal and resource cleanup. Explicit
-discard can prepare this intent without decoding a damaged checkpoint. The intent
+discard can prepare this intent without decoding a damaged checkpoint. On the web,
+opening the drawing again withdraws the intent, and the released import treats an
+unlisted drawing with it as closed. The intent
 and terminal markers count by presence, whatever they contain, so a close
 interrupted while writing its marker still completes. Discarding a directory that
 is not a valid store leaves it untouched and still removes the drawing.
@@ -293,7 +298,9 @@ directory, permanent empty lock file and empty terminal marker. These filesystem
 objects accumulate with closed drawings; artwork, history and generation files do
 not. Completed tombstones are skipped without lock claims, rewrites or directory
 synchronization. The shared store checks reachability across every window manifest and
-fails closed when any manifest is unreadable.
+the list of put-away drawings ([`AwayList`](../../crates/layer-ui/src/session_away.rs),
+in `.away/` beside native `packed/` and web `windows/`), and fails closed when any of
+them is unreadable. A store that list names is never retired, moved or offered.
 
 Apple performs this sweep after a committed checkpoint, outside the startup
 path. The acknowledged drawing remains saved whether or not the sweep finishes.

@@ -41,6 +41,13 @@ pub(super) async fn read(io:&dyn FileTransport)->Result<Option<PublishedHead>,St
     }
     match (latest,failure) {(Some(head),_)=>Ok(Some(head)),(None,Some(error))=>Err(error),(None,None)=>Ok(None)}
 }
+pub(super) async fn unfinished(io:&dyn FileTransport)->Result<bool,String> {
+    let alone=!super::io::marker(io,NAMES[1]).await?;
+    Ok(alone && super::io::read_optional(io,NAMES[0],SLOT_BYTES as u64).await?.is_some_and(|bytes|decode(&bytes,0).is_err()))
+}
+pub(super) async fn pair(io:&dyn FileTransport,previous:u64,head:&Head)->Result<u64,String> {
+    let first=publish(io,previous,head).await?;publish(io,first,head).await
+}
 pub(super) async fn publish(io:&dyn FileTransport,previous:u64,head:&Head)->Result<u64,String> {
     let sequence=previous.checked_add(1).ok_or("Drawing head sequence exhausted")?;
     let name=NAMES[(sequence%2) as usize];let bytes=encode(sequence,head)?;

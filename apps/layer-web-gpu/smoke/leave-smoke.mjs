@@ -6,7 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
-import {gallerySettled, guarded} from './page.mjs';
+import {control, gallerySettled, guarded, pressAt} from './page.mjs';
 import {installSessionStoreFixture} from './session-store-fixture.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
@@ -51,19 +51,7 @@ const navigate = async path => {
   await loaded;
 };
 const mouse = params => cdp.call('Input.dispatchMouseEvent', params);
-const control = pattern => `(() => {
-  const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => ${pattern}.test(element.getAttribute('aria-label')));
-  if (!found) return null;
-  const {x, y, width, height} = found.getBoundingClientRect();
-  return width > 0 && [x + width / 2, y + height / 2];
-})()`;
-const press = async (pattern, step) => {
-  const [x, y] = await until(control(pattern), step);
-  await mouse({type: 'mouseMoved', x, y});
-  await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
-  await new Promise(resolve => setTimeout(resolve, 60));
-  await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
-};
+const press = async (pattern, step) => pressAt(cdp, await until(control(pattern), step));
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
