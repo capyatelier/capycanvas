@@ -583,10 +583,22 @@ impl ReadBrushes {
         picture_names: &mut PictureNames,
         budget: &mut BrushJobBudget,
     ) -> Result<Recipe, BrushImportRefusal> {
+        self.convert_with(brush, assets, picture_names, budget, |_| {})
+    }
+
+    fn convert_with(
+        &mut self,
+        brush: &mut PackBrush,
+        assets: &Assets,
+        picture_names: &mut PictureNames,
+        budget: &mut BrushJobBudget,
+        adjust: impl FnOnce(&mut layer_core::BrushSnapshot),
+    ) -> Result<Recipe, BrushImportRefusal> {
         if brush.texture.as_ref().is_some_and(|texture| *texture != SavedBrushTexture::Off) {
             for key in ["grain_brightness", "grain_contrast"] { brush.settings.entry(key.into()).or_insert(0.0); }
         }
-        let snapshot = brush.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let mut snapshot = brush.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;
+        adjust(&mut snapshot);
         let texture = snapshot.grain.as_ref().and_then(|grain| grain.texture.as_ref());
         let mut names = HashMap::new();
         for asset in snapshot.tip.assets().iter().chain(texture.filter(|asset| !is_builtin_paper_asset(&asset.0))) {

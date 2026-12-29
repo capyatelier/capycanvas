@@ -305,6 +305,8 @@ const PAINTS: Need = One(NotTool(&[Tool::Eraser]));
 const STAMP_PAINTS: Need = Any(&[&[OnEngine(C | M | F)], &[NotTool(&[Tool::Eraser])]]);
 const STAMP_MIXES: Need = Any(&[&[OnEngine(I | M | F)], &[Mixes(true)]]);
 const FRESH_PAINT: Need = Any(&[&[OnEngine(I)], &[Above("charge")]]);
+const DILUTES: Need = Any(&[&[OnEngine(I)], &[Above("charge")], &[On(&["mix_as_one"])]]);
+const SEPARATE_MIX: Need = Strict(Off(&["mix_as_one"]));
 const PICTURED: Need = Any(&[&[Tip(&[Shape::Images])], &[TipSecondColor]]);
 const NOT_ROUND: Need = Any(&[&[Tip(&[Shape::Images, Shape::Rectangle])], &[TipSecondColor], &[On(&["aspect"])], &[OnEngine(D | C | R)]]);
 
@@ -317,7 +319,7 @@ pub const WEIGHT_NEEDS: &[Need] = &[One(Fact::RandomOrder)];
 pub const RETOUCH_NEEDS: &[Need] = &[One(Fact::Tool(RETOUCH_TOOLS))];
 pub const RETOUCH_TOOL_NEEDS: &[Need] = &[One(OnEngine(R))];
 pub const RETOUCH_TOOLS: &[Tool] = &[Tool::Clone, Tool::Heal, Tool::SpotHeal];
-pub const MIXING: [&str; 7] = ["charge", "dilution", "pull", "over_paint", "charge_depletion", "blur", "wetness_jitter"];
+pub const MIXING: [&str; 8] = ["charge", "dilution", "pull", "over_paint", "charge_depletion", "blur", "wetness_jitter", "mix_as_one"];
 
 pub const SIZE_RATIO: Setting = number("size_ratio", S | P, "× the main brush's Brush size", 0.0, 100.0, 1.0, Slot,
     "How much of the main brush's Brush size the second brush takes on. At 0 it keeps its size when that slider moves.");
@@ -519,15 +521,15 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_stamp(Target::Deposit).main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS]),
         share("dilution", S | P, 0.0, Number(|b| &mut b.wet_mix.dilution),
             "Thins the paint so it goes on more transparent. Over clear canvas thinned paint still covers more than less paint does. At 1 no new paint goes on, only what the brush picks up.")
-            .per_stamp(Target::Dilution).main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, FRESH_PAINT]),
+            .per_stamp(Target::Dilution).main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, DILUTES]),
         share("pull", S | C | M | F | P, 0.0, Number(|b| &mut b.wet_mix.pull), "How much color the brush picks up from the canvas and drags along.")
             .per_stamp(Target::Pull).main_only(MainOnly::Mixing)
             .needs(&[STAMP_PAINTS, Any(&[&[OnEngine(S | C | M)], &[Is("filter_kind", &["texture", "hue", "marbling", "painterly", "scatter"])]])]),
         number("over_paint", S, "-1 to 1", -1.0, 1.0, 0.0, Number(|b| &mut b.wet_mix.over_paint),
             "Changes the share of new paint where the canvas already has paint. At 0 the share is the one `charge` and `dilution` give. Below 0 it moves toward no new paint, which it reaches at -1. Above 0 it moves toward only new paint, which it reaches at 1.")
-            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, FRESH_PAINT]),
+            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, FRESH_PAINT, SEPARATE_MIX]),
         share("average_pickup", S | P, 0.0, Number(|b| &mut b.wet_mix.average), "Mixes the picked-up paint across the tip into one color.")
-            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES]),
+            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES, SEPARATE_MIX]),
         share("charge_depletion", S | I | P, 0.0, Number(|b| &mut b.wet_mix.charge_depletion),
             "How quickly the brush runs out of paint along the stroke. After a distance of `d` brush widths `exp(−Paint fade × d)` of it is left.")
             .main_only(MainOnly::Mixing)
@@ -537,18 +539,21 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             "Changes new paint and dilution together from stamp to stamp, by one random number.")
             .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES, FRESH_PAINT]),
         share("blur", S | P, 0.0, Number(|b| &mut b.wet_mix.blur), "Softens the color picked up from the canvas, measured on the tip.")
-            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES]),
+            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES, SEPARATE_MIX]),
         choice("color_mixing", S | M | F | P, "paint", words!(b => b.wet_mix.mix_space, ColorMixSpace { "light" LinearRgb, "perceptual" Oklab, "classic" Classic, "paint" Paint }),
             "How two colors mix: `paint` like real paint, `light` like colored light, `perceptual` in even steps to the eye, `classic` as in older apps.")
             .main_only(MainOnly::Mixing)
             .needs(&[STAMP_PAINTS, STAMP_MIXES, Any(&[&[OnEngine(F)], &[Is("blend_mode", &["normal", "behind"])], &[Is("wet_transparency", &["smear"])]]), Any(&[&[OnEngine(S | M)], &[Not("filter_kind", &["dither"])]])]),
         choice("wet_transparency", S | P, "fill", words!(b => b.wet_mix.transparency, WetTransparency { "fill" Fill, "keep" Keep, "smear" Smear }),
             "What happens to clear areas: `fill` paints them, `keep` leaves them clear, `smear` drags the clearness along like paint.")
-            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES]).word_needs(&[("smear", &[One(Not("blend_mode", &["behind"]))])]),
+            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES, SEPARATE_MIX]).word_needs(&[("smear", &[One(Not("blend_mode", &["behind"]))])]),
+        switch("mix_as_one", S, false, Switch(|b| &mut b.wet_mix.mix_as_one),
+            "Mixes one color across the whole tip on each stamp and thins or builds existing paint toward the stamp's opacity. With carried opacity `h`, target opacity is `T = (1 − dilution) + dilution × h` and new paint's share is `charge ÷ (charge + (1 − charge) × h)`.")
+            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS]).since(2),
         share("wet_edge", S | P, 0.0, Number(|b| &mut b.rendering.wet_edge),
             "Gathers paint along the edge of the stroke while you draw, like a wash that dries. The middle keeps its color.")
             .main_only(MainOnly::Depth)
-            .needs(&[Any(&[&[Mixes(false)], &[Above("charge")]]), Any(&[&[Mixes(false)], &[Is("wet_transparency", &["fill"])]])])
+            .needs(&[Any(&[&[Mixes(false)], &[Above("charge")], &[On(&["mix_as_one"])]]), Any(&[&[Mixes(false)], &[Is("wet_transparency", &["fill"])]])])
             .varies(P, |s| Setting { main_only: None, means: "Lightens the middle of the stroke and keeps its edge dense, by Procreate's own curve.", ..s }),
     ]),
     ("Color", &[

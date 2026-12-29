@@ -6428,3 +6428,99 @@ fn clip_studio_colored_ribbons_handle_rotation_mixed_kinds_bounds_and_budget() {
     let err = read_sut(&rotated_pair, "budget.sut", None, &mut BrushJobBudget::for_process().with_max_bytes(tight), &AtomicBool::new(false));
     assert_eq!(err.err(), Some(BrushImportRefusal::MemoryBudget));
 }
+
+#[test]
+fn clip_studio_untextured_normal_blend_maps_to_mix_as_one_and_exclusions_keep_legacy() {
+    let slot = |key: &str| {
+        let path = utf16le(key);
+        [&((8 + path.len()) as i32).to_be_bytes()[..], &(path.len() as i32).to_be_bytes(), &path].concat()
+    };
+    let tex_ref = [&8i32.to_be_bytes()[..], &1i32.to_be_bytes(), &slot("0:data:paper")].concat();
+    let paper_png = layer_core::tip_masks::encode_tip_png(8, 8, &[180u8; 64]).unwrap();
+    let paper_mat = make_tar(&[("thumbnail/thumbnail.png", &paper_png)]);
+    let eff = |drivers: u32| -> Vec<u8> {
+        [40u32, 0, drivers, 50, 100, 100, 100, 0, 0, 0].iter().flat_map(|w| w.to_be_bytes()).collect()
+    };
+
+    let import_case = |extra_cols: &str, extra_vals: Vec<SqlValue>, with_mat: bool| -> (layer_core::recipe::Recipe, layer_core::BrushSnapshot) {
+        let schema = format!(
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushUseWaterColor INTEGER, BrushWaterColor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL{extra_cols})"
+        );
+        let mut row = vec![
+            SqlValue::Int(1), SqlValue::Real(50.0), SqlValue::Real(0.6), SqlValue::Int(0),
+            SqlValue::Int(1), SqlValue::Int(0), SqlValue::Real(50.0), SqlValue::Real(33.0), SqlValue::Real(25.0),
+        ];
+        row.extend(extra_vals);
+        let mut tables = vec![
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)".to_string(), vec![vec![SqlValue::Text("Case".into()), SqlValue::Int(1)]]),
+            ("Variant", schema, vec![row]),
+        ];
+        if with_mat {
+            tables.push(("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)".to_string(), vec![vec![SqlValue::Text("0:data:paper".into()), SqlValue::Blob(paper_mat.clone())]]));
+        }
+        let borrowed: Vec<(&str, &str, Vec<Vec<SqlValue>>)> = tables.iter().map(|(n, s, r)| (*n, s.as_str(), r.clone())).collect();
+        let db = test_database(&borrowed);
+        let read = read_sut(&db, "case.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let rec = pairs::recipes(&read).remove(0);
+        let snap = read.imported.pack.brushes[0].painted().unwrap();
+        (rec, snap)
+    };
+
+    let (eligible_rec, eligible) = import_case("", vec![], false);
+    assert!(eligible.wet_mix.mix_as_one);
+    assert!((eligible.wet_mix.charge - 0.25).abs() < 1e-6);
+    assert!((eligible.wet_mix.dilution - 0.67).abs() < 1e-6);
+    assert!((eligible.wet_mix.pull - 5.0 / 6.0).abs() < 1e-6);
+    assert_eq!((eligible.wet_mix.attack, eligible.wet_mix.mix_space, eligible.rendering.accumulation), (1.0, layer_core::ColorMixSpace::Classic, layer_core::BrushAccumulation::Flow));
+    assert!((eligible.spacing - 0.006).abs() < 1e-6);
+    assert_eq!((eligible.wet_mix.over_paint, eligible.wet_mix.blur, eligible.wet_mix.average), (0.0, 0.0, 0.0));
+    assert_eq!(eligible_rec.main.settings.get("mix_as_one"), Some(&layer_core::recipe::table::Value::Switch(true)));
+
+    let (_, dropped_tex) = import_case(
+        ", TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureForPlot INTEGER",
+        vec![SqlValue::Blob(tex_ref.clone()), SqlValue::Int(4), SqlValue::Real(20.0), SqlValue::Int(0)],
+        true,
+    );
+    assert!(dropped_tex.wet_mix.mix_as_one && dropped_tex.grain.is_none());
+
+    let zero_amount_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("ZeroAmount".into()), SqlValue::Int(1)]]),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseWaterColor INTEGER, BrushWaterColor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL)", vec![
+            vec![SqlValue::Int(1), SqlValue::Real(50.0), SqlValue::Int(1), SqlValue::Int(0), SqlValue::Real(0.0), SqlValue::Real(40.0), SqlValue::Real(50.0)],
+        ]),
+    ]);
+    let zero_amount_read = read_sut(&zero_amount_db, "zero.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let zero_amount_snap = zero_amount_read.imported.pack.brushes[0].painted().unwrap();
+    assert!(zero_amount_snap.wet_mix.mix_as_one);
+    assert!((zero_amount_snap.wet_mix.charge - 0.0).abs() < 1e-6 && (zero_amount_snap.wet_mix.dilution - 0.6).abs() < 1e-6);
+
+    let exclusions: &[(&str, &str, Vec<SqlValue>, bool)] = &[
+        ("resolved texture", ", TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureForPlot INTEGER", vec![SqlValue::Blob(tex_ref), SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Int(0)], true),
+        ("dual tips", ", UseDualBrush INTEGER", vec![SqlValue::Int(1)], false),
+        ("behind blend", ", CompositeMode INTEGER", vec![SqlValue::Int(31)], false),
+        ("multiply blend", ", CompositeMode INTEGER", vec![SqlValue::Int(2)], false),
+        ("pigment mode", ", BrushColorMixingMode INTEGER", vec![SqlValue::Int(1)], false),
+        ("pigment lms", ", BrushLmsLinearity REAL", vec![SqlValue::Real(0.5)], false),
+        ("adjusted flow", ", BrushAdjustFlowByInterval INTEGER", vec![SqlValue::Int(1)], false),
+        ("spray count 1", ", BrushUseSpray INTEGER, BrushSprayDensity INTEGER, BrushSpraySize REAL", vec![SqlValue::Int(1), SqlValue::Int(1), SqlValue::Real(40.0)], false),
+        ("spray count 4", ", BrushUseSpray INTEGER, BrushSprayDensity INTEGER, BrushSpraySize REAL", vec![SqlValue::Int(1), SqlValue::Int(4), SqlValue::Real(40.0)], false),
+        ("amount dynamics", ", BrushMixColorEffector BLOB", vec![SqlValue::Blob(eff(0x10))], false),
+        ("density dynamics", ", BrushMixAlphaEffector BLOB", vec![SqlValue::Blob(eff(0x10))], false),
+        ("stretch dynamics", ", BrushMixColorExtensionEffector BLOB", vec![SqlValue::Blob(eff(0x10))], false),
+    ];
+    for (label, cols, vals, with_mat) in exclusions {
+        let (_, snap) = import_case(cols, vals.clone(), *with_mat);
+        assert!(!snap.wet_mix.mix_as_one, "{label} must keep legacy mapping");
+    }
+
+    for (label, wc, alpha) in [("running", 1, 50.0), ("smear", 2, 50.0), ("zero density", 0, 0.0)] {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text(label.into()), SqlValue::Int(1)]]),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseWaterColor INTEGER, BrushWaterColor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL)", vec![
+                vec![SqlValue::Int(1), SqlValue::Real(50.0), SqlValue::Int(1), SqlValue::Int(wc), SqlValue::Real(50.0), SqlValue::Real(alpha), SqlValue::Real(25.0)],
+            ]),
+        ]);
+        let read = read_sut(&db, "excl.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        assert!(!read.imported.pack.brushes[0].painted().unwrap().wet_mix.mix_as_one, "{label} must keep legacy mapping");
+    }
+}

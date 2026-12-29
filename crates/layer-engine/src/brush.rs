@@ -44,6 +44,7 @@ const HOVER_NOISE_RADIUS_PX: f32 = 3.5;
 const HOVER_HEADING_SMOOTH_PX: f32 = 8.0;
 const HOVER_HEADING_JUMP_PX: f32 = 160.0;
 const MIN_DAB_DISTANCE: f32 = 0.25;
+const MIX_AS_ONE_MIN_DAB_DISTANCE: f32 = 1.0;
 const REST_DISTANCE_PX: f32 = 3.;
 const LANDING_TIP_FRACTION: f32 = 0.125;
 const REST_WINDOW_MICROS: u32 = 100_000;
@@ -1838,7 +1839,7 @@ impl DabGenerator {
         brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
     ) -> f32 {
         let evaluated = self.eval_dab_taper(pose, brush, true, taper);
-        let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
+        let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px, brush.wet_mix.mix_as_one);
         self.emit_contacts(evaluated, brush, output, damage);
         gap
     }
@@ -3513,8 +3514,9 @@ fn mix_angle_unwrapped(a: f32, b: f32, t: f32, period: f32) -> f32 {
     a + delta * t
 }
 
-fn spacing_for(dab: Dab, spacing: f32, offset_px: f32) -> f32 {
-    (dab.radii[0] * 2.0 * spacing.max(0.005) + offset_px.max(0.0)).max(MIN_DAB_DISTANCE)
+fn spacing_for(dab: Dab, spacing: f32, offset_px: f32, mix_as_one: bool) -> f32 {
+    let floor = if mix_as_one { MIX_AS_ONE_MIN_DAB_DISTANCE } else { MIN_DAB_DISTANCE };
+    (dab.radii[0] * 2.0 * spacing.max(0.005) + offset_px.max(0.0)).max(floor)
 }
 
 fn include_dab(damage: &mut Rect, dab: Dab) {
@@ -6301,5 +6303,42 @@ mod tests {
                 assert_eq!(second_rgb, main_rgb, "{law:?} {classic_second_color_mix} stroke {id}");
             }
         }
+    }
+
+    #[test]
+    fn mix_as_one_uses_one_pixel_spacing_floor() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.diameter = 50.0;
+        brush.spacing = 0.005;
+        brush.stabilization.strength = 0.0;
+        brush.taper = layer_core::BrushTaper::default();
+        brush.mappings = std::sync::Arc::from([]);
+        let step_of = |b: &BrushSnapshot| {
+            let stroke = layer_core::Stroke::new(
+                StrokeId(1),
+                layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush,
+                b.clone(),
+                vec![
+                    crate::test_support::point(20.0, 20.0, 1.0, 0),
+                    crate::test_support::point(40.0, 20.0, 1.0, 16_000),
+                ],
+            )
+            .unwrap();
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+            (dabs[1].center.x - dabs[0].center.x, dabs.len())
+        };
+        let (legacy_step, legacy_count) = step_of(&brush);
+        assert!((legacy_step - 0.25).abs() < 1e-4 && legacy_count > 60);
+
+        brush.wet_mix.mix_as_one = true;
+        let (one_step, one_count) = step_of(&brush);
+        assert!((one_step - 1.0).abs() < 1e-4 && one_count == 21);
+
+        brush.diameter = 150.0;
+        brush.spacing = 0.04;
+        let (wide_step, _) = step_of(&brush);
+        assert!((wide_step - 6.0).abs() < 1e-4);
     }
 }

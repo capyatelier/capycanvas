@@ -1529,39 +1529,6 @@ pub fn read_sut(
         if num("usedualbrush").is_some_and(|v| v != 0.0) {
             push_note(&mut notes, BrushImportNote::SutDualBrushLeftOut);
         }
-        if mixing {
-            let share = |column: &str| num(column).map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
-            let mode = num("brushwatercolor").map_or(0, |v| v as i64);
-            let density = if mode == SMEAR { 1.0 } else { share("brushmixalpha") };
-            let spacing = settings.get("spacing").copied().unwrap_or(0.1).max(CLOSEST_STAMPS);
-            settings.insert("spacing".into(), spacing);
-            let angle = settings.get("angle").copied().unwrap_or(0.0);
-            let headings = if settings.get("angle_follow") == Some(&1.0) { vec![angle] } else { vec![angle, angle + FRAC_PI_2] };
-            let bare = BareCanvas::mean(prints.iter().flat_map(|print| headings.iter().map(|&heading| print.bare_canvas(spacing, heading))));
-            let mixing = paint_mixing(share("brushmixcolor"), density, share("brushmixcolorextension"), spacing, bare);
-            settings.extend(mixing.map(|(key, value)| (key.into(), value)));
-            settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
-            if density == 0.0 {
-                settings.insert("wet_transparency".into(), WetTransparency::Smear as u8 as f32);
-            }
-            if density > 0.0 && mode != SMEAR && let Some(eff) = effector("brushmixalphaeffector") {
-                apply_effector(&mut settings, &mut responses, &mut tilt_rules, "charge", &eff, 5);
-            }
-            if mode == RUNNING {
-                let blur = num("brushblur").map_or(0.3, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
-                if blur > 0.0 {
-                    settings.insert("blur".into(), blur);
-                }
-            }
-            let mix_space = if num("brushcolormixingmode").is_some_and(|v| v == 1.0)
-                || num("brushlmslinearity").is_some_and(|v| v > 0.0)
-            {
-                layer_core::ColorMixSpace::Paint
-            } else {
-                layer_core::ColorMixSpace::Classic
-            };
-            settings.insert("color_mixing".into(), f32::from(mix_space as u8));
-        }
         let mut texture = Some(SavedBrushTexture::Off);
         let mut contact_rules = Vec::new();
         if let Some((_, strip, strip_color, repeat)) = ribbon {
@@ -1635,6 +1602,67 @@ pub fn read_sut(
                 }
             }
         }
+        let mut mix_as_one = false;
+        if mixing {
+            let share = |column: &str| num(column).map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+            let mode = num("brushwatercolor").map_or(0, |v| v as i64);
+            let density = if mode == SMEAR { 1.0 } else { share("brushmixalpha") };
+            let pigment = num("brushcolormixingmode").is_some_and(|v| v == 1.0)
+                || num("brushlmslinearity").is_some_and(|v| v > 0.0);
+            let untextured = matches!(texture, Some(SavedBrushTexture::Off));
+            let driven_mix = ["brushmixcoloreffector", "brushmixalphaeffector", "brushmixcolorextensioneffector"]
+                .into_iter()
+                .any(|column| effector(column).is_some_and(|e| e.drivers != 0));
+            let one_load = untextured
+                && mode == 0
+                && density > 0.0
+                && !pigment
+                && num("usedualbrush").is_none_or(|v| v == 0.0)
+                && num("compositemode").is_none_or(|v| v == 0.0)
+                && num("brushadjustflowbyinterval").is_none_or(|v| v == 0.0)
+                && num("brushusespray").is_none_or(|v| v == 0.0)
+                && !driven_mix;
+            if one_load {
+                let (amount, stretch) = (share("brushmixcolor"), share("brushmixcolorextension"));
+                let kept = 20.0 * stretch;
+                settings.extend([
+                    ("charge", amount * amount),
+                    ("dilution", 1.0 - density),
+                    ("pull", kept / (1.0 + kept)),
+                    ("attack", 1.0),
+                    ("overlap", BrushAccumulation::Flow as u8 as f32),
+                    ("color_mixing", f32::from(layer_core::ColorMixSpace::Classic as u8)),
+                ].map(|(key, value)| (key.into(), value)));
+                mix_as_one = true;
+            } else {
+                let spacing = settings.get("spacing").copied().unwrap_or(0.1).max(CLOSEST_STAMPS);
+                settings.insert("spacing".into(), spacing);
+                let angle = settings.get("angle").copied().unwrap_or(0.0);
+                let headings = if settings.get("angle_follow") == Some(&1.0) { vec![angle] } else { vec![angle, angle + FRAC_PI_2] };
+                let bare = BareCanvas::mean(prints.iter().flat_map(|print| headings.iter().map(|&heading| print.bare_canvas(spacing, heading))));
+                let mixing = paint_mixing(share("brushmixcolor"), density, share("brushmixcolorextension"), spacing, bare);
+                settings.extend(mixing.map(|(key, value)| (key.into(), value)));
+                settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
+                if density == 0.0 {
+                    settings.insert("wet_transparency".into(), WetTransparency::Smear as u8 as f32);
+                }
+                if density > 0.0 && mode != SMEAR && let Some(eff) = effector("brushmixalphaeffector") {
+                    apply_effector(&mut settings, &mut responses, &mut tilt_rules, "charge", &eff, 5);
+                }
+                if mode == RUNNING {
+                    let blur = num("brushblur").map_or(0.3, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+                    if blur > 0.0 {
+                        settings.insert("blur".into(), blur);
+                    }
+                }
+                let mix_space = if pigment {
+                    layer_core::ColorMixSpace::Paint
+                } else {
+                    layer_core::ColorMixSpace::Classic
+                };
+                settings.insert("color_mixing".into(), f32::from(mix_space as u8));
+            }
+        }
         responses.sort_by_key(|response| response.0);
         let curves = [PenInput::Pressure, PenInput::Speed, PenInput::Random].into_iter()
             .flat_map(|input| {
@@ -1644,7 +1672,11 @@ pub fn read_sut(
             .collect();
         let base_roundness = settings.get("roundness").copied().unwrap_or(1.0);
         let mut brush = PackBrush { curves, texture, ..imported_brush(name.to_string(), settings, tip) };
-        let mut recipe = fit_or_stop!(imported.convert(&mut brush, &assets, &mut picture_names, budget));
+        let mut recipe = fit_or_stop!(imported.convert_with(&mut brush, &assets, &mut picture_names, budget, |snapshot| {
+            if mix_as_one {
+                snapshot.wet_mix.mix_as_one = true;
+            }
+        }));
         budget.charge_brushes(1)?;
         brush.set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         flatten_aspect_rules(&mut recipe);

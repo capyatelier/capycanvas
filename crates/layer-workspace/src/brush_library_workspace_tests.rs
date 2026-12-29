@@ -2327,3 +2327,42 @@ fn colored_tips_and_strips_survive_sqlite_and_browser_stores_and_bad_color_never
     run_colored_tips_and_strips_store(SqliteTestStore::new("colored-tips-and-strips"), Platform::Gtk);
     run_colored_tips_and_strips_store(BrowserTestStore::new(), Platform::Web);
 }
+
+fn run_mix_as_one_store<S: RawStoreInspect>(store: S, platform: Platform) {
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let own = layer_ui::OWN_BRUSH_FIRST;
+    let recipe = serde_json::json!({
+        "format": "capy.brush", "version": 2, "id": "7".repeat(32), "name": "Whole Mix", "tool": "brush",
+        "parts": [{
+            "id": "main", "engine": "stamp",
+            "settings": {"mix_as_one": true, "charge": 0, "dilution": 0.5, "pull": 0.6666667, "color_mixing": "classic", "size": 30},
+            "tip": {"shape": "round"},
+        }],
+    }).to_string();
+    let mut raw: serde_json::Value = serde_json::to_value(layer_ui::EditingState::default()).unwrap();
+    raw["tools"]["brushes"][own.to_string()] = serde_json::json!({ "base": pb, "name": "Whole Mix", "recipe": recipe });
+    store.set_raw_editing_json(&raw.to_string());
+
+    let mut win = ControllerWindow::open(store.clone(), platform, 2_000);
+    win.dispatch(UiAction::SelectBrush { id: own });
+    let live = win.host.session.engine().configured_brush();
+    assert!(live.wet_mix.mix_as_one);
+    assert_eq!((live.wet_mix.charge, live.wet_mix.dilution, live.diameter), (0.0, 0.5, 30.0));
+    win.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 64.0 });
+    win.flush_save();
+    pollster::block_on(win.controller.manager.close()).unwrap();
+    drop(win);
+
+    let mut reopened = ControllerWindow::open(store.clone(), platform, 3_000);
+    reopened.dispatch(UiAction::SelectBrush { id: own });
+    let after = reopened.host.session.engine().configured_brush();
+    assert!(after.wet_mix.mix_as_one);
+    assert_eq!((after.wet_mix.charge, after.wet_mix.dilution, after.diameter), (0.0, 0.5, 64.0));
+    pollster::block_on(reopened.controller.manager.close()).unwrap();
+}
+
+#[test]
+fn mix_as_one_brush_survives_sqlite_and_browser_stores() {
+    run_mix_as_one_store(SqliteTestStore::new("mix-as-one-store"), Platform::Gtk);
+    run_mix_as_one_store(BrowserTestStore::new(), Platform::Web);
+}

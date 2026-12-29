@@ -1128,4 +1128,49 @@ mod tests {
         let kept: Vec<_> = back.own_brush_uids().map(|(id, _)| back.brush(id).unwrap().color_dynamics.classic_second_color_mix).collect();
         assert_eq!(kept, [true, true]);
     }
+
+    #[test]
+    fn mix_as_one_round_trips_in_packs_and_backups_with_v2_pack_rule() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let pb = DefaultBrushPreset::Paintbrush as u32;
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+        brush.wet_mix = layer_core::BrushWetMix {
+            charge: 0.25,
+            dilution: 0.5,
+            pull: 0.6666667,
+            mix_space: layer_core::ColorMixSpace::Classic,
+            mix_as_one: true,
+            ..Default::default()
+        };
+        let uid = PortableId::random();
+        let recipe = layer_core::recipe::from_snapshot(&brush, &uid.to_string(), "Whole Mix", layer_core::recipe::Tool::Brush, &|a| a.0.to_string()).recipe;
+        let saved = SavedRecipe::try_from(&recipe).unwrap();
+
+        let own = layer_ui::OWN_BRUSH_FIRST;
+        let tools: ToolMemory = serde_json::from_value(json!({
+            "brushes": {own.to_string(): {"base": pb, "name": "Whole Mix", "recipe": saved.text()}},
+        })).unwrap();
+
+        let shared_pack = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap();
+        let mut shared_bytes = Vec::new();
+        write_capybrushes(&mut shared_bytes, &shared_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let shared_back = read(&shared_bytes).unwrap();
+        let shared_brush = shared_back.pack.brushes[0].painted().unwrap();
+        assert!(shared_brush.wet_mix.mix_as_one);
+        assert_eq!((shared_brush.wet_mix.charge, shared_brush.wet_mix.dilution), (0.25, 0.5));
+
+        let backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let mut backup_bytes = Vec::new();
+        write_capybrushes(&mut backup_bytes, &backup, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let backup_back = read(&backup_bytes).unwrap();
+        let restored_tools = restored(backup_back.pack);
+        let restored_own = restored_tools.own_brush_uids().next().unwrap().0;
+        assert!(restored_tools.brush(restored_own).unwrap().wet_mix.mix_as_one);
+
+        let mut v2_backup = backup.clone();
+        v2_backup.library.as_mut().unwrap().brushes.entry(PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush))
+            .or_default().changes.settings.insert("mix_as_one".into(), 1.0);
+        let v2_manifest: Json = serde_json::from_slice(&v2_backup.manifest().unwrap()).unwrap();
+        assert_eq!(v2_manifest["version"], json!(6));
+    }
 }

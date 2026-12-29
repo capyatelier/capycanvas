@@ -5817,3 +5817,53 @@ fn color_mixing_and_taper_in_brush_settings_can_be_used_right_after_a_brush_swit
         assert!(items.iter().all(|item| item.enabled), "{id}");
     }
 }
+
+#[test]
+fn mix_as_one_has_no_switch_hides_separate_mixing_and_survives_edits() {
+    use crate::BrushSettingsAction as A;
+    assert!(!crate::tool_settings::defined("mix_as_one"));
+    assert!(crate::tool_settings::choice("mix_as_one").is_none());
+
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    brush.wet_mix = layer_core::BrushWetMix {
+        charge: 0.25,
+        dilution: 0.5,
+        pull: 0.6,
+        mix_space: layer_core::ColorMixSpace::Classic,
+        mix_as_one: true,
+        ..Default::default()
+    };
+    let recipe = layer_core::recipe::from_snapshot(&brush, &"a".repeat(32), "Clip Blend", layer_core::recipe::Tool::Brush, &|a| a.0.to_string()).recipe;
+    let saved = layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap();
+
+    let mut s = session(Platform::Gtk);
+    let own_id = crate::tools::OWN_BRUSH_FIRST;
+    let own = crate::tools::OwnBrush::from_recipe(pb, recipe.name.clone(), saved);
+    s.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let shown: std::collections::BTreeSet<&str> = view.sections.iter().flat_map(shown_ids).collect();
+    for hidden in ["mix_as_one", "over_paint", "blur", "average_pickup", "wet_transparency"] {
+        assert!(!shown.contains(hidden), "{hidden} should not appear for mix_as_one");
+    }
+    for kept in ["charge", "dilution", "pull", "color_mixing"] {
+        assert!(shown.contains(kept), "{kept} should stay visible for mix_as_one");
+    }
+
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 42.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "charge".into(), value: 0.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.4 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::UpdateDefault }).unwrap();
+
+    let live = s.engine.configured_brush();
+    assert!(live.wet_mix.mix_as_one);
+    assert_eq!((live.diameter, live.wet_mix.charge, live.wet_mix.dilution), (42.0, 0.0, 0.4));
+    let stored = s.editing_state().tools.brushes[&own_id].recipe.as_ref().unwrap().text().to_owned();
+    let stored_json: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored_json["version"], serde_json::json!(2));
+    assert_eq!(stored_json["parts"][0]["settings"]["mix_as_one"], serde_json::json!(true));
+    assert_eq!(stored_json["parts"][0]["settings"]["dilution"], serde_json::json!(0.4));
+}
