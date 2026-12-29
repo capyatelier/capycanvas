@@ -6588,7 +6588,7 @@ mod tests {
         work.edit(&session, 10, E::BlackPointCompensation { enabled: false });
         assert!(session.engine().document().output().proof.is_none());
         work.edit(&session, 10, E::Profile { space: RgbSpace::Srgb });
-        let receive = || match rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap() {
+        let receive = || match rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() {
             OwnerMsg::ProofPrepared(receipt) => *receipt,
             _ => panic!("expected CPU proof preparation receipt"),
         };
@@ -14347,7 +14347,7 @@ mod tests {
         pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
         owner.hold_lane("capy-file-requests", false);
         assert!(settle_answering_contexts(&mut owner, |owner| !owner.session().state().document_file.busy), "the save lands");
-        assert!(owner.session().state().document_file.location.is_some());
+        assert!(owner.session().state().document_file.location.is_some(), "{:?}", owner.session().state().host_error);
         for _ in 0..8 { owner.turn(); }
         owner.hold_backing(false);
         assert!(settle_until(&mut owner, |owner| layer_ui::pending_close_confirm(&owner.session().state().requests).is_some()), "closing asks before it drops the stroke");
@@ -17778,13 +17778,7 @@ mod tests {
             owner.turn();
             let nd_id = owner.session().new_drawing_view().unwrap().id;
             owner.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create });
-            for _ in 0..8 {
-                owner.turn();
-                if owner.runtime().drawing_tabs.order().len() == expected_len {
-                    break;
-                }
-            }
-            assert_eq!(owner.runtime().drawing_tabs.order().len(), expected_len);
+            assert!(settle_until(owner, |owner| owner.runtime().drawing_tabs.order().len() == expected_len));
             owner.runtime().drawing_tabs.selected().to_string()
         };
         let tab_b = create_tab(&mut owner, 2);

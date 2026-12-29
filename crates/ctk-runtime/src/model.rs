@@ -241,6 +241,10 @@ impl<A: ModelApp> ModelLoop<A> {
     pub fn app_mut(&mut self) -> &mut A {
         &mut self.app
     }
+
+    pub fn has_carried(&self) -> bool {
+        self.closing.is_none() && self.inbox.has_carried()
+    }
 }
 
 impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {

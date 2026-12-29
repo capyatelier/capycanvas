@@ -876,6 +876,9 @@ impl OwnerFixture {
     pub(super) fn turn(&mut self) {
         self.clock.advance_frame();
         self.deliver();
+        while self.body.has_carried() {
+            self.deliver();
+        }
         let _ = self.body.render();
         self.worker.handle_commands();
         if let Some(pool) = &self.detached_pool {
