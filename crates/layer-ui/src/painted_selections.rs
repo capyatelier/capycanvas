@@ -428,6 +428,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             return false;
         }
         self.drop_last_selection_stroke();
+        self.selection_tools.gesture_mode = None;
+        self.selection_tools.start_modifiers = Modifiers::default();
         true
     }
     pub(super) fn withdraw_selection_stroke(&mut self) -> bool {

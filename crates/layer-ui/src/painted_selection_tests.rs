@@ -499,6 +499,76 @@ mod painted_selection_checks {
         assert!(!s.painted_selections.busy());
     }
     #[test]
+    fn escape_cancelling_mouse_alt_selection_stroke_ends_opposite_mode() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectAll);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionAdd);
+        s.frame(1, 1).unwrap();
+
+        s.input(UiInput::Key {
+            key: "Alt".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers { alt: true, ..Modifiers::default() },
+            editing: false,
+            divider: None,
+        }).unwrap();
+        let down = s.input(UiInput::Pointer {
+            id: 1,
+            phase: ContactPhase::Down,
+            kind: PointerKind::Mouse,
+            button: PointerButton::Primary,
+            position: [120., 300.],
+            time_ns: 2,
+        }).unwrap();
+        assert!(down.paint);
+        send(&mut s, PenPhase::Down, 120.);
+        send(&mut s, PenPhase::Move, 140.);
+        s.frame(3, 3).unwrap();
+        assert_eq!(s.engine.backend().selection_updates.last().unwrap().mode, layer_render::SelectionPaintMode::Subtract);
+
+        escape(&mut s);
+        let up = s.input(UiInput::Pointer {
+            id: 1,
+            phase: ContactPhase::Up,
+            kind: PointerKind::Mouse,
+            button: PointerButton::Primary,
+            position: [140., 300.],
+            time_ns: 4,
+        }).unwrap();
+        assert!(!up.paint, "Escape ended pointer paint ownership so mouse Up sends no pen event");
+        s.input(UiInput::Key {
+            key: "Alt".into(),
+            latin: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+
+        let next_down = s.input(UiInput::Pointer {
+            id: 1,
+            phase: ContactPhase::Down,
+            kind: PointerKind::Mouse,
+            button: PointerButton::Primary,
+            position: [200., 300.],
+            time_ns: 5,
+        }).unwrap();
+        assert!(next_down.paint);
+        send(&mut s, PenPhase::Down, 200.);
+        send(&mut s, PenPhase::Up, 220.);
+        s.frame(6, 6).unwrap();
+        assert_eq!(
+            s.engine.backend().selection_updates.last().unwrap().mode,
+            layer_render::SelectionPaintMode::Add,
+            "next stroke without Alt must use Add, not the cancelled Alt Subtract mode"
+        );
+    }
+
+    #[test]
     fn selection_brush_latches_alt_preserves_empty_and_keeps_its_settings() {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::SelectionBrush);
