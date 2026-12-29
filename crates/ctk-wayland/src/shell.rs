@@ -201,12 +201,15 @@ pub(crate) fn resolve_configured_size(
     next
 }
 
-pub(crate) fn resize_edge_for_layout(layout: &ShellLayout, pos: [f32; 2]) -> Option<ResizeEdge> {
+pub(crate) fn resize_edge_for_layout(
+    layout: &ShellLayout,
+    pos: [f32; 2],
+    frame: Option<[u32; 2]>,
+) -> Option<ResizeEdge> {
     if layout.maximized || layout.fullscreen {
         return None;
     }
-    let w = layout.logical_size()[0] as f32;
-    let h = layout.logical_size()[1] as f32;
+    let [w, h] = frame.unwrap_or_else(|| layout.logical_size()).map(|side| side as f32);
     let reach = crate::frame_shadow::RESIZE_REACH;
     if !pos[0].is_finite()
         || !pos[1].is_finite()
@@ -217,10 +220,27 @@ pub(crate) fn resize_edge_for_layout(layout: &ShellLayout, pos: [f32; 2]) -> Opt
     {
         return None;
     }
-    let on_left = !layout.tiled.left && pos[0] < CSD_RESIZE_BORDER;
-    let on_right = !layout.tiled.right && pos[0] >= w - CSD_RESIZE_BORDER;
-    let on_top = !layout.tiled.top && pos[1] < CSD_RESIZE_BORDER;
-    let on_bottom = !layout.tiled.bottom && pos[1] >= h - CSD_RESIZE_BORDER;
+    let outline = ctk_scene::Rect::from_size([w, h]);
+    if frame.is_some()
+        && ctk_scene::rect_contains_shape(
+            outline,
+            ctk_scene::ShapeKind::Squircle,
+            ctk_scene::Radii::uniform(layout.outer_corner_radius()),
+            pos,
+            ctk_scene::CornerCurve::CIRCLE,
+        )
+    {
+        return None;
+    }
+    let inset = if frame.is_some() {
+        if outline.contains(pos) { CSD_RESIZE_CORNER } else { 0.0 }
+    } else {
+        CSD_RESIZE_BORDER
+    };
+    let on_left = !layout.tiled.left && pos[0] < inset;
+    let on_right = !layout.tiled.right && pos[0] >= w - inset;
+    let on_top = !layout.tiled.top && pos[1] < inset;
+    let on_bottom = !layout.tiled.bottom && pos[1] >= h - inset;
     if !on_left && !on_right && !on_top && !on_bottom {
         return None;
     }
@@ -940,7 +960,6 @@ struct TabletToolCursor {
     shape_device: Option<WpCursorShapeDeviceV1>,
     cursor_surface: Option<WlSurface>,
     tracker: CursorApplyTracker,
-    surface: TabletSurface,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1821,8 +1840,12 @@ struct ShellState {
 }
 
 impl ShellState {
+    fn framed_window(&self) -> Option<[u32; 2]> {
+        self.frame_shadow.as_ref()?.shown_window()
+    }
+
     fn resize_edge_at(&self, pos: [f32; 2]) -> Option<ResizeEdge> {
-        resize_edge_for_layout(&self.shared.shell.layout.load(), pos)
+        resize_edge_for_layout(&self.shared.shell.layout.load(), pos, self.framed_window())
     }
 
     fn refresh_modifiers(&mut self) {
@@ -1850,7 +1873,7 @@ impl ShellState {
         let consuming_popup = self.router.has_consuming_popup();
         let resize_edge = match self.frame_pointer {
             _ if consuming_popup || self.router.has_pointer_capture() => None,
-            Some(frame) => self.resize_edge_at(self.frame_position(frame.slice, frame.local)),
+            Some(frame) => self.resize_edge_at(self.frame_position(Some(frame.slice), frame.local)),
             None => self.resize_edge_at(self.router.pointer_logical()),
         };
         let next = resolve_effective_cursor(on_menu, resize_edge, self.desired_cursor.for_device(ctk::CursorDevice::Pointer));
@@ -1877,27 +1900,25 @@ impl ShellState {
         self.frame_shadow.as_ref()?.slice_of(surface)
     }
 
-    fn frame_position(&self, slice: usize, local: [f32; 2]) -> [f32; 2] {
-        self.frame_shadow.as_ref().map_or(local, |shadow| shadow.window_position(slice, local, self.shared.shell.layout.load().logical_size()))
+    fn frame_position(&self, slice: Option<usize>, local: [f32; 2]) -> [f32; 2] {
+        self.frame_shadow.as_ref().zip(slice).map_or(local, |(shadow, slice)| shadow.window_position(slice, local))
     }
 
     fn apply_tablet_cursors(&mut self, conn: &Connection) {
         let layout = self.shared.shell.layout.load();
+        let frame = self.framed_window();
         let mut last_applied = None;
         let on_menu = self.router.has_active_menu();
         let consuming_popup = self.router.has_consuming_popup();
         for (id, tc) in &mut self.tablet_cursors {
-            if !tc.surface.is_active() {
-                continue;
-            }
-            let tool = self.tablet.tools.get(id);
+            let Some(tool) = self.tablet.tools.get(id) else { continue };
             let resize_edge = if consuming_popup {
                 None
             } else {
-                tool.and_then(|tool| tool.hover_position()).and_then(|pos| resize_edge_for_layout(&layout, pos))
+                tool.hover_position().and_then(|pos| resize_edge_for_layout(&layout, pos, frame))
             };
-            let desired = tool.map_or(self.desired_cursor.idle, |tool| self.desired_cursor.for_device(ctk::CursorDevice::Pen(tool.device_id)));
-            let next = resolve_effective_cursor(on_menu, resize_edge, desired);
+            let desired = self.desired_cursor.for_device(ctk::CursorDevice::Pen(tool.device_id));
+            let next = resolve_effective_cursor(on_menu && tool.surface.frame_slice().is_none(), resize_edge, desired);
             let mut target = WaylandTabletCursorTarget {
                 tool: &tc.proxy,
                 shape_device: tc.shape_device.as_ref(),
@@ -2011,6 +2032,20 @@ impl ShellState {
             .find_map(|&(btn, pressed, serial)| {
                 (pressed && (btn == 332 || btn == 273)).then_some(serial)
             });
+        if committed.surface.frame_slice().is_some() {
+            let position = committed.logical_position;
+            if self.router.has_consuming_popup() {
+                if committed.down_serial.or(pen_secondary_serial).is_some() {
+                    self.try_secondary_click(PointerSource::Pen { tool_id }, Some(position), self.current_modifiers(), now, conn);
+                }
+            } else if let (Some(serial), Some(edge)) = (committed.down_serial, self.resize_edge_at(position)) {
+                self.end_touch_frame(conn);
+                self.start_interactive_resize(edge, serial, now, conn);
+                return;
+            }
+            self.apply_tablet_cursors(conn);
+            return;
+        }
         if let Some(batch) = committed.batch {
             self.end_touch_frame(conn);
             let phase = batch.last().phase;
@@ -2132,8 +2167,8 @@ impl ShellState {
         self.shared.shell.layout.store(Arc::new(layout));
         if let Some(shadow) = &self.frame_shadow {
             if let Some(shm) = &self.shm { shadow.prepare_scale(shm, self.scale); }
-            let floating = !self.pending_maximized && !self.pending_fullscreen && !self.pending_tiled.any();
-            shadow.set_window_state(floating, self.pending_activated);
+            let visible = !self.pending_maximized && !self.pending_fullscreen;
+            shadow.set_window_state(visible, self.pending_activated, self.pending_tiled);
         }
     }
 
@@ -3305,7 +3340,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
             wl_pointer::Event::Button { serial, time, button, state: WEnum::Value(btn_state) } if let Some(frame) = state.frame_pointer => {
                 let now = monotonic_ns();
                 let event_ns = state.pointer_clock.timestamp_ns(time, now);
-                let pos = state.frame_position(frame.slice, frame.local);
+                let pos = state.frame_position(Some(frame.slice), frame.local);
                 let pressed = btn_state == wl_pointer::ButtonState::Pressed;
                 if state.router.has_consuming_popup() || state.router.has_pointer_capture() {
                     let mapped_button = wayland_mouse_button(button);
@@ -3515,10 +3550,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
             wl_touch::Event::Down { serial, time, surface, id, x, y } => {
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
                 let frame_slice = state.frame_slice(&surface);
-                let pos = match frame_slice {
-                    Some(slice) => state.frame_position(slice, [x as f32, y as f32]),
-                    None => [x as f32, y as f32],
-                };
+                let pos = state.frame_position(frame_slice, [x as f32, y as f32]);
                 let mut press_grant = None;
                 if !state.router.has_consuming_popup()
                     && let Some(edge) = state.resize_edge_at(pos)
@@ -3836,7 +3868,6 @@ impl Dispatch<ZwpTabletSeatV2, ()> for ShellState {
                         shape_device,
                         cursor_surface: None,
                         tracker: CursorApplyTracker::default(),
-                        surface: TabletSurface::None,
                     },
                 );
             }
@@ -3974,10 +4005,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 tablet,
                 surface,
             } => {
-                let target_surface = if surface == state.surface {
-                    TabletSurface::Toplevel
-                } else {
-                    TabletSurface::None
+                let target_surface = match state.frame_slice(&surface) {
+                    Some(slice) => TabletSurface::Frame(slice),
+                    None if surface == state.surface => TabletSurface::Toplevel,
+                    None => TabletSurface::None,
                 };
                 if let Some(t) = state.tablet.part(&tid) {
                     t.active_tablet = Some(tablet.id());
@@ -3989,7 +4020,6 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                     } else {
                         tc.tracker.on_leave();
                     }
-                    tc.surface = target_surface;
                 }
                 if target_surface.is_active() {
                     state.apply_tablet_cursors(conn);
@@ -3997,12 +4027,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {
                 if let Some(t) = state.tablet.part(&tid) {
-                    t.surface = TabletSurface::None;
-                    t.pending_leave = true;
+                    t.pending_leave = Some(std::mem::take(&mut t.surface));
                 }
                 if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
                     tc.tracker.on_leave();
-                    tc.surface = TabletSurface::None;
                 }
             }
             zwp_tablet_tool_v2::Event::Down { serial } => {
@@ -4017,8 +4045,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
             }
             zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                let slice = state.tablet.tools.get(&tid).and_then(|t| t.surface.frame_slice());
+                let position = state.frame_position(slice, [x as f32, y as f32]);
                 if let Some(t) = state.tablet.part(&tid) {
-                    t.logical_position = [x as f32, y as f32];
+                    t.logical_position = position;
                     t.pending_motion = true;
                 }
             }
@@ -4227,48 +4257,78 @@ mod tests {
             size: ctk_runtime::state::SurfaceSize::Logical([1200, 800]),
             ..ShellLayout::default()
         };
+        let framed = Some([1200, 800]);
 
-        assert_eq!(resize_edge_for_layout(&layout, [2.0, 2.0]), Some(ResizeEdge::TopLeft));
-        assert_eq!(resize_edge_for_layout(&layout, [12.0, 2.0]), Some(ResizeEdge::TopLeft));
-        assert_eq!(resize_edge_for_layout(&layout, [2.0, 12.0]), Some(ResizeEdge::TopLeft));
-        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 2.0]), Some(ResizeEdge::TopRight));
-        assert_eq!(resize_edge_for_layout(&layout, [1188.0, 2.0]), Some(ResizeEdge::TopRight));
-        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 12.0]), Some(ResizeEdge::TopRight));
-        assert_eq!(resize_edge_for_layout(&layout, [2.0, 798.0]), Some(ResizeEdge::BottomLeft));
-        assert_eq!(resize_edge_for_layout(&layout, [12.0, 798.0]), Some(ResizeEdge::BottomLeft));
-        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 798.0]), Some(ResizeEdge::BottomRight));
-        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 788.0]), Some(ResizeEdge::BottomRight));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 2.0], None), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [12.0, 2.0], None), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 12.0], None), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 2.0], None), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [1188.0, 2.0], None), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 12.0], None), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 798.0], None), Some(ResizeEdge::BottomLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [12.0, 798.0], None), Some(ResizeEdge::BottomLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 798.0], None), Some(ResizeEdge::BottomRight));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 788.0], None), Some(ResizeEdge::BottomRight));
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 2.0], None), Some(ResizeEdge::Top));
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 798.0], None), Some(ResizeEdge::Bottom));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 400.0], None), Some(ResizeEdge::Left));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 400.0], None), Some(ResizeEdge::Right));
 
-        assert_eq!(resize_edge_for_layout(&layout, [600.0, 2.0]), Some(ResizeEdge::Top));
-        assert_eq!(resize_edge_for_layout(&layout, [600.0, 798.0]), Some(ResizeEdge::Bottom));
-        assert_eq!(resize_edge_for_layout(&layout, [2.0, 400.0]), Some(ResizeEdge::Left));
-        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 400.0]), Some(ResizeEdge::Right));
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 2.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 798.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 400.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 400.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [12.0, 2.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 12.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [1188.0, 2.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 12.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 788.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [5.0, 5.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 2.0], framed), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [4.0, 4.0], framed), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 2.0], framed), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 798.0], framed), Some(ResizeEdge::BottomLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 798.0], framed), Some(ResizeEdge::BottomRight));
 
-        assert_eq!(resize_edge_for_layout(&layout, [600.0, 400.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [1176.0, 24.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [1193.0, 7.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [7.0, 7.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [-1.0, 10.0]), Some(ResizeEdge::TopLeft));
-        assert_eq!(resize_edge_for_layout(&layout, [-11.0, 400.0]), Some(ResizeEdge::Left));
-        assert_eq!(resize_edge_for_layout(&layout, [600.0, 811.0]), Some(ResizeEdge::Bottom));
-        assert_eq!(resize_edge_for_layout(&layout, [1211.0, 811.0]), Some(ResizeEdge::BottomRight));
-        assert_eq!(resize_edge_for_layout(&layout, [-13.0, 400.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [600.0, 812.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [f32::NAN, 2.0]), None);
+        let breeze = ShellLayout {
+            conventions: ctk::WindowConventions {
+                corner_radius: ctk::BREEZE_WINDOW_CORNER_RADIUS,
+                ..layout.conventions
+            },
+            ..layout.clone()
+        };
+        assert_eq!(resize_edge_for_layout(&breeze, [1.0, 1.0], framed), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&breeze, [2.0, 2.0], framed), None);
+
+        for frame in [None, framed] {
+            assert_eq!(resize_edge_for_layout(&layout, [600.0, 400.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&layout, [1176.0, 24.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&layout, [1193.0, 7.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&layout, [7.0, 7.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&layout, [-1.0, 10.0], frame), Some(ResizeEdge::TopLeft));
+            assert_eq!(resize_edge_for_layout(&layout, [10.0, -1.0], frame), Some(ResizeEdge::TopLeft));
+            assert_eq!(resize_edge_for_layout(&layout, [1200.0, 10.0], frame), Some(ResizeEdge::TopRight));
+            assert_eq!(resize_edge_for_layout(&layout, [1190.0, -1.0], frame), Some(ResizeEdge::TopRight));
+            assert_eq!(resize_edge_for_layout(&layout, [-1.0, 790.0], frame), Some(ResizeEdge::BottomLeft));
+            assert_eq!(resize_edge_for_layout(&layout, [1200.0, 790.0], frame), Some(ResizeEdge::BottomRight));
+            assert_eq!(resize_edge_for_layout(&layout, [-11.0, 400.0], frame), Some(ResizeEdge::Left));
+            assert_eq!(resize_edge_for_layout(&layout, [1200.0, 400.0], frame), Some(ResizeEdge::Right));
+            assert_eq!(resize_edge_for_layout(&layout, [600.0, -1.0], frame), Some(ResizeEdge::Top));
+            assert_eq!(resize_edge_for_layout(&layout, [600.0, 811.0], frame), Some(ResizeEdge::Bottom));
+            assert_eq!(resize_edge_for_layout(&layout, [1211.0, 811.0], frame), Some(ResizeEdge::BottomRight));
+            assert_eq!(resize_edge_for_layout(&layout, [-13.0, 400.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&layout, [600.0, 812.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&layout, [f32::NAN, 2.0], frame), None);
+        }
 
         let maximized = ShellLayout {
             maximized: true,
             ..layout.clone()
         };
-        assert_eq!(resize_edge_for_layout(&maximized, [1.0, 1.0]), None);
-        assert_eq!(resize_edge_for_layout(&maximized, [600.0, 1.0]), None);
-
         let fullscreen = ShellLayout {
             fullscreen: true,
             ..layout.clone()
         };
-        assert_eq!(resize_edge_for_layout(&fullscreen, [1199.0, 799.0]), None);
-
         let half_left_tiled = ShellLayout {
             tiled: parse_toplevel_states(&encode_states(&[
                 xdg_toplevel::State::TiledLeft,
@@ -4278,19 +4338,6 @@ mod tests {
             .tiled,
             ..layout.clone()
         };
-        assert_eq!(resize_edge_for_layout(&half_left_tiled, [2.0, 400.0]), None);
-        assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 2.0]), None);
-        assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 798.0]), None);
-        assert_eq!(resize_edge_for_layout(&half_left_tiled, [2.0, 2.0]), None);
-        assert_eq!(
-            resize_edge_for_layout(&half_left_tiled, [1198.0, 400.0]),
-            Some(ResizeEdge::Right)
-        );
-        assert_eq!(
-            resize_edge_for_layout(&half_left_tiled, [1198.0, 2.0]),
-            Some(ResizeEdge::Right)
-        );
-
         let top_left_quarter_tiled = ShellLayout {
             tiled: parse_toplevel_states(&encode_states(&[
                 xdg_toplevel::State::TiledLeft,
@@ -4299,18 +4346,40 @@ mod tests {
             .tiled,
             ..layout
         };
-        assert_eq!(
-            resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 798.0]),
-            Some(ResizeEdge::BottomRight)
-        );
-        assert_eq!(
-            resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 2.0]),
-            Some(ResizeEdge::Right)
-        );
-        assert_eq!(
-            resize_edge_for_layout(&top_left_quarter_tiled, [2.0, 798.0]),
-            Some(ResizeEdge::Bottom)
-        );
+        for frame in [None, framed] {
+            assert_eq!(resize_edge_for_layout(&maximized, [1.0, 1.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&maximized, [600.0, 1.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&fullscreen, [1199.0, 799.0], frame), None);
+
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [2.0, 400.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 2.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 798.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [2.0, 2.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [-2.0, 400.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, -2.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 802.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [1190.0, -2.0], frame), None);
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [1200.0, 400.0], frame), Some(ResizeEdge::Right));
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [1200.0, 2.0], frame), Some(ResizeEdge::Right));
+            assert_eq!(resize_edge_for_layout(&half_left_tiled, [1200.0, 798.0], frame), Some(ResizeEdge::Right));
+
+            assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1200.0, 790.0], frame), Some(ResizeEdge::BottomRight));
+            assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1200.0, 800.0], frame), Some(ResizeEdge::BottomRight));
+            assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1190.0, 800.0], frame), Some(ResizeEdge::BottomRight));
+            assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1200.0, 2.0], frame), Some(ResizeEdge::Right));
+            assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [2.0, 800.0], frame), Some(ResizeEdge::Bottom));
+            assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1190.0, -2.0], frame), None);
+        }
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [1198.0, 400.0], None), Some(ResizeEdge::Right));
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [1198.0, 2.0], None), Some(ResizeEdge::Right));
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [1198.0, 400.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [1198.0, 2.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 798.0], None), Some(ResizeEdge::BottomRight));
+        assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 2.0], None), Some(ResizeEdge::Right));
+        assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [2.0, 798.0], None), Some(ResizeEdge::Bottom));
+        assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 798.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 2.0], framed), None);
+        assert_eq!(resize_edge_for_layout(&top_left_quarter_tiled, [2.0, 798.0], framed), None);
     }
 
     #[test]

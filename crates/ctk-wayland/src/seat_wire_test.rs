@@ -2,6 +2,7 @@ use super::*;
 use ctk_runtime::linux::EventFdLoopWaker;
 use std::{io::Read, os::unix::net::UnixStream, time::Duration};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_display, wl_subcompositor};
+use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1;
 
@@ -144,8 +145,20 @@ impl SeatServer {
     }
 
     fn roundtrip(&mut self, serial: u32) {
+        self.requests_until_pong(serial, 0, 0);
+    }
+
+    fn requests_until_pong(&mut self, serial: u32, target: u32, request: u16) -> Vec<Vec<u32>> {
         self.event(self.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
-        assert_eq!(self.wait_request(self.globals[1], xdg_wm_base::REQ_PONG_OPCODE), [serial]);
+        let mut requests = Vec::new();
+        loop {
+            let (object, opcode, args) = self.request();
+            if object == target && opcode == request { requests.push(args); }
+            else if object == self.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
+                assert_eq!(args, [serial]);
+                break requests;
+            }
+        }
     }
 
     fn pointer_down(&mut self, serial: u32) {
@@ -175,6 +188,22 @@ struct WireShell {
     ui_rx: mpsc::Receiver<ShellUiMsg>,
     ready_rx: mpsc::Receiver<Result<ShellReady<WaylandEmbeddedSurface>, String>>,
     shell: std::thread::JoinHandle<Result<(), String>>,
+}
+
+impl WireShell {
+    fn present_menu(&self, generation: u64, rect: ctk_scene::Rect) {
+        let mut regions = (*self.shared.ui.presented_hits().regions).clone();
+        regions.4 = Some(ctk_scene::PresentedMenu {
+            generation,
+            panes: vec![ctk_scene::PresentedMenuPane {
+                id: generation,
+                rows_id: generation,
+                outline: ctk_scene::PopupOutline::rectangular(rect),
+                rows: vec![].into(),
+            }].into(),
+        });
+        self.shared.ui.set_hit_regions(regions);
+    }
 }
 
 fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell { launched_wire_shell(conn, sink, Launches::new(None)) }
@@ -489,20 +518,6 @@ impl PopupShell {
         self.surfaces[1]
     }
 
-    fn present_menu(&self, generation: u64, rect: ctk_scene::Rect) {
-        let mut regions = (*self.shell.shared.ui.presented_hits().regions).clone();
-        regions.4 = Some(ctk_scene::PresentedMenu {
-            generation,
-            panes: vec![ctk_scene::PresentedMenuPane {
-                id: generation,
-                rows_id: generation,
-                outline: ctk_scene::PopupOutline::rectangular(rect),
-                rows: vec![].into(),
-            }].into(),
-        });
-        self.shell.shared.ui.set_hit_regions(regions);
-    }
-
     fn open(&mut self, slot: PopupSlot, generation: u64) {
         self.ready.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
             slot, generation, grab: false, input_region: None, placed_origin: Some([60., 60.]),
@@ -598,27 +613,115 @@ fn a_window_that_fills_the_monitor_asks_to_be_maximized_before_its_first_commit(
     }
 }
 
+struct PenTrail(mpsc::Sender<(PenPhase, [f32; 2])>);
+impl ContentEventSink for PenTrail {
+    fn on_content_event(&self, event: RoutedContentEvent) {
+        if let RoutedContentEvent::Contact { batch, .. } = event { self.0.send((batch.last().phase, batch.last().position)).unwrap(); }
+    }
+}
+
+struct FrameShell {
+    server: SeatServer,
+    shell: WireShell,
+    ready: ShellReady<WaylandEmbeddedSurface>,
+    xdg: u32,
+    top: u32,
+    pen_ms: u32,
+}
+
+impl FrameShell {
+    const TABLET: u32 = 0xff00_0000;
+    const TOOL: u32 = 0xff00_0001;
+    const SNAPPED_LEFT: [xdg_toplevel::State; 3] = [xdg_toplevel::State::TiledLeft, xdg_toplevel::State::TiledTop, xdg_toplevel::State::TiledBottom];
+
+    fn new(frame: bool, sink: Arc<dyn ContentEventSink>) -> Self {
+        let (client, socket) = UnixStream::pair().unwrap();
+        let mut server = SeatServer::new(socket);
+        server.frame = frame;
+        server.tablet_manager = Some(0);
+        let shell = wire_shell(Connection::from_socket(client).unwrap(), sink);
+        let (mut xdg, mut top, mut tablet_seat) = (0, 0, 0);
+        while server.devices.contains(&0) || top == 0 || tablet_seat == 0 || (frame && server.slices.len() < 8) {
+            let (object, opcode, args) = server.request();
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { xdg = args[0]; }
+            if object == xdg && opcode == xdg_surface::REQ_GET_TOPLEVEL_OPCODE { top = args[0]; }
+            if Some(object) == server.tablet_manager && opcode == zwp_tablet_manager_v2::REQ_GET_TABLET_SEAT_OPCODE { tablet_seat = args[0]; }
+        }
+        let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        server.event(tablet_seat, zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE, &[Self::TABLET]);
+        server.event(Self::TABLET, zwp_tablet_v2::EVT_DONE_OPCODE, &[]);
+        server.event(tablet_seat, zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE, &[Self::TOOL]);
+        server.event(Self::TOOL, zwp_tablet_tool_v2::EVT_TYPE_OPCODE, &[0x140]);
+        server.event(Self::TOOL, zwp_tablet_tool_v2::EVT_DONE_OPCODE, &[]);
+        let mut window = Self { server, shell, ready, xdg, top, pen_ms: 0 };
+        window.configure(7, [600, 500], &[]);
+        window
+    }
+
+    fn configure(&mut self, serial: u32, [w, h]: [u32; 2], states: &[xdg_toplevel::State]) {
+        let states: Vec<_> = states.iter().map(|&state| state as u32).collect();
+        self.server.event(self.top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[&[w, h, states.len() as u32 * 4], states.as_slice()].concat());
+        self.server.event(self.xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[serial]);
+        self.server.roundtrip(serial + 1);
+    }
+
+    fn commit(&self, serial: u32, size: [u32; 2]) {
+        self.ready.compositor.composed_configure_committer().unwrap()(serial, size);
+    }
+
+    fn cursor_and_resizes(&mut self) -> (CursorIcon, Vec<[u32; 2]>) {
+        let resizes = self.server.requests_until_pong(90, self.top, xdg_toplevel::REQ_RESIZE_OPCODE);
+        (*self.shell.shared.telemetry.current_cursor.lock().unwrap(), resizes.iter().map(|args| [args[1], args[2]]).collect())
+    }
+
+    fn pen(&mut self, opcode: u16, args: &[u32]) {
+        self.pen_ms += 1;
+        self.server.event(Self::TOOL, opcode, args);
+        self.server.event(Self::TOOL, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[self.pen_ms]);
+    }
+
+    fn pen_over(&mut self, surface: u32, [x, y]: [u32; 2]) {
+        self.server.event(Self::TOOL, zwp_tablet_tool_v2::EVT_PROXIMITY_IN_OPCODE, &[80, Self::TABLET, surface]);
+        self.pen(zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[x << 8, y << 8]);
+    }
+
+    fn pen_presses_on_slice(&mut self, slice: usize, [x, y]: [u32; 2]) -> (CursorIcon, Vec<[u32; 2]>) {
+        self.pen_over(self.server.slices[slice], [x, y]);
+        let (cursor, resizes) = self.cursor_and_resizes();
+        assert!(resizes.is_empty(), "hovering resizes nothing");
+        for pressed in [1, 0] { self.pen(zwp_tablet_tool_v2::EVT_BUTTON_OPCODE, &[81, 0x14c, pressed]); }
+        self.pen(zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[82]);
+        self.pen(zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[(x + 1) << 8, y << 8]);
+        self.pen(zwp_tablet_tool_v2::EVT_UP_OPCODE, &[]);
+        self.pen(zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[83]);
+        self.pen(zwp_tablet_tool_v2::EVT_PROXIMITY_OUT_OPCODE, &[]);
+        (cursor, self.cursor_and_resizes().1)
+    }
+
+    fn ui_input(&self) -> Vec<&'static str> {
+        self.shell.ui_rx.try_iter().filter_map(|msg| match msg {
+            ShellUiMsg::Pointer { .. } => Some("press"),
+            ShellUiMsg::PointerSecondary { .. } => Some("secondary"),
+            ShellUiMsg::PointerHover { .. } => Some("hover"),
+            ShellUiMsg::PenButton { .. } => Some("side button"),
+            ShellUiMsg::MenuDismissed { .. } => Some("menu dismissed"),
+            _ => None,
+        }).collect()
+    }
+
+    fn close(self) {
+        self.ready.shell.send(ShellCmd::CloseWindow);
+        self.shell.shell.join().unwrap().unwrap();
+    }
+}
+
 #[test]
 fn touches_and_clicks_on_the_window_shadow_resize_from_the_edge_they_are_outside_and_never_reach_the_canvas() {
-    let (client, socket) = UnixStream::pair().unwrap();
-    let mut server = SeatServer::new(socket);
-    server.frame = true;
     let (content_tx, content_rx) = mpsc::channel();
-    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(content_tx, mpsc::channel().0)));
-    let (mut xdg, mut top) = (0, 0);
-    while server.devices.contains(&0) || server.slices.len() < 8 || top == 0 {
-        let (object, opcode, args) = server.request();
-        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { xdg = args[0]; }
-        if object == xdg && opcode == xdg_surface::REQ_GET_TOPLEVEL_OPCODE { top = args[0]; }
-    }
-    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
-    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[7]);
-    server.roundtrip(8);
-    let resize = |server: &mut SeatServer| loop {
-        let (object, opcode, args) = server.request();
-        if object == top && opcode == xdg_toplevel::REQ_RESIZE_OPCODE { break args; }
-    };
+    let window = FrameShell::new(true, Arc::new(Contacts(content_tx, mpsc::channel().0)));
+    window.commit(7, [600, 500]);
+    let FrameShell { mut server, shell, ready, top, .. } = window;
+    let resize = |server: &mut SeatServer| server.wait_request(top, xdg_toplevel::REQ_RESIZE_OPCODE);
     let (right, bottom_left) = (server.slices[5], server.slices[3]);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     server.event(server.devices[2], wl_touch::EVT_DOWN_OPCODE, &[20, ms, right, 3, 6 << 8, 200 << 8]);
@@ -636,46 +739,17 @@ fn touches_and_clicks_on_the_window_shadow_resize_from_the_edge_they_are_outside
 
 #[test]
 fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_without_resizing() {
-    let (client, socket) = UnixStream::pair().unwrap();
-    let mut server = SeatServer::new(socket);
-    server.frame = true;
     let (content_tx, content_rx) = mpsc::channel();
-    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(content_tx, mpsc::channel().0)));
-    let (mut xdg, mut top) = (0, 0);
-    while server.devices.contains(&0) || server.slices.len() < 8 || top == 0 {
-        let (object, opcode, args) = server.request();
-        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { xdg = args[0]; }
-        if object == xdg && opcode == xdg_surface::REQ_GET_TOPLEVEL_OPCODE { top = args[0]; }
-    }
-    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
-    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[7]);
-    server.roundtrip(8);
+    let window = FrameShell::new(true, Arc::new(Contacts(content_tx, mpsc::channel().0)));
+    window.commit(7, [600, 500]);
+    let FrameShell { mut server, shell, ready, top, .. } = window;
 
     let assert_no_resize = |server: &mut SeatServer, serial: u32| {
-        server.event(server.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
-        loop {
-            let (object, opcode, args) = server.request();
-            assert!(!(object == top && opcode == xdg_toplevel::REQ_RESIZE_OPCODE),
-                "unexpected interactive resize while a consuming popup was open: {args:?}");
-            if object == server.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
-                assert_eq!(args, [serial]);
-                break;
-            }
-        }
+        assert_eq!(server.requests_until_pong(serial, top, xdg_toplevel::REQ_RESIZE_OPCODE), Vec::<Vec<u32>>::new(),
+            "unexpected interactive resize while a consuming popup was open");
     };
 
-    let mut menu_regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
-    menu_regions.4 = Some(ctk_scene::PresentedMenu {
-        generation: 11,
-        panes: Arc::from([ctk_scene::PresentedMenuPane {
-            id: 1,
-            rows_id: 1,
-            outline: ctk_scene::PopupOutline::rectangular(ctk_scene::Rect::new(100.0, 50.0, 140.0, 120.0)),
-            rows: Arc::from([]),
-        }]),
-    });
-    shell.shared.ui.set_hit_regions(menu_regions);
+    shell.present_menu(11, ctk_scene::Rect::new(100.0, 50.0, 140.0, 120.0));
     shell.ui_rx.try_iter().for_each(drop);
 
     let (right, bottom_left) = (server.slices[5], server.slices[3]);
@@ -704,7 +778,7 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
     publish_editor(12);
     shell.ui_rx.try_iter().for_each(drop);
     server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[33, bottom_left]);
-    server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[34, main, 598 << 8, 200 << 8]);
+    server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[34, main, 598 << 8, 2 << 8]);
     server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[35, 120, 272, 1]);
     server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
     server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[36, 130, 272, 0]);
@@ -732,6 +806,353 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
 }
 
 #[test]
+fn presses_two_px_inside_the_right_edge_reach_content_with_shadow_and_resize_without_it() {
+    struct EdgeContacts(mpsc::Sender<&'static str>);
+    impl ContentEventSink for EdgeContacts {
+        fn on_content_event(&self, event: RoutedContentEvent) {
+            match event {
+                RoutedContentEvent::Pointer { phase: PointerPhase::Down, .. } => self.0.send("mouse").unwrap(),
+                RoutedContentEvent::Touch(contacts) => for contact in contacts {
+                    if contact.phase == PointerPhase::Down { self.0.send("touch").unwrap(); }
+                },
+                RoutedContentEvent::Contact { batch, .. } if batch.last().phase == PenPhase::Down => {
+                    self.0.send("pen").unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for with_frame in [true, false] {
+        let (content_tx, content_rx) = mpsc::channel();
+        let FrameShell { mut server, shell, ready, xdg, top, .. } = FrameShell::new(with_frame, Arc::new(EdgeContacts(content_tx)));
+        let (tablet, tool) = (FrameShell::TABLET, FrameShell::TOOL);
+        let committer = ready.compositor.composed_configure_committer().unwrap();
+        let drain_frame_attaches = |server: &mut SeatServer, serial: u32| -> [Option<u32>; 8] {
+            let mut attached = [None; 8];
+            server.event(server.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
+            loop {
+                let (object, opcode, args) = server.request();
+                if opcode == wl_surface::REQ_ATTACH_OPCODE
+                    && let Some(index) = server.slices.iter().position(|&id| id == object)
+                {
+                    attached[index] = Some(args[0]);
+                } else if object == server.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
+                    assert_eq!(args, [serial]);
+                    break;
+                }
+            }
+            attached
+        };
+        committer(7, [600, 500]);
+        let floating_buffers = drain_frame_attaches(&mut server, 10);
+        assert!(floating_buffers.iter().all(|buffer| buffer.is_some_and(|id| id != 0) == with_frame),
+            "floating window maps all eight shadow slices: {floating_buffers:?}");
+
+        let drain_resizes = |server: &mut SeatServer, serial: u32| server.requests_until_pong(serial, top, xdg_toplevel::REQ_RESIZE_OPCODE);
+
+        let (pointer, touch, main) = (server.devices[0], server.devices[2], server.surface);
+        let ms = (monotonic_ns() / 1_000_000) as u32;
+
+        server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[20, main, 598 << 8, 200 << 8]);
+        server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+        let resizes = drain_resizes(&mut server, 21);
+        assert!(resizes.is_empty());
+        if with_frame {
+            assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+        }
+
+        server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[22, 100, 272, 1]);
+        server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+        server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[23, 110, 272, 0]);
+        server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+        let mouse_resizes = drain_resizes(&mut server, 24);
+
+        server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[25, ms, main, 1, 598 << 8, 200 << 8]);
+        server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+        server.event(touch, wl_touch::EVT_UP_OPCODE, &[26, ms + 5, 1]);
+        server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+        let touch_resizes = drain_resizes(&mut server, 27);
+
+        server.event(tool, zwp_tablet_tool_v2::EVT_PROXIMITY_IN_OPCODE, &[28, tablet, main]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[598 << 8, 200 << 8]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[1]);
+        if with_frame {
+            assert!(drain_resizes(&mut server, 29).is_empty());
+            assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+        }
+        server.event(tool, zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[30]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[2]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_UP_OPCODE, &[]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[3]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_PROXIMITY_OUT_OPCODE, &[]);
+        server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[4]);
+        let pen_resizes = drain_resizes(&mut server, 31);
+
+        let delivered: Vec<_> = content_rx.try_iter().collect();
+        if with_frame {
+            assert_eq!(delivered, ["mouse", "touch", "pen"], "with shadow frame, 2 px inside right edge reaches content");
+            assert!(mouse_resizes.is_empty() && touch_resizes.is_empty() && pen_resizes.is_empty(),
+                "with shadow frame, 2 px inside right edge sends no resize: {mouse_resizes:?} {touch_resizes:?} {pen_resizes:?}");
+
+            server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[32, main]);
+            server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[33, server.slices[5], 2 << 8, 200 << 8]);
+            server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+            assert!(drain_resizes(&mut server, 34).is_empty());
+            assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::EResize);
+
+            server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[35, server.slices[5]]);
+            server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[36, main, 2 << 8, 2 << 8]);
+            server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+            assert!(drain_resizes(&mut server, 37).is_empty());
+            assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::NwResize);
+            server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[38, 120, 272, 1]);
+            server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+            assert_eq!(drain_resizes(&mut server, 39), vec![vec![server.globals[2], 38, ResizeEdge::TopLeft as u32]]);
+            assert!(content_rx.try_iter().next().is_none(), "rounded corner cut-off press must not reach content");
+
+            server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[
+                600, 500, 12,
+                xdg_toplevel::State::TiledLeft as u32,
+                xdg_toplevel::State::TiledTop as u32,
+                xdg_toplevel::State::TiledBottom as u32,
+            ]);
+            server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[41]);
+            server.roundtrip(42);
+            committer(41, [600, 500]);
+            let snapped_buffers = drain_frame_attaches(&mut server, 43);
+            for (index, buffer) in snapped_buffers.iter().enumerate() {
+                if index == 5 {
+                    assert!(buffer.is_some_and(|id| id != 0 && Some(id) != floating_buffers[5]),
+                        "free right slice keeps transparent handle buffer: {snapped_buffers:?}");
+                } else {
+                    assert_eq!(*buffer, Some(0), "snapped slice {index} must detach: {snapped_buffers:?}");
+                }
+            }
+
+            server.event(pointer, wl_pointer::EVT_MOTION_OPCODE, &[130, 598 << 8, 200 << 8]);
+            server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+            assert!(drain_resizes(&mut server, 44).is_empty());
+            assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+            server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[45, 140, 272, 1]);
+            server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+            server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[46, 145, 272, 0]);
+            server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+            assert!(drain_resizes(&mut server, 47).is_empty());
+            assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), ["mouse"],
+                "snapped left: 2 px inside right edge must reach content");
+
+            for (serial, local_y) in [(48, 200), (60, 2)] {
+                server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[serial, main]);
+                server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[serial + 1, server.slices[5], 2 << 8, local_y << 8]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, serial + 2).is_empty());
+                assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::EResize);
+                server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[serial + 3, 150, 272, 1]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert_eq!(drain_resizes(&mut server, serial + 4), vec![vec![server.globals[2], serial + 3, ResizeEdge::Right as u32]]);
+                server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[serial + 5, server.slices[5]]);
+                server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[serial + 6, main, 300 << 8, 200 << 8]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, serial + 7).is_empty());
+            }
+            assert!(content_rx.try_iter().next().is_none(), "snapped outside right presses must not reach content");
+
+            for (base, inside, outside_slice, outside_pos) in [
+                (80, [300, 2], server.slices[4], [300, 18]),
+                (100, [300, 498], server.slices[6], [300, 2]),
+                (120, [2, 200], server.slices[7], [18, 200]),
+            ] {
+                server.event(pointer, wl_pointer::EVT_MOTION_OPCODE, &[base + 1, inside[0] << 8, inside[1] << 8]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, base + 2).is_empty());
+                assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+                server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[base + 3, base + 4, 272, 1]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[base + 4, base + 5, 272, 0]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, base + 5).is_empty());
+                assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), ["mouse"]);
+
+                server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[base + 6, main]);
+                server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[base + 7, outside_slice, outside_pos[0] << 8, outside_pos[1] << 8]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, base + 8).is_empty());
+                assert_eq!(*shell.shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+                server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[base + 9, base + 10, 272, 1]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, base + 10).is_empty());
+                server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[base + 11, outside_slice]);
+                server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[base + 12, main, 300 << 8, 200 << 8]);
+                server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+                assert!(drain_resizes(&mut server, base + 13).is_empty());
+            }
+        } else {
+            assert!(delivered.is_empty(), "without shadow frame, 2 px inside right edge must not reach content: {delivered:?}");
+            assert_eq!(mouse_resizes, vec![vec![server.globals[2], 22, ResizeEdge::Right as u32]]);
+            assert_eq!(touch_resizes, vec![vec![server.globals[2], 25, ResizeEdge::Right as u32]]);
+            assert_eq!(pen_resizes, vec![vec![server.globals[2], 30, ResizeEdge::Right as u32]]);
+        }
+
+        ready.shell.send(ShellCmd::CloseWindow);
+        shell.shell.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_pen_on_the_window_shadow_shows_the_resize_arrow_and_resizes_without_reaching_the_app() {
+    let (content_tx, content_rx) = mpsc::channel();
+    let mut window = FrameShell::new(true, Arc::new(PenTrail(content_tx)));
+    window.commit(7, [600, 500]);
+    let mut chrome = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+    chrome.push(ctk_scene::Rect::new(0.0, 0.0, 100.0, 500.0), true, None);
+    window.shell.shared.ui.set_hit_regions(chrome.build());
+
+    let mut outcomes = [(5, [6, 200]), (4, [200, 14]), (1, [17, 25])].map(|(slice, local)| window.pen_presses_on_slice(slice, local)).to_vec();
+    window.configure(41, [900, 500], &FrameShell::SNAPPED_LEFT);
+    window.commit(41, [900, 500]);
+    outcomes.push(window.pen_presses_on_slice(5, [6, 2]));
+    let expected = [
+        (CursorIcon::EResize, ResizeEdge::Right),
+        (CursorIcon::NResize, ResizeEdge::Top),
+        (CursorIcon::NeResize, ResizeEdge::TopRight),
+        (CursorIcon::EResize, ResizeEdge::Right),
+    ].map(|(cursor, edge)| (cursor, vec![[82, edge as u32], [83, edge as u32]]));
+    assert_eq!(outcomes, expected, "floating right, top and top-right, then the free right side of a snapped window");
+    assert_eq!((content_rx.try_iter().collect::<Vec<_>>(), window.ui_input()), (vec![], vec![]), "nothing on the shadow reaches the app");
+    window.close();
+}
+
+#[test]
+fn a_pen_press_on_a_shadow_piece_that_offers_no_resize_reaches_nothing_and_a_stroke_may_still_leave_the_window() {
+    let (content_tx, content_rx) = mpsc::channel();
+    let mut window = FrameShell::new(true, Arc::new(PenTrail(content_tx)));
+    window.commit(7, [600, 500]);
+    window.configure(41, [900, 500], &FrameShell::SNAPPED_LEFT);
+    assert_eq!(window.pen_presses_on_slice(4, [200, 14]), (CursorIcon::Default, vec![]), "the top edge is snapped before its piece is gone");
+    assert_eq!((content_rx.try_iter().collect::<Vec<_>>(), window.ui_input()), (vec![], vec![]));
+
+    window.pen_over(window.server.surface, [300, 200]);
+    window.pen(zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[84]);
+    window.pen(zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[606 << 8, 200 << 8]);
+    window.pen(zwp_tablet_tool_v2::EVT_UP_OPCODE, &[]);
+    assert!(window.cursor_and_resizes().1.is_empty());
+    assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [
+        (PenPhase::Hover, [300., 200.]), (PenPhase::Down, [300., 200.]), (PenPhase::Move, [606., 200.]), (PenPhase::Up, [606., 200.]),
+    ]);
+    window.close();
+}
+
+#[test]
+fn a_pen_press_on_the_shadow_closes_the_open_menu_and_does_not_resize() {
+    let (content_tx, content_rx) = mpsc::channel();
+    let mut window = FrameShell::new(true, Arc::new(PenTrail(content_tx)));
+    window.commit(7, [600, 500]);
+    window.shell.present_menu(11, ctk_scene::Rect::new(0.0, 50.0, 140.0, 300.0));
+    window.pen_over(window.server.slices[5], [6, 200]);
+    assert_eq!(window.cursor_and_resizes(), (CursorIcon::Default, vec![]));
+    window.pen(zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[82]);
+    window.pen(zwp_tablet_tool_v2::EVT_UP_OPCODE, &[]);
+    assert_eq!(window.cursor_and_resizes(), (CursorIcon::EResize, vec![]));
+    assert_eq!((content_rx.try_iter().collect::<Vec<_>>(), window.ui_input()), (vec![], vec!["menu dismissed"]));
+    window.close();
+}
+
+#[test]
+fn resize_handles_follow_the_shadow_that_is_on_screen_before_the_first_commit_and_during_a_snap() {
+    let (content_tx, content_rx) = mpsc::channel();
+    let mut window = FrameShell::new(true, Arc::new(PenTrail(content_tx)));
+    let (pointer, touch, main) = (window.server.devices[0], window.server.devices[2], window.server.surface);
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    let press_everywhere = |window: &mut FrameShell, surface: u32, [x, y]: [u32; 2]| {
+        window.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[30, surface, x << 8, y << 8]);
+        let (cursor, _) = window.cursor_and_resizes();
+        window.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[31, ms, 272, 1]);
+        window.server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[32, surface]);
+        window.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[33, ms, surface, 3, x << 8, y << 8]);
+        window.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+        window.pen_over(surface, [x, y]);
+        window.pen(zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[34]);
+        window.pen(zwp_tablet_tool_v2::EVT_PROXIMITY_OUT_OPCODE, &[]);
+        (cursor, window.cursor_and_resizes().1)
+    };
+    let right = (CursorIcon::EResize, [31, 33, 34].map(|serial| [serial, ResizeEdge::Right as u32]).to_vec());
+    let before_the_first_commit = press_everywhere(&mut window, main, [598, 200]);
+    window.commit(7, [600, 500]);
+    window.configure(41, [900, 500], &FrameShell::SNAPPED_LEFT);
+    let top_right = window.server.slices[1];
+    let during_the_snap = press_everywhere(&mut window, top_right, [17, 25]);
+    window.commit(41, [900, 500]);
+    let free_side = window.server.slices[5];
+    let after_the_snap = press_everywhere(&mut window, free_side, [2, 5]);
+    assert_eq!([before_the_first_commit, during_the_snap, after_the_snap], [right.clone(), right.clone(), right]);
+    assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [(PenPhase::Hover, [598., 200.])], "only the pen over the window itself hovers");
+    window.close();
+}
+
+fn without_shared_memory(work: impl FnOnce() + Send) {
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let mut filter = unsafe { [
+                libc::BPF_STMT((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
+                libc::BPF_JUMP((libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16, libc::SYS_memfd_create as u32, 0, 1),
+                libc::BPF_STMT((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_ERRNO | libc::ENOMEM as u32),
+                libc::BPF_STMT((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_ALLOW),
+            ] };
+            let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program), 0);
+            }
+            work();
+        });
+    });
+}
+
+#[test]
+fn a_shadow_whose_memory_failed_once_comes_back_with_the_next_size_and_leaves_the_inner_handle_until_then() {
+    use wayland_client::protocol::wl_surface;
+    let (client, socket) = UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let served = std::thread::spawn(move || {
+        let mut server = SeatServer::new(socket);
+        server.frame = true;
+        while server.slices.len() < 8 { server.request(); }
+        server
+    });
+    let (globals, queue) = registry_queue_init::<ShellState>(&conn).unwrap();
+    let qh = queue.handle();
+    let compositor: WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let window = compositor.create_surface(&qh, ());
+    let shadow = FrameShadow::new(&compositor, &globals.bind(&qh, 1..=1, ()).unwrap(), &globals.bind(&qh, 1..=1, ()).unwrap(), &window, &qh, 15);
+    conn.flush().unwrap();
+    let mut server = served.join().unwrap();
+    let mut applied = |size| {
+        shadow.apply(size);
+        window.commit();
+        conn.flush().unwrap();
+        let mut attached = 0;
+        loop {
+            match server.request() {
+                (object, wl_surface::REQ_ATTACH_OPCODE, args) if server.slices.contains(&object) => attached += usize::from(args[0] != 0),
+                (object, wl_surface::REQ_COMMIT_OPCODE, _) if object == server.surface => break (attached, shadow.shown_window()),
+                _ => {}
+            }
+        }
+    };
+    shadow.set_window_state(true, true, ctk::TiledEdges::default());
+    shadow.prepare_scale(&shm, 1.0);
+    let at_first = applied([600, 500]);
+    without_shared_memory(|| shadow.prepare_scale(&shm, 2.0));
+    let failed = applied([600, 500]);
+    shadow.prepare_scale(&shm, 2.0);
+    let waiting = shadow.shown_window();
+    let resized = applied([610, 500]);
+    assert_eq!((at_first, failed, waiting, resized), ((8, Some([600, 500])), (0, None), None, (8, Some([610, 500]))));
+}
+
+#[test]
 fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
     let mut shell = PopupShell::new();
     let mut error = vec![shell.server.globals[1], 4];
@@ -752,7 +1173,7 @@ fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
 #[test]
 fn a_pointer_entering_a_live_menu_waits_for_a_touch_on_the_menu_that_came_first() {
     let mut popups = PopupShell::new();
-    popups.present_menu(5, ctk_scene::Rect::new(60., 60., 120., 120.));
+    popups.shell.present_menu(5, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     let surface = popups.server.surface;
@@ -770,7 +1191,6 @@ fn a_pointer_entering_a_live_menu_waits_for_a_touch_on_the_menu_that_came_first(
 
 #[test]
 fn a_pen_leaving_before_a_touch_cancel_does_not_deliver_the_cancelled_tap() {
-    use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
     let (client, socket) = UnixStream::pair().unwrap();
     let mut server = SeatServer::new(socket);
     server.tablet_manager = Some(0);
@@ -816,7 +1236,7 @@ fn popup_touch_order(shell: &WireShell) -> Vec<&'static str> {
 #[test]
 fn a_menu_tap_reaches_the_menu_before_a_second_finger_on_the_border_closes_it() {
     let mut popups = PopupShell::new();
-    popups.present_menu(6, ctk_scene::Rect::new(60., 60., 120., 120.));
+    popups.shell.present_menu(6, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     let (touch, surface) = (popups.server.devices[2], popups.server.surface);
@@ -837,7 +1257,7 @@ fn a_menu_tap_reaches_the_menu_before_a_second_finger_on_the_border_closes_it() 
 #[test]
 fn motion_while_the_button_that_dismissed_a_menu_is_held_does_not_deliver_a_cancelled_tap() {
     let mut popups = PopupShell::new();
-    popups.present_menu(7, ctk_scene::Rect::new(60., 60., 120., 120.));
+    popups.shell.present_menu(7, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
@@ -862,7 +1282,7 @@ fn a_chrome_press_after_a_tap_that_dismisses_a_menu_keeps_its_move_grant() {
     let mut chrome = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     chrome.push(ctk_scene::Rect::new(0.0, 0.0, 600.0, 40.0), true, None);
     popups.shell.shared.ui.set_hit_regions(chrome.build());
-    popups.present_menu(8, ctk_scene::Rect::new(60., 60., 120., 120.));
+    popups.shell.present_menu(8, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
@@ -891,7 +1311,6 @@ impl ContentEventSink for PenContacts {
 
 #[test]
 fn display_tablet_tool_and_resting_mouse_take_their_own_decisions_while_drawing() {
-    use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
     let (client, socket) = UnixStream::pair().unwrap();
     let mut server = SeatServer::new(socket);
     server.tablet_manager = Some(0);
@@ -968,7 +1387,6 @@ fn delivered_within_batch(rx: &mpsc::Receiver<Delivered>, count: usize) -> Vec<D
 
 #[test]
 fn tablet_and_axis_parts_without_their_frame_reach_the_canvas_when_their_dispatch_batch_ends() {
-    use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
     let (client, socket) = UnixStream::pair().unwrap();
     let mut server = SeatServer::new(socket);
     server.tablet_manager = Some(0);

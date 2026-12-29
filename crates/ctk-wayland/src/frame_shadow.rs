@@ -1,6 +1,7 @@
 use std::os::fd::AsFd;
 use std::sync::Mutex;
 
+use ctk::TiledEdges;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
@@ -142,8 +143,8 @@ pub(crate) struct SliceRect {
     pub(crate) input: [i32; 4],
 }
 
-pub(crate) fn slice_rects(window: [u32; 2], radius: u32) -> [SliceRect; SLICES] {
-    let (m, r, q) = (SHADOW_MARGIN as i32, radius as i32, RESIZE_REACH as i32);
+fn all_slice_rects(window: [u32; 2], radius: u32, square: bool) -> [SliceRect; SLICES] {
+    let (m, r, q) = (SHADOW_MARGIN as i32, if square { 0 } else { radius as i32 }, RESIZE_REACH as i32);
     let (w, h) = (window[0] as i32, window[1] as i32);
     let (side, reach) = (m + r, q + r);
     let (span_x, span_y) = ((w - 2 * r).max(1), (h - 2 * r).max(1));
@@ -159,6 +160,21 @@ pub(crate) fn slice_rects(window: [u32; 2], radius: u32) -> [SliceRect; SLICES] 
     ]
 }
 
+pub(crate) fn slice_rects(window: [u32; 2], radius: u32, tiled: TiledEdges) -> [Option<SliceRect>; SLICES] {
+    let rects = all_slice_rects(window, radius, tiled.any());
+    let free = [
+        !tiled.left && !tiled.top,
+        !tiled.right && !tiled.top,
+        !tiled.right && !tiled.bottom,
+        !tiled.left && !tiled.bottom,
+        !tiled.top,
+        !tiled.right,
+        !tiled.bottom,
+        !tiled.left,
+    ];
+    std::array::from_fn(|index| free[index].then_some(rects[index]))
+}
+
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameSliceTag;
@@ -172,6 +188,7 @@ struct Slice {
 struct Art {
     scale: u32,
     buffers: [[WlBuffer; SLICES]; 2],
+    transparent: WlBuffer,
     _pool: WlShmPool,
 }
 
@@ -179,6 +196,7 @@ struct Art {
 struct Look {
     visible: bool,
     focused: bool,
+    tiled: TiledEdges,
     scale: u32,
 }
 
@@ -189,7 +207,7 @@ pub(crate) struct FrameShadow<D> {
     slices: [Slice; SLICES],
     arts: Mutex<Vec<Art>>,
     want: Mutex<Look>,
-    shown: Mutex<Option<(Look, [u32; 2])>>,
+    shown: Mutex<(Look, [u32; 2])>,
 }
 
 impl<D> FrameShadow<D>
@@ -215,12 +233,13 @@ where
         });
         Self {
             radius, compositor: compositor.clone(), qh: qh.clone(), slices,
-            arts: Mutex::new(Vec::new()), want: Mutex::new(Look::default()), shown: Mutex::new(None),
+            arts: Mutex::new(Vec::new()), want: Mutex::default(), shown: Mutex::default(),
         }
     }
 
-    pub(crate) fn window_position(&self, slice: usize, local: [f32; 2], window: [u32; 2]) -> [f32; 2] {
-        let origin = slice_rects(window, self.radius)[slice].origin;
+    pub(crate) fn window_position(&self, slice: usize, local: [f32; 2]) -> [f32; 2] {
+        let (look, window) = *self.shown.lock().unwrap();
+        let origin = all_slice_rects(window, self.radius, look.tiled.any())[slice].origin;
         [origin[0] as f32 + local[0], origin[1] as f32 + local[1]]
     }
 
@@ -239,23 +258,30 @@ where
         self.want.lock().unwrap().scale = scale;
     }
 
-    pub(crate) fn set_window_state(&self, floating: bool, focused: bool) {
+    pub(crate) fn set_window_state(&self, visible: bool, focused: bool, tiled: TiledEdges) {
         let mut want = self.want.lock().unwrap();
-        (want.visible, want.focused) = (floating, focused);
+        (want.visible, want.focused, want.tiled) = (visible, focused, tiled);
+    }
+
+    pub(crate) fn shown_window(&self) -> Option<[u32; 2]> {
+        let (look, window) = *self.shown.lock().unwrap();
+        look.visible.then_some(window)
     }
 
     pub(crate) fn apply(&self, window: [u32; 2]) {
         let want = *self.want.lock().unwrap();
-        let mut shown = self.shown.lock().unwrap();
-        if *shown == Some((want, window)) {
-            return;
-        }
         let arts = self.arts.lock().unwrap();
         let art = arts.iter().find(|art| art.scale == want.scale).filter(|_| want.visible);
-        let restyle = shown.is_none_or(|(look, _)| look != want);
-        for (index, (slice, rect)) in self.slices.iter().zip(slice_rects(window, self.radius)).enumerate() {
-            match art {
-                Some(art) => {
+        let look = Look { visible: art.is_some(), ..want };
+        let mut shown = self.shown.lock().unwrap();
+        if *shown == (look, window) {
+            return;
+        }
+        let restyle = shown.0 != look;
+        let tiled = look.tiled.any();
+        for (index, (slice, rect)) in self.slices.iter().zip(slice_rects(window, self.radius, look.tiled)).enumerate() {
+            match (art, rect) {
+                (Some(art), Some(rect)) => {
                     slice.subsurface.set_position(rect.origin[0], rect.origin[1]);
                     slice.viewport.set_destination(rect.size[0], rect.size[1]);
                     let region = self.compositor.create_region(&self.qh, ());
@@ -263,16 +289,21 @@ where
                     slice.surface.set_input_region(Some(&region));
                     region.destroy();
                     if restyle {
-                        slice.surface.attach(Some(&art.buffers[usize::from(!want.focused)][index]), 0, 0);
+                        let buffer = if tiled {
+                            &art.transparent
+                        } else {
+                            &art.buffers[usize::from(!look.focused)][index]
+                        };
+                        slice.surface.attach(Some(buffer), 0, 0);
                         slice.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
                     }
                 }
-                None if restyle => slice.surface.attach(None, 0, 0),
-                None => continue,
+                _ if restyle => slice.surface.attach(None, 0, 0),
+                _ => continue,
             }
             slice.surface.commit();
         }
-        *shown = Some((want, window));
+        *shown = (look, window);
     }
 }
 
@@ -281,7 +312,9 @@ impl Art {
         shm: &WlShm, scale: u32, radius: u32, qh: &QueueHandle<D>,
     ) -> Option<Self> {
         let looks = [shadow_tiles(scale, true, radius), shadow_tiles(scale, false, radius)];
-        let bytes: Vec<u8> = looks.iter().flatten().flat_map(|tile| tile.argb.iter().flat_map(|px| px.to_ne_bytes())).collect();
+        let mut bytes: Vec<u8> = looks.iter().flatten().flat_map(|tile| tile.argb.iter().flat_map(|px| px.to_ne_bytes())).collect();
+        let transparent_offset = bytes.len() as i32;
+        bytes.extend_from_slice(&0u32.to_ne_bytes());
         let file = crate::shell::create_shm_file(&bytes)?;
         let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
         let mut offset = 0;
@@ -293,7 +326,8 @@ impl Art {
                 buffer
             })
         });
-        Some(Self { scale, buffers, _pool: pool })
+        let transparent = pool.create_buffer(transparent_offset, 1, 1, 4, wl_shm::Format::Argb8888, qh, ());
+        Some(Self { scale, buffers, transparent, _pool: pool })
     }
 }
 
@@ -333,7 +367,7 @@ mod tests {
     fn slices_frame_the_window_and_take_input_only_within_reach_of_its_edges() {
         let window = [800, 600];
         let (m, r, q) = (SHADOW_MARGIN as i32, ctk::FLOATING_WINDOW_CORNER_RADIUS as i32, RESIZE_REACH as i32);
-        let rects = slice_rects(window, r as u32);
+        let rects: Vec<_> = slice_rects(window, r as u32, TiledEdges::default()).into_iter().map(Option::unwrap).collect();
         let covers = |rect: &SliceRect, p: [i32; 2]| {
             let local = [p[0] - rect.origin[0], p[1] - rect.origin[1]];
             local[0] >= rect.input[0] && local[0] < rect.input[0] + rect.input[2]
@@ -350,5 +384,44 @@ mod tests {
         });
         assert_eq!(extent, [-m, -m, 800 + m, 600 + m]);
         assert_eq!(rects[4].size, [800 - 2 * r, m]);
+    }
+
+    #[test]
+    fn snapped_slices_cover_only_free_edges_and_free_corners_at_full_length() {
+        let window = [800, 600];
+        let (m, r, q) = (SHADOW_MARGIN as i32, ctk::FLOATING_WINDOW_CORNER_RADIUS as u32, RESIZE_REACH as i32);
+        let covers = |rect: &SliceRect, p: [i32; 2]| {
+            let local = [p[0] - rect.origin[0], p[1] - rect.origin[1]];
+            local[0] >= rect.input[0] && local[0] < rect.input[0] + rect.input[2]
+                && local[1] >= rect.input[1] && local[1] < rect.input[1] + rect.input[3]
+        };
+
+        let half = TiledEdges { left: true, top: true, bottom: true, right: false };
+        let half_rects = slice_rects(window, r, half);
+        for (index, rect) in half_rects.iter().enumerate() {
+            assert_eq!(rect.is_some(), index == 5, "half-left slice {index}");
+        }
+        assert_eq!(half_rects[5], Some(SliceRect { origin: [800, 0], size: [m, 600], input: [0, 0, q, 600] }));
+        for p in [[800, 0], [800 + q - 1, 0], [800, 300], [800 + q - 1, 599]] {
+            assert_eq!(half_rects.iter().flatten().filter(|rect| covers(rect, p)).count(), 1, "half-left free edge {p:?}");
+        }
+        for p in [[-1, 300], [400, -1], [400, 600], [800, -1], [800, 600], [800 + q, 300]] {
+            assert_eq!(half_rects.iter().flatten().filter(|rect| covers(rect, p)).count(), 0, "half-left inactive {p:?}");
+        }
+
+        let quarter = TiledEdges { left: true, top: true, right: false, bottom: false };
+        let quarter_rects = slice_rects(window, r, quarter);
+        for (index, rect) in quarter_rects.iter().enumerate() {
+            assert_eq!(rect.is_some(), matches!(index, 2 | 5 | 6), "top-left quarter slice {index}");
+        }
+        assert_eq!(quarter_rects[2], Some(SliceRect { origin: [800, 600], size: [m, m], input: [0, 0, q, q] }));
+        assert_eq!(quarter_rects[5], Some(SliceRect { origin: [800, 0], size: [m, 600], input: [0, 0, q, 600] }));
+        assert_eq!(quarter_rects[6], Some(SliceRect { origin: [0, 600], size: [800, m], input: [0, 0, 800, q] }));
+        for p in [[800, 0], [800 + q - 1, 599], [0, 600], [799, 600 + q - 1], [800, 600], [800 + q - 1, 600 + q - 1]] {
+            assert_eq!(quarter_rects.iter().flatten().filter(|rect| covers(rect, p)).count(), 1, "quarter free handle {p:?}");
+        }
+        for p in [[-1, 300], [400, -1], [-1, -1], [800, -1], [-1, 600], [800 + q, 300], [400, 600 + q], [800 + q, 600 + q]] {
+            assert_eq!(quarter_rects.iter().flatten().filter(|rect| covers(rect, p)).count(), 0, "quarter inactive {p:?}");
+        }
     }
 }

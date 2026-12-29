@@ -10,11 +10,16 @@ pub(crate) enum TabletSurface {
     #[default]
     None,
     Toplevel,
+    Frame(usize),
 }
 
 impl TabletSurface {
     pub(crate) fn is_active(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub(crate) fn frame_slice(self) -> Option<usize> {
+        if let Self::Frame(slice) = self { Some(slice) } else { None }
     }
 }
 
@@ -43,7 +48,7 @@ pub(crate) struct ToolState {
     pub(crate) pending_down: bool,
     pub(crate) pending_down_serial: Option<u32>,
     pub(crate) pending_up: bool,
-    pub(crate) pending_leave: bool,
+    pub(crate) pending_leave: Option<TabletSurface>,
     pub(crate) pending_motion: bool,
     pub(crate) logical_position: [f32; 2],
     pub(crate) pressure: f32,
@@ -86,7 +91,7 @@ impl ToolState {
             pending_down: false,
             pending_down_serial: None,
             pending_up: false,
-            pending_leave: false,
+            pending_leave: None,
             pending_motion: false,
             logical_position: [0.0, 0.0],
             pressure: 0.0,
@@ -150,6 +155,7 @@ pub(crate) struct TabletRegistry {
 
 pub(crate) struct CommittedPenFrame {
     pub(crate) device_id: u64,
+    pub(crate) surface: TabletSurface,
     pub(crate) logical_position: [f32; 2],
     pub(crate) batch: Option<ContentBatch>,
     pub(crate) button_serials: Vec<(u32, bool, u32)>,
@@ -214,14 +220,14 @@ impl TabletRegistry {
             }
         }
         let down_serial = tool.pending_down_serial.take();
-        let left = tool.pending_leave;
+        let leaving = tool.pending_leave.take();
         let phase = if tool.pending_down {
             tool.is_down = true;
             Some(PenPhase::Down)
         } else if tool.pending_up {
             tool.is_down = false;
             Some(PenPhase::Up)
-        } else if tool.pending_leave {
+        } else if leaving.is_some() {
             if tool.is_down {
                 tool.is_down = false;
                 Some(PenPhase::Cancel)
@@ -238,7 +244,6 @@ impl TabletRegistry {
 
         tool.pending_down = false;
         tool.pending_up = false;
-        tool.pending_leave = false;
         tool.pending_motion = false;
 
         let logical_position = tool.logical_position;
@@ -270,11 +275,12 @@ impl TabletRegistry {
 
         Some(CommittedPenFrame {
             device_id,
+            surface: leaving.unwrap_or(tool.surface),
             logical_position,
             batch,
             button_serials,
             down_serial,
-            left,
+            left: leaving.is_some(),
         })
     }
 }
