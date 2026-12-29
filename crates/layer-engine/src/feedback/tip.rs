@@ -1,7 +1,7 @@
 use super::{InstantFeedbackConfig, PredictionState, TipSource};
 use crate::brush::{
     CurvePreview, DabGenerator, HeldStroke, LiftPreview, PositionField, has_completions, is_swept_contact,
-    lock_dab_tail, sharpens, taper_prediction,
+    lock_dab_tail, scatters_clear_of_line, sharpens, taper_prediction,
 };
 use layer_core::{BrushSnapshot, StrokePoint};
 use layer_render::Dab;
@@ -13,6 +13,7 @@ pub(crate) struct PreviewTip {
     pub preview_taper: bool,
     pub frame_lift: Option<LiftPreview>,
     real: Option<f32>,
+    real_only: Option<bool>,
     ordered_scratch: Option<Box<crate::brush::ordered_filter::OrderedInputPipeline>>,
     predicted: Vec<StrokePoint>,
 }
@@ -98,6 +99,14 @@ impl PreviewTip {
         output: &mut Vec<Dab>,
     ) -> Option<TipSource> {
         let latest = *input.real.last()?;
+        if *self.real_only.get_or_insert_with(|| scatters_clear_of_line(input.brush)) {
+            self.predicted.clear();
+            self.preview_taper = false;
+            tip.append_points(input.pending, input.brush, false, output);
+            self.real = Some(tip.modeled_length());
+            tip.flush_contact(input.brush, output);
+            return None;
+        }
         let mut estimate = if input.feedback.enabled && input.ending.is_none() && !input.boundary {
             self.prediction.estimate_for(input.real, input.platform, input.requested, input.now, input.transform, input.feedback)
         } else { None };

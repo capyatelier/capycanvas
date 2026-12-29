@@ -245,6 +245,14 @@ measured on low and mid tiers:
   88.6 → 90.8, Eraser 512 px 109.3 → 107.2, 1024 px 86.4 → 85.7, Brush Pen 512 px
   94.4 → 94.1, Broad Charcoal 512 px 96.1 → 96.2. With it off, G-Pen 120.0, 109.0 and
   88.4, Eraser 113.1 and 88.8. All stay above 60/s and within the spread between runs.
+- Scattered stamps without prediction (2026-12-29, `77f7b496ab` → this change; TB336FU
+  standing in for the TCL, photo at Fit, two rounds, updates/s): 512 px Spray 78.4 → 78.4
+  and Leafield 96.5 → 87.7, 64 px Charcoal Dust 95.2 → 90.5, control Airbrush 512 px
+  95.3 → 94.4. 512 px Pastel Stipple 17.1 → 9.2 and Charcoal Dust 14.7 → 10.0 because
+  pictures of stamps that were never painted are gone; both miss as before. Due to GPU
+  done, median: Leafield 36.5 → 27.8 ms, 64 px Charcoal Dust 37.5 → 29.6 ms. On the
+  TCL 9491G no stamp moves after the start of a stroke (before: 16 frames in three
+  Pastel Stipple strokes, 22 in one of Charcoal Dust).
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at

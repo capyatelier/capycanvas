@@ -1231,6 +1231,22 @@ fn samples() -> impl Iterator<Item = f32> {
     [0., 0.5, 1.].into_iter().chain(geometric)
 }
 
+const OFFSET_AXES: [(BrushTarget, BrushTarget); 2] = [
+    (BrushTarget::ScatterAlong, BrushTarget::ShiftAlong),
+    (BrushTarget::ScatterAcross, BrushTarget::ShiftAcross),
+];
+
+pub(crate) fn scatters_clear_of_line(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp()
+        && OFFSET_AXES.into_iter().zip([brush.path.jitter_along, brush.path.jitter_across]).any(|((scatter, shift), base)| {
+            let added = brush.mapped_target_range(scatter, false).1;
+            let spread = (base + if added.is_finite() { added } else { 0. }).max(0.);
+            let (lo, hi) = brush.mapped_target_range(shift, false);
+            let shift = [lo, hi].into_iter().filter(|v| v.is_finite()).map(f32::abs).fold(0_f32, f32::max);
+            spread + shift > 0.5
+        })
+}
+
 fn varies(brush: &BrushSnapshot) -> bool {
     (supports_tip_variation(brush) && brush.shape.size_jitter != 0.)
         || brush.all_rules().any(|mapping| mapping.target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Random)
@@ -1238,7 +1254,7 @@ fn varies(brush: &BrushSnapshot) -> bool {
         || (brush.is_stamp()
             && (brush.path.jitter_along != 0.
                 || brush.path.jitter_across != 0.
-                || [BrushTarget::ScatterAlong, BrushTarget::ScatterAcross, BrushTarget::ShiftAlong, BrushTarget::ShiftAcross].into_iter().any(|target| brush.changes(target))))
+                || OFFSET_AXES.into_iter().any(|(scatter, shift)| brush.changes(scatter) || brush.changes(shift))))
 }
 
 fn redundant_at(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> Option<f32> {

@@ -35,7 +35,7 @@ pub use corners::can_sharpen;
 pub(crate) use corners::is_corner_dab;
 pub(crate) use corners::sharpens;
 pub use taper::can_taper;
-pub(crate) use taper::{landing_preview, tapers, HeldStroke, Release};
+pub(crate) use taper::{landing_preview, scatters_clear_of_line, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
 
 const WEAKEST_CONTACT_LIFT: f32 = 0.25;

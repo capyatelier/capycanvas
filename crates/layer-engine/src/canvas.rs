@@ -13517,6 +13517,123 @@ mod tests {
     }
 
     #[test]
+    fn widely_scattered_stamps_show_ahead_only_where_they_paint() {
+        use DefaultBrushPreset as P;
+        let clear = crate::brush::scatters_clear_of_line;
+        for preset in [P::PastelStipple, P::CharcoalDust, P::Spray, P::Leafield] {
+            assert!(clear(&default_brush(preset)), "{preset:?}");
+        }
+        for preset in [P::Sketcher, P::Sumi, P::Inkpen, P::Rake, P::SeaSponge, P::Spatter, P::Airbrush, P::BroadCharcoal, P::GPen] {
+            assert!(!clear(&default_brush(preset)), "{preset:?}");
+        }
+        let mut edge = default_brush(P::Airbrush);
+        edge.path.jitter_along = 0.5;
+        assert!(!clear(&edge));
+        edge.path.shift = [0.01, 0.];
+        assert!(clear(&edge));
+        let mut mapped = default_brush(P::Airbrush);
+        mapped.mappings = std::sync::Arc::from([layer_core::BrushMapping {
+            target: layer_core::BrushTarget::ShiftAcross, combine: layer_core::BrushCombine::Add,
+            output_scale: -0.51, output_bias: 0., ..layer_core::BrushMapping::pressure_size()
+        }]);
+        assert!(clear(&mapped));
+
+        let replay = |brush: BrushSnapshot, feedback: InstantFeedbackConfig, samples: &[(u64, Point)], hold_ns: u64| {
+            let (mut input, mut engine) = engine("scattered preview", 2560, 1440);
+            engine.set_instant_feedback(feedback).unwrap();
+            engine.set_brush(brush).unwrap();
+            let (base_ns, frame_ns, pressure) = (1_000_000_000u64, 16_666_667u64, 875. / 1023.);
+            let up_ns = samples.last().unwrap().0 + hold_ns;
+            let (mut next, mut seq, mut sent_up, mut frame_t, mut frames) = (0usize, 1u64, false, 2_000_000u64, Vec::new());
+            while frame_t <= up_ns + 100_000_000 {
+                while next < samples.len() && samples[next].0 <= frame_t {
+                    let (st, pos) = samples[next];
+                    let phase = if next == 0 { PenPhase::Down } else { PenPhase::Move };
+                    input.push(PenEvent { phase, sequence: seq, timestamp_ns: base_ns + st, surface_position: pos, pressure, ..event(seq, phase, 0.) }).unwrap();
+                    seq += 1;
+                    if feedback.use_platform_prediction && next >= 1 {
+                        let (pt_t, pt) = samples[next - 1];
+                        let s = frame_ns as f32 / (st - pt_t).max(1) as f32;
+                        let pred = Point { x: pos.x + (pos.x - pt.x) * s, y: pos.y + (pos.y - pt.y) * s };
+                        input.push(PenEvent {
+                            phase: PenPhase::Move, sequence: seq, timestamp_ns: base_ns + st + frame_ns, surface_position: pred, pressure,
+                            flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::PREDICTED.0), ..event(seq, PenPhase::Move, 0.)
+                        }).unwrap();
+                        seq += 1;
+                    }
+                    next += 1;
+                }
+                if !sent_up && frame_t >= up_ns {
+                    let pos = samples.last().unwrap().1;
+                    input.push(PenEvent { phase: PenPhase::Up, sequence: seq, timestamp_ns: base_ns + up_ns, surface_position: pos, pressure: 0., ..event(seq, PenPhase::Up, 0.) }).unwrap();
+                    seq += 1;
+                    sent_up = true;
+                }
+                engine.render_frame_for(base_ns + frame_t, base_ns + frame_t + frame_ns).unwrap();
+                frames.push((engine.backend.persistent.len(), engine.backend.preview.clone()));
+                frame_t += frame_ns;
+            }
+            assert!(engine.backend.preview.is_empty());
+            (engine.backend.persistent, frames)
+        };
+
+        let eng_fb = InstantFeedbackConfig { use_platform_prediction: false, prediction_horizon_micros: 16_000, ..Default::default() };
+        let (plat_fb, off_fb) = (InstantFeedbackConfig::default(), InstantFeedbackConfig { enabled: false, ..Default::default() });
+        let verts = [(230., 517.), (580., 922.), (930., 517.), (1280., 922.), (1630., 517.), (1980., 922.), (2330., 517.)];
+        let mut zigzag = Vec::new();
+        for (leg, w) in verts.windows(2).enumerate() {
+            for s in usize::from(leg > 0)..=40 {
+                let u = s as f32 / 40.;
+                zigzag.push((zigzag.len() as u64 * 12_490_000, Point { x: (w[0].0 + (w[1].0 - w[0].0) * u).round(), y: (w[0].1 + (w[1].1 - w[0].1) * u).round() }));
+            }
+        }
+        let dot = [(0u64, Point { x: 800., y: 720. })];
+
+        for smoothing in [0.0_f32, 0.06] {
+            let mut pastel = default_brush(P::PastelStipple);
+            (pastel.diameter, pastel.stabilization.strength) = (512., smoothing);
+            let (off_painted, _) = replay(pastel.clone(), off_fb, &zigzag, 1_000_000);
+            for (name, fb) in [("engine", eng_fb), ("platform", plat_fb)] {
+                let (painted, frames) = replay(pastel.clone(), fb, &zigzag, 1_000_000);
+                assert_eq!(painted, off_painted, "{name} s={smoothing}");
+                assert!(!frames[0].1.is_empty(), "{name} s={smoothing}");
+                let first_painted = frames.iter().position(|(s, _)| *s > 0).unwrap();
+                let mut ahead = 0;
+                for second in [false, true] {
+                    let of = |dabs: &[Dab]| dabs.iter().filter(|d| d.is_second_tip() == second).copied().collect::<Vec<_>>();
+                    let stroke = of(&painted);
+                    for (frame, (settled, preview)) in frames.iter().enumerate().skip(first_painted + 2) {
+                        let first = of(&painted[..*settled]).len();
+                        let shown = of(preview);
+                        assert!(first + shown.len() <= stroke.len(), "{name} s={smoothing} f={frame} sec={second}");
+                        for (i, shown) in shown.iter().enumerate() {
+                            let stamp = stroke[first + i];
+                            assert!((shown.center.x - stamp.center.x).hypot(shown.center.y - stamp.center.y) <= 1e-3, "{name} s={smoothing} f={frame} ord={}", first + i);
+                            assert_eq!((shown.texture_sign, shown.previous[3]), (stamp.texture_sign, stamp.previous[3]));
+                            ahead += 1;
+                        }
+                    }
+                }
+                assert!(ahead > 0, "{name} s={smoothing}");
+            }
+            let (tap_painted, tap_frames) = replay(pastel.clone(), eng_fb, &dot, 12_000_000);
+            assert_eq!(tap_painted, replay(pastel.clone(), off_fb, &dot, 12_000_000).0);
+            assert!(!tap_frames[0].1.is_empty() && tap_frames[0].1 == tap_painted);
+            let (rest_painted, rest_frames) = replay(pastel.clone(), eng_fb, &dot, 370_000_000);
+            assert!(rest_frames.iter().all(|(s, p)| *s > 0 || !p.is_empty()) && rest_frames[21].0 > tap_painted.len());
+            assert_eq!(rest_painted, replay(pastel, off_fb, &dot, 370_000_000).0);
+        }
+
+        let line: Vec<_> = (0..10u64).map(|i| (i * 12_000_000, Point { x: 100. + i as f32 * 24., y: 128. })).collect();
+        let mut airbrush = default_brush(P::Airbrush);
+        airbrush.stabilization.strength = 0.;
+        for fb in [eng_fb, plat_fb] {
+            let max_x = replay(airbrush.clone(), fb, &line, 1_000_000).1[6].1.iter().map(|d| d.center.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!(max_x > 296., "Airbrush (plat={}) should lead past 292, got {max_x}", fb.use_platform_prediction);
+        }
+    }
+
+    #[test]
     fn feedback_tail_reaches_platform_prediction_without_committing_it() {
         let (mut producer, mut engine) = engine("feedback", 128, 128);
         engine
