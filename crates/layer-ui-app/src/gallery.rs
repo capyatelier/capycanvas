@@ -1134,6 +1134,7 @@ impl GalleryScreenComponent {
                         .with_rebuild()
                 }
             }
+            GalleryPart::WindowControl(button) => Update::consumed().with_window_command(button.command()),
             GalleryPart::SidebarScrim => {
                 ctx.state_mut().gallery_phone_sidebar_open = false;
                 Update::consumed().with_rebuild()
@@ -1579,39 +1580,8 @@ impl GalleryScreenComponent {
         if let Some(index) = GalleryCardId::find_node(gallery, req.target_node) {
             return Some(self.activate_item(gallery, index).with_focus(req.target_node));
         }
-        let crumbs = (0..gallery.path.len()).map(|index| GalleryPart::Crumb(gallery_crumb_id(gallery, index)));
-        let sidebar = gallery.sidebar.iter().flat_map(|entry| {
-            let id = gallery_sidebar_id(&entry.kind);
-            [GalleryPart::SidebarEntry(id), GalleryPart::SidebarReconnect(id)]
-        });
-        for part in crumbs.chain(sidebar).chain([
-            GalleryPart::Capy,
-            GalleryPart::SidebarAddFolder,
-            GalleryPart::SidebarTrash,
-            GalleryPart::More,
-            GalleryPart::BulkMore,
-            GalleryPart::Files,
-            GalleryPart::Back,
-            GalleryPart::NewDrawing,
-            GalleryPart::Import,
-            GalleryPart::SelectToggle,
-            GalleryPart::SelectAll,
-            GalleryPart::BulkShare,
-            GalleryPart::BulkDuplicate,
-            GalleryPart::BulkStack,
-            GalleryPart::BulkMoveToPrimary,
-            GalleryPart::BulkUngroup,
-            GalleryPart::BulkDelete,
-            GalleryPart::EmptyTrash,
-            GalleryPart::BannerPrimary,
-            GalleryPart::BannerSecondary,
-            GalleryPart::BannerDismiss,
-        ]) {
-            if part.node() == req.target_node {
-                return Some(self.activate_part(ctx, part));
-            }
-        }
-        None
+        let part = ctx.focus_hit(req.target_node).and_then(|hit| ctx.parts().gallery(hit))?;
+        Some(self.activate_part(ctx, part))
     }
 
     fn focused_item_index(&self, ctx: &CapyEventCtx<'_>, gallery: &GalleryView) -> Option<usize> {
@@ -5841,6 +5811,34 @@ mod tests {
         host.build_accessibility_tree().nodes.into_iter()
             .filter(|(_, node)| node.author_id().is_some_and(|id| id.starts_with("gallery-")) && node.bounds().is_some_and(|bounds| bounds.y1 <= bar))
             .collect()
+    }
+
+    #[test]
+    fn every_gallery_button_answers_a_screen_reader() {
+        let request = |target_node| accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node, data: None };
+        let progress = layer_ui::gallery::GalleryImportProgressState { batch_id: 1, completed: 1, total: 3, current_name: "B.png".into(), quiet: false };
+        let importing = GalleryView {
+            import_progress: Some(progress.view(&layer_ui::Localizer::shared(layer_ui::UiLanguage::English))),
+            ..bar_view(None)
+        };
+        let (mut silent, mut commands) = (Vec::new(), Vec::new());
+        for view in [bar_view(None), importing] {
+            let mut host = gallery_host(WIDE_BAR, view.clone());
+            host.set_accessibility_active(true);
+            let _ = host.build_scene(WIDE_BAR, 1.0, Some(false), 1_500_000_000);
+            for (id, node) in host.build_accessibility_tree().nodes {
+                if !node.supports_action(accesskit::Action::Click) { continue; }
+                let out = gallery_host(WIDE_BAR, view.clone()).apply_accessibility_action(request(id), 3);
+                if !out.consumed && !out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(_))) {
+                    silent.push(node.author_id().or(node.label()).unwrap_or_default().to_owned());
+                }
+                commands.extend(out.ops.into_iter().filter_map(|op| match op { AppOutputOp::WindowCommand(command) => Some(command), _ => None }));
+            }
+        }
+        assert_eq!(silent, Vec::<String>::new());
+        for button in ctk::WindowControlButton::ALL {
+            assert!(commands.contains(&button.command()), "{button:?} in {commands:?}");
+        }
     }
 
     #[test]
