@@ -205,7 +205,8 @@ fn native_alpha_reuse_matches_canonical_paint_erase_and_history() {
         let mut view = crate::test_support::view([160, 90]);
         view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
         let (mut input, consumer) = input_queue(64);
-        let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::prepare_scene_effects(&mut renderer, packet(doc.scene(), extent));
         let mut engine = CanvasEngine::new(renderer, doc, consumer, view, ViewTransform { revision: 0, surface_to_document: [4., 0., 0., 4., 0., 0.] }).unwrap();
         engine.set_instant_feedback(InstantFeedbackConfig { enabled: true, prediction_horizon_micros: 16_000, ..Default::default() }).unwrap();
         let drain = |engine: &mut CanvasEngine<WgpuRasterizer>, settle: bool| {
@@ -329,7 +330,8 @@ fn native_alpha_reuse_real_unchanged_stores_leave_gpu_flags_clear() {
         let scale = 1. / (1 << level) as f32;
         view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
         let (mut input, consumer) = input_queue(64);
-        let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::prepare_scene_effects(&mut renderer, packet(doc.scene(), extent));
         let mut engine = CanvasEngine::new(renderer, doc, consumer, view, ViewTransform { revision: 0, surface_to_document: [1. / scale, 0., 0., 1. / scale, 0., 0.] }).unwrap();
         engine.set_instant_feedback(InstantFeedbackConfig { enabled: true, prediction_horizon_micros:16_000, ..Default::default() }).unwrap();
         let mut brush = layer_core::default_brush(DefaultBrushPreset::GPen);
