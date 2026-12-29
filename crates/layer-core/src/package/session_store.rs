@@ -349,7 +349,8 @@ impl SessionStore {
     pub async fn retirement_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->Result<Option<Self>,String> {
         let (owner,writer)=claim_store_with(&path,||Ok(Some((transport,lease))))?.ok_or("Recovery drawing is already open")?;
         let store=Self::for_retirement(path,owner,writer);
-        Ok((!io::marker(&*store._owner.io,".retired").await? && store.validate_layout().await.is_ok()).then_some(store))
+        let missing=io::marker(&*store._owner.io,".retired").await? || store.layout_fault().await?.is_some();
+        Ok((!missing).then_some(store))
     }
     pub async fn collect_unreferenced_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->bool {
         let Ok(Some((owner,writer)))=claim_store_with(&path,||Ok(Some((transport,lease)))) else {return false;};
@@ -869,11 +870,12 @@ impl SessionStore {
         io::clean(&*self._owner.io,"",&BTreeSet::new(),".unused").await?;
         self._owner.packs.lock().map_err(|_|"Recovery pack lock failed")?.retain(|_,pack|pack.strong_count()!=0);Ok(())
     }
-    async fn validate_layout(&self)->Result<(),String> {
+    async fn validate_layout(&self)->Result<(),String> {self.layout_fault().await?.map_or(Ok(()),|fault|Err(fault.into()))}
+    async fn layout_fault(&self)->Result<Option<&'static str>,String> {
         for entry in self._owner.io.list("").await? {
-            if ["resources","packs","generations"].contains(&entry.name.as_str()) && !entry.directory {return Err("Invalid drawing session directory".into());}
-            if ["head.0","head.1","head.json",".retired",".retiring",".lock"].contains(&entry.name.as_str()) && entry.directory {return Err("Invalid drawing session member".into());}
-        }Ok(())
+            if ["resources","packs","generations"].contains(&entry.name.as_str()) && !entry.directory {return Ok(Some("Invalid drawing session directory"));}
+            if ["head.0","head.1","head.json",".retired",".retiring",".lock"].contains(&entry.name.as_str()) && entry.directory {return Ok(Some("Invalid drawing session member"));}
+        }Ok(None)
     }
     async fn refresh_head(&mut self)->Result<(),String> {
         let (head,sequence)=match head::read(&*self._owner.io).await? {

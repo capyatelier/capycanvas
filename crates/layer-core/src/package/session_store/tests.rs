@@ -19,6 +19,7 @@
         StorageFull,
         Remove,
         ReadPack(String),
+        List(u64),
     }
     #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
     pub(super) struct IoCounts {pub opens:u64,pub lists:u64,pub reads:u64,pub facts:u64}
@@ -92,7 +93,11 @@
             self.control.lock().unwrap().io.opens+=1;
             Ok(Arc::new(TransportFile {inner:self.inner.open(name,access).await?,name:name.into(),control:self.control.clone()}) as Arc<dyn StoreFile>)
         })}
-        fn list<'a>(&'a self,name:&'a str)->FileFuture<'a,Vec<DirectoryEntry>> {self.control.lock().unwrap().io.lists+=1;self.inner.list(name)}
+        fn list<'a>(&'a self,name:&'a str)->FileFuture<'a,Vec<DirectoryEntry>> {
+            let mut state=self.control.lock().unwrap();state.io.lists+=1;
+            if matches!(state.fault,Some(Fault::List(at)) if at==state.io.lists) {return Box::pin(async {Err("Injected list failure".into())});}
+            self.inner.list(name)
+        }
         fn remove<'a>(&'a self,name:&'a str)->FileFuture<'a,super::super::store_io::Removal> {Box::pin(async move {
             if matches!(self.control.lock().unwrap().fault,Some(Fault::Remove)) {return Err("Interrupted remove".into());}
             let mut removed=self.inner.remove(name).await?;
@@ -1433,7 +1438,24 @@
         assert!(SessionStore::open(&path).wait().is_err());
     }
 
-
+    #[test]
+    fn a_failed_read_while_a_drawing_is_closed_is_never_taken_for_a_missing_copy() {
+        let root = Directory::new(); let path = root.0.join("closing");
+        drop(SessionStore::open(&path).wait().unwrap());
+        let retirement = |fault| {
+            let control = Arc::new(Mutex::new(Control { fault, ..Default::default() }));
+            let transport = Arc::new(Transport { inner: Arc::new(NativeTransport::new(path.clone())), control: control.clone(), lease: Arc::new(()) });
+            let store = SessionStore::retirement_transport(path.clone(), transport, Arc::new(())).wait().map(|store| store.is_some());
+            let lists = control.lock().unwrap().io.lists;
+            (store, lists)
+        };
+        let (store, lists) = retirement(None);
+        assert_eq!(store, Ok(true));
+        for at in 1..=lists { assert!(retirement(Some(Fault::List(at))).0.is_err(), "list {at} of {lists}"); }
+        fs::remove_dir(path.join("packs")).unwrap();
+        fs::write(path.join("packs"), b"").unwrap();
+        assert_eq!(retirement(None).0, Ok(false), "a folder that is no drawing store has no copy");
+    }
 
     #[test]
     fn torn_or_foreign_retirement_markers_still_retire_an_unreferenced_store() {
