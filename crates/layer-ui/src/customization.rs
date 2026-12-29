@@ -728,6 +728,7 @@ pub enum CustomizationAction {
 pub struct ContextMenuItem {
     pub page: Option<crate::MenuPageId>,
     pub icon: Option<std::sync::Arc<str>>,
+    pub filled_icon_choice: bool,
     pub picture: Option<crate::BrushModePicture>,
     pub label: String,
     pub detail: Option<std::sync::Arc<str>>,
@@ -743,9 +744,10 @@ pub struct ContextMenuItem {
 impl Serialize for ContextMenuItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()) + usize::from(self.picture.is_some()) + usize::from(self.detail.is_some()))?;
+        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.filled_icon_choice) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()) + usize::from(self.picture.is_some()) + usize::from(self.detail.is_some()))?;
         if let Some(page) = &self.page { fields.serialize_field("page", page)?; }
         if let Some(icon) = &self.icon { fields.serialize_field("icon", icon)?; }
+        if self.filled_icon_choice { fields.serialize_field("filled_icon_choice", &true)?; }
         if let Some(picture) = &self.picture { fields.serialize_field("picture", picture)?; }
         fields.serialize_field("label", &self.label)?;
         if let Some(detail) = &self.detail { fields.serialize_field("detail", detail)?; }
@@ -824,6 +826,7 @@ impl ContextMenuItem {
             label: label.into(),
             detail: None,
             icon: None,
+            filled_icon_choice: false,
             tooltip: None,
             selected: None,
             exclusive: false,
@@ -841,6 +844,10 @@ impl ContextMenuItem {
     pub fn radio(mut self, selected: bool) -> Self {
         self.selected = Some(selected);
         self.exclusive = true;
+        self
+    }
+    pub fn as_filled_icon_choice(mut self, icon: &str) -> Self {
+        (self.icon, self.filled_icon_choice) = (Some(format!("layer-{icon}-symbolic").into()), true);
         self
     }
     pub(crate) fn edit(label: impl Into<String>, action: CustomizationAction) -> Self {

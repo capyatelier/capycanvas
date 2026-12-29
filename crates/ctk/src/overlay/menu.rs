@@ -180,10 +180,11 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
         width: 2.0,
         offset: 1.0,
     });
-    if style.item_fill.0[3] > 0.0 || focus_ring.is_some() {
+    let fill = if item.is_filled() { style.chosen_fill } else { style.item_fill };
+    if fill.0[3] > 0.0 || focus_ring.is_some() {
         let mut el = ctx.declare(item_rect).radii(Radii::uniform(style.item_radius));
-        if style.item_fill.0[3] > 0.0 {
-            el = el.fill(style.item_fill);
+        if fill.0[3] > 0.0 {
+            el = el.fill(fill);
         }
         el.focus_ring(focus_ring).finish();
     }

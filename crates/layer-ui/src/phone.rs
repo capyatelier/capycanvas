@@ -2269,6 +2269,7 @@ pub struct PhoneMenuSwitcher {
 pub struct PhoneMenuRow {
     pub label: String,
     pub icon: Option<std::sync::Arc<str>>,
+    pub filled_icon_choice: bool,
     pub selected: Option<bool>,
     pub action: Option<crate::UiAction>,
     pub enabled: bool,
@@ -2371,6 +2372,7 @@ impl PhoneMenu {
                                     is_heading,
                                     label: item.label,
                                     icon: item.icon,
+                                    filled_icon_choice: item.filled_icon_choice,
                                     selected: item.selected,
                                     action,
                                     enabled: item.enabled,

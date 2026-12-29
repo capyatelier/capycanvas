@@ -704,6 +704,7 @@ impl PreferenceValue {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChoicePresentation {
     Dropdown,
+    IconDropdown,
     ImageTiles { columns: u32 },
     Circles { alphas: [[f32; 2]; 4] },
 }
@@ -1593,7 +1594,7 @@ impl Settings {
                 title: localizer.text(MessageId::SHORTCUT_TOUCH_GESTURES).to_string(),
                 rows: vec![
                     row(FingerDrawing, &localizer.text(MessageId::SETTINGS_FINGER_TOOL), "", PreferenceKind::Choice {
-                        presentation: ChoicePresentation::Dropdown,
+                        presentation: ChoicePresentation::IconDropdown,
                         options: crate::FingerDrawing::ALL.iter().map(|mode| mode.localized_label(localizer).to_string()).collect(),
                         icons: crate::FingerDrawing::ALL.iter().map(|mode| mode.icon().into()).collect(),
                         selected: crate::FingerDrawing::ALL.iter().position(|mode| *mode == self.finger_drawing).unwrap() as u32,

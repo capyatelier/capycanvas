@@ -2839,6 +2839,7 @@ impl MenuCatalog for CapyTheme {
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
+        s.chosen_fill = self.state_tint(c.selection, state, 0.08, 0.16);
         if class == CapyMenu::Phone {
             return s;
         }

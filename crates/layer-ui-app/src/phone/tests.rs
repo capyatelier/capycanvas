@@ -20994,3 +20994,96 @@ fn no_keyboard_dialog_placement_matches_exact_baseline_across_platforms_and_rtl(
         assert_eq!(dialog_card_rect(&a_safe), acard_zero, "{label}: alert unchanged without keyboard");
     }
 }
+
+struct DrawnMenuRow { name_x: f32, icons: Vec<String>, fill: Option<([f32; 4], ctk_scene::Rect)> }
+
+fn menu_rows(scene: &ctk_scene::SceneTransaction, names: &[String]) -> Vec<DrawnMenuRow> {
+    let drawn: Vec<_> = scene.display_list.commands.iter().map(|cmd| (cmd, cmd.world_bounds(&scene.transforms))).collect();
+    names.iter().map(|name| {
+        let text = drawn.iter().rev().find_map(|(cmd, rect)| matches!(cmd, DrawCmd::TextRun(run) if *run.text == **name).then_some(*rect)).expect(name);
+        let on_row = |rect: &ctk_scene::Rect| (rect.y + rect.height * 0.5 - text.y - text.height * 0.5).abs() < 2.0 && rect.x < text.x && rect.height < 50.0;
+        DrawnMenuRow {
+            name_x: text.x,
+            icons: drawn.iter().filter(|(_, rect)| on_row(rect) && rect.max_x() <= text.x && rect.x > text.x - 80.0).filter_map(|(cmd, _)| match cmd {
+                DrawCmd::Icon { icon, .. } => Some(icon.to_string()),
+                _ => None,
+            }).collect(),
+            fill: drawn.iter().rev().find_map(|(cmd, rect)| match cmd {
+                DrawCmd::QuadSdf { fill, .. } if fill[3] > 0.0 && on_row(rect) && rect.max_x() > text.x => Some((*fill, *rect)),
+                _ => None,
+            }),
+        }
+    }).collect()
+}
+
+fn opened_menu(setup: impl IntoIterator<Item = UiAction>, open: impl FnOnce(&mut PhoneHarness)) -> PhoneHarness {
+    let mut h = PhoneHarness::new(Platform::Ios, [1200.0, 900.0], 1.0, WorkspacePreset::Illustrator);
+    h.apply(setup);
+    open(&mut h);
+    h
+}
+
+fn opened_setting(page: layer_ui::SettingsPage, id: layer_ui::PreferenceId, setup: impl IntoIterator<Item = UiAction>) -> PhoneHarness {
+    opened_menu(setup.into_iter().chain([UiAction::OpenSettings { page }]), |h| {
+        let node = crate::tests::dialog_node(crate::dialogs::DialogItem::Preference(id), layer_ui_kit::components::form::FormTarget::Activate);
+        crate::tests::click_dialog(&mut h.host, &mut h.session, node, &mut h.snap, h.now + MS);
+        h.settle();
+    })
+}
+
+#[test]
+fn every_finger_tool_list_draws_its_icons_and_fills_the_chosen_row() {
+    use layer_ui::{FingerDrawing, HeaderAction, HeaderItem, HeaderZone, MessageId, PreferenceId, SettingsPage};
+    let control = ToolbarControl::Command { command: CommandId::OneFingerDrag };
+    let localizer = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let tools = FingerDrawing::ALL.map(|mode| mode.localized_label(&localizer).to_string()).to_vec();
+    let with_more = [tools.clone(), vec![localizer.text(MessageId::SETTINGS_MORE_TOUCH_SETTINGS).to_string()]].concat();
+    let chosen = FingerDrawing::ALL.iter().position(|mode| *mode == FingerDrawing::MoveCanvas).unwrap();
+    let pick = || finger_drawing(FingerDrawing::MoveCanvas);
+
+    let tile = opened_menu([pick(), HeaderAction::Add { zone: HeaderZone::Left, before: None, item: HeaderItem::Tool { control } }.action()], |h| {
+        let layout = h.host.latest_layout();
+        let rect = layout.hits.iter().find_map(|(rect, hit)| matches!(layout.parts.header(*hit),
+            Some(layer_ui_kit::components::header::mounted::HeaderPart::Item { item: HeaderItem::Tool { control: shown }, .. }) if shown == control).then_some(*rect)).unwrap();
+        h.tap(PhoneHarness::center(rect));
+    });
+    let setting = opened_setting(SettingsPage::Touch, PreferenceId::FingerDrawing, [pick()]);
+    let mut phone = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    phone.apply([pick(), UiAction::Phone { action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::OneFingerDrag, menu: None } }]);
+    phone.host.set_focused_a11y_node_keyboard(Some(PhoneMenuPart::Row([0, chosen]).node()));
+    let page = phone.frame().scene;
+
+    for (place, names, scene, settings) in [("tile", &with_more, &tile.host.menu_scene(Some(false), 1.0).unwrap(), &tile.snap.settings),
+        ("settings", &tools, &setting.host.menu_scene(Some(false), 1.0).unwrap(), &setting.snap.settings), ("phone", &with_more, &page, &phone.snap.settings)] {
+        let selection = layer_ui_kit::CapyTheme::from_palette(&settings.palette_for(layer_ui::Theme::Light), false).palette.selection.0;
+        let rows = menu_rows(scene, names);
+        for (index, row) in rows.iter().enumerate() {
+            let icon = format!("layer-{}-symbolic", FingerDrawing::ALL.get(index).map_or("settings", |mode| mode.icon()));
+            assert_eq!(row.icons, [icon], "{place}: {}", names[index]);
+            assert_eq!(row.fill.map(|(fill, _)| fill), (index == chosen).then_some(selection), "{place}: {}", names[index]);
+            assert_eq!(row.name_x, rows[0].name_x, "{place}: {} starts where the other names do", names[index]);
+        }
+    }
+    let row = menu_rows(&page, &with_more)[chosen].fill.unwrap().1;
+    assert!(page.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { .. }) && {
+        let ring = cmd.world_bounds(&page.transforms);
+        ring.intersect(row) == row && ring.y < row.y && ring.max_y() > row.max_y()
+    }), "the keyboard ring surrounds the chosen row");
+}
+
+#[test]
+fn tool_group_menus_and_the_cursor_shape_list_draw_no_icons() {
+    use layer_ui::{PreferenceId, SettingsPage, ToolSlotId};
+    let group = opened_menu([], |h| {
+        let layout = h.host.latest_layout();
+        let rect = layout.hits.iter().find_map(|(rect, hit)| matches!(layout.parts.panel(*hit),
+            Some((Panel::Toolbar, crate::panels::PanelPart::ToolbarTile { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Operation }, .. }))).then_some(*rect)).unwrap();
+        h.host.secondary_click(PhoneHarness::center(rect), h.now + MS);
+    });
+    let cursor = opened_setting(SettingsPage::Input, PreferenceId::Cursor, []);
+    for (h, names) in [(group, ["Transform", "Move", "Edit points", "Crop"]), (cursor, ["Automatic", "None", "Cross", "Triangle"])] {
+        let rows = menu_rows(&h.host.menu_scene(Some(false), 1.0).unwrap(), &names.map(str::to_owned));
+        assert_eq!(rows.iter().flat_map(|row| &row.icons).collect::<Vec<_>>(), ["layer-check-symbolic"]);
+        assert!(rows.iter().all(|row| row.fill.is_none() && row.name_x == rows[0].name_x));
+    }
+}

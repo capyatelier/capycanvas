@@ -610,6 +610,12 @@ impl<'a> OpenDialog<'a> {
                     (PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown, .. }, T::Activate | T::Row) => Some(menu(&row.title,
                         options.iter().enumerate().map(|(index, label)| (index as u32, label.clone(), true)), *selected,
                         |choice| preference(PreferenceAction::Edit { id, value: PreferenceValue::Choice(choice) }))),
+                    (PreferenceKind::Choice { options, selected, icons, presentation: ChoicePresentation::IconDropdown }, T::Activate | T::Row) => Some(Activation::Menu(ContextMenu {
+                        title: row.title.clone(),
+                        sections: vec![(0..).zip(options.iter().zip(icons)).map(|(choice, (label, icon))|
+                            ContextMenuItem::command(label.as_str(), preference(PreferenceAction::Edit { id, value: PreferenceValue::Choice(choice) }))
+                                .radio(choice == *selected).as_filled_icon_choice(icon)).collect()],
+                    })),
                     (PreferenceKind::Choice { .. }, T::Option(index)) => edit(PreferenceValue::Choice(index as u32)),
                     (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) if swatches.get(index)?.custom =>
                         Some(Activation::Action(preference(PreferenceAction::EditCustom { id }))),
@@ -1947,7 +1953,7 @@ fn preferences_form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields:
             let mut editor = None;
             let control = match &pref.kind {
                 PreferenceKind::Switch { active } => FormControl::Switch(*active),
-                PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown, .. } =>
+                PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown | ChoicePresentation::IconDropdown, .. } =>
                     FormControl::Menu(options.get(*selected as usize).map_or("", String::as_str)),
                 PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Circles { alphas }, .. } => {
                     chips = Some((SwatchLayout::Inline, options.iter().zip(alphas).enumerate().map(|(index, (label, alphas))| FormChip {

@@ -14766,7 +14766,7 @@ fn settings_row_buttons_use_the_secondary_button_fill_in_both_themes() {
     }
 }
 
-fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {
+pub(super) fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {
     let at = node_center(host, node);
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t);
     let mut actions: Vec<_> = down.into_ui_actions().collect();
@@ -16904,7 +16904,7 @@ fn every_preferences_control_edits_its_shared_setting_and_saves_it() {
             let item = D::Preference(id);
             match &row.kind {
                 K::Switch { .. } => dialog.click(dialog_node(item, T::Activate)),
-                K::Choice { presentation: P::Dropdown, selected, options, .. } => {
+                K::Choice { presentation: P::Dropdown | P::IconDropdown, selected, options, .. } => {
                     let next = (*selected as usize + 1) % options.len();
                     dialog.click(dialog_node(item, T::Activate));
                     dialog.pick_menu(next);

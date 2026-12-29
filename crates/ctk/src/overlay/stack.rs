@@ -47,6 +47,7 @@ pub struct PopupItemSpec<A> {
     pub detail: Option<String>,
     pub picture: Option<PopupPicture>,
     pub icon: Option<IconId>,
+    pub filled_icon_choice: bool,
     pub shortcut: Option<String>,
     pub tooltip: Option<TooltipContent>,
     pub enabled: bool,
@@ -59,6 +60,7 @@ pub struct PopupItemSpec<A> {
 }
 
 impl<A> PopupItemSpec<A> {
+    pub fn is_filled(&self) -> bool { self.filled_icon_choice && self.selected.is_some_and(ChoiceIndicator::active) }
     pub fn is_check_row(&self) -> bool { self.keep_open && matches!(self.selected, Some(crate::ChoiceIndicator::Check(_))) }
 
     pub fn command(label: impl Into<String>, action: Option<A>) -> Self {
@@ -67,6 +69,7 @@ impl<A> PopupItemSpec<A> {
             detail: None,
             picture: None,
             icon: None,
+            filled_icon_choice: false,
             shortcut: None,
             tooltip: None,
             enabled: true,
@@ -274,12 +277,13 @@ impl<M, A> PopupModel<M, A> {
             .filter(|v| !v.is_empty())
             .collect();
         let check_row = |item: &PopupItemSpec<A>| style.check_row.filter(|_| item.is_check_row());
-        let has_leading_gutter = flat.iter().flatten().any(|i| !i.heading && i.selected.is_some() && check_row(i).is_none());
-        let inline_icon = |item: &PopupItemSpec<A>| item.icon.filter(|_| !style.label_list && !item.heading && item.selected.is_none());
+        let in_gutter = |item: &PopupItemSpec<A>| !item.heading && !item.filled_icon_choice && check_row(item).is_none();
+        let has_leading_gutter = flat.iter().flatten().any(|i| i.selected.is_some() && in_gutter(i));
+        let inline_icon = |item: &PopupItemSpec<A>| item.icon.filter(|_| !style.label_list && !item.heading && (item.filled_icon_choice || item.selected.is_none()));
         let mut max_text_w = style.min_width - style.pad_x * 2.0;
         for item in flat.iter().flatten() {
             let sub = item.has_submenu || !item.submenu.is_empty();
-            let slots = if item.heading { 0 } else { u8::from(has_leading_gutter) + u8::from(inline_icon(item).is_some()) };
+            let slots = if item.heading { 0 } else { u8::from(has_leading_gutter && !item.filled_icon_choice) + u8::from(inline_icon(item).is_some()) };
             let picture = item.picture.filter(|_| !item.heading);
             let slots = if picture.is_some() { 0 } else { slots };
             let text = item_width(&item.label, item.shortcut.as_deref(), item.heading, slots, sub)
@@ -317,7 +321,7 @@ impl<M, A> PopupModel<M, A> {
                     index: items.len(),
                     rect: Rect::new(style.pad_x + (position % columns) as f32 * cell_w, y, cell_w, row_h),
                     section: s_idx, icon: inline_icon(&item),
-                    indicator_gutter: has_leading_gutter && !item.heading && check_row(&item).is_none(),
+                    indicator_gutter: has_leading_gutter && in_gutter(&item),
                     spec: PopupItemSpec { enabled: item.enabled && !item.heading, has_submenu, ..item },
                 });
                 if (position + 1) % columns == 0 || position + 1 == count { y += row_h; }

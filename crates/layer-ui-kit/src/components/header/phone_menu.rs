@@ -187,7 +187,7 @@ impl PhoneMenuPageCache {
         for (s, section) in current.sections.iter().enumerate() {
             h = hash_key((h, s, section.len()));
             for (i, r) in section.iter().enumerate() {
-                h = hash_key((h, i, r.label.as_str(), r.icon.as_deref(), r.selected, r.enabled, r.hint.as_str(), r.count.as_str(), r.is_heading, r.target.is_some()));
+                h = hash_key((h, i, r.label.as_str(), r.icon.as_deref(), r.selected, r.enabled, r.hint.as_str(), r.count.as_str(), r.is_heading, r.target.is_some(), r.filled_icon_choice));
             }
         }
         h
@@ -319,6 +319,7 @@ fn page_rows(view: &PhoneMenuView, page: &PhoneMenuPageView) -> (Vec<Vec<PopupIt
             let detail = if row.count.is_empty() { row.hint.clone() } else { row.count.clone() };
             rows.push(PopupItemSpec {
                 icon: row.icon.as_deref().filter(|icon| !icon.is_empty()).map(IconId::intern),
+                filled_icon_choice: row.filled_icon_choice,
                 shortcut: (!detail.is_empty()).then_some(detail),
                 enabled: row.enabled,
                 selected: row.selected.map(ChoiceIndicator::Check),
@@ -368,12 +369,14 @@ pub fn paint_phone_menu_focus<O>(out: &mut PaintCtx<'_, LocalHit, O>, theme: &Ca
     if list.is_empty() { return; }
     let style = phone_menu_style(theme);
     let fill = theme.palette.view_foreground.with_alpha(theme.palette.view_foreground.0[3] * 0.10);
+    let filled = c.placed.menu.rows.iter().any(|row| row.is_filled() && row.rect == row_rect);
+    let focus_ring = theme.focus_ring(Interaction::FOCUS_VISIBLE).map(|ring| ctk::FocusRing { offset: if filled { 0.0 } else { ring.offset }, ..ring });
     let ring = |out: &mut PaintCtx<'_, LocalHit, O>| {
         out.with_transform(c.list_transform, |out| {
             out.with_clip(Rect::new(0.0, 0.0, list.width, list.height), Radii::ZERO, |out| {
                 out.with_transform(c.scroll_transform, |out| {
                     out.declare(row_rect).radii(Radii::uniform(style.item_radius)).fill(fill)
-                        .focus_ring(theme.focus_ring(Interaction::FOCUS_VISIBLE)).finish();
+                        .focus_ring(focus_ring).finish();
                 });
             });
         });
@@ -808,6 +811,7 @@ mod tests {
                 sections: vec![vec![PhoneMenuRow {
                     label: row_label.to_owned(),
                     icon: row_icon.map(Arc::from),
+                    filled_icon_choice: false,
                     selected: None,
                     action: None,
                     enabled: true,

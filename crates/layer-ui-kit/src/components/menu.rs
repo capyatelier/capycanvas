@@ -18,6 +18,7 @@ pub fn menu_sections<A>(
         let tooltip = item.tooltip.as_deref().filter(|s| !s.is_empty()).map(|text| ctk::TooltipContent::titled(item.label.as_str(), text));
         PopupItemSpec {
             label: item.label.clone(), detail: item.detail.as_deref().map(str::to_owned), picture: None, icon: item.icon.as_deref().filter(|s| !s.is_empty()).map(IconId::intern),
+            filled_icon_choice: item.filled_icon_choice,
             shortcut, tooltip, enabled: item.enabled, selected: item.selected.map(if item.exclusive { ChoiceIndicator::Radio } else { ChoiceIndicator::Check }),
             heading: false, keep_open: item.keep_open(),
             has_submenu: !submenu.is_empty(), submenu, action: bind(item),
@@ -114,6 +115,37 @@ mod tests {
             let scene = MenuPopup { class, popup: &model, scale: 1. }.scene(&theme, ctk_scene::CornerCurve::SQUIRCLE);
             let check = scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == style.check_icon));
             assert_eq!(check, checked, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn filled_icon_choices_have_no_check_mark_and_still_show_the_pointer_and_the_keyboard() {
+        for theme in [CapyTheme::dark_default(), CapyTheme::light_default()] {
+            for class in [CapyMenu::Context, CapyMenu::Button, CapyMenu::Dropdown, CapyMenu::Phone] {
+                let fill = |state| theme.menu_style(class, SurfaceTone::Opaque, state).chosen_fill;
+                assert_eq!(fill(Interaction::SELECTED), theme.palette.selection, "{class:?}");
+                assert_ne!(fill(Interaction::HOVER), theme.palette.selection, "{class:?}");
+                assert_ne!(fill(Interaction::PRESSED), fill(Interaction::HOVER), "{class:?}");
+
+                let icon = Some(IconId::from_static("layer-hand-symbolic"));
+                let choice = |chosen| PopupItemSpec { icon, filled_icon_choice: true, selected: Some(ChoiceIndicator::Radio(chosen)), ..PopupItemSpec::command("Hand", Some(())) };
+                let style = theme.popup_menu_style(class, None);
+                let viewport = Rect::new(0., 0., 400., 300.);
+                let mut stack = ctk::PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
+                stack.set_viewport(viewport);
+                stack.open_menu((), "Finger tool".into(), vec![vec![choice(true), choice(false), PopupItemSpec { icon, ..PopupItemSpec::command("More", Some(())) }]],
+                    Rect::new(0., 0., 40., 24.), &style, 0);
+                let quads = |stack: &ctk::PopupStack<(), ()>, color: ctk_scene::Color| stack.menu_scene(class, 1., &theme).unwrap().display_list.commands.iter()
+                    .filter(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == color.0)).count();
+                assert_eq!((quads(&stack, fill(Interaction::NONE)), quads(&stack, fill(Interaction::HOVER))), (1, 0), "{class:?}");
+                let icons: Vec<_> = stack.menu_scene(class, 1., &theme).unwrap().display_list.commands.iter()
+                    .filter_map(|c| match c { DrawCmd::Icon { rect, .. } => Some(rect.x), _ => None }).collect();
+                assert_eq!(icons, [icons[0]; 3], "{class:?}: no row has a check mark or its room");
+
+                let key = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_HOME, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+                stack.handle_menu_key(&key, &style, viewport, 1);
+                assert_eq!((quads(&stack, fill(Interaction::NONE)), quads(&stack, fill(Interaction::HOVER))), (0, 1), "{class:?}: the keyboard shows on the chosen row");
+            }
         }
     }
 

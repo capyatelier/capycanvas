@@ -225,13 +225,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn one_finger_drag_menu(&self) -> ContextMenu {
         let localization = self.localization();
         let items = FingerDrawing::ALL.iter().enumerate().map(|(index, mode)| {
-            let mut item = ContextMenuItem::command(mode.localized_label(localization).to_string(), UiAction::Preferences {
-                action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(index as u32) } }).radio(*mode == self.state.settings.finger_drawing);
-            item.icon = Some(format!("layer-{}-symbolic", mode.icon()).into());
-            item
+            ContextMenuItem::command(mode.localized_label(localization).to_string(), UiAction::Preferences {
+                action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(index as u32) } })
+                .radio(*mode == self.state.settings.finger_drawing).as_filled_icon_choice(mode.icon())
         }).collect();
-        let settings = ContextMenuItem::command(localization.text(MessageId::SETTINGS_MORE_TOUCH_SETTINGS).to_string(),
-            UiAction::OpenSettings { page: SettingsPage::Touch });
+        let settings = ContextMenuItem { icon: Some("layer-settings-symbolic".into()), ..ContextMenuItem::command(
+            localization.text(MessageId::SETTINGS_MORE_TOUCH_SETTINGS).to_string(), UiAction::OpenSettings { page: SettingsPage::Touch }) };
         ContextMenu { title: localization.text(MessageId::SETTINGS_FINGER_TOOL).to_string(), sections: vec![items, vec![settings]] }
     }
     pub(super) fn capture_finger_draft(&mut self, event: &PenEvent) {

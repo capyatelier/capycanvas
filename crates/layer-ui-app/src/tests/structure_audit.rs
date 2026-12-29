@@ -823,7 +823,7 @@ fn reset_menu_failures(host: &mut WorkspaceHost, viewport: [f32; 2], rows: &[(la
 fn gtk_control(kind: &layer_ui::PreferenceKind) -> (String, String) {
     use layer_ui::{ChoicePresentation as C, NumericKind, PreferenceKind as K};
     match kind {
-        K::Choice { presentation: C::Dropdown, .. } => ("ComboRow".into(), "activate".into()),
+        K::Choice { presentation: C::Dropdown | C::IconDropdown, .. } => ("ComboRow".into(), "activate".into()),
         K::Choice { presentation: C::ImageTiles { .. }, options, .. } => ("ImageSelector".into(), format!("options({})", options.len())),
         K::Choice { presentation: C::Circles { .. }, options, .. } => ("TransparencyChoice".into(), format!("options({})", options.len())),
         K::Swatches { swatches, .. } => ("SwatchSelector".into(), format!("options({})", swatches.len())),
