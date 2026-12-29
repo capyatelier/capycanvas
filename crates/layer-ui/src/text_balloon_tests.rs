@@ -2930,3 +2930,31 @@ fn the_outline_of_the_words_is_set_with_their_balloon_selected() {
     assert_eq!(widths(&s).into_iter().find_map(|(inside, width)| inside.then_some(width)), Some(Some(6.)));
     assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 2));
 }
+
+#[test]
+fn cropping_joined_balloons_lays_out_the_words_of_each_in_one_step() {
+    let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
+    drag_canvas(&mut s, 100, [1500., 700.], [1000., 640.]);
+    let [(_, _, path)] = &balloon_paths(&s)[..] else { panic!("the balloons are joined") };
+    let hulls: Vec<_> = path.balloon.as_ref().unwrap().bodies.iter().map(|body| body.outline().unwrap().0.hull()).collect();
+    let (left, right) = (hulls[0][0], 0.35 * hulls[1][0] + 0.65 * hulls[1][2]);
+    let ends = |s: &UiSession<Recorder>| placed_texts(s).into_iter().map(|(_, story, result, place)| {
+        assert_eq!(result.clusters.len(), story.text.len(), "every letter has a place");
+        result.clusters.iter().map(|cluster| place.map([cluster.origin[0] + cluster.advance[0], cluster.origin[1]])[0]).fold(f64::MIN, f64::max)
+    }).fold(f64::MIN, f64::max);
+    assert!(ends(&s) > right);
+    let panel = add_path_on_layer(&mut s, layer, closed_rect_subpath([left - 100., 0., right - left + 100., 1400.]));
+    s.select_vector_items(layer, [balloon, panel].into()).unwrap();
+    let steps = s.engine.undo_len();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+    lay_out(&mut s);
+    assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 1));
+    assert!(balloon_paths(&s)[0].2.clip.is_some());
+    assert!(ends(&s) < right + 1., "the words of both balloons stay in the panel");
+    assert_eq!(placed_texts(&reopened(&s)), placed_texts(&s));
+    s.select_vector_items(layer, [balloon].into()).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::RemovePanelCrop }).unwrap();
+    lay_out(&mut s);
+    assert!(balloon_paths(&s)[0].2.clip.is_none() && ends(&s) > right);
+    assert_eq!(s.engine.undo_len(), steps + 2);
+}

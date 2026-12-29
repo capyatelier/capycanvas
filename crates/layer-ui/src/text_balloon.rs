@@ -1,6 +1,6 @@
 use super::{
     filter_handles::append_handle_marker,
-    text_layout_queue::{BalloonPendingEdit, TextEditMode},
+    text_layout_queue::{BalloonPendingEdit, TextChange, TextEditMode},
     text_typing::TextLayout,
     transform_frame::translation,
     vector_points::distance,
@@ -1352,7 +1352,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 frame.clone()
             };
-            Some(super::text_layout_queue::TextChange {
+            Some(TextChange {
                 item: tid,
                 story: story.clone(),
                 frame: next_frame,
@@ -1775,15 +1775,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             let baked = baked_body_frame(body);
             let next_recipe = recipe.resize_body(body_key, baked)?;
-            let _ = self.queue_text_edit_with_balloon(
-                (layer, tid),
-                (*ed.story).clone(),
-                next_frame,
-                ed.placement,
-                edit_mode,
-                true,
-                Some((BalloonPendingEdit::Recipe(pid, next_recipe), object)),
-            )?;
+            let change = TextChange { item: tid, story: ed.story, frame: next_frame, placement: ed.placement, first_baseline: None };
+            self.queue_text_edits_with_balloon(layer, vec![change], edit_mode, true, Some((BalloonPendingEdit::Recipe(pid, next_recipe), object)))?;
             return Ok(());
         }
         let _ = self.queue_text_edit((layer, tid), (*ed.story).clone(), next_frame, ed.placement, edit_mode, true)?;
@@ -2044,24 +2037,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string());
         }
         let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
-        let active_key = object
-            .path_item(path_id)
-            .and_then(|p| p.balloon.as_deref())
-            .map_or(1, |r| self.active_balloon_body_key(layer, path_id, r));
-        let linked = linked_text_for_body(&object, path_id, active_key)
-            .or_else(|| linked_texts_for_balloon(&object, path_id).first().map(|t| t.0));
-        if let Some(tid) = linked
-            && let Some(ed) = self.editable_text_with_transforms(layer, tid)
-        {
-            let _ = self.queue_text_edit_with_balloon(
-                (layer, tid),
-                (*ed.story).clone(),
-                ed.frame,
-                ed.placement,
-                TextEditMode::Commit,
-                true,
-                Some((BalloonPendingEdit::Clip(path_id, clip), object)),
-            )?;
+        let texts: BTreeSet<ItemId> = linked_texts_for_balloon(&object, path_id).into_iter().map(|(item, _)| item).collect();
+        let changes: Vec<_> = texts.into_iter().filter_map(|item| {
+            let text = self.editable_text_with_transforms(layer, item)?;
+            Some(TextChange { item, story: text.story, frame: text.frame, placement: text.placement, first_baseline: None })
+        }).collect();
+        if !changes.is_empty() {
+            self.queue_text_edits_with_balloon(layer, changes, TextEditMode::Commit, true, Some((BalloonPendingEdit::Clip(path_id, clip), object)))?;
             return Ok(());
         }
         let updated = object.set_balloon_clip(path_id, clip, &[])?;

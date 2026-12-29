@@ -538,20 +538,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_text_edits_inner(layer, changes, mode, refresh_tools, balloon_edit, None, Arc::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn queue_text_edit_with_balloon(
-        &mut self,
-        (layer, item): (OccurrenceHandle, ItemId),
-        story: Story,
-        frame: Arc<TextFrame>,
-        placement: Affine64,
-        mode: TextEditMode,
-        refresh_tools: bool,
-        balloon_edit: Option<(BalloonPendingEdit, VectorObject)>,
-    ) -> Result<bool, String> {
-        self.queue_text_edits_inner(layer, vec![TextChange { item, story: Arc::new(story), frame, placement, first_baseline: None }], mode, refresh_tools, balloon_edit, None, Arc::default())
-    }
-
     pub(super) fn show_moved_object(&mut self, layer: OccurrenceHandle, original: VectorObject, moved: VectorObject, mode: TextEditMode) -> Result<(), String> {
         let changes: Vec<_> = moved.texts_to_lay_out(&original).into_iter().filter_map(|item| {
             let text = moved.text_item(item)?;
