@@ -4017,22 +4017,30 @@ pub struct Editor {
 struct Amend { inverse: Edit, from: u64, to: u64 }
 #[derive(Debug)]
 struct Refresh { stroke_boundary: bool, target: SourceTarget, pending: raster::RasterRevision, predecessor: raster::RasterRevision }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JsonSize { pub(crate) bytes: usize, pub(crate) nodes: usize }
+impl JsonSize {
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        Self { bytes: self.bytes.saturating_add(other.bytes), nodes: self.nodes.saturating_add(other.nodes) }
+    }
+    pub(crate) fn add_item(&mut self, item: Self) {
+        *self = self.saturating_add(item).saturating_add(Self { bytes: 1, nodes: 0 });
+    }
+}
+pub(crate) fn json_metrics(value: &impl serde::Serialize) -> JsonSize {
+    let mut scan = package::json::JsonScan::default();
+    match serde_json::to_writer(&mut scan, value) {
+        Ok(()) => JsonSize { bytes: scan.bytes, nodes: scan.values },
+        Err(_) => JsonSize { bytes: usize::MAX, nodes: usize::MAX },
+    }
+}
+pub(crate) fn json_bytes_metrics(bytes: &[u8]) -> JsonSize {
+    let mut scan = package::json::JsonScan::default();
+    scan.feed(bytes);
+    JsonSize { bytes: scan.bytes, nodes: scan.values }
+}
 pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    match serde_json::to_writer(&mut count, value) {
-        Ok(()) => count.0,
-        Err(_) => usize::MAX,
-    }
+    json_metrics(value).bytes
 }
 #[derive(Debug)]
 struct HistoryEntry {

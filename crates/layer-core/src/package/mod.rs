@@ -8,7 +8,7 @@ pub use lease::normalize_filtered_tile;
 pub(crate) mod json;
 mod legacy_color_mode;
 pub use backing::{ByteRange, ByteSource, ImmutableBacking, RangeState, MAX_RANGE_BYTES};
-pub use json::{parse_json, references, remap_references};
+pub use json::{admit_json, parse_json, references, remap_references};
 
 #[cfg(test)]
 mod tests;

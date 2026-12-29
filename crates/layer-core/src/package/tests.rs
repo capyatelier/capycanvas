@@ -24,6 +24,53 @@ fn json_nodes_are_counted_while_parsing() {
 }
 
 #[test]
+fn json_scan_matches_recursive_count_and_admit_json_matches_parse_json() {
+    use std::io::Write;
+    fn count(value: &serde_json::Value) -> usize {
+        1 + match value {
+            serde_json::Value::Array(items) => items.iter().map(count).sum(),
+            serde_json::Value::Object(fields) => fields.values().map(count).sum(),
+            _ => 0,
+        }
+    }
+    let samples = [
+        br#"null"#.as_slice(), br#"true"#, br#"false"#, br#"0"#, br#"-12.5e3"#, br#""""#,
+        br#""a\"b\\c[1,2],{}""#, br#"[]"#, br#"{}"#, br#"[   ]"#, b"{\n\t }",
+        br#"[0]"#, br#"[0,1,2]"#, br#"[[[]],{}]"#, br#"[{"a":[]},{"b":{}}]"#,
+        br#"{"k1":1,"k2":[true,{"nested":{"empty":{},"arr":[1,"x,y",null]}}],"k3":""}"#,
+        br#" { "a" : [ 1 , { } , [ ] ] , "b" : { "c" : "d" } } "#,
+    ];
+    for bytes in samples {
+        let value = parse_json(bytes, 4096).unwrap();
+        let expected = count(&value);
+        let mut whole = super::json::JsonScan::default();
+        whole.feed(bytes);
+        assert_eq!((whole.bytes, whole.values), (bytes.len(), expected));
+        let mut chunked = super::json::JsonScan::default();
+        for piece in bytes.chunks(1) { chunked.write_all(piece).unwrap(); }
+        assert_eq!((chunked.bytes, chunked.values), (bytes.len(), expected));
+        let compact = serde_json::to_vec(&value).unwrap();
+        let metrics = crate::json_metrics(&value);
+        assert_eq!((metrics.bytes, metrics.nodes), (compact.len(), expected));
+        assert!(admit_json(bytes, bytes.len()).is_ok());
+        assert!(matches!(admit_json(bytes, bytes.len() - 1), Err(super::values::DecodeError::Unsupported(_))));
+    }
+    let nested = |depth: usize| [vec![b'['; depth], vec![b']'; depth]].concat();
+    assert!(admit_json(&nested(super::json::MAX_JSON_DEPTH - 1), 1024).is_ok());
+    assert!(parse_json(&nested(super::json::MAX_JSON_DEPTH - 1), 1024).is_ok());
+    assert!(matches!(admit_json(&nested(super::json::MAX_JSON_DEPTH), 1024), Err(super::values::DecodeError::Unsupported(_))));
+    assert!(matches!(parse_json(&nested(super::json::MAX_JSON_DEPTH), 1024), Err(super::values::DecodeError::Unsupported(_))));
+    let mut exact = b"[".to_vec();
+    for i in 0..super::json::MAX_JSON_NODES - 2 { if i > 0 { exact.push(b','); } exact.push(b'0'); }
+    exact.extend_from_slice(b",{}]");
+    assert!(admit_json(&exact, 64 << 20).is_ok());
+    assert_eq!(parse_json(&exact, 64 << 20).unwrap().as_array().unwrap().len(), super::json::MAX_JSON_NODES - 1);
+    exact.splice(exact.len() - 1..exact.len() - 1, *b",0");
+    assert!(matches!(admit_json(&exact, 64 << 20), Err(super::values::DecodeError::Unsupported(_))));
+    assert!(matches!(parse_json(&exact, 64 << 20), Err(super::values::DecodeError::Unsupported(_))));
+}
+
+#[test]
 fn local_slots_and_literal_ids_survive_visible_reference_remapping() {
     let first: PortableId = "00000000000000000000000000000001".parse().unwrap();
     let second: PortableId = "00000000000000000000000000000002".parse().unwrap();

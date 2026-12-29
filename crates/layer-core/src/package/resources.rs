@@ -202,13 +202,13 @@ impl ResourceInput for LeasedResources {
 pub struct ResourceEntry { pub kind: &'static str, pub data: Value, pub raw_encoding: &'static str, pub payload: Payload }
 impl ResourceEntry {
     pub(crate) fn raw(kind: &'static str, bytes: &Resource<[u8]>, data: Value) -> Self { Self { kind, data, raw_encoding: "raw", payload: Payload::Bytes(bytes.clone()) } }
-    pub(crate) fn stored_record_bound(&self)->usize {
+    pub(crate) fn stored_record_bound(&self)->crate::JsonSize {
         let widest=u64::MAX.to_string();let id=self.payload.id();let tile=matches!(self.payload,Payload::Tile(_));
         let encoding=if tile || self.raw_encoding.len()>"capy.lz4-bytes/1".len() {self.raw_encoding}else {"capy.lz4-bytes/1"};
         let mut record=json!({"id":id,"type":self.kind,"data":self.data,"encoding":encoding,"bytes":widest,"crc32":"ffffffff",
             "location":{"pack":format!("packs/{id}.bin"),"offset":widest}});
         if !tile {record["decoded_bytes"]=widest.into();}
-        crate::json_len(&record)+1
+        crate::json_metrics(&record)
     }
     pub(crate) fn store_record(&self,cancelled:&AtomicBool)->Result<(Value,EncodedIntegrity),String> {
         let (encoded,integrity)=self.payload.prepared(cancelled)?;
@@ -231,7 +231,7 @@ impl ResourceEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ResourceInventory {
     pub entries: BTreeMap<PortableId, ResourceEntry>,
-    pub(crate) stored_bytes: usize,
+    pub(crate) stored: crate::JsonSize,
     pub(crate) transfer: bool,
     pub(crate) private: bool,
     pub(crate) metadata_only: bool,
@@ -271,9 +271,9 @@ impl ResourceInventory {
     }
     pub fn insert(&mut self, entry: ResourceEntry) -> Result<Value, String> {
         let id = entry.payload.id();
-        let added = if self.entries.contains_key(&id) { 0 } else { entry.stored_record_bound() };
+        let added = (!self.entries.contains_key(&id)).then(|| entry.stored_record_bound());
         self.admit(entry)?;
-        self.stored_bytes = self.stored_bytes.saturating_add(added);
+        if let Some(added) = added { self.stored.add_item(added); }
         Ok(reference(id))
     }
     pub(crate) fn admit(&mut self, entry: ResourceEntry) -> Result<(), String> {

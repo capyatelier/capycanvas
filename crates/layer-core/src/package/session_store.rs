@@ -44,6 +44,7 @@ pub fn atomic_replace(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
 
 pub(super) const PACK_BYTES: u64 = 64 * 1024 * 1024;
 const GENERATION_ENVELOPE_BYTES: u64 = 1024 * 1024;
+const GENERATION_ENVELOPE_NODES: usize = 65_536;
 mod head;
 mod io;
 mod metadata;
@@ -398,9 +399,9 @@ impl SessionStore {
     pub fn loaded_generation(&self) -> Option<PortableId> { self.loaded.as_ref().map(|loaded| loaded.id) }
     pub fn recovered_previous(&self) -> bool { self.loaded_generation().is_some_and(|loaded| Some(loaded) != self.generation()) }
     pub async fn checkpoint(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,cancelled:&AtomicBool)->Result<PortableId,String> {
-        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,cancelled).await
+        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,cancelled).await
     }
-    async fn checkpoint_within(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,bound:u64,cancelled:&AtomicBool)->Result<PortableId,String> {
+    async fn checkpoint_within(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,bound:u64,node_bound:usize,cancelled:&AtomicBool)->Result<PortableId,String> {
         let memory=capture.artwork().memory.as_ref().map(|memory|memory.weak());
         let key=CheckpointKey::of(capture);let profiles=metadata.profiles.clone();
         let result=async {
@@ -415,7 +416,7 @@ impl SessionStore {
             tiles.check_integrity()?;return self.publish_packed(metadata,roots,&programs,cancelled).await;
         }
         for blob in capture.retained_tiles().await_blobs().await? {if blob.compressed.needs_preparation() {blob.read_compressed().await?;}}
-        let draft=super::session::SessionDraft::capture(capture,metadata,bound.saturating_sub(GENERATION_ENVELOPE_BYTES),cancelled)?;
+        let draft=super::session::SessionDraft::capture(capture,metadata,bound.saturating_sub(GENERATION_ENVELOPE_BYTES),node_bound.saturating_sub(GENERATION_ENVELOPE_NODES),cancelled)?;
         let mut inputs=draft.inventory.entries.values().map(|entry|StoreInput::entry(entry,cancelled)).collect::<Result<Vec<_>,_>>()?;
         for opaque in &draft.opaque {inputs.push(StoreInput::opaque(opaque.clone())?);}
         let order=draft.spatial_order();
@@ -452,7 +453,7 @@ impl SessionStore {
     async fn publish_packed(&mut self,metadata:Vec<u8>,roots:GenerationRoots,programs:&super::TrustedPrograms,cancelled:&AtomicBool)->Result<PortableId,String> {
         check_cancelled(cancelled)?;self.validate_layout().await?;self.refresh_head().await?;
         if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
-        if metadata.len() as u64>ProjectLimits::default().metadata_bytes {return Err("Packed recovery metadata exceeds admission limit".into());}
+        super::admit_json(&metadata,ProjectLimits::default().metadata_bytes.min(usize::MAX as u64) as usize).map_err(|error|error.to_string())?;
         let mut reservation=super::storage_budget::reserve(&*self._owner.io,metadata.len() as u64+head::SLOT_BYTES as u64).await?;
         let generation=PortableId::random();
         let created=io::create(&*self._owner.io,&format!("generations/{generation}.json"),&metadata,cancelled).await;
@@ -1065,18 +1066,26 @@ impl StoreResources {
         }
         let objects=metadata["objects"].as_array().ok_or("Missing stored session objects")?;
         let index_chunks=metadata["index_chunks"].as_array();
+        let selections=metadata.get("selections").and_then(serde_json::Value::as_array);
         let mut seen_objects=vec![false;objects.len()];
         let mut seen_chunks=vec![false;index_chunks.map_or(0,Vec::len)];
+        let mut seen_selections=vec![false;selections.map_or(0,Vec::len)];
         let mut accepted=BTreeSet::new();
-        type CollectedState=(BTreeSet<PortableId>,Vec<usize>,Vec<usize>);
-        let collect_new=|state:&serde_json::Value,extra:&[Option<&serde_json::Value>],accepted:&BTreeSet<PortableId>,seen_objects:&mut [bool],seen_chunks:&mut [bool]|->Result<CollectedState,super::session::OpenFailure> {
-            let (mut out,mut stack,mut new_objs,mut new_chunks)=(BTreeSet::new(),Vec::new(),Vec::new(),Vec::new());
+        type CollectedState=(BTreeSet<PortableId>,Vec<usize>,Vec<usize>,Vec<usize>);
+        let collect_new=|state:&serde_json::Value,extra:&[Option<&serde_json::Value>],accepted:&BTreeSet<PortableId>,seen_objects:&mut [bool],seen_chunks:&mut [bool],seen_selections:&mut [bool]|->Result<CollectedState,super::session::OpenFailure> {
+            let (mut out,mut stack,mut new_objs,mut new_chunks,mut new_sels)=(BTreeSet::new(),Vec::new(),Vec::new(),Vec::new(),Vec::new());
             let mut add=|value:&serde_json::Value|->Result<(),super::session::OpenFailure> {
                 for id in super::references(value,limit)? {if loadable.contains_key(&id) && !accepted.contains(&id) && out.insert(id) {stack.push(id);}}
                 Ok(())
             };
             for value in extra.iter().flatten() {add(value)?;}
-            if let Some(sel)=state.get("working").and_then(|w|w.get("selection")).filter(|v|!v.is_null()) {add(sel)?;}
+            if let Some((index,sel))=super::session::state_selection(state,selections.map(Vec::as_slice)) {
+                match index {
+                    Some(si) if seen_selections[si]=>{}
+                    Some(si)=>{seen_selections[si]=true;new_sels.push(si);add(sel)?;}
+                    None=>add(sel)?,
+                }
+            }
             for i in state["objects"].as_array().into_iter().flatten().filter_map(|v|v.as_u64()).map(|n|n as usize) {
                 if i>=objects.len() || seen_objects[i] {continue;}
                 seen_objects[i]=true;new_objs.push(i);
@@ -1091,25 +1100,25 @@ impl StoreResources {
             while let Some(id)=stack.pop() {
                 for &r in res_refs.get(&id).into_iter().flatten() {if loadable.contains_key(&r) && !accepted.contains(&r) && out.insert(r) {stack.push(r);}}
             }
-            Ok((out,new_objs,new_chunks))
+            Ok((out,new_objs,new_chunks,new_sels))
         };
-        let (cur_needed,_,_)=collect_new(&metadata["current"],&[metadata.get("artwork_metadata"),metadata.get("metadata_profiles")],&accepted,&mut seen_objects,&mut seen_chunks)?;
+        let (cur_needed,_,_,_)=collect_new(&metadata["current"],&[metadata.get("artwork_metadata"),metadata.get("metadata_profiles")],&accepted,&mut seen_objects,&mut seen_chunks,&mut seen_selections)?;
         accepted.extend(cur_needed);
         let mut accepted_bytes=accepted.iter().try_fold(0u64,|acc,id|acc.checked_add(loadable[id])).ok_or("Stored resource size overflow")?;
         let admission=budget.admit_import(accepted_bytes).ok_or(super::session::OpenFailure::MemoryBudgetExceeded)?;
         admission.covering(cancelled).await.map_err(super::values::DecodeError::from)?;
         for list in ["undo","redo"] {
             for state in metadata[list].as_array().into_iter().flatten() {
-                let (needed,new_objs,new_chunks)=collect_new(state,&[],&accepted,&mut seen_objects,&mut seen_chunks)?;
+                let (needed,new_objs,new_chunks,new_sels)=collect_new(state,&[],&accepted,&mut seen_objects,&mut seen_chunks,&mut seen_selections)?;
                 let delta=needed.iter().try_fold(0u64,|acc,id|acc.checked_add(loadable[id])).ok_or("Stored resource size overflow")?;
                 if delta==0 {continue;}
-                let rollback=|so:&mut [bool],sc:&mut [bool]| {for i in new_objs {so[i]=false;} for ci in new_chunks {sc[ci]=false;}};
-                let Some(next)=accepted_bytes.checked_add(delta) else {rollback(&mut seen_objects,&mut seen_chunks);break;};
-                if !admission.resize(next) {rollback(&mut seen_objects,&mut seen_chunks);break;}
+                let rollback=|so:&mut [bool],sc:&mut [bool],ss:&mut [bool]| {for i in new_objs {so[i]=false;} for ci in new_chunks {sc[ci]=false;} for si in new_sels {ss[si]=false;}};
+                let Some(next)=accepted_bytes.checked_add(delta) else {rollback(&mut seen_objects,&mut seen_chunks,&mut seen_selections);break;};
+                if !admission.resize(next) {rollback(&mut seen_objects,&mut seen_chunks,&mut seen_selections);break;}
                 match admission.covering(cancelled).await {
                     Ok(())=>{accepted.extend(needed);accepted_bytes=next;}
                     Err(crate::CoverageFailure::Cancelled)=>return Err(super::values::DecodeError::from(crate::CoverageFailure::Cancelled).into()),
-                    Err(crate::CoverageFailure::Refused)=>{let _=admission.resize(accepted_bytes);rollback(&mut seen_objects,&mut seen_chunks);break;}
+                    Err(crate::CoverageFailure::Refused)=>{let _=admission.resize(accepted_bytes);rollback(&mut seen_objects,&mut seen_chunks,&mut seen_selections);break;}
                 }
             }
         }

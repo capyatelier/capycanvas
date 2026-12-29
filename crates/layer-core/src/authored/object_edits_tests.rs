@@ -39,7 +39,7 @@ fn object_selection_is_derived_from_selected_occurrences_and_saved_as_layers() {
     let mut doc=fixture::document([64,64],&["Paint"]);let a=layer(&mut doc,"A",None,translate(0.,0.),0);let b=layer(&mut doc,"B",None,translate(0.,0.),1);
     let mut working=doc.working.clone();working.occurrence=Some(a);working.layer_selection=[a,b].into();doc.apply(Edit::Working(working)).unwrap();
     let handles=[doc.scene().object_handle(a).unwrap(),doc.scene().object_handle(b).unwrap()].into();assert_eq!(doc.selected_objects(),handles);
-    let mut inventory=crate::package::resources::ResourceInventory::default();let record=crate::package::session::WorkingRecord::capture(&doc.working,&mut inventory).unwrap();let json=serde_json::to_value(record).unwrap();assert!(json.get("objects").is_none());
+    let mut inventory=crate::package::resources::ResourceInventory::default();let record=crate::package::session::WorkingRecord::capture(&doc.working,&mut inventory,&mut Vec::new(),&mut std::collections::BTreeMap::new(),&mut crate::JsonSize::default()).unwrap();let json=serde_json::to_value(record).unwrap();assert!(json.get("objects").is_none());
     let object=doc.scene().object_handle(b).unwrap();doc.apply(doc.set_image_objects_interpolation_edit(&[object].into(),ImageInterpolation::Nearest).unwrap()).unwrap();assert_eq!(doc.scene().object(object).unwrap().interpolation,ImageInterpolation::Nearest);
     assert!(doc.set_image_object_affines_edit(&[(object,Affine64([1.,2.,2.,4.,0.,0.]))]).is_err());fixture::occurrence_mut(&mut doc,"B").locked=true;assert!(doc.set_image_object_affines_edit(&[(object,translate(1.,1.))]).is_err());
 }

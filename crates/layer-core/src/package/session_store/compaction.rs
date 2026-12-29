@@ -233,6 +233,7 @@ impl SessionStore {
                 }
                 packed.extents.remove(&copy.source);packed.extents.insert(copy.target,copy.extent);
                 let bytes=serde_json::to_vec(&packed).map_err(|error|error.to_string())?;
+                super::super::admit_json(&bytes,ProjectLimits::default().metadata_bytes.min(usize::MAX as u64) as usize).map_err(|error|error.to_string())?;
                 let replacement=Generation::new(PortableId::random(),&bytes);generations.insert(generation.id,replacement.clone());remapped.push((generation,replacement,bytes));
             }
         }

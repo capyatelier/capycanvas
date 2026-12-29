@@ -1,10 +1,10 @@
 {
   "history": [
-    "8a7b728356ff725656b5c10b8d5c4db886e3efe030d55bd7509d5220d1aee4d7",
-    "e4fb3db92bac8490c21d74536b39d07600f97f157c024063c0204855562e608b",
-    "a6e15868d2daa93d58038c5edb5d4705a7583dc35b6e637dd179a7457bc0eea8",
-    "c93642fa2f9cd900cc1791986f823e71c8052e0889d23edcbb376b067230dc75",
-    "4923ed48e4ad368fd60a5131b9c8ae9b807f5eb297be64500be600102c850a25"
+    "e7a556406e0f234bd52436d47e64913dc8a2230ba1c2f94659b2575d4c54608b",
+    "902e5324dde7ca160f8d259c9f3ad5baf85d5c9b75e29ff94db7f98d6420098a",
+    "2a835220ec57cbda26297f1ac7699dacf03b9463c244c3436b940cb6d1264747",
+    "c70a6d72da378d205a0665ac7022aaaa713fb9e9c7e41d0ae9e11ce8b32c43f2",
+    "050a51baf2b1be659c2e38e95549c5bf5d9dfcf3c7bfd8ad8d00ec83bbcdc4c7"
   ],
   "metadata": {
     "metadata": {
@@ -59,28 +59,7 @@
             2
           ],
           "occurrence": 0,
-          "selection": {
-            "shape": {
-              "pixels": {
-                "bounds": [
-                  0,
-                  0,
-                  9,
-                  2
-                ],
-                "chunks": [
-                  {
-                    "ref": "7460b006ac514692b755a6dd33437061"
-                  }
-                ],
-                "depth": "u4",
-                "extent": [
-                  9,
-                  2
-                ]
-              }
-            }
-          },
+          "selection": 0,
           "selection_overlays": {
             "properties": {
               "0": {
@@ -695,28 +674,7 @@
               2
             ],
             "occurrence": 0,
-            "selection": {
-              "shape": {
-                "pixels": {
-                  "bounds": [
-                    0,
-                    0,
-                    9,
-                    2
-                  ],
-                  "chunks": [
-                    {
-                      "ref": "7460b006ac514692b755a6dd33437061"
-                    }
-                  ],
-                  "depth": "u4",
-                  "extent": [
-                    9,
-                    2
-                  ]
-                }
-              }
-            },
+            "selection": 0,
             "selection_overlays": {
               "properties": {
                 "0": {
@@ -996,6 +954,30 @@
       "root": {
         "ref": "05d723c40f5e4b10803c12ae3ebc8f80"
       },
+      "selections": [
+        {
+          "shape": {
+            "pixels": {
+              "bounds": [
+                0,
+                0,
+                9,
+                2
+              ],
+              "chunks": [
+                {
+                  "ref": "7460b006ac514692b755a6dd33437061"
+                }
+              ],
+              "depth": "u4",
+              "extent": [
+                9,
+                2
+              ]
+            }
+          }
+        }
+      ],
       "undo": [
         {
           "checkpoint": 1,
@@ -1029,28 +1011,7 @@
               2
             ],
             "occurrence": 0,
-            "selection": {
-              "shape": {
-                "pixels": {
-                  "bounds": [
-                    0,
-                    0,
-                    9,
-                    2
-                  ],
-                  "chunks": [
-                    {
-                      "ref": "7460b006ac514692b755a6dd33437061"
-                    }
-                  ],
-                  "depth": "u4",
-                  "extent": [
-                    9,
-                    2
-                  ]
-                }
-              }
-            },
+            "selection": 0,
             "selection_overlays": {
               "properties": {
                 "0": {
@@ -1115,28 +1076,7 @@
               2
             ],
             "occurrence": 0,
-            "selection": {
-              "shape": {
-                "pixels": {
-                  "bounds": [
-                    0,
-                    0,
-                    9,
-                    2
-                  ],
-                  "chunks": [
-                    {
-                      "ref": "7460b006ac514692b755a6dd33437061"
-                    }
-                  ],
-                  "depth": "u4",
-                  "extent": [
-                    9,
-                    2
-                  ]
-                }
-              }
-            },
+            "selection": 0,
             "selection_overlays": {
               "properties": {
                 "0": {

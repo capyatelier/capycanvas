@@ -1,78 +1,104 @@
 use crate::authored::PortableId;
 use serde::{Deserializer, de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor}};
 use serde_json::{Map, Number, Value};
-use std::{cell::Cell, collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt};
 use super::values::{DecodeError, DecodeResult};
 
 pub const MAX_JSON_DEPTH: usize = 128;
 pub const MAX_JSON_NODES: usize = 4_194_304;
 const NODE_LIMIT: &str = "Package JSON exceeds the node limit";
 
-struct Unique<'a>(&'a Cell<usize>);
-impl Unique<'_> {
-    fn node<E: Error>(&self) -> Result<(), E> {
-        let count = self.0.get() + 1;
-        if count > MAX_JSON_NODES { return Err(E::custom(NODE_LIMIT)); }
-        self.0.set(count);
-        Ok(())
+pub(crate) struct JsonScan {
+    pub(crate) bytes: usize,
+    pub(crate) values: usize,
+    depth: usize,
+    pub(crate) max_depth: usize,
+    quoted: bool,
+    escaped: bool,
+    after_open: bool,
+}
+impl Default for JsonScan {
+    fn default() -> Self {
+        Self { bytes: 0, values: 1, depth: 0, max_depth: 0, quoted: false, escaped: false, after_open: false }
     }
 }
-impl<'de> DeserializeSeed<'de> for Unique<'_> {
+impl JsonScan {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        for &byte in bytes {
+            if self.quoted {
+                if self.escaped { self.escaped = false; } else if byte == b'\\' { self.escaped = true; } else if byte == b'"' { self.quoted = false; }
+                continue;
+            }
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') { continue; }
+            match byte {
+                b']' | b'}' => { self.depth = self.depth.saturating_sub(1); self.after_open = false; }
+                b',' => { self.values = self.values.saturating_add(1); self.after_open = false; }
+                b'[' | b'{' => {
+                    if self.after_open { self.values = self.values.saturating_add(1); }
+                    self.depth += 1; self.max_depth = self.max_depth.max(self.depth); self.after_open = true;
+                }
+                b'"' => {
+                    if self.after_open { self.values = self.values.saturating_add(1); self.after_open = false; }
+                    self.quoted = true;
+                }
+                _ => if self.after_open { self.values = self.values.saturating_add(1); self.after_open = false; },
+            }
+        }
+    }
+}
+impl std::io::Write for JsonScan {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.feed(bytes); Ok(bytes.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+struct Unique;
+impl<'de> DeserializeSeed<'de> for Unique {
     type Value = Value;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> { deserializer.deserialize_any(self) }
 }
-impl<'de> Visitor<'de> for Unique<'_> {
+impl<'de> Visitor<'de> for Unique {
     type Value = Value;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("JSON without duplicate keys") }
-    fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> { self.node()?; Ok(Value::Bool(v)) }
-    fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> { self.node()?; Ok(Value::Number(v.into())) }
-    fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> { self.node()?; Ok(Value::Number(v.into())) }
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) }
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
     fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
-        self.node()?;
         Number::from_f64(v).map(Value::Number).ok_or_else(|| E::custom("Non-finite JSON number"))
     }
-    fn visit_str<E: Error>(self, v: &str) -> Result<Value, E> { self.node()?; Ok(Value::String(v.into())) }
-    fn visit_string<E: Error>(self, v: String) -> Result<Value, E> { self.node()?; Ok(Value::String(v)) }
-    fn visit_unit<E: Error>(self) -> Result<Value, E> { self.node()?; Ok(Value::Null) }
+    fn visit_str<E: Error>(self, v: &str) -> Result<Value, E> { Ok(Value::String(v.into())) }
+    fn visit_string<E: Error>(self, v: String) -> Result<Value, E> { Ok(Value::String(v)) }
+    fn visit_unit<E: Error>(self) -> Result<Value, E> { Ok(Value::Null) }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        self.node()?;
         let mut values = Vec::new();
-        while let Some(value) = seq.next_element_seed(Unique(self.0))? { values.push(value); }
+        while let Some(value) = seq.next_element_seed(Unique)? { values.push(value); }
         Ok(Value::Array(values))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        self.node()?;
         let mut values = Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if values.contains_key(&key) { return Err(A::Error::custom("Duplicate JSON key")); }
-            let value = map.next_value_seed(Unique(self.0))?;
+            let value = map.next_value_seed(Unique)?;
             values.insert(key, value);
         }
         Ok(Value::Object(values))
     }
 }
 
-pub fn parse_json(bytes: &[u8], limit: usize) -> DecodeResult<Value> {
+pub fn admit_json(bytes: &[u8], limit: usize) -> DecodeResult<()> {
     if bytes.len() > limit { return Err(DecodeError::Unsupported("Package metadata exceeds limit".into())); }
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for byte in bytes {
-        if quoted {
-            if escaped { escaped = false; } else if *byte == b'\\' { escaped = true; } else if *byte == b'"' { quoted = false; }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'[' | b'{' => { depth += 1; if depth >= MAX_JSON_DEPTH { return Err(DecodeError::Unsupported("Package JSON depth exceeds limit".into())); } },
-                b']' | b'}' => depth = depth.saturating_sub(1),
-                _ => {},
-            }
-        }
-    }
-    let nodes = Cell::new(0);
+    let mut scan = JsonScan::default();
+    scan.feed(bytes);
+    if scan.max_depth >= MAX_JSON_DEPTH { return Err(DecodeError::Unsupported("Package JSON depth exceeds limit".into())); }
+    if scan.values > MAX_JSON_NODES { return Err(DecodeError::Unsupported(NODE_LIMIT.into())); }
+    Ok(())
+}
+
+pub fn parse_json(bytes: &[u8], limit: usize) -> DecodeResult<Value> {
+    admit_json(bytes, limit)?;
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let parsed = Unique(&nodes).deserialize(&mut deserializer).and_then(|value| deserializer.end().map(|()| value));
-    parsed.map_err(|error| if nodes.get() >= MAX_JSON_NODES && error.to_string().starts_with(NODE_LIMIT) {
-        DecodeError::Unsupported(NODE_LIMIT.into())
-    } else { DecodeError::Invalid(error.to_string()) })
+    Unique.deserialize(&mut deserializer).and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|error| DecodeError::Invalid(error.to_string()))
 }
 
 pub fn references(value: &Value, limit: usize) -> DecodeResult<Vec<PortableId>> {

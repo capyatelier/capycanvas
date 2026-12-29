@@ -316,7 +316,7 @@
         let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
         let directory=Directory::new();let cancel=AtomicBool::new(false);
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
-        let generation=store.checkpoint_within(&capture,json!({}).into(),bound,&cancel).wait().unwrap();
+        let generation=store.checkpoint_within(&capture,json!({}).into(),bound,super::super::json::MAX_JSON_NODES,&cancel).wait().unwrap();
         assert!(fs::metadata(store.generation_path(generation)).unwrap().len()<=bound);
         drop(store);
         let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
@@ -609,7 +609,7 @@
         let bytes = store.generation_metadata(&store.head.as_ref().unwrap().current, ProjectLimits::default().metadata_bytes).wait().unwrap();
         let stored = StoredGeneration::parse(&bytes, ProjectLimits::default()).unwrap_or_else(|e| panic!("{}", e.message()));
         let locations = stored.locations.unwrap();
-        let mut spatial=super::super::session::SessionDraft::capture(&prepared.editor,prepared.metadata.clone(),u64::MAX,&cancel).unwrap().spatial_order().into_iter().map(|(id,(_,y,x))|(id,[x,y])).collect::<Vec<_>>();spatial.sort_by_key(|(_,coordinate)|[coordinate[1],coordinate[0]]);
+        let mut spatial=super::super::session::SessionDraft::capture(&prepared.editor,prepared.metadata.clone(),u64::MAX,usize::MAX,&cancel).unwrap().spatial_order().into_iter().map(|(id,(_,y,x))|(id,[x,y])).collect::<Vec<_>>();spatial.sort_by_key(|(_,coordinate)|[coordinate[1],coordinate[0]]);
         assert_eq!(spatial.len(), 2_000);
         assert!(spatial.windows(2).all(|pair| locations[&pair[0].0].offset < locations[&pair[1].0].offset));
         let pack = resource_owner(&store, tile_resource(&prepared).payload.resource_id(), tile_resource(&prepared).bytes);
@@ -1683,4 +1683,157 @@
         assert!(error.contains("cancelled"),"{error}");
         assert_eq!(store.generation(),Some(first_gen));
         assert!(Arc::ptr_eq(&store.index[&id].location,&old_location));
+    }
+
+    fn contour_selection(points:usize,offset:f32)->crate::Selection {
+        let step=std::f32::consts::TAU/points as f32;
+        let ring=(0..points).map(|i|{let a=i as f32*step;crate::Point {x:128.+offset+100.*a.cos(),y:128.+100.*a.sin()}}).collect();
+        crate::Selection::polygon(ring).unwrap()
+    }
+    fn tile_revision(marker:u32)->RasterRevision {
+        let descriptor=RasterPlane::Color.descriptor(Default::default());
+        let mut pixels=vec![(marker & 0xff) as u8;256*256*4];
+        pixels[..4].copy_from_slice(&marker.to_le_bytes());
+        let tile=RasterTile::backed(TileBlob::encode(descriptor,&pixels).unwrap());
+        RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},tile)].into(),..Default::default()})
+    }
+    fn tile_tag(editor:&Editor)->[u8;4] {
+        let target=editor.document().working.target.unwrap();
+        let bytes=editor.document().scene().raster(target).unwrap().wait_data().unwrap().tiles[&TileKey {plane:RasterPlane::Color,coordinate:[0,0]}].wait_backing().unwrap().decode_on_worker().unwrap();
+        bytes[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn large_contour_selection_history_reopens_with_exact_pictures_and_selections() {
+        let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"ink".into(),paper:"paper".into()});
+        let target=document.working.target.unwrap();
+        *document.target_raster_mut(target).unwrap()=tile_revision(0);
+        document.working.selection=Some(contour_selection(8192,0.));
+        let mut original=Editor::new(document);
+        for step in 1..=256u32 {
+            original.perform(crate::Edit::SetRaster {target,revision:tile_revision(step)}).unwrap();
+        }
+        for _ in 0..4 {assert!(original.undo().unwrap());}
+        let capture=original.capture_session(original.capture(1,Default::default()).unwrap()).unwrap();
+        let directory=Directory::new();let cancel=AtomicBool::new(false);
+        let mut store=SessionStore::open(&directory.0).wait().unwrap();
+        let generation=store.checkpoint(&capture,json!({}).into(),&cancel).wait().unwrap();
+        let packed:serde_json::Value=serde_json::from_slice(&fs::read(store.generation_path(generation)).unwrap()).unwrap();
+        assert_eq!(packed["session"]["selections"].as_array().map(Vec::len),Some(1));
+        drop(store);
+        let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
+        let shared=match &restored.document().working.selection.as_ref().unwrap().shape {
+            crate::SelectionShape::Contours(contours)=>contours.clone(),
+            _=>panic!("expected contour selection"),
+        };
+        let check=|restored:&Editor,original:&Editor| {
+            assert_eq!(tile_tag(restored),tile_tag(original));
+            assert_eq!(restored.document().working.selection,original.document().working.selection);
+            let crate::SelectionShape::Contours(contours)=&restored.document().working.selection.as_ref().unwrap().shape else {panic!("expected contour selection")};
+            assert!(contours.same_owner(&shared));
+        };
+        check(&restored,&original);
+        while original.undo().unwrap() {assert!(restored.undo().unwrap());check(&restored,&original);}
+        assert!(!restored.undo().unwrap());
+        while original.redo().unwrap() {assert!(restored.redo().unwrap());check(&restored,&original);}
+        assert!(!restored.redo().unwrap());
+    }
+
+    #[test]
+    fn inline_selection_copies_open_unchanged() {
+        let cancel=AtomicBool::new(false);
+        let fixture=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.0.15/session");
+        let released_dir=Directory::new();copy_fixture(&fixture,&released_dir.0);
+        let mut store=SessionStore::open(&released_dir.0).wait().unwrap();
+        let mut released=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
+        let expected_selection=released.document().working.selection.clone().unwrap();
+        assert!(matches!(expected_selection.shape,crate::SelectionShape::Pixels(_)));
+        let mut steps=0;
+        while released.undo().unwrap() {assert_eq!(released.document().working.selection.as_ref(),Some(&expected_selection));steps+=1;}
+        assert_eq!(steps,2);
+        let mut redos=0;
+        while released.redo().unwrap() {assert_eq!(released.document().working.selection.as_ref(),Some(&expected_selection));redos+=1;}
+        assert_eq!(redos,3);
+
+        let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"ink".into(),paper:"paper".into()});
+        let target=document.working.target.unwrap();
+        *document.target_raster_mut(target).unwrap()=tile_revision(1);
+        let selection=contour_selection(32,0.);
+        document.working.selection=Some(selection.clone());
+        let mut original=Editor::new(document);
+        original.perform(crate::Edit::SetRaster {target,revision:tile_revision(2)}).unwrap();
+        original.perform(crate::Edit::SetRaster {target,revision:tile_revision(3)}).unwrap();
+        original.undo().unwrap();
+        let capture=original.capture_session(original.capture(1,Default::default()).unwrap()).unwrap();
+        let saved=SavedSession::new(&capture,json!({}),&cancel).unwrap();
+        let mut value:serde_json::Value=serde_json::from_slice(saved.metadata()).unwrap();
+        let inline=super::super::selection_records::encode_selection(&selection,&mut super::super::resources::ResourceInventory::default()).unwrap();
+        value.as_object_mut().unwrap().remove("selections");
+        value["current"]["working"]["selection"]=inline.clone();
+        for list in ["undo","redo"] {
+            for state in value[list].as_array_mut().unwrap() {state["working"]["selection"]=inline.clone();}
+        }
+        let mut restored=saved.load_metadata(value).unwrap().editor;
+        assert_eq!(tile_tag(&restored),tile_tag(&original));
+        assert_eq!(restored.document().working.selection,original.document().working.selection);
+        assert!(restored.undo().unwrap() && original.undo().unwrap());
+        assert_eq!(tile_tag(&restored),tile_tag(&original));
+        assert_eq!(restored.document().working.selection,original.document().working.selection);
+        for _ in 0..2 {
+            assert!(restored.redo().unwrap() && original.redo().unwrap());
+            assert_eq!(tile_tag(&restored),tile_tag(&original));
+            assert_eq!(restored.document().working.selection,original.document().working.selection);
+        }
+    }
+
+    #[test]
+    fn distinct_selections_past_node_limit_keep_redo_and_newest_undo() {
+        let node_bound=GENERATION_ENVELOPE_NODES+8_000;
+        let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"ink".into(),paper:"paper".into()});
+        document.working.selection=Some(contour_selection(256,0.));
+        let mut original=Editor::new(document);
+        for step in 1..=20u32 {
+            let mut working=original.document().working.clone();
+            working.selection=Some(contour_selection(256,step as f32*0.25));
+            original.perform(crate::Edit::Working(working)).unwrap();
+        }
+        for _ in 0..3 {assert!(original.undo().unwrap());}
+        let capture=original.capture_session(original.capture(1,Default::default()).unwrap()).unwrap();
+        let directory=Directory::new();let cancel=AtomicBool::new(false);
+        let mut store=SessionStore::open(&directory.0).wait().unwrap();
+        let generation=store.checkpoint_within(&capture,json!({}).into(),ProjectLimits::default().metadata_bytes,node_bound,&cancel).wait().unwrap();
+        assert!(crate::json_bytes_metrics(&fs::read(store.generation_path(generation)).unwrap()).nodes<=node_bound);
+        drop(store);
+        let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
+        assert_eq!(restored.document().working.selection,original.document().working.selection);
+        let mut kept=0;
+        while restored.can_undo() {
+            assert!(restored.undo().unwrap() && original.undo().unwrap());
+            assert_eq!(restored.document().working.selection,original.document().working.selection);
+            kept+=1;
+        }
+        assert!(kept>0 && original.can_undo());
+        for _ in 0..kept+3 {
+            assert!(restored.redo().unwrap() && original.redo().unwrap());
+            assert_eq!(restored.document().working.selection,original.document().working.selection);
+        }
+        assert!(!restored.can_redo() && !original.can_redo());
+    }
+
+    #[test]
+    fn metadata_over_node_limit_is_not_published_and_keeps_previous_copy() {
+        let directory=Directory::new();let cancel=AtomicBool::new(false);
+        let mut store=SessionStore::open(&directory.0).wait().unwrap();
+        let first=capture(11);
+        let head_id=checkpoint(&mut store,&first,&cancel).unwrap();
+        let head_before=read_head(&directory.0).unwrap();
+        let oversized=SessionMetadata::from(serde_json::Value::Array(vec![json!(0);super::super::json::MAX_JSON_NODES]));
+        let error=store.checkpoint(&capture(29).editor,oversized,&cancel).wait().unwrap_err();
+        assert!(error.contains("node limit"),"{error}");
+        assert_eq!(store.generation(),Some(head_id));
+        assert_eq!(count(&directory.0.join("generations")),1);
+        assert_eq!(read_head(&directory.0).unwrap(),head_before);
+        drop(store);
+        let mut reopened=SessionStore::open(&directory.0).wait().unwrap();
+        assert_eq!(marker(&mut reopened),11);
     }

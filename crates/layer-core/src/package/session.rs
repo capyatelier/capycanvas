@@ -91,21 +91,34 @@ impl Editor {
 fn active(cancel:&AtomicBool)->Result<(),String> {if cancel.load(Ordering::Relaxed) {Err("Session operation cancelled".into())}else{Ok(())}}
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(untagged)]
+enum WorkingSelection {Index(usize),Inline(Value)}
+#[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkingRecord {
-    pub(crate) generation:u64, selection:Option<Value>, selection_overlays:crate::authored::SelectionOverlays,
+    pub(crate) generation:u64, selection:Option<WorkingSelection>, selection_overlays:crate::authored::SelectionOverlays,
     layer_selection:BTreeSet<OccurrenceHandle>,layer_anchor:Option<OccurrenceHandle>,solo_visibility:Option<BTreeMap<OccurrenceHandle,bool>>,
     occurrence:Option<OccurrenceHandle>,target:Option<SourceTarget>,inspect_mask:Option<OccurrenceHandle>,view_origin:[i64;2],
 }
 impl WorkingRecord {
-    pub(crate) fn capture(working:&WorkingState,resources:&mut ResourceInventory)->Result<Self,String> {
+    pub(crate) fn capture(working:&WorkingState,resources:&mut ResourceInventory,selections:&mut Vec<Value>,versions:&mut BTreeMap<Vec<u8>,usize>,size:&mut crate::JsonSize)->Result<Self,String> {
         let WorkingState {generation,selection,selection_overlays,layer_selection,layer_anchor,solo_visibility,occurrence,target,inspect_mask,view_origin,vector_items:_}=working;
-        Ok(Self {generation:*generation,selection:selection.as_ref().map(|s|selection_records::encode_selection(s,resources)).transpose()?,
+        let selection=selection.as_ref().map(|s| {
+            let encoded=selection_records::encode_selection(s,resources)?;
+            let key=serde_json::to_vec(&encoded).map_err(|e|e.to_string())?;
+            let index=if let Some(&index)=versions.get(&key) {index}else {
+                let index=selections.len();
+                size.add_item(crate::json_bytes_metrics(&key));
+                versions.insert(key,index);selections.push(encoded);index
+            };
+            Ok::<_,String>(WorkingSelection::Index(index))
+        }).transpose()?;
+        Ok(Self {generation:*generation,selection,
             selection_overlays:selection_overlays.clone(),layer_selection:layer_selection.clone(),layer_anchor:*layer_anchor,solo_visibility:solo_visibility.clone(),occurrence:*occurrence,target:*target,inspect_mask:*inspect_mask,view_origin:*view_origin})
     }
-    pub(crate) fn decode(&self,reader:&mut ResourceReader<'_>)->Result<WorkingState,String> {
-        Ok(WorkingState {generation:self.generation,selection:self.selection.as_ref().map(|s|selection_records::decode_selection(s,reader)).transpose().map_err(|e|e.to_string())?,
-            selection_overlays:self.selection_overlays.clone(),layer_selection:self.layer_selection.clone(),layer_anchor:self.layer_anchor,solo_visibility:self.solo_visibility.clone(),occurrence:self.occurrence,target:self.target,inspect_mask:self.inspect_mask,view_origin:self.view_origin,vector_items:None})
+    fn with_selection(&self,selection:Option<crate::Selection>)->WorkingState {
+        WorkingState {generation:self.generation,selection,
+            selection_overlays:self.selection_overlays.clone(),layer_selection:self.layer_selection.clone(),layer_anchor:self.layer_anchor,solo_visibility:self.solo_visibility.clone(),occurrence:self.occurrence,target:self.target,inspect_mask:self.inspect_mask,view_origin:self.view_origin,vector_items:None}
     }
 }
 const INDEX_CHUNK:usize=64;
@@ -173,13 +186,21 @@ struct StateRecord {objects:Vec<usize>,outputs:Vec<Value>,working:WorkingRecord,
 struct SessionRecord<R=Vec<Value>> {
     format:String,version:u32,checkpoint:CaptureCheckpoint,next_checkpoint:u64,next_stroke_id:u64,
     layout:TransferLayout,root:Value,default_output:Value,artwork_metadata:Option<Value>,
-    metadata:Value,metadata_profiles:Vec<Value>,objects:Vec<ObjectVersion>,#[serde(alias="tile_chunks")] index_chunks:Vec<Vec<Value>>,resources:R,extension_records:BTreeMap<PortableId,Value>,extension_resources:Vec<PortableId>,current:StateRecord,undo:Vec<StateRecord>,redo:Vec<StateRecord>,
+    metadata:Value,metadata_profiles:Vec<Value>,objects:Vec<ObjectVersion>,#[serde(alias="tile_chunks")] index_chunks:Vec<Vec<Value>>,#[serde(default,skip_serializing_if="Vec::is_empty")] selections:Vec<Value>,resources:R,extension_records:BTreeMap<PortableId,Value>,extension_resources:Vec<PortableId>,current:StateRecord,undo:Vec<StateRecord>,redo:Vec<StateRecord>,
 }
 impl<R> SessionRecord<R> {
     fn with_resources<T>(self,resources:T)->SessionRecord<T> {
-        let Self {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,resources:_,extension_records,extension_resources,current,undo,redo}=self;
-        SessionRecord {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,resources,extension_records,extension_resources,current,undo,redo}
+        let Self {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,selections,resources:_,extension_records,extension_resources,current,undo,redo}=self;
+        SessionRecord {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,selections,resources,extension_records,extension_resources,current,undo,redo}
     }
+}
+pub(crate) fn state_selection<'a>(state:&'a Value,selections:Option<&'a [Value]>)->Option<(Option<usize>,&'a Value)> {
+    let selection=state.get("working")?.get("selection")?;
+    if selection.is_null() {return None;}
+    if let Some(index)=selection.as_u64().and_then(|n|usize::try_from(n).ok()) {
+        return selections.and_then(|table|table.get(index)).map(|value|(Some(index),value));
+    }
+    Some((None,selection))
 }
 #[cfg(test)]
 thread_local! {
@@ -207,6 +228,13 @@ fn state_reader<'a>(
 }
 
 impl SessionRecord {
+    fn selection<'a>(&'a self,state:&'a StateRecord)->Result<Option<&'a Value>,String> {
+        match &state.working.selection {
+            None=>Ok(None),
+            Some(WorkingSelection::Index(index))=>self.selections.get(*index).map(Some).ok_or_else(||"Unknown session selection".into()),
+            Some(WorkingSelection::Inline(value))=>Ok(Some(value)),
+        }
+    }
     fn manifest(&self,state:&StateRecord,directory:&Directory,limits:ProjectLimits)->Result<Manifest,OpenFailure> {
         #[cfg(test)]
         STATE_MANIFEST_BUILDS.with(|count| count.set(count.get() + 1));
@@ -220,7 +248,7 @@ impl SessionRecord {
         let resources=self.resources.iter().map(|value|Ok((value["id"].as_str().ok_or("Missing session resource identity")?.parse::<PortableId>().map_err(str::to_string)?,value))).collect::<Result<BTreeMap<_,_>,String>>()?;
         let mut needed=std::collections::BTreeSet::new();
         let mut pending=super::references(&Value::Array(objects.clone()),ManifestLimits::default().traversal_nodes)?;
-        if let Some(selection)=&state.working.selection {pending.extend(super::references(selection,ManifestLimits::default().traversal_nodes)?);}
+        if let Some(selection)=self.selection(state)? {pending.extend(super::references(selection,ManifestLimits::default().traversal_nodes)?);}
         if let Some(metadata)=&self.artwork_metadata {pending.extend(super::references(metadata,ManifestLimits::default().traversal_nodes)?);}
         for profile in &self.metadata_profiles {pending.extend(super::references(profile,ManifestLimits::default().traversal_nodes)?);}
         while let Some(id)=pending.pop() {
@@ -239,7 +267,7 @@ impl SessionRecord {
 }
 
 #[derive(Default)]
-struct StateEncoder {inventory:ResourceInventory,records:Vec<ObjectVersion>,versions:BTreeMap<Vec<u8>,usize>,index_chunks:Vec<Vec<Value>>,index_versions:BTreeMap<Vec<u8>,usize>,bytes:usize}
+struct StateEncoder {inventory:ResourceInventory,records:Vec<ObjectVersion>,versions:BTreeMap<Vec<u8>,usize>,index_chunks:Vec<Vec<Value>>,index_versions:BTreeMap<Vec<u8>,usize>,selections:Vec<Value>,selection_versions:BTreeMap<Vec<u8>,usize>,size:crate::JsonSize}
 impl StateEncoder {
     fn capture(&mut self,document:&Document,checkpoint:u64,cancel:&AtomicBool)->Result<StateRecord,String> {
             active(cancel)?;let art=&document.artwork;
@@ -249,12 +277,13 @@ impl StateEncoder {
             for record in objects {
                 let chunks=self.index_chunks.len();
                 let object=ObjectVersion::capture(record,&mut self.index_chunks,&mut self.index_versions)?;
-                self.bytes+=self.index_chunks[chunks..].iter().map(|chunk|crate::json_len(chunk)+1).sum::<usize>();
+                for chunk in &self.index_chunks[chunks..] {self.size.add_item(crate::json_metrics(chunk));}
                 let key=serde_json::to_vec(&object).map_err(|e|e.to_string())?;
-                let index=if let Some(index)=self.versions.get(&key) {*index}else {let index=self.records.len();self.bytes+=key.len()+1;self.versions.insert(key,index);self.records.push(object);index};
+                let index=if let Some(index)=self.versions.get(&key) {*index}else {let index=self.records.len();self.size.add_item(crate::json_bytes_metrics(&key));self.versions.insert(key,index);self.records.push(object);index};
                 indices.push(index);
             }
-            Ok(StateRecord {objects:indices,outputs:art.outputs.iter().map(|(_,id,_)|resources::reference(id)).collect(),working:WorkingRecord::capture(&document.working,&mut self.inventory)?,checkpoint})
+            let working=WorkingRecord::capture(&document.working,&mut self.inventory,&mut self.selections,&mut self.selection_versions,&mut self.size)?;
+            Ok(StateRecord {objects:indices,outputs:art.outputs.iter().map(|(_,id,_)|resources::reference(id)).collect(),working,checkpoint})
     }
 }
 #[derive(Clone,Debug)]
@@ -280,21 +309,21 @@ pub(crate) struct SessionDraft {
     pub(crate) trusted_programs:super::TrustedPrograms,
 }
 impl SessionDraft {
-    pub(crate) fn capture(capture:&EditorCapture,metadata:SessionMetadata,bound:u64,cancel:&AtomicBool)->Result<Self,String> {
+    pub(crate) fn capture(capture:&EditorCapture,metadata:SessionMetadata,bound:u64,node_bound:usize,cancel:&AtomicBool)->Result<Self,String> {
         let (current,undo,redo)=capture.documents(cancel)?;
         let mut history:Vec<_>=undo.iter().map(|state|(false,state)).chain(redo.iter().map(|state|(true,state))).collect();
-        let (mut draft,mut fitted)=Self::encode(capture,&current,&history,&metadata,bound,cancel)?;
+        let (mut draft,mut fitted)=Self::encode(capture,&current,&history,&metadata,bound,node_bound,cancel)?;
         if fitted<history.len() {
             if redo.is_empty() {history.truncate(fitted);}else {history.sort_by_key(|(redo,_)|!redo);}
             loop {
-                (draft,fitted)=Self::encode(capture,&current,&history,&metadata,bound,cancel)?;
+                (draft,fitted)=Self::encode(capture,&current,&history,&metadata,bound,node_bound,cancel)?;
                 if fitted==history.len() {break;}
                 history.truncate(fitted);
             }
         }
         Ok(draft)
     }
-    fn encode(capture:&EditorCapture,current:&Document,history:&[(bool,&(Document,u64))],metadata:&SessionMetadata,bound:u64,cancel:&AtomicBool)->Result<(Self,usize),String> {
+    fn encode(capture:&EditorCapture,current:&Document,history:&[(bool,&(Document,u64))],metadata:&SessionMetadata,bound:u64,node_bound:usize,cancel:&AtomicBool)->Result<(Self,usize),String> {
         let mut encoder=StateEncoder::default();encoder.inventory.private=true;
         let current_state=encoder.capture(current,capture.artwork.checkpoint.edit_checkpoint,cancel)?;
         let metadata_profiles=metadata.encode_profiles(&mut encoder.inventory)?;
@@ -308,18 +337,21 @@ impl SessionDraft {
         let mut record=SessionRecord {format:"capy.session".into(),version:1,checkpoint:capture.artwork.checkpoint,next_checkpoint:capture.next_checkpoint,next_stroke_id:current.next_stroke_id,
             layout:TransferLayout::capture(art),root:resources::reference(art.compositions.id(art.root).ok_or("Missing session root")?),
             default_output:resources::reference(art.outputs.id(art.default_output).ok_or("Missing session output")?),
-            artwork_metadata:(!artwork_metadata.is_empty()).then_some(Value::Object(artwork_metadata)),metadata:metadata.value.clone(),metadata_profiles,objects:Vec::new(),index_chunks:Vec::new(),resources:Vec::new(),
+            artwork_metadata:(!artwork_metadata.is_empty()).then_some(Value::Object(artwork_metadata)),metadata:metadata.value.clone(),metadata_profiles,objects:Vec::new(),index_chunks:Vec::new(),selections:Vec::new(),resources:Vec::new(),
             extension_records:art.extensions.records.clone(),extension_resources:art.extensions.resources.keys().copied().collect(),current:current_state,undo:Vec::new(),redo:Vec::new()};
-        let mut record_bytes=crate::json_len(&record)+opaque.iter().map(|resource|crate::json_len(&resource.record(json!({"pack":format!("packs/{}.bin",resource.id),"offset":u64::MAX.to_string()})))+1).sum::<usize>();
+        let mut record_size=crate::json_metrics(&record);
+        for resource in &opaque {record_size.add_item(crate::json_metrics(&resource.record(json!({"pack":format!("packs/{}.bin",resource.id),"offset":u64::MAX.to_string()}))));}
         let mut fitted=0;
         for (redo,(document,checkpoint)) in history {
-            let state=encoder.capture(document,*checkpoint,cancel)?;record_bytes+=crate::json_len(&state)+1;
-            if (record_bytes+encoder.bytes+encoder.inventory.stored_bytes) as u64>bound {break;}
+            let state=encoder.capture(document,*checkpoint,cancel)?;
+            record_size.add_item(crate::json_metrics(&state));
+            let total=record_size.saturating_add(encoder.size).saturating_add(encoder.inventory.stored);
+            if total.bytes as u64>bound || total.nodes>node_bound {break;}
             if *redo {record.redo.push(state);}else {record.undo.push(state);}
             fitted+=1;
         }
         let opaque:Vec<_>=encoder.inventory.with_opaque(current.artwork.extensions.resources.values().cloned())?.into_iter().filter(|r|!encoder.inventory.entries.contains_key(&r.id)).collect();
-        let StateEncoder {inventory,records,index_chunks,..}=encoder;record.objects=records;record.index_chunks=index_chunks;
+        let StateEncoder {inventory,records,index_chunks,selections,..}=encoder;record.objects=records;record.index_chunks=index_chunks;record.selections=selections;
         Ok((Self {record,inventory,opaque,trusted_programs:capture.trusted_programs()?},fitted))
     }
     pub(crate) fn spatial_order(&self)->BTreeMap<PortableId,(usize,u32,u32)> {
@@ -471,9 +503,15 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     }
     if used_chunks.len()!=record.index_chunks.len() || used_chunks.iter().any(|index|*index>=record.index_chunks.len()) {return Err("Unindexed session chunks".into());}
     for chunk in &record.index_chunks {references.extend(super::references(&Value::Array(chunk.clone()),ManifestLimits::default().traversal_nodes)?);}
+    let mut used_selections=std::collections::BTreeSet::new();
     for state in std::iter::once(&record.current).chain(&record.undo).chain(&record.redo) {
-        if let Some(selection)=&state.working.selection {references.extend(super::references(selection,ManifestLimits::default().traversal_nodes)?);}
+        if let Some(WorkingSelection::Index(index))=state.working.selection {
+            if index>=record.selections.len() {return Err("Unindexed session selections".into());}
+            if !used_selections.insert(index) {continue;}
+        }
+        if let Some(selection)=record.selection(state)? {references.extend(super::references(selection,ManifestLimits::default().traversal_nodes)?);}
     }
+    if used_selections.len()!=record.selections.len() {return Err("Unindexed session selections".into());}
     if let Some(metadata)=&record.artwork_metadata {references.extend(super::references(metadata,ManifestLimits::default().traversal_nodes)?);}
     for profile in &record.metadata_profiles {references.extend(super::references(profile,ManifestLimits::default().traversal_nodes)?);}
     let mut pending=needed.iter().copied().collect::<Vec<_>>();
@@ -558,6 +596,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     }
     let extensions=Arc::new(extensions);
     let mut cache=resources::ResourceCache::default();let mut documents=Vec::new();let mut owners=vec![None;record.objects.len()];let mut profiles=Vec::new();
+    let mut decoded_selections:Vec<Option<crate::Selection>>=vec![None;record.selections.len()];
     let mut resource_limits=limits;resource_limits.raster_bytes=resource_limits.raster_bytes.saturating_add(limits.asset_bytes).saturating_add(crate::history_budget::byte_budget(&budget) as u64);
     let layout_objects: BTreeSet<PortableId> = layout.object_ids().iter().copied().collect();
     let probe_state = |state: &StateRecord, candidates: &[PortableId]| -> Result<BTreeSet<PortableId>, OpenFailure> {
@@ -573,7 +612,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
             Err(err) => Err(err.into()),
         }
     };
-    let decode_state = |state: &StateRecord, is_current: bool, layout: &super::transfer::TransferLayout, cache: &mut resources::ResourceCache, profiles: &mut Vec<crate::color::ColorProfile>, documents: &[Document], owners: &[Option<usize>]| -> Result<Document, OpenFailure> {
+    let decode_state = |state: &StateRecord, is_current: bool, layout: &super::transfer::TransferLayout, cache: &mut resources::ResourceCache, profiles: &mut Vec<crate::color::ColorProfile>, documents: &[Document], owners: &[Option<usize>], decoded_selections: &mut [Option<crate::Selection>]| -> Result<Document, OpenFailure> {
         active(cancel)?;
         let manifest = record.manifest(state, &directory, limits)?;
         let mut reader = state_reader(&manifest, &resource_pack, cancel, resource_limits, &budget, store, programs);
@@ -612,7 +651,18 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
             artwork.extensions = extensions.clone();
             intern_artwork(&mut artwork, state, &record.objects, documents, owners)?;
             let mut document = Document::from_artwork(artwork).map_err(|e| e.to_string())?;
-            document.working = state.working.decode(&mut reader)?;
+            let selection = match &state.working.selection {
+                Some(WorkingSelection::Index(index)) => Some(match &decoded_selections[*index] {
+                    Some(selection) => selection.clone(),
+                    None => {
+                        let selection = selection_records::decode_selection(record.selection(state)?.unwrap(), &mut reader).map_err(|e| e.to_string())?;
+                        decoded_selections[*index] = Some(selection.clone());
+                        selection
+                    }
+                }),
+                _ => record.selection(state)?.map(|s| selection_records::decode_selection(s, &mut reader)).transpose().map_err(|e| e.to_string())?,
+            };
+            document.working = state.working.with_selection(selection);
             let working = document.working.clone();
             document.repair_working().map_err(|e| e.to_string())?;
             if working != document.working { return Err("Invalid session editing target".into()); }
@@ -648,14 +698,15 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
         }
     }
     layout.promote_vectors(&cur_promoted);
-    let current_doc = match decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners) {
+    let current_doc = match decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections) {
         Ok(doc) => doc,
         Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) if !cur_promoted.is_empty() => {
             cache = resources::ResourceCache::default();
+            decoded_selections.fill(None);
             if let (Some(a), Some(r)) = (store.and_then(|s| s.admission.as_ref()), base_reserved) { let _ = a.resize(r); }
             profiles.clear();
             layout = base_layout;
-            decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners)?
+            decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections)?
         }
         Err(err) => return Err(err),
     };
@@ -663,7 +714,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     let mut kept = [0usize; 2];
     for (slot, states) in [&record.undo, &record.redo].into_iter().enumerate() {
         for state in states {
-            match decode_state(state, false, &layout, &mut cache, &mut profiles, &documents, &owners) {
+            match decode_state(state, false, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections) {
                 Ok(doc) => { push_doc(state, doc, &mut documents, &mut owners); kept[slot] += 1; }
                 Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) => break,
                 Err(err) => return Err(err),
@@ -794,10 +845,13 @@ mod tests {
         let mut original=editor();rename(&mut original,"changed");let prepared=prepared(&original);
         let test=|value:Value|prepared.load_metadata(value).is_err();
         let original:Value=serde_json::from_slice(prepared.metadata()).unwrap();
+        assert!(original.get("selections").is_none());
         let mut value=original.clone();value["format"]=json!("old.session");assert!(test(value));
         let mut value=original.clone();value["next_checkpoint"]=json!(0);assert!(test(value));
         let mut value=original.clone();value["current"]["objects"][0]=json!(usize::MAX);assert!(test(value));
         let mut value=original.clone();value["current"]["working"]["occurrence"]=json!(u32::MAX);assert!(test(value));
+        let mut value=original.clone();value["current"]["working"]["selection"]=json!(0);assert!(test(value));
+        let mut value=original.clone();value["selections"]=json!([{"shape":{"contours":[]}}]);assert!(test(value));
         let mut value=original.clone();value["undo"][0]["checkpoint"]=value["next_checkpoint"].clone();assert!(test(value));
         let mut value=original.clone();value["undo"][0]["checkpoint"]=value["current"]["checkpoint"].clone();assert!(test(value));
         let mut value=original.clone();value["unexpected"]=json!(true);assert!(test(value));

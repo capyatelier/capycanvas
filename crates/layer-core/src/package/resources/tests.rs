@@ -114,9 +114,9 @@ fn tile_inventory() -> (ResourceInventory,[Value;2]) {
 #[test]
 fn reinserting_a_tile_keeps_its_entry_and_conflicting_contents_still_fail() {
     let blob=tile(7);let mut inventory=ResourceInventory::default();
-    let reference=inventory.tile(blob.clone()).unwrap();let stored=inventory.stored_bytes;
+    let reference=inventory.tile(blob.clone()).unwrap();let stored=inventory.stored;
     assert_eq!(inventory.tile(blob.clone()).unwrap(),reference);
-    assert_eq!(inventory.stored_bytes,stored);assert_eq!(inventory.entries.len(),1);
+    assert_eq!(inventory.stored,stored);assert_eq!(inventory.entries.len(),1);
     assert!(matches!(&inventory.entries[&blob.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&blob)));
     let same=TileBlob::from_compressed_with_id(blob.resource_id(),blob.descriptor,blob.content_digest().unwrap(),blob.memory_compressed().unwrap().unwrap()).unwrap();
     assert_eq!(inventory.tile(Arc::new(same)).unwrap(),reference);

@@ -357,3 +357,55 @@ fn package_copy_admits_a_full_chunk_of_known_compressed_tiles() {
     store.copy_package_ready(&mut copy,&cancel,||false).wait().unwrap();
     assert!(copy.complete());assert_eq!(store.index.len(),64);
 }
+
+#[test]
+fn pixel_selection_history_survives_compaction_cold_open_and_shares_selection() {
+    let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+    let target=document.working.target.unwrap();
+    let tile_revision=|marker:u32| {
+        let descriptor=RasterPlane::Color.descriptor(Default::default());
+        let mut pixels=vec![(marker & 0xff) as u8;256*256*4];
+        pixels[..4].copy_from_slice(&marker.to_le_bytes());
+        RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},RasterTile::backed(TileBlob::encode(descriptor,&pixels).unwrap()))].into(),..Default::default()})
+    };
+    let tile_tag=|editor:&Editor| {
+        let bytes=editor.document().scene().raster(target).unwrap().wait_data().unwrap().tiles[&TileKey {plane:RasterPlane::Color,coordinate:[0,0]}].wait_backing().unwrap().decode_on_worker().unwrap();
+        let tag:[u8;4]=bytes[..4].try_into().unwrap();tag
+    };
+    *document.target_raster_mut(target).unwrap()=tile_revision(0);
+    let words=(0..8*64).map(|i|0x1234_0000|(i as u32 & 0x4321)).collect::<Vec<_>>();
+    let selection=crate::Selection::pixels(Arc::new(crate::SelectionPixels::new([64,64],[0,0,64,64],words).unwrap()));
+    document.working.selection=Some(selection);
+    let mut original=Editor::new(document);
+    for step in 1..=256u32 {
+        original.perform(crate::Edit::SetRaster {target,revision:tile_revision(step)}).unwrap();
+    }
+    for _ in 0..4 {assert!(original.undo().unwrap());}
+    let capture=original.capture_session(original.capture(1,Default::default()).unwrap()).unwrap();
+    let directory=Directory::new();let cancel=AtomicBool::new(false);
+    let mut store=open_store(&directory.0).wait().unwrap();
+    let generation=store.checkpoint(&capture,serde_json::json!({}).into(),&cancel).wait().unwrap();
+    let packed:serde_json::Value=serde_json::from_slice(&fs::read(store.generation_path(generation)).unwrap()).unwrap();
+    assert_eq!(packed["session"]["selections"].as_array().map(Vec::len),Some(1));
+    let old=sparse_dead_tail(&mut store);
+    assert!(!finish(&mut store).is_empty());
+    assert!(!store.pack_path(old).exists());
+    drop(store);
+    let mut reopened=open_store(&directory.0).wait().unwrap();
+    let mut restored=reopened.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
+    let shared=match &restored.document().working.selection.as_ref().unwrap().shape {
+        crate::SelectionShape::Pixels(pixels)=>pixels.clone(),
+        _=>panic!("expected pixel selection"),
+    };
+    let check=|restored:&Editor,original:&Editor| {
+        assert_eq!(tile_tag(restored),tile_tag(original));
+        assert_eq!(restored.document().working.selection,original.document().working.selection);
+        let crate::SelectionShape::Pixels(pixels)=&restored.document().working.selection.as_ref().unwrap().shape else {panic!("expected pixel selection")};
+        assert!(Arc::ptr_eq(pixels,&shared));
+    };
+    check(&restored,&original);
+    while original.undo().unwrap() {assert!(restored.undo().unwrap());check(&restored,&original);}
+    assert!(!restored.undo().unwrap());
+    while original.redo().unwrap() {assert!(restored.redo().unwrap());check(&restored,&original);}
+    assert!(!restored.redo().unwrap());
+}
