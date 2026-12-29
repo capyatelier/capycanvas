@@ -251,12 +251,14 @@ impl CanvasSizeDraft {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    pub(super) fn refresh_size_localization(&mut self) {
+    pub(super) fn refresh_dialog_localization(&mut self) {
         let document = self.engine.document();
         let limits = layer_core::ProjectLimits::default();
         let localization = &self.state.localization;
         if let Some(draft) = &mut self.canvas_size { draft.set_localization(document, limits, localization); }
         if let Some(draft) = &mut self.image_size { draft.set_localization(document, limits, localization); }
+        if let Some(draft) = &mut self.frequency_separation { draft.set_localization(localization); }
+        if let Some(draft) = &mut self.selection_masks.refine { draft.set_localization(localization); }
     }
 
     /// Why no geometry command can change the canvas right now.

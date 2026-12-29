@@ -83,6 +83,29 @@ mod selection_refine_checks {
     }
 
     #[test]
+    fn an_open_refinement_follows_the_language_and_keeps_its_value() {
+        for (kind, english, german) in [
+            (RefineKind::Grow, ["Grow Selection", "Grow by"], ["Auswahl vergrößern", "Vergrößern um"]),
+            (RefineKind::Shrink, ["Shrink Selection", "Shrink by"], ["Auswahl verkleinern", "Verkleinern um"]),
+            (RefineKind::Feather, ["Feather Selection", "Feather radius"], ["Auswahlkante weichzeichnen", "Radius der weichen Kante"]),
+            (RefineKind::Border, ["Border Selection", "Border width"], ["Auswahlrand", "Randbreite"]),
+            (RefineKind::Smooth, ["Smooth Selection", "Smooth radius"], ["Auswahl glätten", "Glättungsradius"]),
+        ] {
+            let mut s = session(Platform::Gtk);
+            select(&mut s, rectangle());
+            invoke(&mut s, kind.command());
+            let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
+            selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: 7. });
+            let open = s.state.layer_tools.selection_resize.clone().unwrap();
+            assert_eq!([open.title.as_ref(), open.label.as_ref()], english);
+            assert!(s.set_localization(Localizer::shared(UiLanguage::German)));
+            let view = s.state.layer_tools.selection_resize.clone().unwrap();
+            assert_eq!([view.title.as_ref(), view.label.as_ref()], german);
+            assert_eq!((view.id, view.radius), (open.id, 7.));
+        }
+    }
+
+    #[test]
     fn each_refinement_previews_then_amends_one_step_that_cancel_withdraws() {
         for kind in RefineKind::ALL {
             let mut s = session(Platform::Gtk);
@@ -91,7 +114,6 @@ mod selection_refine_checks {
             invoke(&mut s, kind.command());
             let view = s.state.layer_tools.selection_resize.clone().expect("the dialog opens");
             assert_eq!((view.kind, view.radius), (kind, 5.));
-            assert!(!view.label.is_empty() && view.label != "Distance", "{kind:?} names its value");
             assert_eq!(view.numeric.max as f32, match kind {
                 RefineKind::Feather => 100.,
                 RefineKind::Smooth => 64.,

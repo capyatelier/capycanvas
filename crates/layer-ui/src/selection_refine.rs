@@ -38,23 +38,17 @@ impl RefineKind {
     pub(super) fn of_command(command: CommandId) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.command() == command)
     }
-    fn title(self) -> &'static str {
-        match self {
-            Self::Grow => "Grow Selection",
-            Self::Shrink => "Shrink Selection",
-            Self::Feather => "Feather Selection",
-            Self::Border => "Border Selection",
-            Self::Smooth => "Smooth Selection",
-        }
+    fn title(self, l: &Localizer) -> Arc<str> {
+        self.command().localized_label(l).trim_end_matches('…').into()
     }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Grow => "Grow by",
-            Self::Shrink => "Shrink by",
-            Self::Feather => "Feather radius",
-            Self::Border => "Border width",
-            Self::Smooth => "Smooth radius",
-        }
+    fn label(self, l: &Localizer) -> Arc<str> {
+        l.text(match self {
+            Self::Grow => MessageId::COMMANDS_SELECTION_GROW_BY,
+            Self::Shrink => MessageId::COMMANDS_SELECTION_SHRINK_BY,
+            Self::Feather => MessageId::TOOL_CONTROL_SELECTION_TOOLS_FEATHER_RADIUS,
+            Self::Border => MessageId::COMMANDS_SELECTION_BORDER_WIDTH,
+            Self::Smooth => MessageId::COMMANDS_SELECTION_SMOOTH_RADIUS,
+        })
     }
     fn numeric(self) -> NumericControl {
         match self {
@@ -87,9 +81,9 @@ pub struct SelectionRefineView {
     pub id: u32,
     pub dialog: crate::DialogIntent,
     pub kind: RefineKind,
-    pub title: &'static str,
+    pub title: Arc<str>,
     /// The value's name, such as "Feather radius".
-    pub label: &'static str,
+    pub label: Arc<str>,
     pub radius: f32,
     pub numeric: NumericControl,
 }
@@ -118,6 +112,10 @@ pub(super) struct RefineDraft {
     changed_ns: Option<u64>,
 }
 impl RefineDraft {
+    pub(super) fn set_localization(&mut self, l: &Localizer) {
+        self.view.title = self.view.kind.title(l);
+        self.view.label = self.view.kind.label(l);
+    }
     pub(super) fn view(&self) -> Option<SelectionRefineView> {
         (!self.applying).then(|| self.view.clone())
     }
@@ -185,8 +183,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 id: crate::next_dialog_id(),
                 dialog: crate::DialogIntent::canvas_panel(true),
                 kind,
-                title: kind.title(),
-                label: kind.label(),
+                title: kind.title(&self.state.localization),
+                label: kind.label(&self.state.localization),
                 radius: 5.,
                 numeric: kind.numeric(),
             },
@@ -215,9 +213,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn set_refine_radius(&mut self, radius: f32) -> Result<(), String> {
         let draft = self.selection_masks.refine.as_mut().filter(|d| !d.applying).ok_or("No selection adjustment is open")?;
-        draft.view.numeric.validate(radius, draft.view.label).map_err(|reason| reason.message(&self.state.localization))?;
+        draft.view.numeric.validate(radius, draft.view.label.clone()).map_err(|reason| reason.message(&self.state.localization))?;
         if draft.view.kind != RefineKind::Feather && radius.fract() != 0. {
-            return Err(NumericError::WholePixels { label: draft.view.label.into() }.message(&self.state.localization));
+            return Err(NumericError::WholePixels { label: draft.view.label.clone().into() }.message(&self.state.localization));
         }
         if draft.view.radius != radius {
             draft.view.radius = radius;
@@ -364,7 +362,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if shown {
                 self.show_refine_preview()?;
             }
-            self.notify("The selection changed, so its refinement was closed");
+            self.raise_message_notice(MessageId::COMMANDS_SELECTION_ADJUSTMENT_CLOSED);
             return Ok(());
         }
         let changed = *draft.changed_ns.get_or_insert(now_ns);

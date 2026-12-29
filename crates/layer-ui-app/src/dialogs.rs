@@ -909,8 +909,8 @@ impl<'a> OpenDialog<'a> {
                 let title = if view.sheet.is_some() && view.form.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.form.copy.edit };
                 (view.form.editor.dialog, title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, None, color_editor_form(view, display, fields, copied))
             }
-            Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
-            Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
+            Self::Refine(view) => (view.dialog, &*view.title, [0.0; 2], None, preview_form(fields, &view.label, &view.numeric, view.radius)),
+            Self::Separation(view) => (view.dialog, &*view.title, [0.0; 2], None, preview_form(fields, &view.label, &view.numeric, view.radius)),
             Self::ImportPrompt(prompt) => import_prompt_form(prompt),
             Self::Source(view) => (view.dialog, &*view.title, [0.0; 2], None, source_form(view)),
             Self::ColorChange(view) => (view.dialog, &*view.title, [0.0; 2], None, color_change_form(view)),

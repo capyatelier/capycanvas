@@ -776,7 +776,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || cut.target != document.working.target
             || cut.working != document.working
         {
-            self.notify("The drawing changed while cutting, so the pixels were copied but not erased");
+            self.raise_message_notice(MessageId::COMMANDS_CUT_DRAWING_CHANGED);
         } else if cut.paths {
             if let Err(error) = self.delete_selected_vector_items() { self.notify(error); }
         } else if !cut.pixels.is_empty() {

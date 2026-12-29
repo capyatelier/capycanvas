@@ -23,8 +23,8 @@ pub enum FrequencySeparationAction {
 pub struct FrequencySeparationView {
     pub id: u32,
     pub dialog: crate::DialogIntent,
-    pub title: &'static str,
-    pub label: &'static str,
+    pub title: std::sync::Arc<str>,
+    pub label: std::sync::Arc<str>,
     pub radius: f32,
     pub numeric: NumericControl,
 }
@@ -34,6 +34,16 @@ pub(super) struct SeparationDraft {
     revision: u64,
     filters: SeparationFilters,
     pub(super) view: FrequencySeparationView,
+}
+
+impl SeparationDraft {
+    pub(super) fn set_localization(&mut self, l: &Localizer) {
+        [self.view.title, self.view.label] = separation_copy(l);
+    }
+}
+
+fn separation_copy(l: &Localizer) -> [std::sync::Arc<str>; 2] {
+    [MessageId::RESOURCES_LAYER_FREQUENCY_SEPARATION, MessageId::RESOURCES_PARAMETER_HIGH_PASS_SIGMA].map(|id| l.text(id))
 }
 
 fn refusal_text(refusal: RetouchLayerRefusal, l: &Localizer) -> std::sync::Arc<str> {
@@ -121,13 +131,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let numeric = effects::number_control(parameter).ok_or("High Pass has no radius")?;
         let radius = DEFAULT_RADIUS.clamp(numeric.min as f32, numeric.max as f32);
         let filters = SeparationFilters::new(&self.effect_catalog, radius)?;
+        let [title, label] = separation_copy(self.localization());
         let doc = self.engine.document();
         let (target, revision) = (doc.working.occurrence.ok_or("Select a paint layer first")?, doc.revision);
         self.frequency_separation = Some(SeparationDraft {
             target,
             revision,
             filters,
-            view: FrequencySeparationView { id: crate::next_dialog_id(), dialog: crate::DialogIntent::canvas_panel(true), title: "Frequency Separation", label: "Radius", radius, numeric },
+            view: FrequencySeparationView { id: crate::next_dialog_id(), dialog: crate::DialogIntent::canvas_panel(true), title, label, radius, numeric },
         });
         self.show_separation()?;
         if self.phone_layout().is_some() {
@@ -145,7 +156,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             FrequencySeparationAction::Radius { radius } => {
                 let draft = self.frequency_separation.as_mut().ok_or("Frequency Separation is not open")?;
-                draft.view.numeric.validate(radius, draft.view.label).map_err(|reason| reason.message(&self.state.localization))?;
+                draft.view.numeric.validate(radius, draft.view.label.clone()).map_err(|reason| reason.message(&self.state.localization))?;
                 if draft.view.radius != radius {
                     draft.filters = SeparationFilters::new(&self.effect_catalog, radius)?;
                     draft.view.radius = radius;
@@ -175,7 +186,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return 0;
         }
         self.close_frequency_separation();
-        self.notify("The drawing changed, so Frequency Separation was closed");
+        self.raise_message_notice(MessageId::COMMANDS_FREQUENCY_SEPARATION_CLOSED);
         regions::DOCUMENT | regions::BRUSH | regions::COMMANDS
     }
 

@@ -813,6 +813,15 @@ commands-apply-or-cancel-refine-edge-first = Terapkan atau batalkan Perbaiki Tep
 commands-refine-edge-first = Buka Perbaiki Tepi terlebih dahulu
 commands-refine-edge-fringe-layer = Hapus Sisa Warna Tepi memerlukan satu lapisan gambar atau cat yang terlihat dan tidak dikunci
 commands-refine-edge-picture-changed = Perbaiki Tepi ditutup karena lapisan atau seleksi berubah
+commands-selection-grow-by = Perluas sebesar
+commands-selection-shrink-by = Perkecil sebesar
+commands-selection-border-width = Lebar bingkai
+commands-selection-smooth-radius = Radius penghalusan
+commands-selection-adjustment-closed = Seleksi berubah, jadi penyesuaiannya ditutup
+commands-frequency-separation-closed = Gambar berubah, jadi Pemisahan Frekuensi ditutup
+commands-cut-drawing-changed = Gambar berubah saat memotong, jadi piksel disalin tetapi tidak dihapus
+commands-selection-mask-tools = Pilih kuas kering, Penghapus, Isi, Gradasi, atau Tangan untuk mengedit mask seleksi
+commands-tonal-no-visible-pixels = Tidak ada piksel yang terlihat di area yang dipilih
 
 commands-nothing-to-redo = Tidak ada yang dapat diulangi
 

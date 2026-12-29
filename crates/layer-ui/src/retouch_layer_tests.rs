@@ -92,7 +92,7 @@ mod retouch_layer_checks {
         assert!(previewed(&mut s, 2).is_none());
         invoke(&mut s, CommandId::FrequencySeparation);
         let view = s.state.layer_tools.frequency_separation.clone().expect("the dialog opens");
-        assert_eq!((view.title, view.label, view.radius, view.numeric.unit.as_str()), ("Frequency Separation", "Radius", 4., "px"));
+        assert_eq!((view.title.as_ref(), view.label.as_ref(), view.radius, view.numeric.unit.as_str()), ("Frequency Separation", "Radius", 4., "px"));
         let (preview, handle) = previewed(&mut s, 3).expect("the blur shows on the canvas");
         let effect = preview.view().effect(handle).unwrap();
         assert_eq!((effect.program.id.as_ref(), effect.value("sigma")), ("gaussian_blur", Some(&layer_core::EffectValue::Number(4.))));
@@ -195,6 +195,21 @@ mod retouch_layer_checks {
         assert!(s.state.layer_tools.frequency_separation.is_none());
         assert_eq!(s.state.notice.as_ref().unwrap().text, "The drawing changed, so Frequency Separation was closed");
         assert!(previewed(&mut s, 4).is_none());
+    }
+    #[test]
+    fn an_open_frequency_separation_follows_the_language_and_keeps_its_value() {
+        let mut s = perceptual();
+        invoke(&mut s, CommandId::FrequencySeparation);
+        separation(&mut s, FrequencySeparationAction::Radius { radius: 9.5 }).unwrap();
+        let open = s.state.layer_tools.frequency_separation.clone().unwrap();
+        assert!(s.set_localization(Localizer::shared(UiLanguage::Japanese)));
+        let view = s.state.layer_tools.frequency_separation.clone().unwrap();
+        assert_eq!((view.title.as_ref(), view.label.as_ref()), ("周波数分離", "半径"));
+        assert_eq!((view.id, view.radius), (open.id, 9.5));
+        let photo = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Visibility { id: occurrence_token(photo), value: false } }).unwrap();
+        s.frame(2, 2).unwrap();
+        assert_eq!(s.state.notice.as_ref().unwrap().text, "描画が変わったため、「周波数分離」を閉じました。");
     }
     #[test]
     fn retouch_names_are_generated_at_creation_and_reopening_preserves_literal_renames() {

@@ -274,7 +274,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.queue_tonal(None)?;
             } else {
                 self.cancel_tonal();
-                self.notify("No visible pixels in the sampled region");
+                self.raise_message_notice(MessageId::COMMANDS_TONAL_NO_VISIBLE_PIXELS);
             }
         } else {
             let selection = Selection::pixels(result.pixels);

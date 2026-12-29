@@ -664,7 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.panel_copy.clear();
         *self.customization_copy.get_mut() = CustomizationCopy::default();
         self.refresh_document_file_localization();
-        self.refresh_size_localization();
+        self.refresh_dialog_localization();
         self.refresh_new_drawing();
         self.refresh_pressure_calibration();
         self.refresh_tilt_calibration();
@@ -6760,7 +6760,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.selection_masks.target().is_some() && !self.tonal_active()
             && !matches!(self.layer_interaction.tool, LayerCanvasTool::Hand | LayerCanvasTool::Zoom | LayerCanvasTool::RotateView | LayerCanvasTool::Region { fill: true, .. } | LayerCanvasTool::Gradient { .. }) {
             self.retire_paint_contact_if_held(&event);
-            if event.phase == PenPhase::Down { self.notify("Choose a dry brush, eraser, fill, gradient, or Hand for selection mask editing"); }
+            if event.phase == PenPhase::Down { self.raise_message_notice(MessageId::COMMANDS_SELECTION_MASK_TOOLS); }
             return Ok(());
         }
         if self.layer_interaction.tool.region().is_some()
