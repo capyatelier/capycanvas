@@ -720,6 +720,7 @@ impl WgpuRasterizer {
     }
     fn trim_raster_to_grant(&mut self) {
         if self.raster_tiers.raster.used().saturating_sub(self.raster_buffers.transfer.used())<=self.memory.raster_grant() {return;}
+        self.stamp.swatch_cache = None;
         self.sync_raster_report();
         self.factory.memory_budget().flush_reports();
         if self.raster_tiers.raster.used().saturating_sub(self.raster_buffers.transfer.used())<=self.memory.raster_grant() {return;}

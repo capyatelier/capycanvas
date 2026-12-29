@@ -592,12 +592,13 @@ pub(crate) fn launching_session(platform: Platform) -> UiSession<Recorder> {
 pub(crate) struct StampRecorder {
     pub(crate) inner: Recorder,
     pub(crate) requests: Vec<(u64,layer_render::BrushStampRequest)>,
+    pub(crate) cancels: usize,
     pub(crate) reply: Option<Result<layer_render::ReadbackImage,layer_render::BackendError>>,
     pub(crate) accepts: bool,
     pub(crate) error: bool,
 }
 impl Default for StampRecorder {
-    fn default()->Self {Self{inner:Recorder::default(),requests:Vec::new(),reply:None,accepts:true,error:false}}
+    fn default()->Self {Self{inner:Recorder::default(),requests:Vec::new(),cancels:0,reply:None,accepts:true,error:false}}
 }
 impl StampRecorder {
     pub(crate) fn complete(&mut self,id:u64,value:u8)->*const u8 {
@@ -619,6 +620,7 @@ impl CanvasRenderer for StampRecorder {
         self.requests.push((id,request.clone()));Ok(self.accepts)
     }
     fn take_brush_stamp(&mut self)->Option<Result<layer_render::ReadbackImage,Self::Error>>{self.reply.take()}
+    fn cancel_brush_stamp(&mut self){self.cancels+=1;}
 }
 #[derive(Clone, Copy)]
 pub(crate) struct TestKey<'a>(pub(crate) &'a str, pub(crate) Option<&'a str>);

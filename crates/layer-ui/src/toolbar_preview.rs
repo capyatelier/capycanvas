@@ -766,6 +766,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let current = ready.is_some_and(|(_, _, _, stamp)|
             matches_key &&
             (known_request == Some(stamp.request_id) || delivered.as_ref().is_some_and(|d| d.request_id == stamp.request_id)));
+        if self.brush_stamps.flight.as_ref().is_some_and(|(_, o, k, _, g)| k.0 == key.0 && !progress_ok(*o, k, *g)) {
+            self.brush_stamps.flight = None;
+            self.renderer_mut().cancel_brush_stamp();
+        }
         if self.brush_stamps.flight.is_none() && !current {
             let (request, extent) = self.stamp_request_for(key.clone(), tool)?;
             let id = self.brush_stamps.next.wrapping_add(1);

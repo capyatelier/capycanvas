@@ -1102,7 +1102,7 @@ pub fn stamp_wet_work(
             area += u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
         }
         let next_cells = if area > 0 {
-            cells.saturating_add(wet_pickup_cells(style, n) + area + 16_384)
+            cells.saturating_add(stamp_wet_pickup_cells(style, n) + area + 16_384)
         } else {
             cells
         };
@@ -1252,16 +1252,16 @@ fn stamp_step_bounds(style: &DabStyle, second: Option<&DabStyle>, dab: &Dab, ext
 fn wet_load_cells(style: &DabStyle) -> u64 {
     const LOAD_CELLS: u64 = 64 * 64;
     let mix = style.wet_mix;
-    LOAD_CELLS * if mix.average > 0.0 { 4 } else if mix.blur > 0.0 { 3 } else { 1 }
+    LOAD_CELLS * if mix.average > 0.0 { 4 } else if mix.blur > 0.0 || mix.mix_as_one { 3 } else { 1 }
 }
 
-fn wet_pickup_cells(style: &DabStyle, n: u64) -> u64 {
+pub fn stamp_wet_pickup_cells(style: &DabStyle, n: u64) -> u64 {
     if n == 0 { 0 } else if style.wet_mix.mix_as_one { MIX_ONE_BATCH_BUDGET * style.copies() as u64 } else { n * wet_load_cells(style) }
 }
 
 fn wet_overhead(style: &DabStyle, n: u64, with_pickup: bool) -> u64 {
     if n == 0 { return 0; }
-    let pickup = if with_pickup { wet_pickup_cells(style, n) } else { 0 };
+    let pickup = if with_pickup { stamp_wet_pickup_cells(style, n) } else { 0 };
     pickup + 16_384
 }
 
@@ -2095,7 +2095,7 @@ impl BrushStampRequest {
         style: &DabStyle, bounds: layer_core::Rect, size: [u32; 2], shape_strength: Option<f32>, pad: bool,
     ) -> Option<usize> {
         if !pad && Self::ordered_swatch_eligible(style, bounds, size, shape_strength) { None }
-        else if pad && style.is_stamp() && !style.stamp_wet_mix() && shape_strength.is_none() { Some(MAX_PAD_STAMP_DABS) }
+        else if pad && style.is_stamp() && shape_strength.is_none() { Some(MAX_PAD_STAMP_DABS) }
         else { Some(MAX_BRUSH_PAD_DABS) }
     }
 
@@ -3125,6 +3125,7 @@ pub trait CanvasRenderer {
     }
     fn request_brush_stamp(&mut self, _id: u64, _request: &BrushStampRequest) -> Result<bool, Self::Error> { Ok(false) }
     fn take_brush_stamp(&mut self) -> Option<Result<ReadbackImage, Self::Error>> { None }
+    fn cancel_brush_stamp(&mut self) {}
     fn request_effect_analysis(&mut self, _query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> { Ok(false) }
     fn take_effect_analysis(&mut self) -> Option<Result<(), Self::Error>> { None }
     fn accept_effect_analysis(&mut self) -> Result<(), Self::Error> { Ok(()) }

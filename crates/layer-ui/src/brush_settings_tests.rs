@@ -6116,3 +6116,42 @@ fn a_pen_slider_only_the_editor_shows_keeps_its_name_and_value() {
         assert_eq!((&found.label, found.value), (&slider.label, slider.value), "{}", slider.id);
     }
 }
+
+#[test]
+fn pad_cancels_doomed_in_flight_strip_on_release_and_brush_switch() {
+    use crate::BrushSettingsAction;
+    let mut s = pad_session(DefaultBrushPreset::DryFlat);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    let drag = |s: &mut UiSession<StampRecorder>, phase, value, gesture_id| {
+        s.dispatch(UiAction::ToolSettingContact { id: "spacing".into(), phase, value: Some(value), gesture_id }).unwrap();
+    };
+    let _ = s.brush_pad_stamp(None).unwrap();
+    let base_id = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(base_id, 20);
+    let base = s.brush_pad_stamp(None).unwrap().unwrap();
+
+    drag(&mut s, ContactPhase::Down, 0.15, 42);
+    let _ = s.brush_pad_stamp(Some(base.request_id)).unwrap();
+    let stale_id = s.renderer_mut().requests.last().unwrap().0;
+    drag(&mut s, ContactPhase::Move, 0.30, 42);
+    let _ = s.brush_pad_stamp(Some(base.request_id)).unwrap();
+    assert_eq!(s.renderer_mut().cancels, 0);
+
+    drag(&mut s, ContactPhase::Up, 0.45, 42);
+    let _ = s.brush_pad_stamp(Some(base.request_id)).unwrap();
+    assert_eq!(s.renderer_mut().cancels, 1);
+    let final_id = s.renderer_mut().requests.last().unwrap().0;
+    assert_ne!(final_id, stale_id);
+    s.renderer_mut().complete(stale_id, 99);
+    let after_stale = s.brush_pad_stamp(Some(base.request_id)).unwrap().unwrap();
+    assert_eq!((after_stale.request_id, after_stale.pending), (base.request_id, true));
+    s.renderer_mut().complete(final_id, 210);
+    let exact = s.brush_pad_stamp(Some(base.request_id)).unwrap().unwrap();
+    assert_eq!((exact.request_id, exact.pending, exact.alpha[0]), (final_id, false, 210));
+
+    drag(&mut s, ContactPhase::Down, 0.20, 77);
+    let _ = s.brush_pad_stamp(Some(exact.request_id)).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Crosshatch as u32 }).unwrap();
+    let _ = s.brush_pad_stamp(None).unwrap();
+    assert_eq!(s.renderer_mut().cancels, 2);
+}

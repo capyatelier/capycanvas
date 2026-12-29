@@ -5486,6 +5486,34 @@ fn a_chunked_pad_strip_arrives_during_60hz_canvas_frames_without_making_frames_l
     assert!(frames >= 2 && elapsed < Duration::from_secs(1) && max_lat < period, "frames={frames} elapsed={elapsed:?} max_lat={max_lat:?}");
 }
 
+#[test]
+fn cancel_brush_stamp_replaces_in_flight_strip_with_new_request() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+    (brush.diameter, brush.spacing) = (120., 0.05);
+    let points: Vec<_> = (0..=40).map(|i| layer_core::StrokePoint {
+        position: layer_core::Point { x: 160. + i as f32 * 59., y: 160. }, pressure: 1., tilt: [0.; 2], twist: 0., elapsed_micros: i * 4000,
+    }).collect();
+    let stroke = layer_core::Stroke::new(layer_core::StrokeId(1), harness.target, layer_core::StrokeTool::Brush, brush.clone(), Arc::from(points)).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, harness.document.composition().color.space, &mut dabs);
+    let request = layer_render::BrushStampRequest {
+        style: layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush), dabs,
+        bounds: layer_core::Rect::from_extent([2680, 320]), shape_strength: None, size: [536, 64], colored_ground: None, pad: true,
+    };
+    assert!(harness.worker.request_brush_stamp(10, &request).unwrap());
+    harness.worker.cancel_brush_stamp();
+    assert!(harness.worker.request_brush_stamp(11, &request).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut seen = Vec::new();
+    while !seen.contains(&11) {
+        if let Some(image) = harness.worker.take_brush_stamp() { seen.push(image.unwrap().request_id); continue; }
+        assert!(harness.woke_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "replacement timed out; seen={seen:?}");
+    }
+    harness.stop();
+    assert!(!seen.contains(&10), "cancelled request still delivered: {seen:?}");
+}
+
 struct BrowserWorkerClock(std::sync::Mutex<(u64, HostFrame)>);
 impl BrowserWorkerClock {
     fn new(now_ns: u64, period_ns: u64) -> Arc<Self> {

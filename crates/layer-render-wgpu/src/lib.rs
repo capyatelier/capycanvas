@@ -4621,6 +4621,7 @@ impl CanvasRenderer for WgpuRasterizer {
         self.start_brush_stamp(id,request)
     }
     fn take_brush_stamp(&mut self)->Option<Result<ReadbackImage,Self::Error>> {self.poll_brush_stamp()}
+    fn cancel_brush_stamp(&mut self) {self.abort_brush_stamp();}
     fn request_effect_analysis(&mut self, query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> {
         if self.analysis_job.is_some() || self.analysis_candidate.is_some() { return Ok(false); }
         self.analysis_job = Some(effect_analysis::Job::start(self.snapshot_gpu(), query).map_err(GpuRasterError::Effect)?);
@@ -5482,6 +5483,7 @@ impl WgpuRasterizer {
         if self.transform_preview.is_none() && self.has_transform_commit() {self.transforms.as_mut().unwrap().discard_preview();}
         if !packet.dabs.is_empty() || !packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty() || reset {
             self.transforms.as_mut().unwrap().release_standby();
+            self.stamp.swatch_cache = None;
         }
         // Restore both targets before allocating or painting new pages. Cancel
         // removes disposable preview pages, which must not swallow a new stroke.

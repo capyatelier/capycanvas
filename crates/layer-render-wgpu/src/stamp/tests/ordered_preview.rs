@@ -252,7 +252,8 @@ fn b09_b22_b25_tile_choice_is_bounded_after_slicing() {
     let Some(StampPreview::Swatch(sw)) = r.request_stamp_preview(931,&req).unwrap() else {
         panic!("warmed ordered card unavailable");
     };
-    let remaining: Vec<_> = sw.chunks.iter().map(|(_, batch, debit)| {
+    let remaining: Vec<_> = sw.chunks.iter().map(|work| {
+        let SwatchWork::Accum(_, batch, debit) = work else { unreachable!() };
         let visits = batch.sub_tiles.iter().map(|(_,_,s)| u64::from(s.end-s.start)).sum::<u64>();
         let actual = visits*u64::from(batch.tile_size).pow(2);
         (batch.tile_size, visits, actual, *debit)

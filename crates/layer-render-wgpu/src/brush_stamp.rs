@@ -274,6 +274,9 @@ impl WgpuRasterizer {
         let mut stamps=self.brush_stamps.take().unwrap_or_else(||BrushStamps::new(self));
         let result=stamps.request(self,id,request);self.brush_stamps=Some(stamps);result
     }
+    pub(super) fn abort_brush_stamp(&mut self) {
+        if let Some(stamp::StampPreview::Swatch(sw)) = self.brush_stamps.as_mut().and_then(|s| s.pending.take()) { self.stamp.recycle_swatch(sw); }
+    }
     pub(super) fn brush_stamp_pending(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.is_some())}
     pub(super) fn brush_stamp_ready(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.as_ref().is_some_and(stamp::StampPreview::ready))}
     pub(super) fn brush_stamp_arrived(&self)->bool {

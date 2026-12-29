@@ -17353,6 +17353,23 @@ fn reduce_linear_area(src_lin: &[[f32; 4]], [src_w, src_h]: [usize; 2], [dst_w, 
     out
 }
 
+fn two_tone_ground_base(extent: [u32; 2], ground_lin: [f32; 4]) -> layer_core::authored::PaintBase {
+    use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+    let a = f64::from(ground_lin[3].clamp(0.0, 1.0));
+    let enc = |v: f32| if a > 1e-5 { (RgbSpace::Srgb.encode((f64::from(v) / a).clamp(0.0, 1.0)) * 65535.0).round() as u16 } else { 0 };
+    let left_u16 = [enc(ground_lin[0]), enc(ground_lin[1]), enc(ground_lin[2]), (a * 65535.0).round() as u16];
+    let mut builder = SourceBuilder::new(
+        extent,
+        SourceInterpretation { channels: SourceChannels::Rgba, depth: layer_core::color::SampleDepth::U16, profile: Default::default(), profile_assumed: false },
+        1 << 25,
+    ).unwrap();
+    let row: Vec<u8> = (0..extent[0])
+        .flat_map(|x| if x < extent[0] / 2 { left_u16 } else { [0u16; 4] }.into_iter().flat_map(u16::to_le_bytes))
+        .collect();
+    for _ in 0..extent[1] { builder.push_row(&row).unwrap(); }
+    layer_core::authored::PaintBase::new(std::sync::Arc::new(builder.finish().unwrap()).into())
+}
+
 fn region_pad_errors(
     strip: &[u8], reference: &[u8], [w, h]: [usize; 2], channels: usize, ground_left: Option<[u8; 4]>, x_range: std::ops::Range<usize>,
 ) -> (f64, f64, usize) {
@@ -17383,8 +17400,10 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
     use layer_engine::{CanvasEngine, InstantFeedbackConfig, ViewTransform, input_queue};
     use layer_render::ViewState;
 
+    const LIGHT: [f32; 4] = [0.0, 0.0, 0.0, 0.12];
+    const DARK: [f32; 4] = [0.15, 0.15, 0.15, 0.15];
     let (src, dst) = ([2680u32, 320u32], [672u32, 80u32]);
-    let make_doc = || {
+    let make_doc = |ground: Option<[f32; 4]>| {
         let mut doc = Document::new(PortableId::random(), src[0], src[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
         let color = doc.composition().color;
         let scene = doc.scene();
@@ -17395,6 +17414,10 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
         let layer_core::OccurrenceContent::Effect(eh) = scene.occurrence(backdrop).unwrap().content else { unreachable!() };
         doc.artwork.effects.get_mut(eh).unwrap().values[idx] =
             layer_core::EffectValue::Color(layer_core::color::RgbColor::from_linear(color.space, [0.0; 4]).unwrap());
+        if let Some(g) = ground {
+            let Some(SourceTarget::Paint(handle)) = doc.working.target else { unreachable!() };
+            doc.artwork.paint.get_mut(handle).unwrap().base = Some(two_tone_ground_base(src, g));
+        }
         doc
     };
 
@@ -17409,22 +17432,56 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
     }).collect();
     colored_dry.tip = BrushTip::Mask(pic_asset.clone());
     colored_dry.tip_colors = std::sync::Arc::from([Some(layer_core::PictureColor::Picture)]);
+    let wet_case = |p: P, primary: [f32; 4], sec: Option<[f32; 4]>| {
+        let mut b = default_brush(p);
+        b.color_rgba_linear = primary;
+        if let Some(s) = sec { b.color_dynamics.secondary_color_rgba_linear = s; }
+        b
+    };
     let dry_case = |p: P| {
         let mut b = default_brush(p);
         b.color_rgba_linear = [0.012, 0.012, 0.014, 1.0];
         b
     };
 
-    let cases: [(&str, BrushSnapshot, bool); 6] = [
-        ("DryScript", dry_case(P::DryScript), false),
-        ("Rake", dry_case(P::Rake), false),
-        ("ParallelLines", dry_case(P::ParallelLines), false),
-        ("DryFlat", dry_case(P::DryFlat), false),
-        ("Crosshatch", dry_case(P::Crosshatch), false),
-        ("ColoredDryTip", colored_dry, true),
+    let mut mix_as_one = default_brush(P::Paintbrush);
+    mix_as_one.diameter = 48.0;
+    mix_as_one.hardness = 0.85;
+    mix_as_one.spacing = 0.12;
+    mix_as_one.opacity = 1.0;
+    mix_as_one.flow = 1.0;
+    mix_as_one.grain = None;
+    mix_as_one.rendering.accumulation = BrushAccumulation::Flow;
+    mix_as_one.color_rgba_linear = [0.12, 0.28, 0.78, 1.0];
+    mix_as_one.wet_mix = layer_core::BrushWetMix {
+        charge: 0.25,
+        dilution: 0.5,
+        pull: 0.85,
+        attack: 1.0,
+        mix_space: layer_core::ColorMixSpace::Classic,
+        mix_as_one: true,
+        ..Default::default()
+    };
+
+    let cases: [(&str, BrushSnapshot, Option<[f32; 4]>, bool); 15] = [
+        ("DryScript", dry_case(P::DryScript), None, false),
+        ("Rake", dry_case(P::Rake), None, false),
+        ("ParallelLines", dry_case(P::ParallelLines), None, false),
+        ("DryFlat", dry_case(P::DryFlat), None, false),
+        ("Crosshatch", dry_case(P::Crosshatch), None, false),
+        ("ColoredDryTip", colored_dry, None, true),
+        ("OilPaint_light", wet_case(P::HogFlat, [0.12, 0.28, 0.78, 1.0], None), Some(LIGHT), true),
+        ("OilPaint_dark", wet_case(P::HogFlat, [0.82, 0.55, 0.12, 1.0], None), Some(DARK), true),
+        ("OilStick", wet_case(P::OilStick, [0.68, 0.16, 0.12, 1.0], None), Some(LIGHT), true),
+        ("Gouache", wet_case(P::GouacheFlat, [0.14, 0.45, 0.22, 1.0], None), Some(LIGHT), true),
+        ("SoftLayeredGouache", wet_case(P::SoftLayeredGouache, [0.42, 0.18, 0.62, 1.0], None), Some(LIGHT), true),
+        ("PaintingKnife", wet_case(P::PaintingKnife, [0.72, 0.32, 0.10, 1.0], None), Some(LIGHT), true),
+        ("DoubleLoadedAcrylicFlat", wet_case(P::DoubleLoadedAcrylicFlat, [0.08, 0.24, 0.74, 1.0], Some([0.95, 0.48, 0.04, 1.0])), Some(LIGHT), true),
+        ("OilFineRound", wet_case(P::OilFineRound, [0.15, 0.36, 0.64, 1.0], None), Some(LIGHT), true),
+        ("ClipMixAsOne", mix_as_one, Some(LIGHT), true),
     ];
 
-    let doc0 = make_doc();
+    let doc0 = make_doc(None);
     let color = doc0.composition().color;
     let pic_src = layer_core::ProjectAsset::from_packed([32, 32], PixelFormat::Rgba8Unorm, pic_pixels.into()).unwrap();
     let mut r_canvas = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -17439,9 +17496,9 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
     r_strip.prepare_project_asset(&pic_asset, pic_src).unwrap();
 
     let (mut seq, mut total_events, mut req_id, mut failures) = (0u64, 0u64, 9_100u64, Vec::new());
-    for (idx, (label, brush, want_rgba)) in cases.into_iter().enumerate() {
+    for (idx, (label, brush, ground, want_rgba)) in cases.into_iter().enumerate() {
         if idx > 0 {
-            engine.replace_document_idle(make_doc());
+            engine.replace_document_idle(make_doc(ground));
             engine.render_frame().unwrap();
             engine.backend_mut().wait_idle().unwrap();
         }
@@ -17482,7 +17539,7 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
 
         req_id += 1;
         crate::test_support::take_brush_stamp_pairs();
-        let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent(src), shape_strength: None, size: dst, colored_ground: None, pad: true };
+        let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent(src), shape_strength: None, size: dst, colored_ground: ground, pad: true };
         let strip = stamp_preview_readback(&mut r_strip, req, req_id);
         let pairs = crate::test_support::take_brush_stamp_pairs();
         let channels = if want_rgba { 4usize } else { 1usize };
@@ -17490,8 +17547,15 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
         assert!(!pairs.is_empty() && pairs.iter().all(|&p| (1..=layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION).contains(&p)), "{label}: {pairs:?}");
 
         let (w, h) = (dst[0] as usize, dst[1] as usize);
+        let ground_u8 = ground.map(premul_srgb_u8);
+        if let Some(g) = ground_u8 {
+            let corner_l = &strip.bytes[0..4];
+            let corner_r = &strip.bytes[(w - 1) * 4..w * 4];
+            assert!((0..4).all(|c| corner_l[c].abs_diff(g[c]) <= 1), "{label}: left corner {corner_l:?} vs {g:?}");
+            assert_eq!(corner_r, &[0; 4], "{label}: right corner {corner_r:?}");
+        }
         for (region, range) in [("L", 0..w / 2), ("R", w / 2..w), ("LE", 0..w / 3), ("RE", (w * 2) / 3..w)] {
-            let (mae, p99, union) = region_pad_errors(&strip.bytes, &reference, [w, h], channels, None, range);
+            let (mae, p99, union) = region_pad_errors(&strip.bytes, &reference, [w, h], channels, ground_u8, range);
             if mae > 1.0 || p99 > 3.0 {
                 failures.push(format!("{label}/{region}: mae={mae:.3} p99={p99:.1} (union={union})"));
             }
@@ -17938,5 +18002,75 @@ fn mix_as_one_walk_pickup_matches_full_average_on_dot_screen() {
             err <= 3.0,
             "dot screen phase=({ox},{oy}) clear={clear_bg}: got={got:?} expected={expected:.1?} err={err:.2}/255"
         );
+    }
+}
+
+#[test]
+fn wet_swatch_splits_oversized_group_without_repeating_pickup() {
+    use layer_core::{BrushWetMix, ColorMixSpace, StrokeTool, default_brush};
+    const GROUND: [f32; 4] = [0.02, 0.12, 0.85, 1.0];
+    let (extent, dst) = ([1280u32, 1280u32], [320u32, 320u32]);
+    let mut doc = paint_document(extent, "wet-oversized-swatch");
+    paint_mut(&mut doc).base = Some(two_tone_ground_base(extent, GROUND));
+    let tid = target(&doc);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 1152.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.spacing = 0.2;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    brush.wet_mix = BrushWetMix { dilution: 0.5, charge: 0.5, attack: 1.0, pull: 0.6, blur: 0.3, mix_space: ColorMixSpace::Paint, ..Default::default() };
+    let mut dab = make_dab([640.0, 640.0], 576.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
+    dab.dilution = brush.wet_mix.dilution;
+    dab.material = [0.0, brush.wet_mix.pull, brush.wet_mix.charge, 0.0];
+    dab.contact = [1.0, 0.0, 0.0, 1.0];
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+
+    let mut r_canvas = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r_canvas, FramePacket {
+        reset_layers: true,
+        dabs: &[dab],
+        dab_batches: &[make_batch(tid, 950, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let reference = reduce_linear_area(&canonical_pixels(&mut r_canvas), [extent[0] as usize, extent[1] as usize], [dst[0] as usize, dst[1] as usize], true);
+
+    let mut r_strip = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let req = BrushStampRequest { style, dabs: vec![dab], bounds: Rect::from_extent(extent), shape_strength: None, size: dst, colored_ground: Some(GROUND), pad: true };
+    let warm = stamp_preview_readback(&mut r_strip, req.clone(), 951);
+    let Some(StampPreview::Swatch(sw)) = r_strip.request_stamp_preview(952, &req).unwrap() else { panic!("must chunk") };
+    assert!(!sw.chunks.is_empty());
+    for work in &sw.chunks {
+        let SwatchWork::Wet(batch, cost) = work else { continue };
+        assert!(batch.pickups.is_empty() && batch.initialized && *cost <= wet_swatch_limit(&req.style));
+    }
+    drop(sw);
+
+    crate::test_support::take_brush_stamp_pairs();
+    let strip = stamp_preview_readback(&mut r_strip, req.clone(), 953);
+    assert_eq!(strip.bytes, warm.bytes);
+    let pairs = crate::test_support::take_brush_stamp_pairs();
+    assert!(pairs.len() >= 2 && pairs.iter().all(|&p| (1..=wet_swatch_limit(&req.style)).contains(&p)), "{pairs:?}");
+    assert!(r_strip.stamp.swatch_cache.is_some());
+    assert!(r_strip.request_brush_stamp(954, &req).unwrap());
+    r_strip.cancel_brush_stamp();
+    assert!(r_strip.stamp.swatch_cache.is_some());
+    let after_cancel = stamp_preview_readback(&mut r_strip, req.clone(), 955);
+    assert_eq!(after_cancel.bytes, warm.bytes);
+    submit_settled(&mut r_strip, FramePacket {
+        reset_layers: true,
+        dabs: &[dab],
+        dab_batches: &[make_batch(tid, 956, DabBatchKind::Persistent, true, true, 0, 1, req.style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    assert!(r_strip.stamp.swatch_cache.is_none());
+    assert_eq!(stamp_preview_readback(&mut r_strip, req, 957).bytes, warm.bytes);
+    let ground_u8 = Some(premul_srgb_u8(GROUND));
+    for (region, range) in [("left", 0..dst[0] as usize / 2), ("right", dst[0] as usize / 2..dst[0] as usize)] {
+        let (mae, p99, union) = region_pad_errors(&strip.bytes, &reference, [dst[0] as usize, dst[1] as usize], 4, ground_u8, range);
+        assert!(mae <= 1.0 && p99 <= 3.0 && union > 0, "{region}: mae={mae:.3} p99={p99:.1} union={union}");
     }
 }
