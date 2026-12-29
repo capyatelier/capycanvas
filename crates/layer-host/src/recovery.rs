@@ -40,7 +40,7 @@ impl SessionLayout {
 pub struct Notice { pub path: PathBuf, pub error: String }
 
 #[derive(Debug, Default)]
-pub struct Opening { pub set_aside: Vec<Notice>, pub unreadable: Vec<Notice>, pub others: usize }
+pub struct Opening { pub set_aside: Vec<Notice>, pub unreadable: Vec<Notice>, pub refused: Option<String>, pub others: usize }
 
 #[derive(Debug)]
 pub struct OpenFailure { pub error: String, pub opening: Opening }

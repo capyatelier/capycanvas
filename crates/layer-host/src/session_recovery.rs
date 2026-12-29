@@ -471,7 +471,7 @@ pub struct RecoveryWindow<S: SessionStorage> {
 
 impl<S: SessionStorage> RecoveryWindow<S> {
     pub fn open(storage: S, placeholder: Option<u64>) -> Result<(Self, Opening), OpenFailure> {
-        let mut opening = Opening { set_aside: Vec::new(), unreadable: storage.skipped_at_import(), others: 0 };
+        let mut opening = Opening { set_aside: Vec::new(), unreadable: storage.skipped_at_import(), ..Opening::default() };
         match Self::start(storage, placeholder, &mut opening) {
             Ok(window) => Ok((window, opening)),
             Err(error) => Err(OpenFailure { error, opening }),

@@ -20,7 +20,9 @@ impl SourceVersion {
 pub struct ImportRecord {
     pub source:SourceVersion,pub drawing:String,pub window:String,pub baseline:Option<PortableId>,pub complete:bool,
 }
-#[derive(Default,Serialize,Deserialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ImportedCopy {Unlisted,Missing,Untouched,Edited}
+#[derive(Clone,Default,Serialize,Deserialize)]
 pub struct ImportLedger {pub records:BTreeMap<String,ImportRecord>,pub windows:BTreeMap<String,String>,#[serde(default)] pub unreadable:BTreeSet<String>}
 impl ImportLedger {
     pub fn validate(&self)->Result<(),String> {
@@ -31,22 +33,19 @@ impl ImportLedger {
             if *key!=record.source.key || record.complete&&record.baseline.is_none() {return Err("Invalid imported session index".into());}
         }Ok(())
     }
-    pub fn window(&mut self,source:&str)->Result<String,String> {
-        check_store_key(source)?;Ok(self.windows.entry(source.into()).or_insert_with(||PortableId::random().to_string()).clone())
-    }
-    pub fn plan(&self,source:SourceVersion,current:Option<PortableId>,window:String)->Result<Option<ImportRecord>,String> {
-        source.validate()?;
+    pub fn plan(&self,source:SourceVersion,copy:ImportedCopy,window:&str)->Result<Option<ImportRecord>,String> {
+        source.validate()?;check_store_key(window)?;
         let previous=self.records.get(&source.key);
-        if previous.is_some_and(|previous|previous.complete&&previous.source==source) {return Ok(None);}
-        let reuse=previous.is_some_and(|previous|previous.baseline==current);
-        let drawing=if reuse {previous.unwrap().drawing.clone()}else {PortableId::random().to_string()};
-        check_store_key(&window)?;
-        Ok(Some(ImportRecord {source,drawing,window,baseline:if reuse {current}else {None},complete:false}))
+        let (same,complete)=previous.map_or((false,false),|previous|(previous.source==source,previous.complete));
+        if same && (copy==ImportedCopy::Unlisted || complete && copy!=ImportedCopy::Missing) {return Ok(None);}
+        let (drawing,baseline)=match previous {
+            Some(previous) if copy==ImportedCopy::Untouched=>(previous.drawing.clone(),previous.baseline),
+            Some(previous) if copy==ImportedCopy::Missing && !complete=>(previous.drawing.clone(),None),
+            _=>(PortableId::random().to_string(),None),
+        };
+        Ok(Some(ImportRecord {source,drawing,window:window.into(),baseline,complete:false}))
     }
     pub fn stage(&mut self,record:ImportRecord) {self.records.insert(record.source.key.clone(),record);}
-    pub fn retry_missing(&mut self,source:&str)->Result<(),String> {
-        self.records.get_mut(source).ok_or("Missing imported session identity")?.complete=false;Ok(())
-    }
     pub fn published(&mut self,source:&str,generation:PortableId,complete:bool)->Result<(),String> {
         let record=self.records.get_mut(source).ok_or("Missing imported session identity")?;
         record.baseline=Some(generation);record.complete=complete;Ok(())
@@ -79,33 +78,35 @@ mod tests {
     use super::*;
     fn version(generation:u64)->SourceVersion {SourceVersion {key:"released".into(),generation,sha256:format!("{generation:064x}")}}
     #[test]
-    fn unchanged_imports_stay_closed_and_two_edited_branches_keep_separate_drawings() {
-        let mut ledger=ImportLedger::default();let record=ledger.plan(version(1),None,"window".into()).unwrap().unwrap();let key=record.drawing.clone();
-        ledger.stage(record);let baseline=PortableId::random();ledger.published("released",baseline,true).unwrap();
-        assert!(ledger.plan(version(1),None,"window".into()).unwrap().is_none());
-        assert_eq!(ledger.plan(version(2),Some(baseline),"window".into()).unwrap().unwrap().drawing,key);
-        let branch=ledger.plan(version(2),Some(PortableId::random()),"window".into()).unwrap().unwrap();assert_ne!(branch.drawing,key);
-        assert_ne!(ledger.plan(version(2),None,"window".into()).unwrap().unwrap().drawing,key);
-    }
-    #[test]
-    fn interrupted_copy_reuses_its_staged_identity_and_a_durable_prefix() {
-        let mut ledger=ImportLedger::default();let record=ledger.plan(version(1),None,"window".into()).unwrap().unwrap();
-        let (key,window)=(record.drawing.clone(),record.window.clone());ledger.stage(record);
-        let retry=ledger.plan(version(1),None,"window".into()).unwrap().unwrap();
-        assert_eq!(retry.drawing,key);assert_eq!(retry.window,window);
+    fn an_import_touches_an_earlier_copy_only_while_this_window_lists_it() {
+        use ImportedCopy::*;
         let copied=PortableId::random();
-        assert_ne!(ledger.plan(version(1),Some(copied),"window".into()).unwrap().unwrap().drawing,key);
-        ledger.published("released",copied,false).unwrap();
-        assert_eq!(ledger.plan(version(1),Some(copied),"window".into()).unwrap().unwrap().drawing,key);
-        assert_ne!(ledger.plan(version(1),Some(PortableId::random()),"window".into()).unwrap().unwrap().drawing,key);
+        let plan=|baseline,complete,generation,copy| {
+            let mut ledger=ImportLedger::default();
+            ledger.stage(ImportRecord {source:version(1),drawing:"copy".into(),window:"first".into(),baseline,complete});
+            let planned=ledger.plan(version(generation),copy,"own").unwrap();
+            planned.map(|record| {
+                assert_eq!((record.source,record.window.as_str(),record.complete),(version(generation),"own",false));
+                (record.drawing=="copy",record.baseline)
+            })
+        };
+        let (nothing,fresh)=(None,Some((false,None)));let resumed=|baseline|Some((true,baseline));let at=Some(copied);
+        for (copy,finished,unfinished,changed) in [
+            (Unlisted,nothing,nothing,fresh),(Untouched,nothing,resumed(at),resumed(at)),
+            (Edited,nothing,fresh,fresh),(Missing,fresh,resumed(None),fresh),
+        ] {
+            assert_eq!(plan(at,true,1,copy),finished,"finished, {copy:?}");
+            assert_eq!(plan(at,false,1,copy),unfinished,"unfinished, {copy:?}");
+            assert_eq!(plan(at,true,2,copy),changed,"the old app saved again, {copy:?}");
+        }
+        assert_eq!(plan(None,false,1,Missing),resumed(None));assert_eq!(plan(None,false,2,Missing),resumed(None));
+        assert_eq!(plan(None,false,1,Edited),fresh,"a copy that got ahead of its record keeps its own key");
+        assert!(!ImportLedger::default().plan(version(1),Unlisted,"own").unwrap().unwrap().complete,"a new source is always imported");
     }
     #[test]
-    fn a_missing_destination_can_be_reimported_without_replacing_an_edited_branch() {
-        let mut ledger=ImportLedger::default();let record=ledger.plan(version(1),None,"window".into()).unwrap().unwrap();
-        let key=record.drawing.clone();ledger.stage(record);ledger.published("released",PortableId::random(),true).unwrap();
-        ledger.retry_missing("released").unwrap();
-        let retry=ledger.plan(version(1),None,"window".into()).unwrap().unwrap();
-        assert_ne!(retry.drawing,key);assert_eq!(retry.baseline,None);assert!(!retry.complete);
+    fn a_ledger_with_later_fields_still_loads() {
+        let mut ledger=ImportLedger::default();let record=ledger.plan(version(1),ImportedCopy::Unlisted,"window").unwrap().unwrap();
+        ledger.stage(record);ledger.published("released",PortableId::random(),true).unwrap();
         let mut value=serde_json::to_value(&ledger).unwrap();value["future_option"]=serde_json::json!({"enabled":true});
         value["records"]["released"]["source"]["future_option"]=serde_json::json!(1);
         serde_json::from_value::<ImportLedger>(value).unwrap().validate().unwrap();

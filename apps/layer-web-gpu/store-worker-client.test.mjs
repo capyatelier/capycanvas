@@ -12,13 +12,17 @@ const deferred=()=>Promise.withResolvers();
 
 function fixture() {
   const originalWorker=globalThis.Worker,originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator');
-  const workers=[],locks=new Map(),releases=[],events=[];
+  const workers=[],locks=new Map(),waiting=new Map(),releases=[],events=[];
   Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks:{request(name,options,callback) {
-    assert.equal(options.ifAvailable,true);
-    if(locks.has(name))return Promise.resolve().then(()=>callback(null));
+    assert.notEqual(Boolean(options.ifAvailable),Boolean(options.signal));
+    if(locks.has(name)&&options.ifAvailable)return Promise.resolve().then(()=>callback(null));
+    if(locks.has(name))return new Promise((resolve,reject)=>{
+      waiting.set(name,()=>resolve(this.request(name,{ifAvailable:true},callback)));
+      options.signal.onabort=()=>{waiting.delete(name);reject(options.signal.reason);};
+    });
     const token={},completion=deferred();locks.set(name,token);events.push(['claim',name]);
     Promise.resolve().then(()=>callback(token)).then(()=>{
-      releases.push(()=>{assert.equal(locks.get(name),token);locks.delete(name);events.push(['release',name]);completion.resolve();});
+      releases.push(()=>{assert.equal(locks.get(name),token);locks.delete(name);events.push(['release',name]);completion.resolve();waiting.get(name)?.();});
     },completion.reject);
     return completion.promise;
   }}}});
@@ -30,7 +34,7 @@ function fixture() {
     error(message='worker failed'){this.onerror({preventDefault(){},message});}
   };
   const run=createStoreWorker(()=>events.push(['wake']));
-  return {run,workers,locks,releases,events,
+  return {run,workers,locks,waiting,releases,events,
     async flush(){for(let i=0;i<8;i++)await Promise.resolve();},
     releaseLocks(){for(const release of releases.splice(0))release();},
     close(){globalThis.Worker=originalWorker;if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;},
@@ -122,6 +126,18 @@ test('busy drawing ownership is reported without acquiring or releasing the fore
   assert.equal(await f.run(request('claim',{name:'busy'})),null);
   await f.run(request('release',{name:'busy'}));assert.equal(f.locks.get('capy-session-store:busy'),foreign);
   assert.equal(f.workers[0].messages.length,0);
+}));
+
+test('a claim that may wait gets the lock once its holder lets go and gives up after its time',()=>withFixture(async f=>{
+  const other=createStoreWorker(()=>{}),lists={name:'.away',wait:60000};
+  assert.equal(await other(request('claim',lists)),'.away');
+  const claimed=f.run(request('claim',lists));await f.flush();assert.equal(f.waiting.size,1);
+  const release=other(request('release',lists)),worker=f.workers[1];
+  worker.reply(worker.messages.at(-1));await f.flush();f.releaseLocks();await release;
+  assert.equal(await claimed,'.away');
+  const alive=setTimeout(()=>{},60000);
+  try {assert.equal(await other(request('claim',{...lists,wait:10})),null);}finally{clearTimeout(alive);}
+  assert.equal(f.waiting.size,0);assert.equal(f.locks.size,1);
 }));
 
 test('released drawing and window claims preserve the released lock names and need no OPFS close',()=>withFixture(async f=>{

@@ -60,7 +60,7 @@ export function createStoreWorker(wake) {
       catch(error){pending.delete(id);reject(error);}
     });
   }
-  async function claim(name,legacy) {
+  async function claim(name,legacy,wait) {
     if(failed)throw failed;
     if(legacy!=null&&!['drawing','window'].includes(legacy))throw Error('Invalid session ownership scope');
     const identity=legacy==null?name:`${legacy}:${name}`;
@@ -73,11 +73,11 @@ export function createStoreWorker(wake) {
       let release;
       const held=new Promise(done=>{release=done;});
       const state={release};
-      state.finished=navigator.locks.request(legacy==null?`capy-session-store:${name}`:`capy-session:${identity}`,{ifAvailable:true},async lock=>{
+      state.finished=navigator.locks.request(legacy==null?`capy-session-store:${name}`:`capy-session:${identity}`,wait==null?{ifAvailable:true}:{signal:AbortSignal.timeout(wait)},async lock=>{
         if(!lock){resolve(null);return;}
         claims.set(identity,state);resolve(name);await held;
       });
-      state.finished.catch(reject);
+      state.finished.catch(error=>error?.name==='TimeoutError'?resolve(null):reject(error));
     });
   }
   async function release(name,legacy) {
@@ -90,7 +90,7 @@ export function createStoreWorker(wake) {
     })();
     await held.retired;
   }
-  const transport=request=>request.operation==='claim'?claim(request.metadata.name,request.metadata.legacy):
+  const transport=request=>request.operation==='claim'?claim(request.metadata.name,request.metadata.legacy,request.metadata.wait):
     request.operation==='release'?release(request.metadata.name,request.metadata.legacy):
     GALLERY_MUTATIONS.has(request.operation)?runGalleryMutation(request):send(request);
   transport.connect=onFailure=> {

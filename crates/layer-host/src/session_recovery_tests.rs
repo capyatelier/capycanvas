@@ -1,6 +1,6 @@
 use super::*;
 use crate::session_stores::StoreWork;
-use layer_core::package::{session_store::{CompactionActivity, MetadataStore, NativeStoreOpener, SessionImportError, SessionStore, import_session_directories, store_retired}, storage_budget::StorageFacts,
+use layer_core::package::{session_store::{CompactionActivity, MetadataStore, NativeStoreOpener, SessionImportError, SessionStore, import_session_directories}, storage_budget::StorageFacts,
     store_io::{DirectoryEntry, FileAccess, FileFuture, FileTransport, NativeTransport, Removal, StoreFile}};
 use layer_ui::{Platform, UiSession, session_recovery::{SessionCapture, SessionStamp, away::{AWAY_FOLDER, saved_names}}};
 use std::{cell::RefCell, collections::VecDeque, sync::{Mutex, mpsc}, time::Duration};
@@ -1588,10 +1588,8 @@ fn a_drawing_its_window_still_lists_survives_a_failed_close_and_the_sweep_of_the
     let drawing = SessionDrawing { id: 1, key: "failed".into() };
     pollster::block_on(capture(&drawing).capture.checkpoint(&mut store, &AtomicBool::new(false))).unwrap();
     assert_ne!(store.generation(), saved, "and still saves");
-    let closed = |listed| pollster::block_on(store_retired(&NativeTransport::new(drawings.join("failed")), listed)).unwrap();
-    assert!(!closed(true) && closed(false), "the released import brings back a marked drawing only while a window lists it");
     pollster::block_on(store.withdraw_retirement()).unwrap();
-    assert!(!closed(false), "a drawing that was opened again is no longer meant to go");
+    assert!(!drawings.join("failed/.retiring").exists(), "a drawing that was opened again is no longer meant to go");
     drop(store);
     assert_eq!(sweep(), 0);
     std::fs::remove_dir_all(root).unwrap();

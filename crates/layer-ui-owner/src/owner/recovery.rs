@@ -36,6 +36,7 @@ pub(crate) enum Done {
         stores: Result<SessionStores, String>,
         set_aside: Vec<Notice>,
         unreadable: Vec<Notice>,
+        refused: Option<String>,
         active_key: Option<String>,
         saved_keys: Vec<String>,
     },
@@ -172,6 +173,7 @@ impl OwnerRecovery {
                         stores: Ok(stores),
                         set_aside: opening.set_aside,
                         unreadable: opening.unreadable,
+                        refused: opening.refused,
                         active_key,
                         saved_keys,
                     }
@@ -180,6 +182,7 @@ impl OwnerRecovery {
                     stores: Err(failure.error),
                     set_aside: failure.opening.set_aside,
                     unreadable: failure.opening.unreadable,
+                    refused: None,
                     active_key: None,
                     saved_keys: Vec::new(),
                 },
@@ -315,7 +318,7 @@ impl OwnerRuntime {
         if waits { recovery.waiting = Some(reply); return; }
         recovery.busy = false;
         match reply.0 {
-            Done::Opened { stores, set_aside, unreadable, active_key, saved_keys } => {
+            Done::Opened { stores, set_aside, unreadable, refused, active_key, saved_keys } => {
                 recovery.set_aside.extend(set_aside);
                 recovery.active_key = active_key;
                 recovery.saved_keys = saved_keys;
@@ -334,6 +337,7 @@ impl OwnerRuntime {
                 for notice in unreadable {
                     eprintln!("capy-owner recovery: {}: {}", notice.path.display(), notice.error);
                 }
+                if let Some(refused) = refused { self.surface_recovery_error(layer_ui::document_recovery_unavailable(&self.localization, &refused)); }
                 self.show_next_set_aside();
             }
             Done::Step(step, warnings) => {

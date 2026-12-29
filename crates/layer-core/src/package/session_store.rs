@@ -49,9 +49,6 @@ mod head;
 mod io;
 mod metadata;
 pub use metadata::MetadataStore;
-pub async fn store_retired(io:&dyn super::store_io::FileTransport,listed:bool)->Result<bool,String> {
-    Ok(io::marker(io,".retired").await? || !listed && io::marker(io,".retiring").await?)
-}
 #[derive(Clone,Debug)]
 pub enum ImportFailure {Invalid(String),Unsupported(String),MemoryBudgetExceeded,Changed,Io(String)}
 impl ImportFailure {

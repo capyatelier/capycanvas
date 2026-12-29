@@ -268,7 +268,8 @@ read only: import copies resources and heads into OPFS, retaining source identit
 and verified generation baselines. A released list or drawing that can't be imported,
 because it is missing, damaged or unsupported, is recorded in the import index and
 reported once; later loads skip it and the record stays in IndexedDB. If the import
-index itself can't be read, import is skipped. Independent edits in both stores
+index itself can't be read, import is skipped and a listed drawing without a copy
+keeps its row. Independent edits in both stores
 remain separate recovered drawings. Original project files remain separate and recovery never
 overwrites them.
 
@@ -283,8 +284,8 @@ indexed drawing usable, including after a cancelled or failed close. Once the
 authoritative manifest excludes its key, cleanup makes retirement terminal, even
 if the process stopped between membership removal and resource cleanup. Explicit
 discard can prepare this intent without decoding a damaged checkpoint. On the web,
-opening the drawing again withdraws the intent, and the released import treats an
-unlisted drawing with it as closed. The intent
+opening the drawing again withdraws the intent, and the released import leaves a
+drawing alone that its window doesn't list. The intent
 and terminal markers count by presence, whatever they contain, so a close
 interrupted while writing its marker still completes. Discarding a directory that
 is not a valid store leaves it untouched and still removes the drawing.

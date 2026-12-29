@@ -1,10 +1,11 @@
+use super::Claimed;
 use crate::session_stores::{SessionStores,StoreResult};
 use layer_core::{PortableId,ProjectLimits,package::{ImmutableBacking,session_store::{ImportFailure,MetadataStore}},tile_io::{ReadCache,RangeReader,ReadCompletion}};
 use layer_web_store as store_transport;
 use serde::Deserialize;
 use wasm_bindgen::{JsCast,JsValue};
-use layer_ui::session_recovery::{SessionManifest,import::{ImportLedger,ImportRecord,SourceVersion,merge_window}};
-use std::{collections::BTreeMap,sync::Arc};
+use layer_ui::session_recovery::{SessionDrawing,SessionManifest,import::{ImportLedger,ImportRecord,ImportedCopy,SourceVersion,merge_window}};
+use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use wasm_bindgen_futures::spawn_local;
 
 fn error(value:JsValue)->String {value.as_string().unwrap_or_else(||format!("{value:?}"))}
@@ -22,7 +23,7 @@ impl Checkpoint {
     }
 }
 #[derive(Deserialize)]
-struct Snapshot {current:Checkpoint,previous:Option<Checkpoint>}
+struct Snapshot {current:Checkpoint,previous:Option<Checkpoint>,#[serde(skip)] handles:JsValue}
 struct ReleasedReader {key:String,resource:String,_lease:Arc<dyn Send+Sync>}
 impl RangeReader for ReleasedReader {
     fn read(&self,offset:u64,length:usize,crc:Option<u32>,completion:ReadCompletion) {
@@ -60,11 +61,12 @@ fn resources(key:&str,checkpoint:&Checkpoint,lease:Arc<dyn Send+Sync>)->Result<B
         if result.insert(id,backing).is_some() {return Err("Duplicate saved resource identity".into());}
     }Ok(result)
 }
-async fn publish_ledger(store:&MetadataStore,ledger:&ImportLedger)->Result<(),String> {
-    ledger.validate()?;store.publish(&serde_json::to_vec(ledger).map_err(|error|error.to_string())?).await
+async fn update_ledger(store:&MetadataStore,ledger:&mut ImportLedger,change:impl FnOnce(&mut ImportLedger)->Result<(),String>)->Result<(),String> {
+    let mut next=ledger.clone();change(&mut next)?;next.validate()?;
+    store.publish(&serde_json::to_vec(&next).map_err(|error|error.to_string())?).await?;*ledger=next;Ok(())
 }
 async fn set_aside(store:&MetadataStore,ledger:&mut ImportLedger,source:&str,detail:String)->Result<Option<String>,String> {
-    ledger.unreadable.insert(source.into());publish_ledger(store,ledger).await?;Ok(Some(detail))
+    update_ledger(store,ledger,|ledger|{ledger.unreadable.insert(source.into());Ok(())}).await?;Ok(Some(detail))
 }
 async fn copy(stores:&SessionStores,record:&ImportRecord,expected:Option<PortableId>,checkpoint:&Checkpoint,lease:Arc<dyn Send+Sync>)->Result<PortableId,ImportFailure> {
     checkpoint.verified(&record.source.key)?;
@@ -74,87 +76,71 @@ async fn copy(stores:&SessionStores,record:&ImportRecord,expected:Option<Portabl
         _=>Err(ImportFailure::Io("Invalid import completion".into())),
     }
 }
-enum Destination {Retired,Copy(Option<PortableId>)}
-async fn destination_generation(record:&ImportRecord,listed:bool)->Result<Option<(Destination,Arc<dyn layer_core::package::store_io::FileTransport>)>,String> {
-    let Some(io)=store_transport::transport(&format!("drawings/{}",record.drawing)).await? else {return Ok(None);};
-    if layer_core::package::session_store::store_retired(&*io,listed).await? {return Ok(Some((Destination::Retired,io)));}
-    let generation=MetadataStore::new(io.clone(),ProjectLimits::for_import().metadata_bytes).generation_id().await.unwrap_or(None);
-    Ok(Some((Destination::Copy(generation),io)))
+async fn imported_copy(list:&SessionManifest,record:&ImportRecord)->Result<ImportedCopy,String> {
+    let Some(drawing)=list.drawings.iter().find(|drawing|drawing.key==record.drawing) else {return Ok(ImportedCopy::Unlisted);};
+    let transient=Arc::new(AtomicBool::new(false));
+    let io=store_transport::observed_transport(&format!("drawings/{}",record.drawing),Some(transient.clone())).await?.ok_or(store_transport::DRAWING_IN_USE)?;
+    match MetadataStore::new(io,ProjectLimits::for_import().metadata_bytes).generation_id().await {
+        Ok(None)=>Ok(ImportedCopy::Missing),
+        Ok(generation) if generation==record.baseline && !list.recover_interrupted()?.blocked.contains(&drawing.id)=>Ok(ImportedCopy::Untouched),
+        Err(error) if transient.load(Ordering::Relaxed)=>Err(error),
+        _=>Ok(ImportedCopy::Edited),
+    }
 }
-async fn stage_drawing(record:&ImportRecord,source:&SessionManifest,roots:&mut std::collections::BTreeSet<String>)->Result<Option<(MetadataStore,SessionManifest)>,String> {
-    let Some(io)=store_transport::transport(&format!("windows/{}",record.window)).await? else {return Ok(None);};
-    let window=MetadataStore::new(io,1024*1024);
-    if window.is_set_aside().await? {return Ok(None);}
-    let id=source.drawings.iter().find(|drawing|drawing.key==record.source.key).ok_or("Missing imported drawing membership")?.id;
-    let bindings=[(id,record.drawing.clone())].into_iter().collect();
-    let previous=SessionManifest::read_index(&window).await?.unwrap_or_default();
-    let staged=merge_window(&previous,source,&bindings)?;staged.publish_index(&window).await?;
-    roots.insert(record.drawing.clone());Ok(Some((window,staged)))
+async fn source_snapshot(key:&str)->Result<Result<(SourceVersion,Snapshot),String>,String> {
+    let value=store_transport::call("legacy-snapshot",serde_json::json!({"key":key}),None).await?;
+    if value.is_undefined() || value.is_null() {return Ok(Err("The saved drawing is missing".into()));}
+    let handles=js_sys::Reflect::get(&value,&js("handles")).map_err(error)?;
+    Ok(serde_wasm_bindgen::from_value::<Snapshot>(value).map_err(|error|error.to_string()).and_then(|snapshot|Ok((snapshot.current.version(key)?,Snapshot {handles,..snapshot}))))
 }
-async fn import_drawing(stores:&SessionStores,index:&MetadataStore,ledger:&mut ImportLedger,roots:&mut std::collections::BTreeSet<String>,origin:&str,source_manifest:&SessionManifest,key:&str)->Result<Option<String>,String> {
+async fn import_drawing(stores:&SessionStores,index:&MetadataStore,ledger:&mut ImportLedger,own:&mut Claimed,source_manifest:&SessionManifest,drawing:&SessionDrawing)->Result<Option<String>,String> {
+    let key=&drawing.key;
     if ledger.unreadable.contains(key) {return Ok(None);}
     let Some(lease)=store_transport::legacy_lock("drawing",key).await? else {return Ok(None);};
-    let value=store_transport::call("legacy-snapshot",serde_json::json!({"key":key}),None).await?;
-    let read=if value.is_undefined() || value.is_null() {Err("The saved drawing is missing".to_string())}
-        else {serde_wasm_bindgen::from_value::<Snapshot>(value.clone()).map_err(|error|error.to_string()).and_then(|snapshot|Ok((snapshot.current.version(key)?,snapshot)))};
-    let (version,snapshot)=match read {Ok(read)=>read,Err(detail)=>return set_aside(index,ledger,key,detail).await};
-    let (current,_existing)=match ledger.records.get(key) {
-        Some(previous)=>match destination_generation(previous,roots.contains(&previous.drawing)).await? {
-            Some((Destination::Copy(generation),lease))=>(generation,Some(lease)),
-            Some((Destination::Retired,_)) if previous.source==version=>return Ok(None),
-            Some((Destination::Retired,lease))=>(None,Some(lease)),None=>return Ok(None),
-        },
-        None=>(None,None),
-    };
-    if let Some(previous)=ledger.records.get(key) && previous.complete&&previous.source==version {
-        if current.is_some() {
-            if !roots.contains(&previous.drawing) {stage_drawing(previous,source_manifest,roots).await?;}
-            return Ok(None);
-        }
-        ledger.retry_missing(key)?;
+    let (version,snapshot)=match source_snapshot(key).await? {Ok(read)=>read,Err(detail)=>return set_aside(index,ledger,key,detail).await};
+    let copy=match ledger.records.get(key) {Some(record)=>imported_copy(&own.list,record).await?,None=>ImportedCopy::Unlisted};
+    let Some(record)=ledger.plan(version,copy,&own.window.key)? else {return Ok(None);};
+    if !own.list.drawings.iter().any(|drawing|drawing.key==record.drawing) {
+        let staged=merge_window(&own.list,source_manifest,&BTreeMap::from([(drawing.id,record.drawing.clone())]))?;
+        own.list.replace_index(staged,&own.window.store).await?;
     }
-    let window=ledger.window(origin)?;
-    let Some(record)=ledger.plan(version,current,window)? else {return Ok(None);};
-    let Some(_destination)=store_transport::transport(&format!("drawings/{}",record.drawing)).await? else {return Ok(None);};
-    ledger.stage(record.clone());publish_ledger(index,ledger).await?;
-    let Some((window,staged))=stage_drawing(&record,source_manifest,roots).await? else {return Ok(None);};
-    let handles=js_sys::Reflect::get(&value,&js("handles")).map_err(error)?;store_transport::remember_handles(handles).await?;
-    let mut baseline=record.baseline;
-    if baseline.is_none() && let Some(previous)=&snapshot.previous {
-        match copy(stores,&record,baseline,previous,lease.clone()).await {
-            Ok(generation)=>{baseline=Some(generation);ledger.published(key,generation,false)?;publish_ledger(index,ledger).await?;},
-            Err(ImportFailure::Invalid(_))=>{},
-            Err(error)=>return Err(error.message()),
-        }
-    }
-    match copy(stores,&record,baseline,&snapshot.current,lease).await {
-        Ok(generation)=>{
-            ledger.published(key,generation,true)?;publish_ledger(index,ledger).await?;
-            let clean=staged.reconcile(staged.drawings.clone(),staged.active,source_manifest.clean_exit&&staged.blocked.is_empty())?;clean.publish_index(&window).await?;Ok(None)
-        },
-        Err(ImportFailure::Invalid(detail)) if baseline.is_some()=>{
-            ledger.published(key,baseline.unwrap(),true)?;publish_ledger(index,ledger).await?;Ok(Some(detail))
-        },
-        Err(ImportFailure::Changed)=>Err(ImportFailure::Changed.message()),
+    if !source_manifest.clean_exit {own.unclean.insert(record.drawing.clone());}
+    update_ledger(index,ledger,|ledger|{ledger.stage(record.clone());Ok(())}).await?;
+    match finish_copy(stores,index,ledger,&record,&snapshot,lease).await {
         Err(ImportFailure::Invalid(detail)|ImportFailure::Unsupported(detail))=>{
-            let id=staged.drawings.iter().find(|drawing|drawing.key==record.drawing).ok_or("Missing imported drawing")?.id;
-            staged.remove(id)?.publish_index(&window).await?;set_aside(index,ledger,key,detail).await
+            let id=own.list.drawings.iter().find(|drawing|drawing.key==record.drawing).ok_or("Missing imported drawing")?.id;
+            own.list.replace_index(own.list.remove(id)?,&own.window.store).await?;set_aside(index,ledger,key,detail).await
         },
-        Err(error)=>Err(error.message()),
+        copied=>copied.map_err(ImportFailure::message),
     }
 }
-async fn import_sources(stores:&SessionStores,only:Option<&str>)->Result<Vec<String>,String> {
-    let Some(io)=store_transport::transport("imports").await? else {return Ok(Vec::new());};
-    let index=MetadataStore::new(io,ProjectLimits::for_import().metadata_bytes);
-    let ledger=index.read().await.and_then(|bytes|bytes.map_or(Ok(ImportLedger::default()),|bytes|serde_json::from_slice::<ImportLedger>(&bytes).map_err(|error|error.to_string())));
-    let Ok(mut ledger)=ledger.and_then(|ledger|ledger.validate().map(|()|ledger)) else {return Ok(Vec::new());};
-    let names:Vec<String>=serde_wasm_bindgen::from_value(store_transport::call("legacy-windows",serde_json::Value::Null,None).await?).map_err(|error|error.to_string())?;
-    let mut warnings=Vec::new();
-    let mut roots=std::collections::BTreeSet::new();
-    for key in store_transport::directories("windows").await? {
-        let Some(io)=store_transport::transport(&format!("windows/{key}")).await? else {continue;};
-        if let Ok(Some(manifest))=SessionManifest::read_index(&MetadataStore::new(io,1024*1024)).await {roots.extend(manifest.drawings.into_iter().map(|drawing|drawing.key));}
+async fn finish_copy(stores:&SessionStores,index:&MetadataStore,ledger:&mut ImportLedger,record:&ImportRecord,snapshot:&Snapshot,lease:Arc<dyn Send+Sync>)->Result<Option<String>,ImportFailure> {
+    store_transport::remember_handles(snapshot.handles.clone()).await.map_err(ImportFailure::Io)?;
+    let mut published=async |generation,complete| {
+        update_ledger(index,ledger,|ledger|ledger.published(&record.source.key,generation,complete)).await.map_err(ImportFailure::Io)
+    };
+    let mut baseline=record.baseline;
+    if baseline.is_none() && let Some(previous)=&snapshot.previous {
+        match copy(stores,record,baseline,previous,lease.clone()).await {
+            Ok(generation)=>{baseline=Some(generation);published(generation,false).await?;},
+            Err(ImportFailure::Invalid(_))=>{},
+            Err(error)=>return Err(error),
+        }
     }
+    match copy(stores,record,baseline,&snapshot.current,lease).await {
+        Ok(generation)=>published(generation,true).await.map(|()|None),
+        Err(ImportFailure::Invalid(detail)|ImportFailure::Unsupported(detail)) if baseline.is_some()=>published(baseline.unwrap(),true).await.map(|()|Some(detail)),
+        Err(error)=>Err(error),
+    }
+}
+async fn open_ledger()->Result<(MetadataStore,ImportLedger),String> {
+    let index=MetadataStore::new(store_transport::transport("imports").await?.ok_or(store_transport::DRAWING_IN_USE)?,ProjectLimits::for_import().metadata_bytes);
+    let ledger:ImportLedger=match index.read().await? {Some(bytes)=>serde_json::from_slice(&bytes).map_err(|error|error.to_string())?,None=>ImportLedger::default()};
+    ledger.validate()?;Ok((index,ledger))
+}
+pub(super) async fn import_all(stores:&SessionStores,own:&mut Claimed,warnings:&mut Vec<String>)->Result<BTreeMap<String,bool>,String> {
+    let (index,mut ledger)=open_ledger().await?;
+    let names:Vec<String>=serde_wasm_bindgen::from_value(store_transport::call("legacy-windows",serde_json::Value::Null,None).await?).map_err(|error|error.to_string())?;
     for origin in names {
         if ledger.unreadable.contains(&origin) {continue;}
         let Some(_lease)=store_transport::legacy_lock("window",&origin).await? else {continue;};
@@ -163,27 +149,22 @@ async fn import_sources(stores:&SessionStores,only:Option<&str>)->Result<Vec<Str
         let source:SessionManifest=match serde_wasm_bindgen::from_value::<SessionManifest>(value).map_err(|error|error.to_string()).and_then(|source|source.validate().map(|()|source)) {
             Ok(source)=>source,Err(error)=>{warnings.extend(set_aside(&index,&mut ledger,&origin,error).await?);continue;},
         };
-        for drawing in source.drawings.iter().filter(|drawing|only.is_none_or(|only|drawing.key==only)) {
-            match import_drawing(stores,&index,&mut ledger,&mut roots,&origin,&source,&drawing.key).await {
+        for drawing in &source.drawings {
+            match import_drawing(stores,&index,&mut ledger,own,&source,drawing).await {
                 Ok(Some(warning))|Err(warning)=>warnings.push(warning),Ok(None)=>{},
             }
         }
-    }Ok(warnings)
-}
-pub async fn import_all(stores:&SessionStores)->Result<Vec<String>,String> {import_sources(stores,None).await}
-pub async fn ensure_copy(stores:&SessionStores,key:&str)->Result<Option<String>,String> {
-    let Some(io)=store_transport::transport("imports").await? else {return Ok(None);};
-    let index=MetadataStore::new(io,ProjectLimits::for_import().metadata_bytes);
-    let ledger:ImportLedger=match index.read().await? {Some(bytes)=>serde_json::from_slice(&bytes).map_err(|error|error.to_string())?,None=>return Ok(Some(key.into()))};ledger.validate()?;
-    let pending=ledger.records.values().find(|record|record.drawing==key&&!record.complete).map(|record|record.source.key.clone());
-    drop(index);
-    if let Some(source)=pending {
-        let warnings=import_sources(stores,Some(&source)).await?;
-        if let Some(error)=warnings.first() {return Err(error.clone());}
-        let Some(io)=store_transport::transport("imports").await? else {return Ok(None);};
-        let index=MetadataStore::new(io,ProjectLimits::for_import().metadata_bytes);
-        let ledger:ImportLedger=serde_json::from_slice(&index.read().await?.ok_or("Missing imported session index")?).map_err(|error|error.to_string())?;
-        return Ok(ledger.records.get(&source).filter(|record|record.complete).map(|record|record.drawing.clone()));
     }
-    Ok(Some(key.into()))
+    let (_,ledger)=open_ledger().await?;
+    Ok(ledger.records.into_values().map(|record|(record.drawing,!record.complete && !ledger.unreadable.contains(&record.source.key))).collect())
+}
+pub async fn ensure_copy(stores:&SessionStores,key:&str)->Result<(),String> {
+    let _lists=super::claim_lists().await?.ok_or(store_transport::DRAWING_IN_USE)?;
+    let (index,mut ledger)=open_ledger().await?;
+    let pending=ledger.records.values().find(|record|record.drawing==key&&!record.complete).cloned();
+    let Some(record)=pending else {return Ok(());};
+    let lease=store_transport::legacy_lock("drawing",&record.source.key).await?.ok_or(store_transport::DRAWING_IN_USE)?;
+    let (version,snapshot)=source_snapshot(&record.source.key).await??;
+    if version!=record.source {return Err(ImportFailure::Changed.message());}
+    finish_copy(stores,&index,&mut ledger,&record,&snapshot,lease).await.map(|_|()).map_err(ImportFailure::message)
 }

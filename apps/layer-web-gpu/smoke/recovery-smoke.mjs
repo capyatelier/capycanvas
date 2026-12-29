@@ -6,7 +6,7 @@ import {readFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {launchChrome} from '../../../tools/cdp.mjs';
+import {launchChrome, prepareWorkers} from '../../../tools/cdp.mjs';
 import {control, pressAt} from './page.mjs';
 import {installSessionStoreFixture} from './session-store-fixture.mjs';
 
@@ -66,6 +66,28 @@ try {
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
   await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
+  let refused = null;
+  const refusal = prepareWorkers(cdp, session => cdp.call('Runtime.evaluate', {expression: `if (globalThis.FileSystemSyncAccessHandle) {
+    const refused = ${JSON.stringify(refused)}, folders = FileSystemDirectoryHandle.prototype, files = FileSystemFileHandle.prototype, opened = FileSystemSyncAccessHandle.prototype;
+    const inside = path => refused && path.startsWith('capy-session-store/' + refused.path), refuse = () => { throw new DOMException('Refused by the test', 'NoModificationAllowedError'); };
+    const {createSyncAccessHandle} = files, {write} = opened;
+    let published = false, heads = 0;
+    files.createSyncAccessHandle = async function() { return Object.assign(await createSyncAccessHandle.call(this), {path: this.path}); };
+    opened.write = function(...data) {
+      if (published && inside(this.path) && this.path.includes('/head.') && ++heads === refused.head) refuse();
+      return write.apply(this, data);
+    };
+    for (const method of ['getDirectoryHandle', 'getFileHandle']) {
+      const open = folders[method];
+      folders[method] = async function(name, options) {
+        const path = [this.path, name].filter(Boolean).join('/');
+        if (inside(path) && !refused.head && (options?.create || !refused.writes)) refuse();
+        published ||= inside(path) && options?.create && path.includes('/generations/');
+        return Object.assign(await open.call(this, name, options), {path});
+      };
+    }
+  }`}, session));
+  await refusal.start();
   await navigate('/seed.html');
   const released = `(() => { ${writer.replace(/^export /gm, '')}; return createRestartStore(); })()`;
   const sources = await cdp.evaluate(`(async () => {
@@ -102,9 +124,11 @@ try {
   await until(adopted(drawings), 'one tab adopts both closed windows and restores their drawings');
   const windowsHeld = count => until(`navigator.locks.query().then(({held}) => new Set(held.filter(lock => lock.name.startsWith('capy-session-store:windows/')).map(lock => lock.clientId)).size === ${count})`, `${count} tabs hold a window`);
   const openTab = async () => {
-    const {targetId} = await cdp.call('Target.createTarget', {url: origin + '/'}, null);
+    const {targetId} = await cdp.call('Target.createTarget', {url: 'about:blank'}, null);
     const session = (await cdp.call('Target.attachToTarget', {targetId, flatten: true}, null)).sessionId;
     await cdp.call('Runtime.enable', {}, session);
+    await cdp.call('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{type: 'worker'}, {exclude: true}]}, session);
+    await cdp.call('Page.navigate', {url: origin + '/'}, session);
     for (let waited = 0; ; waited += 250) {
       const {result} = await cdp.call('Runtime.evaluate', {expression: launched, returnByValue: true}, session);
       if (result.value) break;
@@ -162,8 +186,135 @@ try {
   await relaunch();
   await reaches('swept,swept', 'the next start sweeps the drawing instead of importing it again');
   assert.deepEqual(await cdp.evaluate(`${released}.list()`), [...sources].sort(), 'the released recovery copies are still there');
+
+  const startEnded = count => until(`navigator.locks.query().then(({held, pending}) => ![...held, ...pending].some(({name}) => name === 'capy-session-store:.away')
+    && held.filter(({name}) => name.startsWith('capy-session-store:windows/')).length === ${count})`, `${count} tabs have ended their start`);
+  const only = keys => ({generation: 90, drawings: keys.map((key, index) => ({id: index + 1, key})), active: keys.length && 1, clean_exit: false, restoring: [], blocked: []});
+  const stores = async (step, written) => {
+    console.log(step);
+    await navigate('/seed.html');
+    await windowsHeld(0);
+    await installSessionStoreFixture(cdp.evaluate);
+    await cdp.evaluate(`(async () => { for (const [path, value] of Object.entries(${JSON.stringify({windows: null, '.away': null, ...written})})) await sessionStoreFixture[value ? 'publish' : 'remove'](path, value); })()`);
+  };
+  await stores('A new copy of both drawings', {imports: null, drawings: null});
+  await relaunch();
+  await startEnded(1);
+  const {records: imported} = await cdp.evaluate(`sessionStoreFixture.index('imports').then(index => index.current.metadata)`);
+  const [kept, moved] = sources.map(source => imported[source].drawing), source = sources[1];
+  const ledger = record => ({records: {...imported, [source]: {...imported[source], ...record}}, windows: {}, unreadable: []});
+  const unfinished = ledger({complete: false, baseline: null}), changed = ledger({source: {...imported[source].source, generation: 1}});
+  const away = {entries: [{id: '0'.repeat(31) + '1', store: {window: null, key: moved}, state: 'unsaved'}]};
+  const [one, two] = ['windows/one', 'windows/two'];
+  const listed = async (expected, step) => {
+    const lists = `sessionStoreFixture.windows().then(windows => windows.map(({manifest}) => (manifest?.drawings ?? []).map(({key}) => ({'${kept}': 'kept', '${moved}': 'moved'})[key] ?? 'new').sort().join('+')).filter(Boolean).sort().join(' | '), String)`;
+    await until(`${lists}.then(value => value === '${expected}')`, step, 20000).catch(() => {});
+    assert.equal(await cdp.evaluate(lists), expected, step);
+  };
+  const told = path => `[...document.querySelectorAll('.ctk-a11y *')].some(node => [node.getAttribute('aria-label'), node.textContent].join().includes('Recovery unavailable: ${path}'))`;
+  const owned = keys => cdp.evaluate(`navigator.locks.query().then(({held}) => held.some(({name}) => ${JSON.stringify(keys.map(key => 'capy-session-store:' + key))}.includes(name)))`);
+  const complete = `sessionStoreFixture.index('imports').then(index => index.current.metadata.records['${source}'].complete && index.current.metadata.records['${source}'].drawing === '${moved}', () => false)`;
+  const starts = async (expected, step, check = () => {}) => {
+    await navigate('/seed.html');
+    await windowsHeld(0);
+    const [other] = await Promise.all([openTab(), relaunch()]);
+    await startEnded(2);
+    await listed(expected, step);
+    await check();
+    await cdp.call('Target.closeTarget', {targetId: other}, null);
+  };
+  const version = () => cdp.evaluate(`sessionStoreFixture.snapshot('${moved}').then(({current}) => current.id)`);
+  const again = ledger({...changed.records[source], baseline: await version()});
+  const both = {[one]: only([kept, moved]), imports: ledger({})}, alone = {...both, [one]: only([kept])}, uncopied = {[`drawings/${moved}`]: null};
+  const run = async cases => { for (const [step, written, expected] of cases) {
+    await stores(step, written);
+    await starts(expected, `${step}: two tabs that start together list each drawing once`);
+  } };
+  await run([
+    ['A merge that stopped before the second list was emptied', {...both, [two]: only([moved])}, 'kept+moved'],
+    ['A drawing that waits for an answer', {...both, [one]: {...only([kept, moved]), blocked: [2]}}, 'kept+moved'],
+    ['A row whose import was never recorded', {...both, [one]: only([kept, moved, 'never-recorded'])}, 'kept+moved'],
+    ['An import whose copy got ahead of its record', {...both, imports: unfinished}, 'kept+moved+new'],
+    ['A drawing the old app saved again while it waits for an answer', {...both, [one]: {...only([kept, moved]), blocked: [2]}, imports: again}, 'kept+moved+new'],
+    ['A drawing the old app saved again after its restore was interrupted', {...both, [one]: {...only([kept, moved]), restoring: [{id: 2, generation: 90}]}, imports: again}, 'kept+moved+new'],
+  ]);
+  assert.equal(await version(), again.records[source].baseline, 'neither writes to the copy');
+  await run([
+    ['A drawing the old app saved again', {...both, imports: again}, 'kept+moved'],
+    ['A drawing that was put away', {...alone, '.away': away}, 'kept'],
+    ['A drawing that was put away before the old app saved it again', {...alone, '.away': away, imports: changed}, 'kept+new'],
+    ['A finished import whose copy is damaged', {...both, [`drawings/${moved}/generations`]: null}, 'kept+moved'],
+    ['An unfinished import without a copy', {...both, ...uncopied, imports: unfinished}, 'kept+moved'],
+  ]);
+  await until(complete, 'the unfinished import is finished under its own key');
+
+  await stores('A list that cannot be emptied', {...both, [two]: only([moved])});
+  await cdp.evaluate(`sessionStoreFixture.copy('${moved}', 'closed').then(() => sessionStoreFixture.write('drawings/closed/.retiring', 'retiring'))`);
+  const closed = `sessionStoreFixture.files('closed').then(files => Object.keys(files).join() === '.retired' ? 'swept' : 'kept')`;
+  refused = {path: two, writes: true};
+  await starts('kept+moved | moved', 'no tab adopts a drawing that another list still names', async () => {
+    assert.equal(await owned([one, two]), false, 'no tab keeps a part of the batch');
+    await until(told(two + ': '), 'the painter is told which list stopped it');
+  });
+  assert.equal(await cdp.evaluate(closed), 'kept', 'a start that adopts nothing sweeps nothing');
+  refused = null;
+  await starts('kept+moved', 'the next start adopts the whole batch');
+  assert.equal(await cdp.evaluate(closed), 'swept', 'and sweeps the closed drawing');
+
+  await stores('An import record that cannot be read', {...both, ...uncopied, imports: unfinished});
+  refused = {path: 'imports'};
+  await starts('kept+moved', 'a drawing that may still be imported keeps its row');
+  refused = null;
+  await starts('kept+moved', 'the next start finishes the import');
+  await until(complete, 'the interrupted import is finished under its own key');
+
+  await stores('An import whose record is refused after it became visible', {[one]: only([kept]), imports: {...ledger({}), records: {[sources[0]]: imported[sources[0]]}}});
+  refused = {path: 'imports', head: 2};
+  await relaunch();
+  await until(`sessionStoreFixture.index('imports').then(index => index.current.metadata.records['${source}']?.complete, () => false)`, 'the restore finishes the import');
+  refused = null;
+  await starts('kept+new', 'the next start still has the drawing');
+  await starts('kept+new', 'and so has the one after it');
+
+  const {targetId: holder} = await cdp.call('Target.createTarget', {url: origin + '/seed.html'}, null);
+  const {sessionId: holding} = await cdp.call('Target.attachToTarget', {targetId: holder, flatten: true}, null);
+  const hold = (names, time) => cdp.call('Runtime.evaluate', {awaitPromise: true, expression: `new Promise(held => {
+    const locks = ${JSON.stringify(names)}, next = () => locks.length ? navigator.locks.request(locks.shift(), next) : (held(), new Promise(resolve => ${time} && setTimeout(resolve, ${time})));
+    next();
+  })`}, holding);
+  const freed = () => cdp.call('Page.navigate', {url: origin + '/seed.html'}, holding);
+  await stores('Another tab sweeps', both);
+  await hold(['capy-session-store:.away', `capy-session-store:${one}`], 2500);
+  await relaunch();
+  await startEnded(1);
+  assert.equal(await owned([one]), true, 'a start waits for the sweep and gets its window');
+  await stores('Another tab hangs in an import', both);
+  await hold(['capy-session-store:imports'], 0);
+  await relaunch();
+  await until(`navigator.locks.query().then(({held}) => ${JSON.stringify([kept, moved])}.every(key => held.some(({name}) => name === 'capy-session-store:drawings/' + key)))`, 'both drawings are restored without the import record');
+  await freed();
+  await stores('Another tab hangs with the lists', both);
+  await hold(['capy-session-store:.away'], 0);
+  await relaunch();
+  await windowsHeld(1);
+  assert.equal(await owned([one]), false, 'a start that waited too long opens a new window');
+  assert.equal(await cdp.evaluate(told('')), false, 'without a message, because the other tab has the drawings');
+  await listed('kept+moved', 'and leaves the saved list alone');
+  await freed();
+
+  await stores('An imported drawing without a copy while the old app holds its source', {...both, ...uncopied});
+  await hold([`capy-session:drawing:${source}`], 0);
+  await starts('kept+moved', 'the drawing keeps its row until its source can be read');
+  await freed();
+  await starts('kept+new', 'the next start imports it again');
+  await run([
+    ['A discarded drawing whose copy is missing', {...alone, ...uncopied}, 'kept'],
+    ['A discarded import that never finished', {...alone, ...uncopied, imports: unfinished}, 'kept'],
+  ]);
+  await cdp.call('Target.closeTarget', {targetId: holder}, null);
+  await refusal.check();
   assert.deepEqual(cdp.errors, []);
-  console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, both drawings restore again after a relaunch, and a drawing closed alone or beside other tabs stays closed and is swept');
+  console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, both drawings restore again after a relaunch, and a drawing closed alone or beside other tabs stays closed and is swept, and starts that were interrupted, refused, held up or run together never lose a drawing or list it twice');
 } finally {
   await cdp.close();
   server.close();

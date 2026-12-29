@@ -373,6 +373,11 @@ impl SessionManifest {
     async fn write_index(&self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
         store.publish(&serde_json::to_vec(self).map_err(|error|error.to_string())?).await
     }
+    pub async fn replace_index(&mut self,next:Self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
+        next.admit_index(store).await?;
+        if let Err(error)=next.write_index(store).await {self.generation=next.next()?.generation;return Err(error);}
+        *self=next;Ok(())
+    }
     pub fn validate(&self)->Result<(),String> {
         let mut ids=BTreeSet::new();let mut keys=BTreeSet::new();
         if self.generation>MAX_SESSION_DRAWING_ID || self.drawings.len()>MAX_SESSION_DRAWINGS || self.drawings.iter().any(|drawing|drawing.id==0 || drawing.id>MAX_SESSION_DRAWING_ID
@@ -563,10 +568,7 @@ impl SessionRecovery {
     }
     pub fn manifest(&self)->&SessionManifest {&self.manifest}
     pub async fn commit_index(&mut self,candidate:Self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
-        candidate.manifest.admit_index(store).await?;
-        if let Err(error)=candidate.manifest.write_index(store).await {
-            self.manifest.generation=candidate.manifest.next()?.generation;return Err(error);
-        }
+        self.manifest.replace_index(candidate.manifest.clone(),store).await?;
         *self=candidate;Ok(())
     }
     pub fn replaceable(&self,id:u64)->bool {self.placeholder==Some(id)}
