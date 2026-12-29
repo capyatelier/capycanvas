@@ -1721,6 +1721,11 @@ impl Composer {
     pub fn cache_lens(&self) -> (usize, usize) {
         self.state.cache_lens()
     }
+
+    #[cfg(test)]
+    pub fn outline_cache_faces(&self) -> usize {
+        self.state.outline_cache_faces()
+    }
 }
 
 pub fn check_supported(story: &Story, frame: &Frame) -> Result<(), ComposeError> {

@@ -1,66 +1,105 @@
 use crate::analyze::{
     Paragraph, analyze_paragraph, build_char_style_lookup, story_paragraph_bounds,
 };
+use crate::annotations::resolve_reading_style;
 use crate::api::{
     AssetTicket, ChoiceReason, ComposeError, ComposeInput, FontSource, GlyphPresentation, Outcome,
     Query, SubstitutionConsent, Work, check_supported,
 };
 use crate::area::AreaCache;
 use crate::breaks::{FlowLayout, ParaMetrics, flow_story_opts, prepare_para_metrics};
-use crate::fonts::{FontSession, PreflightOutcome};
+use crate::display::ResolvedOrientation;
+use crate::fonts::{FontSession, InstantiatedFace, PreflightOutcome};
+use crate::metrics::face_line_metrics;
 use crate::outlines::OutlineCache;
 use crate::place::{AsmSink, assemble_proposal};
+use crate::result_wire::encode_style_bytes;
 use crate::shape::{ShapeOutcome, ShapedParagraph, UnitKind, shape_paragraph};
 use layer_core::authored::text::{
-    FitMode, FontDescriptor, FrameFit, LineBreaks, Span, SpanBody, Story, Tag4,
+    CharStyle, FitMode, FontDescriptor, FrameFit, LineBreaks, Span, SpanBody, Story, Tag4,
     TreatmentReplacement, WritingMode, canon_f64,
 };
 use parley_engine::{Analysis, Analyzer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
+use std::sync::Arc;
 
-type StyleTables = [Vec<Vec<u8>>; 3];
-type ShapedBatch = (Vec<Paragraph>, Vec<ShapedParagraph>, Vec<Option<[u8; 32]>>);
+type ShapedBatch = (Vec<Paragraph>, Vec<ShapedParagraph>, Vec<Option<[u64; 2]>>);
 
 const MAX_CACHED_STORY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FastHash(u64, u64);
+
+impl FastHash {
+    pub(crate) const fn new() -> Self {
+        Self(0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344)
+    }
+
+    #[inline]
+    pub(crate) fn u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+        self.1 = (self.1 ^ v.wrapping_add(0x94d0_49bb_1331_11eb)).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
+        self.u64(b.len() as u64);
+        let (chunks, rem) = b.as_chunks::<8>();
+        for &c in chunks { self.u64(u64::from_le_bytes(c)); }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> [u64; 2] {
+        let mix = |mut x: u64| {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        [mix(self.0 ^ self.1.rotate_left(17)), mix(self.1 ^ self.0.rotate_left(41))]
+    }
+}
+
+struct StyleKeys {
+    tables: [Vec<Vec<u8>>; 3],
+    char_place_hashes: Vec<[u64; 2]>,
+}
 
 struct CacheEntry<V> {
     value: V,
     last_gen: u64,
 }
 
-pub(crate) struct LayoutCache<V> {
-    entries: HashMap<[u8; 32], CacheEntry<V>>,
+pub(crate) struct LayoutCache<K, V> {
+    entries: HashMap<K, CacheEntry<V>>,
     generation: u64,
 }
 
-impl<V> Default for LayoutCache<V> {
+impl<K, V> Default for LayoutCache<K, V> {
     fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            generation: 0,
-        }
+        Self { entries: HashMap::new(), generation: 0 }
     }
 }
 
-impl<V> LayoutCache<V> {
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
+impl<K: Eq + Hash, V> LayoutCache<K, V> {
+    pub(crate) fn clear(&mut self) { self.entries.clear(); }
 
-    pub(crate) fn get(&mut self, key: &[u8; 32]) -> Option<&V> {
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
         let next = self.generation + 1;
         let entry = self.entries.get_mut(key)?;
         entry.last_gen = next;
         Some(&entry.value)
     }
 
-    pub(crate) fn insert(&mut self, key: [u8; 32], value: V) {
+    pub(crate) fn insert(&mut self, key: K, value: V) {
         let next = self.generation + 1;
-        self.entries
-            .entry(key)
-            .and_modify(|e| e.last_gen = next)
-            .or_insert(CacheEntry { value, last_gen: next });
+        self.entries.insert(key, CacheEntry { value, last_gen: next });
     }
 
     pub(crate) fn finish_pass(&mut self) {
@@ -70,15 +109,25 @@ impl<V> LayoutCache<V> {
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
+    pub(crate) fn len(&self) -> usize { self.entries.len() }
 }
 
 #[derive(Clone)]
 struct CachedParagraph {
     para: Paragraph,
     shaped: ShapedParagraph,
+    has_auto_opsz: bool,
+    sizes_hash: u64,
+}
+
+fn shaped_has_auto_opsz(sp: &ShapedParagraph) -> bool {
+    let f = |opt: &Option<Arc<InstantiatedFace>>| opt.as_ref().is_some_and(|i| i.auto_opsz);
+    f(&sp.insertion_face)
+        || sp.units.iter().any(|u| {
+            f(&u.face) || matches!(&u.kind, UnitKind::Combined(c) if c.sub_units.iter().any(|su| f(&su.face)))
+        })
+        || sp.annotations.emphasis_by_style.values().any(|e| f(&e.unit.face))
+        || sp.annotations.reading_pairs.iter().any(|rp| rp.units.iter().any(|u| f(&u.face)))
 }
 
 fn hash_blob(h: &mut Sha256, bytes: &[u8]) {
@@ -86,27 +135,49 @@ fn hash_blob(h: &mut Sha256, bytes: &[u8]) {
     h.update(bytes);
 }
 
+fn hash_place_char(c: &CharStyle) -> [u64; 2] {
+    let mut h = FastHash::new();
+    h.u64(c.size.map_or(0, |v| canon_f64(v).to_bits()));
+    h.u64(
+        u64::from(c.size.is_some())
+            | (u64::from(c.decoration.unwrap_or(0)) << 8)
+            | (u64::from(c.overlap.map_or(255, |o| o as u8)) << 16)
+            | (u64::from(c.underline_side.map_or(255, |u| u as u8)) << 24),
+    );
+    match &c.paint {
+        None => h.u64(0),
+        Some(p) => { h.u64(1); h.bytes(&encode_style_bytes(p)); }
+    }
+    h.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hash_char_with_fonts(
     h: &mut Sha256,
+    ah: &mut FastHash,
+    sh: &mut FastHash,
     story: &Story,
     ci: usize,
-    font_bytes: &[Vec<u8>],
-    char_bytes: &[Vec<u8>],
+    keys: &StyleKeys,
+    shrink: f64,
+    seen_sizes: &mut Vec<u64>,
 ) {
+    let [font_bytes, char_bytes, _] = &keys.tables;
     h.update((ci as u64).to_le_bytes());
-    if let Some(cb) = char_bytes.get(ci) {
-        hash_blob(h, cb);
-    }
-    if let Some(c) = story.chars.get(ci) {
-        if let Some(fb) = font_bytes.get(c.face as usize) {
-            hash_blob(h, fb);
-        }
-        if let Some(si) = &c.stand_in
-            && let Some(fb) = font_bytes.get(si.face as usize)
-        {
-            hash_blob(h, fb);
-        }
-    }
+    if let Some(cb) = char_bytes.get(ci) { hash_blob(h, cb); }
+    if let Some(&ph) = keys.char_place_hashes.get(ci) { ah.u64(ph[0]); ah.u64(ph[1]); }
+    let Some(c) = story.chars.get(ci) else { return; };
+    let base = c.size.unwrap_or(16.0) * shrink;
+    let face_sz = c.stand_in.as_deref().map_or(base, |si| base * si.size_ratio);
+    sh.u64(base.to_bits());
+    let mut rank = |v: f64| -> u32 {
+        let b = v.to_bits();
+        seen_sizes.iter().position(|&x| x == b).unwrap_or_else(|| { seen_sizes.push(b); seen_sizes.len() - 1 }) as u32
+    };
+    h.update(rank(base).to_le_bytes());
+    h.update(rank(face_sz).to_le_bytes());
+    if let Some(fb) = font_bytes.get(c.face as usize) { hash_blob(h, fb); }
+    if let Some(si) = &c.stand_in && let Some(fb) = font_bytes.get(si.face as usize) { hash_blob(h, fb); }
 }
 
 #[inline]
@@ -114,16 +185,9 @@ fn shift_offset(off: usize, delta: isize) -> usize {
     off.wrapping_add_signed(delta)
 }
 
-fn rebase_cached_paragraph(
-    entry: &CachedParagraph,
-    new_p_idx: usize,
-    new_p_start: usize,
-) -> (Paragraph, ShapedParagraph) {
-    let mut para = entry.para.clone();
-    let mut shaped = entry.shaped.clone();
+fn rebase_para(para: &mut Paragraph, new_p_idx: usize, new_p_start: usize) -> isize {
     let delta = new_p_start as isize - para.story_start as isize;
     para.index = new_p_idx;
-    shaped.para_index = new_p_idx;
     if delta != 0 {
         para.story_start = shift_offset(para.story_start, delta);
         para.story_end = shift_offset(para.story_end, delta);
@@ -131,6 +195,103 @@ fn rebase_cached_paragraph(
             s.story_start = shift_offset(s.story_start, delta);
             s.story_end = shift_offset(s.story_end, delta);
         }
+    }
+    delta
+}
+
+#[inline]
+fn scale_size(base: f64, old_base: f64, old_face: f64, st: &CharStyle) -> (f64, f64) {
+    let face = if old_face != old_base {
+        st.stand_in.as_deref().map_or(base, |si| base * si.size_ratio)
+    } else {
+        base
+    };
+    (base, face)
+}
+
+fn rescale_cached_paragraph(
+    story: &Story,
+    shrink: f64,
+    para: &Paragraph,
+    shaped: &mut ShapedParagraph,
+    rescale_sizes: bool,
+) {
+    if rescale_sizes {
+        let ins_st = &story.chars[para.insertion_style];
+        let ins_base = ins_st.size.unwrap_or(16.0) * shrink;
+        shaped.insertion_base_size = ins_base;
+        shaped.insertion_face_size = ins_st.stand_in.as_deref().map_or(ins_base, |si| ins_base * si.size_ratio);
+        for u in &mut shaped.units {
+            if let UnitKind::Combined(comb) = &mut u.kind {
+                let mut em = shaped.display[u.display_range.0..u.display_range.1]
+                    .iter()
+                    .fold(0.0f64, |m, dc| m.max(story.chars[dc.char_style].size.unwrap_or(16.0) * shrink));
+                if em <= 0.0 { em = story.chars[u.first_char_style].size.unwrap_or(16.0) * shrink; }
+                for su in &mut comb.sub_units {
+                    let st = &story.chars[su.first_char_style];
+                    (su.base_size, su.face_size) = scale_size(st.size.unwrap_or(16.0) * shrink, su.base_size, su.face_size, st);
+                    if su.is_missing {
+                        (su.h_advance_px, su.h_ascent_px, su.h_descent_px) =
+                            (su.base_size * 0.6 * su.scale_x, su.base_size * 0.8 * su.scale_y, su.base_size * 0.2 * su.scale_y);
+                    } else if let Some(ref inst) = su.face {
+                        let upem = f64::from(inst.instance.units_per_em().max(1));
+                        let raw_adv: i64 = su.glyphs.iter().map(|g| i64::from(g.x_advance)).sum();
+                        let sc = if su.reduced_small_cap { 0.75 } else { 1.0 };
+                        su.h_advance_px = (raw_adv as f64 / upem) * su.face_size * su.width_ratio * su.scale_x * sc;
+                        let fm = face_line_metrics(Some(inst), su.face_size, su.scale_x, su.scale_y, WritingMode::HorizontalTb, ResolvedOrientation::Horizontal);
+                        (su.h_ascent_px, su.h_descent_px) = (fm.ascent, fm.descent);
+                    }
+                }
+                comb.layout_metrics(em, u.story_start, u.story_end);
+                (u.base_size, u.face_size) = (em, em);
+            } else {
+                let st = &story.chars[u.first_char_style];
+                (u.base_size, u.face_size) = scale_size(st.size.unwrap_or(16.0) * shrink, u.base_size, u.face_size, st);
+            }
+        }
+        for (&c_idx, emph) in &mut shaped.annotations.emphasis_by_style {
+            let st = &story.chars[c_idx];
+            let mark_size = (st.size.unwrap_or(16.0) * shrink * 0.5).max(1.0);
+            let u_base = (mark_size / shrink.max(1e-6)) * shrink;
+            emph.mark_size = mark_size;
+            (emph.unit.base_size, emph.unit.face_size) = scale_size(u_base, emph.unit.base_size, emph.unit.face_size, st);
+        }
+    }
+
+    if !shaped.annotations.reading_pairs.is_empty() {
+        let writing = story.writing.unwrap_or(WritingMode::HorizontalTb);
+        for rp in &mut shaped.annotations.reading_pairs {
+            let explicit = story.spans.iter().find_map(|sp| match &sp.body {
+                SpanBody::Reading(r) if sp.mark == rp.mark => r.style,
+                _ => None,
+            });
+            if let Ok(reading_style) = resolve_reading_style(story, para, explicit, rp.base_start, rp.base_end, rp.layout) {
+                rp.reading_style = reading_style;
+                if rescale_sizes {
+                    let reading_em = rp.reading_style.size.unwrap_or(16.0) * shrink;
+                    for ru in &mut rp.units {
+                        (ru.base_size, ru.face_size) = scale_size(reading_em, ru.base_size, ru.face_size, &rp.reading_style);
+                    }
+                    rp.refresh_metrics(writing, shrink);
+                }
+            }
+        }
+    }
+}
+
+fn rebase_cached_paragraph(
+    entry: &CachedParagraph,
+    new_p_idx: usize,
+    new_p_start: usize,
+    story: &Story,
+    shrink: f64,
+    rescale_sizes: bool,
+) -> (Paragraph, ShapedParagraph) {
+    let mut para = entry.para.clone();
+    let mut shaped = entry.shaped.clone();
+    let delta = rebase_para(&mut para, new_p_idx, new_p_start);
+    shaped.para_index = new_p_idx;
+    if delta != 0 {
         for dc in &mut shaped.display {
             dc.story_start = shift_offset(dc.story_start, delta);
             dc.story_end = shift_offset(dc.story_end, delta);
@@ -156,6 +317,9 @@ fn rebase_cached_paragraph(
             rp.base_end = shift_offset(rp.base_end, delta);
         }
     }
+    if rescale_sizes || !shaped.annotations.reading_pairs.is_empty() {
+        rescale_cached_paragraph(story, shrink, &para, &mut shaped, rescale_sizes);
+    }
     (para, shaped)
 }
 
@@ -165,8 +329,8 @@ pub struct ComposerState {
     font_session: FontSession,
     outline_cache: OutlineCache,
     area_cache: AreaCache,
-    asm_cache: LayoutCache<std::sync::Arc<AsmSink>>,
-    para_cache: LayoutCache<CachedParagraph>,
+    asm_cache: LayoutCache<[u64; 2], Arc<AsmSink>>,
+    para_cache: LayoutCache<[u8; 32], CachedParagraph>,
     last_inventory_version: u64,
     #[cfg(test)]
     last_shaped_paragraphs: usize,
@@ -204,6 +368,11 @@ impl ComposerState {
         (self.para_cache.len(), self.asm_cache.len())
     }
 
+    #[cfg(test)]
+    pub fn outline_cache_faces(&self) -> usize {
+        self.outline_cache.face_count()
+    }
+
     pub fn clear_caches(&mut self) {
         self.font_session.clear();
         self.outline_cache.clear();
@@ -213,29 +382,38 @@ impl ComposerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paragraph_cache_key(
+    fn paragraph_cache_keys(
         story: &Story,
         p_start: usize,
         p_end: usize,
         para_style: usize,
         insertion_style: usize,
         runs: &[(usize, usize, usize)],
-        font_bytes: &[Vec<u8>],
-        char_bytes: &[Vec<u8>],
-        para_bytes: &[Vec<u8>],
+        keys: &StyleKeys,
         inventory_version: u64,
         consent: SubstitutionConsent,
         shrink: f64,
-    ) -> [u8; 32] {
-        let Story { text, fonts: _, chars: _, paragraphs: _, runs: _, para_rows: _, spans, writing, next_mark: _ } = story;
+    ) -> ([u8; 32], [u64; 2], u64) {
+        let Story { text, fonts: _, chars: _, paragraphs, runs: _, para_rows: _, spans, writing, next_mark: _ } = story;
         let mut h = Sha256::new();
+        let mut ah = FastHash::new();
+        let mut sh = FastHash::new();
+        let mut seen_sizes = Vec::new();
+        let shrink_bits = canon_f64(shrink).to_bits();
+        ah.u64(shrink_bits);
+        sh.u64(shrink_bits);
+
         h.update(inventory_version.to_le_bytes());
-        h.update(canon_f64(shrink).to_bits().to_le_bytes());
         h.update([consent as u8, writing.unwrap_or(WritingMode::HorizontalTb) as u8]);
         hash_blob(&mut h, text[p_start..p_end].as_bytes());
         h.update((para_style as u64).to_le_bytes());
-        hash_blob(&mut h, &para_bytes[para_style]);
-        hash_char_with_fonts(&mut h, story, insertion_style, font_bytes, char_bytes);
+        hash_blob(&mut h, &keys.tables[2][para_style]);
+        let ps = &paragraphs[para_style];
+        ah.u64(
+            u64::from(ps.mixed_sizes.map_or(255, |m| m as u8))
+                | (u64::from(ps.punctuation_width.map_or(255, |p| p as u8)) << 8),
+        );
+        hash_char_with_fonts(&mut h, &mut ah, &mut sh, story, insertion_style, keys, shrink, &mut seen_sizes);
 
         let first_run = runs.partition_point(|&(_, end, _)| end <= p_start);
         for &(rs, re, ci) in &runs[first_run..] {
@@ -244,7 +422,7 @@ impl ComposerState {
             }
             h.update(((rs.max(p_start) - p_start) as u64).to_le_bytes());
             h.update(((re.min(p_end) - p_start) as u64).to_le_bytes());
-            hash_char_with_fonts(&mut h, story, ci, font_bytes, char_bytes);
+            hash_char_with_fonts(&mut h, &mut ah, &mut sh, story, ci, keys, shrink, &mut seen_sizes);
         }
         h.update([0xff]);
 
@@ -266,20 +444,22 @@ impl ComposerState {
             match body {
                 SpanBody::Treatment(t) => {
                     if let Some(TreatmentReplacement::Glyph { face, .. }) = t.replacement
-                        && let Some(fb) = font_bytes.get(face as usize)
+                        && let Some(fb) = keys.tables[0].get(face as usize)
                     {
                         hash_blob(&mut h, fb);
                     }
                 }
                 SpanBody::Reading(r) => {
                     if let Some(si) = r.style {
-                        hash_char_with_fonts(&mut h, story, si as usize, font_bytes, char_bytes);
+                        hash_char_with_fonts(&mut h, &mut ah, &mut sh, story, si as usize, keys, shrink, &mut seen_sizes);
                     }
                 }
                 SpanBody::Pair(_) | SpanBody::Pen(_) | SpanBody::Fit(_) | SpanBody::Upright(_) => {}
             }
         }
-        h.finalize().into()
+        let para_key: [u8; 32] = h.finalize().into();
+        ah.bytes(&para_key);
+        (para_key, ah.finish(), sh.finish()[0])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -288,7 +468,7 @@ impl ComposerState {
         input: &ComposeInput,
         bounds: &[(usize, usize)],
         runs: &[(usize, usize, usize)],
-        style_tables: Option<&StyleTables>,
+        style_keys: Option<&StyleKeys>,
         inv_ver: u64,
         shrink: f64,
         cached_paras: Option<&[Paragraph]>,
@@ -297,7 +477,7 @@ impl ComposerState {
     ) -> Result<ShapedBatch, Outcome> {
         let mut paragraphs: Vec<Paragraph> = Vec::with_capacity(bounds.len());
         let mut shaped: Vec<ShapedParagraph> = Vec::with_capacity(bounds.len());
-        let mut para_keys: Vec<Option<[u8; 32]>> = Vec::with_capacity(bounds.len());
+        let mut para_keys: Vec<Option<[u64; 2]>> = Vec::with_capacity(bounds.len());
         let mut pending: BTreeSet<AssetTicket> = BTreeSet::new();
         let mut choices: Vec<ChoiceReason> = Vec::new();
         #[cfg(test)]
@@ -325,38 +505,44 @@ impl ComposerState {
                 )));
             };
 
-            let cache_key = style_tables.map(|[fb, cb, pb]| {
-                Self::paragraph_cache_key(
+            let cache_keys = style_keys.map(|sk| {
+                Self::paragraph_cache_keys(
                     &input.story,
                     p_start,
                     p_end,
                     para_style,
                     insertion_style,
                     runs,
-                    fb,
-                    cb,
-                    pb,
+                    sk,
                     inv_ver,
                     input.consent,
                     shrink,
                 )
             });
 
-            if let Some(key) = cache_key
+            let mut reused_para: Option<Paragraph> = None;
+            if let Some((key, asm_key, sizes_hash)) = cache_keys
                 && let Some(hit) = self.para_cache.get(&key)
             {
-                if let Err(err) = work.charge_scalars(hit.shaped.display.len() as u64) {
-                    return Err(Outcome::Failed(err));
+                let sizes_same = hit.sizes_hash == sizes_hash;
+                if !hit.has_auto_opsz || sizes_same {
+                    if let Err(err) = work.charge_scalars(hit.shaped.display.len() as u64) {
+                        return Err(Outcome::Failed(err));
+                    }
+                    let (para, sp) =
+                        rebase_cached_paragraph(hit, p_idx, p_start, &input.story, shrink, !sizes_same);
+                    paragraphs.push(para);
+                    shaped.push(sp);
+                    para_keys.push(Some(asm_key));
+                    continue;
                 }
-                let (para, sp) = rebase_cached_paragraph(hit, p_idx, p_start);
-                paragraphs.push(para);
-                shaped.push(sp);
-                para_keys.push(Some(key));
-                continue;
+                let mut para = hit.para.clone();
+                rebase_para(&mut para, p_idx, p_start);
+                reused_para = Some(para);
             }
 
-            let para = if let Some(existing) = cached_paras.and_then(|ps| ps.get(p_idx)) {
-                existing.clone()
+            let para = if let Some(existing) = reused_para.or_else(|| cached_paras.and_then(|ps| ps.get(p_idx)).cloned()) {
+                existing
             } else {
                 analyze_paragraph(
                     &input.story,
@@ -390,18 +576,21 @@ impl ComposerState {
                 work,
             ) {
                 Ok(ShapeOutcome::Ready(sp)) => {
-                    if let Some(key) = cache_key {
+                    if let Some((key, _, sizes_hash)) = cache_keys {
+                        let has_auto_opsz = shaped_has_auto_opsz(&sp);
                         self.para_cache.insert(
                             key,
                             CachedParagraph {
                                 para: para.clone(),
                                 shaped: sp.clone(),
+                                has_auto_opsz,
+                                sizes_hash,
                             },
                         );
                     }
                     paragraphs.push(para);
                     shaped.push(sp);
-                    para_keys.push(cache_key);
+                    para_keys.push(cache_keys.map(|(_, asm_key, _)| asm_key));
                 }
                 Ok(ShapeOutcome::Pending(tickets)) => {
                     for t in tickets {
@@ -488,8 +677,11 @@ impl ComposerState {
             Err(err) => return Outcome::Failed(err),
         };
 
-        let style_tables = (input.previous.is_none() && input.story.text.len() <= MAX_CACHED_STORY_BYTES)
-            .then(|| input.story.encoded_style_tables());
+        let style_keys = (input.previous.is_none() && input.story.text.len() <= MAX_CACHED_STORY_BYTES)
+            .then(|| StyleKeys {
+                tables: input.story.shaping_style_tables(),
+                char_place_hashes: input.story.chars.iter().map(hash_place_char).collect(),
+            });
         let fit = input.frame.fit.unwrap_or(FrameFit {
             mode: FitMode::Fixed,
             min_ratio: 1.0,
@@ -502,7 +694,7 @@ impl ComposerState {
         let (paragraphs, shaped, para_keys, flow, fit_ratio) = match fit.mode {
             FitMode::Fixed => {
                 let (paragraphs, shaped, para_keys) = match self.shape_all(
-                    input, &bounds, &runs, style_tables.as_ref(), inv_ver, 1.0, None, fonts, work,
+                    input, &bounds, &runs, style_keys.as_ref(), inv_ver, 1.0, None, fonts, work,
                 ) {
                     Ok(v) => v,
                     Err(out) => return out,
@@ -535,12 +727,12 @@ impl ComposerState {
                 let min_r = canon_f64(fit.min_ratio);
                 let has_even = input.story.paragraphs.iter().any(|p| p.breaks == Some(LineBreaks::Even));
                 let (paragraphs, max_shaped, max_keys) = match self.shape_all(
-                    input, &bounds, &runs, style_tables.as_ref(), inv_ver, max_r, None, fonts, work,
+                    input, &bounds, &runs, style_keys.as_ref(), inv_ver, max_r, None, fonts, work,
                 ) {
                     Ok(v) => v,
                     Err(out) => return out,
                 };
-                type ShrinkFitResult = Result<(f64, Vec<ShapedParagraph>, Vec<Option<[u8; 32]>>, FlowLayout), Outcome>;
+                type ShrinkFitResult = Result<(f64, Vec<ShapedParagraph>, Vec<Option<[u64; 2]>>, FlowLayout), Outcome>;
                 let mut min_shaped_cache: Option<Vec<ShapedParagraph>> = None;
                 let run_shrink = |this: &mut Self, avoid: bool, min_cache: &mut Option<Vec<ShapedParagraph>>, w: &mut Work<'_>| -> ShrinkFitResult {
                     let run_flow = |s: &[ShapedParagraph], allow_em: bool, bal: bool, ac: &mut AreaCache, oc: &mut OutlineCache, w: &mut Work<'_>| {
@@ -634,7 +826,7 @@ impl ComposerState {
                 let has_even = input.story.paragraphs.iter().any(|p| p.breaks == Some(LineBreaks::Even));
                 let writing = input.story.writing.unwrap_or(WritingMode::HorizontalTb);
                 let (paragraphs, shaped, para_keys) = match self.shape_all(
-                    input, &bounds, &runs, style_tables.as_ref(), inv_ver, 1.0, None, fonts, work,
+                    input, &bounds, &runs, style_keys.as_ref(), inv_ver, 1.0, None, fonts, work,
                 ) {
                     Ok(v) => v,
                     Err(out) => return out,
@@ -1343,6 +1535,189 @@ mod tests {
             let Outcome::Ready(cold) = Composer::new().compose(&ComposeInput::new(story, frame), &fonts, &mut Work::default()) else { panic!("cold {step}"); };
             assert_eq!(crate::encode_text_result(&warm.result), crate::encode_text_result(&cold.result), "wire {step}");
             assert_eq!(warm.edit_map, cold.edit_map, "edit_map {step}");
+        }
+    }
+
+    #[test]
+    fn cached_layout_matches_fresh_across_200_sizes_and_spacing_drags() {
+        use layer_core::authored::{
+            Affine64,
+            text::{
+                BalloonBody, BalloonBodyKind, BlockAlign, Emphasis, EmphasisKind, EmphasisSide,
+                Operand, Padding, ReadingLayout, ReadingPair, ReadingSpan, Region, StandIn,
+                TextAlign, TextDirection, TextRange, UprightMode, UprightSpan,
+            },
+            vector::{Fill, Paint, PaintEntry, Style},
+        };
+        use layer_core::color::{RgbColor, RgbSpace};
+
+        let mut fonts = MemoryFontSource::new();
+        fonts.add_font_bytes(load_library_woff2("arimo-regular.woff2"), 0, Some("arimo"), FontOrigin::Library, false);
+        fonts.add_font_bytes(load_kit_font("adwaita-sans/AdwaitaSans-Regular.ttf"), 0, Some("adwaita-sans"), FontOrigin::Library, false);
+        fonts.add_font_bytes(load_kit_font("noto-sans-cjk/NotoSansCJK-VF-Subset.otf"), 0, Some("noto-sans-cjk"), FontOrigin::Library, true);
+        fonts.add_font_bytes(load_library_woff2("noto-kufi-arabic.woff2"), 0, Some("noto-kufi-arabic"), FontOrigin::Library, true);
+
+        let check = |comp: &mut Composer, story: Arc<Story>, frame: Arc<Frame>, label: &str| {
+            let Outcome::Ready(warm) = comp.compose(&ComposeInput::new(Arc::clone(&story), Arc::clone(&frame)), &fonts, &mut Work::default()) else { panic!("warm {label}") };
+            let Outcome::Ready(cold) = Composer::new().compose(&ComposeInput::new(story, frame), &fonts, &mut Work::default()) else { panic!("cold {label}") };
+            assert_eq!(crate::encode_text_result(&warm.result), crate::encode_text_result(&cold.result), "wire {label}");
+            assert_eq!(warm.edit_map, cold.edit_map, "edit_map {label}");
+        };
+        let sweep = |label: &str, expect_reuse: bool, frame: Arc<Frame>, make: &dyn Fn(f64) -> Arc<Story>| {
+            let mut comp = Composer::new();
+            for i in 0..200usize {
+                let sz = 2.0 + i as f64 * 0.25;
+                check(&mut comp, make(sz), Arc::clone(&frame), &format!("{label}:{i}:{sz}"));
+                if i > 0 && expect_reuse {
+                    assert_eq!(comp.last_shaped_paragraphs(), 0, "{label}:{i} reshaped");
+                }
+            }
+            let (pc, ac) = comp.cache_lens();
+            assert!(pc <= 2, "{label} para_cache grew to {pc}");
+            assert!(ac <= 4, "{label} asm_cache grew to {ac}");
+            assert!(comp.outline_cache_faces() <= 32, "{label} outline_cache grew to {}", comp.outline_cache_faces());
+        };
+
+        let latin_box = Arc::new(Frame::box_frame(260.0, 1200.0));
+        let arimo = FontDescriptor::new(vec![Arc::from("Arimo")]);
+        sweep("latin", true, Arc::clone(&latin_box), &|sz| {
+            let text = "Bright clouds drift slowly.\nQuiet water shines.";
+            let split = text.find("drift").unwrap();
+            let c0 = CharStyle { face: 0, size: Some(sz), language: Some(Arc::from("en")), decoration: Some(1), ..CharStyle::new(0) };
+            let c1 = CharStyle {
+                size: Some(sz * 1.15),
+                stand_in: Some(Box::new(StandIn { face: 0, size_ratio: 0.85, width_ratio: 1.0, axes: Box::default(), features: Box::default(), synthesis: 0, language: None, case: None })),
+                ..c0.clone()
+            };
+            Arc::new(Story {
+                text: Arc::from(text), fonts: vec![arimo.clone()].into(), chars: vec![c0, c1].into(),
+                paragraphs: vec![ParagraphStyle::default()].into(),
+                runs: vec![(split as u64, 0), ((text.len() - split) as u64, 1)].into(),
+                para_rows: vec![(0, 0), (0, 0)].into(), spans: Vec::new().into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(1),
+            })
+        });
+
+        let vert_box = Arc::new(Frame::box_frame(1200.0, 220.0));
+        let cjk = FontDescriptor::new(vec![Arc::from("Capy Sans CJK")]);
+        sweep("ja-vertical", true, Arc::clone(&vert_box), &|sz| {
+            let text = "日本語12縦書きAB強調。";
+            let d_at = text.find("12").unwrap() as u64;
+            let cs = CharStyle {
+                face: 0, size: Some(sz), language: Some(Arc::from("ja")),
+                emphasis: Some(Emphasis { kind: EmphasisKind::Dot, side: EmphasisSide::Auto }),
+                ..CharStyle::new(0)
+            };
+            let ps = ParagraphStyle { upright_numbers: Some((2, true)), ..ParagraphStyle::default() };
+            Arc::new(Story {
+                text: Arc::from(text), fonts: vec![cjk.clone()].into(), chars: vec![cs].into(),
+                paragraphs: vec![ps].into(), runs: vec![(text.len() as u64, 0)].into(),
+                para_rows: vec![(0, 0)].into(),
+                spans: vec![Span { mark: 1, range: TextRange::new(d_at, 2), body: SpanBody::Upright(UprightSpan { mode: UprightMode::Combine }) }].into(),
+                writing: Some(WritingMode::VerticalRl), next_mark: Some(2),
+            })
+        });
+
+        let arab = FontDescriptor::new(vec![Arc::from("Noto Kufi Arabic")]);
+        sweep("arabic", true, Arc::clone(&latin_box), &|sz| {
+            let text = "كلمات عربية طويلة متعددة السطور داخل الصندوق.";
+            let cs = CharStyle { face: 0, size: Some(sz), language: Some(Arc::from("ar")), ..CharStyle::new(0) };
+            let ps = ParagraphStyle { direction: Some(TextDirection::Rtl), alignment: Some(TextAlign::Justify), last_line: Some(TextAlign::Start), ..ParagraphStyle::default() };
+            Arc::new(Story {
+                text: Arc::from(text), fonts: vec![arab.clone()].into(), chars: vec![cs].into(),
+                paragraphs: vec![ps].into(), runs: vec![(text.len() as u64, 0)].into(),
+                para_rows: vec![(0, 0)].into(), spans: Vec::new().into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(1),
+            })
+        });
+
+        let adwaita = FontDescriptor::new(vec![Arc::from("Adwaita Sans")]);
+        sweep("opsz", false, Arc::clone(&latin_box), &|sz| {
+            let text = "Optical size changes with letter height across the range.";
+            let cs = CharStyle { face: 0, size: Some(sz), language: Some(Arc::from("en")), ..CharStyle::new(0) };
+            Arc::new(Story {
+                text: Arc::from(text), fonts: vec![adwaita.clone()].into(), chars: vec![cs].into(),
+                paragraphs: vec![ParagraphStyle::default()].into(), runs: vec![(text.len() as u64, 0)].into(),
+                para_rows: vec![(0, 0)].into(), spans: Vec::new().into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(1),
+            })
+        });
+
+        sweep("readings", true, Arc::clone(&latin_box), &|sz| {
+            let text = "東京と漢字と中文";
+            let (s0, l0) = (0u64, "東京".len() as u64);
+            let s1 = text.find("漢字").unwrap() as u64;
+            let s2 = text.find("中文").unwrap() as u64;
+            let c0 = CharStyle { face: 0, size: Some(sz), language: Some(Arc::from("ja")), ..CharStyle::new(0) };
+            let c1 = CharStyle { size: Some((sz * 0.45).max(1.0)), ..c0.clone() };
+            Arc::new(Story {
+                text: Arc::from(text), fonts: vec![cjk.clone()].into(), chars: vec![c0, c1].into(),
+                paragraphs: vec![ParagraphStyle::default()].into(), runs: vec![(text.len() as u64, 0)].into(),
+                para_rows: vec![(0, 0)].into(),
+                spans: vec![
+                    Span { mark: 1, range: TextRange::new(s0, l0), body: SpanBody::Reading(ReadingSpan { pairs: vec![ReadingPair { base_len: "東".len() as u64, text: Arc::from("とう") }, ReadingPair { base_len: "京".len() as u64, text: Arc::from("きょう") }].into(), layout: Some(ReadingLayout::Apart), style: None, side: None, overhang: None }) },
+                    Span { mark: 2, range: TextRange::new(s1, "漢字".len() as u64), body: SpanBody::Reading(ReadingSpan { pairs: vec![ReadingPair { base_len: "漢字".len() as u64, text: Arc::from("かんじ") }].into(), layout: Some(ReadingLayout::Together), style: Some(1), side: None, overhang: None }) },
+                    Span { mark: 3, range: TextRange::new(s2, "中".len() as u64), body: SpanBody::Reading(ReadingSpan { pairs: vec![ReadingPair { base_len: "中".len() as u64, text: Arc::from("ㄓㄨㄥ") }].into(), layout: Some(ReadingLayout::Zhuyin), style: None, side: None, overhang: None }) },
+                ].into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(4),
+            })
+        });
+
+        let (oval_geo, oval_rule) = BalloonBody { key: 1, frame: [0.0, 0.0, 320.0, 260.0], rotation: 0.0, pin: [160.0, 130.0], scale: 1.0, kind: BalloonBodyKind::Ellipse }.outline().unwrap();
+        let mut oval = Frame::area(vec![Region { operands: vec![Operand::Owned { geometry: Arc::new(oval_geo), rule: oval_rule, transform: Affine64::default() }].into(), padding: Padding::Disk(12.0) }]);
+        oval.block_align = Some(BlockAlign::Center);
+        sweep("even-oval", true, Arc::new(oval), &|sz| {
+            let text = "Bright clouds drift slowly across the quiet water today.";
+            let cs = CharStyle { face: 0, size: Some(sz), language: Some(Arc::from("en")), ..CharStyle::new(0) };
+            let ps = ParagraphStyle { alignment: Some(TextAlign::Center), breaks: Some(LineBreaks::Even), ..ParagraphStyle::default() };
+            Arc::new(Story {
+                text: Arc::from(text), fonts: vec![arimo.clone()].into(), chars: vec![cs].into(),
+                paragraphs: vec![ps].into(), runs: vec![(text.len() as u64, 0)].into(),
+                para_rows: vec![(0, 0)].into(), spans: Vec::new().into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(1),
+            })
+        });
+
+        let mut comp = Composer::new();
+        let red = Arc::new(Style { entries: vec![PaintEntry::Fill(Fill { paint: Paint::Color { color: RgbColor::new(RgbSpace::Srgb, [1.0, 0.0, 0.0, 1.0]).unwrap(), unknown: None }, unknown: None })].into() });
+        for (idx, (tr, ld, paint, deco)) in [
+            (0.0, 1.2, None, None),
+            (0.08, 1.2, None, None),
+            (0.16, 1.2, None, None),
+            (0.16, 1.5, None, None),
+            (0.16, 1.9, None, None),
+            (0.16, 1.9, Some(Arc::clone(&red)), None),
+            (0.16, 1.9, Some(Arc::clone(&red)), Some(1)),
+        ].into_iter().enumerate() {
+            let text = "Tracking, leading, color and underline skip shaping even in optical-size fonts.";
+            let cs = CharStyle {
+                face: 0, size: Some(20.0), language: Some(Arc::from("en")),
+                tracking: Some(Length::em(tr)), leading: Some(Length::em(ld)),
+                paint, decoration: deco, ..CharStyle::new(0)
+            };
+            let story = Arc::new(Story {
+                text: Arc::from(text), fonts: vec![adwaita.clone()].into(), chars: vec![cs].into(),
+                paragraphs: vec![ParagraphStyle::default()].into(), runs: vec![(text.len() as u64, 0)].into(),
+                para_rows: vec![(0, 0)].into(), spans: Vec::new().into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(1),
+            });
+            check(&mut comp, story, Arc::clone(&latin_box), &format!("spacing-paint:{idx}"));
+            if idx > 0 {
+                assert_eq!(comp.last_shaped_paragraphs(), 0, "spacing-paint:{idx} reshaped");
+            }
+        }
+
+        let mut split_comp = Composer::new();
+        for (idx, (s0, s1)) in [(20.0, 30.0), (30.0, 30.0), (25.0, 30.0)].into_iter().enumerate() {
+            let c0 = CharStyle { face: 0, size: Some(s0), language: Some(Arc::from("en")), ..CharStyle::new(0) };
+            let c1 = CharStyle { size: Some(s1), ..c0.clone() };
+            let story = Arc::new(Story {
+                text: Arc::from("AVfi"), fonts: vec![arimo.clone()].into(), chars: vec![c0, c1].into(),
+                paragraphs: vec![ParagraphStyle::default()].into(), runs: vec![(2, 0), (2, 1)].into(),
+                para_rows: vec![(0, 0)].into(), spans: Vec::new().into(),
+                writing: Some(WritingMode::HorizontalTb), next_mark: Some(1),
+            });
+            check(&mut split_comp, story, Arc::clone(&latin_box), &format!("run-split:{idx}"));
         }
     }
 }

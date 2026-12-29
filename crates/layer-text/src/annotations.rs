@@ -182,6 +182,64 @@ fn shape_auxiliary_string(
     )
 }
 
+pub(crate) fn resolve_reading_style(
+    story: &Story,
+    para: &Paragraph,
+    explicit: Option<u64>,
+    base_start: usize,
+    base_end: usize,
+    layout: ReadingLayout,
+) -> Result<CharStyle, ComposeError> {
+    if let Some(idx) = explicit {
+        return story
+            .chars
+            .get(idx as usize)
+            .cloned()
+            .ok_or(ComposeError::InvalidStory("Reading style index out of bounds"));
+    }
+    let base_ci = para
+        .scalars
+        .iter()
+        .find(|s| s.story_start >= base_start && s.story_start < base_end)
+        .map_or(para.insertion_style, |s| s.char_style);
+    let mut inherited = story.chars[base_ci].clone();
+    inherited.size = Some(layer_core::authored::text::default_reading_size_px(
+        inherited.size.unwrap_or(16.0),
+        layout,
+    ));
+    (inherited.decoration, inherited.emphasis, inherited.position, inherited.leading, inherited.baseline_shift) =
+        (None, None, None, None, None);
+    Ok(inherited)
+}
+
+impl ShapedReadingPair {
+    pub(crate) fn refresh_metrics(&mut self, writing: WritingMode, shrink: f64) {
+        self.reading_em = self.reading_style.size.unwrap_or(16.0) * shrink;
+        self.natural_inline_len = match self.layout {
+            ReadingLayout::Zhuyin => zhuyin_stack_metrics(&self.units, &self.display, self.reading_em).1,
+            ReadingLayout::Apart | ReadingLayout::Together => self.units.iter().map(Unit::natural_inline_px).sum(),
+        };
+        let first_face = self.units.iter().find_map(|u| u.face.as_deref());
+        let first_orient = self
+            .units
+            .first()
+            .map_or(crate::display::ResolvedOrientation::Horizontal, |u| u.orientation);
+        let reading_writing = match self.layout {
+            ReadingLayout::Zhuyin => WritingMode::HorizontalTb,
+            ReadingLayout::Apart | ReadingLayout::Together => writing,
+        };
+        let fm = face_line_metrics(
+            first_face,
+            self.reading_em,
+            self.reading_style.scale_x.unwrap_or(1.0),
+            self.reading_style.scale_y.unwrap_or(1.0),
+            reading_writing,
+            first_orient,
+        );
+        (self.ascent, self.descent) = (fm.ascent, fm.descent);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn shape_paragraph_annotations(
     story: &Story,
@@ -290,30 +348,7 @@ pub fn shape_paragraph_annotations(
                 continue;
             }
 
-            let reading_style = if let Some(explicit_idx) = reading.style {
-                story
-                    .chars
-                    .get(explicit_idx as usize)
-                    .cloned()
-                    .ok_or(ComposeError::InvalidStory("Reading style index out of bounds"))?
-            } else {
-                let first_base_style = para
-                    .scalars
-                    .iter()
-                    .find(|s| s.story_start >= b_start && s.story_start < b_end)
-                    .map_or(para.insertion_style, |s| s.char_style);
-                let mut inherited = story.chars[first_base_style].clone();
-                let b_sz = inherited.size.unwrap_or(16.0);
-                inherited.size = Some(layer_core::authored::text::default_reading_size_px(b_sz, layout));
-                inherited.decoration = None;
-                inherited.emphasis = None;
-                inherited.position = None;
-                inherited.leading = None;
-                inherited.baseline_shift = None;
-                inherited
-            };
-
-            let reading_em = reading_style.size.unwrap_or(16.0) * shrink;
+            let reading_style = resolve_reading_style(story, para, reading.style, b_start, b_end, layout)?;
             let reading_writing = match layout {
                 ReadingLayout::Zhuyin => WritingMode::HorizontalTb,
                 ReadingLayout::Apart | ReadingLayout::Together => writing,
@@ -331,30 +366,7 @@ pub fn shape_paragraph_annotations(
                 work,
             )? {
                 ShapeOutcome::Ready(sp_read) => {
-                    let nat_len: f64 = match layout {
-                        ReadingLayout::Zhuyin => {
-                            zhuyin_stack_metrics(&sp_read.units, &sp_read.display, reading_em).1
-                        }
-                        ReadingLayout::Apart | ReadingLayout::Together => {
-                            sp_read.units.iter().map(Unit::natural_inline_px).sum()
-                        }
-                    };
-                    let first_face = sp_read.units.iter().find_map(|u| u.face.as_deref());
-                    let first_orient = sp_read
-                        .units
-                        .first()
-                        .map_or(crate::display::ResolvedOrientation::Horizontal, |u| {
-                            u.orientation
-                        });
-                    let fm = face_line_metrics(
-                        first_face,
-                        reading_em,
-                        reading_style.scale_x.unwrap_or(1.0),
-                        reading_style.scale_y.unwrap_or(1.0),
-                        reading_writing,
-                        first_orient,
-                    );
-                    out.reading_pairs.push(ShapedReadingPair {
+                    let mut rp = ShapedReadingPair {
                         mark: sp.mark,
                         pair_index: p_idx,
                         base_start: b_start,
@@ -368,11 +380,13 @@ pub fn shape_paragraph_annotations(
                         reading_style,
                         units: sp_read.units,
                         display: sp_read.display,
-                        natural_inline_len: nat_len,
-                        reading_em,
-                        ascent: fm.ascent,
-                        descent: fm.descent,
-                    });
+                        natural_inline_len: 0.0,
+                        reading_em: 0.0,
+                        ascent: 0.0,
+                        descent: 0.0,
+                    };
+                    rp.refresh_metrics(writing, shrink);
+                    out.reading_pairs.push(rp);
                 }
                 ShapeOutcome::Pending(tickets) => {
                     for t in tickets {

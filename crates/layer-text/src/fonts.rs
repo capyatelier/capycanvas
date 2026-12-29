@@ -30,6 +30,7 @@ pub struct LoadedFace {
     pub descriptor: FontDescriptor,
     pub origin: FontOrigin,
     pub is_color: bool,
+    pub has_color_or_bitmap: bool,
     pub is_icon_font: bool,
     pub is_menu_font: bool,
     pub family_class: FamilyClass,
@@ -54,6 +55,7 @@ pub struct InstantiatedFace {
     pub effective_axes: Vec<(Tag4, f32)>,
     pub synthesis: u8,
     pub reason: MatchReason,
+    pub auto_opsz: bool,
 }
 
 impl std::fmt::Debug for InstantiatedFace {
@@ -213,6 +215,7 @@ pub fn instantiate_font(
             effective_axes: Vec::new(),
             synthesis,
             reason,
+            auto_opsz: false,
         };
     }
 
@@ -221,11 +224,13 @@ pub fn instantiate_font(
         requested.insert(tag.0, canon_f32(val));
     }
 
+    let mut auto_opsz = false;
     let opsz_tag = *b"opsz";
     if optical_size == OpticalSize::Auto && !requested.contains_key(&opsz_tag) {
         let auto_pt = canon_f32((effective_px * 72.0 / 96.0) as f32);
         if font_axes.get_by_tag(Tag::new(&opsz_tag)).is_some() {
             requested.insert(opsz_tag, auto_pt);
+            auto_opsz = true;
         }
     }
 
@@ -257,6 +262,7 @@ pub fn instantiate_font(
         effective_axes,
         synthesis,
         reason,
+        auto_opsz,
     }
 }
 
@@ -887,6 +893,8 @@ pub fn load_font_data(
             if desc.families.is_empty() && !cand.descriptor.families.is_empty() {
                 desc.families = cand.descriptor.families.clone();
             }
+            let has_color_or_bitmap = !font.color_glyphs().is_empty()
+                || font.bitmap_strikes().iter().next().is_some();
             Ok(Arc::new(LoadedFace {
                 key,
                 font,
@@ -896,6 +904,7 @@ pub fn load_font_data(
                 descriptor: desc,
                 origin: cand.origin,
                 is_color: cand.is_color,
+                has_color_or_bitmap,
                 is_icon_font: cand.is_icon_font,
                 is_menu_font: cand.is_menu_font,
                 family_class: cand.family_class,
@@ -914,6 +923,8 @@ pub fn load_font_data(
                 fallback_fam,
             );
             desc.digest = None;
+            let has_color_or_bitmap = !font.color_glyphs().is_empty()
+                || font.bitmap_strikes().iter().next().is_some();
             Ok(Arc::new(LoadedFace {
                 key,
                 font,
@@ -923,6 +934,7 @@ pub fn load_font_data(
                 descriptor: desc,
                 origin: cand.origin,
                 is_color: cand.is_color,
+                has_color_or_bitmap,
                 is_icon_font: cand.is_icon_font,
                 is_menu_font: cand.is_menu_font,
                 family_class: cand.family_class,

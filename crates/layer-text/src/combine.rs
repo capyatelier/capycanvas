@@ -44,6 +44,27 @@ pub struct CombinedCell {
     pub is_punctuation_only: bool,
 }
 
+impl CombinedCell {
+    pub(crate) fn layout_metrics(&mut self, em_size: f64, story_start: usize, story_end: usize) {
+        let total_h: f64 = self.sub_units.iter().map(|s| s.h_advance_px).sum();
+        let compress_x = if total_h > em_size && total_h > 0.0 { em_size / total_h } else { 1.0 };
+        let max_ha = self.sub_units.iter().map(|s| s.h_ascent_px).fold(0.0f64, f64::max);
+        let max_hd = self.sub_units.iter().map(|s| s.h_descent_px).fold(0.0f64, f64::max);
+        self.em_size = em_size;
+        self.total_h_advance = total_h;
+        self.compress_x = compress_x;
+        self.baseline_y_frac = if max_ha + max_hd > 0.0 { (max_ha / (max_ha + max_hd)).clamp(0.5, 0.95) } else { 0.8 };
+        self.stop_x_offsets.clear();
+        let mut acc_x = 0.0f64;
+        for (si, su) in self.sub_units.iter().enumerate() {
+            if si > 0 && su.story_start > story_start && su.story_start < story_end {
+                self.stop_x_offsets.push((su.story_start, acc_x * compress_x));
+            }
+            acc_x += su.h_advance_px;
+        }
+    }
+}
+
 pub fn is_punctuation_only_str(s: &str) -> bool {
     let gc = CodePointMapData::<GeneralCategory>::new();
     let mut has_any = false;

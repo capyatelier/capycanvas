@@ -88,6 +88,9 @@ pub fn shaping_language_for_c4(lang: &str) -> String {
 }
 
 pub fn classify_ea_punct(ch: char) -> Option<EaPunctClass> {
+    if ch < '\u{3000}' {
+        return None;
+    }
     match ch {
         '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}' => Some(EaPunctClass::FullStopComma),
         '\u{FF01}' | '\u{FF1F}' => Some(EaPunctClass::ExclQuest),

@@ -11,7 +11,7 @@ use crate::breaks::{FlowLayout, PlacedLine, PlacedUnit};
 use crate::color::{
     GlyphColorVisual, bake_em_style_to_frame, extract_color_visual, foreground_from_style,
 };
-use crate::compose::LayoutCache;
+use crate::compose::{FastHash, LayoutCache};
 use crate::curve::curve_cell_transform;
 use crate::display::ResolvedOrientation;
 use crate::east_asian::punct_placement_offset_em;
@@ -42,7 +42,6 @@ use layer_core::authored::{
     },
     vector::{FillRule, Paint, PaintEntry, Style},
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -155,10 +154,11 @@ fn can_cache_para(story: &Story, para: &Paragraph, sp: &ShapedParagraph, lines_p
         && !sp.annotations.reading_pairs.iter().any(|rp| rp.reading_style.paint.as_deref().is_some_and(style_has_frame_gradient))
 }
 
-fn assembly_cache_key(para_key: [u8; 32], lines_p: &[PlacedLine], para_start: usize) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(para_key);
-    h.update((lines_p.len() as u64).to_le_bytes());
+fn assembly_cache_key(para_key: [u64; 2], lines_p: &[PlacedLine], para_start: usize) -> [u64; 2] {
+    let mut h = FastHash::new();
+    h.u64(para_key[0]);
+    h.u64(para_key[1]);
+    h.u64(lines_p.len() as u64);
     let f = |v: f64| canon_f64(v).to_bits();
     for l in lines_p {
         let PlacedLine {
@@ -167,18 +167,18 @@ fn assembly_cache_key(para_key: [u8; 32], lines_p: &[PlacedLine], para_start: us
             paragraph_level, inline_start, inline_end, is_last_line_of_para, visual_units,
         } = l;
         let LineBandMetrics {
-            ascent, descent, leading, sideways_baseline_shift,
+            ascent, descent, leading: _, sideways_baseline_shift,
             over_underline, over_emphasis, over_reading,
             under_underline, under_emphasis, under_reading,
         } = *band;
         for v in [
             (*story_start - para_start) as u64, (*story_end - para_start) as u64, (*content_end - para_start) as u64,
             unit_range.0 as u64, unit_range.1 as u64, f(tangent[0]), f(tangent[1]),
-            f(*inline_start), f(*inline_end), f(ascent), f(descent), f(leading), f(sideways_baseline_shift),
+            f(*inline_start), f(*inline_end), f(ascent), f(descent), f(sideways_baseline_shift),
             f(over_underline), f(over_emphasis), f(over_reading), f(under_underline), f(under_emphasis), f(under_reading),
             visual_units.len() as u64,
-        ] { h.update(v.to_le_bytes()); }
-        h.update([*paragraph_level, u8::from(*is_last_line_of_para)]);
+            u64::from(*paragraph_level) | (u64::from(*is_last_line_of_para) << 8),
+        ] { h.u64(v); }
         for pu in visual_units {
             let PlacedUnit {
                 para_index: _, unit_index, bidi_level, inline_offset, inline_advance, tracking_after,
@@ -186,26 +186,33 @@ fn assembly_cache_key(para_key: [u8; 32], lines_p: &[PlacedLine], para_start: us
             } = pu;
             let UnitMetrics {
                 inline_advance: m_adv, tracking_after: m_trk, ascent: m_asc, descent: m_desc,
-                baseline_shift, sideways_center_shift, position_scale, leading: m_lead,
+                baseline_shift, sideways_center_shift, position_scale, leading: _,
                 reading_pad_before, reading_pad_after, zhuyin_extra,
             } = *metrics;
+            let flags = u64::from(*is_trailing_ws)
+                | (u64::from(*bidi_level) << 1)
+                | (u64::from(path_sample.is_some()) << 9)
+                | (u64::from(override_glyphs.is_some()) << 10);
             for v in [
                 *unit_index as u64, f(*inline_offset), f(*inline_advance), f(*tracking_after),
                 f(*extra_justify), f(*path_normal_shift), f(m_adv), f(m_trk), f(m_asc), f(m_desc),
-                f(baseline_shift), f(sideways_center_shift), f(position_scale), f(m_lead),
-                f(reading_pad_before), f(reading_pad_after), f(zhuyin_extra),
-            ] { h.update(v.to_le_bytes()); }
-            h.update([u8::from(*is_trailing_ws), *bidi_level, u8::from(path_sample.is_some()), u8::from(override_glyphs.is_some())]);
+                f(baseline_shift), f(sideways_center_shift), f(position_scale),
+                f(reading_pad_before), f(reading_pad_after), f(zhuyin_extra), flags,
+            ] { h.u64(v); }
             if let Some(gs) = override_glyphs {
-                h.update((gs.len() as u64).to_le_bytes());
+                h.u64(gs.len() as u64);
                 for &ShapedGlyph { gid, x_advance, y_advance, x_offset, y_offset, unsafe_to_break, unsafe_to_concat, safe_to_insert_tatweel } in gs {
-                    for w in [gid, x_advance as u32, y_advance as u32, x_offset as u32, y_offset as u32] { h.update(w.to_le_bytes()); }
-                    h.update([u8::from(unsafe_to_break), u8::from(unsafe_to_concat), u8::from(safe_to_insert_tatweel)]);
+                    let gflags = u64::from(unsafe_to_break)
+                        | (u64::from(unsafe_to_concat) << 1)
+                        | (u64::from(safe_to_insert_tatweel) << 2);
+                    h.u64(u64::from(gid) | (u64::from(x_advance as u32) << 32));
+                    h.u64(u64::from(y_advance as u32) | (u64::from(x_offset as u32) << 32));
+                    h.u64(u64::from(y_offset as u32) | (gflags << 32));
                 }
             }
         }
     }
-    h.finalize().into()
+    h.finish()
 }
 
 #[inline]
@@ -217,6 +224,8 @@ fn shift_affine(bo: [f64; 2], m: Affine64) -> Affine64 {
 
 #[derive(Default)]
 struct FaceInterner {
+    last: Option<(usize, u64)>,
+    ptr_map: HashMap<usize, u64>,
     face_map: HashMap<FaceInternKey, u64>,
     faces: Vec<ActualFace>,
     face_insts: Vec<Arc<InstantiatedFace>>,
@@ -224,13 +233,27 @@ struct FaceInterner {
 
 impl FaceInterner {
     fn intern(&mut self, inst: &Arc<InstantiatedFace>) -> Result<u64, ComposeError> {
+        let ptr = Arc::as_ptr(inst) as usize;
+        if let Some((last_ptr, idx)) = self.last && last_ptr == ptr {
+            return Ok(idx);
+        }
+        if let Some(&idx) = self.ptr_map.get(&ptr) {
+            self.last = Some((ptr, idx));
+            return Ok(idx);
+        }
         let key = FaceInternKey::from_inst(inst);
-        if let Some(&idx) = self.face_map.get(&key) { return Ok(idx); }
+        if let Some(&idx) = self.face_map.get(&key) {
+            self.ptr_map.insert(ptr, idx);
+            self.last = Some((ptr, idx));
+            return Ok(idx);
+        }
         if self.faces.len() >= MAX_SMALL_TABLE { return Err(ComposeError::AdmissionExceeded("R3 faces exceed 65,536")); }
         let idx = self.faces.len() as u64;
         self.faces.push(inst.to_actual_face());
         self.face_insts.push(Arc::clone(inst));
         self.face_map.insert(key, idx);
+        self.ptr_map.insert(ptr, idx);
+        self.last = Some((ptr, idx));
         Ok(idx)
     }
 }
@@ -257,6 +280,12 @@ fn emit_cached_para(cached: &AsmSink, lines_p: &[PlacedLine], p_start: usize, p_
     let face_remap: Vec<u64> = cached.faces_tbl.face_insts.iter().map(|i| sink.faces_tbl.intern(i)).collect::<Result<_, _>>()?;
     let (frag_base, cl_base, inst_base, ug_base) = (sink.fragments.len() as u64, sink.clusters.len() as u64, sink.pending_instances.len(), sink.next_unit_group);
     sink.next_unit_group += cached.next_unit_group;
+    sink.fragments.reserve(cached.fragments.len());
+    sink.clusters.reserve(cached.clusters.len());
+    sink.pending_instances.reserve(cached.pending_instances.len());
+    sink.paint_leaves.reserve(cached.paint_leaves.len());
+    sink.silhouette_entries.reserve(cached.silhouette_entries.len());
+    sink.edit_lines.reserve(cached.edit_lines.len());
     sink.fragments.extend(cached.fragments.iter().zip(&cached.frag_line_idx).map(|(f, &li)| ResultFragment {
         source: ResultRef { base: TextRange::new(f.source.base.start + p_u64, f.source.base.len), aux: f.source.aux },
         origin: shift_pt(lines_p[li].baseline_origin, f.origin), row: lines_p[li].row, region: lines_p[li].region, ..*f
@@ -895,6 +924,21 @@ fn assemble_lines_into(
                     )
                 };
 
+                let stops: Box<[CaretStop]> = stops.into();
+                let local_av = [canon_f64(tan[1] * line.band.ascent), canon_f64(-tan[0] * line.band.ascent)];
+                let local_dv = [canon_f64(-tan[1] * line.band.descent), canon_f64(tan[0] * line.band.descent)];
+                for s in stops.iter() {
+                    line_visual_stops.push(CaretGeometry {
+                        origin: s.caret,
+                        ascent_vec: local_av,
+                        descent_vec: local_dv,
+                        row: line.row,
+                        bidi_level: pu.bidi_level,
+                        offset: s.offset,
+                        affinity: s.affinity,
+                    });
+                }
+
                 let cluster_idx = clusters.len() as u64;
                 let cluster_range = TextRange::new(
                     u_start as u64,
@@ -910,23 +954,9 @@ fn assemble_lines_into(
                     bidi_level: pu.bidi_level,
                     origin: orig,
                     advance: adv_vec,
-                    stops: stops.clone().into(),
+                    stops,
                 });
                 cluster_line_idx.push(local_li);
-
-                let local_av = [canon_f64(tan[1] * line.band.ascent), canon_f64(-tan[0] * line.band.ascent)];
-                let local_dv = [canon_f64(-tan[1] * line.band.descent), canon_f64(tan[0] * line.band.descent)];
-                for s in &stops {
-                    line_visual_stops.push(CaretGeometry {
-                        origin: s.caret,
-                        ascent_vec: local_av,
-                        descent_vec: local_dv,
-                        row: line.row,
-                        bidi_level: pu.bidi_level,
-                        offset: s.offset,
-                        affinity: s.affinity,
-                    });
-                }
 
                 line_edit_clusters.push(ClusterEditInfo {
                     source: cluster_range,
@@ -1293,14 +1323,15 @@ fn assemble_lines_into(
                                 }
                             };
 
-                            let fg_color = foreground_from_style(resolved_paint.as_deref());
-                            if let Some(color_vis) = extract_color_visual(
-                                face_inst,
-                                GlyphId::new(g.gid),
-                                unit.face_size,
-                                fg_color,
-                                outline_cache,
-                            ) {
+                            if let Some(color_vis) = face_inst.loaded.has_color_or_bitmap.then(|| {
+                                extract_color_visual(
+                                    face_inst,
+                                    GlyphId::new(g.gid),
+                                    unit.face_size,
+                                    foreground_from_style(resolved_paint.as_deref()),
+                                    outline_cache,
+                                )
+                            }).flatten() {
                                 let glyph_m = treat_m.compose(build_base_m(0.0, 0.0)).compose(shear_m);
                                 match color_vis {
                                     GlyphColorVisual::VectorLayers(layers) => {
@@ -1431,8 +1462,8 @@ fn assemble_lines_into(
                     }
                 }
 
-                if unit_eligible_for_emphasis(unit, story)
-                    && let Some(emph) = sp.annotations.emphasis_by_style.get(&unit.first_char_style)
+                if let Some(emph) = sp.annotations.emphasis_by_style.get(&unit.first_char_style)
+                    && unit_eligible_for_emphasis(unit, story)
                     && let Some(ref em_face) = emph.unit.face
                 {
                     let upem = emph.unit.units_per_em();
@@ -2059,10 +2090,10 @@ pub(crate) fn assemble_proposal(
     story: &Story,
     paragraphs: &[Paragraph],
     shaped: &[ShapedParagraph],
-    para_keys: &[Option<[u8; 32]>],
+    para_keys: &[Option<[u64; 2]>],
     flow: FlowLayout,
     fit_ratio: f64,
-    asm_cache: &mut LayoutCache<Arc<AsmSink>>,
+    asm_cache: &mut LayoutCache<[u64; 2], Arc<AsmSink>>,
     outline_cache: &mut OutlineCache,
 ) -> Result<Proposal, ComposeError> {
     let writing = story.writing.unwrap_or(WritingMode::HorizontalTb);
@@ -2307,10 +2338,10 @@ mod tests {
             paragraph_level: 0, inline_start: 0.0, inline_end: 12.0, is_last_line_of_para: true,
             visual_units: vec![base_unit],
         };
-        let pk = [7u8; 32];
+        let pk = [7u64, 11u64];
         let k0 = assembly_cache_key(pk, std::slice::from_ref(&base), 10);
         let mut rebased = base.clone();
-        (rebased.row, rebased.region, rebased.para_index, rebased.baseline_origin, rebased.visual_units[0].para_index) = (5, 2, 3, [42.0, 99.0], 3);
+        (rebased.row, rebased.region, rebased.para_index, rebased.baseline_origin, rebased.band.leading, rebased.visual_units[0].para_index, rebased.visual_units[0].metrics.leading) = (5, 2, 3, [42.0, 99.0], 24.0, 3, 24.0);
         assert_eq!(assembly_cache_key(pk, &[rebased], 10), k0);
 
         let check = |name: &str, mutate: fn(&mut PlacedLine)| {
@@ -2324,7 +2355,6 @@ mod tests {
         check("reading_pad_before", |l| l.visual_units[0].metrics.reading_pad_before = 4.0);
         check("zhuyin_extra", |l| l.visual_units[0].metrics.zhuyin_extra = 6.0);
         check("sideways_baseline_shift", |l| l.band.sideways_baseline_shift = 2.0);
-        check("band.leading", |l| l.band.leading = 24.0);
         check("is_last_line_of_para", |l| l.is_last_line_of_para = false);
     }
 }

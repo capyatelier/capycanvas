@@ -514,11 +514,39 @@ impl Story {
         Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.3)
     }
 
-    pub fn encoded_style_tables(&self) -> [Vec<Vec<u8>>; 3] {
+    pub fn shaping_style_tables(&self) -> [Vec<Vec<u8>>; 3] {
+        let shape_char = |c: &CharStyle| {
+            let CharStyle {
+                size: _, paint: _, tracking: _, leading: _, baseline_shift: _,
+                position: _, decoration: _, overlap: _, underline_side: _,
+                face, language, kerning, scale_x, scale_y, case, synthesis,
+                orientation, features, axes, optical_size, emphasis, digits, stand_in,
+            } = c;
+            encode_char_style(&CharStyle {
+                face: *face, language: language.clone(), kerning: *kerning,
+                scale_x: *scale_x, scale_y: *scale_y, case: *case, synthesis: *synthesis,
+                orientation: *orientation, features: features.clone(), axes: axes.clone(),
+                optical_size: *optical_size, emphasis: emphasis.clone(), digits: *digits,
+                stand_in: stand_in.clone(), ..CharStyle::default()
+            })
+        };
+        let shape_para = |p: &ParagraphStyle| {
+            let ParagraphStyle {
+                direction, upright_numbers, break_rules, korean_breaks,
+                alignment: _, last_line: _, first_indent: _, start_indent: _, end_indent: _,
+                spacing: _, auto_leading: _, breaks: _, hyphens: _, mixed_sizes: _,
+                hanging_stops: _, punctuation_width: _, gap_beside_latin: _, justification: _,
+            } = p;
+            encode_paragraph_style(&ParagraphStyle {
+                direction: *direction, upright_numbers: *upright_numbers,
+                break_rules: *break_rules, korean_breaks: *korean_breaks,
+                ..ParagraphStyle::default()
+            })
+        };
         [
-            self.fonts.iter().map(crate::package::text_story::encode_font_descriptor).collect(),
-            self.chars.iter().map(crate::package::text_story::encode_char_style).collect(),
-            self.paragraphs.iter().map(crate::package::text_story::encode_paragraph_style).collect(),
+            self.fonts.iter().map(encode_font_descriptor).collect(),
+            self.chars.iter().map(shape_char).collect(),
+            self.paragraphs.iter().map(shape_para).collect(),
         ]
     }
 

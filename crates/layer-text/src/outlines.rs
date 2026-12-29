@@ -8,15 +8,6 @@ use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct OutlineKey {
-    pub font_id: u64,
-    pub face_index: u32,
-    pub coords: Vec<i16>,
-    pub synthesis_bold: bool,
-    pub gid: u32,
-}
-
 struct OutlineBuilder {
     inv_upem: f64,
     contours: Vec<OutlineContour>,
@@ -228,16 +219,67 @@ pub fn outline_key(o: &TextOutline) -> Arc<[u8]> {
     Arc::from(out)
 }
 
+const MAX_OUTLINE_FACES: usize = 32;
+
+struct FaceOutlines {
+    font_id: u64,
+    face_index: u32,
+    coords: Box<[i16]>,
+    synthesis_bold: bool,
+    stamp: u64,
+    glyphs: HashMap<u32, Option<CachedOutline>>,
+}
+
 type CachedOutline = (Arc<TextOutline>, Arc<[u8]>);
 #[derive(Default)]
 pub struct OutlineCache {
-    entries: HashMap<OutlineKey, Option<CachedOutline>>,
+    faces: Vec<FaceOutlines>,
+    last_face: usize,
+    clock: u64,
     scratch: Vec<u8>,
 }
 
 impl OutlineCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn face_slot(&mut self, font_id: u64, face_index: u32, font: &Font, synthesis_bold: bool) -> usize {
+        let nc = font.normalized_coords();
+        let matches = |f: &FaceOutlines| {
+            f.font_id == font_id
+                && f.face_index == face_index
+                && f.synthesis_bold == synthesis_bold
+                && f.coords.len() == nc.len()
+                && f.coords.iter().zip(nc).all(|(&a, b)| a == b.to_bits())
+        };
+        if let Some(f) = self.faces.get(self.last_face) && matches(f) {
+            return self.last_face;
+        }
+        self.clock += 1;
+        if let Some(idx) = self.faces.iter().position(matches) {
+            self.faces[idx].stamp = self.clock;
+            self.last_face = idx;
+            return idx;
+        }
+        let face = FaceOutlines {
+            font_id,
+            face_index,
+            coords: nc.iter().map(|c| c.to_bits()).collect(),
+            synthesis_bold,
+            stamp: self.clock,
+            glyphs: HashMap::new(),
+        };
+        let idx = if self.faces.len() < MAX_OUTLINE_FACES {
+            self.faces.push(face);
+            self.faces.len() - 1
+        } else {
+            let victim = self.faces.iter().enumerate().min_by_key(|(_, f)| f.stamp).map_or(0, |(i, _)| i);
+            self.faces[victim] = face;
+            victim
+        };
+        self.last_face = idx;
+        idx
     }
 
     pub fn get_or_extract_with_key(
@@ -248,19 +290,9 @@ impl OutlineCache {
         synthesis_bold: bool,
         gid: GlyphId,
     ) -> Option<(Arc<TextOutline>, Arc<[u8]>)> {
-        let coords: Vec<i16> = font
-            .normalized_coords()
-            .iter()
-            .map(|c| c.to_bits())
-            .collect();
-        let key = OutlineKey {
-            font_id,
-            face_index,
-            coords,
-            synthesis_bold,
-            gid: gid.to_u32(),
-        };
-        if let Some(cached) = self.entries.get(&key) {
+        let slot = self.face_slot(font_id, face_index, font, synthesis_bold);
+        let gid_u32 = gid.to_u32();
+        if let Some(cached) = self.faces[slot].glyphs.get(&gid_u32) {
             return cached.clone();
         }
         let outline = extract_outline(font, gid, &mut self.scratch).map(|o| {
@@ -272,7 +304,7 @@ impl OutlineCache {
             let k = outline_key(&final_o);
             (Arc::new(final_o), k)
         });
-        self.entries.insert(key, outline.clone());
+        self.faces[slot].glyphs.insert(gid_u32, outline.clone());
         outline
     }
 
@@ -289,15 +321,21 @@ impl OutlineCache {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.faces.clear();
+        self.last_face = 0;
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.faces.iter().map(|f| f.glyphs.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.faces.iter().all(|f| f.glyphs.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn face_count(&self) -> usize {
+        self.faces.len()
     }
 }
 

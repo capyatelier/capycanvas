@@ -519,8 +519,8 @@ pub fn compute_band_metrics(
             }
         }
 
-        if unit_eligible_for_emphasis(u, story)
-            && let Some(emph) = annotations.emphasis_by_style.get(&u.first_char_style)
+        if let Some(emph) = annotations.emphasis_by_style.get(&u.first_char_style)
+            && unit_eligible_for_emphasis(u, story)
         {
             let lane_h = (emph.mark_size * 0.6).max(1.0);
             if emph.is_over {

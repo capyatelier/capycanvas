@@ -1377,48 +1377,20 @@ pub fn shape_paragraph_inner(
                 sub_s = sub_e;
             }
 
-            let total_h: f64 = sub_units.iter().map(|s| s.h_advance_px).sum();
-            let compress_x = if total_h > em_size && total_h > 0.0 {
-                em_size / total_h
-            } else {
-                1.0
-            };
-            let max_ha = sub_units
-                .iter()
-                .map(|s| s.h_ascent_px)
-                .fold(0.0f64, f64::max);
-            let max_hd = sub_units
-                .iter()
-                .map(|s| s.h_descent_px)
-                .fold(0.0f64, f64::max);
-            let baseline_y_frac = if max_ha + max_hd > 0.0 {
-                (max_ha / (max_ha + max_hd)).clamp(0.5, 0.95)
-            } else {
-                0.8
-            };
-
-            let mut internal_stops = Vec::new();
-            let mut stop_x_offsets = Vec::new();
-            let mut acc_x = 0.0f64;
-            for (si, su) in sub_units.iter().enumerate() {
-                if si > 0 && su.story_start > cr.story_start && su.story_start < cr.story_end {
-                    internal_stops.push(su.story_start);
-                    stop_x_offsets.push((su.story_start, acc_x * compress_x));
-                }
-                acc_x += su.h_advance_px;
-            }
             let primary_face = sub_units.iter().find_map(|s| s.face.clone());
             let is_punct_only = is_punctuation_only_str(&story.text[cr.story_start..cr.story_end]);
             let last_dc = &display[c_end - 1];
-            let cell = CombinedCell {
+            let mut cell = CombinedCell {
                 em_size,
-                total_h_advance: total_h,
-                compress_x,
-                baseline_y_frac,
+                total_h_advance: 0.0,
+                compress_x: 1.0,
+                baseline_y_frac: 0.8,
                 sub_units,
-                stop_x_offsets,
+                stop_x_offsets: Vec::new(),
                 is_punctuation_only: is_punct_only,
             };
+            cell.layout_metrics(em_size, cr.story_start, cr.story_end);
+            let internal_stops: Vec<usize> = cell.stop_x_offsets.iter().map(|&(s, _)| s).collect();
             units.push(Unit {
                 kind: UnitKind::Combined(Box::new(cell)),
                 local_start: dc0.local_start,
