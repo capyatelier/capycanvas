@@ -26,13 +26,21 @@ pub(crate) mod memory_tests;
 struct Owner {
     handle: MemoryOwner,
     published: std::cell::Cell<MemoryReport>,
+    wake: WakeSlot,
 }
 impl Owner {
-    fn new(factory: &RendererFactory, kind: Kind, report: MemoryReport) -> Self {
+    fn new(factory: &RendererFactory, kind: Kind, report: MemoryReport, reclaimer: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
         let handle = factory.memory_owner(kind);
         handle.report(report);
-        Self { handle, published: std::cell::Cell::new(report) }
+        let wake: WakeSlot = Default::default();
+        let forwarded = wake.clone();
+        handle.set_wake(Arc::new(move || {
+            let owed = forwarded.lock().unwrap().clone().filter(|(_, tier)| tier.upgrade().is_some_and(|tier| if reclaimer.is_some() { tier.owes_ledger() } else { tier.above_grant() }));
+            owed.inspect(|(wake, _)| wake()).is_some() && reclaimer.as_ref().is_some_and(|parked| !parked.load(std::sync::atomic::Ordering::Acquire))
+        }));
+        Self { handle, published: std::cell::Cell::new(report), wake }
     }
+    fn set_wake(&self, wake: Option<&WakeCallback>, tier: &Arc<crate::residency::Tier>) { *self.wake.lock().unwrap() = wake.map(|wake| (wake.clone(), Arc::downgrade(tier))); }
     fn publish(&self, report: MemoryReport) -> bool {
         if self.published.get() == report || !self.handle.publish(report) { return false; }
         self.published.set(report);
@@ -86,6 +94,7 @@ pub(super) struct Memory {
     samples: MemoryOwner,
     raster: Owner,
     staging: Owner,
+    pub(crate) staged: Arc<crate::residency::Tier>,
     demand: std::cell::Cell<Demand>,
     demand_key: std::cell::Cell<Option<DemandKey>>,
     applied_limits: std::cell::Cell<Option<[u64; 4]>>,
@@ -98,7 +107,6 @@ pub(super) struct Memory {
     trimmed: std::cell::Cell<Option<[u64; 3]>>,
     reclaiming: std::cell::RefCell<Option<(u64, crate::residency::Batch)>>,
     retired: std::cell::Cell<Option<[u64; 2]>>,
-    wake: WakeSlot,
     resources: Arc<std::sync::atomic::AtomicU64>,
     overdraft: std::cell::RefCell<Vec<layer_core::MemoryReservation>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -147,23 +155,17 @@ impl Memory {
     pub fn new(factory: &RendererFactory, samples: &layer_core::raster::DecodedTileCache) -> Self {
         let working = WORKING_BYTES;
         let demand = Demand {floor:working,mips:0,sources:[SOURCE_WORKING_BYTES,scene::scale::SOURCE_WORKING_BYTES+working],inputs:[0;2],resources:working};
-        let display = Owner::new(factory, Kind::Scene, MemoryReport { pinned_gpu_bytes: demand.pinned([0;5],0), demand_gpu_bytes: demand.pinned([0;5],0), optional_gpu_bytes: u64::MAX, ..Default::default() });
-        let resources = Arc::new(std::sync::atomic::AtomicU64::new(display.handle.grant().gpu_bytes));
-        let wake: WakeSlot = Default::default();
-        let forwarded = wake.clone();
         let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let declines = parked.clone();
-        display.handle.set_wake(Arc::new(move || {
-            let owed = forwarded.lock().unwrap().clone().filter(|(_, display)| display.upgrade().is_some_and(|display| display.owes_ledger()));
-            owed.inspect(|(wake, _)| wake()).is_some() && !declines.load(std::sync::atomic::Ordering::Acquire)
-        }));
+        let display = Owner::new(factory, Kind::Scene, MemoryReport { pinned_gpu_bytes: demand.pinned([0;5],0), demand_gpu_bytes: demand.pinned([0;5],0), optional_gpu_bytes: u64::MAX, ..Default::default() }, Some(parked.clone()));
+        let resources = Arc::new(std::sync::atomic::AtomicU64::new(display.handle.grant().gpu_bytes));
         let budget_changes = std::cell::Cell::new(display.handle.changes());
+        let staging = Owner::new(factory, Kind::Staging, MemoryReport { pinned_gpu_bytes: working, demand_gpu_bytes: working, ..Default::default() }, None);
         let memory = Self {
             display,
             samples: samples.report_to(|| factory.memory_owner(Kind::DecodedSamples)),
-            raster: Owner::new(factory, Kind::RasterPool, MemoryReport { pinned_gpu_bytes: working, pinned_ram_bytes: working, demand_gpu_bytes: working, demand_ram_bytes: working, ..Default::default() }),
-            staging: Owner::new(factory, Kind::Staging, MemoryReport { pinned_gpu_bytes: working, demand_gpu_bytes: working, ..Default::default() }),
-            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), wake, resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
+            raster: Owner::new(factory, Kind::RasterPool, MemoryReport { pinned_gpu_bytes: working, pinned_ram_bytes: working, demand_gpu_bytes: working, demand_ram_bytes: working, ..Default::default() }, None),
+            staged: crate::residency::Tier::limited_by(staging.handle.clone()), staging,
+            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
             unified: factory.unified_memory(), idle: std::sync::atomic::AtomicBool::new(true), parked, pass_evictable: Default::default(), admission_dependencies: Vec::new(),
         };
         samples.set_demand(SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES);
@@ -176,12 +178,13 @@ impl Memory {
     pub(crate) fn retention_grant(&self) -> u64 { self.display.handle.grant().gpu_bytes }
     pub(crate) fn retention_limit(&self) -> u64 { self.retention_grant().min(self.retention_ceiling()) }
     fn retention_ceiling(&self) -> u64 { if self.unified { self.target.get() } else { u64::MAX } }
-    pub(crate) fn set_wake(&self, wake: Option<&WakeCallback>, display: &Arc<crate::residency::Tier>) { *self.wake.lock().unwrap() = wake.map(|wake|(wake.clone(),Arc::downgrade(display))); }
+    pub(crate) fn set_wake(&self, wake: Option<&WakeCallback>, display: &Arc<crate::residency::Tier>, raster: &Arc<crate::residency::Tier>) {
+        for (owner,tier) in [(&self.display,display),(&self.raster,raster),(&self.staging,&self.staged)] {owner.set_wake(wake,tier);}
+    }
     pub(crate) fn park(&self, parked: bool) { self.parked.store(parked, std::sync::atomic::Ordering::Release); }
     pub(super) fn swap_adopted_owners(&mut self, previous:&mut Self) {
         std::mem::swap(&mut self.display,&mut previous.display);
         std::mem::swap(&mut self.samples,&mut previous.samples);
-        std::mem::swap(&mut self.wake,&mut previous.wake);
         std::mem::swap(&mut self.parked,&mut previous.parked);
         std::mem::swap(&mut self.overdraft,&mut previous.overdraft);
         std::mem::swap(&mut self.reclaiming,&mut previous.reclaiming);
@@ -192,8 +195,8 @@ impl Memory {
             memory.invalidate_limits();
         }
     }
-    pub(super) fn rebind_display_owner(&self,wake:Option<&WakeCallback>,display:&Arc<crate::residency::Tier>,parked:bool) {
-        self.set_wake(wake,display);
+    pub(super) fn rebind_display_owner(&self,wake:Option<&WakeCallback>,display:&Arc<crate::residency::Tier>,raster:&Arc<crate::residency::Tier>,parked:bool) {
+        self.set_wake(wake,display,raster);
         self.park(parked);
         if let Some((_,batch))=self.reclaiming.borrow().as_ref() {batch.pending_with(wake);}
     }

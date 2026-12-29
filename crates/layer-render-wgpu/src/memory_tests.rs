@@ -1627,6 +1627,42 @@ fn a_small_card_gives_back_the_space_around_the_pages_that_stay() {
     assert_eq!(unknown,large);
 }
 
+#[test]
+fn an_idle_canvas_wakes_to_release_painted_pages_and_upload_buffers_when_only_their_share_of_the_offer_falls() {
+    for painted in [true,false] {
+        let (_doc,mut r,_data)=if painted {durable_color_renderer()} else {
+            let doc=crate::scene::scale::tests::document_at([PAGE_SIZE;2]);
+            let mut r=renderer(doc.composition().color,layer_core::DeviceMemoryFacts::default()).unwrap();
+            submit_settled(&mut r,packet(doc.scene(),[PAGE_SIZE;2]));
+            let copied=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("large upload"),size:64*MIB,usage:wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+            let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+            r.uploads.write(&mut encoder,&copied,&vec![17;64*MIB as usize]).unwrap();
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);complete(&r);r.after_present();
+            (doc,r,Default::default())
+        };
+        let budget=r.factory.memory_budget().clone();let device=r.factory.memory_device();budget.flush_reports();
+        let pinned=budget.snapshot().devices[0].pinned_bytes;
+        let offer=|limit:u64|budget.update_device(device,layer_core::DeviceMemoryFacts {budget_bytes:Some(limit.div_ceil(4)*5),allocated_bytes:8<<30,unified:painted,..Default::default()});
+        let above=|r:&WgpuRasterizer|if painted {r.raster_tiers.raster.used().saturating_sub(r.memory.raster_grant())} else {r.uploads.memory_bytes()[0].saturating_sub(r.memory.staging_grant())};
+        offer(pinned+(2<<30));
+        assert_eq!(above(&r),0,"painted {painted}: an ample offer keeps the caches");
+        let woken=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=woken.clone();
+        r.set_preparation_wake(Arc::new(move||{count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);}));
+        let wakes=||woken.load(std::sync::atomic::Ordering::SeqCst);
+        let (before,display)=(wakes(),r.memory.retention_grant());
+        offer(pinned);
+        assert!(above(&r)>0,"painted {painted}: the lowered offer leaves the caches above their grant");
+        assert_eq!(r.memory.retention_grant(),display,"painted {painted}: the display's own grant did not move");
+        assert!(wakes()>before,"painted {painted}: a lowered grant wakes the idle renderer");
+        let view=layer_render::ViewState {width_px:512,height_px:512,..crate::test_support::view([512;2])};
+        r.poll_pending(view).unwrap();complete(&r);r.poll_pending(view).unwrap();
+        assert_eq!(above(&r),0,"painted {painted}: the idle canvas released its caches without a frame");
+        let settled=wakes();
+        for _ in 0..3 {r.poll_pending(view).unwrap();complete(&r);}
+        assert_eq!(wakes(),settled,"painted {painted}: a settled canvas stays quiet");
+    }
+}
+
 fn consecutive_camera_frames_retire_durable_color_after_the_raster_grant_shrinks() {
     let (doc,mut r,data)=durable_color_renderer();
     let extent=[PAGE_SIZE*8;2];
@@ -2111,9 +2147,11 @@ fn a_replaced_renderer_reports_none_of_the_display_its_successor_adopted() {
     assert!(next.current_display_memory_report().gpu_bytes >= adopted.bytes(), "the successor reports the display it adopted");
     assert!(previous.current_display_memory_report().gpu_bytes < adopted.bytes(), "the replaced renderer still reports, and on retirement pins, the display it gave away");
     for (renderer,wake) in [(&*next,&next_wake),(&previous,&previous_wake)] {
-        let slot=renderer.memory.wake.lock().unwrap();
-        let (forwarded,tier)=slot.as_ref().unwrap();
-        assert!(Arc::ptr_eq(forwarded,wake) && tier.upgrade().is_some_and(|tier|Arc::ptr_eq(&tier,&renderer.scene_tiers.display)),"the display ledger must wake its current renderer and tier");
+        for (owner,current) in [(&renderer.memory.display,&renderer.scene_tiers.display),(&renderer.memory.raster,&renderer.raster_tiers.raster),(&renderer.memory.staging,&renderer.memory.staged)] {
+            let slot=owner.wake.lock().unwrap();
+            let (forwarded,tier)=slot.as_ref().unwrap();
+            assert!(Arc::ptr_eq(forwarded,wake) && tier.upgrade().is_some_and(|tier|Arc::ptr_eq(&tier,current)),"every ledger owner must wake its current renderer and tier");
+        }
     }
     drop(previous);
     complete(&next);

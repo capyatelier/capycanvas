@@ -242,7 +242,7 @@ struct Uploads {
     belt: wgpu::util::StagingBelt,
     device: PipelineDevice,
     chunk_size: u64,
-    retained: u64,
+    retained: residency::Charge,
     chunks: std::collections::HashSet<wgpu::Buffer>,
     written: u64,
     outstanding: Arc<residency::Tier>,
@@ -250,19 +250,22 @@ struct Uploads {
 impl Uploads {
     fn memory_bytes(&self) -> [u64; 2] {
         let inflight = self.outstanding.used().saturating_add(self.written);
-        [self.retained, inflight]
+        [self.retained.bytes(), inflight]
     }
     fn trim_unused(&mut self, limit: u64) -> u64 {
-        if self.retained <= limit || self.memory_bytes()[1] != 0 { return 0; }
+        let [retained, inflight] = self.memory_bytes();
+        if retained <= limit || inflight != 0 { return 0; }
         self.belt = wgpu::util::StagingBelt::new((*self.device).clone(), self.chunk_size);
         self.chunks.clear();
-        std::mem::take(&mut self.retained)
+        self.retained.resize(0);
+        retained
     }
-    fn new(device: &PipelineDevice, chunk_size: u64) -> Self {
+    fn new(device: &PipelineDevice, chunk_size: u64) -> Self { Self::within(device, chunk_size, &Default::default()) }
+    fn within(device: &PipelineDevice, chunk_size: u64, retaining: &Arc<residency::Tier>) -> Self {
         let chunk_size = if cfg!(target_arch = "wasm32") { 0 } else { chunk_size };
         Self {
             belt: wgpu::util::StagingBelt::new((**device).clone(), chunk_size),
-            device: device.for_resource(), chunk_size, retained: 0, chunks: Default::default(), written: 0,
+            device: device.for_resource(), chunk_size, retained: retaining.charge(0), chunks: Default::default(), written: 0,
             outstanding: Default::default(),
         }
     }
@@ -275,7 +278,7 @@ impl Uploads {
             self.written = self.written.saturating_add(bytes);
             if !self.chunks.contains(slice.buffer()) {
                 self.chunks.insert(slice.buffer().clone());
-                self.retained = self.retained.saturating_add(bytes);
+                self.retained.resize(self.retained.bytes().saturating_add(bytes));
             }
         }
         slice
@@ -1547,8 +1550,7 @@ impl WgpuRasterizer {
         });
         let pipelines = recipes.pipelines.clone();
 
-        let uploads = Uploads::new(&device, 64 * 1024);
-        let restore_uploads = Uploads::new(&device, 64 * 1024);
+        let [uploads, restore_uploads] = std::array::from_fn(|_| Uploads::within(&device, 64 * 1024, &memory.staged));
         let layer_masks =
             layer_masks::MaskRenderer::from_pipelines(recipes.masks.clone(), &raster_tiers.paint);
         let papers = paper::Papers::from_recipes(recipes.paper.clone());
@@ -3830,7 +3832,7 @@ impl WgpuRasterizer {
         if let Some(job)=&self.analysis_job {job.set_wake(wake.clone());}
         if let Some(job)=&self.snapshot_job {job.set_wake(wake.clone());}
         for task in &self.bake_analyses {task.set_wake(wake.clone());}
-        self.memory.set_wake(Some(&wake), &self.scene_tiers.display);
+        self.memory.set_wake(Some(&wake), &self.scene_tiers.display, &self.raster_tiers.raster);
         #[cfg(not(target_arch = "wasm32"))]
         self.watch_ledger();
         if let Some((_,queue))=&self.moving_decode {queue.set_wake(wake.clone());}
@@ -4186,8 +4188,8 @@ impl CanvasRenderer for WgpuRasterizer {
                 if self.preparation_wake.is_none() {self.preparation_wake=previous.preparation_wake.clone();}
                 if let Some(wake)=&self.preparation_wake {queue.set_wake(wake.clone());}
             }
-            self.memory.rebind_display_owner(self.preparation_wake.as_ref(),&self.scene_tiers.display,self.warm.is_some());
-            previous.memory.rebind_display_owner(previous.preparation_wake.as_ref(),&previous.scene_tiers.display,previous.warm.is_some());
+            self.memory.rebind_display_owner(self.preparation_wake.as_ref(),&self.scene_tiers.display,&self.raster_tiers.raster,self.warm.is_some());
+            previous.memory.rebind_display_owner(previous.preparation_wake.as_ref(),&previous.scene_tiers.display,&previous.raster_tiers.raster,previous.warm.is_some());
             previous.publish_memory();self.publish_memory();
             self.factory.memory_budget().flush_reports();
             previous.sync_display_grant();self.sync_display_grant();
