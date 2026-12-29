@@ -402,8 +402,9 @@ impl EncodedText {
 
 fn detach_texts(src: &VectorObject, tree: &TreeMap, records: &mut [Record], targets: &IdSet, slots: &mut Vec<Slot>, drop_links: bool) -> Result<(), &'static str> {
     if targets.is_empty() { return Ok(()); }
+    let mut uses = SlotUses::of(records, src.anchor_unknown(), slots.len());
     for r in records {
-        if let Record::Text(t) = r { detach_text_targets(src, tree, t, targets, slots, drop_links)?; }
+        if let Record::Text(t) = r { uses.reuse_result(t, slots, |t, slots| detach_text_targets(src, tree, t, targets, slots, drop_links))?; }
     }
     Ok(())
 }
@@ -548,6 +549,17 @@ impl SlotUses {
         for slot in Self::slots(text) { self.by_texts[slot] -= 1; }
     }
     pub(super) fn is_free(&self, slot: usize) -> bool { !self.by_unknown && self.by_texts[slot] == 0 }
+    pub(super) fn reuse_result<T>(&mut self, text: &mut TextItem, slots: &mut Vec<Slot>, rewrite: impl FnOnce(&mut TextItem, &mut Vec<Slot>) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        self.release(text);
+        let (before, end) = (text.result_slot, slots.len());
+        let done = rewrite(text, slots)?;
+        if self.is_free(before) && text.result_slot == end && slots.len() == end + 1 {
+            slots.swap_remove(before);
+            text.result_slot = before;
+        }
+        self.hold(text);
+        Ok(done)
+    }
 }
 
 pub(super) fn write_text(

@@ -1469,7 +1469,10 @@ Preserve unchanged resources exactly. For newly encoded **known** source use the
 - **Detaching.** These operations require editable Text. For settled Text use §1 and the
   whole-copy rule above. Before cutting, deleting or copying one side of a known link, replace the
   affected operand with the resolved owned snapshot (including rule, applicable cuts and
-  frame transform). Key 0 keeps tails. A body key excludes them. A Q affine keeps a coordinate
+  frame transform). Key 0 keeps tails. A body key excludes them. The snapshot is the space that
+  layout used: for a region operand on a `burst`, `cloud` or `wavy` body its smooth core, for an
+  exclusion the full outline. When that differs from the drawn outline, keep the glyphs, faces and
+  maps of R under a new resource. A Q affine keeps a coordinate
   such as ⅓ without rounding the path grid. Freeze current growth before unlinking the last
   growth target, set fixed fit and R10 = 1. When separating bodies remove connecting tails
   and regenerate the remaining shapes, reflowing all affected texts in the transaction.

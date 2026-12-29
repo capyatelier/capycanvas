@@ -2709,3 +2709,44 @@ fn a_balloon_flips_without_the_font_of_its_words() {
     assert_eq!(words_and_tails(&s, layer).0.len(), 2);
     assert_all_balloon_words_inside_outline(&s);
 }
+
+fn placed_texts(s: &UiSession<Recorder>) -> Vec<(ItemId, Arc<Story>, Arc<layer_core::authored::text::TextResult>, Affine64)> {
+    let scene = s.engine.document().scene();
+    saved_texts(s).into_iter().map(|(layer, item, story, result)| (item, story, result, scene.vector_layer(layer).unwrap().effective_placement(item).unwrap())).collect()
+}
+
+#[test]
+fn words_keep_their_lines_when_the_outline_of_any_balloon_is_erased() {
+    for shape in BalloonShape::ALL {
+        let mut s = typing_session_sized(2000, 1500);
+        s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape } }).unwrap();
+        let balloon = balloon_with_words(&mut s, 10, [900., 700.], "Text object test with some more words so that they fill several lines");
+        let (layer, item) = (balloon_paths(&s)[0].0, saved_texts(&s)[0].1);
+        let lines = |s: &UiSession<Recorder>| {
+            let (_, _, result, place) = placed_texts(s).remove(0);
+            result.clusters.iter().map(|cluster| (result.fragments[cluster.fragment as usize].row, place.map(cluster.origin))).collect::<Vec<_>>()
+        };
+        let before = lines(&s);
+        assert!(before.last().unwrap().0 > 0, "{shape:?}: several lines");
+        let at = s.engine.document().scene().vector_layer(layer).unwrap().path_item(balloon).unwrap().geometry.subpaths()[0].anchor(0).point();
+        invoke(&mut s, CommandId::Eraser);
+        invoke(&mut s, CommandId::EraseTouchedPart);
+        let at = surface_at(&s, at);
+        press(&mut s, 100, &[at, at]);
+        lay_out(&mut s);
+        assert!(s.engine.document().scene().vector_layer(layer).unwrap().paths().all(|(_, path)| path.balloon.is_none()), "{shape:?}: the outline is cut");
+        assert!(lines(&s) == before, "{shape:?}: the words stay");
+        invoke(&mut s, CommandId::Move);
+        for change in [TextAction::Write { write: TextWrite::text("!") }, TextAction::Erase { forward: false, span: TextSpan::Letter }] {
+            s.edit_text(layer, item, None).unwrap();
+            text(&mut s, change);
+            text(&mut s, TextAction::Done);
+        }
+        let after = lines(&s);
+        assert_eq!(after.iter().map(|(row, _)| row).collect::<Vec<_>>(), before.iter().map(|(row, _)| row).collect::<Vec<_>>(), "{shape:?}: the same lines");
+        for ((_, now), (_, was)) in after.iter().zip(&before) {
+            assert!((now[0] - was[0]).hypot(now[1] - was[1]) < 0.05, "{shape:?}: {now:?} was at {was:?}");
+        }
+        reopened(&s);
+    }
+}

@@ -21,7 +21,7 @@ use layer_core::authored::{
         Stroke, Subpath, VectorObject,
         map::PlaneMap,
         region::{
-            DirectedShape, Ring, difference_regions, flatten_geometry, intersect_regions,
+            DirectedShape, LAYOUT_TOLERANCE, Ring, difference_regions, flatten_geometry, intersect_regions,
             normalize_shape, point_in_rings, rings_bounds, stroke_rings_unjoined, union_normalized,
         },
     },
@@ -30,7 +30,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
-const FLATTEN_TOL: f64 = 0.35;
 const EPS: f64 = 1e-6;
 const STATIC_CACHE_LIMIT: usize = 16;
 const PREPARED_CACHE_LIMIT: usize = 64;
@@ -366,7 +365,7 @@ fn flatten_and_normalize(
     let closed = close_for_fill(geo)?;
     let mut next_edge = 1u32;
     let DirectedShape { rings, rule } =
-        flatten_geometry(&closed, rule, |p| transform.map(p), FLATTEN_TOL, &mut next_edge);
+        flatten_geometry(&closed, rule, |p| transform.map(p), LAYOUT_TOLERANCE, &mut next_edge);
     Ok(normalize_shape(&rings, rule))
 }
 
@@ -467,8 +466,8 @@ fn disk_erosion_cuts(rings: &[Ring], r: f64) -> Vec<Ring> {
             while sweep <= 0.0 {
                 sweep += std::f64::consts::TAU;
             }
-            let max_step = if r > FLATTEN_TOL {
-                2.0 * (1.0 - FLATTEN_TOL / r).clamp(-1.0, 1.0).acos()
+            let max_step = if r > LAYOUT_TOLERANCE {
+                2.0 * (1.0 - LAYOUT_TOLERANCE / r).clamp(-1.0, 1.0).acos()
             } else {
                 std::f64::consts::FRAC_PI_3
             };
@@ -521,7 +520,7 @@ fn expand_exclusion(rings: Vec<Ring>, distance: f64) -> Vec<Ring> {
     if rings.is_empty() || distance <= 0.0 {
         return rings;
     }
-    let rim = stroke_rings_unjoined(&rings, &round_stroke(2.0 * distance), FLATTEN_TOL);
+    let rim = stroke_rings_unjoined(&rings, &round_stroke(2.0 * distance), LAYOUT_TOLERANCE);
     union_normalized(&[rings, rim])
 }
 

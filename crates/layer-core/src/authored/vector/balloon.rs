@@ -4,7 +4,7 @@ use super::{
     outline::{add, arc, cross, dot, left_of, sub, unit},
     points::closest_segment,
     region::{
-        Ring, flatten_geometry, normalize_shape, point_in_ring, rings_bounds, union_components,
+        LAYOUT_TOLERANCE, Ring, flatten_geometry, intersect_regions, normalize_shape, point_in_ring, rings_bounds, union_components,
         union_normalized,
     },
     retained,
@@ -938,6 +938,18 @@ pub fn clip_geometry_for_path(panel_geo: &PathGeometry, panel_rule: FillRule, pa
     Ok((mapped, panel_rule))
 }
 
+fn cut_outline(outline: (&PathGeometry, FillRule), cuts: &[(&PathGeometry, FillRule)], to_frame: Affine64, tolerance: f64) -> Result<Option<PathGeometry>, &'static str> {
+    let mut edge = 1;
+    let mut rings = |(geometry, rule): (&PathGeometry, FillRule)| {
+        let flat = flatten_geometry(geometry, rule, |p| to_frame.map(p), tolerance, &mut edge);
+        normalize_shape(&flat.rings, flat.rule)
+    };
+    let outline = rings(outline);
+    let left = cuts.iter().fold(outline, |left, &cut| intersect_regions(&left, &rings(cut), FillRule::NonZero));
+    let parts: Vec<_> = left.iter().map(|ring| Subpath::new(&ring.points.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), true)).collect();
+    (!parts.is_empty()).then(|| PathGeometry::new(parts)).transpose()
+}
+
 pub(super) enum LinkAction { Keep, Rebind(ItemId, u64), Detach, Drop }
 
 #[derive(Clone, Copy)]
@@ -962,7 +974,7 @@ pub(super) fn rewrite_text_links(
     let orig_place = src.find(text.id).and_then(|p| src.record(p)).and_then(Record::text).map_or(text.placement, |t| t.placement);
     let (mut next_frame, mut links, mut touched, mut rebound) = ((**frame).clone(), text.links.to_vec(), false, false);
 
-    let mut map_op = |op: Operand| -> Result<Option<Operand>, &'static str> {
+    let mut map_op = |op: Operand, region: bool| -> Result<Option<Operand>, &'static str> {
         let Operand::Linked { link, part_key } = op else { return Ok(Some(op)); };
         let Some(&pid) = usize::try_from(link).ok().and_then(|i| text.links.get(i)) else { return Ok(Some(op)); };
         match action(pid, part_key)? {
@@ -979,12 +991,17 @@ pub(super) fn rewrite_text_links(
                 if !allow_clip_detach && (path.clip.is_some() || pa_b.iter().any(|&gid| group_at(src, tree, gid).is_some_and(|g| g.clip.is_some()))) {
                     return Err("Cannot detach a clipped linked region without recomposing");
                 }
-                let (geo, rule) = if part_key == 0 { (close_geometry(&path.geometry)?, path.fill_rule) } else {
-                    let (g, r) = path.balloon.as_ref().and_then(|b| b.body(part_key)).ok_or("Linked balloon body is unavailable")?.outline()?;
-                    (Arc::new(g), r)
+                let (outline, core, scale) = if part_key == 0 { ((close_geometry(&path.geometry)?, path.fill_rule), None, 1.) } else {
+                    let body = path.balloon.as_ref().and_then(|b| b.body(part_key)).ok_or("Linked balloon body is unavailable")?;
+                    let (geometry, rule) = body.outline()?;
+                    let grown = region && frame.fit.is_some_and(|fit| fit.mode == FitMode::Grow);
+                    ((Arc::new(geometry), rule), if region { body.core()? } else { None }, if grown { body.scale } else { 1. })
                 };
                 touched = true;
-                Ok(Some(Operand::Owned { geometry: geo, rule, transform: rel }))
+                let Some(core) = &core else { return Ok(Some(Operand::Owned { geometry: outline.0, rule: outline.1, transform: rel })) };
+                rebound = true;
+                let room = cut_outline((&outline.0, outline.1), &[(core, FillRule::NonZero)], rel, LAYOUT_TOLERANCE * scale)?.ok_or("Balloon body has no room for words")?;
+                Ok(Some(Operand::Owned { geometry: Arc::new(room), rule: FillRule::NonZero, transform: Affine64::default() }))
             }
         }
     };
@@ -993,7 +1010,7 @@ pub(super) fn rewrite_text_links(
         let mut kept = Vec::with_capacity(regs.len());
         for r in regs.iter() {
             let mut ops = Vec::with_capacity(r.operands.len());
-            for op in r.operands.iter().cloned() { if let Some(o) = map_op(op)? { ops.push(o); } }
+            for op in r.operands.iter().cloned() { if let Some(o) = map_op(op, true)? { ops.push(o); } }
             if !ops.is_empty() { kept.push(Region { operands: ops.into(), padding: r.padding }); }
         }
         if kept.is_empty() { return Err("Removing the last region would strand the text"); }
@@ -1001,7 +1018,7 @@ pub(super) fn rewrite_text_links(
     }
     if let Some(exs) = &mut next_frame.exclusions {
         let mut kept = Vec::with_capacity(exs.len());
-        for e in exs.iter() { if let Some(operand) = map_op(e.operand.clone())? { kept.push(Exclusion { operand, distance: e.distance }); } }
+        for e in exs.iter() { if let Some(operand) = map_op(e.operand.clone(), false)? { kept.push(Exclusion { operand, distance: e.distance }); } }
         next_frame.exclusions = (!kept.is_empty()).then(|| kept.into());
     }
     if !touched && !drop_links { return Ok(false); }
@@ -1099,15 +1116,8 @@ fn rewrite_linked_records(
     for record in records {
         let Record::Text(text) = record else { continue };
         if !text.links.contains(&watch_id) { continue; }
-        uses.release(text);
-        let (has_upd, old_r, before_slots) = (updated_ids.contains(&text.id), text.result_slot, slots.len());
-        let sole = uses.is_free(old_r);
-        rewrite_text_links(src, tree, text, slots, LinkRewrite { refresh_result: !has_upd, allow_clip_detach: has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key))?;
-        if sole && text.result_slot == before_slots && slots.len() == before_slots + 1 {
-            slots[old_r] = slots.pop().unwrap();
-            text.result_slot = old_r;
-        }
-        uses.hold(text);
+        let has_upd = updated_ids.contains(&text.id);
+        uses.reuse_result(text, slots, |text, slots| rewrite_text_links(src, tree, text, slots, LinkRewrite { refresh_result: !has_upd, allow_clip_detach: has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key)))?;
     }
     Ok(())
 }

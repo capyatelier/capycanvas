@@ -11,6 +11,7 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::segm::boolean::ShapeCountBoolean;
 
+pub const LAYOUT_TOLERANCE: f64 = 0.35;
 const DEFAULT_SCALE: f64 = 65536.0;
 const SAFE_SPAN: f64 = (1i64 << 61) as f64;
 const COORD_BOUND: f64 = ((1i64 << 60) * 3) as f64;
