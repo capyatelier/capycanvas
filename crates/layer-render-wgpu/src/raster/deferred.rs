@@ -579,4 +579,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn moving_frame_submits_while_capture_worker_is_full_and_saving_frame_waits() {
+        use layer_render::{CanvasRenderer, FrameDemand, FramePacket, SubmissionTurn};
+        let extent = [256, 256];
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (_, tid) = crate::test_support::add_paint(&mut artwork, "paint", extent);
+        let doc = layer_core::Document::from_artwork(artwork).unwrap();
+        let (mut r, capture) = capture_fixture(17);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        r.set_preparation_wake(Arc::new(move || { let _ = wake_tx.send(()); }));
+
+        let mut dab = crate::layer_tests::dab([0.9, 0.2, 0.1, 1.0]);
+        dab.center = layer_core::Point { x: 128.0, y: 128.0 };
+        let mut warm_batch = crate::test_support::dab_batch(tid, crate::tests::unfed_erase_style(), dab.bounds());
+        warm_batch.stroke_id = layer_core::StrokeId(1);
+        let base = crate::test_support::packet(doc.scene(), extent);
+        crate::test_support::submit_settled(&mut r, FramePacket {
+            reset_layers: true,
+            dabs: std::slice::from_ref(&dab),
+            dab_batches: std::slice::from_ref(&warm_batch),
+            ..base
+        });
+
+        r.prepare_source_backing().unwrap();
+        let presentation = r.prioritize_raster_presentation();
+        let worker = r.raster.as_ref().unwrap().worker.as_ref().unwrap();
+        let full_staging = worker.staging.charge(MAX_CAPTURE_BYTES);
+        worker.submit_batch(capture).unwrap();
+        while wake_rx.try_recv().is_ok() {}
+
+        assert!(!r.raster_ready());
+        assert!(!r.can_capture_raster());
+        assert!(!r.has_pending_submission());
+        assert!(!r.settled());
+        assert!(r.can_submit(), "moving frames must be able to submit while only the capture worker is full");
+        assert!(!r.waits_for_frame_slot(), "full capture worker must not block the frame slot for moving frames");
+
+        let moved_view = layer_render::ViewState {
+            width_px: 256,
+            height_px: 256,
+            document_to_surface: [1.0, 0.0, 0.0, 1.0, -32.0, -16.0],
+        };
+        let mut batch = crate::test_support::dab_batch(tid, crate::tests::unfed_erase_style(), dab.bounds());
+        batch.stroke_id = layer_core::StrokeId(2);
+        batch.stroke_end = false;
+        let subs_before = r.metrics.submissions;
+        let moving = FramePacket {
+            view: moved_view,
+            dabs: std::slice::from_ref(&dab),
+            dab_batches: std::slice::from_ref(&batch),
+            ..crate::test_support::packet(doc.scene(), extent)
+        };
+        match r.submission_turn(moving, None) {
+            SubmissionTurn::Ready(ready) => r.submit_ready(ready, moving).unwrap(),
+            other => panic!("moving frame must submit immediately while capture worker is full: {}", matches!(other, SubmissionTurn::Held)),
+        }
+        crate::test_support::complete(&r);
+        assert!(r.metrics.submissions > subs_before, "moving frame must submit GPU work while capture worker is full");
+        assert_eq!(r.artwork_frame.as_ref().map(|f| f.view), Some(moved_view));
+
+        let pending_pub = RasterRevision::pending();
+        let saving = FramePacket {
+            view: moved_view,
+            stamp_publication: Some((tid, &pending_pub)),
+            ..crate::test_support::packet(doc.scene(), extent)
+        };
+        assert!(
+            matches!(r.submission_turn(saving, None), SubmissionTurn::Held),
+            "a frame that waits for raster backing must stay held while capture worker is full"
+        );
+        assert_eq!(r.frame_demand(), FrameDemand::Wait);
+
+        drop(full_staging);
+        drop(presentation);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !r.raster_ready() {
+            assert!(std::time::Instant::now() < deadline, "capture worker did not become ready");
+            wake_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("capture worker completion must wake");
+        }
+        assert!(r.can_capture_raster());
+        assert!(
+            matches!(r.submission_turn(saving, None), SubmissionTurn::Ready(_)),
+            "saving frame must become ready once capture worker frees capacity"
+        );
+    }
+
 }

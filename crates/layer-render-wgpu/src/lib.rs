@@ -4272,6 +4272,15 @@ impl CanvasRenderer for WgpuRasterizer {
         let resident = self.resident_roots(packet);
         let packet = resident.packet(packet);
         if self.wash_work.is_some() { return layer_render::SubmissionTurn::Held; }
+        if !self.raster_ready()
+            && (!source_access::pending_roots(packet.scene).is_empty()
+                || packet.stamp_publication.is_some_and(|(_, r)| r.try_data().is_none()))
+        {
+            self.held_frame = Some(frame_demand::UnitWait::input(
+                frame_demand::Producer::Declaration(self.raster_declarations()),
+            ));
+            return layer_render::SubmissionTurn::Held;
+        }
         let turn = web_time::Instant::now();
         self.ready_since = None;
         self.receive_wet();
@@ -4375,7 +4384,7 @@ impl CanvasRenderer for WgpuRasterizer {
         result.and_then(|()| if self.refusals.is_empty() { Ok(()) } else { Err(GpuRasterError::StrokeMemory) })
     }
     fn can_submit(&self) -> bool {
-        self.wash_work.is_none() && self.settling.is_none() && self.raster_ready() && self.wash_slot_open()
+        self.wash_work.is_none() && self.settling.is_none() && self.wash_slot_open()
             && (self.background_ready.load(std::sync::atomic::Ordering::Acquire) || self.background_refinement)
     }
     fn can_capture_raster(&self) -> bool {

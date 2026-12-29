@@ -4668,7 +4668,10 @@ impl Worker {
         !context_capture
             && self.initial_completion.is_none()
             && startup.canvas_ready
-            && pending_frames.front().is_some_and(|frame| frame.dabs.is_empty() || startup.brush_ready)
+            && pending_frames.front().is_some_and(|frame| {
+                (frame.dabs.is_empty() || startup.brush_ready)
+                    && (!frame.waits_for_raster() || self.renderer.raster_ready())
+            })
             && self.renderer.can_submit()
     }
     fn bind_preparation(&mut self, preparation: Arc<PreparationSignal>) {
@@ -4685,6 +4688,7 @@ impl Worker {
     fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, context_capture: bool) -> Head {
         let eligible = startup.canvas_ready && (frame.dabs.is_empty() || startup.brush_ready);
         let held = (self.initial_completion.is_some() || context_capture).then_some(Input::Gpu)
+            .or_else(|| (frame.waits_for_raster() && !self.renderer.raster_ready()).then_some(Input::Name))
             .or(frame.held.input(self.preparation_notices()));
         Head::of(self.renderer.can_submit(), eligible, held)
     }
@@ -4703,7 +4707,7 @@ impl Worker {
             Ok(true)
         } else {
             if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view(), frame.stamp_publication.as_ref()); }
-            if self.head(frame, startup, false) != Head::Drawable || frame.waits_for_raster() && !self.renderer.raster_ready() {
+            if self.head(frame, startup, false) != Head::Drawable {
                 return Ok(false);
             }
             #[cfg(any(test, feature = "bench"))]
