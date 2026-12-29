@@ -1878,7 +1878,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
     s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::Move } }).unwrap();
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
     assert!(header_item(&s).selected);
-    assert_eq!(header_item(&s).icon, "move");
+    assert_eq!(header_item(&s).icon, "move-layer");
     let paint_layer = occurrence_token(s.engine.document().working.occurrence.unwrap());
     activate_slot(&mut s, anchor);
     assert!(s.state().customization.drawer.is_none());
@@ -1935,7 +1935,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
     assert_eq!(
         vec_rows,
         vec![
-            (0, ToolVariant::Command { command: CommandId::Move }, "Select paths"),
+            (0, ToolVariant::Command { command: CommandId::Move }, "Object"),
             (0, ToolVariant::Command { command: CommandId::EditPoints }, "Edit points"),
             (0, ToolVariant::Command { command: CommandId::CorrectLine }, "Correct line"),
             (1, ToolVariant::Command { command: CommandId::Lasso }, "Lasso selection"),
@@ -2062,4 +2062,100 @@ fn eyedropper_double_click_shows_the_picker_list_with_source_and_sample_size_in_
             .and_then(|t| t.tile).and_then(|v| v.double_click).unwrap();
         assert_eq!(opened(&mut s, anchors[0], double), expected, "{preset:?} phone");
     }
+}
+
+type SelectLayer = Box<dyn Fn(&mut UiSession<Recorder>)>;
+fn every_kind_of_layer() -> (UiSession<Recorder>, Vec<(&'static str, bool, SelectLayer)>) {
+    let mut s = finished_text("Sea house", TextFlow::Horizontal);
+    let current = |s: &UiSession<Recorder>| occurrence_token(s.engine.document().working.occurrence.unwrap());
+    let text = current(&s);
+    layer(&mut s, LayerAction::New { group: true, clipped: false });
+    let group = current(&s);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let paint = current(&s);
+    layer(&mut s, LayerAction::NewVector);
+    let vector = current(&s);
+    for id in [paint, vector] { layer(&mut s, LayerAction::AddMask { id, replace: false }); }
+    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "gaussian_blur".into() } }).unwrap();
+    let filter = current(&s);
+    let source = layer_core::color::source::rgba8_source([32; 2], |_, _| [255; 4]);
+    let (image, edit) = s.engine.document().create_object_layer_edit("Photo", layer_core::ImageObject::new(source.into()), None, 0).unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    let image = occurrence_token(image);
+    let select = |id, mask| -> SelectLayer { Box::new(move |s| layer(s, LayerAction::Select { id, mask })) };
+    let kinds: Vec<(&'static str, bool, SelectLayer)> = vec![
+        ("paint", false, select(paint, false)),
+        ("vector", true, select(vector, false)),
+        ("group", false, select(group, false)),
+        ("text", true, select(text, false)),
+        ("filter", false, select(filter, false)),
+        ("image", true, select(image, false)),
+        ("mask of a paint layer", false, select(paint, true)),
+        ("mask of a vector layer", false, select(vector, true)),
+        ("several layers", false, Box::new(move |s| {
+            layer(s, LayerAction::Select { id: vector, mask: false });
+            layer(s, LayerAction::ToggleSelection { id: paint });
+        })),
+        ("no layer", false, Box::new(|s| {
+            let mut working = s.engine.document().working.clone();
+            (working.occurrence, working.target) = (None, None);
+            working.layer_selection.clear();
+            s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+            s.refresh_document();
+        })),
+    ];
+    (s, kinds)
+}
+
+#[test]
+fn the_move_tool_has_one_name_and_icon_for_the_selected_layer_everywhere() {
+    let (mut s, kinds) = every_kind_of_layer();
+    let slot = ToolbarControl::ToolSlot { slot: ToolSlotId::Operation };
+    let variant = ToolVariant::Command { command: CommandId::Move };
+    let mut workspace = s.state().workspace.clone();
+    let panel = workspace.layout.add_toolbar(None, "Move", &[slot, ToolbarControl::Command { command: CommandId::Move }]).unwrap();
+    let tiles: Vec<u32> = workspace.layout.panel(panel).unwrap().tiles().iter().map(|tile| tile.id).collect();
+    workspace.layout.insert_phone_tools(s.state.phone.preset, None, &[slot]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(workspace) }).unwrap();
+    let header = add_group_header(&mut s, slot);
+    s.state.settings.cursor_shape = CursorShape::Tool;
+    s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.)));
+    kinds[0].2(&mut s);
+    invoke(&mut s, CommandId::Move);
+    for (kind, objects, select) in &kinds {
+        select(&mut s);
+        let (name, icon) = if *objects { ("Object", "move") } else { ("Move", "move-layer") };
+        let mut seen: Vec<(&str, String, String)> = Vec::new();
+        for command in [s.command(CommandId::Move), s.state.commands.iter().find(|c| c.id == CommandId::Move).unwrap().clone()] {
+            assert!(command.tooltip.starts_with(name), "{kind}: {}", command.tooltip);
+            seen.push(("command", command.label.to_string(), command.icon.unwrap().into()));
+        }
+        for tile in s.panel_view(panel).unwrap().tiles.into_iter().filter(|tile| tiles.contains(&tile.id.unwrap())).chain(s.state.phone_tools().into_iter().filter(|tile| tile.choice.control == slot)) {
+            assert!(tile.tooltip.starts_with(&format!("{name} · Operation")), "{kind}: {}", tile.tooltip);
+            seen.push(("tile", tile.choice.label, tile.choice.icon.into()));
+        }
+        let item = s.header_view().items.into_iter().find(|item| DrawerAnchor::Header { id: item.id } == header).unwrap();
+        seen.push(("title bar", item.label.split(" · ").next().unwrap().into(), item.icon.into()));
+        for view in [&s.state.tool_set, &s.state.tool_panels.tools] {
+            assert_eq!((view.subtools[0].label.as_ref(), view.subtools[0].icon), ("Transform", "transform"), "{kind}");
+            let item = view.subtools.iter().find(|item| item.selected).unwrap();
+            seen.push(("tool set", item.label.to_string(), item.icon.into()));
+        }
+        let item = slot_menu(&s, header).into_iter().find(|item| matches!(item.action, Some(UiAction::ChooseToolVariant { variant: v, .. }) if v == variant)).unwrap();
+        seen.push(("menu", item.label, item.icon.unwrap().trim_start_matches("layer-").trim_end_matches("-symbolic").into()));
+        seen.push(("settings bar", s.state.settings_bar_title("move"), icon.into()));
+        seen.push(("search", s.command_catalog().into_iter().find(|entry| entry.id == "command.move").unwrap().label.to_string(), icon.into()));
+        let marker = layer_render::TOOL_CURSOR_ICONS[s.canvas_cursor().unwrap().segments[0].marker as usize - 7].0;
+        seen.push(("cursor", name.into(), marker.into()));
+        let transform = s.command(CommandId::ScaleRotate);
+        assert_eq!((transform.label.as_ref(), transform.icon), ("Transform", Some("transform")), "{kind}");
+        assert!(transform.tooltip.starts_with("Transform"), "{kind}: {}", transform.tooltip);
+        assert_eq!(s.command_catalog().iter().filter(|entry| entry.label == name).count(), 1, "{kind}: one entry called {name}");
+        assert_eq!(seen.len(), 12);
+        for (place, label, drawn) in seen { assert_eq!((label.as_str(), drawn.as_str()), (name, icon), "{kind}, {place}"); }
+    }
+    assert_eq!(ToolbarControl::Command { command: CommandId::Move }.icon(), "move-layer");
+    let settings = Localizer::shared(UiLanguage::English);
+    assert_eq!(CommandId::Move.localized_label(&settings).as_ref(), "Move");
+    assert_eq!(ToolSlotId::Operation.label(&settings), "Operation");
 }

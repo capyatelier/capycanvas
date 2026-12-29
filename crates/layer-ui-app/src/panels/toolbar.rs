@@ -595,6 +595,43 @@ mod tests {
     }
 
     #[test]
+    fn picking_another_layer_swaps_the_move_tools_icon_and_moves_nothing() {
+        use layer_ui::{CustomizationAction, HeaderAction, HeaderItem, HeaderZone, LayerAction, TileStyle, ToolSlotId};
+        for style in TileStyle::ALL {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 2400], layer_ui::WorkspacePreset::Illustrator);
+            let control = ToolbarControl::ToolSlot { slot: ToolSlotId::Operation };
+            for action in [
+                CustomizationAction::SetTileStyle { panel: Panel::Toolbar, style },
+                CustomizationAction::Header { action: HeaderAction::Add { zone: HeaderZone::Left, before: None, item: HeaderItem::Tool { control } } },
+            ] { session.dispatch(UiAction::Customize { action }).unwrap(); }
+            let paint = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+            session.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+            let vector = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+            session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+            let mut host = WorkspaceHost::new();
+            let mut shown = |id: u64, seq: u64| {
+                session.dispatch(UiAction::Layer { action: LayerAction::Select { id, mask: false } }).unwrap();
+                host.update_snapshot(Arc::new(crate::tests::snapshot_of(&mut session)), seq);
+                let (_, inventory) = host.build_scene_with_inventory([1440., 2400.], 1., Some(false), seq);
+                let layout = host.latest_layout();
+                let tiles: Vec<Rect> = layout.hits.iter().filter(|&(_, hit)| layout.parts.with_header(*hit, |_| ()).is_some()
+                    || matches!(layout.parts.panel(*hit), Some((Panel::Toolbar, _)))).map(|(rect, _)| *rect).collect();
+                let icons: Vec<_> = inventory.panels["Toolbar"].elements.iter().filter(|item| item.kind == ElementKind::Icon)
+                    .map(|item| (item.rect, item.text.clone().unwrap())).collect();
+                (tiles, icons)
+            };
+            let [on_paint, on_vector, back] = [(paint, 1), (vector, 2), (paint, 3)].map(|(id, seq)| shown(id, seq));
+            assert!(on_paint.0.len() > 10);
+            assert_eq!(on_paint, back, "{style:?}");
+            assert_eq!(on_paint.0, on_vector.0, "{style:?}: every tile keeps its place and size");
+            let changed: Vec<_> = on_paint.1.iter().zip(&on_vector.1).filter(|(a, b)| a != b)
+                .map(|(a, b)| (a.0 == b.0, a.1.as_str(), b.1.as_str())).collect();
+            assert_eq!(on_paint.1.len(), on_vector.1.len());
+            assert_eq!(changed, [(true, "move-layer", "move")], "{style:?}");
+        }
+    }
+
+    #[test]
     fn mounted_parity_paint_toolbar_paints_the_resolved_tool_groups() {
         assert_mounted_tool_choices(layer_ui::WorkspacePreset::Illustrator);
     }

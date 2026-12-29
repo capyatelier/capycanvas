@@ -587,7 +587,7 @@ impl ToolSlotId {
                 .localized_label(localization)
                 .to_string(),
             Self::ManualSelection => CommandId::Select.localized_label(localization).to_string(),
-            Self::Operation => CommandId::Move.localized_label(localization).to_string(),
+            Self::Operation => localization.text(MessageId::COMMAND_MOVE).to_string(),
             Self::Figure => CommandId::Figure.localized_label(localization).to_string(),
             Self::Text => CommandId::Text.localized_label(localization).to_string(),
             Self::Ruler => CommandId::Ruler.localized_label(localization).to_string(),
@@ -692,11 +692,7 @@ impl ToolVariant {
     }
     pub(crate) fn label_in(self, state: &UiState) -> String {
         match self {
-            Self::Command { command: CommandId::Move } => state.localization.text(if state.layer_tools.vector_editing && !state.layer_tools.texts_in_reach {
-                MessageId::TOOL_SELECT_PATHS
-            } else {
-                MessageId::TOOL_OPERATION_MOVE
-            }).to_string(),
+            Self::Command { command } => state.commands.iter().find(|c| c.id == command).map_or_else(|| self.label(&state.localization), |c| c.label.to_string()),
             Self::BrushPreset { id } => state.library_faces.brush_face(id).map(|f| f.label.clone()).unwrap_or_else(|| self.label(&state.localization)),
             Self::BrushSet { set } => state.library_faces.sets.get(&set).map(|f| f.label.clone()).unwrap_or_else(|| self.label(&state.localization)),
             _ => self.label(&state.localization),

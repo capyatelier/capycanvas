@@ -2354,7 +2354,7 @@ fn sketch_reaches_paths_from_select_and_scale_rotate() {
     assert!(s.command(CommandId::ScaleRotate).enabled, "Scale/rotate works before any path is selected");
     invoke(&mut s, CommandId::Select);
     let rows = |s: &UiSession<Recorder>| s.state.tool_panels.tools.subtools.iter().map(|item| (item.label.to_string(), item.action.clone())).collect::<Vec<_>>();
-    assert_eq!(rows(&s)[..2], [("Select paths".to_string(), UiAction::Invoke { command: CommandId::Move }), ("Edit points".to_string(), UiAction::Invoke { command: CommandId::EditPoints })]);
+    assert_eq!(rows(&s)[..2], [("Object".to_string(), UiAction::Invoke { command: CommandId::Move }), ("Edit points".to_string(), UiAction::Invoke { command: CommandId::EditPoints })]);
     s.dispatch(rows(&s)[0].1.clone()).unwrap();
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
     assert!(!s.command(CommandId::ScaleRotate).selected, "Select owns Move chosen from Select");
@@ -3730,20 +3730,19 @@ fn transform_selects_lines_on_vector_layers_and_tap_narrows_selection() {
         straight(2, &[[100., 550.], [500., 450.]], false),
     ]);
 
-    let select_paths = s.localization().text(MessageId::TOOL_SELECT_PATHS).to_string();
     let scale_rotate = ToolbarControl::Command { command: CommandId::ScaleRotate };
     let move_control = ToolbarControl::Command { command: CommandId::Move };
 
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
     let header_tile = s.header_view().items.into_iter().find(|item| item.resolved_control == Some(scale_rotate)).unwrap();
-    assert_eq!(header_tile.label, select_paths);
+    assert_eq!((header_tile.label.as_str(), header_tile.icon), ("Transform", "transform"));
 
     let paint_tiles = WorkspacePreset::Illustrator.phone_grid_tiles();
     assert_eq!(paint_tiles.len(), 10);
     assert_eq!(paint_tiles[4], crate::PhoneTileKind::Control(scale_rotate));
     s.state.phone.preset = WorkspacePreset::Illustrator;
     let phone_tile = s.state.phone_tools().into_iter().find(|tile| tile.resolved_control == scale_rotate).unwrap();
-    assert_eq!(phone_tile.choice.label, select_paths);
+    assert_eq!((phone_tile.choice.label.as_str(), phone_tile.choice.icon), ("Transform", "transform"));
 
     let mut saved_layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
     let remove_id = saved_layout.effective_phone_grid(WorkspacePreset::Illustrator).tiles.iter()
@@ -4764,10 +4763,10 @@ fn move_label_and_outline_width_copy_match_across_surfaces() {
     invoke(&mut s, CommandId::NewVectorLayer);
     invoke(&mut s, CommandId::Move);
     let vector_move = s.state.tool_set.subtools.iter().find(|i| i.action == UiAction::Invoke { command: CommandId::Move }
-        || matches!(i.action, UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::Move }, .. })).expect("Select paths in Operation Tool Set");
-    assert_eq!(vector_move.label.as_ref(), "Select paths");
+        || matches!(i.action, UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::Move }, .. })).expect("Object in Operation Tool Set");
+    assert_eq!(vector_move.label.as_ref(), "Object");
     let op_tile = s.state.resolve_slot(ToolSlotId::Operation);
-    assert!(op_tile.2.contains("Select paths · Operation"), "Operation tile keeps group name on vector layer: {}", op_tile.2);
+    assert!(op_tile.2.contains("Object · Operation"), "Operation tile keeps group name on vector layer: {}", op_tile.2);
 
     s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline } } }).unwrap();
     let figure_size = s.state.tool_settings.iter().find(|setting| setting.id == "size").expect("Figure width setting");

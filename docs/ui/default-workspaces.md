@@ -111,7 +111,7 @@ Selection; Auto select includes Select by Color and Tonal range. Fill offers
 Fill, Lasso Fill and Enclose and Fill as siblings. Blend exposes Blend,
 Paint mixing and Effects; Retouch offers Clone Stamp, Healing Brush and
 Spot Healing Brush directly. Operation contains Move, Scale/rotate,
-Edit points and Crop, and shows Move on a vector layer. Figure, Ruler and Gradient expose their variations in the
+Edit points and Crop, and shows Object on a vector layer. Figure, Ruler and Gradient expose their variations in the
 same positions. Pen and Pencil remain separate. Pen includes Marker in its
 preset list; Pencil exposes Pencil and Pastel; Brush exposes Paint,
 Watercolor, Oil and Texture, with Dual Texture in Paint. Airbrush lists Airbrush and
@@ -176,7 +176,7 @@ or choices with stroke previews on the right), and tapping the selected brush
 again or its › opens the taller Brush Settings sheet, which stays open while
 painting on the canvas; Select stays single-column.
 **Select** remembers the last selection tool and opens a two-panel drawer of the
-selection tools, which on a vector layer starts with Select paths and Edit
+selection tools, which on a vector layer starts with Object and Edit
 points; see [selection tools](selection-tools.md) and
 [vector layers](vector-layers.md#moving-paths).
 **Filters** opens the Filters picker in every workspace. Choosing a filter

@@ -90,7 +90,7 @@ does not limit them. While drawing, they show their outline.
 
 ## Properties
 
-While **Move** or **Edit Points** has paths selected, familiar controls restyle them directly: changing a color from the Color panel, Palettes or Eyedropper recolors the selection (the outline on outline-only paths, the fill on fill-only paths, and foreground for outline / background for fill on paths with both), and every size control shows and sets the selected paths' **Outline width** on an outline-suited span (0.5–100 px slider, exact typed values). Each color or width scrub previews live and commits one undo step on release.
+While **Object** or **Edit Points** has paths selected, familiar controls restyle them directly: changing a color from the Color panel, Palettes or Eyedropper recolors the selection (the outline on outline-only paths, the fill on fill-only paths, and foreground for outline / background for fill on paths with both), and every size control shows and sets the selected paths' **Outline width** on an outline-suited span (0.5–100 px slider, exact typed values). Each color or width scrub previews live and commits one undo step on release.
 
 With paths selected, the layer's Properties add Fill, Fill color, Outline,
 Outline color, Outline width, Line ends (Flat, Round, Square) and Corners
@@ -108,7 +108,7 @@ step.
 
 ## Edit Points
 
-**Edit Points** (A; B in the GIMP keymap), beside Move and Scale-Rotate, edits the anchors of the
+**Edit Points** (A; B in the GIMP keymap), beside Object and Transform, edits the anchors of the
 selected paths; hovering a path with a pen or mouse highlights it, and pressing another path selects it. Squares mark the anchors,
 filled when selected, and selected anchors show their handles.
 
@@ -242,17 +242,20 @@ itself, and selects it. Gradient offers New Paint Layer Below.
 
 ## Moving paths
 
-**Scale/rotate** on a vector layer reads **Select paths**, chooses Move (selecting every pickable path when entered with nothing selected), and shows as the active tool while Move or Edit Points is active. Sketch,
+The Move tool is called **Object** on a vector or image layer and **Move** on
+every other layer, with its own icon for each; `object_tool_face` decides both.
+
+**Transform** on a vector layer chooses Object (selecting every pickable path when entered with nothing selected), and shows as the active tool while Object or Edit Points is active. Sketch,
 which has no Move button, reaches paths this way (including from the phone Sketch
-toolbar's ninth Transform tile), Paint's Operation tile shows Move on a vector
-layer, and Sketch's Select drawer on a vector layer starts with **Select paths**
-(Move) and **Edit points**. Command search finds Edit Points (direct selection,
+toolbar's ninth Transform tile), Paint's Operation tile shows Object on a vector
+layer, and Sketch's Select drawer on a vector layer starts with **Object** and
+**Edit points**. Command search finds Edit Points (direct selection,
 node, anchor, bezier, handles), Path (pen tool, bezier, curve), Eraser (trim,
-intersection) and Move/Transform on vector layers (select, selection) by their
+intersection) and Object/Transform on vector layers (select, selection) by their
 familiar names. Clip Studio's keymap keeps Move on O alongside K and binds held
 Ctrl to temporary Move.
 
-With **Move** on a vector layer, whether or not pixels are selected:
+With **Object** on a vector layer, whether or not pixels are selected:
 
 - Hovering a pickable path with a mouse or pen highlights it. Pressing a path
   selects the front-most visible, unlocked path under the pen within 6 screen
@@ -281,25 +284,25 @@ With **Move** on a vector layer, whether or not pixels are selected:
   held while it is on moves the original) drags copies of the selected items,
   placed in front, and leaves the originals; the copies become the selection.
 - **Select All** (Ctrl+A) on a vector layer with paths selects every path and
-  switches to Move; on an empty vector layer it selects pixels as usual.
+  switches to Object; on an empty vector layer it selects pixels as usual.
   **Deselect** and Escape clear the path selection, along with any pixel
-  selection. **Edit › Transform** (Ctrl+T) switches to Move,
+  selection. **Edit › Transform** (Ctrl+T) switches to Object,
   whose frame transforms the selected paths.
-- With paths selected, the Move tool options add Flip Horizontal, Flip
+- With paths selected, the Object tool options add Flip Horizontal, Flip
   Vertical, Rotate Left and Rotate Right, which turn the selection about its
   centre in one undo step, and **Scale outline widths**, on by default and
   saved with the preferences. Turned off, dragging the frame scales the paths
   but keeps their outline widths.
 - Enter, or a double-click on a selected path, opens **Edit Points** for the
   whole selection; a double-click on another path opens it for that path.
-  Escape in Edit Points returns to Move.
+  Escape in Edit Points returns to Object.
 - **Copy** and **Cut** with selected paths and no pixel selection copy those
   paths. **Paste** onto an unlocked vector layer adds them in front with new
   identities and selects them; elsewhere it adds a vector layer holding them.
   Other applications receive a PNG of the copied paths.
 - **Clear Selected** (Delete), labelled **Delete** while paths or anchors are
   selected, removes them.
-- **Edit > Arrange** and the Move tool options restack the selected paths within
+- **Edit > Arrange** and the Object tool options restack the selected paths within
   their layer: Bring to front (Ctrl+Shift+] where free), Bring forward (Ctrl+]),
   Send backward (Ctrl+[) and Send to back (Ctrl+Shift+[).
   Forward and backward step a run of selected paths past one neighboring path;
@@ -310,7 +313,7 @@ draw above the rest of their layer; they return to their place in the layer's
 order when the move commits. Path selections are not undo steps and are not
 restored with a session.
 
-Scaling and rotating with the Move frame shows the selected paths' image
+Scaling and rotating with the Object frame shows the selected paths' image
 through the frame's transform, as a drag shows it moved, and derives the paths
 once at release, so outline widths under uneven scaling, or with Scale outline
 widths off, settle only then. Balloons flipped or pulled unevenly show the edited paths

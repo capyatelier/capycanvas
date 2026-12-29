@@ -594,7 +594,7 @@ fn a_picked_text_is_not_called_a_path() {
     assert!(text_words.iter().any(|word| word == "Duplicate"), "{text_words:?}");
     assert_eq!(about_paths(&text_words), Vec::<String>::new());
     assert_eq!(s.command(CommandId::DuplicateVectorPaths).label.as_ref(), "Duplicate");
-    assert_eq!(ToolVariant::Command { command: CommandId::Move }.label_in(&s.state), "Move");
+    assert_eq!(ToolVariant::Command { command: CommandId::Move }.label_in(&s.state), "Object");
 
     let (mut s, _) = shaky_line_session();
     let layer = s.engine.document().working.occurrence.unwrap();
@@ -602,7 +602,7 @@ fn a_picked_text_is_not_called_a_path() {
     s.refresh_document();
     s.refresh_commands();
     assert_eq!(s.command(CommandId::DuplicateVectorPaths).label.as_ref(), "Duplicate paths");
-    assert_eq!(ToolVariant::Command { command: CommandId::Move }.label_in(&s.state), "Select paths");
+    assert_eq!(ToolVariant::Command { command: CommandId::Move }.label_in(&s.state), "Object");
     assert!(s.command(CommandId::ScaleOutlineWidths).enabled);
 }
 

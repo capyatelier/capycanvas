@@ -931,9 +931,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::DuplicateVectorPaths if self.only_texts_selected() || self.selected_only_groups() => {
                 Some(self.localization().text(MessageId::RESOURCES_LAYER_MENU_DUPLICATE))
             }
-            CommandId::ScaleRotate if self.editing_vector_layer().is_some_and(|layer| self.texts_in_reach(layer).is_empty()) => {
-                Some(self.localization().text(MessageId::TOOL_SELECT_PATHS))
-            }
             _ => None,
         }
     }

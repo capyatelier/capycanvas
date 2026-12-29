@@ -1008,7 +1008,7 @@ commands-alias-settings = preferensi pengaturan opsi
 
 commands-alias-eyedropper = warna pemilih pipet sampel
 
-commands-alias-move = pindahkan objek lapisan
+commands-alias-move = pindahkan objek lapisan pilih jalur operasi
 
 commands-alias-scale-rotate = transformasi ubah ukuran skala putar
 commands-alias-keep-canvas-upright = putar rotasi orientasi tegak potret lanskap tablet

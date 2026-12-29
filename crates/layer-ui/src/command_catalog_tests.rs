@@ -3,6 +3,26 @@ fn search_action(s: &mut UiSession<Recorder>, action: CommandSearchAction) {
 }
 
 #[test]
+fn search_finds_the_move_tool_by_both_names_its_group_and_its_former_name() {
+    let mut s = session(Platform::Gtk);
+    for on_vector_layer in [false, true] {
+        if on_vector_layer { layer(&mut s, LayerAction::NewVector); }
+        for query in ["move", "object", "operation", "select paths"] {
+            invoke(&mut s, CommandId::SearchCommands);
+            search_action(&mut s, CommandSearchAction::Query { text: query.into() });
+            assert!(s.state.command_search.as_ref().unwrap().results.iter().any(|found| found.id == "command.move"), "{query}, vector layer: {on_vector_layer}");
+            search_action(&mut s, CommandSearchAction::Close);
+        }
+    }
+    for language in UiLanguage::ALL {
+        let words = |id| crate::search::normalize(&Localizer::shared(language).text(id));
+        for name in [MessageId::TOOL_OPERATION_MOVE, MessageId::TOOL_OPERATION_OBJECT, MessageId::COMMAND_MOVE] {
+            assert!(words(MessageId::COMMANDS_ALIAS_MOVE).contains(&words(name)), "{language:?}: {}", words(name));
+        }
+    }
+}
+
+#[test]
 fn save_as_reads_save_a_copy_in_the_file_menu_and_search_while_the_drawing_is_in_the_gallery() {
     let labels = |s: &mut UiSession<Recorder>| {
         let menu = s.application_menu(ApplicationMenu::File).sections.into_iter().flatten()

@@ -3300,6 +3300,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let label = self.tools.tooltip_label(&self.state.library_faces.resolved, id, label, &self.state.brush, self.layer_interaction.tool, &self.state.localization);
         self.state.settings.action_tooltip_localized(&label, &UiAction::Invoke { command: id }, self.state.platform, &self.state.localization)
     }
+    fn object_tool_face(&self) -> Option<(MessageId, &'static str)> {
+        self.single_vector_layer().or_else(|| self.object_target_for(LayerCanvasTool::Move)).map(|_| (MessageId::TOOL_OPERATION_OBJECT, "move"))
+    }
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
         if id == CommandId::ResetLayout && self.managed_workspace.is_some() {
             self.state.localization.text(MessageId::COMMAND_RESTORE_STARTING_LAYOUT)
@@ -3324,6 +3327,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.localization.text(MessageId::COMMAND_SOFT_PROOF_TOGGLE)
         } else if id == CommandId::SaveDocumentAs && self.state.document_file.origin.is_gallery() {
             self.state.localization.text(MessageId::GALLERY_ACTION_SAVE_COPY)
+        } else if id == CommandId::Move && let Some((label, _)) = self.object_tool_face() {
+            self.state.localization.text(label)
         } else if let Some(label) = self.object_command_label(id).or_else(|| self.vector_command_label(id)) {
             label
         } else if id == CommandId::MergeDown {
@@ -3337,6 +3342,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn command_icon(&self, id: CommandId) -> Option<&'static str> {
         match id {
+            CommandId::Move => self.object_tool_face().map(|(_, icon)| icon).or_else(|| id.icon()),
             CommandId::Select => self.selection_tools.options.tool.command().icon(),
             CommandId::Eraser => id.icon(),
             CommandId::ZenMode => Some(self.state.settings.zen_icon.icon()),
@@ -10675,7 +10681,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
         self.state.layer_tools.working_generation = self.engine.document().working.generation;
         self.state.layer_tools.vector_editing = self.editing_vector_layer().is_some();
-        self.state.layer_tools.texts_in_reach = self.editing_vector_layer().is_some_and(|layer| !self.texts_in_reach(layer).is_empty());
         self.state.layer_tools.tool = self.layer_interaction.tool;
         self.state.layer_tools.balloon_shape = self.balloons.options.shape;
         let references = self.reference_selection();

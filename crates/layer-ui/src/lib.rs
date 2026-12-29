@@ -1072,7 +1072,7 @@ impl CommandId {
             Self::SelectionEditing => "layers",
             Self::SelectionReference => "reference",
 
-            Self::Move => "move",
+            Self::Move => "move-layer",
             Self::EditPoints => "edit-points",
             Self::CorrectLine => "correct-line",
             Self::Text | Self::NewText | Self::AdjustLetters => "text",
@@ -1435,7 +1435,7 @@ impl CommandId {
             Self::SelectionVisible => MessageId::COMMAND_SELECTION_VISIBLE,
             Self::SelectionEditing => MessageId::COMMAND_SELECTION_EDITING,
             Self::SelectionReference => MessageId::COMMAND_SELECTION_REFERENCE,
-            Self::Move => MessageId::COMMAND_MOVE,
+            Self::Move => MessageId::TOOL_OPERATION_MOVE,
             Self::EditPoints => MessageId::COMMAND_EDIT_POINTS,
             Self::CorrectLine => MessageId::COMMAND_CORRECT_LINE,
             Self::Text => MessageId::COMMAND_TEXT,

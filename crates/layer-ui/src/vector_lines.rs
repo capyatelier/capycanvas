@@ -225,16 +225,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect()
     }
     pub(super) fn vector_path_tools(&self) -> Vec<ToolSetItem> {
-        let Some(layer) = self.editing_vector_layer() else { return Vec::new() };
-        let l = self.localization();
-        [(CommandId::Move, LayerCanvasTool::Move, l.text(if self.texts_in_reach(layer).is_empty() { MessageId::TOOL_SELECT_PATHS } else { MessageId::TOOL_OPERATION_MOVE })),
-            (CommandId::EditPoints, LayerCanvasTool::EditPoints, CommandId::EditPoints.localized_label(l)),
-            (CommandId::CorrectLine, LayerCanvasTool::CorrectLine, CommandId::CorrectLine.localized_label(l))]
-            .into_iter().map(|(command, tool, label)| {
+        if self.editing_vector_layer().is_none() { return Vec::new(); }
+        [(CommandId::Move, LayerCanvasTool::Move), (CommandId::EditPoints, LayerCanvasTool::EditPoints), (CommandId::CorrectLine, LayerCanvasTool::CorrectLine)]
+            .into_iter().map(|(command, tool)| {
                 let state = self.command(command);
-                ToolSetItem { enabled: state.enabled, disabled_reason: state.disabled_reason, tooltip: None, label, icon: command.icon().unwrap_or("move"),
-                action: UiAction::Invoke { command }, tap_action: None, selected: self.layer_interaction.tool == tool, preview: None, changed: false,
-            }}).collect()
+                ToolSetItem { selected: self.layer_interaction.tool == tool, ..state.choice_item(state.label.clone()) }
+            }).collect()
     }
     pub(super) fn applies_to_paths(&self, setting: &str) -> bool {
         if self.editing_vector_layer().is_none() || self.layer_interaction.tool != LayerCanvasTool::Paint { return true; }

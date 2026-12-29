@@ -169,7 +169,6 @@ pub struct LayersView {
     pub has_selection: bool,
     pub quick_mask: bool,
     pub vector_editing: bool,
-    pub texts_in_reach: bool,
     pub vector_transform_active: bool,
     pub mask_editing: Option<MaskEditingView>,
     pub selection_resize: Option<super::selection_refine::SelectionRefineView>,

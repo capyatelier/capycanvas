@@ -15,7 +15,7 @@ ICONS = (
     "selection-brush", "tonal-select", "lasso-fill", "hand", "eyedropper",
     "fill", "gradient", "gradient-radial", "gradient-reflected", "line",
     "rectangle", "ellipse", "path", "ruler", "ruler-parallel", "ruler-radial", "ruler-symmetry", "ruler-perspective", "ruler-ellipse",
-    "ink", "charcoal", "crosshatch", "text", "balloon", "correct-line",
+    "ink", "charcoal", "crosshatch", "text", "balloon", "correct-line", "move-layer",
 )
 SIZE = 64
 EXTENT = 20
