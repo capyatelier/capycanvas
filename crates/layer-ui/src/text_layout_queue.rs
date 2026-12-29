@@ -676,7 +676,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_commands();
             return Ok(false);
         }
-        let Some(mut p) = self.text_edits.pending.take() else { return Ok(false) };
+        let Some(p) = self.text_edits.pending.take() else { return Ok(false) };
+        let committed = self.write_ready_text_edit(p).unwrap_or_else(|refusal| { self.notify_refused_text_edit(&refusal); false });
+        self.layer_interaction.changed = true;
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(committed)
+    }
+
+    fn notify_refused_text_edit(&mut self, refusal: &str) {
+        self.raise_message_notice(super::notices::refusal_message(refusal).unwrap_or(MessageId::COMMON_ACTION_FAILED));
+    }
+
+    fn write_ready_text_edit(&mut self, mut p: PendingTextEdit) -> Result<bool, String> {
         if let Some((kind, base_obj)) = p.balloon_edit.take() {
             if self.engine.document().scene().vector_layer(p.layer).is_some_and(|live| !live.same_root(&base_obj))
                 && let Ok(restore) = self.engine.document().vector_object_edit(p.layer, base_obj.clone())
@@ -684,24 +696,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let _ = self.engine.preview_edit(restore);
             }
             let ready = |text: &PendingText| text.ready_result.as_ref().map(|r| r.update(text.change.item));
-            let committed = if let Ok(updated) = apply_balloon_pending_edit(&base_obj, kind, &p.texts, ready) && updated != base_obj {
-                let edit = self.engine.document().vector_object_edit(p.layer, updated).map_err(error)?;
-                self.layer_edit(edit)?;
-                true
-            } else {
-                false
-            };
-            self.layer_interaction.changed = true;
-            self.refresh_document();
-            self.refresh_commands();
-            return Ok(committed);
+            let updated = apply_balloon_pending_edit(&base_obj, kind, &p.texts, ready)?;
+            return self.commit_vector_object(p.layer, &base_obj, updated);
         }
-        let Some(current) = self.pending_target_matches(&p) else {
-            self.layer_interaction.changed = true;
-            self.refresh_document();
-            self.refresh_commands();
-            return Ok(false);
-        };
+        let Some(current) = self.pending_target_matches(&p) else { return Ok(false) };
         let has_links = p.links_override.is_some();
         let ready: Vec<_> = p.texts.iter_mut().map(|text| text.ready_result.take().filter(|next| *next != text.base || has_links)).collect();
         let prepared = p.written.take_if(|_| ready.iter().any(Option::is_some)).filter(|_| p.knows(&current));
@@ -715,18 +713,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             current
         };
         let changes = p.texts.iter().zip(ready).filter_map(|(text, next)| Some((text, next?.update(text.change.item))));
-        let updated = prepared.map_or_else(|| written(&base_current, changes, p.links_override.as_deref(), &p.paths), Ok);
-        let committed = if let Ok(updated) = updated && updated != base_current {
-            let edit = self.engine.document().vector_object_edit(p.layer, updated).map_err(error)?;
-            self.layer_edit(edit)?;
-            true
-        } else {
-            false
-        };
-        self.layer_interaction.changed = true;
-        self.refresh_document();
-        self.refresh_commands();
-        Ok(committed)
+        let updated = prepared.map_or_else(|| written(&base_current, changes, p.links_override.as_deref(), &p.paths), Ok)?;
+        self.commit_vector_object(p.layer, &base_current, updated)
+    }
+
+    fn commit_vector_object(&mut self, layer: OccurrenceHandle, before: &VectorObject, updated: VectorObject) -> Result<bool, String> {
+        if updated == *before { return Ok(false); }
+        let edit = self.engine.document().vector_object_edit(layer, updated).map_err(error)?;
+        self.layer_edit(edit)?;
+        Ok(true)
     }
 
     pub(super) fn cancel_pending_text_edit(&mut self) -> bool {
@@ -807,6 +802,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn finish_edit_layout(&mut self, reply: EditLayoutReply) -> Result<UiChange, String> {
+        self.show_edit_layout(reply).or_else(|refusal| {
+            self.cancel_pending_text_edit();
+            self.notify_refused_text_edit(&refusal);
+            Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR, true))
+        })
+    }
+
+    fn show_edit_layout(&mut self, reply: EditLayoutReply) -> Result<UiChange, String> {
         let lacks_fonts = matches!(reply.outcome, EditLayoutOutcome::Ready(_, true));
         let wanted = self.text_edits.pending.as_ref().is_some_and(|p| {
             Arc::ptr_eq(&p.token, &reply.token)
@@ -847,11 +850,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let mut ready = ready.iter().peekable();
                     let texts = self.text_edits.pending.iter().flat_map(|p| &p.texts);
                     written(&current, texts.filter_map(|text| Some((text, ready.next_if(|next| next.item == text.change.item)?.update()))), links_override.as_deref(), &paths)
-                };
-                let Ok(updated) = updated else {
-                    self.cancel_pending_text_edit();
-                    return Ok(UiChange::default());
-                };
+                }?;
                 if let Some(PendingTextEdit { mode: TextEditMode::Shape(command), texts, .. }) = self.text_edits.pending.take_if(|p| matches!(p.mode, TextEditMode::Shape(_))) {
                     self.start_text_shape(command, layer, texts[0].change.item, updated)?;
                     return Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR | regions::BRUSH, true));

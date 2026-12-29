@@ -3085,3 +3085,31 @@ fn a_saved_growth_range_is_kept_with_and_without_a_crop() {
         assert_eq!(look(&s), (range, 3., false), "cropped {cropped}");
     }
 }
+
+#[test]
+fn a_refused_balloon_edit_says_so_and_leaves_the_drawing_as_it_was() {
+    use super::text_layout_queue::{BalloonPendingEdit, TextChange, TextEditMode};
+    for mode in [TextEditMode::Preview, TextEditMode::Commit] {
+        let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
+        drag_canvas(&mut s, 100, [1500., 700.], [1000., 640.]);
+        let (before, steps) = (s.engine.document().scene().vector_layer(layer).unwrap().clone(), s.engine.undo_len());
+        let hull = before.path_item(balloon).unwrap().geometry.hull();
+        let clip = layer_core::authored::vector::PathGeometry::new(vec![closed_rect_subpath([hull[0], hull[1], 0.8 * (hull[2] - hull[0]), hull[3] - hull[1]])]).unwrap();
+        let (_, item, story, _) = saved_texts(&s).remove(0);
+        let text = before.text_item(item).unwrap();
+        let TextState::Editable { frame, .. } = text.state() else { panic!("editable") };
+        let change = |moved: f64| vec![TextChange { item, story: story.clone(), frame: frame.clone(), placement: Affine64([1., 0., 0., 1., moved, 0.]).compose(text.placement), first_baseline: None }];
+        s.queue_text_edits(layer, change(5.), TextEditMode::Preview, false).unwrap();
+        lay_out(&mut s);
+        assert!(*s.engine.document().scene().vector_layer(layer).unwrap() != before, "the words move while they are dragged");
+        let edit = BalloonPendingEdit::Clip(balloon, Some((clip, layer_core::authored::vector::FillRule::NonZero)));
+        s.queue_text_edits_with_balloon(layer, change(0.), mode, false, Some((edit, before.clone()))).unwrap();
+        lay_out(&mut s);
+        assert_eq!(s.state.notice.as_ref().map(|notice| notice.text.as_str()), Some("Could not complete this action"), "{mode:?}");
+        assert!(s.state.host_error.is_none() && !s.text_edits.has_pending());
+        assert!(*s.engine.document().scene().vector_layer(layer).unwrap() == before && s.engine.undo_len() == steps, "{mode:?}");
+        let more = saved_texts(&s)[0].1;
+        type_more(&mut s, layer, more);
+        assert_eq!(s.engine.undo_len(), steps + 1);
+    }
+}
