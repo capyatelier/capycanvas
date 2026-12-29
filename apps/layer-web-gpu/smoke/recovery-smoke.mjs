@@ -302,6 +302,56 @@ try {
   await listed('kept+moved', 'and leaves the saved list alone');
   await freed();
 
+  const damaged = async (step, written) => {
+    await stores(step, {imports: ledger({}), ...written});
+    await cdp.evaluate(`Promise.all(['head.0', 'head.1'].map(head => sessionStoreFixture.write('${two}/' + head, new Uint8Array(2048))))`);
+  };
+  const files = () => cdp.evaluate(`(async () => {
+    let folder = await navigator.storage.getDirectory();
+    for (const name of ['capy-session-store', 'windows', 'two']) folder = await folder.getDirectoryHandle(name);
+    const names = [];
+    for await (const [name, {kind}] of folder.entries()) if (kind === 'file') names.push(name);
+    return names.sort().join();
+  })()`);
+  await damaged('A damaged list after a close that failed', {[one]: only([moved]), [two]: only([kept, 'lost']), '.away': {entries: [{...away.entries[0], store: {window: null, key: 'resting'}}]}});
+  await cdp.evaluate(`(async () => {
+    const drawings = await (await (await navigator.storage.getDirectory()).getDirectoryHandle('capy-session-store')).getDirectoryHandle('drawings');
+    for (const key of await Array.fromAsync(drawings.keys())) if (!['${kept}', '${moved}'].includes(key)) await drawings.removeEntry(key, {recursive: true});
+    for (const key of ['lost', 'resting', 'gone']) await sessionStoreFixture.copy('${moved}', key);
+    await sessionStoreFixture.write('drawings/gone/.retired', 'retired');
+    await sessionStoreFixture.write('drawings/${kept}/.retiring', 'retiring');
+  })()`);
+  const generations = () => cdp.evaluate(`Promise.all(['${kept}', '${moved}', 'lost', 'resting'].map(key => sessionStoreFixture.snapshot(key).then(({current}) => current.id))).then(ids => ids.join())`);
+  const saved = await generations();
+  await hold([`capy-session-store:${one}`], 0);
+  await relaunch();
+  await windowsHeld(2);
+  await listed('moved', 'nothing more is offered while another tab is open');
+  assert.match(await files(), /\.damaged/, 'its list may name the drawings');
+  await freed();
+  for (refused of [{path: '.away/head'}, {path: `drawings/${kept}`}, {path: `${one}/generations`, writes: true}]) {
+    await starts('moved', `nothing more is offered while ${refused.path} is refused`);
+    assert.match(await files(), /\.damaged/, 'the damaged list goes on protecting every drawing');
+  }
+  refused = null;
+  await relaunch();
+  for (const waiting of [1, 0]) {
+    await pressAt(cdp, await until(control(/^Retry Storage$/), 'a drawing nobody names waits for an answer'));
+    await until(`sessionStoreFixture.index('${one}').then(({current: {metadata}}) => metadata.blocked.length + metadata.restoring.length === ${waiting}, () => false)`, 'it is restored');
+  }
+  await until(`/A list of drawings from an earlier session could not be read/.test(document.querySelector('.ctk-a11y').outerHTML)`, 'the painter is told about the damaged list');
+  await listed('kept+moved+new', 'no drawing that was closed or put away comes back');
+  assert.doesNotMatch(await files(), /\.damaged/, 'the damaged list is gone');
+  assert.equal(await generations(), saved, 'every drawing keeps its last edit and undo');
+  await starts('kept+moved+new', 'all stay listed after a restart');
+  assert.equal(await generations(), saved, 'and nothing was swept');
+
+  const filler = Array.from({length: 1024}, (_, index) => 'filler-' + index);
+  await damaged('A damaged list beside a full one', {[one]: {...only(filler), blocked: filler.map((_, index) => index + 1)}, [two]: only([kept, moved])});
+  await relaunch();
+  await startEnded(1);
+  assert.match(await files(), /\.damaged/, 'a list that would be too long leaves the damaged one in place');
+
   await stores('An imported drawing without a copy while the old app holds its source', {...both, ...uncopied});
   await hold([`capy-session:drawing:${source}`], 0);
   await starts('kept+moved', 'the drawing keeps its row until its source can be read');

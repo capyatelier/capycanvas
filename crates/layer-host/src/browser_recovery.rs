@@ -2,7 +2,7 @@ pub mod legacy_import;
 
 use crate::recovery::{Capture, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, Restored};
 use crate::session_stores::{SessionStores, StoreResult};
-use layer_core::{PortableId, ProjectLimits, package::{session_store::{CompactionActivity, MetadataStore}, store_io::FileTransport}};
+use layer_core::{PortableId, ProjectLimits, package::{session_store::{CompactionActivity, MetadataStore, check_store_key}, store_io::FileTransport}};
 use layer_ui::session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest, SessionRecovery, away::{AWAY_FOLDER, saved_names}, import::merge_window};
 use layer_web_store as transport;
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
@@ -42,6 +42,28 @@ impl Claimed {
     async fn fresh() -> Result<Self, String> {
         let window = Window::open(&PortableId::random().to_string(), None).await?.ok_or("Session storage is already open")?;
         Ok(Self { window, list: SessionManifest::default(), unclean: BTreeSet::new() })
+    }
+    async fn rescue(&mut self, drawings: Vec<String>, damaged: &[(Window, String)]) -> Result<(), String> {
+        let (_away, mut named) = saved_names(async || Ok(Vec::new()), transport::transport).await?;
+        named.extend(keys_of(&self.list).into_values());
+        let mut lost = SessionManifest::default();
+        for key in drawings.into_iter().filter(|key| check_store_key(key).is_ok() && !named.contains(key)) {
+            let entries = transport::transport(&format!("drawings/{key}")).await?.ok_or(transport::DRAWING_IN_USE)?.list("").await?;
+            let holds = |name: &str| entries.iter().any(|entry| entry.name == name);
+            if holds(".retired") || !["head.0", "head.1", "head.json"].into_iter().any(holds) { continue; }
+            let id = lost.drawings.len() as u64 + 1;
+            lost.active = id;
+            lost.blocked.push(id);
+            lost.drawings.push(SessionDrawing { id, key });
+        }
+        if !lost.drawings.is_empty() {
+            let mut list = merge_window(&self.list, &lost, &keys_of(&lost))?;
+            if self.list.active != 0 { list.active = self.list.active; }
+            self.list.replace_index(list, &self.window.store).await?;
+            self.unclean.extend(keys_of(&lost).into_values());
+        }
+        for (window, _) in damaged { window.store.discard_set_aside().await?; }
+        Ok(())
     }
 }
 
@@ -98,17 +120,18 @@ async fn keep_storage() {
 
 async fn claim(opening: &mut Opening) -> Result<Claimed, Notice> {
     let at = |key: &str| { let path = Path::new("windows").join(key); move |error| Notice { path, error } };
-    let mut batch = Vec::new();
+    let drawings = transport::directories("drawings").await.map_err(at(""))?;
+    let (mut batch, mut damaged, mut busy) = (Vec::new(), Vec::new(), false);
     for key in transport::directories("windows").await.map_err(at(""))? {
         let transient = Arc::new(AtomicBool::new(false));
-        let Some(window) = Window::open(&key, Some(transient.clone())).await.map_err(at(&key))? else { continue };
+        let Some(window) = Window::open(&key, Some(transient.clone())).await.map_err(at(&key))? else { busy = true; continue };
         match SessionManifest::read_index(&window.store).await {
             Ok(saved) => batch.push((window, saved.unwrap_or_default())),
-            Err(_) if window.store.is_set_aside().await.map_err(at(&key))? => {}
+            Err(error) if window.store.is_set_aside().await.map_err(at(&key))? => damaged.push((window, error)),
             Err(error) if transient.load(Ordering::Relaxed) => return Err(at(&key)(error)),
             Err(error) => {
                 window.store.set_aside().await.map_err(at(&key))?;
-                opening.unreadable.push(at(&key)(error));
+                damaged.push((window, error));
             }
         }
     }
@@ -118,15 +141,22 @@ async fn claim(opening: &mut Opening) -> Result<Claimed, Notice> {
     let mut own = match batch.next() { Some((window, list)) => Claimed { window, list, unclean }, None => Claimed::fresh().await.map_err(at(""))? };
     let others = batch.collect::<Vec<_>>();
     for (_, source) in others.iter().filter(|(_, source)| !source.drawings.is_empty()) {
-        own.list = merge_window(&own.list, source, &source.drawings.iter().map(|drawing| (drawing.id, drawing.key.clone())).collect()).map_err(at(&own.window.key))?;
+        own.list = merge_window(&own.list, source, &keys_of(source)).map_err(at(&own.window.key))?;
     }
     own.list.publish_index(&own.window.store).await.map_err(at(&own.window.key))?;
     for (origin, source) in others {
         let emptied = source.drawings.iter().try_fold(source.clone(), |rest, drawing| rest.remove(drawing.id)).map_err(at(&origin.key))?;
         emptied.publish_index(&origin.store).await.map_err(at(&origin.key))?;
     }
+    if !damaged.is_empty() {
+        let rescued = if busy { Err("Another tab is open".into()) } else { own.rescue(drawings, &damaged).await };
+        let notices = damaged.into_iter().map(|(window, error)| at(&window.key)(error));
+        match rescued { Ok(()) => opening.set_aside.extend(notices), Err(error) => opening.unreadable.extend(notices.chain([at("")(error)])) }
+    }
     Ok(own)
 }
+
+fn keys_of(list: &SessionManifest) -> BTreeMap<u64, String> { list.drawings.iter().map(|drawing| (drawing.id, drawing.key.clone())).collect() }
 
 impl BrowserRecovery {
     fn binding(ticket: &RestoreTicket) -> u64 { MAX_SESSION_DRAWING_ID + ticket.generation() }

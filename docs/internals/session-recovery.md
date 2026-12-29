@@ -24,7 +24,9 @@ replaces the startup drawing only while that drawing is untouched.
 A drawing list that can't be parsed or validated is set aside by the window that
 claims it, once: native hosts rename it to `preserved-<id>` beside it and the web
 marks its folder `.damaged`. That start shows one "Recovery unavailable" notice
-and later starts read past it; its drawings' stores stay on disk. Missing
+and later starts read past it; its drawings' stores stay on disk. On the web, a
+start with no other tab open offers every drawing that no list names and then
+removes the damaged list. Missing
 membership does not authorize deletion of drawing heads. A temporary read or
 permission failure stays retryable in place. Known
 per-drawing failures are recorded separately from authored data, so the next

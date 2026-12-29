@@ -26,6 +26,12 @@ impl MetadataStore {
         if self.is_set_aside().await? {return Ok(());}
         io::create(&*self.io,".damaged",b"",&AtomicBool::new(false)).await
     }
+    pub async fn discard_set_aside(&self)->Result<(),String> {
+        if !self.is_set_aside().await? {return Err("The saved list is still in use".into());}
+        io::clean(&*self.io,"generations",&BTreeSet::new(),".json").await?;
+        for name in ["head.0","head.1",".damaged"] {crate::package::storage_budget::remove(&*self.io,name).await?;}
+        Ok(())
+    }
     pub async fn publish(&self,bytes:&[u8])->Result<(),String> {
         if bytes.len() as u64>self.limit {return Err("Saved session is too large".into());}
         let confirmed=self.confirmed.swap(0,Ordering::AcqRel);let (mut sequence,mut previous)=(1,None);
@@ -165,7 +171,7 @@ mod tests {
             Ok(disk.files.keys().filter_map(|name|{let (parent,leaf)=name.rsplit_once('/').unwrap_or(("",name));(parent==directory).then(||DirectoryEntry {name:leaf.into(),directory:false})}).collect())
         })}
         fn remove<'a>(&'a self,name:&'a str)->FileFuture<'a,Removal> {Box::pin(async move {
-            let mut disk=self.0.lock().unwrap();if disk.off {return Err("The power is off".into());}
+            let mut disk=self.0.lock().unwrap();if disk.off || disk.unreadable==Some(name) {return Err("The file can't be removed".into());}
             disk.files.remove(name);Ok(Removal {scope:"metadata-memory".into(),bytes:0})
         })}
     }
@@ -236,6 +242,20 @@ mod tests {
         let (read,added)=(disk.read(),add(&disk.store(),b'c'));
         disk.0.lock().unwrap().unreadable=None;assert_eq!(disk.read(),Ok(Some(b"ab".to_vec())));
         assert!(read.is_err() && added.is_err());
+    }
+    #[test]
+    fn a_set_aside_list_stays_set_aside_until_all_of_it_is_gone() {
+        let disk=released(b"ab");let store=disk.store();
+        pollster::block_on(async {
+            assert!(store.discard_set_aside().await.is_err());assert_eq!(disk.read(),Ok(Some(b"ab".to_vec())),"a list in use is kept");
+            store.set_aside().await.unwrap();
+            for refused in ["head.0","head.1",".damaged"] {
+                disk.0.lock().unwrap().unreadable=Some(refused);assert!(store.discard_set_aside().await.is_err(),"{refused}");
+                disk.0.lock().unwrap().unreadable=None;assert!(store.is_set_aside().await.unwrap(),"{refused}");
+            }
+            store.discard_set_aside().await.unwrap();assert!(disk.0.lock().unwrap().files.is_empty());
+            add(&store,b'c').unwrap();assert_eq!(disk.read(),Ok(Some(b"c".to_vec())));
+        });
     }
     #[test]
     fn only_a_first_publication_cut_off_inside_its_head_reads_as_absent() {
