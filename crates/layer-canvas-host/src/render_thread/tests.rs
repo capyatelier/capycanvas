@@ -247,6 +247,19 @@ fn a_poll_takes_at_most_its_step_budget_of_commands_however_many_are_queued() {
 }
 
 #[test]
+fn views_waiting_behind_each_other_collapse_to_the_newest_and_keep_their_place_between_other_commands() {
+    let (commands, inbox) = inbox();
+    let view = |x: f32| ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., x, 0.] };
+    let present = |x: f32| Command::Present(Some(Presentation { view: view(x),
+        geometry: Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. }, cursor: Vec::new(), picker: None }));
+    for command in [present(1.), present(2.), Command::Present(None), Command::DisplayRate(60), present(3.)] { commands.send(command).unwrap(); }
+    assert!(matches!(inbox.try_recv(), Ok(Command::Present(Some(shown))) if shown.view == view(2.)));
+    assert!(matches!(inbox.try_recv(), Ok(Command::DisplayRate(60))));
+    assert!(matches!(inbox.try_recv(), Ok(Command::Present(Some(shown))) if shown.view == view(3.)));
+    assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
 fn a_derived_command_is_served_within_the_reserve_while_preparation_completions_keep_arriving() {
     let (commands, inbox) = inbox();
     commands.send(Command::Navigator(None)).unwrap();
@@ -2400,6 +2413,20 @@ fn test_1_a_held_frame_defers_document_work_but_not_the_commits_and_wakes_it_wai
     for command in [Command::FinishStartupCatalog, Command::RetireStrokeSources, Command::DisplayRate(60)] {
         assert!(command.waits_behind_a_held_frame());
     }
+}
+
+#[test]
+fn a_new_view_is_shown_before_the_commands_behind_it() {
+    let harness = QuietWorker::start([256, 256], false);
+    harness.present_ms.store(300, Ordering::Release);
+    harness.worker.send(Command::Present(None)).unwrap();
+    for _ in 0..3 {
+        harness.worker.send(Command::Wake).unwrap();
+        harness.worker.send(Command::Present(None)).unwrap();
+    }
+    let shown = (0..4).filter(|_| harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok()).count();
+    harness.stop();
+    assert_eq!(shown, 4, "commands behind a view kept it from the screen");
 }
 
 #[test]

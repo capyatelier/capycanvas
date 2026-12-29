@@ -552,6 +552,8 @@ impl CommandInbox {
         let mut queued = self.queued.borrow_mut();
         while queued.len() < STEP_BUDGET as usize {
             match self.commands.try_recv() {
+                Ok(Command::Present(newer)) if matches!(queued.back(), Some(Command::Present(_))) =>
+                    if let Some(Command::Present(waiting)) = queued.back_mut() && newer.is_some() { *waiting = newer; },
                 Ok(command) => queued.push_back(command),
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
@@ -3838,6 +3840,9 @@ impl Worker {
                 Command::Present(_) => {
                     self.apply_presentation()?;
                     self.pending_present = true;
+                    if !self.host_present_spent() {
+                        self.flush_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
+                    }
                 }
                 Command::Frame(frame, _) => {
                     self.chrome_requests.considered(frame.input_order);
