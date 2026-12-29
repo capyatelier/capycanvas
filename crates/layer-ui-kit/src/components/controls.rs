@@ -1965,6 +1965,8 @@ fn number_style(entry: ToolPanelEntry) -> ToolNumberStyle {
     if entry == ToolPanelEntry::Slider { ToolNumberStyle::Panel } else { ToolNumberStyle::Inline }
 }
 
+fn in_words(items: &[ToolSetItem]) -> bool { items.iter().any(|item| item.icon.is_empty()) }
+
 pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
     use ToolPanelRow as R;
     let gap = m.spacing.sm;
@@ -1984,7 +1986,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
             if width < MIN_BESIDE_WIDTH { grid_h + gap + set_h } else { grid_h.max(set_h) }
         }
         R::Grid { choice, .. } | R::Option(choice, _) => match choice {
-            ToolOption::Choice { labeled: true, segmented: true, columns: None, .. } => btn_size,
+            ToolOption::Choice { labeled: true, segmented: true, columns: None, items, .. } => if in_words(items) { choice_h } else { btn_size },
             ToolOption::Choice { labeled: true, segmented: true, .. } | ToolOption::Choice { segmented: true, columns: None, .. } => segmented_h,
             ToolOption::Choice { columns: Some(cols), items, .. } =>
                 tsm::HEADING_HEIGHT + stacked(items.len().div_ceil((*cols).max(1) as usize).max(1), btn_size, gap),
@@ -2031,7 +2033,9 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
                 let reset = match row { R::Option(_, reset) => reset.as_ref(), _ => None };
                 let choices = ToolChoices::Items(items);
                 let (r, control) = if *is_segmented && columns.is_none() {
-                    let r = if *labeled {
+                    let r = if *labeled && in_words(items) {
+                        titled(&mut field, label, btn_size, reset)
+                    } else if *labeled {
                         let (caption, buttons) = labeled_segmented_rects(rect, items.len(), m);
                         field(caption, F::Text(label, TextRole::Body));
                         buttons
@@ -3627,6 +3631,26 @@ mod tests {
         let bar_ctrl = super::super::header::canvas_bar_control_rect(bar_slot, &theme);
         assert_eq!(bar_ctrl.x - bar_slot.x, 5.0);
         assert_eq!(bar_ctrl.y - bar_slot.y, 5.0);
+    }
+
+    #[test]
+    fn a_choice_in_words_takes_the_whole_row_under_its_caption() {
+        let theme = CapyTheme::dark_default();
+        let m = &theme.metrics;
+        let buttons = |icon: &'static str| {
+            let item = ToolSetItem { enabled: true, disabled_reason: None, tooltip: None, label: "Medium".into(), icon, action: layer_ui::UiAction::Invoke { command: CommandId::Undo },
+                tap_action: None, selected: false, preview: None, changed: false };
+            let row = ToolPanelRow::Option(ToolOption::Choice { id: "anti_aliasing", label: "Anti-aliasing".into(), segmented: true, labeled: true,
+                columns: None, beside: None, before: None, heading: None, reset: None, items: vec![item; 4] }, None);
+            let row_rect = Rect::new(0., 0., 220., tool_row_height(&row, 220., m));
+            let mut placed = None;
+            place_tool_row(&row, row_rect, m, |rect, field| if matches!(field, ToolField::Buttons(..)) { placed = Some(rect); });
+            (row_rect.height, placed.unwrap())
+        };
+        assert_eq!(buttons(""), (m.typography.label.line_height + m.control_height, Rect::new(0., m.typography.label.line_height, 220., m.control_height)));
+        let (height, icons) = buttons("tool-pen");
+        assert_eq!(height, m.control_height);
+        assert!(icons.width < 220. * 0.6 && icons.x > 0.);
     }
 
     #[test]

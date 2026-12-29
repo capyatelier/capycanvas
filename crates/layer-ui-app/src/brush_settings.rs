@@ -295,7 +295,7 @@ fn choice_row<'a>(host: &BrushSettingsHost, choice: &'a BrushSettingsChoice) -> 
                 label: &item.label,
                 face: if !item.icon.is_empty() { OptionFace::Icon(item.icon) } else { OptionFace::Label },
                 selected: item.selected,
-                enabled: choice.enabled,
+                enabled: choice.enabled && item.enabled,
             }).collect(),
         ),
         option => choice_menu(host, id, option),
@@ -1036,7 +1036,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Choice(id), T::Reset) => edit(&UiAction::ResetToolSetting { id: id.into() }),
         (B::Choice(id), T::Option(index)) => {
             let choice = view.choice_or_order(id)?;
-            edit(&choice_items(&choice.option).get(index)?.action)
+            edit(&choice_items(&choice.option).get(index).filter(|item| item.enabled)?.action)
         }
         (B::Choice(id), _) => {
             let choice = view.choice_or_order(id)?;
@@ -1130,7 +1130,10 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         }
         (B::Choice(id), T::Eye) => &view.choice_or_order(id)?.panel_tooltip,
         (B::Choice(id), T::Reset) => &view.choice_or_order(id)?.default_tooltip,
-        (B::Choice(id), T::Option(index)) => &choice_items(&view.choice_or_order(id)?.option).get(index)?.label,
+        (B::Choice(id), T::Option(index)) => {
+            let item = choice_items(&view.choice_or_order(id)?.option).get(index)?;
+            item.disabled_reason.as_deref().unwrap_or(&item.label)
+        }
         (B::Color(id), T::Reset) => &view.color(id)?.default_tooltip,
         (B::Color(id), _) => &view.color(id)?.description,
         (B::Choice(id), _) => &view.choice_or_order(id)?.description,

@@ -651,6 +651,7 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
     }
     if tool_settings::supports(&out, tool_settings::ANTI_ALIASING) {
         out.rendering.anti_aliasing = source.rendering.anti_aliasing;
+        out.rendering.anti_aliasing_strength = source.rendering.anti_aliasing_strength;
     }
     if source.sizes_on_screen() && out.can_size_on_screen() {
         std::sync::Arc::make_mut(out.options.get_or_insert_default()).screen_size = true;

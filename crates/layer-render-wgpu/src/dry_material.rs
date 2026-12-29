@@ -27,6 +27,7 @@ pub(super) struct DisplayJob {
 }
 
 pub(super) const FINE_TIP_RADIUS: f32 = 8.;
+const CRISP_INK_RADIUS: f32 = 11.;
 pub(super) const DISPLAY_INPUT_SETS: usize = 8;
 pub(super) fn display_set(coordinate: [u32; 2], sets: usize) -> usize {
     (coordinate[0] as usize % 4 + 4 * (coordinate[1] as usize % 2)) % sets
@@ -286,7 +287,23 @@ fn unbroken(radii: [f32; 2]) -> [f32; 2] {
     radii.map(|radius| radius.max(least))
 }
 
+pub(super) fn edge_hardness(style: &layer_render::DabStyle, dab: &Dab) -> f32 {
+    if style.rendering.anti_aliasing_strength.is_weak() { return dab.hardness; }
+    let softening = style.edge_softening();
+    let [a, b] = if style.is_stamp() { dab.radii } else { midpoint_contact(*dab).radii };
+    let share = |pixels: f32| (pixels / a.min(b)).min(1.);
+    dab.hardness.min(1. - match style.contact {
+        None if style.is_stamp() => share(softening.stamp_pixels),
+        Some(contact) if contact.dry.is_none() && style.rendering.accumulation == layer_core::BrushAccumulation::Uniform =>
+            share(softening.ink_pixels) / if contact.edge_relative > 0. { (CRISP_INK_RADIUS / a.max(b)).min(1.) } else { 1. },
+        _ => return dab.hardness,
+    })
+}
+
 pub(super) fn prepare_geometry(style: &layer_render::DabStyle, dabs: &mut [DabGpu]) {
+    if !style.rendering.anti_aliasing_strength.is_weak() {
+        for d in &mut *dabs { d.dab.hardness = edge_hardness(style, &d.dab.dab()); }
+    }
     if style.hard_contact() {
         for d in &mut *dabs {
             let mut dab = d.dab.dab();

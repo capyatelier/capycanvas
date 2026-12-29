@@ -144,7 +144,7 @@ impl LaidByStartPose {
         let length = dab.previous[2].hypot(dab.previous[3]).max(0.00001);
         let start_rotation = [dab.previous[2] / length, dab.previous[3] / length];
         let short = start_axes[0].min(start_axes[1]);
-        let rim = (short * (1. - dab.hardness)).max(1.) + 1.;
+        let rim = (short * (1. - dry_material::edge_hardness(style, &dab))).max(1.) + 1.;
         let solid = start_axes.map(|v| if contact.rectangular { v - rim } else { v * (1. - rim / short) });
         let shape = midpoint_contact(dab);
         let reach = |radii: [f32; 2]| radii[0] / shape.radii[0] + radii[1] / shape.radii[1];

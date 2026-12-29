@@ -455,6 +455,57 @@ fn live_edit_immediate_drag_consecutive_settles_and_gated_cancel() {
 }
 
 #[test]
+fn live_edit_to_a_softer_edge_matches_a_fresh_stroke_at_any_zoom() {
+    let points = [[180.0, 210.0], [280.0, 260.0], [380.0, 230.0]];
+    let round = |diameter: f32| BrushSnapshot { aspect: 1.0, spacing: 0.08, ..dry_brush(diameter, 1.0, 0.85) };
+    let mut ink = BrushSnapshot { diameter: 24.0, ..default_brush(DefaultBrushPreset::GPen) };
+    ink.stabilization.strength = 0.0;
+    ink.taper.mode = layer_core::TaperMode::Off;
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+    for (name, weak) in [("hairline", round(1.4)), ("round", round(36.0)), ("ink", ink)] {
+        let strong = BrushSnapshot {
+            rendering: BrushRendering { anti_aliasing_strength: layer_core::AntiAliasingStrength::Strong, ..weak.rendering },
+            ..weak.clone()
+        };
+        let [as_weak, as_strong] = [&weak, &strong].map(|brush| reference_tiles(&base_doc, target, brush.clone(), &points, 100, None));
+        assert!(as_weak != as_strong, "{name}");
+        for zoom in [0.25, 1.0, 4.0] {
+            let label = format!("{name} at zoom {zoom}");
+            let (mut producer, mut engine) = make_engine(base_doc.clone());
+            let now = drive_until_settled(&mut engine, 100_000_000);
+            set_brush_with_contact(&mut engine, weak.clone(), 42);
+            push_captured_stroke(&mut producer, &mut engine, 100, &points);
+            let mut now = drive_until_settled(&mut engine, now.max(500_000_000));
+            let mut zoomed = view(EXTENT);
+            zoomed.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+            engine.set_view(zoomed, ViewTransform { revision: 1, surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0] });
+            now = drive_until_settled(&mut engine, now);
+            let drawn = crate::test_support::canonical_pixels(engine.backend_mut());
+
+            assert_eq!(engine.preview_last_stroke(21, LiveBrushEdit::replace(strong.clone())), LiveEditSubmitResult::Accepted);
+            now = drive_until_settled(&mut engine, now);
+            let shown = crate::test_support::canonical_pixels(engine.backend_mut());
+            engine.cancel_live_edit_preview(Some(21));
+            now = drive_until_settled(&mut engine, now);
+            assert!(crate::test_support::canonical_pixels(engine.backend_mut()) == drawn, "{label}: cancelled");
+            assert_tiles_eq(&settled_tiles(&engine, target), &as_weak, &format!("{label}: cancelled"));
+
+            assert_eq!(engine.settle_last_stroke(LiveBrushEdit::replace(strong.clone())), LiveEditSubmitResult::Accepted);
+            now = drive_until_settled(&mut engine, now);
+            assert_tiles_eq(&settled_tiles(&engine, target), &as_strong, &format!("{label}: applied"));
+            let settled = crate::test_support::canonical_pixels(engine.backend_mut());
+            let apart = shown.iter().flatten().zip(settled.iter().flatten()).map(|(shown, settled)| (shown - settled).abs()).fold(0.0, f32::max);
+            assert!(apart < 1.0 / 255.0, "{label}: the preview is {apart} off");
+            assert!(engine.undo().unwrap());
+            now = drive_until_settled(&mut engine, now);
+            assert!(engine.redo().unwrap());
+            drive_until_settled(&mut engine, now);
+            assert_tiles_eq(&settled_tiles(&engine, target), &as_strong, &format!("{label}: undone and redone"));
+        }
+    }
+}
+
+#[test]
 fn live_edit_per_stroke_grain_seed_locks_across_zoomed_preview_and_settle() {
     let stroke_points = [[180.0, 210.0], [280.0, 260.0], [380.0, 230.0]];
     let grain_id = AssetId::from("test:live-edit-per-stroke-grain");

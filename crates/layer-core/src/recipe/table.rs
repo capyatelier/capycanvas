@@ -1,6 +1,6 @@
 use super::{Engine, Input, Shape, Tool};
 use crate::{
-    AlphaCutoffMode, BlenderKind, BrushAccumulation, BrushBlendMode, BrushContact, BrushDryMedia, BrushDryPose, BrushGrain, BrushOptions,
+    AlphaCutoffMode, AntiAliasingStrength, BlenderKind, BrushAccumulation, BrushBlendMode, BrushContact, BrushDryMedia, BrushDryPose, BrushGrain, BrushOptions,
     BrushSensor as Sensor, BrushSnapshot, BrushTarget as Target, BrushTransport, ColorMixSpace, GrainBlendMode, GrainPlacement, LiquifyMode,
     ResponseChannel as Channel, SecondColorSource, StrokePreviewParams, TaperClock, TaperMode, TiltGateChannel as Gate, WatercolorTip, WetTransparency,
 };
@@ -429,6 +429,8 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .varies(P, |s| Setting { means: "Cuts away the faint parts of the paint for a solid edge.", ..s }),
         switch("anti_aliasing", S | I | P, true, Switch(|b| &mut b.rendering.anti_aliasing), "Softens the jagged pixel steps along an edge.")
             .varies(I, |s| s.since(2)),
+        choice("anti_aliasing_strength", S | I, "weak", words!(b => b.rendering.anti_aliasing_strength, AntiAliasingStrength { "weak" Weak, "medium" Medium, "strong" Strong }),
+            "How wide the softened edge is.").needs(&[Strict(Off(&["anti_aliasing"]))]).since(2),
     ]),
     ("Texture", &[
         share("grain_depth", S | I | D | M | P, 1.0, Number(|b| &mut grain(b).depth), "How strongly the paper or texture shows in the stroke.")

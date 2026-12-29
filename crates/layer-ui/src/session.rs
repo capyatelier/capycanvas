@@ -9837,10 +9837,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_extra.extend(self.taper_choice());
         }
         let shown = self.state.key_settings.as_deref().unwrap_or_default();
-        let switches = tool_settings::CHOICES.iter()
+        let main_options = tool_settings::CHOICES.iter()
             .filter(|choice| shown.contains(&choice.id) && self.keeps_offering(choice.id, self.engine.configured_brush()))
-            .map(|choice| self.switch_option(choice, self.engine.configured_brush())).collect::<Vec<_>>();
-        self.state.tool_extra.extend(switches);
+            .map(|choice| self.main_option(choice, self.engine.configured_brush())).collect::<Vec<_>>();
+        self.state.tool_extra.extend(main_options);
         if self.brush_editable()
             && let Some(choice) = tool_settings::choice("watercolor_tip")
             && choice.applies(self.engine.configured_brush())

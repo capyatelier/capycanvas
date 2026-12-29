@@ -1706,7 +1706,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             true, &self.state.tool_settings, items, &self.state.localization)
     }
 
-    pub(super) fn switch_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
+    pub(super) fn main_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
+        if choice.toggle { return self.switch_option(choice, brush); }
+        let localization = &self.state.localization;
+        let soft = tool_settings::takes_soft_edges(brush);
+        let current = choice.value(brush).min(if soft { u8::MAX } else { 1 });
+        ToolOption::Choice {
+            id: choice.id, label: localization.text(choice.label), segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None,
+            items: (choice.options)().into_iter().map(|(value, label)| {
+                let enabled = soft || value < 2;
+                crate::ToolSetItem {
+                    enabled, disabled_reason: (!enabled).then(|| localization.text(MessageId::BRUSH_SETTINGS_ANTI_ALIASING_UNUSABLE)),
+                    tooltip: None, label: localization.text(label), icon: "", action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
+                    tap_action: None, selected: value == current, preview: None, changed: false,
+                }
+            }).collect(),
+        }
+    }
+
+    fn switch_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
         let on = choice.value(brush) == 1;
         ToolOption::Checklist { id: choice.id, label: Arc::from(""), before: None, items: vec![crate::ToolSetItem {
             enabled: true, disabled_reason: None, tooltip: None, label: self.state.localization.text(choice.label), icon: "",
@@ -1887,8 +1905,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             let second_mode = choice.id == "second_mode";
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_mode(self.state.brush.base, brush, stroke) } else { choice.value(brush) };
-            (choice.home, if choice.toggle {
-                self.switch_option(choice, brush)
+            (choice.home, if choice.toggle || choice.id == tool_settings::ANTI_ALIASING {
+                self.main_option(choice, brush)
             } else {
                 let items = tool_settings::angle_follow(choice.id).map(|_| tool_settings::follow_items(choice, brush, localization, |value, label|
                     crate::ToolSetItem { label, ..item(choice.id, choice.label, value, value == current) }));

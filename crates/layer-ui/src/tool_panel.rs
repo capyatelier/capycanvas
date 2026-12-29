@@ -186,7 +186,7 @@ impl UiState {
             }
         }
         let switch_after = |o: &ToolOption| match o {
-            ToolOption::Checklist { id, .. } => crate::tool_settings::panel_anchor(id, self.tool_panel_settings()),
+            ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => crate::tool_settings::panel_anchor(id, self.tool_panel_settings()),
             _ => None,
         };
         rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none() && switch_after(o).is_none()).map(option));

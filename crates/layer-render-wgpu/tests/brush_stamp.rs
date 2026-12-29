@@ -111,6 +111,26 @@ fn asynchronous_brush_stamp_matches_completed_production_taps_and_preserves_artw
 }
 
 #[test]
+fn a_strong_edge_looks_the_same_in_a_stamp_as_in_a_tap() {
+    let mut doc=support::named_document(&["Ink"],SIZE,BlendSpace::Perceptual);
+    let paper=support::named_occurrence(&doc,"Paper");doc.artwork.occurrences.get_mut(paper).unwrap().visible=false;
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).expect("hardware GPU required");
+    let round=|diameter|BrushSnapshot {diameter,hardness:1.,..Default::default()};let ink=|preset,diameter|BrushSnapshot {diameter,..default_brush(preset)};
+    for (id,mut brush) in (1..).zip([ink(DefaultBrushPreset::GPen,12.),ink(DefaultBrushPreset::RoughGPen,40.),round(1.),round(5.),round(40.)]) {
+        brush.color_rgba_linear=[0.,0.,0.,1.];
+        let [weak,strong]=[AntiAliasingStrength::Weak,AntiAliasingStrength::Strong].map(|strength| {
+            brush.rendering.anti_aliasing_strength=strength;
+            let dabs=tap(&brush);let style=DabStyle::for_brush(&brush,StrokeTool::Brush);
+            let request=BrushStampRequest {style:style.clone(),dabs:dabs.clone(),bounds:Rect::from_extent(SIZE),shape_strength:None,size:SIZE,colored_ground:None,pad:false};
+            let name=format!("{strength:?}-{id}");
+            let stamp=preview(&mut r,id+100,&request);check(&mut r,&doc,id,&name,request,style,&dabs);
+            stamp.iter().map(|value|u64::from(*value)).sum::<u64>()
+        });
+        assert!(strong<weak,"brush {id}: {strong} {weak}");
+    }
+}
+
+#[test]
 fn a_hard_ink_stamp_shows_the_whole_pixels_a_tap_paints() {
     let mut doc=support::named_document(&["Ink"],SIZE,BlendSpace::Perceptual);
     let paper=support::named_occurrence(&doc,"Paper");doc.artwork.occurrences.get_mut(paper).unwrap().visible=false;

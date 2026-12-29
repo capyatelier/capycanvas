@@ -491,7 +491,7 @@ pub(crate) fn encode_dab_geom_shifted(
     let disk_clip = !analytic && !style.is_stamp();
     let mut rx = (dab.radii[0] * inv_scale).max(0.005);
     let mut ry = (dab.radii[1] * inv_scale).max(0.005);
-    let lod = if analytic { -rx.min(ry) } else { layer_render::stamp_tip_lod(dab, style, tip_side, display_shift) };
+    let mut lod = if analytic { -rx.min(ry) } else { layer_render::stamp_tip_lod(dab, style, tip_side, display_shift) };
     let cone = lod < 0.0;
     let ramp = if analytic { 1.0 - dab.hardness.clamp(0.0, 1.0) } else { 0.0 };
     if cone && !analytic && !no_aa {
@@ -502,7 +502,14 @@ pub(crate) fn encode_dab_geom_shifted(
     let ay = [-sin * fy / ry, cos * fy / ry];
     let min_r = rx.min(ry);
     let edge = if cone {
-        if no_aa { ramp } else { ramp.max(1.0 / min_r) }
+        let own = if no_aa { ramp } else { ramp.max(1.0 / min_r) };
+        if analytic && !no_aa {
+            let edge = own.max((style.edge_softening().stamp_pixels * inv_scale / min_r).min(1.0));
+            lod *= own / edge;
+            edge
+        } else {
+            own
+        }
     } else if disk_clip {
         -1.0
     } else {

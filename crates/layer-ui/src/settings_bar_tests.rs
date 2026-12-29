@@ -3688,7 +3688,7 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
             assert_eq!(panel_num_set, expected_nums, "{host} id={id} {preset:?} panel numbers actual={panel_num_set:?} expected={expected_nums:?}");
             for (choice, shown) in [
                 ("taper", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "taper", .. }, _)))),
-                ("anti_aliasing", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Checklist { id: "anti_aliasing", .. }, _)))),
+                ("anti_aliasing", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "anti_aliasing", .. }, _)))),
             ] {
                 assert_eq!(shown, expected_extra.contains(&choice), "{host} id={id} {preset:?} panel {choice} row");
             }

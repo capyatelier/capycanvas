@@ -2300,6 +2300,29 @@ mod tests {
     }
 
     #[test]
+    fn a_level_a_brush_cannot_use_says_why_and_takes_no_press_in_the_brush_editor() {
+        use crate::{brush_settings::BrushItem, dialogs::DialogItem, overlays::OverlayPart};
+        use layer_ui_kit::components::form::{FormPart, FormTarget};
+        let (mut s, mut host) = build_host();
+        s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::LeanOilWash as u32 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
+        let snap = Arc::new(snapshot_of(&mut s));
+        host.update_snapshot(snap.clone(), 1);
+        host.build_scene([1440.0, 1200.0], 1.0, Some(true), 1);
+        for (index, tip, presses) in [(0, "None", true), (1, "Weak", true), (2, "This brush can only use None and Weak", false), (3, "This brush can only use None and Weak", false)] {
+            let option = FormPart { item: DialogItem::Brush(BrushItem::Choice("anti_aliasing")), target: FormTarget::Option(index) };
+            let (rect, hit) = host.latest_layout().hits.iter().find_map(|(rect, hit)| host.latest_layout().parts
+                .with_overlay(*hit, |part| matches!(part, OverlayPart::Form(part) if *part == option)).filter(|found| *found).map(|_| (*rect, *hit))).unwrap();
+            let shown = crate::targets::tooltip_for(&host.latest_layout().parts, Some(&snap), hit, &snap.settings.localization, false);
+            assert_eq!(shown.map(|shown| shown.text).as_deref(), Some(tip));
+            let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let chosen = [PointerPhase::Down, PointerPhase::Up].map(|phase| host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, phase, center, [1440.0, 1200.0], 100))
+                .into_ui_actions().any(|action| matches!(action, UiAction::Control { .. })));
+            assert_eq!(chosen.contains(&true), presses, "{tip}");
+        }
+    }
+
+    #[test]
     fn color_mixing_bar_selects_tips_and_resets_in_side_panel_and_brush_editor() {
         use crate::brush_settings::BrushItem;
         use crate::dialogs::DialogItem;

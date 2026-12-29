@@ -149,6 +149,7 @@ fn a_second_brush_with_any_join_survives_conversion_and_compilation() {
         let mut sub = default_brush(DefaultBrushPreset::Paintbrush);
         sub.spacing = 0.4;
         sub.opacity = 0.75;
+        sub.rendering.anti_aliasing_strength = crate::AntiAliasingStrength::Medium;
         sub.shape.count = 3;
         sub.path.jitter_across = 0.6;
         sub.tip = BrushTip::Masks {
@@ -179,6 +180,7 @@ fn a_second_brush_with_any_join_survives_conversion_and_compilation() {
         assert_eq!(second.brush.diameter, 54.0);
         assert_eq!(second.brush.spacing, 0.4);
         assert_eq!(second.brush.opacity, 0.75);
+        assert_eq!([told.rendering, second.brush.rendering].map(|r| r.anti_aliasing_strength), [crate::AntiAliasingStrength::Weak, crate::AntiAliasingStrength::Medium]);
         assert_eq!(second.brush.shape.count, 3);
         assert_eq!(second.brush.path.jitter_across, 0.6);
         assert_eq!(second.brush.tip.assets().len(), 2);

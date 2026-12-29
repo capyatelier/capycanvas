@@ -450,13 +450,17 @@ fn size_on_screen_and_hard_ink_need_version_2_and_defaults_are_left_out() {
         let hard = BrushSnapshot { rendering: crate::BrushRendering { anti_aliasing: false, ..brush.rendering }, ..brush.clone() };
         let on_screen = BrushSnapshot { options: Some(screen.clone()), ..brush.clone() };
         let plain = written(&brush);
-        assert!(["anti_aliasing", "screen_size"].iter().all(|id| plain["parts"][0]["settings"].get(id).is_none()), "{preset:?}");
+        assert!(["anti_aliasing", "anti_aliasing_strength", "screen_size"].iter().all(|id| plain["parts"][0]["settings"].get(id).is_none()), "{preset:?}");
         let expected = plain["version"].as_u64().unwrap();
-        for (id, edited, version) in [("anti_aliasing", hard, hard_version), ("screen_size", on_screen, 2)] {
+        let strong = BrushSnapshot { rendering: crate::BrushRendering { anti_aliasing_strength: crate::AntiAliasingStrength::Strong, ..brush.rendering }, ..brush.clone() };
+        let mut contrary = written(&strong);
+        contrary["parts"][0]["settings"]["anti_aliasing"] = json!(false);
+        assert!(matches!(read(contrary.to_string().as_bytes()), Reading::Mistakes(_)), "{preset:?}");
+        for (id, edited, version) in [("anti_aliasing", hard, hard_version), ("anti_aliasing_strength", strong, 2), ("screen_size", on_screen, 2)] {
             let mut saved = written(&edited);
             assert_eq!(saved["version"], json!(expected.max(version)), "{preset:?} {id}");
             let compiled = compile(&opened(&saved.to_string()), &|_, name| Some(name.into())).unwrap().brush;
-            assert_eq!((compiled.rendering.anti_aliasing, &compiled.options), (edited.rendering.anti_aliasing, &edited.options), "{preset:?} {id}");
+            assert_eq!((compiled.rendering, &compiled.options), (edited.rendering, &edited.options), "{preset:?} {id}");
             saved["version"] = json!(1);
             assert_eq!(matches!(read(saved.to_string().as_bytes()), Reading::Mistakes(_)), version > 1 || expected > 1, "{preset:?} {id}");
         }

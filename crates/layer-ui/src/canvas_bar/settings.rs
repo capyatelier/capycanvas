@@ -872,7 +872,7 @@ pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
     match id {
         "selection-source" | "text-align" => CanvasBarFace::ChoiceIcon,
         "close-gaps" | "straight-parallel" | "ellipse-circle" | "ellipse-rings" => CanvasBarFace::Toggle,
-        "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" | "text-font" => CanvasBarFace::ChoiceWord,
+        "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" | "text-font" | tool_settings::ANTI_ALIASING => CanvasBarFace::ChoiceWord,
         "figure-mode" | "vector-eraser-mode" | "selection-mode" | "correct-mode" => CanvasBarFace::ChoiceMode,
         "tonal-tones" => CanvasBarFace::ToneStrip,
         "size" | "unfilled_size" | "figure_corner_radius" | "opacity" | "selection_brush_size" | "selection_brush_opacity" => {
@@ -906,6 +906,8 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
                 Some("ruler-perspective")
             } else if id == "tonal-tones" {
                 items.iter().find(|c| c.selected && !c.icon.is_empty()).map(|c| c.icon).or(Some("tonal-select"))
+            } else if id == tool_settings::ANTI_ALIASING {
+                Some("edge-smooth")
             } else {
                 items.iter().find(|c| c.selected && !c.icon.is_empty())
                     .or_else(|| items.iter().find(|c| !c.icon.is_empty()))
@@ -921,7 +923,6 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
             "ellipse-circle" => "aspect-ratio",
             "ellipse-rings" => "ruler-ellipse",
             tool_settings::SCREEN_SIZE => "size-on-screen",
-            tool_settings::ANTI_ALIASING => "edge-smooth",
             _ => "reference",
         }),
         ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } => None,

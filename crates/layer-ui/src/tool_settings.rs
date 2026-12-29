@@ -3,7 +3,7 @@
 use crate::{NumericControl, SettingHome};
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::{collections::BTreeMap, sync::Arc};
-use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecond, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, DefaultBrushPreset, LiquifyMode, MAX_BRUSH_DIAMETER, SecondBrushJoin, SecondColorSource, TaperMode, TipSecondColor, WatercolorTip, WetTransparency};
+use layer_core::{AntiAliasingStrength, BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecond, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, DefaultBrushPreset, InputFilter, LiquifyMode, MAX_BRUSH_DIAMETER, SecondBrushJoin, SecondColorSource, TaperMode, TipSecondColor, WatercolorTip, WetTransparency};
 use layer_engine::{can_sharpen, can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -672,6 +672,10 @@ impl ChoiceSetting {
         }
         options
     }
+}
+
+pub(crate) fn takes_soft_edges(brush: &BrushSnapshot) -> bool {
+    brush.stabilization.filter != InputFilter::Ordered && (brush.is_stamp() || brush.rendering.accumulation == BrushAccumulation::Uniform)
 }
 
 pub const WORKING_SETTINGS: [&str; 4] = ["size", "flow", "strength", "watercolor_strength"];
@@ -1688,11 +1692,17 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
         id: ANTI_ALIASING,
         label: MessageId::BRUSH_SETTINGS_ANTI_ALIASING,
         home: SettingHome::Tip,
-        toggle: true,
+        toggle: false,
         applicable: |b| b.is_stamp() || crate::BrushType::of(b) == Some(crate::BrushType::Ink),
-        options: Vec::new,
-        get: |b| u8::from(b.rendering.anti_aliasing),
-        set: |b, v| { b.rendering.anti_aliasing = v == 1; true },
+        options: || vec![(0, MessageId::BRUSH_SETTINGS_ANTI_ALIASING_NONE), (1, MessageId::BRUSH_SETTINGS_ANTI_ALIASING_WEAK),
+            (2, MessageId::BRUSH_SETTINGS_ANTI_ALIASING_MEDIUM), (3, MessageId::BRUSH_SETTINGS_ANTI_ALIASING_STRONG)],
+        get: |b| if b.rendering.anti_aliasing { 1 + b.rendering.anti_aliasing_strength as u8 } else { 0 },
+        set: |b, v| {
+            use AntiAliasingStrength::{Medium, Strong, Weak};
+            let Some(strength) = [Weak, Weak, Medium, Strong].get(usize::from(v)) else { return false };
+            (b.rendering.anti_aliasing, b.rendering.anti_aliasing_strength) = (v > 0, *strength);
+            true
+        },
     },
     ChoiceSetting {
         id: "watercolor_tip",
@@ -1847,7 +1857,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
         SECOND_COLOR_SOURCE => brush.color_dynamics.secondary_color_source != SecondColorSource::ColorPanel || brush.uses_second_color(),
         TAPER => brush.taper.mode != TaperMode::Off,
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
-        ANTI_ALIASING => !brush.rendering.anti_aliasing,
+        ANTI_ALIASING => choice(id).is_some_and(|c| c.value(brush) != 1),
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
         "second_overlap" => part(brush, crate::TipTarget::Second).is_some_and(|second| second.rendering.accumulation != NO_SECOND_TIP.brush.rendering.accumulation),
         _ => choice(id).is_some_and(|c| c.value(brush) != 0),

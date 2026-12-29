@@ -1645,6 +1645,19 @@ impl Default for BrushColorDynamics {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntiAliasingStrength {
+    #[default]
+    Weak,
+    Medium,
+    Strong,
+}
+
+impl AntiAliasingStrength {
+    pub fn is_weak(&self) -> bool { *self == Self::Weak }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushRendering {
     pub blend_mode: BrushBlendMode,
@@ -1657,6 +1670,8 @@ pub struct BrushRendering {
     pub edge_width: f32,
     #[serde(default = "default_true")]
     pub anti_aliasing: bool,
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "AntiAliasingStrength::is_weak")]
+    pub anti_aliasing_strength: AntiAliasingStrength,
 }
 
 impl BrushRendering {
@@ -1680,6 +1695,7 @@ impl Default for BrushRendering {
             burnt_edge: 0.0,
             edge_width: 0.0,
             anti_aliasing: true,
+            anti_aliasing_strength: AntiAliasingStrength::Weak,
         }
     }
 }
@@ -2386,6 +2402,7 @@ impl BrushSnapshot {
             }
             brush.rendering = BrushRendering {
                 anti_aliasing: brush.rendering.anti_aliasing,
+                anti_aliasing_strength: brush.rendering.anti_aliasing_strength,
                 accumulation: if brush.contact.is_some() { brush.rendering.accumulation } else { Default::default() },
                 ..Default::default()
             };
@@ -5333,14 +5350,17 @@ mod tests {
 
     #[test]
     fn a_mask_copy_keeps_hard_edges_and_the_overlap_of_ink() {
-        for (preset, anti_aliasing, accumulation) in [
-            (DefaultBrushPreset::GPen, true, BrushAccumulation::Uniform),
-            (DefaultBrushPreset::GPen, false, BrushAccumulation::Uniform),
-            (DefaultBrushPreset::Paintbrush, false, BrushAccumulation::Flow),
+        use AntiAliasingStrength::{Strong, Weak};
+        for (preset, anti_aliasing, anti_aliasing_strength, accumulation) in [
+            (DefaultBrushPreset::GPen, true, Weak, BrushAccumulation::Uniform),
+            (DefaultBrushPreset::GPen, true, Strong, BrushAccumulation::Uniform),
+            (DefaultBrushPreset::GPen, false, Weak, BrushAccumulation::Uniform),
+            (DefaultBrushPreset::Paintbrush, false, Weak, BrushAccumulation::Flow),
+            (DefaultBrushPreset::Paintbrush, true, Strong, BrushAccumulation::Flow),
         ] {
             let mut brush = default_brush(preset);
-            brush.rendering = BrushRendering { anti_aliasing, accumulation: BrushAccumulation::Uniform, ..Default::default() };
-            assert_eq!(brush.normalized_for_mask().rendering, BrushRendering { anti_aliasing, accumulation, ..Default::default() }, "{preset:?}");
+            brush.rendering = BrushRendering { anti_aliasing, anti_aliasing_strength, accumulation: BrushAccumulation::Uniform, ..Default::default() };
+            assert_eq!(brush.normalized_for_mask().rendering, BrushRendering { anti_aliasing, anti_aliasing_strength, accumulation, ..Default::default() }, "{preset:?}");
         }
     }
 

@@ -79,6 +79,7 @@ Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo te
 | `shift_across` | -16 to 16 × pressed width | 0 | per print | `stamp` | Moves the print to the right of the stroke, or to the left when below 0. |  |
 | `alpha_threshold` | 0 to 1 = 0 to 100% | 0 |  | `stamp`, `blend`, `filter`, `liquify`, `procreate` | Cuts away the faint parts of the paint for a solid edge. With Overlap `glaze` or `maximum` the cut is this times Flow. |  |
 | `anti_aliasing` | `true` or `false` | `true` |  | `stamp`, `ink`, `procreate` | Softens the jagged pixel steps along an edge. | on `ink` version 2 |
+| `anti_aliasing_strength` | `weak`, `medium`, `strong` | `weak` |  | `stamp`, `ink` | How wide the softened edge is. | version 2; `anti_aliasing` at its default |
 
 ## Texture
 

@@ -2030,6 +2030,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let cell = Rect::new(x, seg_rect.y, w, seg_rect.height);
                         x += w;
                         let tip = if option.face.labeled() { "" } else { option.label };
+                        if row.enabled && !option.enabled { ctx.hit(cell, (binding.bind)(part(FormTarget::Option(index)), tip).0); }
                         let state = bind_tipped_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, tip, |r| {
                             let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                             node.set_toggled(toggled(option.selected));

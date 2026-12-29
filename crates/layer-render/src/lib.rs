@@ -6,7 +6,7 @@
 //! host-memory raster contract.
 
 use layer_core::{
-    AssetId, BrushDeform, BrushExecution, BrushGrain, BrushRendering, BrushTip,
+    AntiAliasingStrength, AssetId, BrushDeform, BrushExecution, BrushGrain, BrushRendering, BrushTip,
     BrushWetMix, Point, Rect, StrokeId,
     authored::{SourceTarget, OccurrenceHandle, SceneView, SceneSnapshot, SceneScope, EvaluationContext},
 };
@@ -389,6 +389,14 @@ pub struct DabSymmetry {
     pub placed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSoftening {
+    pub stamp_pixels: f32,
+    pub ink_pixels: f32,
+    pub thin_stamp_paint: f32,
+    pub picture_lod: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SecondBrushStyle {
     pub style: DabStyle,
@@ -470,6 +478,14 @@ impl DabStyle {
 
     pub fn hard_contact(&self) -> bool {
         layer_core::is_hard_contact(self.execution, self.contact, self.rendering)
+    }
+
+    pub fn edge_softening(&self) -> EdgeSoftening {
+        match self.rendering.anti_aliasing_strength {
+            AntiAliasingStrength::Weak => EdgeSoftening { stamp_pixels: 1.0, ink_pixels: 1.0, thin_stamp_paint: 2.0, picture_lod: 0.0 },
+            AntiAliasingStrength::Medium => EdgeSoftening { stamp_pixels: 2.5, ink_pixels: 1.9, thin_stamp_paint: 1.0, picture_lod: 0.25 },
+            AntiAliasingStrength::Strong => EdgeSoftening { stamp_pixels: 3.5, ink_pixels: 2.3, thin_stamp_paint: 1.0, picture_lod: 0.5 },
+        }
     }
 
     pub fn needs_document_paper(&self) -> bool {
@@ -1354,7 +1370,8 @@ pub fn stamp_hairline(mut dab: Dab, style: &DabStyle, display_shift: u32) -> Dab
         let snap = |v: f32| ((v / pixel).floor() + 0.5) * pixel;
         dab.center = Point { x: snap(dab.center.x), y: snap(dab.center.y) };
     } else {
-        dab.color_rgba_linear[3] *= (2.0 * dab.radii[0].min(dab.radii[1]) / pixel).min(1.0);
+        let paint = if matches!(style.tip, BrushTip::AnalyticEllipse) { style.edge_softening().thin_stamp_paint } else { 2.0 };
+        dab.color_rgba_linear[3] *= (paint * dab.radii[0].min(dab.radii[1]) / pixel).min(1.0);
     }
     dab.radii = dab.radii.map(|r| r.max(least));
     dab
@@ -1441,7 +1458,6 @@ pub fn stamp_squashed_tip_lod(thin_texels_per_px: f32, long_texels_per_px: f32) 
     long_texels_per_px
         .log2()
         .max((thin_texels_per_px / STAMP_TIP_THIN_LIMIT).log2())
-        .max(0.0)
 }
 
 pub fn stamp_tip_lod(dab: &Dab, style: &DabStyle, tip_side: u32, display_shift: u32) -> f32 {
@@ -1452,10 +1468,11 @@ pub fn stamp_tip_lod(dab: &Dab, style: &DabStyle, tip_side: u32, display_shift: 
     let (thinnest, longest) = (rx.min(ry), rx.max(ry));
     if thinnest <= 1.0 { return -1.0; }
     let side = tip_side.max(1) as f32;
+    let softer = style.edge_softening().picture_lod;
     if !matches!(style.tip, BrushTip::AnalyticEllipse) && rx.is_finite() && ry.is_finite() && rx != ry {
-        return stamp_squashed_tip_lod(side / (thinnest * 2.0), side / (longest * 2.0));
+        return (stamp_squashed_tip_lod(side / (thinnest * 2.0), side / (longest * 2.0)) + softer).max(0.0);
     }
-    (side / (thinnest * 2.0)).log2().max(0.0)
+    ((side / (thinnest * 2.0)).log2() + softer).max(0.0)
 }
 
 fn clamp_pixel_box(cx: f32, cy: f32, hx: f32, hy: f32, extent: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
@@ -3397,6 +3414,11 @@ mod tests {
             assert_eq!(stamp_tip_lod(&both_over, &style, 256, 2), ((256.0f32 / 75.0) / STAMP_TIP_THIN_LIMIT).log2());
             assert_eq!(stamp_tip_lod(&thin, &style, 256, 0), -1.0);
             assert_eq!(stamp_tip_lod(&shifted_thin, &style, 256, 1), -1.0);
+            for (strength, softer) in [(AntiAliasingStrength::Medium, 0.25), (AntiAliasingStrength::Strong, 0.5)] {
+                let style = DabStyle { rendering: BrushRendering { anti_aliasing_strength: strength, ..style.rendering }, ..style.clone() };
+                assert_eq!([&round, &mild_oval, &thin].map(|dab| stamp_tip_lod(dab, &style, 256, 0)), [2.0 + softer, 2.0 + softer, -1.0]);
+                assert_eq!(stamp_tip_lod(&make([512.0, 512.0]), &style, 256, 0), 0.0, "an enlarged picture stays as sharp as it is");
+            }
 
             assert_eq!(empty.local_rect(2.0), None);
             for dab in [&wide, &tall, &past_crossing, &at_crossing, &round, &both_over] {

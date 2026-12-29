@@ -391,7 +391,9 @@ With `BrushRendering::anti_aliasing` off, ink uses the `CONTACT_HARD` kernels. T
 cover a pixel where the edge reaches half coverage, and the pixel under the
 centerline in each row or column, so lines thinner than a pixel stay connected.
 Strength and Opacity then scale whole pixels; Build-up keeps its dose per distance
-inside that outline. The renderer's `hard_ink_tests` cover pens, erasers and masks,
+inside that outline. `anti_aliasing_strength` softens Uniform ink inward by a fixed
+number of pixels (`edge_hardness`); Weak keeps the authored softness. The renderer's
+`hard_ink_tests` cover pens, erasers and masks,
 and compare soft ink on a mask with a paint layer.
 
 ## Verification

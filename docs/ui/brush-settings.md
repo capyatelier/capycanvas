@@ -267,7 +267,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   zoom, so Size counts screen pixels. The engine sizes the brush once, at
   pen-down (`BrushSnapshot::resized`), and a screen icon replaces `px` beside the
   number (`NumericControl::on_screen`). The option has no effect on vector layers.
-- **Anti-aliasing.** A soft second tip keeps its own edge when this is off.
+- **Anti-aliasing.** None, Weak, Medium or Strong (`DabStyle::edge_softening`):
+  None draws whole pixels, and each level after Weak widens the soft edge inside
+  the size or reads a picture tip from a softer copy. The numbers are fitted to
+  Clip Studio Paint's levels. Ink that builds up and imported Procreate brushes
+  can use only None and Weak, so the others are dimmed. A soft second tip keeps
+  its own edge at None.
 - **Pen dynamics.** After a setting's label, glyphs name the pen inputs that
   drive it (pressure, tilt, twist, speed, direction, random, fade), up to three
   and then "+n", and a lighter band on the slider's track shows the range the

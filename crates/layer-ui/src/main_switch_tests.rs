@@ -6,7 +6,7 @@ fn main_page(s: &UiSession<Recorder>) -> Vec<&'static str> {
 
 fn panel_switches(s: &UiSession<Recorder>) -> Vec<&'static str> {
     s.state.tool_settings_panel().rows.iter().filter_map(|row| match row {
-        ToolPanelRow::Option(crate::ToolOption::Checklist { id, .. }, _) => MAIN_SWITCHES.into_iter().find(|switch| switch == id),
+        ToolPanelRow::Option(crate::ToolOption::Checklist { id, .. } | crate::ToolOption::Choice { id, .. }, _) => MAIN_SWITCHES.into_iter().find(|switch| switch == id),
         _ => None,
     }).collect()
 }
@@ -120,18 +120,19 @@ fn a_size_on_screen_shows_the_saved_number_and_a_preview_that_ignores_zoom() {
 }
 
 #[test]
-fn both_switches_survive_a_copy_a_reload_undo_a_pack_and_a_backup() {
+fn every_edge_level_and_the_screen_size_survive_a_copy_a_reload_undo_a_pack_and_a_backup() {
     use crate::{BrushSettingsAction, BrushType};
-    let read = |brush: &layer_core::BrushSnapshot| (brush.options.as_ref().is_some_and(|options| options.screen_size), brush.rendering.anti_aliasing, BrushType::of(brush));
+    let read = |brush: &layer_core::BrushSnapshot| (brush.options.as_ref().is_some_and(|options| options.screen_size), tool_settings::value(brush, "anti_aliasing").unwrap(), BrushType::of(brush));
     let l = english();
-    for (preset, kind) in [(DefaultBrushPreset::GPen, BrushType::Ink), (DefaultBrushPreset::Eraser, BrushType::Ink), (DefaultBrushPreset::Spray, BrushType::Stamp)] {
-        let want = (true, false, Some(kind));
+    let brushes = [(DefaultBrushPreset::GPen, BrushType::Ink), (DefaultBrushPreset::Eraser, BrushType::Ink), (DefaultBrushPreset::Spray, BrushType::Stamp)];
+    for ((preset, kind), level) in brushes.into_iter().flat_map(|brush| [0., 2., 3.].map(|level| (brush, level))) {
+        let want = (true, level, Some(kind));
         let mut s = open_brush_settings(preset);
         set_switch(&mut s, "screen_size", true);
-        set_switch(&mut s, "anti_aliasing", false);
+        s.dispatch(UiAction::SetToolSetting { id: "anti_aliasing".into(), value: level }).unwrap();
         assert_eq!(read(s.engine.configured_brush()), want, "{preset:?}");
         edit_brush(&mut s, BrushSettingsAction::Undo);
-        assert_eq!(read(s.engine.configured_brush()), (true, true, Some(kind)), "{preset:?}");
+        assert_eq!(read(s.engine.configured_brush()), (true, 1., Some(kind)), "{preset:?}");
         edit_brush(&mut s, BrushSettingsAction::Redo);
         assert_eq!(read(s.engine.configured_brush()), want, "{preset:?}");
 
@@ -152,6 +153,48 @@ fn both_switches_survive_a_copy_a_reload_undo_a_pack_and_a_backup() {
         let pack = read_again(&s.tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id: copy }, &l).unwrap());
         let shared = layer_core::recipe::compile(&pack.brushes[0].recipe.read("").unwrap(), &|_, picture| Some(picture.into())).unwrap();
         assert_eq!(read(&shared.brush), want, "{preset:?} shared");
+        let other = 3. - level;
+        s.dispatch(UiAction::SetToolSetting { id: "anti_aliasing".into(), value: other }).unwrap();
+        edit_brush(&mut s, BrushSettingsAction::UpdateDefault);
+        assert_eq!((read(s.engine.configured_brush()), s.state.brush_settings.as_ref().unwrap().changes), ((true, other, Some(kind)), 0), "{preset:?} new default");
+    }
+}
+
+fn edge_levels(s: &UiSession<Recorder>) -> Vec<crate::ToolSetItem> {
+    let row = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Main).unwrap().items().into_iter().find_map(|item| match item {
+        crate::BrushSettingsItem::Choice(choice) if choice.id() == Some("anti_aliasing") => Some(choice.clone()),
+        _ => None,
+    }).unwrap();
+    let crate::ToolOption::Choice { items, segmented: true, .. } = row.option.clone() else { panic!("{row:?}") };
+    items
+}
+
+#[test]
+fn the_edge_row_offers_only_the_levels_a_brush_can_paint() {
+    let build_up = |preset| layer_core::default_brush(preset).rendering.accumulation != layer_core::BrushAccumulation::Uniform;
+    let mut dimmed = 0;
+    for preset in DefaultBrushPreset::ALL {
+        let s = open_brush_settings(preset);
+        if !main_page(&s).contains(&"anti_aliasing") { continue; }
+        let items = edge_levels(&s);
+        assert_eq!(items.iter().map(|item| &*item.label).collect::<Vec<_>>(), ["None", "Weak", "Medium", "Strong"], "{preset:?}");
+        let ink = crate::BrushType::of(s.engine.configured_brush()) == Some(crate::BrushType::Ink);
+        let usable = !(ink && build_up(preset));
+        assert_eq!(items.iter().map(|item| item.enabled).collect::<Vec<_>>(), [true, true, usable, usable], "{preset:?}");
+        assert!(items.iter().all(|item| item.enabled != item.disabled_reason.is_some()), "{preset:?}");
+        dimmed += usize::from(!usable);
+    }
+    assert!(dimmed > 0);
+
+    let gpen = DefaultBrushPreset::GPen as u32;
+    for (saved, shown) in [(0., 0), (1., 1), (2., 2), (3., 3), (4., 1), (0.5, 1), (-1., 1)] {
+        let mut state = serde_json::to_value(session(Platform::Gtk).editing_state()).unwrap();
+        state["tools"]["overrides"] = serde_json::json!({gpen.to_string(): {"anti_aliasing": saved}});
+        let mut s = session(Platform::Gtk);
+        s.restore_editing(EditingState::restore(&state.to_string(), &english())).unwrap();
+        s.select_brush(gpen).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+        assert_eq!(edge_levels(&s).iter().position(|item| item.selected), Some(shown), "saved {saved}");
     }
 }
 

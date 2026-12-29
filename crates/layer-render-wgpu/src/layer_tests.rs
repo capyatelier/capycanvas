@@ -827,7 +827,7 @@ fn small_swept_contact_preview_matches_commit_and_preserves_distant_pixels() {
 
 #[test]
 fn a_swept_contact_skips_only_what_its_start_pose_already_laid() {
-    use layer_core::{DefaultBrushPreset::{BlockEraser, CalligraphyPen, Eraser, GPen}, StrokeTool};
+    use layer_core::{AntiAliasingStrength::{Strong, Weak}, DefaultBrushPreset::{BlockEraser, CalligraphyPen, Eraser, GPen}, StrokeTool};
     let extent = [1024; 2];
     let document = paint_document(extent, "laid contact");
     let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
@@ -838,7 +838,8 @@ fn a_swept_contact_skips_only_what_its_start_pose_already_laid() {
     background.damage = base.bounds();
     for (preset, tool, flow, elongated) in [(Eraser, StrokeTool::Eraser, 1., false), (BlockEraser, StrokeTool::Eraser, 1., true),
         (GPen, StrokeTool::Brush, 0.6, false), (CalligraphyPen, StrokeTool::Brush, 0.6, true)] {
-        for (hardness, changes) in [(0.9, false), (0.9, true), (0.2, false), (0.2, true)] {
+        for (hardness, changes, strength, edge_relative) in [(0.9, false, Weak, 0.), (0.9, true, Weak, 0.), (0.2, false, Weak, 0.), (0.2, true, Weak, 0.),
+            (1., false, Strong, 0.), (1., true, Strong, 0.), (1., true, Strong, 0.05)] {
             let mut chain: Vec<Dab> = Vec::new();
             for step in 0..14 {
                 let t = step as f32 / 13.;
@@ -858,7 +859,8 @@ fn a_swept_contact_skips_only_what_its_start_pose_already_laid() {
             let mut draw = |fiber_strength| {
                 let mut stroke = batch(target(&document));
                 stroke.style = DabStyle::for_brush(&layer_core::default_brush(preset), tool);
-                stroke.style.contact = Some(layer_core::BrushContact { fiber_strength, ..Default::default() });
+                stroke.style.contact = Some(layer_core::BrushContact { fiber_strength, edge_relative, ..Default::default() });
+                stroke.style.rendering.anti_aliasing_strength = strength;
                 stroke.style.contact.as_mut().unwrap().rectangular = preset == BlockEraser;
                 (stroke.stroke_id, stroke.stroke_end, stroke.damage) = (StrokeId(2), false, base.bounds());
                 let part = |kind, first: u32, end: u32| DabBatch { kind, stroke_start: false, first_dab: first, dab_count: end - first, ..stroke.clone() };
@@ -876,7 +878,7 @@ fn a_swept_contact_skips_only_what_its_start_pose_already_laid() {
             let [(all, every), (skipped, some)] = [draw(1e-9), draw(0.)];
             let weighted = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [r, g, b, 255].map(|v| f32::from(v) * f32::from(a) / 255.)).collect::<Vec<_>>();
             let worst = weighted(&all).iter().zip(weighted(&skipped)).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
-            assert!(worst < 1.5, "{preset:?} at {hardness}, changing {changes}: a skipped pixel is off by {worst}");
+            assert!(worst < 1.5, "{preset:?} at {hardness} {strength:?} {edge_relative}, changing {changes}: a skipped pixel is off by {worst}");
             if !changes && hardness > 0.5 { assert!(4 * some < 3 * every, "{preset:?}: {some} of {every} pixels planned"); }
         }
     }
