@@ -1456,6 +1456,15 @@ pub(crate) mod gpu_tests {
         let lo_px =
             f16_px[(16 + arc_lo[1].round() as usize) * 256 + (16 + arc_lo[0].round() as usize)];
         assert!(hi_px[0] > 2.5 && hi_px[3] > 0.9, "HDR arc high end {hi_px:?}");
+        sdr_driver.composition.set_color_policy(ctk_render::ChromeWorkingSpace::ExtendedSrgb, Default::default());
+        sdr_driver.render(&device, &queue, &hdr_view, extent, 0, Some(&hdr_tx));
+        let interface_px = readback_rgba16f(&device, &queue, &hdr_tex, extent);
+        for (x, y) in (104..152).step_by(8).flat_map(|x| (104..152).step_by(8).map(move |y| (x, y))) {
+            for (light, code) in f16_px[y * 256 + x].into_iter().zip(interface_px[y * 256 + x]).take(3) {
+                let decoded = RgbSpace::Srgb.decode(f64::from(code)) as f32;
+                assert!((light - decoded).abs() < 0.02 + light * 0.01, "the wheel at {x},{y} shows {decoded} for {light}");
+            }
+        }
         assert!(lo_px[0] < 0.5 && lo_px[3] > 0.9, "HDR arc low end {lo_px:?}");
 
         let mut sw_list = DisplayList::new(Size::new(256.0, 288.0), 1.0);

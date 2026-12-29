@@ -39,6 +39,8 @@ impl PrewarmQueue {
         self.tasks.push(Box::new(task));
     }
 
+    pub(crate) fn is_empty(&self) -> bool { self.tasks.is_empty() }
+
     pub fn submit(self, lane: &JobLane) {
         for task in self.tasks {
             lane.spawn(Box::new(move || {

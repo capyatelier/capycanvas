@@ -101,7 +101,7 @@ impl SurfaceFeedback {
         let key = (space, output.as_ref().map(|o| o.identity));
         if self.applied != key {
             self.applied = key;
-            let _ = tx.send(CompMsg::SurfaceWorkingSpace { surface: Some(slot), space, output });
+            let _ = tx.send(CompMsg::SurfaceWorkingSpace { surface: slot, space, output });
         }
     }
 }

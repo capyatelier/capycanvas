@@ -1,5 +1,5 @@
 use crate::pipeline_host::{PipelineHost, PipelineSlot};
-use crate::{PassTarget, UiRenderer};
+use crate::{PassTarget, SurfaceColorSpace, UiRenderer};
 use ctk_scene::PixelRect;
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub enum ChromeWorkingSpace {
     #[default]
     Srgb,
+    ExtendedSrgb,
     Rec2100Pq,
 }
 
@@ -25,6 +26,14 @@ pub struct ChromeOutput {
 impl ChromeWorkingSpace {
     pub fn encodes(self, output: ChromeOutput) -> bool {
         self == Self::Rec2100Pq || output == ChromeOutput::default()
+    }
+
+    pub(crate) fn surface_color(self) -> SurfaceColorSpace {
+        match self {
+            Self::Srgb => SurfaceColorSpace::Srgb,
+            Self::ExtendedSrgb => SurfaceColorSpace::ExtendedSrgb,
+            Self::Rec2100Pq => SurfaceColorSpace::Bt2100Pq,
+        }
     }
 }
 
@@ -73,8 +82,14 @@ impl SurfaceComposition {
         self.changed = true;
     }
 
+    pub fn space(&self) -> ChromeWorkingSpace { self.space }
+
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        if self.space == ChromeWorkingSpace::ExtendedSrgb { wgpu::TextureFormat::Rgba16Float } else { self.format }
+    }
+
     fn working_format(&self) -> wgpu::TextureFormat {
-        if self.space == ChromeWorkingSpace::Rec2100Pq { wgpu::TextureFormat::Rgba16Float } else { self.renderer_format }
+        if self.space == ChromeWorkingSpace::Srgb { self.renderer_format } else { wgpu::TextureFormat::Rgba16Float }
     }
 
     pub fn set_color_policy(&mut self, space: ChromeWorkingSpace, output: ChromeOutput) -> bool {
@@ -121,7 +136,7 @@ impl SurfaceComposition {
     }
 
     fn resolves(&self) -> bool {
-        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0 || self.renderer_format != self.format
+        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0 || self.renderer_format != self.target_format()
     }
 
     pub fn select(&mut self, renderer: &mut UiRenderer, device: &wgpu::Device) {
@@ -129,7 +144,7 @@ impl SurfaceComposition {
         self.renderer_format = renderer.pipeline_format();
         if self.resolves() && self.resolve.is_none() {
             let pq = self.space == ChromeWorkingSpace::Rec2100Pq;
-            self.resolve = Some(ColorResolve::new(device, renderer.pipeline_host(), self.format, self.working_format(), self.output, pq, self.quarter_turns));
+            self.resolve = Some(ColorResolve::new(device, renderer.pipeline_host(), self.target_format(), self.working_format(), self.output, pq, self.quarter_turns));
         }
     }
 

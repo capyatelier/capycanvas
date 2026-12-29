@@ -756,9 +756,7 @@ impl HostState {
             None => (None, self.platform, dark_override.unwrap_or(true)),
         };
         let high_contrast = settings_arc.is_some_and(|s| s.high_contrast);
-        let hdr_headroom = self.snapshot.as_ref().map_or(1.0, |snap| {
-            layer_ui_kit::components::charts::hdr_headroom(snap.is_float_document, snap.preview_sdr, snap.display_headroom).max(1.0)
-        });
+        let hdr_headroom = self.snapshot.as_ref().map_or(1.0, |snap| snap.display_headroom);
         let hdr_bits = hdr_headroom.to_bits();
         if let Some((cs, cp, cd, chc, chdr, theme)) = self.cached_theme.borrow().as_ref()
             && *cp == platform && *cd == dark && *chc == high_contrast && *chdr == hdr_bits

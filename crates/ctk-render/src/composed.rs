@@ -287,6 +287,7 @@ pub struct ComposedChrome {
     canvas_idle: AtomicBool,
     canvas_hidden: AtomicBool,
     uses_glass: AtomicBool,
+    extended_range: AtomicBool,
     slots: Arc<Mutex<ChromeSlots>>,
     present: Mutex<Option<Present>>,
     pending_configure: Mutex<Option<ChromeConfigure>>,
@@ -301,7 +302,7 @@ impl Default for ComposedChrome {
     fn default() -> Self {
         Self {
             composing: Default::default(), canvas_idle: Default::default(), canvas_hidden: Default::default(),
-            uses_glass: AtomicBool::new(true), slots: Default::default(), present: Default::default(),
+            uses_glass: AtomicBool::new(true), extended_range: Default::default(), slots: Default::default(), present: Default::default(),
             pending_configure: Default::default(), configure_committer: Default::default(),
             feedback_requester: Default::default(), next_feedback: Default::default(),
             canvas_gpu: Default::default(), overlay_pipelines: Default::default(),
@@ -378,7 +379,7 @@ impl ComposedChrome {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: CHROME_FORMAT,
+                    format: base.format(),
                     usage: CHROME_USAGE,
                     view_formats: &[],
                 });
@@ -395,7 +396,7 @@ impl ComposedChrome {
         let slots = self.slots.lock().unwrap();
         slots.elevated.iter().flatten().map(|tex| {
             let s = tex.size();
-            u64::from(s.width) * u64::from(s.height) * 4
+            u64::from(s.width) * u64::from(s.height) * u64::from(tex.format().block_copy_size(None).unwrap_or(4))
         }).sum()
     }
 
@@ -426,6 +427,10 @@ impl ComposedChrome {
     pub fn canvas_hidden(&self) -> bool { self.canvas_hidden.load(Ordering::Acquire) }
     pub fn set_uses_glass(&self, uses_glass: bool) { self.uses_glass.store(uses_glass, Ordering::Release); }
     pub fn uses_glass(&self) -> bool { self.uses_glass.load(Ordering::Acquire) }
+    pub fn set_extended_range(&self, extended: bool) {
+        if self.extended_range.swap(extended, Ordering::AcqRel) != extended { self.wake_ui(); }
+    }
+    pub fn extended_range(&self) -> bool { self.extended_range.load(Ordering::Acquire) }
     pub fn wake_ui(&self) { if let Some(wake) = self.slots.lock().unwrap().ui_wake.clone() { wake(); } }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
     pub fn set_feedback_requester(&self, requester: FeedbackRequester) { *self.feedback_requester.lock().unwrap() = Some(requester); }
@@ -711,7 +716,7 @@ impl ChromeOverlay {
         device: &wgpu::Device,
         chrome: &wgpu::Texture,
     ) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
-        if cache.front().is_some_and(|(texture, _)| texture.size() != chrome.size()) {
+        if cache.front().is_some_and(|(texture, _)| texture.size() != chrome.size() || texture.format() != chrome.format()) {
             cache.clear();
         }
         if !cache.iter().any(|(texture, _)| texture == chrome) {

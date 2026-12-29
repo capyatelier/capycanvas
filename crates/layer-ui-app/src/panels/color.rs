@@ -23,7 +23,7 @@ use crate::panels::{
 pub(crate) fn hdr_paint(snapshot: &UiSnapshot) -> bool { snapshot.is_float_document && snapshot.brush.colors.hdr_depth().is_float() }
 
 pub(crate) fn snapshot_color_display(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> (f32, SdrRendition) {
-    (hdr_headroom(hdr_paint(snapshot), snapshot.preview_sdr, snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
+    (hdr_headroom(hdr_paint(snapshot), snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
 }
 
 pub(crate) fn color_pair(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> ColorPair {

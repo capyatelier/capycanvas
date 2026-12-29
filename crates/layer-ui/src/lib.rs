@@ -1980,7 +1980,7 @@ pub struct UiState {
     /// Temporary viewing choices, excluded from document and workspace saving.
     pub soft_proof: bool,
     pub preview_sdr: bool,
-    pub hdr_display_available: bool,
+    pub display_headroom: f32,
     pub gallery_available: bool,
     pub screen: ScreenState,
     pub gamut_warning: bool,
@@ -2044,6 +2044,8 @@ pub struct UiState {
 }
 
 impl UiState {
+    pub fn hdr_display_available(&self) -> bool { self.display_headroom > 1. }
+
     pub fn command_available(&self, id: CommandId) -> bool {
         id.available_on(self.platform) && (id != CommandId::Gallery || self.gallery_available)
     }

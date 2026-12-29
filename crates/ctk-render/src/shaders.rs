@@ -306,7 +306,8 @@ fn encode_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -
     let output_pq = color_space == SurfaceColorSpace::Bt2100Pq;
     let output_p3 = color_space == SurfaceColorSpace::DisplayP3;
     if !output_linear && !output_pq && !output_p3 {
-        return format!("{TRANSFER_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
+        let peak = if color_space == SurfaceColorSpace::ExtendedSrgb { MAX_HALF_FLOAT } else { 1.0 };
+        return format!("{TRANSFER_WGSL}\nconst OUTPUT_PEAK: f32 = {peak:.1};\n{PASSTHROUGH_WGSL}");
     }
     let white_scale = if color_space == SurfaceColorSpace::WindowsScrgb { 2.5375_f32 } else { 1.0_f32 };
     format!(
@@ -390,7 +391,9 @@ fn unpack_vec4_f16(p: vec2<u32>) -> vec4<f32> {
 }
 "#;
 
-const SDR_PASSTHROUGH_WGSL: &str = r#"
+const MAX_HALF_FLOAT: f32 = 65504.0;
+
+const PASSTHROUGH_WGSL: &str = r#"
 fn encode_ui_rgb(srgb: vec3<f32>) -> vec3<f32> { return srgb; }
 
 fn ui_to_output(rgba: vec4<f32>) -> vec4<f32> {
@@ -400,7 +403,7 @@ fn ui_to_output(rgba: vec4<f32>) -> vec4<f32> {
 
 fn linear_srgb_to_output(linear_rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     let a = clamp(alpha, 0.0, 1.0);
-    return vec4<f32>(sdr_encode(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * a, a);
+    return vec4<f32>(sdr_encode(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(OUTPUT_PEAK))) * a, a);
 }
 
 fn ui_premul_to_output(premul: vec4<f32>) -> vec4<f32> {
@@ -1755,8 +1758,8 @@ impl UiPipelines {
         }
     }
 
-    pub(crate) fn lazy_ready(&self) -> bool {
-        self.lazy.iter().all(|p| p.get().is_some())
+    pub(crate) fn ready(&self) -> bool {
+        self.eager().is_some() && self.lazy.iter().all(|p| p.get().is_some())
     }
 
     pub(crate) fn ensure_lazy(&self, device: &wgpu::Device, kind: LazyKind) -> Option<&wgpu::RenderPipeline> {

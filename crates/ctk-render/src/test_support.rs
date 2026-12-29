@@ -17,6 +17,10 @@ impl HeldPipelines {
         self.finish(true);
     }
 
+    pub fn hold(&self) {
+        self.0.outcome.lock().unwrap().0 = None;
+    }
+
     pub fn refuse(&self) {
         self.finish(false);
     }

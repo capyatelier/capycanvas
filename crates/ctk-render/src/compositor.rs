@@ -549,9 +549,12 @@ pub(crate) fn resolve_scene_clips(
     }
 }
 
+type SpacePipelines = (crate::ChromeWorkingSpace, UiPipelines);
+
 pub struct UiRenderer {
     working_space: crate::ChromeWorkingSpace,
-    alternate_pipelines: Option<UiPipelines>,
+    parked_pipelines: Vec<SpacePipelines>,
+    compiling_pipelines: Option<Arc<Mutex<Option<SpacePipelines>>>>,
     pipelines: UiPipelines,
     compile_ms: f64,
     globals_buffer: wgpu::Buffer,
@@ -724,7 +727,8 @@ impl UiRenderer {
 
         Self {
             pipelines,
-            alternate_pipelines: None,
+            parked_pipelines: Vec::new(),
+            compiling_pipelines: None,
             working_space: crate::ChromeWorkingSpace::Srgb,
             compile_ms,
             globals_buffer,
@@ -832,12 +836,50 @@ impl UiRenderer {
 
     pub(crate) fn select_working_space(&mut self, device: &wgpu::Device, space: crate::ChromeWorkingSpace) {
         if self.working_space == space { return; }
-        let alternate = self.alternate_pipelines.get_or_insert_with(|| UiPipelines::compile(
-            device, wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::Bt2100Pq, self.pipelines.saved_cache.as_ref(),
-            self.pipelines.host.clone(),
-        ));
-        std::mem::swap(&mut self.pipelines, alternate);
-        self.working_space = space;
+        let next = match self.parked_pipelines.iter().position(|(parked, _)| *parked == space) {
+            Some(parked) => self.parked_pipelines.swap_remove(parked).1,
+            None => self.compile_for(device.clone(), space)(),
+        };
+        let previous = std::mem::replace(&mut self.pipelines, next);
+        self.parked_pipelines.push((std::mem::replace(&mut self.working_space, space), previous));
+    }
+
+    fn compile_for(&self, device: wgpu::Device, space: crate::ChromeWorkingSpace) -> impl FnOnce() -> UiPipelines + use<> {
+        let (cache, host) = (self.pipelines.saved_cache.clone(), self.pipelines.host.sibling());
+        move || UiPipelines::compile(&device, wgpu::TextureFormat::Rgba16Float, space.surface_color(), cache.as_ref(), host)
+    }
+
+    pub fn prepare_working_space(&mut self, device: &wgpu::Device, space: crate::ChromeWorkingSpace, lane: Option<&ctk_loop::JobLane>) -> bool {
+        if self.working_space == space { return true; }
+        let mut queue = PrewarmQueue::new();
+        if self.parked_pipelines.iter().all(|(parked, _)| *parked != space) && self.compiling_pipelines.is_none() {
+            let compiled = Arc::default();
+            self.compiling_pipelines = Some(Arc::clone(&compiled));
+            let compile = self.compile_for(device.clone(), space);
+            queue.push(move || *compiled.lock().unwrap() = Some((space, compile())));
+        }
+        if let Some(compiled) = self.compiling_pipelines.as_ref().and_then(|compiled| compiled.lock().unwrap().take()) {
+            self.compiling_pipelines = None;
+            self.parked_pipelines.push(compiled);
+        }
+        let mut ready = false;
+        if let Some((_, pipelines)) = self.parked_pipelines.iter_mut().find(|(parked, _)| *parked == space) {
+            let info = custom_render_info(pipelines);
+            for node in self.custom_nodes.values_mut() {
+                node.prewarm(device, &info, &mut queue);
+            }
+            ready = pipelines.ready() && self.custom_nodes.values().all(|node| node.pipelines_ready());
+            pipelines.enqueue_lazy_prewarms(device, &mut queue);
+        }
+        if !queue.is_empty() {
+            let host = self.pipelines.host.clone();
+            queue.push(move || host.wake());
+        }
+        match lane {
+            Some(lane) => queue.submit(lane),
+            None => queue.run(),
+        }
+        ready
     }
 
     pub fn register_icons(&mut self, icons: Arc<dyn IconSet>) {
@@ -869,8 +911,7 @@ impl UiRenderer {
     }
 
     pub fn pipelines_ready(&self) -> bool {
-        self.pipelines.eager().is_some()
-            && self.pipelines.lazy_ready()
+        self.pipelines.ready()
             && self.custom_nodes.values().all(|n| n.pipelines_ready())
     }
 
@@ -3920,7 +3961,9 @@ impl CompositorDriver {
         };
         self.composition.select(&mut self.renderer, device);
         let textures = self.renderer.texture_generation;
-        let drawn = self.still.take().filter(|(drawn, _, texture)| std::sync::Arc::ptr_eq(drawn, still) && [texture.width(), texture.height()] == extent);
+        let drawn = self.still.take().filter(|(drawn, _, texture)| {
+            std::sync::Arc::ptr_eq(drawn, still) && [texture.width(), texture.height()] == extent && texture.format() == self.renderer.pipeline_format()
+        });
         let texture = match drawn {
             Some((_, at, texture)) if at == textures => texture,
             _ => {

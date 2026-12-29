@@ -75,8 +75,16 @@ impl PipelineHost {
         self.compiler.compile(device, desc)
     }
 
+    pub(crate) fn sibling(&self) -> Self {
+        Self { in_flight: Arc::default(), ..self.clone() }
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(waker) = &self.waker { waker.wake(); }
     }
 
     pub(crate) fn publish<T>(

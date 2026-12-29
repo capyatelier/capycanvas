@@ -42,7 +42,7 @@ fn screen_language_refresh_preserves_report_and_cached_headroom() {
         d.target_peak = Some(1000.);
     }
     s.set_screen_report(report.clone());
-    s.set_hdr_display_available(true);
+    s.set_display_headroom(4.);
     let checkpoint = s.engine.checkpoint();
     for language in UiLanguage::ALL {
         s.set_localization(Localizer::shared(language));
@@ -113,7 +113,7 @@ fn hdr_drawings_keep_their_presentation_label_until_proofed() {
     let mut television = screen_report(gnome("hdr"));
     television.monitor = Some(layer_color::screen::edid::parse(include_bytes!("../../layer-color/tests/fixtures/edid/lg-tv.bin")).unwrap());
     s.set_screen_report(television);
-    s.set_hdr_display_available(true);
+    s.set_display_headroom(4.);
     assert_eq!(chip(&s), Some(("HDR".into(), false)));
     assert_eq!(s.screen_details().unwrap().headline.as_ref(), "Showing HDR");
     assert_eq!(
@@ -236,9 +236,10 @@ fn screen_changes_return_the_host_region_to_republish() {
 fn hdr_display_availability_returns_the_commands_and_brush_to_republish() {
     use layer_core::color::{RgbSpace, SampleDepth};
     let mut s = screen_session(RgbSpace::DisplayP3, SampleDepth::U8);
-    let appeared = s.sync_hdr_view(true).change;
+    let appeared = s.sync_hdr_view(4.).change;
     assert_eq!(appeared.regions & (regions::COMMANDS | regions::BRUSH), regions::COMMANDS | regions::BRUSH);
     assert!(appeared.canvas_wake);
-    assert_eq!(s.sync_hdr_view(true).change.regions, 0);
-    assert_ne!(s.sync_hdr_view(false).change.regions & regions::COMMANDS, 0);
+    assert_eq!(s.interface_headroom(), 1., "an SDR drawing keeps its color controls in SDR");
+    assert_eq!(s.sync_hdr_view(4.).change.regions, 0);
+    assert_ne!(s.sync_hdr_view(1.).change.regions & regions::COMMANDS, 0);
 }

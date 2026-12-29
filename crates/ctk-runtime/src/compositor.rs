@@ -11,7 +11,7 @@ use crate::state::{
 };
 use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
-use ctk_render::{CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
+use ctk_render::{ChromeWorkingSpace, CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -886,6 +886,7 @@ struct OpenGpu {
     host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
     last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
     current_extent: Option<BucketedExtent>,
+    chrome_format: wgpu::TextureFormat,
     font_epoch: u64,
     work: GpuWorkTracker,
     _adapter: wgpu::Adapter,
@@ -908,6 +909,7 @@ impl OpenGpu {
             host_texture_revisions: HashMap::new(),
             last_published_backdrop: None,
             current_extent: None,
+            chrome_format: ctk_render::CHROME_FORMAT,
             font_epoch,
             work: GpuWorkTracker::default(),
             _adapter: adapter,
@@ -925,7 +927,6 @@ struct CompositorLoop<App: CtkApp> {
     prewarm: Option<JobLane>,
     awaiting_pipelines: bool,
     content_yield: ContentYield,
-    output: SurfaceOutput,
     frame_scene: Option<SceneTransaction>,
     presented_working_scene: bool,
     cross_fade: CrossFadeState,
@@ -1136,7 +1137,6 @@ impl<App: CtkApp> CompositorLoop<App> {
         if let Some(request) = platform.composed_presentation_feedback() {
             shared.composed_chrome.set_feedback_requester(request_until_presented(&shared.telemetry, request));
         }
-        let output = SurfaceOutput::default();
         let tooltip_popup =
             PooledPopupState::new(&instance, &gpu.adapter, platform.as_ref(), PopupSlot::Tooltip)?;
         let gpu = OpenGpu::new::<App>(gpu, pipelines.clone(), prewarm.as_ref(), &ui_tx);
@@ -1151,7 +1151,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             prewarm,
             awaiting_pipelines: false,
             content_yield: ContentYield::default(),
-            output,
             frame_scene: None,
             presented_working_scene: false,
             cross_fade: CrossFadeState::default(),
@@ -1253,21 +1252,11 @@ impl<App: CtkApp> CompositorLoop<App> {
                     self.dirty_input_ns = self.dirty_input_ns.max(cfg.input_ns);
                 }
             }
-            CompMsg::SurfaceWorkingSpace { surface, space, output: preferred } => match surface {
-                None => {
-                    let Some(gpu) = &mut self.gpu else { return };
-                    if self.output.update(&mut gpu.driver.composition, space, preferred) {
-                        gpu.driver.damage.clear();
-                        self.pending_damage.mark_full();
-                        self.dirty = true;
-                    }
+            CompMsg::SurfaceWorkingSpace { surface: PopupSlot::Tooltip, space, output: preferred } => {
+                if self.tooltip_popup.output.update(&mut self.tooltip_popup.composition, space, preferred) {
+                    self.tooltip_popup.tracker.dirty = true;
                 }
-                Some(PopupSlot::Tooltip) => {
-                    if self.tooltip_popup.output.update(&mut self.tooltip_popup.composition, space, preferred) {
-                        self.tooltip_popup.tracker.dirty = true;
-                    }
-                }
-            },
+            }
             CompMsg::Scene {
                 frame,
                 motion: next_motion,
@@ -1578,6 +1567,10 @@ impl<App: CtkApp> CompositorLoop<App> {
         if !self.presents {
             return None;
         }
+        let space = if self.shared.composed_chrome.extended_range() { ChromeWorkingSpace::ExtendedSrgb } else { ChromeWorkingSpace::Srgb };
+        if gpu.driver.composition.space() != space && gpu.driver.renderer.prepare_working_space(&gpu.device, space, self.prewarm.as_ref()) {
+            self.dirty |= gpu.driver.composition.set_color_policy(space, Default::default());
+        }
         if resumed {
             self.tick_gate.on_resume();
             gpu.driver.damage.clear();
@@ -1666,18 +1659,20 @@ impl<App: CtkApp> CompositorLoop<App> {
             .fitted(self.platform.crops_swapchain(), gpu.current_extent, !is_resizing && configure_serial == Some(0));
         let shell_layout = self.shared.shell.layout.load();
         let corner_radius = shell_layout.outer_corner_radius();
-        let needs_reconfig = extent.needs_reconfigure(gpu.current_extent);
+        let chrome_format = gpu.driver.composition.target_format();
+        let needs_reconfig = extent.needs_reconfigure(gpu.current_extent) || gpu.chrome_format != chrome_format;
         if needs_reconfig {
             self.shared.composed_chrome.set_textures(&gpu.device, [(); 2].map(|_| {
                 retained_target(
                     &gpu.device,
                     extent.swapchain,
                     "ui composed into canvas",
-                    ctk_render::CHROME_FORMAT,
+                    chrome_format,
                     ctk_render::CHROME_USAGE,
                 )
             }));
             gpu.current_extent = Some(extent);
+            gpu.chrome_format = chrome_format;
             gpu.driver.damage.clear();
             self.pending_damage.mark_full();
             self.shared
@@ -1908,7 +1903,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.shared.composed_chrome.time_next_publish(seq)
         });
 
-        self.output.describe();
         self.platform.flush_before_main_present();
 
         drop(elevated_views);

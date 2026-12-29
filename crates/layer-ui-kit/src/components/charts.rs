@@ -107,8 +107,8 @@ impl HdrSwatchTileSpec {
     }
 }
 
-pub fn hdr_headroom(is_float: bool, preview_sdr: bool, display_headroom: f32) -> f32 {
-    if !is_float { 0.0 } else if preview_sdr { 1.0 } else { display_headroom.max(1.0) }
+pub fn hdr_headroom(is_float: bool, display_headroom: f32) -> f32 {
+    if is_float { display_headroom } else { 0.0 }
 }
 
 pub fn snap_rect_inward(r: Rect, scale: f32) -> Rect {

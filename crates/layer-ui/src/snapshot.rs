@@ -565,7 +565,7 @@ impl UiSnapshot {
             settings_open: state.settings_open,
             soft_proof: state.soft_proof,
             preview_sdr: state.preview_sdr,
-            hdr_display_available: state.hdr_display_available,
+            hdr_display_available: state.hdr_display_available(),
             gamut_warning: state.gamut_warning,
             toolbar_context_generation: state.toolbar_context_generation,
             navigator_generation: 0,
@@ -620,7 +620,7 @@ impl UiSnapshot {
                 preferences: state.preferences.clone(),
                 soft_proof: state.soft_proof,
                 preview_sdr: state.preview_sdr,
-                hdr_display_available: state.hdr_display_available,
+                hdr_display_available: state.hdr_display_available(),
                 screen: state.screen.clone(),
                 gamut_warning: state.gamut_warning,
                 reduced_motion: state.reduced_motion,
@@ -731,7 +731,7 @@ impl UiSnapshot {
         ) || self.settings_open != state.settings_open
             || self.soft_proof != state.soft_proof
             || self.preview_sdr != state.preview_sdr
-            || self.hdr_display_available != state.hdr_display_available
+            || self.hdr_display_available != state.hdr_display_available()
             || self.gamut_warning != state.gamut_warning
             || self.settings.reduced_motion != state.reduced_motion
             || self.settings.high_contrast != state.high_contrast
@@ -776,7 +776,7 @@ impl UiSnapshot {
             settings_open: state.settings_open,
             soft_proof: state.soft_proof,
             preview_sdr: state.preview_sdr,
-            hdr_display_available: state.hdr_display_available,
+            hdr_display_available: state.hdr_display_available(),
             gamut_warning: state.gamut_warning,
             toolbar_context_generation: state.toolbar_context_generation,
             navigator_generation: self.navigator_generation,
@@ -850,7 +850,7 @@ impl UiSnapshot {
                     preferences: state.preferences.clone(),
                     soft_proof: state.soft_proof,
                     preview_sdr: state.preview_sdr,
-                    hdr_display_available: state.hdr_display_available,
+                    hdr_display_available: state.hdr_display_available(),
                     screen: state.screen.clone(),
                     gamut_warning: state.gamut_warning,
                     reduced_motion: state.reduced_motion,
@@ -1105,6 +1105,7 @@ impl UiSnapshot {
         if (mask & (regions::DOCUMENT | regions::SETTINGS | regions::COMMANDS)) != 0 || self.revision == 0 {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();
+            next.display_headroom = session.interface_headroom();
         }
         next.stroke_active = session.engine().has_active_stroke() || session.engine().has_pending_input();
         if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS) != 0

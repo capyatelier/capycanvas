@@ -559,7 +559,7 @@ fn sdr_preview_follows_display_capability_and_rendition_edits_undo() {
     let original = s.engine.document().clone();
     assert!(!s.command(CommandId::PreviewSdr).enabled);
     let published = s.workspace_update().model_revision;
-    s.set_hdr_display_available(true);
+    s.set_display_headroom(4.);
     assert!(s.command(CommandId::PreviewSdr).enabled);
     assert!(s.workspace_update().model_revision > published, "Display capability republishes command availability");
     let recipe = SdrRendition { exposure: -2., ..Default::default() };
@@ -570,7 +570,7 @@ fn sdr_preview_follows_display_capability_and_rendition_edits_undo() {
     assert_eq!(s.engine.document().output().sdr, recipe);
     s.state.soft_proof = true; s.refresh_commands();
     assert!(!s.command(CommandId::PreviewSdr).enabled);
-    s.state.soft_proof = false; s.set_hdr_display_available(false);
+    s.state.soft_proof = false; s.set_display_headroom(1.);
     assert!(!s.command(CommandId::PreviewSdr).enabled);
 }
 
@@ -650,15 +650,18 @@ fn proof_toggle_remembers_mode_and_keeps_pending_setup_separate_from_rendering()
         assert!(!item.hint.is_empty());
     };
     let checkpoint = s.engine.checkpoint();
+    s.set_display_headroom(4.);
     for expected in [ProofMode::Sdr, ProofMode::Off, ProofMode::Sdr] {
         toggle(&mut s);
         assert_eq!(s.proof_mode(), expected);
+        assert_eq!(s.interface_headroom(), if expected == ProofMode::Off { 4. } else { 1. }, "color controls follow {expected:?}");
         assert_eq!(s.engine.checkpoint(), checkpoint);
     }
     s.select_proof_mode(ProofMode::Print).unwrap();
     assert_eq!(s.proof_panel_mode(), ProofMode::Print);
     assert_eq!(s.proof_mode(), ProofMode::Off, "no profile means no rendered print proof");
     assert!(!s.hdr_presentation_allowed(), "a pending Print page shows SDR");
+    assert_eq!(s.interface_headroom(), 1.);
     toggle(&mut s);
     assert_eq!(s.proof_panel_mode(), ProofMode::Off, "Off cancels first-profile setup too");
     assert!(s.hdr_presentation_allowed());

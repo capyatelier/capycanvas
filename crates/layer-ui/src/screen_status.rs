@@ -65,7 +65,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn hdr_view_label(&self) -> MessageId {
-        match (self.state.hdr_display_available, self.state.preview_sdr) {
+        match (self.state.hdr_display_available(), self.state.preview_sdr) {
             (true, true) => MessageId::COMMON_SCREEN_CHIP_SDR_PREVIEW,
             (true, false) => MessageId::COMMON_SCREEN_CHIP_HDR,
             (false, _) => MessageId::COMMON_SCREEN_CHIP_SHOWING_SDR,
@@ -112,10 +112,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn hdr_view(&self, assessment: &ScreenAssessment, hdr_capable: Option<bool>) -> (MessageId, Option<std::sync::Arc<str>>) {
         let l = self.localization();
-        if self.state.hdr_display_available && self.state.preview_sdr {
+        if self.state.hdr_display_available() && self.state.preview_sdr {
             return (MessageId::COMMON_SCREEN_HEADLINE_SDR, Some(l.text(MessageId::COMMON_SCREEN_SDR_PREVIEW)));
         }
-        if self.state.hdr_display_available {
+        if self.state.hdr_display_available() {
             let body = if assessment.peak.is_some() {
                 self.hdr_headroom_body(assessment.headroom())
             } else {

@@ -92,7 +92,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
         fields(&mut server, tip, P::Bt2020, T::St2084Pq);
         server.event(tip, info::EVT_DONE_OPCODE, &[]);
         server.roundtrip(1);
-        assert_eq!(updates(), [(Some(PopupSlot::Tooltip), Rec2100Pq)]);
+        assert_eq!(updates(), [(PopupSlot::Tooltip, Rec2100Pq)]);
 
         let next = change(&mut server, 0, 13);
         let next_tip = open_info(&mut server, next, 13);
@@ -108,7 +108,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
         server.event(unknown, info::EVT_TF_NAMED_OPCODE, &[99]);
         server.event(unknown, info::EVT_DONE_OPCODE, &[]);
         server.roundtrip(3);
-        assert_eq!(updates(), [(Some(PopupSlot::Tooltip), Srgb)]);
+        assert_eq!(updates(), [(PopupSlot::Tooltip, Srgb)]);
         let failed = change(&mut server, 0, 16);
         server.event(failed, description::EVT_FAILED_OPCODE, &[0, 1, 0]);
         server.roundtrip(4);
@@ -128,7 +128,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             server.event(id, info::EVT_DONE_OPCODE, &[]);
             server.roundtrip(5);
             let preferred = shell.comp_rx.try_iter().find_map(|msg| match msg {
-                CompMsg::SurfaceWorkingSpace { surface, output, .. } if surface == slot => output,
+                CompMsg::SurfaceWorkingSpace { surface: PopupSlot::Tooltip, output, .. } => output,
                 _ => None,
             }).unwrap();
             assert_eq!(preferred.identity, (7u64 << 32) | 29);

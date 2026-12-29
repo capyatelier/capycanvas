@@ -22,7 +22,6 @@ use layer_ui_kit::components::brush_slider::{
     BrushSliderContactSpec, BrushSliderEvent, BrushSliderTile, PhoneEdgeSliderController,
     slider_bookmarks_for,
 };
-use layer_ui_kit::components::controls::ColorPair;
 use layer_ui_kit::components::header::overlays::OverlayPart as KitOverlayPart;
 use layer_ui_kit::components::header::phone::{
     PHONE_BAR_NODE_ID, PhoneBarContent, PhoneGridNeighbor, PhoneGridReorder, PhonePart,
@@ -2139,7 +2138,7 @@ impl PhoneComponent {
         let theme = inputs.read(|ctx| ctx.frame().theme);
         let chrome = inputs.read(|ctx| ctx.frame().chrome);
         let order = inputs.read(|ctx| ctx.frame().window_control_order);
-        let color_pair = inputs.read(|ctx| ctx.frame().snapshot.map(|s| ColorPair::new(&s.brush.colors, s.display_headroom, s.sdr_rendition)));
+        let color_pair = inputs.read(|ctx| ctx.frame().snapshot.map(|s| crate::panels::color::color_pair(s, None)));
         let pager_offset = f32::from_bits(inputs.read(|ctx| {
             let off = ctx.state().phone.pager.offset_px(ctx.frame().now_ns);
             if off.abs() > f32::EPSILON { off.to_bits() } else { 0 }

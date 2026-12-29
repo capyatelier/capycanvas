@@ -153,6 +153,10 @@ fn gpu_tests_open_one_vulkan_instance() {
 }
 
 fn create_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    create_target_in(device, extent, wgpu::TextureFormat::Rgba8Unorm)
+}
+
+fn create_target_in(device: &wgpu::Device, extent: [u32; 2], format: wgpu::TextureFormat) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ui test target"),
         size: wgpu::Extent3d {
@@ -163,7 +167,7 @@ fn create_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, wgp
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -3715,6 +3719,79 @@ fn web2_a_renderer_draws_nothing_while_its_pipelines_compile_and_wakes_its_loop_
     assert!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls > 0);
     driver.capture_outgoing(&device, &queue, &scene, extent);
     assert_eq!(held.requested(), compiled + 2, "the rotation resolve and the cross-fade pipelines are created through the host");
+}
+
+#[test]
+fn the_interface_keeps_drawing_while_its_extended_range_pipelines_compile() {
+    use crate::ChromeWorkingSpace::ExtendedSrgb;
+    let held = HeldPipelines::default();
+    let waker = Arc::new(CountingWaker::default());
+    let (device, queue, mut driver) = held_driver(&held, Some(waker.clone()));
+    let extent = [256u32, 256u32];
+    let (_tex, view) = create_target(&device, extent);
+    let scene = test_damage_scene([256.0, 256.0], 1.0, [0.0, 0.0]);
+    held.release();
+    wait_for_pipelines(&driver);
+    held.hold();
+
+    for _ in 0..3 {
+        assert!(!driver.renderer.prepare_working_space(&device, ExtendedSrgb, None));
+        assert!(!driver.renderer.pipelines_pending(), "the pipelines in use are ready");
+        assert!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls > 0);
+    }
+
+    let woken = waker.0.load(std::sync::atomic::Ordering::Acquire);
+    held.release();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !driver.renderer.prepare_working_space(&device, ExtendedSrgb, None) {
+        assert!(std::time::Instant::now() < deadline, "the extended range pipelines never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(waker.0.load(std::sync::atomic::Ordering::Acquire) > woken);
+    let compiled = held.requested();
+    assert!(driver.composition.set_color_policy(ExtendedSrgb, Default::default()));
+    let (_tex, view) = create_target_in(&device, extent, driver.composition.target_format());
+    assert!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls > 0);
+    assert_eq!(held.requested(), compiled, "the switch compiles nothing");
+}
+
+#[test]
+fn an_extended_range_interface_keeps_light_above_white_and_draws_the_rest_the_same() {
+    use crate::ChromeWorkingSpace::{ExtendedSrgb, Srgb};
+    let (device, queue) = headless_device();
+    let extent = [96, 32];
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut list = DisplayList::new(Size::new(96., 32.), 1.);
+    for (x, w, fill) in [
+        (0., 48., [1.; 4]),
+        (0., 24., [0.1, 0.4, 0.8, 0.5]),
+        (48., 24., [0.8, 0.4, 0.2, 0.5]),
+        (72., 24., [1.5, 1.25, 0.5, 1.]),
+    ] {
+        list.push(DrawCmd::QuadSdf { rect: Rect::new(x, 0., w, 32.), radii: Radii::uniform(6.),
+            shape: ShapeKind::Squircle, fill, border_color: [0.; 4], border_width: 0.,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+    }
+    let scene = empty_tx(list, ClipTree::new());
+    let mut draw = |space| {
+        driver.composition.set_color_policy(space, Default::default());
+        let (tex, view) = create_target_in(&device, extent, driver.composition.target_format());
+        driver.render(&device, &queue, &view, extent, 0, Some(&scene));
+        tex
+    };
+    let ordinary = readback_rgba8(&device, &queue, &draw(Srgb), extent);
+    let extended = draw(ExtendedSrgb);
+    let extended: Vec<_> = readback_rgba16f(&device, &queue, &extended, extent).into_iter()
+        .map(|texel| texel.map(|half| f32::from_bits((u32::from(half) << 13) + (112 << 23)))).collect();
+    for (at, (code, light)) in ordinary.as_chunks::<4>().0.iter().zip(&extended).enumerate() {
+        for (code, light) in code.iter().zip(light) {
+            assert!((f32::from(*code) / 255. - light.min(1.)).abs() <= 1.01 / 255., "{at}: {code} became {light}");
+        }
+    }
+    let bright = extended[16 * 96 + 84];
+    assert!(bright.iter().zip([1.5, 1.25, 0.5, 1.]).all(|(light, expected)| (light - expected).abs() < 0.01), "{bright:?}");
+    assert_eq!(ordinary, readback_rgba8(&device, &queue, &draw(Srgb), extent), "leaving the range restores the ordinary picture");
 }
 
 #[test]

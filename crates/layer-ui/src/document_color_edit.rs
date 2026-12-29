@@ -52,6 +52,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn hdr_presentation_allowed(&self) -> bool {
         self.proof_panel_mode() == ProofMode::Off && !self.state.gamut_warning
     }
+    pub fn interface_headroom(&self) -> f32 {
+        let hdr = self.engine.document().composition().color.depth.is_float() && self.hdr_presentation_allowed();
+        if hdr { self.state.display_headroom } else { 1. }
+    }
     pub fn select_proof_mode(&mut self, mode: ProofMode) -> Result<UiChange, crate::ColorFeatureError> {
         if mode == ProofMode::Print && self.engine.document().output().proof.is_none() {
             let change = self.set_proof_mode(ProofMode::Off)?;
@@ -131,14 +135,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn effective_sdr_rendition(&self) -> layer_core::color::hdr::SdrRendition {
         self.engine.document().output().sdr
     }
-    pub fn sync_hdr_view(&mut self, hdr_display: bool) -> HdrView {
-        let change = self.set_hdr_display_available(hdr_display);
+    pub fn sync_hdr_view(&mut self, display_headroom: f32) -> HdrView {
+        let change = self.set_display_headroom(display_headroom);
         let rendition = self.engine.document().composition().color.depth.is_float().then(|| self.effective_sdr_rendition());
         HdrView { rendition, preview_sdr: !self.hdr_presentation_allowed(), change }
     }
-    pub fn set_hdr_display_available(&mut self, available: bool) -> crate::UiChange {
-        if self.state.hdr_display_available == available { return crate::UiChange::default(); }
-        self.state.hdr_display_available = available;
+    pub fn set_display_headroom(&mut self, headroom: f32) -> crate::UiChange {
+        if self.state.display_headroom == headroom { return crate::UiChange::default(); }
+        self.state.display_headroom = headroom;
         self.refresh_commands();
         self.changed(regions::COMMANDS | regions::BRUSH, true)
     }

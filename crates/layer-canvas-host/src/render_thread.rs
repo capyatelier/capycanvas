@@ -261,6 +261,8 @@ fn workspace_presenter(
     Ok(presenter)
 }
 
+const SYSTEM_MAPPED_HEADROOM: f32 = 100.;
+
 #[derive(Clone, Copy)]
 struct HdrPresentation {
     output: Option<HdrOutput>,
@@ -277,11 +279,11 @@ impl HdrPresentation {
         }.map_err(error)
     }
 
-    fn brighter_than_sdr(self) -> bool {
+    fn display_headroom(self) -> f32 {
         match self.output {
-            Some(HdrOutput::SystemMapped(_)) => true,
-            Some(HdrOutput::ScreenHeadroom(_)) => self.headroom > 1.,
-            None => false,
+            Some(HdrOutput::SystemMapped(_)) => SYSTEM_MAPPED_HEADROOM,
+            Some(HdrOutput::ScreenHeadroom(_)) => self.headroom,
+            None => 1.,
         }
     }
 }
@@ -1421,7 +1423,7 @@ enum Reply {
     ThumbnailCancelled(u64),
     ColorSample(Result<layer_render::ColorSample, String>),
     ObjectWeightsFailed,
-    HdrDisplay(bool),
+    DisplayHeadroom(f32),
     Screen(layer_color::screen::ScreenColor),
     Error(String),
 }
@@ -1494,7 +1496,7 @@ pub struct RenderWorker {
     moving_layer: Option<OccurrenceHandle>,
     moving_pixels: Vec<(SourceTarget, layer_core::Selection)>,
     initialized: bool,
-    pub hdr_display: bool,
+    pub display_headroom: f32,
     pub screen_color: layer_color::screen::ScreenColor,
     snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     pub view_color: crate::display_color::ViewColor,
@@ -1908,7 +1910,7 @@ impl RenderWorker {
             moving_layer: None,
             moving_pixels: Vec::new(),
             initialized: false,
-            hdr_display: false,
+            display_headroom: 1.,
             screen_color: Default::default(),
             snapshot_gpu: None,
             view_color: Default::default(),
@@ -2089,7 +2091,7 @@ impl RenderWorker {
                         self.brush_sources = brush_sources;
                         self.snapshot_gpu = Some(gpu);
                     }
-                    Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
+                    Reply::DisplayHeadroom(headroom) => self.display_headroom = headroom,
                     Reply::Screen(color) => self.screen_color = color,
                     Reply::SnapLoading(progress) => self.snap_loading = progress,
                     Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
@@ -2164,7 +2166,7 @@ impl RenderWorker {
                     self.object_weights_sent = false;
                     self.object_weights_failed = true;
                 }
-                Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
+                Reply::DisplayHeadroom(headroom) => self.display_headroom = headroom,
                 Reply::Screen(color) => self.screen_color = color,
                 Reply::Error(error) => { self.stop(); return Err(error); },
             }
@@ -3117,8 +3119,8 @@ impl DetachedWorker {
     pub fn frames_in_flight(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.in_flight)
     }
-    pub fn report_hdr_display(&self, brighter_than_sdr: bool) {
-        let _ = self.replies.send(Reply::HdrDisplay(brighter_than_sdr));
+    pub fn report_display_headroom(&self, headroom: f32) {
+        let _ = self.replies.send(Reply::DisplayHeadroom(headroom));
     }
     pub fn hidden(&self) -> bool {
         self.hidden
@@ -4635,7 +4637,7 @@ impl Worker {
         }
     }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
-        reply.send(Reply::HdrDisplay(self.hdr.brighter_than_sdr())).map_err(error)
+        reply.send(Reply::DisplayHeadroom(self.hdr.display_headroom())).map_err(error)
     }
     fn show_hdr_view(&mut self, reply: &Replies) -> Result<(), String> {
         self.hdr.apply(&mut self.presenter, &self.renderer, self.hdr_rendition)?;

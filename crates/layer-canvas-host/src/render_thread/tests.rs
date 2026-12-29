@@ -464,7 +464,7 @@ fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_repli
     let worker_acknowledged = acknowledged.clone();
     renderer.thread = Some(WorkerThread { exited: Arc::default(), join: Box::new(std::thread::spawn(move || {
         assert!(matches!(commands.recv().unwrap(), Command::Stop));
-        reply.send(Reply::HdrDisplay(true)).unwrap();
+        reply.send(Reply::DisplayHeadroom(4.)).unwrap();
         observed.send(()).unwrap();
         local_tx.send(Box::new(move || { exit.send(()).unwrap(); })).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).expect("host must keep servicing input during retirement");
@@ -475,18 +475,18 @@ fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_repli
     assert!(!status.accepting.load(Ordering::Acquire));
     stopped.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(renderer.ready().is_err());
-    assert!(!renderer.hdr_display);
+    assert_eq!(renderer.display_headroom, 1.);
     assert!(renderer.send(Command::Wake).is_err());
     assert!(!renderer.worker_is_retired());
     let (replacement, _commands, _chrome, replacement_reply) = channels(Default::default());
     assert_ne!(renderer.proof_owner, replacement.proof_owner);
-    assert!(replacement_reply.send(Reply::HdrDisplay(true)).is_ok());
+    assert!(replacement_reply.send(Reply::DisplayHeadroom(4.)).is_ok());
     while !retirement.is_complete() {
         local_rx.recv_timeout(Duration::from_secs(5)).unwrap()();
     }
     assert!(renderer.worker_is_retired());
     assert!(acknowledged.load(Ordering::Acquire));
-    assert!(!renderer.hdr_display);
+    assert_eq!(renderer.display_headroom, 1.);
 }
 
 fn overlay_packet(renderer: &mut RenderWorker, document: &layer_core::Document) -> Result<(), BackendError> {
@@ -5168,9 +5168,9 @@ fn an_hdr_window_shows_highlights_above_white_as_far_as_the_screen_or_its_system
     let screen = |headroom: f32| ScreenColor::Described(CompositorDescription {
         primaries: Chromaticities::BT2020, target: Chromaticities::BT2020, transfer: Transfer::Pq, reference_white: 203., target_peak: Some(203. * headroom),
     });
-    for (output, before, after) in [
-        (HdrOutput::ScreenHeadroom(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb), screen(4.), Some(screen(1.))),
-        (HdrOutput::SystemMapped(layer_render_wgpu::SdrSurfaceColor::ExtendedSrgb), ScreenColor::Unreported, None),
+    for (output, before, headroom, after) in [
+        (HdrOutput::ScreenHeadroom(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb), screen(4.), 4., Some(screen(1.))),
+        (HdrOutput::SystemMapped(layer_render_wgpu::SdrSurfaceColor::ExtendedSrgb), ScreenColor::Unreported, SYSTEM_MAPPED_HEADROOM, None),
     ] {
         let mut s = BrowserScene::new();
         let root = s.document.artwork.root;
@@ -5183,14 +5183,14 @@ fn an_hdr_window_shows_highlights_above_white_as_far_as_the_screen_or_its_system
         s.dab(&mut w, 1, [64.; 2], [4., 4., 4., 1.]);
         s.settle(&mut w);
         assert!(shown() > 1.5, "{output:?}: a highlight at four times white shows at {} times", shown());
-        assert!(w.worker.hdr_display, "{output:?}: the app hears that the window shows HDR");
+        assert_eq!(w.worker.display_headroom, headroom, "{output:?}: the app hears how far above white the window shows");
         w.worker.set_hdr_view(Some(Default::default()), true).unwrap();
         s.present_until(&mut w, "the SDR preview", |_| shown() <= 1.01);
         w.worker.set_hdr_view(Some(Default::default()), false).unwrap();
         s.present_until(&mut w, "HDR after the preview", |_| shown() > 1.5);
         if let Some(after) = after {
             *hdr.color.lock().unwrap() = (2, after);
-            s.present_until(&mut w, "a screen without headroom", |worker| shown() <= 1.01 && !worker.hdr_display);
+            s.present_until(&mut w, "a screen without headroom", |worker| shown() <= 1.01 && worker.display_headroom == 1.);
         }
         w.stop();
     }

@@ -1813,6 +1813,7 @@ impl OwnerRuntime {
         self.session.set_gallery_shown(gallery_shown);
         self.shared.composed_chrome.set_canvas_hidden(gallery_shown);
         self.shared.composed_chrome.set_uses_glass(self.session.uses_glass());
+        self.shared.composed_chrome.set_extended_range(snap.display_headroom > 1.);
         if *snap.gallery != gallery {
             snap.gallery = Arc::new(gallery);
         }
@@ -2125,9 +2126,9 @@ impl OwnerRuntime {
             self.batch_force_notify |= batched;
             return;
         }
-        let hdr_display = self.session.renderer_mut().hdr_display;
-        let hdr_display_changed = hdr_display != self.session.state().hdr_display_available;
-        let view = self.session.sync_hdr_view(hdr_display);
+        let display_headroom = self.session.renderer_mut().display_headroom;
+        let hdr_display_changed = display_headroom != self.session.state().display_headroom;
+        let view = self.session.sync_hdr_view(display_headroom);
         change = change.merged(view.change);
         if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {error}"); }
         if change.regions == 0 && !force_notify_ui {
@@ -5312,7 +5313,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.pump_live_edit_dabs();
         self.rt.publish_language();
         self.rt.receive_canvas_replies();
-        if self.rt.session.renderer_mut().hdr_display != self.rt.session.state().hdr_display_available
+        if self.rt.session.renderer_mut().display_headroom != self.rt.session.state().display_headroom
             || (self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
                 && !self.rt.session.quiet_preview_active())
         {
@@ -8514,11 +8515,11 @@ mod tests {
     fn d3_display_headroom_enables_hdr_commands_and_reaches_the_canvas_view() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
-        assert!(!owner.state().hdr_display_available);
-        owner.worker.report_hdr_display(true);
+        assert!(!owner.state().hdr_display_available());
+        owner.worker.report_display_headroom(4.);
         owner.turn();
         owner.turn();
-        assert!(owner.state().hdr_display_available, "an HDR display enables the HDR viewing commands");
+        assert!(owner.state().hdr_display_available(), "an HDR display enables the HDR viewing commands");
         assert_eq!(owner.worker.take_hdr_views().last(), Some(&(None, false)), "the canvas view follows the shared SDR rendition");
     }
 

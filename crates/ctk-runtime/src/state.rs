@@ -1177,7 +1177,7 @@ pub struct Frame {
 }
 
 pub enum CompMsg {
-    SurfaceWorkingSpace { surface: Option<PopupSlot>, space: ctk_render::ChromeWorkingSpace, output: Option<crate::platform::PreferredOutput> },
+    SurfaceWorkingSpace { surface: PopupSlot, space: ctk_render::ChromeWorkingSpace, output: Option<crate::platform::PreferredOutput> },
     Configure(SurfaceConfigure),
     Scene {
         frame: Arc<Frame>,

@@ -197,7 +197,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     out.set_root_transform(tx);
     let textures = BubbleTextures { stamp: s.bubbles.stamp_textures.get(&id).copied(), layer: layer_thumbnail(snap, bubble, ctx, output.as_deref_mut()) };
     let swatch = |p| s.panels.shared.brush_swatch(p);
-    let wheel_display = (layer_ui_kit::components::charts::hdr_headroom(bubble.color.is_some(), snap.preview_sdr, snap.display_headroom), snap.sdr_rendition);
+    let wheel_display = (layer_ui_kit::components::charts::hdr_headroom(bubble.color.is_some(), snap.display_headroom), snap.sdr_rendition);
     let card_moving = interaction.card_content_moving(id, &snap.bubble_placements, f.splice_moved.contains(&owner));
     let res = out.with_transform(tx, |out| {
         let painted = paint_bubble(

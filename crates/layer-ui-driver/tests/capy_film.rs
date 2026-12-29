@@ -8,8 +8,10 @@ struct Film { child: Child, replies: BufReader<ChildStdout> }
 impl Film {
     fn launch() -> Self { Self::launch_with(&[]) }
 
-    fn launch_with(options: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_capy-film")).args(["480", "360", "1"]).args(options)
+    fn launch_with(options: &[&str]) -> Self { Self::launch_sized(["480", "360"], options) }
+
+    fn launch_sized(size: [&str; 2], options: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_capy-film")).args(size).arg("1").args(options)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let replies = BufReader::new(child.stdout.take().unwrap());
         let mut film = Self { child, replies };
@@ -48,6 +50,19 @@ impl Film {
         let at = [close[0] + close[2] / 2.0, close[1] + close[3] / 2.0];
         let cues: Vec<_> = [(0.0, "down"), (0.1, "up")].map(|(time, phase)| json!({"at": time, "touch": {"phase": phase, "at": at, "slot": 0}})).into();
         self.ask(json!({"do": "play", "cues": cues, "until_s": 1.0, "fps": 30}));
+    }
+
+    fn brightest(&mut self, label: &str, shot: &Path) -> f32 {
+        let controls = self.ask(json!({"do": "tree"}));
+        let rect = &controls.as_array().unwrap().iter().find(|control| control["label"] == label).unwrap()["rect"];
+        let crop = [0, 1, 2, 3].map(|side| rect[side].as_f64().unwrap().round() as u32);
+        assert_eq!(self.ask(json!({"do": "shot", "file": shot, "crop": crop})), json!({"ok": true}));
+        let written = std::fs::read(shot).unwrap();
+        std::fs::remove_file(shot).unwrap();
+        written[128..].as_chunks::<6>().0.iter().flat_map(|texel| {
+            let [red, green, blue] = [0, 2, 4].map(|byte| u16::from_le_bytes([texel[byte], texel[byte + 1]]));
+            layer_core::color::hdr::decode_pixel([red, green, blue, 0x3c00]).unwrap().into_iter().take(3)
+        }).fold(0., f32::max)
     }
 
     fn close(mut self) {
@@ -158,13 +173,43 @@ fn a_moving_filter_is_filmed_while_it_animates() {
     assert!(frames[0] != frames[1], "the tape noise stood still");
 }
 
+fn hdr_drawing(drawing: &Path) {
+    let file = std::fs::File::create(drawing).unwrap();
+    layer_color::photo::write_hdr_png_rows(file, [400, 300], layer_core::color::RgbSpace::Srgb, &Default::default(), false,
+        |_, row| { row.fill([4., 1., 0.25, 1.]); Ok(()) }).unwrap();
+}
+
+#[test]
+fn the_color_wheel_shines_brighter_than_white_except_in_the_sdr_preview() {
+    let stem = std::env::temp_dir().join(format!("capy-film-wheel-{}", std::process::id()));
+    let (drawing, shot) = (stem.with_extension("source.png"), stem.with_extension("npy"));
+    hdr_drawing(&drawing);
+    let mut film = Film::launch_sized(["1280", "1000"], &["--hdr"]);
+    assert_eq!(film.ask(json!({"do": "open", "files": [drawing]})), json!({"ok": true}));
+    for action in [
+        json!({"type": "customize", "action": {"type": "set_panel_visible", "panel": "color", "visible": true}}),
+        json!({"type": "color", "action": {"op": "hdr_intensity", "stops": 2.0}}),
+    ] {
+        assert_eq!(film.ask(json!({"do": "act", "action": action})), json!({"ok": true}));
+    }
+    for (view, expected) in [("HDR", true), ("the SDR preview", false), ("HDR again", true)] {
+        let asked = std::time::Instant::now();
+        while (film.brightest("Color wheel", &shot) > 1.5) != expected {
+            assert!(asked.elapsed().as_secs() < 30, "the wheel's brightest light is {} in {view}", film.brightest("Color wheel", &shot));
+            film.ask(json!({"do": "play", "cues": [], "until_s": 0.2, "fps": 30}));
+        }
+        if !expected { assert!(film.brightest("Color wheel", &shot) <= 1.001); }
+        assert_eq!(film.ask(json!({"do": "act", "action": {"type": "invoke", "command": "preview_sdr"}})), json!({"ok": true}));
+    }
+    film.close();
+    std::fs::remove_file(&drawing).unwrap();
+}
+
 #[test]
 fn an_hdr_film_keeps_light_brighter_than_white() {
     let stem = std::env::temp_dir().join(format!("capy-film-hdr-{}", std::process::id()));
     let (drawing, shot) = (stem.with_extension("source.png"), stem.with_extension("npy"));
-    let file = std::fs::File::create(&drawing).unwrap();
-    layer_color::photo::write_hdr_png_rows(file, [400, 300], layer_core::color::RgbSpace::Srgb, &Default::default(), false,
-        |_, row| { row.fill([4., 1., 0.25, 1.]); Ok(()) }).unwrap();
+    hdr_drawing(&drawing);
     let mut film = Film::launch_with(&["--hdr"]);
     assert_eq!(film.ask(json!({"do": "open", "files": [drawing]})), json!({"ok": true}));
     assert_eq!(film.ask(json!({"do": "shot", "file": shot, "crop": [240, 180, 1, 1]})), json!({"ok": true}));
