@@ -272,6 +272,7 @@ pub enum OwnerMsg {
     LocalWork(Box<dyn FnOnce() + Send>),
     RequestClose,
     WindowCloseRequested,
+    SessionShutdown,
     RespondDocumentClose {
         id: u32,
         decision: layer_ui::CloseDecision,

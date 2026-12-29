@@ -5163,7 +5163,9 @@ impl OwnerRuntime {
                         self.gallery.refresh_list();
                     }
                     Err(error) => {
-                        self.window_close_queued = false;
+                        if self.close_kind != ctk_runtime::router::CloseKind::Shutdown {
+                            self.window_close_queued = false;
+                        }
                         if matches_live_tab {
                             self.gallery.tabs.get_mut(&tab_id).unwrap().pending_psd_first_save_notice = false;
                         }

@@ -18,7 +18,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction,
+    CloseKind, ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction,
     RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, TouchInput, dispatch_content_action,
 };
 use ctk_runtime::state::{
@@ -1919,7 +1919,7 @@ impl ShellState {
 
     fn bind_content_sink(&mut self, sink: Arc<dyn ContentEventSink>) {
         if std::mem::take(&mut self.pending_close_request) {
-            sink.on_content_event(RoutedContentEvent::RequestClose);
+            sink.on_content_event(RoutedContentEvent::RequestClose(CloseKind::Request));
         }
         self.content_sink = Some(sink);
         if self.shared.shell.layout.load().configured { self.notify_content_geometry(); }
@@ -1927,7 +1927,7 @@ impl ShellState {
 
     fn request_close(&mut self) {
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::RequestClose);
+            sink.on_content_event(RoutedContentEvent::RequestClose(CloseKind::Request));
         } else {
             self.pending_close_request = true;
         }

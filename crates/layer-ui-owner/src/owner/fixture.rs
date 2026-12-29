@@ -207,13 +207,20 @@ impl DetachedWorkerPool {
     }
 }
 
-struct DetachedShell(Arc<std::sync::atomic::AtomicU64>);
+struct DetachedShell {
+    keys_handled: Arc<std::sync::atomic::AtomicU64>,
+    close_windows: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl ShellHandle for DetachedShell {
-    fn send(&self, _: ShellCmd) {}
+    fn send(&self, cmd: ShellCmd) {
+        if matches!(cmd, ShellCmd::CloseWindow) {
+            self.close_windows.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     fn stop(&self) {}
     fn note_key_handled(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.keys_handled.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -322,6 +329,7 @@ struct BrowserTask { future: ctk_runtime::platform::LocalFuture, woken: Arc<Woke
 struct HeldLanes {
     inner: ctk_runtime::platform::ThreadLoopHost,
     gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>,
+    refused: Mutex<std::collections::BTreeMap<String, Arc<AtomicBool>>>,
     worker_counts: Mutex<std::collections::BTreeMap<String, Arc<WorkerCount>>>,
     browser: Option<Arc<BrowserJobs>>,
     browser_lanes: Option<&'static [&'static str]>,
@@ -331,6 +339,10 @@ struct HeldLanes {
 impl HeldLanes {
     fn gate(&self, name: &str) -> Arc<StorageGate> {
         self.gates.lock().unwrap().entry(name.to_owned()).or_insert_with(|| Arc::new(StorageGate::new())).clone()
+    }
+
+    fn refused(&self, name: &str) -> Arc<AtomicBool> {
+        self.refused.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
 
     fn worker_count(&self, name: &str) -> Arc<WorkerCount> {
@@ -345,7 +357,7 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
         if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) {
             return Ok(ctk_runtime::platform::serial_lane(Arc::new(BrowserLane(browser.clone(), name.to_owned()))));
         }
-        Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name))))
+        Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name), self.refused(name))))
     }
     fn worker_lane(&self, name: &str) -> Result<ctk_runtime::platform::WorkerLane, String> {
         if self.fail_workers { return Err("Simulated browser worker unavailable".into()); }
@@ -354,15 +366,17 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
     fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }
 }
 
-struct HeldLane(ctk_runtime::platform::JobLane, Arc<StorageGate>);
+struct HeldLane(ctk_runtime::platform::JobLane, Arc<StorageGate>, Arc<AtomicBool>);
 
 impl ctk_runtime::platform::JobRunner for HeldLane {
     fn submit(&self, job: ctk_runtime::platform::Job) -> bool {
+        if self.2.load(Ordering::Acquire) { return false; }
         let gate = self.1.clone();
         self.0.submit(Box::new(move || { gate.pass(); job() }))
     }
 
     fn spawn(&self, job: ctk_runtime::platform::AsyncJob) -> bool {
+        if self.2.load(Ordering::Acquire) { return false; }
         let gate = self.1.clone();
         self.0.spawn(Box::new(move || {
             Box::pin(async move {
@@ -450,6 +464,7 @@ pub(super) struct OwnerFixture {
     comp: mpsc::Receiver<CompMsg>,
     tasks: Vec<BrowserTask>,
     keys_handled: Arc<std::sync::atomic::AtomicU64>,
+    close_windows: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -557,7 +572,11 @@ impl OwnerFixture {
     }
 
     pub(super) fn released_detached(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
-        Self::start_with([1194, 834], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(platform), None, StartOptions { detached_spawns: true, ..Default::default() })
+        Self::released_detached_with(platform, storage, Arc::new(ctk_runtime::services::UnsupportedServices::default()))
+    }
+
+    pub(super) fn released_detached_with(platform: layer_ui::Platform, storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>) -> Self {
+        Self::start_with([1194, 834], Some(storage), services, Some(platform), None, StartOptions { detached_spawns: true, ..Default::default() })
     }
 
     pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {
@@ -759,7 +778,7 @@ impl OwnerFixture {
         );
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
-        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), worker_counts: Default::default(), browser, browser_lanes, fail_workers });
+        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), refused: Default::default(), worker_counts: Default::default(), browser, browser_lanes, fail_workers });
         for name in &held_lanes {
             lanes.gate(name).set(true);
         }
@@ -767,6 +786,7 @@ impl OwnerFixture {
         let startup_doc = layer_ui::startup_drawing(None, &localization, memory_budget.clone());
         let (renderer, mut worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let close_windows = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let detached_pool = detached_spawns.then(|| Arc::new(DetachedWorkerPool::new()));
         if detached_pool.is_some() {
             renderer.set_test_surface_extent([1280, 800]);
@@ -782,7 +802,7 @@ impl OwnerFixture {
             surface_lease,
             services: Arc::new(services),
             platform: platform.clone(),
-            shell: Arc::new(DetachedShell(Arc::clone(&keys_handled))),
+            shell: Arc::new(DetachedShell { keys_handled: Arc::clone(&keys_handled), close_windows: Arc::clone(&close_windows) }),
             initial_logical,
             initial_scale: 1.0,
             form_factor: form_factor.unwrap_or(ctk_runtime::platform::FormFactor::Desktop),
@@ -804,7 +824,7 @@ impl OwnerFixture {
             next_stats_sample_ns: 0,
             closing_until: None,
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, detached_pool, clock, ui, comp, tasks: Vec::new(), keys_handled }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, detached_pool, clock, ui, comp, tasks: Vec::new(), keys_handled, close_windows }
     }
 
     pub(super) fn deliver(&mut self) -> ctk_runtime::platform::Handled {
@@ -888,6 +908,14 @@ impl OwnerFixture {
 
     pub(super) fn hold_lane(&self, name: &str, held: bool) {
         self.lanes.gate(name).set(held);
+    }
+
+    pub(super) fn refuse_lane(&self, name: &str, refused: bool) {
+        self.lanes.refused(name).store(refused, Ordering::Release);
+    }
+
+    pub(super) fn close_window_count(&self) -> u64 {
+        self.close_windows.load(Ordering::Acquire)
     }
 
     pub(super) fn shut_down_releasing(&mut self, held: &[&str]) {

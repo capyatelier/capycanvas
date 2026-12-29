@@ -556,7 +556,7 @@ fn win3_a_session_end_returns_only_after_the_requested_close_has_closed_the_wind
     struct CloseFromOwner(Arc<dyn ctk_runtime::platform::ShellHandle>);
     impl ContentEventSink for CloseFromOwner {
         fn on_content_event(&self, event: RoutedContentEvent) {
-            if let RoutedContentEvent::RequestClose = event {
+            if let RoutedContentEvent::RequestClose(CloseKind::Shutdown) = event {
                 let shell = Arc::clone(&self.0);
                 std::thread::spawn(move || shell.send(ShellCmd::CloseWindow));
             }

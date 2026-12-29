@@ -1128,8 +1128,11 @@ impl ContentEventSink for CapyContentSink {
             RoutedContentEvent::ContentGeometry { layout } => {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
             }
-            RoutedContentEvent::RequestClose => {
+            RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Request) => {
                 self.owner.send(OwnerMsg::WindowCloseRequested);
+            }
+            RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Shutdown) => {
+                self.owner.send(OwnerMsg::SessionShutdown);
             }
         }
     }

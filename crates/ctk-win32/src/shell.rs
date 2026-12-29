@@ -20,7 +20,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
-    ContactInput, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
+    CloseKind, ContactInput, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
     ScrollSource, TouchInput,
 };
 use ctk_runtime::state::{
@@ -1279,13 +1279,13 @@ impl ShellState {
         }
     }
 
-    fn request_close(cell: &RefCell<Self>, hwnd: HWND) {
+    fn request_close(cell: &RefCell<Self>, hwnd: HWND, kind: CloseKind) {
         let Ok(mut state) = cell.try_borrow_mut() else { return };
         state.sync_content_sink();
         let sink = state.content.sink().cloned();
         drop(state);
         match sink {
-            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose),
+            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose(kind)),
             None => {
                 let _ = unsafe { DestroyWindow(hwnd) };
             }
@@ -2276,11 +2276,11 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CLOSE => {
-            ShellState::request_close(cell, hwnd);
+            ShellState::request_close(cell, hwnd, CloseKind::Request);
             return LRESULT(0);
         }
         WM_ENDSESSION if wparam.0 != 0 => {
-            ShellState::request_close(cell, hwnd);
+            ShellState::request_close(cell, hwnd, CloseKind::Shutdown);
             dispatch_until_destroyed(hwnd);
             return LRESULT(0);
         }

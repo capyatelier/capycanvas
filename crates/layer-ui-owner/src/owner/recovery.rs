@@ -187,7 +187,7 @@ impl OwnerRecovery {
         })
     }
 
-    fn send(&mut self, job: Job) {
+    fn send(&mut self, job: Job) -> bool {
         self.busy = true;
         let (window, owner) = (self.window.clone(), self.owner.clone());
         let queued = self.lane.spawn(Box::new(move || Box::pin(async move {
@@ -195,7 +195,8 @@ impl OwnerRecovery {
             work(session.as_mut(), &owner, job).await;
             returned(&window, session);
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>));
-        if !queued { self.busy = false; self.stores = None; }
+        if !queued { self.busy = false; }
+        queued
     }
 
     pub(super) fn checkpoint_due(&self) -> Option<web_time::Instant> {
@@ -263,6 +264,16 @@ impl OwnerRuntime {
         if recovery.last_error.as_ref() == Some(&error) { return; }
         recovery.last_error = Some(error.clone());
         self.surface_host_error(error);
+    }
+
+    pub(super) fn surface_close_recovery_error(&mut self, error: Option<String>) {
+        let cause = error
+            .or_else(|| self.recovery.as_ref().and_then(|recovery| recovery.last_error.clone()))
+            .unwrap_or_else(|| layer_ui::document_recovery_unavailable(&self.localization, "Session recovery is not ready"));
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.last_error = Some(cause.clone());
+        }
+        self.surface_host_error(cause);
     }
 
     fn set_recovery_prompt(&mut self, offer: Option<(Prompt, RecoveryOffer)>) {
@@ -339,8 +350,12 @@ impl OwnerRuntime {
             Done::Checkpointed { clean_exit, result } => {
                 if clean_exit {
                     recovery.closing = false;
-                    if let Err(error) = result { eprintln!("capy-owner recovery: {error}"); }
-                    if self.close_state == WindowCloseState::AwaitingRecoveryCheckpoint { self.close_after_capture(); }
+                    let error = result.err();
+                    if self.close_state == WindowCloseState::AwaitingRecoveryCheckpoint {
+                        self.close_after_capture(error);
+                    } else if let Some(error) = error {
+                        eprintln!("capy-owner recovery: {error}");
+                    }
                 } else if let Err(error) = result {
                     self.surface_recovery_error(error);
                 }
@@ -356,7 +371,7 @@ impl OwnerRuntime {
         let open = self.close_state == WindowCloseState::Open;
         let Some(recovery) = self.recovery.as_mut() else { return };
         match step {
-            RecoveryStep::Attempt(drawing) if open => recovery.send(Job::Attempt(drawing.key, live)),
+            RecoveryStep::Attempt(drawing) if open => { recovery.send(Job::Attempt(drawing.key, live)); }
             RecoveryStep::Choose(mut choices) if open && !choices.is_empty() => {
                 let (drawing, cause) = choices.remove(0);
                 self.set_recovery_prompt(Some((Prompt::Drawing(drawing.key), RecoveryOffer::Drawing { cause: prompt_cause(cause) })));
@@ -405,7 +420,7 @@ impl OwnerRuntime {
         let Some(recovery) = self.recovery.as_mut() else { return };
         let Some((_, prompt)) = recovery.prompt.take_if(|(shown, _)| *shown == serial) else { return };
         match prompt {
-            Prompt::Drawing(key) => recovery.send(Job::Choose(key, choice, live)),
+            Prompt::Drawing(key) => { recovery.send(Job::Choose(key, choice, live)); }
             Prompt::SetAside(path) => if choice == RestoreChoice::Discard { recovery.send(Job::DiscardSetAside(path)); },
         }
         self.set_recovery_prompt(None);
@@ -466,6 +481,7 @@ impl OwnerRuntime {
             if recovery.installed.insert(id) && let Err(error) = stores.install_storage(id, session) {
                 recovery.installed.remove(&id);
                 eprintln!("capy-owner recovery: {error}");
+                if clean_exit && recovery.last_error.is_none() { recovery.last_error = Some(error); }
                 continue;
             }
             let drawing = SessionDrawing { id, key: stores.bind(id, None)?.key().to_owned() };
@@ -488,7 +504,10 @@ impl OwnerRuntime {
                         }) as layer_host::session_stores::CapturePreparation);
                         captures.push(Capture { drawing: drawing.clone(), capture, stamp, prepare });
                     }
-                    Err(error) => eprintln!("capy-owner recovery: {error}"),
+                    Err(error) => {
+                        eprintln!("capy-owner recovery: {error}");
+                        if clean_exit && recovery.last_error.is_none() { recovery.last_error = Some(error); }
+                    }
                 }
             }
             live.push(drawing);
@@ -553,36 +572,40 @@ impl OwnerRuntime {
         })
     }
 
-    fn unsaved_work(&self) -> bool {
+    pub(super) fn unsaved_work_without_copy(&self) -> bool {
+        let closed = |id| self.recovery.as_ref().is_some_and(|recovery| recovery.closed.contains(&id));
         let stores = self.recovery.as_ref().and_then(|recovery| recovery.stores.as_ref());
-        self.drawing_tabs.order().iter().any(|&id| self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
-            session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
-        }))
-            || self.save_unrecorded()
-            || self.recovery.as_ref().is_some_and(|recovery| {
-                recovery.held.values().any(|held| {
-                    stores.is_none_or(|stores| !stores.is_current(held.id, &held.stamp))
-                })
+        self.drawing_tabs.order().iter().filter(|&&id| !closed(id)).any(|&id| {
+            self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
+                session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
             })
+        }) || self.recovery.as_ref().is_some_and(|recovery| {
+            recovery.held.values().any(|held| {
+                stores.is_none_or(|stores| !stores.is_current(held.id, &held.stamp))
+            })
+        })
     }
 
-    pub(super) fn begin_clean_exit(&mut self) -> bool {
-        if self.recovery.as_ref().is_none_or(|recovery| recovery.stores.is_none()) { return false; }
-        if self.recovery.as_ref().is_some_and(|recovery| recovery.prompt.is_some()) {
+    fn unsaved_work(&self) -> bool {
+        self.unsaved_work_without_copy() || self.save_unrecorded()
+    }
+
+    pub(super) fn begin_clean_exit(&mut self) -> Result<(), Option<String>> {
+        let Some(recovery) = self.recovery.as_mut() else { return Err(None); };
+        if recovery.stores.is_none() {
+            return Err(recovery.last_error.clone());
+        }
+        recovery.last_error = None;
+        if recovery.prompt.is_some() {
             self.set_recovery_prompt(None);
         }
-        match self.recovery_captures(true) {
-            Ok((live, active, captures)) => {
-                let Some(recovery) = self.recovery.as_mut() else { return false };
-                recovery.send(Job::Checkpoint { live, active, clean_exit: true, captures });
-                recovery.closing = recovery.stores.is_some();
-                recovery.closing
-            }
-            Err(error) => {
-                eprintln!("capy-owner recovery: {error}");
-                false
-            }
+        let (live, active, captures) = self.recovery_captures(true).map_err(Some)?;
+        let Some(recovery) = self.recovery.as_mut() else { return Err(None); };
+        if !recovery.send(Job::Checkpoint { live, active, clean_exit: true, captures }) {
+            return Err(Some(layer_ui::document_recovery_unavailable(&self.localization, "Session recovery could not start")));
         }
+        recovery.closing = true;
+        Ok(())
     }
 
     pub(super) fn hold_closing_recovery(&mut self, id: u64) -> Option<u64> {

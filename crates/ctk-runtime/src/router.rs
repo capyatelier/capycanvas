@@ -121,6 +121,12 @@ pub struct ContentScroll {
     pub time_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseKind {
+    Request,
+    Shutdown,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RoutedContentEvent {
@@ -156,7 +162,7 @@ pub enum RoutedContentEvent {
     Blur,
     EndHeldPens,
     ContentGeometry { layout: Arc<crate::state::ShellLayout> },
-    RequestClose,
+    RequestClose(CloseKind),
 }
 
 pub trait ContentEventSink: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static {

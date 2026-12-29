@@ -276,7 +276,7 @@ pub(crate) fn request_close() {
     let close_now = with_state(|state| {
         match &state.content_sink {
             Some(sink) => {
-                sink.on_content_event(RoutedContentEvent::RequestClose);
+                sink.on_content_event(RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Request));
                 false
             }
             None => true,

@@ -708,7 +708,7 @@ impl ShellBridge {
 
     fn request_close(&mut self) {
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::RequestClose);
+            sink.on_content_event(RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Request));
         } else {
             self.pending_close_request = true;
         }

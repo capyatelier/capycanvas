@@ -739,6 +739,7 @@ struct OwnerRuntime {
     workspaces: Option<WorkspaceController<HostStore>>,
     signals: Arc<OwnerSignals>,
     close_state: WindowCloseState,
+    close_kind: ctk_runtime::router::CloseKind,
     window_close_queued: bool,
     backgrounded: bool,
     background_save_due: bool,
@@ -2648,7 +2649,13 @@ impl OwnerRuntime {
                 self.advance_window_close();
             }
             Err(error) => {
-                self.surface_host_error(error);
+                if self.close_kind == ctk_runtime::router::CloseKind::Shutdown {
+                    eprintln!("capy-owner recovery: {error}");
+                    self.close_state = WindowCloseState::AwaitingSessionCapture;
+                    self.advance_window_close();
+                } else {
+                    self.surface_host_error(error);
+                }
             }
         }
     }
@@ -2862,11 +2869,10 @@ impl OwnerRuntime {
                 if self.session.capture_waiting() {
                     return;
                 }
-                if self.begin_clean_exit() {
-                    self.close_state = WindowCloseState::AwaitingRecoveryCheckpoint;
-                    return;
+                match self.begin_clean_exit() {
+                    Ok(()) => self.close_state = WindowCloseState::AwaitingRecoveryCheckpoint,
+                    Err(error) => self.close_after_capture(error),
                 }
-                self.close_after_capture();
             }
             WindowCloseState::AwaitingWorkspaceClose => {
                 let Some(controller) = self.workspaces.as_ref() else {
@@ -2879,13 +2885,27 @@ impl OwnerRuntime {
                     && controller.view.error.is_some()
                     && !controller.view.busy
                 {
-                    self.open_workspace_close_recovery();
+                    if self.close_kind == ctk_runtime::router::CloseKind::Shutdown {
+                        self.workspace_input(WorkspaceInput::DiscardClose, wall_now_ms());
+                        self.advance_window_close();
+                    } else {
+                        self.open_workspace_close_recovery();
+                    }
                 }
             }
         }
     }
 
-    fn close_after_capture(&mut self) {
+    fn close_after_capture(&mut self, error: Option<String>) {
+        if self.close_kind != ctk_runtime::router::CloseKind::Shutdown && self.unsaved_work_without_copy() {
+            let _ = self.session.reset_document_close();
+            self.close_state = WindowCloseState::Open;
+            self.surface_close_recovery_error(error);
+            return;
+        }
+        if let Some(error) = error {
+            eprintln!("capy-owner recovery: {error}");
+        }
         let Some(controller) = self.workspaces.as_ref() else {
             self.finish_window_close();
             return;
@@ -4060,6 +4080,7 @@ impl OwnerRuntime {
             workspaces,
             signals,
             close_state: WindowCloseState::Open,
+            close_kind: ctk_runtime::router::CloseKind::Request,
             window_close_queued: false,
             background_save_due: false,
             switch: None,
@@ -4908,6 +4929,15 @@ impl OwnerLoopState {
                         self.rt.handle_dispatch_async(dismiss, seq, now_ns);
                     }
                     None => self.rt.request_window_close(),
+                }
+                *immediate_expedite = true;
+            }
+            OwnerMsg::SessionShutdown => {
+                self.rt.close_kind = ctk_runtime::router::CloseKind::Shutdown;
+                if self.rt.close_state == WindowCloseState::AwaitingWorkspaceRecovery {
+                    self.rt.respond_workspace_close_recovery(true);
+                } else {
+                    self.rt.request_window_close();
                 }
                 *immediate_expedite = true;
             }
@@ -11383,25 +11413,363 @@ mod tests {
     fn rec_6_quitting_waits_for_a_save_in_flight_and_asks_nothing() {
         let directory = std::env::temp_dir().join(format!("capy-rec-6-quit-{}", layer_core::PortableId::random()));
         std::fs::create_dir_all(&directory).unwrap();
-        let _ = layer_core::temp_files::set_directory(directory.clone());
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let chooser = ctk_headless::HeadlessServices::default();
         chooser.answer(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(directory.join("drawing.capy"))]));
-        let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], None, Arc::new(chooser));
-        owner.hold_lane("capy-file-requests", true);
+        let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], Some(layer_host::StorageRoots::within(&directory)), Arc::new(chooser));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready() && r.is_idle())));
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.worker.hold_contexts();
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument });
-        assert!(settle_until(&mut owner, |owner| owner.runtime().session.state().document_file.busy), "the save is in flight");
+        assert!(settle_until(&mut owner, |owner| owner.runtime().session.state().document_file.busy && owner.runtime().snapshot.progress.is_some()), "the save is in flight");
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
         owner.send(OwnerMsg::RequestClose);
         for _ in 0..20 { owner.turn(); }
         assert!(!owner.closing(), "quitting waits for the save");
-        owner.hold_lane("capy-file-requests", false);
-        assert!(settle_until(&mut owner, |owner| owner.closing()), "the window closes once the save settles");
+        assert!(settle_answering_contexts(&mut owner, |owner| owner.closing()), "the window closes once the save settles");
         let state = owner.runtime().session.state();
         assert!(state.document_file.modified, "the edit made during the save is not marked saved");
         assert!(layer_ui::pending_close_confirm(&state.requests).is_none(), "quitting keeps the drawing without asking");
         drop(owner);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    fn set_tree_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fn walk_before(path: &std::path::Path, mode: u32) {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        walk_before(&p, mode);
+                    }
+                }
+            }
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+        fn walk_after(path: &std::path::Path, mode: u32) {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        walk_after(&p, mode);
+                    }
+                }
+            }
+        }
+        if mode & 0o200 == 0 {
+            walk_before(path, mode);
+        } else {
+            walk_after(path, mode);
+        }
+    }
+
+    fn wait_recovery_ready(owner: &mut super::fixture::OwnerFixture) {
+        assert!(
+            settle_until(owner, |owner| {
+                !owner.session().workspace_read_only()
+                    && owner.runtime().workspaces.as_ref().is_none_or(|w| !w.view.busy)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready() && r.is_idle())
+            }),
+            "recovery did not become ready"
+        );
+        open_blank(owner);
+        owner.report_launch_presented();
+        assert!(
+            settle_until(owner, |owner| {
+                !owner.runtime().gallery.is_gallery_screen()
+                    && !owner.session().state().document_file.origin.is_gallery()
+                    && owner.runtime().snapshot.document.opening_tab.is_none()
+            }),
+            "outside drawing did not open"
+        );
+    }
+
+    fn wait_recovery_idle(owner: &mut super::fixture::OwnerFixture) {
+        assert!(
+            settle_until(owner, |owner| {
+                owner.runtime().recovery.as_ref().is_none_or(|r| r.is_idle())
+                    && owner.runtime().close_state != WindowCloseState::AwaitingRecoveryCheckpoint
+            }),
+            "recovery did not settle"
+        );
+    }
+
+    fn paint_layer_count(owner: &super::fixture::OwnerFixture) -> usize {
+        owner.runtime().session.engine().document().artwork.paint.iter().count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_close_refuses_when_checkpoint_write_fails_and_succeeds_after_storage_recovers() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-close-fail-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let roots = layer_host::StorageRoots::within(&directory);
+        let mut owner = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots.clone());
+        wait_recovery_ready(&mut owner);
+        assert!(owner.runtime().workspaces.is_some());
+
+        let before = paint_layer_count(&owner);
+        set_tree_mode(&roots.sessions(), 0o555);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 1));
+
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..40 {
+            owner.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_recovery_idle(&mut owner);
+
+        assert_eq!(owner.runtime().close_state, WindowCloseState::Open, "window stays open when checkpoint write fails");
+        assert!(!owner.session().state().document_file.close_ready, "session close is reset");
+        assert!(owner.host_error().is_some(), "recovery error is shown");
+        assert_eq!(owner.close_window_count(), 0, "shell window close was not sent");
+        assert!(
+            owner.runtime().workspaces.as_ref().is_some_and(|w| !w.view.closing && !w.view.closed),
+            "no workspace close started"
+        );
+
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 2), "drawing stays editable after refused close");
+
+        set_tree_mode(&roots.sessions(), 0o755);
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "next close finishes once storage works");
+        assert_eq!(owner.close_window_count(), 1, "close finishes exactly once");
+
+        drop(owner);
+        set_tree_mode(&roots.sessions(), 0o755);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rec_close_refuses_when_job_cannot_queue_or_private_storage_never_started() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-close-queue-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let roots = layer_host::StorageRoots::within(&directory);
+        let mut owner = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots);
+        wait_recovery_ready(&mut owner);
+        let before = paint_layer_count(&owner);
+        owner.refuse_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 1));
+
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { owner.turn(); }
+        assert_eq!(owner.runtime().close_state, WindowCloseState::Open, "window stays open when recovery job cannot queue");
+        assert!(!owner.session().state().document_file.close_ready);
+        assert!(owner.host_error().is_some(), "error is shown when job cannot queue");
+        assert_eq!(owner.close_window_count(), 0);
+        assert!(owner.runtime().workspaces.as_ref().is_some_and(|w| !w.view.closing && !w.view.closed));
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 2));
+
+        owner.refuse_lane("capy-recovery", false);
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "next close finishes once queue works");
+        assert_eq!(owner.close_window_count(), 1);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+
+        let broken_dir = std::env::temp_dir().join(format!("capy-rec-close-unstarted-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let broken_roots = layer_host::StorageRoots::within(&broken_dir);
+        std::fs::create_dir_all(broken_roots.sessions().parent().unwrap()).unwrap();
+        std::fs::write(broken_roots.sessions(), b"not a directory").unwrap();
+        let mut unstarted = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, broken_roots);
+        assert!(settle_until(&mut unstarted, |owner| {
+            !owner.session().workspace_read_only()
+                && owner.runtime().workspaces.as_ref().is_none_or(|w| !w.view.busy)
+                && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        open_blank(&mut unstarted);
+        assert!(settle_until(&mut unstarted, |owner| !owner.runtime().gallery.is_gallery_screen() && !owner.session().state().document_file.origin.is_gallery()));
+        assert!(unstarted.runtime().recovery.as_ref().is_some_and(|r| !r.is_ready()));
+        unstarted.app_mut().rt.session.set_host_error(None);
+        let layers_before = paint_layer_count(&unstarted);
+        unstarted.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut unstarted, |owner| paint_layer_count(owner) == layers_before + 1));
+        unstarted.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { unstarted.turn(); }
+        assert_eq!(unstarted.runtime().close_state, WindowCloseState::Open, "window stays open when private storage failed to start");
+        assert!(!unstarted.session().state().document_file.close_ready);
+        assert!(unstarted.host_error().is_some(), "error is shown even after prior startup banner was dismissed");
+        assert_eq!(unstarted.close_window_count(), 0);
+        assert!(unstarted.runtime().workspaces.as_ref().is_some_and(|w| !w.view.closing && !w.view.closed));
+        drop(unstarted);
+        let _ = std::fs::remove_dir_all(&broken_dir);
+
+        let mut no_roots = super::fixture::OwnerFixture::new([1200, 800]);
+        assert!(no_roots.runtime().recovery.is_none());
+        let no_roots_layers = paint_layer_count(&no_roots);
+        no_roots.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut no_roots, |owner| paint_layer_count(owner) == no_roots_layers + 1));
+        no_roots.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { no_roots.turn(); }
+        assert_eq!(no_roots.runtime().close_state, WindowCloseState::Open, "window stays open when private storage never started");
+        assert!(no_roots.host_error().is_some());
+        assert_eq!(no_roots.close_window_count(), 0);
+    }
+
+    #[test]
+    fn rec_close_refuses_when_parked_unsaved_tab_capture_fails() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-close-parked-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let roots = layer_host::StorageRoots::within(&directory);
+        let mut owner = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots);
+        wait_recovery_ready(&mut owner);
+
+        let tab1 = owner.runtime().drawing_tabs.selected();
+        let before = paint_layer_count(&owner);
+        owner.refuse_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 1));
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Crop });
+        assert!(settle_until(&mut owner, |owner| owner.session().capture_session().is_err()), "active tab enters crop so capture fails");
+        owner.refuse_lane("capy-recovery", false);
+
+        let blank = layer_ui::startup_drawing(None, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English), crate::test_memory_budget());
+        let (tx, _rx) = mpsc::channel();
+        owner.send(OwnerMsg::OpenProject(Box::new(blank), tx));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.order().len() == 2 && owner.runtime().drawing_tabs.selected() != tab1));
+        assert!(
+            owner.runtime().drawing_tabs.entries.get(&tab1).and_then(|e| e.parked.as_deref()).is_some_and(|parked| parked.capture_session().is_err()),
+            "parked tab capture fails while crop is active"
+        );
+
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..40 {
+            owner.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_recovery_idle(&mut owner);
+        assert_eq!(owner.runtime().close_state, WindowCloseState::Open, "window stays open when parked unsaved tab capture fails");
+        assert!(!owner.session().state().document_file.close_ready);
+        assert!(owner.host_error().is_some());
+        assert_eq!(owner.close_window_count(), 0);
+        assert!(owner.runtime().workspaces.as_ref().is_some_and(|w| !w.view.closing && !w.view.closed));
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab1.to_string()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == tab1));
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::CancelTransform });
+        assert!(settle_until(&mut owner, |owner| owner.session().capture_session().is_ok()), "cancelling crop restores capture");
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "next close finishes once parked tab can be captured");
+        assert_eq!(owner.close_window_count(), 1);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_close_finishes_after_painter_saves_while_private_storage_stays_broken() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-close-save-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let roots = layer_host::StorageRoots::within(&directory);
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(directory.join("saved.capy"))]));
+        let mut owner = super::fixture::OwnerFixture::released_detached_with(layer_ui::Platform::Gtk, roots.clone(), Arc::new(chooser));
+        wait_recovery_ready(&mut owner);
+
+        let id = owner.runtime().drawing_tabs.selected();
+        let before = paint_layer_count(&owner);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 1));
+        owner.app_mut().rt.checkpoint_recovery();
+        assert!(settle_until(&mut owner, |owner| {
+            let stamp = owner.session().session_stamp();
+            owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(id, &stamp))
+        }), "prior checkpoint exists so save_unrecorded would be true after saving");
+
+        set_tree_mode(&roots.sessions(), 0o555);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 2));
+
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..40 {
+            owner.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_recovery_idle(&mut owner);
+        assert_eq!(owner.runtime().close_state, WindowCloseState::Open, "close refused before saving");
+        assert!(owner.host_error().is_some());
+
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| !owner.session().state().document_file.modified && !owner.session().state().document_file.busy), "painter saves drawing");
+        assert!(directory.join("saved.capy").exists(), "drawing saved to outside file");
+
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "next close finishes though private storage is still broken");
+        assert_eq!(owner.close_window_count(), 1);
+
+        drop(owner);
+        set_tree_mode(&roots.sessions(), 0o755);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_close_guard_saved_drawing_with_broken_private_storage_closes() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-close-saved-guard-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let roots = layer_host::StorageRoots::within(&directory);
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(directory.join("clean.capy"))]));
+        let mut owner = super::fixture::OwnerFixture::released_detached_with(layer_ui::Platform::Gtk, roots.clone(), Arc::new(chooser));
+        wait_recovery_ready(&mut owner);
+
+        let before = paint_layer_count(&owner);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 1));
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| !owner.session().state().document_file.modified && !owner.session().state().document_file.busy));
+        assert!(directory.join("clean.capy").exists(), "drawing saved to outside file");
+
+        set_tree_mode(&roots.sessions(), 0o555);
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "saved drawing closes even with broken private storage");
+        assert_eq!(owner.close_window_count(), 1);
+
+        drop(owner);
+        set_tree_mode(&roots.sessions(), 0o755);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_close_guard_final_shutdown_closes_with_failing_storage_and_unsaved_work() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-close-shutdown-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let roots = layer_host::StorageRoots::within(&directory);
+        let mut owner = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots.clone());
+        wait_recovery_ready(&mut owner);
+
+        let before = paint_layer_count(&owner);
+        set_tree_mode(&roots.sessions(), 0o555);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == before + 1));
+
+        owner.send(OwnerMsg::SessionShutdown);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "final shutdown closes despite failing storage and unsaved work");
+        assert_eq!(owner.close_window_count(), 1);
+
+        drop(owner);
+        set_tree_mode(&roots.sessions(), 0o755);
+        let _ = std::fs::remove_dir_all(&directory);
+
+        let mut no_roots = super::fixture::OwnerFixture::new([1200, 800]);
+        let before_no_roots = paint_layer_count(&no_roots);
+        no_roots.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut no_roots, |owner| paint_layer_count(owner) == before_no_roots + 1));
+        no_roots.send(OwnerMsg::SessionShutdown);
+        assert!(settle_until(&mut no_roots, |owner| owner.runtime().close_state == WindowCloseState::Closed), "final shutdown closes without waiting when private storage never started");
+        assert_eq!(no_roots.close_window_count(), 1);
     }
 
     fn settle_answering_contexts(owner: &mut super::fixture::OwnerFixture, done: impl Fn(&super::fixture::OwnerFixture) -> bool) -> bool {
@@ -11432,7 +11800,7 @@ mod tests {
         use layer_ui::RestoreChoice;
         let directory = std::env::temp_dir().join(format!("capy-rec-6-held-{}", layer_core::PortableId::random()));
         crash_leftovers(&directory);
-        let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
         let mut prompts = Vec::new();
         assert!(pump_for(&mut owner, &mut prompts, Duration::from_secs(20), |prompts| prompts.len() == 1 && prompts[0].is_some()), "a drawing is offered");
         owner.hold_lane("capy-recovery", true);
@@ -13876,7 +14244,13 @@ mod tests {
 
     #[test]
     fn quitting_and_leaving_for_the_background_wait_for_a_finishing_stroke() {
-        let mut owner = owner_finishing_a_stroke(None);
+        let directory = std::env::temp_dir().join(format!("capy-quit-stroke-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+        owner.hold_backing(false);
+        wait_recovery_ready(&mut owner);
+        let mut owner = ready_to_paint(owner, layer_core::DefaultBrushPreset::Paintbrush);
+        finish_a_stroke_slowly(&mut owner);
         let released = Arc::new(AtomicBool::new(false));
         let hold = Arc::clone(&released);
         owner.background().hold(Box::new(move || hold.store(true, Ordering::SeqCst)));
@@ -13889,6 +14263,7 @@ mod tests {
 
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
         owner.settle(64);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready() && r.is_idle())));
         let before = owner.session().engine().document().revision;
         finish_a_stroke_slowly(&mut owner);
         let notice = owner.session().last_notice_id();
@@ -13900,6 +14275,8 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| owner.closing()));
         assert_eq!((owner.session().last_notice_id(), &owner.session().state().host_error), (notice, &None), "quitting waits without a notice");
         assert!(owner.session().engine().document().revision > before, "the stroke is in the drawing that recovery keeps");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     fn editable_owner(preset: layer_core::DefaultBrushPreset, lane: Option<&ctk_runtime::platform::ThreadLoopHost>) -> super::fixture::OwnerFixture {

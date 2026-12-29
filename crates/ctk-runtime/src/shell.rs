@@ -1,6 +1,6 @@
 use crate::platform::{AccessibilityAction, AccessibilityActivated, AccessibilityPlatform, PopupAck};
 use crate::router::{
-    ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput, ScrollMotion, TouchInput, dispatch_content_action,
+    CloseKind, ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput, ScrollMotion, TouchInput, dispatch_content_action,
 };
 use crate::state::{
     CompMsg, CompSender, PopupOpenSpec, PopupSlot, RuntimeCore, ShellLayout, ShellUiMsg,
@@ -45,7 +45,7 @@ impl ContentSinkSlot {
     pub fn request_close(&mut self, core: &RuntimeCore) {
         self.sync(core);
         match &self.sink {
-            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose),
+            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose(CloseKind::Request)),
             None => self.close_requested = true,
         }
     }
@@ -54,7 +54,7 @@ impl ContentSinkSlot {
         let mut bound = false;
         while let Ok(sink) = self.bind_rx.try_recv() {
             if std::mem::take(&mut self.close_requested) {
-                sink.on_content_event(RoutedContentEvent::RequestClose);
+                sink.on_content_event(RoutedContentEvent::RequestClose(CloseKind::Request));
             }
             self.sink = Some(sink);
             bound = true;
@@ -382,7 +382,7 @@ mod tests {
     impl ContentEventSink for Events {
         fn on_content_event(&self, event: RoutedContentEvent) {
             let name = match event {
-                RoutedContentEvent::RequestClose => "close".to_owned(),
+                RoutedContentEvent::RequestClose(_) => "close".to_owned(),
                 RoutedContentEvent::ContentGeometry { layout } => format!("geometry {}", layout.geometry_epoch),
                 RoutedContentEvent::Touch(contacts) => {
                     format!("touch {:?}", contacts.iter().map(|contact| (contact.id, contact.time.event_ns)).collect::<Vec<_>>())
