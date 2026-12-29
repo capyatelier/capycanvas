@@ -2898,8 +2898,8 @@ impl OwnerRuntime {
 
     fn close_after_capture(&mut self, error: Option<String>) {
         if self.close_kind != ctk_runtime::router::CloseKind::Shutdown && self.unsaved_work_without_copy() {
-            let _ = self.session.reset_document_close();
             self.close_state = WindowCloseState::Open;
+            self.publish_document_close_reset();
             self.surface_close_recovery_error(error);
             return;
         }
