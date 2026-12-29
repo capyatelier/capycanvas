@@ -466,7 +466,7 @@ impl ReorderCatalog for DefaultTheme {
             copy_badge_icon: "plus",
             bin_fill: c.surface, bin_border: self.std_border(c.border), bin_shadow: shadow, bin_icon_color: c.text,
             bin_hover_fill: c.destructive, bin_hover_border: Border::new(c.destructive, 1.0), bin_hover_icon_color: c.accent_fg,
-            bin_icon: "trash", bin_icon_size: 20.0,
+            bin_icon: "user-trash-symbolic", bin_icon_size: 20.0,
         }
     }
 }

@@ -133,7 +133,7 @@ impl HeaderModel<'_> {
 }
 
 pub const HEADER_MULTI_TAB_BASE_WIDTH: f32 = 180.0;
-pub const HEADER_OVERFLOW_ICON: &str = "view-more-symbolic";
+pub const HEADER_OVERFLOW_ICON: &str = "layer-more-symbolic";
 const HEADER_WORKSPACE_OPTIONS_WIDTH: f32 = 20.0;
 
 pub fn header_menu_item_width(label: &str, m: &CapyMetrics) -> f32 {

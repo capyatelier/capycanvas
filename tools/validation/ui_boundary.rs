@@ -1,5 +1,5 @@
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use std::{fs, path::Path, str::FromStr};
+use std::{fs, path::{Path, PathBuf}, str::FromStr};
 
 const KIT_MODEL_TYPES: &[&str] = &["UiSnapshot", "UiSession", "UiState", "UiAction", "AppIntent",
     "ProofAction", "BubbleAction", "EffectAction", "LayerAction", "ColorAction", "ColorLibraryAction", "FilterPickerAction",
@@ -22,9 +22,15 @@ const RETIRED_APP_TYPES: &[&str] = &["DrawCmd", "CustomRenderNode", "CapyTokens"
     "SubtreePaint", "push_scrolled_action_hit", "HitTarget", "EventResponse", "AppMsg", "SetInlineRename",
     "CommitInlineRename", "drawer_key"];
 
-struct Token {
-    text: String,
-    line: usize,
+pub(crate) struct Token {
+    pub(crate) text: String,
+    pub(crate) line: usize,
+}
+
+pub(crate) fn tokens(path: &Path, source: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    production_tokens(TokenStream::from_str(source).unwrap_or_else(|e| panic!("{}: {e}", path.display())), &mut tokens);
+    tokens
 }
 
 fn production_tokens(stream: TokenStream, out: &mut Vec<Token>) {
@@ -83,8 +89,7 @@ fn declares_painted_rect(call: &[&str]) -> bool {
 }
 
 fn violations(layer: &str, path: &Path, source: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    production_tokens(TokenStream::from_str(source).unwrap_or_else(|e| panic!("{}: {e}", path.display())), &mut tokens);
+    let tokens = tokens(path, source);
     let words: Vec<_> = tokens.iter().map(|t| t.text.as_str()).collect();
     let chrome = path.starts_with("widget") || path.starts_with("overlay") || path == Path::new("window_chrome.rs");
     let components = path.starts_with("components");
@@ -178,6 +183,22 @@ fn violations(layer: &str, path: &Path, source: &str) -> Vec<String> {
     errors
 }
 
+pub(crate) fn sources(src: &Path) -> Vec<(PathBuf, String)> {
+    let mut dirs = vec![src.to_owned()];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { dirs.push(path); }
+            else if path.extension().is_some_and(|e| e == "rs") && !path.to_string_lossy().ends_with("tests.rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                files.push((path.strip_prefix(src).unwrap().to_owned(), source));
+            }
+        }
+    }
+    files
+}
+
 pub fn scan() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let layer = env!("CARGO_PKG_NAME");
@@ -188,18 +209,7 @@ pub fn scan() {
         _ => &[],
     };
     for dep in forbidden { assert!(!manifest.contains(dep), "{layer} may not depend on {dep}"); }
-    let src = root.join("src");
-    let mut dirs = vec![src.clone()];
-    let mut errors = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() { dirs.push(path); }
-            else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|name| name != "tests.rs") {
-                errors.extend(violations(layer, path.strip_prefix(&src).unwrap(), &fs::read_to_string(&path).unwrap()));
-            }
-        }
-    }
+    let mut errors: Vec<_> = sources(&root.join("src")).iter().flat_map(|(path, source)| violations(layer, path, source)).collect();
     if layer == "layer-ui-kit" { errors = kit_style_allowance(errors); }
     errors.sort();
     assert!(errors.is_empty(), "{layer} boundary violations:\n{}", errors.join("\n"));

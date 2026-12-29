@@ -67,6 +67,25 @@ pub fn capy_icons() -> Arc<dyn IconSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_boundary::{sources, tokens};
+
+    #[test]
+    fn every_symbolic_name_in_the_code_has_a_picture() {
+        let icons = capy_icons();
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut missing = Vec::new();
+        for layer in ["ctk", "layer-ui", "layer-ui-kit", "layer-ui-app", "layer-ui-owner"] {
+            for (path, source) in sources(&crates.join(layer).join("src")) {
+                for token in tokens(&path, &source) {
+                    let name = token.text.trim_matches('"');
+                    if name.ends_with("-symbolic") && !name.starts_with('-') && !name.contains('{') && icons.svg(name).is_none() {
+                        missing.push(format!("{layer}/{}:{}: {name}", path.display(), token.line));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "these names draw nothing:\n{}", missing.join("\n"));
+    }
 
     #[test]
     fn symbolic_strokes_paint_at_the_native_weight() {

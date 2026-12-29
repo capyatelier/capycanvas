@@ -224,14 +224,13 @@ pub enum BrushSwipeTone { Standard, Destructive }
 pub struct BrushSwipeAction {
     pub id: &'static str,
     pub label: Arc<str>,
-    pub icon: &'static str,
     pub tone: BrushSwipeTone,
     pub enabled: bool,
     pub action: UiAction,
 }
 
-fn swipe_action(id: &'static str, label: Arc<str>, icon: &'static str, tone: BrushSwipeTone, action: UiAction) -> BrushSwipeAction {
-    BrushSwipeAction { id, label, icon, tone, enabled: true, action }
+fn swipe_action(id: &'static str, label: Arc<str>, tone: BrushSwipeTone, action: UiAction) -> BrushSwipeAction {
+    BrushSwipeAction { id, label, tone, enabled: true, action }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -255,34 +254,33 @@ impl BrushSwipePolicy {
             swipe_action(
                 if share_preferred { "share" } else { "export" },
                 l.text(if share_preferred { MessageId::BRUSH_LIBRARY_SHARE_ACTION } else { MessageId::BRUSH_LIBRARY_EXPORT_ACTION }),
-                if share_preferred { "layer-share-symbolic" } else { "layer-export-document-symbolic" },
                 BrushSwipeTone::Standard,
                 lib(BrushLibraryAction::RequestExport { target: crate::brush_pack::BrushExportTarget::Brush { id } }),
             ),
-            swipe_action("duplicate", l.text(MessageId::BRUSH_MENU_DUPLICATE), "edit-copy-symbolic", BrushSwipeTone::Standard, menu(crate::brush_settings::BrushMenuAction::Duplicate)),
+            swipe_action("duplicate", l.text(MessageId::BRUSH_MENU_DUPLICATE), BrushSwipeTone::Standard, menu(crate::brush_settings::BrushMenuAction::Duplicate)),
         ];
         if own {
-            actions.push(swipe_action("delete", l.text(MessageId::BRUSH_MENU_DELETE), "user-trash-symbolic", BrushSwipeTone::Destructive, menu(crate::brush_settings::BrushMenuAction::Delete)));
+            actions.push(swipe_action("delete", l.text(MessageId::BRUSH_MENU_DELETE), BrushSwipeTone::Destructive, menu(crate::brush_settings::BrushMenuAction::Delete)));
         }
         actions
     }
     pub fn recent_brush_actions(id: u32, pinned: bool, in_set: bool, l: &Localizer) -> Vec<BrushSwipeAction> {
         let lib = |action| UiAction::BrushLibrary { action };
         let pin = if pinned {
-            swipe_action("unpin", l.text(MessageId::BRUSH_LIBRARY_UNPIN_SHORT), "layer-star-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::UnpinBrush { id }))
+            swipe_action("unpin", l.text(MessageId::BRUSH_LIBRARY_UNPIN_SHORT), BrushSwipeTone::Standard, lib(BrushLibraryAction::UnpinBrush { id }))
         } else {
-            swipe_action("pin", l.text(MessageId::BRUSH_LIBRARY_PIN_SHORT), "layer-star-fill-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::PinBrush { id }))
+            swipe_action("pin", l.text(MessageId::BRUSH_LIBRARY_PIN_SHORT), BrushSwipeTone::Standard, lib(BrushLibraryAction::PinBrush { id }))
         };
-        let show = in_set.then(|| swipe_action("show", l.text(MessageId::BRUSH_LIBRARY_SHOW_SHORT), "layer-folder-open-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::ShowInLibrary { id })));
+        let show = in_set.then(|| swipe_action("show", l.text(MessageId::BRUSH_LIBRARY_SHOW_SHORT), BrushSwipeTone::Standard, lib(BrushLibraryAction::ShowInLibrary { id })));
         std::iter::once(pin).chain(show).collect()
     }
     pub fn set_actions(set: SetKey, l: &Localizer) -> Vec<BrushSwipeAction> {
         let lib = |action| UiAction::BrushLibrary { action };
         let mut actions = vec![
-            swipe_action("duplicate", l.text(MessageId::BRUSH_MENU_DUPLICATE), "edit-copy-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::DuplicateSet { set })),
+            swipe_action("duplicate", l.text(MessageId::BRUSH_MENU_DUPLICATE), BrushSwipeTone::Standard, lib(BrushLibraryAction::DuplicateSet { set })),
         ];
         if set.is_own() {
-            actions.push(swipe_action("delete", l.text(MessageId::BRUSH_MENU_DELETE), "user-trash-symbolic", BrushSwipeTone::Destructive, lib(BrushLibraryAction::DeleteSet { set })));
+            actions.push(swipe_action("delete", l.text(MessageId::BRUSH_MENU_DELETE), BrushSwipeTone::Destructive, lib(BrushLibraryAction::DeleteSet { set })));
         }
         actions
     }

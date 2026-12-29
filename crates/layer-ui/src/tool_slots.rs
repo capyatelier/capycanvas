@@ -84,9 +84,9 @@ impl DrawerPickerSet {
 impl DrawerPickerRow {
     pub fn favorite_action(&self, l: &Localizer) -> Option<crate::BrushSwipeAction> {
         let (DrawerPickerRowKey::Font { pick }, Some(favorite)) = (&self.key, self.favorite) else { return None };
-        let (id, label, icon) = if favorite { ("unpin", MessageId::BRUSH_LIBRARY_UNPIN_SHORT, "layer-star-symbolic") } else { ("pin", MessageId::BRUSH_LIBRARY_PIN_SHORT, "layer-star-fill-symbolic") };
+        let (id, label) = if favorite { ("unpin", MessageId::BRUSH_LIBRARY_UNPIN_SHORT) } else { ("pin", MessageId::BRUSH_LIBRARY_PIN_SHORT) };
         let action = UiAction::Text { action: crate::TextAction::FavoriteFont { pick: pick.clone(), favorite: !favorite } };
-        Some(crate::BrushSwipeAction { id, label: l.text(label), icon, tone: crate::BrushSwipeTone::Standard, enabled: true, action })
+        Some(crate::BrushSwipeAction { id, label: l.text(label), tone: crate::BrushSwipeTone::Standard, enabled: true, action })
     }
     pub fn menu(&self, l: &Localizer) -> Option<crate::ContextMenu> {
         let label = if self.favorite? { MessageId::BRUSH_LIBRARY_UNPIN } else { MessageId::BRUSH_LIBRARY_PIN };
